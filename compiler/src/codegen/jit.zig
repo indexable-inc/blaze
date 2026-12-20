@@ -14,6 +14,71 @@ const ssa = @import("../ir/ssa.zig");
 const FnId = ssa.FnId;
 const CompiledModule = aarch64.CompiledModule;
 
+pub const TestOutcome = union(enum) { passed, panicked: u64 };
+pub const TestJmpBuf = extern struct { regs: [21]u64 = @splat(0) };
+threadlocal var active_test_jmp: ?*TestJmpBuf = null;
+
+// Defined in top-level AArch64 assembly and declared `extern "c"` so LLVM
+// in ReleaseFast can never inline, mis-schedule, or skip saving caller state
+// across the unwind boundary. Preserves all AAPCS64 callee-saved GPRs and
+// FP/SIMD registers (`x19..x30`, `sp`, `d8..d15`).
+comptime {
+    if (builtin.cpu.arch == .aarch64) {
+        const p = if (builtin.os.tag.isDarwin()) "_" else "";
+        asm (".text\n" ++
+                ".p2align 2\n" ++
+                ".globl " ++ p ++ "blaze_test_try_call\n" ++
+                p ++ "blaze_test_try_call:\n" ++
+                \\  stp x19, x20, [x1, #0]
+                \\  stp x21, x22, [x1, #16]
+                \\  stp x23, x24, [x1, #32]
+                \\  stp x25, x26, [x1, #48]
+                \\  stp x27, x28, [x1, #64]
+                \\  stp x29, x30, [x1, #80]
+                \\  mov x9, sp
+                \\  str x9, [x1, #96]
+                \\  stp d8, d9, [x1, #104]
+                \\  stp d10, d11, [x1, #120]
+                \\  stp d12, d13, [x1, #136]
+                \\  stp d14, d15, [x1, #152]
+                \\  mov x19, x1
+                \\  blr x0
+                \\  ldp x29, x30, [x19, #80]
+                \\  ldp x19, x20, [x19, #0]
+                \\  mov x0, #0
+                \\  ret
+                \\
+            ++ "\n.p2align 2\n" ++
+                ".globl " ++ p ++ "blaze_test_longjmp\n" ++
+                p ++ "blaze_test_longjmp:\n" ++
+                \\  ldp x19, x20, [x0, #0]
+                \\  ldp x21, x22, [x0, #16]
+                \\  ldp x23, x24, [x0, #32]
+                \\  ldp x25, x26, [x0, #48]
+                \\  ldp x27, x28, [x0, #64]
+                \\  ldp x29, x30, [x0, #80]
+                \\  ldr x9, [x0, #96]
+                \\  mov sp, x9
+                \\  ldp d8, d9, [x0, #104]
+                \\  ldp d10, d11, [x0, #120]
+                \\  ldp d12, d13, [x0, #136]
+                \\  ldp d14, d15, [x0, #152]
+                \\  mov x0, x1
+                \\  ret
+        );
+    }
+}
+
+extern "c" fn blaze_test_try_call(entry: usize, buf: *TestJmpBuf) u64;
+extern "c" fn blaze_test_longjmp(buf: *TestJmpBuf, code: u64) noreturn;
+
+pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
+    const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
+    const buf = slot.* orelse std.process.exit(101);
+    slot.* = null;
+    blaze_test_longjmp(buf, if (code == 0) 101 else code);
+}
+
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 
@@ -120,6 +185,17 @@ pub const JitArena = struct {
         const off = self.fn_byte_offsets[fn_id];
         const addr: usize = @intFromPtr(self.mem.ptr) + off;
         return @ptrFromInt(addr);
+    }
+
+    pub fn callTest(self: *const JitArena, fn_id: FnId) JitError!TestOutcome {
+        const entry = try self.getFn(*const fn () callconv(.c) void, fn_id);
+        var buf: TestJmpBuf = .{};
+        const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
+        const previous = slot.*;
+        slot.* = &buf;
+        defer slot.* = previous;
+        const code = blaze_test_try_call(@intFromPtr(entry), &buf);
+        return if (code == 0) .passed else .{ .panicked = code };
     }
 
     pub fn call0(self: *const JitArena, fn_id: FnId) JitError!u64 {

@@ -61,7 +61,7 @@ pub const Cond = enum(u4) {
     le = 0xD, // signed <=
 
     pub inline fn invert(self: Cond) Cond {
-        return @enumFromInt(@intFromEnum(self) ^ 1);
+        return @fromBackingInt(@intCast(@backingInt(self) ^ 1));
     }
 };
 
@@ -156,6 +156,30 @@ pub const enc = struct {
         return 0x6B00_001F | (@as(u32, rm) << 16) | (@as(u32, rn) << 5);
     }
 
+    pub inline fn umulhReg(rd: u5, rn: u5, rm: u5) u32 {
+        return 0x9BC0_7C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+    }
+
+    pub inline fn addsReg(rd: u5, rn: u5, rm: u5) u32 {
+        return 0xAB00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+    }
+
+    pub inline fn adcsReg(rd: u5, rn: u5, rm: u5) u32 {
+        return 0xBA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+    }
+
+    pub inline fn subsReg(rd: u5, rn: u5, rm: u5) u32 {
+        return 0xEB00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+    }
+
+    pub inline fn sbcsReg(rd: u5, rn: u5, rm: u5) u32 {
+        return 0xFA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+    }
+
+    pub inline fn blr(rn: u5) u32 {
+        return 0xD63F_0000 | (@as(u32, rn) << 5);
+    }
+
     pub inline fn mulReg(rd: u5, rn: u5, rm: u5) u32 {
         // madd Xd, Xn, Xm, xzr
         return 0x9B00_7C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
@@ -198,12 +222,12 @@ pub const enc = struct {
     }
 
     pub inline fn cset(rd: u5, cond: Cond) u32 {
-        const inv: u32 = @intFromEnum(cond.invert());
+        const inv: u32 = @backingInt(cond.invert());
         return 0x9A9F_07E0 | (inv << 12) | rd;
     }
 
     pub inline fn csel(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
-        return 0x9A80_0000 | (@as(u32, rm) << 16) | (@as(u32, @intFromEnum(cond)) << 12) | (@as(u32, rn) << 5) | rd;
+        return 0x9A80_0000 | (@as(u32, rm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | rd;
     }
 
     // Unsigned-offset memory ops
@@ -278,7 +302,7 @@ pub const enc = struct {
 
     pub inline fn bCond(cond: Cond, word_delta: i19) u32 {
         const u19_bits: u32 = @as(u19, @bitCast(word_delta));
-        return 0x5400_0000 | (u19_bits << 5) | @intFromEnum(cond);
+        return 0x5400_0000 | (u19_bits << 5) | @backingInt(cond);
     }
 
     pub inline fn cbz(rt: u5, word_delta: i19) u32 {
@@ -354,6 +378,12 @@ const CallPatch = struct {
     callee: FnId,
 };
 
+const FnAddrPatch = struct {
+    word_idx: u32,
+    target_fn: FnId,
+    rd: u5,
+};
+
 const RodataPatch = struct {
     word_idx: u32,
     rodata_offset: u32,
@@ -388,12 +418,13 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     const scratch = scratch_arena.allocator();
 
     var call_patches: std.ArrayListUnmanaged(CallPatch) = .empty;
+    var fn_addr_patches: std.ArrayListUnmanaged(FnAddrPatch) = .empty;
     var rodata_patches: std.ArrayListUnmanaged(RodataPatch) = .empty;
 
     for (module.functions.items) |*func| {
         const start_word: u32 = @intCast(out.words.items.len);
         out.fn_byte_offsets.appendAssumeCapacity(start_word * 4);
-        try compileFunction(allocator, scratch, func, mode, &out.words, &call_patches, &rodata_patches);
+        try compileFunction(allocator, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches);
     }
 
     out.code_words = @intCast(out.words.items.len);
@@ -408,6 +439,12 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
         out.words.items[cp.word_idx] = enc.bl(@intCast(delta));
     }
 
+    for (fn_addr_patches.items) |fp| {
+        const target: i64 = out.fn_byte_offsets.items[fp.target_fn];
+        const delta = target - @as(i64, fp.word_idx) * 4;
+        out.words.items[fp.word_idx] = enc.adr(fp.rd, std.math.cast(i21, delta) orelse return error.AdrOutOfRange);
+    }
+
     // Append rodata right after code (4-byte aligned) and patch all `ADR` instructions.
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
     if (module.rodata.items.len > 0) {
@@ -417,6 +454,11 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
         const dst_bytes = std.mem.sliceAsBytes(out.words.items[old_len..]);
         @memset(dst_bytes, 0);
         @memcpy(dst_bytes[0..module.rodata.items.len], module.rodata.items);
+        for (module.vtable_entries.items) |ve| {
+            const target: i64 = out.fn_byte_offsets.items[ve.callee];
+            const delta = target - (rodata_base_byte + ve.rodata_offset);
+            std.mem.writeInt(i32, dst_bytes[ve.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.AdrOutOfRange, .little);
+        }
     }
 
     for (rodata_patches.items) |rp| {
@@ -439,6 +481,7 @@ fn compileFunction(
     mode: CodegenMode,
     code: *std.ArrayListUnmanaged(u32),
     call_patches: *std.ArrayListUnmanaged(CallPatch),
+    fn_addr_patches: *std.ArrayListUnmanaged(FnAddrPatch),
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
 ) CodegenError!void {
     const n_insts = func.insts.len;
@@ -480,13 +523,16 @@ fn compileFunction(
                 iv_start[i] = i;
                 if (i > iv_end[i]) iv_end[i] = i;
             }
-            if (op == .call or op == .syscall or op == .memchr) {
+            if (op == .call or op == .call_indirect or op == .syscall or op == .memchr) {
                 try call_positions.append(scratch, i);
             }
             switch (op) {
                 .add,
                 .sub,
                 .mul,
+                .umulh,
+                .adds_c,
+                .subs_b,
                 .udiv,
                 .sdiv,
                 .urem,
@@ -520,7 +566,8 @@ fn compileFunction(
                 .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .ret, .copy => {
                     recordUse(iv_end, lhss[i], i);
                 },
-                .call, .syscall => {
+                .call, .call_indirect, .syscall => {
+                    if (op == .call_indirect) recordUse(iv_end, auxs[i], i);
                     for (func.callArgsOf(i)) |a| recordUse(iv_end, a, i);
                 },
                 .phi => {
@@ -588,7 +635,7 @@ fn compileFunction(
     };
     var has_calls = false;
     for (0..n_insts) |i| {
-        if (ops[i] == .call) {
+        if (ops[i] == .call or ops[i] == .call_indirect) {
             has_calls = true;
             break;
         }
@@ -785,6 +832,14 @@ fn compileFunction(
                     try emitImm64(allocator, code, rd, func.constValueAt(i));
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
+                .fn_ptr => {
+                    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+                    const rd = dstRegOr(dst, SCR0);
+                    const patch_idx: u32 = @intCast(code.items.len);
+                    try code.append(allocator, enc.NOP);
+                    try fn_addr_patches.append(scratch, .{ .word_idx = patch_idx, .target_fn = auxs[i], .rd = rd });
+                    if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
                 .str_ptr => {
                     const rd = dstRegOr(dst, SCR0);
                     const patch_idx: u32 = @intCast(code.items.len);
@@ -799,6 +854,9 @@ fn compileFunction(
                 .add,
                 .sub,
                 .mul,
+                .umulh,
+                .adds_c,
+                .subs_b,
                 .udiv,
                 .sdiv,
                 .urem,
@@ -815,6 +873,16 @@ fn compileFunction(
                     switch (op) {
                         .add => try code.append(allocator, enc.addReg(rd, ra, rb)),
                         .sub => try code.append(allocator, enc.subReg(rd, ra, rb)),
+                        .umulh => try code.append(allocator, enc.umulhReg(rd, ra, rb)),
+                        .adds_c => {
+                            try code.append(allocator, enc.addsReg(SCR2, ra, rb));
+                            try code.append(allocator, enc.adcsReg(rd, XZR, XZR));
+                        },
+                        .subs_b => {
+                            try code.append(allocator, enc.subsReg(SCR2, ra, rb));
+                            try code.append(allocator, enc.sbcsReg(SCR2, XZR, XZR));
+                            try code.append(allocator, enc.subReg(rd, XZR, SCR2));
+                        },
                         .mul => try code.append(allocator, enc.mulReg(rd, ra, rb)),
                         .udiv => try code.append(allocator, enc.udivReg(rd, ra, rb)),
                         .sdiv => try code.append(allocator, enc.sdivReg(rd, ra, rb)),
@@ -935,7 +1003,8 @@ fn compileFunction(
                         try code.append(allocator, enc.sfiStr64Uxtw(rval, ridx));
                     }
                 },
-                .call => {
+                .call, .call_indirect => {
+                    if (op == .call_indirect and mode.isSfi()) return error.UnsupportedOp;
                     const args = func.callArgsOf(i);
                     if (args.len > 8) return error.TooManyCallArgs;
                     if (mode.isSfi()) {
@@ -955,11 +1024,20 @@ fn compileFunction(
                             .src = locs[a],
                         });
                     }
+                    if (op == .call_indirect) {
+                        try phi_moves.append(scratch, .{
+                            .dst = .{ .tag = .reg, .val = SCR1 },
+                            .src = locs[auxs[i]],
+                        });
+                    }
                     try emitParallelMoves(allocator, code, phi_moves.items);
-
-                    const patch_idx: u32 = @intCast(code.items.len);
-                    try code.append(allocator, enc.NOP); // Patched to `bl #delta`
-                    try call_patches.append(scratch, .{ .word_idx = patch_idx, .callee = auxs[i] });
+                    if (op == .call_indirect) {
+                        try code.append(allocator, enc.blr(SCR1));
+                    } else {
+                        const patch_idx: u32 = @intCast(code.items.len);
+                        try code.append(allocator, enc.NOP);
+                        try call_patches.append(scratch, .{ .word_idx = patch_idx, .callee = auxs[i] });
+                    }
 
                     if (dst.tag != .none) {
                         try emitStoreToLoc(allocator, code, dst, 0);
@@ -979,6 +1057,9 @@ fn compileFunction(
                     try emitParallelMoves(allocator, code, phi_moves.items);
                     try emitImm64(allocator, code, 16, auxs[i]); // x16 = Darwin BSD syscall number
                     try code.append(allocator, enc.svc(0x80));
+                    // Darwin returns positive errno with carry set.
+                    try code.append(allocator, enc.bCond(.cc, 2));
+                    try code.append(allocator, enc.subReg(0, XZR, 0));
                     if (dst.tag != .none) {
                         try emitStoreToLoc(allocator, code, dst, 0);
                     }
@@ -1376,6 +1457,12 @@ fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), m
     defer pending.deinit(allocator);
     try pending.appendSlice(allocator, moves_in);
 
+    // Register-only destinations can load spills directly. Keep x17 intact
+    // for BLR even when a later argument cycle needs a temporary.
+    const cycle_reg: u5 = for (moves_in) |m| {
+        if (m.dst.tag != .reg) break SCR1;
+    } else SCR0;
+
     while (pending.items.len > 0) {
         // Find a move whose `dst` is not read as `src` by any remaining pending move.
         var ready_idx: ?usize = null;
@@ -1395,16 +1482,16 @@ fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), m
 
         if (ready_idx) |idx| {
             const m = pending.swapRemove(idx);
-            const r = try emitLoadFromLoc(allocator, code, m.src, SCR0);
+            const r = try emitLoadFromLoc(allocator, code, m.src, dstRegOr(m.dst, SCR0));
             try emitStoreToLoc(allocator, code, m.dst, r);
         } else {
-            // Pure cycle: break by saving `pending[0].src` into `SCR1` (`x17`).
+            // Save one source and redirect all reads of it.
             const saved_src = pending.items[0].src;
-            const r = try emitLoadFromLoc(allocator, code, saved_src, SCR1);
-            if (r != SCR1) try code.append(allocator, enc.movReg(SCR1, r));
+            const r = try emitLoadFromLoc(allocator, code, saved_src, cycle_reg);
+            if (r != cycle_reg) try code.append(allocator, enc.movReg(cycle_reg, r));
             for (pending.items) |*m| {
                 if (m.src.tag == saved_src.tag and m.src.val == saved_src.val) {
-                    m.src = .{ .tag = .reg, .val = SCR1 };
+                    m.src = .{ .tag = .reg, .val = cycle_reg };
                 }
             }
         }

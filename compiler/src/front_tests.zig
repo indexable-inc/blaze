@@ -588,3 +588,166 @@ test "manifest: parse live ripgrep/Cargo.toml and crates/matcher/Cargo.toml" {
     const regex_dev = matcher_m.findDevDependency("regex").?;
     try testing.expectEqualStrings("1.9.5", regex_dev.version.?);
 }
+
+const Workspace = @import("sema/workspace.zig").Workspace;
+const resolve = @import("sema/resolve.zig");
+const typeck = @import("sema/typeck.zig");
+
+test "front: test attributes attach to individual functions" {
+    const gpa = testing.allocator;
+    const src =
+        \\#[cfg(test)] #[test] #[should_panic] #[ignore] fn first() {}
+        \\#[core::prelude::v1::test] #[should_panic(expected = "oops")] #[ignore = "slow"] fn second() {}
+        \\#[other(test)] fn helper() {}
+    ;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    const items = ast.rootItems();
+    try testing.expectEqual(3, items.len);
+    for (items, 0..) |node, i| {
+        try testing.expectEqual(i == 0, ast.cfg_test_nodes.contains(node));
+        try testing.expectEqual(i < 2, ast.test_nodes.contains(node));
+        try testing.expectEqual(i < 2, ast.should_panic_nodes.contains(node));
+        try testing.expectEqual(i < 2, ast.ignore_nodes.contains(node));
+    }
+}
+
+test "front: macro argument lists preserve source token indices and nested commas" {
+    const gpa = testing.allocator;
+    const src = "assert_eq!(f(1, 2), 3,); vec![0; 4]";
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var args = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, 3, 12);
+    defer args.deinit(gpa);
+    try testing.expect(!args.is_repeat);
+    try testing.expectEqual(2, args.args.items.len);
+    try testing.expectEqualStrings("3", lexed.slice(src, args.ast.nodes.items(.main_tok)[args.args.items[1]]));
+    var repeat = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, 17, 20);
+    defer repeat.deinit(gpa);
+    try testing.expect(repeat.is_repeat);
+    try testing.expectEqual(2, repeat.args.items.len);
+    try testing.expectEqualStrings("4", lexed.slice(src, repeat.ast.nodes.items(.main_tok)[repeat.args.items[1]]));
+}
+
+test "manifest: workspace dependencies and lib target stay separate from package dependencies" {
+    const gpa = testing.allocator;
+    var m = try manifest.parse(gpa,
+        \\[lib]
+        \\name = "custom"
+        \\path = "custom.rs"
+        \\[workspace.dependencies]
+        \\matcher = { path = "crates/matcher" }
+        \\[dependencies]
+        \\matcher.workspace = true
+    );
+    defer m.deinit(gpa);
+    try testing.expectEqualStrings("custom", m.lib_name.?);
+    try testing.expectEqualStrings("custom.rs", m.lib_path.?);
+    try testing.expectEqualStrings("crates/matcher", m.findWorkspaceDependency("matcher").?.path.?);
+    try testing.expect(m.findDependency("matcher").?.workspace);
+}
+
+test "workspace: ripgrep searcher discovers matcher for directory and single source" {
+    const gpa = testing.allocator;
+    const searcher = ripgrep_root ++ "/crates/searcher";
+    for ([_][]const u8{ searcher, searcher ++ "/src/lines.rs" }) |path| {
+        var ws = try Workspace.loadFromPath(gpa, testing.io, path);
+        defer ws.deinit(gpa);
+        const matcher = ws.interner.lookup("grep_matcher") orelse return error.MissingMatcher;
+        try testing.expectEqual(1, std.mem.countScalar(cas.SymId, ws.crates.items(.name), matcher));
+        try testing.expect(ws.interner.lookup("grep_regex") == null);
+    }
+}
+
+test "workspace: ripgrep serial and automatic parallel parsing have identical sorted output" {
+    const gpa = std.heap.smp_allocator;
+    const t0 = std.Io.Clock.Timestamp.now(testing.io, .boot);
+    var serial = try Workspace.loadFromPathWithOptions(gpa, testing.io, ripgrep_root, .{ .jobs = 1 });
+    defer serial.deinit(gpa);
+    const t1 = std.Io.Clock.Timestamp.now(testing.io, .boot);
+    var parallel = try Workspace.loadFromPathWithOptions(gpa, testing.io, ripgrep_root, .{ .jobs = 0 });
+    defer parallel.deinit(gpa);
+    const t2 = std.Io.Clock.Timestamp.now(testing.io, .boot);
+    const serial_ns: f64 = @floatFromInt(t0.durationTo(t1).raw.nanoseconds);
+    const parallel_ns: f64 = @floatFromInt(@max(1, t1.durationTo(t2).raw.nanoseconds));
+    std.debug.print("\n[ripgrep] jobs=1 {d:.2}ms jobs=auto {d:.2}ms speedup={d:.2}x\n", .{
+        serial_ns / 1e6, parallel_ns / 1e6, serial_ns / parallel_ns,
+    });
+    try testing.expectEqual(105, serial.files.len);
+    try testing.expectEqual(10, parallel.crates.len);
+    try testing.expectEqual(0, parallel.totalInvalidTokens());
+    try testing.expectEqual(0, parallel.totalParseErrors());
+    try testing.expectEqual(serial.files.len, parallel.files.len);
+    try testing.expectEqual(serial.totalItems(), parallel.totalItems());
+    try testing.expectEqual(serial.totalFns(), parallel.totalFns());
+    for (serial.files.items(.path), parallel.files.items(.path), 0..) |a, b, i| {
+        try testing.expectEqualStrings(serial.interner.get(a), parallel.interner.get(b));
+        try testing.expect(cas.idEql(serial.files.items(.content_id)[i], parallel.files.items(.content_id)[i]));
+    }
+    try testing.expectEqual(parallel.crates.len, parallel.crate_dag_order.items.len);
+    try testing.expect(parallel.crate_dep_edges.items.len > 0);
+    for (parallel.crate_dep_edges.items) |edge| {
+        const order = parallel.crate_dag_order.items;
+        try testing.expect(std.mem.findScalar(u32, order, edge.to).? < std.mem.findScalar(u32, order, edge.from).?);
+    }
+}
+
+test "resolve: nested tests import parent bindings and preserve trait method order" {
+    const gpa = testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, testing.io, "example",
+        \\trait Probe { fn z(&self); fn a(&self); }
+        \\fn inspect(x: i128, y: u128, s: String, p: &dyn Probe, r: std::ops::Range<u32>) -> i128 { x }
+        \\fn helper() {}
+        \\#[cfg(test)] mod tests {
+        \\    use super::*;
+        \\    #[test] #[ignore] #[should_panic] fn check() { helper(); }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    var out = try resolve.resolveWorkspace(gpa, &ws);
+    defer out.deinit(gpa);
+    try testing.expectEqual(1, out.test_items.items.len);
+    const entry = out.test_items.items[0];
+    try testing.expectEqualStrings("tests::check", entry.qualified_name);
+    try testing.expect(entry.should_panic and entry.ignored);
+    const scope = out.items.items(.scope)[entry.item_id];
+    try testing.expect(out.lookupInScope(scope, ws.interner.lookup("helper").?) != null);
+    const probe = ws.interner.lookup("Probe").?;
+    const a = ws.interner.lookup("a").?;
+    try testing.expectEqualSlices(cas.SymId, &.{ ws.interner.lookup("z").?, a }, out.traitMethods(probe));
+    try testing.expectEqual(@as(?u32, 1), out.traitMethodIndex(probe, a));
+
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var tc = try typeck.checkWorkspace(gpa, &ws, &out);
+    defer tc.deinit(gpa);
+    for ([_]typeck.TypeId{ typeck.TY_I128, typeck.TY_U128 }) |ty| {
+        try testing.expect(tc.isInt(ty) and tc.isInt128(ty));
+        try testing.expectEqual(ty == typeck.TY_I128, tc.isSigned(ty));
+        try testing.expectEqual(16, tc.layoutOf(ty).size);
+        try testing.expectEqual(8, tc.layoutOf(ty).@"align");
+    }
+    const dyn_ty = try tc.internDynTrait(gpa, probe);
+    for ([_]bool{ true, false }) |mut| {
+        const ptr = try tc.internRef(gpa, dyn_ty, mut);
+        try testing.expect(tc.isFatDyn(ptr));
+        try testing.expectEqual(@as(?cas.SymId, probe), tc.dynTraitSym(ptr));
+        try testing.expectEqual(16, tc.layoutOf(ptr).size);
+    }
+    const string = try tc.internString(gpa);
+    const range = try tc.internRange(gpa, typeck.TY_U32);
+    const inspect = out.lookupFn(ws.interner.lookup("inspect").?) orelse return error.MissingInspect;
+    const sig = tc.fn_sigs.get(inspect) orelse return error.MissingSignature;
+    const params = tc.fnSigParams(sig);
+    try testing.expectEqual(5, params.len);
+    try testing.expectEqual(typeck.TY_I128, sig.ret_ty);
+    try testing.expectEqual(typeck.TY_I128, params[0].ty);
+    try testing.expectEqual(typeck.TY_U128, params[1].ty);
+    try testing.expectEqual(string, params[2].ty);
+    try testing.expectEqual(try tc.internRef(gpa, dyn_ty, false), params[3].ty);
+    try testing.expectEqual(range, params[4].ty);
+    try testing.expect(tc.isAggregate(string) and tc.isAggregate(range));
+    try testing.expectEqual(24, tc.layoutOf(string).size);
+    try testing.expectEqual(16, tc.layoutOf(range).size);
+}

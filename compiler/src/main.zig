@@ -1,6 +1,7 @@
 //! `blaze` — Sub-20ms Cold Rust-to-Apple-Silicon Native Compiler CLI.
 //!
 //! Zero C bootstrap, zero LLVM, zero external linker:
+//! - `blaze test <path> [--filter <pat>] [--stats]`
 //! - `blaze check <path> [--stats]`
 //! - `blaze run <file.rs> [--stats]`
 //! - `blaze build <file.rs> -o <out> [--sfi] [--stats]`
@@ -44,8 +45,8 @@ pub fn main(init: std.process.Init) !u8 {
         const rc = try cmdCheck(gpa, io, args[2..], stdout);
         try stdout.flush();
         return rc;
-    } else if (std.mem.eql(u8, cmd, "run")) {
-        const rc = try cmdRun(gpa, io, args[2..], stdout);
+    } else if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "test")) {
+        const rc = try cmdRun(gpa, io, args[2..], stdout, std.mem.eql(u8, cmd, "test"));
         try stdout.flush();
         return rc;
     } else if (std.mem.eql(u8, cmd, "build")) {
@@ -69,11 +70,29 @@ fn printUsage(w: anytype) !void {
         \\blaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
         \\
         \\Usage:
-        \\  blaze check <path> [--dep name=path]... [--test] [--stats]
-        \\  blaze run <file.rs> [--dep name=path]... [--test] [--stats]
-        \\  blaze build <file.rs> -o <out> [--dep name=path]... [--sfi | --sfi=bti] [--test] [--stats]
+        \\  blaze check <path> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze test <path> [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze run <file.rs> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze build <file.rs> -o <out> [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
         \\
     , .{});
+}
+
+fn tryJobs(args: []const []const u8, i: *usize, jobs: *u32) !bool {
+    const arg = args[i.*];
+    const value = if (std.mem.startsWith(u8, arg, "--jobs=")) arg[7..] else if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--jobs")) blk: {
+        i.* += 1;
+        if (i.* == args.len) {
+            std.debug.print("blaze: missing --jobs value\n", .{});
+            return error.InvalidJobs;
+        }
+        break :blk args[i.*];
+    } else return false;
+    jobs.* = std.fmt.parseInt(u32, value, 10) catch {
+        std.debug.print("blaze: invalid --jobs '{s}'\n", .{value});
+        return error.InvalidJobs;
+    };
+    return true;
 }
 
 fn parseDepSpec(arg: []const u8) ?workspace.DepSpec {
@@ -92,6 +111,7 @@ inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
 
 fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
     var target_path: ?[]const u8 = null;
+    var jobs: u32 = 0;
     var show_stats = false;
     var include_tests = false;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
@@ -100,6 +120,8 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (tryJobs(args, &i, &jobs) catch return 2) continue;
+
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
         } else if (std.mem.eql(u8, arg, "--test")) {
@@ -129,6 +151,7 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     const t_start = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
         .deps = deps.items,
+        .jobs = jobs,
         .include_tests = include_tests,
     });
     defer ws.deinit(gpa);
@@ -168,16 +191,20 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     return if (total_errors == 0) 0 else 1;
 }
 
-fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
+fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
+    var filter: ?[]const u8 = null;
     var target_path: ?[]const u8 = null;
+    var jobs: u32 = 0;
     var show_stats = false;
-    var include_tests = false;
+    var include_tests = test_mode;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
     defer deps.deinit(gpa);
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (tryJobs(args, &i, &jobs) catch return 2) continue;
+
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
         } else if (std.mem.eql(u8, arg, "--test")) {
@@ -185,28 +212,42 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8
         } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
             i += 1;
             const dep = parseDepSpec(args[i]) orelse {
-                std.debug.print("blaze run: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
+                std.debug.print("blaze: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
                 return 2;
             };
             try deps.append(gpa, dep);
         } else if (std.mem.startsWith(u8, arg, "--dep=")) {
             const dep = parseDepSpec(arg["--dep=".len..]) orelse {
-                std.debug.print("blaze run: invalid '{s}' (expected --dep=name=path)\n", .{arg});
+                std.debug.print("blaze: invalid '{s}' (expected --dep=name=path)\n", .{arg});
                 return 2;
             };
             try deps.append(gpa, dep);
-        } else if (target_path == null) {
+        } else if (test_mode and std.mem.eql(u8, arg, "--filter") and i + 1 < args.len) {
+            i += 1;
+            filter = args[i];
+        } else if (test_mode and std.mem.startsWith(u8, arg, "--filter=")) {
+            filter = arg[9..];
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            std.debug.print("blaze: unexpected or incomplete option '{s}'\n", .{arg});
+            return 2;
+        } else if (target_path != null and test_mode and filter == null) {
+            filter = arg;
+        } else if (target_path != null) {
+            std.debug.print("blaze: unexpected argument '{s}'\n", .{arg});
+            return 2;
+        } else {
             target_path = arg;
         }
     }
     const path = target_path orelse {
-        std.debug.print("blaze run: missing <file.rs>\n", .{});
+        std.debug.print("blaze: missing <path>\n", .{});
         return 2;
     };
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
         .deps = deps.items,
+        .jobs = jobs,
         .include_tests = include_tests,
     });
     defer ws.deinit(gpa);
@@ -218,10 +259,45 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8
     defer tctx.deinit(gpa);
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
-    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = false });
+    // A file target owns crate zero. Its Cargo dependencies provide symbols,
+    // but their private test suites are not part of this invocation.
+    if (test_mode and std.mem.endsWith(u8, path, ".rs")) {
+        var kept: usize = 0;
+        for (res.test_items.items) |entry| {
+            const file = res.items.items(.file_id)[entry.item_id];
+            if (ws.files.items(.crate_id)[file] != 0) {
+                gpa.free(entry.qualified_name);
+                continue;
+            }
+            res.test_items.items[kept] = entry;
+            kept += 1;
+        }
+        res.test_items.items.len = kept;
+    }
+    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+        .mode = .native,
+        .emit_macho_entry = false,
+        .test_mode = test_mode,
+        .test_filter = filter,
+        .test_panic_addr = if (test_mode) @intFromPtr(&jit.blazeTestPanicUnwind) else 0,
+    });
     defer lowered.deinit(gpa);
     const t3 = Io.Clock.Timestamp.now(io, .boot);
 
+    var ignored: usize = 0;
+    if (test_mode) {
+        // Ignored tests have no lowered body.
+        for (res.test_items.items) |entry| {
+            if (!entry.ignored) continue;
+            if (filter) |pat| if (std.mem.indexOf(u8, entry.qualified_name, pat) == null) continue;
+            try stdout.print("test {s} ... ignored\n", .{entry.qualified_name});
+            ignored += 1;
+        }
+        if (lowered.test_fns.items.len == 0) {
+            const end = Io.Clock.Timestamp.now(io, .boot);
+            return testReport(stdout, show_stats, 0, 0, ignored, 0, .{ t0, t1, t2, t3, t3, t3, t3, end });
+        }
+    }
     try opt.validateModule(gpa, &lowered.module);
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
@@ -231,14 +307,30 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
+    var arena = try jit.JitArena.load(gpa, &compiled);
+    defer arena.deinit();
+    const t6 = Io.Clock.Timestamp.now(io, .boot);
+
+    if (test_mode) {
+        var passed: usize = 0;
+        var failed: usize = 0;
+        for (lowered.test_fns.items) |entry| {
+            if (entry.ignored) {
+                ignored += 1;
+                try stdout.print("test {s} ... ignored\n", .{entry.name});
+                continue;
+            }
+            const outcome = try arena.callTest(entry.fn_id);
+            const ok = if (entry.should_panic) outcome == .panicked else outcome == .passed;
+            if (ok) passed += 1 else failed += 1;
+            try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
+        }
+        return testReport(stdout, show_stats, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
+    }
     const main_id = lowered.main_fn orelse {
         std.debug.print("blaze run: no `fn main` found in {s}\n", .{path});
         return 1;
     };
-
-    var arena = try jit.JitArena.load(gpa, &compiled);
-    defer arena.deinit();
-    const t6 = Io.Clock.Timestamp.now(io, .boot);
 
     const main_abi = lowered.fn_abis.items[main_id];
     const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
@@ -282,11 +374,21 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8
     return @truncate(result);
 }
 
+fn testReport(stdout: anytype, show_stats: bool, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
+    const total = elapsedMs(t[0], t[7]);
+    try stdout.print("test result: {s}. {d} passed; {d} failed", .{ if (failed == 0) "ok" else "FAILED", passed, failed });
+    if (ignored != 0) try stdout.print("; {d} ignored", .{ignored});
+    try stdout.print(" ({d:.2} ms)\n", .{total});
+    if (show_stats) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ elapsedMs(t[0], t[1]), elapsedMs(t[1], t[2]), elapsedMs(t[2], t[3]), elapsedMs(t[3], t[4]), elapsedMs(t[4], t[5]), elapsedMs(t[5], t[6]), elapsedMs(t[6], t[7]), total, code_words });
+    return if (failed == 0) 0 else 1;
+}
+
 fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
     var target_path: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
     var sfi_mode = false;
     var sfi_bti = false;
+    var jobs: u32 = 0;
     var show_stats = false;
     var include_tests = false;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
@@ -295,6 +397,8 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (tryJobs(args, &i, &jobs) catch return 2) continue;
+
         if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
             sfi_mode = true;
             sfi_bti = false;
@@ -347,6 +451,7 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     const t0 = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
         .deps = deps.items,
+        .jobs = jobs,
         .include_tests = include_tests,
     });
     defer ws.deinit(gpa);

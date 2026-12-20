@@ -41,6 +41,8 @@ pub const TY_F64: TypeId = 14;
 pub const TY_STR: TypeId = 15; // str (unsized; &str is ref_imm(TY_STR))
 pub const TY_SLICE_U8: TypeId = 16; // &[u8]
 pub const TY_ERROR: TypeId = 17;
+pub const TY_U128: TypeId = 18;
+pub const TY_I128: TypeId = 19;
 
 pub const TypeTag = enum(u8) {
     prim = 0,
@@ -60,6 +62,9 @@ pub const TypeTag = enum(u8) {
     vec_ty = 14, // Vec<T>: a = elem TypeId, b = 0 (24B: { ptr, len, cap })
     closure_ty = 15, // Monomorphized closure: a = closure_id, b = env_struct_ty
     generic_param = 16, // Unsubstituted generic type param: a = SymId index, b = 0
+    string_ty = 17,
+    dyn_trait = 18, // a = trait SymId index
+    range_ty = 19, // a = element TypeId
 };
 
 pub const TypeRow = struct {
@@ -199,8 +204,8 @@ pub const TypeContext = struct {
         try self.types.ensureTotalCapacity(gpa, 128);
         try self.rehash(gpa, 128);
 
-        // Intern canonical primitive TypeIds `0..17` in exact enum order.
-        for (0..18) |i| {
+        // Intern canonical primitive TypeIds `0..19` in exact enum order.
+        for (0..20) |i| {
             const id = try self.internRaw(gpa, .prim, @intCast(i), 0);
             std.debug.assert(id == i);
         }
@@ -257,6 +262,18 @@ pub const TypeContext = struct {
 
     pub fn internResult(self: *TypeContext, gpa: Allocator, ok_ty: TypeId, err_ty: TypeId) !TypeId {
         return self.internRaw(gpa, .result_ty, ok_ty, err_ty);
+    }
+
+    pub fn internString(self: *TypeContext, gpa: Allocator) !TypeId {
+        return self.internRaw(gpa, .string_ty, 0, 0);
+    }
+
+    pub fn internDynTrait(self: *TypeContext, gpa: Allocator, trait_sym: SymId) !TypeId {
+        return self.internRaw(gpa, .dyn_trait, trait_sym.index(), 0);
+    }
+
+    pub fn internRange(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
+        return self.internRaw(gpa, .range_ty, elem, 0);
     }
 
     pub fn internVec(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
@@ -346,7 +363,7 @@ pub const TypeContext = struct {
 
     fn hashTypeKey(self: *const TypeContext, tag: TypeTag, a: u32, b: u32) u64 {
         var h = std.hash.Wyhash.init(0x517cc1b727220a95);
-        const tbyte = [_]u8{@intFromEnum(tag)};
+        const tbyte = [_]u8{@backingInt(tag)};
         h.update(&tbyte);
         switch (tag) {
             .tuple => {
@@ -467,14 +484,34 @@ pub const TypeContext = struct {
     pub fn isSigned(self: *const TypeContext, ty: TypeId) bool {
         _ = self;
         return switch (ty) {
-            TY_I8, TY_I16, TY_I32, TY_I64, TY_ISIZE => true,
+            TY_I8, TY_I16, TY_I32, TY_I64, TY_I128, TY_ISIZE => true,
             else => false,
         };
     }
 
     pub fn isInt(self: *const TypeContext, ty: TypeId) bool {
+        return (ty >= TY_U8 and ty <= TY_ISIZE) or self.isInt128(ty);
+    }
+
+    pub fn isInt128(self: *const TypeContext, ty: TypeId) bool {
         _ = self;
-        return ty >= TY_U8 and ty <= TY_ISIZE;
+        return ty == TY_I128 or ty == TY_U128;
+    }
+
+    pub fn isFatDyn(self: *const TypeContext, ty: TypeId) bool {
+        if (ty >= self.types.len) return false;
+        const tag = self.types.items(.tag)[ty];
+        return (tag == .ref_imm or tag == .ref_mut) and self.dynTraitSym(ty) != null;
+    }
+
+    pub fn dynTraitSym(self: *const TypeContext, ty: TypeId) ?SymId {
+        if (ty >= self.types.len) return null;
+        const inner = switch (self.types.items(.tag)[ty]) {
+            .ref_imm, .ref_mut => self.types.items(.a)[ty],
+            else => ty,
+        };
+        if (inner >= self.types.len or self.types.items(.tag)[inner] != .dyn_trait) return null;
+        return @as(SymId, @fromBackingInt(@intCast(self.types.items(.a)[inner])));
     }
 
     pub fn isFatSlice(self: *const TypeContext, ty: TypeId) bool {
@@ -507,7 +544,7 @@ pub const TypeContext = struct {
     pub fn isAggregate(self: *const TypeContext, ty: TypeId) bool {
         if (ty >= self.types.len) return false;
         return switch (self.types.items(.tag)[ty]) {
-            .struct_ty, .array, .option_ty, .result_ty, .tuple, .vec_ty, .closure_ty => true,
+            .struct_ty, .array, .option_ty, .result_ty, .tuple, .vec_ty, .string_ty, .range_ty, .closure_ty => true,
             .enum_ty => self.enumHasPayload(ty),
             else => false,
         };
@@ -560,15 +597,16 @@ pub const TypeContext = struct {
                 TY_U16, TY_I16 => .{ .size = 2, .@"align" = 2 },
                 TY_U32, TY_I32, TY_F32 => .{ .size = 4, .@"align" = 4 },
                 TY_U64, TY_I64, TY_USIZE, TY_ISIZE, TY_F64 => .{ .size = 8, .@"align" = 8 },
-                TY_SLICE_U8 => .{ .size = 16, .@"align" = 8 },
+                TY_U128, TY_I128, TY_SLICE_U8 => .{ .size = 16, .@"align" = 8 },
                 else => .{ .size = 8, .@"align" = 8 },
             },
             .ref_imm, .ref_mut => {
-                if (self.isFatSlice(ty)) return .{ .size = 16, .@"align" = 8 };
+                if (self.isFatSlice(ty) or self.isFatDyn(ty)) return .{ .size = 16, .@"align" = 8 };
                 return .{ .size = 8, .@"align" = 8 };
             },
             .ptr_const, .ptr_mut, .fn_ptr, .type_var, .generic_param => return .{ .size = 8, .@"align" = 8 },
-            .vec_ty => return .{ .size = 24, .@"align" = 8 },
+            .range_ty, .dyn_trait => return .{ .size = 16, .@"align" = 8 },
+            .string_ty, .vec_ty => return .{ .size = 24, .@"align" = 8 },
             .closure_ty => {
                 const env_ty = b;
                 const env_l = self.layoutOfDepth(env_ty, depth + 1);
@@ -592,7 +630,7 @@ pub const TypeContext = struct {
                 var max_al: u32 = 8;
                 const p_starts = self.enum_variants.items(.payload_start);
                 const p_lens = self.enum_variants.items(.payload_len);
-                for (v_start .. v_start + v_count) |vi| {
+                for (v_start..v_start + v_count) |vi| {
                     const pl = p_lens[vi];
                     if (pl > 0) {
                         has_payload = true;
@@ -663,7 +701,7 @@ pub const TypeContext = struct {
                 const f_len = self.structs.items(.field_len)[sid];
                 var off: u32 = 0;
                 var max_al: u32 = 1;
-                for (f_start .. f_start + f_len) |fi| {
+                for (f_start..f_start + f_len) |fi| {
                     const ft = self.fields.items(.ty)[fi];
                     const fl = self.layoutOfDepth(ft, depth + 1);
                     const al = @max(fl.@"align", 1);
@@ -757,7 +795,7 @@ pub const TypeContext = struct {
         const a = self.types.items(.a)[ty];
         const b = self.types.items(.b)[ty];
         return switch (tag) {
-            .generic_param => subst.lookup(@enumFromInt(a)) orelse ty,
+            .generic_param => subst.lookup(@fromBackingInt(@intCast(a))) orelse ty,
             .ref_imm => self.internRef(gpa, try self.substituteType(gpa, a, subst), false),
             .ref_mut => self.internRef(gpa, try self.substituteType(gpa, a, subst), true),
             .ptr_const => self.internPtr(gpa, try self.substituteType(gpa, a, subst), false),
@@ -766,6 +804,7 @@ pub const TypeContext = struct {
             .array => self.internArray(gpa, try self.substituteType(gpa, a, subst), b),
             .option_ty => self.internOption(gpa, try self.substituteType(gpa, a, subst)),
             .result_ty => self.internResult(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
+            .range_ty => self.internRange(gpa, try self.substituteType(gpa, a, subst)),
             .vec_ty => self.internVec(gpa, try self.substituteType(gpa, a, subst)),
             else => ty,
         };
@@ -1115,6 +1154,11 @@ pub fn resolveTypeNodeWithSubst(
                 TY_VOID;
             return ctx.internFnPtr(gpa, ret_ty, &.{});
         },
+        .ty_dyn_trait => {
+            const bound = lhss[ty_node];
+            if (bound == parser.null_node or tags[bound] != .ty_path) return TY_ERROR;
+            return resolveTypePathTokens(gpa, ws, res, ctx, file_id, ast.nodes.items(.main_tok)[ty_node], rhss[bound], subst);
+        },
         .ty_path => {
             const start_tok = lhss[ty_node];
             const end_tok = rhss[ty_node];
@@ -1236,6 +1280,15 @@ fn resolveTypePathTokens(
     const htok = head_tok orelse return TY_ERROR;
     const name = resolve.tokText(src, lexed, htok);
 
+    if (tok_tags[start_tok] == .kw_dyn) return ctx.internDynTrait(gpa, try ws.interner.intern(gpa, name));
+    if (std.mem.eql(u8, name, "u128")) return TY_U128;
+    if (std.mem.eql(u8, name, "i128")) return TY_I128;
+    if (std.mem.eql(u8, name, "String")) return ctx.internString(gpa);
+    if (std.mem.eql(u8, name, "Range")) {
+        const go = gen_open orelse return TY_ERROR;
+        const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, end_tok -| 1, subst);
+        return ctx.internRange(gpa, elem);
+    }
     if (std.mem.eql(u8, name, "Self")) return subst.self_ty;
     if (std.mem.eql(u8, name, "bool")) return TY_BOOL;
     if (std.mem.eql(u8, name, "u8")) return TY_U8;

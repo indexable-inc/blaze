@@ -52,6 +52,7 @@ pub const ScopeEntry = struct {
     scope: ScopeId,
     name: SymId,
     item: ItemId,
+    previous: ?u32,
 };
 
 pub const MethodKey = struct {
@@ -67,7 +68,20 @@ pub const TraitImplRow = struct {
     impl_node: NodeIndex,
 };
 
+pub const TestEntry = struct {
+    item_id: ItemId,
+    name: SymId,
+    qualified_name: []u8,
+    should_panic: bool,
+    ignored: bool,
+};
+
 pub const ResolveResult = struct {
+    test_items: std.ArrayListUnmanaged(TestEntry) = .empty,
+    scope_parent: std.AutoHashMapUnmanaged(ScopeId, ScopeId) = .empty,
+    scope_tail: std.AutoHashMapUnmanaged(ScopeId, u32) = .empty,
+    trait_method_order: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(SymId)) = .empty,
+
     items: std.MultiArrayList(ItemRow) = .{},
     scope_entries: std.MultiArrayList(ScopeEntry) = .{},
     /// Packed `(scope_id << 32) | sym_id` -> `ItemId`
@@ -102,11 +116,30 @@ pub const ResolveResult = struct {
     lang_items_registered: u32 = 0,
     error_count: u32 = 0,
 
+    pub fn traitMethods(self: *const ResolveResult, trait_name: SymId) []const SymId {
+        const methods = self.trait_method_order.get(trait_name) orelse return &.{};
+        return methods.items;
+    }
+
+    pub fn traitMethodIndex(self: *const ResolveResult, trait_name: SymId, method_name: SymId) ?u32 {
+        for (self.traitMethods(trait_name), 0..) |name, i| {
+            if (name == method_name) return @intCast(i);
+        }
+        return null;
+    }
+
     pub fn deinit(self: *ResolveResult, gpa: Allocator) void {
         self.items.deinit(gpa);
         self.scope_entries.deinit(gpa);
         self.scope_map.deinit(gpa);
         self.method_map.deinit(gpa);
+        for (self.test_items.items) |entry| gpa.free(entry.qualified_name);
+        self.test_items.deinit(gpa);
+        self.scope_parent.deinit(gpa);
+        self.scope_tail.deinit(gpa);
+        var lists = self.trait_method_order.valueIterator();
+        while (lists.next()) |list| list.deinit(gpa);
+        self.trait_method_order.deinit(gpa);
         self.trait_methods.deinit(gpa);
         self.assoc_types.deinit(gpa);
         self.trait_impls.deinit(gpa);
@@ -216,7 +249,14 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     for (0..ws.crates.len) |ci| {
         const root_fi = ws.crates.items(.root_file)[ci];
         if (root_fi != workspace.NONE and root_fi < out.file_scopes.items.len) {
-            try out.crate_scopes.put(gpa, ws.crates.items(.name)[ci], out.file_scopes.items[root_fi]);
+            var sym = ws.crates.items(.name)[ci];
+            const name = ws.interner.get(sym);
+            if (std.mem.indexOfScalar(u8, name, '-') != null) {
+                const normalized = try workspace.normalizeCrateName(gpa, name);
+                defer gpa.free(normalized);
+                sym = try ws.interner.intern(gpa, normalized);
+            }
+            try out.crate_scopes.put(gpa, sym, out.file_scopes.items[root_fi]);
         }
     }
 
@@ -238,6 +278,43 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
             false,
             ast_root_items,
         );
+    }
+
+    // Out-of-line modules may have been visited before their parents.
+    if (ws.include_tests) {
+        var modules: std.AutoHashMapUnmanaged(ScopeId, SymId) = .empty;
+        defer modules.deinit(gpa);
+        for (out.items.items(.kind), 0..) |kind, id| {
+            if (kind == .module) {
+                const child = out.mod_scopes.get(@intCast(id)).?;
+                try modules.put(gpa, child, out.items.items(.name)[id]);
+            }
+        }
+        var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer parts.deinit(gpa);
+        for (out.items.items(.kind), 0..) |kind, id| {
+            if (kind != .fn_def and kind != .method_def) continue;
+            const row = out.items.get(id);
+            const ast = &ws.files.items(.ast)[row.file_id];
+            if (!ast.test_nodes.contains(row.ast_node)) continue;
+            parts.clearRetainingCapacity();
+            try parts.append(gpa, ws.interner.get(row.name));
+            var scope = row.scope;
+            while (out.scope_parent.get(scope)) |parent| {
+                if (parts.items.len > modules.count()) return error.ModuleCycle;
+                try parts.append(gpa, ws.interner.get(modules.get(scope).?));
+                scope = parent;
+            }
+            std.mem.reverse([]const u8, parts.items);
+            try out.test_items.ensureUnusedCapacity(gpa, 1);
+            out.test_items.appendAssumeCapacity(.{
+                .item_id = @intCast(id),
+                .name = row.name,
+                .qualified_name = try std.mem.join(gpa, "::", parts.items),
+                .should_panic = ast.should_panic_nodes.contains(row.ast_node),
+                .ignored = ast.ignore_nodes.contains(row.ast_node),
+            });
+        }
     }
 
     // Phase 2: Dirty-set fixpoint for `use` imports & `extern crate`s.
@@ -355,6 +432,9 @@ fn collectItems(
                     .resolved = true,
                 });
                 if (in_trait_def) {
+                    const order = try out.trait_method_order.getOrPut(gpa, trait_name);
+                    if (!order.found_existing) order.value_ptr.* = .empty;
+                    try order.value_ptr.append(gpa, name_sym);
                     try out.trait_methods.put(gpa, .{ .owner_type = trait_name, .method_name = name_sym }, item_id);
                 } else if (is_method) {
                     // Inherent impl methods take priority over trait impl methods on name collision.
@@ -535,6 +615,7 @@ fn collectItems(
                     .ast_node = node,
                     .resolved = true,
                 });
+                try out.scope_parent.put(gpa, mod_scope, scope);
                 try out.mod_scopes.put(gpa, item_id, mod_scope);
                 try bindScope(gpa, out, scope, name_sym, item_id);
                 // Inline module `mod foo { ... }` has rhs != null_node.
@@ -637,63 +718,65 @@ fn resolveUseNode(
     var t = start_tok;
     if (t < end_tok and t < tok_tags.len and tok_tags[t] == .colon_colon) t += 1;
 
-    // Resolve the prefix up to `{` or the last `::` before the leaf identifier.
-    var prefix_segs: [8]u32 = undefined;
-    var prefix_len: usize = 0;
-    var brace_pos: ?u32 = null;
-    var scan = t;
-    while (scan < end_tok and scan < tok_tags.len) : (scan += 1) {
-        if (tok_tags[scan] == .l_brace) {
-            brace_pos = scan;
-            break;
-        }
-        if (tok_tags[scan].isAnyKeywordOrIdent() and prefix_len < 8) {
-            prefix_segs[prefix_len] = scan;
-            prefix_len += 1;
+    // Consume only segments followed by ::, leaving the leaf (including an alias) intact.
+    const first = t;
+    while (t + 1 < end_tok and t + 1 < tok_tags.len and
+        tok_tags[t].isAnyKeywordOrIdent() and tok_tags[t + 1] == .colon_colon) : (t += 2)
+    {
+        if (tok_tags[t] == .kw_super) {
+            cur_scope = out.scope_parent.get(cur_scope orelse scope) orelse return false;
+        } else if (t == first and tok_tags[t] == .kw_crate) {
+            const cid = ws.files.items(.crate_id)[file_id];
+            const root_fi = ws.crates.items(.root_file)[cid];
+            if (root_fi >= out.file_scopes.items.len) return false;
+            cur_scope = out.file_scopes.items[root_fi];
+        } else if (t == first and tok_tags[t] == .kw_self) {
+            cur_scope = scope;
+        } else {
+            const sym = try ws.interner.intern(gpa, tokText(src, lexed, t));
+            if (t == first) {
+                const cid = ws.files.items(.crate_id)[file_id];
+                const start = ws.crates.items(.dep_start)[cid];
+                const len = ws.crates.items(.dep_len)[cid];
+                // Cargo aliases are local to the importing crate.
+                for (ws.crate_dep_edges.items[start..][0..len]) |edge| {
+                    if (edge.alias != sym) continue;
+                    const root = ws.crates.items(.root_file)[edge.to];
+                    if (root >= out.file_scopes.items.len) return false;
+                    cur_scope = out.file_scopes.items[root];
+                    break;
+                } else if (out.lookupInScope(scope, sym)) |local_mod| {
+                    if (out.mod_scopes.get(local_mod)) |ms| {
+                        cur_scope = ms;
+                    } else {
+                        cur_scope = out.crate_scopes.get(sym);
+                    }
+                } else {
+                    cur_scope = out.crate_scopes.get(sym);
+                }
+                if (cur_scope != null) continue;
+            }
+            const module = out.lookupInScope(cur_scope orelse scope, sym) orelse return false;
+            cur_scope = out.mod_scopes.get(module) orelse return false;
         }
     }
 
-    const walk_count: usize = if (brace_pos != null) prefix_len else if (prefix_len > 0) prefix_len - 1 else 0;
-    if (walk_count > 0) {
-        const first_txt = tokText(src, lexed, prefix_segs[0]);
-        const first_tag = tok_tags[prefix_segs[0]];
-        var seg_idx: usize = 0;
-        if (first_tag == .kw_crate) {
-            const cid = ws.files.items(.crate_id)[file_id];
-            const root_fi = ws.crates.items(.root_file)[cid];
-            if (root_fi != workspace.NONE and root_fi < out.file_scopes.items.len) {
-                cur_scope = out.file_scopes.items[root_fi];
-            }
-            seg_idx = 1;
-        } else if (first_tag == .kw_self) {
-            cur_scope = scope;
-            seg_idx = 1;
-        } else {
-            const first_sym = try ws.interner.intern(gpa, first_txt);
-            if (out.crate_scopes.get(first_sym)) |cs| {
-                cur_scope = cs;
-                seg_idx = 1;
-            } else if (out.lookupInScope(scope, first_sym)) |m_item| {
-                if (out.mod_scopes.get(m_item)) |ms| {
-                    cur_scope = ms;
-                    seg_idx = 1;
-                }
-            }
+    if (t >= end_tok or t >= tok_tags.len) return false;
+    if (tok_tags[t] == .star) {
+        const source = cur_scope orelse return false;
+        var idx = out.scope_tail.get(source);
+        while (idx) |i| {
+            // bindScope can grow scope_entries, so copy before appending.
+            const entry = out.scope_entries.get(i);
+            try bindScope(gpa, out, scope, entry.name, entry.item);
+            idx = entry.previous;
         }
-        while (seg_idx < walk_count) : (seg_idx += 1) {
-            const sc = cur_scope orelse break;
-            const seg_sym = try ws.interner.intern(gpa, tokText(src, lexed, prefix_segs[seg_idx]));
-            if (out.lookupInScope(sc, seg_sym)) |m_item| {
-                if (out.mod_scopes.get(m_item)) |ms| {
-                    cur_scope = ms;
-                } else break;
-            } else break;
-        }
+        return true;
     }
 
     // Bind leaf import(s): either `{A, B as C, ...}` or single leaf `Foo [as Bar]`.
     var bound_any = false;
-    const leaf_start = if (brace_pos) |bp| bp + 1 else if (prefix_len > 0) prefix_segs[prefix_len - 1] else t;
+    const leaf_start = if (tok_tags[t] == .l_brace) t + 1 else t;
     var orig_ident: ?u32 = null;
     var alias_ident: ?u32 = null;
     var saw_as = false;
@@ -798,7 +881,10 @@ fn bindScope(gpa: Allocator, out: *ResolveResult, scope: ScopeId, name: SymId, i
     const key = packScopeKey(scope, name);
     if (!out.scope_map.contains(key)) {
         try out.scope_map.put(gpa, key, item);
-        try out.scope_entries.append(gpa, .{ .scope = scope, .name = name, .item = item });
+        const tail = try out.scope_tail.getOrPut(gpa, scope);
+        const previous = if (tail.found_existing) tail.value_ptr.* else null;
+        tail.value_ptr.* = @intCast(out.scope_entries.len);
+        try out.scope_entries.append(gpa, .{ .scope = scope, .name = name, .item = item, .previous = previous });
     }
 }
 

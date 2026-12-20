@@ -670,3 +670,122 @@ test "6. Throughput benchmark: 10,000 SSA instructions (ssa + aegraph + validate
         try testing.expect(elapsed_ms < 5.0);
     }
 }
+
+fn testBuilder(name: []const u8, params: []const IrType) !SsaBuilder {
+    var b = try SsaBuilder.init(testing.allocator, name, params, .u64);
+    errdefer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    return b;
+}
+
+fn loadTestModule(mod: *Module) !jit.JitArena {
+    const allocator = testing.allocator;
+    try opt.validateModule(allocator, mod);
+    _ = try opt.optimizeModule(allocator, mod);
+    try opt.validateModule(allocator, mod);
+    var compiled = try aarch64.compileModule(allocator, mod, .native);
+    defer compiled.deinit(allocator);
+    return jit.JitArena.load(allocator, &compiled);
+}
+
+test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
+    var mod: Module = .{};
+    defer mod.deinit(testing.allocator);
+    inline for (.{ SsaBuilder.umulh, SsaBuilder.addsC, SsaBuilder.subsB }, .{ "high", "carry", "borrow" }) |emit, name| {
+        var b = try testBuilder(name, &.{ .u64, .u64 });
+        defer b.deinit();
+        const a = try b.param(0);
+        const c = try b.param(1);
+        try b.ret(try emit(&b, a, c));
+        _ = try mod.addFunction(testing.allocator, try b.finish());
+    }
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(@as(u64, 1 << 62), try arena.call2(0, 1 << 63, 1 << 63));
+    try testing.expectEqual(@as(u64, max - 1), try arena.call2(0, max, max));
+    try testing.expectEqual(@as(u64, 1), try arena.call2(1, max, 1));
+    try testing.expectEqual(@as(u64, 0), try arena.call2(1, max, 0));
+    try testing.expectEqual(@as(u64, 1), try arena.call2(2, 0, 1));
+    try testing.expectEqual(@as(u64, 0), try arena.call2(2, 1, 0));
+}
+
+test "MAP_JIT Darwin close(-1) returns negative EBADF" {
+    var mod: Module = .{};
+    defer mod.deinit(testing.allocator);
+    var b = try testBuilder("close_invalid", &.{});
+    defer b.deinit();
+    const fd = try b.constU64(std.math.maxInt(u64));
+    try b.ret(try b.syscall(6, &.{fd}));
+    const id = try mod.addFunction(testing.allocator, try b.finish());
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    try testing.expectEqual(@as(i64, -9), @as(i64, @bitCast(try arena.call0(id))));
+}
+
+test "MAP_JIT slot-relative signed vtable dispatch swaps indirect arguments" {
+    const allocator = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(allocator);
+    for ([_]u64{ 7, 19 }) |increment| {
+        var b = try testBuilder(if (increment == 7) "first" else "second", &.{ .u64, .u64 });
+        defer b.deinit();
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.ret(try b.add(try b.sub(x, y), try b.constU64(increment)));
+        _ = try mod.addFunction(allocator, try b.finish());
+    }
+    _ = try mod.addRodata(allocator, "x");
+    const offset = try mod.addVtable(allocator, &.{ 0, 1 });
+    try testing.expectEqual(@as(u32, 4), offset);
+    try testing.expectEqualSlices(u8, &@as([8]u8, @splat(0)), mod.rodata.items[offset..][0..8]);
+
+    var b = try testBuilder("dispatch", &.{ .u64, .u64 });
+    defer b.deinit();
+    const index = try b.param(0);
+    const arg = try b.param(1);
+    const slot = try b.gep(try b.strPtr(offset, 8), index, 4);
+    const shift = try b.constU64(32);
+    const delta = try b.asr(try b.shl(try b.load32(slot, 0), shift), shift);
+    const target = try b.gep(slot, delta, 1);
+    try b.ret(try b.callIndirect(target, .u64, &.{ arg, index }));
+    const dispatch = try mod.addFunction(allocator, try b.finish());
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    try testing.expectEqual(@as(u64, 107), try arena.call2(dispatch, 0, 100));
+    try testing.expectEqual(@as(u64, 118), try arena.call2(dispatch, 1, 100));
+}
+
+test "MAP_JIT callTest catches nested indirect panic and resumes normal calls" {
+    const allocator = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(allocator);
+    var leaf = try testBuilder("panic_leaf", &.{.u64});
+    defer leaf.deinit();
+    const code = try leaf.param(0);
+    const unwind = try leaf.constTyped(.ptr, @intFromPtr(&jit.blazeTestPanicUnwind));
+    _ = try leaf.callIndirect(unwind, .u64, &.{code});
+    try leaf.ret(code);
+    const leaf_id = try mod.addFunction(allocator, try leaf.finish());
+
+    for ([_]u64{ 42, 0, 7 }) |value| {
+        var b = try testBuilder(switch (value) {
+            42 => "nested",
+            0 => "zero_code",
+            else => "normal",
+        }, &.{});
+        defer b.deinit();
+        const arg = try b.constU64(value);
+        if (value != 7) _ = try b.callIndirect(try b.fnPtr(leaf_id), .u64, &.{arg});
+        try b.ret(arg);
+        _ = try mod.addFunction(allocator, try b.finish());
+    }
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    try testing.expectEqual(jit.TestOutcome{ .panicked = 42 }, try arena.callTest(1));
+    try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTest(3));
+    try testing.expectEqual(jit.TestOutcome{ .panicked = 101 }, try arena.callTest(2));
+    try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTest(3));
+}
