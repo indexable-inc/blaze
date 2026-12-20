@@ -774,6 +774,10 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             const iv = (try lowerArgument(self, args[0], if (self.tctx.types.items(.tag)[inner_hint] == .dyn_trait) typeck.TY_ERROR else inner_hint) orelse return self.poisonVal());
             return self.boxValue(owner, iv, hint_ty, inner_hint);
         }
+        if (args.len == 1 and std.mem.eql(u8, owner, "UdpSocket") and std.mem.eql(u8, last_str, "bind")) return @import("stdlib.zig").udpBind(self, args);
+        if (std.mem.eql(u8, owner, "SystemTime")) {
+            if (try @import("stdlib.zig").systemTimeCall(self, last_str, args)) |time| return time;
+        }
         if (args.len == 0 and std.mem.eql(u8, owner, "Instant") and std.mem.eql(u8, last_str, "now"))
             return .{ .kind = .scalar, .ty = typeck.TY_INSTANT, .val = try self.nowNanos() };
         if (std.mem.eql(u8, owner, "Duration")) {
@@ -833,6 +837,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         null;
     const size_of = std.mem.eql(u8, mem_fn orelse last_str, "size_of");
     const align_of = std.mem.eql(u8, mem_fn orelse last_str, "align_of");
+    const needs_drop = std.mem.eql(u8, mem_fn orelse last_str, "needs_drop");
     // Only the final path segment supplies generic arguments to the callee.
     const path_tags = self.lexed().tokens.items(.tag);
     const path_turbofish = self.pathTurbofish(segs, path_end);
@@ -954,10 +959,14 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         }
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    if (args.len == 0 and (size_of or align_of)) {
+    if (args.len == 0 and (size_of or align_of or needs_drop)) {
         if (path_turbofish) |span| {
             const target_ty = try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1]);
             if (target_ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
+            if (needs_drop) {
+                const needed = try @import("stdlib.zig").needsDrop(self, target_ty);
+                return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(@intFromBool(needed)) };
+            }
             const layout = self.tctx.layoutOf(target_ty);
             return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(if (size_of) layout.size else layout.@"align") };
         }
@@ -1157,7 +1166,16 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             if (try self.fsMethod((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), last_str, &.{})) |value| return value;
             return unknownFunction(self, call_node, segs);
         }
+        if (args.len == 0 and std.mem.eql(u8, ns, "process") and std.mem.eql(u8, last_str, "id"))
+            return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = try self.b.syscall(20, &.{}) };
         if (std.mem.eql(u8, ns, "fs")) {
+            const fs = @import("stdlib.zig");
+            if (std.meta.stringToEnum(fs.PathMutation, last_str)) |op| {
+                if (args.len != @as(usize, if (op == .rename) 2 else 1)) return unknownFunction(self, call_node, segs);
+                var paths: [2]Val = undefined;
+                for (args, 0..) |arg, i| paths[i] = try self.coerceToByteSlice(try lowerArgument(self, arg, typeck.TY_ERROR) orelse return self.poisonVal());
+                return fs.mutatePaths(self, op, paths[0..args.len]);
+            }
             const directory = std.mem.eql(u8, last_str, "read_dir");
             const link = std.mem.eql(u8, last_str, "symlink_metadata");
             const canonical = std.mem.eql(u8, last_str, "canonicalize");
@@ -1246,12 +1264,39 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         }
     }
 
-    const matches = std.mem.eql(u8, last_str, "memchr_iter");
-    if (args.len == 2 and (matches or std.mem.eql(u8, last_str, "memchr"))) {
-        const needle = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_U8) orelse return self.poisonVal()));
-        const hay = try self.coerceToByteSlice((try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return self.poisonVal()));
-        if (matches) return self.ioObject(&self.out.byte_matches_ty, "__ByteMatches", &.{ "ptr", "needle", "len" }, &.{ hay.val, needle, hay.len });
-        return self.bytePosition(hay, needle, false);
+    const scans = @import("stdlib.zig");
+    if (std.meta.stringToEnum(scans.ByteScan, last_str)) |op| scan: {
+        if (args.len != op.arity() or try self.resolveFreeFnItem(segs) != null) break :scan;
+        const ns = if (segs.len > 1) self.tokSlice(segs.toks[segs.len - 2]) else "";
+        switch (op) {
+            .likely, .unlikely => {
+                if (segs.len > 1 and !std.mem.eql(u8, ns, "intrinsics") and !std.mem.eql(u8, ns, "hint")) break :scan;
+                return try lowerArgument(self, args[0], typeck.TY_BOOL) orelse return self.poisonVal();
+            },
+            .fast_utf8_valid_up_to, .ascii_valid_impl, .ascii_to_ascii_impl, .ascii_to_basic_latin_impl, .basic_latin_to_ascii_impl => {
+                if (segs.len > 1 and !std.mem.eql(u8, ns, "ascii") and !std.mem.eql(u8, ns, "utf_8")) break :scan;
+                const input = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+                if (op == .fast_utf8_valid_up_to) {
+                    // encoding_rs performs full validation when its SIMD accelerator returns None.
+                    const slot = try self.emitEntryAlloca(16, 8);
+                    try self.b.store64(slot, try self.b.constU64(0), 0);
+                    return .{ .kind = .agg_ptr, .ty = try self.tctx.internOption(self.gpa, typeck.TY_USIZE), .val = slot };
+                }
+                const src = try self.coerceToByteSlice(input);
+                const dst = if (args.len == 2) try self.coerceToByteSlice(try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return self.poisonVal()) else null;
+                return scans.scanBytes(self, op, src, dst, &.{});
+            },
+            .memchr, .memchr_iter, .memchr2, .memchr3, .memrchr, .memrchr2, .memrchr3 => {
+                if (segs.len > 1 and !std.mem.eql(u8, ns, "memchr")) break :scan;
+                var needles: [3]ValueId = undefined;
+                const count = args.len - 1;
+                for (args[0..count], 0..) |arg, i| needles[i] = try self.toScalar(try lowerArgument(self, arg, typeck.TY_U8) orelse return self.poisonVal());
+                const hay = try self.coerceToByteSlice(try lowerArgument(self, args[count], typeck.TY_ERROR) orelse return self.poisonVal());
+                if (op == .memchr_iter) return self.ioObject(&self.out.byte_matches_ty, "__ByteMatches", &.{ "ptr", "needle", "len" }, &.{ hay.val, needles[0], hay.len });
+                if (count == 1) return self.bytePosition(hay, needles[0], op == .memrchr);
+                return scans.scanBytes(self, op, hay, null, needles[0..count]);
+            },
+        }
     }
 
     // 6. Built-in SFI 4 GiB `uxtw` memory intrinsics
@@ -1436,6 +1481,55 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         }
     }
 
+    if (args.len == 1) {
+        const from = std.mem.eql(u8, last_str, "try_from");
+        const into = std.mem.eql(u8, last_str, "try_into");
+        const owner_name = if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
+        const angled = from and segs.len == 1 and path_tags[segs.start] == .lt;
+        const inferred = (from and std.mem.eql(u8, owner_name, "TryFrom")) or
+            (into and std.mem.eql(u8, owner_name, "TryInto"));
+        if (angled or (inferred and (declared_owner == null or self.res.items.items(.kind)[declared_owner.?] == .trait_def))) {
+            var target = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
+                self.tctx.types.items(.a)[hint_ty]
+            else
+                hint_ty;
+            if (angled) {
+                // The outer '>' may share a token with a nested generic's '>'.
+                const close = segs.toks[0] - 2;
+                var end = segs.start + 1;
+                var depth: u32 = 0;
+                while (end < close) : (end += 1) {
+                    if (depth == 0 and path_tags[end] == .kw_as) break;
+                    switch (path_tags[end]) {
+                        .lt => depth += 1,
+                        .gt => depth -|= 1,
+                        .shr => depth -|= 2,
+                        else => {},
+                    }
+                }
+                if (end == close and path_tags[end] == .shr) end += 1;
+                target = try self.resolveTypeSpan(segs.start + 1, end);
+            }
+            if (target != typeck.TY_ERROR and target < self.tctx.types.len) {
+                const symbol = self.concreteOwner(target, .empty);
+                const trait = try self.ws.interner.intern(self.gpa, "TryFrom");
+                const method = try self.ws.interner.intern(self.gpa, "try_from");
+                if (self.lookupTraitMethod(target, symbol, trait, method)) |item|
+                    return self.emitGenericItemCall(item, target, null, args, path_turbofish, hint_ty);
+                if (target == typeck.TY_CHAR) {
+                    const cp = try lowerArgument(self, args[0], typeck.TY_U32) orelse return self.poisonVal();
+                    return self.charFromCodePoint(cp, false, true);
+                }
+                if (self.tctx.isInt(target)) {
+                    const input = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+                    return self.tryFromInteger(input, target);
+                }
+                const array = self.tctx.derefAll(target);
+                if (self.tctx.types.items(.tag)[array] == .array)
+                    return convertArray(self, args[0], target, array);
+            }
+        }
+    }
     // Angle-bracketed paths hide the trait segments from collectPathSegments.
     {
         var qualified_ty = typeck.TY_ERROR;
@@ -1487,7 +1581,8 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (owner_sym != .empty) {
             const owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else try self.associatedOwner(segs, owner_sym);
             const call = PathCall{ .len = args.len, .first_node = if (args.len == 0) null else args[0] };
-            if (try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call)) |method| {
+            const resolved_method = try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call);
+            if (resolved_method orelse try localBuiltinMethod(self, segs, owner_ty, owner_sym, meth_sym)) |method| {
                 const meth_item = method.item;
                 // The method map stores only one item per name. Resolve overloaded
                 // From implementations against the actual argument, evaluated once.
@@ -1624,6 +1719,48 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
 pub fn isConversion(owner: []const u8, name: []const u8) bool {
     return (std.mem.eql(u8, owner, "From") and std.mem.eql(u8, name, "from")) or
         (std.mem.eql(u8, owner, "Into") and std.mem.eql(u8, name, "into"));
+}
+
+fn convertArray(self: *FnLowerer, node: NodeIndex, target: TypeId, array: TypeId) anyerror!Val {
+    const elem = self.tctx.types.items(.a)[array];
+    const input_hint = try self.tctx.internVec(self.gpa, elem);
+    const source = try lowerArgument(self, node, input_hint) orelse return self.poisonVal();
+    const owned = self.tctx.types.items(.tag)[source.ty] == .vec_ty;
+    if (owned and target != array) return error.UnsupportedConstruct;
+    if (!owned and source.kind != .slice and self.tctx.types.items(.tag)[self.tctx.derefAll(source.ty)] != .array)
+        return error.UnsupportedConstruct;
+    if (self.tctx.types.items(.tag)[target] == .ref_mut and self.tctx.types.items(.tag)[source.ty] != .ref_mut)
+        return error.UnsupportedConstruct;
+    const seq = try self.coerceToByteSlice(source);
+    if ((self.tctx.sliceElemType(seq.ty) orelse return error.UnsupportedConstruct) != elem)
+        return error.UnsupportedConstruct;
+    const n = self.tctx.types.items(.b)[array];
+    const result = try self.tctx.internResult(self.gpa, target, if (owned) source.ty else typeck.TY_VOID);
+    const layout = self.tctx.layoutOf(result);
+    const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+    const failed = try self.b.cmp(.cmp_ne, seq.len, try self.b.constU64(n));
+    try self.b.store64(slot, failed, 0);
+    const copy = try self.b.createBlock();
+    const reject = try self.b.createBlock();
+    const done = try self.b.createBlock();
+    try self.b.branch(failed, reject, copy);
+    self.b.switchToBlock(reject);
+    try self.b.sealBlock(reject);
+    // A rejected Vec retains its allocation and every element.
+    if (owned) try self.emitStoreTyped(slot, 8, source.ty, source);
+    try self.b.jump(done);
+    self.b.switchToBlock(copy);
+    try self.b.sealBlock(copy);
+    if (target != array) {
+        try self.b.store64(slot, seq.val, 8);
+    } else if (n != 0) {
+        const payload = try self.b.gep(slot, try self.b.constU64(8), 1);
+        try self.emitCopyBytes(payload, seq.val, self.tctx.layoutOf(array).size);
+    }
+    try self.b.jump(done);
+    self.b.switchToBlock(done);
+    try self.b.sealBlock(done);
+    return .{ .kind = .agg_ptr, .ty = result, .val = slot };
 }
 
 pub fn cowFrom(self: *FnLowerer, source: Val, hint_ty: TypeId) anyerror!Val {
@@ -2728,6 +2865,47 @@ pub fn genericIndex(params: typeck.GenericParamList, sym: SymId) ?usize {
         index += 1;
     }
     return null;
+}
+
+// Builtin impls from independent dependencies share a symbol index. When
+// ordinary lookup is ambiguous, prefer the enclosing impl for Self, or a
+// unique impl in this crate for a concrete primitive. Never pick the first
+// global entry: e.g. different crates can both extend i32 with from_bits.
+fn localBuiltinMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, name: SymId) !?PathMethod {
+    if (segs.len != 2 or segs.start != segs.toks[0] or receiverItem(self.tctx, ty) != NONE) return null;
+    const spelling = self.ws.interner.get(owner);
+    if (std.mem.eql(u8, spelling, "Self")) {
+        if (self.item_id >= self.res.items.len) return null;
+        const node = self.res.items.items(.impl_node)[self.item_id];
+        if (node == parser.null_node) return null;
+        const file = self.res.items.items(.file_id)[self.item_id];
+        const tree = &self.ws.files.items(.ast)[file];
+        for (tree.implInfo(node).members) |member| {
+            const id = self.res.item_by_node.get(.{ .file = file, .node = member }) orelse continue;
+            if (self.res.items.items(.name)[id] == name and self.res.items.items(.kind)[id] == .method_def)
+                return .{ .item = id, .ty = ty };
+        }
+        return null;
+    }
+    if ((primitiveFromName(spelling) orelse return null) != ty) return null;
+    const crates = self.ws.files.items(.crate_id);
+    var candidate: ?PathMethod = null;
+    var cursor = self.res.first_builtin_impl.get(owner);
+    while (cursor) |index| {
+        const row = self.res.trait_impls.items[index];
+        cursor = row.next_for_owner;
+        if (crates[row.file_id] != crates[self.file_id]) continue;
+        const info = self.ws.files.items(.ast)[row.file_id].implInfo(row.impl_node);
+        for (info.members) |member| {
+            const id = self.res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
+            if (self.res.items.items(.name)[id] != name or self.res.items.items(.kind)[id] != .method_def) continue;
+            const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, row.file_id, info.self_ty, &.{ .scope = row.scope });
+            if (target != ty) continue;
+            if (candidate != null) return null;
+            candidate = .{ .item = id, .ty = ty };
+        }
+    }
+    return candidate;
 }
 
 // Resolve associated outputs before fixing the monomorphized ABI.

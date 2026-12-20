@@ -458,6 +458,83 @@ pub fn bytePosition(self: *FnLowerer, bytes: Val, needle: ValueId, reverse: bool
     return .{ .kind = .agg_ptr, .ty = try self.tctx.internOption(self.gpa, typeck.TY_USIZE), .val = slot };
 }
 
+pub const ByteScan = enum {
+    memchr,
+    memchr_iter,
+    memchr2,
+    memchr3,
+    memrchr,
+    memrchr2,
+    memrchr3,
+    likely,
+    unlikely,
+    fast_utf8_valid_up_to,
+    ascii_valid_impl,
+    ascii_to_ascii_impl,
+    ascii_to_basic_latin_impl,
+    basic_latin_to_ascii_impl,
+
+    pub fn arity(op: ByteScan) usize {
+        return switch (op) {
+            .likely, .unlikely, .fast_utf8_valid_up_to, .ascii_valid_impl => 1,
+            .memchr2, .memrchr2 => 3,
+            .memchr3, .memrchr3 => 4,
+            .memchr, .memchr_iter, .memrchr, .ascii_to_ascii_impl, .ascii_to_basic_latin_impl, .basic_latin_to_ascii_impl => 2,
+        };
+    }
+};
+
+pub fn scanBytes(self: *FnLowerer, op: ByteScan, src: Val, dst: ?Val, needles: []const ValueId) !Val {
+    const b = &self.b;
+    const ascii = needles.len == 0;
+    const reverse = op == .memrchr2 or op == .memrchr3;
+    const unit = if (op == .basic_latin_to_ascii_impl) typeck.TY_U16 else typeck.TY_U8;
+    const payload = if (ascii) try self.tctx.internTuple(self.gpa, &.{ unit, typeck.TY_USIZE }) else typeck.TY_USIZE;
+    const ty = try self.tctx.internOption(self.gpa, payload);
+    const slot = try self.emitEntryAlloca(self.tctx.layoutOf(ty).size, 8);
+    const one = try b.constU64(1);
+    try b.store64(slot, try b.constU64(0), 0);
+    const limit = if (dst) |out| try b.select(.u64, try b.cmp(.cmp_ult, out.len, src.len), out.len, src.len) else src.len;
+    const cursor = try self.iteratorCounter();
+    const head = try b.createBlock();
+    const check = try b.createBlock();
+    const advance = try b.createBlock();
+    const hit = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const step = try b.readVar(cursor, head);
+    try b.branch(try b.cmp(.cmp_ult, step, limit), check, done);
+    b.switchToBlock(check);
+    try b.sealBlock(check);
+    const i = if (reverse) try b.sub(try b.sub(limit, one), step) else step;
+    const value = try self.emitLoadTyped(try b.gep(src.val, i, self.tctx.layoutOf(unit).size), 0, unit);
+    const found = if (ascii) try b.cmp(.cmp_ult, try b.constU64(127), value.val) else blk: {
+        var any = try b.cmp(.cmp_eq, value.val, needles[0]);
+        for (needles[1..]) |n| any = try b.bitOr(any, try b.cmp(.cmp_eq, value.val, n));
+        break :blk any;
+    };
+    try b.branch(found, hit, advance);
+    b.switchToBlock(advance);
+    try b.sealBlock(advance);
+    if (dst) |out| {
+        const target = if (op == .ascii_to_basic_latin_impl) typeck.TY_U16 else typeck.TY_U8;
+        try self.emitStoreTyped(try b.gep(out.val, i, self.tctx.layoutOf(target).size), 0, target, value);
+    }
+    try b.writeVar(cursor, advance, try b.add(step, one));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(hit);
+    try b.sealBlock(hit);
+    try b.store64(slot, one, 0);
+    if (ascii) try self.emitStoreTyped(slot, 8, unit, value);
+    try b.store64(slot, i, if (ascii) 16 else 8);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+}
+
 pub const OpenField = typeck.TypeContext.OpenField;
 
 pub fn newOpenOptions(self: *FnLowerer) !Val {
@@ -548,7 +625,95 @@ pub fn wrapFd(self: *FnLowerer, ty: TypeId, fd: ValueId) !Val {
     return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
 }
 
+pub const PathMutation = enum { create_dir, create_dir_all, remove_file, rename };
+
+pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const done = try b.createBlock();
+    const rc = self.allocVarId();
+    var buffers: [2]ValueId = undefined;
+    // Validate both rename operands before invoking the kernel. In particular
+    // an embedded NUL must never turn an unlink into deletion of a prefix.
+    for (paths, 0..) |path, index| {
+        const buf = try self.emitEntryAlloca(1024, 8);
+        buffers[index] = buf;
+        const init = try b.createBlock();
+        const head = try b.createBlock();
+        const copy = try b.createBlock();
+        const ready = try b.createBlock();
+        try b.writeVar(rc, b.current_block, try b.sub(zero, try b.constU64(63))); // ENAMETOOLONG
+        try b.branch(try b.cmp(.cmp_ult, path.len, try b.constU64(1024)), init, done);
+        b.switchToBlock(init);
+        try b.sealBlock(init);
+        const cursor = try self.iteratorCounter();
+        try b.writeVar(rc, init, try b.sub(zero, try b.constU64(22))); // EINVAL
+        const nul = try b.memchr(path.val, zero, path.len);
+        try b.branch(try b.cmp(.cmp_ult, nul, path.len), done, head);
+        b.switchToBlock(head);
+        const i = try b.readVar(cursor, head);
+        const dst = try b.gep(buf, i, 1);
+        try b.branch(try b.cmp(.cmp_ult, i, path.len), copy, ready);
+        b.switchToBlock(copy);
+        try b.sealBlock(copy);
+        try b.store8(dst, try b.load8(try b.gep(path.val, i, 1), 0), 0);
+        try b.writeVar(cursor, copy, try b.add(i, one));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(ready);
+        try b.sealBlock(ready);
+        try b.store8(dst, zero, 0);
+    }
+    const path = buffers[0];
+    if (op == .create_dir_all) {
+        const slash = try b.constU64('/');
+        const head = try b.createBlock();
+        const mkdir = try b.createBlock();
+        const advance = try b.createBlock();
+        const cursor = self.allocVarId();
+        try b.writeVar(cursor, b.current_block, one);
+        try b.writeVar(rc, b.current_block, zero);
+        try b.branch(try b.cmp(.cmp_eq, paths[0].len, zero), done, head);
+        b.switchToBlock(head);
+        const i = try b.readVar(cursor, head);
+        const ptr = try b.gep(path, i, 1);
+        const ch = try b.load8(ptr, 0);
+        const end = try b.cmp(.cmp_eq, ch, zero);
+        try b.branch(try b.bitOr(end, try b.cmp(.cmp_eq, ch, slash)), mkdir, advance);
+        b.switchToBlock(mkdir);
+        try b.sealBlock(mkdir);
+        try b.store8(ptr, zero, 0);
+        const n = try b.syscall(136, &.{ path, try b.constU64(0o777) });
+        try b.store8(ptr, ch, 0);
+        const exists = try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(17)));
+        const status = try b.select(.u64, exists, zero, n);
+        try b.writeVar(rc, mkdir, status);
+        try b.branch(try b.bitOr(end, try b.cmp(.cmp_lt, status, zero)), done, advance);
+        b.switchToBlock(advance);
+        try b.sealBlock(advance);
+        try b.writeVar(cursor, advance, try b.add(i, one));
+        try b.jump(head);
+        try b.sealBlock(head);
+    } else {
+        const n = switch (op) {
+            .create_dir => try b.syscall(136, &.{ path, try b.constU64(0o777) }),
+            .remove_file => try b.syscall(10, &.{path}),
+            .rename => try b.syscall(128, &.{ path, buffers[1] }),
+            .create_dir_all => unreachable,
+        };
+        try b.writeVar(rc, b.current_block, n);
+        try b.jump(done);
+    }
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    const result = try self.tctx.internResult(self.gpa, typeck.TY_VOID, try self.tctx.internIoError(self.gpa));
+    return self.fdSyscallResult(result, try b.readVar(rc, done));
+}
+
 pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
+    if (try netMethod(self, recv, name, args)) |v| return v;
+    if (try systemTimeMethod(self, recv, name, args)) |v| return v;
     const ty = self.tctx.derefAll(recv.ty);
     if (ty >= self.tctx.types.len) return null;
     if (self.tctx.hostType(.OpenOptions) == ty and args.len == 1)
@@ -2455,14 +2620,147 @@ pub fn nextCause(self: *FnLowerer, spec: IterSpec) !Val {
 // Darwin SYS_gettimeofday writes a 16-byte timeval. Realtime can move
 // backwards, so Instant subtraction must check ordering before use.
 pub fn nowNanos(self: *FnLowerer) !ValueId {
+    const tv = try wallClock(self);
+    const b = &self.b;
+    const secs = try b.mul(try b.load64(tv, 0), try b.constU64(std.time.ns_per_s));
+    return b.add(secs, try b.load64(tv, 8));
+}
+
+fn wallClock(self: *FnLowerer) !ValueId {
     const b = &self.b;
     const tv = try self.emitEntryAlloca(16, 8);
     const zero = try b.constU64(0);
     const rc = try b.syscall(116, &.{ tv, zero, zero });
     try self.emitBoundsCheck(try b.cmp(.cmp_eq, rc, zero));
-    const secs = try b.mul(try b.load64(tv, 0), try b.constU64(std.time.ns_per_s));
-    const micros = try b.mul(try b.load32(tv, 8), try b.constU64(std.time.ns_per_us));
-    return b.add(secs, micros);
+    const nanos = try b.mul(try b.load32(tv, 8), try b.constU64(std.time.ns_per_us));
+    try b.store64(tv, nanos, 8);
+    return tv;
+}
+
+fn netStruct(self: *FnLowerer, name: []const u8, fields: []const []const u8, types: []const TypeId) !TypeId {
+    const sym = try self.ws.interner.intern(self.gpa, name);
+    const ctx = self.tctx;
+    for (ctx.structs.items(.name), 0..) |candidate, sid| {
+        if (candidate != sym) continue;
+        for (ctx.types.items(.tag), ctx.types.items(.a), 0..) |tag, owner, tid| {
+            if (tag == .struct_ty and owner == sid) return @intCast(tid);
+        }
+        return error.UnsupportedConstruct;
+    }
+    var names: [2]SymId = undefined;
+    for (fields, 0..) |field, i| names[i] = try self.ws.interner.intern(self.gpa, field);
+    return ctx.createAnonStruct(self.gpa, sym, names[0..fields.len], types);
+}
+
+fn udpSocketType(self: *FnLowerer) !TypeId {
+    return netStruct(self, "$net::UdpSocket", &.{"fd"}, &.{typeck.TY_I32});
+}
+
+fn socketAddrType(self: *FnLowerer) !TypeId {
+    return netStruct(self, "$net::SocketAddr", &.{ "ip", "port" }, &.{ typeck.TY_U32, typeck.TY_U16 });
+}
+
+fn netSwapPort(self: *FnLowerer, port: ValueId) !ValueId {
+    const b = &self.b;
+    const radix = try b.constU64(256);
+    return b.bitOr(try b.mul(try b.urem(port, radix), radix), try b.urem(try b.udiv(port, radix), radix));
+}
+
+fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror!ValueId {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const ty = self.tctx.derefAll(addr_val.ty);
+    try b.store64(sa_buf, try b.constU64(0x0210), 0);
+    try b.store64(sa_buf, zero, 8);
+    if (ty == try socketAddrType(self)) {
+        const port = try netSwapPort(self, try b.load32(addr_val.val, 4));
+        try b.store32(sa_buf, try b.bitOr(try b.constU64(0x0210), try b.shl(port, try b.constU64(16))), 0);
+        try b.store32(sa_buf, try b.load32(addr_val.val, 0), 4);
+        return one;
+    }
+
+    const tuple = self.tctx.types.items(.tag)[ty] == .tuple;
+    var input = addr_val;
+    var tuple_port = zero;
+    if (tuple) {
+        if (self.tctx.types.items(.b)[ty] != 2) return error.UnsupportedConstruct;
+        const host = self.tupleField(ty, 0) orelse return error.UnsupportedConstruct;
+        const port = self.tupleField(ty, 1) orelse return error.UnsupportedConstruct;
+        input = try self.emitLoadTyped(addr_val.val, host.offset, host.ty);
+        tuple_port = (try self.emitLoadTyped(addr_val.val, port.offset, port.ty)).val;
+    }
+    const bytes = try self.coerceToByteSlice(input);
+    // State holds the cursor, field number, current decimal value and digit count.
+    const state = try self.emitEntryAlloca(32, 8);
+    for (0..4) |i| try b.store64(state, zero, @intCast(i * 8));
+    const head = try b.createBlock();
+    const read = try b.createBlock();
+    const digit = try b.createBlock();
+    const separator = try b.createBlock();
+    const commit = try b.createBlock();
+    const finish = try b.createBlock();
+    const invalid = try b.createBlock();
+    const done = try b.createBlock();
+    const three = try b.constU64(3);
+    const four = try b.constU64(4);
+    const port_max = try b.constU64(65535);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const pos = try b.load64(state, 0);
+    const field = try b.load64(state, 8);
+    const acc = try b.load64(state, 16);
+    const count = try b.load64(state, 24);
+    const nonempty = try b.cmp(.cmp_ne, count, zero);
+    const next = try b.add(pos, one);
+    try b.branch(try b.cmp(.cmp_ult, pos, bytes.len), read, finish);
+    b.switchToBlock(read);
+    try b.sealBlock(read);
+    const ch = try b.load8(try b.gep(bytes.val, pos, 1), 0);
+    const d = try b.sub(ch, try b.constU64('0'));
+    const ten = try b.constU64(10);
+    try b.branch(try b.cmp(.cmp_ult, d, ten), digit, separator);
+    b.switchToBlock(digit);
+    try b.sealBlock(digit);
+    const value = try b.add(try b.mul(acc, ten), d);
+    const is_port = try b.cmp(.cmp_eq, field, four);
+    const limit = try b.select(.u64, is_port, port_max, try b.constU64(255));
+    const leading_zero = try b.bitAnd(nonempty, try b.cmp(.cmp_eq, acc, zero));
+    const valid_prefix = try b.bitOr(is_port, try b.cmp(.cmp_eq, leading_zero, zero));
+    try b.store64(state, next, 0);
+    try b.store64(state, value, 16);
+    try b.store64(state, try b.add(count, one), 24);
+    try b.branch(try b.bitAnd(valid_prefix, try b.cmp(.cmp_ule, value, limit)), head, invalid);
+    b.switchToBlock(separator);
+    try b.sealBlock(separator);
+    const expected = try b.select(.u64, try b.cmp(.cmp_eq, field, three), try b.constU64(':'), try b.constU64('.'));
+    const allowed = try b.bitAnd(nonempty, try b.cmp(.cmp_ult, field, if (tuple) three else four));
+    try b.branch(try b.bitAnd(allowed, try b.cmp(.cmp_eq, ch, expected)), commit, invalid);
+    b.switchToBlock(commit);
+    try b.sealBlock(commit);
+    try b.store8(try b.gep(sa_buf, field, 1), acc, 4);
+    try b.store64(state, next, 0);
+    try b.store64(state, try b.add(field, one), 8);
+    try b.store64(state, zero, 16);
+    try b.store64(state, zero, 24);
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(finish);
+    try b.sealBlock(finish);
+    if (tuple) try b.store8(sa_buf, acc, 7);
+    const port = if (tuple) tuple_port else acc;
+    const swapped = try netSwapPort(self, port);
+    try b.store32(sa_buf, try b.bitOr(try b.constU64(0x0210), try b.shl(swapped, try b.constU64(16))), 0);
+    const complete = try b.bitAnd(nonempty, try b.cmp(.cmp_eq, field, if (tuple) three else four));
+    try b.store64(state, try b.bitAnd(complete, try b.cmp(.cmp_ule, port, port_max)), 0);
+    try b.jump(done);
+    b.switchToBlock(invalid);
+    try b.sealBlock(invalid);
+    try b.store64(state, zero, 0);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return b.load64(state, 0);
 }
 
 pub fn durationConstructor(self: *FnLowerer, name: []const u8, args: []const NodeIndex) anyerror!?Val {
@@ -2651,6 +2949,123 @@ pub fn atomicMethod(self: *FnLowerer, cell: Val, name: []const u8, args: []const
     return old;
 }
 
+fn netCall(self: *FnLowerer, valid: ValueId, failure: ValueId, number: u32, args: []const ValueId) !ValueId {
+    const b = &self.b;
+    const slot = try self.emitEntryAlloca(8, 8);
+    try b.store64(slot, failure, 0);
+    const run = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(valid, run, done);
+    b.switchToBlock(run);
+    try b.sealBlock(run);
+    try b.store64(slot, try b.syscall(number, args), 0);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return b.load64(slot, 0);
+}
+
+fn netResult(self: *FnLowerer, payload: TypeId) !TypeId {
+    return self.tctx.internResult(self.gpa, payload, try self.tctx.internIoError(self.gpa));
+}
+
+pub fn udpBind(self: *FnLowerer, args: []const NodeIndex) anyerror!Val {
+    if (args.len != 1) return error.UnsupportedConstruct;
+    const b = &self.b;
+    const sa = try self.emitEntryAlloca(16, 8);
+    const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[0]), sa);
+    const zero = try b.constU64(0);
+    const two = try b.constU64(2);
+    const fd = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 97, &.{ two, two, zero });
+    const opened = try b.cmp(.cmp_le, zero, fd);
+    const rc = try netCall(self, opened, fd, 104, &.{ fd, sa, try b.constU64(16) });
+    const failed = try b.cmp(.cmp_lt, rc, zero);
+    _ = try netCall(self, try b.bitAnd(opened, failed), zero, 6, &.{fd});
+    return self.fdSyscallResult(try netResult(self, try udpSocketType(self)), try b.select(.u64, failed, rc, fd));
+}
+
+fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
+    const ty = self.tctx.derefAll(recv.ty);
+    const owner = self.ws.interner.get(self.tctx.structNameSym(ty) orelse return null);
+    const b = &self.b;
+    if (args.len == 0 and std.mem.eql(u8, owner, "$net::SocketAddr")) {
+        const addr = (try self.loadThroughRefs(recv)).val;
+        if (std.mem.eql(u8, name, "port")) return Val{ .kind = .scalar, .ty = typeck.TY_U16, .val = try b.bitAnd(try b.load32(addr, 4), try b.constU64(65535)) };
+        if (std.mem.eql(u8, name, "ip")) return try self.emitLoadTyped(addr, 0, typeck.TY_U32);
+        const ipv4 = std.mem.eql(u8, name, "is_ipv4");
+        if (ipv4 or std.mem.eql(u8, name, "is_ipv6"))
+            return Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try b.constU64(@intFromBool(ipv4)) };
+        return null;
+    }
+    if (!std.mem.eql(u8, owner, "$net::UdpSocket")) return null;
+    const fd = try b.load32((try self.loadThroughRefs(recv)).val, 0);
+    const zero = try b.constU64(0);
+    const size = try b.constU64(16);
+    if (args.len == 2 and std.mem.eql(u8, name, "send_to")) {
+        const hint = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, typeck.TY_U8), false);
+        var buf = try self.lowerExprWithHint(args[0], hint);
+        if (buf.kind == .scalar)
+            buf = try self.borrowBuffer(self.tctx.derefType(buf.ty), buf.val, hint, false) orelse return error.UnsupportedConstruct;
+        if (buf.kind != .slice) return error.UnsupportedConstruct;
+        const sa = try self.emitEntryAlloca(16, 8);
+        const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[1]), sa);
+        const n = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 133, &.{ fd, buf.val, buf.len, zero, sa, size });
+        return try self.fdSyscallResult(try netResult(self, typeck.TY_USIZE), n);
+    }
+    const receive = args.len == 1 and std.mem.eql(u8, name, "recv_from");
+    if (receive or (args.len == 0 and std.mem.eql(u8, name, "local_addr"))) {
+        const sa = try self.emitEntryAlloca(16, 8);
+        const len = try self.emitEntryAlloca(4, 4);
+        try b.store32(len, size, 0);
+        const n = if (receive) blk: {
+            const dst = try self.readDestination(args[0], false);
+            break :blk try b.syscall(29, &.{ fd, dst.val, dst.len, zero, sa, len });
+        } else try b.syscall(32, &.{ fd, sa, len });
+        const addr = try socketAddrType(self);
+        const payload = if (receive) try self.tctx.internTuple(self.gpa, &.{ typeck.TY_USIZE, addr }) else addr;
+        const slot = try self.emitEntryAlloca(if (receive) 24 else 16, 8);
+        const failed = try b.cmp(.cmp_lt, n, zero);
+        try b.store64(slot, failed, 0);
+        try b.store64(slot, try b.sub(zero, n), 8);
+        const success = try b.createBlock();
+        const done = try b.createBlock();
+        try b.branch(failed, done, success);
+        b.switchToBlock(success);
+        try b.sealBlock(success);
+        if (receive) try b.store64(slot, n, 8);
+        try b.store32(slot, try b.load32(sa, 4), if (receive) 16 else 8);
+        const port = try b.udiv(try b.load32(sa, 0), try b.constU64(65536));
+        try b.store32(slot, try netSwapPort(self, port), if (receive) 20 else 12);
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        return Val{ .kind = .agg_ptr, .ty = try netResult(self, payload), .val = slot };
+    }
+    if (args.len != 1) return null;
+    if (std.mem.eql(u8, name, "set_nonblocking")) {
+        const on = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_BOOL));
+        const flags = try b.syscall(92, &.{ fd, try b.constU64(3), zero });
+        const mask = try b.constU64(4);
+        const updated = try b.select(.u64, on, try b.bitOr(flags, mask), try b.bitAnd(flags, try b.constU64(~@as(u64, 4))));
+        const rc = try netCall(self, try b.cmp(.cmp_le, zero, flags), flags, 92, &.{ fd, mask, updated });
+        return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
+    }
+    const read = std.mem.eql(u8, name, "set_read_timeout");
+    if (!read and !std.mem.eql(u8, name, "set_write_timeout")) return null;
+    const opt = try self.lowerExprWithHint(args[0], try self.tctx.internOption(self.gpa, typeck.TY_DURATION));
+    const some = try b.load64(opt.val, 0);
+    const ns = try b.select(.u64, some, try b.load64(opt.val, 8), zero);
+    const second = try b.constU64(std.time.ns_per_s);
+    const tv = try self.emitEntryAlloca(16, 8);
+    try b.store64(tv, try b.udiv(ns, second), 0);
+    const us = try b.udiv(try b.urem(ns, second), try b.constU64(1000));
+    const tiny = try b.bitAnd(some, try b.cmp(.cmp_ult, ns, try b.constU64(1000)));
+    try b.store64(tv, try b.select(.u64, tiny, try b.constU64(1), us), 8);
+    const invalid = try b.bitAnd(some, try b.cmp(.cmp_eq, ns, zero));
+    const rc = try netCall(self, try b.cmp(.cmp_eq, invalid, zero), try b.sub(zero, try b.constU64(22)), 105, &.{ fd, try b.constU64(0xffff), try b.constU64(if (read) 0x1006 else 0x1005), tv, size });
+    return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
+}
+
 pub fn timeMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex) anyerror!?Val {
     const b = &self.b;
     var v = recv;
@@ -2688,6 +3103,62 @@ pub fn timeMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
             return Val{ .kind = .scalar, .ty = typeck.TY_U32, .val = try b.udiv(try b.urem(ns, second), try b.constU64(scale)) };
     }
     return null;
+}
+
+pub fn systemTimeCall(self: *FnLowerer, name: []const u8, args: []const NodeIndex) anyerror!?Val {
+    if (args.len == 0 and std.mem.eql(u8, name, "now"))
+        return Val{ .kind = .agg_ptr, .ty = try self.tctx.internSystemTime(self.gpa), .val = try wallClock(self) };
+    if (args.len == 2 and std.mem.eql(u8, name, "duration_since"))
+        return try systemTimeMethod(self, try systemTimeArg(self, args[0]), name, args[1..]);
+    return null;
+}
+
+fn systemTimeArg(self: *FnLowerer, node: NodeIndex) anyerror!Val {
+    const ty = try self.tctx.internSystemTime(self.gpa);
+    const a = self.ast();
+    if (a.nodes.items(.tag)[node] == .expr_path) {
+        const path = self.collectPathSegments(a.nodes.items(.lhs)[node], a.nodes.items(.rhs)[node]);
+        if (path.len != 0 and std.mem.eql(u8, self.tokSlice(path.toks[path.len - 1]), "UNIX_EPOCH")) {
+            const slot = try self.emitEntryAlloca(16, 8);
+            const zero = try self.b.constU64(0);
+            try self.b.store64(slot, zero, 0);
+            try self.b.store64(slot, zero, 8);
+            return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+        }
+    }
+    const arg = try self.loadThroughRefs(try self.lowerExprWithHint(node, ty));
+    if (arg.ty != ty) return error.UnsupportedConstruct;
+    return arg;
+}
+
+fn systemTimeMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
+    const elapsed = args.len == 0 and std.mem.eql(u8, name, "elapsed");
+    if (!elapsed and !(args.len == 1 and std.mem.eql(u8, name, "duration_since"))) return null;
+    if (self.tctx.derefAll(recv.ty) != try self.tctx.internSystemTime(self.gpa)) return null;
+    const b = &self.b;
+    const base = (try self.loadThroughRefs(recv)).val;
+    const end = if (elapsed) try wallClock(self) else base;
+    const start = if (elapsed) base else (try systemTimeArg(self, args[0])).val;
+    const s = try b.load64(start, 0);
+    const n = try b.load64(start, 8);
+    const t = try b.load64(end, 0);
+    const m = try b.load64(end, 8);
+    const backwards = try b.bitOr(try b.cmp(.cmp_lt, t, s), try b.bitAnd(try b.cmp(.cmp_eq, t, s), try b.cmp(.cmp_ult, m, n)));
+    const seconds = try b.select(.u64, backwards, try b.sub(s, t), try b.sub(t, s));
+    const frac = try b.select(.u64, backwards, try b.sub(n, m), try b.sub(m, n));
+    const zero = try b.constU64(0);
+    const borrow = try b.cmp(.cmp_lt, frac, zero);
+    const whole = try b.sub(seconds, borrow);
+    const scale = try b.constU64(std.time.ns_per_s);
+    const remainder = try b.add(frac, try b.select(.u64, borrow, scale, zero));
+    // Duration stores total nanoseconds in a single u64.
+    const limit = try b.sub(try b.constU64(std.math.maxInt(u64)), remainder);
+    try self.emitBoundsCheck(try b.cmp(.cmp_ule, whole, try b.udiv(limit, scale)));
+    const ns = try b.add(try b.mul(whole, scale), remainder);
+    const ty = try self.tctx.internResult(self.gpa, typeck.TY_DURATION, typeck.TY_DURATION);
+    const result = try self.emitResultOk(.{ .kind = .scalar, .ty = typeck.TY_DURATION, .val = ns }, ty);
+    try b.store64(result.val, backwards, 0);
+    return result;
 }
 
 pub const interrupted_code = 4; // EINTR
@@ -3177,4 +3648,66 @@ pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const
         return result;
     }
     return unit;
+}
+
+pub fn needsDrop(self: *FnLowerer, ty: TypeId) !bool {
+    var seen: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+    defer seen.deinit(self.gpa);
+    return reachesDestructor(self, ty, &seen);
+}
+
+// This is a reachability query. Each type's outgoing edges need visiting once,
+// even if a recursive field points back to an ancestor still being examined.
+fn reachesDestructor(self: *FnLowerer, ty: TypeId, seen: *std.AutoHashMapUnmanaged(TypeId, void)) !bool {
+    const ctx = self.tctx;
+    const row = ctx.types.get(ty);
+    switch (row.tag) {
+        .prim, .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .fn_ptr, .atomic_ty, .metadata_ty => return false,
+        .vec_ty, .string_ty, .box_ty, .weak_ty, .map_ty, .set_ty, .cow_ty, .read_dir_ty, .dir_entry_ty, .dyn_trait, .dyn_callable => return true,
+        // An unresolved parameter can own resources.
+        .generic_param, .type_var => return true,
+        .cell_ty => if (ctx.isManuallyDrop(ty) or ctx.isMaybeUninit(ty)) return false,
+        .array => if (row.b == 0) return false,
+        .slice, .range_ty, .option_ty, .mutex_ty, .once_lock_ty, .lazy_lock_ty, .closure_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
+    }
+    if ((try seen.getOrPut(self.gpa, ty)).found_existing) return false;
+    if (row.tag == .struct_ty or row.tag == .enum_ty) {
+        for ([_]resolve.HostType{ .OwnedFd, .File, .Stdio, .ChildStdin, .ChildStdout, .ChildStderr, .Command, .Child, .Output }) |kind| {
+            if (ctx.hostType(kind) == ty) return true;
+        }
+        const item = receiverItem(ctx, ty);
+        if (item != NONE) {
+            if (self.ws.interner.lookup("Drop")) |sym| {
+                if (self.res.hasItemTraitImpl(item, sym)) return true;
+            }
+        }
+        if (row.tag == .struct_ty) {
+            const record = ctx.structs.get(row.a);
+            if (std.mem.eql(u8, self.ws.interner.get(record.name), "$net::UdpSocket")) return true;
+            for (ctx.fields.items(.ty)[record.field_start..][0..record.field_len]) |field| {
+                if (try reachesDestructor(self, field, seen)) return true;
+            }
+        } else {
+            const record = ctx.enums.get(row.a);
+            for (record.variant_start..record.variant_start + record.variant_count) |i| {
+                const variant = ctx.enum_variants.get(i);
+                for (ctx.enum_payload_tys.items[variant.payload_start..][0..variant.payload_len]) |field| {
+                    if (try reachesDestructor(self, field, seen)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (row.tag == .tuple) {
+        for (ctx.extra_types.items[row.a..][0..row.b]) |elem| {
+            if (try reachesDestructor(self, elem, seen)) return true;
+        }
+        return false;
+    }
+    if (row.tag == .closure_ty) return reachesDestructor(self, row.b, seen);
+    if (row.tag == .result_ty and try reachesDestructor(self, row.b, seen)) return true;
+    return reachesDestructor(self, row.a, seen);
+}
+test {
+    _ = @import("swarm1_tests.zig");
 }
