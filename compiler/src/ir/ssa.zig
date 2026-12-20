@@ -100,6 +100,22 @@ pub const Op = enum(u8) {
     call_indirect = 48,
     global_addr = 49,
 
+    // IEEE-754 f64 scalar ops (bit patterns carried in 64-bit GPRs)
+    fadd = 50,
+    fsub = 51,
+    fmul = 52,
+    fdiv = 53,
+    fcmp_eq = 54,
+    fcmp_ne = 55,
+    fcmp_lt = 56,
+    fcmp_le = 57,
+    fneg = 58,
+    fsqrt = 59,
+    u64_to_f64 = 60,
+    i64_to_f64 = 61,
+    f64_to_u64 = 62,
+    f64_to_i64 = 63,
+
     pub fn isTerminator(self: Op) bool {
         return switch (self) {
             .jump, .branch, .ret => true,
@@ -153,6 +169,20 @@ pub const Op = enum(u8) {
             .cmp_le,
             .cmp_ult,
             .cmp_ule,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
+            .fneg,
+            .fsqrt,
+            .u64_to_f64,
+            .i64_to_f64,
+            .f64_to_u64,
+            .f64_to_i64,
             .select,
             .gep,
             => true,
@@ -190,6 +220,14 @@ pub const Op = enum(u8) {
             .cmp_le,
             .cmp_ult,
             .cmp_ule,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
             => true,
             else => false,
         };
@@ -197,7 +235,7 @@ pub const Op = enum(u8) {
 
     pub fn isCompare(self: Op) bool {
         return switch (self) {
-            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => true,
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => true,
             else => false,
         };
     }
@@ -735,6 +773,46 @@ pub const SsaBuilder = struct {
         return self.binop(op, .i1, lhs, rhs);
     }
 
+    pub fn fadd(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fadd, .u64, lhs, rhs);
+    }
+
+    pub fn fsub(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fsub, .u64, lhs, rhs);
+    }
+
+    pub fn fmul(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fmul, .u64, lhs, rhs);
+    }
+
+    pub fn fdiv(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fdiv, .u64, lhs, rhs);
+    }
+
+    pub fn fneg(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .fneg, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn fsqrt(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .fsqrt, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn u64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .u64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn i64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .i64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn f64ToU64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .f64_to_u64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn f64ToI64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .f64_to_i64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
     pub fn select(self: *SsaBuilder, ty: IrType, cond: ValueId, true_val: ValueId, false_val: ValueId) !ValueId {
         return self.emitBody(.{
             .op = .select,
@@ -1018,6 +1096,14 @@ pub const SsaBuilder = struct {
                 .cmp_le,
                 .cmp_ult,
                 .cmp_ule,
+                .fadd,
+                .fsub,
+                .fmul,
+                .fdiv,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
                 .sfi_store8,
                 .sfi_store64,
                 => {
@@ -1029,7 +1115,7 @@ pub const SsaBuilder = struct {
                     rhss[i] = mapVal(self, remap, rhss[i]);
                     auxs[i] = mapVal(self, remap, auxs[i]);
                 },
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .ret, .copy => {
+                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                     lhss[i] = mapVal(self, remap, lhss[i]);
                 },
                 .store8, .store32, .store64, .gep => {

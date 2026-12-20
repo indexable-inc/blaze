@@ -76,7 +76,11 @@ pub const TestEntry = struct {
     ignored: bool,
 };
 
+pub const BlockNode = struct { file: FileId, node: NodeIndex };
+
 pub const ResolveResult = struct {
+    item_by_node: std.AutoHashMapUnmanaged(BlockNode, ItemId) = .empty,
+    declaring_block: std.AutoHashMapUnmanaged(ItemId, NodeIndex) = .empty,
     test_items: std.ArrayListUnmanaged(TestEntry) = .empty,
     scope_parent: std.AutoHashMapUnmanaged(ScopeId, ScopeId) = .empty,
     scope_tail: std.AutoHashMapUnmanaged(ScopeId, u32) = .empty,
@@ -88,6 +92,10 @@ pub const ResolveResult = struct {
     scope_map: std.AutoHashMapUnmanaged(u64, ItemId) = .empty,
     /// `(owner_type, method_name)` -> `ItemId` (covers inherent & concrete trait impl methods)
     method_map: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
+    /// Debug and Display both define fmt, so method name alone is ambiguous.
+    format_methods: std.AutoHashMapUnmanaged(struct { owner: SymId, trait_name: SymId }, ItemId) = .empty,
+    /// All `impl From<T> for U { fn from(...) }` method items (since a type can implement `From` for multiple `T`s).
+    from_methods: std.ArrayListUnmanaged(ItemId) = .empty,
     /// `(trait_name, method_name)` -> `ItemId` (trait declarations & default method bodies)
     trait_methods: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
     /// `(owner_type, assoc_type_name)` -> `ItemId` (`type Captures = ...; type Error = ...;`)
@@ -135,8 +143,11 @@ pub const ResolveResult = struct {
     pub fn deinit(self: *ResolveResult, gpa: Allocator) void {
         self.items.deinit(gpa);
         self.scope_entries.deinit(gpa);
+        self.item_by_node.deinit(gpa);
+        self.declaring_block.deinit(gpa);
         self.scope_map.deinit(gpa);
         self.method_map.deinit(gpa);
+        self.from_methods.deinit(gpa);
         for (self.test_items.items) |entry| gpa.free(entry.qualified_name);
         self.test_items.deinit(gpa);
         self.scope_parent.deinit(gpa);
@@ -145,6 +156,7 @@ pub const ResolveResult = struct {
         while (lists.next()) |list| list.deinit(gpa);
         self.trait_method_order.deinit(gpa);
         self.trait_methods.deinit(gpa);
+        self.format_methods.deinit(gpa);
         self.assoc_types.deinit(gpa);
         self.assoc_consts.deinit(gpa);
         var eglobs = self.scope_enum_globs.valueIterator();
@@ -282,6 +294,7 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
         const fi: FileId = @intCast(fi_usize);
         const file_scope = out.file_scopes.items[fi];
 
+        const first_item = out.items.len;
         const ast_root_items = ws.files.items(.ast)[fi].rootItems();
         try collectItems(
             gpa,
@@ -295,6 +308,7 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
             false,
             ast_root_items,
         );
+        try collectBlockItems(gpa, ws, &out, fi, first_item);
     }
 
     // Out-of-line modules may have been visited before their parents.
@@ -412,6 +426,61 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     return out;
 }
 
+// The parser appends each block after its children. Visit blocks in reverse
+// so a function's module scope is known before any nested item is registered.
+// Only the block owns these names, never the module or workspace maps.
+fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResult, fi: FileId, first: usize) Allocator.Error!void {
+    const ast = &ws.files.items(.ast)[fi];
+    const tags = ast.nodes.items(.tag);
+    const toks = ast.nodes.items(.main_tok);
+    const lhs = ast.nodes.items(.lhs);
+    const rhs = ast.nodes.items(.rhs);
+    var bodies: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty;
+    defer bodies.deinit(gpa);
+    for (first..out.items.len) |i| {
+        const row = out.items.get(i);
+        if (row.kind != .fn_def and row.kind != .method_def) continue;
+        const body = ast.fnInfo(row.ast_node).body;
+        if (body != parser.null_node) try bodies.put(gpa, body, row.scope);
+    }
+    var active: ?NodeIndex = null;
+    var cursor = tags.len;
+    while (cursor > 0) {
+        cursor -= 1;
+        if (tags[cursor] != .expr_block) continue;
+        const block: NodeIndex = @intCast(cursor);
+        if (bodies.contains(block)) active = block;
+        const body = active orelse continue;
+        if (toks[block] < toks[body]) {
+            active = null;
+            continue;
+        }
+        for (ast.extra_data.items[lhs[block]..rhs[block]]) |stmt| {
+            if (tags[stmt] != .stmt_item) continue;
+            const node = lhs[stmt];
+            if (node == parser.null_node or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
+            const name_tok = switch (tags[node]) {
+                .item_fn => ast.fnInfo(node).name_tok,
+                .item_const => toks[node] + 1,
+                else => continue,
+            };
+            const name = tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], name_tok);
+            const id = try addItem(gpa, out, .{
+                .kind = if (tags[node] == .item_fn) .fn_def else .const_def,
+                .name = try ws.interner.intern(gpa, name),
+                .scope = bodies.get(body).?,
+                .owner_type = .empty,
+                .trait_name = .empty,
+                .file_id = fi,
+                .ast_node = node,
+                .resolved = true,
+            });
+            try out.item_by_node.put(gpa, .{ .file = fi, .node = node }, id);
+            try out.declaring_block.put(gpa, id, block);
+        }
+    }
+}
+
 fn collectItems(
     gpa: Allocator,
     ws: *workspace.Workspace,
@@ -457,9 +526,16 @@ fn collectItems(
                     try order.value_ptr.append(gpa, name_sym);
                     try out.trait_methods.put(gpa, .{ .owner_type = trait_name, .method_name = name_sym }, item_id);
                 } else if (is_method) {
+                    if (trait_name != .empty and std.mem.eql(u8, ws.interner.get(name_sym), "fmt"))
+                        try out.format_methods.put(gpa, .{ .owner = owner_type, .trait_name = trait_name }, item_id);
                     // Inherent impl methods take priority over trait impl methods on name collision.
                     if (trait_name == .empty or !out.method_map.contains(.{ .owner_type = owner_type, .method_name = name_sym })) {
                         try out.method_map.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
+                    }
+                    if (trait_name != .empty and std.mem.eql(u8, ws.interner.get(trait_name), "From") and
+                        std.mem.eql(u8, ws.interner.get(name_sym), "from"))
+                    {
+                        try out.from_methods.append(gpa, item_id);
                     }
                 } else {
                     _ = try bindScope(gpa, out, scope, name_sym, item_id);
@@ -737,17 +813,40 @@ fn addEnumGlob(gpa: Allocator, out: *ResolveResult, scope: ScopeId, enum_item: I
     return true;
 }
 
+pub const UseAliases = std.ArrayListUnmanaged(struct { name: SymId, item: ItemId });
+
+const UseDestination = union(enum) {
+    module: struct { out: *ResolveResult, item: ItemId },
+    block: struct { aliases: *UseAliases, enum_globs: *std.ArrayListUnmanaged(ItemId) },
+};
+
+pub fn collectBlockUse(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    out: *const ResolveResult,
+    file_id: FileId,
+    scope: ScopeId,
+    start: u32,
+    end: u32,
+    aliases: *UseAliases,
+    enum_globs: *std.ArrayListUnmanaged(ItemId),
+) Allocator.Error!void {
+    _ = try resolveUseTree(gpa, ws, out, file_id, scope, null, true, start, end, .{
+        .block = .{ .aliases = aliases, .enum_globs = enum_globs },
+    });
+}
+
 fn resolveUseTree(
     gpa: Allocator,
     ws: *workspace.Workspace,
-    out: *ResolveResult,
+    out: *const ResolveResult,
     file_id: FileId,
     dest_scope: ScopeId,
     base_scope: ?ScopeId,
     is_root: bool,
     start_tok: u32,
     end_tok: u32,
-    item_id: ItemId,
+    dest: UseDestination,
 ) Allocator.Error!UseResolveStatus {
     const lexed = &ws.files.items(.lexed)[file_id];
     const src = ws.files.items(.src)[file_id];
@@ -851,8 +950,19 @@ fn resolveUseTree(
 
     if (tok_tags[t] == .star) {
         status.has_glob = true;
+        const module = switch (dest) {
+            .module => |m| m,
+            .block => |block| {
+                if (cur_enum_item) |eitem| {
+                    try block.enum_globs.append(gpa, eitem);
+                } else if (cur_scope) |source| {
+                    try block.enum_globs.appendSlice(gpa, out.enumGlobsInScope(source));
+                }
+                return status;
+            },
+        };
         if (cur_enum_item) |eitem| {
-            if (try addEnumGlob(gpa, out, dest_scope, eitem)) status.added_any = true;
+            if (try addEnumGlob(gpa, module.out, dest_scope, eitem)) status.added_any = true;
             return status;
         }
         const source = cur_scope orelse {
@@ -862,14 +972,14 @@ fn resolveUseTree(
         var idx = out.scope_tail.get(source);
         while (idx) |i| {
             const entry = out.scope_entries.get(i);
-            if (try bindScope(gpa, out, dest_scope, entry.name, entry.item)) status.added_any = true;
+            if (try bindScope(gpa, module.out, dest_scope, entry.name, entry.item)) status.added_any = true;
             idx = entry.previous;
         }
         // Also propagate enum globs from `source` into `dest_scope` (e.g. `use super::*;` in nested tests).
         const src_eglobs_len = out.enumGlobsInScope(source).len;
         for (0..src_eglobs_len) |ei| {
             const eitem = out.enumGlobsInScope(source)[ei];
-            if (try addEnumGlob(gpa, out, dest_scope, eitem)) status.added_any = true;
+            if (try addEnumGlob(gpa, module.out, dest_scope, eitem)) status.added_any = true;
         }
         return status;
     }
@@ -885,7 +995,7 @@ fn resolveUseTree(
                     depth -= 1;
                     if (depth == 0) {
                         if (k > elem_start) {
-                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, item_id);
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, dest);
                             if (!sub.all_resolved) status.all_resolved = false;
                             if (sub.added_any) status.added_any = true;
                             if (sub.has_glob) status.has_glob = true;
@@ -896,7 +1006,7 @@ fn resolveUseTree(
                 .comma => {
                     if (depth == 1) {
                         if (k > elem_start) {
-                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, item_id);
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, dest);
                             if (!sub.all_resolved) status.all_resolved = false;
                             if (sub.added_any) status.added_any = true;
                             if (sub.has_glob) status.has_glob = true;
@@ -931,18 +1041,17 @@ fn resolveUseTree(
             try ws.interner.intern(gpa, tokText(src, lexed, aid))
         else
             orig_sym;
-        const target = (if (cur_scope) |cs| out.lookupInScope(cs, orig_sym) else null) orelse
-            out.lookupInScope(0, orig_sym) orelse
-            blk: {
-                status.all_resolved = false;
-                break :blk item_id;
-            };
-        if (target != item_id) {
-            if (try bindScope(gpa, out, dest_scope, bind_sym, target)) status.added_any = true;
-            out.items.items(.name)[item_id] = bind_sym;
-        } else if (cur_scope == null) {
-            _ = try bindScope(gpa, out, dest_scope, bind_sym, item_id);
-            out.items.items(.name)[item_id] = bind_sym;
+        const target = out.lookupInScope(cur_scope orelse dest_scope, orig_sym) orelse
+            (if (cur_scope == null) out.lookupInScope(0, orig_sym) else null) orelse {
+            status.all_resolved = false;
+            return status;
+        };
+        switch (dest) {
+            .module => |module| {
+                status.added_any = try bindScope(gpa, module.out, dest_scope, bind_sym, target);
+                module.out.items.items(.name)[module.item] = bind_sym;
+            },
+            .block => |block| try block.aliases.append(gpa, .{ .name = bind_sym, .item = target }),
         }
     }
     return status;
@@ -960,7 +1069,7 @@ fn resolveUseNode(
     const ast = &ws.files.items(.ast)[file_id];
     const start_tok = ast.nodes.items(.lhs)[node];
     const end_tok = ast.nodes.items(.rhs)[node];
-    return resolveUseTree(gpa, ws, out, file_id, scope, null, true, start_tok, end_tok, item_id);
+    return resolveUseTree(gpa, ws, out, file_id, scope, null, true, start_tok, end_tok, .{ .module = .{ .out = out, .item = item_id } });
 }
 
 fn extractTypeHeadSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, ty_node: NodeIndex) Allocator.Error!SymId {

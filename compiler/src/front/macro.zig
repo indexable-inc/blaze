@@ -248,6 +248,8 @@ pub const ExpandError = error{
 pub const ExpandOptions = struct {
     env_vars: []const EnvVar = &.{},
     virtual_files: []const VirtualFile = &.{},
+    io: ?std.Io = null,
+    base_dir: ?[]const u8 = null,
     max_depth: u32 = 64,
 };
 
@@ -535,6 +537,24 @@ pub const MacroEngine = struct {
                     return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
                 }
             }
+            if (readIncludedFile(a, opts, path)) |content| {
+                const quoted = try quoteAsRustString(a, content);
+                return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+            }
+            return error.MissingVirtualFile;
+        }
+        if (std.mem.eql(u8, name, "include_bytes")) {
+            const path = extractFirstStringArg(args);
+            for (opts.virtual_files) |vf| {
+                if (std.mem.eql(u8, vf.path, path)) {
+                    const quoted = try quoteAsRustByteString(a, vf.content);
+                    return try a.dupe(MToken, &.{.{ .tag = .byte_str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+                }
+            }
+            if (readIncludedFile(a, opts, path)) |content| {
+                const quoted = try quoteAsRustByteString(a, content);
+                return try a.dupe(MToken, &.{.{ .tag = .byte_str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+            }
             return error.MissingVirtualFile;
         }
 
@@ -639,16 +659,127 @@ pub const MacroEngine = struct {
         return try out.toOwnedSlice(a);
     }
 
-    fn isExpandable(self: *const MacroEngine, name: []const u8) bool {
-        if (std.mem.eql(u8, name, "stringify") or
+    fn isSourceMacro(self: *const MacroEngine, name: []const u8) bool {
+        return std.mem.eql(u8, name, "stringify") or
             std.mem.eql(u8, name, "concat") or
-            std.mem.eql(u8, name, "cfg") or
-            std.mem.eql(u8, name, "option_env") or
-            std.mem.eql(u8, name, "include_str"))
+            std.mem.eql(u8, name, "include_str") or
+            std.mem.eql(u8, name, "include_bytes") or
+            self.findDefIndex(name) != null;
+    }
+
+    fn isExpandable(self: *const MacroEngine, name: []const u8) bool {
+        return std.mem.eql(u8, name, "cfg") or std.mem.eql(u8, name, "option_env") or self.isSourceMacro(name);
+    }
+
+    /// Expand user macros and literal-producing builtins before parsing.
+    pub fn expandSource(
+        gpa: Allocator,
+        src: []const u8,
+        cfg_env: *const CfgEnv,
+        opts: ExpandOptions,
+    ) Allocator.Error!?[]u8 {
+        if (std.mem.indexOf(u8, src, "macro_rules!") == null and
+            std.mem.indexOf(u8, src, "concat!") == null and
+            std.mem.indexOf(u8, src, "stringify!") == null and
+            std.mem.indexOf(u8, src, "include_str!") == null and
+            std.mem.indexOf(u8, src, "include_bytes!") == null)
         {
-            return true;
+            return null;
         }
-        return self.findDefIndex(name) != null;
+
+        var engine = MacroEngine.init(gpa);
+        defer engine.deinit();
+        const a = engine.alloc();
+        const toks = try lexToMTokens(a, src, 0);
+        var out: std.ArrayListUnmanaged(MToken) = .empty;
+        var changed = false;
+
+        var i: usize = 0;
+        while (i < toks.len) {
+            // Handle `#[cfg(...)]` attributes before `mod`/items/macro invocations.
+            if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
+                std.mem.eql(u8, toks[i + 2].text, "cfg") and toks[i + 3].tag == .l_paren)
+            {
+                const attr_close = findMatchingDelim(toks, i + 1);
+                const pred_close = findMatchingDelim(toks, i + 3);
+                const pred_src = try renderTokens(a, toks[i + 4 .. pred_close]);
+                const active = try evalCfg(a, cfg_env, pred_src);
+                const after_attr = attr_close + 1;
+
+                // If `#[cfg(test)]` is disabled, copy the entire gated item verbatim so the
+                // parser records it in `cfg_test_nodes` without expanding macros inside it.
+                if (!active and std.mem.eql(u8, std.mem.trim(u8, pred_src, " \t\r\n"), "test")) {
+                    const item_end = skipFollowingItem(toks, after_attr);
+                    try out.appendSlice(a, toks[i..item_end]);
+                    i = item_end;
+                    continue;
+                }
+
+                // If a disabled `#[cfg(...)]` gates a user macro invocation or `macro_rules!`,
+                // drop both attribute and invocation so disabled branches don't collide.
+                if (!active and after_attr + 2 < toks.len and
+                    ((toks[after_attr].tag == .kw_macro_rules and toks[after_attr + 1].tag == .bang) or
+                    (toks[after_attr].tag.isIdentLike() and toks[after_attr + 1].tag == .bang and
+                        isOpenDelim(toks[after_attr + 2].tag) and
+                        engine.isSourceMacro(toks[after_attr].text))))
+                {
+                    var skip_end = if (toks[after_attr].tag == .kw_macro_rules and after_attr + 3 < toks.len and isOpenDelim(toks[after_attr + 3].tag))
+                        findMatchingDelim(toks, after_attr + 3) + 1
+                    else
+                        findMatchingDelim(toks, after_attr + 2) + 1;
+                    if (skip_end < toks.len and toks[skip_end].tag == .semi) skip_end += 1;
+                    changed = true;
+                    i = skip_end;
+                    continue;
+                }
+            }
+
+            // Register `macro_rules! name { ... }` and preserve it verbatim (without expanding its body).
+            if (toks[i].tag == .kw_macro_rules and i + 3 < toks.len and
+                toks[i + 1].tag == .bang and toks[i + 2].tag.isIdentLike() and
+                isOpenDelim(toks[i + 3].tag))
+            {
+                const name = toks[i + 2].text;
+                const body_open = i + 3;
+                const body_close = findMatchingDelim(toks, body_open);
+                if (body_close > body_open) {
+                    try engine.registerMacroBody(name, toks[body_open + 1 .. body_close]);
+                    try out.appendSlice(a, toks[i .. body_close + 1]);
+                    i = body_close + 1;
+                    continue;
+                }
+            }
+
+            if (toks[i].tag.isIdentLike() and i + 2 < toks.len and
+                toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag))
+            {
+                const name = toks[i].text;
+                if (engine.isSourceMacro(name)) {
+                    const open_tag = toks[i + 2].tag;
+                    const close = findMatchingDelim(toks, i + 2);
+                    const inner = toks[i + 3 .. close];
+                    if (engine.expandCallTokens(name, inner, cfg_env, opts, 0)) |repl| {
+                        const filtered = try engine.filterCfgItems(repl, cfg_env);
+                        try out.appendSlice(a, filtered);
+                        changed = true;
+                        i = close + 1;
+                        // Consume trailing `;` after an item-producing macro call `foo!(...);`.
+                        if (i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
+                            filtered.len > 0 and (filtered[filtered.len - 1].tag == .r_brace or filtered[filtered.len - 1].tag == .semi))
+                        {
+                            i += 1;
+                        }
+                        continue;
+                    } else |_| {}
+                }
+            }
+
+            try out.append(a, toks[i]);
+            i += 1;
+        }
+
+        if (!changed) return null;
+        return try renderTokens(gpa, out.items);
     }
 
     fn nextHygiene(self: *MacroEngine) HygieneId {
@@ -920,10 +1051,14 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
         return end;
     }
     if (std.mem.eql(u8, frag, "meta") or std.mem.eql(u8, frag, "expr") or std.mem.eql(u8, frag, "ty") or std.mem.eql(u8, frag, "pat") or std.mem.eql(u8, frag, "path") or std.mem.eql(u8, frag, "stmt")) {
+        const is_ty_like = std.mem.eql(u8, frag, "ty") or std.mem.eql(u8, frag, "path");
+        var angle_depth: u32 = 0;
         var i = start;
         while (i < input.len) {
-            if (follow) |f| {
-                if (i > start and tokEql(input[i], f)) return i;
+            if (angle_depth == 0) {
+                if (follow) |f| {
+                    if (i > start and tokEql(input[i], f)) return i;
+                }
             }
             if (isOpenDelim(input[i].tag)) {
                 i = findMatchingDelim(input, i) + 1;
@@ -931,6 +1066,24 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
                 continue;
             }
             if (isCloseDelim(input[i].tag)) break;
+            if (is_ty_like or (i > start and input[i - 1].tag == .colon_colon)) {
+                if (input[i].tag == .lt) {
+                    angle_depth += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            if (angle_depth > 0) {
+                if (input[i].tag == .lt) {
+                    angle_depth += 1;
+                } else if (input[i].tag == .gt) {
+                    angle_depth -= 1;
+                } else if (input[i].tag == .shr) {
+                    angle_depth = if (angle_depth >= 2) angle_depth - 2 else 0;
+                }
+                i += 1;
+                continue;
+            }
             if (follow == null and (input[i].tag == .comma or input[i].tag == .semi or input[i].tag == .fat_arrow)) {
                 if (i > start) return i;
             }
@@ -1143,6 +1296,50 @@ fn quoteAsRustString(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
     }
     try out.append(a, '"');
     return try out.toOwnedSlice(a);
+}
+
+fn quoteAsRustByteString(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.appendSlice(a, "b\"");
+    const hex = "0123456789abcdef";
+    for (raw) |c| {
+        if (c == '"') {
+            try out.appendSlice(a, "\\\"");
+        } else if (c == '\\') {
+            try out.appendSlice(a, "\\\\");
+        } else if (c == '\n') {
+            try out.appendSlice(a, "\\n");
+        } else if (c == '\r') {
+            try out.appendSlice(a, "\\r");
+        } else if (c == '\t') {
+            try out.appendSlice(a, "\\t");
+        } else if (c >= 0x20 and c <= 0x7e) {
+            try out.append(a, c);
+        } else {
+            try out.appendSlice(a, "\\x");
+            try out.append(a, hex[c >> 4]);
+            try out.append(a, hex[c & 0xf]);
+        }
+    }
+    try out.append(a, '"');
+    return try out.toOwnedSlice(a);
+}
+
+fn readIncludedFile(a: Allocator, opts: ExpandOptions, rel_path: []const u8) ?[]u8 {
+    const io = opts.io orelse return null;
+    const base_dir = opts.base_dir orelse ".";
+    const full = if (std.fs.path.isAbsolute(rel_path))
+        a.dupe(u8, rel_path) catch return null
+    else
+        std.fs.path.join(a, &.{ base_dir, rel_path }) catch return null;
+    if (std.fs.path.isAbsolute(full)) {
+        const dir_name = std.fs.path.dirname(full) orelse "/";
+        const base = std.fs.path.basename(full);
+        var dir = std.Io.Dir.openDirAbsolute(io, dir_name, .{}) catch return null;
+        defer dir.close(io);
+        return dir.readFileAlloc(io, base, a, .limited(8 * 1024 * 1024)) catch null;
+    }
+    return std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(8 * 1024 * 1024)) catch null;
 }
 
 fn extractFirstStringArg(args: []const MToken) []const u8 {

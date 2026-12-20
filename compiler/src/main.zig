@@ -1,10 +1,10 @@
 //! `blaze` — Sub-20ms Cold Rust-to-Apple-Silicon Native Compiler CLI.
 //!
 //! Zero C bootstrap, zero LLVM, zero external linker:
-//! - `blaze test <path> [--filter <pat>] [--stats]`
-//! - `blaze check <path> [--stats]`
-//! - `blaze run <file.rs> [--stats]`
-//! - `blaze build <file.rs> -o <out> [--sfi] [--stats]`
+//! - `blaze test [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--filter <pat>] [--stats]`
+//! - `blaze check [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--stats]`
+//! - `blaze run [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--stats] [-- <args>...]`
+//! - `blaze build [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] -o <out> [--sfi] [--stats]`
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -25,7 +25,22 @@ pub const aarch64 = @import("codegen/aarch64.zig");
 pub const jit = @import("codegen/jit.zig");
 pub const macho = @import("codegen/macho.zig");
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(init: std.process.Init) u8 {
+    return dispatch(init) catch |err| {
+        if (err != error.Diagnosed) {
+            const message = switch (err) {
+                error.FileNotFound => "source file or manifest not found",
+                error.AccessDenied => "permission denied while accessing project files",
+                error.OutOfMemory => "out of memory",
+                else => @errorName(err),
+            };
+            std.debug.print("blaze: error: {s}\n", .{message});
+        }
+        return 1;
+    };
+}
+
+fn dispatch(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -35,9 +50,7 @@ pub fn main(init: std.process.Init) !u8 {
     const stdout = &stdout_fw.interface;
 
     if (args.len < 2) {
-        try printUsage(stdout);
-        try stdout.flush();
-        return 1;
+        return diagnose("missing command, see blaze --help", .{});
     }
 
     const cmd = args[1];
@@ -58,10 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
         try stdout.flush();
         return 0;
     } else {
-        std.debug.print("blaze: unknown command '{s}'\n", .{cmd});
-        try printUsage(stdout);
-        try stdout.flush();
-        return 2;
+        return diagnose("unknown command '{s}', see blaze --help", .{cmd});
     }
 }
 
@@ -70,26 +80,152 @@ fn printUsage(w: anytype) !void {
         \\blaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
         \\
         \\Usage:
-        \\  blaze check <path> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze test <path> [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze run <file.rs> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze build <file.rs> -o <out> [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze check [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze test [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze run [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats] [-- <args>...]
+        \\  blaze build [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] -o <out> [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
         \\
     , .{});
 }
+
+fn diagnose(comptime fmt: []const u8, values: anytype) error{Diagnosed} {
+    std.debug.print("blaze: error: " ++ fmt ++ "\n", values);
+    return error.Diagnosed;
+}
+
+fn exists(io: Io, path: []const u8) !bool {
+    Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn readManifest(tmp: Allocator, io: Io, dir: []const u8) !manifest.Manifest {
+    const path = try std.fs.path.join(tmp, &.{ dir, "Cargo.toml" });
+    const src = Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024)) catch |err|
+        return diagnose("cannot read '{s}' ({s})", .{ path, @errorName(err) });
+    return manifest.parse(tmp, src);
+}
+
+const Target = struct {
+    positional: ?[]const u8 = null,
+    pkg: ?[]const u8 = null,
+    bin: ?[]const u8 = null,
+
+    fn option(self: *Target, args: []const []const u8, i: *usize) !bool {
+        const arg = args[i.*];
+        const slot = if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--package"))
+            &self.pkg
+        else if (std.mem.eql(u8, arg, "--bin"))
+            &self.bin
+        else
+            return false;
+        if (slot.* != null) return diagnose("duplicate option '{s}'", .{arg});
+        i.* += 1;
+        if (i.* == args.len or std.mem.startsWith(u8, args[i.*], "-"))
+            return diagnose("expected a name after '{s}'", .{arg});
+        slot.* = args[i.*];
+        return true;
+    }
+
+    const Package = struct {
+        dir: []const u8,
+        data: manifest.Manifest,
+
+        fn defaultPath(self: Package, tmp: Allocator, io: Io) ![]const u8 {
+            return switch (self.data.bins.items.len) {
+                0 => self.dir,
+                1 => try self.binary(tmp, io, self.data.bins.items[0]),
+                else => return diagnose("multiple binaries in '{s}', select one with --bin <name>", .{self.dir}),
+            };
+        }
+
+        fn binary(self: Package, tmp: Allocator, io: Io, entry: manifest.TargetEntry) ![]const u8 {
+            if (entry.path) |rel| return std.fs.path.join(tmp, &.{ self.dir, rel });
+            if (std.mem.eql(u8, entry.name, self.data.package.name)) {
+                const main_path = try std.fs.path.join(tmp, &.{ self.dir, "src/main.rs" });
+                if (try exists(io, main_path)) return main_path;
+            }
+            const flat = try std.fmt.allocPrint(tmp, "{s}/src/bin/{s}.rs", .{ self.dir, entry.name });
+            if (try exists(io, flat)) return flat;
+            return std.fs.path.join(tmp, &.{ self.dir, "src/bin", entry.name, "main.rs" });
+        }
+    };
+
+    fn selectPath(self: Target, tmp: Allocator, io: Io, executable: bool) ![]const u8 {
+        var base: []const u8 = ".";
+        var name: ?[]const u8 = null;
+        if (self.positional) |arg| {
+            if (try exists(io, arg)) {
+                if (self.pkg == null and self.bin == null) return arg;
+                base = arg;
+            } else {
+                name = arg;
+            }
+        }
+        const cargo = try std.fs.path.join(tmp, &.{ base, "Cargo.toml" });
+        if (!try exists(io, cargo)) {
+            if (name) |arg| return diagnose("path '{s}' does not exist and no Cargo.toml was found", .{arg});
+            return diagnose("no '{s}' found, specify a source path", .{cargo});
+        }
+        if (name == null and self.pkg == null and self.bin == null and !executable) return base;
+
+        const root = try readManifest(tmp, io, base);
+        const packages = try tmp.alloc(Package, root.workspace_members.items.len + 1);
+        packages[0] = .{ .dir = base, .data = root };
+        if (name == null and self.pkg == null and self.bin == null) {
+            return packages[0].defaultPath(tmp, io);
+        }
+        for (root.workspace_members.items, 1..) |member, index| {
+            const dir = try std.fs.path.join(tmp, &.{ base, member });
+            packages[index] = .{ .dir = dir, .data = try readManifest(tmp, io, dir) };
+        }
+
+        var selected: ?Package = null;
+        var binary_path: ?[]const u8 = null;
+        var available: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (packages) |pkg| {
+            const pkg_name = pkg.data.package.name;
+            if (pkg_name.len != 0 and available.items.len < 12) try available.append(tmp, pkg_name);
+            const matches = self.pkg == null or std.mem.eql(u8, self.pkg.?, pkg_name);
+            const named_pkg = name != null and std.mem.eql(u8, name.?, pkg_name);
+            if (matches and (name == null or named_pkg)) selected = pkg;
+            for (pkg.data.bins.items) |entry| {
+                if (available.items.len < 12) try available.append(tmp, entry.name);
+                if (!matches or (self.bin != null and name != null and !named_pkg)) continue;
+                const wanted = self.bin orelse name orelse continue;
+                if (!std.mem.eql(u8, entry.name, wanted)) continue;
+                if (binary_path != null) return diagnose("multiple binaries named '{s}', select one with -p", .{wanted});
+                binary_path = try pkg.binary(tmp, io, entry);
+            }
+        }
+        if (binary_path) |path| return path;
+        if (self.bin == null) {
+            if (selected) |pkg| {
+                if (executable) return pkg.defaultPath(tmp, io);
+                return pkg.dir;
+            }
+        }
+        const targets = if (available.items.len == 0) "(none)" else try std.mem.join(tmp, ", ", available.items);
+        return diagnose("unknown target '{s}' (available: {s})\nhint: to pass arguments to the binary, use: blaze run -- <args>", .{
+            self.bin orelse name orelse self.pkg.?, targets,
+        });
+    }
+};
 
 fn tryJobs(args: []const []const u8, i: *usize, jobs: *u32) !bool {
     const arg = args[i.*];
     const value = if (std.mem.startsWith(u8, arg, "--jobs=")) arg[7..] else if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--jobs")) blk: {
         i.* += 1;
         if (i.* == args.len) {
-            std.debug.print("blaze: missing --jobs value\n", .{});
+            std.debug.print("blaze: error: missing --jobs value\n", .{});
             return error.InvalidJobs;
         }
         break :blk args[i.*];
     } else return false;
     jobs.* = std.fmt.parseInt(u32, value, 10) catch {
-        std.debug.print("blaze: invalid --jobs '{s}'\n", .{value});
+        std.debug.print("blaze: error: invalid --jobs '{s}'\n", .{value});
         return error.InvalidJobs;
     };
     return true;
@@ -110,7 +246,9 @@ inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
 }
 
 fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
-    var target_path: ?[]const u8 = null;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var target: Target = .{};
     var jobs: u32 = 0;
     var show_stats = false;
     var include_tests = false;
@@ -120,7 +258,8 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (tryJobs(args, &i, &jobs) catch return 2) continue;
+        if (try target.option(args, &i)) continue;
+        if (tryJobs(args, &i, &jobs) catch return 1) continue;
 
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
@@ -129,24 +268,23 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
         } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
             i += 1;
             const dep = parseDepSpec(args[i]) orelse {
-                std.debug.print("blaze check: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
-                return 2;
+                std.debug.print("blaze: error: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
+                return 1;
             };
             try deps.append(gpa, dep);
         } else if (std.mem.startsWith(u8, arg, "--dep=")) {
             const dep = parseDepSpec(arg["--dep=".len..]) orelse {
-                std.debug.print("blaze check: invalid '{s}' (expected --dep=name=path)\n", .{arg});
-                return 2;
+                std.debug.print("blaze: error: invalid '{s}' (expected --dep=name=path)\n", .{arg});
+                return 1;
             };
             try deps.append(gpa, dep);
-        } else if (target_path == null) {
-            target_path = arg;
+        } else if (target.positional != null or std.mem.startsWith(u8, arg, "-")) {
+            return diagnose("unexpected argument '{s}'", .{arg});
+        } else {
+            target.positional = arg;
         }
     }
-    const path = target_path orelse {
-        std.debug.print("blaze check: missing <path>\n", .{});
-        return 2;
-    };
+    const path = try target.selectPath(scratch.allocator(), io, false);
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
@@ -181,19 +319,26 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
                 total_errors,
             },
         );
-    } else {
+    } else if (total_errors == 0) {
         try stdout.print(
             "ok ({d} files, {d} items, {d} fns, {d} errors)\n",
             .{ ws.files.len, res.items.len, ws.totalFns(), total_errors },
         );
     }
 
-    return if (total_errors == 0) 0 else 1;
+    if (total_errors != 0) {
+        std.debug.print("blaze: error: check failed for '{s}' with {d} errors\n", .{ path, total_errors });
+        return 1;
+    }
+    return 0;
 }
 
 fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
     var filter: ?[]const u8 = null;
-    var target_path: ?[]const u8 = null;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var guest: []const []const u8 = &.{};
+    var target: Target = .{};
     var jobs: u32 = 0;
     var show_stats = false;
     var include_tests = test_mode;
@@ -203,7 +348,12 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (tryJobs(args, &i, &jobs) catch return 2) continue;
+        if (!test_mode and std.mem.eql(u8, arg, "--")) {
+            guest = args[i + 1 ..];
+            break;
+        }
+        if (try target.option(args, &i)) continue;
+        if (tryJobs(args, &i, &jobs) catch return 1) continue;
 
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
@@ -212,14 +362,14 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
         } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
             i += 1;
             const dep = parseDepSpec(args[i]) orelse {
-                std.debug.print("blaze: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
-                return 2;
+                std.debug.print("blaze: error: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
+                return 1;
             };
             try deps.append(gpa, dep);
         } else if (std.mem.startsWith(u8, arg, "--dep=")) {
             const dep = parseDepSpec(arg["--dep=".len..]) orelse {
-                std.debug.print("blaze: invalid '{s}' (expected --dep=name=path)\n", .{arg});
-                return 2;
+                std.debug.print("blaze: error: invalid '{s}' (expected --dep=name=path)\n", .{arg});
+                return 1;
             };
             try deps.append(gpa, dep);
         } else if (test_mode and std.mem.eql(u8, arg, "--filter") and i + 1 < args.len) {
@@ -228,21 +378,18 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
         } else if (test_mode and std.mem.startsWith(u8, arg, "--filter=")) {
             filter = arg[9..];
         } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("blaze: unexpected or incomplete option '{s}'\n", .{arg});
-            return 2;
-        } else if (target_path != null and test_mode and filter == null) {
+            std.debug.print("blaze: error: unexpected or incomplete option '{s}'\n", .{arg});
+            return 1;
+        } else if (target.positional != null and test_mode and filter == null) {
             filter = arg;
-        } else if (target_path != null) {
-            std.debug.print("blaze: unexpected argument '{s}'\n", .{arg});
-            return 2;
+        } else if (target.positional != null) {
+            std.debug.print("blaze: error: unexpected argument '{s}'\n", .{arg});
+            return 1;
         } else {
-            target_path = arg;
+            target.positional = arg;
         }
     }
-    const path = target_path orelse {
-        std.debug.print("blaze: missing <path>\n", .{});
-        return 2;
-    };
+    const path = try target.selectPath(scratch.allocator(), io, !test_mode);
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
@@ -280,6 +427,7 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
         .test_mode = test_mode,
         .test_filter = filter,
         .test_panic_addr = if (test_mode) @intFromPtr(&jit.blazeTestPanicUnwind) else 0,
+        .print_error = true,
     });
     defer lowered.deinit(gpa);
     const t3 = Io.Clock.Timestamp.now(io, .boot);
@@ -327,15 +475,24 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
         }
         return testReport(stdout, show_stats, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
     }
+    // Mirror the Darwin entry point's argc/argv globals for std::env::args.
+    const tmp = scratch.allocator();
+    const argv = try tmp.alloc(?[*:0]const u8, guest.len + 2);
+    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
+    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
+    argv[guest.len + 1] = null;
+    std.mem.writeInt(u64, arena.globals[0..8], guest.len + 1, .little);
+    std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
+
     const main_id = lowered.main_fn orelse {
-        std.debug.print("blaze run: no `fn main` found in {s}\n", .{path});
+        std.debug.print("blaze: error: no `fn main` found in {s}\n", .{path});
         return 1;
     };
 
     const main_abi = lowered.fn_abis.items[main_id];
     const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
     if (main_abi.ssa_param_count != expected_params) {
-        std.debug.print("blaze run: `fn main` must take 0 parameters\n", .{});
+        std.debug.print("blaze: error: `fn main` must take 0 parameters\n", .{});
         return 1;
     }
     const result: u64 = if (main_abi.has_sret) blk: {
@@ -384,7 +541,9 @@ fn testReport(stdout: anytype, show_stats: bool, passed: usize, failed: usize, i
 }
 
 fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
-    var target_path: ?[]const u8 = null;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var target: Target = .{};
     var out_path_opt: ?[]const u8 = null;
     var sfi_mode = false;
     var sfi_bti = false;
@@ -397,7 +556,8 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (tryJobs(args, &i, &jobs) catch return 2) continue;
+        if (try target.option(args, &i)) continue;
+        if (tryJobs(args, &i, &jobs) catch return 1) continue;
 
         if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
             sfi_mode = true;
@@ -412,31 +572,30 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
         } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
             i += 1;
             const dep = parseDepSpec(args[i]) orelse {
-                std.debug.print("blaze build: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
-                return 2;
+                std.debug.print("blaze: error: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
+                return 1;
             };
             try deps.append(gpa, dep);
         } else if (std.mem.startsWith(u8, arg, "--dep=")) {
             const dep = parseDepSpec(arg["--dep=".len..]) orelse {
-                std.debug.print("blaze build: invalid '{s}' (expected --dep=name=path)\n", .{arg});
-                return 2;
+                std.debug.print("blaze: error: invalid '{s}' (expected --dep=name=path)\n", .{arg});
+                return 1;
             };
             try deps.append(gpa, dep);
         } else if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
             i += 1;
             out_path_opt = args[i];
-        } else if (target_path == null) {
-            target_path = arg;
+        } else if (target.positional != null or std.mem.startsWith(u8, arg, "-")) {
+            return diagnose("unexpected argument '{s}'", .{arg});
+        } else {
+            target.positional = arg;
         }
     }
 
-    const path = target_path orelse {
-        std.debug.print("blaze build: missing <file.rs>\n", .{});
-        return 2;
-    };
+    const path = try target.selectPath(scratch.allocator(), io, true);
     const out_raw = out_path_opt orelse {
-        std.debug.print("blaze build: missing -o <out>\n", .{});
-        return 2;
+        std.debug.print("blaze: error: missing -o <out>\n", .{});
+        return 1;
     };
 
     const abs_out = if (std.fs.path.isAbsolute(out_raw))
@@ -466,6 +625,7 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = if (sfi_mode) .sfi else .native,
         .emit_macho_entry = !sfi_mode,
+        .print_error = true,
     });
     defer lowered.deinit(gpa);
     const t3 = Io.Clock.Timestamp.now(io, .boot);
@@ -492,7 +652,7 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
         try f.writeStreamingAll(io, compiled.asBytes());
     } else {
         const entry_id = lowered.entry_fn orelse {
-            std.debug.print("blaze build: no `fn main` found in {s}\n", .{path});
+            std.debug.print("blaze: error: no `fn main` found in {s}\n", .{path});
             return 1;
         };
         const ident = std.fs.path.basename(abs_out);
