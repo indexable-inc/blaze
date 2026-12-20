@@ -418,7 +418,7 @@ pub const ExternPatch = struct {
 };
 
 pub const CompiledModule = struct {
-    /// Machine code words followed by 4-byte-aligned embedded rodata words.
+    /// Machine code words followed by aligned embedded rodata words.
     words: std.ArrayListUnmanaged(u32) = .empty,
     /// Word count strictly belonging to executable code (rodata starts at `code_words * 4`).
     code_words: u32 = 0,
@@ -610,6 +610,10 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
         }
     }
 
+    // The loader page-aligns the first instruction. Preserve the alignment
+    // requested by the most strictly aligned constant after the last function.
+    const data_word = std.mem.alignForward(usize, out.words.items.len, @max(1, module.rodata_alignment / 4));
+    while (out.words.items.len < data_word) try out.words.append(allocator, 0xd503201f); // NOP
     out.code_words = @intCast(out.words.items.len);
 
     // Patch all direct inter-function `BL` instructions.
@@ -626,7 +630,7 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
         try patchAddress(out.words.items, fp.word_idx, fp.rd, out.fn_byte_offsets.items[fp.target_fn]);
     }
 
-    // Append rodata right after code (4-byte aligned).
+    // All relocations use the padded code length.
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
     if (module.rodata.items.len > 0) {
         const pad_words = (module.rodata.items.len + 3) / 4;

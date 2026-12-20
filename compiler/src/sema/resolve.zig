@@ -132,9 +132,13 @@ pub const ResolveResult = struct {
     scope_map: std.AutoHashMapUnmanaged(u64, ItemId) = .empty,
     /// `(owner_type, method_name)` -> `ItemId` for builtin receivers
     method_map: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
+    alias_owners: std.AutoHashMapUnmanaged(ItemId, ItemId) = .empty,
+    /// Methods whose impl header names an alias of the indexed owner.
+    alias_methods: std.AutoHashMapUnmanaged(ItemId, void) = .empty,
+    /// Same-name candidates within the inherent or trait table, respectively.
+    next_method: std.AutoHashMapUnmanaged(ItemId, ItemId) = .empty,
     inherent_methods: std.AutoHashMapUnmanaged(struct { owner: ItemId, name: SymId }, ItemId) = .empty,
     item_trait_methods: std.AutoHashMapUnmanaged(struct { owner: ItemId, name: SymId }, ItemId) = .empty,
-    item_impl_methods: std.AutoHashMapUnmanaged(struct { owner: ItemId, trait_name: SymId, method: SymId }, ItemId) = .empty,
     /// Trait-qualified dispatch must ignore inherent methods and unrelated traits.
     impl_methods: std.AutoHashMapUnmanaged(struct { owner: SymId, trait_name: SymId, method: SymId }, ItemId) = .empty,
     /// All `impl From<T> for U { fn from(...) }` method items (since a type can implement `From` for multiple `T`s).
@@ -145,6 +149,7 @@ pub const ResolveResult = struct {
     assoc_types: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
     /// `(owner_type, assoc_const_name)` -> `ItemId` (`impl T { const FOO: u64 = ...; }`)
     assoc_consts: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
+    item_consts: std.AutoHashMapUnmanaged(struct { owner: ItemId, name: SymId }, ItemId) = .empty,
     /// `scope` -> list of enum `ItemId`s imported via `use EnumName::*;`
     scope_enum_globs: std.AutoHashMapUnmanaged(ScopeId, std.ArrayListUnmanaged(ItemId)) = .empty,
     /// All `impl Trait for Type` blocks (including blanket `impl<'a, M: Trait> Trait for &'a M`).
@@ -199,9 +204,11 @@ pub const ResolveResult = struct {
         self.block_types.deinit(gpa);
         self.scope_map.deinit(gpa);
         self.method_map.deinit(gpa);
+        self.alias_owners.deinit(gpa);
+        self.alias_methods.deinit(gpa);
+        self.next_method.deinit(gpa);
         self.inherent_methods.deinit(gpa);
         self.item_trait_methods.deinit(gpa);
-        self.item_impl_methods.deinit(gpa);
         self.from_methods.deinit(gpa);
         for (self.test_items.items) |entry| gpa.free(entry.qualified_name);
         self.test_items.deinit(gpa);
@@ -232,6 +239,7 @@ pub const ResolveResult = struct {
         self.impl_methods.deinit(gpa);
         self.assoc_types.deinit(gpa);
         self.assoc_consts.deinit(gpa);
+        self.item_consts.deinit(gpa);
         var eglobs = self.scope_enum_globs.valueIterator();
         while (eglobs.next()) |list| list.deinit(gpa);
         self.scope_enum_globs.deinit(gpa);
@@ -266,8 +274,12 @@ pub const ResolveResult = struct {
         return self.scope_map.get(packScopeKey(scope, name));
     }
 
+    pub fn nominalOwner(self: *const ResolveResult, item: ItemId) ItemId {
+        return self.alias_owners.get(item) orelse item;
+    }
+
     pub fn hasItemTraitImpl(self: *const ResolveResult, owner: ItemId, trait_name: SymId) bool {
-        var next = self.first_impl.get(owner);
+        var next = self.first_impl.get(self.nominalOwner(owner));
         while (next) |index| {
             const ti = self.trait_impls.items[index];
             if (ti.trait_name == trait_name) return true;
@@ -276,10 +288,15 @@ pub const ResolveResult = struct {
         return false;
     }
 
-    pub fn lookupItemMethod(self: *const ResolveResult, owner: ItemId, name: SymId) ?ItemId {
+    pub fn lookupItemMethod(self: *const ResolveResult, item: ItemId, name: SymId) ?ItemId {
+        const owner = self.nominalOwner(item);
         if (self.inherent_methods.get(.{ .owner = owner, .name = name })) |id| return id;
         if (self.item_trait_methods.get(.{ .owner = owner, .name = name })) |id| return id;
-        var next = self.first_impl.get(owner);
+        return self.lookupItemDefault(owner, name);
+    }
+
+    pub fn lookupItemDefault(self: *const ResolveResult, owner: ItemId, name: SymId) ?ItemId {
+        var next = self.first_impl.get(self.nominalOwner(owner));
         while (next) |index| {
             const ti = self.trait_impls.items[index];
             if (self.trait_methods.get(.{ .owner_type = ti.trait_name, .method_name = name })) |id| return id;
@@ -328,12 +345,17 @@ pub const ResolveResult = struct {
     }
 
     pub fn lookupAssocConstWithTraits(self: *const ResolveResult, ws: *const workspace.Workspace, owner_item: ?ItemId, owner_type: SymId, const_name: SymId) ?ItemId {
-        if (self.assoc_consts.get(.{ .owner_type = owner_type, .method_name = const_name })) |item| {
+        // A resolved receiver must never pick another module's same-named impl.
+        const direct = if (owner_item) |oi|
+            self.item_consts.get(.{ .owner = self.nominalOwner(oi), .name = const_name })
+        else
+            self.lookupAssocConst(owner_type, const_name);
+        if (direct) |item| {
             const fi = self.items.items(.file_id)[item];
             const node = self.items.items(.ast_node)[item];
             if (ws.files.items(.ast)[fi].nodes.items(.rhs)[node] != parser.null_node) return item;
         }
-        var next = if (owner_item) |oi| self.first_impl.get(oi) else self.first_builtin_impl.get(owner_type);
+        var next = if (owner_item) |oi| self.first_impl.get(self.nominalOwner(oi)) else self.first_builtin_impl.get(owner_type);
         while (next) |index| {
             const ti = self.trait_impls.items[index];
             if (self.lookupTraitConstRecursive(ws, ti.trait_name, const_name, 0)) |item| return item;
@@ -621,6 +643,37 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     }
     out.fixpoint_iters = iter;
 
+    // Follow each alias in its declaration scope. A temporary self edge
+    // stops cycles. Only paths ending in a nominal type share method tables.
+    var chain: std.ArrayList(ItemId) = .empty;
+    defer chain.deinit(gpa);
+    for (kinds, 0..) |kind, id| {
+        if (kind != .type_alias or out.items.items(.owner_type)[id] != .empty) continue;
+        chain.clearRetainingCapacity();
+        var item: ItemId = @intCast(id);
+        while (kinds[item] == .type_alias) {
+            const slot = try out.alias_owners.getOrPut(gpa, item);
+            if (slot.found_existing) {
+                item = slot.value_ptr.*;
+                break;
+            }
+            slot.value_ptr.* = item;
+            try chain.append(gpa, item);
+            const file = file_ids[item];
+            const ast = &ws.files.items(.ast)[file];
+            var ty = ast.nodes.items(.rhs)[ast_nodes[item]];
+            while (ty != parser.null_node and ast.nodes.items(.tag)[ty] == .ty_paren)
+                ty = ast.nodes.items(.lhs)[ty];
+            if (ty == parser.null_node or ast.nodes.items(.tag)[ty] != .ty_path) break;
+            const path = implPath(ws, file, ty);
+            const name = ws.interner.lookup(tokText(ws.files.items(.src)[file], &ws.files.items(.lexed)[file], path.head)) orelse break;
+            item = out.pathType(ws, file, scopes[item], path.first, path.head, name, null) orelse break;
+        }
+        if (kinds[item] != .type_alias) {
+            for (chain.items) |alias| out.alias_owners.getPtr(alias).?.* = item;
+        }
+    }
+
     // An impl can name an imported type. Wait for imports before indexing
     // methods by declaration rather than by the last path segment.
     // Prepend in reverse to retain declaration order for default methods.
@@ -668,18 +721,22 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
                 continue;
             },
         };
-        const head = try out.first_impl.getOrPut(gpa, owner);
+        const head = try out.first_impl.getOrPut(gpa, out.nominalOwner(owner));
         if (head.found_existing) imp.next_for_owner = head.value_ptr.*;
         head.value_ptr.* = impl_index;
     }
     for (kinds, 0..) |kind, id| {
-        if (kind != .method_def or out.items.items(.is_blanket)[id]) continue;
+        if ((kind != .method_def and kind != .const_def) or out.items.items(.is_blanket)[id]) continue;
         const node = out.items.items(.impl_node)[id];
         if (node == parser.null_node) continue;
         const trait_name = out.items.items(.trait_name)[id];
-        const owner = switch (try implOwner(gpa, ws, &out, file_ids[id], scopes[id], node, out.items.items(.owner_type)[id])) {
+        const declared_owner = switch (try implOwner(gpa, ws, &out, file_ids[id], scopes[id], node, out.items.items(.owner_type)[id])) {
             .item => |item| item,
             .builtin => |symbol| {
+                if (kind == .const_def) {
+                    try out.assoc_consts.put(gpa, .{ .owner_type = symbol, .method_name = names[id] }, @intCast(id));
+                    continue;
+                }
                 if (trait_name != .empty)
                     try out.impl_methods.put(gpa, .{ .owner = symbol, .trait_name = trait_name, .method = names[id] }, @intCast(id));
                 const method = try out.method_map.getOrPut(gpa, .{ .owner_type = symbol, .method_name = names[id] });
@@ -687,11 +744,26 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
                 continue;
             },
         };
+        const owner = out.nominalOwner(declared_owner);
+        if (kind == .const_def) {
+            const slot = try out.item_consts.getOrPut(gpa, .{ .owner = owner, .name = names[id] });
+            if (trait_name == .empty or !slot.found_existing) slot.value_ptr.* = @intCast(id);
+            continue;
+        }
+        const method: ItemId = @intCast(id);
+        if (owner != declared_owner) try out.alias_methods.put(gpa, method, {});
         if (trait_name == .empty) {
-            try out.inherent_methods.put(gpa, .{ .owner = owner, .name = names[id] }, @intCast(id));
+            const slot = try out.inherent_methods.getOrPut(gpa, .{ .owner = owner, .name = names[id] });
+            if (slot.found_existing) try out.next_method.put(gpa, method, slot.value_ptr.*);
+            slot.value_ptr.* = method;
         } else {
-            _ = try out.item_trait_methods.getOrPutValue(gpa, .{ .owner = owner, .name = names[id] }, @intCast(id));
-            try out.item_impl_methods.put(gpa, .{ .owner = owner, .trait_name = trait_name, .method = names[id] }, @intCast(id));
+            const slot = try out.item_trait_methods.getOrPut(gpa, .{ .owner = owner, .name = names[id] });
+            if (slot.found_existing) {
+                // Keep the first trait as the unqualified lookup preference.
+                const first = slot.value_ptr.*;
+                if (out.next_method.get(first)) |next| try out.next_method.put(gpa, method, next);
+                try out.next_method.put(gpa, first, method);
+            } else slot.value_ptr.* = method;
         }
     }
 
@@ -884,7 +956,8 @@ const Extraction = struct {
                 .const_def, .static_def => {
                     if (name_sym != .empty) {
                         if (owner_type != .empty) {
-                            try out.assoc_consts.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
+                            if (d.impl_node == parser.null_node)
+                                try out.assoc_consts.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
                         } else {
                             _ = try bindScope(gpa, out, scope, name_sym, item_id);
                             _ = try out.const_map.getOrPutValue(gpa, name_sym, item_id);
@@ -990,7 +1063,11 @@ fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *Extra
                 if (n == parser.null_node or n >= tags.len) continue;
                 switch (tags[n]) {
                     .expr_block => try bodies.put(gpa, n, d.scope),
-                    .expr_closure => try work.append(gpa, rhs[n]),
+                    .expr_closure, .expr_struct_field, .expr_let_cond => try work.append(gpa, rhs[n]),
+                    .expr_match_arm => {
+                        if (ast.match_arm_guards.get(n)) |guard| try work.append(gpa, guard);
+                        try work.append(gpa, rhs[n]);
+                    },
                     .expr_call, .expr_method_call => {
                         try work.append(gpa, lhs[n]);
                         for (ast.callArgs(n)) |arg| try work.append(gpa, arg);
@@ -1000,9 +1077,12 @@ fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *Extra
                             for (ast.extra_data.items[lhs[n]..rhs[n]]) |ch| try work.append(gpa, ch);
                         }
                     },
-                    .expr_struct_field => try work.append(gpa, rhs[n]),
-                    .expr_unary, .expr_paren, .expr_cast, .expr_field, .expr_unsafe_block, .expr_const_block, .expr_try_block, .expr_try => try work.append(gpa, lhs[n]),
-                    .expr_binary, .expr_array_repeat, .expr_index, .expr_range, .expr_match_arm => {
+                    .expr_for => {
+                        const parts = ast.extra_data.items[lhs[n]..rhs[n]];
+                        try work.appendSlice(gpa, parts[1..]); // Skip the pattern.
+                    },
+                    .expr_unary, .expr_paren, .expr_cast, .expr_field, .expr_unsafe_block, .expr_const_block, .expr_try_block, .expr_try, .expr_async_block, .expr_await, .expr_loop, .expr_return, .expr_break => try work.append(gpa, lhs[n]),
+                    .expr_binary, .expr_array_repeat, .expr_index, .expr_range, .expr_assign, .expr_while => {
                         try work.append(gpa, lhs[n]);
                         try work.append(gpa, rhs[n]);
                     },

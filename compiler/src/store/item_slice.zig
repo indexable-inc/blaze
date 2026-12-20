@@ -443,7 +443,7 @@ fn discover(gpa: Allocator, io: std.Io, root: []const u8, list: *std.ArrayListUn
                 defer gpa.free(path);
                 try discover(gpa, io, path, list);
             }
-        } else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".rs")) {
+        } else if (entry.kind == .file and (std.mem.endsWith(u8, entry.name, ".bl") or std.mem.endsWith(u8, entry.name, ".rs"))) {
             const stat = try dir.statFile(io, entry.name, .{});
             const path = try std.fs.path.join(gpa, &.{ root, entry.name });
             errdefer gpa.free(path);

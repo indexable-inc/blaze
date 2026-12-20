@@ -1091,44 +1091,31 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
                             }
                         }
                     },
-                    .load8, .load32, .load64 => {
+                    .load8, .load32, .load64, .store8, .store32, .store64 => {
+                        const is_store = op == .store8 or op == .store32 or op == .store64;
+                        const offset = if (is_store) &auxs[i] else &rhss[i];
                         var ptr = canonical[lhss[i]];
                         if (ptr < orig_n and ops[ptr] == .gep) {
                             const g_idx = rhss[ptr];
                             if (is_const[g_idx] != 0) {
-                                const delta = @as(u64, const_val[g_idx]) * @as(u64, auxs[ptr]);
-                                const new_off = @as(u64, rhss[i]) + delta;
+                                // Widen before scaling so negative index bit patterns and
+                                // oversized displacements cannot wrap into a u32 offset.
+                                const new_off = @as(u128, const_val[g_idx]) * auxs[ptr] + offset.*;
                                 if (new_off <= std.math.maxInt(u32)) {
                                     ptr = lhss[ptr];
-                                    rhss[i] = @intCast(new_off);
+                                    offset.* = @intCast(new_off);
                                     stats.folded += 1;
                                 }
                             }
                         }
                         lhss[i] = ptr;
+                        if (is_store) rhss[i] = canonical[rhss[i]];
                     },
                     .sfi_load8, .sfi_load64, .branch => {
                         lhss[i] = canonical[lhss[i]];
                     },
                     .ret => {
                         if (lhss[i] != NONE) lhss[i] = canonical[lhss[i]];
-                    },
-                    .store8, .store32, .store64 => {
-                        var ptr = canonical[lhss[i]];
-                        if (ptr < orig_n and ops[ptr] == .gep) {
-                            const g_idx = rhss[ptr];
-                            if (is_const[g_idx] != 0) {
-                                const delta = @as(u64, const_val[g_idx]) * @as(u64, auxs[ptr]);
-                                const new_off = @as(u64, auxs[i]) + delta;
-                                if (new_off <= std.math.maxInt(u32)) {
-                                    ptr = lhss[ptr];
-                                    auxs[i] = @intCast(new_off);
-                                    stats.folded += 1;
-                                }
-                            }
-                        }
-                        lhss[i] = ptr;
-                        rhss[i] = canonical[rhss[i]];
                     },
                     .sfi_store8, .sfi_store64 => {
                         lhss[i] = canonical[lhss[i]];

@@ -986,7 +986,7 @@ pub const MacroEngine = struct {
                 std.mem.eql(u8, toks[i + 2].text, "macro_use") and toks[i + 3].tag == .r_bracket and
                 toks[i + 4].tag == .kw_mod and toks[i + 5].tag.isIdentLike() and toks[i + 6].tag == .semi)
             {
-                for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
+                for (@import("../sema/workspace.zig").module_suffixes) |suffix| {
                     const path = try std.mem.concat(a, u8, &.{ toks[i + 5].text, suffix });
                     const source = for (opts.virtual_files) |vf| {
                         if (std.mem.eql(u8, vf.path, path)) break vf.content;
