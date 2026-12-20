@@ -1,15 +1,19 @@
 //! `blaze` — Sub-20ms Cold Rust-to-Apple-Silicon Native Compiler CLI.
-//!
-//! Zero C bootstrap, zero LLVM, zero external linker:
-//! - `blaze test [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--filter <pat>] [--stats]`
-//! - `blaze check [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--stats]`
-//! - `blaze run [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--stats] [-- <args>...]`
-//! - `blaze build [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] -o <out> [--sfi] [--stats]`
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+pub const ixtv1 = @import("ir/ixtv1.zig");
+pub const valid_store = @import("valid_store.zig");
+pub const store_slice = @import("store/item_slice.zig");
+pub const store_cache = @import("store/item_store.zig");
+pub const store_daemon = @import("store/daemon.zig");
+pub const tier0_aarch64 = @import("tier0/tier0_aarch64.zig");
+pub const fast_simd_lex = @import("fast/simd_lex.zig");
+pub const fast_work_pool = @import("fast/work_pool.zig");
+pub const fast_parallel_macho = @import("fast/parallel_macho.zig");
+pub const ood_binary_ast = @import("ood/binary_ast.zig");
 pub const cas = @import("cas.zig");
 pub const lexer = @import("front/lexer.zig");
 pub const parser = @import("front/parser.zig");
@@ -41,7 +45,6 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn dispatch(init: std.process.Init) !u8 {
-    const gpa = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
@@ -53,26 +56,26 @@ fn dispatch(init: std.process.Init) !u8 {
         return diagnose("missing command, see blaze --help", .{});
     }
 
-    const cmd = args[1];
-    if (std.mem.eql(u8, cmd, "check")) {
-        const rc = try cmdCheck(gpa, io, args[2..], stdout);
-        try stdout.flush();
-        return rc;
-    } else if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "test")) {
-        const rc = try cmdRun(gpa, io, args[2..], stdout, std.mem.eql(u8, cmd, "test"));
-        try stdout.flush();
-        return rc;
-    } else if (std.mem.eql(u8, cmd, "build")) {
-        const rc = try cmdBuild(gpa, io, args[2..], stdout);
-        try stdout.flush();
-        return rc;
-    } else if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "help")) {
+    const rc = try execute(init, args[1], args[2..], stdout);
+    try stdout.flush();
+    return rc;
+}
+
+fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anytype) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    if (eq(cmd, "import")) return cmdImport(gpa, io, args, stdout);
+    if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
+    if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
+    if (eq(cmd, "daemon")) return cmdDaemon(init, args, stdout);
+    if (eq(cmd, "check")) return cmdCheck(gpa, io, args, stdout);
+    if (eq(cmd, "build")) return cmdBuild(gpa, io, args, stdout);
+    if (eq(cmd, "run") or eq(cmd, "test")) return cmdRun(gpa, io, args, stdout, eq(cmd, "test"));
+    if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
         try printUsage(stdout);
-        try stdout.flush();
         return 0;
-    } else {
-        return diagnose("unknown command '{s}', see blaze --help", .{cmd});
     }
+    return diagnose("unknown command '{s}', see blaze --help", .{cmd});
 }
 
 fn printUsage(w: anytype) !void {
@@ -80,10 +83,17 @@ fn printUsage(w: anytype) !void {
         \\blaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
         \\
         \\Usage:
-        \\  blaze check [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze test [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze run [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats] [-- <args>...]
-        \\  blaze build [path|target] [-p <pkg> | --package <pkg>] [--bin <name>] -o <out> [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze patch <b3:val_id> <delta_file> [--stats]
+        \\  blaze export <b3:val_id> [--rs <out_dir>] [--macho <out_bin>] [--stats]
+        \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
+        \\
+        \\  ValIds use b3: followed by 64 hex digits. Export requires --rs or --macho.
+        \\  Build requires -o or --emit-ixtv. Both outputs may be requested together.
+        \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats] [-- <args>...]
+        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [-o <out>] [--emit-ixtv <path.ixtv1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
         \\
     , .{});
 }
@@ -109,12 +119,17 @@ fn readManifest(tmp: Allocator, io: Io, dir: []const u8) !manifest.Manifest {
 }
 
 const Target = struct {
+    quiet: bool = false,
     positional: ?[]const u8 = null,
     pkg: ?[]const u8 = null,
     bin: ?[]const u8 = null,
 
     fn option(self: *Target, args: []const []const u8, i: *usize) !bool {
         const arg = args[i.*];
+        if (eq(arg, "-q") or eq(arg, "--quiet")) {
+            self.quiet = true;
+            return true;
+        }
         const slot = if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--package"))
             &self.pkg
         else if (std.mem.eql(u8, arg, "--bin"))
@@ -284,16 +299,18 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
             target.positional = arg;
         }
     }
-    const path = try target.selectPath(scratch.allocator(), io, false);
+    const input = try Input.select(target, scratch.allocator(), io, false);
+    const path = input.path;
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
+    var ws = try input.load(gpa, io, .{
         .deps = deps.items,
         .jobs = jobs,
         .include_tests = include_tests,
     });
     defer ws.deinit(gpa);
     const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
+    const parse_ms = input.report(ws.files.len, t_start, t_lex_parse, show_stats);
 
     var res = try resolve.resolveWorkspace(gpa, &ws);
     defer res.deinit(gpa);
@@ -308,7 +325,7 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
         try stdout.print(
             "blaze check: lex_parse_ms={d:.3} sema_ms={d:.3} total_ms={d:.3} crates={d} files={d} items={d} fns={d} sysroot_crates={d} errors={d}\n",
             .{
-                elapsedMs(t_start, t_lex_parse),
+                parse_ms,
                 elapsedMs(t_lex_parse, t_sema),
                 elapsedMs(t_start, t_sema),
                 ws.crates.len,
@@ -389,16 +406,18 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
             target.positional = arg;
         }
     }
-    const path = try target.selectPath(scratch.allocator(), io, !test_mode);
+    const input = try Input.select(target, scratch.allocator(), io, !test_mode);
+    const path = input.path;
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
+    var ws = try input.load(gpa, io, .{
         .deps = deps.items,
         .jobs = jobs,
         .include_tests = include_tests,
     });
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
+    const parse_ms = input.report(ws.files.len, t0, t1, show_stats);
 
     var res = try resolve.resolveWorkspace(gpa, &ws);
     defer res.deinit(gpa);
@@ -443,7 +462,7 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
         }
         if (lowered.test_fns.items.len == 0) {
             const end = Io.Clock.Timestamp.now(io, .boot);
-            return testReport(stdout, show_stats, 0, 0, ignored, 0, .{ t0, t1, t2, t3, t3, t3, t3, end });
+            return testReport(stdout, show_stats, parse_ms, 0, 0, ignored, 0, .{ t0, t1, t2, t3, t3, t3, t3, end });
         }
     }
     try opt.validateModule(gpa, &lowered.module);
@@ -473,7 +492,7 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
             if (ok) passed += 1 else failed += 1;
             try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
         }
-        return testReport(stdout, show_stats, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
+        return testReport(stdout, show_stats, parse_ms, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
     }
     // Mirror the Darwin entry point's argc/argv globals for std::env::args.
     const tmp = scratch.allocator();
@@ -514,7 +533,7 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
             "blaze run: result={d} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d}\n",
             .{
                 result,
-                elapsedMs(t0, t1),
+                parse_ms,
                 elapsedMs(t1, t2),
                 elapsedMs(t2, t3),
                 elapsedMs(t3, t4),
@@ -531,19 +550,18 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, tes
     return @truncate(result);
 }
 
-fn testReport(stdout: anytype, show_stats: bool, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
+fn testReport(stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
     const total = elapsedMs(t[0], t[7]);
     try stdout.print("test result: {s}. {d} passed; {d} failed", .{ if (failed == 0) "ok" else "FAILED", passed, failed });
     if (ignored != 0) try stdout.print("; {d} ignored", .{ignored});
     try stdout.print(" ({d:.2} ms)\n", .{total});
-    if (show_stats) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ elapsedMs(t[0], t[1]), elapsedMs(t[1], t[2]), elapsedMs(t[2], t[3]), elapsedMs(t[3], t[4]), elapsedMs(t[4], t[5]), elapsedMs(t[5], t[6]), elapsedMs(t[6], t[7]), total, code_words });
+    if (show_stats) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ parse_ms, elapsedMs(t[1], t[2]), elapsedMs(t[2], t[3]), elapsedMs(t[3], t[4]), elapsedMs(t[4], t[5]), elapsedMs(t[5], t[6]), elapsedMs(t[6], t[7]), total, code_words });
     return if (failed == 0) 0 else 1;
 }
 
 fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
-    var scratch = std.heap.ArenaAllocator.init(gpa);
-    defer scratch.deinit();
     var target: Target = .{};
+    var emit_ixtv_opt: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
     var sfi_mode = false;
     var sfi_bti = false;
@@ -582,6 +600,10 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
                 return 1;
             };
             try deps.append(gpa, dep);
+        } else if (eq(arg, "--emit-ixtv")) {
+            emit_ixtv_opt = try nextValue(args, &i);
+        } else if (std.mem.startsWith(u8, arg, "--emit-ixtv=")) {
+            emit_ixtv_opt = arg["--emit-ixtv=".len..];
         } else if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
             i += 1;
             out_path_opt = args[i];
@@ -592,29 +614,44 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
         }
     }
 
-    const path = try target.selectPath(scratch.allocator(), io, true);
-    const out_raw = out_path_opt orelse {
-        std.debug.print("blaze: error: missing -o <out>\n", .{});
-        return 1;
-    };
+    if (out_path_opt == null and emit_ixtv_opt == null) return diagnose("missing -o <out> or --emit-ixtv <path>", .{});
+    return emitBuild(gpa, io, stdout, .{ .target = target, .out = out_path_opt, .packet = emit_ixtv_opt, .sfi = sfi_mode, .bti = sfi_bti, .stats = show_stats, .load = .{ .deps = deps.items, .jobs = jobs, .include_tests = include_tests } });
+}
 
-    const abs_out = if (std.fs.path.isAbsolute(out_raw))
-        try gpa.dupe(u8, out_raw)
-    else blk: {
-        const cwd = try std.process.currentPathAlloc(io, gpa);
-        defer gpa.free(cwd);
-        break :blk try std.fs.path.join(gpa, &.{ cwd, out_raw });
-    };
-    defer gpa.free(abs_out);
+const BuildOptions = struct {
+    target: Target,
+    out: ?Bytes,
+    packet: ?Bytes = null,
+    sfi: bool = false,
+    bti: bool = false,
+    stats: bool,
+    load: workspace.LoadOptions = .{},
+    exporting: bool = false,
+};
 
+fn absolute(tmp: Allocator, io: Io, path: Bytes) !Bytes {
+    if (path.len == 0) return diagnose("empty output path", .{});
+    if (std.fs.path.isAbsolute(path)) return path;
+    return std.fs.path.join(tmp, &.{ try std.process.currentPathAlloc(io, tmp), path });
+}
+
+fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8 {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const target = options.target;
+    const sfi_mode = options.sfi;
+    const sfi_bti = options.bti;
+    const show_stats = options.stats;
+    const input = try Input.select(target, scratch.allocator(), io, true);
+    const path = input.path;
+    const output = if (options.out) |out| try absolute(scratch.allocator(), io, out) else null;
+    const packet_path = if (options.packet) |out| try absolute(scratch.allocator(), io, out) else null;
+    if (output != null and packet_path != null and eq(output.?, packet_path.?)) return diagnose("outputs must have distinct paths", .{});
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
-        .deps = deps.items,
-        .jobs = jobs,
-        .include_tests = include_tests,
-    });
+    var ws = try input.load(gpa, io, options.load);
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
+    const parse_ms = input.report(ws.files.len, t0, t1, show_stats);
 
     var res = try resolve.resolveWorkspace(gpa, &ws);
     defer res.deinit(gpa);
@@ -631,6 +668,10 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     const t3 = Io.Clock.Timestamp.now(io, .boot);
 
     try opt.validateModule(gpa, &lowered.module);
+    const fn_idx = lowered.main_fn orelse lowered.entry_fn orelse 0;
+    if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
+    var pre = if (packet_path != null) try ixtv1.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
+    defer if (pre) |*f| f.deinit(gpa);
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
@@ -645,19 +686,36 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
-    if (sfi_mode) {
-        // Emit raw verified ARM64 SFI machine code bytes.
-        const f = try Io.Dir.createFileAbsolute(io, abs_out, .{});
-        defer f.close(io);
-        try f.writeStreamingAll(io, compiled.asBytes());
-    } else {
-        const entry_id = lowered.entry_fn orelse {
-            std.debug.print("blaze: error: no `fn main` found in {s}\n", .{path});
-            return 1;
-        };
-        const ident = std.fs.path.basename(abs_out);
-        try macho.writeExecutableFile(gpa, io, abs_out, &compiled, entry_id, ident);
+    if (packet_path) |dest| {
+        const offsets = compiled.fn_byte_offsets.items;
+        if (fn_idx >= offsets.len) return error.InvalidFunctionOffset;
+        const start_word = offsets[fn_idx] / 4;
+        const end_word = if (fn_idx + 1 < offsets.len) offsets[fn_idx + 1] / 4 else compiled.code_words;
+        if (start_word > end_word or end_word > compiled.words.items.len) return error.InvalidFunctionOffset;
+        const packet = try ixtv1.emitFromSsa(gpa, &pre.?, &lowered.module.functions.items[fn_idx], compiled.words.items[start_word..end_word], 16);
+        defer gpa.free(packet);
+        const summary = try ixtv1.verifyPacket(packet);
+        const file = try Io.Dir.createFileAbsolute(io, dest, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, packet);
+        if (show_stats) std.debug.print("blaze ixtv1: out={s} bytes={d} pre_blocks={d} post_blocks={d} code_len={d}\n", .{ dest, packet.len, summary.pre_blocks, summary.post_blocks, summary.code_len });
     }
+    if (output) |abs_out| {
+        if (sfi_mode) {
+            // Emit raw verified ARM64 SFI machine code bytes.
+            const f = try Io.Dir.createFileAbsolute(io, abs_out, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, compiled.asBytes());
+        } else {
+            const entry_id = lowered.entry_fn orelse {
+                std.debug.print("blaze: error: no `fn main` found in {s}\n", .{path});
+                return 1;
+            };
+            const ident = std.fs.path.basename(abs_out);
+            try macho.writeExecutableFile(gpa, io, abs_out, &compiled, entry_id, ident);
+        }
+    }
+    if (options.exporting) try stdout.print("exported macho {s} ({d} code words)\n", .{ options.out.?, compiled.code_words });
     const t6 = Io.Clock.Timestamp.now(io, .boot);
 
     if (show_stats) {
@@ -665,8 +723,8 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
             "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d}\n",
             .{
                 if (!sfi_mode) "macho_arm64" else if (sfi_bti) "sfi_aarch64_v1" else "sc_sfi_guard4g",
-                abs_out,
-                elapsedMs(t0, t1),
+                output orelse packet_path.?,
+                parse_ms,
                 elapsedMs(t1, t2),
                 elapsedMs(t2, t3),
                 elapsedMs(t3, t4),
@@ -680,4 +738,179 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     }
 
     return 0;
+}
+
+const Bytes = []const u8;
+
+fn eq(a: Bytes, b: Bytes) bool {
+    return std.mem.eql(u8, a, b);
+}
+const Input = struct {
+    path: Bytes,
+    id: ?valid_store.ValId = null,
+    quiet: bool = false,
+
+    fn select(target: Target, tmp: Allocator, io: Io, executable: bool) !Input {
+        if (target.positional) |arg| {
+            if (valid_store.parseValId(arg)) |id| return .{ .path = arg, .id = id };
+        }
+        return .{ .path = try target.selectPath(tmp, io, executable), .quiet = target.quiet };
+    }
+
+    fn load(self: Input, gpa: Allocator, io: Io, options: workspace.LoadOptions) !workspace.Workspace {
+        if (self.id) |id| return valid_store.loadWorkspace(gpa, io, id, options.include_tests);
+        return workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, options);
+    }
+
+    fn report(self: Input, files: usize, start: Io.Clock.Timestamp, end: Io.Clock.Timestamp, stats: bool) f64 {
+        if (self.id != null) return 0;
+        const ms = elapsedMs(start, end);
+        if (!self.quiet and (stats or std.c.isatty(2) != 0)) {
+            std.debug.print("hint: imported {d} .rs files in {d:.2} ms — use 'blaze import .' + 'blaze run b3:...' or 'blaze daemon' for 0.00 ms parse\n", .{ files, ms });
+        }
+        return ms;
+    }
+};
+
+fn nextValue(args: []const Bytes, i: *usize) !Bytes {
+    const flag = args[i.*];
+    i.* += 1;
+    if (i.* >= args.len or args[i.*].len == 0 or std.mem.startsWith(u8, args[i.*], "-")) return diagnose("missing value for {s}", .{flag});
+    return args[i.*];
+}
+
+fn cmdImport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
+    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
+    defer deps.deinit(gpa);
+    var jobs: u32 = 0;
+    var tests = false;
+    var stats = false;
+    var source: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (tryJobs(args, &i, &jobs) catch return 1) continue;
+        if (eq(arg, "--test")) tests = true else if (eq(arg, "--stats")) stats = true else if (eq(arg, "--dep") or std.mem.startsWith(u8, arg, "--dep=")) {
+            const value = if (eq(arg, "--dep")) try nextValue(args, &i) else arg[6..];
+            try deps.append(gpa, parseDepSpec(value) orelse return diagnose("expected name=path, got '{s}'", .{value}));
+        } else if (source == null and !std.mem.startsWith(u8, arg, "-")) source = arg else return diagnose("unexpected argument '{s}'", .{arg});
+    }
+    const path = source orelse return diagnose("import requires a source path", .{});
+    const res = try valid_store.importPath(gpa, io, path, .{ .jobs = jobs, .deps = deps.items, .include_tests = tests });
+    defer gpa.free(res.cache_path);
+    const id = valid_store.formatValId(res.val_id);
+    try stdout.print("{s}\n", .{id});
+    if (stats) std.debug.print("blaze import: val_id={s} files={d} items={d} ms={d:.3} path={s}\n", .{ id, res.file_count, res.item_count, res.elapsed_ms, res.cache_path });
+    return 0;
+}
+
+fn requireId(arg: Bytes) !valid_store.ValId {
+    return valid_store.parseValId(arg) orelse return diagnose("invalid ValId '{s}'", .{arg});
+}
+
+fn cmdPatch(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
+    if (args.len != 2 and !(args.len == 3 and eq(args[2], "--stats"))) return diagnose("expected patch <b3:val_id> <delta_file> [--stats]", .{});
+    const res = try valid_store.patchValId(gpa, io, try requireId(args[0]), args[1]);
+    const id = valid_store.formatValId(res.new_val_id);
+    try stdout.print("{s}\n", .{id});
+    if (args.len == 3) std.debug.print("blaze patch: val_id={s} patched_items={d} patched_files={d} untouched_files={d} ms={d:.3}\n", .{ id, res.patched_items, res.patched_files, res.untouched_files, res.elapsed_ms });
+    return 0;
+}
+
+fn cmdExport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
+    if (args.len == 0) return diagnose("export requires a ValId", .{});
+    const id = try requireId(args[0]);
+    var rs: ?Bytes = null;
+    var binary: ?Bytes = null;
+    var stats = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--stats")) stats = true else if (eq(arg, "--rs")) rs = try nextValue(args, &i) else if (eq(arg, "--macho")) binary = try nextValue(args, &i) else return diagnose("unexpected argument '{s}'", .{arg});
+    }
+    if (rs == null and binary == null) return diagnose("export requires --rs or --macho", .{});
+    if (rs) |dir| {
+        const start = Io.Clock.Timestamp.now(io, .boot);
+        const res = try valid_store.exportRs(gpa, io, id, dir);
+        try stdout.print("exported {d} files ({d} bytes) to {s}\n", .{ res.file_count, res.total_bytes, dir });
+        if (stats) std.debug.print("blaze export: files={d} bytes={d} ms={d:.3}\n", .{ res.file_count, res.total_bytes, elapsedMs(start, .now(io, .boot)) });
+    }
+    if (binary != null) return emitBuild(gpa, io, stdout, .{ .target = .{ .positional = args[0] }, .out = binary, .stats = stats, .exporting = true });
+    return 0;
+}
+
+fn awaitDaemon(worker: std.Thread, done: *Io.Event, io: Io) void {
+    worker.join();
+    done.set(io);
+}
+
+fn pingDaemon(sock: Bytes) !?store_daemon.Response {
+    const response = store_daemon.Client.ping(sock) catch |err| switch (err) {
+        error.ConnectFailed => return null,
+        else => return err,
+    };
+    if (response.status != .ok) return error.DaemonPingFailed;
+    return response;
+}
+
+fn cmdDaemon(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const tmp = init.arena.allocator();
+    const cache = try valid_store.resolveCacheDir(tmp, init.minimal.environ);
+    var socket: ?Bytes = null;
+    var dir: Bytes = ".";
+    var foreground = false;
+    var action: ?Bytes = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (eq(arg, "--dir")) dir = try nextValue(args, &i) else if (eq(arg, "--socket")) socket = try nextValue(args, &i) else if (eq(arg, "--foreground")) foreground = true else if (action == null and (eq(arg, "start") or eq(arg, "status") or eq(arg, "stop"))) action = arg else return diagnose("unexpected daemon argument '{s}'", .{arg});
+    }
+    const sock = socket orelse try std.fs.path.join(tmp, &.{ cache, "daemon.sock" });
+    const op = action orelse "status";
+    if (eq(op, "status")) {
+        const start = Io.Clock.Timestamp.now(io, .boot);
+        const r = store_daemon.Client.dirtyItems(sock) catch |err| {
+            if (err != error.ConnectFailed) return err;
+            std.debug.print("blaze daemon: not running ({s})\n", .{sock});
+            return 1;
+        };
+        const us = @divTrunc(start.durationTo(.now(io, .boot)).raw.nanoseconds, std.time.ns_per_us);
+        if (r.status != .ok) return error.DaemonStatusFailed;
+        try stdout.print("blaze daemon: running socket={s} items={d} sig_changed={d} body_only_changed={d} rtt_us={d}\n", .{ sock, r.total_items, r.sig_changed_count, r.body_only_changed_count, us });
+        return 0;
+    }
+    if (eq(op, "stop")) {
+        if ((try store_daemon.Client.shutdown(sock)).status != .ok) return error.DaemonShutdownFailed;
+        try stdout.print("blaze daemon: stopped ({s})\n", .{sock});
+        return 0;
+    }
+    if (try pingDaemon(sock) != null) {
+        try stdout.print("blaze daemon: already running ({s})\n", .{sock});
+        return 0;
+    }
+    if (foreground) {
+        const store = try std.fs.path.join(tmp, &.{ cache, "items" });
+        try Io.Dir.cwd().createDirPath(io, store);
+        var done: Io.Event = .unset;
+        const daemon = try store_daemon.Daemon.start(gpa, .{ .workspace_dir = dir, .store_dir = store, .socket_path = sock });
+        defer daemon.stop();
+        // stop wakes and joins its thread. Transfer the worker to a waiter so
+        // a remote shutdown can finish first and stop still owns a joinable handle.
+        daemon.thread = try std.Thread.spawn(.{}, awaitDaemon, .{ daemon.thread, &done, io });
+        done.waitUncancelable(io);
+        return 0;
+    }
+    const exe = try std.process.executablePathAlloc(io, tmp);
+    _ = try std.process.spawn(io, .{ .argv = &.{ exe, "daemon", "start", "--foreground", "--dir", dir, "--socket", sock }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const start = Io.Clock.Timestamp.now(io, .boot);
+    while (elapsedMs(start, .now(io, .boot)) < 2000) {
+        try Io.sleep(io, .fromMilliseconds(10), .boot);
+        if (try pingDaemon(sock)) |r| {
+            try stdout.print("blaze daemon: started ({s}, items={d})\n", .{ sock, r.total_items });
+            return 0;
+        }
+    }
+    return diagnose("daemon did not become ready on {s} within 2000 ms", .{sock});
 }

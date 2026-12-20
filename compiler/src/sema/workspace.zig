@@ -11,6 +11,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cas = @import("../cas.zig");
+const pool_api = @import("../fast/work_pool.zig");
 const lexer = @import("../front/lexer.zig");
 const parser = @import("../front/parser.zig");
 const manifest = @import("../front/manifest.zig");
@@ -79,6 +80,10 @@ pub const Workspace = struct {
     /// Deduplicated transitive sysroot flags: [0] = core, [1] = alloc, [2] = std.
     sysroot_present: [3]bool = .{ false, false, false },
     include_tests: bool = false,
+
+    pub fn initEmpty(gpa: Allocator, include_tests: bool) !Workspace {
+        return .{ .interner = try cas.StringInterner.init(gpa), .include_tests = include_tests };
+    }
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
         const srcs = self.files.items(.src);
@@ -163,9 +168,7 @@ pub const Workspace = struct {
 
     /// Loads an in-memory single-file Rust crate (zero disk I/O).
     pub fn loadFromSource(gpa: Allocator, crate_name: []const u8, src: []const u8) !Workspace {
-        var ws = Workspace{
-            .interner = try cas.StringInterner.init(gpa),
-        };
+        var ws = try initEmpty(gpa, false);
         errdefer ws.deinit(gpa);
         try ws.addInMemoryCrate(gpa, crate_name, src);
         try ws.crate_dag_order.append(gpa, 0);
@@ -180,10 +183,7 @@ pub const Workspace = struct {
         src: []const u8,
         opts: LoadOptions,
     ) !Workspace {
-        var ws = Workspace{
-            .interner = try cas.StringInterner.init(gpa),
-            .include_tests = opts.include_tests,
-        };
+        var ws = try initEmpty(gpa, opts.include_tests);
         errdefer ws.deinit(gpa);
         try ws.addInMemoryCrate(gpa, crate_name, src);
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -246,10 +246,7 @@ pub const Workspace = struct {
 
     pub fn loadFromPathWithOptions(gpa: Allocator, io: std.Io, path: []const u8, opts: LoadOptions) !Workspace {
         if (std.mem.endsWith(u8, path, ".rs")) {
-            var ws = Workspace{
-                .interner = try cas.StringInterner.init(gpa),
-                .include_tests = opts.include_tests,
-            };
+            var ws = try initEmpty(gpa, opts.include_tests);
             errdefer ws.deinit(gpa);
 
             const base = std.fs.path.basename(path);
@@ -403,6 +400,8 @@ pub const Workspace = struct {
             try graph.register(sub, try graph.read(sub) orelse return error.MissingMemberManifest);
         }
         var members: std.ArrayListUnmanaged(MemberMeta) = .empty;
+        try members.ensureTotalCapacity(tmp, graph.packages.items.len);
+        try ws.crates.ensureTotalCapacity(gpa, graph.packages.items.len);
         for (graph.packages.items, 0..) |pkg, i| {
             const m = pkg.m;
             const name = m.lib_name orelse if (m.package.name.len > 0) m.package.name else std.fs.path.basename(pkg.dir);
@@ -413,11 +412,6 @@ pub const Workspace = struct {
         }
         // Collect all `.rs` file paths under `dir_path` (excluding `target/`, `.git/`, `zig-out/`).
         var rel_paths: std.ArrayListUnmanaged([]u8) = .empty;
-        defer {
-            for (rel_paths.items) |p| gpa.free(p);
-            rel_paths.deinit(gpa);
-        }
-
         var walker = try dir.walkSelectively(gpa);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
@@ -427,8 +421,8 @@ pub const Workspace = struct {
             }
             if (entry.kind != .file) continue;
             if (!std.mem.endsWith(u8, entry.basename, ".rs")) continue;
-            try rel_paths.ensureUnusedCapacity(gpa, 1);
-            rel_paths.appendAssumeCapacity(try gpa.dupe(u8, entry.path));
+            try rel_paths.ensureUnusedCapacity(tmp, 1);
+            rel_paths.appendAssumeCapacity(try tmp.dupe(u8, entry.path));
         }
 
         // Sort file paths deterministically so Crate/FileIds are reproducible.
@@ -441,9 +435,7 @@ pub const Workspace = struct {
         try ws.files.ensureTotalCapacity(gpa, rel_paths.items.len);
 
         // Track detected minimum sysroot tier per crate (starts as no_core if crate has a root file with no_core/no_std).
-        const crate_has_root = try gpa.alloc(bool, ws.crates.len);
-        defer gpa.free(crate_has_root);
-        @memset(crate_has_root, false);
+        const roots = ws.crates.items(.root_file);
 
         const results = try tmp.alloc(ParsedFileSlot, rel_paths.items.len);
         @memset(results, .{});
@@ -454,8 +446,10 @@ pub const Workspace = struct {
                 std.heap.smp_allocator.free(row.src);
             }
         };
-        var batch = Batch{ .dir = dir, .io = io, .base_dir = base, .include_tests = opts.include_tests, .paths = rel_paths.items, .results = results };
-        try batch.run(gpa, opts.jobs);
+        const sources = try tmp.alloc([]u8, results.len);
+        const order = try tmp.alloc(usize, results.len);
+        var batch = Batch{ .dispatch_order = order, .sources = sources, .dir = dir, .io = io, .base_dir = base, .include_tests = opts.include_tests, .paths = rel_paths.items, .results = results };
+        try batch.run(opts.jobs);
         for (rel_paths.items, results) |rel, *slot| {
             if (slot.failure) |err| return err;
             var row = slot.row.?;
@@ -468,28 +462,25 @@ pub const Workspace = struct {
                 std.mem.eql(u8, rel, "lib.rs") or
                 std.mem.eql(u8, rel, "main.rs");
 
-            if (is_root_file and !crate_has_root[crate_id]) {
-                crate_has_root[crate_id] = true;
-                ws.crates.items(.root_file)[crate_id] = file_id;
+            if (is_root_file and roots[crate_id] == NONE) {
+                roots[crate_id] = file_id;
                 const tier = detectSysrootTier(&row.ast.summary);
                 ws.crates.items(.sysroot_tier)[crate_id] = tier;
             }
             if (ws.crates.items(.file_len)[crate_id] == 0) ws.crates.items(.file_start)[crate_id] = file_id;
             ws.crates.items(.file_len)[crate_id] += 1;
-            try ws.files.append(gpa, row);
+            ws.files.appendAssumeCapacity(row);
             slot.row = null;
         }
 
         // Wire out-of-line `mod foo;` declarations across all files loaded in this workspace directory.
         {
             var rel_to_fid: std.StringHashMapUnmanaged(FileId) = .empty;
-            const file_paths = ws.files.items(.path);
-            for (0..ws.files.len) |fi_u| {
-                try rel_to_fid.put(tmp, ws.interner.get(file_paths[fi_u]), @intCast(fi_u));
-            }
-            for (0..ws.files.len) |fi_u| {
+            try rel_to_fid.ensureTotalCapacity(tmp, @intCast(rel_paths.items.len));
+            try ws.mod_files.ensureTotalCapacity(gpa, @intCast(rel_paths.items.len));
+            for (rel_paths.items, 0..) |rel, i| rel_to_fid.putAssumeCapacity(rel, @intCast(i));
+            for (rel_paths.items, 0..) |rel, fi_u| {
                 const fid: FileId = @intCast(fi_u);
-                const rel = ws.interner.get(file_paths[fi_u]);
                 const f_ast = &ws.files.items(.ast)[fi_u];
                 const f_lexed = &ws.files.items(.lexed)[fi_u];
                 const f_src = ws.files.items(.src)[fi_u];
@@ -637,13 +628,6 @@ fn fileExistsAnyPath(io: std.Io, path: []const u8) bool {
 }
 
 fn readFileAnyPath(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) {
-        const dir_name = std.fs.path.dirname(path) orelse "/";
-        const base = std.fs.path.basename(path);
-        var dir = try std.Io.Dir.openDirAbsolute(io, dir_name, .{});
-        defer dir.close(io);
-        return dir.readFileAlloc(io, base, gpa, .limited(32 * 1024 * 1024));
-    }
     return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(32 * 1024 * 1024));
 }
 
@@ -687,6 +671,7 @@ const CargoGraph = struct {
         try self.packages.append(self.tmp, .{ .dir = dir, .m = m });
     }
     fn canonical(self: *CargoGraph, path: []const u8) ![]const u8 {
+        if (self.dirs.getKey(path)) |known| return known;
         return std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp);
     }
     fn depDir(self: *CargoGraph, pkg: Package, dep: manifest.Dependency) !?[]const u8 {
@@ -753,6 +738,7 @@ const CargoGraph = struct {
             ws.crates.items(.dep_start)[i] = start;
             ws.crates.items(.dep_len)[i] = @intCast(ws.crate_dep_edges.items.len - start);
         }
+        try ws.crate_dag_order.ensureTotalCapacity(gpa, ws.crates.len);
         const counts = try self.tmp.alloc(usize, ws.crates.len);
         @memset(counts, 0);
         const dependents = try self.tmp.alloc(std.ArrayListUnmanaged(CrateId), ws.crates.len);
@@ -786,56 +772,142 @@ const Batch = struct {
     include_tests: bool,
     paths: []const []u8,
     results: []ParsedFileSlot,
-    next_idx: std.atomic.Value(usize) = .init(0),
+    sources: [][]u8,
+    dispatch_order: []usize,
 
-    fn parseFile(self: *Batch, path: []const u8) !SourceFileRow {
-        // The caller may supply a single-threaded arena.
-        const alloc = std.heap.smp_allocator;
-        const raw_data = try self.dir.readFileAlloc(self.io, path, alloc, .limited(32 * 1024 * 1024));
-        const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
-        const file_dir = blk: {
-            const rel_dir = std.fs.path.dirname(path) orelse "";
-            if (rel_dir.len == 0) break :blk self.base_dir;
-            break :blk try std.fs.path.join(alloc, &.{ self.base_dir, rel_dir });
-        };
-        defer if (file_dir.ptr != self.base_dir.ptr) alloc.free(file_dir);
-        const expanded = macro.MacroEngine.expandSource(alloc, raw_data, &cfg_env, .{
-            .io = self.io,
-            .base_dir = file_dir,
-        }) catch |err| {
-            alloc.free(raw_data);
-            return err;
-        };
-        const data = if (expanded) |exp| blk: {
-            alloc.free(raw_data);
-            break :blk exp;
-        } else raw_data;
+    const alloc = std.heap.smp_allocator;
+    const limit = 32 * 1024 * 1024;
+
+    fn read(self: *Batch, path: []const u8) ![]u8 {
+        const file = try self.dir.openFile(self.io, path, .{});
+        defer file.close(self.io);
+        const size = (try file.stat(self.io)).size;
+        if (size < limit) {
+            const buf = try alloc.alloc(u8, @intCast(size));
+            errdefer alloc.free(buf);
+            // Probe one byte past the measured length without growing the allocation.
+            var extra: [1]u8 = undefined;
+            const n = try file.readPositional(self.io, &.{ buf, &extra }, 0);
+            if (n == size) return buf;
+            alloc.free(buf);
+        }
+        // Short reads and concurrent edits require a bounded streaming read.
+        return self.dir.readFileAlloc(self.io, path, alloc, .limited(limit));
+    }
+
+    // Mirror expandSource's literal triggers with one search for each bang.
+    fn hasExpandableMacro(data: []const u8) bool {
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, data, pos, '!')) |bang| {
+            inline for (.{ "macro_rules", "concat", "stringify", "include_str", "include_bytes" }) |name| {
+                if (std.mem.endsWith(u8, data[0..bang], name)) return true;
+            }
+            pos = bang + 1;
+        }
+        return false;
+    }
+
+    fn parseFile(self: *Batch, idx: usize) !SourceFileRow {
+        const path = self.paths[idx];
+        var data = self.sources[idx];
         errdefer alloc.free(data);
+        if (hasExpandableMacro(data)) {
+            const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
+            const rel = std.fs.path.dirname(path) orelse "";
+            const base = if (rel.len == 0) self.base_dir else try std.fs.path.join(alloc, &.{ self.base_dir, rel });
+            defer if (rel.len != 0) alloc.free(base);
+            if (try macro.MacroEngine.expandSource(alloc, data, &cfg_env, .{ .io = self.io, .base_dir = base })) |expanded| {
+                alloc.free(data);
+                data = expanded;
+            }
+        }
         var lexed = try lexer.lex(alloc, data);
         errdefer lexed.deinit(alloc);
         const ast = try parser.parse(alloc, data, &lexed.tokens);
         return .{ .path = .empty, .crate_id = NONE, .src = data, .lexed = lexed, .ast = ast, .content_id = cas.hashDomain("blaze.src.v1", data), .owns_src = true, .batch_owned = true };
     }
-    fn work(self: *Batch) void {
-        while (true) {
-            const idx = self.next_idx.fetchAdd(1, .monotonic);
-            if (idx >= self.paths.len) return;
-            self.results[idx].row = self.parseFile(self.paths[idx]) catch |err| {
-                self.results[idx].failure = err;
-                continue;
-            };
-        }
+
+    fn process(self: *Batch, idx: usize) void {
+        if (self.results[idx].failure != null) return;
+        self.results[idx].row = self.parseFile(idx) catch |err| {
+            self.results[idx].failure = err;
+            return;
+        };
     }
-    fn run(self: *Batch, gpa: Allocator, jobs: u32) !void {
-        const count = if (self.paths.len < 4) 1 else @min(self.paths.len, if (jobs == 0) std.Thread.getCpuCount() catch 4 else jobs);
-        const threads = try gpa.alloc(std.Thread, count - 1);
-        defer gpa.free(threads);
-        var started: usize = 0;
-        defer for (threads[0..started]) |thread| thread.join();
-        for (threads) |*thread| {
-            thread.* = try std.Thread.spawn(.{}, work, .{self});
-            started += 1;
+
+    fn workItem(self: *Batch, job: usize, _: *pool_api.WorkerCtx) void {
+        self.process(self.dispatch_order[job]);
+    }
+
+    // A pool has one job slot. Its parking backend must outlive caller-owned Io instances.
+    var shared: ?*pool_api.WorkPool = null;
+    var mutex: std.Io.Mutex = .init;
+
+    fn load(self: *Batch, i: usize) void {
+        self.dispatch_order[i] = i;
+        self.sources[i] = self.read(self.paths[i]) catch |err| {
+            self.results[i].failure = err;
+            self.sources[i] = &.{};
+            return;
+        };
+    }
+
+    fn readItem(self: *Batch, i: usize, _: *pool_api.WorkerCtx) void {
+        self.load(i);
+    }
+
+    fn dispatch(self: *Batch, pool: *pool_api.WorkPool) void {
+        // Schedule parsing by actual bytes read, without a separate metadata pass.
+        pool.parallelFor(self.paths.len, self, readItem);
+        std.mem.sort(usize, self.dispatch_order, self.sources, struct {
+            fn larger(bytes: []const []u8, a: usize, b: usize) bool {
+                return bytes[a].len > bytes[b].len;
+            }
+        }.larger);
+        pool.parallelForLpt(self.paths.len, self, workItem);
+    }
+
+    fn run(self: *Batch, jobs: u32) !void {
+        const n = self.paths.len;
+        if (jobs == 1 or n <= 1) {
+            for (0..n) |i| {
+                self.load(i);
+                self.process(i);
+            }
+            return;
         }
-        self.work();
+        if (jobs != 0) {
+            const pool = try pool_api.WorkPool.initWithArena(alloc, self.io, @min(n, jobs), 0);
+            defer pool.deinit();
+            return self.dispatch(pool);
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        if (shared == null) shared = try pool_api.WorkPool.initWithArena(alloc, io, 0, 0);
+        self.dispatch(shared.?);
     }
 };
+
+test "workspace preserves front spans and counters" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "",                                      "/// docs\nfn f() { x! ( 42 ); } // end", "a/**doc*/b /* outer /*inner*/ */",
+        "r##\"a b\"## b\"a b\" \"a b\"foo",      "1f32 0b2 'abc' 'a",                      "#! /bin/sh\nfn main(){}",
+        "x \xff",                                "r##\"a b\"## b\"hello\" cr#\"raw\"#",    "//! docs\n/// doc\nmacro_rules! foo { ($x:expr) => { $x / 2 } }",
+        "fn f<'a>(x: &'a str) -> &'a str { x }", "let a = \"//\"; // trailing",            "0b2",
+        "1f32",                                  "'abc'",                                  "/* unclosed",
+        "r#\"unclosed",
+        "é λ",
+    }) |src| {
+        var want = try lexer.lex(a, src);
+        defer want.deinit(a);
+        var ws = try Workspace.loadFromSource(a, "test", src);
+        defer ws.deinit(a);
+        const got = ws.files.items(.lexed)[0];
+        try std.testing.expectEqual(want.invalid_count, got.invalid_count);
+        try std.testing.expectEqual(want.doc_comment_count, got.doc_comment_count);
+        try std.testing.expectEqual(want.tokens.len, got.tokens.len);
+        for (0..got.tokens.len) |i| try std.testing.expectEqual(want.tokens.get(i), got.tokens.get(i));
+    }
+}

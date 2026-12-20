@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const parallel_macho = @import("../fast/parallel_macho.zig");
 const aarch64 = @import("aarch64.zig");
 const ssa = @import("../ir/ssa.zig");
 
@@ -117,7 +118,8 @@ pub fn emitExecutable(
         codesig_cmd_size;
 
     const mach_hdr_size: u32 = 32;
-    const code_off: u64 = alignUp64(mach_hdr_size + sizeofcmds, 16);
+    // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
+    const code_off: u64 = alignUp64(mach_hdr_size + sizeofcmds, 4096);
     const text_seg_size: u64 = alignUp64(code_off + payload.len, PAGE_SIZE);
     if (text_seg_size > std.math.maxInt(u32)) return error.ImageTooLarge;
 
@@ -349,14 +351,7 @@ pub fn emitExecutable(
     w.u8Byte(0);
 
     // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`
-    var page_idx: usize = 0;
-    while (page_idx < n_code_slots) : (page_idx += 1) {
-        const start = page_idx * CS_PAGE_SIZE;
-        const end = @min(start + CS_PAGE_SIZE, code_limit);
-        var digest: [CS_HASH_SIZE]u8 = undefined;
-        Sha256.hash(img[start..end], &digest, .{});
-        w.bytes(&digest);
-    }
+    parallel_macho.hashCodePages(img[0..code_limit], img[w.pos..][0 .. n_code_slots * CS_HASH_SIZE]);
 
     return img;
 }

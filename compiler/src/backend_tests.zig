@@ -690,6 +690,26 @@ fn loadTestModule(mod: *Module) !jit.JitArena {
     return jit.JitArena.load(allocator, &compiled);
 }
 
+test "MAP_JIT ADRP + ADD loads a string beyond 1.5 MiB of rodata" {
+    var mod: Module = .{};
+    defer mod.deinit(testing.allocator);
+    // Force both a page displacement beyond ADR reach and a nonzero low offset.
+    try mod.rodata.resize(testing.allocator, 1536 * 1024 + 37);
+    @memset(mod.rodata.items, 0);
+    const offset = try mod.addRodata(testing.allocator, "Zig");
+
+    var b = try testBuilder("far_string", &.{});
+    defer b.deinit();
+    const ptr = try b.strPtr(offset, 3);
+    try b.ret(try b.load8(ptr, 0));
+    try mod.functions.ensureUnusedCapacity(testing.allocator, 1);
+    const id = try mod.addFunction(testing.allocator, try b.finish());
+
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    try testing.expectEqual(@as(u64, 'Z'), try arena.call0(id));
+}
+
 test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);

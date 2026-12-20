@@ -953,6 +953,28 @@ pub fn checkWorkspace(
     const ast_nodes = res.items.items(.ast_node);
     const owners = res.items.items(.owner_type);
 
+    // Count compact kind tags before touching the per-file ASTs.
+    var functions: u32 = 0;
+    var structs: u32 = 0;
+    var enums: u32 = 0;
+    var aliases: u32 = 0;
+    for (kinds) |kind| switch (kind) {
+        .fn_def, .method_def => functions += 1,
+        .struct_def, .union_def => structs += 1,
+        .enum_def => enums += 1,
+        .type_alias => aliases += 1,
+        else => {},
+    };
+    try ctx.fn_sigs.ensureTotalCapacity(gpa, functions);
+    try ctx.fn_params.ensureTotalCapacity(gpa, @as(usize, functions) * 2);
+    try ctx.structs.ensureTotalCapacity(gpa, structs);
+    try ctx.enums.ensureTotalCapacity(gpa, enums);
+    try ctx.item_to_type.ensureTotalCapacity(gpa, structs + enums + aliases);
+    try ctx.type_aliases.ensureTotalCapacity(gpa, aliases);
+    const type_count = ctx.types.len + structs + enums;
+    try ctx.types.ensureTotalCapacity(gpa, type_count);
+    if (type_count * 10 >= ctx.slots.len * 7) try ctx.rehash(gpa, type_count * 2);
+
     // Pass 1: Pre-declare all struct and enum TypeIds so mutually recursive types resolve cleanly.
     for (res.topo_order.items) |item_id| {
         switch (kinds[item_id]) {
@@ -1124,6 +1146,9 @@ pub fn checkWorkspace(
     }
 
     // Pass 4: Resolve function & method signatures in Kahn topological order.
+    var self_sym: SymId = .empty;
+    var last_owner: SymId = .empty;
+    var subst = TypeSubst{};
     for (res.topo_order.items) |item_id| {
         if (kinds[item_id] != .fn_def and kinds[item_id] != .method_def) continue;
         const fi = file_ids[item_id];
@@ -1133,12 +1158,16 @@ pub fn checkWorkspace(
         const tok_tags = lexed.tokens.items(.tag);
 
         const owner_sym = owners[item_id];
-        const self_ty: TypeId = if (owner_sym != .empty) blk: {
-            if (res.lookupType(owner_sym)) |type_item| {
-                break :blk ctx.item_to_type.get(type_item) orelse TY_ERROR;
-            }
-            break :blk TY_ERROR;
-        } else TY_ERROR;
+        // Adjacent methods often share an impl. Its type is fixed after pass 2.
+        if (owner_sym != last_owner) {
+            last_owner = owner_sym;
+            const ty = if (owner_sym == .empty) TY_ERROR else if (res.lookupType(owner_sym)) |item|
+                ctx.item_to_type.get(item) orelse TY_ERROR
+            else
+                TY_ERROR;
+            subst = .{ .self_ty = ty, .self_owner_sym = ctx.structNameSym(ty) orelse .empty };
+        }
+        const self_ty = subst.self_ty;
 
         const finfo = ast.fnInfo(node);
         const p_start: u32 = @intCast(ctx.fn_params.items.len);
@@ -1163,9 +1192,9 @@ pub fn checkWorkspace(
                     is_mut = true;
                     off += 1;
                 }
-                const self_sym = try ws.interner.intern(gpa, "self");
+                if (self_sym == .empty) self_sym = try ws.interner.intern(gpa, "self");
                 const p_ty: TypeId = if (p_rhs != parser.null_node)
-                    try resolveTypeNode(gpa, ws, res, &ctx, fi, p_rhs, self_ty)
+                    try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, p_rhs, &subst)
                 else if (is_ref)
                     try ctx.internRef(gpa, self_ty, is_mut)
                 else
@@ -1182,10 +1211,9 @@ pub fn checkWorkspace(
                 const p_ty = if (p_rhs != parser.null_node and ast.nodes.items(.tag)[p_rhs] == .ty_impl_trait) blk: {
                     const bound = ast.nodes.items(.lhs)[p_rhs];
                     if (bound == parser.null_node or ast.nodes.items(.tag)[bound] != .ty_path) break :blk TY_ERROR;
-                    const subst = TypeSubst{ .self_ty = self_ty, .self_owner_sym = ctx.structNameSym(self_ty) orelse .empty };
                     break :blk try resolveTypePathTokens(gpa, ws, res, &ctx, fi, ast.nodes.items(.lhs)[bound], ast.nodes.items(.rhs)[bound], &subst);
                 } else if (p_rhs != parser.null_node)
-                    try resolveTypeNode(gpa, ws, res, &ctx, fi, p_rhs, self_ty)
+                    try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, p_rhs, &subst)
                 else
                     try ctx.freshVar(gpa);
                 try ctx.fn_params.append(gpa, .{
@@ -1199,7 +1227,7 @@ pub fn checkWorkspace(
         }
 
         const ret_ty: TypeId = if (finfo.ret_ty != parser.null_node)
-            try resolveTypeNode(gpa, ws, res, &ctx, fi, finfo.ret_ty, self_ty)
+            try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, finfo.ret_ty, &subst)
         else
             TY_VOID;
 

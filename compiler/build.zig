@@ -52,14 +52,82 @@ pub fn build(b: *std.Build) void {
         .name = "e2e_tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/e2e_tests.zig"),
+            .link_libc = true,
             .target = target,
             .optimize = optimize,
         }),
     });
     const run_e2e_tests = b.addRunArtifact(e2e_tests);
 
+    const store_tests = b.addTest(.{
+        .name = "store_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/store/store_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_store_tests = b.addRunArtifact(store_tests);
+
+    const tier0_tests = b.addTest(.{
+        .name = "tier0_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tier0/tier0_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_tier0_tests = b.addRunArtifact(tier0_tests);
+
+    const fast_tests = b.addTest(.{
+        .name = "fast_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/fast/fast_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_fast_tests = b.addRunArtifact(fast_tests);
+
+    const ood_tests = b.addTest(.{
+        .name = "ood_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood/ood_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ood_tests = b.addRunArtifact(ood_tests);
+
+    const ixtv1_tests = b.addTest(.{
+        .name = "ixtv1_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ir/ixtv1.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ixtv1_tests = b.addRunArtifact(ixtv1_tests);
+
+    const valid_store_tests = b.addTest(.{
+        .name = "valid_store_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/valid_store.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_valid_store_tests = b.addRunArtifact(valid_store_tests);
+
     const test_step = b.step("test", "Run all blaze unit & live Apple Silicon E2E tests");
     test_step.dependOn(&run_front_tests.step);
     test_step.dependOn(&run_backend_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
+    test_step.dependOn(&run_store_tests.step);
+    test_step.dependOn(&run_tier0_tests.step);
+    test_step.dependOn(&run_fast_tests.step);
+    test_step.dependOn(&run_ood_tests.step);
+    test_step.dependOn(&run_ixtv1_tests.step);
+    test_step.dependOn(&run_valid_store_tests.step);
 }

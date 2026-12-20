@@ -248,7 +248,20 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     var out: ResolveResult = .{};
     errdefer out.deinit(gpa);
 
-    const est_items: usize = @max(64, ws.totalItems());
+    var types: u32 = 0;
+    var impls: u32 = 0;
+    for (ws.files.items(.ast)) |*ast| {
+        const s = ast.summary;
+        types += s.struct_count + s.enum_count + s.trait_count;
+        impls += s.impl_count;
+    }
+    const functions = ws.totalFns();
+    const est_items: usize = @max(64, ws.totalItems(), functions + types);
+    try out.type_map.ensureTotalCapacity(gpa, types);
+    try out.fn_map.ensureTotalCapacity(gpa, if (impls == 0) functions else functions / 2);
+    if (impls != 0) try out.method_map.ensureTotalCapacity(gpa, functions / 2);
+    try out.scope_tail.ensureTotalCapacity(gpa, @intCast(ws.files.len + 1));
+    try out.crate_scopes.ensureTotalCapacity(gpa, @intCast(ws.crates.len));
     try out.items.ensureTotalCapacity(gpa, est_items);
     try out.scope_entries.ensureTotalCapacity(gpa, est_items);
     try out.scope_map.ensureTotalCapacity(gpa, @intCast(est_items));
@@ -432,11 +445,13 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
 fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResult, fi: FileId, first: usize) Allocator.Error!void {
     const ast = &ws.files.items(.ast)[fi];
     const tags = ast.nodes.items(.tag);
+    if (std.mem.indexOfScalar(u8, std.mem.sliceAsBytes(tags), @backingInt(parser.NodeTag.stmt_item)) == null) return;
     const toks = ast.nodes.items(.main_tok);
     const lhs = ast.nodes.items(.lhs);
     const rhs = ast.nodes.items(.rhs);
     var bodies: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty;
     defer bodies.deinit(gpa);
+    try bodies.ensureTotalCapacity(gpa, ast.summary.fn_count);
     for (first..out.items.len) |i| {
         const row = out.items.get(i);
         if (row.kind != .fn_def and row.kind != .method_def) continue;
@@ -526,23 +541,20 @@ fn collectItems(
                     try order.value_ptr.append(gpa, name_sym);
                     try out.trait_methods.put(gpa, .{ .owner_type = trait_name, .method_name = name_sym }, item_id);
                 } else if (is_method) {
-                    if (trait_name != .empty and std.mem.eql(u8, ws.interner.get(name_sym), "fmt"))
+                    if (trait_name != .empty and std.mem.eql(u8, name_str, "fmt"))
                         try out.format_methods.put(gpa, .{ .owner = owner_type, .trait_name = trait_name }, item_id);
                     // Inherent impl methods take priority over trait impl methods on name collision.
-                    if (trait_name == .empty or !out.method_map.contains(.{ .owner_type = owner_type, .method_name = name_sym })) {
-                        try out.method_map.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
-                    }
+                    const method = try out.method_map.getOrPut(gpa, .{ .owner_type = owner_type, .method_name = name_sym });
+                    if (trait_name == .empty or !method.found_existing) method.value_ptr.* = item_id;
                     if (trait_name != .empty and std.mem.eql(u8, ws.interner.get(trait_name), "From") and
-                        std.mem.eql(u8, ws.interner.get(name_sym), "from"))
+                        std.mem.eql(u8, name_str, "from"))
                     {
                         try out.from_methods.append(gpa, item_id);
                     }
                 } else {
                     _ = try bindScope(gpa, out, scope, name_sym, item_id);
                     _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                    if (!out.fn_map.contains(name_sym)) {
-                        try out.fn_map.put(gpa, name_sym, item_id);
-                    }
+                    _ = try out.fn_map.getOrPutValue(gpa, name_sym, item_id);
                 }
             },
             .item_struct, .item_union => {
@@ -564,9 +576,7 @@ fn collectItems(
                 }
                 _ = try bindScope(gpa, out, scope, name_sym, item_id);
                 _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                if (!out.type_map.contains(name_sym)) {
-                    try out.type_map.put(gpa, name_sym, item_id);
-                }
+                _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
             },
             .item_enum => {
                 const kw_tok = toks[node];
@@ -587,9 +597,7 @@ fn collectItems(
                 }
                 _ = try bindScope(gpa, out, scope, name_sym, item_id);
                 _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                if (!out.type_map.contains(name_sym)) {
-                    try out.type_map.put(gpa, name_sym, item_id);
-                }
+                _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
             },
             .item_trait => {
                 const kw_tok = toks[node];
@@ -607,9 +615,7 @@ fn collectItems(
                 });
                 _ = try bindScope(gpa, out, scope, name_sym, item_id);
                 _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                if (!out.type_map.contains(name_sym)) {
-                    try out.type_map.put(gpa, name_sym, item_id);
-                }
+                _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
                 // Collect trait default & required method definitions!
                 const members = ast.extra_data.items[lhss[node]..rhss[node]];
                 if (members.len > 0) {
@@ -655,9 +661,7 @@ fn collectItems(
                     try out.assoc_types.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
                 } else if (!in_trait_def) {
                     _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                    if (!out.type_map.contains(name_sym)) {
-                        try out.type_map.put(gpa, name_sym, item_id);
-                    }
+                    _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
                 }
             },
             .item_const, .item_static => {
@@ -683,9 +687,7 @@ fn collectItems(
                         try out.assoc_consts.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
                     } else {
                         _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                        if (!out.const_map.contains(name_sym)) {
-                            try out.const_map.put(gpa, name_sym, item_id);
-                        }
+                        _ = try out.const_map.getOrPutValue(gpa, name_sym, item_id);
                     }
                 }
             },
@@ -1125,8 +1127,9 @@ fn addItem(gpa: Allocator, out: *ResolveResult, row: ItemRow) Allocator.Error!It
 fn bindScope(gpa: Allocator, out: *ResolveResult, scope: ScopeId, name: SymId, item: ItemId) Allocator.Error!bool {
     if (name == .empty) return false;
     const key = packScopeKey(scope, name);
-    if (!out.scope_map.contains(key)) {
-        try out.scope_map.put(gpa, key, item);
+    const binding = try out.scope_map.getOrPut(gpa, key);
+    if (!binding.found_existing) {
+        binding.value_ptr.* = item;
         const tail = try out.scope_tail.getOrPut(gpa, scope);
         const previous = if (tail.found_existing) tail.value_ptr.* else null;
         tail.value_ptr.* = @intCast(out.scope_entries.len);
@@ -1150,44 +1153,38 @@ fn kahnTopoSort(
     defer gpa.free(in_degree);
     @memset(in_degree, 0);
 
-    // Compact CSR adjacency list (`head[u]` + `next[e]` + `to[e]`).
+    // Compact CSR adjacency list (`head[u]` + `next[e]`).
     const head = try gpa.alloc(u32, n_items);
     defer gpa.free(head);
     @memset(head, NONE);
 
     const next = try gpa.alloc(u32, edges.len);
     defer gpa.free(next);
-    const to = try gpa.alloc(ItemId, edges.len);
-    defer gpa.free(to);
 
     for (edges, 0..) |e, idx| {
         const ei: u32 = @intCast(idx);
-        to[ei] = e.to;
         next[ei] = head[e.from];
         head[e.from] = ei;
         in_degree[e.to] += 1;
     }
 
-    var queue: std.ArrayListUnmanaged(ItemId) = .empty;
-    defer queue.deinit(gpa);
-    try queue.ensureTotalCapacity(gpa, n_items);
+    // Kahn emits in FIFO order, so the output itself holds the pending queue.
 
     for (0..n_items) |i| {
         if (in_degree[i] == 0) {
-            queue.appendAssumeCapacity(@intCast(i));
+            out_order.appendAssumeCapacity(@intCast(i));
         }
     }
 
     var q_head: usize = 0;
-    while (q_head < queue.items.len) : (q_head += 1) {
-        const u = queue.items[q_head];
-        out_order.appendAssumeCapacity(u);
+    while (q_head < out_order.items.len) : (q_head += 1) {
+        const u = out_order.items[q_head];
         var e = head[u];
         while (e != NONE) : (e = next[e]) {
-            const v = to[e];
+            const v = edges[e].to;
             in_degree[v] -= 1;
             if (in_degree[v] == 0) {
-                queue.appendAssumeCapacity(v);
+                out_order.appendAssumeCapacity(v);
             }
         }
     }
