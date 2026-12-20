@@ -206,9 +206,10 @@ valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **
 Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
 compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
 loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
-invariants -> ms syntax/signatures/wire framing -> fast `gpt-6.3-astra -c model_reasoning_effort=low`
-pre-test diff review -> s targeted unit/DST/check -> min full build/release/real-project run**) so
-cheap invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** and
+invariants -> ms syntax/signatures/wire framing -> sub-second deterministic checks (`zig build test`,
+`blaze test`, formal/soundness checkers) -> s targeted unit/DST/check -> min full
+build/release/real-project run**) so cheap invariants fail at millisecond 0 instead of burning
+minutes on pre-test LLM diff reviews. **Never hide a cheap check behind an expensive stage** and
 never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
 a smaller loop (`#![no_std]` fixture, single-crate test, filtered unit/DST/E2E check) proves the
 exact seam in ms/s; escalate only *after* cheaper falsifiers and the tight loop are green. If

@@ -311,6 +311,11 @@ constructor. The checker accepts only unchecked input and the sink accepts only 
 - Only a fully drained search may produce `ExhaustedWorklist` for a negative inference or cache
   entry. Depth or step exhaustion returns typed `Limit`. Never treat incomplete work as absence.
 
+- **Untrusted proposer + tiny `O(n)` fail-closed checker:** pair fast, aggressive emitters and
+  optimizers with small linear validators (`SfiAArch64_v1`/`SfiX86_64_v1`, translation validators,
+  VOPR oracles) backed by a deterministic fallback rather than trusting complex lowering or
+  expanding the TCB. Any validator rejection fails closed into the deterministic fallback.
+
 **Prove the transformation once.** Use native `requires`, `ensures`, `recommends`, `decreases`
 and `invariant` clauses (with named return `-> (r: T)`) checked by `blaze-prove`
 (`blaze check --verify`), backed by `#![no_std]` `blaze-verify::solver` (QF_IDL, congruence

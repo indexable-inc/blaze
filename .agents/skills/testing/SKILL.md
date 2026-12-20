@@ -1,6 +1,6 @@
 ---
 name: testing
-description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; before running builds or tests on a change, run a fast code-only `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c model_reasoning_effort=low` pre-test diff review to catch obvious bugs, missing edge cases, or compile errors before burning test/build time; **No Unit-Tested Islands & failing-e2e-first** across every domain (compiler passes, runtime subsystems, transports, CLI, UI) — every new production pass/driver/handler must have a live non-test caller (`blaze::test_only`), never silently discard decision/session values (`#[blaze::linear]`/`#[must_use]`), never ship hardcoded stub callbacks (e.g. always-`NotFound` probes), and prove every shipped feature red->green end-to-end through its real production entry point rather than isolated helper unit tests; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed; hostile-scale tiny caps via `SimLimits`/`Tape::tiny_cap`/`Tape::tiny_cap_or_shipped` + typed reach points so every seed crosses rollovers/splits/evictions/compactions; and durable-storage fault injection via `StorageFaultSwarm`/`StorageFault`/`StorageFaultPoint` for missing old segments/indexes, torn tails, stale manifests, reordered syncs, and mid-GC crash recovery), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before starting any cross-layer feature, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
+description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; run sub-second deterministic checks/tests/oracles first (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews; assert physical bounds in E2E tests (latency ceiling, real upstream crate execution, fault-injected chaos seeds — never bare `exit 0`); **No Unit-Tested Islands & failing-e2e-first** across every domain (compiler passes, runtime subsystems, transports, CLI, UI) — every new production pass/driver/handler must have a live non-test caller (`blaze::test_only`), never silently discard decision/session values (`#[blaze::linear]`/`#[must_use]`), never ship hardcoded stub callbacks (e.g. always-`NotFound` probes), and prove every shipped feature red->green end-to-end through its real production entry point rather than isolated helper unit tests; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed; hostile-scale tiny caps via `SimLimits`/`Tape::tiny_cap`/`Tape::tiny_cap_or_shipped` + typed reach points so every seed crosses rollovers/splits/evictions/compactions; and durable-storage fault injection via `StorageFaultSwarm`/`StorageFault`/`StorageFaultPoint` for missing old segments/indexes, torn tails, stale manifests, reordered syncs, and mid-GC crash recovery), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before starting any cross-layer feature, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
 ---
 
 # Testing blaze
@@ -182,9 +182,10 @@ valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **
 Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
 compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
 loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
-invariants -> ms syntax/signatures/wire framing -> fast `gpt-6.3-astra -c model_reasoning_effort=low`
-pre-test diff review -> s targeted unit/DST/check -> min full build/release/real-project run**) so
-cheap invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** and
+invariants -> ms syntax/signatures/wire framing -> sub-second deterministic checks (`zig build test`,
+`blaze test`, formal/soundness checkers) -> s targeted unit/DST/check -> min full
+build/release/real-project run**) so cheap invariants fail at millisecond 0 instead of burning
+minutes on pre-test LLM diff reviews. **Never hide a cheap check behind an expensive stage** and
 never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
 a smaller loop (`#![no_std]` fixture, single-crate test, filtered unit/DST/E2E check) proves the
 exact seam in ms/s; escalate only *after* cheaper falsifiers and the tight loop are green. If
@@ -204,6 +205,8 @@ Require a live non-test caller (`blaze::test_only`), consumed decisions and guar
 (`#[blaze::linear]` / `#[must_use]`) and real callbacks. Finish when the test passes
 through the new path and the replaced path is gone. Unit tests alone cannot prove wiring.
 
+- **Physics assertions in E2E tests:** every E2E test must assert physical bounds (latency ceiling, real upstream crate execution, fault-injected chaos seeds) — never just `exit 0`, which hides multi-second debug regressions or synthetic stubs.
+
 For `edition = "blaze-2026.11"` and later, test rejection of `macro_rules!` and procedural
 macros. Exercise struct and enum synthesis with `#[blaze::reflect]`, `inline for` and
 `comptime fn Partial(comptime T: Type) -> Type`. Keep Rust 2015–2024 compatibility
@@ -214,30 +217,10 @@ and `x.match { ... }`.
 
 ## codex-for-big-refactors (rule 104)
 
-**Default `codex` `gpt-6.3-astra` worker for exploration, diagnosis, big edits & pre-test diff review
-(`blaze codemod` -> code-only `codex` `gpt-6.3-astra` -> fast pre-test diff review -> our `inherit`
-workers):** Default to `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c
-model_reasoning_effort=low` (code-only; `low` by default, escalating to `medium`/`high` only when stuck on a hard bug) for **heavy codebase
-exploration, bug diagnosis, big/mechanical code edits** (paired with `blaze codemod` where
-syntax-driven), and **fast pre-test/pre-build diff review**, while our own workers (using the
-default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep first (where
-syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern,
-path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.3-astra` worker
-for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c
-model_reasoning_effort=low` by default for heavy codebase exploration, root-cause bug diagnosis,
-simple well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated
-isolated git worktree; bump to `-c model_reasoning_effort=medium` or `high` only if stuck on a hard
-bug). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers MUST NOT run
-any git remote, release, or ops actions — zero `git push`, zero `git merge`, zero PR
-creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
-actions. (3) **Fast pre-test / pre-build diff review before burning build/test time:** before
-running builds or tests on a change, run a fast read-only `bunx @openai/codex@latest --yolo -m
-gpt-6.3-astra -c model_reasoning_effort=low` review of the diff (`git diff`) to catch obvious bugs,
-missing edge cases, unwired seams, or compile errors up front (`sharpen-your-tools`), and fix any
-findings before spending build/test time. (4) **Our `inherit`-model workers own orchestration,
-verification & landing:** our own subagents/workers (using the default `inherit` model) scope briefs
-and orchestrate lanes, inspect the diagnosis or worktree diff, run `blaze check` / `blaze test` (and
-exact-tree Rule-68 smoke), open and merge the PR, and clean up the worktree.
+1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
+2. **Code-only Codex fast mode:** use `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for heavy exploration, bug diagnosis, or big mechanical edits in an isolated git worktree (escalate to `medium`/`high` only if stuck on a hard bug). Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
+3. **Sub-second deterministic checks first:** run sub-second deterministic checks/tests/oracles (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews.
+4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run `blaze check`/`blaze test` and Rule-68 smoke, open/merge PRs, and clean up worktrees.
 
 This skill is the one home for how blaze tests and formally verifies its own code. Other skills and
 docs point here: `build-and-test` says how tests are run (`blaze test`, the central loop, the main

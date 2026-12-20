@@ -589,19 +589,11 @@ code (outside isolated hardware-floor `bstd`/driver escape hatches where no port
 exists, `hardware-floor-bstd`). Keep automatic layout/allocation rescue passes (auto-SoA,
 heap-to-stack) cheap and bounded strictly as a safety net for third-party `crates.io` code — never
 as a crutch for first-party code.
+- **Untrusted proposer + tiny `O(n)` fail-closed checker:** pair fast, aggressive emitters and optimizers with small linear validators (`SfiAArch64_v1`/`SfiX86_64_v1`, translation validators, VOPR oracles) backed by a deterministic fallback rather than trusting complex lowering or expanding the TCB. Any validator rejection fails closed into the deterministic fallback.
 
 ## codex-for-big-refactors (rule 104)
 
-1. For mechanical token patterns, path renames and AST rewrites, start with `blaze codemod`,
-   astlog or `ast-grep` (`edit-rust-by-syntax`).
-2. Use built-in workers for scoped edits and refactors as specified in `AGENTS.md`.
-   Only when explicitly requested, use the external Codex CLI with `gpt-6.3-astra` at
-   `medium` effort in a dedicated git worktree.
-   External workers may only edit code or perform read-only analysis. No git remote
-   actions, push, merge, `gh pr`, CI triggers, Cloudflare, release, ops, deployment or publishing.
-3. Before builds or tests, run a fast read-only `git diff`
-   review (`sharpen-your-tools`). Fix obvious bugs, missed edge cases, unwired seams and compile
-   errors first. If `difft` panics on a non-UTF-8 environment variable, use `git diff --no-ext-diff -- <path>`.
-4. Our `inherit` workers scope briefs, orchestrate lanes, inspect diagnoses and worktree diffs,
-   run `blaze check`, `blaze test` and exact-tree Rule-68 smoke, open and merge the PR, then
-   remove the temporary worktree.
+1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
+2. **Code-only Codex fast mode:** use `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for heavy exploration, bug diagnosis, or big mechanical edits in an isolated git worktree (escalate to `medium`/`high` only if stuck on a hard bug). Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
+3. **Sub-second deterministic checks first:** run sub-second deterministic checks/tests/oracles (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews. If `difft` panics on a non-UTF-8 environment variable, use `git diff --no-ext-diff -- <path>`.
+4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run `blaze check`/`blaze test` and Rule-68 smoke, open/merge PRs, and clean up worktrees.
