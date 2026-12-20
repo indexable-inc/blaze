@@ -858,3 +858,26 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
     try testing.expectEqual(@as(u64, 42), try arena.call0(probe));
     try verifySignedChild(&compiled, main, "blaze_macho_libsystem", msg, 42);
 }
+
+test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
+    const allocator = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(allocator);
+    var spin = try testBuilder("spin", &.{});
+    defer spin.deinit();
+    try spin.jump(0);
+    const inf_fn = try mod.addFunction(allocator, try spin.finish());
+    var ok = try testBuilder("ok", &.{});
+    defer ok.deinit();
+    try ok.ret(try ok.constU64(42));
+    const ok_fn = try mod.addFunction(allocator, try ok.finish());
+    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    defer compiled.deinit(allocator);
+    var arena = try jit.JitArena.load(allocator, &compiled);
+    defer arena.deinit();
+
+    const start = std.Io.Clock.awake.now(testing.io);
+    try testing.expectEqual(jit.TestOutcome{ .timed_out = 150 }, try arena.callTestWithTimeout(inf_fn, 150));
+    try testing.expect(start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() < 1000);
+    try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTestWithTimeout(ok_fn, 1000));
+}
