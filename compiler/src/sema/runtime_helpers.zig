@@ -15,6 +15,63 @@ const DARWIN_SYS_EXIT: u32 = 1;
 const PROT_RW: u64 = 3;
 const MAP_PRIVATE_ANON: u64 = 0x1002;
 
+/// Darwin has no BSD nanosleep syscall. With no descriptors, select waits
+/// solely for its timeval. Round up and bound each wait so conversion cannot
+/// overflow and an interrupt can cost at most one second of repeated work.
+pub fn emitThreadSleep(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_thread_sleep", &.{.u64}, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const wait = try b.createBlock();
+    const checked = try b.createBlock();
+    const failed = try b.createBlock();
+    const done = try b.createBlock();
+
+    try enter(&b, entry);
+    const tv = try b.stackAlloc(16, 8);
+    const zero = try b.constU64(0);
+    const second = try b.constU64(std.time.ns_per_s);
+    try b.writeVar(0, entry, try b.param(0));
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const left = try b.readVar(0, loop);
+    try b.branch(try b.cmp(.cmp_eq, left, zero), done, wait);
+
+    try enter(&b, wait);
+    const chunk = try b.select(.u64, try b.cmp(.cmp_ult, left, second), left, second);
+    const micros = try b.udiv(try b.add(chunk, try b.constU64(999)), try b.constU64(1000));
+    const scale = try b.constU64(std.time.us_per_s);
+    try b.store64(tv, try b.udiv(micros, scale), 0);
+    try b.store64(tv, try b.urem(micros, scale), 8);
+    const rc = try b.syscall(93, &.{ zero, zero, zero, zero, tv });
+    try b.writeVar(0, wait, left);
+    try b.branch(try b.cmp(.cmp_eq, rc, try b.sub(zero, try b.constU64(4))), loop, checked); // EINTR
+
+    try enter(&b, checked);
+    try b.writeVar(0, checked, try b.sub(left, chunk));
+    try b.branch(try b.cmp(.cmp_eq, rc, zero), loop, failed);
+    try b.sealBlock(loop);
+
+    try enter(&b, failed);
+    _ = try b.syscall(DARWIN_SYS_EXIT, &.{try b.constU64(101)});
+    try b.ret(null);
+    try enter(&b, done);
+    try b.ret(null);
+    return b.finish();
+}
+
+pub fn emitThreadYield(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_thread_yield", &.{}, .void);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    // Darwin Mach swtch() offers the processor to another runnable thread.
+    _ = try b.syscall(@bitCast(@as(i32, -60)), &.{});
+    try b.ret(null);
+    return b.finish();
+}
+
 /// `fn __blaze_vec_reserve(vec_ptr: *mut Vec<u8>, extra: usize)`
 /// `Vec<u8>` layout: `{ ptr: u64 @ 0, len: u64 @ 8, cap: u64 @ 16 }`.
 pub fn emitVecReserve(gpa: Allocator) !ssa.Function {
@@ -433,6 +490,12 @@ fn finishIo(b: *SsaBuilder, out: ValueId, fd: ?ValueId) !void {
     try b.ret(null);
 }
 
+/// Duplicate atomically with close-on-exec. Returns the new fd or negative errno.
+pub fn cloneFd(b: *SsaBuilder, fd: ValueId) !ValueId {
+    const f_dupfd_cloexec = try b.constU64(67);
+    return b.syscall(DARWIN_SYS_FCNTL, &.{ fd, f_dupfd_cloexec, try b.constU64(0) });
+}
+
 pub fn emitFdIsTerminal(gpa: Allocator) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_fd_is_terminal", &.{.u64}, .u64);
     defer b.deinit();
@@ -443,6 +506,19 @@ pub fn emitFdIsTerminal(gpa: Allocator) !ssa.Function {
     const rc = try b.syscall(DARWIN_SYS_IOCTL, &.{ try b.param(0), tiocgeta, termios });
     const zero = try b.constU64(0);
     try b.ret(try b.select(.u64, try b.cmp(.cmp_eq, rc, zero), try b.constU64(1), zero));
+    return b.finish();
+}
+
+pub fn isPathSeparator(b: *SsaBuilder, ch: ssa.ValueId) !ssa.ValueId {
+    return b.cmp(.cmp_eq, ch, try b.constU64('/'));
+}
+
+pub fn emitPathSeparator(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_path_separator", &.{.u64}, .u64);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    const matches = try isPathSeparator(&b, try b.param(0));
+    try b.ret(try b.select(.u64, matches, try b.constU64(1), try b.constU64(0)));
     return b.finish();
 }
 

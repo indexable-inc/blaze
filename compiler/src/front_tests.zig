@@ -764,7 +764,9 @@ test "resolve: nested tests import parent bindings and preserve trait method ord
         try testing.expectEqual(16, tc.layoutOf(ty).size);
         try testing.expectEqual(8, tc.layoutOf(ty).@"align");
     }
-    const dyn_ty = try tc.internDynTrait(gpa, probe);
+    const inspect = out.lookupFn(ws.interner.lookup("inspect").?) orelse return error.MissingInspect;
+    const probe_item = out.lookupInScope(out.items.items(.scope)[inspect], probe) orelse return error.MissingProbe;
+    const dyn_ty = try tc.internDynTrait(gpa, probe, probe_item);
     for ([_]bool{ true, false }) |mut| {
         const ptr = try tc.internRef(gpa, dyn_ty, mut);
         try testing.expect(tc.isFatDyn(ptr));
@@ -773,7 +775,6 @@ test "resolve: nested tests import parent bindings and preserve trait method ord
     }
     const string = try tc.internString(gpa);
     const range = try tc.internRange(gpa, typeck.TY_U32);
-    const inspect = out.lookupFn(ws.interner.lookup("inspect").?) orelse return error.MissingInspect;
     const sig = tc.fn_sigs.get(inspect) orelse return error.MissingSignature;
     const params = tc.fnSigParams(sig);
     try testing.expectEqual(5, params.len);
@@ -856,6 +857,29 @@ test "front: target and feature cfg gates control workspace bindings" {
         const sym = ws.interner.lookup(name) orelse return error.MissingBinding;
         try testing.expect(std.mem.indexOfScalar(cas.SymId, out.items.items(.name), sym) != null);
     }
+}
+
+test "workspace: cfg_attr selects the active module path and applies sibling cfg" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
+        \\#[cfg_attr(unix, path = "unix.rs")]
+        \\#[cfg_attr(windows, path = "windows.rs")]
+        \\mod os;
+        \\#[cfg_attr(unix, allow(dead_code), cfg(windows))]
+        \\mod disabled;
+    });
+    for ([_][]const u8{ "unix.rs", "windows.rs", "os.rs", "disabled.rs" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "pub struct Inner;" });
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "lib.rs", gpa);
+    defer gpa.free(path);
+    var ws = try Workspace.loadFromPath(gpa, io, path);
+    defer ws.deinit(gpa);
+    try testing.expectEqual(2, ws.files.len);
+    try testing.expectEqualStrings("unix.rs", std.fs.path.basename(ws.interner.get(ws.files.items(.path)[1])));
 }
 
 test "workspace: qualified exported TT muncher resolves hidden helper through $crate" {

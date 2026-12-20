@@ -24,12 +24,13 @@ pub const ScopeId = u32;
 pub const HostType = enum {
     Scope,
     Stdin, StdinLock, Stdout, StdoutLock, Stderr, StderrLock,
-    File, OpenOptions, ChildStdin, ChildStdout, ChildStderr, Stdio, Command, Child, ExitStatus, Output,
+    BorrowedFd, OwnedFd, File, OpenOptions, ChildStdin, ChildStdout, ChildStderr, Stdio, Command, Child, ExitStatus, Output,
 
     pub fn matches(namespace: []const u8, name: []const u8) bool {
         const kind = std.meta.stringToEnum(HostType, name) orelse return false;
         return std.mem.eql(u8, namespace, switch (kind) {
             .Stdin, .StdinLock, .Stdout, .StdoutLock, .Stderr, .StderrLock => "io",
+            .BorrowedFd, .OwnedFd => return std.mem.eql(u8, namespace, "fd") or std.mem.eql(u8, namespace, "io"),
             .File, .OpenOptions => "fs",
             .Scope => "thread",
             .ChildStdin, .ChildStdout, .ChildStderr, .Stdio, .Command, .Child, .ExitStatus, .Output => "process",
@@ -62,6 +63,7 @@ pub const ItemRow = struct {
     file_id: FileId,
     ast_node: NodeIndex,
     impl_node: NodeIndex = parser.null_node,
+    is_blanket: bool = false,
     resolved: bool,
 };
 
@@ -84,6 +86,7 @@ pub const TraitImplRow = struct {
     next_for_owner: ?usize = null,
     self_type: SymId,
     trait_name: SymId,
+    trait_item: ?ItemId = null,
     is_ref_blanket: bool,
     blanket_bound: ?SymId = null,
     file_id: FileId,
@@ -111,14 +114,17 @@ pub const ResolveResult = struct {
     test_items: std.ArrayListUnmanaged(TestEntry) = .empty,
     scope_parent: std.AutoHashMapUnmanaged(ScopeId, ScopeId) = .empty,
     scope_tail: std.ArrayListUnmanaged(?u32) = .empty,
+    builtin_names: std.AutoHashMapUnmanaged(ScopeId, std.ArrayListUnmanaged(SymId)) = .empty,
     builtin_aliases: std.AutoHashMapUnmanaged(u64, BuiltinAlias) = .empty,
     trait_method_order: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(SymId)) = .empty,
+    /// Receiver declarations in slot order, isolated by the defining trait item.
+    virtual_methods: std.AutoHashMapUnmanaged(ItemId, std.ArrayListUnmanaged(ItemId)) = .empty,
 
     items: std.MultiArrayList(ItemRow) = .{},
     scope_entries: std.MultiArrayList(ScopeEntry) = .{},
     /// Packed `(scope_id << 32) | sym_id` -> `ItemId`
     scope_map: std.AutoHashMapUnmanaged(u64, ItemId) = .empty,
-    /// `(owner_type, method_name)` -> `ItemId` (covers inherent & concrete trait impl methods)
+    /// `(owner_type, method_name)` -> `ItemId` for builtin receivers
     method_map: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
     inherent_methods: std.AutoHashMapUnmanaged(struct { owner: ItemId, name: SymId }, ItemId) = .empty,
     item_trait_methods: std.AutoHashMapUnmanaged(struct { owner: ItemId, name: SymId }, ItemId) = .empty,
@@ -137,7 +143,10 @@ pub const ResolveResult = struct {
     scope_enum_globs: std.AutoHashMapUnmanaged(ScopeId, std.ArrayListUnmanaged(ItemId)) = .empty,
     /// All `impl Trait for Type` blocks (including blanket `impl<'a, M: Trait> Trait for &'a M`).
     trait_impls: std.ArrayListUnmanaged(TraitImplRow) = .empty,
+    blanket_members: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(ItemId)) = .empty,
     blanket_defaults: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(BlanketDefault)) = .empty,
+    first_ref_impl: [2]?usize = .{ null, null },
+    first_builtin_impl: std.AutoHashMapUnmanaged(SymId, usize) = .empty,
     first_impl: std.AutoHashMapUnmanaged(ItemId, usize) = .empty,
     /// Derived traits (`#[derive(Clone, Copy, PartialEq, ...)]`) per struct/enum `ItemId`.
     item_derives: std.AutoHashMapUnmanaged(ItemId, parser.DeriveFlags) = .empty,
@@ -191,10 +200,19 @@ pub const ResolveResult = struct {
         self.test_items.deinit(gpa);
         self.scope_parent.deinit(gpa);
         self.scope_tail.deinit(gpa);
+        var builtin_lists = self.builtin_names.valueIterator();
+        while (builtin_lists.next()) |list| list.deinit(gpa);
+        self.builtin_names.deinit(gpa);
         self.builtin_aliases.deinit(gpa);
         var lists = self.trait_method_order.valueIterator();
         while (lists.next()) |list| list.deinit(gpa);
         self.trait_method_order.deinit(gpa);
+        var virtual = self.virtual_methods.valueIterator();
+        while (virtual.next()) |methods| methods.deinit(gpa);
+        self.virtual_methods.deinit(gpa);
+        var members = self.blanket_members.valueIterator();
+        while (members.next()) |list| list.deinit(gpa);
+        self.blanket_members.deinit(gpa);
         var defaults = self.blanket_defaults.valueIterator();
         while (defaults.next()) |list| list.deinit(gpa);
         self.blanket_defaults.deinit(gpa);
@@ -206,6 +224,7 @@ pub const ResolveResult = struct {
         while (eglobs.next()) |list| list.deinit(gpa);
         self.scope_enum_globs.deinit(gpa);
         self.trait_impls.deinit(gpa);
+        self.first_builtin_impl.deinit(gpa);
         self.first_impl.deinit(gpa);
         self.item_derives.deinit(gpa);
         self.file_scopes.deinit(gpa);
@@ -265,14 +284,27 @@ pub const ResolveResult = struct {
     /// inherited default method from any `impl Trait for owner_type`.
     pub fn lookupMethodOrTraitDefault(self: *const ResolveResult, owner_type: SymId, method_name: SymId) ?ItemId {
         if (self.lookupMethod(owner_type, method_name)) |id| return id;
-        for (self.trait_impls.items) |ti| {
-            if (!ti.is_ref_blanket and ti.blanket_bound == null and ti.self_type == owner_type) {
-                if (self.trait_methods.get(.{ .owner_type = ti.trait_name, .method_name = method_name })) |tm| {
-                    return tm;
-                }
-            }
+        var next = self.first_builtin_impl.get(owner_type);
+        while (next) |index| {
+            const ti = self.trait_impls.items[index];
+            if (self.trait_methods.get(.{ .owner_type = ti.trait_name, .method_name = method_name })) |tm| return tm;
+            next = ti.next_for_owner;
         }
         return null;
+    }
+
+    /// Only consider unconditional impls after concrete lookup has failed.
+    pub fn lookupBlanket(self: *const ResolveResult, name: SymId, trait_name: ?SymId) ?ItemId {
+        const candidates = self.blanket_members.get(name) orelse return null;
+        var selected: ?ItemId = null;
+        for (candidates.items) |id| {
+            if (trait_name) |trait| {
+                if (self.items.items(.trait_name)[id] != trait) continue;
+            }
+            if (selected != null) return null;
+            selected = id;
+        }
+        return selected;
     }
 
     pub inline fn lookupAssocType(self: *const ResolveResult, owner_type: SymId, assoc_name: SymId) ?ItemId {
@@ -289,8 +321,11 @@ pub const ResolveResult = struct {
     }
 
     pub fn hasTraitImpl(self: *const ResolveResult, owner_type: SymId, trait_name: SymId) bool {
-        for (self.trait_impls.items) |ti| {
-            if (!ti.is_ref_blanket and ti.blanket_bound == null and ti.self_type == owner_type and ti.trait_name == trait_name) return true;
+        var next = self.first_builtin_impl.get(owner_type);
+        while (next) |index| {
+            const ti = self.trait_impls.items[index];
+            if (ti.trait_name == trait_name) return true;
+            next = ti.next_for_owner;
         }
         return false;
     }
@@ -318,13 +353,49 @@ pub const ResolveResult = struct {
         return self.crate_scopes.get(name);
     }
 
-    pub fn moduleSegment(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, scope: ScopeId, name: SymId, first: bool) ?ScopeId {
+    pub fn moduleSegment(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, scope: ScopeId, name: SymId, first: bool, block_root: ?ItemId) ?ScopeId {
+        if (first) {
+            if (block_root) |item| return self.mod_scopes.get(item);
+        }
         if (self.lookupInScope(scope, name)) |item| return self.mod_scopes.get(item);
         return if (first) self.externalScope(ws, file, name) else null;
     }
 
+    pub fn pathType(res: *const ResolveResult, ws: *const workspace.Workspace, file_id: FileId, type_scope: ScopeId, first: u32, htok: u32, sym: SymId, block_root: ?ItemId) ?ItemId {
+        const item = res.pathItem(ws, file_id, type_scope, first, htok, sym, block_root) orelse return null;
+        return res.typeItem(item);
+    }
+
+    pub fn pathItem(res: *const ResolveResult, ws: *const workspace.Workspace, file_id: FileId, type_scope: ScopeId, first: u32, htok: u32, sym: SymId, block_root: ?ItemId) ?ItemId {
+        const lexed = &ws.files.items(.lexed)[file_id];
+        const tok_tags = lexed.tokens.items(.tag);
+        const src = ws.files.items(.src)[file_id];
+        var scope = type_scope;
+        var part = first;
+        while (part < htok) : (part += 2) {
+            if (part + 1 >= htok or tok_tags[part + 1] != .colon_colon) return null;
+            switch (tok_tags[part]) {
+                .kw_crate => {
+                    const root_file = ws.crates.items(.root_file)[ws.files.items(.crate_id)[file_id]];
+                    if (root_file >= res.file_scopes.items.len) return null;
+                    scope = res.file_scopes.items[root_file];
+                },
+                .kw_self => {},
+                .kw_super => scope = res.scope_parent.get(scope) orelse return null,
+                else => {
+                    const module = ws.interner.lookup(tokText(src, lexed, part)) orelse return null;
+                    scope = res.moduleSegment(ws, file_id, scope, module, part == first, block_root) orelse return null;
+                },
+            }
+        }
+        return res.lookupInScope(scope, sym);
+    }
+
     pub fn scopedType(self: *const ResolveResult, scope: ScopeId, name: SymId) ?ItemId {
-        const item = self.lookupInScope(scope, name) orelse return null;
+        return self.typeItem(self.lookupInScope(scope, name) orelse return null);
+    }
+
+    fn typeItem(self: *const ResolveResult, item: ItemId) ?ItemId {
         const kind = self.items.items(.kind)[item];
         return if (kind == .struct_def or kind == .enum_def or kind == .union_def or kind == .type_alias) item else null;
     }
@@ -513,9 +584,17 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     while (impl_index != 0) {
         impl_index -= 1;
         const imp = &out.trait_impls.items[impl_index];
-        if (imp.is_ref_blanket) continue;
+        if (imp.is_ref_blanket) {
+            if (imp.blanket_bound == null) continue;
+            const ast = &ws.files.items(.ast)[imp.file_id];
+            const mut = ast.nodes.items(.rhs)[ast.implInfo(imp.impl_node).self_ty];
+            imp.next_for_owner = out.first_ref_impl[mut];
+            out.first_ref_impl[mut] = impl_index;
+            continue;
+        }
         if (imp.blanket_bound) |bound| {
             for (out.traitMethods(imp.trait_name)) |name| {
+                if (bound == .empty and out.lookupBlanket(name, imp.trait_name) != null) continue;
                 const method = out.trait_methods.get(.{ .owner_type = imp.trait_name, .method_name = name }) orelse continue;
                 const ast = &ws.files.items(.ast)[out.items.items(.file_id)[method]];
                 if (ast.fnInfo(out.items.items(.ast_node)[method]).body == parser.null_node) continue;
@@ -525,20 +604,41 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
             }
             continue;
         }
-        const owner = out.scopedType(imp.scope, imp.self_type) orelse continue;
+        const owner = switch (try implOwner(gpa, ws, &out, imp.file_id, imp.scope, imp.impl_node, imp.self_type)) {
+            .item => |item| item,
+            .builtin => |symbol| {
+                imp.self_type = symbol;
+                const head = try out.first_builtin_impl.getOrPut(gpa, symbol);
+                if (head.found_existing) imp.next_for_owner = head.value_ptr.*;
+                head.value_ptr.* = impl_index;
+                continue;
+            },
+        };
+        const tree = &ws.files.items(.ast)[imp.file_id];
+        const trait_ty = tree.implInfo(imp.impl_node).trait_ty;
+        if (trait_ty != parser.null_node and tree.nodes.items(.tag)[trait_ty] == .ty_path) {
+            const path = implPath(ws, imp.file_id, trait_ty);
+            imp.trait_item = out.pathItem(ws, imp.file_id, imp.scope, path.first, path.head, imp.trait_name, null);
+        }
         const head = try out.first_impl.getOrPut(gpa, owner);
         if (head.found_existing) imp.next_for_owner = head.value_ptr.*;
         head.value_ptr.* = impl_index;
     }
     for (kinds, 0..) |kind, id| {
-        if (kind != .method_def) continue;
-        const owner = out.scopedType(scopes[id], out.items.items(.owner_type)[id]) orelse continue;
+        if (kind != .method_def or out.items.items(.is_blanket)[id]) continue;
+        const node = out.items.items(.impl_node)[id];
+        if (node == parser.null_node) continue;
         const trait_name = out.items.items(.trait_name)[id];
-        // A trait declaration is not an override on a same-named concrete type.
-        if (trait_name != .empty and trait_name == out.items.items(.owner_type)[id]) {
-            if (out.trait_methods.get(.{ .owner_type = trait_name, .method_name = names[id] })) |decl|
-                if (decl == id) continue;
-        }
+        const owner = switch (try implOwner(gpa, ws, &out, file_ids[id], scopes[id], node, out.items.items(.owner_type)[id])) {
+            .item => |item| item,
+            .builtin => |symbol| {
+                if (trait_name != .empty)
+                    try out.impl_methods.put(gpa, .{ .owner = symbol, .trait_name = trait_name, .method = names[id] }, @intCast(id));
+                const method = try out.method_map.getOrPut(gpa, .{ .owner_type = symbol, .method_name = names[id] });
+                if (trait_name == .empty or !method.found_existing) method.value_ptr.* = @intCast(id);
+                continue;
+            },
+        };
         if (trait_name == .empty) {
             try out.inherent_methods.put(gpa, .{ .owner = owner, .name = names[id] }, @intCast(id));
         } else {
@@ -564,6 +664,7 @@ const Decl = struct {
     child: FileId = workspace.NONE,
     block: NodeIndex = parser.null_node,
     parent_block: NodeIndex = parser.null_node,
+    is_blanket: bool = false,
     derives: ?parser.DeriveFlags = null,
     impl_node: NodeIndex = parser.null_node,
 };
@@ -615,7 +716,7 @@ const Extraction = struct {
         const base = out.scope_count;
         for (self.impls.items) |imp| try out.trait_impls.append(gpa, .{
             .scope = if (imp.scope == 0) out.file_scopes.items[fi] else base + (imp.scope - 1),
-            .self_type = if (imp.blanket) .empty else ids[@backingInt(imp.owner)],
+            .self_type = ids[@backingInt(imp.owner)],
             .trait_name = ids[@backingInt(imp.trait)],
             .is_ref_blanket = imp.blanket,
             .blanket_bound = if (imp.bound) |b| ids[@backingInt(b)] else null,
@@ -623,6 +724,8 @@ const Extraction = struct {
             .impl_node = imp.node,
         });
         try out.scope_tail.appendNTimes(gpa, null, self.scopes);
+        // collectItems emits each trait immediately followed by its members.
+        var current_trait: ItemId = NONE;
         for (self.decls.items) |d| {
             const scope = if (d.scope == 0) out.file_scopes.items[fi] else base + (d.scope - 1);
             const name_sym = ids[@backingInt(d.name)];
@@ -637,8 +740,16 @@ const Extraction = struct {
                 .file_id = fi,
                 .ast_node = d.node,
                 .impl_node = d.impl_node,
+                .is_blanket = d.is_blanket,
                 .resolved = d.kind != .extern_crate and d.kind != .use_import,
             });
+            if (d.is_blanket) {
+                try out.item_by_node.put(gpa, .{ .file = fi, .node = d.node }, item_id);
+                const entry = try out.blanket_members.getOrPut(gpa, name_sym);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(gpa, item_id);
+                continue;
+            }
             if (d.derives) |df| try out.item_derives.put(gpa, item_id, df);
             if (d.block != parser.null_node) {
                 try out.item_by_node.put(gpa, .{ .file = fi, .node = d.node }, item_id);
@@ -663,16 +774,19 @@ const Extraction = struct {
                 .extern_crate, .use_import => try dirty.append(gpa, item_id),
                 .fn_def, .method_def => {
                     if (d.in_trait) {
+                        const ast = &ws.files.items(.ast)[fi];
+                        const params = ast.fnInfo(d.node).params;
+                        if (params.len != 0 and ast.nodes.items(.lhs)[params[0]] == parser.null_node) {
+                            const slots = try out.virtual_methods.getOrPut(gpa, current_trait);
+                            if (!slots.found_existing) slots.value_ptr.* = .empty;
+                            try slots.value_ptr.append(gpa, item_id);
+                        }
                         const order = try out.trait_method_order.getOrPut(gpa, trait_name);
                         if (!order.found_existing) order.value_ptr.* = .empty;
                         try order.value_ptr.append(gpa, name_sym);
                         try out.trait_methods.put(gpa, .{ .owner_type = trait_name, .method_name = name_sym }, item_id);
                     } else if (d.kind == .method_def) {
-                        if (trait_name != .empty)
-                            try out.impl_methods.put(gpa, .{ .owner = owner_type, .trait_name = trait_name, .method = name_sym }, item_id);
-                        // Inherent impl methods take priority over trait impl methods on name collision.
-                        const method = try out.method_map.getOrPut(gpa, .{ .owner_type = owner_type, .method_name = name_sym });
-                        if (trait_name == .empty or !method.found_existing) method.value_ptr.* = item_id;
+                        if (trait_name != .empty) try out.item_by_node.put(gpa, .{ .file = fi, .node = d.node }, item_id);
                         if (trait_name != .empty and std.mem.eql(u8, ws.interner.get(name_sym), "from") and std.mem.eql(u8, ws.interner.get(trait_name), "From")) {
                             const target = ws.files.items(.ast)[fi].implInfo(d.impl_node).self_ty;
                             try out.from_methods.append(gpa, .{ .item = item_id, .target = target });
@@ -684,6 +798,7 @@ const Extraction = struct {
                     }
                 },
                 .struct_def, .union_def, .enum_def, .trait_def => {
+                    if (d.kind == .trait_def) current_trait = item_id;
                     _ = try bindScope(gpa, out, scope, name_sym, item_id);
                     _ = try bindScope(gpa, out, 0, name_sym, item_id);
                     _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
@@ -890,12 +1005,13 @@ fn collectItems(
                 const trait = try out.record(gpa, extractTypeHead(ws, file_id, info.trait_ty));
                 const param = if (owner == .empty) null else selfParamToken(ws, file_id, node, info.self_ty, out.names.items[@backingInt(owner) - 1]);
                 const blanket = param != null and tags[info.self_ty] == .ty_ref;
-                // Only index empty positive impls with a bare parameter and a
+                // Only index positive impls with a bare parameter and a
                 // fully understood bound. Never erase extra predicates.
                 var bound: ?LocalName = null;
                 if (param) |p| {
-                    if (!blanket and trait != .empty and info.members.len == 0 and
-                        rhss[info.self_ty] == lhss[info.self_ty] + 1 and tok_tags[rhss[info.self_ty]] == .l_brace)
+                    const parameter = if (blanket) lhss[info.self_ty] else info.self_ty;
+                    if (trait != .empty and tags[parameter] == .ty_path and
+                        rhss[parameter] == lhss[parameter] + 1 and tok_tags[rhss[parameter]] == .l_brace)
                     {
                         var t = p + 1;
                         var path: LocalName = .empty;
@@ -905,11 +1021,18 @@ fn collectItems(
                             path = try out.record(gpa, tokText(src, lexed, t));
                             t += 1;
                         }
-                        if (tok_tags[t] == .gt and tok_tags[t + 1] != .bang) bound = path;
+                        if (tok_tags[t] == .gt and tok_tags[t + 1] != .bang and
+                            (blanket or path == .empty or info.members.len == 0)) bound = path;
                     }
                 }
                 if (trait != .empty) try out.impls.append(gpa, .{ .owner = owner, .trait = trait, .blanket = blanket, .bound = bound, .node = node, .scope = scope });
-                if (owner != .empty and !blanket) try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, node, info.members);
+                if (owner != .empty and !blanket) {
+                    const start = out.decls.items.len;
+                    try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, node, info.members);
+                    if (bound == .empty) {
+                        for (out.decls.items[start..]) |*decl| decl.is_blanket = true;
+                    }
+                }
             },
             .item_fn => {
                 const bytes = tokText(src, lexed, ast.fnInfo(node).name_tok);
@@ -1028,7 +1151,8 @@ fn addEnumGlob(gpa: Allocator, out: *ResolveResult, scope: ScopeId, enum_item: I
     return true;
 }
 
-pub const UseAliases = std.ArrayListUnmanaged(struct { name: SymId, item: ItemId });
+pub const UseTarget = union(enum) { item: ItemId, builtin: ResolveResult.BuiltinAlias };
+pub const UseAliases = std.ArrayListUnmanaged(struct { name: SymId, target: UseTarget });
 
 // File tokens are immutable throughout the fixpoint. Cache only names
 // actually visited so unresolved paths keep their original interning order.
@@ -1037,6 +1161,25 @@ const ImportNames = [512]struct { file: FileId = workspace.NONE, tok: u32 = 0, s
 const UseDestination = union(enum) {
     module: struct { out: *ResolveResult, item: ItemId, names: *ImportNames },
     block: struct { aliases: *UseAliases, enum_globs: *std.ArrayListUnmanaged(ItemId) },
+
+    fn bindBuiltin(dest: UseDestination, gpa: Allocator, scope: ScopeId, name: SymId, alias: ResolveResult.BuiltinAlias, kind: enum { explicit, glob }) Allocator.Error!bool {
+        switch (dest) {
+            .module => |m| {
+                const binding = try m.out.builtin_aliases.getOrPut(gpa, packScopeKey(scope, name));
+                if (binding.found_existing and kind == .glob) return false;
+                binding.value_ptr.* = alias;
+                if (binding.found_existing) return false;
+                const names = try m.out.builtin_names.getOrPut(gpa, scope);
+                if (!names.found_existing) names.value_ptr.* = .empty;
+                try names.value_ptr.append(gpa, name);
+                return true;
+            },
+            .block => |block| {
+                try block.aliases.append(gpa, .{ .name = name, .target = .{ .builtin = alias } });
+                return false;
+            },
+        }
+    }
 
     fn intern(dest: UseDestination, gpa: Allocator, ws: *workspace.Workspace, file: FileId, tok: u32) Allocator.Error!SymId {
         const src = ws.files.items(.src)[file];
@@ -1064,10 +1207,13 @@ pub fn collectBlockUse(
     aliases: *UseAliases,
     enum_globs: *std.ArrayListUnmanaged(ItemId),
 ) Allocator.Error!void {
-    _ = try resolveUseTree(gpa, ws, out, file_id, scope, null, true, start, end, .{
+    _ = try resolveUseTree(gpa, ws, out, file_id, scope, null, null, true, start, end, .{
         .block = .{ .aliases = aliases, .enum_globs = enum_globs },
     });
 }
+
+// Keep canonical symbols across files and the local spelling for renamed::{self, ...}.
+const BuiltinPrefix = struct { parent: ?SymId = null, current: SymId, binding: ?SymId = null };
 
 fn resolveUseTree(
     gpa: Allocator,
@@ -1076,6 +1222,7 @@ fn resolveUseTree(
     file_id: FileId,
     dest_scope: ScopeId,
     base_scope: ?ScopeId,
+    base_builtin: ?BuiltinPrefix,
     is_root: bool,
     start_tok: u32,
     end_tok: u32,
@@ -1089,6 +1236,7 @@ fn resolveUseTree(
     while (t < end_tok and t < tok_tags.len and (tok_tags[t] == .comma or tok_tags[t] == .semi)) t += 1;
     if (t >= end_tok or t >= tok_tags.len) return status;
 
+    var builtin_prefix = base_builtin;
     var cur_scope: ?ScopeId = base_scope;
     var cur_enum_item: ?ItemId = null;
     if (t < end_tok and tok_tags[t] == .colon_colon) t += 1;
@@ -1097,7 +1245,9 @@ fn resolveUseTree(
     while (t + 1 < end_tok and t + 1 < tok_tags.len and
         tok_tags[t].isAnyKeywordOrIdent() and tok_tags[t + 1] == .colon_colon) : (t += 2)
     {
-        if (tok_tags[t] == .kw_super) {
+        if (builtin_prefix) |prefix| {
+            builtin_prefix = .{ .parent = prefix.current, .current = try dest.intern(gpa, ws, file_id, t) };
+        } else if (tok_tags[t] == .kw_super) {
             cur_scope = out.scope_parent.get(cur_scope orelse dest_scope) orelse {
                 status.all_resolved = false;
                 return status;
@@ -1117,8 +1267,16 @@ fn resolveUseTree(
             cur_enum_item = null;
         } else {
             const sym = try dest.intern(gpa, ws, file_id, t);
+            const lookup_scope = cur_scope orelse dest_scope;
+            const resolved_item = out.lookupInScope(lookup_scope, sym);
+            if (resolved_item == null) {
+                if (out.lookupBuiltinAlias(lookup_scope, sym)) |alias| {
+                    builtin_prefix = .{ .parent = alias.namespace, .current = alias.name, .binding = sym };
+                    continue;
+                }
+            }
             if (is_root and t == first) {
-                if (out.lookupInScope(dest_scope, sym)) |local_item| {
+                if (resolved_item) |local_item| {
                     if (out.mod_scopes.get(local_item)) |ms| {
                         cur_scope = ms;
                         continue;
@@ -1132,44 +1290,16 @@ fn resolveUseTree(
                     cur_scope = cs;
                     continue;
                 }
-                // Sysroot-free imports have no ItemId. Keep the namespace so
-                // imported io::Error and io::Result retain their builtin ABI.
-                if (dest == .module and t + 4 < end_tok and t + 4 < tok_tags.len and
-                    tok_tags[t + 3] == .colon_colon and tok_tags[t + 4].isIdentLike())
-                {
-                    const root = ws.interner.get(sym);
-                    const src = ws.files.items(.src)[file_id];
-                    const namespace = tokText(src, lexed, t + 2);
-                    const leaf = tokText(src, lexed, t + 4);
-                    const renamed = t + 6 < end_tok and t + 6 < tok_tags.len and
-                        tok_tags[t + 5] == .kw_as and tok_tags[t + 6].isIdentLike();
-                    const last = if (renamed) t + 6 else t + 4;
-                    if ((last + 1 == end_tok or (last + 1 < tok_tags.len and tok_tags[last + 1] == .semi)) and
-                        (std.mem.eql(u8, root, "core") or std.mem.eql(u8, root, "std")) and
-                        (HostType.matches(namespace, leaf) or
-                            (std.mem.eql(u8, namespace, "option") and std.mem.eql(u8, leaf, "Option")) or
-                            (std.mem.eql(u8, namespace, "result") and std.mem.eql(u8, leaf, "Result")) or
-                            (std.mem.eql(u8, namespace, "fs") and
-                                (std.mem.eql(u8, leaf, "DirEntry") or std.mem.eql(u8, leaf, "ReadDir") or
-                                    std.mem.eql(u8, leaf, "Metadata") or std.mem.eql(u8, leaf, "FileType"))) or
-                            (std.mem.eql(u8, namespace, "io") and
-                                (std.mem.eql(u8, leaf, "Error") or std.mem.eql(u8, leaf, "ErrorKind") or
-                                    std.mem.eql(u8, leaf, "IsTerminal") or std.mem.eql(u8, leaf, "Result")))))
-                    {
-                        const alias = try dest.intern(gpa, ws, file_id, last);
-                        try dest.module.out.builtin_aliases.put(gpa, packScopeKey(dest_scope, alias), .{
-                            .name = try dest.intern(gpa, ws, file_id, t + 4),
-                            .namespace = try dest.intern(gpa, ws, file_id, t + 2),
-                        });
-                        dest.module.out.items.items(.name)[dest.module.item] = alias;
-                        return status;
-                    }
+                // Only enter the sysroot-free tree after real modules and crates.
+                const root = ws.interner.get(sym);
+                if (std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "core") or std.mem.eql(u8, root, "alloc")) {
+                    builtin_prefix = .{ .current = sym };
+                    continue;
                 }
                 status.all_resolved = false;
                 return status;
             }
-            const lookup_scope = cur_scope orelse dest_scope;
-            const target_item = out.lookupInScope(lookup_scope, sym) orelse {
+            const target_item = resolved_item orelse {
                 status.all_resolved = false;
                 return status;
             };
@@ -1192,6 +1322,19 @@ fn resolveUseTree(
 
     if (tok_tags[t] == .star) {
         status.has_glob = true;
+        if (builtin_prefix != null) return .{ .has_glob = true, .all_resolved = false };
+        // Visit only the source module's builtins. A new binding keeps the
+        // import fixpoint alive for earlier named imports and transitive globs.
+        if (cur_enum_item == null) {
+            if (cur_scope) |source| {
+                if (out.builtin_names.get(source)) |names| {
+                    for (names.items) |name| {
+                        const alias = out.lookupBuiltinAlias(source, name).?;
+                        if (try dest.bindBuiltin(gpa, dest_scope, name, alias, .glob)) status.added_any = true;
+                    }
+                }
+            }
+        }
         const module = switch (dest) {
             .module => |m| m,
             .block => |block| {
@@ -1237,7 +1380,7 @@ fn resolveUseTree(
                     depth -= 1;
                     if (depth == 0) {
                         if (k > elem_start) {
-                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, dest);
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, builtin_prefix, is_root and cur_scope == null and builtin_prefix == null, elem_start, k, dest);
                             if (!sub.all_resolved) status.all_resolved = false;
                             if (sub.added_any) status.added_any = true;
                             if (sub.has_glob) status.has_glob = true;
@@ -1248,7 +1391,7 @@ fn resolveUseTree(
                 .comma => {
                     if (depth == 1) {
                         if (k > elem_start) {
-                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, dest);
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, builtin_prefix, is_root and cur_scope == null and builtin_prefix == null, elem_start, k, dest);
                             if (!sub.all_resolved) status.all_resolved = false;
                             if (sub.added_any) status.added_any = true;
                             if (sub.has_glob) status.has_glob = true;
@@ -1280,7 +1423,28 @@ fn resolveUseTree(
     if (orig_ident) |oid| {
         // In m::{self, T}, self denotes m, not a child named "self".
         const import_self = tok_tags[oid] == .kw_self;
+        if (builtin_prefix) |prefix| {
+            const namespace = if (import_self) prefix.parent orelse return .{ .all_resolved = false } else prefix.current;
+            const alias = ResolveResult.BuiltinAlias{
+                .name = if (import_self) prefix.current else try dest.intern(gpa, ws, file_id, oid),
+                .namespace = namespace,
+            };
+            const default_name = if (import_self) prefix.binding orelse alias.name else alias.name;
+            const binding = if (alias_ident) |aid| try dest.intern(gpa, ws, file_id, aid) else default_name;
+            status.added_any = try dest.bindBuiltin(gpa, dest_scope, binding, alias, .explicit);
+            if (dest == .module and base_builtin == null) dest.module.out.items.items(.name)[dest.module.item] = binding;
+            return status;
+        }
         const orig_sym = try dest.intern(gpa, ws, file_id, oid);
+        const source = cur_scope orelse dest_scope;
+        if (!import_self and out.lookupInScope(source, orig_sym) == null) {
+            if (out.lookupBuiltinAlias(source, orig_sym)) |alias| {
+                const binding = if (alias_ident) |aid| try dest.intern(gpa, ws, file_id, aid) else orig_sym;
+                status.added_any = try dest.bindBuiltin(gpa, dest_scope, binding, alias, .explicit);
+                if (dest == .module) dest.module.out.items.items(.name)[dest.module.item] = binding;
+                return status;
+            }
+        }
         const leaf_item: ?ItemId = blk: {
             if (import_self) break :blk out.module_items.get(cur_scope orelse dest_scope);
             if (out.lookupInScope(cur_scope orelse dest_scope, orig_sym)) |item| break :blk item;
@@ -1303,7 +1467,7 @@ fn resolveUseTree(
                 status.added_any = try bindScope(gpa, module.out, dest_scope, bind_sym, target);
                 module.out.items.items(.name)[module.item] = bind_sym;
             },
-            .block => |block| try block.aliases.append(gpa, .{ .name = bind_sym, .item = target }),
+            .block => |block| try block.aliases.append(gpa, .{ .name = bind_sym, .target = .{ .item = target } }),
         }
     }
     return status;
@@ -1322,7 +1486,53 @@ fn resolveUseNode(
     const ast = &ws.files.items(.ast)[file_id];
     const start_tok = ast.nodes.items(.lhs)[node];
     const end_tok = ast.nodes.items(.rhs)[node];
-    return resolveUseTree(gpa, ws, out, file_id, scope, null, true, start_tok, end_tok, .{ .module = .{ .out = out, .item = item_id, .names = names } });
+    return resolveUseTree(gpa, ws, out, file_id, scope, null, null, true, start_tok, end_tok, .{ .module = .{ .out = out, .item = item_id, .names = names } });
+}
+
+pub const io_error_owner = "std::io::Error";
+
+const ImplOwner = union(enum) { item: ItemId, builtin: SymId };
+
+fn implPath(ws: *const workspace.Workspace, file: FileId, ty: NodeIndex) struct { first: u32, head: u32 } {
+    const ast = &ws.files.items(.ast)[file];
+    const tags = ws.files.items(.lexed)[file].tokens.items(.tag);
+    const start = ast.nodes.items(.lhs)[ty];
+    const end = ast.nodes.items(.rhs)[ty];
+    const first = start + @as(u32, @intFromBool(tags[start] == .colon_colon));
+    var head = first;
+    while (head + 2 < end and tags[head + 1] == .colon_colon and tags[head + 2] != .lt) head += 2;
+    return .{ .first = first, .head = head };
+}
+
+// Resolve after imports settle. A qualified head must never bind to a
+// same-named declaration in the impl's enclosing module.
+fn implOwner(gpa: Allocator, ws: *workspace.Workspace, res: *const ResolveResult, file: FileId, scope: ScopeId, node: NodeIndex, name: SymId) !ImplOwner {
+    const ast = &ws.files.items(.ast)[file];
+    const lexed = &ws.files.items(.lexed)[file];
+    const src = ws.files.items(.src)[file];
+    var ty = ast.implInfo(node).self_ty;
+    while (ty != parser.null_node) {
+        switch (ast.nodes.items(.tag)[ty]) {
+            .ty_ref, .ty_ptr, .ty_paren => ty = ast.nodes.items(.lhs)[ty],
+            else => break,
+        }
+    }
+    if (ty != parser.null_node and ast.nodes.items(.tag)[ty] == .ty_path) {
+        const path = implPath(ws, file, ty);
+        const first = path.first;
+        const head = path.head;
+        if (head == first) {
+            if (res.lookupBuiltinAlias(scope, name)) |alias| {
+                if (std.mem.eql(u8, ws.interner.get(alias.namespace), "io") and std.mem.eql(u8, ws.interner.get(alias.name), "Error"))
+                    return .{ .builtin = try ws.interner.intern(gpa, io_error_owner) };
+                return .{ .builtin = alias.name };
+            }
+        } else if (std.mem.eql(u8, ws.interner.get(name), "Error") and std.mem.eql(u8, tokText(src, lexed, head - 2), "io") and
+            (head == first + 2 or (head == first + 4 and std.mem.eql(u8, tokText(src, lexed, first), "std"))))
+            return .{ .builtin = try ws.interner.intern(gpa, io_error_owner) };
+        if (res.pathType(ws, file, scope, first, head, name, null)) |item| return .{ .item = item };
+    }
+    return .{ .builtin = name };
 }
 
 fn extractTypeHead(ws: *const workspace.Workspace, file_id: FileId, ty_node: NodeIndex) []const u8 {

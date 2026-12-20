@@ -200,7 +200,7 @@ const CfgParser = struct {
     }
 };
 
-fn unquoteStr(s: []const u8) []const u8 {
+pub fn unquoteStr(s: []const u8) []const u8 {
     if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') return s[1 .. s.len - 1];
     if (s.len >= 3 and s[0] == 'r') {
         var i: usize = 1;

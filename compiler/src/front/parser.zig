@@ -192,6 +192,8 @@ pub const Ast = struct {
     cfg_env: macro.CfgEnv = .{},
     cfg_storage: ?std.heap.ArenaAllocator = null,
 
+    /// Borrowed from source during module discovery. The store persists resolved edges.
+    module_paths: std.AutoHashMapUnmanaged(NodeIndex, []const u8) = .empty,
     /// Nodes excluded by a predicate other than exact #[cfg(test)].
     cfg_disabled_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     /// Items annotated with #[cfg(test)].
@@ -241,6 +243,7 @@ pub const Ast = struct {
         if (self.cfg_storage) |*storage| storage.deinit();
         self.nodes.deinit(gpa);
         self.extra_data.deinit(gpa);
+        self.module_paths.deinit(gpa);
         self.cfg_disabled_nodes.deinit(gpa);
         self.cfg_test_nodes.deinit(gpa);
         self.ignore_nodes.deinit(gpa);
@@ -622,6 +625,7 @@ const Parser = struct {
 
     const OuterAttrMeta = struct {
         count: u32 = 0,
+        module_path: ?[]const u8 = null,
         is_cfg_disabled: bool = false,
         is_cfg_test: bool = false,
         is_ignore: bool = false,
@@ -633,6 +637,10 @@ const Parser = struct {
     };
 
     fn recordAttrs(self: *Parser, meta: OuterAttrMeta, node: NodeIndex) Allocator.Error!void {
+        if (meta.module_path) |path| {
+            if (node != null_node and self.ast.nodes.items(.tag)[node] == .item_mod)
+                try self.ast.module_paths.put(self.gpa, node, path);
+        }
         if (meta.is_cfg_disabled) try self.ast.cfg_disabled_nodes.put(self.gpa, node, {});
         if (meta.is_cfg_test) try self.ast.cfg_test_nodes.put(self.gpa, node, {});
         if (meta.is_test) try self.ast.test_nodes.put(self.gpa, node, {});
@@ -643,73 +651,103 @@ const Parser = struct {
         if (meta.derives.any()) try self.ast.derive_flags.put(self.gpa, node, meta.derives);
     }
 
+    fn applyOuterAttr(self: *Parser, meta: *OuterAttrMeta, start: u32, end_tok: u32, depth: u32) void {
+        if (depth >= max_depth) {
+            self.ast.summary.error_count += 1;
+            meta.is_cfg_disabled = true;
+            return;
+        }
+        // Walk only the attribute path, never nested predicates or arguments.
+        var last = start;
+        if (last < end_tok and self.tags[last] == .colon_colon) last += 1;
+        while (last + 2 < end_tok and self.tags[last].isIdentLike() and self.tags[last + 1] == .colon_colon) last += 2;
+        if (last + 1 == end_tok and self.tags[last] == .ident and
+            std.mem.eql(u8, self.tokSlice(last), "test"))
+        {
+            meta.is_test = true;
+        }
+        if (start < end_tok and self.tags[start].isIdentLike()) {
+            const attr_name = self.tokSlice(start);
+            if (std.mem.eql(u8, attr_name, "should_panic")) {
+                meta.is_should_panic = true;
+            } else if (std.mem.eql(u8, attr_name, "ignore")) {
+                meta.is_ignore = true;
+            } else if (std.mem.eql(u8, attr_name, "path") and start + 3 == end_tok and self.tags[start + 1] == .eq and
+                (self.tags[start + 2] == .str_lit or self.tags[start + 2] == .raw_str_lit))
+            {
+                if (meta.module_path == null) meta.module_path = macro.unquoteStr(self.tokSlice(start + 2));
+            } else if (std.mem.eql(u8, attr_name, "cfg") or std.mem.eql(u8, attr_name, "cfg_attr")) {
+                if (start + 3 > end_tok or self.tags[start + 1] != .l_paren or self.tags[end_tok - 1] != .r_paren) return;
+                const first = start + 2;
+                const limit = end_tok - 1;
+                if (std.mem.eql(u8, attr_name, "cfg")) {
+                    if (first + 1 == limit and self.tags[first] == .ident and std.mem.eql(u8, self.tokSlice(first), "test")) {
+                        meta.is_cfg_test = true;
+                    } else if (!macro.evalCfgTokens(self.cfg_env, self.src, self.tags, self.starts, self.lens, first, limit)) {
+                        meta.is_cfg_disabled = true;
+                    }
+                    return;
+                }
+
+                // Split only at top-level commas. Inactive payloads have no effects.
+                var part = first;
+                var nesting: u32 = 0;
+                var i = first;
+                while (i <= limit) : (i += 1) {
+                    if (i == limit or (nesting == 0 and self.tags[i] == .comma)) {
+                        if (part == first) {
+                            if (!macro.evalCfgTokens(self.cfg_env, self.src, self.tags, self.starts, self.lens, first, i)) return;
+                        } else if (part < i) {
+                            self.applyOuterAttr(meta, part, i, depth + 1);
+                        }
+                        part = i + 1;
+                    } else switch (self.tags[i]) {
+                        .l_paren, .l_bracket, .l_brace => nesting += 1,
+                        .r_paren, .r_bracket, .r_brace => nesting -|= 1,
+                        else => {},
+                    }
+                }
+            } else if (std.mem.eql(u8, attr_name, "default")) {
+                meta.is_default = true;
+            } else if (std.mem.eql(u8, attr_name, "repr")) {
+                var k = start + 1;
+                while (k < end_tok) : (k += 1) {
+                    if (self.tags[k] == .ident and std.mem.eql(u8, self.tokSlice(k), "C")) {
+                        meta.repr.is_c = true;
+                    } else if (k + 3 < end_tok and std.mem.eql(u8, self.tokSlice(k), "align") and
+                        self.tags[k + 1] == .l_paren and self.tags[k + 3] == .r_paren)
+                    {
+                        const n = std.fmt.parseInt(u32, self.tokSlice(k + 2), 0) catch 0;
+                        if (n == 0 or n > (1 << 29) or !std.math.isPowerOfTwo(n)) {
+                            self.ast.summary.error_count += 1;
+                        } else {
+                            meta.repr.min_align = @max(meta.repr.min_align, n);
+                        }
+                        k += 3;
+                    } else if (self.tags[k] == .ident) {
+                        if (std.meta.stringToEnum(Repr.Integer, self.tokSlice(k))) |integer| meta.repr.integer = integer;
+                    }
+                }
+            } else if (std.mem.eql(u8, attr_name, "derive")) {
+                var k = start + 1;
+                while (k < end_tok) : (k += 1) {
+                    if (self.tags[k] == .ident) {
+                        const dn = self.tokSlice(k);
+                        if (std.mem.eql(u8, dn, "Clone")) meta.derives.clone = true else if (std.mem.eql(u8, dn, "Copy")) meta.derives.copy = true else if (std.mem.eql(u8, dn, "PartialEq")) meta.derives.partial_eq = true else if (std.mem.eql(u8, dn, "Eq")) meta.derives.eq = true else if (std.mem.eql(u8, dn, "Debug")) meta.derives.debug = true else if (std.mem.eql(u8, dn, "Default")) meta.derives.default = true else if (std.mem.eql(u8, dn, "Hash")) meta.derives.hash = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn skipOuterAttrsMeta(self: *Parser) Allocator.Error!OuterAttrMeta {
         var meta: OuterAttrMeta = .{};
         while (self.peek() == .pound and self.peekAt(1) == .l_bracket) {
             const start_tok = self.advance(); // #
             const lbr = self.pos;
             const end_tok = self.skipBalanced(.l_bracket, .r_bracket);
-            // Walk only the attribute path, never nested predicates or arguments.
-            var last = lbr + 1;
-            if (last < end_tok and self.tags[last] == .colon_colon) last += 1;
-            while (last + 2 < end_tok and self.tags[last].isIdentLike() and self.tags[last + 1] == .colon_colon) last += 2;
-            if (last + 2 == end_tok and self.tags[last] == .ident and
-                self.tags[last + 1] == .r_bracket and std.mem.eql(u8, self.tokSlice(last), "test"))
-            {
-                meta.is_test = true;
-            }
-            if (lbr + 1 < end_tok and self.tags[lbr + 1].isIdentLike()) {
-                const attr_name = self.tokSlice(lbr + 1);
-                if (std.mem.eql(u8, attr_name, "should_panic")) {
-                    meta.is_should_panic = true;
-                } else if (std.mem.eql(u8, attr_name, "ignore")) {
-                    meta.is_ignore = true;
-                } else if (std.mem.eql(u8, attr_name, "cfg")) {
-                    // Check `#[cfg(test)]` (exact simple predicate: `cfg ( test )`).
-                    if (lbr + 6 == end_tok and
-                        self.tags[lbr + 2] == .l_paren and
-                        self.tags[lbr + 3] == .ident and
-                        std.mem.eql(u8, self.tokSlice(lbr + 3), "test") and
-                        self.tags[lbr + 4] == .r_paren and self.tags[lbr + 5] == .r_bracket)
-                    {
-                        meta.is_cfg_test = true;
-                    } else if (lbr + 5 <= end_tok and self.tags[lbr + 2] == .l_paren and
-                        self.tags[end_tok - 2] == .r_paren and self.tags[end_tok - 1] == .r_bracket)
-                    {
-                        if (!macro.evalCfgTokens(self.cfg_env, self.src, self.tags, self.starts, self.lens, lbr + 3, end_tok - 2))
-                            meta.is_cfg_disabled = true;
-                    }
-                } else if (std.mem.eql(u8, attr_name, "default")) {
-                    meta.is_default = true;
-                } else if (std.mem.eql(u8, attr_name, "repr")) {
-                    var k = lbr + 2;
-                    while (k < end_tok) : (k += 1) {
-                        if (self.tags[k] == .ident and std.mem.eql(u8, self.tokSlice(k), "C")) {
-                            meta.repr.is_c = true;
-                        } else if (k + 3 < end_tok and std.mem.eql(u8, self.tokSlice(k), "align") and
-                            self.tags[k + 1] == .l_paren and self.tags[k + 3] == .r_paren)
-                        {
-                            const n = std.fmt.parseInt(u32, self.tokSlice(k + 2), 0) catch 0;
-                            if (n == 0 or n > (1 << 29) or !std.math.isPowerOfTwo(n)) {
-                                self.ast.summary.error_count += 1;
-                            } else {
-                                meta.repr.min_align = @max(meta.repr.min_align, n);
-                            }
-                            k += 3;
-                        } else if (self.tags[k] == .ident) {
-                            if (std.meta.stringToEnum(Repr.Integer, self.tokSlice(k))) |integer| meta.repr.integer = integer;
-                        }
-                    }
-                } else if (std.mem.eql(u8, attr_name, "derive")) {
-                    var k = lbr + 2;
-                    while (k < end_tok) : (k += 1) {
-                        if (self.tags[k] == .ident) {
-                            const dn = self.tokSlice(k);
-                            if (std.mem.eql(u8, dn, "Clone")) meta.derives.clone = true else if (std.mem.eql(u8, dn, "Copy")) meta.derives.copy = true else if (std.mem.eql(u8, dn, "PartialEq")) meta.derives.partial_eq = true else if (std.mem.eql(u8, dn, "Eq")) meta.derives.eq = true else if (std.mem.eql(u8, dn, "Debug")) meta.derives.debug = true else if (std.mem.eql(u8, dn, "Default")) meta.derives.default = true else if (std.mem.eql(u8, dn, "Hash")) meta.derives.hash = true;
-                        }
-                    }
-                }
-            }
+            if (end_tok > lbr + 1 and self.tags[end_tok - 1] == .r_bracket)
+                self.applyOuterAttr(&meta, lbr + 1, end_tok - 1, 0);
             _ = try self.addNode(.outer_attr, start_tok, lbr, end_tok);
             meta.count += 1;
         }
