@@ -1,0 +1,457 @@
+#![forbid(unsafe_code)]
+use crate::crypto::{
+    ed25519_verify, noise_ik_open_0rtt, noise_ik_seal_0rtt, CryptoError, Identity, NoiseSession,
+    PeerId, noise_ik_seal_0rtt_with_ephemeral,
+};
+use crate::wal::{ChannelId, Envelope, LiveDatagram, ValId};
+use std::collections::{HashMap, VecDeque};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PeerAddr(pub String);
+
+pub const FRAME_NOISE_IK_0RTT: u8 = 1;
+pub const FRAME_NOISE_TRANSPORT: u8 = 2;
+pub const FRAME_RELAY_FORWARD: u8 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtoMsg {
+    EnvelopePush(Envelope),
+    LiveDatagram(LiveDatagram),
+    HaveHeads {
+        channel_id: ChannelId,
+        heads: Vec<ValId>,
+    },
+    WantEnvelopes {
+        channel_id: ChannelId,
+        missing_ids: Vec<ValId>,
+        have_heads: Vec<ValId>,
+    },
+    JoinAnnounce {
+        invite_token: String,
+        joiner_ed25519_pk: [u8; 32],
+        joiner_x25519_pk: [u8; 32],
+        udp_addr: String,
+        joiner_sig: [u8; 64],
+    },
+    HolePunchProbe { nonce: u64 },
+    HolePunchAck { nonce: u64, observed_addr: String },
+}
+
+fn length(out: &mut Vec<u8>, n: usize) {
+    let Ok(len) = u32::try_from(n) else { panic!("field exceeds wire limit") };
+    out.extend(len.to_le_bytes())
+}
+fn string(out: &mut Vec<u8>, s: &str) {
+    length(out, s.len());
+    out.extend_from_slice(s.as_bytes())
+}
+fn ids(out: &mut Vec<u8>, vals: &[ValId]) {
+    length(out, vals.len());
+    for v in vals {
+        out.extend(v.0)
+    }
+}
+fn join_fields(out: &mut Vec<u8>, token: &str, ed: &[u8; 32], x: &[u8; 32], addr: &str) {
+    string(out, token);
+    out.extend_from_slice(ed);
+    out.extend_from_slice(x);
+    string(out, addr);
+}
+fn transcript(token: &str, ed: &[u8; 32], x: &[u8; 32], addr: &str) -> Vec<u8> {
+    let mut out = b"bstd-join-v1".to_vec();
+    join_fields(&mut out, token, ed, x, addr);
+    out
+}
+pub fn sign_join_announce(identity: &Identity, invite_token: String, udp_addr: String) -> ProtoMsg {
+    let joiner_ed25519_pk = identity.ed25519_pk;
+    let joiner_x25519_pk = identity.x25519_pk;
+    let joiner_sig = identity.sign(&transcript(
+        &invite_token, &joiner_ed25519_pk, &joiner_x25519_pk, &udp_addr,
+    ));
+    ProtoMsg::JoinAnnounce {
+        invite_token,
+        joiner_ed25519_pk,
+        joiner_x25519_pk,
+        udp_addr,
+        joiner_sig,
+    }
+}
+pub fn verify_join_announce(
+    invite_token: &str,
+    joiner_ed25519_pk: &[u8; 32],
+    joiner_x25519_pk: &[u8; 32],
+    udp_addr: &str,
+    joiner_sig: &[u8; 64],
+) -> bool {
+    ed25519_verify(
+        joiner_ed25519_pk,
+        &transcript(invite_token, joiner_ed25519_pk, joiner_x25519_pk, udp_addr),
+        joiner_sig,
+    )
+}
+
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], CryptoError> {
+        let v = self.0.get(..n).ok_or(CryptoError::SilentDrop)?;
+        self.0 = &self.0[n..];
+        Ok(v)
+    }
+    fn field<const N: usize>(&mut self) -> Result<[u8; N], CryptoError> {
+        let bytes = self.take(N)?;
+        let mut field = [0; N];
+        for i in 0..N {
+            field[i] = bytes[i];
+        }
+        Ok(field)
+    }
+    fn len(&mut self) -> Result<usize, CryptoError> { Ok(u32::from_le_bytes(self.field::<4>()?) as usize) }
+    fn string(&mut self) -> Result<String, CryptoError> {
+        let n = self.len()?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| CryptoError::SilentDrop)
+    }
+    fn ids(&mut self) -> Result<Vec<ValId>, CryptoError> {
+        let n = self.len()?;
+        if n > self.0.len() / 32 {
+            return Err(CryptoError::SilentDrop);
+        }
+        let mut result = Vec::with_capacity(n);
+        for _ in 0..n {
+            result.push(ValId(self.field::<32>()?));
+        }
+        Ok(result)
+    }
+}
+impl ProtoMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::LiveDatagram(dg) => {
+                out.push(0x16);
+                out.extend(dg.encode())
+            }
+            Self::EnvelopePush(e) => {
+                out.push(0x10);
+                out.extend(e.encode())
+            }
+            Self::HaveHeads { channel_id, heads } => {
+                out.push(0x11);
+                out.extend(channel_id.0);
+                ids(&mut out, heads)
+            }
+            Self::WantEnvelopes {
+                channel_id,
+                missing_ids,
+                have_heads,
+            } => {
+                out.push(0x12);
+                out.extend(channel_id.0);
+                ids(&mut out, missing_ids);
+                ids(&mut out, have_heads)
+            }
+            Self::JoinAnnounce {
+                invite_token,
+                joiner_ed25519_pk,
+                joiner_x25519_pk,
+                udp_addr,
+                joiner_sig,
+            } => {
+                out.push(0x13);
+                join_fields(&mut out, invite_token, joiner_ed25519_pk, joiner_x25519_pk, udp_addr);
+                out.extend_from_slice(joiner_sig)
+            }
+            Self::HolePunchProbe { nonce } => {
+                out.push(0x14);
+                out.extend(nonce.to_le_bytes())
+            }
+            Self::HolePunchAck {
+                nonce,
+                observed_addr,
+            } => {
+                out.push(0x15);
+                out.extend(nonce.to_le_bytes());
+                string(&mut out, observed_addr)
+            }
+        }
+        out
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let mut r = Reader(bytes);
+        let msg = match r.field::<1>()?[0] {
+            0x16 => {
+                return LiveDatagram::decode(r.0)
+                    .map(Self::LiveDatagram)
+                    .map_err(|_| CryptoError::SilentDrop)
+            }
+            0x10 => {
+                return Envelope::decode(r.0)
+                    .map(Self::EnvelopePush)
+                    .map_err(|_| CryptoError::SilentDrop)
+            }
+            0x11 => Self::HaveHeads {
+                channel_id: ChannelId(r.field::<32>()?),
+                heads: r.ids()?,
+            },
+            0x12 => Self::WantEnvelopes {
+                channel_id: ChannelId(r.field::<32>()?),
+                missing_ids: r.ids()?,
+                have_heads: r.ids()?,
+            },
+            0x13 => Self::JoinAnnounce {
+                invite_token: r.string()?,
+                joiner_ed25519_pk: r.field::<32>()?,
+                joiner_x25519_pk: r.field::<32>()?,
+                udp_addr: r.string()?,
+                joiner_sig: r.field::<64>()?,
+            },
+            0x14 => Self::HolePunchProbe {
+                nonce: u64::from_le_bytes(r.field::<8>()?),
+            },
+            0x15 => Self::HolePunchAck {
+                nonce: u64::from_le_bytes(r.field::<8>()?),
+                observed_addr: r.string()?,
+            },
+            _ => return Err(CryptoError::SilentDrop),
+        };
+        if !r.0.is_empty() {
+            return Err(CryptoError::SilentDrop);
+        }
+        Ok(msg)
+    }
+}
+
+pub fn wrap_noise_0rtt(packet: &[u8]) -> Vec<u8> {
+    [&[FRAME_NOISE_IK_0RTT], packet].concat()
+}
+pub fn wrap_noise_transport(frame: &[u8]) -> Vec<u8> {
+    [&[FRAME_NOISE_TRANSPORT], frame].concat()
+}
+pub fn wrap_relay_forward(session_id: u64, opaque: &[u8]) -> Vec<u8> {
+    let mut out = vec![FRAME_RELAY_FORWARD];
+    out.extend(session_id.to_le_bytes());
+    out.extend_from_slice(opaque);
+    out
+}
+pub fn unwrap_relay_forward(packet: &[u8]) -> Option<(u64, &[u8])> {
+    if packet.first() != Some(&FRAME_RELAY_FORWARD) {
+        return None;
+    }
+    let bytes = packet.get(1..9)?;
+    let mut id = [0; 8];
+    for i in 0..8 {
+        id[i] = bytes[i];
+    }
+    Some((u64::from_le_bytes(id), &packet[9..]))
+}
+
+#[derive(Default)]
+pub struct RelayRouter {
+    order: VecDeque<u64>,
+    routes: HashMap<u64, [Option<PeerAddr>; 2]>,
+}
+impl RelayRouter {
+    pub fn new() -> Self { Self::default() }
+    pub fn route(&mut self, from: PeerAddr, packet: &[u8]) -> Option<(PeerAddr, Vec<u8>)> {
+        let (id, opaque) = unwrap_relay_forward(packet)?;
+        if opaque.is_empty() {
+            return None;
+        }
+        // Bound state allocated by unauthenticated datagrams.
+        if !self.routes.contains_key(&id) {
+            if self.routes.len() >= 4096 {
+                let oldest = self.order.pop_front()?;
+                self.routes.remove(&oldest);
+            }
+            self.order.push_back(id);
+        }
+        let pair = self.routes.entry(id).or_default();
+        let side = if pair[0].as_ref() == Some(&from) {
+            0
+        } else if pair[1].as_ref() == Some(&from) {
+            1
+        } else if pair[0].is_none() {
+            0
+        } else if pair[1].is_none() {
+            1
+        } else {
+            return None;
+        };
+        pair[side] = Some(from);
+        Some((pair[1 - side].clone()?, packet.to_vec()))
+    }
+}
+
+pub struct OpenedPacket {
+    pub peer_id: PeerId,
+    pub peer_ed25519_pk: [u8; 32],
+    pub peer_x25519_pk: [u8; 32],
+    pub msg: ProtoMsg,
+    pub new_session: Option<NoiseSession>,
+    pub via_relay_session: Option<u64>,
+}
+/// Install the returned new_session before processing the next packet for replay protection.
+pub fn open_incoming_packet(
+    identity: &Identity,
+    sessions: &mut HashMap<u64, NoiseSession>,
+    mut packet: &[u8],
+) -> Result<OpenedPacket, CryptoError> {
+    // Peel nested relay headers without growing the stack. Replies use the outer route.
+    let mut via_relay_session = None;
+    while let Some((id, inner)) = unwrap_relay_forward(packet) {
+        via_relay_session.get_or_insert(id);
+        packet = inner;
+    }
+    if packet.is_empty() {
+        return Err(CryptoError::SilentDrop);
+    }
+    let tag = packet[0];
+    let body = &packet[1..];
+    match tag {
+        FRAME_NOISE_IK_0RTT => {
+            let opened = noise_ik_open_0rtt(identity, body).map_err(|_| CryptoError::SilentDrop)?;
+            if sessions.contains_key(&opened.session.session_id) {
+                return Err(CryptoError::SilentDrop);
+            }
+            Ok(OpenedPacket {
+                peer_id: opened.initiator_peer_id,
+                peer_ed25519_pk: opened.initiator_ed25519_pk,
+                peer_x25519_pk: opened.initiator_x25519_pk,
+                msg: ProtoMsg::decode(&opened.payload)?,
+                new_session: Some(opened.session),
+                via_relay_session,
+            })
+        }
+        FRAME_NOISE_TRANSPORT => {
+            let id = u64::from_le_bytes(Reader(body).field::<8>()?);
+            let session = sessions.get_mut(&id).ok_or(CryptoError::SilentDrop)?;
+            let plain = session.open_transport(&[], body).map_err(|_| CryptoError::SilentDrop)?;
+            Ok(OpenedPacket {
+                peer_id: PeerId(*session.peer_id.as_bytes()),
+                peer_ed25519_pk: session.peer_ed25519_pk,
+                peer_x25519_pk: session.peer_x25519_pk,
+                msg: ProtoMsg::decode(&plain)?,
+                new_session: None,
+                via_relay_session,
+            })
+        }
+        _ => Err(CryptoError::SilentDrop),
+    }
+}
+
+pub fn seal_0rtt_frame(
+    identity: &Identity, peer_x25519_pk: &[u8; 32], msg: &ProtoMsg,
+) -> Result<(Vec<u8>, NoiseSession), CryptoError> {
+    let (body, session) = noise_ik_seal_0rtt(identity, peer_x25519_pk, &msg.encode())?;
+    Ok((wrap_noise_0rtt(&body), session))
+}
+
+pub fn seal_0rtt_frame_with_ephemeral(
+    identity: &Identity, peer_x25519_pk: &[u8; 32], ephemeral: &[u8; 32], msg: &ProtoMsg,
+) -> Result<(Vec<u8>, NoiseSession), CryptoError> {
+    let (body, session) = noise_ik_seal_0rtt_with_ephemeral(
+        identity, peer_x25519_pk, ephemeral, &msg.encode(),
+    )?;
+    Ok((wrap_noise_0rtt(&body), session))
+}
+
+pub fn seal_transport_frame(session: &mut NoiseSession, msg: &ProtoMsg) -> Vec<u8> {
+    let frame = session.seal_transport(&[], &msg.encode());
+    if frame.is_empty() {
+        return Vec::new();
+    }
+    wrap_noise_transport(&frame)
+}
+
+pub fn seal_0rtt_relay_frame(
+    identity: &Identity, peer_x25519_pk: &[u8; 32], session_id: u64, msg: &ProtoMsg,
+) -> Result<(Vec<u8>, NoiseSession), CryptoError> {
+    let (packet, session) = seal_0rtt_frame(identity, peer_x25519_pk, msg)?;
+    Ok((wrap_relay_forward(session_id, &packet), session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CryptoError, HashMap, Identity, PeerAddr, ProtoMsg, RelayRouter,
+        open_incoming_packet, seal_0rtt_frame_with_ephemeral, seal_transport_frame,
+        sign_join_announce, verify_join_announce, wrap_relay_forward};
+    use crate::wal::{ChannelId, Envelope, LiveDatagram, ValId};
+
+    fn live() -> ProtoMsg {
+        ProtoMsg::LiveDatagram(LiveDatagram {
+            channel_id: [3; 32], stream_id: 42, seq: 2, pts_us: 20_000,
+            media_tag: 1, payload: vec![5; 640],
+        })
+    }
+
+    #[test]
+    fn canonical_messages() {
+        let alice = Identity::from_seed([1; 32]);
+        let channel_id = ChannelId([3; 32]);
+        let join = sign_join_announce(&alice, "invite".into(), "[::1]:99".into());
+        if let ProtoMsg::JoinAnnounce { joiner_sig, .. } = &join {
+            let check = |token| verify_join_announce(
+                token, &alice.ed25519_pk, &alice.x25519_pk, "[::1]:99", joiner_sig,
+            );
+            assert!(check("invite") && !check("other"));
+        }
+        for msg in [
+            ProtoMsg::EnvelopePush(Envelope::sign_new(&alice, channel_id.0, 1, &[], 0, vec![6])),
+            ProtoMsg::HaveHeads { channel_id, heads: vec![ValId([4; 32])] },
+            ProtoMsg::WantEnvelopes { channel_id, missing_ids: vec![ValId([5; 32])], have_heads: vec![] },
+            join, live(), ProtoMsg::HolePunchProbe { nonce: 77 },
+            ProtoMsg::HolePunchAck { nonce: 77, observed_addr: "[::1]:99".into() },
+        ] {
+            let mut bytes = msg.encode();
+            assert_eq!(ProtoMsg::decode(&bytes), Ok(msg));
+            for i in 0..bytes.len() {
+                assert_eq!(ProtoMsg::decode(&bytes[..i]), Err(CryptoError::SilentDrop));
+            }
+            bytes.push(0);
+            assert_eq!(ProtoMsg::decode(&bytes), Err(CryptoError::SilentDrop));
+        }
+    }
+
+    #[test]
+    fn encrypted_exchange() {
+        let alice = Identity::from_seed([1; 32]);
+        let bob = Identity::from_seed([2; 32]);
+        let mut sessions = HashMap::new();
+        let probe = ProtoMsg::HolePunchProbe { nonce: 42 };
+        let secret = "confidential-observed-address";
+        let ack = ProtoMsg::HolePunchAck { nonce: 42, observed_addr: secret.into() };
+        for (seed, msg) in [(3, live()), (4, probe)] {
+            let (packet, mut tx) = seal_0rtt_frame_with_ephemeral(&alice, &bob.x25519_pk, &[seed; 32], &msg).unwrap();
+            let mut bad = packet.clone();
+            let last_idx = bad.len() - 1;
+            bad[last_idx] ^= 1;
+            let junk_cases = [vec![], vec![1, 2], vec![2; 48], vec![3; 9], vec![255; 100], bad];
+            for junk in &junk_cases {
+                assert!(matches!(open_incoming_packet(&bob, &mut sessions, junk), Err(CryptoError::SilentDrop)));
+            }
+            let opened = open_incoming_packet(&bob, &mut sessions, &packet).unwrap();
+            assert_eq!(opened.msg, msg);
+            sessions.insert(tx.session_id, opened.new_session.unwrap());
+            assert!(matches!(open_incoming_packet(&bob, &mut sessions, &packet), Err(CryptoError::SilentDrop)));
+
+            let frame = seal_transport_frame(&mut tx, &msg);
+            assert_eq!(open_incoming_packet(&bob, &mut sessions, &frame).unwrap().msg, msg);
+            assert!(matches!(open_incoming_packet(&bob, &mut sessions, &frame), Err(CryptoError::SilentDrop)));
+
+            let reply = seal_transport_frame(sessions.get_mut(&tx.session_id).unwrap(), &ack);
+            let nested = wrap_relay_forward(9, &wrap_relay_forward(8, &reply));
+            let mut router = RelayRouter::new();
+            let a = PeerAddr("a".into());
+            assert!(router.route(a.clone(), &wrap_relay_forward(9, &packet)).is_none());
+            let (dest, forwarded) = router.route(PeerAddr("b".into()), &nested).unwrap();
+            assert_eq!(dest, a);
+            assert_eq!(forwarded, nested);
+            assert!(!forwarded.windows(secret.len()).any(|w| w == secret.as_bytes()));
+            let mut initiator = HashMap::new();
+            initiator.insert(tx.session_id, tx);
+            let received = open_incoming_packet(&alice, &mut initiator, &forwarded).unwrap();
+            assert_eq!(received.via_relay_session, Some(9));
+            assert_eq!(received.msg, ack);
+            assert!(matches!(open_incoming_packet(&alice, &mut initiator, &forwarded), Err(CryptoError::SilentDrop)));
+        }
+    }
+}

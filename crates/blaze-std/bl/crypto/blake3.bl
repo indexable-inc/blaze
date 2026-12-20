@@ -1,0 +1,203 @@
+//! BLAKE3 with a bounded-depth tree walk and no heap allocation.
+
+type Cv = [u32; 8];
+const IV: Cv = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+const CHUNK_START: u32 = 1;
+const CHUNK_END: u32 = 2;
+const PARENT: u32 = 4;
+const ROOT: u32 = 8;
+const KEYED_HASH: u32 = 16;
+const DERIVE_KEY_CONTEXT: u32 = 32;
+const DERIVE_KEY_MATERIAL: u32 = 64;
+const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+// Delay the last compression so that the root can use an output block counter.
+struct Output {
+    cv: Cv,
+    block: [u32; 16],
+    count: u64,
+    len: u32,
+    flags: u32,
+}
+
+fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(12);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(8);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(7);
+}
+
+impl Output {
+    fn compress(&self) -> [u32; 16] {
+        let mut v = [0; 16];
+        v[..8].copy_from_slice(&self.cv);
+        v[8..12].copy_from_slice(&IV[..4]);
+        let counter = self.count.to_le_bytes();
+        v[12] = word(&counter, 0);
+        v[13] = word(&counter, 4);
+        v[14] = self.len;
+        v[15] = self.flags;
+
+        let mut m = self.block;
+        for round in 0..7 {
+            for i in 0..4 {
+                mix(&mut v, i, i + 4, i + 8, i + 12, m[2 * i], m[2 * i + 1]);
+            }
+            for i in 0..4 {
+                mix(&mut v, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4,
+                    12 + (i + 3) % 4, m[8 + 2 * i], m[9 + 2 * i]);
+            }
+            if round < 6 {
+                let prev = m;
+                for i in 0..16 {
+                    m[i] = prev[PERM[i]];
+                }
+            }
+        }
+        for i in 0..8 {
+            v[i] ^= v[i + 8];
+            v[i + 8] ^= self.cv[i];
+        }
+        v
+    }
+
+    fn chaining_value(&self) -> Cv {
+        let mut cv = [0; 8];
+        cv.copy_from_slice(&self.compress()[..8]);
+        cv
+    }
+
+    fn root(mut self, out: &mut [u8]) {
+        self.flags |= ROOT;
+        self.count = 0;
+        let mut offset = 0;
+        while offset < out.len() {
+            let block = self.compress();
+            let n = (out.len() - offset).min(64);
+            for i in 0..n {
+                out[offset + i] = block[i / 4].to_le_bytes()[i % 4];
+            }
+            offset += n;
+            self.count += 1;
+        }
+    }
+}
+
+fn word(bytes: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+}
+
+fn key_words(bytes: &[u8; 32]) -> Cv {
+    let mut key = [0; 8];
+    for i in 0..8 {
+        key[i] = word(bytes, 4 * i);
+    }
+    key
+}
+
+fn tree(mut input: &[u8], count: u64, key: Cv, mode: u32) -> Output {
+    if input.len() > 1024 {
+        // The left subtree always contains a power of two complete chunks.
+        let split = input.len().next_power_of_two() / 2;
+        let left = tree(&input[..split], count, key, mode);
+        let right = tree(&input[split..], count + (split / 1024) as u64, key, mode);
+        let mut block = [0; 16];
+        block[..8].copy_from_slice(&left.chaining_value());
+        block[8..].copy_from_slice(&right.chaining_value());
+        return Output { cv: key, block, count: 0, len: 64, flags: mode | PARENT };
+    }
+
+    let mut cv = key;
+    let mut flags = mode | CHUNK_START;
+    loop {
+        let mut block = [0; 16];
+        if input.len() <= 64 {
+            let mut tail = [0; 64];
+            tail[..input.len()].copy_from_slice(input);
+            for i in 0..16 {
+                block[i] = word(&tail, 4 * i);
+            }
+            return Output {
+                cv, block, count, len: input.len() as u32, flags: flags | CHUNK_END,
+            };
+        }
+        for i in 0..16 {
+            block[i] = word(input, 4 * i);
+        }
+        cv = Output { cv, block, count, len: 64, flags }.chaining_value();
+        flags = mode;
+        input = &input[64..];
+    }
+}
+
+fn digest(input: &[u8], key: Cv, mode: u32) -> [u8; 32] {
+    let mut out = [0; 32];
+    tree(input, 0, key, mode).root(&mut out);
+    out
+}
+
+pub fn blake3_hash(input: &[u8]) -> [u8; 32] {
+    digest(input, IV, 0)
+}
+
+pub fn blake3_xof(input: &[u8], out: &mut [u8]) {
+    tree(input, 0, IV, 0).root(out);
+}
+
+pub fn blake3_keyed_hash(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
+    digest(input, key_words(key), KEYED_HASH)
+}
+
+pub fn blake3_derive_key(context: &str, input: &[u8]) -> [u8; 32] {
+    let key = digest(context.as_bytes(), IV, DERIVE_KEY_CONTEXT);
+    digest(input, key_words(&key), DERIVE_KEY_MATERIAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{blake3_hash, blake3_xof, blake3_keyed_hash, blake3_derive_key};
+    use super::super::to_hex;
+
+    #[test]
+    fn short_inputs() {
+        assert_eq!(to_hex(&blake3_hash(b"")),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+        assert_eq!(to_hex(&blake3_hash(b"abc")),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+    }
+
+    #[test]
+    fn two_chunks() {
+        let mut m = [0u8; 2048];
+        for i in 0..2048 {
+            m[i] = (i % 251) as u8;
+        }
+        assert_eq!(to_hex(&blake3_hash(&m)),
+            "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a");
+        let key = b"whats the Elvish word for friend";
+        assert_eq!(to_hex(&blake3_keyed_hash(key, &m)),
+            "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1");
+        let context = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+        assert_eq!(to_hex(&blake3_derive_key(context, &m)),
+            "7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23");
+    }
+
+    #[test]
+    fn extended_output() {
+        let mut out = [0; 64];
+        blake3_xof(b"", &mut out);
+        assert_eq!(to_hex(&out),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a");
+        let mut longer = [0; 67];
+        blake3_xof(b"", &mut longer);
+        assert_eq!(&longer[..64], &out[..]);
+        assert_eq!(to_hex(&longer[64..]), "26f548");
+    }
+}

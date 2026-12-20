@@ -1,0 +1,242 @@
+pub mod blake3;
+pub mod chacha20;
+pub mod ed25519;
+pub mod noise_ik;
+
+pub use blake3::*;
+pub use chacha20::*;
+pub use ed25519::*;
+pub use noise_ik::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoError {
+    InvalidHex,
+    InvalidLength,
+    InvalidSignature,
+    InvalidKey,
+    AeadFailed,
+    SilentDrop,
+    RngFailed(String),
+}
+
+/// Lengths are public. Compare all bytes for equal-length inputs.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    diff == 0
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(digits[(b >> 4) as usize] as char);
+        out.push(digits[(b & 15) as usize] as char);
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> Result<u8, CryptoError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(CryptoError::InvalidHex),
+    }
+}
+
+pub fn from_hex(s: &str) -> Result<Vec<u8>, CryptoError> {
+    if s.len() % 2 != 0 {
+        return Err(CryptoError::InvalidLength);
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = hex_digit(bytes[i])?;
+        let lo = hex_digit(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+pub fn from_hex_32(s: &str) -> Result<[u8; 32], CryptoError> {
+    if s.len() != 64 {
+        return Err(CryptoError::InvalidLength);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&from_hex(s)?);
+    Ok(out)
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+pub fn b64url_encode(data: &[u8]) -> String {
+    let mut s = String::new();
+    let (mut acc, mut bits) = (0u16, 0);
+    for &b in data {
+        acc = (acc << 8) | b as u16;
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            s.push(B64[((acc >> bits) & 63) as usize] as char)
+        }
+    }
+    if bits > 0 {
+        s.push(B64[((acc << (6 - bits)) & 63) as usize] as char)
+    }
+    s
+}
+pub fn b64url_decode(s: &str) -> Result<Vec<u8>, CryptoError> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u16, 0);
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return Err(CryptoError::InvalidLength),
+        };
+        acc = (acc << 6) | v as u16;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits).to_le_bytes()[0]);
+        }
+    }
+    // Reject a single trailing sextet and nonzero unused bits.
+    if bits >= 6 || acc & ((1 << bits) - 1) != 0 {
+        return Err(CryptoError::InvalidLength);
+    }
+    Ok(out)
+}
+
+pub fn csprng_bytes_32() -> Result<[u8; 32], CryptoError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|err| CryptoError::RngFailed(err.to_string()))?;
+    let mut bytes = [0u8; 32];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => return Err(CryptoError::RngFailed("unexpected EOF on /dev/urandom".to_string())),
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(CryptoError::RngFailed(err.to_string())),
+        }
+    }
+    Ok(blake3_hash(&bytes))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PeerId(pub [u8; 32]);
+impl PeerId {
+    pub fn from_ed25519_pk(pk: &[u8; 32]) -> Self {
+        Self(blake3_hash(pk))
+    }
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+    pub fn to_hex(&self) -> String {
+        to_hex(&self.0)
+    }
+    pub fn from_hex(s: &str) -> Result<Self, CryptoError> {
+        from_hex_32(s).map(Self)
+    }
+}
+#[derive(Clone)]
+pub struct Identity {
+    pub seed: [u8; 32],
+    pub ed25519_pk: [u8; 32],
+    pub x25519_sk: [u8; 32],
+    pub x25519_pk: [u8; 32],
+    pub peer_id: PeerId,
+}
+impl Identity {
+    pub fn generate() -> Result<Self, CryptoError> {
+        Ok(Self::from_seed(csprng_bytes_32()?))
+    }
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let mut sk = blake3_derive_key("bstd-x25519-static-v1", &seed);
+        sk[0] &= 248;
+        sk[31] = (sk[31] & 127) | 64;
+        let pk = ed25519_public_key(&seed);
+        Self {
+            seed,
+            ed25519_pk: pk,
+            x25519_sk: sk,
+            x25519_pk: x25519_base(&sk),
+            peer_id: PeerId::from_ed25519_pk(&pk),
+        }
+    }
+    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+        ed25519_sign(&self.seed, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{b64url_decode, b64url_encode, blake3_hash, ct_eq, ed25519_verify,
+        from_hex, from_hex_32, to_hex, CryptoError, Identity, PeerId};
+
+    #[test]
+    fn hex() -> Result<(), CryptoError> {
+        assert_eq!(to_hex(&from_hex("00aBfF")?), "00abff");
+        assert_eq!(from_hex("1"), Err(CryptoError::InvalidLength));
+        assert_eq!(from_hex("zz"), Err(CryptoError::InvalidHex));
+        assert_eq!(from_hex_32("00"), Err(CryptoError::InvalidLength));
+        Ok(())
+    }
+
+    #[test]
+    fn unpadded_base64url() -> Result<(), CryptoError> {
+        assert_eq!(b64url_encode(b""), "");
+        assert_eq!(b64url_encode(b"f"), "Zg");
+        assert_eq!(b64url_encode(b"fo"), "Zm8");
+        assert_eq!(b64url_encode(b"foo"), "Zm9v");
+        assert_eq!(b64url_encode(&[251, 255]), "-_8");
+        assert_eq!(b64url_decode("-_8")?, vec![251, 255]);
+        for s in ["A", "Zh", "Zm9", "Zg==", "+/8"] {
+            assert_eq!(b64url_decode(s), Err(CryptoError::InvalidLength));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn equality() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"ab", b"ab"));
+        assert!(!ct_eq(b"ab", b"ba"));
+        assert!(!ct_eq(b"ab", b"ac"));
+        assert!(!ct_eq(b"ab", b"a"));
+    }
+
+    #[test]
+    fn identity() -> Result<(), CryptoError> {
+        let id = Identity::from_seed([7; 32]);
+        assert_eq!(id.peer_id.as_bytes(), &blake3_hash(&id.ed25519_pk));
+        assert_eq!(PeerId::from_hex(&id.peer_id.to_hex())?, id.peer_id);
+        assert_ne!(id.x25519_pk, id.ed25519_pk);
+        let sig = id.sign(b"message");
+        assert!(ed25519_verify(&id.ed25519_pk, b"message", &sig));
+        Ok(())
+    }
+
+    #[test]
+    fn csprng_and_generate() -> Result<(), CryptoError> {
+        let a = Identity::generate()?;
+        let b = Identity::generate()?;
+        assert_ne!(a.seed, b.seed);
+        assert_ne!(a.peer_id, b.peer_id);
+        let sig = a.sign(b"entropy");
+        assert!(ed25519_verify(&a.ed25519_pk, b"entropy", &sig));
+        Ok(())
+    }
+}
