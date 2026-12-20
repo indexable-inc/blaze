@@ -371,6 +371,21 @@ pub const FieldLoc = struct {
     ty: TypeId,
 };
 
+pub const Diagnostic = struct {
+    kind: []const u8,
+    symbol: []const u8 = "",
+    file: []const u8 = "",
+    line: u32 = 0,
+    col: u32 = 0,
+    fn_name: []const u8 = "",
+    message: []const u8 = "",
+};
+
+pub fn writeJsonDiagnostic(writer: anytype, diag: Diagnostic) !void {
+    try std.json.Stringify.value(diag, .{}, writer);
+    try writer.writeByte('\n');
+}
+
 pub const TypeContext = struct {
     const SignatureName = struct { name: []const u8 = "", scope: resolve.ScopeId = 0, ty: TypeId = TY_ERROR };
     types: std.MultiArrayList(TypeRow) = .{},
@@ -406,6 +421,10 @@ pub const TypeContext = struct {
     alias_depth: u8 = 0,
     wrapping_name: ?SymId = null,
     generic_type_cache: std.AutoHashMapUnmanaged(GenericTypeKey, TypeId) = .empty,
+
+    diagnostics: std.ArrayListUnmanaged(Diagnostic) = .empty,
+    diag_strings: std.heap.ArenaAllocator.State = .{},
+    signature_name: SymId = .empty,
 
     error_count: u32 = 0,
     provisional_layout: bool = false,
@@ -634,7 +653,32 @@ pub const TypeContext = struct {
         return self;
     }
 
+    fn recordError(self: *TypeContext, gpa: Allocator, ws: *const workspace.Workspace, fi: FileId, tok: u32, kind: []const u8, message: []const u8) Allocator.Error!void {
+        var arena = self.diag_strings.promote(gpa);
+        defer self.diag_strings = arena.state;
+        const alloc = arena.allocator();
+        const src = ws.files.items(.src)[fi];
+        const lexed = &ws.files.items(.lexed)[fi];
+        var diag = Diagnostic{
+            .kind = kind,
+            .message = message,
+            .file = try alloc.dupe(u8, ws.interner.get(ws.files.items(.path)[fi])),
+            .fn_name = try alloc.dupe(u8, ws.interner.get(self.signature_name)),
+        };
+        if (tok < lexed.tokens.len) {
+            const prefix = src[0..lexed.tokens.items(.start)[tok]];
+            diag.line = @intCast(1 + std.mem.countScalar(u8, prefix, '\n'));
+            const start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |i| i + 1 else 0;
+            diag.col = @intCast(1 + prefix.len - start);
+            diag.symbol = try alloc.dupe(u8, resolve.tokText(src, lexed, tok));
+        }
+        try self.diagnostics.append(gpa, diag);
+        self.error_count += 1;
+    }
+
     pub fn deinit(self: *TypeContext, gpa: Allocator) void {
+        self.diagnostics.deinit(gpa);
+        self.diag_strings.promote(gpa).deinit();
         self.types.deinit(gpa);
         self.extra_types.deinit(gpa);
         if (self.slots.len > 0) gpa.free(self.slots);
@@ -1819,7 +1863,7 @@ pub fn checkWorkspace(
                 if (evalConstU64(ws, res, &ctx, fi, discr_node, null, 0)) |dv| {
                     next_discr = dv;
                 } else {
-                    ctx.error_count += 1;
+                    try ctx.recordError(gpa, ws, fi, vtok, "enum_discriminant", "cannot evaluate enum discriminant");
                 }
             }
             const p_start: u32 = @intCast(ctx.enum_payload_tys.items.len);
@@ -1891,6 +1935,9 @@ pub fn checkWorkspace(
         const ast = &ws.files.items(.ast)[fi];
         const lexed = &ws.files.items(.lexed)[fi];
         const tok_tags = lexed.tokens.items(.tag);
+
+        ctx.signature_name = names[item_id];
+        defer ctx.signature_name = .empty;
 
         // Two impls of the same declaration can have different Self types.
         const impl_node = res.items.items(.impl_node)[item_id];
@@ -2092,7 +2139,7 @@ pub fn resolveTypeInAst(
         .ty_array => {
             const elem = try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
             const len_node = rhss[ty_node];
-            const arr_len = evalConstArrayLen(ast, ws, res, ctx, file_id, len_node, subst);
+            const arr_len = try evalConstArrayLen(gpa, ast, ws, res, ctx, file_id, len_node, subst);
             return ctx.internArray(gpa, elem, arr_len);
         },
         .ty_tuple => {
@@ -2237,17 +2284,17 @@ fn resolveTypeTokensUncached(
                 if (sp + 2 == inner_end) {
                     if (parseRustInt(resolve.tokText(src, lexed, sp + 1))) |v| {
                         if (std.math.cast(u32, v)) |n| return ctx.internArray(gpa, elem, n);
-                        ctx.error_count += 1;
+                        try ctx.recordError(gpa, ws, file_id, sp + 1, "array_length_overflow", "array length exceeds u32");
                         return TY_ERROR;
                     }
                 }
                 var parsed = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, sp + 1, inner_end, &ws.files.items(.ast)[file_id].cfg_env);
                 defer parsed.deinit(gpa);
                 if (parsed.ast.summary.error_count != 0 or parsed.args.items.len != 1) {
-                    ctx.error_count += 1;
+                    try ctx.recordError(gpa, ws, file_id, sp + 1, "invalid_array_length", "expected one array length expression");
                     return TY_ERROR;
                 }
-                const len = evalConstArrayLen(&parsed.ast, ws, res, ctx, file_id, parsed.args.items[0], subst);
+                const len = try evalConstArrayLen(gpa, &parsed.ast, ws, res, ctx, file_id, parsed.args.items[0], subst);
                 return ctx.internArray(gpa, elem, len);
             }
             const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok + 1, inner_end, subst);
@@ -3266,10 +3313,10 @@ fn constType(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, 
     return ctx.item_to_type.get(res.lookupType(sym) orelse return TY_ERROR) orelse TY_ERROR;
 }
 
-fn evalConstArrayLen(ast: *const parser.Ast, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst) u32 {
+fn evalConstArrayLen(gpa: Allocator, ast: *const parser.Ast, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst) Allocator.Error!u32 {
     const raw = evalConstInAst(ast, ws, res, ctx, file_id, node, subst, 0) orelse return 0;
     if (std.math.cast(u32, raw)) |n| return n;
-    ctx.error_count += 1;
+    try ctx.recordError(gpa, ws, file_id, ast.nodes.items(.main_tok)[node], "array_length_overflow", "array length exceeds u32");
     return 0;
 }
 
@@ -3899,4 +3946,29 @@ fn projectConcreteType(gpa: Allocator, ws: *workspace.Workspace, res: *const res
         }
     }
     return projected;
+}
+
+test "array length diagnostic survives source teardown and emits JSONL" {
+    const gpa = std.testing.allocator;
+    var ctx = blk: {
+        var ws = try workspace.Workspace.loadFromSource(gpa, "example", "\nfn bad(x: [u8; 4294967296]) {}");
+        defer ws.deinit(gpa);
+        var res = try resolve.resolveWorkspace(gpa, &ws);
+        defer res.deinit(gpa);
+        break :blk try checkWorkspace(gpa, &ws, &res);
+    };
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(1, ctx.error_count);
+    const diag = ctx.diagnostics.items[0];
+    try std.testing.expectEqualStrings("bad", diag.fn_name);
+    try std.testing.expectEqualStrings("4294967296", diag.symbol);
+    try std.testing.expectEqual(2, diag.line);
+    try std.testing.expectEqual(16, diag.col);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeJsonDiagnostic(&out.writer, diag);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "}\n"));
+    const parsed = try std.json.parseFromSlice(Diagnostic, gpa, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(diag, parsed.value);
 }

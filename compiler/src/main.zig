@@ -27,6 +27,7 @@ pub const lower = @import("sema/lower.zig");
 pub const ssa = @import("ir/ssa.zig");
 pub const opt = @import("ir/opt.zig");
 pub const aarch64 = @import("codegen/aarch64.zig");
+pub const climb = @import("climb.zig");
 pub const jit = @import("codegen/jit.zig");
 pub const macho = @import("codegen/macho.zig");
 pub const x86_64 = @import("codegen/x86_64.zig");
@@ -71,6 +72,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
     if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
     if (eq(cmd, "daemon")) return cmdDaemon(init, args, stdout);
+    if (eq(cmd, "climb")) return climb.runCli(gpa, io, args, stdout);
     if (eq(cmd, "check")) return cmdCheck(init, args, stdout);
     if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
     if (eq(cmd, "run") or eq(cmd, "test")) return cmdRun(init, args, stdout, eq(cmd, "test"));
@@ -92,7 +94,10 @@ fn printUsage(w: anytype) !void {
         \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
         \\
         \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
-        \\  Build requires -o or --emit-ixtv. Both outputs may be requested together.
+        \\  blaze climb <workspace> [--json] [--timeout-ms <N>]
+        \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
+        \\  Build requires -o or --emit-ixtv unless N > 1 or --json-errors is set. Both outputs may be requested together.
+        \\  test accepts --timeout-ms <N> per JIT test (default 5000).
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
         \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats] [-- <args>...]
@@ -113,14 +118,53 @@ fn readManifest(tmp: Allocator, io: Io, dir: []const u8) !manifest.Manifest {
     return manifest.parse(tmp, src);
 }
 
+fn positiveOption(comptime name: Bytes, args: []const Bytes, i: *usize) !?u32 {
+    const arg = args[i.*];
+    const value = if (eq(arg, name)) try nextValue(args, i) else if (std.mem.startsWith(u8, arg, name ++ "=")) arg[name.len + 1 ..] else return null;
+    const n = std.fmt.parseInt(u32, value, 10) catch return diagnose("expected a positive integer for {s}", .{name});
+    if (n == 0) return diagnose("expected a positive integer for {s}", .{name});
+    return n;
+}
+
+fn emitDiagnostics(io: Io, diags: []const typeck.Diagnostic, json_errors: bool) !void {
+    if (diags.len == 0) return;
+    var buf: [4096]u8 = undefined;
+    var stderr: Io.File.Writer = .init(.stderr(), io, &buf);
+    const w = &stderr.interface;
+    for (diags) |diag| {
+        if (json_errors) {
+            try typeck.writeJsonDiagnostic(w, diag);
+        } else {
+            try w.print("{s}:{d}:{d}: {s} {s} (in {s})\n", .{ diag.file, diag.line, diag.col, diag.kind, diag.symbol, diag.fn_name });
+        }
+    }
+    try w.flush();
+}
+
 const Target = struct {
+    collect_errors: u32 = 1,
+    json_errors: bool = false,
+
     quiet: bool = false,
     positional: ?[]const u8 = null,
     pkg: ?[]const u8 = null,
     bin: ?[]const u8 = null,
 
+    fn reporting(self: Target) bool {
+        return self.json_errors or self.collect_errors > 1;
+    }
+
     fn option(self: *Target, args: []const []const u8, i: *usize) !bool {
         const arg = args[i.*];
+        if (eq(arg, "--json-errors")) {
+            self.json_errors = true;
+            self.quiet = true;
+            return true;
+        }
+        if (try positiveOption("--collect-errors", args, i)) |n| {
+            self.collect_errors = n;
+            return true;
+        }
         if (eq(arg, "-q") or eq(arg, "--quiet")) {
             self.quiet = true;
             return true;
@@ -350,6 +394,7 @@ fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !
 
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
+    if (target.reporting()) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
     const t_sema = Io.Clock.Timestamp.now(io, .boot);
 
     const total_errors = ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + tctx.error_count;
@@ -380,7 +425,7 @@ fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     }
 
     if (total_errors != 0) {
-        std.debug.print("blaze: error: check failed for '{s}' with {d} errors\n", .{ path, total_errors });
+        if (!target.json_errors) std.debug.print("blaze: error: check failed for '{s}' with {d} errors\n", .{ path, total_errors });
         return 1;
     }
     return 0;
@@ -396,6 +441,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     var target: Target = .{};
     var jobs: u32 = 0;
     var show_stats = false;
+    var timeout_ms: u32 = 5000;
     var include_tests = test_mode;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
     defer deps.deinit(gpa);
@@ -403,6 +449,12 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (test_mode) {
+            if (try positiveOption("--timeout-ms", args, &i)) |n| {
+                timeout_ms = n;
+                continue;
+            }
+        }
         if (!test_mode and std.mem.eql(u8, arg, "--")) {
             guest = args[i + 1 ..];
             break;
@@ -463,6 +515,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     defer res.deinit(gpa);
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
+    if (target.reporting()) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
     // A file target owns crate zero. Its Cargo dependencies provide symbols,
@@ -480,15 +533,24 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
         }
         res.test_items.items.len = kept;
     }
-    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+    var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = .native,
         .emit_macho_entry = false,
         .test_mode = test_mode,
         .test_filter = filter,
         .test_panic_addr = if (test_mode) @intFromPtr(&jit.blazeTestPanicUnwind) else 0,
-        .print_error = true,
-    });
+        .print_error = !target.reporting(),
+        .collect_errors = target.collect_errors,
+        .json_errors = target.json_errors,
+    }) catch |err| {
+        if (target.json_errors and err != error.OutOfMemory) return 1;
+        return err;
+    };
     defer lowered.deinit(gpa);
+    if (lowered.diagnostics.items.len != 0) {
+        try emitDiagnostics(io, lowered.diagnostics.items, target.json_errors);
+        return 1;
+    }
     const t3 = Io.Clock.Timestamp.now(io, .boot);
 
     var ignored: usize = 0;
@@ -527,7 +589,12 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
                 try stdout.print("test {s} ... ignored\n", .{entry.name});
                 continue;
             }
-            const outcome = try arena.callTest(entry.fn_id);
+            const outcome = try arena.callTestWithTimeout(entry.fn_id, timeout_ms);
+            if (outcome == .timed_out) {
+                failed += 1;
+                try stdout.print("test {s} ... TIMEOUT ({d} ms)\n", .{ entry.name, timeout_ms });
+                continue;
+            }
             const ok = if (entry.should_panic) outcome == .panicked else outcome == .passed;
             if (ok) passed += 1 else failed += 1;
             try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
@@ -673,7 +740,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
         }
     }
 
-    if (out_path_opt == null and emit_ixtv_opt == null) return diagnose("missing -o <out> or --emit-ixtv <path>", .{});
+    if (out_path_opt == null and emit_ixtv_opt == null and !target.reporting()) return diagnose("missing -o <out> or --emit-ixtv <path>", .{});
     return emitBuild(gpa, io, stdout, .{
         .target = target,
         .build_target = build_target,
@@ -738,14 +805,25 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     defer res.deinit(gpa);
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
+    if (target.reporting()) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
-    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+    var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = if (sfi_mode) .sfi else .native,
         .emit_macho_entry = options.build_target == .aarch64_macos and !sfi_mode,
-        .print_error = true,
-    });
+        .print_error = !target.reporting(),
+        .collect_errors = target.collect_errors,
+        .json_errors = target.json_errors,
+    }) catch |err| {
+        if (target.json_errors and err != error.OutOfMemory) return 1;
+        return err;
+    };
     defer lowered.deinit(gpa);
+    if (lowered.diagnostics.items.len != 0) {
+        try emitDiagnostics(io, lowered.diagnostics.items, target.json_errors);
+        return 1;
+    }
+    if (output == null and packet_path == null) return 0;
     const t3 = Io.Clock.Timestamp.now(io, .boot);
 
     try opt.validateModule(gpa, &lowered.module);
@@ -791,10 +869,10 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
             try stdout.print(
                 "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_bytes={d}\n",
                 .{
-                    @tagName(options.build_target), output orelse packet_path.?, parse_ms,
-                    elapsedMs(t1, t2), elapsedMs(t2, t3), elapsedMs(t3, t4),
-                    elapsedMs(t4, generated), elapsedMs(generated, emitted), elapsedMs(t0, emitted),
-                    ws.sysrootCrateCount(), x86.asBytes().len,
+                    @tagName(options.build_target), output orelse packet_path.?,   parse_ms,
+                    elapsedMs(t1, t2),              elapsedMs(t2, t3),             elapsedMs(t3, t4),
+                    elapsedMs(t4, generated),       elapsedMs(generated, emitted), elapsedMs(t0, emitted),
+                    ws.sysrootCrateCount(),         x86.asBytes().len,
                 },
             );
         }
@@ -871,20 +949,28 @@ fn eq(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
 }
 const Input = struct {
+    json_errors: bool = false,
     path: Bytes,
     id: ?valid_store.ValId = null,
     quiet: bool = false,
 
     fn select(target: Target, tmp: Allocator, io: Io, executable: bool) !Input {
         if (target.positional) |arg| {
-            if (valid_store.parseValId(arg)) |id| return .{ .path = arg, .id = id };
+            if (valid_store.parseValId(arg)) |id| return .{ .path = arg, .id = id, .json_errors = target.json_errors };
         }
-        return .{ .path = try target.selectPath(tmp, io, executable), .quiet = target.quiet };
+        return .{ .path = try target.selectPath(tmp, io, executable), .quiet = target.quiet, .json_errors = target.json_errors };
     }
 
     fn load(self: Input, gpa: Allocator, io: Io, options: workspace.LoadOptions) !workspace.Workspace {
-        if (self.id) |id| return valid_store.loadWorkspace(gpa, io, id, options.include_tests);
-        return workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, options);
+        const result = if (self.id) |id|
+            valid_store.loadWorkspace(gpa, io, id, options.include_tests)
+        else
+            workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, options);
+        return result catch |err| {
+            if (!self.json_errors) return err;
+            try emitDiagnostics(io, &.{.{ .kind = @errorName(err), .file = self.path }}, true);
+            return error.Diagnosed;
+        };
     }
 
     fn report(self: Input, files: usize, start: Io.Clock.Timestamp, end: Io.Clock.Timestamp, stats: bool) f64 {
