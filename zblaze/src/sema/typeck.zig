@@ -1,0 +1,1120 @@
+//! Hash-Consed `u32` Type Interner, Flat `u32` Union-Find Inference, and Exact Layout Calculator.
+//!
+//! Silicon-floor invariants:
+//! - Every canonical type has a unique dense 32-bit `TypeId` stored in `std.MultiArrayList(TypeRow)`
+//!   with a flat power-of-2 open-addressed hash-consing table.
+//! - Flat `u32` union-find (`uf_parent`, `uf_bound`) with path compression for local inference.
+//! - Exact field-offset, size, and alignment layout calculation for structs, tuple structs,
+//!   fixed arrays `[T; N]`, fat slices `&[T]`/`&str`, `Option<T>`, `Result<T, E>`, and fn pointers.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const cas = @import("../cas.zig");
+const lexer = @import("../front/lexer.zig");
+const parser = @import("../front/parser.zig");
+const workspace = @import("workspace.zig");
+const resolve = @import("resolve.zig");
+
+pub const SymId = cas.SymId;
+pub const ItemId = resolve.ItemId;
+pub const FileId = workspace.FileId;
+pub const NodeIndex = parser.NodeIndex;
+pub const TypeId = u32;
+pub const NONE: u32 = std.math.maxInt(u32);
+
+// Pre-interned canonical primitive TypeIds.
+pub const TY_VOID: TypeId = 0; // ()
+pub const TY_NEVER: TypeId = 1; // !
+pub const TY_BOOL: TypeId = 2; // bool
+pub const TY_U8: TypeId = 3;
+pub const TY_U16: TypeId = 4;
+pub const TY_U32: TypeId = 5;
+pub const TY_U64: TypeId = 6;
+pub const TY_USIZE: TypeId = 7;
+pub const TY_I8: TypeId = 8;
+pub const TY_I16: TypeId = 9;
+pub const TY_I32: TypeId = 10;
+pub const TY_I64: TypeId = 11;
+pub const TY_ISIZE: TypeId = 12;
+pub const TY_F32: TypeId = 13;
+pub const TY_F64: TypeId = 14;
+pub const TY_STR: TypeId = 15; // str (unsized; &str is ref_imm(TY_STR))
+pub const TY_SLICE_U8: TypeId = 16; // &[u8]
+pub const TY_ERROR: TypeId = 17;
+
+pub const TypeTag = enum(u8) {
+    prim = 0,
+    ref_imm = 1,
+    ref_mut = 2,
+    ptr_const = 3,
+    ptr_mut = 4,
+    slice = 5, // unsized [T]
+    array = 6, // [T; N]: a = elem TypeId, b = N
+    tuple = 7, // a = extra_types start, b = len
+    struct_ty = 8, // a = StructId, b = 0
+    enum_ty = 9, // a = EnumId, b = 0
+    option_ty = 10, // a = inner TypeId, b = 0
+    result_ty = 11, // a = ok TypeId, b = err TypeId
+    fn_ptr = 12, // a = extra_types start ([ret_ty, p0, p1, ...]), b = param_count
+    type_var = 13, // a = union-find var id, b = 0
+};
+
+pub const TypeRow = struct {
+    tag: TypeTag,
+    a: u32,
+    b: u32,
+    hash: u64,
+};
+
+pub const Layout = struct {
+    size: u32,
+    @"align": u32,
+};
+
+pub const FieldRow = struct {
+    name: SymId,
+    ty: TypeId,
+    offset: u32,
+    size: u32,
+    @"align": u32,
+};
+
+pub const LayoutState = enum(u8) {
+    pending = 0,
+    computing = 1,
+    done = 2,
+};
+
+pub const StructId = u32;
+pub const StructRow = struct {
+    item_id: ItemId,
+    name: SymId,
+    is_tuple: bool,
+    field_start: u32,
+    field_len: u32,
+    size: u32,
+    @"align": u32,
+    layout_state: LayoutState,
+};
+
+pub const EnumId = u32;
+pub const EnumRow = struct {
+    item_id: ItemId,
+    name: SymId,
+    variant_count: u32,
+};
+
+pub const FnParamSig = struct {
+    name: SymId,
+    ty: TypeId,
+    is_self: bool,
+    self_is_ref: bool,
+    self_is_mut: bool,
+};
+
+pub const FnSig = struct {
+    item_id: ItemId,
+    param_start: u32,
+    param_len: u32,
+    ret_ty: TypeId,
+    owner_type_id: TypeId,
+};
+
+pub const FieldLoc = struct {
+    index: u32,
+    offset: u32,
+    ty: TypeId,
+};
+
+pub const TypeContext = struct {
+    types: std.MultiArrayList(TypeRow) = .{},
+    extra_types: std.ArrayListUnmanaged(TypeId) = .empty,
+    /// Open-addressed hash-consing table storing `type_id + 1` (0 = empty).
+    slots: []u32 = &.{},
+
+    // Flat u32 union-find for local type variable inference.
+    uf_parent: std.ArrayListUnmanaged(u32) = .empty,
+    uf_bound: std.ArrayListUnmanaged(TypeId) = .empty,
+
+    // Struct, field, enum, and function signature SoA tables.
+    structs: std.MultiArrayList(StructRow) = .{},
+    fields: std.MultiArrayList(FieldRow) = .{},
+    enums: std.MultiArrayList(EnumRow) = .{},
+    fn_params: std.ArrayListUnmanaged(FnParamSig) = .empty,
+    fn_sigs: std.AutoHashMapUnmanaged(ItemId, FnSig) = .empty,
+    item_to_type: std.AutoHashMapUnmanaged(ItemId, TypeId) = .empty,
+    type_aliases: std.AutoHashMapUnmanaged(SymId, TypeId) = .empty,
+
+    error_count: u32 = 0,
+
+    pub fn init(gpa: Allocator) !TypeContext {
+        var self = TypeContext{};
+        errdefer self.deinit(gpa);
+        try self.types.ensureTotalCapacity(gpa, 128);
+        try self.rehash(gpa, 128);
+
+        // Intern canonical primitive TypeIds `0..17` in exact enum order.
+        for (0..18) |i| {
+            const id = try self.internRaw(gpa, .prim, @intCast(i), 0);
+            std.debug.assert(id == i);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *TypeContext, gpa: Allocator) void {
+        self.types.deinit(gpa);
+        self.extra_types.deinit(gpa);
+        if (self.slots.len > 0) gpa.free(self.slots);
+        self.uf_parent.deinit(gpa);
+        self.uf_bound.deinit(gpa);
+        self.structs.deinit(gpa);
+        self.fields.deinit(gpa);
+        self.enums.deinit(gpa);
+        self.fn_params.deinit(gpa);
+        self.fn_sigs.deinit(gpa);
+        self.item_to_type.deinit(gpa);
+        self.type_aliases.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn internRef(self: *TypeContext, gpa: Allocator, inner: TypeId, is_mut: bool) !TypeId {
+        if (!is_mut and inner == TY_U8) {
+            // Note: `&u8` is ref_imm(u8), `&[u8]` is ref_imm(slice(u8)) == TY_SLICE_U8!
+        }
+        if (!is_mut) {
+            const tags = self.types.items(.tag);
+            const as = self.types.items(.a);
+            if (tags[inner] == .slice and as[inner] == TY_U8) {
+                return TY_SLICE_U8;
+            }
+        }
+        return self.internRaw(gpa, if (is_mut) .ref_mut else .ref_imm, inner, 0);
+    }
+
+    pub fn internPtr(self: *TypeContext, gpa: Allocator, inner: TypeId, is_mut: bool) !TypeId {
+        return self.internRaw(gpa, if (is_mut) .ptr_mut else .ptr_const, inner, 0);
+    }
+
+    pub fn internSlice(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
+        return self.internRaw(gpa, .slice, elem, 0);
+    }
+
+    pub fn internArray(self: *TypeContext, gpa: Allocator, elem: TypeId, len: u32) !TypeId {
+        return self.internRaw(gpa, .array, elem, len);
+    }
+
+    pub fn internOption(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
+        return self.internRaw(gpa, .option_ty, inner, 0);
+    }
+
+    pub fn internResult(self: *TypeContext, gpa: Allocator, ok_ty: TypeId, err_ty: TypeId) !TypeId {
+        return self.internRaw(gpa, .result_ty, ok_ty, err_ty);
+    }
+
+    pub fn internTuple(self: *TypeContext, gpa: Allocator, elems: []const TypeId) !TypeId {
+        if (elems.len == 0) return TY_VOID;
+        const start: u32 = @intCast(self.extra_types.items.len);
+        try self.extra_types.appendSlice(gpa, elems);
+        return self.internRaw(gpa, .tuple, start, @intCast(elems.len));
+    }
+
+    pub fn internFnPtr(self: *TypeContext, gpa: Allocator, ret_ty: TypeId, params: []const TypeId) !TypeId {
+        const start: u32 = @intCast(self.extra_types.items.len);
+        try self.extra_types.append(gpa, ret_ty);
+        try self.extra_types.appendSlice(gpa, params);
+        return self.internRaw(gpa, .fn_ptr, start, @intCast(params.len));
+    }
+
+    fn internRaw(self: *TypeContext, gpa: Allocator, tag: TypeTag, a: u32, b: u32) Allocator.Error!TypeId {
+        if (self.slots.len == 0) try self.rehash(gpa, 128);
+        if ((self.types.len + 1) * 10 >= self.slots.len * 7) {
+            try self.rehash(gpa, self.slots.len * 2);
+        }
+
+        const h = self.hashTypeKey(tag, a, b);
+        const mask = self.slots.len - 1;
+        var pos: usize = @truncate(h & mask);
+
+        const tags = self.types.items(.tag);
+        const as = self.types.items(.a);
+        const bs = self.types.items(.b);
+        const hashes = self.types.items(.hash);
+
+        while (true) {
+            const slot = self.slots[pos];
+            if (slot == 0) break;
+            const tid = slot - 1;
+            if (hashes[tid] == h and tags[tid] == tag and self.typeRowEql(tag, as[tid], bs[tid], a, b)) {
+                return tid;
+            }
+            pos = (pos + 1) & mask;
+        }
+
+        const new_id: TypeId = @intCast(self.types.len);
+        try self.types.append(gpa, .{ .tag = tag, .a = a, .b = b, .hash = h });
+        self.slots[pos] = new_id + 1;
+        return new_id;
+    }
+
+    fn hashTypeKey(self: *const TypeContext, tag: TypeTag, a: u32, b: u32) u64 {
+        var h = std.hash.Wyhash.init(0x517cc1b727220a95);
+        const tbyte = [_]u8{@intFromEnum(tag)};
+        h.update(&tbyte);
+        switch (tag) {
+            .tuple => {
+                const slice = self.extra_types.items[a .. a + b];
+                h.update(std.mem.sliceAsBytes(slice));
+            },
+            .fn_ptr => {
+                const slice = self.extra_types.items[a .. a + 1 + b];
+                h.update(std.mem.sliceAsBytes(slice));
+            },
+            else => {
+                const pair = [_]u32{ a, b };
+                h.update(std.mem.sliceAsBytes(&pair));
+            },
+        }
+        return h.final();
+    }
+
+    fn typeRowEql(self: *const TypeContext, tag: TypeTag, a1: u32, b1: u32, a2: u32, b2: u32) bool {
+        switch (tag) {
+            .tuple => {
+                if (b1 != b2) return false;
+                return std.mem.eql(TypeId, self.extra_types.items[a1 .. a1 + b1], self.extra_types.items[a2 .. a2 + b2]);
+            },
+            .fn_ptr => {
+                if (b1 != b2) return false;
+                return std.mem.eql(TypeId, self.extra_types.items[a1 .. a1 + 1 + b1], self.extra_types.items[a2 .. a2 + 1 + b2]);
+            },
+            else => return a1 == a2 and b1 == b2,
+        }
+    }
+
+    fn rehash(self: *TypeContext, gpa: Allocator, new_cap: usize) Allocator.Error!void {
+        const cap = std.math.ceilPowerOfTwo(usize, @max(128, new_cap)) catch std.math.maxInt(usize);
+        const new_slots = try gpa.alloc(u32, cap);
+        @memset(new_slots, 0);
+        const mask = cap - 1;
+        const hashes = self.types.items(.hash);
+        for (0..self.types.len) |i| {
+            var pos: usize = @truncate(hashes[i] & mask);
+            while (new_slots[pos] != 0) pos = (pos + 1) & mask;
+            new_slots[pos] = @intCast(i + 1);
+        }
+        if (self.slots.len > 0) gpa.free(self.slots);
+        self.slots = new_slots;
+    }
+
+    // --- Flat u32 Union-Find Inference ---
+
+    pub fn freshVar(self: *TypeContext, gpa: Allocator) !TypeId {
+        const vid: u32 = @intCast(self.uf_parent.items.len);
+        try self.uf_parent.append(gpa, vid);
+        try self.uf_bound.append(gpa, NONE);
+        return self.internRaw(gpa, .type_var, vid, 0);
+    }
+
+    pub fn ufFind(self: *TypeContext, v_in: u32) u32 {
+        var v = v_in;
+        while (self.uf_parent.items[v] != v) {
+            const p = self.uf_parent.items[v];
+            self.uf_parent.items[v] = self.uf_parent.items[p];
+            v = p;
+        }
+        return v;
+    }
+
+    pub fn resolveType(self: *TypeContext, ty_in: TypeId) TypeId {
+        var ty = ty_in;
+        var steps: u32 = 0;
+        while (steps < 32 and ty < self.types.len) : (steps += 1) {
+            if (self.types.items(.tag)[ty] != .type_var) return ty;
+            const root = self.ufFind(self.types.items(.a)[ty]);
+            const bound = self.uf_bound.items[root];
+            if (bound == NONE) return ty;
+            ty = bound;
+        }
+        return ty;
+    }
+
+    pub fn unify(self: *TypeContext, a_in: TypeId, b_in: TypeId) bool {
+        const a = self.resolveType(a_in);
+        const b = self.resolveType(b_in);
+        if (a == b) return true;
+        if (a == TY_ERROR or b == TY_ERROR or a == TY_NEVER or b == TY_NEVER) return true;
+
+        const tags = self.types.items(.tag);
+        const as = self.types.items(.a);
+        const bs = self.types.items(.b);
+
+        if (tags[a] == .type_var) {
+            const ra = self.ufFind(as[a]);
+            if (tags[b] == .type_var) {
+                const rb = self.ufFind(as[b]);
+                if (ra != rb) self.uf_parent.items[ra] = rb;
+            } else {
+                self.uf_bound.items[ra] = b;
+            }
+            return true;
+        }
+        if (tags[b] == .type_var) {
+            const rb = self.ufFind(as[b]);
+            self.uf_bound.items[rb] = a;
+            return true;
+        }
+        if (tags[a] == tags[b]) {
+            return switch (tags[a]) {
+                .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .option_ty => self.unify(as[a], as[b]),
+                .array => bs[a] == bs[b] and self.unify(as[a], as[b]),
+                .result_ty => self.unify(as[a], as[b]) and self.unify(bs[a], bs[b]),
+                else => a == b,
+            };
+        }
+        return false;
+    }
+
+    // --- Type Classification Helpers ---
+
+    pub fn isSigned(self: *const TypeContext, ty: TypeId) bool {
+        _ = self;
+        return switch (ty) {
+            TY_I8, TY_I16, TY_I32, TY_I64, TY_ISIZE => true,
+            else => false,
+        };
+    }
+
+    pub fn isInt(self: *const TypeContext, ty: TypeId) bool {
+        _ = self;
+        return ty >= TY_U8 and ty <= TY_ISIZE;
+    }
+
+    pub fn isFatSlice(self: *const TypeContext, ty: TypeId) bool {
+        if (ty == TY_SLICE_U8) return true;
+        if (ty >= self.types.len) return false;
+        const tag = self.types.items(.tag)[ty];
+        if (tag == .ref_imm or tag == .ref_mut) {
+            const inner = self.types.items(.a)[ty];
+            if (inner == TY_STR) return true;
+            if (inner < self.types.len and self.types.items(.tag)[inner] == .slice) return true;
+        }
+        return false;
+    }
+
+    pub fn sliceElemType(self: *const TypeContext, ty: TypeId) ?TypeId {
+        if (ty == TY_SLICE_U8) return TY_U8;
+        if (ty >= self.types.len) return null;
+        const tag = self.types.items(.tag)[ty];
+        if (tag == .ref_imm or tag == .ref_mut) {
+            const inner = self.types.items(.a)[ty];
+            if (inner == TY_STR) return TY_U8;
+            if (inner < self.types.len and self.types.items(.tag)[inner] == .slice) {
+                return self.types.items(.a)[inner];
+            }
+        }
+        if (tag == .slice) return self.types.items(.a)[ty];
+        return null;
+    }
+
+    pub fn isAggregate(self: *const TypeContext, ty: TypeId) bool {
+        if (ty >= self.types.len) return false;
+        return switch (self.types.items(.tag)[ty]) {
+            .struct_ty, .array, .option_ty, .result_ty, .tuple => true,
+            else => false,
+        };
+    }
+
+    pub fn derefType(self: *const TypeContext, ty: TypeId) TypeId {
+        if (ty >= self.types.len) return ty;
+        return switch (self.types.items(.tag)[ty]) {
+            .ref_imm, .ref_mut, .ptr_const, .ptr_mut => self.types.items(.a)[ty],
+            else => ty,
+        };
+    }
+
+    // --- Exact Size / Align / Field-Offset Layout Calculator ---
+
+    pub fn layoutOf(self: *TypeContext, ty: TypeId) Layout {
+        return self.layoutOfDepth(ty, 0);
+    }
+
+    fn layoutOfDepth(self: *TypeContext, ty_in: TypeId, depth: u32) Layout {
+        if (depth > 32) return .{ .size = 8, .@"align" = 8 };
+        const ty = self.resolveType(ty_in);
+        if (ty >= self.types.len) return .{ .size = 8, .@"align" = 8 };
+
+        const tag = self.types.items(.tag)[ty];
+        const a = self.types.items(.a)[ty];
+        const b = self.types.items(.b)[ty];
+
+        switch (tag) {
+            .prim => return switch (ty) {
+                TY_VOID, TY_NEVER => .{ .size = 0, .@"align" = 1 },
+                TY_BOOL, TY_U8, TY_I8 => .{ .size = 1, .@"align" = 1 },
+                TY_U16, TY_I16 => .{ .size = 2, .@"align" = 2 },
+                TY_U32, TY_I32, TY_F32 => .{ .size = 4, .@"align" = 4 },
+                TY_U64, TY_I64, TY_USIZE, TY_ISIZE, TY_F64 => .{ .size = 8, .@"align" = 8 },
+                TY_SLICE_U8 => .{ .size = 16, .@"align" = 8 },
+                else => .{ .size = 8, .@"align" = 8 },
+            },
+            .ref_imm, .ref_mut => {
+                if (self.isFatSlice(ty)) return .{ .size = 16, .@"align" = 8 };
+                return .{ .size = 8, .@"align" = 8 };
+            },
+            .ptr_const, .ptr_mut, .fn_ptr, .type_var, .enum_ty => return .{ .size = 8, .@"align" = 8 },
+            .slice => return .{ .size = 16, .@"align" = 8 },
+            .array => {
+                const elem = self.layoutOfDepth(a, depth + 1);
+                const stride = alignUp(elem.size, @max(elem.@"align", 1));
+                return .{ .size = stride *| b, .@"align" = @max(elem.@"align", 1) };
+            },
+            .option_ty => {
+                const inner = self.layoutOfDepth(a, depth + 1);
+                const payload_off = alignUp(8, @max(inner.@"align", 8));
+                const total = alignUp(payload_off +| inner.size, @max(inner.@"align", 8));
+                return .{ .size = total, .@"align" = @max(inner.@"align", 8) };
+            },
+            .result_ty => {
+                const ok_l = self.layoutOfDepth(a, depth + 1);
+                const err_l = self.layoutOfDepth(b, depth + 1);
+                const max_sz = @max(ok_l.size, err_l.size);
+                const max_al = @max(@as(u32, 8), @max(ok_l.@"align", err_l.@"align"));
+                return .{ .size = alignUp(8 +| max_sz, max_al), .@"align" = max_al };
+            },
+            .tuple => {
+                var off: u32 = 0;
+                var max_al: u32 = 1;
+                for (self.extra_types.items[a .. a + b]) |et| {
+                    const el = self.layoutOfDepth(et, depth + 1);
+                    const al = @max(el.@"align", 1);
+                    off = alignUp(off, al);
+                    off +|= el.size;
+                    if (al > max_al) max_al = al;
+                }
+                return .{ .size = alignUp(off, max_al), .@"align" = max_al };
+            },
+            .struct_ty => {
+                const sid: StructId = a;
+                const state = self.structs.items(.layout_state)[sid];
+                if (state == .done) {
+                    return .{
+                        .size = self.structs.items(.size)[sid],
+                        .@"align" = self.structs.items(.@"align")[sid],
+                    };
+                }
+                if (state == .computing) {
+                    // Recursive cycle guard (e.g. indirect/cyclic generic struct in real-world crate).
+                    return .{ .size = 8, .@"align" = 8 };
+                }
+                self.structs.items(.layout_state)[sid] = .computing;
+                const f_start = self.structs.items(.field_start)[sid];
+                const f_len = self.structs.items(.field_len)[sid];
+                var off: u32 = 0;
+                var max_al: u32 = 1;
+                for (f_start .. f_start + f_len) |fi| {
+                    const ft = self.fields.items(.ty)[fi];
+                    const fl = self.layoutOfDepth(ft, depth + 1);
+                    const al = @max(fl.@"align", 1);
+                    off = alignUp(off, al);
+                    self.fields.items(.offset)[fi] = off;
+                    self.fields.items(.size)[fi] = fl.size;
+                    self.fields.items(.@"align")[fi] = al;
+                    off +|= fl.size;
+                    if (al > max_al) max_al = al;
+                }
+                const total = alignUp(off, max_al);
+                self.structs.items(.size)[sid] = total;
+                self.structs.items(.@"align")[sid] = max_al;
+                self.structs.items(.layout_state)[sid] = .done;
+                return .{ .size = total, .@"align" = max_al };
+            },
+        }
+    }
+
+    pub fn lookupStructField(self: *TypeContext, ty_in: TypeId, field_name: SymId) ?FieldLoc {
+        const ty = self.derefType(self.resolveType(ty_in));
+        if (ty >= self.types.len or self.types.items(.tag)[ty] != .struct_ty) return null;
+        _ = self.layoutOf(ty);
+        const sid = self.types.items(.a)[ty];
+        const f_start = self.structs.items(.field_start)[sid];
+        const f_len = self.structs.items(.field_len)[sid];
+        const names = self.fields.items(.name);
+        const offsets = self.fields.items(.offset);
+        const tys = self.fields.items(.ty);
+        for (0..f_len) |idx| {
+            const fi = f_start + idx;
+            if (names[fi] == field_name) {
+                return .{ .index = @intCast(idx), .offset = offsets[fi], .ty = tys[fi] };
+            }
+        }
+        return null;
+    }
+
+    pub fn lookupStructFieldByIndex(self: *TypeContext, ty_in: TypeId, field_idx: u32) ?FieldLoc {
+        const ty = self.derefType(self.resolveType(ty_in));
+        if (ty >= self.types.len or self.types.items(.tag)[ty] != .struct_ty) return null;
+        _ = self.layoutOf(ty);
+        const sid = self.types.items(.a)[ty];
+        const f_start = self.structs.items(.field_start)[sid];
+        const f_len = self.structs.items(.field_len)[sid];
+        if (field_idx >= f_len) return null;
+        const fi = f_start + field_idx;
+        return .{
+            .index = field_idx,
+            .offset = self.fields.items(.offset)[fi],
+            .ty = self.fields.items(.ty)[fi],
+        };
+    }
+
+    pub fn structNameSym(self: *const TypeContext, ty_in: TypeId) ?SymId {
+        const ty = self.derefType(ty_in);
+        if (ty >= self.types.len or self.types.items(.tag)[ty] != .struct_ty) return null;
+        const sid = self.types.items(.a)[ty];
+        return self.structs.items(.name)[sid];
+    }
+
+    pub fn fnSigParams(self: *const TypeContext, sig: FnSig) []const FnParamSig {
+        return self.fn_params.items[sig.param_start .. sig.param_start + sig.param_len];
+    }
+};
+
+inline fn alignUp(val: u32, alignment: u32) u32 {
+    if (alignment <= 1) return val;
+    const mask = alignment - 1;
+    return (val +| mask) & ~mask;
+}
+
+/// Runs full workspace type registration, layout calculation, and signature checking
+/// in Kahn topological order.
+pub fn checkWorkspace(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+) !TypeContext {
+    var ctx = try TypeContext.init(gpa);
+    errdefer ctx.deinit(gpa);
+
+    const kinds = res.items.items(.kind);
+    const names = res.items.items(.name);
+    const file_ids = res.items.items(.file_id);
+    const ast_nodes = res.items.items(.ast_node);
+    const owners = res.items.items(.owner_type);
+
+    // Pass 1: Pre-declare all struct and enum TypeIds so mutually recursive types resolve cleanly.
+    for (res.topo_order.items) |item_id| {
+        switch (kinds[item_id]) {
+            .struct_def, .union_def => {
+                const sid: StructId = @intCast(ctx.structs.len);
+                try ctx.structs.append(gpa, .{
+                    .item_id = item_id,
+                    .name = names[item_id],
+                    .is_tuple = false,
+                    .field_start = 0,
+                    .field_len = 0,
+                    .size = 0,
+                    .@"align" = 1,
+                    .layout_state = .pending,
+                });
+                const tid = try ctx.internRaw(gpa, .struct_ty, sid, 0);
+                try ctx.item_to_type.put(gpa, item_id, tid);
+            },
+            .enum_def => {
+                const eid: EnumId = @intCast(ctx.enums.len);
+                const fi = file_ids[item_id];
+                const node = ast_nodes[item_id];
+                const ast = &ws.files.items(.ast)[fi];
+                const v_len = ast.nodes.items(.rhs)[node] - ast.nodes.items(.lhs)[node];
+                try ctx.enums.append(gpa, .{
+                    .item_id = item_id,
+                    .name = names[item_id],
+                    .variant_count = v_len,
+                });
+                const tid = try ctx.internRaw(gpa, .enum_ty, eid, 0);
+                try ctx.item_to_type.put(gpa, item_id, tid);
+            },
+            else => {},
+        }
+    }
+
+    // Pass 2: Resolve type aliases.
+    for (res.topo_order.items) |item_id| {
+        if (kinds[item_id] == .type_alias) {
+            const fi = file_ids[item_id];
+            const node = ast_nodes[item_id];
+            const ast = &ws.files.items(.ast)[fi];
+            const target_node = ast.nodes.items(.rhs)[node];
+            if (target_node != parser.null_node) {
+                const target_ty = try resolveTypeNode(gpa, ws, res, &ctx, fi, target_node, TY_ERROR);
+                try ctx.type_aliases.put(gpa, names[item_id], target_ty);
+                try ctx.item_to_type.put(gpa, item_id, target_ty);
+            }
+        }
+    }
+
+    // Pass 3: Resolve struct fields & compute exact layouts.
+    for (0..ctx.structs.len) |sid_usize| {
+        const sid: StructId = @intCast(sid_usize);
+        const item_id = ctx.structs.items(.item_id)[sid];
+        const fi = file_ids[item_id];
+        const node = ast_nodes[item_id];
+        const ast = &ws.files.items(.ast)[fi];
+        const lexed = &ws.files.items(.lexed)[fi];
+        const src = ws.files.items(.src)[fi];
+        const self_ty = ctx.item_to_type.get(item_id) orelse TY_ERROR;
+
+        const span_s = ast.nodes.items(.lhs)[node];
+        const span_e = ast.nodes.items(.rhs)[node];
+        const field_nodes = ast.extra_data.items[span_s..span_e];
+
+        const f_start: u32 = @intCast(ctx.fields.len);
+        var is_tuple = false;
+        for (field_nodes) |fn_node| {
+            const f_lhs = ast.nodes.items(.lhs)[fn_node];
+            const f_rhs = ast.nodes.items(.rhs)[fn_node];
+            const f_name: SymId = if (f_lhs == parser.null_node) blk: {
+                is_tuple = true;
+                break :blk .empty;
+            } else try ws.interner.intern(gpa, resolve.tokText(src, lexed, f_lhs));
+            const f_ty = try resolveTypeNode(gpa, ws, res, &ctx, fi, f_rhs, self_ty);
+            try ctx.fields.append(gpa, .{
+                .name = f_name,
+                .ty = f_ty,
+                .offset = 0,
+                .size = 0,
+                .@"align" = 1,
+            });
+        }
+        ctx.structs.items(.is_tuple)[sid] = is_tuple;
+        ctx.structs.items(.field_start)[sid] = f_start;
+        ctx.structs.items(.field_len)[sid] = @intCast(field_nodes.len);
+    }
+
+    for (0..ctx.structs.len) |sid_usize| {
+        const item_id = ctx.structs.items(.item_id)[sid_usize];
+        if (ctx.item_to_type.get(item_id)) |tid| {
+            _ = ctx.layoutOf(tid);
+        }
+    }
+
+    // Pass 4: Resolve function & method signatures in Kahn topological order.
+    for (res.topo_order.items) |item_id| {
+        if (kinds[item_id] != .fn_def and kinds[item_id] != .method_def) continue;
+        const fi = file_ids[item_id];
+        const node = ast_nodes[item_id];
+        const ast = &ws.files.items(.ast)[fi];
+        const lexed = &ws.files.items(.lexed)[fi];
+        const tok_tags = lexed.tokens.items(.tag);
+
+        const owner_sym = owners[item_id];
+        const self_ty: TypeId = if (owner_sym != .empty) blk: {
+            if (res.lookupType(owner_sym)) |type_item| {
+                break :blk ctx.item_to_type.get(type_item) orelse TY_ERROR;
+            }
+            break :blk TY_ERROR;
+        } else TY_ERROR;
+
+        const finfo = ast.fnInfo(node);
+        const p_start: u32 = @intCast(ctx.fn_params.items.len);
+
+        for (finfo.params) |pnode| {
+            const p_tok = ast.nodes.items(.main_tok)[pnode];
+            const p_lhs = ast.nodes.items(.lhs)[pnode];
+            const p_rhs = ast.nodes.items(.rhs)[pnode];
+
+            if (p_lhs == parser.null_node) {
+                // `self`, `&self`, `&mut self`, `mut self`, or `...`
+                if (p_tok < tok_tags.len and tok_tags[p_tok] == .dot_dot_dot) continue;
+                var off = p_tok;
+                var is_ref = false;
+                var is_mut = false;
+                if (off < tok_tags.len and tok_tags[off] == .amp) {
+                    is_ref = true;
+                    off += 1;
+                    if (off < tok_tags.len and tok_tags[off] == .lifetime) off += 1;
+                }
+                if (off < tok_tags.len and tok_tags[off] == .kw_mut) {
+                    is_mut = true;
+                    off += 1;
+                }
+                const self_sym = try ws.interner.intern(gpa, "self");
+                const p_ty: TypeId = if (p_rhs != parser.null_node)
+                    try resolveTypeNode(gpa, ws, res, &ctx, fi, p_rhs, self_ty)
+                else if (is_ref)
+                    try ctx.internRef(gpa, self_ty, is_mut)
+                else
+                    self_ty;
+                try ctx.fn_params.append(gpa, .{
+                    .name = self_sym,
+                    .ty = p_ty,
+                    .is_self = true,
+                    .self_is_ref = is_ref,
+                    .self_is_mut = is_mut,
+                });
+            } else {
+                const pname = try extractPatNameSym(gpa, ws, fi, p_lhs);
+                const p_ty = if (p_rhs != parser.null_node)
+                    try resolveTypeNode(gpa, ws, res, &ctx, fi, p_rhs, self_ty)
+                else
+                    try ctx.freshVar(gpa);
+                try ctx.fn_params.append(gpa, .{
+                    .name = pname,
+                    .ty = p_ty,
+                    .is_self = false,
+                    .self_is_ref = false,
+                    .self_is_mut = false,
+                });
+            }
+        }
+
+        const ret_ty: TypeId = if (finfo.ret_ty != parser.null_node)
+            try resolveTypeNode(gpa, ws, res, &ctx, fi, finfo.ret_ty, self_ty)
+        else
+            TY_VOID;
+
+        try ctx.fn_sigs.put(gpa, item_id, .{
+            .item_id = item_id,
+            .param_start = p_start,
+            .param_len = @intCast(ctx.fn_params.items.len - p_start),
+            .ret_ty = ret_ty,
+            .owner_type_id = self_ty,
+        });
+    }
+
+    return ctx;
+}
+
+pub fn resolveTypeNode(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    ctx: *TypeContext,
+    file_id: FileId,
+    ty_node: NodeIndex,
+    self_ty: TypeId,
+) Allocator.Error!TypeId {
+    if (ty_node == parser.null_node) return TY_VOID;
+    const ast = &ws.files.items(.ast)[file_id];
+    const lexed = &ws.files.items(.lexed)[file_id];
+    const tags = ast.nodes.items(.tag);
+    const lhss = ast.nodes.items(.lhs);
+    const rhss = ast.nodes.items(.rhs);
+    const tok_tags = lexed.tokens.items(.tag);
+
+    switch (tags[ty_node]) {
+        .ty_never => return TY_NEVER,
+        .ty_infer => return ctx.freshVar(gpa),
+        .ty_paren => return resolveTypeNode(gpa, ws, res, ctx, file_id, lhss[ty_node], self_ty),
+        .ty_ref => {
+            const inner = try resolveTypeNode(gpa, ws, res, ctx, file_id, lhss[ty_node], self_ty);
+            const is_mut = rhss[ty_node] == 1;
+            return ctx.internRef(gpa, inner, is_mut);
+        },
+        .ty_ptr => {
+            const inner = try resolveTypeNode(gpa, ws, res, ctx, file_id, lhss[ty_node], self_ty);
+            const main_tok = ast.nodes.items(.main_tok)[ty_node];
+            const is_mut = (main_tok + 1 < tok_tags.len and tok_tags[main_tok + 1] == .kw_mut);
+            return ctx.internPtr(gpa, inner, is_mut);
+        },
+        .ty_slice => {
+            const elem = try resolveTypeNode(gpa, ws, res, ctx, file_id, lhss[ty_node], self_ty);
+            return ctx.internSlice(gpa, elem);
+        },
+        .ty_array => {
+            const elem = try resolveTypeNode(gpa, ws, res, ctx, file_id, lhss[ty_node], self_ty);
+            const len_node = rhss[ty_node];
+            const arr_len = evalConstArrayLen(ws, res, file_id, len_node);
+            return ctx.internArray(gpa, elem, arr_len);
+        },
+        .ty_tuple => {
+            const s = lhss[ty_node];
+            const e = rhss[ty_node];
+            if (s == e) return TY_VOID;
+            var elems: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer elems.deinit(gpa);
+            for (ast.extra_data.items[s..e]) |en| {
+                try elems.append(gpa, try resolveTypeNode(gpa, ws, res, ctx, file_id, en, self_ty));
+            }
+            return ctx.internTuple(gpa, elems.items);
+        },
+        .ty_fn_ptr => {
+            const ret_ty = if (rhss[ty_node] != parser.null_node)
+                try resolveTypeNode(gpa, ws, res, ctx, file_id, rhss[ty_node], self_ty)
+            else
+                TY_VOID;
+            return ctx.internFnPtr(gpa, ret_ty, &.{});
+        },
+        .ty_path => {
+            const start_tok = lhss[ty_node];
+            const end_tok = rhss[ty_node];
+            return resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok, end_tok, self_ty);
+        },
+        else => return TY_ERROR,
+    }
+}
+
+fn resolveTypePathTokens(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    ctx: *TypeContext,
+    file_id: FileId,
+    start_tok: u32,
+    end_tok: u32,
+    self_ty: TypeId,
+) Allocator.Error!TypeId {
+    const lexed = &ws.files.items(.lexed)[file_id];
+    const src = ws.files.items(.src)[file_id];
+    const tok_tags = lexed.tokens.items(.tag);
+
+    if (start_tok >= end_tok or start_tok >= tok_tags.len) return TY_ERROR;
+
+    // Handle composite type syntax nested inside generic arguments (e.g. `Option<&[u8]>`, `Option<[u64; 4]>`, `Option<()>`).
+    switch (tok_tags[start_tok]) {
+        .amp => {
+            var k = start_tok + 1;
+            if (k < end_tok and tok_tags[k] == .lifetime) k += 1;
+            var is_mut = false;
+            if (k < end_tok and tok_tags[k] == .kw_mut) {
+                is_mut = true;
+                k += 1;
+            }
+            const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, k, end_tok, self_ty);
+            return ctx.internRef(gpa, inner, is_mut);
+        },
+        .star => {
+            var k = start_tok + 1;
+            var is_mut = false;
+            if (k < end_tok and tok_tags[k] == .kw_mut) {
+                is_mut = true;
+                k += 1;
+            } else if (k < end_tok and tok_tags[k] == .kw_const) {
+                k += 1;
+            }
+            const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, k, end_tok, self_ty);
+            return ctx.internPtr(gpa, inner, is_mut);
+        },
+        .l_bracket => {
+            const inner_end = if (end_tok > start_tok + 1 and tok_tags[end_tok - 1] == .r_bracket) end_tok - 1 else end_tok;
+            // Check for `[T; N]` vs `[T]` at bracket depth 0.
+            var semi_pos: ?u32 = null;
+            var depth: u32 = 0;
+            var k = start_tok + 1;
+            while (k < inner_end) : (k += 1) {
+                if (tok_tags[k] == .l_bracket or tok_tags[k] == .l_paren or tok_tags[k] == .lt) depth += 1 else if ((tok_tags[k] == .r_bracket or tok_tags[k] == .r_paren or tok_tags[k] == .gt) and depth > 0) depth -= 1 else if (tok_tags[k] == .semi and depth == 0) {
+                    semi_pos = k;
+                    break;
+                }
+            }
+            if (semi_pos) |sp| {
+                const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok + 1, sp, self_ty);
+                const len_val: u32 = if (sp + 1 < inner_end) @intCast(parseRustInt(resolve.tokText(src, lexed, sp + 1)) orelse 0) else 0;
+                return ctx.internArray(gpa, elem, len_val);
+            }
+            const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok + 1, inner_end, self_ty);
+            return ctx.internSlice(gpa, elem);
+        },
+        .l_paren => {
+            if (start_tok + 1 < end_tok and tok_tags[start_tok + 1] == .r_paren) return TY_VOID;
+        },
+        else => {},
+    }
+
+    // Find top-level head identifier and optional `<...>` generic span.
+    var head_tok: ?u32 = null;
+    var gen_open: ?u32 = null;
+    var angle: u32 = 0;
+    var t = start_tok;
+    while (t < end_tok and t < tok_tags.len) : (t += 1) {
+        switch (tok_tags[t]) {
+            .lt => {
+                if (angle == 0) gen_open = t;
+                angle += 1;
+            },
+            .gt => {
+                if (angle > 0) angle -= 1;
+            },
+            .shr => {
+                angle = if (angle >= 2) angle - 2 else 0;
+            },
+            else => {
+                if (angle == 0 and (tok_tags[t].isIdentLike() or tok_tags[t] == .kw_Self)) {
+                    head_tok = t;
+                    gen_open = null;
+                }
+            },
+        }
+    }
+
+    const htok = head_tok orelse return TY_ERROR;
+    const name = resolve.tokText(src, lexed, htok);
+
+    if (std.mem.eql(u8, name, "Self")) return self_ty;
+    if (std.mem.eql(u8, name, "bool")) return TY_BOOL;
+    if (std.mem.eql(u8, name, "u8")) return TY_U8;
+    if (std.mem.eql(u8, name, "u16")) return TY_U16;
+    if (std.mem.eql(u8, name, "u32")) return TY_U32;
+    if (std.mem.eql(u8, name, "u64")) return TY_U64;
+    if (std.mem.eql(u8, name, "usize")) return TY_USIZE;
+    if (std.mem.eql(u8, name, "i8")) return TY_I8;
+    if (std.mem.eql(u8, name, "i16")) return TY_I16;
+    if (std.mem.eql(u8, name, "i32")) return TY_I32;
+    if (std.mem.eql(u8, name, "i64")) return TY_I64;
+    if (std.mem.eql(u8, name, "isize")) return TY_ISIZE;
+    if (std.mem.eql(u8, name, "f32")) return TY_F32;
+    if (std.mem.eql(u8, name, "f64")) return TY_F64;
+    if (std.mem.eql(u8, name, "str")) return TY_STR;
+
+    if (std.mem.eql(u8, name, "Option")) {
+        const inner = if (gen_open) |go|
+            try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, end_tok -| 1, self_ty)
+        else
+            TY_U64;
+        return ctx.internOption(gpa, inner);
+    }
+    if (std.mem.eql(u8, name, "Result")) {
+        // Split first comma at depth 0 inside `Result<T, E>`.
+        if (gen_open) |go| {
+            var split: ?u32 = null;
+            var d: u32 = 0;
+            var k = go + 1;
+            const limit = if (end_tok > 0) end_tok - 1 else end_tok;
+            while (k < limit and k < tok_tags.len) : (k += 1) {
+                if (tok_tags[k] == .lt) d += 1 else if (tok_tags[k] == .gt and d > 0) d -= 1 else if (tok_tags[k] == .comma and d == 0) {
+                    split = k;
+                    break;
+                }
+            }
+            const ok_ty = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, split orelse limit, self_ty);
+            const err_ty = if (split) |sp|
+                try resolveTypePathTokens(gpa, ws, res, ctx, file_id, sp + 1, limit, self_ty)
+            else
+                TY_U64;
+            return ctx.internResult(gpa, ok_ty, err_ty);
+        }
+        return ctx.internResult(gpa, TY_U64, TY_U64);
+    }
+
+    const sym = try ws.interner.intern(gpa, name);
+    if (ctx.type_aliases.get(sym)) |alias_ty| return alias_ty;
+    if (res.lookupType(sym)) |item_id| {
+        if (ctx.item_to_type.get(item_id)) |tid| return tid;
+    }
+    return TY_ERROR;
+}
+
+fn evalConstArrayLen(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, file_id: FileId, node: NodeIndex) u32 {
+    return @intCast(@min(evalConstU64(ws, res, file_id, node, 0) orelse 0, std.math.maxInt(u32)));
+}
+
+fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, file_id: FileId, node: NodeIndex, depth: u32) ?u64 {
+    if (node == parser.null_node or depth > 32) return null;
+    const ast = &ws.files.items(.ast)[file_id];
+    const lexed = &ws.files.items(.lexed)[file_id];
+    const src = ws.files.items(.src)[file_id];
+    const tag = ast.nodes.items(.tag)[node];
+    const main_tok = ast.nodes.items(.main_tok)[node];
+    const lhs = ast.nodes.items(.lhs)[node];
+    const rhs = ast.nodes.items(.rhs)[node];
+    switch (tag) {
+        .expr_literal => return parseRustInt(resolve.tokText(src, lexed, main_tok)),
+        .expr_paren => return evalConstU64(ws, res, file_id, lhs, depth + 1),
+        .expr_cast => return evalConstU64(ws, res, file_id, lhs, depth + 1),
+        .expr_path => {
+            if (rhs > lhs) {
+                const name = resolve.tokText(src, lexed, rhs - 1);
+                if (ws.interner.lookup(name)) |sym| {
+                    if (res.lookupConst(sym)) |c_item| {
+                        const cfi = res.items.items(.file_id)[c_item];
+                        const cnode = res.items.items(.ast_node)[c_item];
+                        const init_expr = ws.files.items(.ast)[cfi].nodes.items(.rhs)[cnode];
+                        return evalConstU64(ws, res, cfi, init_expr, depth + 1);
+                    }
+                }
+            }
+            return null;
+        },
+        .expr_binary => {
+            const a = evalConstU64(ws, res, file_id, lhs, depth + 1) orelse return null;
+            const b = evalConstU64(ws, res, file_id, rhs, depth + 1) orelse return null;
+            return switch (lexed.tokens.items(.tag)[main_tok]) {
+                .plus => a +% b,
+                .minus => a -% b,
+                .star => a *% b,
+                .slash => if (b != 0) a / b else null,
+                .percent => if (b != 0) a % b else null,
+                .shl => if (b < 64) a << @intCast(b) else 0,
+                .shr => if (b < 64) a >> @intCast(b) else 0,
+                .amp => a & b,
+                .pipe => a | b,
+                .caret => a ^ b,
+                else => null,
+            };
+        },
+        else => return null,
+    }
+}
+
+pub fn parseRustInt(raw: []const u8) ?u64 {
+    if (raw.len == 0) return null;
+    // Strip optional integer type suffix (u8, u16, u32, u64, usize, i8, i16, i32, i64, isize).
+    var s = raw;
+    const suffixes = [_][]const u8{ "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8" };
+    for (suffixes) |suf| {
+        if (s.len > suf.len and std.mem.endsWith(u8, s, suf)) {
+            s = s[0 .. s.len - suf.len];
+            break;
+        }
+    }
+    var base: u64 = 10;
+    if (s.len >= 2 and s[0] == '0') {
+        if (s[1] == 'x' or s[1] == 'X') {
+            base = 16;
+            s = s[2..];
+        } else if (s[1] == 'b' or s[1] == 'B') {
+            base = 2;
+            s = s[2..];
+        } else if (s[1] == 'o' or s[1] == 'O') {
+            base = 8;
+            s = s[2..];
+        }
+    }
+    var acc: u64 = 0;
+    var any = false;
+    for (s) |c| {
+        if (c == '_') continue;
+        const digit: u64 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        if (digit >= base) return null;
+        acc = acc *% base +% digit;
+        any = true;
+    }
+    return if (any) acc else null;
+}
+
+pub fn extractPatNameSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, pat_node: NodeIndex) Allocator.Error!SymId {
+    if (pat_node == parser.null_node) return .empty;
+    const ast = &ws.files.items(.ast)[file_id];
+    const lexed = &ws.files.items(.lexed)[file_id];
+    const src = ws.files.items(.src)[file_id];
+    const tag = ast.nodes.items(.tag)[pat_node];
+    switch (tag) {
+        .pat_ident => {
+            const tok = ast.nodes.items(.main_tok)[pat_node];
+            return ws.interner.intern(gpa, resolve.tokText(src, lexed, tok));
+        },
+        .pat_path => {
+            const start = ast.nodes.items(.lhs)[pat_node];
+            const end = ast.nodes.items(.rhs)[pat_node];
+            if (end > start) {
+                return ws.interner.intern(gpa, resolve.tokText(src, lexed, end - 1));
+            }
+            return .empty;
+        },
+        .pat_ref => return extractPatNameSym(gpa, ws, file_id, ast.nodes.items(.lhs)[pat_node]),
+        else => return .empty,
+    }
+}

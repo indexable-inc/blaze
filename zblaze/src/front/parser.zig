@@ -180,6 +180,76 @@ pub const Ast = struct {
         const rhs = self.nodes.items(.rhs)[0];
         return self.extra_data.items[lhs..rhs];
     }
+
+    pub const FnInfo = struct {
+        name_tok: u32,
+        ret_ty: NodeIndex,
+        params: []const NodeIndex,
+        body: NodeIndex,
+    };
+
+    pub fn fnInfo(self: *const Ast, node: NodeIndex) FnInfo {
+        const extra_start = self.nodes.items(.lhs)[node];
+        const body = self.nodes.items(.rhs)[node];
+        const name_tok = self.extra_data.items[extra_start];
+        const ret_ty = self.extra_data.items[extra_start + 1];
+        const param_count = self.extra_data.items[extra_start + 2];
+        const p_start = extra_start + 3;
+        return .{
+            .name_tok = name_tok,
+            .ret_ty = ret_ty,
+            .params = self.extra_data.items[p_start .. p_start + param_count],
+            .body = body,
+        };
+    }
+
+    pub fn callArgs(self: *const Ast, node: NodeIndex) []const NodeIndex {
+        const extra_start = self.nodes.items(.rhs)[node];
+        const arg_count = self.extra_data.items[extra_start];
+        return self.extra_data.items[extra_start + 1 .. extra_start + 1 + arg_count];
+    }
+
+    pub fn methodCallArgs(self: *const Ast, node: NodeIndex) []const NodeIndex {
+        const extra_start = self.nodes.items(.rhs)[node];
+        const arg_count = self.extra_data.items[extra_start];
+        return self.extra_data.items[extra_start + 1 .. extra_start + 1 + arg_count];
+    }
+
+    pub const ImplInfo = struct {
+        trait_ty: NodeIndex,
+        self_ty: NodeIndex,
+        members: []const NodeIndex,
+    };
+
+    pub fn implInfo(self: *const Ast, node: NodeIndex) ImplInfo {
+        const start = self.nodes.items(.lhs)[node];
+        const end = self.nodes.items(.rhs)[node];
+        const slice = self.extra_data.items[start..end];
+        if (slice.len < 2) {
+            return .{ .trait_ty = null_node, .self_ty = null_node, .members = &.{} };
+        }
+        return .{
+            .trait_ty = slice[0],
+            .self_ty = slice[1],
+            .members = slice[2..],
+        };
+    }
+
+    pub const LetInfo = struct {
+        pat: NodeIndex,
+        ty: NodeIndex,
+        init_expr: NodeIndex,
+    };
+
+    pub fn letInfo(self: *const Ast, node: NodeIndex) LetInfo {
+        const extra_start = self.nodes.items(.lhs)[node];
+        const init_expr = self.nodes.items(.rhs)[node];
+        return .{
+            .pat = self.extra_data.items[extra_start],
+            .ty = self.extra_data.items[extra_start + 1],
+            .init_expr = init_expr,
+        };
+    }
 };
 
 pub fn parse(gpa: Allocator, src: []const u8, tokens: *const TokenList) Allocator.Error!Ast {
@@ -665,8 +735,9 @@ const Parser = struct {
         }
 
         // Optional return type `-> Ty`.
+        var ret_ty: NodeIndex = null_node;
         if (self.eat(.arrow)) {
-            _ = try self.parseType();
+            ret_ty = try self.parseType();
         }
 
         _ = try self.parseWhereClause();
@@ -678,9 +749,12 @@ const Parser = struct {
             _ = self.eat(.semi);
         }
 
-        _ = name_tok;
-        const span = try self.pushSpan(params.items);
-        return self.addNode(.item_fn, fn_tok, span.start, body);
+        const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
+        try self.ast.extra_data.append(self.gpa, name_tok);
+        try self.ast.extra_data.append(self.gpa, ret_ty);
+        try self.ast.extra_data.append(self.gpa, @intCast(params.items.len));
+        try self.ast.extra_data.appendSlice(self.gpa, params.items);
+        return self.addNode(.item_fn, fn_tok, extra_start, body);
     }
 
     fn isSelfParam(self: *const Parser) bool {
@@ -846,18 +920,24 @@ const Parser = struct {
         _ = try self.parseGenerics();
         _ = self.eat(.kw_const);
         _ = self.eat(.bang);
-        _ = try self.parseType();
+        const first_ty = try self.parseType();
+        var trait_ty: NodeIndex = null_node;
+        var self_ty: NodeIndex = first_ty;
         if (self.eat(.kw_for)) {
+            trait_ty = first_ty;
             if (self.peek() == .dot_dot) {
                 _ = self.advance(); // `impl Trait for .. {}`
+                self_ty = null_node;
             } else {
-                _ = try self.parseType();
+                self_ty = try self.parseType();
             }
         }
         _ = try self.parseWhereClause();
 
         var members: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer members.deinit(self.gpa);
+        try members.append(self.gpa, trait_ty);
+        try members.append(self.gpa, self_ty);
         if (self.eat(.l_brace)) {
             while (self.peek() != .r_brace and self.peek() != .eof) {
                 const before = self.pos;
@@ -1046,8 +1126,9 @@ const Parser = struct {
     fn parseLetStmt(self: *Parser) Allocator.Error!NodeIndex {
         const let_tok = self.advance(); // let
         const pat = try self.parsePattern();
+        var ty: NodeIndex = null_node;
         if (self.eat(.colon)) {
-            _ = try self.parseType();
+            ty = try self.parseType();
         }
         var init_expr: NodeIndex = null_node;
         if (self.eat(.eq)) {
@@ -1057,7 +1138,8 @@ const Parser = struct {
             }
         }
         _ = self.eat(.semi);
-        return self.addNode(.stmt_let, let_tok, pat, init_expr);
+        const span = try self.pushSpan(&.{ pat, ty });
+        return self.addNode(.stmt_let, let_tok, span.start, init_expr);
     }
 
     // =========================================================================
@@ -1202,14 +1284,16 @@ const Parser = struct {
             },
             .amp, .amp_amp => {
                 const op_tok = self.advance();
+                var is_mut: u32 = 0;
                 if (self.peek() == .kw_raw and (self.peekAt(1) == .kw_const or self.peekAt(1) == .kw_mut)) {
                     _ = self.advance(); // raw
+                    if (self.peek() == .kw_mut) is_mut = 1;
                     _ = self.advance(); // const/mut
                 } else {
-                    _ = self.eat(.kw_mut);
+                    if (self.eat(.kw_mut)) is_mut = 1;
                 }
                 const rhs = try self.parseExprBp(25, allow_struct_lit);
-                return self.addNode(.expr_unary, op_tok, rhs, null_node);
+                return self.addNode(.expr_unary, op_tok, rhs, is_mut);
             },
             .dot_dot, .dot_dot_eq => {
                 const op_tok = self.advance();
@@ -1446,8 +1530,10 @@ const Parser = struct {
                         }
                     }
                     _ = self.eat(.r_paren);
-                    const span = try self.pushSpan(args.items);
-                    lhs = try self.addNode(.expr_call, tok, lhs, span.start);
+                    const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
+                    try self.ast.extra_data.append(self.gpa, @intCast(args.items.len));
+                    try self.ast.extra_data.appendSlice(self.gpa, args.items);
+                    lhs = try self.addNode(.expr_call, tok, lhs, extra_start);
                 },
                 .l_bracket => {
                     const tok = self.advance();
@@ -1485,8 +1571,10 @@ const Parser = struct {
                                 }
                             }
                             _ = self.eat(.r_paren);
-                            const span = try self.pushSpan(args.items);
-                            lhs = try self.addNode(.expr_method_call, name_tok, lhs, span.start);
+                            const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
+                            try self.ast.extra_data.append(self.gpa, @intCast(args.items.len));
+                            try self.ast.extra_data.appendSlice(self.gpa, args.items);
+                            lhs = try self.addNode(.expr_method_call, name_tok, lhs, extra_start);
                         } else {
                             lhs = try self.addNode(.expr_field, name_tok, lhs, dot_tok);
                         }
@@ -1743,13 +1831,13 @@ const Parser = struct {
             },
             .kw_ref, .kw_mut => {
                 _ = self.eat(.kw_ref);
-                _ = self.eat(.kw_mut);
+                const is_mut: u32 = if (self.eat(.kw_mut)) 1 else 0;
                 const id_tok = self.advance();
                 var sub: NodeIndex = null_node;
                 if (self.eat(.at)) {
                     sub = try self.parseSinglePattern();
                 }
-                return self.addNode(.pat_ident, id_tok, sub, null_node);
+                return self.addNode(.pat_ident, id_tok, sub, is_mut);
             },
             .lt => {
                 // Qualified path pattern `<T as Trait>::ASSOC`
@@ -1873,9 +1961,9 @@ const Parser = struct {
             .amp, .amp_amp => blk: {
                 _ = self.advance();
                 if (self.peek() == .lifetime) _ = self.advance();
-                _ = self.eat(.kw_mut);
+                const is_mut: u32 = if (self.eat(.kw_mut)) 1 else 0;
                 const inner = try self.parseTypeWithBounds(allow_plus_bounds);
-                break :blk try self.addNode(.ty_ref, tok, inner, null_node);
+                break :blk try self.addNode(.ty_ref, tok, inner, is_mut);
             },
             .star => blk: {
                 _ = self.advance();
