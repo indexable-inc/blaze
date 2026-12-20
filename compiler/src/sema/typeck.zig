@@ -65,6 +65,7 @@ pub const TypeTag = enum(u8) {
     string_ty = 17,
     dyn_trait = 18, // a = trait SymId index
     range_ty = 19, // a = element TypeId
+    box_ty = 20, // Box<T>: a = inner TypeId (8B heap pointer)
 };
 
 pub const TypeRow = struct {
@@ -98,6 +99,7 @@ pub const StructRow = struct {
     item_id: ItemId,
     name: SymId,
     is_tuple: bool,
+    is_repr_c: bool = false,
     field_start: u32,
     field_len: u32,
     size: u32,
@@ -111,6 +113,7 @@ pub const EnumVariantRow = struct {
     discr: u64,
     payload_start: u32,
     payload_len: u32,
+    is_struct: bool = false,
 };
 
 pub const EnumRow = struct {
@@ -119,6 +122,8 @@ pub const EnumRow = struct {
     variant_start: u32,
     variant_count: u32,
     has_payload: bool,
+    is_repr_c: bool = false,
+    default_variant_idx: u32 = 0,
     size: u32,
     @"align": u32,
     layout_state: LayoutState,
@@ -128,6 +133,8 @@ pub const EnumVariantLoc = struct {
     index: u32,
     discr: u64,
     payload_tys: []const TypeId,
+    field_names: []const SymId = &.{},
+    is_struct: bool = false,
 };
 
 pub const TypeSubst = struct {
@@ -136,6 +143,9 @@ pub const TypeSubst = struct {
     params: [8]SymId = @splat(.empty),
     args: [8]TypeId = @splat(TY_ERROR),
     len: u8 = 0,
+    const_params: [4]SymId = @splat(.empty),
+    const_args: [4]u64 = @splat(0),
+    const_len: u8 = 0,
 
     pub fn lookup(self: *const TypeSubst, sym: SymId) ?TypeId {
         for (0..self.len) |i| {
@@ -149,6 +159,21 @@ pub const TypeSubst = struct {
             self.params[self.len] = sym;
             self.args[self.len] = ty;
             self.len += 1;
+        }
+    }
+
+    pub fn lookupConst(self: *const TypeSubst, sym: SymId) ?u64 {
+        for (0..self.const_len) |i| {
+            if (self.const_params[i] == sym) return self.const_args[i];
+        }
+        return null;
+    }
+
+    pub fn addConst(self: *TypeSubst, sym: SymId, val: u64) void {
+        if (self.const_len < 4 and sym != .empty) {
+            self.const_params[self.const_len] = sym;
+            self.const_args[self.const_len] = val;
+            self.const_len += 1;
         }
     }
 };
@@ -191,6 +216,7 @@ pub const TypeContext = struct {
     enums: std.MultiArrayList(EnumRow) = .{},
     enum_variants: std.MultiArrayList(EnumVariantRow) = .{},
     enum_payload_tys: std.ArrayListUnmanaged(TypeId) = .empty,
+    enum_payload_field_names: std.ArrayListUnmanaged(SymId) = .empty,
     fn_params: std.ArrayListUnmanaged(FnParamSig) = .empty,
     fn_sigs: std.AutoHashMapUnmanaged(ItemId, FnSig) = .empty,
     item_to_type: std.AutoHashMapUnmanaged(ItemId, TypeId) = .empty,
@@ -223,6 +249,7 @@ pub const TypeContext = struct {
         self.enums.deinit(gpa);
         self.enum_variants.deinit(gpa);
         self.enum_payload_tys.deinit(gpa);
+        self.enum_payload_field_names.deinit(gpa);
         self.fn_params.deinit(gpa);
         self.fn_sigs.deinit(gpa);
         self.item_to_type.deinit(gpa);
@@ -276,8 +303,16 @@ pub const TypeContext = struct {
         return self.internRaw(gpa, .range_ty, elem, 0);
     }
 
+    pub fn internRangeInclusive(self: *TypeContext, gpa: Allocator, elem: TypeId, inclusive: bool) !TypeId {
+        return self.internRaw(gpa, .range_ty, elem, @intFromBool(inclusive));
+    }
+
     pub fn internVec(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
         return self.internRaw(gpa, .vec_ty, elem, 0);
+    }
+
+    pub fn internBox(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
+        return self.internRaw(gpa, .box_ty, inner, 0);
     }
 
     pub fn internClosure(self: *TypeContext, gpa: Allocator, closure_id: u32, env_struct_ty: TypeId) !TypeId {
@@ -559,7 +594,7 @@ pub const TypeContext = struct {
     pub fn derefType(self: *const TypeContext, ty: TypeId) TypeId {
         if (ty >= self.types.len) return ty;
         return switch (self.types.items(.tag)[ty]) {
-            .ref_imm, .ref_mut, .ptr_const, .ptr_mut => self.types.items(.a)[ty],
+            .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .box_ty => self.types.items(.a)[ty],
             else => ty,
         };
     }
@@ -604,7 +639,7 @@ pub const TypeContext = struct {
                 if (self.isFatSlice(ty) or self.isFatDyn(ty)) return .{ .size = 16, .@"align" = 8 };
                 return .{ .size = 8, .@"align" = 8 };
             },
-            .ptr_const, .ptr_mut, .fn_ptr, .type_var, .generic_param => return .{ .size = 8, .@"align" = 8 },
+            .ptr_const, .ptr_mut, .fn_ptr, .type_var, .generic_param, .box_ty => return .{ .size = 8, .@"align" = 8 },
             .range_ty, .dyn_trait => return .{ .size = 16, .@"align" = 8 },
             .string_ty, .vec_ty => return .{ .size = 24, .@"align" = 8 },
             .closure_ty => {
@@ -645,12 +680,19 @@ pub const TypeContext = struct {
                         if (off > max_payload_sz) max_payload_sz = off;
                     }
                 }
-                const total = if (has_payload) alignUp(8 +| max_payload_sz, max_al) else 8;
+                const is_repr_c = self.enums.items(.is_repr_c)[eid];
+                const total = if (has_payload)
+                    alignUp(8 +| max_payload_sz, max_al)
+                else if (is_repr_c)
+                    @as(u32, 4)
+                else
+                    @as(u32, 8);
+                const final_al = if (!has_payload and is_repr_c) @as(u32, 4) else max_al;
                 self.enums.items(.has_payload)[eid] = has_payload;
                 self.enums.items(.size)[eid] = total;
-                self.enums.items(.@"align")[eid] = max_al;
+                self.enums.items(.@"align")[eid] = final_al;
                 self.enums.items(.layout_state)[eid] = .done;
-                return .{ .size = total, .@"align" = max_al };
+                return .{ .size = total, .@"align" = final_al };
             },
             .slice => return .{ .size = 16, .@"align" = 8 },
             .array => {
@@ -776,6 +818,7 @@ pub const TypeContext = struct {
         const discrs = self.enum_variants.items(.discr);
         const p_starts = self.enum_variants.items(.payload_start);
         const p_lens = self.enum_variants.items(.payload_len);
+        const is_structs = self.enum_variants.items(.is_struct);
         for (0..v_count) |idx| {
             const vi = v_start + idx;
             if (names[vi] == variant_name) {
@@ -783,6 +826,8 @@ pub const TypeContext = struct {
                     .index = @intCast(idx),
                     .discr = discrs[vi],
                     .payload_tys = self.enum_payload_tys.items[p_starts[vi] .. p_starts[vi] + p_lens[vi]],
+                    .field_names = self.enum_payload_field_names.items[p_starts[vi] .. p_starts[vi] + p_lens[vi]],
+                    .is_struct = is_structs[vi],
                 };
             }
         }
@@ -806,6 +851,15 @@ pub const TypeContext = struct {
             .result_ty => self.internResult(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
             .range_ty => self.internRange(gpa, try self.substituteType(gpa, a, subst)),
             .vec_ty => self.internVec(gpa, try self.substituteType(gpa, a, subst)),
+            .box_ty => self.internBox(gpa, try self.substituteType(gpa, a, subst)),
+            .tuple => blk: {
+                var elems: [8]TypeId = undefined;
+                const n = @min(b, 8);
+                for (0..n) |i| {
+                    elems[i] = try self.substituteType(gpa, self.extra_types.items[a + i], subst);
+                }
+                break :blk self.internTuple(gpa, elems[0..n]);
+            },
             else => ty,
         };
     }
@@ -842,10 +896,14 @@ pub fn checkWorkspace(
         switch (kinds[item_id]) {
             .struct_def, .union_def => {
                 const sid: StructId = @intCast(ctx.structs.len);
+                const fi = file_ids[item_id];
+                const node = ast_nodes[item_id];
+                const is_repr_c = ws.files.items(.ast)[fi].repr_c_nodes.contains(node);
                 try ctx.structs.append(gpa, .{
                     .item_id = item_id,
                     .name = names[item_id],
                     .is_tuple = false,
+                    .is_repr_c = is_repr_c,
                     .field_start = 0,
                     .field_len = 0,
                     .size = 0,
@@ -867,6 +925,8 @@ pub fn checkWorkspace(
                     .variant_start = 0,
                     .variant_count = v_len,
                     .has_payload = false,
+                    .is_repr_c = ast.repr_c_nodes.contains(node),
+                    .default_variant_idx = 0,
                     .size = 8,
                     .@"align" = 8,
                     .layout_state = .pending,
@@ -948,12 +1008,15 @@ pub fn checkWorkspace(
 
         const v_start: u32 = @intCast(ctx.enum_variants.len);
         var next_discr: u64 = 0;
-        for (var_nodes) |vnode| {
+        for (var_nodes, 0..) |vnode, v_rel_idx| {
             const vtok = ast.nodes.items(.main_tok)[vnode];
             const discr_node = ast.nodes.items(.rhs)[vnode];
             const vname = try ws.interner.intern(gpa, resolve.tokText(src, lexed, vtok));
+            if (ast.default_nodes.contains(vnode)) {
+                ctx.enums.items(.default_variant_idx)[eid] = @intCast(v_rel_idx);
+            }
             if (discr_node != parser.null_node) {
-                if (evalConstU64(ws, res, fi, discr_node, 0)) |dv| {
+                if (evalConstU64(ws, res, fi, discr_node, null, 0)) |dv| {
                     next_discr = dv;
                 } else {
                     ctx.error_count += 1;
@@ -961,15 +1024,22 @@ pub fn checkWorkspace(
             }
             const p_start: u32 = @intCast(ctx.enum_payload_tys.items.len);
             const p_nodes = ast.enumVariantPayloads(vnode);
-            for (p_nodes) |ptn| {
+            const f_names_opt = ast.enumVariantFieldNames(vnode);
+            for (p_nodes, 0..) |ptn, pidx| {
                 const pty = try resolveTypeNode(gpa, ws, res, &ctx, fi, ptn, self_ty);
                 try ctx.enum_payload_tys.append(gpa, pty);
+                const fn_sym: SymId = if (f_names_opt) |fns|
+                    if (pidx < fns.len) try ws.interner.intern(gpa, resolve.tokText(src, lexed, fns[pidx])) else .empty
+                else
+                    .empty;
+                try ctx.enum_payload_field_names.append(gpa, fn_sym);
             }
             try ctx.enum_variants.append(gpa, .{
                 .name = vname,
                 .discr = next_discr,
                 .payload_start = p_start,
                 .payload_len = @intCast(p_nodes.len),
+                .is_struct = f_names_opt != null,
             });
             next_discr +%= 1;
         }
@@ -1133,7 +1203,7 @@ pub fn resolveTypeNodeWithSubst(
         .ty_array => {
             const elem = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
             const len_node = rhss[ty_node];
-            const arr_len = evalConstArrayLen(ws, res, file_id, len_node);
+            const arr_len = evalConstArrayLen(ws, res, ctx, file_id, len_node, subst);
             return ctx.internArray(gpa, elem, arr_len);
         },
         .ty_tuple => {
@@ -1222,7 +1292,32 @@ fn resolveTypePathTokens(
             }
             if (semi_pos) |sp| {
                 const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok + 1, sp, subst);
-                const len_val: u32 = if (sp + 1 < inner_end) @intCast(parseRustInt(resolve.tokText(src, lexed, sp + 1)) orelse 0) else 0;
+                const len_val: u32 = if (sp + 1 < inner_end) blk: {
+                    const txt = resolve.tokText(src, lexed, sp + 1);
+                    if (parseRustInt(txt)) |v| {
+                        if (std.math.cast(u32, v)) |n| break :blk n;
+                        ctx.error_count += 1;
+                        break :blk 0;
+                    }
+                    if (ws.interner.lookup(txt)) |csym| {
+                        if (subst.lookupConst(csym)) |cv| {
+                            if (std.math.cast(u32, cv)) |n| break :blk n;
+                            ctx.error_count += 1;
+                            break :blk 0;
+                        }
+                        if (res.lookupConst(csym)) |citem| {
+                            const cfi = res.items.items(.file_id)[citem];
+                            const cnode = res.items.items(.ast_node)[citem];
+                            const init_e = ws.files.items(.ast)[cfi].nodes.items(.rhs)[cnode];
+                            if (evalConstU64(ws, res, cfi, init_e, subst, 0)) |cv| {
+                                if (std.math.cast(u32, cv)) |n| break :blk n;
+                                ctx.error_count += 1;
+                                break :blk 0;
+                            }
+                        }
+                    }
+                    break :blk 0;
+                } else 0;
                 return ctx.internArray(gpa, elem, len_val);
             }
             const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok + 1, inner_end, subst);
@@ -1230,6 +1325,33 @@ fn resolveTypePathTokens(
         },
         .l_paren => {
             if (start_tok + 1 < end_tok and tok_tags[start_tok + 1] == .r_paren) return TY_VOID;
+            const inner_end = if (end_tok > start_tok + 1 and tok_tags[end_tok - 1] == .r_paren) end_tok - 1 else end_tok;
+            var elems: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer elems.deinit(gpa);
+            var seg_s = start_tok + 1;
+            var k = seg_s;
+            var depth: u32 = 0;
+            while (k < inner_end and k < tok_tags.len) : (k += 1) {
+                switch (tok_tags[k]) {
+                    .l_paren, .l_bracket, .lt => depth += 1,
+                    .r_paren, .r_bracket, .gt => depth -|= 1,
+                    .shr => depth -|= 2,
+                    .comma => {
+                        if (depth == 0) {
+                            if (k > seg_s) {
+                                try elems.append(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, seg_s, k, subst));
+                            }
+                            seg_s = k + 1;
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (inner_end > seg_s) {
+                try elems.append(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, seg_s, inner_end, subst));
+            }
+            if (elems.items.len == 1) return elems.items[0];
+            if (elems.items.len > 1) return ctx.internTuple(gpa, elems.items);
         },
         else => {},
     }
@@ -1313,6 +1435,14 @@ fn resolveTypePathTokens(
         return ctx.internVec(gpa, elem);
     }
 
+    if (std.mem.eql(u8, name, "Box")) {
+        const inner = if (gen_open) |go|
+            try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, end_tok -| 1, subst)
+        else
+            TY_U64;
+        return ctx.internBox(gpa, inner);
+    }
+
     if (std.mem.eql(u8, name, "Option")) {
         const inner = if (gen_open) |go|
             try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, end_tok -| 1, subst)
@@ -1357,10 +1487,11 @@ fn resolveTypePathTokens(
 
 pub const GenericParamList = struct {
     syms: [8]SymId = @splat(.empty),
+    is_const: [8]bool = @splat(false),
     len: u8 = 0,
 };
 
-/// Extracts generic type parameter names `<A, N>` / `<F, E>` from an `item_fn` AST node.
+/// Extracts generic type & const parameter names `<A, N>` / `<const N: usize>` from an `item_fn` AST node.
 pub fn extractFnGenericParams(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, fn_node: NodeIndex) Allocator.Error!GenericParamList {
     var out: GenericParamList = .{};
     const ast = &ws.files.items(.ast)[file_id];
@@ -1373,22 +1504,34 @@ pub fn extractFnGenericParams(gpa: Allocator, ws: *workspace.Workspace, file_id:
     t += 1;
     var depth: u32 = 1;
     var expect_param = true;
+    var next_is_const = false;
     while (t < tok_tags.len and depth > 0) : (t += 1) {
         switch (tok_tags[t]) {
             .lt => depth += 1,
             .gt => depth -= 1,
             .shr => depth = if (depth >= 2) depth - 2 else 0,
             .comma => {
-                if (depth == 1) expect_param = true;
+                if (depth == 1) {
+                    expect_param = true;
+                    next_is_const = false;
+                }
             },
             .colon, .eq => {
-                if (depth == 1) expect_param = false;
+                if (depth == 1) {
+                    expect_param = false;
+                    next_is_const = false;
+                }
+            },
+            .kw_const => {
+                if (depth == 1 and expect_param) next_is_const = true;
             },
             .ident => {
                 if (depth == 1 and expect_param and out.len < 8) {
                     out.syms[out.len] = try ws.interner.intern(gpa, resolve.tokText(src, lexed, t));
+                    out.is_const[out.len] = next_is_const;
                     out.len += 1;
                     expect_param = false;
+                    next_is_const = false;
                 }
             },
             else => {},
@@ -1397,11 +1540,14 @@ pub fn extractFnGenericParams(gpa: Allocator, ws: *workspace.Workspace, file_id:
     return out;
 }
 
-fn evalConstArrayLen(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, file_id: FileId, node: NodeIndex) u32 {
-    return @intCast(@min(evalConstU64(ws, res, file_id, node, 0) orelse 0, std.math.maxInt(u32)));
+fn evalConstArrayLen(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst) u32 {
+    const raw = evalConstU64(ws, res, file_id, node, subst, 0) orelse return 0;
+    if (std.math.cast(u32, raw)) |n| return n;
+    ctx.error_count += 1;
+    return 0;
 }
 
-fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, file_id: FileId, node: NodeIndex, depth: u32) ?u64 {
+pub fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst, depth: u32) ?u64 {
     if (node == parser.null_node or depth > 32) return null;
     const ast = &ws.files.items(.ast)[file_id];
     const lexed = &ws.files.items(.lexed)[file_id];
@@ -1412,10 +1558,10 @@ fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveResul
     const rhs = ast.nodes.items(.rhs)[node];
     switch (tag) {
         .expr_literal => return parseRustInt(resolve.tokText(src, lexed, main_tok)),
-        .expr_paren => return evalConstU64(ws, res, file_id, lhs, depth + 1),
-        .expr_cast => return evalConstU64(ws, res, file_id, lhs, depth + 1),
+        .expr_paren => return evalConstU64(ws, res, file_id, lhs, subst, depth + 1),
+        .expr_cast => return evalConstU64(ws, res, file_id, lhs, subst, depth + 1),
         .expr_unary => {
-            const v = evalConstU64(ws, res, file_id, lhs, depth + 1) orelse return null;
+            const v = evalConstU64(ws, res, file_id, lhs, subst, depth + 1) orelse return null;
             return switch (lexed.tokens.items(.tag)[main_tok]) {
                 .minus => 0 -% v,
                 .bang => ~v,
@@ -1424,21 +1570,54 @@ fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveResul
         },
         .expr_path => {
             if (rhs > lhs) {
-                const name = resolve.tokText(src, lexed, rhs - 1);
-                if (ws.interner.lookup(name)) |sym| {
+                const last_name = resolve.tokText(src, lexed, rhs - 1);
+                if (rhs >= lhs + 3) {
+                    const owner_name = resolve.tokText(src, lexed, lhs);
+                    if (std.mem.eql(u8, last_name, "MAX")) {
+                        if (std.mem.eql(u8, owner_name, "u8")) return std.math.maxInt(u8);
+                        if (std.mem.eql(u8, owner_name, "u16")) return std.math.maxInt(u16);
+                        if (std.mem.eql(u8, owner_name, "u32")) return std.math.maxInt(u32);
+                        if (std.mem.eql(u8, owner_name, "u64") or std.mem.eql(u8, owner_name, "usize")) return std.math.maxInt(u64);
+                        if (std.mem.eql(u8, owner_name, "i8")) return @intCast(std.math.maxInt(i8));
+                        if (std.mem.eql(u8, owner_name, "i16")) return @intCast(std.math.maxInt(i16));
+                        if (std.mem.eql(u8, owner_name, "i32")) return @intCast(std.math.maxInt(i32));
+                        if (std.mem.eql(u8, owner_name, "i64") or std.mem.eql(u8, owner_name, "isize")) return @intCast(std.math.maxInt(i64));
+                    }
+                    if (std.mem.eql(u8, last_name, "MIN")) {
+                        if (std.mem.eql(u8, owner_name, "u8") or std.mem.eql(u8, owner_name, "u16") or std.mem.eql(u8, owner_name, "u32") or std.mem.eql(u8, owner_name, "u64") or std.mem.eql(u8, owner_name, "usize")) return 0;
+                    }
+                    const owner_sym_opt: ?SymId = if (std.mem.eql(u8, owner_name, "Self"))
+                        (if (subst) |s| if (s.self_owner_sym != .empty) s.self_owner_sym else null else null)
+                    else
+                        ws.interner.lookup(owner_name);
+                    if (owner_sym_opt) |osym| {
+                        if (ws.interner.lookup(last_name)) |csym| {
+                            if (res.lookupAssocConst(osym, csym)) |c_item| {
+                                const cfi = res.items.items(.file_id)[c_item];
+                                const cnode = res.items.items(.ast_node)[c_item];
+                                const init_expr = ws.files.items(.ast)[cfi].nodes.items(.rhs)[cnode];
+                                return evalConstU64(ws, res, cfi, init_expr, subst, depth + 1);
+                            }
+                        }
+                    }
+                }
+                if (ws.interner.lookup(last_name)) |sym| {
+                    if (subst) |s| {
+                        if (s.lookupConst(sym)) |cv| return cv;
+                    }
                     if (res.lookupConst(sym)) |c_item| {
                         const cfi = res.items.items(.file_id)[c_item];
                         const cnode = res.items.items(.ast_node)[c_item];
                         const init_expr = ws.files.items(.ast)[cfi].nodes.items(.rhs)[cnode];
-                        return evalConstU64(ws, res, cfi, init_expr, depth + 1);
+                        return evalConstU64(ws, res, cfi, init_expr, subst, depth + 1);
                     }
                 }
             }
             return null;
         },
         .expr_binary => {
-            const a = evalConstU64(ws, res, file_id, lhs, depth + 1) orelse return null;
-            const b = evalConstU64(ws, res, file_id, rhs, depth + 1) orelse return null;
+            const a = evalConstU64(ws, res, file_id, lhs, subst, depth + 1) orelse return null;
+            const b = evalConstU64(ws, res, file_id, rhs, subst, depth + 1) orelse return null;
             return switch (lexed.tokens.items(.tag)[main_tok]) {
                 .plus => a +% b,
                 .minus => a -% b,

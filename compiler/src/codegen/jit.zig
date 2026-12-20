@@ -90,6 +90,7 @@ pub const JitError = error{
 
 pub const JitArena = struct {
     mem: []align(std.heap.page_size_min) u8,
+    globals: []u8,
     fn_byte_offsets: []u32,
     code_bytes: usize,
     allocator: Allocator,
@@ -123,16 +124,35 @@ pub const JitArena = struct {
         const offsets = try allocator.dupe(u32, compiled.fn_byte_offsets.items);
         errdefer allocator.free(offsets);
 
+        const globals = try allocator.alloc(u8, 64);
+        errdefer allocator.free(globals);
+        @memset(globals, 0);
+
+        const patchGlobals = struct {
+            fn apply(buf: []u8, patches: []const aarch64.GlobalPatch, base_addr: usize) void {
+                for (patches) |gp| {
+                    const addr: u64 = @intCast(base_addr + gp.offset);
+                    const off: usize = @as(usize, gp.word_idx) * 4;
+                    std.mem.writeInt(u32, buf[off..][0..4], aarch64.enc.movz(gp.rd, @truncate(addr), 0), .little);
+                    std.mem.writeInt(u32, buf[off + 4 ..][0..4], aarch64.enc.movk(gp.rd, @truncate(addr >> 16), 1), .little);
+                    std.mem.writeInt(u32, buf[off + 8 ..][0..4], aarch64.enc.movk(gp.rd, @truncate(addr >> 32), 2), .little);
+                    std.mem.writeInt(u32, buf[off + 12 ..][0..4], aarch64.enc.movk(gp.rd, @truncate(addr >> 48), 3), .little);
+                }
+            }
+        }.apply;
+
         // Enforce strict W^X on every platform:
         // - Darwin AArch64: MAP_JIT + pthread_jit_write_protect_np(0/1) + sys_icache_invalidate
         // - Non-Darwin: map RW -> stamp -> protectMemory(.{ .read = true, .execute = true }) + icache sync
         if (is_darwin and builtin.cpu.arch == .aarch64) {
             pthread_jit_write_protect_np(0);
             @memcpy(mem[0..raw_bytes.len], raw_bytes);
+            patchGlobals(mem, compiled.global_patches.items, @intFromPtr(globals.ptr));
             pthread_jit_write_protect_np(1);
             sys_icache_invalidate(mem.ptr, raw_bytes.len);
         } else {
             @memcpy(mem[0..raw_bytes.len], raw_bytes);
+            patchGlobals(mem, compiled.global_patches.items, @intFromPtr(globals.ptr));
             try std.process.protectMemory(mem, .{ .read = true, .execute = true });
             if (builtin.cpu.arch == .aarch64) {
                 // Architectural AArch64 data/instruction cache synchronization using exact
@@ -166,6 +186,7 @@ pub const JitArena = struct {
 
         return .{
             .mem = mem,
+            .globals = globals,
             .fn_byte_offsets = offsets,
             .code_bytes = @as(usize, compiled.code_words) * 4,
             .allocator = allocator,
@@ -174,8 +195,10 @@ pub const JitArena = struct {
 
     pub fn deinit(self: *JitArena) void {
         std.posix.munmap(self.mem);
+        self.allocator.free(self.globals);
         self.allocator.free(self.fn_byte_offsets);
         self.mem = &.{};
+        self.globals = &.{};
         self.fn_byte_offsets = &.{};
     }
 

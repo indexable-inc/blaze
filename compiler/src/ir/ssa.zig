@@ -98,6 +98,7 @@ pub const Op = enum(u8) {
     subs_b = 46,
     fn_ptr = 47,
     call_indirect = 48,
+    global_addr = 49,
 
     pub fn isTerminator(self: Op) bool {
         return switch (self) {
@@ -130,6 +131,7 @@ pub const Op = enum(u8) {
             .const_u64,
             .str_ptr,
             .fn_ptr,
+            .global_addr,
             .add,
             .sub,
             .mul,
@@ -790,6 +792,10 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .fn_ptr, .ty = .ptr, .aux = callee_fn_id });
     }
 
+    pub fn globalAddr(self: *SsaBuilder, byte_offset: u32) !ValueId {
+        return self.emitBody(.{ .op = .global_addr, .ty = .ptr, .lhs = byte_offset });
+    }
+
     pub fn callIndirect(self: *SsaBuilder, callee_ptr: ValueId, ret_type: IrType, args: []const ValueId) !ValueId {
         return self.emitCall(.call_indirect, self.resolve(callee_ptr), ret_type, args);
     }
@@ -990,7 +996,7 @@ pub const SsaBuilder = struct {
         // Remap operands of every non-phi instruction.
         for (0..out.insts.len) |i| {
             switch (ops[i]) {
-                .const_u64, .param, .str_ptr, .fn_ptr, .stack_alloc, .block, .jump, .phi, .nop => {},
+                .const_u64, .param, .str_ptr, .fn_ptr, .global_addr, .stack_alloc, .block, .jump, .phi, .nop => {},
                 .add,
                 .sub,
                 .mul,

@@ -462,6 +462,73 @@ pub const Workspace = struct {
             slot.row = null;
         }
 
+        // Wire out-of-line `mod foo;` declarations across all files loaded in this workspace directory.
+        {
+            var rel_to_fid: std.StringHashMapUnmanaged(FileId) = .empty;
+            const file_paths = ws.files.items(.path);
+            for (0..ws.files.len) |fi_u| {
+                try rel_to_fid.put(tmp, ws.interner.get(file_paths[fi_u]), @intCast(fi_u));
+            }
+            for (0..ws.files.len) |fi_u| {
+                const fid: FileId = @intCast(fi_u);
+                const rel = ws.interner.get(file_paths[fi_u]);
+                const f_ast = &ws.files.items(.ast)[fi_u];
+                const f_lexed = &ws.files.items(.lexed)[fi_u];
+                const f_src = ws.files.items(.src)[fi_u];
+                const tags = f_ast.nodes.items(.tag);
+                const toks = f_ast.nodes.items(.main_tok);
+                const rhss = f_ast.nodes.items(.rhs);
+                const tok_tags = f_lexed.tokens.items(.tag);
+
+                const parent_dir = std.fs.path.dirname(rel) orelse "";
+                const base_name = std.fs.path.basename(rel);
+                const cid = ws.files.items(.crate_id)[fi_u];
+                const is_dir_root = (ws.crates.items(.root_file)[cid] == fid) or
+                    std.mem.eql(u8, base_name, "mod.rs") or
+                    std.mem.eql(u8, base_name, "lib.rs") or
+                    std.mem.eql(u8, base_name, "main.rs");
+                const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
+
+                for (f_ast.rootItems()) |node| {
+                    if (!ws.include_tests and f_ast.cfg_test_nodes.contains(node)) continue;
+                    if (tags[node] != .item_mod or rhss[node] != parser.null_node) continue;
+                    const kw_tok = toks[node];
+                    const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
+                    const mod_name = f_lexed.slice(f_src, name_tok);
+                    if (mod_name.len == 0) continue;
+
+                    const child_fid: ?FileId = blk: {
+                        if (!is_dir_root) {
+                            const c1 = if (parent_dir.len > 0)
+                                try std.fmt.allocPrint(tmp, "{s}/{s}/{s}.rs", .{ parent_dir, stem, mod_name })
+                            else
+                                try std.fmt.allocPrint(tmp, "{s}/{s}.rs", .{ stem, mod_name });
+                            if (rel_to_fid.get(c1)) |found| break :blk found;
+                            const c2 = if (parent_dir.len > 0)
+                                try std.fmt.allocPrint(tmp, "{s}/{s}/{s}/mod.rs", .{ parent_dir, stem, mod_name })
+                            else
+                                try std.fmt.allocPrint(tmp, "{s}/{s}/mod.rs", .{ stem, mod_name });
+                            if (rel_to_fid.get(c2)) |found| break :blk found;
+                        }
+                        const c3 = if (parent_dir.len > 0)
+                            try std.fmt.allocPrint(tmp, "{s}/{s}.rs", .{ parent_dir, mod_name })
+                        else
+                            try std.fmt.allocPrint(tmp, "{s}.rs", .{mod_name});
+                        if (rel_to_fid.get(c3)) |found| break :blk found;
+                        const c4 = if (parent_dir.len > 0)
+                            try std.fmt.allocPrint(tmp, "{s}/{s}/mod.rs", .{ parent_dir, mod_name })
+                        else
+                            try std.fmt.allocPrint(tmp, "{s}/mod.rs", .{mod_name});
+                        if (rel_to_fid.get(c4)) |found| break :blk found;
+                        break :blk null;
+                    };
+                    if (child_fid) |cfid| {
+                        try ws.mod_files.put(gpa, (@as(u64, fid) << 32) | @as(u64, node), cfid);
+                    }
+                }
+            }
+        }
+
         // Compute minimal transitive sysroot closure across all active crates.
         const tiers = ws.crates.items(.sysroot_tier);
         const file_lens = ws.crates.items(.file_len);

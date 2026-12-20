@@ -772,3 +772,109 @@ pub fn emitUdiv128(gpa: Allocator) !ssa.Function {
     try b.ret(null);
     return b.finish();
 }
+
+/// `fn __blaze_box_alloc(byte_len: usize) -> *mut u8`
+/// Allocates `max(byte_len, 8)` bytes via Darwin anonymous `SYS_mmap` (for `Box::new`).
+pub fn emitBoxAlloc(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_box_alloc", &.{.u64}, .ptr);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const oom = try b.createBlock();
+    const ok = try b.createBlock();
+    try enter(&b, entry);
+    const req = try b.param(0);
+    const zero = try b.constU64(0);
+    const page = try b.constU64(4096);
+    const bytes = try b.select(.u64, try b.cmp(.cmp_ult, req, page), page, req);
+    const prot = try b.constU64(PROT_RW);
+    const flags = try b.constU64(MAP_PRIVATE_ANON);
+    const neg1 = try b.constU64(std.math.maxInt(u64));
+    const ptr = try b.syscall(DARWIN_SYS_MMAP, &.{ zero, bytes, prot, flags, neg1, zero });
+    const failed = try b.bitOr(try b.cmp(.cmp_lt, ptr, zero), try b.cmp(.cmp_ult, ptr, page));
+    try b.branch(failed, oom, ok);
+    try enter(&b, oom);
+    _ = try b.syscall(DARWIN_SYS_EXIT, &.{try b.constU64(102)});
+    try b.ret(zero);
+    try enter(&b, ok);
+    try b.ret(ptr);
+    return b.finish();
+}
+
+/// `fn __blaze_args_next(sret_opt_string: *mut Option<String>, args_ptr: *mut __Args)`
+/// `__Args` layout: `{ argc: u64 @ 0, argv: *const *const u8 @ 8, idx: u64 @ 16 }`.
+/// Reads Darwin `argv[idx]`, measures NUL-terminated length, copies into an owned `String`,
+/// increments `idx`, and writes `Some(String)` or `None` into `sret_opt_string`.
+pub fn emitArgsNext(gpa: Allocator, vec_reserve_fn: FnId) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_args_next", &.{ .ptr, .ptr }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const none_blk = try b.createBlock();
+    const some_blk = try b.createBlock();
+    const len_hdr = try b.createBlock();
+    const len_body = try b.createBlock();
+    const alloc_blk = try b.createBlock();
+    const reserve_blk = try b.createBlock();
+    const copy_hdr = try b.createBlock();
+    const copy_body = try b.createBlock();
+    const done_blk = try b.createBlock();
+
+    try enter(&b, entry);
+    const out = try b.param(0);
+    const args = try b.param(1);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const argc = try b.load64(args, 0);
+    const argv = try b.load64(args, 8);
+    const idx = try b.load64(args, 16);
+    const has_more = try b.bitAnd(try b.cmp(.cmp_ult, idx, argc), try b.cmp(.cmp_ne, argv, zero));
+    try b.branch(has_more, some_blk, none_blk);
+
+    try enter(&b, some_blk);
+    try b.store64(args, try b.add(idx, one), 16);
+    const cstr = try b.load64(try b.gep(argv, idx, 8), 0);
+    try b.writeVar(0, some_blk, zero);
+    try b.branch(try b.cmp(.cmp_eq, cstr, zero), none_blk, len_hdr);
+
+    try enter(&b, none_blk);
+    try b.store64(out, zero, 0);
+    try b.ret(null);
+
+    b.switchToBlock(len_hdr);
+    const n = try b.readVar(0, len_hdr);
+    const ch = try b.load8(try b.gep(cstr, n, 1), 0);
+    try b.branch(try b.cmp(.cmp_eq, ch, zero), alloc_blk, len_body);
+
+    try enter(&b, len_body);
+    try b.writeVar(0, len_body, try b.add(n, one));
+    try b.jump(len_hdr);
+    try b.sealBlock(len_hdr);
+
+    try enter(&b, alloc_blk);
+    const str_slot = try b.gep(out, try b.constU64(8), 1);
+    inline for (.{ 0, 8, 16 }) |off| try b.store64(str_slot, zero, off);
+    const non_empty = try b.cmp(.cmp_ne, n, zero);
+    try b.branch(non_empty, reserve_blk, done_blk);
+
+    try enter(&b, reserve_blk);
+    _ = try b.call(vec_reserve_fn, .void, &.{ str_slot, n });
+    const dst = try b.load64(str_slot, 0);
+    try b.writeVar(1, reserve_blk, zero);
+    try b.jump(copy_hdr);
+
+    b.switchToBlock(copy_hdr);
+    const ci = try b.readVar(1, copy_hdr);
+    try b.branch(try b.cmp(.cmp_ult, ci, n), copy_body, done_blk);
+
+    try enter(&b, copy_body);
+    const bv = try b.load8(try b.gep(cstr, ci, 1), 0);
+    try b.store8(try b.gep(dst, ci, 1), bv, 0);
+    try b.writeVar(1, copy_body, try b.add(ci, one));
+    try b.jump(copy_hdr);
+    try b.sealBlock(copy_hdr);
+
+    try enter(&b, done_blk);
+    try b.store64(str_slot, n, 8);
+    try b.store64(out, one, 0);
+    try b.ret(null);
+    return b.finish();
+}
