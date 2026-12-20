@@ -44,6 +44,8 @@ pub const TY_ERROR: TypeId = 17;
 pub const TY_U128: TypeId = 18;
 pub const TY_I128: TypeId = 19;
 pub const TY_CHAR: TypeId = 20;
+pub const TY_INSTANT: TypeId = 21;
+pub const TY_DURATION: TypeId = 22;
 
 pub const TypeTag = enum(u8) {
     prim = 0,
@@ -64,7 +66,7 @@ pub const TypeTag = enum(u8) {
     closure_ty = 15, // Monomorphized closure: a = closure_id, b = env_struct_ty
     generic_param = 16, // Unsubstituted generic type param: a = SymId index, b = 0
     string_ty = 17,
-    dyn_trait = 18, // a = trait SymId index
+    dyn_trait = 18, // a = trait SymId index, b = Iterator::Item TypeId + 1 if bound
     range_ty = 19, // a = element TypeId
     box_ty = 20, // Box<T>: a = inner TypeId (8B heap pointer)
     map_ty = 21, // BTreeMap<K, V> / HashMap<K, V>: a = key TypeId, b = val TypeId (24B: { ptr, len, cap })
@@ -74,6 +76,9 @@ pub const TypeTag = enum(u8) {
     dir_entry_ty = 25, // std::fs::DirEntry (40B: { path_ptr, path_len, path_cap, name_off, d_type })
     metadata_ty = 26, // std::fs::Metadata (16B: { mode, size })
     cell_ty = 27, // Cell<T> has the layout of T with addressable storage.
+    mutex_ty = 28, // Lock word followed by T.
+    once_lock_ty = 30, // State word followed by T.
+    atomic_ty = 29, // Addressable bool or usize on the single-thread target.
 };
 
 pub const TypeRow = struct {
@@ -279,7 +284,7 @@ pub const TypeContext = struct {
         try self.rehash(gpa, 128);
 
         // Intern canonical primitive TypeIds in exact enum order.
-        for (0..TY_CHAR + 1) |i| {
+        for (0..TY_DURATION + 1) |i| {
             const id = try self.internRaw(gpa, .prim, @intCast(i), 0);
             std.debug.assert(id == i);
         }
@@ -376,6 +381,14 @@ pub const TypeContext = struct {
 
     pub fn internVec(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
         return self.internRaw(gpa, .vec_ty, elem, 0);
+    }
+
+    pub fn internMutex(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
+        return self.internRaw(gpa, .mutex_ty, inner, 0);
+    }
+
+    pub fn internAtomic(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
+        return self.internRaw(gpa, .atomic_ty, inner, 0);
     }
 
     pub fn internCell(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
@@ -668,7 +681,7 @@ pub const TypeContext = struct {
     pub fn isAggregate(self: *const TypeContext, ty: TypeId) bool {
         if (ty >= self.types.len) return false;
         return switch (self.types.items(.tag)[ty]) {
-            .struct_ty, .array, .option_ty, .result_ty, .tuple, .vec_ty, .string_ty, .range_ty, .closure_ty, .map_ty, .set_ty, .cow_ty, .read_dir_ty, .dir_entry_ty, .metadata_ty, .cell_ty => true,
+            .struct_ty, .array, .option_ty, .result_ty, .tuple, .vec_ty, .string_ty, .range_ty, .closure_ty, .map_ty, .set_ty, .cow_ty, .read_dir_ty, .dir_entry_ty, .metadata_ty, .cell_ty, .atomic_ty, .mutex_ty, .once_lock_ty => true,
             .enum_ty => self.enumHasPayload(ty),
             else => false,
         };
@@ -721,7 +734,7 @@ pub const TypeContext = struct {
                 TY_BOOL, TY_U8, TY_I8 => .{ .size = 1, .@"align" = 1 },
                 TY_U16, TY_I16 => .{ .size = 2, .@"align" = 2 },
                 TY_CHAR, TY_U32, TY_I32, TY_F32 => .{ .size = 4, .@"align" = 4 },
-                TY_U64, TY_I64, TY_USIZE, TY_ISIZE, TY_F64 => .{ .size = 8, .@"align" = 8 },
+                TY_U64, TY_I64, TY_USIZE, TY_ISIZE, TY_F64, TY_INSTANT, TY_DURATION => .{ .size = 8, .@"align" = 8 },
                 TY_U128, TY_I128, TY_SLICE_U8 => .{ .size = 16, .@"align" = 8 },
                 else => .{ .size = 8, .@"align" = 8 },
             },
@@ -730,7 +743,11 @@ pub const TypeContext = struct {
                 return .{ .size = 8, .@"align" = 8 };
             },
             .ptr_const, .ptr_mut, .fn_ptr, .type_var, .generic_param, .box_ty => return .{ .size = 8, .@"align" = 8 },
-            .cell_ty => return self.layoutOfDepth(a, depth + 1),
+            .cell_ty, .atomic_ty => return self.layoutOfDepth(a, depth + 1),
+            .mutex_ty, .once_lock_ty => {
+                const payload = self.layoutOfDepth(a, depth + 1);
+                return .{ .size = 8 + alignUp(payload.size, 8), .@"align" = 8 };
+            },
             .range_ty, .dyn_trait, .metadata_ty => return .{ .size = 16, .@"align" = 8 },
             .vec_ty => return .{ .size = if (b == 1) 32 else 24, .@"align" = 8 },
             .string_ty, .map_ty, .set_ty => return .{ .size = 24, .@"align" = 8 },
@@ -957,6 +974,8 @@ pub const TypeContext = struct {
             .result_ty => self.internResult(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
             .range_ty => self.internRange(gpa, try self.substituteType(gpa, a, subst)),
             .vec_ty => self.internRaw(gpa, .vec_ty, try self.substituteType(gpa, a, subst), b),
+            .once_lock_ty => self.internRaw(gpa, .once_lock_ty, try self.substituteType(gpa, a, subst), 0),
+            .mutex_ty => self.internMutex(gpa, try self.substituteType(gpa, a, subst)),
             .cell_ty => self.internCell(gpa, try self.substituteType(gpa, a, subst)),
             .box_ty => self.internBox(gpa, try self.substituteType(gpa, a, subst)),
             .map_ty => self.internMap(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
@@ -1231,9 +1250,9 @@ pub fn checkWorkspace(
 
         const owner_sym = owners[item_id];
         // Adjacent methods often share an impl. Its type is fixed after pass 2.
-        if (owner_sym != last_owner) {
+        if (owner_sym != last_owner or subst.scope != res.items.items(.scope)[item_id]) {
             last_owner = owner_sym;
-            const ty = if (owner_sym == .empty) TY_ERROR else if (res.lookupType(owner_sym)) |item|
+            const ty = if (owner_sym == .empty) TY_ERROR else if (res.scopedType(res.items.items(.scope)[item_id], owner_sym) orelse res.lookupType(owner_sym)) |item|
                 ctx.item_to_type.get(item) orelse TY_ERROR
             else
                 TY_ERROR;
@@ -1392,7 +1411,15 @@ pub fn resolveTypeNodeWithSubst(
                 try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, rhss[ty_node], subst)
             else
                 TY_VOID;
-            return ctx.internFnPtr(gpa, ret_ty, &.{});
+            const params = lhss[ty_node];
+            const inputs = ast.extra_data.items[lhss[params]..rhss[params]];
+            const types = try gpa.alloc(TypeId, inputs.len);
+            defer gpa.free(types);
+            for (inputs, types) |input, *ty| {
+                if (input == parser.null_node) return TY_ERROR;
+                ty.* = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, input, subst);
+            }
+            return ctx.internFnPtr(gpa, ret_ty, types);
         },
         .ty_dyn_trait => {
             const bound = lhss[ty_node];
@@ -1626,7 +1653,21 @@ fn resolveTypeTokensUncached(
         const go = gen_open orelse return TY_ERROR;
         return resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
     }
-    if (tok_tags[start_tok] == .kw_dyn) return ctx.internDynTrait(gpa, try ws.interner.intern(gpa, name));
+    if (tok_tags[start_tok] == .kw_dyn) {
+        const trait_sym = try ws.interner.intern(gpa, name);
+        // Keep the associated item across erasure, excluding trailing lifetime bounds.
+        if (std.mem.eql(u8, name, "Iterator")) {
+            if (gen_open) |go| {
+                const item_end = if (angle == 0) t - 1 else t;
+                if (go + 3 < item_end and std.mem.eql(u8, resolve.tokText(src, lexed, go + 1), "Item") and tok_tags[go + 2] == .eq) {
+                    const item = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 3, item_end, subst);
+                    if (item == TY_ERROR) return TY_ERROR;
+                    return ctx.internRaw(gpa, .dyn_trait, trait_sym.index(), item + 1);
+                }
+            }
+        }
+        return ctx.internDynTrait(gpa, trait_sym);
+    }
     if (std.mem.eql(u8, name, "u128")) return TY_U128;
     if (std.mem.eql(u8, name, "i128")) return TY_I128;
     const qualifier = if (htok >= start_tok + 2 and tok_tags[htok - 1] == .colon_colon) resolve.tokText(src, lexed, htok - 2) else "";
@@ -1660,6 +1701,8 @@ fn resolveTypeTokensUncached(
     if (std.mem.eql(u8, name, "f32")) return TY_F32;
     if (std.mem.eql(u8, name, "f64")) return TY_F64;
     if (std.mem.eql(u8, name, "char")) return TY_CHAR;
+    if (std.mem.eql(u8, name, "Instant")) return TY_INSTANT;
+    if (std.mem.eql(u8, name, "Duration")) return TY_DURATION;
     if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "Path") or std.mem.eql(u8, name, "OsStr")) return TY_STR;
     if (std.mem.eql(u8, name, "PathBuf") or std.mem.eql(u8, name, "OsString")) return ctx.internOwnedBuffer(gpa, try ws.interner.intern(gpa, name));
     if (std.mem.eql(u8, name, "ReadDir")) return ctx.internReadDir(gpa);
@@ -1674,9 +1717,13 @@ fn resolveTypeTokensUncached(
     }
 
     if (std.mem.eql(u8, name, "BStr")) return ctx.internSlice(gpa, TY_U8);
-    if (std.mem.eql(u8, name, "Cell")) {
+    if (std.mem.eql(u8, name, "AtomicBool")) return ctx.internAtomic(gpa, TY_BOOL);
+    if (std.mem.eql(u8, name, "AtomicUsize")) return ctx.internAtomic(gpa, TY_USIZE);
+    if (std.mem.eql(u8, name, "Cell") or std.mem.eql(u8, name, "OnceLock") or std.mem.eql(u8, name, "Mutex")) {
         const go = gen_open orelse return TY_ERROR;
         const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+        if (std.mem.eql(u8, name, "OnceLock")) return ctx.internRaw(gpa, .once_lock_ty, inner, 0);
+        if (std.mem.eql(u8, name, "Mutex")) return ctx.internMutex(gpa, inner);
         return ctx.internCell(gpa, inner);
     }
 
@@ -1700,6 +1747,10 @@ fn resolveTypeTokensUncached(
             try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
         else
             TY_U64;
+        if (std.mem.eql(u8, name, "Box") and ctx.types.items(.tag)[inner] == .dyn_trait and ctx.types.items(.b)[inner] != 0) {
+            const cursor = try ctx.internVecIter(gpa, ctx.types.items(.b)[inner] - 1);
+            return ctx.internBox(gpa, cursor);
+        }
         return ctx.internBox(gpa, inner);
     }
 
@@ -1765,29 +1816,22 @@ fn resolveTypeTokensUncached(
 
     const sym = known_sym orelse try ws.interner.intern(gpa, name);
     if (subst.lookup(sym)) |sub_ty| return sub_ty;
-    if (ctx.type_aliases.get(sym)) |alias_ty| return alias_ty;
-    if (htok == start_tok + 2 and tok_tags[start_tok + 1] == .colon_colon) {
-        if (ws.interner.lookup(resolve.tokText(src, lexed, start_tok))) |module| {
-            if (res.lookupInScope(res.file_scopes.items[file_id], module)) |mod_item| {
-                if (res.mod_scopes.get(mod_item)) |scope| {
-                    if (res.lookupInScope(scope, sym)) |item| {
-                        if (ctx.item_to_type.get(item)) |tid| {
-                            if (gen_open) |go| {
-                                if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, item, file_id, go + 1, args_end, subst)) |inst| return inst;
-                            }
-                            return tid;
-                        }
-                    }
-                }
-            }
-        }
+    // Prefer the declaration or import in the defining module over an
+    // unrelated type with the same spelling elsewhere in the workspace.
+    const type_scope = subst.scope orelse res.file_scopes.items[file_id];
+    const scoped = if (htok == start_tok)
+        res.scopedType(type_scope, sym)
+    else if (htok == start_tok + 2 and tok_tags[start_tok + 1] == .colon_colon) blk: {
+        const module = ws.interner.lookup(resolve.tokText(src, lexed, start_tok)) orelse break :blk null;
+        const item = res.lookupInScope(type_scope, module) orelse break :blk null;
+        break :blk res.scopedType(res.mod_scopes.get(item) orelse break :blk null, sym);
+    } else null;
+    if (scoped == null) {
+        if (ctx.type_aliases.get(sym)) |alias_ty| return alias_ty;
     }
-    if (res.lookupType(sym)) |item_id| {
+    if (scoped orelse res.lookupType(sym)) |item_id| {
         if (gen_open) |go| {
-            const limit = args_end;
-            if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, item_id, file_id, go + 1, limit, subst)) |inst_ty| {
-                return inst_ty;
-            }
+            if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, item_id, file_id, go + 1, args_end, subst)) |inst| return inst;
         }
         if (ctx.item_to_type.get(item_id)) |tid| return tid;
     }

@@ -2159,7 +2159,7 @@ fn checkRipgrep(ws: *workspace.Workspace) !void {
     var ctx = try typeck.checkWorkspace(gpa, ws, &res);
     defer ctx.deinit(gpa);
     try testing.expectEqual(105, ws.files.len);
-    try testing.expectEqual(3157, res.items.len);
+    try testing.expectEqual(3165, res.items.len);
     try testing.expectEqual(3044, ws.totalFns());
     try testing.expectEqual(0, ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + ctx.error_count);
 }
@@ -2277,4 +2277,87 @@ test "e2e 29: cfg removes unresolved statements and match arms before integer pa
     defer ws.deinit(gpa);
     const result = try runUpstreamTests(&ws, null);
     try testing.expectEqual(1, result.passed);
+}
+
+const x86_64 = @import("codegen/x86_64.zig");
+const elf64 = @import("codegen/elf64.zig");
+
+test "e2e 30: --target x86_64-sfi compiles real Rust to SfiX86_64_v1_Strict and IXTV1 isa=2" {
+    const gpa = testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "sum",
+        \\#![no_core]
+        \\pub fn sum_to(n: u64) -> u64 {
+        \\    let mut i: u64 = 0; let mut sum: u64 = 0;
+        \\    while i != n { i += 1; sum += i; }
+        \\    sum + 7
+        \\}
+    );
+    defer ws.deinit(gpa);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    try testing.expectEqual(0, res.error_count);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+    try testing.expectEqual(0, tctx.error_count);
+    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .sfi, .emit_macho_entry = false });
+    defer lowered.deinit(gpa);
+    const module = &lowered.module;
+    try testing.expectEqual(1, module.functions.items.len);
+    var pre = try ixtv1.cloneFunction(gpa, &module.functions.items[0]);
+    defer pre.deinit(gpa);
+    _ = try opt.optimizeModule(gpa, module);
+    try opt.validateModule(gpa, module);
+    var compiled = try x86_64.compileModule(gpa, module, .sfi_x86_64_v1_strict);
+    defer compiled.deinit(gpa);
+    const code = compiled.functionBytes(0);
+    try testing.expectEqualSlices(u8, code, compiled.asBytes());
+    const packet = try x86_64.emitIxtv1Packet(gpa, &pre, &module.functions.items[0], code, compiled.fn_frame_sizes.items[0]);
+    defer gpa.free(packet);
+    const summary = try x86_64.verifyIxtv1Packet(packet);
+    try testing.expectEqual(2, summary.isa);
+    try testing.expectEqual(1, summary.flags);
+    try testing.expect(summary.code_len > 0);
+    try testing.expectEqual(code.len, summary.code_len);
+    try testing.expect(std.mem.endsWith(u8, packet, code));
+}
+
+fn buildLinuxMain(gpa: std.mem.Allocator) ![]u8 {
+    var ws = try workspace.Workspace.loadFromSource(gpa, "linux_main",
+        \\#![no_core]
+        \\fn main() -> i32 { 6 * 7 }
+    );
+    defer ws.deinit(gpa);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    try testing.expectEqual(0, res.error_count);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+    try testing.expectEqual(0, tctx.error_count);
+    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = false });
+    defer lowered.deinit(gpa);
+    _ = try opt.optimizeModule(gpa, &lowered.module);
+    try opt.validateModule(gpa, &lowered.module);
+    var compiled = try x86_64.compileModule(gpa, &lowered.module, .native);
+    defer compiled.deinit(gpa);
+    return elf64.emitExecutable(gpa, &compiled, lowered.main_fn orelse return error.MissingMain);
+}
+
+test "e2e 31: --target x86_64-linux compiles real Rust fn main to deterministic W^X ELF64" {
+    const gpa = testing.allocator;
+    const first = try buildLinuxMain(gpa);
+    defer gpa.free(first);
+    const info = try elf64.validateElf64(first);
+    try testing.expect(info.wx_clean);
+    try testing.expectEqual(1, info.phnum);
+    try testing.expectEqual(elf64.ENTRY_VADDR, info.entry);
+    const second = try buildLinuxMain(gpa);
+    defer gpa.free(second);
+    try testing.expectEqualSlices(u8, first, second);
+}
+
+test "e2e 32: blaze test executes upstream lexopt 0.3.2 ValueExt and Error tests" {
+    try expectLockedTests("lexopt", "0.3.2", "test_value_ext", 2);
+    try expectLockedTests("lexopt", "0.3.2", "test_errors", 1);
 }
