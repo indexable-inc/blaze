@@ -350,6 +350,7 @@ pub const DARWIN_SYS_READ = 3;
 pub const DARWIN_SYS_WRITE = 4;
 pub const DARWIN_SYS_OPEN = 5;
 pub const DARWIN_SYS_CLOSE = 6;
+const DARWIN_SYS_IOCTL = 54;
 pub const DARWIN_SYS_STAT64 = 338;
 pub const DARWIN_SYS_FSTAT64 = 339;
 const DARWIN_SYS_LSTAT64 = 340;
@@ -430,6 +431,19 @@ fn finishIo(b: *SsaBuilder, out: ValueId, fd: ?ValueId) !void {
     }
     try b.store64(out, zero, 0);
     try b.ret(null);
+}
+
+pub fn emitFdIsTerminal(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_fd_is_terminal", &.{.u64}, .u64);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    // Darwin arm64 TIOCGETA encodes the 72-byte struct termios size.
+    const tiocgeta = try b.constU64(0x40487413);
+    const termios = try b.stackAlloc(72, 8);
+    const rc = try b.syscall(DARWIN_SYS_IOCTL, &.{ try b.param(0), tiocgeta, termios });
+    const zero = try b.constU64(0);
+    try b.ret(try b.select(.u64, try b.cmp(.cmp_eq, rc, zero), try b.constU64(1), zero));
+    return b.finish();
 }
 
 pub fn emitFileOpen(gpa: Allocator) !ssa.Function {

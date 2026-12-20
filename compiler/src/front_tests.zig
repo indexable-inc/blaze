@@ -826,8 +826,9 @@ test "front: target and feature cfg gates control workspace bindings" {
     try testing.expectEqual(0, ws.totalParseErrors());
     var out = try resolve.resolveWorkspace(gpa, &ws);
     defer out.deinit(gpa);
-    try testing.expectEqual(2, out.items.len);
-    for ([_][]const u8{ "apple", "arm" }) |name| {
+    // The crate root is a module item alongside the two enabled functions.
+    try testing.expectEqual(3, out.items.len);
+    for ([_][]const u8{ "example", "apple", "arm" }) |name| {
         const sym = ws.interner.lookup(name) orelse return error.MissingBinding;
         try testing.expect(std.mem.indexOfScalar(cas.SymId, out.items.items(.name), sym) != null);
     }

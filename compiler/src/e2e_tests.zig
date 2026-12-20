@@ -2159,7 +2159,8 @@ fn checkRipgrep(ws: *workspace.Workspace) !void {
     var ctx = try typeck.checkWorkspace(gpa, ws, &res);
     defer ctx.deinit(gpa);
     try testing.expectEqual(105, ws.files.len);
-    try testing.expectEqual(3165, res.items.len);
+    // The resolver includes crate root modules and block-local types.
+    try testing.expectEqual(3178, res.items.len);
     try testing.expectEqual(3044, ws.totalFns());
     try testing.expectEqual(0, ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + ctx.error_count);
 }
