@@ -1,5 +1,6 @@
 //! Demand-driven, zero-libc SSA runtime helpers for Darwin ARM64.
 
+const typeck = @import("typeck.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa.zig");
@@ -371,7 +372,7 @@ fn ioErr(b: *SsaBuilder, out: ValueId, errno: ValueId) !void {
 }
 
 /// Leave the builder in the success block, with ownership of the descriptor.
-fn openPath(b: *SsaBuilder, out: ValueId, comptime writing: bool) !ValueId {
+fn openPath(b: *SsaBuilder, out: ValueId, access: ValueId, mode: ValueId) !ValueId {
     const path = try b.param(1);
     const len = try b.param(2);
     const zero = try b.constU64(0);
@@ -408,8 +409,7 @@ fn openPath(b: *SsaBuilder, out: ValueId, comptime writing: bool) !ValueId {
     try enter(b, open);
     try b.store8(dst, zero, 0);
     // Darwin O_CLOEXEC keeps owned descriptors out of unrelated children.
-    const flags = try b.constU64(if (writing) 0x1000601 else 0x1000000);
-    const mode = try b.constU64(if (writing) 0o644 else 0);
+    const flags = try b.bitOr(access, try b.constU64(0x1000000));
     const fd = try b.syscall(DARWIN_SYS_OPEN, &.{ buf, flags, mode });
     try b.branch(try b.cmp(.cmp_lt, fd, zero), failed, success);
     try enter(b, failed);
@@ -447,11 +447,11 @@ pub fn emitFdIsTerminal(gpa: Allocator) !ssa.Function {
 }
 
 pub fn emitFileOpen(gpa: Allocator) !ssa.Function {
-    var b = try SsaBuilder.init(gpa, "__blaze_file_open", &.{ .ptr, .ptr, .u64 }, .void);
+    var b = try SsaBuilder.init(gpa, "__blaze_file_open", &.{ .ptr, .ptr, .u64, .u64, .u64 }, .void);
     defer b.deinit();
     try enter(&b, try b.createBlock());
     const out = try b.param(0);
-    const fd = try openPath(&b, out, false);
+    const fd = try openPath(&b, out, try b.param(3), try b.param(4));
     try b.store64(out, fd, 8);
     try finishIo(&b, out, null);
     return b.finish();
@@ -555,7 +555,7 @@ pub fn emitFsRead(gpa: Allocator, vec_reserve_fn: FnId) !ssa.Function {
     defer b.deinit();
     try enter(&b, try b.createBlock());
     const out = try b.param(0);
-    const fd = try openPath(&b, out, false);
+    const fd = try openPath(&b, out, try b.constU64(0), try b.constU64(0));
     const zero = try b.constU64(0);
     const page = try b.constU64(4096);
     const vec = try b.gep(out, try b.constU64(8), 1);
@@ -637,6 +637,8 @@ fn copyReadBytes(b: *SsaBuilder, extend: FnId, scratch: ValueId, dst: ValueId, s
     _ = try b.call(extend, .void, &.{ scratch, src, n });
 }
 
+pub const ReadOp = enum { fill_buf, consume, read, read_until, read_line, read_to_end, read_to_string };
+
 /// (result, receiver, kind, operation, destination, amount or delimiter)
 /// kind: &[u8], BufReader<&[u8]>, BufReader<File>. Buffered readers store
 /// backing pointer, position, filled length, capacity and inline reader.
@@ -653,10 +655,11 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
     const raw = try b.cmp(.cmp_eq, kind, zero);
-    const consume = try b.cmp(.cmp_eq, op, one);
-    const read = try b.cmp(.cmp_eq, op, try b.constU64(2));
-    const append = try b.cmp(.cmp_ule, try b.constU64(3), op);
-    const line = try b.cmp(.cmp_eq, op, try b.constU64(4));
+    const consume = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.consume)));
+    const read = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.read)));
+    const append = try b.cmp(.cmp_ule, try b.constU64(@intFromEnum(ReadOp.read_until)), op);
+    const line = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.read_line)));
+    const delimited = try b.cmp(.cmp_ult, op, try b.constU64(@intFromEnum(ReadOp.read_to_end)));
     const delim = try b.select(.u64, line, try b.constU64('\n'), arg);
     const scratch = try b.stackAlloc(24, 8);
     const start = try b.load64(try b.select(.ptr, append, dst, rdr), 8);
@@ -733,7 +736,7 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     const len = try b.readVar(2, ready);
     const expose = try b.createBlock();
     const take = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_eq, op, zero), expose, take);
+    try b.branch(try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.fill_buf))), expose, take);
     try enter(&b, expose);
     try b.store64(out, zero, 0);
     try b.store64(out, ptr, 8);
@@ -770,7 +773,7 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     try b.writeVar(5, inspect, next);
     try b.writeVar(3, inspect, next);
     try b.writeVar(6, inspect, stop);
-    try b.branch(try b.bitAnd(try b.cmp(.cmp_ne, op, try b.constU64(5)), try b.cmp(.cmp_eq, byte, delim)), add, scan);
+    try b.branch(try b.bitAnd(delimited, try b.cmp(.cmp_eq, byte, delim)), add, scan);
     try b.sealBlock(scan);
     try enter(&b, add);
     const chunk = try b.readVar(3, add);
@@ -804,7 +807,8 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     const total = try b.sub(try b.load64(dst, 8), start);
     const check = try b.createBlock();
     const result = try b.createBlock();
-    try b.branch(line, check, result);
+    const string = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.read_to_string)));
+    try b.branch(try b.bitOr(line, string), check, result);
     try enter(&b, check);
     const appended = try b.gep(try b.load64(dst, 0), start, 1);
     const valid = try b.call(validate, .u64, &.{ appended, total });
@@ -839,7 +843,7 @@ fn writeAll(gpa: Allocator, comptime owned: bool) !ssa.Function {
     const out = try b.param(0);
     const ptr = try b.param(if (owned) 3 else 2);
     const len = try b.param(if (owned) 4 else 3);
-    const fd = if (owned) try openPath(&b, out, true) else try b.param(1);
+    const fd = if (owned) try openPath(&b, out, try b.constU64(0x601), try b.constU64(0o644)) else try b.param(1);
     const zero = try b.constU64(0);
     const init = try b.createBlock();
     const loop = try b.createBlock();
@@ -1121,7 +1125,7 @@ fn copyCPath(b: *SsaBuilder, out: ValueId, path: ValueId, len: ValueId) !ValueId
 /// Byte offsets within Metadata, after mode and size.
 pub const MetadataTime = enum(u32) { accessed = 16, modified = 32, created = 48 };
 
-pub const MetadataIdentity = enum(u32) { dev = 64, ino = 72 };
+const MetadataField = typeck.MetadataField;
 pub const MetadataSource = enum { path, link, fd };
 
 pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource) !ssa.Function {
@@ -1147,7 +1151,8 @@ pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource) !ssa.Func
     try enter(&b, fail);
     try ioErr(&b, out, try b.sub(zero, rc));
     try enter(&b, ok);
-    const mode = try b.bitAnd(try b.load32(stat, 4), try b.constU64(0xFFFF));
+    const mode_links = try b.load32(stat, 4);
+    const mode = try b.bitAnd(mode_links, try b.constU64(0xFFFF));
     const size = try b.load64(stat, 96);
     try b.store64(out, zero, 0);
     try b.store64(out, mode, 8);
@@ -1155,8 +1160,18 @@ pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource) !ssa.Func
     // Darwin stat64 starts with signed dev_t, mode_t, nlink_t, then ino64_t.
     const shift = try b.constU64(32);
     const dev = try b.asr(try b.shl(try b.load32(stat, 0), shift), shift);
-    try b.store64(out, dev, 8 + @intFromEnum(MetadataIdentity.dev));
-    try b.store64(out, try b.load64(stat, 8), 8 + @intFromEnum(MetadataIdentity.ino));
+    try b.store64(out, dev, 8 + @intFromEnum(MetadataField.dev));
+    try b.store64(out, try b.load64(stat, 8), 8 + @intFromEnum(MetadataField.ino));
+    try b.store64(out, try b.lsr(mode_links, try b.constU64(16)), 8 + @intFromEnum(MetadataField.nlink));
+    try b.store64(out, try b.load32(stat, 16), 8 + @intFromEnum(MetadataField.uid));
+    try b.store64(out, try b.load32(stat, 20), 8 + @intFromEnum(MetadataField.gid));
+    // Darwin dev_t and blksize_t are signed 32-bit values.
+    inline for (.{ MetadataField.rdev, MetadataField.blksize }, .{ 24, 112 }) |field, src| {
+        const value = try b.asr(try b.shl(try b.load32(stat, src), shift), shift);
+        try b.store64(out, value, 8 + @intFromEnum(field));
+    }
+    try b.store64(out, try b.load64(stat, 64), 8 + @intFromEnum(MetadataField.ctime));
+    try b.store64(out, try b.load64(stat, 104), 8 + @intFromEnum(MetadataField.blocks));
     // Darwin stat64: skip st_ctimespec (status change) before st_birthtimespec.
     inline for (.{ MetadataTime.accessed, MetadataTime.modified, MetadataTime.created }, .{ 32, 48, 80 }) |field, src| {
         const dst = 8 + @intFromEnum(field); // Result tag
@@ -1210,8 +1225,8 @@ pub fn emitFsCanonicalize(gpa: Allocator, extend: FnId) !ssa.Function {
 
 /// `fn __blaze_fs_read_dir(sret: *mut Result<ReadDir, u64>, path_ptr: *const u8, path_len: usize)`
 /// Opens directory via Darwin `SYS_open(O_RDONLY | O_DIRECTORY)`, reads all entries via
-/// `SYS_getdirentries64` (344), skips `.` and `..`, builds `DirEntry` records (40 bytes each:
-/// `{ path_ptr @ 0, path_len @ 8, path_cap @ 16, name_off @ 24, d_type @ 32 }`), and closes `fd`.
+/// `SYS_getdirentries64` (344), skips `.` and `..`, builds `DirEntry` records (48 bytes each:
+/// `{ path_ptr @ 0, path_len @ 8, path_cap @ 16, name_off @ 24, d_type @ 32, d_ino @ 40 }`), and closes `fd`.
 pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: FnId) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_fs_read_dir", &.{ .ptr, .ptr, .u64 }, .void);
     defer b.deinit();
@@ -1320,11 +1335,11 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
     try b.branch(is_dotdot, next_entry, keep_entry);
 
     try enter(&b, keep_entry);
-    // Reserve 1 DirEntry slot (40 bytes) in `rd`.
-    _ = try b.call(vec_reserve_elem_fn, .void, &.{ rd, try b.constU64(40), one });
+    // Reserve 1 DirEntry slot in `rd`.
+    _ = try b.call(vec_reserve_elem_fn, .void, &.{ rd, try b.constU64(typeck.dir_entry_size), one });
     const rd_ptr = try b.load64(rd, 0);
     const rd_len = try b.load64(rd, 8);
-    const slot = try b.gep(rd_ptr, rd_len, 40);
+    const slot = try b.gep(rd_ptr, rd_len, typeck.dir_entry_size);
     inline for (.{ 0, 8, 16, 24, 32 }) |soff| try b.store64(slot, zero, soff);
     // Compute full path length: clean_dir_len + 1 ('/') + namlen (or just namlen if clean_dir_len == 0)
     const add_sep = try b.cmp(.cmp_ne, clean_dir_len, zero);
@@ -1371,6 +1386,7 @@ pub fn emitFsReadDir(gpa: Allocator, vec_reserve_elem_fn: FnId, vec_reserve_fn: 
     try b.store64(slot, total_len, 8);
     try b.store64(slot, name_off, 24);
     try b.store64(slot, dtype, 32);
+    try b.store64(slot, try b.load64(ent, 0), 40);
     try b.store64(rd, try b.add(rd_len, one), 8);
     try b.jump(next_entry);
 
