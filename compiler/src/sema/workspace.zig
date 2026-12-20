@@ -294,6 +294,7 @@ pub const Workspace = struct {
         const ed_sym = try self.interner.intern(gpa, "2024");
 
         const root_file_id = try self.loadDiskFileAndMods(gpa, io, crate_id, root_path, true, 0, cfg_env);
+        try expandModuleTree(self, gpa, root_file_id, cfg_env);
         const tier = detectSysrootTier(&self.files.items(.ast)[root_file_id].summary);
         self.recordSysrootTier(tier);
 
@@ -521,6 +522,10 @@ pub const Workspace = struct {
                     }
                 }
             }
+        }
+
+        for (roots, members.items) |root, member| {
+            if (root != NONE) try expandModuleTree(&ws, gpa, root, member.cfg);
         }
 
         // Compute minimal transitive sysroot closure across all active crates.
@@ -1004,43 +1009,82 @@ const CargoGraph = struct {
             } else continue;
             const cfg = self.packages.items[row.crate_id].cfg;
             const src = try macro.MacroEngine.expandLexed(gpa, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps }) orelse continue;
-            errdefer gpa.free(src);
-            var lexed = try lexer.lex(gpa, src);
-            errdefer lexed.deinit(gpa);
-            var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg);
-            errdefer ast.deinit(gpa);
-
-            // Node indices can shift. Resolve old links by module name before replacing them.
-            var children: std.StringHashMapUnmanaged(FileId) = .empty;
-            const prefix = @as(u64, i) << 32;
-            for (row.ast.rootItems()) |node| {
-                const child = ws.lookupModFile(@intCast(i), node) orelse continue;
-                const name = row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1);
-                try children.put(self.tmp, name, child);
-                _ = ws.mod_files.remove(prefix | node);
-            }
-            for (ast.rootItems()) |node| {
-                if (ast.nodes.items(.tag)[node] != .item_mod or ast.nodes.items(.rhs)[node] != parser.null_node) continue;
-                const name = lexed.slice(src, ast.nodes.items(.main_tok)[node] + 1);
-                if (children.get(name)) |child| try ws.mod_files.put(gpa, prefix | node, child);
-            }
-            if (!row.batch_owned) {
-                ws.files.items(.ast)[i].deinit(gpa);
-                ws.files.items(.lexed)[i].deinit(gpa);
-                if (row.owns_src) gpa.free(row.src);
-            }
-            ws.files.set(i, .{
-                .path = row.path,
-                .crate_id = row.crate_id,
-                .src = src,
-                .lexed = lexed,
-                .ast = ast,
-                .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", src) else cas.zero_id,
-                .owns_src = true,
-            });
+            try replaceExpanded(ws, gpa, self.tmp, i, src, cfg);
         }
     }
 };
+
+fn replaceExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, src: []u8, cfg: macro.CfgEnv) !void {
+    const row = ws.files.get(i);
+    errdefer gpa.free(src);
+    var lexed = try lexer.lex(gpa, src);
+    errdefer lexed.deinit(gpa);
+    var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg);
+    errdefer ast.deinit(gpa);
+
+    // Node indices can shift. Resolve old links by module name before replacing them.
+    var children: std.StringHashMapUnmanaged(FileId) = .empty;
+    const prefix = @as(u64, i) << 32;
+    for (row.ast.rootItems()) |node| {
+        const child = ws.lookupModFile(@intCast(i), node) orelse continue;
+        const name = row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1);
+        try children.put(tmp, name, child);
+        _ = ws.mod_files.remove(prefix | node);
+    }
+    for (ast.rootItems()) |node| {
+        if (ast.nodes.items(.tag)[node] != .item_mod or ast.nodes.items(.rhs)[node] != parser.null_node) continue;
+        const name = lexed.slice(src, ast.nodes.items(.main_tok)[node] + 1);
+        if (children.get(name)) |child| try ws.mod_files.put(gpa, prefix | node, child);
+    }
+    if (!row.batch_owned) {
+        ws.files.items(.ast)[i].deinit(gpa);
+        ws.files.items(.lexed)[i].deinit(gpa);
+        if (row.owns_src) gpa.free(row.src);
+    }
+    ws.files.set(i, .{
+        .path = row.path,
+        .crate_id = row.crate_id,
+        .src = src,
+        .lexed = lexed,
+        .ast = ast,
+        .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", src) else cas.zero_id,
+        .owns_src = true,
+    });
+}
+
+fn expandModuleTree(ws: *Workspace, gpa: Allocator, root: FileId, cfg: macro.CfgEnv) !void {
+    var scope = macro.MacroEngine.init(gpa);
+    defer scope.deinit();
+    try expandModule(ws, gpa, root, cfg, &scope, 0);
+}
+
+// Walk declarations in source order. A normal module inherits the prefix at
+// its declaration. Only macro_use leaves its definitions in the caller.
+fn expandModule(ws: *Workspace, gpa: Allocator, id: FileId, cfg: macro.CfgEnv, scope: *macro.MacroEngine, depth: usize) !void {
+    if (depth > 128) return error.ModuleDepthExceeded;
+    const original = ws.files.get(id);
+    if (scope.defs.items.len != 0 and std.mem.indexOfScalar(u8, original.src, '!') != null) {
+        if (try macro.MacroEngine.expandLexed(gpa, original.src, &original.lexed.tokens, &cfg, .{ .inherited = scope.defs.items })) |src| {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            try replaceExpanded(ws, gpa, arena.allocator(), id, src, cfg);
+        }
+    }
+    const row = ws.files.get(id);
+    for (row.ast.rootItems()) |node| {
+        if (row.ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
+        const kw = row.ast.nodes.items(.main_tok)[node];
+        if (row.ast.nodes.items(.tag)[node] == .item_macro_rules) {
+            const end = row.ast.nodes.items(.rhs)[node];
+            try scope.registerDeclaration(row.src, &row.lexed.tokens, kw, end);
+        } else if (ws.lookupModFile(id, node)) |child| {
+            if (ws.files.items(.crate_id)[child] != row.crate_id) continue;
+            const mark = scope.defs.items.len;
+            try expandModule(ws, gpa, child, cfg, scope, depth + 1);
+            if (!hasMacroAttr(row, kw, "macro_use")) scope.defs.shrinkRetainingCapacity(mark);
+        }
+    }
+}
 
 const ParsedFileSlot = struct {
     row: ?SourceFileRow = null,
@@ -1255,32 +1299,36 @@ const dep_store = @import("../store/item_store.zig");
 
 fn appendMacroExports(tmp: Allocator, out: *std.ArrayListUnmanaged(u8), row: SourceFileRow, tests: bool) !void {
     if (row.ast.summary.macro_def_count == 0) return;
-    const tags = row.lexed.tokens.items(.tag);
     const starts = row.lexed.tokens.items(.start);
     for (row.ast.nodes.items(.tag), 0..) |kind, index| {
         if (kind != .item_macro_rules) continue;
         const node: parser.NodeIndex = @intCast(index);
         if (row.ast.cfg_disabled_nodes.contains(node) or (!tests and row.ast.cfg_test_nodes.contains(node))) continue;
         const kw = row.ast.nodes.items(.main_tok)[node];
-        var pos = kw;
-        while (pos > 0 and tags[pos - 1] == .r_bracket) {
-            var depth: usize = 1;
-            pos -= 1;
-            while (pos > 0 and depth != 0) {
-                pos -= 1;
-                if (tags[pos] == .l_bracket) depth -= 1;
-                if (tags[pos] == .r_bracket) depth += 1;
-            }
-            if (pos == 0 or tags[pos - 1] != .pound) break;
-            if (std.mem.eql(u8, row.lexed.slice(row.src, pos + 1), "macro_export")) {
-                const end = row.ast.nodes.items(.rhs)[node];
-                try out.appendSlice(tmp, row.src[starts[kw]..starts[end]]);
-                try out.append(tmp, '\n');
-                break;
-            }
-            pos -= 1;
+        if (hasMacroAttr(row, kw, "macro_export")) {
+            const end = row.ast.nodes.items(.rhs)[node];
+            try out.appendSlice(tmp, row.src[starts[kw]..starts[end]]);
+            try out.append(tmp, '\n');
         }
     }
+}
+
+fn hasMacroAttr(row: SourceFileRow, kw: u32, name: []const u8) bool {
+    const tags = row.lexed.tokens.items(.tag);
+    var pos = kw;
+    while (pos > 0 and tags[pos - 1] == .r_bracket) {
+        var depth: usize = 1;
+        pos -= 1;
+        while (pos > 0 and depth != 0) {
+            pos -= 1;
+            if (tags[pos] == .l_bracket) depth -= 1;
+            if (tags[pos] == .r_bracket) depth += 1;
+        }
+        if (pos == 0 or tags[pos - 1] != .pound) break;
+        if (std.mem.eql(u8, row.lexed.slice(row.src, pos + 1), name)) return true;
+        pos -= 1;
+    }
+    return false;
 }
 
 fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {

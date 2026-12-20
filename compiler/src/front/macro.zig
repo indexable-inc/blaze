@@ -291,6 +291,7 @@ pub fn isAnyhowMacro(name: []const u8) bool {
 }
 
 pub const ExpandOptions = struct {
+    inherited: []const MacroDef = &.{},
     imports: []const MacroImport = &.{},
     env_vars: []const EnvVar = &.{},
     virtual_files: []const VirtualFile = &.{},
@@ -306,7 +307,7 @@ pub const MacroEngine = struct {
         var pos: usize = 0;
         while (std.mem.indexOfScalarPos(u8, data, pos, '!')) |bang| {
             const prefix = std.mem.trimEnd(u8, data[0..bang], " \t\r\n");
-            inline for (.{ "macro_rules", "concat", "stringify", "include_str", "include_bytes", "option_env", "cfg" }) |name| {
+            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include_str", "include_bytes", "option_env", "cfg" }) |name| {
                 if (std.mem.endsWith(u8, prefix, name)) {
                     if (comptime std.mem.startsWith(u8, name, "include_")) return .include;
                     result = .local;
@@ -414,6 +415,19 @@ pub const MacroEngine = struct {
 
         try self.classifyTextualEffects();
         return registered;
+    }
+
+    // The workspace has already parsed and cfg-filtered this declaration.
+    // Borrow its stable source bytes and avoid reclassifying the whole call graph.
+    pub fn registerDeclaration(self: *MacroEngine, src: []const u8, tokens: *const lexer.TokenList, kw: u32, end: u32) ExpandError!void {
+        if (end >= tokens.len or kw + 4 >= end) return error.NoMatchingRule;
+        const tags = tokens.items(.tag);
+        if (!isOpenDelim(tags[kw + 3])) return error.NoMatchingRule;
+        var limit = end;
+        if (tags[limit - 1] == .semi) limit -= 1;
+        if (limit <= kw + 4 or tags[limit - 1] != matchingClose(tags[kw + 3])) return error.NoMatchingRule;
+        const decl = try tokenRange(self.alloc(), src, tokens, 0, kw + 2, limit - 1);
+        try self.registerMacroBody(decl[0].text, decl[2..]);
     }
 
     fn registerMacroBody(self: *MacroEngine, name: []const u8, body: []const MToken) Allocator.Error!void {
@@ -619,6 +633,36 @@ pub const MacroEngine = struct {
             return error.MissingVirtualFile;
         }
 
+        // On the single-thread target each key has one lazy static payload.
+        if (std.mem.eql(u8, name, "thread_local") and self.findDefIndex(name) == null) {
+            const wrapper = try lexToMTokens(a, "std::sync::LazyLock<", 0);
+            const ctor = try lexToMTokens(a, "> = std::sync::LazyLock::new(|| {", 0);
+            const end = try lexToMTokens(a, "});", 0);
+            var items: std.ArrayListUnmanaged(MToken) = .empty;
+            var i: usize = 0;
+            while (i < args.len) {
+                const start = i;
+                while (i + 1 < args.len and args[i].tag == .pound and args[i + 1].tag == .l_bracket)
+                    i = findMatchingDelim(args, i + 1) + 1;
+                i = captureFragment(args, i, "vis", null) orelse return error.NoMatchingRule;
+                if (i + 3 >= args.len or args[i].tag != .kw_static or !args[i + 1].tag.isIdentLike() or args[i + 2].tag != .colon)
+                    return error.NoMatchingRule;
+                i += 3;
+                const eq = captureFragment(args, i, "ty", .{ .tag = .eq, .text = "=" }) orelse return error.NoMatchingRule;
+                if (eq >= args.len or args[eq].tag != .eq) return error.NoMatchingRule;
+                const semi = captureFragment(args, eq + 1, "expr", .{ .tag = .semi, .text = ";" }) orelse return error.NoMatchingRule;
+                if (semi > args.len or args[eq + 1].tag == .semi) return error.NoMatchingRule;
+                try items.appendSlice(a, args[start..i]);
+                try items.appendSlice(a, wrapper);
+                try items.appendSlice(a, args[i..eq]);
+                try items.appendSlice(a, ctor);
+                try items.appendSlice(a, args[eq + 1 .. semi]);
+                try items.appendSlice(a, end);
+                i = semi + 1;
+            }
+            return items.items;
+        }
+
         // User-defined `macro_rules!`.
         const def_idx = self.findDefIndex(name) orelse return error.UnknownMacro;
         return self.expandRules(self.defs.items[def_idx], "crate", args, cfg_env, opts, depth);
@@ -761,7 +805,8 @@ pub const MacroEngine = struct {
     }
 
     fn isSourceMacro(self: *const MacroEngine, name: []const u8) bool {
-        return std.mem.eql(u8, name, "stringify") or
+        return std.mem.eql(u8, name, "thread_local") or
+            std.mem.eql(u8, name, "stringify") or
             std.mem.eql(u8, name, "concat") or
             std.mem.eql(u8, name, "include_str") or
             std.mem.eql(u8, name, "include_bytes") or
@@ -779,7 +824,7 @@ pub const MacroEngine = struct {
         cfg_env: *const CfgEnv,
         opts: ExpandOptions,
     ) ExpandError!?[]u8 {
-        if (opts.imports.len == 0 and expansion(src) == .none and std.mem.indexOf(u8, src, "macro_use") == null) return null;
+        if (opts.inherited.len == 0 and opts.imports.len == 0 and expansion(src) == .none and std.mem.indexOf(u8, src, "macro_use") == null) return null;
 
         var lexed = try lexer.lex(gpa, src);
         defer lexed.deinit(gpa);
@@ -824,11 +869,22 @@ pub const MacroEngine = struct {
             return try bytes.toOwnedSlice(gpa);
         }
         var out: std.ArrayListUnmanaged(MToken) = .empty;
+        try engine.defs.appendSlice(a, opts.inherited);
+        var scopes: std.ArrayListUnmanaged(usize) = .empty;
         // Copy unchanged runs only when a replacement is committed.
         var pending: usize = 0;
 
         var i: usize = 0;
         while (i < toks.len) {
+            if (toks[i].tag == .l_brace) {
+                const export_scope = i >= 6 and toks[i - 2].tag == .kw_mod and
+                    toks[i - 3].tag == .r_bracket and std.mem.eql(u8, toks[i - 4].text, "macro_use");
+                try scopes.append(a, if (export_scope) std.math.maxInt(usize) else engine.defs.items.len);
+            } else if (toks[i].tag == .r_brace) {
+                if (scopes.pop()) |mark| {
+                    if (mark < engine.defs.items.len) engine.defs.shrinkRetainingCapacity(mark);
+                }
+            }
             // Handle `#[cfg(...)]` attributes before `mod`/items/macro invocations.
             if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
                 std.mem.eql(u8, toks[i + 2].text, "cfg") and toks[i + 3].tag == .l_paren)
@@ -921,7 +977,7 @@ pub const MacroEngine = struct {
                         try out.appendSlice(a, filtered);
                         i = close + 1;
                         // Consume trailing `;` after an item-producing macro call `foo!(...);`.
-                        if (i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
+                        if ((scopes.items.len == 0 or std.mem.eql(u8, name, "thread_local")) and i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
                             filtered.len > 0 and (filtered[filtered.len - 1].tag == .r_brace or filtered[filtered.len - 1].tag == .semi))
                         {
                             i += 1;
@@ -1127,7 +1183,12 @@ fn matchRange(
         if (pat[pi].tag == .dollar and pi + 3 < pat.len and pat[pi + 2].tag == .colon) {
             const var_name = pat[pi + 1].text;
             const frag = pat[pi + 3].text;
-            const follow: ?MToken = if (pi + 4 < pat.len) pat[pi + 4] else null;
+            // A trailing $(,)? starts with a dollar, but the fragment stops at the comma.
+            const follow: ?MToken = if (pi + 8 < pat.len and pat[pi + 4].tag == .dollar and
+                pat[pi + 5].tag == .l_paren and pat[pi + 6].tag == .comma and
+                pat[pi + 7].tag == .r_paren and pat[pi + 8].tag == .question)
+                pat[pi + 6]
+            else if (pi + 4 < pat.len) pat[pi + 4] else null;
             const cap_end = captureFragment(input, ii, frag, follow) orelse return null;
             try bindings.setSingle(a, var_name, input[ii..cap_end], std.mem.eql(u8, frag, "expr"));
             ii = cap_end;
@@ -1419,12 +1480,16 @@ fn lexToMTokens(a: Allocator, src: []const u8, hygiene: HygieneId) Allocator.Err
 
 fn toMTokens(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hygiene: HygieneId) Allocator.Error![]const MToken {
     const n = if (tokens.len > 0) tokens.len - 1 else 0; // exclude .eof
-    const out = try a.alloc(MToken, n);
+    return tokenRange(a, src, tokens, hygiene, 0, n);
+}
+
+fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hygiene: HygieneId, start: usize, end: usize) Allocator.Error![]const MToken {
+    const out = try a.alloc(MToken, end - start);
     const tags = tokens.items(.tag);
     const starts = tokens.items(.start);
     const lens = tokens.items(.len);
-    for (0..n) |i| {
-        out[i] = .{
+    for (start..end) |i| {
+        out[i - start] = .{
             .tag = tags[i],
             .text = src[starts[i] .. starts[i] + lens[i]],
             .hygiene = hygiene,

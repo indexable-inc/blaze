@@ -22,6 +22,7 @@ pub const ItemId = u32;
 pub const ScopeId = u32;
 
 pub const HostType = enum {
+    Scope,
     Stdin, StdinLock, Stdout, StdoutLock, Stderr, StderrLock,
     File, ChildStdin, ChildStdout, ChildStderr, Stdio, Command, Child, ExitStatus, Output,
 
@@ -30,6 +31,7 @@ pub const HostType = enum {
         return std.mem.eql(u8, namespace, switch (kind) {
             .Stdin, .StdinLock, .Stdout, .StdoutLock, .Stderr, .StderrLock => "io",
             .File => "fs",
+            .Scope => "thread",
             .ChildStdin, .ChildStdout, .ChildStderr, .Stdio, .Command, .Child, .ExitStatus, .Output => "process",
         });
     }
@@ -74,12 +76,15 @@ pub const MethodKey = struct {
     method_name: SymId,
 };
 
+pub const BlanketDefault = struct { method: ItemId, bound: SymId };
+
 pub const TraitImplRow = struct {
     scope: ScopeId,
     next_for_owner: ?usize = null,
     self_type: SymId,
     trait_name: SymId,
     is_ref_blanket: bool,
+    blanket_bound: ?SymId = null,
     file_id: FileId,
     impl_node: NodeIndex,
 };
@@ -93,12 +98,15 @@ pub const TestEntry = struct {
 };
 
 pub const BlockNode = struct { file: FileId, node: NodeIndex };
+const BlockName = struct { block: BlockNode, name: SymId };
 
 pub const ResolveResult = struct {
     pub const BuiltinAlias = struct { name: SymId, namespace: SymId };
 
     item_by_node: std.AutoHashMapUnmanaged(BlockNode, ItemId) = .empty,
     declaring_block: std.AutoHashMapUnmanaged(ItemId, NodeIndex) = .empty,
+    block_parents: std.AutoHashMapUnmanaged(BlockNode, NodeIndex) = .empty,
+    block_types: std.AutoHashMapUnmanaged(BlockName, ItemId) = .empty,
     test_items: std.ArrayListUnmanaged(TestEntry) = .empty,
     scope_parent: std.AutoHashMapUnmanaged(ScopeId, ScopeId) = .empty,
     scope_tail: std.ArrayListUnmanaged(?u32) = .empty,
@@ -128,12 +136,14 @@ pub const ResolveResult = struct {
     scope_enum_globs: std.AutoHashMapUnmanaged(ScopeId, std.ArrayListUnmanaged(ItemId)) = .empty,
     /// All `impl Trait for Type` blocks (including blanket `impl<'a, M: Trait> Trait for &'a M`).
     trait_impls: std.ArrayListUnmanaged(TraitImplRow) = .empty,
+    blanket_defaults: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(BlanketDefault)) = .empty,
     first_impl: std.AutoHashMapUnmanaged(ItemId, usize) = .empty,
     /// Derived traits (`#[derive(Clone, Copy, PartialEq, ...)]`) per struct/enum `ItemId`.
     item_derives: std.AutoHashMapUnmanaged(ItemId, parser.DeriveFlags) = .empty,
     /// FileId -> ScopeId for module & `crate::` resolution.
     file_scopes: std.ArrayListUnmanaged(ScopeId) = .empty,
     /// Module `ItemId` -> child `ScopeId` (for both inline `mod foo {}` and out-of-line `mod foo;`).
+    module_items: std.AutoHashMapUnmanaged(ScopeId, ItemId) = .empty,
     mod_scopes: std.AutoHashMapUnmanaged(ItemId, ScopeId) = .empty,
     /// Crate name `SymId` -> root file `ScopeId`.
     crate_scopes: std.AutoHashMapUnmanaged(SymId, ScopeId) = .empty,
@@ -168,6 +178,8 @@ pub const ResolveResult = struct {
         self.scope_entries.deinit(gpa);
         self.item_by_node.deinit(gpa);
         self.declaring_block.deinit(gpa);
+        self.block_parents.deinit(gpa);
+        self.block_types.deinit(gpa);
         self.scope_map.deinit(gpa);
         self.method_map.deinit(gpa);
         self.inherent_methods.deinit(gpa);
@@ -182,6 +194,9 @@ pub const ResolveResult = struct {
         var lists = self.trait_method_order.valueIterator();
         while (lists.next()) |list| list.deinit(gpa);
         self.trait_method_order.deinit(gpa);
+        var defaults = self.blanket_defaults.valueIterator();
+        while (defaults.next()) |list| list.deinit(gpa);
+        self.blanket_defaults.deinit(gpa);
         self.trait_methods.deinit(gpa);
         self.impl_methods.deinit(gpa);
         self.assoc_types.deinit(gpa);
@@ -193,6 +208,7 @@ pub const ResolveResult = struct {
         self.first_impl.deinit(gpa);
         self.item_derives.deinit(gpa);
         self.file_scopes.deinit(gpa);
+        self.module_items.deinit(gpa);
         self.mod_scopes.deinit(gpa);
         self.crate_scopes.deinit(gpa);
         self.type_map.deinit(gpa);
@@ -203,6 +219,15 @@ pub const ResolveResult = struct {
 
     pub inline fn lookupBuiltinAlias(self: *const ResolveResult, scope: ScopeId, name: SymId) ?BuiltinAlias {
         return self.builtin_aliases.get(packScopeKey(scope, name));
+    }
+
+    pub fn blockType(self: *const ResolveResult, file: FileId, block: NodeIndex, name: SymId) ?ItemId {
+        var current = BlockNode{ .file = file, .node = block };
+        while (current.node != parser.null_node) {
+            if (self.block_types.get(.{ .block = current, .name = name })) |item| return item;
+            current.node = self.block_parents.get(current) orelse break;
+        }
+        return null;
     }
 
     pub inline fn lookupInScope(self: *const ResolveResult, scope: ScopeId, name: SymId) ?ItemId {
@@ -240,7 +265,7 @@ pub const ResolveResult = struct {
     pub fn lookupMethodOrTraitDefault(self: *const ResolveResult, owner_type: SymId, method_name: SymId) ?ItemId {
         if (self.lookupMethod(owner_type, method_name)) |id| return id;
         for (self.trait_impls.items) |ti| {
-            if (!ti.is_ref_blanket and ti.self_type == owner_type) {
+            if (!ti.is_ref_blanket and ti.blanket_bound == null and ti.self_type == owner_type) {
                 if (self.trait_methods.get(.{ .owner_type = ti.trait_name, .method_name = method_name })) |tm| {
                     return tm;
                 }
@@ -264,7 +289,7 @@ pub const ResolveResult = struct {
 
     pub fn hasTraitImpl(self: *const ResolveResult, owner_type: SymId, trait_name: SymId) bool {
         for (self.trait_impls.items) |ti| {
-            if (!ti.is_ref_blanket and ti.self_type == owner_type and ti.trait_name == trait_name) return true;
+            if (!ti.is_ref_blanket and ti.blanket_bound == null and ti.self_type == owner_type and ti.trait_name == trait_name) return true;
         }
         return false;
     }
@@ -278,6 +303,23 @@ pub const ResolveResult = struct {
 
     pub inline fn lookupType(self: *const ResolveResult, name: SymId) ?ItemId {
         return self.type_map.get(name);
+    }
+
+    pub fn externalScope(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, name: SymId) ?ScopeId {
+        const cid = ws.files.items(.crate_id)[file];
+        const start = ws.crates.items(.dep_start)[cid];
+        const len = ws.crates.items(.dep_len)[cid];
+        for (ws.crate_dep_edges.items[start..][0..len]) |edge| {
+            if (edge.alias != name) continue;
+            const root = ws.crates.items(.root_file)[edge.to];
+            return if (root < self.file_scopes.items.len) self.file_scopes.items[root] else null;
+        }
+        return self.crate_scopes.get(name);
+    }
+
+    pub fn moduleSegment(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, scope: ScopeId, name: SymId, first: bool) ?ScopeId {
+        if (self.lookupInScope(scope, name)) |item| return self.mod_scopes.get(item);
+        return if (first) self.externalScope(ws, file, name) else null;
     }
 
     pub fn scopedType(self: *const ResolveResult, scope: ScopeId, name: SymId) ?ItemId {
@@ -357,7 +399,15 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
                 defer gpa.free(normalized);
                 sym = try ws.interner.intern(gpa, normalized);
             }
-            try out.crate_scopes.put(gpa, sym, out.file_scopes.items[root_fi]);
+            const scope = out.file_scopes.items[root_fi];
+            try out.crate_scopes.put(gpa, sym, scope);
+            // A crate root can itself be a use leaf, including in a group.
+            const item = try addItem(gpa, &out, .{
+                .kind = .module, .name = sym, .scope = 0, .owner_type = .empty,
+                .trait_name = .empty, .file_id = root_fi, .ast_node = 0, .resolved = true,
+            });
+            try out.mod_scopes.put(gpa, item, scope);
+            try out.module_items.put(gpa, scope, item);
         }
     }
 
@@ -425,16 +475,8 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
                 // A re-export such as `pub extern crate dep as printer` is
                 // a module edge. Resolve the source before binding its alias.
                 const source = names[item_id];
-                const cid = ws.files.items(.crate_id)[fi];
-                const start = ws.crates.items(.dep_start)[cid];
-                const len = ws.crates.items(.dep_len)[cid];
-                for (ws.crate_dep_edges.items[start..][0..len]) |edge| {
-                    if (edge.alias != source) continue;
-                    const root = ws.crates.items(.root_file)[edge.to];
-                    if (root < out.file_scopes.items.len)
-                        try out.mod_scopes.put(gpa, item_id, out.file_scopes.items[root]);
-                    break;
-                }
+                if (out.externalScope(ws, fi, source)) |root|
+                    try out.mod_scopes.put(gpa, item_id, root);
                 const ast = &ws.files.items(.ast)[fi];
                 const lexed = &ws.files.items(.lexed)[fi];
                 const tok = ast.nodes.items(.lhs)[node];
@@ -471,6 +513,17 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
         impl_index -= 1;
         const imp = &out.trait_impls.items[impl_index];
         if (imp.is_ref_blanket) continue;
+        if (imp.blanket_bound) |bound| {
+            for (out.traitMethods(imp.trait_name)) |name| {
+                const method = out.trait_methods.get(.{ .owner_type = imp.trait_name, .method_name = name }) orelse continue;
+                const ast = &ws.files.items(.ast)[out.items.items(.file_id)[method]];
+                if (ast.fnInfo(out.items.items(.ast_node)[method]).body == parser.null_node) continue;
+                const entry = try out.blanket_defaults.getOrPut(gpa, name);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(gpa, .{ .method = method, .bound = bound });
+            }
+            continue;
+        }
         const owner = out.scopedType(imp.scope, imp.self_type) orelse continue;
         const head = try out.first_impl.getOrPut(gpa, owner);
         if (head.found_existing) imp.next_for_owner = head.value_ptr.*;
@@ -504,6 +557,7 @@ const Decl = struct {
     in_trait: bool = false,
     child: FileId = workspace.NONE,
     block: NodeIndex = parser.null_node,
+    parent_block: NodeIndex = parser.null_node,
     derives: ?parser.DeriveFlags = null,
     from_target: ?NodeIndex = null,
 };
@@ -528,7 +582,7 @@ const MergeSymbols = struct {
 const Extraction = struct {
     names: std.ArrayList([]const u8) = .empty,
     decls: std.ArrayList(Decl) = .empty,
-    impls: std.ArrayList(struct { owner: LocalName, trait: LocalName, blanket: bool, node: NodeIndex, scope: ScopeId }) = .empty,
+    impls: std.ArrayList(struct { owner: LocalName, trait: LocalName, blanket: bool, bound: ?LocalName, node: NodeIndex, scope: ScopeId }) = .empty,
     scopes: u32 = 0,
     failure: ?Allocator.Error = null,
 
@@ -558,6 +612,7 @@ const Extraction = struct {
             .self_type = if (imp.blanket) .empty else ids[@backingInt(imp.owner)],
             .trait_name = ids[@backingInt(imp.trait)],
             .is_ref_blanket = imp.blanket,
+            .blanket_bound = if (imp.bound) |b| ids[@backingInt(b)] else null,
             .file_id = fi,
             .impl_node = imp.node,
         });
@@ -577,9 +632,14 @@ const Extraction = struct {
                 .ast_node = d.node,
                 .resolved = d.kind != .extern_crate and d.kind != .use_import,
             });
+            if (d.derives) |df| try out.item_derives.put(gpa, item_id, df);
             if (d.block != parser.null_node) {
                 try out.item_by_node.put(gpa, .{ .file = fi, .node = d.node }, item_id);
                 try out.declaring_block.put(gpa, item_id, d.block);
+                const block = BlockNode{ .file = fi, .node = d.block };
+                if (d.parent_block != parser.null_node) try out.block_parents.put(gpa, block, d.parent_block);
+                if (d.kind == .struct_def or d.kind == .enum_def)
+                    try out.block_types.put(gpa, .{ .block = block, .name = name_sym }, item_id);
                 continue;
             }
             switch (d.kind) {
@@ -588,6 +648,7 @@ const Extraction = struct {
                         out.scope_count += 1;
                         break :blk out.scope_count - 1;
                     };
+                    try out.module_items.put(gpa, child, item_id);
                     try out.scope_parent.put(gpa, child, scope);
                     try out.mod_scopes.put(gpa, item_id, child);
                     _ = try bindScope(gpa, out, scope, name_sym, item_id);
@@ -615,9 +676,6 @@ const Extraction = struct {
                     }
                 },
                 .struct_def, .union_def, .enum_def, .trait_def => {
-                    if (d.derives) |df| {
-                        try out.item_derives.put(gpa, item_id, df);
-                    }
                     _ = try bindScope(gpa, out, scope, name_sym, item_id);
                     _ = try bindScope(gpa, out, 0, name_sym, item_id);
                     _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
@@ -730,6 +788,8 @@ fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *Extra
         if (body != parser.null_node) bodies.putAssumeCapacity(body, d.scope);
     }
     var active: ?struct { node: NodeIndex, scope: ScopeId } = null;
+    var ancestors: std.ArrayList(NodeIndex) = .empty;
+    defer ancestors.deinit(gpa);
     var cursor = tags.len;
     // Skip runs of non-block AST nodes without branching per node.
     const TagVec = @Vector(16, u8);
@@ -746,30 +806,47 @@ fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *Extra
         cursor -= 1;
         if (tags[cursor] != .expr_block) continue;
         const block: NodeIndex = @intCast(cursor);
-        if (bodies.get(block)) |scope| active = .{ .node = block, .scope = scope };
+        if (bodies.get(block)) |scope| {
+            active = .{ .node = block, .scope = scope };
+            ancestors.clearRetainingCapacity();
+        }
         const body = active orelse continue;
         if (toks[block] < toks[body.node]) {
             active = null;
             continue;
         }
+        // Reverse postorder visits later siblings first. Crossing an opening
+        // brace leaves that sibling and returns to its enclosing block.
+        while (ancestors.getLastOrNull()) |last| {
+            if (toks[last] < toks[block]) break;
+            _ = ancestors.pop();
+        }
+        const before = out.decls.items.len;
         for (ast.extra_data.items[lhs[block]..rhs[block]]) |stmt| {
             if (tags[stmt] != .stmt_item) continue;
             const node = lhs[stmt];
             if (node == parser.null_node or ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
-            const name_tok = switch (tags[node]) {
-                .item_fn => ast.fnInfo(node).name_tok,
-                .item_const, .item_static => toks[node] + 1,
+            const kind: ItemKind = switch (tags[node]) {
+                .item_fn => .fn_def,
+                .item_const => .const_def,
+                .item_static => .static_def,
+                .item_struct => .struct_def,
+                .item_enum => .enum_def,
                 else => continue,
             };
+            const name_tok = if (kind == .fn_def) ast.fnInfo(node).name_tok else toks[node] + 1;
             const name = tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], name_tok);
             try out.decls.append(gpa, .{
-                .kind = if (tags[node] == .item_fn) .fn_def else if (tags[node] == .item_static) .static_def else .const_def,
+                .kind = kind,
+                .derives = if (kind == .struct_def or kind == .enum_def) ast.derive_flags.get(node) else null,
                 .name = try out.record(gpa, name),
                 .scope = body.scope,
                 .node = node,
                 .block = block,
+                .parent_block = ancestors.getLastOrNull() orelse parser.null_node,
             });
         }
+        if (out.decls.items.len != before) try ancestors.append(gpa, block);
     }
 }
 
@@ -803,8 +880,27 @@ fn collectItems(
                 const info = ast.implInfo(node);
                 const owner = try out.record(gpa, extractTypeHead(ws, file_id, info.self_ty));
                 const trait = try out.record(gpa, extractTypeHead(ws, file_id, info.trait_ty));
-                const blanket = owner != .empty and isRefBlanketImpl(ws, file_id, node, info.self_ty, out.names.items[@backingInt(owner) - 1]);
-                if (trait != .empty) try out.impls.append(gpa, .{ .owner = owner, .trait = trait, .blanket = blanket, .node = node, .scope = scope });
+                const param = if (owner == .empty) null else selfParamToken(ws, file_id, node, info.self_ty, out.names.items[@backingInt(owner) - 1]);
+                const blanket = param != null and tags[info.self_ty] == .ty_ref;
+                // Only index empty positive impls with a bare parameter and a
+                // fully understood bound. Never erase extra predicates.
+                var bound: ?LocalName = null;
+                if (param) |p| {
+                    if (!blanket and trait != .empty and info.members.len == 0 and
+                        rhss[info.self_ty] == lhss[info.self_ty] + 1 and tok_tags[rhss[info.self_ty]] == .l_brace)
+                    {
+                        var t = p + 1;
+                        var path: LocalName = .empty;
+                        if (tok_tags[t] == .colon and tok_tags[t + 1] == .ident) {
+                            t += 1;
+                            while (tok_tags[t + 1] == .colon_colon and tok_tags[t + 2] == .ident) t += 2;
+                            path = try out.record(gpa, tokText(src, lexed, t));
+                            t += 1;
+                        }
+                        if (tok_tags[t] == .gt and tok_tags[t + 1] != .bang) bound = path;
+                    }
+                }
+                if (trait != .empty) try out.impls.append(gpa, .{ .owner = owner, .trait = trait, .blanket = blanket, .bound = bound, .node = node, .scope = scope });
                 if (owner != .empty and !blanket) try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, info.self_ty, info.members);
             },
             .item_fn => {
@@ -873,21 +969,21 @@ fn collectItems(
     }
 }
 
-fn isRefBlanketImpl(
+fn selfParamToken(
     ws: *const workspace.Workspace,
     file_id: FileId,
     impl_node: NodeIndex,
     self_ty_node: NodeIndex,
     self_name: []const u8,
-) bool {
-    if (self_ty_node == parser.null_node) return false;
+) ?u32 {
+    if (self_ty_node == parser.null_node) return null;
     const ast = &ws.files.items(.ast)[file_id];
-    if (ast.nodes.items(.tag)[self_ty_node] != .ty_ref) return false;
+    if (ast.nodes.items(.tag)[self_ty_node] != .ty_ref and ast.nodes.items(.tag)[self_ty_node] != .ty_path) return null;
     const lexed = &ws.files.items(.lexed)[file_id];
     const src = ws.files.items(.src)[file_id];
     const tok_tags = lexed.tokens.items(.tag);
     const impl_tok = ast.nodes.items(.main_tok)[impl_node];
-    if (impl_tok + 1 >= tok_tags.len or tok_tags[impl_tok + 1] != .lt) return false;
+    if (impl_tok + 1 >= tok_tags.len or tok_tags[impl_tok + 1] != .lt) return null;
 
     var t = impl_tok + 2;
     var depth: u32 = 1;
@@ -899,12 +995,12 @@ fn isRefBlanketImpl(
             else => {
                 if (depth == 1 and tok_tags[t] == .ident and std.mem.eql(u8, tokText(src, lexed, t), self_name)) {
                     // Check if preceded by `<` or `,` (generic type parameter name, not a bound after `:`).
-                    if (t > 0 and (tok_tags[t - 1] == .lt or tok_tags[t - 1] == .comma)) return true;
+                    if (t > 0 and (tok_tags[t - 1] == .lt or tok_tags[t - 1] == .comma)) return t;
                 }
             },
         }
     }
-    return false;
+    return null;
 }
 
 const UseResolveStatus = struct {
@@ -1013,23 +1109,6 @@ fn resolveUseTree(
         } else {
             const sym = try dest.intern(gpa, ws, file_id, t);
             if (is_root and t == first) {
-                const cid = ws.files.items(.crate_id)[file_id];
-                const start = ws.crates.items(.dep_start)[cid];
-                const len = ws.crates.items(.dep_len)[cid];
-                // Cargo aliases are local to the importing crate.
-                var found_dep = false;
-                for (ws.crate_dep_edges.items[start..][0..len]) |edge| {
-                    if (edge.alias != sym) continue;
-                    const root = ws.crates.items(.root_file)[edge.to];
-                    if (root >= out.file_scopes.items.len) {
-                        status.all_resolved = false;
-                        return status;
-                    }
-                    cur_scope = out.file_scopes.items[root];
-                    found_dep = true;
-                    break;
-                }
-                if (found_dep) continue;
                 if (out.lookupInScope(dest_scope, sym)) |local_item| {
                     if (out.mod_scopes.get(local_item)) |ms| {
                         cur_scope = ms;
@@ -1040,15 +1119,9 @@ fn resolveUseTree(
                         continue;
                     }
                 }
-                if (out.crate_scopes.get(sym)) |cs| {
+                if (out.externalScope(ws, file_id, sym)) |cs| {
                     cur_scope = cs;
                     continue;
-                }
-                if (out.lookupType(sym)) |ti| {
-                    if (out.items.items(.kind)[ti] == .enum_def) {
-                        cur_enum_item = ti;
-                        continue;
-                    }
                 }
                 // Sysroot-free imports have no ItemId. Keep the namespace so
                 // imported io::Error and io::Result retain their builtin ABI.
@@ -1072,7 +1145,7 @@ fn resolveUseTree(
                                     std.mem.eql(u8, leaf, "Metadata") or std.mem.eql(u8, leaf, "FileType"))) or
                             (std.mem.eql(u8, namespace, "io") and
                                 (std.mem.eql(u8, leaf, "Error") or std.mem.eql(u8, leaf, "ErrorKind") or
-                                    std.mem.eql(u8, leaf, "Result")))))
+                                    std.mem.eql(u8, leaf, "IsTerminal") or std.mem.eql(u8, leaf, "Result")))))
                     {
                         const alias = try dest.intern(gpa, ws, file_id, last);
                         try dest.module.out.builtin_aliases.put(gpa, packScopeKey(dest_scope, alias), .{
@@ -1196,16 +1269,26 @@ fn resolveUseTree(
         }
     }
     if (orig_ident) |oid| {
+        // In m::{self, T}, self denotes m, not a child named "self".
+        const import_self = tok_tags[oid] == .kw_self;
         const orig_sym = try dest.intern(gpa, ws, file_id, oid);
-        const bind_sym = if (alias_ident) |aid|
-            try dest.intern(gpa, ws, file_id, aid)
-        else
-            orig_sym;
-        const target = out.lookupInScope(cur_scope orelse dest_scope, orig_sym) orelse
-            (if (cur_scope == null) out.lookupInScope(0, orig_sym) else null) orelse {
+        const leaf_item: ?ItemId = blk: {
+            if (import_self) break :blk out.module_items.get(cur_scope orelse dest_scope);
+            if (out.lookupInScope(cur_scope orelse dest_scope, orig_sym)) |item| break :blk item;
+            if (cur_scope != null) break :blk null;
+            const root = out.externalScope(ws, file_id, orig_sym) orelse break :blk null;
+            break :blk out.module_items.get(root);
+        };
+        const target = leaf_item orelse {
             status.all_resolved = false;
             return status;
         };
+        const bind_sym = if (alias_ident) |aid|
+            try dest.intern(gpa, ws, file_id, aid)
+        else if (import_self)
+            out.items.items(.name)[target]
+        else
+            orig_sym;
         switch (dest) {
             .module => |module| {
                 status.added_any = try bindScope(gpa, module.out, dest_scope, bind_sym, target);
