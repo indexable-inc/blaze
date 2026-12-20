@@ -1,0 +1,164 @@
+const root = @import("../lower.zig");
+const std = root.std;
+const jit = @import("../../codegen/jit.zig");
+const arm = @import("../../codegen/aarch64.zig");
+const opt = @import("../../ir/opt.zig");
+
+fn check(source: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "swarm3", source, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    var res = try root.resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try root.typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var out = try root.lowerWorkspace(gpa, &ws, &res, &tc, .{
+        .test_mode = true,
+        .test_filter = "check",
+        .test_panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
+    });
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(1, out.test_fns.items.len);
+    _ = try opt.optimizeModule(gpa, &out.module);
+    try opt.validateModule(gpa, &out.module);
+    var compiled = try arm.compileModule(gpa, &out.module, .native);
+    defer compiled.deinit(gpa);
+    var arena = try jit.JitArena.load(gpa, &compiled);
+    defer arena.deinit();
+    try std.testing.expect(try arena.callTestWithTimeout(out.test_fns.items[0].fn_id, 5000) == .passed);
+}
+
+test "swarm3 associated mask method as an inferred callable" {
+    try check(
+        \\trait Bits { fn first_offset(self) -> usize; }
+        \\struct Mask(usize);
+        \\impl Bits for Mask { fn first_offset(self) -> usize { self.0 + 2 } }
+        \\trait Vector { type Mask: Bits; }
+        \\struct Word;
+        \\impl Vector for Word { type Mask = Mask; }
+        \\fn apply<M, F: Fn(M) -> usize>(x: M, f: F) -> usize { f(x) }
+        \\fn search<V: Vector>(mask: V::Mask) -> usize {
+        \\    let f = V::Mask::first_offset;
+        \\    apply(mask, f)
+        \\}
+        \\#[test] fn check() { assert_eq!(search::<Word>(Mask(40)), 42usize); }
+    );
+}
+
+test "swarm3 extend a vector from bounded repeat" {
+    try check(
+        \\struct Buffer(Vec<u8>);
+        \\impl Buffer { fn pad(&mut self) { self.0.extend(core::iter::repeat(0).take(4)); } }
+        \\fn grow(dst: &mut Vec<u8>, n: usize) { dst.extend(core::iter::repeat(0u8).take(n)); }
+        \\#[test] fn check() {
+        \\    let mut v = vec![7u8];
+        \\    grow(&mut v, 3);
+        \\    assert_eq!(v.len(), 4usize);
+        \\    assert_eq!(v[0], 7u8);
+        \\    assert_eq!(v[3], 0u8);
+        \\    v.extend(core::iter::repeat(0).take(v.len()));
+        \\    assert_eq!(v.len(), 8usize);
+        \\    assert_eq!(v[7], 0u8);
+        \\    let mut b = Buffer(v);
+        \\    b.pad();
+        \\    assert_eq!(b.0.len(), 12usize);
+        \\}
+    );
+}
+
+test "swarm3 deferred array with prefix copy" {
+    try check(
+        \\fn pad(bytes: &[u8]) -> u8 {
+        \\    let len = bytes.len();
+        \\    let mut padded;
+        \\    padded = [0; 64];
+        \\    padded[..len].copy_from_slice(bytes);
+        \\    padded[len - 1] + padded[len]
+        \\}
+        \\#[test] fn check() { assert_eq!(pad(&[3u8, 19u8]), 19u8); }
+    );
+}
+
+test "swarm3 nested aggregate places" {
+    try check(
+        \\#[derive(Clone, Copy)] struct Entry { xy2d: i32 }
+        \\fn set(slot: &mut Entry, entry: Entry) { *slot = entry; }
+        \\fn read(rows: &[[Entry; 8]], i: usize) -> i32 { rows[i / 8][i % 8].xy2d }
+        \\#[test] fn check() {
+        \\    let mut radix = [[Entry { xy2d: 0 }; 8]; 2];
+        \\    let i = 13usize;
+        \\    let mut q = Entry { xy2d: 5 };
+        \\    q.xy2d = -q.xy2d;
+        \\    radix[i / 8][i % 8] = q;
+        \\    set(&mut radix[0][5], Entry { xy2d: 7 });
+        \\    radix[0][5].xy2d += 3;
+        \\    assert_eq!(read(&radix, i), -5i32);
+        \\    assert_eq!(radix[0][5].xy2d, 10i32);
+        \\}
+    );
+}
+
+test "swarm3 const tuple table projections and copy isolation" {
+    try check(
+        \\#[derive(Clone, Copy)] struct AffineNiels { x: u32 }
+        \\type Radix = [[AffineNiels; 8]; 32];
+        \\type Odd = [AffineNiels; 8];
+        \\const ZERO: AffineNiels = AffineNiels { x: 0 };
+        \\const fn build_tables() -> (Radix, Odd) {
+        \\    let mut base = [[ZERO; 8]; 32];
+        \\    let mut odd = [ZERO; 8];
+        \\    base[31][6] = AffineNiels { x: 35 };
+        \\    odd[4] = AffineNiels { x: 7 };
+        \\    (base, odd)
+        \\}
+        \\const TABLES: (Radix, Odd) = build_tables();
+        \\const BASE: Radix = TABLES.0;
+        \\const ODD: Odd = TABLES.1;
+        \\#[test] fn check() {
+        \\    let mut copy = BASE;
+        \\    copy[31][6].x = 9;
+        \\    assert_eq!(copy[31][6].x, 9u32);
+        \\    assert_eq!(BASE[31][6].x + ODD[4].x, 42u32);
+        \\}
+    );
+}
+
+test "swarm3 explicit grouped and glob variant imports" {
+    try check(
+        \\enum MyErr { Other, SilentDrop }
+        \\enum NetErr { Overflow, ConservationViolation }
+        \\enum Status { Idle, Ready(usize) }
+        \\use MyErr::SilentDrop;
+        \\use self::NetErr::{Overflow, ConservationViolation};
+        \\use Status::*;
+        \\fn fail() -> Result<usize, MyErr> { Err(SilentDrop) }
+        \\#[test] fn check() {
+        \\    let none: Option<usize> = None;
+        \\    let a = none.ok_or(Overflow);
+        \\    let b = fail().map_err(|_| ConservationViolation);
+        \\    assert_eq!(match a { Err(NetErr::Overflow) => 2, _ => 0 }, 2);
+        \\    assert_eq!(match b { Err(NetErr::ConservationViolation) => 3, _ => 0 }, 3);
+        \\    assert_eq!(match Ready(37) { Ready(x) => x, Idle => 0 }, 37usize);
+        \\}
+    );
+}
+
+test "swarm3 reborrow an advancing slice and unary widths" {
+    try check(
+        \\fn advance(r: &mut &[u8], n: usize) { *r = &(*r)[n..]; }
+        \\#[test] fn check() {
+        \\    let bytes = [1u8, 5u8, 9u8];
+        \\    let mut s: &[u8] = &bytes;
+        \\    advance(&mut s, 1);
+        \\    assert_eq!(s.len(), 2usize);
+        \\    assert_eq!(s[0], 5u8);
+        \\    assert_eq!(!254u8, 1u8);
+        \\    assert_eq!(!0usize & 7usize, 7usize);
+        \\    assert_eq!(!0u128 & 9u128, 9u128);
+        \\    let x = 7i128;
+        \\    assert_eq!(-x + 10i128, 3i128);
+        \\    let y = 2i16;
+        \\    assert_eq!(-y + 5i16, 3i16);
+        \\}
+    );
+}
