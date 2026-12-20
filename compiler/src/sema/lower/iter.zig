@@ -164,6 +164,8 @@ pub const IterMode = union(enum) {
 
 pub const IterSpec = struct {
     // A local adapter's output type becomes known when its next call is lowered.
+    zip_reverse: bool = false,
+    handle_ty: TypeId = typeck.TY_ERROR,
     peek_slot: ?Val = null,
     set_op: ?struct { other: Val, combine: bool } = null,
     item_hint: TypeId = typeck.TY_ERROR,
@@ -200,7 +202,7 @@ pub const IterSpec = struct {
 
 pub const Adapter = struct {
     previous: ?usize,
-    op: union(enum) { zip: IterSpec, map: IterCallable, filter: IterCallable, take_while: IterCallable, skip_while: struct { pred: IterCallable, active: VarId }, filter_map: IterCallable, skip: VarId, take: VarId, copy: bool, enumerate: struct { counter: VarId, reverse: bool } },
+    op: union(enum) { step: struct { width: ValueId, skip: VarId, reverse: bool }, zip: IterSpec, map: IterCallable, filter: IterCallable, take_while: IterCallable, skip_while: struct { pred: IterCallable, active: VarId }, filter_map: IterCallable, skip: VarId, take: VarId, copy: bool, enumerate: struct { counter: VarId, reverse: bool } },
 };
 
 pub const Consumer = union(enum) {
@@ -330,6 +332,7 @@ pub fn iteratorNextMethod(self: *FnLowerer, ty: TypeId) ?ItemId {
 pub fn iteratorSource(self: *FnLowerer, recv: Val, borrow: bool) !?IterSpec {
     const ty = self.tctx.derefAll(recv.ty);
     if (ty >= self.tctx.types.len) return null;
+    if (recoverIterator(self, ty)) |local| return local;
     var source = recv;
     if (self.isArgs(ty)) return .{ .source = recv, .builtin = .argv, .index = try self.iteratorCounter(), .end = try self.iteratorCounter() };
     var next_fn: ?ItemId = null;
@@ -415,7 +418,14 @@ pub fn pollIterator(self: *FnLowerer, spec: IterSpec) anyerror!Val {
         .causes => try self.nextCause(spec),
         .chain => |rhs| try self.chainNext(spec, rhs),
         .buf_lines => |reader| try self.bufLinesNext(reader.ptr, reader.kind),
-        .none => try self.emitGenericItemCall(spec.next_fn orelse return error.UnsupportedConstruct, self.tctx.derefAll(sequence.ty), sequence, &.{}, null, typeck.TY_ERROR),
+        .none => blk: {
+            const ty = self.tctx.derefAll(sequence.ty);
+            const method = if (spec.reverse)
+                self.lookupTraitMethod(ty, self.tctx.structNameSym(ty) orelse return error.UnsupportedConstruct, self.ws.interner.lookup("DoubleEndedIterator") orelse return error.UnsupportedConstruct, self.ws.interner.lookup("next_back") orelse return error.UnsupportedConstruct)
+            else
+                spec.next_fn;
+            break :blk try self.emitGenericItemCall(method orelse return error.UnsupportedConstruct, ty, sequence, &.{}, null, typeck.TY_ERROR);
+        },
     };
 }
 
@@ -506,11 +516,72 @@ pub fn peekOperation(self: *FnLowerer, spec: IterSpec, name: []const u8, args: [
     return result;
 }
 
+fn unitStride(self: *FnLowerer, spec: IterSpec) bool {
+    if (spec.builtin != .none or spec.next_fn != null or spec.mode != .elements or spec.cycle or spec.flat_map != null) return false;
+    var current = spec.last;
+    while (current) |id| : (current = self.adapters.items[id].previous) switch (self.adapters.items[id].op) {
+        .copy, .map => {},
+        else => return false,
+    };
+    return true;
+}
+
+fn checkReverse(self: *FnLowerer, spec: IterSpec) !void {
+    if (spec.cycle or spec.flat_map != null or (spec.mode != .elements and spec.mode != .chunks)) return error.UnsupportedConstruct;
+    switch (spec.builtin) {
+        .none, .chars, .char_indices, .chain => {},
+        else => return error.UnsupportedConstruct,
+    }
+    var current = spec.last;
+    while (current) |id| : (current = self.adapters.items[id].previous) switch (self.adapters.items[id].op) {
+        .skip, .take, .take_while, .skip_while => return error.UnsupportedConstruct,
+        else => {},
+    };
+}
+
+fn iteratorToken(self: *FnLowerer, ty: TypeId) ?ValueId {
+    if (self.tupleField(ty, 1) != null) return null;
+    const field = self.tupleField(ty, 0) orelse return null;
+    const token = self.tctx.derefType(field.ty);
+    if (self.tctx.types.items(.tag)[token] != .array) return null;
+    if (self.tctx.types.items(.tag)[field.ty] != .ptr_const or self.tctx.types.items(.a)[token] != typeck.TY_VOID) return null;
+    return self.tctx.types.items(.b)[token];
+}
+
+fn recoverIterator(self: *FnLowerer, ty: TypeId) ?IterSpec {
+    const local = self.iterators.get(iteratorToken(self, ty) orelse return null) orelse return null;
+    return if (local.handle_ty == ty) local else null;
+}
+
 pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex, hint: TypeId) anyerror!?Val {
     errdefer self.noteError("UnsupportedIterator", name, parser.null_node, "cannot lower iterator operation");
     const eql = std.mem.eql;
-    const previous = self.iterators.get(recv.val);
     const base_ty = self.tctx.derefAll(recv.ty);
+    const previous = self.iterators.get(recv.val) orelse recoverIterator(self, base_ty);
+    if (args.len == 0 and eql(u8, name, "size_hint") and iteratorToken(self, base_ty) != null) {
+        if (previous) |spec| {
+            if (unitStride(self, spec) and spec.set_op == null) {
+                const n = Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try remainingItems(self, spec) };
+                return try self.tuplePair(n, try self.emitOptionSome(n, typeck.TY_ERROR));
+            }
+        }
+        // Iterator's default bounds when the adapter has no known exact length.
+        return try self.tuplePair(.{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(0) }, try self.emitOptionNone(try self.tctx.internOption(self.gpa, typeck.TY_USIZE)));
+    }
+
+    if (previous) |spec| {
+        if (args.len == 0 and spec.mode == .chunks and spec.mode.chunks.exact and
+            (eql(u8, name, "remainder") or eql(u8, name, "into_remainder")))
+        {
+            const mutable = eql(u8, name, "into_remainder");
+            if (mutable and !spec.mutable) return error.UnsupportedConstruct;
+            const src = spec.source;
+            const elem = self.tctx.sliceElemType(src.ty) orelse self.tctx.types.items(.a)[self.tctx.derefAll(src.ty)];
+            const n = try self.b.urem(src.len, spec.mode.chunks.width);
+            const ptr = try self.b.gep(src.val, try self.b.sub(src.len, n), @max(1, self.tctx.layoutOf(elem).size));
+            return Val{ .kind = .slice, .ty = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), mutable), .val = ptr, .len = n };
+        }
+    }
     if (args.len == 0 and eql(u8, name, "len")) {
         if (previous) |spec| {
             if (spec.builtin == .none and spec.next_fn == null and spec.last == null and
@@ -635,14 +706,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     }
     if (args.len == 0 and eql(u8, name, "next_back")) {
         if (previous) |prior| {
-            if (prior.mode != .elements or prior.next_fn != null or (prior.builtin != .none and prior.builtin != .chars and prior.builtin != .char_indices)) return error.UnsupportedConstruct;
-            var cur = prior.last;
-            while (cur) |idx| : (cur = self.adapters.items[idx].previous) {
-                switch (self.adapters.items[idx].op) {
-                    .copy, .map, .filter, .filter_map => {},
-                    else => return error.UnsupportedConstruct,
-                }
-            }
+            try checkReverse(self, prior);
             var backwards = prior;
             backwards.reverse = !prior.reverse;
             return try self.consumeIterator(backwards, .next, hint);
@@ -721,6 +785,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     else
         null;
     const enumerate = eql(u8, name, "enumerate");
+    const step = args.len == 1 and eql(u8, name, "step_by");
     const reverse = eql(u8, name, "rev");
     const copy = eql(u8, name, "copied") or eql(u8, name, "cloned");
     const map = eql(u8, name, "map");
@@ -733,7 +798,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     const skip_while = args.len == 1 and eql(u8, name, "skip_while");
     // Keep argv's concrete cursor for constant-time skips and forwarding.
     if (previous == null and self.isArgs(base_ty) and (skip or eql(u8, name, "count"))) return null;
-    if (!is_chain and !cycle and !zip and !start and !is_chunks and !is_windows and !is_split and !is_flat_map and consumer == null and !enumerate and !reverse and !copy and !map and !filter and !filter_map and !take and !skip and !take_while and !skip_while) return null;
+    if (!step and !is_chain and !cycle and !zip and !start and !is_chunks and !is_windows and !is_split and !is_flat_map and consumer == null and !enumerate and !reverse and !copy and !map and !filter and !filter_map and !take and !skip and !take_while and !skip_while) return null;
     var source = recv;
     if (is_split and self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] == .string_ty) {
         source = try self.coerceToByteSlice(recv);
@@ -800,7 +865,18 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     } else if (zip) {
         const other = try self.lowerExpr(args[0]);
         if (self.opts.collect_errors > 1 and other.ty == typeck.TY_ERROR) return try self.poisonVal();
-        const rhs = self.iterators.get(other.val) orelse (try self.iteratorSource(other, false)) orelse return error.UnsupportedConstruct;
+        var rhs = self.iterators.get(other.val) orelse (try self.iteratorSource(other, false)) orelse return error.UnsupportedConstruct;
+        rhs.zip_reverse = spec.reverse;
+        if (unitStride(self, spec) and unitStride(self, rhs)) {
+            const a = try remainingItems(self, spec);
+            const b = try remainingItems(self, rhs);
+            const n = try self.b.select(.u64, try self.b.cmp(.cmp_ult, a, b), a, b);
+            for ([_]IterSpec{ spec, rhs }) |side| {
+                const lo = try self.b.readVar(side.index, self.b.current_block);
+                const hi = try self.b.readVar(side.end, self.b.current_block);
+                try self.b.writeVar(if (side.reverse) side.index else side.end, self.b.current_block, if (side.reverse) try self.b.sub(hi, n) else try self.b.add(lo, n));
+            }
+        }
         try self.adapters.append(self.gpa, .{ .previous = spec.last, .op = .{ .zip = rhs } });
         spec.last = self.adapters.items.len - 1;
     } else if (is_chunks or is_windows) {
@@ -808,6 +884,10 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         if (self.opts.collect_errors > 1 and width_arg.ty == typeck.TY_ERROR) return try self.poisonVal();
         const width = try self.toScalar(width_arg);
         try self.emitBoundsCheck(try self.b.cmp(.cmp_ne, width, try self.b.constU64(0)));
+        if (is_chunks and !partial_chunks) {
+            const len = spec.source.len;
+            try self.b.writeVar(spec.end, self.b.current_block, try self.b.sub(len, try self.b.urem(len, width)));
+        }
         spec.mode = if (is_windows) .{ .windows = width } else .{ .chunks = .{ .width = width, .exact = !partial_chunks } };
     } else if (is_split) {
         spec.mode = .{ .split = .{
@@ -827,6 +907,15 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
                 spec.mode.split.started = try self.iteratorCounter();
             } else if (self.tctx.types.items(.tag)[pattern.ty] != .closure_ty) return error.UnsupportedConstruct;
         }
+    } else if (step) {
+        const width = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+        try self.emitBoundsCheck(try self.b.cmp(.cmp_ne, width, try self.b.constU64(0)));
+        try self.adapters.append(self.gpa, .{ .previous = spec.last, .op = .{ .step = .{
+            .width = width,
+            .skip = try self.iteratorCounter(),
+            .reverse = spec.reverse,
+        } } });
+        spec.last = self.adapters.items.len - 1;
     } else if (take or skip) {
         const n = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
         if (spec.cycle or spec.last != null or spec.mode != .elements or spec.builtin != .none or spec.next_fn != null or spec.flat_map != null) {
@@ -851,7 +940,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             .flat_map = .{ .mapper = self.iterCallable(args[0]), .data = try self.iteratorCounter() },
         };
     } else if (reverse) {
-        if (spec.cycle or spec.flat_map != null or (spec.builtin != .none and spec.builtin != .chars) or spec.next_fn != null) return error.UnsupportedConstruct;
+        try checkReverse(self, spec);
         spec.reverse = !spec.reverse;
     } else if (!start) {
         const sw_var: VarId = if (skip_while) blk: {
@@ -931,6 +1020,7 @@ pub fn cloneAdapters(self: *FnLowerer, last: ?usize) anyerror!?usize {
     var stage = self.adapters.items[id];
     stage.previous = try self.cloneAdapters(stage.previous);
     switch (stage.op) {
+        .step => |state| stage.op.step.skip = try self.cloneCounter(state.skip),
         .take => |n| stage.op.take = try self.cloneCounter(n),
         .skip => |n| stage.op.skip = try self.cloneCounter(n),
         .skip_while => |sw| stage.op.skip_while.active = try self.cloneCounter(sw.active),
@@ -947,8 +1037,14 @@ pub fn iteratorHandle(self: *FnLowerer, spec: IterSpec) !Val {
     // identifies the source and immutable adapter chain during lowering.
     const marker = try self.emitEntryAlloca(8, 8);
     try self.b.store64(marker, try self.b.constU64(0), 0);
-    try self.iterators.put(self.gpa, marker, spec);
-    return Val{ .kind = .agg_ptr, .ty = try self.tctx.internTuple(self.gpa, &.{typeck.TY_USIZE}), .val = marker };
+    // Tuple destructuring creates fresh field addresses. Carry the local
+    // descriptor identity through those copies in the opaque handle type.
+    const token = try self.tctx.internArray(self.gpa, typeck.TY_VOID, marker);
+    const ty = try self.tctx.internTuple(self.gpa, &.{try self.tctx.internPtr(self.gpa, token, false)});
+    var local = spec;
+    local.handle_ty = ty;
+    try self.iterators.put(self.gpa, marker, local);
+    return Val{ .kind = .agg_ptr, .ty = ty, .val = marker };
 }
 
 pub fn tuplePair(self: *FnLowerer, left: Val, right: Val) !Val {
@@ -972,10 +1068,51 @@ pub fn filterItem(self: *FnLowerer, node: IterCallable, item: Val, header: Block
     try self.b.sealBlock(accepted);
 }
 
+// A reversed enumerate or step_by counts outputs of its immediate input,
+// including earlier strides.
+fn remainingAt(self: *FnLowerer, spec: IterSpec, last: ?usize) anyerror!ValueId {
+    const stage = self.adapters.items[last orelse return remainingItems(self, spec)];
+    const n = try remainingAt(self, spec, stage.previous);
+    if (stage.op != .step) return n;
+    const b = &self.b;
+    const stride = stage.op.step;
+    const skip = try b.readVar(stride.skip, b.current_block);
+    const tail = try b.cmp(.cmp_ult, skip, try b.urem(n, stride.width));
+    return b.add(try b.udiv(n, stride.width), tail);
+}
+
+fn remainingItems(self: *FnLowerer, spec: IterSpec) !ValueId {
+    if (spec.builtin != .none or spec.next_fn != null) return error.UnsupportedConstruct;
+    const b = &self.b;
+    const n = try b.sub(try b.readVar(spec.end, b.current_block), try b.readVar(spec.index, b.current_block));
+    if (spec.mode != .chunks) return n;
+    const width = spec.mode.chunks.width;
+    return b.add(try b.udiv(n, width), try b.cmp(.cmp_ne, try b.urem(n, width), try b.constU64(0)));
+}
+
 pub fn applyAdapters(self: *FnLowerer, spec: IterSpec, last: ?usize, input: Val, header: BlockId, done: BlockId) anyerror!Val {
     const stage = self.adapters.items[last orelse return input];
     const item = try self.applyAdapters(spec, stage.previous, input, header, done);
     switch (stage.op) {
+        .step => |state| {
+            const b = &self.b;
+            const skip = try b.readVar(state.skip, b.current_block);
+            const zero = try b.constU64(0);
+            const take = if (spec.reverse == state.reverse) blk: {
+                const ready = try b.cmp(.cmp_eq, skip, zero);
+                const next = try b.sub(try b.select(.u64, ready, state.width, skip), try b.constU64(1));
+                try b.writeVar(state.skip, b.current_block, next);
+                break :blk ready;
+            } else blk: {
+                const n = try remainingAt(self, spec, stage.previous);
+                break :blk try b.cmp(.cmp_eq, try b.urem(n, state.width), skip);
+            };
+            const accepted = try b.createBlock();
+            try b.branch(take, accepted, header);
+            b.switchToBlock(accepted);
+            try b.sealBlock(accepted);
+            return item;
+        },
         .take, .skip => |remaining| {
             const n = try self.b.readVar(remaining, self.b.current_block);
             const one = try self.b.constU64(1);
@@ -1002,7 +1139,9 @@ pub fn applyAdapters(self: *FnLowerer, spec: IterSpec, last: ?usize, input: Val,
             return self.emitLoadTyped(opt.val, 8, self.tctx.types.items(.a)[opt.ty]);
         },
         .zip => |rhs| {
-            const opt = try self.consumeIterator(rhs, .next, typeck.TY_ERROR);
+            var side = rhs;
+            if (rhs.zip_reverse != spec.reverse) side.reverse = !side.reverse;
+            const opt = try self.consumeIterator(side, .next, typeck.TY_ERROR);
             const some = try self.b.createBlock();
             try self.b.branch(try self.b.load64(opt.val, 0), some, done);
             self.b.switchToBlock(some);
@@ -1050,9 +1189,7 @@ pub fn applyAdapters(self: *FnLowerer, spec: IterSpec, last: ?usize, input: Val,
             if (state.reverse == spec.reverse) {
                 try self.b.writeVar(state.counter, self.b.current_block, try self.b.add(i, try self.b.constU64(1)));
             } else {
-                const end = try self.b.readVar(spec.end, self.b.current_block);
-                const start = try self.b.readVar(spec.index, self.b.current_block);
-                i = try self.b.add(i, try self.b.sub(end, start));
+                i = try self.b.add(i, try remainingAt(self, spec, stage.previous));
             }
             return self.tuplePair(.{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = i }, item);
         },
@@ -1117,17 +1254,21 @@ pub fn chainNext(self: *FnLowerer, spec: IterSpec, rhs: ValueId) anyerror!Val {
     const right = try self.b.createBlock();
     const join = try self.b.createBlock();
     const selected = self.allocVarId();
-    try self.b.branch(try self.b.readVar(spec.index, self.b.current_block), right, left);
+    const fused = if (spec.reverse) spec.end else spec.index;
+    try self.b.branch(try self.b.readVar(fused, self.b.current_block), right, left);
     self.b.switchToBlock(left);
     try self.b.sealBlock(left);
-    const a = try self.consumeIterator(self.iterators.get(spec.source.val) orelse return error.UnsupportedConstruct, .next, typeck.TY_ERROR);
+    var first = self.iterators.get(if (spec.reverse) rhs else spec.source.val) orelse return error.UnsupportedConstruct;
+    if (spec.reverse) first.reverse = !first.reverse;
+    const a = try self.consumeIterator(first, .next, typeck.TY_ERROR);
     try self.b.writeVar(selected, self.b.current_block, a.val);
     try self.b.branch(try self.b.load64(a.val, 0), join, right);
 
     self.b.switchToBlock(right);
     try self.b.sealBlock(right);
-    try self.b.writeVar(spec.index, right, try self.b.constU64(1));
-    var other = self.iterators.get(rhs) orelse return error.UnsupportedConstruct;
+    try self.b.writeVar(fused, right, try self.b.constU64(1));
+    var other = self.iterators.get(if (spec.reverse) spec.source.val else rhs) orelse return error.UnsupportedConstruct;
+    if (spec.reverse) other.reverse = !other.reverse;
     other.item_hint = self.tctx.types.items(.a)[a.ty];
     const b = try self.consumeIterator(other, .next, typeck.TY_ERROR);
     if (a.ty != b.ty) return error.UnsupportedConstruct;
@@ -1155,7 +1296,7 @@ pub fn generatorHint(self: *FnLowerer, spec: IterSpec, consumer: Consumer, hint:
     while (cursor) |id| {
         const stage = self.adapters.items[id];
         switch (stage.op) {
-            .take, .skip, .filter, .take_while, .skip_while => cursor = stage.previous,
+            .step, .take, .skip, .filter, .take_while, .skip_while => cursor = stage.previous,
             else => return typeck.TY_ERROR,
         }
     }
@@ -1424,13 +1565,17 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                 const end = try self.b.readVar(spec.end, header);
                 const rem = try self.b.sub(end, i);
                 const full = try self.b.cmp(.cmp_ule, chunk.width, rem);
-                const chunk_n = try self.b.select(.u64, full, chunk.width, rem);
+                const chunk_n = if (chunk.exact) chunk.width else if (spec.reverse) blk: {
+                    const tail = try self.b.urem(rem, chunk.width);
+                    break :blk try self.b.select(.u64, try self.b.cmp(.cmp_ne, tail, try self.b.constU64(0)), tail, chunk.width);
+                } else try self.b.select(.u64, full, chunk.width, rem);
                 const has = if (chunk.exact) full else try self.b.cmp(.cmp_ult, i, end);
                 try self.b.branch(has, body, done);
                 self.b.switchToBlock(body);
                 try self.b.sealBlock(body);
-                try self.b.writeVar(spec.index, body, try self.b.add(i, chunk_n));
-                item = .{ .kind = .slice, .ty = slice_ty, .val = try self.b.gep(sequence.val, i, elem_stride), .len = chunk_n };
+                const pos = if (spec.reverse) try self.b.sub(end, chunk_n) else i;
+                try self.b.writeVar(if (spec.reverse) spec.end else spec.index, body, if (spec.reverse) pos else try self.b.add(i, chunk_n));
+                item = .{ .kind = .slice, .ty = slice_ty, .val = try self.b.gep(sequence.val, pos, elem_stride), .len = chunk_n };
             },
             .windows => |win_n| {
                 const i = try self.b.readVar(spec.index, header);
@@ -1647,8 +1792,13 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
             if (tag == .vec_ty or tag == .set_ty) {
                 const elem = self.tctx.types.items(.a)[dest.ty];
                 if (elem != typeck.TY_ERROR and elem != item.ty) {
-                    if (self.tctx.derefType(item.ty) != elem) return error.UnsupportedConstruct;
-                    value = try self.emitLoadTyped(item.val, 0, elem);
+                    value = if (self.tctx.derefType(item.ty) == elem)
+                        try self.emitLoadTyped(item.val, 0, elem)
+                    else if (self.tctx.isInt(item.ty) and self.tctx.isInt(elem))
+                        try self.castValue(item, elem)
+                    else
+                        try self.coercePair(item, elem);
+                    if (value.ty != elem) return error.UnsupportedConstruct;
                 }
             } else if (tag == .string_ty and self.tctx.derefType(item.ty) == typeck.TY_CHAR) {
                 value = try self.loadThroughRefs(item);

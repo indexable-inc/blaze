@@ -160,6 +160,13 @@ pub fn selectMethod(self: *FnLowerer, ty: TypeId, head: ItemId, trait: ?SymId, c
             const nominal = receiverItem(self.tctx, target);
             if (actual != typeck.TY_ERROR and self.tctx.item_to_type.get(nominal) != actual) continue;
         }
+        if (self.tctx.nominalSubst(actual)) |subst| {
+            if (subst.const_len != 0) {
+                if (self.tctx.fn_sigs.get(method)) |sig| {
+                    if (sig.owner_type_id == actual) return method;
+                }
+            }
+        }
         if (fallback == null) fallback = method;
     }
     return fallback;
@@ -2686,6 +2693,8 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     const unwrap_unchecked = args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_unchecked");
     const cloning = args.len == 0 and std.mem.eql(u8, meth_name, "clone");
     var recv = initial;
+    if (args.len == 1 and std.mem.eql(u8, meth_name, "read_exact"))
+        return readExact(self, recv_node, recv, recv_lv, args[0]);
     const manual_ty = self.tctx.derefAll(recv.ty);
     if (self.tctx.isManuallyDrop(manual_ty) and !cloning) {
         const ptr = (try self.loadThroughRefs(recv)).val;
@@ -3451,6 +3460,11 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     if (args.len == 0 and io_ty < self.tctx.types.len and self.tctx.types.items(.tag)[io_ty] == .range_ty) {
         const kind = self.tctx.rangeKind(io_ty);
         const elem = self.tctx.types.items(.a)[io_ty];
+        const first_endpoint = std.mem.eql(u8, meth_name, "start");
+        if ((first_endpoint and kind.hasStart()) or (std.mem.eql(u8, meth_name, "end") and kind.hasEnd())) {
+            const ptr = (try self.loadThroughRefs(recv)).val;
+            return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, elem, false), .val = if (first_endpoint) ptr else try self.b.gep(ptr, try self.b.constU64(self.tctx.rangeStride(io_ty)), 1) };
+        }
         if ((kind == .exclusive or kind == .from) and (self.tctx.isInt(elem) or elem == typeck.TY_CHAR)) {
             const ptr = (try self.loadThroughRefs(recv)).val;
             const one = try self.b.constU64(1);
@@ -3594,8 +3608,18 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                 // Generic equality peels thin borrows and preserves fat string views.
                 return self.sequenceContains(seq, elem, arg);
             }
+            const flatten_mut = std.mem.eql(u8, meth_name, "as_flattened_mut");
+            if (!is_text and args.len == 0 and (flatten_mut or std.mem.eql(u8, meth_name, "as_flattened"))) {
+                const rows = try self.coerceToByteSlice(try self.loadThroughRefs(recv));
+                const row = self.tctx.sliceElemType(rows.ty) orelse return error.UnsupportedConstruct;
+                if (self.tctx.types.items(.tag)[row] != .array) return error.UnsupportedConstruct;
+                const flat = try self.tctx.internSlice(self.gpa, self.tctx.types.items(.a)[row]);
+                return .{ .kind = .slice, .ty = try self.tctx.internRef(self.gpa, flat, flatten_mut), .val = rows.val, .len = try self.b.mul(rows.len, try self.b.constU64(self.tctx.types.items(.b)[row])) };
+            }
+            const backward = is_text and std.mem.eql(u8, meth_name, "rsplit_once");
+            const split_once = backward or (is_text and std.mem.eql(u8, meth_name, "split_once"));
             const find_index = is_text and std.mem.eql(u8, meth_name, "find");
-            const search = find_index or (is_text and std.mem.eql(u8, meth_name, "contains"));
+            const search = split_once or find_index or (is_text and std.mem.eql(u8, meth_name, "contains"));
             const strip_suffix = std.mem.eql(u8, meth_name, "strip_suffix");
             const strip = strip_suffix or std.mem.eql(u8, meth_name, "strip_prefix");
             const suffix = strip_suffix or std.mem.eql(u8, meth_name, "ends_with");
@@ -3625,7 +3649,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                 const done = try self.b.createBlock();
                 const index = self.allocVarId();
                 const matched = self.allocVarId();
-                try self.b.writeVar(index, self.b.current_block, if (suffix) last else zero);
+                try self.b.writeVar(index, self.b.current_block, if (suffix or backward) last else zero);
                 try self.b.writeVar(matched, self.b.current_block, zero);
                 try self.b.branch(try self.b.cmp(.cmp_ule, needle.len, sl.len), compare, done);
 
@@ -3640,8 +3664,8 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                     try self.b.branch(same, done, advance);
                     self.b.switchToBlock(advance);
                     try self.b.sealBlock(advance);
-                    try self.b.writeVar(index, advance, try self.b.add(i, try self.b.constU64(1)));
-                    try self.b.branch(try self.b.cmp(.cmp_ult, i, last), compare, done);
+                    try self.b.writeVar(index, advance, if (backward) try self.b.sub(i, try self.b.constU64(1)) else try self.b.add(i, try self.b.constU64(1)));
+                    try self.b.branch(if (backward) try self.b.cmp(.cmp_ult, zero, i) else try self.b.cmp(.cmp_ult, i, last), compare, done);
                 } else {
                     try self.b.jump(done);
                 }
@@ -3659,6 +3683,14 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                     }, typeck.TY_ERROR);
                     try self.b.store64(rest.val, found, 0);
                     return rest;
+                }
+                if (split_once) {
+                    const at = try self.b.select(.u64, found, try self.b.readVar(index, done), zero);
+                    const after = try self.b.add(at, try self.b.select(.u64, found, needle.len, zero));
+                    const pair = try self.tuplePair(.{ .kind = .slice, .ty = view_ty, .val = sl.val, .len = at }, .{ .kind = .slice, .ty = view_ty, .val = try self.b.gep(sl.val, after, 1), .len = try self.b.sub(sl.len, after) });
+                    const opt = try self.emitOptionSome(pair, typeck.TY_ERROR);
+                    try self.b.store64(opt.val, found, 0);
+                    return opt;
                 }
                 if (!find_index) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = found };
                 const slot = try self.emitEntryAlloca(16, 8);
@@ -4629,6 +4661,14 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         }
     }
 
+    if (!string and self.tctx.sliceElemType(recv.ty) != null) {
+        if (self.ws.interner.lookup("slice")) |owner| {
+            const method = try self.ws.interner.intern(self.gpa, meth_name);
+            if (self.res.lookupMethodOrTraitDefault(owner, method)) |item|
+                return self.emitGenericItemCall(item, deref_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+        }
+    }
+
     // 7. User-defined inherent method, trait impl method, inherited trait default method,
     //    OR blanket `impl<'a, M: Trait> Trait for &'a M` dispatch.
     if (self.tctx.structNameSym(deref_ty)) |owner_sym| {
@@ -4708,6 +4748,30 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
 
     if (args.len == 1 and std.mem.eql(u8, meth_name, "cmp"))
         return self.compareValues(recv, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), false);
+    if (args.len == 1 and meth_name.len == 2 and (meth_name[0] == 'l' or meth_name[0] == 'g') and (meth_name[1] == 't' or meth_name[1] == 'e')) {
+        // A user-defined order can differ from the order of the fields.
+        if (self.tctx.structNameSym(deref_ty)) |owner| {
+            inline for (.{ "PartialOrd", "Ord" }, .{ "partial_cmp", "cmp" }) |trait_name, method_name| {
+                if (self.ws.interner.lookup(trait_name)) |trait| {
+                    if (self.ws.interner.lookup(method_name)) |method| {
+                        if (self.lookupTraitMethod(deref_ty, owner, trait, method)) |item| {
+                            const partial = comptime std.mem.eql(u8, method_name, "partial_cmp");
+                            const target = if (partial) try self.tctx.internOption(self.gpa, typeck.TY_ORDERING) else typeck.TY_ORDERING;
+                            const order = try self.emitGenericItemCall(item, deref_ty, recv, args, null, target);
+                            const code = if (partial) (try self.emitLoadTyped(order.val, 8, typeck.TY_ORDERING)).val else order.val;
+                            const zero = try self.b.constU64(0);
+                            const op: Op = if (meth_name[1] == 'e') .cmp_le else .cmp_lt;
+                            const yes = if (meth_name[0] == 'l') try self.b.cmp(op, code, zero) else try self.b.cmp(op, zero, code);
+                            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (partial) try self.b.bitAnd(yes, try self.b.load64(order.val, 0)) else yes };
+                        }
+                    }
+                }
+            }
+        }
+        const rhs = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+        const order = if (meth_name[0] == 'l') try self.compareKeys(recv, rhs) else try self.compareKeys(rhs, recv);
+        return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (meth_name[1] == 'e') try self.b.bitOr(order.less, order.equal) else order.less };
+    }
     if (args.len == 1 and std.mem.eql(u8, meth_name, "partial_cmp"))
         return self.compareValues(recv, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), true);
 
@@ -5067,4 +5131,59 @@ pub fn lowerResultMap(self: *FnLowerer, ptr: ValueId, ty: TypeId, arg: NodeIndex
     self.b.switchToBlock(merge_blk);
     try self.b.sealBlock(merge_blk);
     return .{ .kind = .agg_ptr, .ty = out_res_ty, .val = out_slot };
+}
+
+fn readExact(self: *FnLowerer, node: NodeIndex, reader: Val, place: ?LvalueAddr, arg: NodeIndex) anyerror!Val {
+    const b = &self.b;
+    const indirect = reader.kind == .scalar and !self.tctx.isFatDyn(reader.ty) and self.tctx.derefType(reader.ty) != reader.ty;
+    const ty = if (indirect) self.tctx.derefType(reader.ty) else reader.ty;
+    const source = if (indirect) reader.val else if (place) |lv| lv.ptr else (try self.referenceValue(reader, true)).val;
+    var dest = try self.readDestination(arg, false);
+    const result = try self.ioOk(.{ .kind = .void_val, .ty = typeck.TY_VOID });
+    const offset = self.allocVarId();
+    const zero = try b.constU64(0);
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const fail = try b.createBlock();
+    const report = try b.createBlock();
+    const done = try b.createBlock();
+    try b.writeVar(offset, b.current_block, zero);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const pos = try b.readVar(offset, head);
+    try b.branch(try b.cmp(.cmp_ult, pos, dest.len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    dest.val = try b.gep(dest.val, pos, 1);
+    dest.len = try b.sub(dest.len, pos);
+    const step = try self.readFromPlace(source, ty, dest);
+    const n = try b.load64(step.val, 8);
+    const failed = try b.load64(step.val, 0);
+    try b.writeVar(offset, b.current_block, try b.select(.u64, failed, pos, try b.add(pos, n)));
+    try b.branch(try b.bitOr(failed, try b.cmp(.cmp_eq, n, zero)), fail, head);
+    b.switchToBlock(fail);
+    try b.sealBlock(fail);
+    const code = try b.select(.u64, failed, n, try b.constU64(FnLowerer.invalid_data_code - 1));
+    try b.branch(try b.cmp(.cmp_eq, code, try b.constU64(FnLowerer.interrupted_code)), head, report);
+    try b.sealBlock(head);
+    b.switchToBlock(report);
+    try b.sealBlock(report);
+    try b.store64(result.val, try b.constU64(1), 0);
+    try b.store64(result.val, code, 8);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    if (reader.kind == .slice and place == null) {
+        if (self.lookupLocal(try self.localPathSym(node))) |local| {
+            if (local.kind == .slice_var) {
+                try b.writeVar(local.slot_a, done, try b.load64(source, 0));
+                try b.writeVar(local.slot_b, done, try b.load64(source, 8));
+            }
+        }
+    }
+    return result;
+}
+
+test {
+    _ = @import("swarm2_tests.zig");
 }
