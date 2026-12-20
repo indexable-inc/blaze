@@ -13,10 +13,10 @@ Blaze-edition extensions (`edition = "blaze-2026.11"`). Never use `sccache`, `ca
 including runtime shell-outs (`no-rustc`). Reject unbuilt stubs loudly by default everywhere
 (`no-fallback`). Never emit silent trap stubs or require `--deny-stubs`.
 
-**Native Zig compiler (`compiler/`).** The legacy C99 Stage-0 bootstrap (`tools/mblaze/`) has been
-removed in favor of the Zig `0.17.1` `blaze` compiler in `compiler/` (zero C, zero LLVM, zero
-external linker; build with `zig build -Doptimize=ReleaseFast` and verify with `zig build test`).
-Store verified `blaze` builds in `~/.blaze/store` tagged by `(version, git-commit, tree-digest)`.
+**Native Zig compiler (`compiler/`).** The Zig `0.17.1` `blaze` compiler in `compiler/` has zero C,
+zero LLVM, and zero external linker. Run fast incremental Debug `zig build` (`~2 s`) + `zig build test`
+during the inner edit/test loop; reserve `-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark,
+test pass, and install. Store verified `blaze` builds in `~/.blaze/store` tagged by `(version, git-commit, tree-digest)`.
 
 **Git-style CLI.** Split the 253-crate `blaze-cli` monolith into a tiny `blaze` mux, a core compiler
 binary (~65–75 crates, only `build`, `check`, `run`, `test`) and independent subcommand binaries.
@@ -294,68 +294,49 @@ case in one run (key every crate of std, check every item), then fix what it lis
 
 ## sharpen-your-tools (rule 88)
 
-For a native Zig compiler (`compiler/`) regression, run `zig build test` (Debug + ReleaseFast)
-inside `compiler/` for sub-second unit, backend, and Apple Silicon Mach-O/SFI E2E feedback before
-entering slower workspace builds.
+**10× fast iteration loop (`compiler/` & real-crate climbs):**
+1. **Multi-error collection first (`--collect-errors`), never 1-error-per-rebuild serial loops:**
+   When climbing a compiler, typechecker, or corpus against real upstream crates, collect and group
+   ALL top blockers in ONE pass (`--collect-errors` / frontier scan) and fix 10–20 blocker classes
+   per rebuild (empirically 8–10× faster than 1-at-a-time serial rebuilds).
+2. **Fast incremental Debug inner loop, `ReleaseFast` only at the end:** When iterating on Zig
+   `compiler/`, run fast incremental Debug `zig build` (`~2 s`) and `zig build test` inside
+   `compiler/` for sub-second unit/backend/Mach-O/SFI feedback; reserve `-Doptimize=ReleaseFast`
+   (`~15 s`) strictly for the final benchmark, test pass, and install.
 
 **Mandatory `.orc` Mathematical Execution Gate (`blaze run -q -p scripts --bin swarm` +
 `tools/orc/{priors,kpis,machines}.tab`):** Minimize long-horizon expected completion time across
-compiler dev, CI/releases, debugging, and agent orchestration — NEVER fake timeouts or duration
-estimates in prose (`timeout 300s`, `"~10m"`). Before ANY `> 2 min` build, test, bench, CI, deploy,
-or skip/deferral, run `blaze run -q -p scripts --bin swarm` (`validate <plan.orc>`, `start
-<plan.orc> --bg --no-ui`, `updates <run_id>`, `status <run_id>`, `abort <run_id>`, `calibrate`, `kpi
-record`/`report`, `ab`) backed by `tools/orc/{priors,kpis,machines}.tab` (layered under
-`~/.blaze/orc/{history,kpis}.tab`) and cite the `.orc` receipt. (1) **Bellman Fix Amortization
-(`J(a) = E[T_now] + γ·N_siblings·E[T_recur]`):** Model non-trivial fixes in `.orc` (`fix "..."` with
-`five_whys`, `sibling_sites: measured(N, from: "blaze query ...")`, `t_recur`, `gamma: 0.9`) so
-long-horizon math biases structurally toward root-cause/type/PL/lint fixes over point patches. (2)
-**Outer-loop gate, `forbid(bin, mode)` (`P = 0`), Bayesian `at <t>` checkpoints & fast-loop-first:**
-Gate every `> 2 min` command on empirical `from_history("<job_key>")` priors and `E[T] = T /
-P(pass)` — never launch a long command with low or zero `P(pass)` when a cheaper falsifier or fix
-lowers `E[T_done]`. **Memoize `forbid(bin, mode)` traps (`P = 0`):** once a `(bin, mode)`
-combination is known broken/dead, record it in `.orc` history immediately so no lane burns minutes
-on `E[T] = ∞`. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast
-inner loop (lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather
-than routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild,
-or remote CI). **Attach explicit Bayesian `at <t>` survival checkpoints:** every `> 2 min` run
-declares concrete `probe every ...` + `stop_when:` + `at <t>` checkpoints to verify live
-spans/progress or abort and pivot early. (3) **Geometric Bug Posterior (`E[bugs_left] >= 2`) & `<
-30s` Inner Oracles (`canary_ladder`, `smith`, `perfladder`):** After fixing any bug in a `> 5m`
-outer loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
-E[bugs_left] >= 2`, re-entering the slow outer loop directly costs `(K + 1) * T_out`, whereas
-running/expanding `< 30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`,
-`perfladder`, or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out << (K+1)*T_out`. Always
-run 5-Whys to find the failure class and run/expand the `< 30s` inner oracles covering the remaining
-surface BEFORE re-entering the slow outer loop. (4) **Parallel / Capped-Core Side-Check Rule, `🚨`
->50% Speedup Alerts & Empirical Calibration:** Run any capped-core falsifier or disjoint task `a`
-(isolated temp worktree, seam audit, or next-wave staging) in parallel with a slow build whenever
-`E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) * C_contention`); NEVER skip on a
-binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY with an `.orc` witness of a concrete
-`(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]` (`agents-are-a-cost`,
-`every-command-has-a-timeout`, `pipeline-dont-barrier`). Flag any **>50% speedup** opportunity
-(e.g., Amdahl moldable core/machine reallocation via `tools/orc/machines.tab`) with **`🚨`**. Log
-every real run to `tools/orc/kpis.tab` (`scripts --bin swarm -- kpi record`) and calibrate forecasts
-with `scripts --bin swarm -- calibrate` (Brier score & bias factor). (5) **No-reset recovery:**
-recover from failures in place — fix the failing seam, drop only the failing branch from a batch, or
-repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than throwing away
-valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **Fail-Fast by Cost
-Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
-compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
-loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
-invariants -> ms syntax/signatures/wire framing -> sub-second deterministic checks (`zig build test`,
-`blaze test`, formal/soundness checkers) -> s targeted unit/DST/check -> min full
-build/release/real-project run**) so cheap invariants fail at millisecond 0 instead of burning
-minutes on pre-test LLM diff reviews. **Never hide a cheap check behind an expensive stage** and
-never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
-a smaller loop (`#![no_std]` fixture, single-crate test, filtered unit/DST/E2E check) proves the
-exact seam in ms/s; escalate only *after* cheaper falsifiers and the tight loop are green. If
-verifying a single change takes minutes, STOP immediately and build a faster loop first — **even
-when doing so requires a substantial rearchitecture up front**. Reach for `blaze repl`/`blaze eval
---session`, `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze
-inspect`, `blaze codemod`, and `blaze prof` before grepping or paging large files; emit local
-Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box,
-write clean textual IR dumpers (`mfmt`), and wire single-function diff/regression harnesses before
-grinding.
+compiler dev, CI/releases, debugging, and orchestration — NEVER invent prose timeouts or duration
+estimates. Before ANY `> 2 min` build, test, bench, CI, deploy, or skip/deferral, run `blaze run -q
+-p scripts --bin swarm` (`validate`, `start --bg --no-ui`, `updates`, `status`, `abort`,
+`calibrate`, `kpi record`/`report`, `ab`) over `tools/orc/{priors,kpis,machines}.tab` (layered under
+`~/.blaze/orc/{history,kpis}.tab`) and cite the `.orc` receipt:
+1. **Bellman Fix Amortization (`J(a) = E[T_now] + γ·N_siblings·E[T_recur]`):** Model non-trivial
+   fixes (`five_whys`, `sibling_sites: measured(N, from: "blaze query ...")`, `t_recur`, `gamma: 0.9`)
+   so math favors root-cause/type/PL/lint fixes over point patches.
+2. **Outer-loop gate, `forbid(bin, mode)` (`P = 0`), Bayesian `at <t>` checkpoints & fast-loop-first:**
+   Gate `> 2 min` commands on `from_history("<job_key>")` and `E[T] = T / P(pass)`. Memoize dead
+   `(bin, mode)` traps immediately (`P = 0`). Fix broken fast inner loops directly instead of
+   routing around them via 10× slower outer loops. Attach `probe every ...` + `stop_when:` + `at <t>`
+   survival checkpoints to verify progress or pivot early.
+3. **Geometric Bug Posterior (`E[bugs_left] >= 2`) & `< 30s` Inner Oracles:** After any `> 5m`
+   outer-loop failure, assume `E[bugs_left] >= 2` (never "last bug"). Collect blockers in one pass
+   (`--collect-errors`) and run/expand `< 30s` inner oracles (`blaze test -p blaze-ladder --test
+   canary_ladder`, `smith`, `perfladder`, or targeted unit/DST repros) before re-entering the slow loop.
+4. **Parallel Side-Checks, `🚨` >50% Speedup Alerts & Calibration:** Run capped-core falsifiers or
+   disjoint tasks `a` in parallel whenever `E[T_done | a] < E[T_done | wait]` (`p * T_saved > (1 - p)
+   * C_contention`); skip/defer ONLY with an `.orc` conflict or contention witness. Flag **>50%
+   speedup** opportunities (`tools/orc/machines.tab`) with **`🚨`**. Record runs with `scripts --bin
+   swarm -- kpi record` (`tools/orc/kpis.tab`) and calibrate with `scripts --bin swarm -- calibrate`.
+5. **No-reset recovery & fail-fast by cost order (`µs/ms -> ms -> s -> min`):** Recover in place
+   (fix the failing seam, drop only the failing branch, repair local binary via `blaze-builds-blaze`).
+   Order checks by ascending cost (**µs/ms graph/hash/schema/pin/flag -> ms syntax/sigs ->
+   sub-second deterministic checks (`zig build test`, `blaze test`, formal checkers) -> s targeted
+   unit/DST -> min full build/release/real-project**). Never hide a cheap check behind an expensive
+   stage or pay for a slow loop when a smaller loop proves the seam. If verifying one change takes
+   minutes, stop and build a faster loop first. Use `blaze repl`/`eval --session`, `blaze query`,
+   `blaze inspect`, `blaze codemod`, `blaze prof`, local Mach-O/ELF `N_SECT` symbols, `mfmt`, and
+   single-function diff harnesses before grinding.
 
 ## alarm-on-any-compile-failure (rule 90)
 
@@ -417,7 +398,7 @@ test passes end-to-end through the real new path and any replaced legacy path is
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. **Code-only Codex fast mode:** use `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for heavy exploration, bug diagnosis, or big mechanical edits in an isolated git worktree (escalate to `medium`/`high` only if stuck on a hard bug). Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
+2. **Batched Codex fast mode (`-c service_tier=fast` mandatory):** delegate big batched edits, exploration, and diagnosis to `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` with `--yolo` subagents enabled in an isolated git worktree (NEVER run Codex without `-c service_tier=fast`; escalate to `medium`/`high` only if stuck). Keep orchestrator runs small (`< 50` steps, `1–4` big batched Codex calls per task) instead of hundreds of manual micro-edits. Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
 3. **Sub-second deterministic checks first:** run sub-second deterministic checks/tests/oracles (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews.
 4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run `blaze check`/`blaze test` and Rule-68 smoke, open/merge PRs, and clean up worktrees.
 
