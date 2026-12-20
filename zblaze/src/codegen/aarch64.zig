@@ -26,6 +26,12 @@ const NONE = ssa.NONE;
 pub const CodegenMode = enum {
     native,
     sfi_aarch64_v1,
+    /// `indexable-inc/standard-compute` `sc-sfi-verify` (`GuardPage4GiB`) wire-compatible ARM64 SFI.
+    sc_sfi_guard4g,
+
+    pub inline fn isSfi(self: CodegenMode) bool {
+        return self == .sfi_aarch64_v1 or self == .sc_sfi_guard4g;
+    }
 };
 
 pub const CodegenError = error{
@@ -572,7 +578,21 @@ fn compileFunction(
     const locs = try scratch.alloc(Loc, n_insts);
     @memset(locs, .{});
 
-    const callee_pool: []const u5 = if (mode == .sfi_aarch64_v1) &CALLEE_REGS_SFI else &CALLEE_REGS_NATIVE;
+    // In `sc_sfi_guard4g`, restrict register allocation to caller-saved regs (`x9..x15`) + stack spills
+    // so fuel-exhaustion direct exits (`[ldr x30, [sp, #0];] add sp, sp, #frame; ret`) never leave any
+    // callee-saved register unrestored for the host caller.
+    const callee_pool: []const u5 = switch (mode) {
+        .native => &CALLEE_REGS_NATIVE,
+        .sfi_aarch64_v1 => &CALLEE_REGS_SFI,
+        .sc_sfi_guard4g => &.{},
+    };
+    var has_calls = false;
+    for (0..n_insts) |i| {
+        if (ops[i] == .call) {
+            has_calls = true;
+            break;
+        }
+    }
 
     // Reserve local stack_alloc regions first (offsets finalized after callee-saved count is known).
     var stack_obj_rel: std.ArrayListUnmanaged(struct { vreg: ValueId, rel_off: u32 }) = .empty;
@@ -594,9 +614,40 @@ fn compileFunction(
     var used_callee_mask: u32 = 0;
     var spill_count: u32 = 0;
 
+    // Allocate all `.param` instructions FIRST (they are all live simultaneously at function entry `pos = 0`!).
     for (0..n_insts) |i_usize| {
         const i: u32 = @intCast(i_usize);
-        if (iv_start[i] == NONE) continue;
+        if (ops[i] != .param or iv_start[i] == NONE) continue;
+        var chosen: ?u5 = null;
+        if (crosses_call[i] == 0) {
+            for (CALLER_REGS) |r| {
+                if (reg_free_at[r] == 0) {
+                    chosen = r;
+                    break;
+                }
+            }
+        }
+        if (chosen == null) {
+            for (callee_pool) |r| {
+                if (reg_free_at[r] == 0) {
+                    chosen = r;
+                    used_callee_mask |= (@as(u32, 1) << r);
+                    break;
+                }
+            }
+        }
+        if (chosen) |r| {
+            reg_free_at[r] = iv_end[i] + 1;
+            locs[i] = .{ .tag = .reg, .val = r };
+        } else {
+            locs[i] = .{ .tag = .spill, .val = spill_count * 8 };
+            spill_count += 1;
+        }
+    }
+
+    for (0..n_insts) |i_usize| {
+        const i: u32 = @intCast(i_usize);
+        if (ops[i] == .param or iv_start[i] == NONE) continue;
 
         var chosen: ?u5 = null;
         if (crosses_call[i] == 0) {
@@ -642,10 +693,19 @@ fn compileFunction(
     // [locals_base .. locals_base + local_bytes): stack_alloc objects
     // [spills_base .. spills_base + spill_count * 8): spill slots
     const saved_pairs = (saved_callee_len + 1) / 2;
-    const callee_save_bytes: u32 = @intCast(saved_pairs * 16);
-    const locals_base: u32 = 16 + callee_save_bytes;
+    const callee_save_bytes: u32 = if (mode == .sc_sfi_guard4g)
+        @intCast(saved_callee_len * 8)
+    else
+        @intCast(saved_pairs * 16);
+    const lr_save_bytes: u32 = if (mode == .sc_sfi_guard4g) (if (has_calls) 8 else 0) else 16;
+    const locals_base: u32 = lr_save_bytes + callee_save_bytes;
     const spills_base: u32 = alignUp(locals_base + local_bytes, 8);
-    const frame_size: u32 = alignUp(spills_base + spill_count * 8, 16);
+    const raw_frame_size: u32 = alignUp(spills_base + spill_count * 8, 16);
+    // In `sc_sfi_guard4g`, `sub sp, sp, #frame` must be a single instruction (`<= 4080`, or 4096-multiple).
+    const frame_size: u32 = if (mode == .sc_sfi_guard4g and raw_frame_size > 4080)
+        alignUp(raw_frame_size, 4096)
+    else
+        raw_frame_size;
     if (frame_size > 65536) return error.FrameTooLarge;
 
     // Finalize concrete SP-relative offsets for stack objects & spills.
@@ -661,20 +721,34 @@ fn compileFunction(
     // ------------------------------------------------------------------------
     // Step 3: Emit Prologue
     // ------------------------------------------------------------------------
-    if (mode == .sfi_aarch64_v1) {
-        try code.append(allocator, enc.BTI_C);
-    }
+    if (mode == .sc_sfi_guard4g) {
+        if (frame_size > 0) {
+            try emitSubSp(allocator, code, frame_size);
+        }
+        if (has_calls) {
+            // `SAVE = str x30, [sp, #0]` (0xf900_03fe) must sit at pc == 1 for `sc-sfi-verify`.
+            try code.append(allocator, enc.str64Imm(LR, SP, 0));
+        }
+        for (0..saved_callee_len) |ci| {
+            const off_words: u12 = @intCast((lr_save_bytes + ci * 8) / 8);
+            try code.append(allocator, enc.str64Imm(saved_callee[ci], SP, off_words));
+        }
+    } else {
+        if (mode == .sfi_aarch64_v1) {
+            try code.append(allocator, enc.BTI_C);
+        }
 
-    try emitSubSp(allocator, code, frame_size);
-    try code.append(allocator, enc.stp64(FP, LR, SP, 0));
-    try code.append(allocator, enc.addImm(FP, SP, 0, false));
+        try emitSubSp(allocator, code, frame_size);
+        try code.append(allocator, enc.stp64(FP, LR, SP, 0));
+        try code.append(allocator, enc.addImm(FP, SP, 0, false));
 
-    var p_idx: usize = 0;
-    while (p_idx < saved_callee_len) : (p_idx += 2) {
-        const r1 = saved_callee[p_idx];
-        const r2 = if (p_idx + 1 < saved_callee_len) saved_callee[p_idx + 1] else XZR;
-        const off_words: i7 = @intCast((16 + (p_idx / 2) * 16) / 8);
-        try code.append(allocator, enc.stp64(r1, r2, SP, off_words));
+        var p_idx: usize = 0;
+        while (p_idx < saved_callee_len) : (p_idx += 2) {
+            const r1 = saved_callee[p_idx];
+            const r2 = if (p_idx + 1 < saved_callee_len) saved_callee[p_idx + 1] else XZR;
+            const off_words: i7 = @intCast((16 + (p_idx / 2) * 16) / 8);
+            try code.append(allocator, enc.stp64(r1, r2, SP, off_words));
+        }
     }
 
     // Move incoming AAPCS64 parameters (`x0..x7`) into their allocated locations immediately
@@ -773,7 +847,14 @@ fn compileFunction(
                         else => unreachable,
                     };
                     try code.append(allocator, enc.cmpReg(ra, rb));
-                    try code.append(allocator, enc.cset(rd, cond));
+                    if (mode == .sc_sfi_guard4g) {
+                        // `sc-sfi-verify` whitelists `movz` + `b.cond` (does not whitelist `cset`).
+                        try code.append(allocator, enc.movz(rd, 1, 0));
+                        try code.append(allocator, enc.bCond(cond, 2));
+                        try code.append(allocator, enc.movz(rd, 0, 0));
+                    } else {
+                        try code.append(allocator, enc.cset(rd, cond));
+                    }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .select => {
@@ -783,8 +864,15 @@ fn compileFunction(
                     const rf = try emitLoadFromLoc(allocator, code, locs[auxs[i]], SCR1);
                     const rc = try emitLoadFromLoc(allocator, code, locs[lhss[i]], SCR2);
                     const rd = dstRegOr(dst, SCR0);
-                    try code.append(allocator, enc.cmpImm(rc, 0));
-                    try code.append(allocator, enc.csel(rd, rt, rf, .ne));
+                    if (mode == .sc_sfi_guard4g) {
+                        try code.append(allocator, enc.cbnz(rc, 3));
+                        try code.append(allocator, enc.movReg(rd, rf));
+                        try code.append(allocator, enc.b(2));
+                        try code.append(allocator, enc.movReg(rd, rt));
+                    } else {
+                        try code.append(allocator, enc.cmpImm(rc, 0));
+                        try code.append(allocator, enc.csel(rd, rt, rf, .ne));
+                    }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .gep => {
@@ -807,7 +895,7 @@ fn compileFunction(
                 },
                 .load8, .load32, .load64 => {
                     const ptr_loc = locs[lhss[i]];
-                    if (mode == .sfi_aarch64_v1 and ptr_loc.tag != .stack_obj) {
+                    if (mode.isSfi() and ptr_loc.tag != .stack_obj) {
                         return error.UnconfinedMemForbiddenInSfi;
                     }
                     const off = rhss[i];
@@ -819,7 +907,7 @@ fn compileFunction(
                 },
                 .store8, .store32, .store64 => {
                     const ptr_loc = locs[lhss[i]];
-                    if (mode == .sfi_aarch64_v1 and ptr_loc.tag != .stack_obj) {
+                    if (mode.isSfi() and ptr_loc.tag != .stack_obj) {
                         return error.UnconfinedMemForbiddenInSfi;
                     }
                     const val_reg = try emitLoadFromLoc(allocator, code, locs[rhss[i]], SCR0);
@@ -850,7 +938,7 @@ fn compileFunction(
                 .call => {
                     const args = func.callArgsOf(i);
                     if (args.len > 8) return error.TooManyCallArgs;
-                    if (mode == .sfi_aarch64_v1) {
+                    if (mode.isSfi()) {
                         // Charge x27 fuel proportional to stack frame size (1 unit per 16 bytes)
                         // so recursive calls cannot exhaust the stack before fuel runs out.
                         const call_fuel: u12 = @intCast(@max(@as(u32, 1), @min(@as(u32, 4095), frame_size >> 4)));
@@ -878,7 +966,7 @@ fn compileFunction(
                     }
                 },
                 .syscall => {
-                    if (mode == .sfi_aarch64_v1) return error.SyscallForbiddenInSfi;
+                    if (mode.isSfi()) return error.SyscallForbiddenInSfi;
                     const args = func.callArgsOf(i);
                     if (args.len > 6) return error.TooManyCallArgs;
                     phi_moves.clearRetainingCapacity();
@@ -896,7 +984,7 @@ fn compileFunction(
                     }
                 },
                 .memchr => {
-                    if (mode == .sfi_aarch64_v1) return error.UnconfinedMemForbiddenInSfi;
+                    if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                     // Fast inline byte-scan loop:
                     //   x0 = ptr, x1 = needle (low 8 bits), x2 = len
                     //   x3 = idx = 0
@@ -944,14 +1032,16 @@ fn compileFunction(
                 },
                 .jump => {
                     const target = auxs[i];
-                    if (mode == .sfi_aarch64_v1 and target <= b_idx) {
-                        try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
-                        const trap_patch: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP); // b.lt fuel_trap
-                        try fuel_trap_patches.append(scratch, trap_patch);
-                    }
                     try collectPhiMoves(scratch, func, b_idx, target, locs, &phi_moves);
                     try emitParallelMoves(allocator, code, phi_moves.items);
+                    if (mode.isSfi() and target <= b_idx) {
+                        // Place `subs x27, x27, #1; b.lt <exit>` immediately before backward `b`
+                        // so `sc-sfi-verify`'s adjacent back-edge guard pattern matches verbatim!
+                        try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
+                        const trap_patch: u32 = @intCast(code.items.len);
+                        try code.append(allocator, enc.NOP); // b.lt fuel_trap / fuel_exit
+                        try fuel_trap_patches.append(scratch, trap_patch);
+                    }
                     const patch_idx: u32 = @intCast(code.items.len);
                     try code.append(allocator, enc.NOP);
                     try branch_patches.append(scratch, .{ .word_idx = patch_idx, .target_block = target, .kind = .b });
@@ -961,13 +1051,6 @@ fn compileFunction(
                     const t_blk = rhss[i];
                     const f_blk = auxs[i];
 
-                    if (mode == .sfi_aarch64_v1 and (t_blk <= b_idx or f_blk <= b_idx)) {
-                        try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
-                        const trap_patch: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try fuel_trap_patches.append(scratch, trap_patch);
-                    }
-
                     // Check whether either edge needs phi moves (handles critical edges cleanly!).
                     var t_moves: std.ArrayListUnmanaged(Move) = .empty;
                     var f_moves: std.ArrayListUnmanaged(Move) = .empty;
@@ -975,9 +1058,21 @@ fn compileFunction(
                     try collectPhiMoves(scratch, func, b_idx, f_blk, locs, &f_moves);
 
                     if (t_moves.items.len == 0 and f_moves.items.len == 0) {
+                        if (mode.isSfi() and t_blk <= b_idx) {
+                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
+                            const trap_patch: u32 = @intCast(code.items.len);
+                            try code.append(allocator, enc.NOP);
+                            try fuel_trap_patches.append(scratch, trap_patch);
+                        }
                         const p1: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
                         try branch_patches.append(scratch, .{ .word_idx = p1, .target_block = t_blk, .kind = .cbnz, .rt = cond_reg });
+                        if (mode.isSfi() and f_blk <= b_idx) {
+                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
+                            const trap_patch: u32 = @intCast(code.items.len);
+                            try code.append(allocator, enc.NOP);
+                            try fuel_trap_patches.append(scratch, trap_patch);
+                        }
                         const p2: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
                         try branch_patches.append(scratch, .{ .word_idx = p2, .target_block = f_blk, .kind = .b });
@@ -986,6 +1081,12 @@ fn compileFunction(
                         const skip_true_idx: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
                         try emitParallelMoves(allocator, code, t_moves.items);
+                        if (mode.isSfi() and t_blk <= b_idx) {
+                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
+                            const trap_patch: u32 = @intCast(code.items.len);
+                            try code.append(allocator, enc.NOP);
+                            try fuel_trap_patches.append(scratch, trap_patch);
+                        }
                         const pt: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
                         try branch_patches.append(scratch, .{ .word_idx = pt, .target_block = t_blk, .kind = .b });
@@ -995,6 +1096,12 @@ fn compileFunction(
                         const skip_delta: i64 = @as(i64, false_edge_idx) - @as(i64, skip_true_idx);
                         code.items[skip_true_idx] = enc.cbz(cond_reg, @intCast(skip_delta));
                         try emitParallelMoves(allocator, code, f_moves.items);
+                        if (mode.isSfi() and f_blk <= b_idx) {
+                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
+                            const trap_patch: u32 = @intCast(code.items.len);
+                            try code.append(allocator, enc.NOP);
+                            try fuel_trap_patches.append(scratch, trap_patch);
+                        }
                         const pf: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
                         try branch_patches.append(scratch, .{ .word_idx = pf, .target_block = f_blk, .kind = .b });
@@ -1005,26 +1112,51 @@ fn compileFunction(
                         const rret = try emitLoadFromLoc(allocator, code, locs[lhss[i]], 0);
                         if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
                     }
-                    // Emit epilogue: restore callee-saved regs, restore FP/LR, deallocate frame, ret.
-                    var rp_idx: usize = 0;
-                    while (rp_idx < saved_callee_len) : (rp_idx += 2) {
-                        const r1 = saved_callee[rp_idx];
-                        const r2 = if (rp_idx + 1 < saved_callee_len) saved_callee[rp_idx + 1] else XZR;
-                        const off_words: i7 = @intCast((16 + (rp_idx / 2) * 16) / 8);
-                        try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
+                    if (mode == .sc_sfi_guard4g) {
+                        for (0..saved_callee_len) |ci| {
+                            const off_words: u12 = @intCast((lr_save_bytes + ci * 8) / 8);
+                            try code.append(allocator, enc.ldr64Imm(saved_callee[ci], SP, off_words));
+                        }
+                        if (has_calls) {
+                            try code.append(allocator, enc.ldr64Imm(LR, SP, 0));
+                        }
+                        if (frame_size > 0) {
+                            try emitAddSp(allocator, code, frame_size);
+                        }
+                        try code.append(allocator, enc.RET);
+                    } else {
+                        // Emit epilogue: restore callee-saved regs, restore FP/LR, deallocate frame, ret.
+                        var rp_idx: usize = 0;
+                        while (rp_idx < saved_callee_len) : (rp_idx += 2) {
+                            const r1 = saved_callee[rp_idx];
+                            const r2 = if (rp_idx + 1 < saved_callee_len) saved_callee[rp_idx + 1] else XZR;
+                            const off_words: i7 = @intCast((16 + (rp_idx / 2) * 16) / 8);
+                            try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
+                        }
+                        try code.append(allocator, enc.ldp64(FP, LR, SP, 0));
+                        try emitAddSp(allocator, code, frame_size);
+                        try code.append(allocator, enc.RET);
                     }
-                    try code.append(allocator, enc.ldp64(FP, LR, SP, 0));
-                    try emitAddSp(allocator, code, frame_size);
-                    try code.append(allocator, enc.RET);
                 },
             }
         }
     }
 
-    // Emit shared SFI fuel-exhaustion trap if any loop back-edge emitted a fuel check.
+    // Emit shared SFI fuel-exhaustion exit/trap if any loop back-edge emitted a fuel check.
     if (fuel_trap_patches.items.len > 0) {
         const trap_word: u32 = @intCast(code.items.len);
-        try code.append(allocator, enc.brk(1));
+        if (mode == .sc_sfi_guard4g) {
+            // Clean `sc-sfi-verify` exit sequence: `[ldr x30, [sp, #0];] [add sp, sp, #frame;] ret`.
+            if (has_calls) {
+                try code.append(allocator, enc.ldr64Imm(LR, SP, 0));
+            }
+            if (frame_size > 0) {
+                try emitAddSp(allocator, code, frame_size);
+            }
+            try code.append(allocator, enc.RET);
+        } else {
+            try code.append(allocator, enc.brk(1));
+        }
         for (fuel_trap_patches.items) |p_idx_w| {
             const delta: i64 = @as(i64, trap_word) - @as(i64, p_idx_w);
             if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;

@@ -55,13 +55,26 @@ pub const SourceFileRow = struct {
     owns_src: bool,
 };
 
+pub const DepSpec = struct {
+    name: []const u8,
+    path: []const u8,
+};
+
+pub const LoadOptions = struct {
+    deps: []const DepSpec = &.{},
+    include_tests: bool = false,
+};
+
 pub const Workspace = struct {
     interner: cas.StringInterner,
     crates: std.MultiArrayList(CrateRow) = .{},
     files: std.MultiArrayList(SourceFileRow) = .{},
     crate_deps: std.ArrayListUnmanaged(SymId) = .empty,
+    /// Maps `(@as(u64, parent_file_id) << 32) | mod_node_index` -> child `FileId` for out-of-line `mod foo;`.
+    mod_files: std.AutoHashMapUnmanaged(u64, FileId) = .empty,
     /// Deduplicated transitive sysroot flags: [0] = core, [1] = alloc, [2] = std.
     sysroot_present: [3]bool = .{ false, false, false },
+    include_tests: bool = false,
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
         const srcs = self.files.items(.src);
@@ -76,7 +89,12 @@ pub const Workspace = struct {
         self.files.deinit(gpa);
         self.crates.deinit(gpa);
         self.crate_deps.deinit(gpa);
+        self.mod_files.deinit(gpa);
         self.interner.deinit(gpa);
+    }
+
+    pub inline fn lookupModFile(self: *const Workspace, parent_file: FileId, mod_node: parser.NodeIndex) ?FileId {
+        return self.mod_files.get((@as(u64, parent_file) << 32) | @as(u64, mod_node));
     }
 
     pub fn sysrootCrateCount(self: *const Workspace) u32 {
@@ -143,7 +161,31 @@ pub const Workspace = struct {
             .interner = try cas.StringInterner.init(gpa),
         };
         errdefer ws.deinit(gpa);
+        try ws.addInMemoryCrate(gpa, crate_name, src);
+        return ws;
+    }
 
+    /// Loads an in-memory root crate linked against one or more local dependency crates on disk.
+    pub fn loadFromSourceWithOptions(
+        gpa: Allocator,
+        io: std.Io,
+        crate_name: []const u8,
+        src: []const u8,
+        opts: LoadOptions,
+    ) !Workspace {
+        var ws = Workspace{
+            .interner = try cas.StringInterner.init(gpa),
+            .include_tests = opts.include_tests,
+        };
+        errdefer ws.deinit(gpa);
+        try ws.addInMemoryCrate(gpa, crate_name, src);
+        for (opts.deps) |dep| {
+            try ws.addDepCrate(gpa, io, dep.name, dep.path);
+        }
+        return ws;
+    }
+
+    fn addInMemoryCrate(self: *Workspace, gpa: Allocator, crate_name: []const u8, src: []const u8) !void {
         var lexed = try lexer.lex(gpa, src);
         var committed = false;
         errdefer if (!committed) lexed.deinit(gpa);
@@ -151,16 +193,18 @@ pub const Workspace = struct {
         errdefer if (!committed) ast.deinit(gpa);
 
         const tier = detectSysrootTier(&ast.summary);
-        ws.recordSysrootTier(tier);
+        self.recordSysrootTier(tier);
 
-        const name_sym = try ws.interner.intern(gpa, crate_name);
-        const ed_sym = try ws.interner.intern(gpa, "2024");
-        const path_sym = try ws.interner.intern(gpa, "<memory>");
+        const crate_id: CrateId = @intCast(self.crates.len);
+        const file_id: FileId = @intCast(self.files.len);
+        const name_sym = try self.interner.intern(gpa, crate_name);
+        const ed_sym = try self.interner.intern(gpa, "2024");
+        const path_sym = try self.interner.intern(gpa, "<memory>");
         const content_id = cas.hashDomain("zblaze.src.v1", src);
 
-        try ws.files.append(gpa, .{
+        try self.files.append(gpa, .{
             .path = path_sym,
-            .crate_id = 0,
+            .crate_id = crate_id,
             .src = src,
             .lexed = lexed,
             .ast = ast,
@@ -169,35 +213,89 @@ pub const Workspace = struct {
         });
         committed = true;
 
-        try ws.crates.append(gpa, .{
+        try self.crates.append(gpa, .{
             .name = name_sym,
             .edition = ed_sym,
             .sysroot_tier = tier,
-            .root_file = 0,
-            .file_start = 0,
+            .root_file = file_id,
+            .file_start = file_id,
             .file_len = 1,
             .dep_start = 0,
             .dep_len = 0,
         });
+    }
 
+    /// Loads either a single `.rs` source file (plus sibling `mod` files) OR a Cargo workspace/crate directory.
+    pub fn loadFromPath(gpa: Allocator, io: std.Io, path: []const u8) !Workspace {
+        return loadFromPathWithOptions(gpa, io, path, .{});
+    }
+
+    pub fn loadFromPathWithOptions(gpa: Allocator, io: std.Io, path: []const u8, opts: LoadOptions) !Workspace {
+        if (std.mem.endsWith(u8, path, ".rs")) {
+            var ws = Workspace{
+                .interner = try cas.StringInterner.init(gpa),
+                .include_tests = opts.include_tests,
+            };
+            errdefer ws.deinit(gpa);
+
+            const base = std.fs.path.basename(path);
+            const stem = if (std.mem.endsWith(u8, base, ".rs")) base[0 .. base.len - 3] else base;
+            try ws.addDiskCrate(gpa, io, stem, path);
+            for (opts.deps) |dep| {
+                try ws.addDepCrate(gpa, io, dep.name, dep.path);
+            }
+            return ws;
+        }
+        var ws = try loadWorkspaceDir(gpa, io, path);
+        errdefer ws.deinit(gpa);
+        ws.include_tests = opts.include_tests;
+        for (opts.deps) |dep| {
+            try ws.addDepCrate(gpa, io, dep.name, dep.path);
+        }
         return ws;
     }
 
-    /// Loads either a single `.rs` source file OR a Cargo workspace/crate directory.
-    pub fn loadFromPath(gpa: Allocator, io: std.Io, path: []const u8) !Workspace {
-        if (std.mem.endsWith(u8, path, ".rs")) {
-            return loadSingleFile(gpa, io, path);
+    fn addDepCrate(self: *Workspace, gpa: Allocator, io: std.Io, dep_name: []const u8, dep_path: []const u8) !void {
+        const dep_sym = try self.interner.intern(gpa, dep_name);
+        try self.crate_deps.append(gpa, dep_sym);
+        if (self.crates.len > 0) {
+            self.crates.items(.dep_len)[0] += 1;
         }
-        return loadWorkspaceDir(gpa, io, path);
+        try self.addDiskCrate(gpa, io, dep_name, dep_path);
     }
 
-    fn loadSingleFile(gpa: Allocator, io: std.Io, path: []const u8) !Workspace {
-        var ws = Workspace{
-            .interner = try cas.StringInterner.init(gpa),
-        };
-        errdefer ws.deinit(gpa);
+    fn addDiskCrate(self: *Workspace, gpa: Allocator, io: std.Io, crate_name: []const u8, root_path: []const u8) !void {
+        const crate_id: CrateId = @intCast(self.crates.len);
+        const file_start: FileId = @intCast(self.files.len);
+        const name_sym = try self.interner.intern(gpa, crate_name);
+        const ed_sym = try self.interner.intern(gpa, "2024");
 
-        const data = try readFileAnyPath(gpa, io, path);
+        const root_file_id = try self.loadDiskFileAndMods(gpa, io, crate_id, root_path, true, 0);
+        const tier = detectSysrootTier(&self.files.items(.ast)[root_file_id].summary);
+        self.recordSysrootTier(tier);
+
+        try self.crates.append(gpa, .{
+            .name = name_sym,
+            .edition = ed_sym,
+            .sysroot_tier = tier,
+            .root_file = root_file_id,
+            .file_start = file_start,
+            .file_len = @intCast(self.files.len - file_start),
+            .dep_start = 0,
+            .dep_len = 0,
+        });
+    }
+
+    fn loadDiskFileAndMods(
+        self: *Workspace,
+        gpa: Allocator,
+        io: std.Io,
+        crate_id: CrateId,
+        file_path: []const u8,
+        is_crate_root: bool,
+        depth: u32,
+    ) !FileId {
+        const data = try readFileAnyPath(gpa, io, file_path);
         var committed = false;
         errdefer if (!committed) gpa.free(data);
 
@@ -206,19 +304,13 @@ pub const Workspace = struct {
         var ast = try parser.parse(gpa, data, &lexed.tokens);
         errdefer if (!committed) ast.deinit(gpa);
 
-        const tier = detectSysrootTier(&ast.summary);
-        ws.recordSysrootTier(tier);
-
-        const base = std.fs.path.basename(path);
-        const stem = if (std.mem.endsWith(u8, base, ".rs")) base[0 .. base.len - 3] else base;
-        const name_sym = try ws.interner.intern(gpa, stem);
-        const ed_sym = try ws.interner.intern(gpa, "2024");
-        const path_sym = try ws.interner.intern(gpa, path);
+        const file_id: FileId = @intCast(self.files.len);
+        const path_sym = try self.interner.intern(gpa, file_path);
         const content_id = cas.hashDomain("zblaze.src.v1", data);
 
-        try ws.files.append(gpa, .{
+        try self.files.append(gpa, .{
             .path = path_sym,
-            .crate_id = 0,
+            .crate_id = crate_id,
             .src = data,
             .lexed = lexed,
             .ast = ast,
@@ -227,18 +319,51 @@ pub const Workspace = struct {
         });
         committed = true;
 
-        try ws.crates.append(gpa, .{
-            .name = name_sym,
-            .edition = ed_sym,
-            .sysroot_tier = tier,
-            .root_file = 0,
-            .file_start = 0,
-            .file_len = 1,
-            .dep_start = 0,
-            .dep_len = 0,
-        });
+        if (depth >= 16) return file_id;
 
-        return ws;
+        // Collect out-of-line `mod foo;` declarations (copy node indices first since `self.files` may grow).
+        const PendingMod = struct {
+            node: parser.NodeIndex,
+            name: []const u8,
+        };
+        var pending: std.ArrayListUnmanaged(PendingMod) = .empty;
+        defer pending.deinit(gpa);
+
+        {
+            const f_ast = &self.files.items(.ast)[file_id];
+            const f_lexed = &self.files.items(.lexed)[file_id];
+            const f_src = self.files.items(.src)[file_id];
+            const tags = f_ast.nodes.items(.tag);
+            const toks = f_ast.nodes.items(.main_tok);
+            const rhss = f_ast.nodes.items(.rhs);
+            const tok_tags = f_lexed.tokens.items(.tag);
+
+            for (f_ast.rootItems()) |node| {
+                if (!self.include_tests and f_ast.cfg_test_nodes.contains(node)) continue;
+                if (tags[node] == .item_mod and rhss[node] == parser.null_node) {
+                    const kw_tok = toks[node];
+                    const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
+                    const mod_name = f_lexed.slice(f_src, name_tok);
+                    if (mod_name.len > 0) {
+                        try pending.append(gpa, .{ .node = node, .name = mod_name });
+                    }
+                }
+            }
+        }
+
+        const parent_dir = std.fs.path.dirname(file_path) orelse ".";
+        const base_name = std.fs.path.basename(file_path);
+        const is_dir_root = is_crate_root or std.mem.eql(u8, base_name, "mod.rs");
+        const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
+
+        for (pending.items) |pm| {
+            const mod_path = try resolveModFilePath(gpa, io, parent_dir, stem, is_dir_root, pm.name) orelse continue;
+            defer gpa.free(mod_path);
+            const child_fid = try self.loadDiskFileAndMods(gpa, io, crate_id, mod_path, false, depth + 1);
+            try self.mod_files.put(gpa, (@as(u64, file_id) << 32) | @as(u64, pm.node), child_fid);
+        }
+
+        return file_id;
     }
 
     const MemberMeta = struct {
@@ -476,6 +601,50 @@ fn isIgnoredPath(path: []const u8) bool {
         }
     }
     return false;
+}
+
+fn resolveModFilePath(
+    gpa: Allocator,
+    io: std.Io,
+    parent_dir: []const u8,
+    parent_stem: []const u8,
+    is_dir_root: bool,
+    mod_name: []const u8,
+) !?[]u8 {
+    if (!is_dir_root) {
+        const p1 = try std.fmt.allocPrint(gpa, "{s}/{s}/{s}.rs", .{ parent_dir, parent_stem, mod_name });
+        if (fileExistsAnyPath(io, p1)) return p1;
+        gpa.free(p1);
+
+        const p2 = try std.fmt.allocPrint(gpa, "{s}/{s}/{s}/mod.rs", .{ parent_dir, parent_stem, mod_name });
+        if (fileExistsAnyPath(io, p2)) return p2;
+        gpa.free(p2);
+    }
+
+    const p3 = try std.fmt.allocPrint(gpa, "{s}/{s}.rs", .{ parent_dir, mod_name });
+    if (fileExistsAnyPath(io, p3)) return p3;
+    gpa.free(p3);
+
+    const p4 = try std.fmt.allocPrint(gpa, "{s}/{s}/mod.rs", .{ parent_dir, mod_name });
+    if (fileExistsAnyPath(io, p4)) return p4;
+    gpa.free(p4);
+
+    return null;
+}
+
+fn fileExistsAnyPath(io: std.Io, path: []const u8) bool {
+    if (std.fs.path.isAbsolute(path)) {
+        const dir_name = std.fs.path.dirname(path) orelse "/";
+        const base = std.fs.path.basename(path);
+        var dir = std.Io.Dir.openDirAbsolute(io, dir_name, .{}) catch return false;
+        defer dir.close(io);
+        var f = dir.openFile(io, base, .{}) catch return false;
+        f.close(io);
+        return true;
+    }
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    f.close(io);
+    return true;
 }
 
 fn readFileAnyPath(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {

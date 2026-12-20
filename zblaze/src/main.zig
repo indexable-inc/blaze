@@ -69,11 +69,20 @@ fn printUsage(w: anytype) !void {
         \\zblaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
         \\
         \\Usage:
-        \\  zblaze check <path> [--stats]
-        \\  zblaze run <file.rs> [--stats]
-        \\  zblaze build <file.rs> -o <out> [--sfi] [--stats]
+        \\  zblaze check <path> [--dep name=path]... [--test] [--stats]
+        \\  zblaze run <file.rs> [--dep name=path]... [--test] [--stats]
+        \\  zblaze build <file.rs> -o <out> [--dep name=path]... [--sfi | --sfi=bti] [--test] [--stats]
         \\
     , .{});
+}
+
+fn parseDepSpec(arg: []const u8) ?workspace.DepSpec {
+    const eq_pos = std.mem.indexOfScalar(u8, arg, '=') orelse return null;
+    if (eq_pos == 0 or eq_pos + 1 >= arg.len) return null;
+    return .{
+        .name = arg[0..eq_pos],
+        .path = arg[eq_pos + 1 ..],
+    };
 }
 
 inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
@@ -84,9 +93,30 @@ inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
 fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
     var target_path: ?[]const u8 = null;
     var show_stats = false;
-    for (args) |arg| {
+    var include_tests = false;
+    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
+    defer deps.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
+        } else if (std.mem.eql(u8, arg, "--test")) {
+            include_tests = true;
+        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
+            i += 1;
+            const dep = parseDepSpec(args[i]) orelse {
+                std.debug.print("zblaze check: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
+                return 2;
+            };
+            try deps.append(gpa, dep);
+        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
+            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
+                std.debug.print("zblaze check: invalid '{s}' (expected --dep=name=path)\n", .{arg});
+                return 2;
+            };
+            try deps.append(gpa, dep);
         } else if (target_path == null) {
             target_path = arg;
         }
@@ -97,7 +127,10 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     };
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try workspace.Workspace.loadFromPath(gpa, io, path);
+    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
+        .deps = deps.items,
+        .include_tests = include_tests,
+    });
     defer ws.deinit(gpa);
     const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
 
@@ -138,9 +171,30 @@ fn cmdCheck(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
 fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
     var target_path: ?[]const u8 = null;
     var show_stats = false;
-    for (args) |arg| {
+    var include_tests = false;
+    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
+    defer deps.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
+        } else if (std.mem.eql(u8, arg, "--test")) {
+            include_tests = true;
+        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
+            i += 1;
+            const dep = parseDepSpec(args[i]) orelse {
+                std.debug.print("zblaze run: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
+                return 2;
+            };
+            try deps.append(gpa, dep);
+        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
+            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
+                std.debug.print("zblaze run: invalid '{s}' (expected --dep=name=path)\n", .{arg});
+                return 2;
+            };
+            try deps.append(gpa, dep);
         } else if (target_path == null) {
             target_path = arg;
         }
@@ -151,7 +205,10 @@ fn cmdRun(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8
     };
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try workspace.Workspace.loadFromPath(gpa, io, path);
+    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
+        .deps = deps.items,
+        .include_tests = include_tests,
+    });
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
 
@@ -229,15 +286,38 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     var target_path: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
     var sfi_mode = false;
+    var sfi_bti = false;
     var show_stats = false;
+    var include_tests = false;
+    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
+    defer deps.deinit(gpa);
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--sfi")) {
+        if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
             sfi_mode = true;
+            sfi_bti = false;
+        } else if (std.mem.eql(u8, arg, "--sfi=bti")) {
+            sfi_mode = true;
+            sfi_bti = true;
         } else if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
+        } else if (std.mem.eql(u8, arg, "--test")) {
+            include_tests = true;
+        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
+            i += 1;
+            const dep = parseDepSpec(args[i]) orelse {
+                std.debug.print("zblaze build: invalid --dep '{s}' (expected name=path)\n", .{args[i]});
+                return 2;
+            };
+            try deps.append(gpa, dep);
+        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
+            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
+                std.debug.print("zblaze build: invalid '{s}' (expected --dep=name=path)\n", .{arg});
+                return 2;
+            };
+            try deps.append(gpa, dep);
         } else if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
             i += 1;
             out_path_opt = args[i];
@@ -265,7 +345,10 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     defer gpa.free(abs_out);
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try workspace.Workspace.loadFromPath(gpa, io, path);
+    var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, path, .{
+        .deps = deps.items,
+        .include_tests = include_tests,
+    });
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
 
@@ -287,16 +370,18 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
     try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
-    var compiled = try aarch64.compileModule(
-        gpa,
-        &lowered.module,
-        if (sfi_mode) .sfi_aarch64_v1 else .native,
-    );
+    const cg_mode: aarch64.CodegenMode = if (!sfi_mode)
+        .native
+    else if (sfi_bti)
+        .sfi_aarch64_v1
+    else
+        .sc_sfi_guard4g;
+    var compiled = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
     if (sfi_mode) {
-        // Emit raw verified SfiAArch64_v1 machine code bytes.
+        // Emit raw verified ARM64 SFI machine code bytes.
         const f = try Io.Dir.createFileAbsolute(io, abs_out, .{});
         defer f.close(io);
         try f.writeStreamingAll(io, compiled.asBytes());
@@ -314,7 +399,7 @@ fn cmdBuild(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !
         try stdout.print(
             "zblaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d}\n",
             .{
-                if (sfi_mode) "sfi_aarch64_v1" else "macho_arm64",
+                if (!sfi_mode) "macho_arm64" else if (sfi_bti) "sfi_aarch64_v1" else "sc_sfi_guard4g",
                 abs_out,
                 elapsedMs(t0, t1),
                 elapsedMs(t1, t2),

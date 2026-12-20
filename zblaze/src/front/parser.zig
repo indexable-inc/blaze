@@ -159,14 +159,35 @@ pub const AstSummary = struct {
     error_count: u32 = 0,
 };
 
+pub const DeriveFlags = packed struct(u8) {
+    clone: bool = false,
+    copy: bool = false,
+    partial_eq: bool = false,
+    eq: bool = false,
+    debug: bool = false,
+    default: bool = false,
+    hash: bool = false,
+    _pad: u1 = 0,
+
+    pub fn any(self: DeriveFlags) bool {
+        return @as(u8, @bitCast(self)) != 0;
+    }
+};
+
 pub const Ast = struct {
     nodes: std.MultiArrayList(AstNode) = .{},
     extra_data: std.ArrayListUnmanaged(u32) = .empty,
     summary: AstSummary = .{},
+    /// Items annotated with `#[cfg(test)]`.
+    cfg_test_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+    /// Items annotated with `#[derive(...)]`.
+    derive_flags: std.AutoHashMapUnmanaged(NodeIndex, DeriveFlags) = .empty,
 
     pub fn deinit(self: *Ast, gpa: Allocator) void {
         self.nodes.deinit(gpa);
         self.extra_data.deinit(gpa);
+        self.cfg_test_nodes.deinit(gpa);
+        self.derive_flags.deinit(gpa);
         self.* = .{};
     }
 
@@ -248,6 +269,35 @@ pub const Ast = struct {
             .pat = self.extra_data.items[extra_start],
             .ty = self.extra_data.items[extra_start + 1],
             .init_expr = init_expr,
+        };
+    }
+
+    pub fn enumVariantPayloads(self: *const Ast, variant_node: NodeIndex) []const NodeIndex {
+        const extra_start = self.nodes.items(.lhs)[variant_node];
+        if (extra_start == null_node) return &.{};
+        const count = self.extra_data.items[extra_start];
+        return self.extra_data.items[extra_start + 1 .. extra_start + 1 + count];
+    }
+
+    pub const ClosureInfo = struct {
+        ret_ty: NodeIndex,
+        param_count: u32,
+        /// Interleaved pairs `[pat0, ty0, pat1, ty1, ...]`.
+        param_pairs: []const NodeIndex,
+        body: NodeIndex,
+    };
+
+    pub fn closureInfo(self: *const Ast, node: NodeIndex) ClosureInfo {
+        const extra_start = self.nodes.items(.lhs)[node];
+        const body = self.nodes.items(.rhs)[node];
+        const ret_ty = self.extra_data.items[extra_start];
+        const param_count = self.extra_data.items[extra_start + 1];
+        const p_start = extra_start + 2;
+        return .{
+            .ret_ty = ret_ty,
+            .param_count = param_count,
+            .param_pairs = self.extra_data.items[p_start .. p_start + param_count * 2],
+            .body = body,
         };
     }
 };
@@ -401,16 +451,56 @@ const Parser = struct {
         return self.recordError();
     }
 
-    fn skipOuterAttrs(self: *Parser) Allocator.Error!u32 {
-        var count: u32 = 0;
+    const OuterAttrMeta = struct {
+        count: u32 = 0,
+        is_cfg_test: bool = false,
+        derives: DeriveFlags = .{},
+    };
+
+    fn skipOuterAttrsMeta(self: *Parser) Allocator.Error!OuterAttrMeta {
+        var meta: OuterAttrMeta = .{};
         while (self.peek() == .pound and self.peekAt(1) == .l_bracket) {
             const start_tok = self.advance(); // #
             const lbr = self.pos;
             const end_tok = self.skipBalanced(.l_bracket, .r_bracket);
+            // Inspect `#[cfg(test)]` and `#[derive(...)]` without allocating.
+            if (lbr + 1 < end_tok and self.tags[lbr + 1] == .ident) {
+                const attr_name = self.tokSlice(lbr + 1);
+                if (std.mem.eql(u8, attr_name, "cfg")) {
+                    // Check `#[cfg(test)]` (exact simple predicate: `cfg ( test )`).
+                    if (lbr + 4 < end_tok and
+                        self.tags[lbr + 2] == .l_paren and
+                        self.tags[lbr + 3] == .ident and
+                        std.mem.eql(u8, self.tokSlice(lbr + 3), "test") and
+                        self.tags[lbr + 4] == .r_paren)
+                    {
+                        meta.is_cfg_test = true;
+                    }
+                } else if (std.mem.eql(u8, attr_name, "derive")) {
+                    var k = lbr + 2;
+                    while (k < end_tok) : (k += 1) {
+                        if (self.tags[k] == .ident) {
+                            const dn = self.tokSlice(k);
+                            if (std.mem.eql(u8, dn, "Clone")) meta.derives.clone = true
+                            else if (std.mem.eql(u8, dn, "Copy")) meta.derives.copy = true
+                            else if (std.mem.eql(u8, dn, "PartialEq")) meta.derives.partial_eq = true
+                            else if (std.mem.eql(u8, dn, "Eq")) meta.derives.eq = true
+                            else if (std.mem.eql(u8, dn, "Debug")) meta.derives.debug = true
+                            else if (std.mem.eql(u8, dn, "Default")) meta.derives.default = true
+                            else if (std.mem.eql(u8, dn, "Hash")) meta.derives.hash = true;
+                        }
+                    }
+                }
+            }
             _ = try self.addNode(.outer_attr, start_tok, lbr, end_tok);
-            count += 1;
+            meta.count += 1;
         }
-        return count;
+        return meta;
+    }
+
+    fn skipOuterAttrs(self: *Parser) Allocator.Error!u32 {
+        const meta = try self.skipOuterAttrsMeta();
+        return meta.count;
     }
 
     fn skipBalanced(self: *Parser, open: TokenTag, close: TokenTag) u32 {
@@ -454,7 +544,7 @@ const Parser = struct {
         self.depth += 1;
         defer self.depth -= 1;
 
-        _ = try self.skipOuterAttrs();
+        const attr_meta = try self.skipOuterAttrsMeta();
         self.parseVisibility();
 
         // Item modifiers: `default`, `const`, `async`, `unsafe`, `auto`, `extern ("ABI")?`.
@@ -478,45 +568,56 @@ const Parser = struct {
             self.ast.summary.extern_count += 1;
             const ext_tok = self.advance();
             if (self.peek() == .kw_crate) {
-                return self.parseExternCrate(ext_tok);
+                const n = try self.parseExternCrate(ext_tok);
+                if (attr_meta.is_cfg_test) try self.ast.cfg_test_nodes.put(self.gpa, n, {});
+                return n;
             }
             // Optional ABI string literal (`extern "C"` or `extern r#"C"#`).
             if (self.peek() == .str_lit or self.peek() == .raw_str_lit) {
                 _ = self.advance();
             }
             if (self.peek() == .l_brace) {
-                return self.parseForeignMod(ext_tok);
+                const n = try self.parseForeignMod(ext_tok);
+                if (attr_meta.is_cfg_test) try self.ast.cfg_test_nodes.put(self.gpa, n, {});
+                return n;
             }
         }
 
         self.ast.summary.item_count += 1;
 
-        return switch (self.peek()) {
-            .kw_fn => self.parseFnItem(),
-            .kw_struct => self.parseStructItem(false),
+        const item_node = switch (self.peek()) {
+            .kw_fn => try self.parseFnItem(),
+            .kw_struct => try self.parseStructItem(false),
             .kw_union => blk: {
                 // Weak keyword: only a union item if followed by an identifier (not `!` or `(`).
                 if (self.peekAt(1).isIdentLike()) {
-                    break :blk self.parseStructItem(true);
+                    break :blk try self.parseStructItem(true);
                 }
-                break :blk self.parseItemMacroCall();
+                break :blk try self.parseItemMacroCall();
             },
-            .kw_enum => self.parseEnumItem(),
-            .kw_trait => self.parseTraitItem(),
-            .kw_impl => self.parseImplItem(),
-            .kw_type => self.parseTypeAliasItem(),
-            .kw_const => self.parseConstOrStaticItem(true),
-            .kw_static => self.parseConstOrStaticItem(false),
-            .kw_use => self.parseUseItem(),
-            .kw_mod => self.parseModItem(),
+            .kw_enum => try self.parseEnumItem(),
+            .kw_trait => try self.parseTraitItem(),
+            .kw_impl => try self.parseImplItem(),
+            .kw_type => try self.parseTypeAliasItem(),
+            .kw_const => try self.parseConstOrStaticItem(true),
+            .kw_static => try self.parseConstOrStaticItem(false),
+            .kw_use => try self.parseUseItem(),
+            .kw_mod => try self.parseModItem(),
             .kw_macro_rules => blk: {
                 if (self.peekAt(1) == .bang) {
-                    break :blk self.parseMacroRulesItem();
+                    break :blk try self.parseMacroRulesItem();
                 }
-                break :blk self.parseItemMacroCall();
+                break :blk try self.parseItemMacroCall();
             },
-            else => self.parseItemMacroCall(),
+            else => try self.parseItemMacroCall(),
         };
+        if (attr_meta.is_cfg_test) {
+            try self.ast.cfg_test_nodes.put(self.gpa, item_node, {});
+        }
+        if (attr_meta.derives.any()) {
+            try self.ast.derive_flags.put(self.gpa, item_node, attr_meta.derives);
+        }
+        return item_node;
     }
 
     fn parseExternCrate(self: *Parser, ext_tok: u32) Allocator.Error!NodeIndex {
@@ -839,36 +940,52 @@ const Parser = struct {
                 _ = try self.skipOuterAttrs();
                 if (self.peek() == .r_brace) break;
                 const vtok = self.advance();
-                var payload_end: u32 = null_node;
+                var payload_extra: u32 = null_node;
                 if (self.peek() == .l_paren) {
                     _ = self.advance();
+                    var p_tys: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                    defer p_tys.deinit(self.gpa);
                     while (self.peek() != .r_paren and self.peek() != .eof) {
                         const fb = self.pos;
                         _ = try self.skipOuterAttrs();
                         self.parseVisibility();
-                        _ = try self.parseType();
+                        const pt = try self.parseType();
+                        try p_tys.append(self.gpa, pt);
                         if (!self.eat(.comma) and self.pos == fb and self.peek() != .r_paren) _ = self.advance();
                     }
                     _ = self.eat(.r_paren);
-                    payload_end = self.pos;
+                    if (p_tys.items.len > 0) {
+                        payload_extra = @intCast(self.ast.extra_data.items.len);
+                        try self.ast.extra_data.append(self.gpa, @intCast(p_tys.items.len));
+                        try self.ast.extra_data.appendSlice(self.gpa, p_tys.items);
+                    }
                 } else if (self.peek() == .l_brace) {
                     _ = self.advance();
+                    var p_tys: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                    defer p_tys.deinit(self.gpa);
                     while (self.peek() != .r_brace and self.peek() != .eof) {
                         const fb = self.pos;
                         _ = try self.skipOuterAttrs();
                         self.parseVisibility();
                         if (self.peek().isIdentLike()) _ = self.advance();
-                        if (self.eat(.colon)) _ = try self.parseType();
+                        if (self.eat(.colon)) {
+                            const pt = try self.parseType();
+                            try p_tys.append(self.gpa, pt);
+                        }
                         if (!self.eat(.comma) and self.pos == fb and self.peek() != .r_brace) _ = self.advance();
                     }
                     _ = self.eat(.r_brace);
-                    payload_end = self.pos;
+                    if (p_tys.items.len > 0) {
+                        payload_extra = @intCast(self.ast.extra_data.items.len);
+                        try self.ast.extra_data.append(self.gpa, @intCast(p_tys.items.len));
+                        try self.ast.extra_data.appendSlice(self.gpa, p_tys.items);
+                    }
                 }
                 var discr: NodeIndex = null_node;
                 if (self.eat(.eq)) {
                     discr = try self.parseExpr(true);
                 }
-                try variants.append(self.gpa, try self.addNode(.enum_variant, vtok, payload_end, discr));
+                try variants.append(self.gpa, try self.addNode(.enum_variant, vtok, payload_extra, discr));
                 if (!self.eat(.comma)) {
                     if (self.pos == before and self.peek() != .r_brace) _ = self.advance();
                 }
@@ -1674,6 +1791,9 @@ const Parser = struct {
     }
 
     fn parseClosure(self: *Parser, start_tok: u32, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        var param_pairs: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer param_pairs.deinit(self.gpa);
+
         if (self.eat(.pipe_pipe)) {
             // Zero-arg closure `|| body`
         } else if (self.eat(.pipe)) {
@@ -1681,10 +1801,13 @@ const Parser = struct {
                 const before = self.pos;
                 _ = try self.skipOuterAttrs();
                 if (self.peek() == .pipe) break;
-                _ = try self.parseSinglePattern();
+                const pat = try self.parseSinglePattern();
+                var pty: NodeIndex = null_node;
                 if (self.eat(.colon)) {
-                    _ = try self.parseType();
+                    pty = try self.parseType();
                 }
+                try param_pairs.append(self.gpa, pat);
+                try param_pairs.append(self.gpa, pty);
                 if (!self.eat(.comma)) {
                     if (self.pos == before and self.peek() != .pipe) _ = self.advance();
                 }
@@ -1692,13 +1815,16 @@ const Parser = struct {
             _ = self.eat(.pipe);
         }
         var ret_ty: NodeIndex = null_node;
-        if (self.eat(.arrow)) {
+        const body = if (self.eat(.arrow)) blk: {
             ret_ty = try self.parseType();
-            const body = if (self.peek() == .l_brace) try self.parseBlock() else try self.parseExpr(allow_struct_lit);
-            return self.addNode(.expr_closure, start_tok, ret_ty, body);
-        }
-        const body = try self.parseExpr(allow_struct_lit);
-        return self.addNode(.expr_closure, start_tok, ret_ty, body);
+            break :blk if (self.peek() == .l_brace) try self.parseBlock() else try self.parseExpr(allow_struct_lit);
+        } else try self.parseExpr(allow_struct_lit);
+
+        const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
+        try self.ast.extra_data.append(self.gpa, ret_ty);
+        try self.ast.extra_data.append(self.gpa, @intCast(param_pairs.items.len / 2));
+        try self.ast.extra_data.appendSlice(self.gpa, param_pairs.items);
+        return self.addNode(.expr_closure, start_tok, extra_start, body);
     }
 
     fn parseParenOrTupleExpr(self: *Parser) Allocator.Error!NodeIndex {
@@ -1830,14 +1956,14 @@ const Parser = struct {
                 return lit_node;
             },
             .kw_ref, .kw_mut => {
-                _ = self.eat(.kw_ref);
+                const is_ref: u32 = if (self.eat(.kw_ref)) 2 else 0;
                 const is_mut: u32 = if (self.eat(.kw_mut)) 1 else 0;
                 const id_tok = self.advance();
                 var sub: NodeIndex = null_node;
                 if (self.eat(.at)) {
                     sub = try self.parseSinglePattern();
                 }
-                return self.addNode(.pat_ident, id_tok, sub, is_mut);
+                return self.addNode(.pat_ident, id_tok, sub, is_ref | is_mut);
             },
             .lt => {
                 // Qualified path pattern `<T as Trait>::ASSOC`

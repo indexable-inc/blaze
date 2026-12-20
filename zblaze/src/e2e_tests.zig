@@ -622,3 +622,493 @@ test "e2e 6: signed remainder, Option<&[u8]>, u64::MAX inclusive range, const ar
     // 10 (signed_rem == -3) + 3 (u64::MAX-2..=u64::MAX) + (10+32+2+3=47) + 5 ("hello".len()) = 65
     try testing.expectEqual(@as(u64, 65), try arena.call0(lowered.main_fn.?));
 }
+
+// ============================================================================
+// Test 7: REAL Unmodified Upstream `ripgrep/crates/matcher/src/{lib,interpolate}.rs`!
+// ============================================================================
+
+test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> MAP_JIT + signed Mach-O exits 0" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const matcher_lib_path = ripgrep_root ++ "/crates/matcher/src/lib.rs";
+
+    const driver_src =
+        \\use grep_matcher::{
+        \\    ByteSet, Captures, LineMatchKind, LineTerminator, Match, Matcher, NoCaptures, NoError,
+        \\};
+        \\
+        \\struct ByteMatcher {
+        \\    needle: u8,
+        \\}
+        \\
+        \\impl Matcher for ByteMatcher {
+        \\    type Captures = NoCaptures;
+        \\    type Error = NoError;
+        \\
+        \\    fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, NoError> {
+        \\        if at > haystack.len() {
+        \\            return Ok(None);
+        \\        }
+        \\        match memchr::memchr(self.needle, &haystack[at..]) {
+        \\            Some(rel) => Ok(Some(Match::new(at + rel, at + rel + 1))),
+        \\            None => Ok(None),
+        \\        }
+        \\    }
+        \\
+        \\    fn new_captures(&self) -> Result<NoCaptures, NoError> {
+        \\        Ok(NoCaptures::new())
+        \\    }
+        \\}
+        \\
+        \\struct TwoCaps {
+        \\    g0: Match,
+        \\    g1: Match,
+        \\    g2: Match,
+        \\}
+        \\
+        \\impl Captures for TwoCaps {
+        \\    fn len(&self) -> usize {
+        \\        3
+        \\    }
+        \\
+        \\    fn get(&self, i: usize) -> Option<Match> {
+        \\        match i {
+        \\            0 => Some(self.g0),
+        \\            1 => Some(self.g1),
+        \\            2 => Some(self.g2),
+        \\            _ => None,
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\pub fn main() -> u64 {
+        \\    // 1. Upstream `Match`: new, zero, len, offset, with_start, with_end, Index<Match>, PartialEq, Clone
+        \\    let m = Match::new(2, 5);
+        \\    if m.len() != 3 || m.is_empty() {
+        \\        return 1;
+        \\    }
+        \\    let shifted = m.offset(4);
+        \\    if shifted.start() != 6 || shifted.end() != 9 {
+        \\        return 2;
+        \\    }
+        \\    let ws = m.with_start(3).with_end(6);
+        \\    if ws != Match::new(3, 6) || ws == m {
+        \\        return 3;
+        \\    }
+        \\    let mc = m.clone();
+        \\    if mc != m || !Match::zero(5).is_empty() {
+        \\        return 4;
+        \\    }
+        \\    let bytes: &[u8] = b"abcdefghi";
+        \\    if &bytes[m] != b"cde" {
+        \\        return 5;
+        \\    }
+        \\
+        \\    // 2. Upstream `LineTerminator`: byte, crlf, default, as_byte, as_bytes, is_crlf, is_suffix
+        \\    let lt_lf = LineTerminator::byte(b'\n');
+        \\    let lt_crlf = LineTerminator::crlf();
+        \\    let lt_def = LineTerminator::default();
+        \\    if lt_lf.is_crlf() || !lt_crlf.is_crlf() || lt_lf != lt_def {
+        \\        return 6;
+        \\    }
+        \\    if lt_lf.as_byte() != b'\n' || lt_crlf.as_byte() != b'\n' {
+        \\        return 7;
+        \\    }
+        \\    if lt_lf.as_bytes() != b"\n" || lt_crlf.as_bytes() != b"\r\n" {
+        \\        return 8;
+        \\    }
+        \\    if !lt_lf.is_suffix(b"hello\n") || lt_lf.is_suffix(b"hello") {
+        \\        return 9;
+        \\    }
+        \\
+        \\    // 3. Upstream `ByteSet`: empty, full, add, add_all, remove, remove_all, contains
+        \\    let mut bs = ByteSet::empty();
+        \\    bs.add(b'z');
+        \\    bs.add_all(b'a', b'c');
+        \\    bs.remove(b'b');
+        \\    if !bs.contains(b'z') || !bs.contains(b'a') || bs.contains(b'b') || !bs.contains(b'c') {
+        \\        return 10;
+        \\    }
+        \\    let mut full = ByteSet::full();
+        \\    full.remove_all(b'0', b'9');
+        \\    if full.contains(b'5') || !full.contains(b'x') {
+        \\        return 11;
+        \\    }
+        \\
+        \\    // 4. Upstream `NoCaptures` + `Captures` trait default method `is_empty`
+        \\    let nc = NoCaptures::new();
+        \\    if !nc.is_empty() || nc.len() != 0 {
+        \\        return 12;
+        \\    }
+        \\
+        \\    // 5. Custom `impl Matcher` exercising upstream default methods + blanket `impl<'a, M> Matcher for &'a M`!
+        \\    let bm = ByteMatcher { needle: b'a' };
+        \\    let hay: &[u8] = b"banana";
+        \\    if !bm.is_match(hay).unwrap() || bm.is_match(b"xyz").unwrap() {
+        \\        return 13;
+        \\    }
+        \\    let first = bm.find(hay).unwrap().unwrap();
+        \\    if first != Match::new(1, 2) {
+        \\        return 14;
+        \\    }
+        \\    // Blanket `&M` dispatch:
+        \\    let bm_ref = &bm;
+        \\    if !bm_ref.is_match(hay).unwrap() {
+        \\        return 15;
+        \\    }
+        \\    // `find_candidate_line` -> `LineMatchKind::Confirmed(2)`:
+        \\    match bm.find_candidate_line(hay).unwrap() {
+        \\        Some(LineMatchKind::Confirmed(pos)) => {
+        \\            if pos != 2 {
+        \\                return 16;
+        \\            }
+        \\        }
+        \\        _ => return 17,
+        \\    }
+        \\    // `find_iter` (calls `find_iter_at` -> `try_find_iter_at` with nested closure + `Result<Result<_,_>,_>`!):
+        \\    let mut count: usize = 0;
+        \\    let mut pos_sum: usize = 0;
+        \\    bm.find_iter(hay, |mt| {
+        \\        count += 1;
+        \\        pos_sum += mt.start();
+        \\        true
+        \\    }).unwrap();
+        \\    // 'a' at indices 1, 3, 5 -> count = 3, sum = 9
+        \\    if count != 3 || pos_sum != 9 {
+        \\        return 18;
+        \\    }
+        \\    // Upstream `Matcher::replace` into `Vec<u8>`:
+        \\    let mut replaced: Vec<u8> = Vec::new();
+        \\    bm.replace(b"cat", &mut replaced, |_mt, dst| {
+        \\        dst.extend(b"oo");
+        \\        true
+        \\    }).unwrap();
+        \\    if replaced.as_slice() != b"coot" {
+        \\        return 19;
+        \\    }
+        \\
+        \\    // 6. Upstream `Captures::interpolate` -> unmodified `interpolate.rs::interpolate` into `Vec<u8>`!
+        \\    let src_hay: &[u8] = b"hello world blaze";
+        \\    let caps = TwoCaps {
+        \\        g0: Match::new(0, 17),
+        \\        g1: Match::new(6, 11),  // "world"
+        \\        g2: Match::new(12, 17), // "blaze"
+        \\    };
+        \\    let mut dst: Vec<u8> = Vec::new();
+        \\    caps.interpolate(
+        \\        |name| -> Option<usize> {
+        \\            if name.as_bytes() == b"who" {
+        \\                Some(2)
+        \\            } else {
+        \\                None
+        \\            }
+        \\        },
+        \\        src_hay,
+        \\        b"hello $1, ${who} $$!",
+        \\        &mut dst,
+        \\    );
+        \\    if dst.as_slice() != b"hello world, blaze $!" {
+        \\        return 20;
+        \\    }
+        \\
+        \\    0
+        \\}
+    ;
+
+    const t0 = Io.Clock.Timestamp.now(io, .boot);
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, io, "matcher_driver", driver_src, .{
+        .deps = &.{.{ .name = "grep_matcher", .path = matcher_lib_path }},
+    });
+    defer ws.deinit(gpa);
+    // Verify multi-file crate discovery: driver + lib.rs + sibling interpolate.rs = 3 files, 0 errors!
+    try testing.expectEqual(@as(usize, 3), ws.files.len);
+    try testing.expectEqual(@as(u32, 0), ws.totalParseErrors());
+    try testing.expectEqual(@as(u32, 0), ws.totalInvalidTokens());
+
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+
+    // 1. Live MAP_JIT execution
+    var lowered_jit = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = false });
+    defer lowered_jit.deinit(gpa);
+    try opt.validateModule(gpa, &lowered_jit.module);
+    _ = try opt.optimizeModule(gpa, &lowered_jit.module);
+    try opt.validateModule(gpa, &lowered_jit.module);
+
+    var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
+    defer compiled_jit.deinit(gpa);
+    var arena = try jit.JitArena.load(gpa, &compiled_jit);
+    defer arena.deinit();
+    const jit_ret = try arena.call0(lowered_jit.main_fn.?);
+    const t1 = Io.Clock.Timestamp.now(io, .boot);
+    try testing.expectEqual(@as(u64, 0), jit_ret);
+
+    // 2. Standalone ad-hoc signed Mach-O executable + `codesign --verify --strict` + live execution!
+    const macho_path = "/tmp/zblaze_e2e_upstream_matcher";
+    var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = true });
+    defer lowered_bin.deinit(gpa);
+    try opt.validateModule(gpa, &lowered_bin.module);
+    _ = try opt.optimizeModule(gpa, &lowered_bin.module);
+    try opt.validateModule(gpa, &lowered_bin.module);
+
+    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
+    defer compiled_bin.deinit(gpa);
+    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, "matcher_driver");
+    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
+
+    const cs_res = try std.process.run(gpa, io, .{
+        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
+    });
+    defer gpa.free(cs_res.stdout);
+    defer gpa.free(cs_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
+
+    const run_res = try std.process.run(gpa, io, .{
+        .argv = &.{macho_path},
+    });
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
+
+    std.debug.print(
+        "\n[E2E-7] upstream ripgrep/crates/matcher (1,710 LOC, {d} files): jit=0 macho=0 codesign=PASS lowered_fns={d} code_words={d} cold={d:.3}ms\n",
+        .{ ws.files.len, lowered_jit.module.functions.items.len, compiled_jit.code_words, elapsedMs(t0, t1) },
+    );
+}
+
+// ============================================================================
+// Test 8: Cross-Stack `zblaze --sfi` -> `standard-compute` `sc-sfi-verify` (`GuardPage4GiB`)
+// ============================================================================
+
+/// Exact Zig port of `indexable-inc/standard-compute/crates/sc-sfi-verify/src/aarch64.rs`
+/// `GuardPage4GiB` structural verification rules.
+fn verifyScSfiGuard4gWords(words: []const u32) !struct { frame_bytes: u32, backedges: u32 } {
+    if (words.len == 0) return error.EmptyProgram;
+    const RET: u32 = 0xd65f_03c0;
+    const SAVE: u32 = 0xf900_03fe;
+    const RESTORE: u32 = 0xf940_03fe;
+    const max_frame: u32 = 64 * 1024;
+
+    const at = struct {
+        fn f(ws_in: []const u32, idx: i64) u32 {
+            if (idx >= 0 and idx < @as(i64, @intCast(ws_in.len))) return ws_in[@intCast(idx)];
+            return 0;
+        }
+    }.f;
+    const fuel = struct {
+        fn f(w: u32) u32 {
+            return if ((w & 0xffc0_03ff) == 0xf100_037b) (w >> 10) & 4095 else 0;
+        }
+    }.f;
+    const direct = struct {
+        fn f(w: u32) bool {
+            return (w & 0x7c00_0000) == 0x1400_0000;
+        }
+    }.f;
+    const conditional = struct {
+        fn f(w: u32) bool {
+            return (w & 0xff00_0010) == 0x5400_0000;
+        }
+    }.f;
+    const compare = struct {
+        fn f(w: u32) bool {
+            return (w & 0x7e00_0000) == 0x3400_0000;
+        }
+    }.f;
+    const indexed = struct {
+        fn f(w: u32) bool {
+            return (w & 0x3f20_0c00) == 0x3820_0800;
+        }
+    }.f;
+    const guard = struct {
+        fn f(w: u32, k: u32, remaining: bool) bool {
+            if (k == 0 or (w & 0xff00_0010) != 0x5400_0000) return false;
+            return switch (w & 15) {
+                4, 11, 13 => !remaining,
+                5, 10, 12 => remaining,
+                else => false,
+            };
+        }
+    }.f;
+    const target = struct {
+        fn f(pc: i64, w: u32) i64 {
+            const delta: i32 = if ((w & 0x7c00_0000) == 0x1400_0000)
+                @as(i32, @bitCast(w << 6)) >> 6
+            else
+                @as(i32, @bitCast(w << 8)) >> 13;
+            return pc + @as(i64, delta);
+        }
+    }.f;
+
+    var frame: u32 = 0;
+    var saved = false;
+    var edges: u32 = 0;
+    const end: i64 = @intCast(words.len);
+
+    for (words, 0..) |w, pc_u| {
+        const pc: i64 = @intCast(pc_u);
+        const prev = at(words, pc - 1);
+        const next = at(words, pc + 1);
+        const rd = w & 31;
+        const rn = (w >> 5) & 31;
+        const rm = (w >> 16) & 31;
+        const sf = w >> 31;
+        const op = (w >> 29) & 3;
+        const imm = (w >> 10) & 4095;
+        const size = w >> 30;
+        const width = @as(u32, 1) << @intCast(size);
+        const is_load = (w & (1 << 22)) != 0;
+
+        const isReserved = struct {
+            fn f(r: u32) bool {
+                return (r >= 26 and r <= 28) or r == 30;
+            }
+        }.f;
+        const isAdjust = struct {
+            fn f(word: u32, fr: u32) bool {
+                const shift: u5 = @intCast(12 * ((word >> 22) & 1));
+                const val = ((word >> 10) & 4095) << shift;
+                return fr > 0 and (word & 0xff80_03ff) == 0x9100_03ff and val == fr;
+            }
+        }.f;
+
+        if (w == 0xd503_201f) {
+            // NOP
+        } else if (w == RET) {
+            if (!(frame == 0 or isAdjust(prev, frame))) return error.InvalidStackFrame;
+            if (!(!saved or at(words, pc - 2) == RESTORE)) return error.MissingLrSave;
+        } else if ((w >> 24) == 0xd4 or (w >> 22) == 0x354) {
+            return error.ForbiddenSystemInsn;
+        } else if ((w >> 25) == 0x6b) {
+            return error.ForbiddenIndirectBranch;
+        } else if ((w & 0x1f00_0000) == 0x1000_0000) {
+            return error.ForbiddenPcRelative;
+        } else if (fuel(w) != 0) {
+            // fuel decrement
+        } else if ((w & 0xff80_03ff) == 0xd100_03ff) {
+            const shift: u5 = @intCast(12 * ((w >> 22) & 1));
+            const n = imm << shift;
+            if (!(pc == 0 and n > 0 and (n % 16) == 0 and n <= max_frame)) return error.InvalidStackFrame;
+            frame = n;
+        } else if ((w & 0xff80_03ff) == 0x9100_03ff) {
+            if (!(isAdjust(w, frame) and next == RET)) return error.InvalidStackFrame;
+            if (!(!saved or prev == RESTORE)) return error.MissingLrSave;
+        } else if ((w & 0x1f80_0000) == 0x1100_0000) {
+            if (isReserved(rd) or (rd == 31 and (op & 1) == 0)) return error.ReservedRegisterWrite;
+            if (rn == 31 or isReserved(rn)) return error.ReservedRegisterRead;
+        } else if ((w & 0x1f00_0000) == 0x0a00_0000 or (w & 0x1f20_0000) == 0x0b00_0000) {
+            if (isReserved(rd)) return error.ReservedRegisterWrite;
+            if (isReserved(rn) or isReserved(rm)) return error.ReservedRegisterRead;
+        } else if ((w & 0x1f80_0000) == 0x1280_0000) {
+            if (isReserved(rd) or rd == 31) return error.ReservedRegisterWrite;
+        } else if ((w & 0x7fe0_0000) == 0x1b00_0000) {
+            if (isReserved(rd)) return error.ReservedRegisterWrite;
+            if (isReserved(rn) or isReserved(rm) or isReserved(imm & 31)) return error.ReservedRegisterRead;
+        } else if ((w & 0x7fe0_fc00) == 0x1ac0_0800 or (w & 0x7fe0_fc00) == 0x1ac0_0c00 or
+            (w & 0x7fe0_fc00) == 0x1ac0_2000 or (w & 0x7fe0_fc00) == 0x1ac0_2400 or (w & 0x7fe0_fc00) == 0x1ac0_2800)
+        {
+            if (isReserved(rd)) return error.ReservedRegisterWrite;
+            if (isReserved(rn) or isReserved(rm)) return error.ReservedRegisterRead;
+        } else if ((w & 0x3f80_0000) == 0x3900_0000) {
+            const off = imm * width;
+            if (rn == 31) {
+                if (off + width > frame) return error.StackOutOfBounds;
+                if (w == SAVE and pc == 1) {
+                    saved = true;
+                } else if (w == RESTORE) {
+                    if (!saved) return error.MissingLrSave;
+                } else if (is_load) {
+                    if (isReserved(rd) or rd == 31) return error.ReservedRegisterWrite;
+                } else {
+                    if ((saved and off < 8) or isReserved(rd)) return error.StackOutOfBounds;
+                }
+            } else {
+                return error.UnmaskedMemoryAccess;
+            }
+        } else if (indexed(w) and (w & (1 << 23)) == 0) {
+            const option = (w >> 13) & 7;
+            const shift_flag = (w & 4096) != 0;
+            if (!(rn == 26 and option == 2 and !shift_flag)) return error.UnmaskedMemoryAccess;
+            if (isReserved(rm)) return error.ReservedRegisterRead;
+            if (is_load) {
+                if (isReserved(rd) or rd == 31) return error.ReservedRegisterWrite;
+            } else {
+                if (isReserved(rd)) return error.ReservedRegisterRead;
+            }
+        } else if (direct(w) or conditional(w) or compare(w)) {
+            if (direct(w) and sf != 0 and !saved) return error.MissingLrSave;
+            if (compare(w) and isReserved(rd)) return error.ReservedRegisterRead;
+            const t = target(pc, w);
+            if (t < 0 or t >= end) return error.BranchOutOfBounds;
+            if (t <= pc) {
+                if (!guard(w, fuel(prev), true)) {
+                    if (!guard(prev, fuel(at(words, pc - 2)), false)) return error.UnguardedBackwardBranch;
+                    const et = target(pc - 1, prev);
+                    const exit_ok = if (frame == 0)
+                        at(words, et) == RET
+                    else blk: {
+                        const a = et + @as(i64, if (saved) 1 else 0);
+                        break :blk (!saved or at(words, et) == RESTORE) and isAdjust(at(words, a), frame) and at(words, a + 1) == RET;
+                    };
+                    if (!exit_ok) return error.InvalidFuelGuardTarget;
+                }
+                edges += 1;
+            }
+        } else {
+            return error.UnknownOpcode;
+        }
+        if (pc + 1 == end) {
+            if (!(w == RET or (w >> 26) == 5)) return error.MissingTerminator;
+        }
+    }
+    return .{ .frame_bytes = frame, .backedges = edges };
+}
+
+test "e2e 8: cross-stack zblaze --sfi emits sc-sfi-verify GuardPage4GiB verified ARM64 machine code" {
+    const gpa = testing.allocator;
+
+    const sfi_src =
+        \\#![no_core]
+        \\pub fn sfi_guard4g_xor(n: u64, key: u64) -> u64 {
+        \\    let mut i: u64 = 0;
+        \\    let mut acc: u64 = 0;
+        \\    while i < n {
+        \\        let b = sfi_load8(i);
+        \\        let x = b ^ key;
+        \\        sfi_store8(i, x);
+        \\        let w = sfi_load64(i);
+        \\        sfi_store64(i, w);
+        \\        acc += x;
+        \\        i += 1;
+        \\    }
+        \\    acc
+        \\}
+    ;
+
+    var ws = try workspace.Workspace.loadFromSource(gpa, "sfi_guard4g", sfi_src);
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+
+    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .sfi });
+    defer lowered.deinit(gpa);
+    try opt.validateModule(gpa, &lowered.module);
+    _ = try opt.optimizeModule(gpa, &lowered.module);
+    try opt.validateModule(gpa, &lowered.module);
+
+    var compiled = try aarch64.compileModule(gpa, &lowered.module, .sc_sfi_guard4g);
+    defer compiled.deinit(gpa);
+
+    const verified = try verifyScSfiGuard4gWords(compiled.words.items[0..compiled.code_words]);
+    try testing.expect(verified.backedges >= 1);
+
+    std.debug.print(
+        "\n[E2E-8] sc-sfi-verify GuardPage4GiB PASS: words={d} frame_bytes={d} backedges={d}\n",
+        .{ compiled.code_words, verified.frame_bytes, verified.backedges },
+    );
+}
