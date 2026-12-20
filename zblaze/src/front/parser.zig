@@ -1,0 +1,2056 @@
+//! Flat-SoA RPO Rust AST (`std.MultiArrayList(AstNode)`).
+//!
+//! Memory layout (mirrors Zig's `std.zig.Ast` L1-resident SoA architecture):
+//! - Every AST node is stored in `std.MultiArrayList(AstNode)`:
+//!   `tag: NodeTag (1B)`, `main_tok: u32 (4B)`, `lhs: u32 (4B)`, `rhs: u32 (4B)`
+//!   -> **13 bytes/node** across 4 contiguous flat arrays, zero heap pointers,
+//!   zero pointer chasing!
+//! - Variable-length child lists live in flat `extra_data: std.ArrayListUnmanaged(u32)`
+//!   addressed by `(start, end)` indices stored in `(lhs, rhs)`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const lexer = @import("lexer.zig");
+const TokenTag = lexer.TokenTag;
+const TokenList = lexer.TokenList;
+
+pub const NodeIndex = u32;
+pub const null_node: NodeIndex = std.math.maxInt(u32);
+
+pub const NodeTag = enum(u8) {
+    root = 0,
+    error_node,
+
+    // Attributes & visibility
+    inner_attr,
+    outer_attr,
+    visibility,
+
+    // Top-level & module items
+    item_use,
+    item_mod,
+    item_extern_crate,
+    item_foreign_mod,
+    item_fn,
+    item_struct,
+    item_union,
+    item_enum,
+    item_trait,
+    item_impl,
+    item_type_alias,
+    item_const,
+    item_static,
+    item_macro_rules,
+    item_macro_call,
+
+    // Sub-item components
+    field_decl,
+    enum_variant,
+    fn_param,
+    generic_params,
+    where_clause,
+
+    // Statements
+    stmt_let,
+    stmt_expr,
+    stmt_expr_semi,
+    stmt_item,
+
+    // Expressions
+    expr_block,
+    expr_unsafe_block,
+    expr_async_block,
+    expr_const_block,
+    expr_try_block,
+    expr_literal,
+    expr_path,
+    expr_unary,
+    expr_binary,
+    expr_assign,
+    expr_cast,
+    expr_range,
+    expr_call,
+    expr_method_call,
+    expr_field,
+    expr_index,
+    expr_try,
+    expr_await,
+    expr_if,
+    expr_match,
+    expr_match_arm,
+    expr_while,
+    expr_for,
+    expr_loop,
+    expr_break,
+    expr_continue,
+    expr_return,
+    expr_closure,
+    expr_tuple,
+    expr_array,
+    expr_array_repeat,
+    expr_struct_lit,
+    expr_struct_field,
+    expr_paren,
+    expr_macro_call,
+    expr_let_cond,
+
+    // Patterns
+    pat_wild,
+    pat_ident,
+    pat_lit,
+    pat_path,
+    pat_range,
+    pat_ref,
+    pat_tuple,
+    pat_slice,
+    pat_struct,
+    pat_tuple_struct,
+    pat_or,
+    pat_rest,
+    pat_macro,
+
+    // Types
+    ty_path,
+    ty_ref,
+    ty_ptr,
+    ty_slice,
+    ty_array,
+    ty_tuple,
+    ty_never,
+    ty_infer,
+    ty_impl_trait,
+    ty_dyn_trait,
+    ty_fn_ptr,
+    ty_paren,
+    ty_macro,
+};
+
+comptime {
+    if (@sizeOf(NodeTag) != 1) @compileError("NodeTag must be 1 byte");
+}
+
+pub const AstNode = struct {
+    tag: NodeTag,
+    main_tok: u32,
+    lhs: u32,
+    rhs: u32,
+};
+
+/// Exact SoA byte footprint per AST node across the 4 parallel arrays (1 + 4 + 4 + 4 = 13 bytes).
+pub const bytes_per_node: usize = @sizeOf(NodeTag) + @sizeOf(u32) + @sizeOf(u32) + @sizeOf(u32);
+
+comptime {
+    if (bytes_per_node != 13) @compileError("SoA AstNode must be 13 bytes/node");
+}
+
+pub const AstSummary = struct {
+    has_no_std: bool = false,
+    has_no_core: bool = false,
+    unsafe_count: u32 = 0,
+    extern_count: u32 = 0,
+    item_count: u32 = 0,
+    fn_count: u32 = 0,
+    struct_count: u32 = 0,
+    enum_count: u32 = 0,
+    trait_count: u32 = 0,
+    impl_count: u32 = 0,
+    macro_def_count: u32 = 0,
+    macro_call_count: u32 = 0,
+    error_count: u32 = 0,
+};
+
+pub const Ast = struct {
+    nodes: std.MultiArrayList(AstNode) = .{},
+    extra_data: std.ArrayListUnmanaged(u32) = .empty,
+    summary: AstSummary = .{},
+
+    pub fn deinit(self: *Ast, gpa: Allocator) void {
+        self.nodes.deinit(gpa);
+        self.extra_data.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn nodeCount(self: *const Ast) usize {
+        return self.nodes.len;
+    }
+
+    pub fn rootItems(self: *const Ast) []const NodeIndex {
+        if (self.nodes.len == 0) return &.{};
+        const lhs = self.nodes.items(.lhs)[0];
+        const rhs = self.nodes.items(.rhs)[0];
+        return self.extra_data.items[lhs..rhs];
+    }
+};
+
+pub fn parse(gpa: Allocator, src: []const u8, tokens: *const TokenList) Allocator.Error!Ast {
+    var ast = Ast{};
+    errdefer ast.deinit(gpa);
+
+    const tok_count = tokens.len;
+    try ast.nodes.ensureTotalCapacity(gpa, tok_count / 2 + 16);
+    try ast.extra_data.ensureTotalCapacity(gpa, tok_count / 4 + 16);
+
+    // Reserve node 0 as `.root`.
+    try ast.nodes.append(gpa, .{
+        .tag = .root,
+        .main_tok = 0,
+        .lhs = 0,
+        .rhs = 0,
+    });
+
+    var p = Parser{
+        .gpa = gpa,
+        .src = src,
+        .tags = tokens.items(.tag),
+        .starts = tokens.items(.start),
+        .lens = tokens.items(.len),
+        .pos = 0,
+        .ast = &ast,
+    };
+
+    try p.parseFile();
+    return ast;
+}
+
+const Parser = struct {
+    gpa: Allocator,
+    src: []const u8,
+    tags: []const TokenTag,
+    starts: []const u32,
+    lens: []const u32,
+    pos: u32,
+    ast: *Ast,
+    depth: u32 = 0,
+
+    const max_depth: u32 = 256;
+
+    inline fn peek(self: *const Parser) TokenTag {
+        return self.tags[self.pos];
+    }
+
+    inline fn peekAt(self: *const Parser, offset: u32) TokenTag {
+        const idx = self.pos + offset;
+        if (idx >= self.tags.len) return .eof;
+        return self.tags[idx];
+    }
+
+    inline fn tokSlice(self: *const Parser, tok: u32) []const u8 {
+        const s = self.starts[tok];
+        return self.src[s .. s + self.lens[tok]];
+    }
+
+    inline fn advance(self: *Parser) u32 {
+        const cur = self.pos;
+        if (self.tags[cur] != .eof) self.pos += 1;
+        return cur;
+    }
+
+    inline fn eat(self: *Parser, tag: TokenTag) bool {
+        if (self.peek() == tag) {
+            _ = self.advance();
+            return true;
+        }
+        return false;
+    }
+
+    inline fn addNode(self: *Parser, tag: NodeTag, main_tok: u32, lhs: u32, rhs: u32) Allocator.Error!NodeIndex {
+        const idx: NodeIndex = @intCast(self.ast.nodes.len);
+        try self.ast.nodes.append(self.gpa, .{
+            .tag = tag,
+            .main_tok = main_tok,
+            .lhs = lhs,
+            .rhs = rhs,
+        });
+        return idx;
+    }
+
+    inline fn pushSpan(self: *Parser, slice: []const u32) Allocator.Error!struct { start: u32, end: u32 } {
+        const start: u32 = @intCast(self.ast.extra_data.items.len);
+        try self.ast.extra_data.appendSlice(self.gpa, slice);
+        const end: u32 = @intCast(self.ast.extra_data.items.len);
+        return .{ .start = start, .end = end };
+    }
+
+    fn recordError(self: *Parser) Allocator.Error!NodeIndex {
+        self.ast.summary.error_count += 1;
+        const tok = self.pos;
+        return self.addNode(.error_node, tok, 0, 0);
+    }
+
+    fn parseFile(self: *Parser) Allocator.Error!void {
+        var items: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer items.deinit(self.gpa);
+
+        // Parse leading inner attributes `#![...]`.
+        while (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+            const attr = try self.parseInnerAttr();
+            try items.append(self.gpa, attr);
+        }
+
+        while (self.peek() != .eof) {
+            const before = self.pos;
+            if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+                const attr = try self.parseInnerAttr();
+                try items.append(self.gpa, attr);
+                continue;
+            }
+            if (self.eat(.semi)) continue;
+            const item = try self.parseItem();
+            try items.append(self.gpa, item);
+            if (self.pos == before) {
+                _ = try self.recordError();
+                _ = self.advance();
+            }
+        }
+
+        const span = try self.pushSpan(items.items);
+        self.ast.nodes.items(.lhs)[0] = span.start;
+        self.ast.nodes.items(.rhs)[0] = span.end;
+    }
+
+    fn parseInnerAttr(self: *Parser) Allocator.Error!NodeIndex {
+        const start_tok = self.advance(); // #
+        _ = self.advance(); // !
+        const lbr = self.pos;
+        if (self.peek() == .l_bracket) {
+            // Detect `#![no_std]` and `#![no_core]` (including inside `#![cfg_attr(..., no_std)]`).
+            const end_tok = self.skipBalanced(.l_bracket, .r_bracket);
+            var k = lbr + 1;
+            while (k < end_tok) : (k += 1) {
+                if (self.tags[k] == .ident) {
+                    const name = self.tokSlice(k);
+                    if (std.mem.eql(u8, name, "no_std")) {
+                        self.ast.summary.has_no_std = true;
+                    } else if (std.mem.eql(u8, name, "no_core")) {
+                        self.ast.summary.has_no_core = true;
+                    }
+                }
+            }
+            return self.addNode(.inner_attr, start_tok, lbr, end_tok);
+        }
+        return self.recordError();
+    }
+
+    fn skipOuterAttrs(self: *Parser) Allocator.Error!u32 {
+        var count: u32 = 0;
+        while (self.peek() == .pound and self.peekAt(1) == .l_bracket) {
+            const start_tok = self.advance(); // #
+            const lbr = self.pos;
+            const end_tok = self.skipBalanced(.l_bracket, .r_bracket);
+            _ = try self.addNode(.outer_attr, start_tok, lbr, end_tok);
+            count += 1;
+        }
+        return count;
+    }
+
+    fn skipBalanced(self: *Parser, open: TokenTag, close: TokenTag) u32 {
+        if (self.peek() != open) return self.pos;
+        _ = self.advance();
+        var depth: u32 = 1;
+        while (self.peek() != .eof and depth > 0) {
+            const t = self.peek();
+            if (t == open) {
+                depth += 1;
+            } else if (t == close) {
+                depth -= 1;
+            }
+            _ = self.advance();
+        }
+        return self.pos;
+    }
+
+    fn skipBalancedAny(self: *Parser) u32 {
+        return switch (self.peek()) {
+            .l_paren => self.skipBalanced(.l_paren, .r_paren),
+            .l_bracket => self.skipBalanced(.l_bracket, .r_bracket),
+            .l_brace => self.skipBalanced(.l_brace, .r_brace),
+            else => self.pos,
+        };
+    }
+
+    fn parseVisibility(self: *Parser) void {
+        if (self.peek() != .kw_pub) return;
+        _ = self.advance();
+        if (self.peek() == .l_paren) {
+            _ = self.skipBalanced(.l_paren, .r_paren);
+        }
+    }
+
+    fn parseItem(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.depth >= max_depth) {
+            _ = self.advance();
+            return self.recordError();
+        }
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        _ = try self.skipOuterAttrs();
+        self.parseVisibility();
+
+        // Item modifiers: `default`, `const`, `async`, `unsafe`, `auto`, `extern ("ABI")?`.
+        if (self.peek() == .kw_default and self.peekAt(1) != .bang) {
+            _ = self.advance();
+        }
+        if (self.peek() == .kw_const and self.peekAt(1) == .kw_fn) {
+            _ = self.advance();
+        }
+        if (self.peek() == .kw_async and (self.peekAt(1) == .kw_fn or self.peekAt(1) == .kw_unsafe)) {
+            _ = self.advance();
+        }
+        if (self.peek() == .kw_unsafe) {
+            self.ast.summary.unsafe_count += 1;
+            _ = self.advance();
+        }
+        if (self.peek() == .kw_auto and self.peekAt(1) == .kw_trait) {
+            _ = self.advance();
+        }
+        if (self.peek() == .kw_extern) {
+            self.ast.summary.extern_count += 1;
+            const ext_tok = self.advance();
+            if (self.peek() == .kw_crate) {
+                return self.parseExternCrate(ext_tok);
+            }
+            // Optional ABI string literal (`extern "C"` or `extern r#"C"#`).
+            if (self.peek() == .str_lit or self.peek() == .raw_str_lit) {
+                _ = self.advance();
+            }
+            if (self.peek() == .l_brace) {
+                return self.parseForeignMod(ext_tok);
+            }
+        }
+
+        self.ast.summary.item_count += 1;
+
+        return switch (self.peek()) {
+            .kw_fn => self.parseFnItem(),
+            .kw_struct => self.parseStructItem(false),
+            .kw_union => blk: {
+                // Weak keyword: only a union item if followed by an identifier (not `!` or `(`).
+                if (self.peekAt(1).isIdentLike()) {
+                    break :blk self.parseStructItem(true);
+                }
+                break :blk self.parseItemMacroCall();
+            },
+            .kw_enum => self.parseEnumItem(),
+            .kw_trait => self.parseTraitItem(),
+            .kw_impl => self.parseImplItem(),
+            .kw_type => self.parseTypeAliasItem(),
+            .kw_const => self.parseConstOrStaticItem(true),
+            .kw_static => self.parseConstOrStaticItem(false),
+            .kw_use => self.parseUseItem(),
+            .kw_mod => self.parseModItem(),
+            .kw_macro_rules => blk: {
+                if (self.peekAt(1) == .bang) {
+                    break :blk self.parseMacroRulesItem();
+                }
+                break :blk self.parseItemMacroCall();
+            },
+            else => self.parseItemMacroCall(),
+        };
+    }
+
+    fn parseExternCrate(self: *Parser, ext_tok: u32) Allocator.Error!NodeIndex {
+        _ = self.advance(); // crate
+        const name_tok = self.advance();
+        if (self.eat(.kw_as)) {
+            _ = self.advance();
+        }
+        _ = self.eat(.semi);
+        self.ast.summary.item_count += 1;
+        return self.addNode(.item_extern_crate, ext_tok, name_tok, self.pos);
+    }
+
+    fn parseForeignMod(self: *Parser, ext_tok: u32) Allocator.Error!NodeIndex {
+        _ = self.advance(); // {
+        var members: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer members.deinit(self.gpa);
+        while (self.peek() != .r_brace and self.peek() != .eof) {
+            const before = self.pos;
+            if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+                try members.append(self.gpa, try self.parseInnerAttr());
+                continue;
+            }
+            if (self.eat(.semi)) continue;
+            try members.append(self.gpa, try self.parseItem());
+            if (self.pos == before) _ = self.advance();
+        }
+        _ = self.eat(.r_brace);
+        const span = try self.pushSpan(members.items);
+        self.ast.summary.item_count += 1;
+        return self.addNode(.item_foreign_mod, ext_tok, span.start, span.end);
+    }
+
+    fn parseUseItem(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // use
+        const start = self.pos;
+        var brace_depth: u32 = 0;
+        while (self.peek() != .eof) {
+            const t = self.peek();
+            if (t == .l_brace) {
+                brace_depth += 1;
+            } else if (t == .r_brace) {
+                if (brace_depth == 0) break;
+                brace_depth -= 1;
+            } else if (t == .semi and brace_depth == 0) {
+                _ = self.advance();
+                break;
+            }
+            _ = self.advance();
+        }
+        return self.addNode(.item_use, tok, start, self.pos);
+    }
+
+    fn parseModItem(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // mod
+        const name_tok = if (self.peek().isIdentLike()) self.advance() else self.pos;
+        if (self.eat(.semi)) {
+            return self.addNode(.item_mod, tok, name_tok, null_node);
+        }
+        if (self.eat(.l_brace)) {
+            var members: std.ArrayListUnmanaged(NodeIndex) = .empty;
+            defer members.deinit(self.gpa);
+            while (self.peek() != .r_brace and self.peek() != .eof) {
+                const before = self.pos;
+                if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+                    try members.append(self.gpa, try self.parseInnerAttr());
+                    continue;
+                }
+                if (self.eat(.semi)) continue;
+                try members.append(self.gpa, try self.parseItem());
+                if (self.pos == before) _ = self.advance();
+            }
+            _ = self.eat(.r_brace);
+            const span = try self.pushSpan(members.items);
+            return self.addNode(.item_mod, tok, span.start, span.end);
+        }
+        return self.recordError();
+    }
+
+    fn parseMacroRulesItem(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // macro_rules
+        _ = self.advance(); // !
+        const name_tok = self.advance();
+        const body_start = self.pos;
+        const body_end = self.skipBalancedAny();
+        if (self.tags[body_start] != .l_brace) {
+            _ = self.eat(.semi);
+        }
+        self.ast.summary.macro_def_count += 1;
+        return self.addNode(.item_macro_rules, tok, name_tok, body_end);
+    }
+
+    fn parseItemMacroCall(self: *Parser) Allocator.Error!NodeIndex {
+        const start_tok = self.pos;
+        // Parse macro path: optional `::`, then `ident (:: ident)* !`.
+        _ = self.eat(.colon_colon);
+        if (!self.peek().isIdentLike() and self.peek() != .kw_self and self.peek() != .kw_super and self.peek() != .kw_crate) {
+            const err = try self.recordError();
+            _ = self.advance();
+            return err;
+        }
+        _ = self.advance();
+        while (self.peek() == .colon_colon) {
+            _ = self.advance();
+            if (self.peek().isIdentLike() or self.peek() == .kw_self or self.peek() == .kw_super or self.peek() == .kw_crate) {
+                _ = self.advance();
+            } else break;
+        }
+        if (self.eat(.bang)) {
+            // Optional macro_rules-like ident before delimiter: `macro_name! ident { ... }`
+            if (self.peek().isIdentLike()) {
+                _ = self.advance();
+            }
+            const open = self.peek();
+            const end_tok = self.skipBalancedAny();
+            if (open != .l_brace) {
+                _ = self.eat(.semi);
+            }
+            self.ast.summary.macro_call_count += 1;
+            return self.addNode(.item_macro_call, start_tok, start_tok, end_tok);
+        }
+        return self.recordError();
+    }
+
+    fn parseGenerics(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.peek() != .lt) return null_node;
+        const start_tok = self.advance(); // <
+        var angle_depth: u32 = 1;
+        while (self.peek() != .eof and angle_depth > 0) {
+            switch (self.peek()) {
+                .lt => {
+                    angle_depth += 1;
+                    _ = self.advance();
+                },
+                .gt => {
+                    angle_depth -= 1;
+                    _ = self.advance();
+                },
+                .shr => {
+                    // `>>` closes two generic lists if depth >= 2, else consume 1.
+                    if (angle_depth >= 2) {
+                        angle_depth -= 2;
+                        _ = self.advance();
+                    } else {
+                        angle_depth = 0;
+                        _ = self.advance();
+                    }
+                },
+                .l_paren, .l_bracket, .l_brace => {
+                    _ = self.skipBalancedAny();
+                },
+                else => {
+                    _ = self.advance();
+                },
+            }
+        }
+        return self.addNode(.generic_params, start_tok, start_tok, self.pos);
+    }
+
+    fn parseWhereClause(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.peek() != .kw_where) return null_node;
+        const start_tok = self.advance(); // where
+        while (self.peek() != .eof and self.peek() != .l_brace and self.peek() != .semi and self.peek() != .eq) {
+            if (self.peek() == .l_paren or self.peek() == .l_bracket) {
+                _ = self.skipBalancedAny();
+            } else if (self.peek() == .lt) {
+                _ = try self.parseGenerics();
+            } else {
+                _ = self.advance();
+            }
+        }
+        return self.addNode(.where_clause, start_tok, start_tok, self.pos);
+    }
+
+    fn parseFnItem(self: *Parser) Allocator.Error!NodeIndex {
+        const fn_tok = self.advance(); // fn
+        const name_tok = if (self.peek().isIdentLike()) self.advance() else self.pos;
+        self.ast.summary.fn_count += 1;
+
+        _ = try self.parseGenerics();
+
+        // Parameter list `( ... )`.
+        var params: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer params.deinit(self.gpa);
+        if (self.eat(.l_paren)) {
+            while (self.peek() != .r_paren and self.peek() != .eof) {
+                const before = self.pos;
+                _ = try self.skipOuterAttrs();
+                const param_tok = self.pos;
+                if (self.peek() == .dot_dot_dot) {
+                    _ = self.advance();
+                    try params.append(self.gpa, try self.addNode(.fn_param, param_tok, null_node, null_node));
+                } else if (self.isSelfParam()) {
+                    _ = self.eat(.amp);
+                    if (self.peek() == .lifetime) _ = self.advance();
+                    _ = self.eat(.kw_mut);
+                    _ = self.eat(.kw_self);
+                    var self_ty: NodeIndex = null_node;
+                    if (self.eat(.colon)) {
+                        self_ty = try self.parseType();
+                    }
+                    try params.append(self.gpa, try self.addNode(.fn_param, param_tok, null_node, self_ty));
+                } else {
+                    const pat = try self.parsePattern();
+                    var ty: NodeIndex = null_node;
+                    if (self.eat(.colon)) {
+                        ty = try self.parseType();
+                    }
+                    try params.append(self.gpa, try self.addNode(.fn_param, param_tok, pat, ty));
+                }
+                if (!self.eat(.comma)) {
+                    if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                }
+            }
+            _ = self.eat(.r_paren);
+        }
+
+        // Optional return type `-> Ty`.
+        if (self.eat(.arrow)) {
+            _ = try self.parseType();
+        }
+
+        _ = try self.parseWhereClause();
+
+        var body: NodeIndex = null_node;
+        if (self.peek() == .l_brace) {
+            body = try self.parseBlock();
+        } else {
+            _ = self.eat(.semi);
+        }
+
+        _ = name_tok;
+        const span = try self.pushSpan(params.items);
+        return self.addNode(.item_fn, fn_tok, span.start, body);
+    }
+
+    fn isSelfParam(self: *const Parser) bool {
+        var off: u32 = 0;
+        if (self.peekAt(off) == .amp) {
+            off += 1;
+            if (self.peekAt(off) == .lifetime) off += 1;
+        }
+        if (self.peekAt(off) == .kw_mut) off += 1;
+        return self.peekAt(off) == .kw_self;
+    }
+
+    fn parseStructItem(self: *Parser, is_union: bool) Allocator.Error!NodeIndex {
+        const kw_tok = self.advance(); // struct or union
+        _ = if (self.peek().isIdentLike()) self.advance() else self.pos;
+        if (!is_union) self.ast.summary.struct_count += 1;
+
+        _ = try self.parseGenerics();
+
+        var fields: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer fields.deinit(self.gpa);
+
+        if (self.peek() == .l_paren) {
+            // Tuple struct `struct Foo(pub T, U) where ...;`
+            _ = self.advance();
+            while (self.peek() != .r_paren and self.peek() != .eof) {
+                const before = self.pos;
+                _ = try self.skipOuterAttrs();
+                self.parseVisibility();
+                const ftok = self.pos;
+                const ty = try self.parseType();
+                try fields.append(self.gpa, try self.addNode(.field_decl, ftok, null_node, ty));
+                if (!self.eat(.comma)) {
+                    if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                }
+            }
+            _ = self.eat(.r_paren);
+            _ = try self.parseWhereClause();
+            _ = self.eat(.semi);
+        } else {
+            _ = try self.parseWhereClause();
+            if (self.eat(.l_brace)) {
+                while (self.peek() != .r_brace and self.peek() != .eof) {
+                    const before = self.pos;
+                    _ = try self.skipOuterAttrs();
+                    self.parseVisibility();
+                    const ftok = self.pos;
+                    if (self.peek().isIdentLike()) _ = self.advance();
+                    var ty: NodeIndex = null_node;
+                    if (self.eat(.colon)) {
+                        ty = try self.parseType();
+                    }
+                    try fields.append(self.gpa, try self.addNode(.field_decl, ftok, ftok, ty));
+                    if (!self.eat(.comma)) {
+                        if (self.pos == before and self.peek() != .r_brace) _ = self.advance();
+                    }
+                }
+                _ = self.eat(.r_brace);
+            } else {
+                _ = self.eat(.semi);
+            }
+        }
+
+        const span = try self.pushSpan(fields.items);
+        return self.addNode(if (is_union) .item_union else .item_struct, kw_tok, span.start, span.end);
+    }
+
+    fn parseEnumItem(self: *Parser) Allocator.Error!NodeIndex {
+        const kw_tok = self.advance(); // enum
+        _ = if (self.peek().isIdentLike()) self.advance() else self.pos;
+        self.ast.summary.enum_count += 1;
+
+        _ = try self.parseGenerics();
+        _ = try self.parseWhereClause();
+
+        var variants: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer variants.deinit(self.gpa);
+
+        if (self.eat(.l_brace)) {
+            while (self.peek() != .r_brace and self.peek() != .eof) {
+                const before = self.pos;
+                _ = try self.skipOuterAttrs();
+                if (self.peek() == .r_brace) break;
+                const vtok = self.advance();
+                var payload_end: u32 = null_node;
+                if (self.peek() == .l_paren) {
+                    _ = self.advance();
+                    while (self.peek() != .r_paren and self.peek() != .eof) {
+                        const fb = self.pos;
+                        _ = try self.skipOuterAttrs();
+                        self.parseVisibility();
+                        _ = try self.parseType();
+                        if (!self.eat(.comma) and self.pos == fb and self.peek() != .r_paren) _ = self.advance();
+                    }
+                    _ = self.eat(.r_paren);
+                    payload_end = self.pos;
+                } else if (self.peek() == .l_brace) {
+                    _ = self.advance();
+                    while (self.peek() != .r_brace and self.peek() != .eof) {
+                        const fb = self.pos;
+                        _ = try self.skipOuterAttrs();
+                        self.parseVisibility();
+                        if (self.peek().isIdentLike()) _ = self.advance();
+                        if (self.eat(.colon)) _ = try self.parseType();
+                        if (!self.eat(.comma) and self.pos == fb and self.peek() != .r_brace) _ = self.advance();
+                    }
+                    _ = self.eat(.r_brace);
+                    payload_end = self.pos;
+                }
+                var discr: NodeIndex = null_node;
+                if (self.eat(.eq)) {
+                    discr = try self.parseExpr(true);
+                }
+                try variants.append(self.gpa, try self.addNode(.enum_variant, vtok, payload_end, discr));
+                if (!self.eat(.comma)) {
+                    if (self.pos == before and self.peek() != .r_brace) _ = self.advance();
+                }
+            }
+            _ = self.eat(.r_brace);
+        }
+
+        const span = try self.pushSpan(variants.items);
+        return self.addNode(.item_enum, kw_tok, span.start, span.end);
+    }
+
+    fn parseTraitItem(self: *Parser) Allocator.Error!NodeIndex {
+        const kw_tok = self.advance(); // trait
+        _ = if (self.peek().isIdentLike()) self.advance() else self.pos;
+        self.ast.summary.trait_count += 1;
+
+        _ = try self.parseGenerics();
+        if (self.eat(.colon)) {
+            self.skipTypeBoundsUntilBraceOrWhere();
+        }
+        _ = try self.parseWhereClause();
+
+        var members: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer members.deinit(self.gpa);
+        if (self.eat(.l_brace)) {
+            while (self.peek() != .r_brace and self.peek() != .eof) {
+                const before = self.pos;
+                if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+                    try members.append(self.gpa, try self.parseInnerAttr());
+                    continue;
+                }
+                if (self.eat(.semi)) continue;
+                try members.append(self.gpa, try self.parseItem());
+                if (self.pos == before) _ = self.advance();
+            }
+            _ = self.eat(.r_brace);
+        } else {
+            _ = self.eat(.semi);
+        }
+
+        const span = try self.pushSpan(members.items);
+        return self.addNode(.item_trait, kw_tok, span.start, span.end);
+    }
+
+    fn parseImplItem(self: *Parser) Allocator.Error!NodeIndex {
+        const kw_tok = self.advance(); // impl
+        self.ast.summary.impl_count += 1;
+
+        _ = try self.parseGenerics();
+        _ = self.eat(.kw_const);
+        _ = self.eat(.bang);
+        _ = try self.parseType();
+        if (self.eat(.kw_for)) {
+            if (self.peek() == .dot_dot) {
+                _ = self.advance(); // `impl Trait for .. {}`
+            } else {
+                _ = try self.parseType();
+            }
+        }
+        _ = try self.parseWhereClause();
+
+        var members: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer members.deinit(self.gpa);
+        if (self.eat(.l_brace)) {
+            while (self.peek() != .r_brace and self.peek() != .eof) {
+                const before = self.pos;
+                if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+                    try members.append(self.gpa, try self.parseInnerAttr());
+                    continue;
+                }
+                if (self.eat(.semi)) continue;
+                try members.append(self.gpa, try self.parseItem());
+                if (self.pos == before) _ = self.advance();
+            }
+            _ = self.eat(.r_brace);
+        } else {
+            _ = self.eat(.semi);
+        }
+
+        const span = try self.pushSpan(members.items);
+        return self.addNode(.item_impl, kw_tok, span.start, span.end);
+    }
+
+    fn parseTypeAliasItem(self: *Parser) Allocator.Error!NodeIndex {
+        const kw_tok = self.advance(); // type
+        const name_tok = if (self.peek().isIdentLike()) self.advance() else self.pos;
+        _ = try self.parseGenerics();
+        if (self.eat(.colon)) {
+            self.skipTypeBoundsUntilEqSemiWhere();
+        }
+        _ = try self.parseWhereClause();
+        var target: NodeIndex = null_node;
+        if (self.eat(.eq)) {
+            target = try self.parseType();
+            _ = try self.parseWhereClause();
+        }
+        _ = self.eat(.semi);
+        return self.addNode(.item_type_alias, kw_tok, name_tok, target);
+    }
+
+    fn parseConstOrStaticItem(self: *Parser, is_const: bool) Allocator.Error!NodeIndex {
+        const kw_tok = self.advance(); // const or static
+        if (!is_const) _ = self.eat(.kw_mut);
+        const name_tok = self.advance();
+        var ty: NodeIndex = null_node;
+        if (self.eat(.colon)) {
+            ty = try self.parseType();
+        }
+        var init_expr: NodeIndex = null_node;
+        if (self.eat(.eq)) {
+            init_expr = try self.parseExpr(true);
+        }
+        _ = self.eat(.semi);
+        _ = name_tok;
+        return self.addNode(if (is_const) .item_const else .item_static, kw_tok, ty, init_expr);
+    }
+
+    fn skipTypeBoundsUntilBraceOrWhere(self: *Parser) void {
+        while (self.peek() != .eof and self.peek() != .l_brace and self.peek() != .kw_where and self.peek() != .semi) {
+            if (self.peek() == .l_paren or self.peek() == .l_bracket) {
+                _ = self.skipBalancedAny();
+            } else if (self.peek() == .lt) {
+                self.skipAngleBalanced();
+            } else {
+                _ = self.advance();
+            }
+        }
+    }
+
+    fn skipTypeBoundsUntilEqSemiWhere(self: *Parser) void {
+        while (self.peek() != .eof and self.peek() != .eq and self.peek() != .semi and self.peek() != .kw_where) {
+            if (self.peek() == .l_paren or self.peek() == .l_bracket) {
+                _ = self.skipBalancedAny();
+            } else if (self.peek() == .lt) {
+                self.skipAngleBalanced();
+            } else {
+                _ = self.advance();
+            }
+        }
+    }
+
+    fn skipAngleBalanced(self: *Parser) void {
+        if (self.peek() != .lt) return;
+        _ = self.advance();
+        var depth: u32 = 1;
+        while (self.peek() != .eof and depth > 0) {
+            switch (self.peek()) {
+                .lt => {
+                    depth += 1;
+                    _ = self.advance();
+                },
+                .gt => {
+                    depth -= 1;
+                    _ = self.advance();
+                },
+                .shr => {
+                    depth = if (depth >= 2) depth - 2 else 0;
+                    _ = self.advance();
+                },
+                .l_paren, .l_bracket, .l_brace => {
+                    _ = self.skipBalancedAny();
+                },
+                else => {
+                    _ = self.advance();
+                },
+            }
+        }
+    }
+
+    // =========================================================================
+    // Blocks & Statements
+    // =========================================================================
+
+    fn parseBlock(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.depth >= max_depth) {
+            const tok = self.pos;
+            _ = self.skipBalanced(.l_brace, .r_brace);
+            return self.addNode(.expr_block, tok, 0, 0);
+        }
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        const open_tok = self.advance(); // {
+        var stmts: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer stmts.deinit(self.gpa);
+
+        // Inner attributes inside blocks `#![...]`.
+        while (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+            try stmts.append(self.gpa, try self.parseInnerAttr());
+        }
+
+        while (self.peek() != .r_brace and self.peek() != .eof) {
+            const before = self.pos;
+            if (self.eat(.semi)) continue;
+            const stmt = try self.parseStmt();
+            try stmts.append(self.gpa, stmt);
+            if (self.pos == before) {
+                _ = try self.recordError();
+                _ = self.advance();
+            }
+        }
+        _ = self.eat(.r_brace);
+
+        const span = try self.pushSpan(stmts.items);
+        return self.addNode(.expr_block, open_tok, span.start, span.end);
+    }
+
+    fn parseStmt(self: *Parser) Allocator.Error!NodeIndex {
+        const attr_start = self.pos;
+        const had_attrs = (try self.skipOuterAttrs()) > 0;
+        _ = attr_start;
+
+        if (self.peek() == .kw_let) {
+            return self.parseLetStmt();
+        }
+
+        if (self.startsItem()) {
+            const item = try self.parseItem();
+            return self.addNode(.stmt_item, self.ast.nodes.items(.main_tok)[item], item, null_node);
+        }
+
+        _ = had_attrs;
+        const expr = try self.parseStmtOrArmExpr();
+        if (self.eat(.semi)) {
+            return self.addNode(.stmt_expr_semi, self.ast.nodes.items(.main_tok)[expr], expr, null_node);
+        }
+        return self.addNode(.stmt_expr, self.ast.nodes.items(.main_tok)[expr], expr, null_node);
+    }
+
+    fn startsItem(self: *const Parser) bool {
+        return switch (self.peek()) {
+            .kw_pub, .kw_fn, .kw_struct, .kw_enum, .kw_trait, .kw_impl, .kw_type, .kw_static, .kw_use, .kw_mod, .kw_extern => true,
+            .kw_macro_rules => self.peekAt(1) == .bang,
+            .kw_union => self.peekAt(1).isIdentLike(),
+            .kw_const => self.peekAt(1) != .l_brace, // `const { ... }` is an expression; `const X` / `const fn` is an item.
+            .kw_unsafe => switch (self.peekAt(1)) {
+                .kw_fn, .kw_trait, .kw_impl, .kw_extern => true,
+                else => false,
+            },
+            .kw_async => self.peekAt(1) == .kw_fn or (self.peekAt(1) == .kw_unsafe and self.peekAt(2) == .kw_fn),
+            .kw_default => switch (self.peekAt(1)) {
+                .kw_fn, .kw_impl, .kw_const, .kw_type, .kw_unsafe => true,
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    fn parseLetStmt(self: *Parser) Allocator.Error!NodeIndex {
+        const let_tok = self.advance(); // let
+        const pat = try self.parsePattern();
+        if (self.eat(.colon)) {
+            _ = try self.parseType();
+        }
+        var init_expr: NodeIndex = null_node;
+        if (self.eat(.eq)) {
+            init_expr = try self.parseExpr(true);
+            if (self.eat(.kw_else)) {
+                _ = try self.parseBlock();
+            }
+        }
+        _ = self.eat(.semi);
+        return self.addNode(.stmt_let, let_tok, pat, init_expr);
+    }
+
+    // =========================================================================
+    // Expressions (Pratt Precedence Climbing)
+    // =========================================================================
+
+    fn parseExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        return self.parseExprBp(1, allow_struct_lit);
+    }
+
+    fn isBlockExprStart(self: *const Parser) bool {
+        return switch (self.peek()) {
+            .l_brace, .kw_if, .kw_match, .kw_while, .kw_loop => true,
+            .kw_for => self.peekAt(1) != .lt,
+            .kw_unsafe, .kw_const, .kw_try => self.peekAt(1) == .l_brace,
+            .kw_async => self.peekAt(1) == .l_brace or (self.peekAt(1) == .kw_move and self.peekAt(2) == .l_brace),
+            .lifetime => self.peekAt(1) == .colon,
+            else => false,
+        };
+    }
+
+    /// Parses an expression at statement or match-arm root position.
+    /// Per Rust's `ExpressionWithBlock` grammar, a block-terminated expression
+    /// (`{ ... }`, `if`, `match`, `while`, `for`, `loop`, `unsafe { ... }`, etc.)
+    /// ends immediately at `}` unless explicitly continued by `.` or `?` (it never
+    /// greedily swallows a following `(`, `[`, `&`, `-`, `|`, or `*` that starts
+    /// the next statement or match arm pattern).
+    fn parseStmtOrArmExpr(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.isBlockExprStart()) {
+            var lhs = try self.parsePrimaryExpr(true);
+            while (self.peek() == .dot or self.peek() == .question) {
+                lhs = try self.parsePostfixExpr(lhs, true);
+            }
+            // If immediately followed by `.` / `?` we already consumed it; if followed by
+            // an unambiguous infix continuation like `+`, `==`, `as`, `&&`, `||`, continue.
+            const next = self.peek();
+            if (next == .plus or next == .slash or next == .percent or next == .kw_as or
+                next == .eq_eq or next == .bang_eq or next == .lt_eq or next == .gt_eq or
+                next == .amp_amp or next == .pipe_pipe or isAssignOp(next))
+            {
+                return self.parseInfixTail(lhs, 1, true);
+            }
+            return lhs;
+        }
+        return self.parseExpr(true);
+    }
+
+    fn infixBp(tag: TokenTag) struct { l: u8, r: u8 } {
+        return switch (tag) {
+            // Assignment (right-associative)
+            .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .shl_eq, .shr_eq => .{ .l = 2, .r = 1 },
+            // Ranges
+            .dot_dot, .dot_dot_eq => .{ .l = 3, .r = 4 },
+            // Logical OR
+            .pipe_pipe => .{ .l = 5, .r = 6 },
+            // Logical AND
+            .amp_amp => .{ .l = 7, .r = 8 },
+            // Comparison
+            .eq_eq, .bang_eq, .lt, .lt_eq, .gt, .gt_eq => .{ .l = 9, .r = 10 },
+            // Bitwise OR
+            .pipe => .{ .l = 11, .r = 12 },
+            // Bitwise XOR
+            .caret => .{ .l = 13, .r = 14 },
+            // Bitwise AND
+            .amp => .{ .l = 15, .r = 16 },
+            // Shifts
+            .shl, .shr => .{ .l = 17, .r = 18 },
+            // Additive
+            .plus, .minus => .{ .l = 19, .r = 20 },
+            // Multiplicative
+            .star, .slash, .percent => .{ .l = 21, .r = 22 },
+            // Cast `as`
+            .kw_as => .{ .l = 23, .r = 24 },
+            else => .{ .l = 0, .r = 0 },
+        };
+    }
+
+    fn isAssignOp(tag: TokenTag) bool {
+        return switch (tag) {
+            .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .shl_eq, .shr_eq => true,
+            else => false,
+        };
+    }
+
+    fn parseExprBp(self: *Parser, min_bp: u8, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        if (self.depth >= max_depth) {
+            _ = self.advance();
+            return self.recordError();
+        }
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        const lhs = try self.parsePrefixExpr(allow_struct_lit);
+        return self.parseInfixTail(lhs, min_bp, allow_struct_lit);
+    }
+
+    fn parseInfixTail(self: *Parser, initial_lhs: NodeIndex, min_bp: u8, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        var lhs = initial_lhs;
+
+        while (true) {
+            const op = self.peek();
+            const bp = infixBp(op);
+            if (bp.l == 0 or bp.l < min_bp) break;
+
+            const op_tok = self.advance();
+
+            if (op == .kw_as) {
+                const ty = try self.parseTypeWithBounds(false);
+                lhs = try self.addNode(.expr_cast, op_tok, lhs, ty);
+                continue;
+            }
+
+            if (op == .dot_dot or op == .dot_dot_eq) {
+                const rhs = if (self.canStartExpr(allow_struct_lit)) try self.parseExprBp(bp.r, allow_struct_lit) else null_node;
+                lhs = try self.addNode(.expr_range, op_tok, lhs, rhs);
+                continue;
+            }
+
+            const rhs = try self.parseExprBp(bp.r, allow_struct_lit);
+            const node_tag: NodeTag = if (isAssignOp(op)) .expr_assign else .expr_binary;
+            lhs = try self.addNode(node_tag, op_tok, lhs, rhs);
+        }
+
+        return lhs;
+    }
+
+    fn canStartExpr(self: *const Parser, allow_struct_lit: bool) bool {
+        return switch (self.peek()) {
+            .eof, .r_paren, .r_bracket, .r_brace, .comma, .semi, .colon, .fat_arrow => false,
+            .l_brace => allow_struct_lit,
+            else => true,
+        };
+    }
+
+    fn parsePrefixExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        const tag = self.peek();
+        switch (tag) {
+            .minus, .bang, .star => {
+                const op_tok = self.advance();
+                const rhs = try self.parseExprBp(25, allow_struct_lit);
+                return self.addNode(.expr_unary, op_tok, rhs, null_node);
+            },
+            .amp, .amp_amp => {
+                const op_tok = self.advance();
+                if (self.peek() == .kw_raw and (self.peekAt(1) == .kw_const or self.peekAt(1) == .kw_mut)) {
+                    _ = self.advance(); // raw
+                    _ = self.advance(); // const/mut
+                } else {
+                    _ = self.eat(.kw_mut);
+                }
+                const rhs = try self.parseExprBp(25, allow_struct_lit);
+                return self.addNode(.expr_unary, op_tok, rhs, null_node);
+            },
+            .dot_dot, .dot_dot_eq => {
+                const op_tok = self.advance();
+                const rhs = if (self.canStartExpr(allow_struct_lit)) try self.parseExprBp(4, allow_struct_lit) else null_node;
+                return self.addNode(.expr_range, op_tok, null_node, rhs);
+            },
+            .kw_return => {
+                const tok = self.advance();
+                const val = if (self.canStartExpr(true)) try self.parseExpr(allow_struct_lit) else null_node;
+                return self.addNode(.expr_return, tok, val, null_node);
+            },
+            .kw_break => {
+                const tok = self.advance();
+                if (self.peek() == .lifetime) _ = self.advance();
+                const val = if (self.canStartExpr(allow_struct_lit))
+                    try self.parseExpr(allow_struct_lit)
+                else
+                    null_node;
+                return self.addNode(.expr_break, tok, val, null_node);
+            },
+            .kw_continue => {
+                const tok = self.advance();
+                const lbl = if (self.peek() == .lifetime) self.advance() else null_node;
+                return self.addNode(.expr_continue, tok, lbl, null_node);
+            },
+            .kw_let => {
+                // `if let pat = expr && let pat2 = expr2`
+                const tok = self.advance();
+                const pat = try self.parsePattern();
+                _ = self.eat(.eq);
+                const rhs = try self.parseExprBp(8, allow_struct_lit);
+                return self.addNode(.expr_let_cond, tok, pat, rhs);
+            },
+            else => {
+                const primary = try self.parsePrimaryExpr(allow_struct_lit);
+                return self.parsePostfixExpr(primary, allow_struct_lit);
+            },
+        }
+    }
+
+    fn parsePrimaryExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        const tag = self.peek();
+        switch (tag) {
+            .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => {
+                const tok = self.advance();
+                return self.addNode(.expr_literal, tok, 0, 0);
+            },
+            .l_brace => return self.parseBlock(),
+            .kw_unsafe => {
+                if (self.peekAt(1) == .l_brace) {
+                    const tok = self.advance();
+                    self.ast.summary.unsafe_count += 1;
+                    const blk = try self.parseBlock();
+                    return self.addNode(.expr_unsafe_block, tok, blk, null_node);
+                }
+                return self.recordError();
+            },
+            .kw_async => {
+                const tok = self.advance();
+                _ = self.eat(.kw_move);
+                if (self.peek() == .l_brace) {
+                    const blk = try self.parseBlock();
+                    return self.addNode(.expr_async_block, tok, blk, null_node);
+                }
+                if (self.peek() == .pipe or self.peek() == .pipe_pipe) {
+                    return self.parseClosure(tok, allow_struct_lit);
+                }
+                return self.recordError();
+            },
+            .kw_const => {
+                if (self.peekAt(1) == .l_brace) {
+                    const tok = self.advance();
+                    const blk = try self.parseBlock();
+                    return self.addNode(.expr_const_block, tok, blk, null_node);
+                }
+                return self.recordError();
+            },
+            .kw_try => {
+                if (self.peekAt(1) == .l_brace) {
+                    const tok = self.advance();
+                    const blk = try self.parseBlock();
+                    return self.addNode(.expr_try_block, tok, blk, null_node);
+                }
+                // `try` is a weak keyword — treat as identifier path!
+                return self.parsePathOrMacroOrStructExpr(allow_struct_lit);
+            },
+            .kw_move => {
+                const tok = self.advance();
+                if (self.peek() == .pipe or self.peek() == .pipe_pipe) {
+                    return self.parseClosure(tok, allow_struct_lit);
+                }
+                return self.recordError();
+            },
+            .pipe, .pipe_pipe => return self.parseClosure(self.pos, allow_struct_lit),
+            .kw_if => return self.parseIfExpr(),
+            .kw_match => return self.parseMatchExpr(),
+            .kw_while => return self.parseWhileExpr(),
+            .kw_for => {
+                if (self.peekAt(1) == .lt) {
+                    // `for<'a> |x: &'a T| ...` higher-ranked closure
+                    const tok = self.advance();
+                    _ = try self.parseGenerics();
+                    _ = self.eat(.kw_async);
+                    _ = self.eat(.kw_move);
+                    return self.parseClosure(tok, allow_struct_lit);
+                }
+                return self.parseForExpr();
+            },
+            .kw_loop => return self.parseLoopExpr(),
+            .lifetime => {
+                // Labelled loop or block: `'outer: loop { ... }` / `'a: { ... }`
+                const lbl = self.advance();
+                _ = self.eat(.colon);
+                return switch (self.peek()) {
+                    .kw_while => self.parseWhileExpr(),
+                    .kw_for => self.parseForExpr(),
+                    .kw_loop => self.parseLoopExpr(),
+                    .l_brace => self.parseBlock(),
+                    else => self.addNode(.expr_literal, lbl, 0, 0),
+                };
+            },
+            .l_paren => return self.parseParenOrTupleExpr(),
+            .l_bracket => return self.parseArrayExpr(),
+            .lt => {
+                // Qualified path `<T as Trait>::Item`
+                const start_tok = self.advance();
+                _ = try self.parseType();
+                if (self.eat(.kw_as)) {
+                    _ = try self.parseType();
+                }
+                _ = self.eat(.gt);
+                while (self.eat(.colon_colon)) {
+                    if (self.peek() == .lt) {
+                        self.skipAngleBalanced();
+                    } else if (self.peek().isAnyKeywordOrIdent()) {
+                        _ = self.advance();
+                    }
+                }
+                return self.addNode(.expr_path, start_tok, start_tok, self.pos);
+            },
+            .colon_colon, .ident, .raw_ident, .kw_self, .kw_Self, .kw_super, .kw_crate, .kw_macro_rules, .kw_union, .kw_default, .kw_auto, .kw_raw, .kw_gen => {
+                return self.parsePathOrMacroOrStructExpr(allow_struct_lit);
+            },
+            else => {
+                const err = try self.recordError();
+                if (self.peek() != .r_brace and self.peek() != .r_paren and self.peek() != .r_bracket and self.peek() != .semi and self.peek() != .comma) {
+                    _ = self.advance();
+                }
+                return err;
+            },
+        }
+    }
+
+    fn parsePathOrMacroOrStructExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        const start_tok = self.pos;
+        _ = self.eat(.colon_colon);
+        if (self.peek().isAnyKeywordOrIdent()) {
+            _ = self.advance();
+        }
+        while (self.peek() == .colon_colon) {
+            _ = self.advance();
+            if (self.peek() == .lt) {
+                self.skipAngleBalanced();
+            } else if (self.peek().isAnyKeywordOrIdent()) {
+                _ = self.advance();
+            } else break;
+        }
+
+        // Macro call `path!(...)` / `path![...]` / `path!{...}`.
+        if (self.peek() == .bang and (self.peekAt(1) == .l_paren or self.peekAt(1) == .l_bracket or self.peekAt(1) == .l_brace)) {
+            _ = self.advance(); // !
+            const end_tok = self.skipBalancedAny();
+            self.ast.summary.macro_call_count += 1;
+            return self.addNode(.expr_macro_call, start_tok, start_tok, end_tok);
+        }
+
+        // Struct literal `Path { a: 1, b, ..rest }` (only when allowed by enclosing context).
+        if (allow_struct_lit and self.peek() == .l_brace) {
+            return self.parseStructLit(start_tok);
+        }
+
+        return self.addNode(.expr_path, start_tok, start_tok, self.pos);
+    }
+
+    fn parseStructLit(self: *Parser, path_tok: u32) Allocator.Error!NodeIndex {
+        _ = self.advance(); // {
+        var fields: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer fields.deinit(self.gpa);
+
+        while (self.peek() != .r_brace and self.peek() != .eof) {
+            const before = self.pos;
+            _ = try self.skipOuterAttrs();
+            if (self.peek() == .r_brace) break;
+            if (self.eat(.dot_dot)) {
+                if (self.peek() != .r_brace) {
+                    const base = try self.parseExpr(true);
+                    try fields.append(self.gpa, base);
+                }
+                _ = self.eat(.comma);
+                break;
+            }
+            const ftok = self.advance();
+            var val: NodeIndex = null_node;
+            if (self.eat(.colon)) {
+                val = try self.parseExpr(true);
+            }
+            try fields.append(self.gpa, try self.addNode(.expr_struct_field, ftok, ftok, val));
+            if (!self.eat(.comma)) {
+                if (self.pos == before and self.peek() != .r_brace) _ = self.advance();
+            }
+        }
+        _ = self.eat(.r_brace);
+        const span = try self.pushSpan(fields.items);
+        return self.addNode(.expr_struct_lit, path_tok, span.start, span.end);
+    }
+
+    fn parsePostfixExpr(self: *Parser, initial_lhs: NodeIndex, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        _ = allow_struct_lit;
+        var lhs = initial_lhs;
+
+        while (true) {
+            switch (self.peek()) {
+                .l_paren => {
+                    const tok = self.advance();
+                    var args: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                    defer args.deinit(self.gpa);
+                    while (self.peek() != .r_paren and self.peek() != .eof) {
+                        const before = self.pos;
+                        _ = try self.skipOuterAttrs();
+                        if (self.peek() == .r_paren) break;
+                        try args.append(self.gpa, try self.parseExpr(true));
+                        if (!self.eat(.comma)) {
+                            if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                        }
+                    }
+                    _ = self.eat(.r_paren);
+                    const span = try self.pushSpan(args.items);
+                    lhs = try self.addNode(.expr_call, tok, lhs, span.start);
+                },
+                .l_bracket => {
+                    const tok = self.advance();
+                    const idx_expr = try self.parseExpr(true);
+                    _ = self.eat(.r_bracket);
+                    lhs = try self.addNode(.expr_index, tok, lhs, idx_expr);
+                },
+                .dot => {
+                    const dot_tok = self.advance();
+                    if (self.peek() == .kw_await) {
+                        const aw = self.advance();
+                        lhs = try self.addNode(.expr_await, aw, lhs, null_node);
+                    } else if (self.peek() == .int_lit or self.peek() == .float_lit) {
+                        // Tuple index `.0` or chained `.0.1` (lexed as float `0.1`).
+                        const field_tok = self.advance();
+                        lhs = try self.addNode(.expr_field, field_tok, lhs, field_tok);
+                    } else if (self.peek().isAnyKeywordOrIdent()) {
+                        const name_tok = self.advance();
+                        // Optional turbofish `.<T>`
+                        if (self.peek() == .colon_colon and self.peekAt(1) == .lt) {
+                            _ = self.advance();
+                            self.skipAngleBalanced();
+                        }
+                        if (self.peek() == .l_paren) {
+                            _ = self.advance();
+                            var args: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                            defer args.deinit(self.gpa);
+                            while (self.peek() != .r_paren and self.peek() != .eof) {
+                                const before = self.pos;
+                                _ = try self.skipOuterAttrs();
+                                if (self.peek() == .r_paren) break;
+                                try args.append(self.gpa, try self.parseExpr(true));
+                                if (!self.eat(.comma)) {
+                                    if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                                }
+                            }
+                            _ = self.eat(.r_paren);
+                            const span = try self.pushSpan(args.items);
+                            lhs = try self.addNode(.expr_method_call, name_tok, lhs, span.start);
+                        } else {
+                            lhs = try self.addNode(.expr_field, name_tok, lhs, dot_tok);
+                        }
+                    } else {
+                        break;
+                    }
+                },
+                .question => {
+                    const qtok = self.advance();
+                    lhs = try self.addNode(.expr_try, qtok, lhs, null_node);
+                },
+                else => break,
+            }
+        }
+        return lhs;
+    }
+
+    fn parseIfExpr(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.depth >= max_depth) {
+            _ = self.advance();
+            return self.recordError();
+        }
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        const if_tok = self.advance(); // if
+        const cond = try self.parseExpr(false);
+        const then_blk = if (self.peek() == .l_brace) try self.parseBlock() else try self.recordError();
+        var else_branch: NodeIndex = null_node;
+        if (self.eat(.kw_else)) {
+            if (self.peek() == .kw_if) {
+                else_branch = try self.parseIfExpr();
+            } else if (self.peek() == .l_brace) {
+                else_branch = try self.parseBlock();
+            } else {
+                else_branch = try self.recordError();
+            }
+        }
+        const span = try self.pushSpan(&.{ cond, then_blk, else_branch });
+        return self.addNode(.expr_if, if_tok, span.start, span.end);
+    }
+
+    fn parseMatchExpr(self: *Parser) Allocator.Error!NodeIndex {
+        const match_tok = self.advance(); // match
+        const scrutinee = try self.parseExpr(false);
+        var arms: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer arms.deinit(self.gpa);
+        try arms.append(self.gpa, scrutinee);
+
+        if (self.eat(.l_brace)) {
+            while (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
+                _ = try self.parseInnerAttr();
+            }
+            while (self.peek() != .r_brace and self.peek() != .eof) {
+                const before = self.pos;
+                _ = try self.skipOuterAttrs();
+                if (self.peek() == .r_brace) break;
+                const arm_tok = self.pos;
+                const pat = try self.parsePattern();
+                if (self.eat(.kw_if)) {
+                    _ = try self.parseExpr(true);
+                }
+                _ = self.eat(.fat_arrow);
+                const body = try self.parseStmtOrArmExpr();
+                try arms.append(self.gpa, try self.addNode(.expr_match_arm, arm_tok, pat, body));
+                _ = self.eat(.comma);
+                if (self.pos == before) _ = self.advance();
+            }
+            _ = self.eat(.r_brace);
+        }
+
+        const span = try self.pushSpan(arms.items);
+        return self.addNode(.expr_match, match_tok, span.start, span.end);
+    }
+
+    fn parseWhileExpr(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // while
+        const cond = try self.parseExpr(false);
+        const body = if (self.peek() == .l_brace) try self.parseBlock() else try self.recordError();
+        return self.addNode(.expr_while, tok, cond, body);
+    }
+
+    fn parseForExpr(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // for
+        const pat = try self.parsePattern();
+        _ = self.eat(.kw_in);
+        const iter = try self.parseExpr(false);
+        const body = if (self.peek() == .l_brace) try self.parseBlock() else try self.recordError();
+        const span = try self.pushSpan(&.{ pat, iter, body });
+        return self.addNode(.expr_for, tok, span.start, span.end);
+    }
+
+    fn parseLoopExpr(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // loop
+        const body = if (self.peek() == .l_brace) try self.parseBlock() else try self.recordError();
+        return self.addNode(.expr_loop, tok, body, null_node);
+    }
+
+    fn parseClosure(self: *Parser, start_tok: u32, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        if (self.eat(.pipe_pipe)) {
+            // Zero-arg closure `|| body`
+        } else if (self.eat(.pipe)) {
+            while (self.peek() != .pipe and self.peek() != .eof) {
+                const before = self.pos;
+                _ = try self.skipOuterAttrs();
+                if (self.peek() == .pipe) break;
+                _ = try self.parseSinglePattern();
+                if (self.eat(.colon)) {
+                    _ = try self.parseType();
+                }
+                if (!self.eat(.comma)) {
+                    if (self.pos == before and self.peek() != .pipe) _ = self.advance();
+                }
+            }
+            _ = self.eat(.pipe);
+        }
+        var ret_ty: NodeIndex = null_node;
+        if (self.eat(.arrow)) {
+            ret_ty = try self.parseType();
+            const body = if (self.peek() == .l_brace) try self.parseBlock() else try self.parseExpr(allow_struct_lit);
+            return self.addNode(.expr_closure, start_tok, ret_ty, body);
+        }
+        const body = try self.parseExpr(allow_struct_lit);
+        return self.addNode(.expr_closure, start_tok, ret_ty, body);
+    }
+
+    fn parseParenOrTupleExpr(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // (
+        if (self.eat(.r_paren)) {
+            return self.addNode(.expr_tuple, tok, 0, 0);
+        }
+        const first = try self.parseExpr(true);
+        if (self.eat(.r_paren)) {
+            return self.addNode(.expr_paren, tok, first, null_node);
+        }
+        var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer elems.deinit(self.gpa);
+        try elems.append(self.gpa, first);
+        _ = self.eat(.comma);
+        while (self.peek() != .r_paren and self.peek() != .eof) {
+            const before = self.pos;
+            try elems.append(self.gpa, try self.parseExpr(true));
+            if (!self.eat(.comma) and self.pos == before and self.peek() != .r_paren) _ = self.advance();
+        }
+        _ = self.eat(.r_paren);
+        const span = try self.pushSpan(elems.items);
+        return self.addNode(.expr_tuple, tok, span.start, span.end);
+    }
+
+    fn parseArrayExpr(self: *Parser) Allocator.Error!NodeIndex {
+        const tok = self.advance(); // [
+        if (self.eat(.r_bracket)) {
+            return self.addNode(.expr_array, tok, 0, 0);
+        }
+        const first = try self.parseExpr(true);
+        if (self.eat(.semi)) {
+            const count_expr = try self.parseExpr(true);
+            _ = self.eat(.r_bracket);
+            return self.addNode(.expr_array_repeat, tok, first, count_expr);
+        }
+        var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer elems.deinit(self.gpa);
+        try elems.append(self.gpa, first);
+        _ = self.eat(.comma);
+        while (self.peek() != .r_bracket and self.peek() != .eof) {
+            const before = self.pos;
+            try elems.append(self.gpa, try self.parseExpr(true));
+            if (!self.eat(.comma) and self.pos == before and self.peek() != .r_bracket) _ = self.advance();
+        }
+        _ = self.eat(.r_bracket);
+        const span = try self.pushSpan(elems.items);
+        return self.addNode(.expr_array, tok, span.start, span.end);
+    }
+
+    // =========================================================================
+    // Patterns
+    // =========================================================================
+
+    fn parsePattern(self: *Parser) Allocator.Error!NodeIndex {
+        _ = self.eat(.pipe); // Optional leading `|` in Rust 2021+ or-patterns
+        var lhs = try self.parseSinglePattern();
+        while (self.eat(.pipe)) {
+            const rhs = try self.parseSinglePattern();
+            lhs = try self.addNode(.pat_or, self.pos, lhs, rhs);
+        }
+        return lhs;
+    }
+
+    fn parseSinglePattern(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.depth >= max_depth) {
+            _ = self.advance();
+            return self.recordError();
+        }
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        const tok = self.pos;
+        switch (self.peek()) {
+            .dot_dot => {
+                _ = self.advance();
+                if (self.isRangePatEnd()) {
+                    const end_pat = try self.parseSinglePattern();
+                    return self.addNode(.pat_range, tok, null_node, end_pat);
+                }
+                return self.addNode(.pat_rest, tok, 0, 0);
+            },
+            .dot_dot_eq => {
+                _ = self.advance();
+                const end_pat = try self.parseSinglePattern();
+                return self.addNode(.pat_range, tok, null_node, end_pat);
+            },
+            .amp, .amp_amp => {
+                _ = self.advance();
+                _ = self.eat(.kw_mut);
+                const inner = try self.parseSinglePattern();
+                return self.addNode(.pat_ref, tok, inner, null_node);
+            },
+            .l_paren => {
+                _ = self.advance();
+                var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                defer elems.deinit(self.gpa);
+                while (self.peek() != .r_paren and self.peek() != .eof) {
+                    const before = self.pos;
+                    try elems.append(self.gpa, try self.parsePattern());
+                    if (!self.eat(.comma) and self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                }
+                _ = self.eat(.r_paren);
+                const span = try self.pushSpan(elems.items);
+                return self.addNode(.pat_tuple, tok, span.start, span.end);
+            },
+            .l_bracket => {
+                _ = self.advance();
+                var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                defer elems.deinit(self.gpa);
+                while (self.peek() != .r_bracket and self.peek() != .eof) {
+                    const before = self.pos;
+                    try elems.append(self.gpa, try self.parsePattern());
+                    if (!self.eat(.comma) and self.pos == before and self.peek() != .r_bracket) _ = self.advance();
+                }
+                _ = self.eat(.r_bracket);
+                const span = try self.pushSpan(elems.items);
+                return self.addNode(.pat_slice, tok, span.start, span.end);
+            },
+            .minus, .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => {
+                if (self.peek() == .minus) _ = self.advance();
+                const lit_tok = self.advance();
+                const lit_node = try self.addNode(.pat_lit, lit_tok, 0, 0);
+                if (self.peek() == .dot_dot or self.peek() == .dot_dot_eq or self.peek() == .dot_dot_dot) {
+                    const rtok = self.advance();
+                    const rhs = if (self.isRangePatEnd()) try self.parseSinglePattern() else null_node;
+                    return self.addNode(.pat_range, rtok, lit_node, rhs);
+                }
+                return lit_node;
+            },
+            .kw_ref, .kw_mut => {
+                _ = self.eat(.kw_ref);
+                _ = self.eat(.kw_mut);
+                const id_tok = self.advance();
+                var sub: NodeIndex = null_node;
+                if (self.eat(.at)) {
+                    sub = try self.parseSinglePattern();
+                }
+                return self.addNode(.pat_ident, id_tok, sub, null_node);
+            },
+            .lt => {
+                // Qualified path pattern `<T as Trait>::ASSOC`
+                _ = self.advance();
+                _ = try self.parseType();
+                if (self.eat(.kw_as)) _ = try self.parseType();
+                _ = self.eat(.gt);
+                while (self.eat(.colon_colon)) {
+                    if (self.peek().isAnyKeywordOrIdent()) _ = self.advance();
+                }
+                return self.addNode(.pat_path, tok, tok, self.pos);
+            },
+            else => {
+                if (self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "_")) {
+                    _ = self.advance();
+                    return self.addNode(.pat_wild, tok, 0, 0);
+                }
+                // Path, binding, tuple struct, struct pattern, or range path pattern.
+                _ = self.eat(.colon_colon);
+                if (self.peek().isAnyKeywordOrIdent()) {
+                    _ = self.advance();
+                } else {
+                    return self.recordError();
+                }
+                while (self.peek() == .colon_colon) {
+                    _ = self.advance();
+                    if (self.peek() == .lt) {
+                        self.skipAngleBalanced();
+                    } else if (self.peek().isAnyKeywordOrIdent()) {
+                        _ = self.advance();
+                    } else break;
+                }
+                if (self.peek() == .bang and (self.peekAt(1) == .l_paren or self.peekAt(1) == .l_bracket or self.peekAt(1) == .l_brace)) {
+                    _ = self.advance();
+                    const end_tok = self.skipBalancedAny();
+                    self.ast.summary.macro_call_count += 1;
+                    return self.addNode(.pat_macro, tok, tok, end_tok);
+                }
+                if (self.eat(.at)) {
+                    const sub = try self.parseSinglePattern();
+                    return self.addNode(.pat_ident, tok, sub, null_node);
+                }
+                if (self.peek() == .l_paren) {
+                    _ = self.advance();
+                    var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                    defer elems.deinit(self.gpa);
+                    while (self.peek() != .r_paren and self.peek() != .eof) {
+                        const before = self.pos;
+                        try elems.append(self.gpa, try self.parsePattern());
+                        if (!self.eat(.comma) and self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                    }
+                    _ = self.eat(.r_paren);
+                    const span = try self.pushSpan(elems.items);
+                    return self.addNode(.pat_tuple_struct, tok, span.start, span.end);
+                }
+                if (self.peek() == .l_brace) {
+                    _ = self.advance();
+                    var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                    defer elems.deinit(self.gpa);
+                    while (self.peek() != .r_brace and self.peek() != .eof) {
+                        const before = self.pos;
+                        _ = try self.skipOuterAttrs();
+                        if (self.peek() == .r_brace) break;
+                        if (self.eat(.dot_dot)) {
+                            _ = self.eat(.comma);
+                            break;
+                        }
+                        _ = self.eat(.kw_ref);
+                        _ = self.eat(.kw_mut);
+                        const ftok = self.advance();
+                        if (self.eat(.colon)) {
+                            try elems.append(self.gpa, try self.parsePattern());
+                        } else {
+                            try elems.append(self.gpa, try self.addNode(.pat_ident, ftok, null_node, null_node));
+                        }
+                        if (!self.eat(.comma) and self.pos == before and self.peek() != .r_brace) _ = self.advance();
+                    }
+                    _ = self.eat(.r_brace);
+                    const span = try self.pushSpan(elems.items);
+                    return self.addNode(.pat_struct, tok, span.start, span.end);
+                }
+                if (self.peek() == .dot_dot or self.peek() == .dot_dot_eq or self.peek() == .dot_dot_dot) {
+                    const rtok = self.advance();
+                    const rhs = if (self.isRangePatEnd()) try self.parseSinglePattern() else null_node;
+                    return self.addNode(.pat_range, rtok, tok, rhs);
+                }
+                return self.addNode(.pat_path, tok, tok, self.pos);
+            },
+        }
+    }
+
+    fn isRangePatEnd(self: *const Parser) bool {
+        return switch (self.peek()) {
+            .minus, .int_lit, .float_lit, .char_lit, .byte_lit, .ident, .raw_ident, .colon_colon, .kw_self, .kw_Self, .kw_super, .kw_crate => true,
+            else => false,
+        };
+    }
+
+    // =========================================================================
+    // Types
+    // =========================================================================
+
+    fn parseType(self: *Parser) Allocator.Error!NodeIndex {
+        return self.parseTypeWithBounds(true);
+    }
+
+    fn parseTypeWithBounds(self: *Parser, allow_plus_bounds: bool) Allocator.Error!NodeIndex {
+        if (self.depth >= max_depth) {
+            _ = self.advance();
+            return self.recordError();
+        }
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        const tok = self.pos;
+        const base = switch (self.peek()) {
+            .bang => blk: {
+                _ = self.advance();
+                break :blk try self.addNode(.ty_never, tok, 0, 0);
+            },
+            .amp, .amp_amp => blk: {
+                _ = self.advance();
+                if (self.peek() == .lifetime) _ = self.advance();
+                _ = self.eat(.kw_mut);
+                const inner = try self.parseTypeWithBounds(allow_plus_bounds);
+                break :blk try self.addNode(.ty_ref, tok, inner, null_node);
+            },
+            .star => blk: {
+                _ = self.advance();
+                _ = self.eat(.kw_const) or self.eat(.kw_mut);
+                const inner = try self.parseTypeWithBounds(allow_plus_bounds);
+                break :blk try self.addNode(.ty_ptr, tok, inner, null_node);
+            },
+            .l_bracket => blk: {
+                _ = self.advance();
+                const elem = try self.parseType();
+                if (self.eat(.semi)) {
+                    const len_expr = try self.parseExpr(true);
+                    _ = self.eat(.r_bracket);
+                    break :blk try self.addNode(.ty_array, tok, elem, len_expr);
+                }
+                _ = self.eat(.r_bracket);
+                break :blk try self.addNode(.ty_slice, tok, elem, null_node);
+            },
+            .l_paren => blk: {
+                _ = self.advance();
+                if (self.eat(.r_paren)) {
+                    break :blk try self.addNode(.ty_tuple, tok, 0, 0);
+                }
+                const first = try self.parseType();
+                if (self.eat(.r_paren)) {
+                    break :blk try self.addNode(.ty_paren, tok, first, null_node);
+                }
+                var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
+                defer elems.deinit(self.gpa);
+                try elems.append(self.gpa, first);
+                _ = self.eat(.comma);
+                while (self.peek() != .r_paren and self.peek() != .eof) {
+                    const before = self.pos;
+                    try elems.append(self.gpa, try self.parseType());
+                    if (!self.eat(.comma) and self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                }
+                _ = self.eat(.r_paren);
+                const span = try self.pushSpan(elems.items);
+                break :blk try self.addNode(.ty_tuple, tok, span.start, span.end);
+            },
+            .kw_impl => blk: {
+                _ = self.advance();
+                const inner = try self.parseTypeBoundTerm();
+                while (self.eat(.plus)) {
+                    if (self.peek() == .lifetime) {
+                        _ = self.advance();
+                    } else if (self.peek() != .comma and self.peek() != .r_paren and self.peek() != .gt and self.peek() != .l_brace and self.peek() != .semi) {
+                        _ = try self.parseTypeBoundTerm();
+                    }
+                }
+                break :blk try self.addNode(.ty_impl_trait, tok, inner, null_node);
+            },
+            .kw_dyn => blk: {
+                _ = self.advance();
+                const inner = try self.parseTypeBoundTerm();
+                while (self.eat(.plus)) {
+                    if (self.peek() == .lifetime) {
+                        _ = self.advance();
+                    } else if (self.peek() != .comma and self.peek() != .r_paren and self.peek() != .gt and self.peek() != .l_brace and self.peek() != .semi) {
+                        _ = try self.parseTypeBoundTerm();
+                    }
+                }
+                break :blk try self.addNode(.ty_dyn_trait, tok, inner, null_node);
+            },
+            .kw_for, .kw_unsafe, .kw_extern, .kw_fn => blk: {
+                if (self.peek() == .kw_for) {
+                    _ = self.advance();
+                    _ = try self.parseGenerics();
+                }
+                if (self.peek() == .kw_unsafe) {
+                    self.ast.summary.unsafe_count += 1;
+                    _ = self.advance();
+                }
+                if (self.peek() == .kw_extern) {
+                    self.ast.summary.extern_count += 1;
+                    _ = self.advance();
+                    if (self.peek() == .str_lit or self.peek() == .raw_str_lit) _ = self.advance();
+                }
+                if (self.eat(.kw_fn)) {
+                    if (self.peek() == .l_paren) _ = self.skipBalanced(.l_paren, .r_paren);
+                    var ret: NodeIndex = null_node;
+                    if (self.eat(.arrow)) ret = try self.parseType();
+                    break :blk try self.addNode(.ty_fn_ptr, tok, tok, ret);
+                }
+                // Higher-ranked trait bound `for<'a> Trait<'a>`
+                break :blk try self.parseTypePath();
+            },
+            .lt => blk: {
+                // Qualified type `<T as Trait>::Item`
+                _ = self.advance();
+                _ = try self.parseType();
+                if (self.eat(.kw_as)) _ = try self.parseType();
+                _ = self.eat(.gt);
+                while (self.eat(.colon_colon)) {
+                    if (self.peek().isAnyKeywordOrIdent()) _ = self.advance();
+                    if (self.peek() == .lt) self.skipAngleBalanced();
+                }
+                break :blk try self.addNode(.ty_path, tok, tok, self.pos);
+            },
+            else => blk: {
+                if (self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "_")) {
+                    _ = self.advance();
+                    break :blk try self.addNode(.ty_infer, tok, 0, 0);
+                }
+                break :blk try self.parseTypePath();
+            },
+        };
+
+        // Bare trait object bounds `Trait + Send + 'static` (disabled in `TypeNoBounds` like `x as usize + y`).
+        while (allow_plus_bounds and self.peek() == .plus) {
+            // Only consume `+` inside type position when followed by lifetime, ident, `for`, `?`, or `(`.
+            const next = self.peekAt(1);
+            if (next == .lifetime or next == .question or next == .kw_for or next == .kw_const or next == .colon_colon or next.isIdentLike() or next == .kw_Self) {
+                _ = self.advance();
+                if (self.peek() == .lifetime) {
+                    _ = self.advance();
+                } else {
+                    _ = try self.parseTypeBoundTerm();
+                }
+            } else break;
+        }
+        return base;
+    }
+
+    fn parseTypeBoundTerm(self: *Parser) Allocator.Error!NodeIndex {
+        _ = self.eat(.question);
+        _ = self.eat(.tilde);
+        _ = self.eat(.kw_const);
+        if (self.peek() == .kw_for) {
+            _ = self.advance();
+            _ = try self.parseGenerics();
+        }
+        if (self.peek() == .l_paren) {
+            const tok = self.pos;
+            _ = self.skipBalanced(.l_paren, .r_paren);
+            return self.addNode(.ty_paren, tok, tok, self.pos);
+        }
+        if (self.peek() == .lifetime) {
+            const tok = self.advance();
+            return self.addNode(.ty_path, tok, tok, self.pos);
+        }
+        return self.parseTypePath();
+    }
+
+    fn parseTypePath(self: *Parser) Allocator.Error!NodeIndex {
+        const start_tok = self.pos;
+        _ = self.eat(.colon_colon);
+        if (!self.peek().isAnyKeywordOrIdent()) {
+            return self.recordError();
+        }
+        _ = self.advance();
+        while (true) {
+            if (self.peek() == .colon_colon) {
+                _ = self.advance();
+                if (self.peek() == .lt) {
+                    self.skipAngleBalanced();
+                } else if (self.peek().isAnyKeywordOrIdent()) {
+                    _ = self.advance();
+                } else break;
+            } else if (self.peek() == .lt) {
+                self.skipAngleBalanced();
+            } else if (self.peek() == .l_paren) {
+                // `Fn(A, B) -> C`
+                _ = self.skipBalanced(.l_paren, .r_paren);
+                if (self.eat(.arrow)) {
+                    _ = try self.parseType();
+                }
+            } else break;
+        }
+        if (self.peek() == .bang and (self.peekAt(1) == .l_paren or self.peekAt(1) == .l_bracket or self.peekAt(1) == .l_brace)) {
+            _ = self.advance();
+            const end_tok = self.skipBalancedAny();
+            self.ast.summary.macro_call_count += 1;
+            return self.addNode(.ty_macro, start_tok, start_tok, end_tok);
+        }
+        return self.addNode(.ty_path, start_tok, start_tok, self.pos);
+    }
+};
