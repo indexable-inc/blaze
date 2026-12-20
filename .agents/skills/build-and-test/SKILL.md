@@ -342,9 +342,10 @@ valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **
 Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
 compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
 loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
-invariants -> ms syntax/signatures/wire framing -> fast `gpt-6.3-astra -c model_reasoning_effort=low`
-pre-test diff review -> s targeted unit/DST/check -> min full build/release/real-project run**) so
-cheap invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** and
+invariants -> ms syntax/signatures/wire framing -> sub-second deterministic checks (`zig build test`,
+`blaze test`, formal/soundness checkers) -> s targeted unit/DST/check -> min full
+build/release/real-project run**) so cheap invariants fail at millisecond 0 instead of burning
+minutes on pre-test LLM diff reviews. **Never hide a cheap check behind an expensive stage** and
 never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
 a smaller loop (`#![no_std]` fixture, single-crate test, filtered unit/DST/E2E check) proves the
 exact seam in ms/s; escalate only *after* cheaper falsifiers and the tight loop are green. If
@@ -415,30 +416,10 @@ test passes end-to-end through the real new path and any replaced legacy path is
 
 ## codex-for-big-refactors (rule 104)
 
-**Default `codex` `gpt-6.3-astra` worker for exploration, diagnosis, big edits & pre-test diff review
-(`blaze codemod` -> code-only `codex` `gpt-6.3-astra` -> fast pre-test diff review -> our `inherit`
-workers):** Default to `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c
-model_reasoning_effort=low` (code-only; `low` by default, escalating to `medium`/`high` only when stuck on a hard bug) for **heavy codebase
-exploration, bug diagnosis, big/mechanical code edits** (paired with `blaze codemod` where
-syntax-driven), and **fast pre-test/pre-build diff review**, while our own workers (using the
-default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep first (where
-syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern,
-path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.3-astra` worker
-for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c
-model_reasoning_effort=low` by default for heavy codebase exploration, root-cause bug diagnosis,
-simple well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated
-isolated git worktree; bump to `-c model_reasoning_effort=medium` or `high` only if stuck on a hard
-bug). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers MUST NOT run
-any git remote, release, or ops actions — zero `git push`, zero `git merge`, zero PR
-creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
-actions. (3) **Fast pre-test / pre-build diff review before burning build/test time:** before
-running builds or tests on a change, run a fast read-only `bunx @openai/codex@latest --yolo -m
-gpt-6.3-astra -c model_reasoning_effort=low` review of the diff (`git diff`) to catch obvious bugs,
-missing edge cases, unwired seams, or compile errors up front (`sharpen-your-tools`), and fix any
-findings before spending build/test time. (4) **Our `inherit`-model workers own orchestration,
-verification & landing:** our own subagents/workers (using the default `inherit` model) scope briefs
-and orchestrate lanes, inspect the diagnosis or worktree diff, run `blaze check` / `blaze test` (and
-exact-tree Rule-68 smoke), open and merge the PR, and clean up the worktree.
+1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
+2. **Code-only Codex fast mode:** use `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for heavy exploration, bug diagnosis, or big mechanical edits in an isolated git worktree (escalate to `medium`/`high` only if stuck on a hard bug). Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
+3. **Sub-second deterministic checks first:** run sub-second deterministic checks/tests/oracles (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews.
+4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run `blaze check`/`blaze test` and Rule-68 smoke, open/merge PRs, and clean up worktrees.
 
 ## no-scratch-store-bypass (rule 105)
 
