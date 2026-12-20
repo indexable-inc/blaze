@@ -75,7 +75,7 @@ jobs:
 
           classify_tier() {
             case "$1" in
-              tools/mblaze/*|bootstrap.sh|bootstrap.cmd|lean/*|.github/workflows/*|.github/actions/*|.github/scripts/*|.github/CODEOWNERS|.github/SECURITY.md|.github/blaze-cli-version)
+              compiler/*|lean/*|.github/workflows/*|.github/actions/*|.github/scripts/*|.github/CODEOWNERS|.github/SECURITY.md|.github/blaze-cli-version)
                 echo "0"
                 ;;
               crates/blaze-tls/*|crates/blaze-pqc/*|crates/blaze-ed25519/*|crates/blaze-sha256/*|crates/blaze-security/*|crates/blaze-ifc/*|crates/blaze-sfi-verify/*|crates/blaze-spawn/*|crates/blaze-sys/*)

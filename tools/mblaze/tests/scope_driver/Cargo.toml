@@ -1,9 +1,0 @@
-[package]
-name = "scope-driver"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-[dependencies]
-blaze-own = { path = "../../../../crates/blaze-own" }
-blaze-scope = { path = "../../../../crates/blaze-scope", default-features = false }

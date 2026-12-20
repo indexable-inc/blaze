@@ -13,21 +13,16 @@ Blaze-edition extensions (`edition = "blaze-2026.11"`). Never use `sccache`, `ca
 including runtime shell-outs (`no-rustc`). Reject unbuilt stubs loudly by default everywhere
 (`no-fallback`). Never emit silent trap stubs or require `--deny-stubs`.
 
-**Required bootstrap contract.** Store every verified `blaze` build in `~/.blaze/store` tagged by
-`(version, git-commit, tree-digest)`. Until migration, promote verified builds to
-`~/.blaze/bins/<hash>/` via `bin_shelf`. The proposed CLI has two modes.
-
-- `--from latest` (default) or `--from <version|commit>` selects a verified compiler for one
-  self-hosting hop, `blaze(N-1) → blaze(N)`. Never rerun C99 Stage-0 `mblaze` in daily development.
-- `--from-scratch` replays the full cleanroom chain once for final milestone verification,
-  pinning, and audits, C99 `mblaze` → Stage-1 → Stage-2 → fixpoint.
+**Native Zig compiler (`compiler/`).** The legacy C99 Stage-0 bootstrap (`tools/mblaze/`) has been
+removed in favor of the Zig `0.17.1` `blaze` compiler in `compiler/` (zero C, zero LLVM, zero
+external linker; build with `zig build -Doptimize=ReleaseFast` and verify with `zig build test`).
+Store verified `blaze` builds in `~/.blaze/store` tagged by `(version, git-commit, tree-digest)`.
 
 **Git-style CLI.** Split the 253-crate `blaze-cli` monolith into a tiny `blaze` mux, a core compiler
 binary (~65–75 crates, only `build`, `check`, `run`, `test`) and independent subcommand binaries.
 Keep `blaze-repl`, `blaze-mcp`, `blaze-fmt`, `blaze-lint`, `blaze-fetch` (remote fetch/publish over
 HTTP/TLS/QUIC), `blaze-tui` (VT/TUI), `blaze-ctx` and `blaze-bench` out of the core and mux.
-Target 3–4× faster cold core builds. Once C99 `mblaze` can compile the core directly, delete
-`blaze-bootstrap`.
+Target 3–4× faster cold core builds alongside the native Zig compiler in `compiler/`.
 
 **JIT first.** Use `blaze build -p blaze-cli` for self-builds and `blaze run -q -p scripts --bin ...`
 for scripts. Default builds use lazy slot-based JIT with persisted `CodeRecord`s and PGO (`BPG1`).
@@ -299,30 +294,9 @@ case in one run (key every crate of std, check every item), then fix what it lis
 
 ## sharpen-your-tools (rule 88)
 
-For a Stage-0 regression, start with
-`make -j2 -C tools/mblaze test-stage0-case CASE=31_emit_c99_slices`.
-One fixture must exit zero with identical stdout at `-O0` and `-O1`. Run
-`stage1-front-smoke` and `gate-d` afterward to verify Stage 1 and the CLI build.
-
-For a Stage-1 Gate D type error, first run
-`make -j2 -C tools/mblaze stage1-check-item ITEM=core::prefetch_read` with the failing
-`crate::function` or 32-digit hex item key from the same CLI context. Batch related
-selectors in one comma-separated `ITEM` (`--check-item`). This resolves one graph,
-type-checks bodies in order and stops at the first error. For standard library and
-fixture functions, use the smaller workspace.
-
-```sh
-make -j2 -C tools/mblaze stage1-check-item ITEM='core::prefetch_read,helper::two,helper::check_projected_field' ITEM_CONTEXT=front-smoke
-```
-
-This skips dedicated borrow checking, specialization and linking. Verify executable
-output with the full gates afterward.
-Keep `STAGE1_OPT=0` for quick compiler rebuilds. For repeated probes on a fixed compiler,
-pass `STAGE1_OPT=1` each time. Reuse `OUT` to share the generated C. Make appends `-O1` to
-the `STAGE1_BIN` base path and keeps the debug compiler available.
-`stage1-check-item` and `gate-d` print the timestamped log path under `STAGE1_SMOKE_DIR`.
-Subtract successive `elapsed_s` values to time phases or batches and check the final `exit`.
-See [Stage-1 probes](../../../tools/mblaze/README.md#reproduce-a-stage-1-type-error).
+For a native Zig compiler (`compiler/`) regression, run `zig build test` (Debug + ReleaseFast)
+inside `compiler/` for sub-second unit, backend, and Apple Silicon Mach-O/SFI E2E feedback before
+entering slower workspace builds.
 
 **Mandatory `.orc` Mathematical Execution Gate (`blaze run -q -p scripts --bin swarm` +
 `tools/orc/{priors,kpis,machines}.tab`):** Minimize long-horizon expected completion time across
