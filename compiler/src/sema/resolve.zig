@@ -308,26 +308,7 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     }
 
     // Phase 1: Collect all items across all parsed files into flat SoA tables.
-    for (0..file_count) |fi_usize| {
-        const fi: FileId = @intCast(fi_usize);
-        const file_scope = out.file_scopes.items[fi];
-
-        const first_item = out.items.len;
-        const ast_root_items = ws.files.items(.ast)[fi].rootItems();
-        try collectItems(
-            gpa,
-            ws,
-            &out,
-            &dirty_imports,
-            fi,
-            file_scope,
-            .empty,
-            .empty,
-            false,
-            ast_root_items,
-        );
-        try collectBlockItems(gpa, ws, &out, fi, first_item);
-    }
+    try collectWorkspace(gpa, ws, &out, &dirty_imports);
 
     // Out-of-line modules may have been visited before their parents.
     if (ws.include_tests) {
@@ -367,6 +348,12 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     }
 
     // Phase 2: Dirty-set fixpoint for `use` imports & `extern crate`s.
+    const kinds = out.items.items(.kind);
+    const names = out.items.items(.name);
+    const scopes = out.items.items(.scope);
+    const file_ids = out.items.items(.file_id);
+    const ast_nodes = out.items.items(.ast_node);
+    const resolveds = out.items.items(.resolved);
     var import_names: ImportNames = @splat(.{});
     var iter: u32 = 0;
     const max_iters: u32 = 8;
@@ -374,16 +361,8 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
         var progress = false;
         var pending: usize = 0;
 
-        const kinds = out.items.items(.kind);
-        const names = out.items.items(.name);
-        const scopes = out.items.items(.scope);
-        const file_ids = out.items.items(.file_id);
-        const ast_nodes = out.items.items(.ast_node);
-        const resolveds = out.items.items(.resolved);
-
         for (dirty_imports.items) |item_id| {
             const kind = kinds[item_id];
-            if (resolveds[item_id] and kind != .use_import) continue;
             const scope = scopes[item_id];
             const fi = file_ids[item_id];
             const node = ast_nodes[item_id];
@@ -392,13 +371,12 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
                 resolveds[item_id] = true;
                 _ = try bindScope(gpa, &out, scope, names[item_id], item_id);
                 progress = true;
-            } else if (kind == .use_import) {
+            } else {
+                std.debug.assert(kind == .use_import);
                 const res_u = try resolveUseNode(gpa, ws, &out, fi, scope, node, item_id, &import_names);
                 if (res_u.added_any) progress = true;
-                if (res_u.all_resolved and !res_u.has_glob) {
-                    resolveds[item_id] = true;
-                } else {
-                    if (res_u.all_resolved) resolveds[item_id] = true;
+                if (res_u.all_resolved) resolveds[item_id] = true;
+                if (!res_u.all_resolved or res_u.has_glob) {
                     // Keep glob/unresolved imports active until fixpoint settles so transitive
                     // `pub use` -> `use crate::*` -> `use super::*` chains propagate completely.
                     // Each input yields at most one pending item. Compact in place.
@@ -417,10 +395,229 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     return out;
 }
 
+const pool_api = @import("../fast/work_pool.zig");
+const LocalName = enum(u32) { empty = 0, _ };
+const Decl = struct {
+    kind: ItemKind,
+    node: NodeIndex,
+    scope: ScopeId,
+    name: LocalName = .empty,
+    owner: LocalName = .empty,
+    trait: LocalName = .empty,
+    in_trait: bool = false,
+    child: FileId = workspace.NONE,
+    block: NodeIndex = parser.null_node,
+    derives: ?parser.DeriveFlags = null,
+    format: bool = false,
+    from: bool = false,
+};
+
+// Keep recent source slices across files. Exact comparisons make collisions
+// harmless, and source bytes stay valid through interner reallocations.
+const MergeSymbols = struct {
+    ids: std.ArrayList(SymId) = .empty,
+    recent: [256]struct { bytes: []const u8 = "", id: SymId = .empty } = @splat(.{}),
+
+    fn intern(self: *MergeSymbols, gpa: Allocator, ws: *workspace.Workspace, name: []const u8) !SymId {
+        // record() represents empty names with local ID zero.
+        const slot = name[0] *% 31 +% name[name.len - 1] +% @as(u8, @truncate(name.len *% 17));
+        const entry = &self.recent[slot];
+        if (std.mem.eql(u8, entry.bytes, name)) return entry.id;
+        const id = try ws.interner.intern(gpa, name);
+        entry.* = .{ .bytes = name, .id = id };
+        return id;
+    }
+};
+
+const Extraction = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    decls: std.ArrayList(Decl) = .empty,
+    impls: std.ArrayList(struct { owner: LocalName, trait: LocalName, blanket: bool, node: NodeIndex }) = .empty,
+    scopes: u32 = 0,
+    failure: ?Allocator.Error = null,
+
+    fn record(self: *Extraction, a: Allocator, bytes: []const u8) !LocalName {
+        if (bytes.len == 0) return .empty;
+        try self.names.append(a, bytes);
+        return @fromBackingInt(@intCast(self.names.items.len));
+    }
+
+    fn extract(self: *Extraction, a: Allocator, ws: *const workspace.Workspace, fi: FileId) !void {
+        const ast = &ws.files.items(.ast)[fi];
+        try self.decls.ensureTotalCapacity(a, ast.summary.item_count);
+        try self.names.ensureTotalCapacity(a, ast.summary.item_count);
+        try collectItems(a, ws, self, fi, 0, .empty, .empty, false, ast.rootItems());
+        try collectBlockItems(a, ws, self, fi);
+    }
+
+    fn merge(self: *const Extraction, gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResult, dirty: *std.ArrayList(ItemId), fi: FileId, symbols: *MergeSymbols) !void {
+        if (self.failure) |err| return err;
+        try symbols.ids.resize(gpa, self.names.items.len + 1);
+        const ids = symbols.ids.items;
+        ids[0] = .empty;
+        for (self.names.items, ids[1..]) |name, *id| id.* = try symbols.intern(gpa, ws, name);
+        for (self.impls.items) |imp| try out.trait_impls.append(gpa, .{
+            .self_type = if (imp.blanket) .empty else ids[@backingInt(imp.owner)],
+            .trait_name = ids[@backingInt(imp.trait)],
+            .is_ref_blanket = imp.blanket,
+            .file_id = fi,
+            .impl_node = imp.node,
+        });
+        const base = out.scope_count;
+        try out.scope_tail.appendNTimes(gpa, null, self.scopes);
+        for (self.decls.items) |d| {
+            const scope = if (d.scope == 0) out.file_scopes.items[fi] else base + (d.scope - 1);
+            const name_sym = ids[@backingInt(d.name)];
+            const owner_type = ids[@backingInt(d.owner)];
+            const trait_name = ids[@backingInt(d.trait)];
+            const item_id = try addItem(gpa, out, .{
+                .kind = d.kind,
+                .name = name_sym,
+                .scope = scope,
+                .owner_type = owner_type,
+                .trait_name = trait_name,
+                .file_id = fi,
+                .ast_node = d.node,
+                .resolved = d.kind != .extern_crate and d.kind != .use_import,
+            });
+            if (d.block != parser.null_node) {
+                try out.item_by_node.put(gpa, .{ .file = fi, .node = d.node }, item_id);
+                try out.declaring_block.put(gpa, item_id, d.block);
+                continue;
+            }
+            switch (d.kind) {
+                .module => {
+                    const child = if (d.child != workspace.NONE) out.file_scopes.items[d.child] else blk: {
+                        out.scope_count += 1;
+                        break :blk out.scope_count - 1;
+                    };
+                    try out.scope_parent.put(gpa, child, scope);
+                    try out.mod_scopes.put(gpa, item_id, child);
+                    _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                },
+                .extern_crate, .use_import => try dirty.append(gpa, item_id),
+                .fn_def, .method_def => {
+                    if (d.in_trait) {
+                        const order = try out.trait_method_order.getOrPut(gpa, trait_name);
+                        if (!order.found_existing) order.value_ptr.* = .empty;
+                        try order.value_ptr.append(gpa, name_sym);
+                        try out.trait_methods.put(gpa, .{ .owner_type = trait_name, .method_name = name_sym }, item_id);
+                    } else if (d.kind == .method_def) {
+                        if (d.format)
+                            try out.format_methods.put(gpa, .{ .owner = owner_type, .trait_name = trait_name }, item_id);
+                        // Inherent impl methods take priority over trait impl methods on name collision.
+                        const method = try out.method_map.getOrPut(gpa, .{ .owner_type = owner_type, .method_name = name_sym });
+                        if (trait_name == .empty or !method.found_existing) method.value_ptr.* = item_id;
+                        if (d.from) {
+                            try out.from_methods.append(gpa, item_id);
+                        }
+                    } else {
+                        _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                        _ = try bindScope(gpa, out, 0, name_sym, item_id);
+                        _ = try out.fn_map.getOrPutValue(gpa, name_sym, item_id);
+                    }
+                },
+                .struct_def, .union_def, .enum_def, .trait_def => {
+                    if (d.derives) |df| {
+                        try out.item_derives.put(gpa, item_id, df);
+                    }
+                    _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                    _ = try bindScope(gpa, out, 0, name_sym, item_id);
+                    _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
+                },
+                .type_alias => {
+                    if (owner_type != .empty and !d.in_trait) {
+                        try out.assoc_types.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
+                    } else if (!d.in_trait) {
+                        _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                        _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
+                    }
+                },
+                .const_def, .static_def => {
+                    if (name_sym != .empty) {
+                        if (owner_type != .empty) {
+                            try out.assoc_consts.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
+                        } else {
+                            _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                            _ = try out.const_map.getOrPutValue(gpa, name_sym, item_id);
+                        }
+                    }
+                },
+            }
+        }
+    }
+};
+
+const ExtractBatch = struct {
+    ws: *const workspace.Workspace,
+    order: []FileId,
+    files: []Extraction,
+    arenas: []Scratch,
+    const Scratch = struct { arena: std.heap.ArenaAllocator align(128) };
+
+    fn larger(ws: *const workspace.Workspace, l: FileId, r: FileId) bool {
+        const asts = ws.files.items(.ast);
+        return asts[l].nodes.len > asts[r].nodes.len;
+    }
+
+    fn work(self: *const ExtractBatch, i: usize, w: *pool_api.WorkerCtx) void {
+        const fi = self.order[i];
+        const file = &self.files[fi];
+        file.extract(self.arenas[w.worker_id].arena.allocator(), self.ws, fi) catch |err| {
+            file.failure = err;
+        };
+    }
+};
+
+fn collectWorkspace(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResult, dirty: *std.ArrayList(ItemId)) !void {
+    var symbols: MergeSymbols = .{};
+    defer symbols.ids.deinit(gpa);
+    const n = ws.files.len;
+    if (n < 8) {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        for (0..n) |i| {
+            var file: Extraction = .{};
+            try file.extract(arena.allocator(), ws, @intCast(i));
+            try file.merge(gpa, ws, out, dirty, @intCast(i), &symbols);
+            _ = arena.reset(.retain_capacity);
+        }
+        return;
+    }
+    const files = try gpa.alloc(Extraction, n);
+    defer gpa.free(files);
+    @memset(files, .{});
+    const order = try gpa.alloc(FileId, n);
+    defer gpa.free(order);
+    for (order, 0..) |*fi, i| fi.* = @intCast(i);
+    std.mem.sortUnstable(FileId, order, @as(*const workspace.Workspace, ws), ExtractBatch.larger);
+    const arenas = blk: {
+        const lease = try pool_api.acquireSharedPool();
+        defer lease.release();
+        const scratch = try gpa.alloc(ExtractBatch.Scratch, lease.pool.threadCount());
+        for (scratch) |*s| s.arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        const batch = ExtractBatch{ .ws = ws, .order = order, .files = files, .arenas = scratch };
+        lease.pool.parallelForLpt(n, &batch, ExtractBatch.work);
+        break :blk scratch;
+    };
+    defer gpa.free(arenas);
+    defer for (arenas) |*s| s.arena.deinit();
+    var max_names: usize = 0;
+    var declarations: usize = 0;
+    for (files) |*file| {
+        if (file.failure) |err| return err;
+        max_names = @max(max_names, file.names.items.len);
+        declarations += file.decls.items.len;
+    }
+    try symbols.ids.ensureTotalCapacityPrecise(gpa, max_names + 1);
+    try out.items.ensureTotalCapacity(gpa, declarations);
+    for (files, 0..) |*file, i| try file.merge(gpa, ws, out, dirty, @intCast(i), &symbols);
+}
+
 // The parser appends each block after its children. Visit blocks in reverse
 // so a function's module scope is known before any nested item is registered.
 // Only the block owns these names, never the module or workspace maps.
-fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResult, fi: FileId, first: usize) Allocator.Error!void {
+fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *Extraction, fi: FileId) Allocator.Error!void {
     const ast = &ws.files.items(.ast)[fi];
     const tags = ast.nodes.items(.tag);
     if (std.mem.indexOfScalar(u8, std.mem.sliceAsBytes(tags), @backingInt(parser.NodeTag.stmt_item)) == null) return;
@@ -429,14 +626,13 @@ fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResu
     const rhs = ast.nodes.items(.rhs);
     var bodies: std.AutoHashMapUnmanaged(NodeIndex, ScopeId) = .empty;
     defer bodies.deinit(gpa);
-    try bodies.ensureTotalCapacity(gpa, @intCast(out.items.len - first));
-    for (first..out.items.len) |i| {
-        const kind = out.items.items(.kind)[i];
-        if (kind != .fn_def and kind != .method_def) continue;
-        const body = ast.fnInfo(out.items.items(.ast_node)[i]).body;
-        if (body != parser.null_node) bodies.putAssumeCapacity(body, out.items.items(.scope)[i]);
+    try bodies.ensureTotalCapacity(gpa, @intCast(out.decls.items.len));
+    for (out.decls.items) |d| {
+        if (d.kind != .fn_def and d.kind != .method_def) continue;
+        const body = ast.fnInfo(d.node).body;
+        if (body != parser.null_node) bodies.putAssumeCapacity(body, d.scope);
     }
-    var active: ?NodeIndex = null;
+    var active: ?struct { node: NodeIndex, scope: ScopeId } = null;
     var cursor = tags.len;
     // Skip runs of non-block AST nodes without branching per node.
     const TagVec = @Vector(16, u8);
@@ -453,9 +649,9 @@ fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResu
         cursor -= 1;
         if (tags[cursor] != .expr_block) continue;
         const block: NodeIndex = @intCast(cursor);
-        if (bodies.contains(block)) active = block;
+        if (bodies.get(block)) |scope| active = .{ .node = block, .scope = scope };
         const body = active orelse continue;
-        if (toks[block] < toks[body]) {
+        if (toks[block] < toks[body.node]) {
             active = null;
             continue;
         }
@@ -469,31 +665,25 @@ fn collectBlockItems(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResu
                 else => continue,
             };
             const name = tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], name_tok);
-            const id = try addItem(gpa, out, .{
+            try out.decls.append(gpa, .{
                 .kind = if (tags[node] == .item_fn) .fn_def else .const_def,
-                .name = try ws.interner.intern(gpa, name),
-                .scope = bodies.get(body).?,
-                .owner_type = .empty,
-                .trait_name = .empty,
-                .file_id = fi,
-                .ast_node = node,
-                .resolved = true,
+                .name = try out.record(gpa, name),
+                .scope = body.scope,
+                .node = node,
+                .block = block,
             });
-            try out.item_by_node.put(gpa, .{ .file = fi, .node = node }, id);
-            try out.declaring_block.put(gpa, id, block);
         }
     }
 }
 
 fn collectItems(
     gpa: Allocator,
-    ws: *workspace.Workspace,
-    out: *ResolveResult,
-    dirty_imports: *std.ArrayListUnmanaged(ItemId),
+    ws: *const workspace.Workspace,
+    out: *Extraction,
     file_id: FileId,
     scope: ScopeId,
-    owner_type: SymId,
-    trait_name: SymId,
+    owner_type: LocalName,
+    trait_name: LocalName,
     in_trait_def: bool,
     item_nodes: []const NodeIndex,
 ) Allocator.Error!void {
@@ -511,261 +701,89 @@ fn collectItems(
         if ((disabled and ast.cfg_disabled_nodes.contains(node)) or (skip_tests and ast.cfg_test_nodes.contains(node))) continue;
 
         switch (tags[node]) {
-            .item_fn => {
-                const finfo = ast.fnInfo(node);
-                const name_str = tokText(src, lexed, finfo.name_tok);
-                const name_sym = try ws.interner.intern(gpa, name_str);
-                const is_method = owner_type != .empty;
-                const item_id = try addItem(gpa, out, .{
-                    .kind = if (is_method) .method_def else .fn_def,
-                    .name = name_sym,
-                    .scope = scope,
-                    .owner_type = owner_type,
-                    .trait_name = trait_name,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = true,
-                });
-                if (in_trait_def) {
-                    const order = try out.trait_method_order.getOrPut(gpa, trait_name);
-                    if (!order.found_existing) order.value_ptr.* = .empty;
-                    try order.value_ptr.append(gpa, name_sym);
-                    try out.trait_methods.put(gpa, .{ .owner_type = trait_name, .method_name = name_sym }, item_id);
-                } else if (is_method) {
-                    if (trait_name != .empty and std.mem.eql(u8, name_str, "fmt"))
-                        try out.format_methods.put(gpa, .{ .owner = owner_type, .trait_name = trait_name }, item_id);
-                    // Inherent impl methods take priority over trait impl methods on name collision.
-                    const method = try out.method_map.getOrPut(gpa, .{ .owner_type = owner_type, .method_name = name_sym });
-                    if (trait_name == .empty or !method.found_existing) method.value_ptr.* = item_id;
-                    if (trait_name != .empty and std.mem.eql(u8, name_str, "from") and
-                        std.mem.eql(u8, ws.interner.get(trait_name), "From"))
-                    {
-                        try out.from_methods.append(gpa, item_id);
-                    }
-                } else {
-                    _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                    _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                    _ = try out.fn_map.getOrPutValue(gpa, name_sym, item_id);
-                }
-            },
-            .item_struct, .item_union => {
-                const kw_tok = toks[node];
-                const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
-                const name_sym = try ws.interner.intern(gpa, tokText(src, lexed, name_tok));
-                const item_id = try addItem(gpa, out, .{
-                    .kind = if (tags[node] == .item_struct) .struct_def else .union_def,
-                    .name = name_sym,
-                    .scope = scope,
-                    .owner_type = .empty,
-                    .trait_name = .empty,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = true,
-                });
-                if (ast.derive_flags.get(node)) |df| {
-                    try out.item_derives.put(gpa, item_id, df);
-                }
-                _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
-            },
-            .item_enum => {
-                const kw_tok = toks[node];
-                const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
-                const name_sym = try ws.interner.intern(gpa, tokText(src, lexed, name_tok));
-                const item_id = try addItem(gpa, out, .{
-                    .kind = .enum_def,
-                    .name = name_sym,
-                    .scope = scope,
-                    .owner_type = .empty,
-                    .trait_name = .empty,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = true,
-                });
-                if (ast.derive_flags.get(node)) |df| {
-                    try out.item_derives.put(gpa, item_id, df);
-                }
-                _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
-            },
-            .item_trait => {
-                const kw_tok = toks[node];
-                const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
-                const name_sym = try ws.interner.intern(gpa, tokText(src, lexed, name_tok));
-                const item_id = try addItem(gpa, out, .{
-                    .kind = .trait_def,
-                    .name = name_sym,
-                    .scope = scope,
-                    .owner_type = .empty,
-                    .trait_name = .empty,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = true,
-                });
-                _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                _ = try bindScope(gpa, out, 0, name_sym, item_id);
-                _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
-                // Collect trait default & required method definitions!
-                const members = ast.extra_data.items[lhss[node]..rhss[node]];
-                if (members.len > 0) {
-                    try collectItems(gpa, ws, out, dirty_imports, file_id, scope, name_sym, name_sym, true, members);
-                }
-            },
             .item_impl => {
                 const info = ast.implInfo(node);
-                const self_sym = try extractTypeHeadSym(gpa, ws, file_id, info.self_ty);
-                const trait_sym = if (info.trait_ty != parser.null_node)
-                    try extractTypeHeadSym(gpa, ws, file_id, info.trait_ty)
-                else
-                    SymId.empty;
-                const is_ref_blanket = isRefBlanketImpl(ws, file_id, node, info.self_ty, self_sym);
-                if (trait_sym != .empty) {
-                    try out.trait_impls.append(gpa, .{
-                        .self_type = if (is_ref_blanket) .empty else self_sym,
-                        .trait_name = trait_sym,
-                        .is_ref_blanket = is_ref_blanket,
-                        .file_id = file_id,
-                        .impl_node = node,
-                    });
-                }
-                if (self_sym != .empty and !is_ref_blanket) {
-                    const members = info.members;
-                    try collectItems(gpa, ws, out, dirty_imports, file_id, scope, self_sym, trait_sym, false, members);
-                }
+                const owner = try out.record(gpa, extractTypeHead(ws, file_id, info.self_ty));
+                const trait = try out.record(gpa, extractTypeHead(ws, file_id, info.trait_ty));
+                const blanket = owner != .empty and isRefBlanketImpl(ws, file_id, node, info.self_ty, out.names.items[@backingInt(owner) - 1]);
+                if (trait != .empty) try out.impls.append(gpa, .{ .owner = owner, .trait = trait, .blanket = blanket, .node = node });
+                if (owner != .empty and !blanket) try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, info.members);
             },
-            .item_type_alias => {
-                const name_tok = lhss[node];
-                const name_sym = try ws.interner.intern(gpa, tokText(src, lexed, name_tok));
-                const item_id = try addItem(gpa, out, .{
-                    .kind = .type_alias,
-                    .name = name_sym,
+            .item_fn => {
+                const bytes = tokText(src, lexed, ast.fnInfo(node).name_tok);
+                try out.decls.append(gpa, .{
+                    .node = node,
                     .scope = scope,
-                    .owner_type = owner_type,
-                    .trait_name = trait_name,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = true,
+                    .kind = if (owner_type != .empty) .method_def else .fn_def,
+                    .owner = owner_type,
+                    .trait = trait_name,
+                    .in_trait = in_trait_def,
+                    .name = try out.record(gpa, bytes),
+                    .format = trait_name != .empty and std.mem.eql(u8, bytes, "fmt"),
+                    .from = trait_name != .empty and std.mem.eql(u8, bytes, "from") and std.mem.eql(u8, out.names.items[@backingInt(trait_name) - 1], "From"),
                 });
-                if (owner_type != .empty and !in_trait_def) {
-                    try out.assoc_types.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
-                } else if (!in_trait_def) {
-                    _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                    _ = try out.type_map.getOrPutValue(gpa, name_sym, item_id);
-                }
             },
-            .item_const, .item_static => {
-                const kw_tok = toks[node];
-                var name_tok = kw_tok + 1;
-                if (name_tok < tok_tags.len and tok_tags[name_tok] == .kw_mut) name_tok += 1;
-                const name_sym = if (name_tok < tok_tags.len)
-                    try ws.interner.intern(gpa, tokText(src, lexed, name_tok))
-                else
-                    SymId.empty;
-                const item_id = try addItem(gpa, out, .{
-                    .kind = if (tags[node] == .item_const) .const_def else .static_def,
-                    .name = name_sym,
-                    .scope = scope,
-                    .owner_type = owner_type,
-                    .trait_name = trait_name,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = true,
-                });
-                if (name_sym != .empty) {
-                    if (owner_type != .empty) {
-                        try out.assoc_consts.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
-                    } else {
-                        _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                        _ = try out.const_map.getOrPutValue(gpa, name_sym, item_id);
-                    }
-                }
-            },
-            .item_mod => {
-                const kw_tok = toks[node];
-                const name_tok = if (kw_tok + 1 < tok_tags.len) kw_tok + 1 else kw_tok;
-                const name_sym = try ws.interner.intern(gpa, tokText(src, lexed, name_tok));
-                const mod_scope: ScopeId = if (rhss[node] == parser.null_node) blk: {
-                    if (ws.lookupModFile(file_id, node)) |child_fid| {
-                        break :blk out.file_scopes.items[child_fid];
-                    }
-                    const s = out.scope_count;
-                    try out.scope_tail.append(gpa, null);
-                    out.scope_count += 1;
-                    break :blk s;
-                } else blk: {
-                    const s = out.scope_count;
-                    try out.scope_tail.append(gpa, null);
-                    out.scope_count += 1;
-                    break :blk s;
+            .item_struct, .item_union, .item_enum, .item_trait, .item_mod => {
+                const kw = toks[node];
+                const name = try out.record(gpa, tokText(src, lexed, if (kw + 1 < tok_tags.len) kw + 1 else kw));
+                const kind: ItemKind = switch (tags[node]) {
+                    .item_struct => .struct_def,
+                    .item_union => .union_def,
+                    .item_enum => .enum_def,
+                    .item_trait => .trait_def,
+                    .item_mod => .module,
+                    else => unreachable,
                 };
-                const item_id = try addItem(gpa, out, .{
-                    .kind = .module,
-                    .name = name_sym,
+                const child = if (kind == .module and rhss[node] == parser.null_node) ws.lookupModFile(file_id, node) else null;
+                try out.decls.append(gpa, .{
+                    .kind = kind,
+                    .node = node,
                     .scope = scope,
-                    .owner_type = .empty,
-                    .trait_name = .empty,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = true,
+                    .name = name,
+                    .child = child orelse workspace.NONE,
+                    .derives = if (kind == .module or kind == .trait_def) null else ast.derive_flags.get(node),
                 });
-                try out.scope_parent.put(gpa, mod_scope, scope);
-                try out.mod_scopes.put(gpa, item_id, mod_scope);
-                _ = try bindScope(gpa, out, scope, name_sym, item_id);
-                // Inline module `mod foo { ... }` has rhs != null_node.
-                if (rhss[node] != parser.null_node) {
-                    const sub_items = ast.extra_data.items[lhss[node]..rhss[node]];
-                    try collectItems(gpa, ws, out, dirty_imports, file_id, mod_scope, .empty, .empty, false, sub_items);
+                if (kind == .module and child == null) {
+                    out.scopes += 1;
+                    if (rhss[node] != parser.null_node) try collectItems(gpa, ws, out, file_id, out.scopes, .empty, .empty, false, ast.extra_data.items[lhss[node]..rhss[node]]);
+                } else if (kind == .trait_def) try collectItems(gpa, ws, out, file_id, scope, name, name, true, ast.extra_data.items[lhss[node]..rhss[node]]);
+            },
+            .item_type_alias, .item_const, .item_static => {
+                var tok = lhss[node];
+                if (tags[node] != .item_type_alias) {
+                    tok = toks[node] + 1;
+                    if (tok < tok_tags.len and tok_tags[tok] == .kw_mut) tok += 1;
                 }
-            },
-            .item_extern_crate => {
-                const name_tok = lhss[node];
-                const name_sym = try ws.interner.intern(gpa, tokText(src, lexed, name_tok));
-                const item_id = try addItem(gpa, out, .{
-                    .kind = .extern_crate,
-                    .name = name_sym,
+                try out.decls.append(gpa, .{
+                    .node = node,
                     .scope = scope,
-                    .owner_type = .empty,
-                    .trait_name = .empty,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = false,
+                    .kind = if (tags[node] == .item_type_alias) .type_alias else if (tags[node] == .item_const) .const_def else .static_def,
+                    .owner = owner_type,
+                    .trait = trait_name,
+                    .in_trait = in_trait_def,
+                    .name = try out.record(gpa, tokText(src, lexed, tok)),
                 });
-                try dirty_imports.append(gpa, item_id);
             },
-            .item_use => {
-                const item_id = try addItem(gpa, out, .{
-                    .kind = .use_import,
-                    .name = .empty,
-                    .scope = scope,
-                    .owner_type = .empty,
-                    .trait_name = .empty,
-                    .file_id = file_id,
-                    .ast_node = node,
-                    .resolved = false,
-                });
-                try dirty_imports.append(gpa, item_id);
-            },
-            .item_foreign_mod => {
-                const sub_items = ast.extra_data.items[lhss[node]..rhss[node]];
-                try collectItems(gpa, ws, out, dirty_imports, file_id, scope, .empty, .empty, false, sub_items);
-            },
+            .item_extern_crate, .item_use => try out.decls.append(gpa, .{
+                .node = node,
+                .scope = scope,
+                .kind = if (tags[node] == .item_use) .use_import else .extern_crate,
+                .name = if (tags[node] == .item_use) .empty else try out.record(gpa, tokText(src, lexed, lhss[node])),
+            }),
+            .item_foreign_mod => try collectItems(gpa, ws, out, file_id, scope, .empty, .empty, false, ast.extra_data.items[lhss[node]..rhss[node]]),
             else => {},
         }
     }
 }
 
-/// Detects blanket reference trait impls like `impl<'a, M: Matcher> Matcher for &'a M`
-/// where the self type is a reference to a generic type parameter declared on the `impl`.
 fn isRefBlanketImpl(
     ws: *const workspace.Workspace,
     file_id: FileId,
     impl_node: NodeIndex,
     self_ty_node: NodeIndex,
-    self_sym: SymId,
+    self_name: []const u8,
 ) bool {
-    if (self_ty_node == parser.null_node or self_sym == .empty) return false;
+    if (self_ty_node == parser.null_node) return false;
     const ast = &ws.files.items(.ast)[file_id];
     if (ast.nodes.items(.tag)[self_ty_node] != .ty_ref) return false;
     const lexed = &ws.files.items(.lexed)[file_id];
@@ -773,7 +791,7 @@ fn isRefBlanketImpl(
     const tok_tags = lexed.tokens.items(.tag);
     const impl_tok = ast.nodes.items(.main_tok)[impl_node];
     if (impl_tok + 1 >= tok_tags.len or tok_tags[impl_tok + 1] != .lt) return false;
-    const self_name = ws.interner.get(self_sym);
+
     var t = impl_tok + 2;
     var depth: u32 = 1;
     while (t < tok_tags.len and depth > 0) : (t += 1) {
@@ -1106,8 +1124,8 @@ fn resolveUseNode(
     return resolveUseTree(gpa, ws, out, file_id, scope, null, true, start_tok, end_tok, .{ .module = .{ .out = out, .item = item_id, .names = names } });
 }
 
-fn extractTypeHeadSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, ty_node: NodeIndex) Allocator.Error!SymId {
-    if (ty_node == parser.null_node) return .empty;
+fn extractTypeHead(ws: *const workspace.Workspace, file_id: FileId, ty_node: NodeIndex) []const u8 {
+    if (ty_node == parser.null_node) return "";
     const ast = &ws.files.items(.ast)[file_id];
     const lexed = &ws.files.items(.lexed)[file_id];
     const src = ws.files.items(.src)[file_id];
@@ -1141,19 +1159,19 @@ fn extractTypeHeadSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId,
                 }
             }
             if (last_id) |id_tok| {
-                return ws.interner.intern(gpa, tokText(src, lexed, id_tok));
+                return tokText(src, lexed, id_tok);
             }
-            return .empty;
+            return "";
         },
         .ty_slice => {
             const elem = lhss[ty_node];
             if (elem != parser.null_node and tags[elem] == .ty_path and rhss[elem] == lhss[elem] + 1 and
                 std.mem.eql(u8, tokText(src, lexed, lhss[elem]), "u8"))
-                return ws.interner.intern(gpa, "[u8]");
-            return .empty;
+                return "[u8]";
+            return "";
         },
-        .ty_ref, .ty_ptr, .ty_paren => return extractTypeHeadSym(gpa, ws, file_id, lhss[ty_node]),
-        else => return .empty,
+        .ty_ref, .ty_ptr, .ty_paren => return extractTypeHead(ws, file_id, lhss[ty_node]),
+        else => return "",
     }
 }
 
@@ -1190,12 +1208,18 @@ fn kahnTopoSort(gpa: Allocator, out: *ResolveResult) Allocator.Error!void {
 
     const owners = out.items.items(.owner_type);
     const traits = out.items.items(.trait_name);
+    // Consecutive methods of one impl share both prerequisites.
+    var previous: ?usize = null;
+    var last: ?ItemId = null;
     for (out.items.items(.kind), 0..) |kind, i| {
         const id: ItemId = @intCast(i);
         if (kind == .method_def) {
-            var last = if (owners[i] == .empty) null else out.type_map.get(owners[i]);
-            if (traits[i] != .empty and traits[i] != owners[i]) {
-                if (out.type_map.get(traits[i])) |parent| last = @max(last orelse parent, parent);
+            if (previous == null or owners[previous.?] != owners[i] or traits[previous.?] != traits[i]) {
+                previous = i;
+                last = if (owners[i] == .empty) null else out.type_map.get(owners[i]);
+                if (traits[i] != .empty and traits[i] != owners[i]) {
+                    if (out.type_map.get(traits[i])) |parent| last = @max(last orelse parent, parent);
+                }
             }
             if (last) |parent| {
                 links[id] = links[parent];

@@ -43,6 +43,7 @@ pub const TY_SLICE_U8: TypeId = 16; // &[u8]
 pub const TY_ERROR: TypeId = 17;
 pub const TY_U128: TypeId = 18;
 pub const TY_I128: TypeId = 19;
+pub const TY_CHAR: TypeId = 20;
 
 pub const TypeTag = enum(u8) {
     prim = 0,
@@ -59,7 +60,7 @@ pub const TypeTag = enum(u8) {
     result_ty = 11, // a = ok TypeId, b = err TypeId
     fn_ptr = 12, // a = extra_types start ([ret_ty, p0, p1, ...]), b = param_count
     type_var = 13, // a = union-find var id, b = 0
-    vec_ty = 14, // Vec<T>: a = elem TypeId, b = 0 (24B: { ptr, len, cap })
+    vec_ty = 14, // Vec<T>: a = elem TypeId, b = 0 for Vec, 1 for IntoIter (extra allocation base)
     closure_ty = 15, // Monomorphized closure: a = closure_id, b = env_struct_ty
     generic_param = 16, // Unsubstituted generic type param: a = SymId index, b = 0
     string_ty = 17,
@@ -242,6 +243,7 @@ pub const FieldLoc = struct {
 };
 
 pub const TypeContext = struct {
+    const SignatureName = struct { name: []const u8 = "", scope: resolve.ScopeId = 0, ty: TypeId = TY_ERROR };
     types: std.MultiArrayList(TypeRow) = .{},
     extra_types: std.ArrayListUnmanaged(TypeId) = .empty,
     /// Open-addressed hash-consing table storing `type_id + 1` (0 = empty).
@@ -267,14 +269,17 @@ pub const TypeContext = struct {
     error_count: u32 = 0,
     provisional_layout: bool = false,
 
+    // Borrowed only during pass 4, after all aliases and nominal IDs are fixed.
+    signature_names: []SignatureName = &.{},
+
     pub fn init(gpa: Allocator) !TypeContext {
         var self = TypeContext{};
         errdefer self.deinit(gpa);
         try self.types.ensureTotalCapacity(gpa, 128);
         try self.rehash(gpa, 128);
 
-        // Intern canonical primitive TypeIds `0..19` in exact enum order.
-        for (0..20) |i| {
+        // Intern canonical primitive TypeIds in exact enum order.
+        for (0..TY_CHAR + 1) |i| {
             const id = try self.internRaw(gpa, .prim, @intCast(i), 0);
             std.debug.assert(id == i);
         }
@@ -344,6 +349,15 @@ pub const TypeContext = struct {
         return self.internRaw(gpa, .string_ty, owner.index(), 0);
     }
 
+    pub fn internAnyhowError(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
+        return self.internOwnedBuffer(gpa, try ws.interner.intern(gpa, "anyhow::Error"));
+    }
+
+    pub fn internIoError(self: *TypeContext, gpa: Allocator) !TypeId {
+        // Same layout as the signed OS error code, distinct nominal identity.
+        return self.internRaw(gpa, .prim, TY_I64, 1);
+    }
+
     pub fn internDynTrait(self: *TypeContext, gpa: Allocator, trait_sym: SymId) !TypeId {
         return self.internRaw(gpa, .dyn_trait, trait_sym.index(), 0);
     }
@@ -354,6 +368,10 @@ pub const TypeContext = struct {
 
     pub fn internRangeInclusive(self: *TypeContext, gpa: Allocator, elem: TypeId, inclusive: bool) !TypeId {
         return self.internRaw(gpa, .range_ty, elem, @intFromBool(inclusive));
+    }
+
+    pub fn internVecIter(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
+        return self.internRaw(gpa, .vec_ty, elem, 1);
     }
 
     pub fn internVec(self: *TypeContext, gpa: Allocator, elem: TypeId) !TypeId {
@@ -702,7 +720,7 @@ pub const TypeContext = struct {
                 TY_VOID, TY_NEVER => .{ .size = 0, .@"align" = 1 },
                 TY_BOOL, TY_U8, TY_I8 => .{ .size = 1, .@"align" = 1 },
                 TY_U16, TY_I16 => .{ .size = 2, .@"align" = 2 },
-                TY_U32, TY_I32, TY_F32 => .{ .size = 4, .@"align" = 4 },
+                TY_CHAR, TY_U32, TY_I32, TY_F32 => .{ .size = 4, .@"align" = 4 },
                 TY_U64, TY_I64, TY_USIZE, TY_ISIZE, TY_F64 => .{ .size = 8, .@"align" = 8 },
                 TY_U128, TY_I128, TY_SLICE_U8 => .{ .size = 16, .@"align" = 8 },
                 else => .{ .size = 8, .@"align" = 8 },
@@ -714,7 +732,8 @@ pub const TypeContext = struct {
             .ptr_const, .ptr_mut, .fn_ptr, .type_var, .generic_param, .box_ty => return .{ .size = 8, .@"align" = 8 },
             .cell_ty => return self.layoutOfDepth(a, depth + 1),
             .range_ty, .dyn_trait, .metadata_ty => return .{ .size = 16, .@"align" = 8 },
-            .string_ty, .vec_ty, .map_ty, .set_ty => return .{ .size = 24, .@"align" = 8 },
+            .vec_ty => return .{ .size = if (b == 1) 32 else 24, .@"align" = 8 },
+            .string_ty, .map_ty, .set_ty => return .{ .size = 24, .@"align" = 8 },
             .cow_ty, .read_dir_ty => return .{ .size = 32, .@"align" = 8 },
             .dir_entry_ty => return .{ .size = 40, .@"align" = 8 },
             .closure_ty => {
@@ -937,7 +956,7 @@ pub const TypeContext = struct {
             .option_ty => self.internOption(gpa, try self.substituteType(gpa, a, subst)),
             .result_ty => self.internResult(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
             .range_ty => self.internRange(gpa, try self.substituteType(gpa, a, subst)),
-            .vec_ty => self.internVec(gpa, try self.substituteType(gpa, a, subst)),
+            .vec_ty => self.internRaw(gpa, .vec_ty, try self.substituteType(gpa, a, subst), b),
             .cell_ty => self.internCell(gpa, try self.substituteType(gpa, a, subst)),
             .box_ty => self.internBox(gpa, try self.substituteType(gpa, a, subst)),
             .map_ty => self.internMap(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
@@ -1194,6 +1213,11 @@ pub fn checkWorkspace(
     }
 
     // Pass 4: Resolve function & method signatures in Kahn topological order.
+    var signature_names: [256]TypeContext.SignatureName = undefined;
+    if (functions >= 256) {
+        @memset(&signature_names, .{});
+        ctx.signature_names = &signature_names;
+    }
     var self_sym: SymId = .empty;
     var last_owner: SymId = .empty;
     var subst = TypeSubst{};
@@ -1290,6 +1314,7 @@ pub fn checkWorkspace(
         };
     }
 
+    ctx.signature_names = &.{};
     return ctx;
 }
 
@@ -1398,6 +1423,34 @@ pub fn resolveTypePathTokens(
     const tok_tags = lexed.tokens.items(.tag);
 
     if (start_tok >= end_tok or start_tok >= tok_tags.len) return TY_ERROR;
+
+    // Only .ident (never .kw_Self) can reuse its type without considering Self,
+    // generic arguments, or const expressions. Never cache an inference miss.
+    if (ctx.signature_names.len != 0 and end_tok == start_tok + 1 and tok_tags[start_tok] == .ident and subst.len == 0) {
+        const name = resolve.tokText(src, lexed, start_tok);
+        const scope = subst.scope orelse res.file_scopes.items[file_id];
+        const entry = &ctx.signature_names[std.hash.Wyhash.hash(0, name) % ctx.signature_names.len];
+        if (entry.scope == scope and std.mem.eql(u8, entry.name, name)) return entry.ty;
+        const ty = try resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst);
+        if (ty != TY_ERROR) entry.* = .{ .name = name, .scope = scope, .ty = ty };
+        return ty;
+    }
+    return resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst);
+}
+
+fn resolveTypeTokensUncached(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    ctx: *TypeContext,
+    file_id: FileId,
+    start_tok: u32,
+    end_tok: u32,
+    subst: *const TypeSubst,
+) Allocator.Error!TypeId {
+    const lexed = &ws.files.items(.lexed)[file_id];
+    const src = ws.files.items(.src)[file_id];
+    const tok_tags = lexed.tokens.items(.tag);
 
     // Handle composite type syntax nested inside generic arguments (e.g. `Option<&[u8]>`, `Option<[u64; 4]>`, `Option<()>`).
     switch (tok_tags[start_tok]) {
@@ -1535,6 +1588,8 @@ pub fn resolveTypePathTokens(
             .shr => {
                 angle = if (angle >= 2) angle - 2 else 0;
             },
+            // Auto traits and lifetime bounds do not replace the principal trait.
+            .plus => if (angle == 0 and tok_tags[start_tok] == .kw_dyn) break,
             else => {
                 if (angle == 0 and (tok_tags[t].isIdentLike() or tok_tags[t] == .kw_Self)) {
                     head_tok = t;
@@ -1574,6 +1629,12 @@ pub fn resolveTypePathTokens(
     if (tok_tags[start_tok] == .kw_dyn) return ctx.internDynTrait(gpa, try ws.interner.intern(gpa, name));
     if (std.mem.eql(u8, name, "u128")) return TY_U128;
     if (std.mem.eql(u8, name, "i128")) return TY_I128;
+    const qualifier = if (htok >= start_tok + 2 and tok_tags[htok - 1] == .colon_colon) resolve.tokText(src, lexed, htok - 2) else "";
+    if (std.mem.eql(u8, name, "Error")) {
+        if (std.mem.eql(u8, qualifier, "anyhow")) return ctx.internAnyhowError(gpa, ws);
+        if (std.mem.eql(u8, qualifier, "io")) return ctx.internIoError(gpa);
+    }
+    if (std.mem.eql(u8, name, "ErrorKind") and std.mem.eql(u8, qualifier, "io")) return TY_I64;
     // Formatter borrows the destination String header directly.
     if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "Formatter")) return ctx.internString(gpa);
     if (gen_open == null and htok >= start_tok + 2 and std.mem.eql(u8, name, "Result") and
@@ -1598,7 +1659,7 @@ pub fn resolveTypePathTokens(
     if (std.mem.eql(u8, name, "isize")) return TY_ISIZE;
     if (std.mem.eql(u8, name, "f32")) return TY_F32;
     if (std.mem.eql(u8, name, "f64")) return TY_F64;
-    if (std.mem.eql(u8, name, "char")) return TY_U32;
+    if (std.mem.eql(u8, name, "char")) return TY_CHAR;
     if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "Path") or std.mem.eql(u8, name, "OsStr")) return TY_STR;
     if (std.mem.eql(u8, name, "PathBuf") or std.mem.eql(u8, name, "OsString")) return ctx.internOwnedBuffer(gpa, try ws.interner.intern(gpa, name));
     if (std.mem.eql(u8, name, "ReadDir")) return ctx.internReadDir(gpa);
@@ -1619,6 +1680,13 @@ pub fn resolveTypePathTokens(
         return ctx.internCell(gpa, inner);
     }
 
+    if (std.mem.eql(u8, name, "ExitCode")) return TY_U8;
+    if (std.mem.eql(u8, name, "IntoIter") and htok >= start_tok + 2 and
+        std.mem.eql(u8, resolve.tokText(src, lexed, htok - 2), "vec"))
+    {
+        const go = gen_open orelse return TY_ERROR;
+        return ctx.internVecIter(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
+    }
     if (std.mem.eql(u8, name, "Vec")) {
         const elem = if (gen_open) |go|
             try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
@@ -1656,6 +1724,10 @@ pub fn resolveTypePathTokens(
             const first_ty = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, split orelse args_end, subst);
             const second_ty = if (split) |sp|
                 try resolveTypePathTokens(gpa, ws, res, ctx, file_id, sp + 1, args_end, subst)
+            else if (!is_map and std.mem.eql(u8, qualifier, "anyhow"))
+                try ctx.internAnyhowError(gpa, ws)
+            else if (!is_map and std.mem.eql(u8, qualifier, "io"))
+                try ctx.internIoError(gpa)
             else
                 TY_U64;
             return if (is_map) ctx.internMap(gpa, first_ty, second_ty) else ctx.internResult(gpa, first_ty, second_ty);
@@ -2186,4 +2258,29 @@ test "generic field layout sees enum payload after publication" {
         try std.testing.expectEqual(16, ctx.layoutOf(ty).size);
         try std.testing.expectEqual(8, ctx.layoutOf(ty).@"align");
     }
+}
+
+test "error signatures preserve default error identity and principal trait" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\fn report(e: Box<dyn std::error::Error + Send + Sync + 'static>, io: std::io::Error) -> anyhow::Result<u8> { Ok(0) }
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(2, ctx.fn_params.items.len);
+    const boxed = ctx.fn_params.items[0].ty;
+    try std.testing.expectEqual(TypeTag.box_ty, ctx.types.items(.tag)[boxed]);
+    try std.testing.expectEqual(ws.interner.lookup("Error"), ctx.dynTraitSym(ctx.types.items(.a)[boxed]));
+    const io_error = try ctx.internIoError(gpa);
+    try std.testing.expectEqual(io_error, ctx.fn_params.items[1].ty);
+    const anyhow_error = try ctx.internAnyhowError(gpa, &ws);
+    const result = try ctx.internResult(gpa, TY_U8, anyhow_error);
+    for (ctx.fn_sigs.rows) |row| {
+        if (row) |sig| return std.testing.expectEqual(result, sig.ret_ty);
+    }
+    return error.MissingSignature;
 }

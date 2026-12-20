@@ -295,6 +295,45 @@ pub const WorkPool = struct {
     }
 };
 
+var shared_pool_mutex: std.Io.Mutex = .init;
+var shared_pool_instance: ?*WorkPool = null;
+
+pub const SharedPoolLease = struct {
+    pool: *WorkPool,
+    owned: bool,
+
+    pub fn release(self: SharedPoolLease) void {
+        if (self.owned) {
+            self.pool.deinit();
+        } else {
+            shared_pool_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        }
+    }
+};
+
+/// Acquires the process-wide persistent 18-core `WorkPool` (or creates a temporary pool
+/// when `jobs != 0`). Call `lease.release()` when done.
+pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
+    if (jobs != 0) {
+        return .{
+            .pool = try WorkPool.initWithArena(std.heap.smp_allocator, io, jobs, 0),
+            .owned = true,
+        };
+    }
+    const parking = std.Io.Threaded.global_single_threaded.io();
+    shared_pool_mutex.lockUncancelable(parking);
+    errdefer shared_pool_mutex.unlock(parking);
+    if (shared_pool_instance == null) {
+        const cpus = std.Thread.getCpuCount() catch 4;
+        shared_pool_instance = try WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(18, cpus), 0);
+    }
+    return .{ .pool = shared_pool_instance.?, .owned = false };
+}
+
+pub fn acquireSharedPool() !SharedPoolLease {
+    return acquirePool(std.Io.Threaded.global_single_threaded.io(), 0);
+}
+
 pub const MappedFile = struct {
     data: []const u8,
     mapped_ptr: ?[*]align(std.heap.page_size_min) const u8 = null,
