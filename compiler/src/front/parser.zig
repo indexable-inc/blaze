@@ -188,6 +188,10 @@ pub const Ast = struct {
     nodes: std.MultiArrayList(AstNode) = .{},
     extra_data: std.ArrayListUnmanaged(u32) = .empty,
     summary: AstSummary = .{},
+    // Temporary macro ASTs borrow the file AST's snapshot.
+    cfg_env: macro.CfgEnv = .{},
+    cfg_storage: ?std.heap.ArenaAllocator = null,
+
     /// Nodes excluded by a predicate other than exact #[cfg(test)].
     cfg_disabled_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     /// Items annotated with #[cfg(test)].
@@ -210,7 +214,31 @@ pub const Ast = struct {
     /// Representation constraints from outer attributes.
     reprs: std.AutoHashMapUnmanaged(NodeIndex, Repr) = .empty,
 
+    fn retainCfg(self: *Ast, gpa: Allocator, env: *const macro.CfgEnv) Allocator.Error!void {
+        self.cfg_storage = std.heap.ArenaAllocator.init(gpa);
+        const alloc = self.cfg_storage.?.allocator();
+        const defaults = macro.CfgEnv{};
+        inline for (@typeInfo(macro.CfgEnv).@"struct".field_names) |field| {
+            const value = @field(env.*, field);
+            @field(self.cfg_env, field) = switch (@TypeOf(value)) {
+                bool => value,
+                []const u8 => if (std.mem.eql(u8, value, @field(defaults, field)))
+                    @field(defaults, field)
+                else
+                    try alloc.dupe(u8, value),
+                ?[]const u8 => if (value) |v| try alloc.dupe(u8, v) else null,
+                []const []const u8 => blk: {
+                    const features = try alloc.alloc([]const u8, value.len);
+                    for (features, value) |*dst, src| dst.* = try alloc.dupe(u8, src);
+                    break :blk features;
+                },
+                else => @compileError("unhandled CfgEnv field"),
+            };
+        }
+    }
+
     pub fn deinit(self: *Ast, gpa: Allocator) void {
+        if (self.cfg_storage) |*storage| storage.deinit();
         self.nodes.deinit(gpa);
         self.extra_data.deinit(gpa);
         self.cfg_disabled_nodes.deinit(gpa);
@@ -379,6 +407,7 @@ pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, c
     defer p.scratch.deinit(gpa);
 
     try p.parseFile();
+    if (ast.summary.macro_call_count != 0) try ast.retainCfg(gpa, cfg_env);
     return ast;
 }
 
@@ -394,7 +423,7 @@ pub const ParsedMacroArgs = struct {
 };
 
 /// Parse a half-open token range. Keep the prefix so all token IDs remain absolute.
-pub fn parseExprsFromTokens(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32) Allocator.Error!ParsedMacroArgs {
+pub fn parseExprsFromTokens(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32, cfg_env: *const macro.CfgEnv) Allocator.Error!ParsedMacroArgs {
     var out = ParsedMacroArgs{ .ast = .{} };
     errdefer out.deinit(gpa);
     var p = Parser{
@@ -405,11 +434,13 @@ pub fn parseExprsFromTokens(gpa: Allocator, src: []const u8, tokens: *const Toke
         .lens = tokens.items(.len),
         .pos = start_tok,
         .ast = &out.ast,
+        .cfg_env = cfg_env,
     };
     defer p.scratch.deinit(gpa);
+    out.ast.cfg_env = cfg_env.*;
     _ = try p.addNode(.root, start_tok, 0, 0);
     while (p.peek() != .eof) {
-        try out.args.append(gpa, try p.parseExpr(true));
+        try p.parseListElement(&out.args);
         if (p.peek() == .eof) break;
         if (!out.is_repeat and p.eat(.comma)) continue;
         if (out.args.items.len == 1 and p.eat(.semi) and p.peek() != .eof) {
@@ -437,7 +468,7 @@ pub const ParsedMatchesMacro = struct {
 };
 
 /// Parse `matches!(expr, pat [if guard] [,])` from a half-open token range.
-pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32) Allocator.Error!ParsedMatchesMacro {
+pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32, cfg_env: *const macro.CfgEnv) Allocator.Error!ParsedMatchesMacro {
     var out = ParsedMatchesMacro{ .ast = .{} };
     errdefer out.deinit(gpa);
     var p = Parser{
@@ -448,8 +479,10 @@ pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const To
         .lens = tokens.items(.len),
         .pos = start_tok,
         .ast = &out.ast,
+        .cfg_env = cfg_env,
     };
     defer p.scratch.deinit(gpa);
+    out.ast.cfg_env = cfg_env.*;
     _ = try p.addNode(.root, start_tok, 0, 0);
     out.expr = try p.parseExpr(true);
     if (!p.eat(.comma)) {
@@ -1796,6 +1829,30 @@ const Parser = struct {
         return self.addNode(.expr_path, start_tok, start_tok, self.pos);
     }
 
+    fn elementEnabled(self: *Parser) Allocator.Error!bool {
+        const meta = try self.skipOuterAttrsMeta();
+        return !meta.is_cfg_disabled and (!meta.is_cfg_test or self.cfg_env.is_test);
+    }
+
+    fn elementExpr(self: *Parser, enabled: bool) Allocator.Error!NodeIndex {
+        if (enabled) return self.parseExpr(true);
+        // Use the grammar to locate the separator (closures and generics contain
+        // commas), keeping disabled nodes and diagnostics out of the file AST.
+        const saved = self.ast;
+        var discard: Ast = .{};
+        defer discard.deinit(self.gpa);
+        self.ast = &discard;
+        defer self.ast = saved;
+        _ = try self.addNode(.root, self.pos, 0, 0);
+        _ = try self.parseExpr(true);
+        return null_node;
+    }
+
+    fn parseListElement(self: *Parser, elems: *std.ArrayListUnmanaged(NodeIndex)) Allocator.Error!void {
+        const expr = try self.elementExpr(try self.elementEnabled());
+        if (expr != null_node) try elems.append(self.gpa, expr);
+    }
+
     fn parseStructLit(self: *Parser, path_tok: u32) Allocator.Error!NodeIndex {
         _ = self.advance(); // {
         var fields: std.ArrayListUnmanaged(NodeIndex) = .empty;
@@ -1803,12 +1860,12 @@ const Parser = struct {
 
         while (self.peek() != .r_brace and self.peek() != .eof) {
             const before = self.pos;
-            _ = try self.skipOuterAttrs();
+            const enabled = try self.elementEnabled();
             if (self.peek() == .r_brace) break;
             if (self.eat(.dot_dot)) {
                 if (self.peek() != .r_brace) {
-                    const base = try self.parseExpr(true);
-                    try fields.append(self.gpa, base);
+                    const base = try self.elementExpr(enabled);
+                    if (enabled) try fields.append(self.gpa, base);
                 }
                 _ = self.eat(.comma);
                 break;
@@ -1816,9 +1873,9 @@ const Parser = struct {
             const ftok = self.advance();
             var val: NodeIndex = null_node;
             if (self.eat(.colon)) {
-                val = try self.parseExpr(true);
+                val = try self.elementExpr(enabled);
             }
-            try fields.append(self.gpa, try self.addNode(.expr_struct_field, ftok, ftok, val));
+            if (enabled) try fields.append(self.gpa, try self.addNode(.expr_struct_field, ftok, ftok, val));
             if (!self.eat(.comma)) {
                 if (self.pos == before and self.peek() != .r_brace) _ = self.advance();
             }
@@ -1840,9 +1897,7 @@ const Parser = struct {
                     defer self.scratch.shrinkRetainingCapacity(args_start);
                     while (self.peek() != .r_paren and self.peek() != .eof) {
                         const before = self.pos;
-                        _ = try self.skipOuterAttrs();
-                        if (self.peek() == .r_paren) break;
-                        try self.scratch.append(self.gpa, try self.parseExpr(true));
+                        try self.parseListElement(&self.scratch);
                         if (!self.eat(.comma)) {
                             if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
                         }
@@ -1885,9 +1940,7 @@ const Parser = struct {
                             defer self.scratch.shrinkRetainingCapacity(args_start);
                             while (self.peek() != .r_paren and self.peek() != .eof) {
                                 const before = self.pos;
-                                _ = try self.skipOuterAttrs();
-                                if (self.peek() == .r_paren) break;
-                                try self.scratch.append(self.gpa, try self.parseExpr(true));
+                                try self.parseListElement(&self.scratch);
                                 if (!self.eat(.comma)) {
                                     if (self.pos == before and self.peek() != .r_paren) _ = self.advance();
                                 }
@@ -2066,19 +2119,20 @@ const Parser = struct {
         if (self.eat(.r_bracket)) {
             return self.addNode(.expr_array, tok, 0, 0);
         }
-        const first = try self.parseExpr(true);
+        const first = try self.elementExpr(try self.elementEnabled());
         if (self.eat(.semi)) {
             const count_expr = try self.parseExpr(true);
             _ = self.eat(.r_bracket);
+            if (first == null_node) return self.addNode(.expr_array, tok, 0, 0);
             return self.addNode(.expr_array_repeat, tok, first, count_expr);
         }
         var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
         defer elems.deinit(self.gpa);
-        try elems.append(self.gpa, first);
+        if (first != null_node) try elems.append(self.gpa, first);
         _ = self.eat(.comma);
         while (self.peek() != .r_bracket and self.peek() != .eof) {
             const before = self.pos;
-            try elems.append(self.gpa, try self.parseExpr(true));
+            try self.parseListElement(&elems);
             if (!self.eat(.comma) and self.pos == before and self.peek() != .r_bracket) _ = self.advance();
         }
         _ = self.eat(.r_bracket);

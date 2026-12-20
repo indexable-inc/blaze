@@ -631,16 +631,40 @@ test "front: macro argument lists preserve source token indices and nested comma
     const src = "assert_eq!(f(1, 2), 3,); vec![0; 4]";
     var lexed = try lexer.lex(gpa, src);
     defer lexed.deinit(gpa);
-    var args = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, 3, 12);
+    var args = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, 3, 12, &.{});
     defer args.deinit(gpa);
     try testing.expect(!args.is_repeat);
     try testing.expectEqual(2, args.args.items.len);
     try testing.expectEqualStrings("3", lexed.slice(src, args.ast.nodes.items(.main_tok)[args.args.items[1]]));
-    var repeat = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, 17, 20);
+    var repeat = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, 17, 20, &.{});
     defer repeat.deinit(gpa);
     try testing.expect(repeat.is_repeat);
     try testing.expectEqual(2, repeat.args.items.len);
     try testing.expectEqualStrings("4", lexed.slice(src, repeat.ast.nodes.items(.main_tok)[repeat.args.items[1]]));
+}
+
+test "front: lazy macro elements use file cfg and ignore unrelated attributes" {
+    const gpa = testing.allocator;
+    const src =
+        \\fn f() { vec![#[cfg(feature = "x")] #[allow(unused)] 1, #[cfg(test)] 2] }
+    ;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var features = [_][]const u8{"x"};
+    var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &.{ .features = &features });
+    defer ast.deinit(gpa);
+    features[0] = "y";
+    for (ast.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .expr_macro_call) continue;
+        const start = ast.nodes.items(.main_tok)[i] + 3;
+        const end = ast.nodes.items(.rhs)[i] - 1;
+        var parsed = try parser.parseExprsFromTokens(gpa, src, &lexed.tokens, start, end, &ast.cfg_env);
+        defer parsed.deinit(gpa);
+        try testing.expectEqual(1, parsed.args.items.len);
+        try testing.expectEqualStrings("1", lexed.slice(src, parsed.ast.nodes.items(.main_tok)[parsed.args.items[0]]));
+        return;
+    }
+    return error.MissingMacro;
 }
 
 test "manifest: workspace dependencies and lib target stay separate from package dependencies" {

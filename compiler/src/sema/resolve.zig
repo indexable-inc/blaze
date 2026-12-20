@@ -24,13 +24,13 @@ pub const ScopeId = u32;
 pub const HostType = enum {
     Scope,
     Stdin, StdinLock, Stdout, StdoutLock, Stderr, StderrLock,
-    File, ChildStdin, ChildStdout, ChildStderr, Stdio, Command, Child, ExitStatus, Output,
+    File, OpenOptions, ChildStdin, ChildStdout, ChildStderr, Stdio, Command, Child, ExitStatus, Output,
 
     pub fn matches(namespace: []const u8, name: []const u8) bool {
         const kind = std.meta.stringToEnum(HostType, name) orelse return false;
         return std.mem.eql(u8, namespace, switch (kind) {
             .Stdin, .StdinLock, .Stdout, .StdoutLock, .Stderr, .StderrLock => "io",
-            .File => "fs",
+            .File, .OpenOptions => "fs",
             .Scope => "thread",
             .ChildStdin, .ChildStdout, .ChildStderr, .Stdio, .Command, .Child, .ExitStatus, .Output => "process",
         });
@@ -61,6 +61,7 @@ pub const ItemRow = struct {
     trait_name: SymId,
     file_id: FileId,
     ast_node: NodeIndex,
+    impl_node: NodeIndex = parser.null_node,
     resolved: bool,
 };
 
@@ -533,6 +534,11 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
         if (kind != .method_def) continue;
         const owner = out.scopedType(scopes[id], out.items.items(.owner_type)[id]) orelse continue;
         const trait_name = out.items.items(.trait_name)[id];
+        // A trait declaration is not an override on a same-named concrete type.
+        if (trait_name != .empty and trait_name == out.items.items(.owner_type)[id]) {
+            if (out.trait_methods.get(.{ .owner_type = trait_name, .method_name = names[id] })) |decl|
+                if (decl == id) continue;
+        }
         if (trait_name == .empty) {
             try out.inherent_methods.put(gpa, .{ .owner = owner, .name = names[id] }, @intCast(id));
         } else {
@@ -559,7 +565,7 @@ const Decl = struct {
     block: NodeIndex = parser.null_node,
     parent_block: NodeIndex = parser.null_node,
     derives: ?parser.DeriveFlags = null,
-    from_target: ?NodeIndex = null,
+    impl_node: NodeIndex = parser.null_node,
 };
 
 // Keep recent source slices across files. Exact comparisons make collisions
@@ -630,6 +636,7 @@ const Extraction = struct {
                 .trait_name = trait_name,
                 .file_id = fi,
                 .ast_node = d.node,
+                .impl_node = d.impl_node,
                 .resolved = d.kind != .extern_crate and d.kind != .use_import,
             });
             if (d.derives) |df| try out.item_derives.put(gpa, item_id, df);
@@ -666,7 +673,8 @@ const Extraction = struct {
                         // Inherent impl methods take priority over trait impl methods on name collision.
                         const method = try out.method_map.getOrPut(gpa, .{ .owner_type = owner_type, .method_name = name_sym });
                         if (trait_name == .empty or !method.found_existing) method.value_ptr.* = item_id;
-                        if (d.from_target) |target| {
+                        if (trait_name != .empty and std.mem.eql(u8, ws.interner.get(name_sym), "from") and std.mem.eql(u8, ws.interner.get(trait_name), "From")) {
+                            const target = ws.files.items(.ast)[fi].implInfo(d.impl_node).self_ty;
                             try out.from_methods.append(gpa, .{ .item = item_id, .target = target });
                         }
                     } else {
@@ -859,7 +867,7 @@ fn collectItems(
     owner_type: LocalName,
     trait_name: LocalName,
     in_trait_def: bool,
-    impl_target: ?NodeIndex,
+    impl_node: ?NodeIndex,
     item_nodes: []const NodeIndex,
 ) Allocator.Error!void {
     const ast = &ws.files.items(.ast)[file_id];
@@ -901,7 +909,7 @@ fn collectItems(
                     }
                 }
                 if (trait != .empty) try out.impls.append(gpa, .{ .owner = owner, .trait = trait, .blanket = blanket, .bound = bound, .node = node, .scope = scope });
-                if (owner != .empty and !blanket) try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, info.self_ty, info.members);
+                if (owner != .empty and !blanket) try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, node, info.members);
             },
             .item_fn => {
                 const bytes = tokText(src, lexed, ast.fnInfo(node).name_tok);
@@ -912,8 +920,8 @@ fn collectItems(
                     .owner = owner_type,
                     .trait = trait_name,
                     .in_trait = in_trait_def,
+                    .impl_node = impl_node orelse parser.null_node,
                     .name = try out.record(gpa, bytes),
-                    .from_target = if (trait_name != .empty and std.mem.eql(u8, bytes, "from") and std.mem.eql(u8, out.names.items[@backingInt(trait_name) - 1], "From")) impl_target else null,
                 });
             },
             .item_struct, .item_union, .item_enum, .item_trait, .item_mod => {
@@ -954,6 +962,7 @@ fn collectItems(
                     .owner = owner_type,
                     .trait = trait_name,
                     .in_trait = in_trait_def,
+                    .impl_node = impl_node orelse parser.null_node,
                     .name = try out.record(gpa, tokText(src, lexed, tok)),
                 });
             },

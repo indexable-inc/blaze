@@ -20,6 +20,31 @@ pub const ItemId = resolve.ItemId;
 pub const FileId = workspace.FileId;
 pub const NodeIndex = parser.NodeIndex;
 pub const TypeId = u32;
+
+pub const dir_entry_size = 48;
+pub const MetadataField = enum(u32) {
+    mode = 0,
+    size = 8,
+    atime = 16,
+    mtime = 32,
+    dev = 64,
+    ino = 72,
+    nlink = 80,
+    uid = 88,
+    gid = 96,
+    rdev = 104,
+    ctime = 112,
+    blksize = 120,
+    blocks = 128,
+
+    pub fn ty(field: MetadataField) TypeId {
+        return switch (field) {
+            .mode, .uid, .gid => TY_U32,
+            .atime, .mtime, .ctime => TY_I64,
+            .size, .dev, .ino, .nlink, .rdev, .blksize, .blocks => TY_U64,
+        };
+    }
+};
 pub const NONE: u32 = std.math.maxInt(u32);
 
 // Pre-interned canonical primitive TypeIds.
@@ -47,6 +72,7 @@ pub const TY_CHAR: TypeId = 20;
 pub const TY_INSTANT: TypeId = 21;
 pub const TY_DURATION: TypeId = 22;
 pub const TY_ORDERING: TypeId = 23;
+pub const TY_FP_CATEGORY: TypeId = 24;
 
 pub const TypeTag = enum(u8) {
     prim = 0,
@@ -74,14 +100,14 @@ pub const TypeTag = enum(u8) {
     set_ty = 22, // BTreeSet<K> / HashSet<K>: a = key TypeId, b = 0 (24B: { ptr, len, cap })
     cow_ty = 23, // Cow<'a, [u8]> / Cow<'a, str>: a = elem TypeId (32B: { tag, ptr, len, cap })
     read_dir_ty = 24, // std::fs::ReadDir (32B: { ptr, len, cap, idx })
-    dir_entry_ty = 25, // std::fs::DirEntry (40B: { path_ptr, path_len, path_cap, name_off, d_type })
-    metadata_ty = 26, // Metadata (mode, size, three timespecs, dev, ino), or FileType (a=1, mode only)
+    dir_entry_ty = 25, // std::fs::DirEntry (48B: { path_ptr, path_len, path_cap, name_off, d_type, d_ino })
+    metadata_ty = 26, // Metadata (Unix fields and three timespecs), or FileType (a=1, mode only)
     cell_ty = 27, // Cell<T> has the layout of T with addressable storage.
     mutex_ty = 28, // State word followed by T. b = 0 Mutex, 1 RwLock, 2 RefCell.
     weak_ty = 33, // Nullable shared payload pointer, never implicitly dereferenced.
     once_lock_ty = 30, // State word followed by T.
     lazy_lock_ty = 32, // Same cell layout, initializer supplied by the static.
-    atomic_ty = 29, // Addressable bool, usize, or raw pointer on the single-thread target.
+    atomic_ty = 29, // Addressable bool, integer, or raw pointer on the single-thread target.
     dyn_callable = 31, // a = fn_ptr signature, b = trait symbol. Fat pointer { env, code }.
 };
 
@@ -184,6 +210,7 @@ pub const TypeSubst = struct {
     block: NodeIndex = parser.null_node,
     self_ty: TypeId = TY_ERROR,
     self_owner_sym: SymId = .empty,
+    impl_item: ?ItemId = null,
     params: [8]SymId = @splat(.empty),
     args: [8]TypeId = @splat(TY_ERROR),
     len: u8 = 0,
@@ -203,6 +230,7 @@ pub const TypeSubst = struct {
     }
 
     pub fn setItemScope(self: *TypeSubst, res: *const resolve.ResolveResult, item: ItemId) void {
+        self.impl_item = if (res.items.items(.impl_node)[item] != parser.null_node) item else null;
         self.aliases = null;
         self.scope = res.items.items(.scope)[item];
         self.block = res.declaring_block.get(item) orelse parser.null_node;
@@ -291,12 +319,14 @@ pub const TypeContext = struct {
     path_component: ?TypeId = null,
     var_error: ?TypeId = null,
     nonzero_usize: ?TypeId = null,
+    io_sink: ?TypeId = null,
+    io_repeat: ?TypeId = null,
     host_types: [std.enums.values(HostType).len]?TypeId = @splat(null),
+    alloc_layout: ?TypeId = null,
     fn_params: std.ArrayListUnmanaged(FnParamSig) = .empty,
     fn_sigs: Signatures = .{},
     item_to_type: std.AutoHashMapUnmanaged(ItemId, TypeId) = .empty,
     alias_depth: u8 = 0,
-    type_aliases: std.AutoHashMapUnmanaged(SymId, TypeId) = .empty,
     generic_type_cache: std.AutoHashMapUnmanaged(GenericTypeKey, TypeId) = .empty,
 
     error_count: u32 = 0,
@@ -307,15 +337,56 @@ pub const TypeContext = struct {
 
     const HostType = resolve.HostType;
 
+    pub fn internAllocLayout(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
+        if (self.alloc_layout) |ty| return ty;
+        const names = [_]SymId{ try ws.interner.intern(gpa, "size"), try ws.interner.intern(gpa, "align") };
+        const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::alloc::Layout"), &names, &.{ TY_USIZE, TY_USIZE });
+        self.alloc_layout = ty;
+        return ty;
+    }
+
+    pub const IoAdapter = enum { Empty, Sink, Repeat };
+
+    pub fn internIoAdapter(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, kind: IoAdapter) !TypeId {
+        // Empty uses the same two-word cursor and Read vtable as &[u8].
+        const slot = switch (kind) {
+            .Empty => return TY_SLICE_U8,
+            .Sink => &self.io_sink,
+            .Repeat => &self.io_repeat,
+        };
+        if (slot.*) |ty| return ty;
+        const ty = if (kind == .Sink)
+            try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::Sink"), &.{}, &.{})
+        else
+            try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::Repeat"), &.{.empty}, &.{TY_U8});
+        slot.* = ty;
+        return ty;
+    }
+
     pub fn hostType(self: *const TypeContext, kind: HostType) ?TypeId {
         return self.host_types[@intFromEnum(kind)];
     }
+
+    pub const OpenField = enum(u32) {
+        read, write, append, truncate, create, create_new, mode, custom_flags,
+
+        const names = blk: {
+            var result: [std.enums.values(OpenField).len][]const u8 = undefined;
+            for (std.enums.values(OpenField), 0..) |field, i| result[i] = @tagName(field);
+            break :blk result;
+        };
+
+        pub fn offset(self: OpenField) u32 {
+            return @intFromEnum(self) * 8;
+        }
+    };
 
     pub fn internHost(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, kind: HostType) Allocator.Error!TypeId {
         const name = if (kind == .Scope) "std::thread::Scope" else @tagName(kind);
         const slot = &self.host_types[@intFromEnum(kind)];
         if (slot.*) |ty| return ty;
         const names: []const []const u8 = switch (kind) {
+            .OpenOptions => &OpenField.names,
             .Scope => &.{},
             .Command => &.{ "argv", "stdin", "stdout", "stderr" },
             .Child => &.{ "pid", "stdin", "stdout", "stderr", "status" },
@@ -323,8 +394,8 @@ pub const TypeContext = struct {
             .ExitStatus => &.{"status"},
             .Stdin, .StdinLock, .Stdout, .StdoutLock, .Stderr, .StderrLock, .File, .ChildStdin, .ChildStdout, .ChildStderr, .Stdio => &.{"fd"},
         };
-        var fields: [5]SymId = undefined;
-        var types: [5]TypeId = @splat(TY_U64);
+        var fields: [OpenField.names.len]SymId = undefined;
+        var types: [fields.len]TypeId = @splat(TY_U64);
         for (names, 0..) |field, i| fields[i] = try ws.interner.intern(gpa, field);
         switch (kind) {
             .Command => types[0] = try self.internVec(gpa, try self.internString(gpa)),
@@ -338,10 +409,33 @@ pub const TypeContext = struct {
                 types[1] = try self.internVec(gpa, TY_U8);
                 types[2] = types[1];
             },
-            .Scope, .ExitStatus, .Stdin, .StdinLock, .Stdout, .StdoutLock, .Stderr, .StderrLock, .File, .ChildStdin, .ChildStdout, .ChildStderr, .Stdio => {},
+            .OpenOptions, .Scope, .ExitStatus, .Stdin, .StdinLock, .Stdout, .StdoutLock, .Stderr, .StderrLock, .File, .ChildStdin, .ChildStdout, .ChildStderr, .Stdio => {},
         }
         slot.* = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, name), fields[0..names.len], types[0..names.len]);
         return slot.*.?;
+    }
+
+    pub fn internChars(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
+        var key = GenericTypeKey{ .item_id = NONE };
+        key.const_args[0] = 3; // Host types 0..2 are IO adapters.
+        if (self.generic_type_cache.get(key)) |ty| return ty;
+        const names = [_]SymId{ try ws.interner.intern(gpa, "ptr"), try ws.interner.intern(gpa, "len"), try ws.interner.intern(gpa, "pos") };
+        const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::str::Chars"), &names, &.{ TY_U64, TY_USIZE, TY_USIZE });
+        try self.generic_type_cache.put(gpa, key, ty);
+        return ty;
+    }
+
+    pub fn internPeekable(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, inner: TypeId, item: TypeId) !TypeId {
+        var key = GenericTypeKey{ .item_id = NONE };
+        key.const_args[0] = 4;
+        key.type_args[0] = inner;
+        key.type_args[1] = item;
+        if (self.generic_type_cache.get(key)) |ty| return ty;
+        const names = [_]SymId{ try ws.interner.intern(gpa, "inner"), try ws.interner.intern(gpa, "has_peeked"), try ws.interner.intern(gpa, "peeked") };
+        const cached = try self.internOption(gpa, item);
+        const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::iter::Peekable"), &names, &.{ inner, TY_U64, cached });
+        try self.generic_type_cache.put(gpa, key, ty);
+        return ty;
     }
 
     pub fn internTake(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, inner: TypeId) !TypeId {
@@ -351,6 +445,16 @@ pub const TypeContext = struct {
         if (self.generic_type_cache.get(key)) |ty| return ty;
         const names = [_]SymId{ try ws.interner.intern(gpa, "limit"), try ws.interner.intern(gpa, "inner") };
         const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::Take"), &names, &.{ TY_U64, inner });
+        try self.generic_type_cache.put(gpa, key, ty);
+        return ty;
+    }
+
+    pub fn internBufWriter(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, inner: TypeId) !TypeId {
+        var key = GenericTypeKey{ .item_id = NONE };
+        key.type_args[0] = inner;
+        key.const_args[0] = 2; // BufReader and Take use 0 and 1.
+        if (self.generic_type_cache.get(key)) |ty| return ty;
+        const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::BufWriter"), &.{try ws.interner.intern(gpa, "inner")}, &.{inner});
         try self.generic_type_cache.put(gpa, key, ty);
         return ty;
     }
@@ -375,7 +479,7 @@ pub const TypeContext = struct {
         try self.rehash(gpa, 128);
 
         // Intern canonical primitive TypeIds in exact enum order.
-        for (0..TY_ORDERING + 1) |i| {
+        for (0..TY_FP_CATEGORY + 1) |i| {
             const id = try self.internRaw(gpa, .prim, @intCast(i), 0);
             std.debug.assert(id == i);
         }
@@ -397,7 +501,6 @@ pub const TypeContext = struct {
         self.fn_params.deinit(gpa);
         gpa.free(self.fn_sigs.rows);
         self.item_to_type.deinit(gpa);
-        self.type_aliases.deinit(gpa);
         self.generic_type_cache.deinit(gpa);
         self.* = .{};
     }
@@ -516,6 +619,11 @@ pub const TypeContext = struct {
         return self.internRaw(gpa, .prim, TY_I64, 1);
     }
 
+    pub fn isIoError(self: *const TypeContext, ty: TypeId) bool {
+        return ty < self.types.len and self.types.items(.tag)[ty] == .prim and
+            self.types.items(.a)[ty] == TY_I64 and self.types.items(.b)[ty] == 1;
+    }
+
     pub fn internDynTrait(self: *TypeContext, gpa: Allocator, trait_sym: SymId) !TypeId {
         return self.internRaw(gpa, .dyn_trait, trait_sym.index(), 0);
     }
@@ -554,6 +662,15 @@ pub const TypeContext = struct {
 
     pub fn internAtomic(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
         return self.internRaw(gpa, .atomic_ty, inner, 0);
+    }
+
+    // All three storage wrappers have T's layout. Keep their method sets distinct.
+    pub fn internMaybeUninit(self: *TypeContext, gpa: Allocator, inner: TypeId) !TypeId {
+        return self.internRaw(gpa, .cell_ty, inner, 1);
+    }
+
+    pub fn isMaybeUninit(self: *const TypeContext, ty: TypeId) bool {
+        return ty < self.types.len and self.types.items(.tag)[ty] == .cell_ty and self.types.items(.b)[ty] == 1;
     }
 
     pub fn internCell(self: *TypeContext, gpa: Allocator, inner: TypeId, unsafe_cell: bool) !TypeId {
@@ -857,7 +974,7 @@ pub const TypeContext = struct {
         if (ty == TY_SLICE_U8) return true;
         if (ty >= self.types.len) return false;
         const tag = self.types.items(.tag)[ty];
-        if (tag == .ref_imm or tag == .ref_mut or tag == .box_ty) {
+        if (tag == .ref_imm or tag == .ref_mut or tag == .ptr_const or tag == .ptr_mut or tag == .box_ty) {
             const inner = self.types.items(.a)[ty];
             if (tag != .box_ty and inner == TY_STR) return true;
             if (inner < self.types.len and self.types.items(.tag)[inner] == .slice) return true;
@@ -869,7 +986,7 @@ pub const TypeContext = struct {
         if (ty == TY_SLICE_U8) return TY_U8;
         if (ty >= self.types.len) return null;
         const tag = self.types.items(.tag)[ty];
-        if (tag == .ref_imm or tag == .ref_mut or tag == .box_ty) {
+        if (self.isFatSlice(ty)) {
             const inner = self.types.items(.a)[ty];
             if (tag != .box_ty and inner == TY_STR) return TY_U8;
             if (inner < self.types.len and self.types.items(.tag)[inner] == .slice) {
@@ -934,29 +1051,29 @@ pub const TypeContext = struct {
         switch (tag) {
             .prim => return switch (ty) {
                 TY_VOID, TY_NEVER => .{ .size = 0, .@"align" = 1 },
-                TY_BOOL, TY_U8, TY_I8, TY_ORDERING => .{ .size = 1, .@"align" = 1 },
+                TY_BOOL, TY_U8, TY_I8, TY_ORDERING, TY_FP_CATEGORY => .{ .size = 1, .@"align" = 1 },
                 TY_U16, TY_I16 => .{ .size = 2, .@"align" = 2 },
                 TY_CHAR, TY_U32, TY_I32, TY_F32 => .{ .size = 4, .@"align" = 4 },
                 TY_U64, TY_I64, TY_USIZE, TY_ISIZE, TY_F64, TY_INSTANT, TY_DURATION => .{ .size = 8, .@"align" = 8 },
                 TY_U128, TY_I128, TY_SLICE_U8 => .{ .size = 16, .@"align" = 8 },
                 else => .{ .size = 8, .@"align" = 8 },
             },
-            .ref_imm, .ref_mut, .box_ty => {
+            .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .box_ty => {
                 if (self.isFatSlice(ty) or self.isFatDyn(ty)) return .{ .size = 16, .@"align" = 8 };
                 return .{ .size = 8, .@"align" = 8 };
             },
-            .ptr_const, .ptr_mut, .fn_ptr, .type_var, .generic_param, .weak_ty => return .{ .size = 8, .@"align" = 8 },
+            .fn_ptr, .type_var, .generic_param, .weak_ty => return .{ .size = 8, .@"align" = 8 },
             .cell_ty, .atomic_ty => return self.layoutOfDepth(a, depth + 1),
             .mutex_ty, .lazy_lock_ty => {
                 const payload = self.layoutOfDepth(a, depth + 1);
                 return .{ .size = 8 + alignUp(payload.size, 8), .@"align" = 8 };
             },
-            .metadata_ty => return .{ .size = if (a == 0) 80 else 8, .@"align" = 8 },
+            .metadata_ty => return .{ .size = if (a == 0) @intFromEnum(MetadataField.blocks) + 8 else 8, .@"align" = 8 },
             .range_ty, .dyn_trait, .dyn_callable => return .{ .size = 16, .@"align" = 8 },
             .vec_ty => return .{ .size = if (b == 1) 32 else 24, .@"align" = 8 },
             .string_ty, .map_ty, .set_ty => return .{ .size = 24, .@"align" = 8 },
             .cow_ty, .read_dir_ty => return .{ .size = 32, .@"align" = 8 },
-            .dir_entry_ty => return .{ .size = 40, .@"align" = 8 },
+            .dir_entry_ty => return .{ .size = dir_entry_size, .@"align" = 8 },
             .closure_ty => {
                 const env_ty = b;
                 const env_l = self.layoutOfDepth(env_ty, depth + 1);
@@ -1243,7 +1360,6 @@ pub fn checkWorkspace(
     const names = res.items.items(.name);
     const file_ids = res.items.items(.file_id);
     const ast_nodes = res.items.items(.ast_node);
-    const owners = res.items.items(.owner_type);
 
     // Count compact kind tags before touching the per-file ASTs.
     var functions: u32 = 0;
@@ -1263,7 +1379,6 @@ pub fn checkWorkspace(
     try ctx.structs.ensureTotalCapacity(gpa, structs);
     try ctx.enums.ensureTotalCapacity(gpa, enums);
     try ctx.item_to_type.ensureTotalCapacity(gpa, structs + enums + aliases);
-    try ctx.type_aliases.ensureTotalCapacity(gpa, aliases);
     const type_count = ctx.types.len + structs + enums + functions / 4;
     try ctx.types.ensureTotalCapacity(gpa, type_count);
     if (type_count * 10 >= ctx.slots.len * 7) try ctx.rehash(gpa, type_count * 2);
@@ -1336,7 +1451,6 @@ pub fn checkWorkspace(
                 var alias_subst = TypeSubst{};
                 alias_subst.setItemScope(res, item_id);
                 const target_ty = try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, target_node, &alias_subst);
-                if (alias_subst.block == parser.null_node) ctx.type_aliases.putAssumeCapacity(names[item_id], target_ty);
                 ctx.item_to_type.putAssumeCapacityNoClobber(item_id, target_ty);
             }
         }
@@ -1467,7 +1581,8 @@ pub fn checkWorkspace(
         ctx.signature_names = &signature_names;
     }
     var self_sym: SymId = .empty;
-    var last_owner: SymId = .empty;
+    var last_impl: NodeIndex = parser.null_node;
+    var last_file: ?FileId = null;
     var subst = TypeSubst{};
     for (res.topo_order.items) |item_id| {
         if (kinds[item_id] != .fn_def and kinds[item_id] != .method_def) continue;
@@ -1477,17 +1592,13 @@ pub fn checkWorkspace(
         const lexed = &ws.files.items(.lexed)[fi];
         const tok_tags = lexed.tokens.items(.tag);
 
-        const owner_sym = owners[item_id];
-        // Adjacent methods often share an impl. Its type is fixed after pass 2.
-        if (owner_sym != last_owner or subst.scope != res.items.items(.scope)[item_id]) {
-            last_owner = owner_sym;
-            const ty = if (owner_sym == .empty) TY_ERROR else if (res.scopedType(res.items.items(.scope)[item_id], owner_sym) orelse res.lookupType(owner_sym)) |item|
-                ctx.item_to_type.get(item) orelse TY_ERROR
-            else
-                TY_ERROR;
-            subst = .{ .self_ty = ty, .self_owner_sym = ctx.structNameSym(ty) orelse .empty };
+        // Two impls of the same declaration can have different Self types.
+        const impl_node = res.items.items(.impl_node)[item_id];
+        if (impl_node == parser.null_node or last_impl != impl_node or last_file != fi) {
+            subst = try implSubst(gpa, ws, res, &ctx, item_id);
+            last_impl = impl_node;
+            last_file = fi;
         }
-        subst.setItemScope(res, item_id);
         const self_ty = subst.self_ty;
 
         const finfo = ast.fnInfo(node);
@@ -1566,6 +1677,29 @@ pub fn checkWorkspace(
     return ctx;
 }
 
+fn implSubst(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, item: ItemId) Allocator.Error!TypeSubst {
+    const owner = res.items.items(.owner_type)[item];
+    var subst = TypeSubst{ .self_owner_sym = owner };
+    subst.setItemScope(res, item);
+    const impl_node = res.items.items(.impl_node)[item];
+    if (impl_node == parser.null_node) {
+        if (owner != .empty) {
+            if (res.scopedType(res.items.items(.scope)[item], owner) orelse res.lookupType(owner)) |decl|
+                subst.self_ty = ctx.item_to_type.get(decl) orelse TY_ERROR;
+        }
+        return subst;
+    }
+
+    const fi = res.items.items(.file_id)[item];
+    const params = try extractImplGenericParams(gpa, ws, fi, impl_node);
+    for (0..params.len) |i| {
+        if (!params.is_const[i]) subst.add(params.syms[i], try ctx.internGenericParam(gpa, params.syms[i]));
+    }
+    const target = ws.files.items(.ast)[fi].implInfo(impl_node).self_ty;
+    subst.self_ty = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, target, &subst);
+    return subst;
+}
+
 pub fn resolveTypeNode(
     gpa: Allocator,
     ws: *workspace.Workspace,
@@ -1591,8 +1725,20 @@ pub fn resolveTypeNodeWithSubst(
     ty_node: NodeIndex,
     subst: *const TypeSubst,
 ) Allocator.Error!TypeId {
+    return resolveTypeInAst(&ws.files.items(.ast)[file_id], gpa, ws, res, ctx, file_id, ty_node, subst);
+}
+
+pub fn resolveTypeInAst(
+    ast: *const parser.Ast,
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    ctx: *TypeContext,
+    file_id: FileId,
+    ty_node: NodeIndex,
+    subst: *const TypeSubst,
+) Allocator.Error!TypeId {
     if (ty_node == parser.null_node) return TY_VOID;
-    const ast = &ws.files.items(.ast)[file_id];
     const lexed = &ws.files.items(.lexed)[file_id];
     const tags = ast.nodes.items(.tag);
     const lhss = ast.nodes.items(.lhs);
@@ -1602,9 +1748,9 @@ pub fn resolveTypeNodeWithSubst(
     switch (tags[ty_node]) {
         .ty_never => return TY_NEVER,
         .ty_infer => return ctx.freshVar(gpa),
-        .ty_paren => return resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, lhss[ty_node], subst),
+        .ty_paren => return resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, lhss[ty_node], subst),
         .ty_ref => {
-            const inner = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
+            const inner = try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
             const is_mut = rhss[ty_node] == 1;
             const child = lhss[ty_node];
             if (inner == TY_STR and tags[child] == .ty_path and rhss[child] > lhss[child] and
@@ -1613,19 +1759,19 @@ pub fn resolveTypeNodeWithSubst(
             return ctx.internRef(gpa, inner, is_mut);
         },
         .ty_ptr => {
-            const inner = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
+            const inner = try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
             const main_tok = ast.nodes.items(.main_tok)[ty_node];
             const is_mut = (main_tok + 1 < tok_tags.len and tok_tags[main_tok + 1] == .kw_mut);
             return ctx.internPtr(gpa, inner, is_mut);
         },
         .ty_slice => {
-            const elem = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
+            const elem = try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
             return ctx.internSlice(gpa, elem);
         },
         .ty_array => {
-            const elem = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
+            const elem = try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
             const len_node = rhss[ty_node];
-            const arr_len = evalConstArrayLen(ws, res, ctx, file_id, len_node, subst);
+            const arr_len = evalConstArrayLen(ast, ws, res, ctx, file_id, len_node, subst);
             return ctx.internArray(gpa, elem, arr_len);
         },
         .ty_tuple => {
@@ -1635,13 +1781,13 @@ pub fn resolveTypeNodeWithSubst(
             var elems: std.ArrayListUnmanaged(TypeId) = .empty;
             defer elems.deinit(gpa);
             for (ast.extra_data.items[s..e]) |en| {
-                try elems.append(gpa, try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, en, subst));
+                try elems.append(gpa, try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, en, subst));
             }
             return ctx.internTuple(gpa, elems.items);
         },
         .ty_fn_ptr => {
             const ret_ty = if (rhss[ty_node] != parser.null_node)
-                try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, rhss[ty_node], subst)
+                try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, rhss[ty_node], subst)
             else
                 TY_VOID;
             const params = lhss[ty_node];
@@ -1650,7 +1796,7 @@ pub fn resolveTypeNodeWithSubst(
             defer gpa.free(types);
             for (inputs, types) |input, *ty| {
                 if (input == parser.null_node) return TY_ERROR;
-                ty.* = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, file_id, input, subst);
+                ty.* = try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, input, subst);
             }
             return ctx.internFnPtr(gpa, ret_ty, types);
         },
@@ -1816,9 +1962,52 @@ fn resolveTypeTokensUncached(
         else => {},
     }
 
-    // Handle associated type paths `Self::Captures`, `Self::Error`!
+    // Project substituted parameters before interpreting the leaf as a named type.
+    // A qualified path retains the angle brackets in its token span.
+    if (start_tok + 2 < end_tok) {
+        var base: ?TypeId = null;
+        var trait: SymId = .empty;
+        var sep = start_tok + 1;
+        if (tok_tags[start_tok] == .lt and start_tok + 6 < end_tok and tok_tags[start_tok + 2] == .kw_as) {
+            var close = start_tok + 3;
+            while (close < end_tok and tok_tags[close] != .gt) : (close += 1) {}
+            if (close + 2 < end_tok and tok_tags[close + 1] == .colon_colon) {
+                base = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok + 1, start_tok + 2, subst);
+                trait = try ws.interner.intern(gpa, resolve.tokText(src, lexed, close - 1));
+                sep = close + 1;
+            }
+        } else if (tok_tags[sep] == .colon_colon and tok_tags[start_tok] == .ident) {
+            if (ws.interner.lookup(resolve.tokText(src, lexed, start_tok))) |root| base = subst.lookup(root);
+        }
+        if (base) |initial| {
+            var ty = initial;
+            while (sep < end_tok) : (sep += 2) {
+                if (sep + 1 >= end_tok or tok_tags[sep] != .colon_colon) return TY_ERROR;
+                ty = try projectAssociatedType(gpa, ws, res, ctx, ty, trait, resolve.tokText(src, lexed, sep + 1));
+                if (ty == TY_ERROR) return TY_ERROR;
+                trait = .empty;
+            }
+            return ty;
+        }
+    }
+
+    // The owner name alone cannot distinguish impls for different trait or
+    // reference receivers. Expand the active impl's alias with its own bindings.
     if (tok_tags[start_tok] == .kw_Self and start_tok + 2 < end_tok and tok_tags[start_tok + 1] == .colon_colon) {
         const assoc_name = resolve.tokText(src, lexed, start_tok + 2);
+        if (ctx.alias_depth >= 64) return TY_ERROR;
+        ctx.alias_depth += 1;
+        defer ctx.alias_depth -= 1;
+        if (subst.impl_item) |item| {
+            const fi = res.items.items(.file_id)[item];
+            const impl_node = res.items.items(.impl_node)[item];
+            if (associatedTypeRhs(ws, fi, impl_node, assoc_name)) |rhs| {
+                if (rhs == parser.null_node) return TY_ERROR;
+                var bindings = subst.*;
+                bindings.setItemScope(res, item);
+                return try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, rhs, &bindings);
+            }
+        }
         const assoc_sym = try ws.interner.intern(gpa, assoc_name);
         if (subst.self_owner_sym != .empty) {
             if (res.lookupAssocType(subst.self_owner_sym, assoc_sym)) |alias_item| {
@@ -2009,12 +2198,14 @@ fn resolveTypeTokensUncached(
         break :blk res.scopedType(scope, sym);
     };
     if (scoped) |decl| {
-        if (gen_open != null or res.items.items(.kind)[decl] == .type_alias) {
-            const begin = if (gen_open) |go| go + 1 else args_end;
-            if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, decl, file_id, begin, args_end, subst)) |inst| return inst;
-        }
+        // Bare type paths can omit all parameters when each has a default.
+        const begin = if (gen_open) |go| go + 1 else args_end;
+        if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, decl, file_id, begin, args_end, subst)) |inst| return inst;
         return ctx.item_to_type.get(decl) orelse TY_ERROR;
     }
+    // PhantomData carries no runtime payload, even for unsized parameters.
+    if (std.mem.eql(u8, name, "PhantomData") and
+        (qualifier.len == 0 or std.mem.eql(u8, qualifier, "marker"))) return TY_VOID;
     if (std.mem.eql(u8, name, "u128")) return TY_U128;
     if (std.mem.eql(u8, name, "i128")) return TY_I128;
     if (std.mem.eql(u8, name, "Error")) {
@@ -2056,10 +2247,14 @@ fn resolveTypeTokensUncached(
     if (std.mem.eql(u8, name, "char")) return TY_CHAR;
     if (std.mem.eql(u8, name, "Instant")) return TY_INSTANT;
     if (std.mem.eql(u8, name, "Ordering")) return TY_ORDERING;
+    if (std.mem.eql(u8, name, "FpCategory")) return TY_FP_CATEGORY;
     if (std.mem.eql(u8, name, "Duration")) return TY_DURATION;
     if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "Path") or std.mem.eql(u8, name, "OsStr")) return TY_STR;
     if (std.mem.eql(u8, name, "VarError")) return ctx.internVarError(gpa, ws);
     if (std.mem.eql(u8, name, "PathBuf") or std.mem.eql(u8, name, "OsString")) return ctx.internOwnedBuffer(gpa, try ws.interner.intern(gpa, name));
+    if (std.mem.eql(u8, qualifier, "io")) {
+        if (std.meta.stringToEnum(TypeContext.IoAdapter, name)) |kind| return ctx.internIoAdapter(gpa, ws, kind);
+    }
     if (std.meta.stringToEnum(resolve.HostType, name)) |kind| {
         if (qualifier.len == 0 or resolve.HostType.matches(qualifier, name)) return ctx.internHost(gpa, ws, kind);
     }
@@ -2077,8 +2272,11 @@ fn resolveTypeTokensUncached(
     }
 
     if (std.mem.eql(u8, name, "BStr")) return ctx.internSlice(gpa, TY_U8);
-    if (std.mem.eql(u8, name, "AtomicBool")) return ctx.internAtomic(gpa, TY_BOOL);
-    if (std.mem.eql(u8, name, "AtomicUsize")) return ctx.internAtomic(gpa, TY_USIZE);
+    if (std.mem.eql(u8, name, "MaybeUninit")) {
+        const go = gen_open orelse return TY_ERROR;
+        return ctx.internMaybeUninit(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
+    }
+    if (atomicScalarType(name)) |inner| return ctx.internAtomic(gpa, inner);
     if (std.mem.eql(u8, name, "AtomicPtr") or std.mem.eql(u8, name, "Cell") or std.mem.eql(u8, name, "UnsafeCell") or std.mem.eql(u8, name, "RefCell") or isOnceType(name) or std.mem.eql(u8, name, "RwLock") or std.mem.eql(u8, name, "Weak") or std.mem.eql(u8, name, "LazyLock") or std.mem.eql(u8, name, "Mutex")) {
         const go = gen_open orelse return TY_ERROR;
         const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
@@ -2116,6 +2314,9 @@ fn resolveTypeTokensUncached(
         if (begin >= args_end) return TY_ERROR;
         return ctx.internJoinHandle(gpa, ws, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, args_end, subst));
     }
+
+    if ((qualifier.len == 0 or std.mem.eql(u8, qualifier, "alloc")) and std.mem.eql(u8, name, "Layout"))
+        return ctx.internAllocLayout(gpa, ws);
 
     if (std.mem.eql(u8, name, "Box") or std.mem.eql(u8, name, "Arc") or std.mem.eql(u8, name, "Rc")) {
         const inner = if (gen_open) |go|
@@ -2169,10 +2370,22 @@ fn resolveTypeTokensUncached(
         return ctx.internSet(gpa, k_ty);
     }
 
-    if ((std.mem.eql(u8, name, "BufReader") or std.mem.eql(u8, name, "Take")) and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "io"))) {
+    if (std.mem.eql(u8, name, "Chars") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "str")))
+        return ctx.internChars(gpa, ws);
+    if (std.mem.eql(u8, name, "Peekable") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "iter"))) {
+        const go = gen_open orelse return TY_ERROR;
+        const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+        if (inner == TY_ERROR) return TY_ERROR;
+        const item = try iteratorItem(gpa, ws, res, ctx, inner);
+        if (item == TY_ERROR) return TY_ERROR;
+        return ctx.internPeekable(gpa, ws, inner, item);
+    }
+
+    if ((std.mem.eql(u8, name, "BufReader") or std.mem.eql(u8, name, "BufWriter") or std.mem.eql(u8, name, "Take")) and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "io"))) {
         if (gen_open) |go| {
             const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
             if (std.mem.eql(u8, name, "Take")) return ctx.internTake(gpa, ws, inner);
+            if (std.mem.eql(u8, name, "BufWriter")) return ctx.internBufWriter(gpa, ws, inner);
             return ctx.internBufReader(gpa, ws, inner);
         }
     }
@@ -2200,11 +2413,9 @@ fn resolveTypeTokensUncached(
     // A missing qualified declaration cannot be a global alias or a type parameter.
     if (htok != start_tok) return TY_ERROR;
     if (!standard) {
-        if (ctx.type_aliases.get(sym)) |alias_ty| return alias_ty;
         if (res.lookupType(sym)) |item_id| {
-            if (gen_open) |go| {
-                if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, item_id, file_id, go + 1, args_end, subst)) |inst| return inst;
-            }
+            const begin = if (gen_open) |go| go + 1 else args_end;
+            if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, item_id, file_id, begin, args_end, subst)) |inst| return inst;
             if (ctx.item_to_type.get(item_id)) |tid| return tid;
         }
     }
@@ -2233,6 +2444,11 @@ pub fn extractItemGenericParams(gpa: Allocator, ws: *workspace.Workspace, file_i
     const ast = &ws.files.items(.ast)[file_id];
     const kw_tok = ast.nodes.items(.main_tok)[item_node];
     return extractGenericParamsAfterTok(gpa, ws, file_id, kw_tok + 1);
+}
+
+pub fn extractImplGenericParams(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, impl_node: NodeIndex) Allocator.Error!GenericParamList {
+    const ast = &ws.files.items(.ast)[file_id];
+    return extractGenericParamsAfterTok(gpa, ws, file_id, ast.nodes.items(.main_tok)[impl_node]);
 }
 
 fn extractGenericParamsAfterTok(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, name_tok: u32) Allocator.Error!GenericParamList {
@@ -2316,7 +2532,10 @@ pub fn instantiateGenericTypeFromTokens(
     const def_fi = res.items.items(.file_id)[item_id];
     const def_node = res.items.items(.ast_node)[item_id];
     const gparams = try extractItemGenericParams(gpa, ws, def_fi, def_node);
-    if (gparams.len == 0) return null;
+    // A forward alias may not have a cached item_to_type entry yet. Expand its
+    // RHS in the declaring scope using the same depth bound as generic aliases.
+    const pending_alias = kind == .type_alias and !ctx.item_to_type.contains(item_id);
+    if (gparams.len == 0 and !pending_alias) return null;
 
     const call_lexed = &ws.files.items(.lexed)[call_file_id];
     const call_src = ws.files.items(.src)[call_file_id];
@@ -2352,7 +2571,7 @@ pub fn instantiateGenericTypeFromTokens(
         arg_ends[arg_len] = args_end;
         arg_len += 1;
     }
-    if (arg_len == 0 and gparams.defaults[0] == null) return null;
+    if (arg_len == 0 and gparams.defaults[0] == null and !pending_alias) return null;
 
     var key = GenericTypeKey{ .item_id = item_id };
     var item_subst = TypeSubst{
@@ -2550,16 +2769,19 @@ pub fn instantiateGenericType(
     }
 }
 
-fn evalConstArrayLen(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst) u32 {
-    const raw = evalConstU64(ws, res, file_id, node, subst, 0) orelse return 0;
+fn evalConstArrayLen(ast: *const parser.Ast, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst) u32 {
+    const raw = evalConstInAst(ast, ws, res, file_id, node, subst, 0) orelse return 0;
     if (std.math.cast(u32, raw)) |n| return n;
     ctx.error_count += 1;
     return 0;
 }
 
 pub fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst, depth: u32) ?u64 {
+    return evalConstInAst(&ws.files.items(.ast)[file_id], ws, res, file_id, node, subst, depth);
+}
+
+pub fn evalConstInAst(ast: *const parser.Ast, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, file_id: FileId, node: NodeIndex, subst: ?*const TypeSubst, depth: u32) ?u64 {
     if (node == parser.null_node or depth > 32) return null;
-    const ast = &ws.files.items(.ast)[file_id];
     const lexed = &ws.files.items(.lexed)[file_id];
     const src = ws.files.items(.src)[file_id];
     const tag = ast.nodes.items(.tag)[node];
@@ -2568,10 +2790,10 @@ pub fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveR
     const rhs = ast.nodes.items(.rhs)[node];
     switch (tag) {
         .expr_literal => return parseRustInt(resolve.tokText(src, lexed, main_tok)),
-        .expr_paren => return evalConstU64(ws, res, file_id, lhs, subst, depth + 1),
-        .expr_cast => return evalConstU64(ws, res, file_id, lhs, subst, depth + 1),
+        .expr_paren => return evalConstInAst(ast, ws, res, file_id, lhs, subst, depth + 1),
+        .expr_cast => return evalConstInAst(ast, ws, res, file_id, lhs, subst, depth + 1),
         .expr_unary => {
-            const v = evalConstU64(ws, res, file_id, lhs, subst, depth + 1) orelse return null;
+            const v = evalConstInAst(ast, ws, res, file_id, lhs, subst, depth + 1) orelse return null;
             return switch (lexed.tokens.items(.tag)[main_tok]) {
                 .minus => 0 -% v,
                 .bang => ~v,
@@ -2626,8 +2848,8 @@ pub fn evalConstU64(ws: *const workspace.Workspace, res: *const resolve.ResolveR
             return null;
         },
         .expr_binary => {
-            const a = evalConstU64(ws, res, file_id, lhs, subst, depth + 1) orelse return null;
-            const b = evalConstU64(ws, res, file_id, rhs, subst, depth + 1) orelse return null;
+            const a = evalConstInAst(ast, ws, res, file_id, lhs, subst, depth + 1) orelse return null;
+            const b = evalConstInAst(ast, ws, res, file_id, rhs, subst, depth + 1) orelse return null;
             return switch (lexed.tokens.items(.tag)[main_tok]) {
                 .plus => a +% b,
                 .minus => a -% b,
@@ -2688,8 +2910,11 @@ pub fn parseRustInt(raw: []const u8) ?u64 {
 }
 
 pub fn extractPatNameSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, pat_node: NodeIndex) Allocator.Error!SymId {
+    return extractPatNameInAst(&ws.files.items(.ast)[file_id], gpa, ws, file_id, pat_node);
+}
+
+pub fn extractPatNameInAst(ast: *const parser.Ast, gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, pat_node: NodeIndex) Allocator.Error!SymId {
     if (pat_node == parser.null_node) return .empty;
-    const ast = &ws.files.items(.ast)[file_id];
     const lexed = &ws.files.items(.lexed)[file_id];
     const src = ws.files.items(.src)[file_id];
     const tag = ast.nodes.items(.tag)[pat_node];
@@ -2706,7 +2931,7 @@ pub fn extractPatNameSym(gpa: Allocator, ws: *workspace.Workspace, file_id: File
             }
             return .empty;
         },
-        .pat_ref => return extractPatNameSym(gpa, ws, file_id, ast.nodes.items(.lhs)[pat_node]),
+        .pat_ref => return extractPatNameInAst(ast, gpa, ws, file_id, ast.nodes.items(.lhs)[pat_node]),
         else => return .empty,
     }
 }
@@ -2820,6 +3045,75 @@ test "scoped filesystem types stay distinct from standard paths and imports" {
     for (params[6..]) |param| try std.testing.expectEqual(io_error, param.ty);
 }
 
+/// AtomicPtr needs its generic pointee and is resolved separately.
+pub fn atomicScalarType(name: []const u8) ?TypeId {
+    if (!std.mem.startsWith(u8, name, "Atomic")) return null;
+    const suffix = name["Atomic".len..];
+    if (std.mem.eql(u8, suffix, "Bool")) return TY_BOOL;
+    if (std.mem.eql(u8, suffix, "I8")) return TY_I8;
+    if (std.mem.eql(u8, suffix, "I16")) return TY_I16;
+    if (std.mem.eql(u8, suffix, "I32")) return TY_I32;
+    if (std.mem.eql(u8, suffix, "I64")) return TY_I64;
+    if (std.mem.eql(u8, suffix, "Isize")) return TY_ISIZE;
+    if (std.mem.eql(u8, suffix, "U8")) return TY_U8;
+    if (std.mem.eql(u8, suffix, "U16")) return TY_U16;
+    if (std.mem.eql(u8, suffix, "U32")) return TY_U32;
+    if (std.mem.eql(u8, suffix, "U64")) return TY_U64;
+    if (std.mem.eql(u8, suffix, "Usize")) return TY_USIZE;
+    return null;
+}
+
 pub fn isOnceType(name: []const u8) bool {
     return std.mem.eql(u8, name, "OnceLock") or std.mem.eql(u8, name, "OnceCell");
+}
+
+pub fn iteratorItem(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, receiver: TypeId) Allocator.Error!TypeId {
+    const base = ctx.derefAll(receiver);
+    const tag = ctx.types.items(.tag)[base];
+    if (tag == .range_ty or (tag == .vec_ty and ctx.types.items(.b)[base] == 1)) return ctx.types.items(.a)[base];
+    const owner = ctx.structNameSym(base) orelse return TY_ERROR;
+    if (std.mem.eql(u8, ws.interner.get(owner), "$std::str::Chars")) return TY_CHAR;
+    if (std.mem.eql(u8, ws.interner.get(owner), "$std::iter::Peekable")) {
+        const cached = ctx.lookupStructFieldByIndex(base, 2) orelse return TY_ERROR;
+        return ctx.types.items(.a)[cached.ty];
+    }
+    return try projectAssociatedType(gpa, ws, res, ctx, base, try ws.interner.intern(gpa, "Iterator"), "Item");
+}
+
+fn associatedTypeRhs(ws: *const workspace.Workspace, fi: FileId, impl_node: NodeIndex, name: []const u8) ?NodeIndex {
+    const ast = &ws.files.items(.ast)[fi];
+    for (ast.implInfo(impl_node).members) |member| {
+        if (ast.nodes.items(.tag)[member] != .item_type_alias) continue;
+        const tok = ast.nodes.items(.lhs)[member];
+        if (std.mem.eql(u8, name, resolve.tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], tok)))
+            return ast.nodes.items(.rhs)[member];
+    }
+    return null;
+}
+
+fn projectAssociatedType(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, ty: TypeId, trait: SymId, name: []const u8) Allocator.Error!TypeId {
+    const concrete = ctx.derefAll(ty);
+    const owner = ctx.structNameSym(concrete) orelse return TY_ERROR;
+    const index = ctx.types.items(.a)[concrete];
+    const item = if (ctx.types.items(.tag)[concrete] == .struct_ty)
+        ctx.structs.items(.item_id)[index]
+    else
+        ctx.enums.items(.item_id)[index];
+    var cursor = res.first_impl.get(item);
+    var projected: ?TypeId = null;
+    while (cursor) |i| {
+        const row = res.trait_impls.items[i];
+        cursor = row.next_for_owner;
+        if (trait != .empty and row.trait_name != trait) continue;
+        const fi = row.file_id;
+        if (associatedTypeRhs(ws, fi, row.impl_node, name)) |rhs| {
+            if (rhs == parser.null_node or projected != null) return TY_ERROR;
+            var bindings = ctx.nominalSubst(concrete).?.*;
+            bindings.scope = row.scope;
+            bindings.self_ty = concrete;
+            bindings.self_owner_sym = owner;
+            projected = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, rhs, &bindings);
+        }
+    }
+    return projected orelse TY_ERROR;
 }
