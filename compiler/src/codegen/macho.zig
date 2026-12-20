@@ -37,8 +37,10 @@ const LC_MAIN: u32 = 0x8000_0028;
 
 const VM_PROT_NONE: u32 = 0x0;
 const VM_PROT_READ: u32 = 0x1;
+const VM_PROT_WRITE: u32 = 0x2;
 const VM_PROT_EXEC: u32 = 0x4;
 
+const S_ZEROFILL: u32 = 0x1;
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 
@@ -99,10 +101,11 @@ pub fn emitExecutable(
     const main_cmd_size: u32 = 24;
     const codesig_cmd_size: u32 = 16;
 
-    const ncmds: u32 = 11;
+    const ncmds: u32 = 12;
     const sizeofcmds: u32 =
         seg_cmd_size + // __PAGEZERO
         (seg_cmd_size + sect_size) + // __TEXT + __text
+        (seg_cmd_size + sect_size) + // __DATA + __bss (zero-fill RW globals: argc/argv)
         seg_cmd_size + // __LINKEDIT
         symtab_cmd_size +
         dysymtab_cmd_size +
@@ -186,11 +189,39 @@ pub fn emitExecutable(
     w.u32Le(0); // reserved2
     w.u32Le(0); // reserved3
 
+    // 3b. LC_SEGMENT_64 __DATA (+ zero-fill section __bss for Darwin argc/argv globals)
+    const data_vmaddr: u64 = PAGEZERO_SIZE + text_seg_size;
+    w.u32Le(LC_SEGMENT_64);
+    w.u32Le(seg_cmd_size + sect_size);
+    w.fixedName("__DATA");
+    w.u64Le(data_vmaddr); // vmaddr
+    w.u64Le(PAGE_SIZE); // vmsize (16 KiB zero-fill)
+    w.u64Le(0); // fileoff
+    w.u64Le(0); // filesize
+    w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
+    w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
+    w.u32Le(1); // nsects
+    w.u32Le(0); // flags
+
+    // section_64 __bss
+    w.fixedName("__bss");
+    w.fixedName("__DATA");
+    w.u64Le(data_vmaddr); // addr
+    w.u64Le(PAGE_SIZE); // size
+    w.u32Le(0); // offset
+    w.u32Le(4); // align = 2^4 = 16 bytes
+    w.u32Le(0); // reloff
+    w.u32Le(0); // nreloc
+    w.u32Le(S_ZEROFILL);
+    w.u32Le(0); // reserved1
+    w.u32Le(0); // reserved2
+    w.u32Le(0); // reserved3
+
     // 4. LC_SEGMENT_64 __LINKEDIT
     w.u32Le(LC_SEGMENT_64);
     w.u32Le(seg_cmd_size);
     w.fixedName("__LINKEDIT");
-    w.u64Le(PAGEZERO_SIZE + text_seg_size); // vmaddr
+    w.u64Le(data_vmaddr + PAGE_SIZE); // vmaddr
     w.u64Le(linkedit_vmsize); // vmsize
     w.u64Le(text_seg_size); // fileoff
     w.u64Le(sig_size); // filesize
@@ -263,6 +294,22 @@ pub fn emitExecutable(
 
     // Copy compiled code + embedded rodata into __TEXT.
     @memcpy(img[@intCast(code_off) .. @intCast(code_off + payload.len)], payload);
+
+    // Patch `.global_addr` sites to PIE-safe PC-relative `ADRP + ADD` targeting `__DATA,__bss`
+    // BEFORE SHA-256 CodeDirectory signing!
+    for (compiled.global_patches.items) |gp| {
+        const pc_vm: u64 = PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
+        const target_vm: u64 = data_vmaddr + gp.offset;
+        const pc_page: i64 = @intCast(pc_vm >> 12);
+        const target_page: i64 = @intCast(target_vm >> 12);
+        const page_delta: i21 = @intCast(target_page - pc_page);
+        const page_off: u12 = @intCast(target_vm & 0xFFF);
+        const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
+        std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
+        std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
+        std.mem.writeInt(u32, img[file_off + 8 ..][0..4], aarch64.enc.NOP, .little);
+        std.mem.writeInt(u32, img[file_off + 12 ..][0..4], aarch64.enc.NOP, .little);
+    }
 
     // Build LC_CODE_SIGNATURE (`CS_SuperBlob` + `CS_CodeDirectory`, big-endian) at `sig_off`.
     w.pos = sig_off;

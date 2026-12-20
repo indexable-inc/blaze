@@ -1341,3 +1341,300 @@ test "Cargo test root imports a renamed dev dependency without its dev back-edge
     }
     return error.MissingImport;
 }
+
+// ============================================================================
+// Test 12: Rung-3 hermetic regression (data enums, guards/or/rest match,
+// const fn / assoc const, bitwise/checked/le_bytes, Box<T>, generic Vec<T>,
+// &[T] slice methods, #[repr(C)] + size_of/align_of, Darwin env::args)
+// ============================================================================
+
+test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/slice + repr(C) size_of + Darwin env::args" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const src =
+        \\use std::io::Write;
+        \\
+        \\#[derive(Default, PartialEq, Eq, Clone, Copy)]
+        \\enum Mode {
+        \\    Fast,
+        \\    #[default]
+        \\    Strict,
+        \\}
+        \\
+        \\enum VerifyError {
+        \\    InvalidOpcode { offset: usize, word: u32 },
+        \\    OutOfRange(u32, u32),
+        \\    Empty,
+        \\}
+        \\
+        \\#[repr(C)]
+        \\struct ReprHeader {
+        \\    tag: u8,
+        \\    val: u32,
+        \\    wide: u64,
+        \\}
+        \\
+        \\impl ReprHeader {
+        \\    const MAGIC: u32 = 0x1234_5678;
+        \\    const fn limit() -> usize { 64 }
+        \\}
+        \\
+        \\#[derive(Clone, Copy, PartialEq, Eq)]
+        \\struct Point { x: u32, y: u32 }
+        \\
+        \\fn classify(err: VerifyError) -> u64 {
+        \\    match err {
+        \\        VerifyError::InvalidOpcode { offset, word } if word & 1 == 1 => offset as u64 + 1000,
+        \\        VerifyError::InvalidOpcode { word, .. } => word as u64,
+        \\        VerifyError::OutOfRange(lo, hi) if lo < hi => (hi - lo) as u64,
+        \\        VerifyError::OutOfRange(_, _) | VerifyError::Empty => 99,
+        \\    }
+        \\}
+        \\
+        \\pub fn main() -> u64 {
+        \\    // 1. Default with #[default] + data-enum destructuring + guards + or/rest patterns + matches!
+        \\    let m = Mode::default();
+        \\    if m != Mode::Strict { return 1; }
+        \\    if classify(VerifyError::InvalidOpcode { offset: 12, word: 7 }) != 1012 { return 2; }
+        \\    if classify(VerifyError::InvalidOpcode { offset: 4, word: 8 }) != 8 { return 3; }
+        \\    if classify(VerifyError::OutOfRange(10, 25)) != 15 { return 4; }
+        \\    if classify(VerifyError::Empty) != 99 { return 5; }
+        \\    let neg: i32 = -5;
+        \\    let neg_ok = match neg { -5 => true, _ => false };
+        \\    if !neg_ok || !matches!(7u32, 3 | 7 | 11) { return 6; }
+        \\
+        \\    // 2. Assoc const, from_le_bytes/to_le_bytes, div_ceil, checked/wrapping/saturating/bitwise
+        \\    if ReprHeader::MAGIC != 0x1234_5678 || ReprHeader::limit() != 64 { return 7; }
+        \\    let w = u32::from_le_bytes([0x78, 0x56, 0x34, 0x12]);
+        \\    if w != 0x1234_5678 { return 8; }
+        \\    let le = w.to_le_bytes();
+        \\    if le[0] != 0x78 || le[3] != 0x12 { return 9; }
+        \\    if 17usize.div_ceil(8) != 3 || 16usize.div_ceil(8) != 2 { return 10; }
+        \\    if 5u32.saturating_sub(9) != 0 { return 11; }
+        \\    if u32::MAX.checked_add(1).is_some() || 10u32.checked_add(5).unwrap() != 15 { return 12; }
+        \\    if 1u64.checked_shl(64).is_some() || 3u64.checked_shl(4).unwrap() != 48 { return 13; }
+        \\    if 10usize.checked_add_signed(-3).unwrap() != 7 || 2usize.checked_add_signed(-5).is_some() { return 14; }
+        \\    if u32::MAX.wrapping_add(1) != 0 { return 15; }
+        \\    if 0x8000_0001u32.rotate_left(1) != 3 || 3u32.rotate_right(1) != 0x8000_0001 { return 16; }
+        \\    if 0x0010_0000u32.leading_zeros() != 11 || 0x0010_0000u32.trailing_zeros() != 20 { return 17; }
+        \\    if 0b1011_0101u32.count_ones() != 5 { return 18; }
+        \\
+        \\    // 3. #[repr(C)] + core::mem::size_of / align_of compile-time folding
+        \\    if core::mem::size_of::<ReprHeader>() != 16 || core::mem::align_of::<ReprHeader>() != 8 { return 19; }
+        \\    if core::mem::size_of::<u32>() != 4 || core::mem::align_of::<u64>() != 8 { return 20; }
+        \\
+        \\    // 4. Box<T> + generic Vec<T> + &[T] slice methods (chunks_exact, windows, split, first/last/get_mut, starts_with/ends_with, copy_from_slice, fill, concat)
+        \\    let boxed = Box::new(Point { x: 11, y: 29 });
+        \\    if boxed.x + boxed.y != 40 { return 21; }
+        \\    let mut pts: Vec<Point> = Vec::new();
+        \\    pts.push(Point { x: 1, y: 2 });
+        \\    pts.push(Point { x: 3, y: 4 });
+        \\    if pts.first().unwrap().x != 1 || pts.last().unwrap().y != 4 { return 22; }
+        \\
+        \\    let mut bytes = vec![0u8; 8];
+        \\    bytes.fill(0xAA);
+        \\    *bytes.last_mut().unwrap() = 0x55;
+        \\    bytes[..4].copy_from_slice(&[1, 2, 3, 4]);
+        \\    if !bytes.starts_with(&[1, 2, 3]) || !bytes.ends_with(&[0xAA, 0x55]) { return 23; }
+        \\    let mut chunk_sum: u32 = 0;
+        \\    for ch in bytes.chunks_exact(4) {
+        \\        chunk_sum = chunk_sum.wrapping_add(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        \\    }
+        \\    if chunk_sum != 0x0403_0201u32.wrapping_add(0x55AA_AAAA) { return 24; }
+        \\    let mut win_count: usize = 0;
+        \\    for w2 in bytes.windows(3) {
+        \\        if w2.len() == 3 { win_count += 1; }
+        \\    }
+        \\    if win_count != 6 { return 25; }
+        \\    let csv = b"aa,bbb,c";
+        \\    let mut parts: usize = 0;
+        \\    for part in csv.split(|&b| b == b',') {
+        \\        parts += part.len();
+        \\    }
+        \\    if parts != 6 { return 26; }
+        \\    let joined = [&[10u8, 20][..], &[30u8][..]].concat();
+        \\    if joined.len() != 3 || joined[2] != 30 { return 27; }
+        \\
+        \\    // 5. Darwin env::args(): 0 in MAP_JIT, real CLI args in Mach-O!
+        \\    let mut args = std::env::args();
+        \\    let _prog = args.next();
+        \\    if let Some(a1) = args.next() {
+        \\        if let Some(a2) = args.next() {
+        \\            std::io::stdout().write_all(a1.as_bytes()).unwrap();
+        \\            std::io::stdout().write_all(b":").unwrap();
+        \\            std::io::stdout().write_all(a2.as_bytes()).unwrap();
+        \\            std::io::stdout().write_all(b"\n").unwrap();
+        \\        }
+        \\    }
+        \\    0
+        \\}
+    ;
+
+    const t0 = Io.Clock.Timestamp.now(io, .boot);
+    var ws = try workspace.Workspace.loadFromSource(gpa, "rung3_hermetic", src);
+    defer ws.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+
+    // 1. MAP_JIT proof
+    var lowered_jit = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = false });
+    defer lowered_jit.deinit(gpa);
+    try opt.validateModule(gpa, &lowered_jit.module);
+    _ = try opt.optimizeModule(gpa, &lowered_jit.module);
+    try opt.validateModule(gpa, &lowered_jit.module);
+    var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
+    defer compiled_jit.deinit(gpa);
+    var arena = try jit.JitArena.load(gpa, &compiled_jit);
+    defer arena.deinit();
+    const jit_ret = try arena.call0(lowered_jit.main_fn.?);
+    const t1 = Io.Clock.Timestamp.now(io, .boot);
+    try testing.expectEqual(@as(u64, 0), jit_ret);
+
+    // 2. Signed Mach-O proof WITH real Darwin argc/argv!
+    const macho_path = "/tmp/blaze_e2e_rung3_hermetic";
+    var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = true });
+    defer lowered_bin.deinit(gpa);
+    try opt.validateModule(gpa, &lowered_bin.module);
+    _ = try opt.optimizeModule(gpa, &lowered_bin.module);
+    try opt.validateModule(gpa, &lowered_bin.module);
+    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
+    defer compiled_bin.deinit(gpa);
+    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, "rung3_hermetic");
+    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
+
+    const cs_res = try std.process.run(gpa, io, .{
+        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
+    });
+    defer gpa.free(cs_res.stdout);
+    defer gpa.free(cs_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
+
+    const run_res = try std.process.run(gpa, io, .{
+        .argv = &.{ macho_path, "alpha", "beta" },
+    });
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
+    try testing.expectEqualStrings("alpha:beta\n", run_res.stdout);
+
+    std.debug.print("\n[E2E-12] Rung-3 hermetic: jit=0 macho=0 args=alpha:beta codesign=PASS code_words={d} cold={d:.3}ms\n", .{ compiled_jit.code_words, elapsedMs(t0, t1) });
+}
+
+// ============================================================================
+// Test 13: Real multi-crate upstream ripgrep CLI search binary (`blaze build`)
+// using unmodified `grep_matcher` + `searcher/src/lines.rs` (`LineIter`) +
+// `globset/src/fnv.rs` (`Hasher`) + `printer/src/counter.rs` (`CounterWriter`)
+// ============================================================================
+
+test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + counter) -> codesign + live file search" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const driver_src =
+        \\use std::io::Write;
+        \\use std::hash::Hasher as _;
+        \\use grep_matcher::{LineTerminator, Match};
+        \\use grep_lines::{LineIter, without_terminator};
+        \\use counter::CounterWriter;
+        \\
+        \\fn contains_bytes(haystack: &[u8], needle: &[u8]) -> Option<Match> {
+        \\    if needle.is_empty() { return Some(Match::new(0, 0)); }
+        \\    if needle.len() > haystack.len() { return None; }
+        \\    let mut i = 0usize;
+        \\    let limit = haystack.len() - needle.len();
+        \\    while i <= limit {
+        \\        if &haystack[i..i + needle.len()] == needle {
+        \\            return Some(Match::new(i, i + needle.len()));
+        \\        }
+        \\        i += 1;
+        \\    }
+        \\    None
+        \\}
+        \\
+        \\fn main() {
+        \\    let mut args = std::env::args();
+        \\    let _prog = args.next();
+        \\    let needle = args.next().unwrap();
+        \\    let path = args.next().unwrap();
+        \\    let data = std::fs::read(&path).unwrap();
+        \\
+        \\    // Unmodified upstream ripgrep/crates/globset/src/fnv.rs (FNV-1a 64-bit)
+        \\    let mut hasher = fnv::Hasher::default();
+        \\    hasher.write(b"hello");
+        \\    assert_eq!(hasher.finish(), 0xa430d84680aabd0b);
+        \\
+        \\    // Unmodified upstream ripgrep/crates/printer/src/counter.rs
+        \\    let mut cw = CounterWriter::new(0u64);
+        \\    cw.reset_count();
+        \\    assert_eq!(cw.total_count(), 0);
+        \\    assert_eq!(cw.into_inner(), 0);
+        \\
+        \\    // Unmodified upstream ripgrep/crates/matcher/src/lib.rs + searcher/src/lines.rs
+        \\    let term = LineTerminator::byte(b'\n');
+        \\    let mut it = LineIter::new(b'\n', &data);
+        \\    while let Some(line) = it.next() {
+        \\        let stripped = without_terminator(line, term);
+        \\        if let Some(_m) = contains_bytes(stripped, needle.as_bytes()) {
+        \\            std::io::stdout().write_all(line).unwrap();
+        \\        }
+        \\    }
+        \\}
+    ;
+
+    const target_file = ripgrep_root ++ "/crates/matcher/src/lib.rs";
+    const macho_path = "/tmp/blaze_e2e_rung3_rg_cli";
+
+    const t0 = Io.Clock.Timestamp.now(io, .boot);
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, io, "rg_cli", driver_src, .{
+        .deps = &.{
+            .{ .name = "grep_matcher", .path = ripgrep_root ++ "/crates/matcher/src/lib.rs" },
+            .{ .name = "grep_lines", .path = ripgrep_root ++ "/crates/searcher/src/lines.rs" },
+            .{ .name = "fnv", .path = ripgrep_root ++ "/crates/globset/src/fnv.rs" },
+            .{ .name = "counter", .path = ripgrep_root ++ "/crates/printer/src/counter.rs" },
+        },
+    });
+    defer ws.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), ws.totalParseErrors());
+    try testing.expectEqual(@as(u32, 0), ws.totalInvalidTokens());
+
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+
+    var lowered_bin = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = true });
+    defer lowered_bin.deinit(gpa);
+    try opt.validateModule(gpa, &lowered_bin.module);
+    _ = try opt.optimizeModule(gpa, &lowered_bin.module);
+    try opt.validateModule(gpa, &lowered_bin.module);
+
+    var compiled_bin = try aarch64.compileModule(gpa, &lowered_bin.module, .native);
+    defer compiled_bin.deinit(gpa);
+    try macho.writeExecutableFile(gpa, io, macho_path, &compiled_bin, lowered_bin.entry_fn.?, "rg_cli");
+    defer Io.Dir.deleteFileAbsolute(io, macho_path) catch {};
+    const t1 = Io.Clock.Timestamp.now(io, .boot);
+
+    const cs_res = try std.process.run(gpa, io, .{
+        .argv = &.{ "codesign", "--verify", "--strict", macho_path },
+    });
+    defer gpa.free(cs_res.stdout);
+    defer gpa.free(cs_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cs_res.term);
+
+    const run_res = try std.process.run(gpa, io, .{
+        .argv = &.{ macho_path, "pub struct Match", target_file },
+    });
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_res.term);
+    try testing.expectEqualStrings("pub struct Match {\n", run_res.stdout);
+
+    std.debug.print(
+        "\n[E2E-13] upstream ripgrep CLI (matcher+lines+fnv+counter): codesign=PASS exit=0 match={s} code_words={d} cold={d:.3}ms\n",
+        .{ std.mem.trimEnd(u8, run_res.stdout, "\n"), compiled_bin.code_words, elapsedMs(t0, t1) },
+    );
+}

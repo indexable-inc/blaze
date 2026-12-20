@@ -63,6 +63,7 @@ pub const MonoKey = struct {
     item_id: ItemId,
     self_ty: TypeId,
     type_args: [4]TypeId = @splat(typeck.TY_ERROR),
+    const_args: [4]u64 = @splat(0),
 };
 
 pub const ClosureCallKey = struct {
@@ -110,6 +111,7 @@ pub const CaptureField = struct {
 pub const ClosureRecord = struct {
     macro_ast: ?*const parser.Ast = null,
     file_id: FileId,
+    scope: resolve.ScopeId = 0,
     node: NodeIndex,
     self_ty: TypeId,
     subst: typeck.TypeSubst,
@@ -139,7 +141,7 @@ pub const LoweredTest = struct {
     ignored: bool,
 };
 
-const Helper = enum { vec_reserve_elem, fs_read, fs_write, fd_write_all, memrchr, memchr_count, udiv128 };
+const Helper = enum { vec_reserve_elem, fs_read, fs_write, fd_write_all, memrchr, memchr_count, udiv128, box_alloc, args_next };
 
 const VtableKey = struct { concrete_ty: TypeId, trait_sym: SymId };
 
@@ -366,6 +368,7 @@ fn resolveFnSpec(
     item_id: ItemId,
     concrete_self: TypeId,
     type_args_in: [4]TypeId,
+    const_args_in: [4]u64,
     require_body: bool,
 ) !MonoFnSpec {
     const fi = res.items.items(.file_id)[item_id];
@@ -376,15 +379,24 @@ fn resolveFnSpec(
     const finfo = ast.fnInfo(node);
     if (require_body and finfo.body == parser.null_node) return error.UnknownFunction;
 
-    // Build substitution environment for `Self`, `Self::Assoc`, and generic params `<A, N>` / `<F, E>`.
+    // Build substitution environment for `Self`, `Self::Assoc`, generic types `<A, N>`, and const generics `<const N: usize>`.
     var subst = typeck.TypeSubst{
         .self_ty = concrete_self,
         .self_owner_sym = tctx.structNameSym(concrete_self) orelse .empty,
     };
     const gparams = try typeck.extractFnGenericParams(gpa, ws, fi, node);
+    var t_idx: usize = 0;
+    var c_idx: usize = 0;
     for (0..gparams.len) |gi| {
-        const arg_ty = if (gi < 4 and type_args_in[gi] != typeck.TY_ERROR) type_args_in[gi] else typeck.TY_VOID;
-        subst.add(gparams.syms[gi], arg_ty);
+        if (gparams.is_const[gi]) {
+            const cval = if (c_idx < 4) const_args_in[c_idx] else 0;
+            subst.addConst(gparams.syms[gi], cval);
+            c_idx += 1;
+        } else {
+            const arg_ty = if (t_idx < 4 and type_args_in[t_idx] != typeck.TY_ERROR) type_args_in[t_idx] else typeck.TY_VOID;
+            subst.add(gparams.syms[gi], arg_ty);
+            t_idx += 1;
+        }
     }
 
     var spec = MonoFnSpec{
@@ -395,6 +407,7 @@ fn resolveFnSpec(
         .subst = subst,
     };
 
+    var impl_trait_idx: usize = t_idx;
     for (finfo.params) |pnode| {
         const p_tok = ast.nodes.items(.main_tok)[pnode];
         const p_lhs = ast.nodes.items(.lhs)[pnode];
@@ -430,7 +443,11 @@ fn resolveFnSpec(
             spec.param_len += 1;
         } else {
             const pname = try typeck.extractPatNameSym(gpa, ws, fi, p_lhs);
-            const p_ty = if (p_rhs != parser.null_node)
+            const p_ty = if (p_rhs != parser.null_node and ast.nodes.items(.tag)[p_rhs] == .ty_impl_trait) blk: {
+                const ty_arg = if (impl_trait_idx < 4 and type_args_in[impl_trait_idx] != typeck.TY_ERROR) type_args_in[impl_trait_idx] else typeck.TY_VOID;
+                impl_trait_idx += 1;
+                break :blk ty_arg;
+            } else if (p_rhs != parser.null_node)
                 try resolveLowerType(gpa, ws, res, tctx, fi, p_rhs, &subst)
             else
                 typeck.TY_U64;
@@ -464,6 +481,20 @@ fn ensureMonoFn(
     self_ty_in: TypeId,
     type_args_in: [4]TypeId,
 ) !FnId {
+    return ensureMonoFnWithConsts(gpa, ws, res, tctx, out, item_id, self_ty_in, type_args_in, @splat(0));
+}
+
+fn ensureMonoFnWithConsts(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    tctx: *typeck.TypeContext,
+    out: *LoweredModule,
+    item_id: ItemId,
+    self_ty_in: TypeId,
+    type_args_in: [4]TypeId,
+    const_args_in: [4]u64,
+) !FnId {
     const concrete_self = if (self_ty_in != typeck.TY_ERROR) tctx.derefAll(self_ty_in) else blk: {
         const owner_sym = res.items.items(.owner_type)[item_id];
         if (owner_sym != .empty) {
@@ -478,10 +509,11 @@ fn ensureMonoFn(
         .item_id = item_id,
         .self_ty = concrete_self,
         .type_args = type_args_in,
+        .const_args = const_args_in,
     };
     if (out.mono_map.get(key)) |existing| return existing;
 
-    const spec = try resolveFnSpec(gpa, ws, res, tctx, item_id, concrete_self, type_args_in, true);
+    const spec = try resolveFnSpec(gpa, ws, res, tctx, item_id, concrete_self, type_args_in, const_args_in, true);
     const fn_id: FnId = @intCast(out.fn_abis.items.len);
     const abi = computeFnAbiFromSpec(tctx, item_id, fn_id, &spec);
 
@@ -516,6 +548,7 @@ fn withSyntax(ws: *workspace.Workspace, fi: FileId, tree: ?*const parser.Ast, co
 fn ensureClosureFn(
     gpa: Allocator,
     ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
     tctx: *typeck.TypeContext,
     out: *LoweredModule,
     closure_id: u32,
@@ -555,8 +588,18 @@ fn ensureClosureFn(
 
     for (0..cinfo.param_count) |pi| {
         const pat = cinfo.param_pairs[pi * 2];
+        const pty_node = cinfo.param_pairs[pi * 2 + 1];
         const pname = try withSyntax(ws, crec.file_id, crec.macro_ast, typeck.extractPatNameSym, .{ gpa, ws, crec.file_id, pat });
-        const pty = if (pi < arg_tys.len) arg_tys[pi] else typeck.TY_U64;
+        const annot_ty: TypeId = if (pty_node != parser.null_node)
+            try withSyntax(ws, crec.file_id, crec.macro_ast, resolveLowerType, .{ gpa, ws, res, tctx, crec.file_id, pty_node, &crec.subst })
+        else
+            typeck.TY_ERROR;
+        const pty = if (annot_ty != typeck.TY_ERROR)
+            annot_ty
+        else if (pi < arg_tys.len and arg_tys[pi] != typeck.TY_VOID and arg_tys[pi] != typeck.TY_ERROR)
+            arg_tys[pi]
+        else
+            typeck.TY_U64;
         if (spec.param_len >= 8) return error.TooManyParams;
         spec.params[spec.param_len] = .{
             .name = pname,
@@ -681,7 +724,7 @@ fn computeFnAbiFromSpec(tctx: *const typeck.TypeContext, item_id: ItemId, fn_id:
 fn isPtrType(tctx: *const typeck.TypeContext, ty: TypeId) bool {
     if (ty >= tctx.types.len) return false;
     return switch (tctx.types.items(.tag)[ty]) {
-        .ref_imm, .ref_mut, .ptr_const, .ptr_mut => !isPairType(tctx, ty),
+        .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .box_ty => !isPairType(tctx, ty),
         else => false,
     };
 }
@@ -689,12 +732,19 @@ fn isPtrType(tctx: *const typeck.TypeContext, ty: TypeId) bool {
 fn emitMachoEntryWrapper(gpa: Allocator, tctx: *typeck.TypeContext, main_id: FnId, main_abi: FnAbi) !ssa.Function {
     const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
     if (main_abi.ssa_param_count != expected_params) return error.UnsupportedConstruct;
-    var b = try ssa.SsaBuilder.init(gpa, "_blaze_entry", &.{}, .u64);
+    // Darwin LC_MAIN passes `x0 = argc`, `x1 = argv`. Capture into `__DATA,__bss` slots 0 & 8!
+    var b = try ssa.SsaBuilder.init(gpa, "_blaze_entry", &.{ .u64, .ptr }, .u64);
     defer b.deinit();
 
     const entry = try b.createBlock();
     b.switchToBlock(entry);
     try b.sealBlock(entry);
+
+    const argc = try b.param(0);
+    const argv = try b.param(1);
+    const g = try b.globalAddr(0);
+    try b.store64(g, argc, 0);
+    try b.store64(g, argv, 8);
 
     const exit_code = if (main_abi.has_sret) blk: {
         const layout = tctx.layoutOf(main_abi.ret_ty);
@@ -727,6 +777,7 @@ const FnLowerer = struct {
     opts: LowerOptions,
 
     file_id: FileId,
+    scope: resolve.ScopeId = 0,
     item_id: ItemId,
     self_ty: TypeId,
     subst: typeck.TypeSubst,
@@ -796,6 +847,67 @@ const FnLowerer = struct {
             if (self.locals.items[i].name == name) return self.locals.items[i];
         }
         return null;
+    }
+
+    fn lookupScopedConst(self: *const FnLowerer, sym: SymId) ?ItemId {
+        if (self.scope != 0) {
+            if (self.res.lookupInScope(self.scope, sym)) |id| {
+                const k = self.res.items.items(.kind)[id];
+                if (k == .const_def or k == .static_def) return id;
+            }
+        }
+        if (self.file_id < self.res.file_scopes.items.len) {
+            const fscope = self.res.file_scopes.items[self.file_id];
+            if (self.res.lookupInScope(fscope, sym)) |id| {
+                const k = self.res.items.items(.kind)[id];
+                if (k == .const_def or k == .static_def) return id;
+            }
+        }
+        return self.res.lookupConst(sym);
+    }
+
+    fn lookupScopedEnumVariant(self: *const FnLowerer, sym: SymId) ?struct { enum_ty: TypeId, vloc: typeck.EnumVariantLoc } {
+        const scopes_to_check = [_]resolve.ScopeId{
+            self.scope,
+            if (self.file_id < self.res.file_scopes.items.len) self.res.file_scopes.items[self.file_id] else 0,
+        };
+        for (scopes_to_check) |sc| {
+            if (sc == 0) continue;
+            for (self.res.enumGlobsInScope(sc)) |enum_item| {
+                const ety = self.tctx.item_to_type.get(enum_item) orelse continue;
+                if (self.tctx.lookupEnumVariant(ety, sym)) |vloc| {
+                    return .{ .enum_ty = ety, .vloc = vloc };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn maskToWidth(self: *FnLowerer, val: ValueId, ty: TypeId) !ValueId {
+        return switch (ty) {
+            typeck.TY_U8 => self.b.bitAnd(val, try self.b.constU64(0xFF)),
+            typeck.TY_U16 => self.b.bitAnd(val, try self.b.constU64(0xFFFF)),
+            typeck.TY_U32 => self.b.bitAnd(val, try self.b.constU64(0xFFFF_FFFF)),
+            else => val,
+        };
+    }
+
+    fn signExtendFromType(self: *FnLowerer, val: ValueId, src_ty: TypeId) !ValueId {
+        return switch (src_ty) {
+            typeck.TY_I8 => blk: {
+                const sh = try self.b.constU64(56);
+                break :blk try self.b.asr(try self.b.shl(val, sh), sh);
+            },
+            typeck.TY_I16 => blk: {
+                const sh = try self.b.constU64(48);
+                break :blk try self.b.asr(try self.b.shl(val, sh), sh);
+            },
+            typeck.TY_I32 => blk: {
+                const sh = try self.b.constU64(32);
+                break :blk try self.b.asr(try self.b.shl(val, sh), sh);
+            },
+            else => val,
+        };
     }
 
     fn readLocal(self: *FnLowerer, loc: LocalBinding) !Val {
@@ -959,7 +1071,14 @@ const FnLowerer = struct {
             4 => try self.b.load32(ptr, offset),
             else => try self.b.load64(ptr, offset),
         };
-        return .{ .kind = .scalar, .ty = ty, .val = v };
+        const is_repr_c_unit_enum = ty < self.tctx.types.len and self.tctx.types.items(.tag)[ty] == .enum_ty and !self.tctx.enumHasPayload(ty) and layout.size == 4;
+        const extended = if (self.tctx.isSigned(ty))
+            try self.signExtendFromType(v, ty)
+        else if (is_repr_c_unit_enum)
+            try self.signExtendFromType(v, typeck.TY_I32)
+        else
+            v;
+        return .{ .kind = .scalar, .ty = ty, .val = extended };
     }
 
     fn emitStoreTyped(self: *FnLowerer, ptr: ValueId, offset: u32, ty: TypeId, input: Val) !void {
@@ -1010,6 +1129,8 @@ const FnLowerer = struct {
             .memrchr => runtime_helpers.emitMemrchr(self.gpa),
             .memchr_count => runtime_helpers.emitMemchrCount(self.gpa),
             .udiv128 => runtime_helpers.emitUdiv128(self.gpa),
+            .box_alloc => runtime_helpers.emitBoxAlloc(self.gpa),
+            .args_next => runtime_helpers.emitArgsNext(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
         };
         const id = try appendRuntimeHelper(self.gpa, self.out, func, func.param_count, func.ret_type);
         self.out.helpers.set(which, id);
@@ -1058,6 +1179,177 @@ const FnLowerer = struct {
     // Block & Statement Lowering
     // =========================================================================
 
+    /// Scans subsequent statements in a block for `var_name = Some(expr)` to infer `Option<T>`
+    /// when a local binding was declared as `let mut var_name = None;` without a type annotation.
+    fn inferNoneOptionHint(self: *FnLowerer, var_sym: SymId, stmts: []const NodeIndex) Allocator.Error!?TypeId {
+        const a = self.ast();
+        const tags = a.nodes.items(.tag);
+        const lhss = a.nodes.items(.lhs);
+        const rhss = a.nodes.items(.rhs);
+        const target_name = self.ws.interner.get(var_sym);
+        var stack: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer stack.deinit(self.gpa);
+        for (stmts) |s| try stack.append(self.gpa, s);
+        while (stack.items.len > 0) {
+            const n = stack.pop().?;
+            if (n == parser.null_node or n >= tags.len) continue;
+            if (tags[n] == .expr_assign and tags[lhss[n]] == .expr_path) {
+                const l_s = lhss[lhss[n]];
+                const l_e = rhss[lhss[n]];
+                if (l_e > l_s and std.mem.eql(u8, self.tokSlice(l_e - 1), target_name)) {
+                    const rhs_n = rhss[n];
+                    if (rhs_n != parser.null_node and tags[rhs_n] == .expr_call and tags[lhss[rhs_n]] == .expr_path) {
+                        const c_s = lhss[lhss[rhs_n]];
+                        const c_e = rhss[lhss[rhs_n]];
+                        if (c_e > c_s and std.mem.eql(u8, self.tokSlice(c_e - 1), "Some")) {
+                            const cargs = a.callArgs(rhs_n);
+                            if (cargs.len == 1) {
+                                const inner = cargs[0];
+                                if (tags[inner] == .expr_tuple) {
+                                    const elems = a.extra_data.items[lhss[inner]..rhss[inner]];
+                                    var etys: [8]TypeId = @splat(typeck.TY_U64);
+                                    const n_e = @min(elems.len, 8);
+                                    const tup_ty = try self.tctx.internTuple(self.gpa, etys[0..n_e]);
+                                    return try self.tctx.internOption(self.gpa, tup_ty);
+                                }
+                                if (tags[inner] == .expr_struct_lit) {
+                                    const sn = self.tokSlice(a.nodes.items(.main_tok)[inner]);
+                                    if (self.ws.interner.lookup(sn)) |ssym| {
+                                        if (self.res.lookupType(ssym)) |ti| {
+                                            if (self.tctx.item_to_type.get(ti)) |sty| {
+                                                return try self.tctx.internOption(self.gpa, sty);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            try pushNodeChildren(self.gpa, a, n, lhss[n], rhss[n], &stack);
+        }
+        return null;
+    }
+
+    /// Infers the element type of an untyped `[0; N]` or `[a, b, ...]` local binding from
+    /// subsequent uses (`Ok(var)` against `abi.ret_ty`, `from_le_bytes(var)`, `copy_from_slice`,
+    /// or `f(&var)` where `f` takes `&[T]`).
+    fn inferArrayInitHint(self: *FnLowerer, var_sym: SymId, init_node: NodeIndex, stmts: []const NodeIndex) Allocator.Error!?TypeId {
+        const a = self.ast();
+        const tags = a.nodes.items(.tag);
+        const lhss = a.nodes.items(.lhs);
+        const rhss = a.nodes.items(.rhs);
+        const target_name = self.ws.interner.get(var_sym);
+
+        var elem_ty: ?TypeId = null;
+
+        // 1. Check if `abi.ret_ty` (or its Ok/Some payload) is `[T; N]` and `var` is returned.
+        var ret_arr_ty: ?TypeId = null;
+        if (self.abi.ret_ty < self.tctx.types.len) {
+            const rtag = self.tctx.types.items(.tag)[self.abi.ret_ty];
+            if (rtag == .array) {
+                ret_arr_ty = self.abi.ret_ty;
+            } else if (rtag == .result_ty or rtag == .option_ty) {
+                const ok_t = self.tctx.types.items(.a)[self.abi.ret_ty];
+                if (ok_t < self.tctx.types.len and self.tctx.types.items(.tag)[ok_t] == .array) ret_arr_ty = ok_t;
+            }
+        }
+
+        var stack: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer stack.deinit(self.gpa);
+        for (stmts) |s| try stack.append(self.gpa, s);
+        while (stack.items.len > 0 and elem_ty == null) {
+            const n = stack.pop().?;
+            if (n == parser.null_node or n >= tags.len) continue;
+            switch (tags[n]) {
+                .expr_call => {
+                    const cargs = a.callArgs(n);
+                    if (tags[lhss[n]] == .expr_path) {
+                        const segs = self.collectPathSegments(lhss[lhss[n]], rhss[lhss[n]]);
+                        if (segs.len > 0) {
+                            const fn_nm = self.tokSlice(segs.toks[segs.len - 1]);
+                            if ((std.mem.eql(u8, fn_nm, "Ok") or std.mem.eql(u8, fn_nm, "Some")) and cargs.len == 1) {
+                                if (tags[cargs[0]] == .expr_path and rhss[cargs[0]] > lhss[cargs[0]] and std.mem.eql(u8, self.tokSlice(rhss[cargs[0]] - 1), target_name)) {
+                                    if (ret_arr_ty) |rt| return rt;
+                                }
+                            }
+                            if ((std.mem.eql(u8, fn_nm, "from_le_bytes") or std.mem.eql(u8, fn_nm, "from_be_bytes")) and cargs.len == 1) {
+                                if (tags[cargs[0]] == .expr_path and rhss[cargs[0]] > lhss[cargs[0]] and std.mem.eql(u8, self.tokSlice(rhss[cargs[0]] - 1), target_name)) {
+                                    elem_ty = typeck.TY_U8;
+                                    break;
+                                }
+                            }
+                            if (try self.resolveFreeFnItem(segs)) |f_item| {
+                                if (self.tctx.fn_sigs.get(f_item)) |fsig| {
+                                    const params = self.tctx.fnSigParams(fsig);
+                                    for (cargs, 0..) |ca, ai| {
+                                        if (ai >= params.len) break;
+                                        var inner = ca;
+                                        if (tags[inner] == .expr_unary) inner = lhss[inner];
+                                        if (tags[inner] == .expr_path and rhss[inner] > lhss[inner] and std.mem.eql(u8, self.tokSlice(rhss[inner] - 1), target_name)) {
+                                            if (self.tctx.sliceElemType(params[ai].ty)) |se| {
+                                                elem_ty = se;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .expr_method_call => {
+                    const mname = self.tokSlice(a.nodes.items(.main_tok)[n]);
+                    if (std.mem.eql(u8, mname, "copy_from_slice")) {
+                        var recv = lhss[n];
+                        if (tags[recv] == .expr_index) recv = lhss[recv];
+                        if (tags[recv] == .expr_path and rhss[recv] > lhss[recv] and std.mem.eql(u8, self.tokSlice(rhss[recv] - 1), target_name)) {
+                            elem_ty = typeck.TY_U8;
+                            break;
+                        }
+                    }
+                },
+                .expr_macro_call => {
+                    const m_start = a.nodes.items(.main_tok)[n];
+                    const m_end = rhss[n];
+                    const ttags = self.lexed().tokens.items(.tag);
+                    var ti = m_start;
+                    while (ti + 3 < m_end) : (ti += 1) {
+                        if (ttags[ti] == .ident and ttags[ti + 1] == .l_paren) {
+                            var arg_i = ti + 2;
+                            if (arg_i < m_end and ttags[arg_i] == .amp) arg_i += 1;
+                            if (arg_i < m_end and ttags[arg_i] == .kw_mut) arg_i += 1;
+                            if (arg_i < m_end and ttags[arg_i] == .ident and std.mem.eql(u8, self.tokSlice(arg_i), target_name)) {
+                                var segs = PathSegs{};
+                                segs.toks[0] = ti;
+                                segs.len = 1;
+                                if (try self.resolveFreeFnItem(segs)) |f_item| {
+                                    if (self.tctx.fn_sigs.get(f_item)) |fsig| {
+                                        const params = self.tctx.fnSigParams(fsig);
+                                        if (params.len > 0) {
+                                            if (self.tctx.sliceElemType(params[0].ty)) |se| {
+                                                elem_ty = se;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+            try pushNodeChildren(self.gpa, a, n, lhss[n], rhss[n], &stack);
+        }
+        if (elem_ty) |et| {
+            if (tags[init_node] == .expr_macro_call) return try self.tctx.internVec(self.gpa, et);
+            return try self.tctx.internSlice(self.gpa, et);
+        }
+        return null;
+    }
+
     fn lowerBlock(self: *FnLowerer, block_node: NodeIndex) anyerror!Val {
         return self.lowerBlockWithHint(block_node, typeck.TY_ERROR);
     }
@@ -1102,8 +1394,24 @@ const FnLowerer = struct {
                         try withSyntax(self.ws, self.file_id, self.macro_ast, resolveLowerType, .{ self.gpa, self.ws, self.res, self.tctx, self.file_id, info.ty, &self.subst })
                     else
                         typeck.TY_ERROR;
+                    var init_hint: TypeId = if (stmt == returned_binding and decl_ty == typeck.TY_ERROR) hint_ty else decl_ty;
+                    if (decl_ty == typeck.TY_ERROR and info.init_expr != parser.null_node) {
+                        const itag = a.nodes.items(.tag)[info.init_expr];
+                        const var_sym = try withSyntax(self.ws, self.file_id, self.macro_ast, typeck.extractPatNameSym, .{ self.gpa, self.ws, self.file_id, info.pat });
+                        if (var_sym != .empty) {
+                            if (itag == .expr_path) {
+                                const ps = a.nodes.items(.lhs)[info.init_expr];
+                                const pe = a.nodes.items(.rhs)[info.init_expr];
+                                if (pe > ps and std.mem.eql(u8, self.tokSlice(pe - 1), "None")) {
+                                    if (try self.inferNoneOptionHint(var_sym, stmts[idx + 1 ..])) |inferred| init_hint = inferred;
+                                }
+                            } else if (itag == .expr_array_repeat or itag == .expr_array or itag == .expr_macro_call) {
+                                if (try self.inferArrayInitHint(var_sym, info.init_expr, stmts[idx + 1 ..])) |inferred| init_hint = inferred;
+                            }
+                        }
+                    }
                     const init_val: Val = if (info.init_expr != parser.null_node)
-                        try self.lowerExprWithHint(info.init_expr, if (stmt == returned_binding and decl_ty == typeck.TY_ERROR) hint_ty else decl_ty)
+                        try self.lowerExprWithHint(info.init_expr, init_hint)
                     else blk: {
                         const ty = if (decl_ty != typeck.TY_ERROR) decl_ty else typeck.TY_U64;
                         if (self.tctx.isAggregate(ty)) {
@@ -1128,7 +1436,30 @@ const FnLowerer = struct {
                     const v = try self.lowerExprWithHint(expr, if (is_last) hint_ty else typeck.TY_ERROR);
                     if (is_last) last_val = v;
                 },
-                .stmt_item, .inner_attr => {
+                .stmt_item => {
+                    const item_node = a.nodes.items(.lhs)[stmt];
+                    if (item_node != parser.null_node and a.nodes.items(.tag)[item_node] == .item_const) {
+                        const kw_tok = a.nodes.items(.main_tok)[item_node];
+                        const tok_tags = self.lexed().tokens.items(.tag);
+                        var name_tok = kw_tok + 1;
+                        if (name_tok < tok_tags.len and tok_tags[name_tok] == .kw_mut) name_tok += 1;
+                        if (name_tok < tok_tags.len) {
+                            const cname = try self.ws.interner.intern(self.gpa, self.tokSlice(name_tok));
+                            const ty_node = a.nodes.items(.lhs)[item_node];
+                            const init_expr = a.nodes.items(.rhs)[item_node];
+                            const decl_ty: TypeId = if (ty_node != parser.null_node)
+                                try withSyntax(self.ws, self.file_id, self.macro_ast, resolveLowerType, .{ self.gpa, self.ws, self.res, self.tctx, self.file_id, ty_node, &self.subst })
+                            else
+                                typeck.TY_ERROR;
+                            if (init_expr != parser.null_node) {
+                                const cval = try self.lowerExprWithHint(init_expr, decl_ty);
+                                try self.bindVal(cname, cval, decl_ty);
+                            }
+                        }
+                    }
+                    last_val = .{ .kind = .void_val, .ty = typeck.TY_VOID };
+                },
+                .inner_attr => {
                     last_val = .{ .kind = .void_val, .ty = typeck.TY_VOID };
                 },
                 else => {},
@@ -1165,7 +1496,7 @@ const FnLowerer = struct {
             .expr_binary => return self.lowerBinary(main_tok, lhs, rhs, hint_ty),
             .expr_assign => return self.lowerAssign(main_tok, lhs, rhs),
             .expr_cast => return self.lowerCast(lhs, rhs),
-            .expr_try => return self.lowerTryExpr(lhs),
+            .expr_try => return self.lowerTryExpr(lhs, hint_ty),
             .expr_closure => return self.lowerClosureExpr(node),
             .expr_call => return self.lowerCall(node, lhs, hint_ty),
             .expr_method_call => return self.lowerMethodCall(node, main_tok, lhs, hint_ty),
@@ -1184,6 +1515,16 @@ const FnLowerer = struct {
                 for (elems, 0..) |node_idx, i| {
                     const field = self.tupleField(hint_ty, @intCast(i));
                     vals[i] = try self.lowerExprWithHint(node_idx, if (field) |f| f.ty else typeck.TY_ERROR);
+                    if (field) |f| {
+                        if (self.tctx.isInt(f.ty) and self.tctx.isInt(vals[i].ty) and f.ty != vals[i].ty) {
+                            const s = try self.toScalar(vals[i]);
+                            vals[i] = .{
+                                .kind = .scalar,
+                                .ty = f.ty,
+                                .val = if (self.tctx.isSigned(vals[i].ty)) try self.signExtendFromType(s, vals[i].ty) else try self.maskToWidth(s, vals[i].ty),
+                            };
+                        }
+                    }
                     tys[i] = vals[i].ty;
                 }
                 const ty = try self.tctx.internTuple(self.gpa, tys);
@@ -1196,11 +1537,26 @@ const FnLowerer = struct {
                 return .{ .kind = .agg_ptr, .ty = ty, .val = ptr };
             },
             .expr_range => {
-                if (lhs == parser.null_node or rhs == parser.null_node or self.lexed().tokens.items(.tag)[main_tok] == .dot_dot_eq) return error.UnsupportedConstruct;
+                if (lhs == parser.null_node or rhs == parser.null_node) return error.UnsupportedConstruct;
+                const inclusive = self.lexed().tokens.items(.tag)[main_tok] == .dot_dot_eq;
+                const hint_elem: TypeId = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .range_ty)
+                    self.tctx.types.items(.a)[hint_ty]
+                else
+                    typeck.TY_ERROR;
+                const lo_v = try self.lowerExprWithHint(lhs, hint_elem);
+                const hi_v = try self.lowerExprWithHint(rhs, if (hint_elem != typeck.TY_ERROR) hint_elem else lo_v.ty);
+                const elem_ty: TypeId = if (hint_elem != typeck.TY_ERROR)
+                    hint_elem
+                else if (hi_v.ty != typeck.TY_ERROR and lo_v.ty == typeck.TY_I64 and hi_v.ty != typeck.TY_I64)
+                    hi_v.ty
+                else if (lo_v.ty != typeck.TY_ERROR)
+                    lo_v.ty
+                else
+                    typeck.TY_USIZE;
                 const ptr = try self.emitEntryAlloca(16, 8);
-                try self.b.store64(ptr, try self.toScalar(try self.lowerExprWithHint(lhs, typeck.TY_USIZE)), 0);
-                try self.b.store64(ptr, try self.toScalar(try self.lowerExprWithHint(rhs, typeck.TY_USIZE)), 8);
-                return .{ .kind = .agg_ptr, .ty = try self.tctx.internRange(self.gpa, typeck.TY_USIZE), .val = ptr };
+                try self.b.store64(ptr, try self.toScalar(lo_v), 0);
+                try self.b.store64(ptr, try self.toScalar(hi_v), 8);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internRangeInclusive(self.gpa, elem_ty, inclusive), .val = ptr };
             },
             .expr_if => return self.lowerIfExpr(lhs, rhs, hint_ty),
             .expr_match => return self.lowerMatchExpr(lhs, rhs, hint_ty),
@@ -1244,8 +1600,17 @@ const FnLowerer = struct {
         }
     }
 
-    fn lowerTryExpr(self: *FnLowerer, inner_node: NodeIndex) anyerror!Val {
-        const inner = try self.lowerExpr(inner_node);
+    fn lowerTryExpr(self: *FnLowerer, inner_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
+        var inner_hint: TypeId = typeck.TY_ERROR;
+        if (hint_ty != typeck.TY_ERROR and self.abi.ret_ty < self.tctx.types.len) {
+            const rtag = self.tctx.types.items(.tag)[self.abi.ret_ty];
+            if (rtag == .result_ty) {
+                inner_hint = try self.tctx.internResult(self.gpa, hint_ty, self.tctx.types.items(.b)[self.abi.ret_ty]);
+            } else if (rtag == .option_ty) {
+                inner_hint = try self.tctx.internOption(self.gpa, hint_ty);
+            }
+        }
+        const inner = try self.lowerExprWithHint(inner_node, inner_hint);
         if (inner.ty >= self.tctx.types.len) return inner;
         const tag = self.tctx.types.items(.tag)[inner.ty];
 
@@ -1451,6 +1816,7 @@ const FnLowerer = struct {
 
         try self.out.closures.append(self.gpa, .{
             .file_id = self.file_id,
+            .scope = self.scope,
             .node = closure_node,
             .macro_ast = self.macro_ast,
             .self_ty = self.self_ty,
@@ -1520,7 +1886,7 @@ const FnLowerer = struct {
             }
         }
 
-        // Single-segment local variable or Option::None.
+        // Single-segment local variable, const generic param, scoped const, glob enum variant, or Option::None.
 
         if (segs.len == 1) {
             if (std.mem.eql(u8, last_str, "None")) {
@@ -1530,42 +1896,79 @@ const FnLowerer = struct {
             if (self.lookupLocal(sym)) |loc| {
                 return self.readLocal(loc);
             }
-            if (self.res.lookupConst(sym)) |c_item| {
+            if (self.subst.lookupConst(sym)) |cval| {
+                return .{ .kind = .scalar, .ty = if (self.tctx.isInt(hint_ty)) hint_ty else typeck.TY_USIZE, .val = try self.b.constU64(cval) };
+            }
+            if (self.lookupScopedConst(sym)) |c_item| {
                 return self.lowerConstItem(c_item);
+            }
+            if (self.lookupScopedEnumVariant(sym)) |found| {
+                return self.emitEnumVariant(found.enum_ty, found.vloc, &.{});
             }
         }
 
-        // Qualified associated constants & unit enum variants: `u64::MAX`, `Option::None`, `LineTerminatorImp::CRLF`.
+        // Qualified associated constants & unit enum variants: `u64::MAX`, `Self::MAX`, `Hasher::PRIME`, `Option::None`, `LineTerminatorImp::CRLF`.
         if (segs.len >= 2) {
             const prev_str = self.tokSlice(segs.toks[segs.len - 2]);
             if (std.mem.eql(u8, prev_str, "Option") and std.mem.eql(u8, last_str, "None")) {
                 return self.emitOptionNone(hint_ty);
             }
-            if (std.mem.eql(u8, last_str, "MAX")) {
-                if (std.mem.eql(u8, prev_str, "u8")) return .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try self.b.constU64(std.math.maxInt(u8)) };
-                if (std.mem.eql(u8, prev_str, "u16")) return .{ .kind = .scalar, .ty = typeck.TY_U16, .val = try self.b.constU64(std.math.maxInt(u16)) };
-                if (std.mem.eql(u8, prev_str, "u32")) return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = try self.b.constU64(std.math.maxInt(u32)) };
-                if (std.mem.eql(u8, prev_str, "u64") or std.mem.eql(u8, prev_str, "usize")) {
-                    return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.constU64(std.math.maxInt(u64)) };
+            const prim_ty_opt: ?TypeId = if (std.mem.eql(u8, prev_str, "Self") and self.tctx.isInt(self.self_ty))
+                self.self_ty
+            else
+                primitiveFromName(prev_str);
+            if (prim_ty_opt) |pty| {
+                if (std.mem.eql(u8, last_str, "MAX")) {
+                    if (self.tctx.isInt128(pty)) {
+                        const signed = pty == typeck.TY_I128;
+                        return self.const128(pty, if (signed) (1 << 127) - 1 else std.math.maxInt(u128));
+                    }
+                    const max_v: u64 = switch (pty) {
+                        typeck.TY_U8 => std.math.maxInt(u8),
+                        typeck.TY_U16 => std.math.maxInt(u16),
+                        typeck.TY_U32 => std.math.maxInt(u32),
+                        typeck.TY_U64, typeck.TY_USIZE => std.math.maxInt(u64),
+                        typeck.TY_I8 => @intCast(std.math.maxInt(i8)),
+                        typeck.TY_I16 => @intCast(std.math.maxInt(i16)),
+                        typeck.TY_I32 => @intCast(std.math.maxInt(i32)),
+                        typeck.TY_I64, typeck.TY_ISIZE => @intCast(std.math.maxInt(i64)),
+                        else => std.math.maxInt(u64),
+                    };
+                    return .{ .kind = .scalar, .ty = pty, .val = try self.b.constU64(max_v) };
                 }
-                if (std.mem.eql(u8, prev_str, "i32")) return .{ .kind = .scalar, .ty = typeck.TY_I32, .val = try self.b.constU64(@intCast(std.math.maxInt(i32))) };
-                if (std.mem.eql(u8, prev_str, "i64") or std.mem.eql(u8, prev_str, "isize")) {
-                    return .{ .kind = .scalar, .ty = typeck.TY_I64, .val = try self.b.constU64(@intCast(std.math.maxInt(i64))) };
+                if (std.mem.eql(u8, last_str, "MIN")) {
+                    if (self.tctx.isInt128(pty)) {
+                        const signed = pty == typeck.TY_I128;
+                        return self.const128(pty, if (signed) 1 << 127 else 0);
+                    }
+                    const min_v: u64 = switch (pty) {
+                        typeck.TY_I8 => @bitCast(@as(i64, std.math.minInt(i8))),
+                        typeck.TY_I16 => @bitCast(@as(i64, std.math.minInt(i16))),
+                        typeck.TY_I32 => @bitCast(@as(i64, std.math.minInt(i32))),
+                        typeck.TY_I64, typeck.TY_ISIZE => @bitCast(@as(i64, std.math.minInt(i64))),
+                        else => 0,
+                    };
+                    return .{ .kind = .scalar, .ty = pty, .val = try self.b.constU64(min_v) };
                 }
             }
-            if (std.mem.eql(u8, last_str, "MIN")) {
-                if (std.mem.eql(u8, prev_str, "u8") or std.mem.eql(u8, prev_str, "u16") or std.mem.eql(u8, prev_str, "u32") or std.mem.eql(u8, prev_str, "u64") or std.mem.eql(u8, prev_str, "usize")) {
-                    return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.constU64(0) };
+
+            // Associated const `Owner::CONST` or `Self::CONST` (e.g. `Hasher::OFFSET_BASIS`, `Hasher::PRIME`)!
+            const owner_sym: SymId = if (std.mem.eql(u8, prev_str, "Self"))
+                self.tctx.structNameSym(self.self_ty) orelse .empty
+            else
+                try self.ws.interner.intern(self.gpa, prev_str);
+            const const_sym = try self.ws.interner.intern(self.gpa, last_str);
+            if (owner_sym != .empty) {
+                if (self.res.lookupAssocConst(owner_sym, const_sym)) |c_item| {
+                    return self.lowerConstItem(c_item);
                 }
             }
 
             // Unit enum variant `EnumName::Variant` (e.g. `LineTerminatorImp::CRLF`)!
-            const enum_sym = try self.ws.interner.intern(self.gpa, prev_str);
-            if (self.res.lookupType(enum_sym)) |type_item| {
+            if (self.res.lookupType(owner_sym)) |type_item| {
                 if (self.tctx.item_to_type.get(type_item)) |ety| {
                     if (ety < self.tctx.types.len and self.tctx.types.items(.tag)[ety] == .enum_ty) {
-                        const var_sym = try self.ws.interner.intern(self.gpa, last_str);
-                        if (self.tctx.lookupEnumVariant(ety, var_sym)) |vloc| {
+                        if (self.tctx.lookupEnumVariant(ety, const_sym)) |vloc| {
                             return self.emitEnumVariant(ety, vloc, &.{});
                         }
                     }
@@ -1609,12 +2012,25 @@ const FnLowerer = struct {
         const fi = self.res.items.items(.file_id)[item_id];
         const node = self.res.items.items(.ast_node)[item_id];
         const ast_c = &self.ws.files.items(.ast)[fi];
+        const ty_node = ast_c.nodes.items(.lhs)[node];
         const init_expr = ast_c.nodes.items(.rhs)[node];
-        if (fi == self.file_id and init_expr != parser.null_node) {
-            const saved = self.macro_ast;
+        if (init_expr != parser.null_node) {
+            const saved_fi = self.file_id;
+            const saved_scope = self.scope;
+            const saved_macro = self.macro_ast;
+            self.file_id = fi;
+            self.scope = self.res.items.items(.scope)[item_id];
             self.macro_ast = null;
-            defer self.macro_ast = saved;
-            return self.lowerExpr(init_expr);
+            defer {
+                self.file_id = saved_fi;
+                self.scope = saved_scope;
+                self.macro_ast = saved_macro;
+            }
+            const decl_ty: TypeId = if (ty_node != parser.null_node)
+                try resolveLowerType(self.gpa, self.ws, self.res, self.tctx, fi, ty_node, &self.subst)
+            else
+                typeck.TY_ERROR;
+            return self.lowerExprWithHint(init_expr, decl_ty);
         }
         return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.constU64(0) };
     }
@@ -1702,7 +2118,8 @@ const FnLowerer = struct {
                     return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, s, z) };
                 }
                 const all_ones = try self.b.constU64(std.math.maxInt(u64));
-                return .{ .kind = .scalar, .ty = v.ty, .val = try self.b.bitXor(s, all_ones) };
+                const inv = try self.maskToWidth(try self.b.bitXor(s, all_ones), v.ty);
+                return .{ .kind = .scalar, .ty = v.ty, .val = inv };
             },
             .amp, .amp_amp => {
                 const is_mut = is_mut_flag == 1;
@@ -1713,7 +2130,11 @@ const FnLowerer = struct {
                     const base_node = self.ast().nodes.items(.lhs)[rhs_node];
                     const idx_node = self.ast().nodes.items(.rhs)[rhs_node];
                     if (self.ast().nodes.items(.tag)[idx_node] == .expr_range) {
-                        return self.lowerSliceRange(base_node, idx_node);
+                        const base_hint: TypeId = if (self.tctx.sliceElemType(hint_ty)) |elem|
+                            try self.tctx.internSlice(self.gpa, elem)
+                        else
+                            typeck.TY_ERROR;
+                        return self.lowerSliceRangeWithHint(base_node, idx_node, base_hint);
                     }
                     // Check if index expression has type `Match` (struct with `start`/`end` fields)!
                     const idx_val = try self.lowerExpr(idx_node);
@@ -1758,7 +2179,13 @@ const FnLowerer = struct {
                     const ref_ty = try self.tctx.internRef(self.gpa, lv.ty, is_mut);
                     return .{ .kind = .scalar, .ty = ref_ty, .val = lv.ptr };
                 }
-                const v = try self.lowerExpr(rhs_node);
+                const inner_hint: TypeId = if (self.tctx.sliceElemType(hint_ty)) |elem|
+                    try self.tctx.internSlice(self.gpa, elem)
+                else if (hint_ty != typeck.TY_ERROR)
+                    self.tctx.derefType(hint_ty)
+                else
+                    typeck.TY_ERROR;
+                const v = try self.lowerExprWithHint(rhs_node, inner_hint);
                 if (v.kind == .slice) return v;
                 if (v.kind == .agg_ptr) {
                     if (v.ty < self.tctx.types.len and self.tctx.types.items(.tag)[v.ty] == .array) {
@@ -1777,7 +2204,13 @@ const FnLowerer = struct {
                 return .{ .kind = .scalar, .ty = ref_ty, .val = slot };
             },
             .star => {
-                const v = try self.lowerExpr(rhs_node);
+                const inner_hint: TypeId = if (self.tctx.sliceElemType(hint_ty)) |elem|
+                    try self.tctx.internSlice(self.gpa, elem)
+                else if (hint_ty != typeck.TY_ERROR)
+                    self.tctx.derefType(hint_ty)
+                else
+                    typeck.TY_ERROR;
+                const v = try self.lowerExprWithHint(rhs_node, inner_hint);
                 const inner_ty = self.tctx.derefType(v.ty);
                 return self.emitLoadTyped(try self.toScalar(v), 0, inner_ty);
             },
@@ -1822,7 +2255,11 @@ const FnLowerer = struct {
     }
 
     fn lowerSliceRange(self: *FnLowerer, base_node: NodeIndex, range_node: NodeIndex) anyerror!Val {
-        return self.sliceAccess(try self.lowerExpr(base_node), range_node, null, false);
+        return self.lowerSliceRangeWithHint(base_node, range_node, typeck.TY_ERROR);
+    }
+
+    fn lowerSliceRangeWithHint(self: *FnLowerer, base_node: NodeIndex, range_node: NodeIndex, base_hint: TypeId) anyerror!Val {
+        return self.sliceAccess(try self.lowerExprWithHint(base_node, base_hint), range_node, null, false);
     }
 
     // A valid UTF-8 string can only be split at the end or before a non-continuation byte.
@@ -2060,18 +2497,238 @@ const FnLowerer = struct {
         return try b.cmp(.cmp_ne, overflow, z);
     }
 
-    fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, arg: NodeIndex) anyerror!?Val {
+    fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
         const b = &self.b;
         const eq = std.mem.eql;
+        const bits: u8 = @intCast(@max(@as(u32, 1), self.tctx.layoutOf(x.ty).size) * 8);
+        const signed = self.tctx.isSigned(x.ty);
+
+        // 0-argument integer methods: `to_le_bytes`, `to_be_bytes`, `leading_zeros`, `trailing_zeros`, `count_ones`
+        if (args.len == 0) {
+            const is_le = eq(u8, name, "to_le_bytes");
+            const is_be = eq(u8, name, "to_be_bytes");
+            if (is_le or is_be) {
+                const n_bytes = self.tctx.layoutOf(x.ty).size;
+                const slot = try self.emitEntryAlloca(@max(n_bytes, 8), 8);
+                if (x.kind == .int128) {
+                    var bi: u32 = 0;
+                    while (bi < 16) : (bi += 1) {
+                        const logical = if (is_le) bi else 15 - bi;
+                        const limb = if (logical < 8) x.val else x.len;
+                        const shift_amt: u64 = @as(u64, logical & 7) * 8;
+                        const shifted = if (shift_amt == 0) limb else try b.lsr(limb, try b.constU64(shift_amt));
+                        try b.store8(slot, shifted, bi);
+                    }
+                } else {
+                    const sv = try self.toScalar(x);
+                    var bi: u32 = 0;
+                    while (bi < n_bytes) : (bi += 1) {
+                        const shift_amt: u64 = if (is_le) @as(u64, bi) * 8 else @as(u64, n_bytes - 1 - bi) * 8;
+                        const shifted = if (shift_amt == 0) sv else try b.lsr(sv, try b.constU64(shift_amt));
+                        try b.store8(slot, shifted, bi);
+                    }
+                }
+                const arr_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, n_bytes);
+                return .{ .kind = .agg_ptr, .ty = arr_ty, .val = slot };
+            }
+            if (x.kind != .int128 and (eq(u8, name, "leading_zeros") or eq(u8, name, "trailing_zeros") or eq(u8, name, "count_ones"))) {
+                const sv = try self.maskToWidth(try self.toScalar(x), x.ty);
+                const zero = try b.constU64(0);
+                const one = try b.constU64(1);
+                if (eq(u8, name, "count_ones")) {
+                    // Exact portable SWAR popcount (works in native + SFI).
+                    var v = sv;
+                    v = try b.sub(v, try b.bitAnd(try b.lsr(v, one), try b.constU64(0x5555_5555_5555_5555)));
+                    v = try b.add(try b.bitAnd(v, try b.constU64(0x3333_3333_3333_3333)), try b.bitAnd(try b.lsr(v, try b.constU64(2)), try b.constU64(0x3333_3333_3333_3333)));
+                    v = try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), try b.constU64(0x0F0F_0F0F_0F0F_0F0F));
+                    v = try b.lsr(try b.mul(v, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56));
+                    return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = v };
+                }
+                if (eq(u8, name, "leading_zeros")) {
+                    // Binary search CLZ over `bits` width (zero branches, exact for 8/16/32/64-bit).
+                    var v = sv;
+                    var n = try b.constU64(0);
+                    const is_zero = try b.cmp(.cmp_eq, v, zero);
+                    if (bits >= 64) {
+                        const top_z = try b.cmp(.cmp_eq, try b.lsr(v, try b.constU64(32)), zero);
+                        n = try b.select(.u64, top_z, try b.add(n, try b.constU64(32)), n);
+                        v = try b.select(.u64, top_z, try b.shl(v, try b.constU64(32)), v);
+                    }
+                    if (bits >= 32) {
+                        const sh: u64 = @as(u64, bits) - 16;
+                        const top_z = try b.cmp(.cmp_eq, try b.lsr(v, try b.constU64(sh)), zero);
+                        n = try b.select(.u64, top_z, try b.add(n, try b.constU64(16)), n);
+                        v = try b.select(.u64, top_z, try self.maskToWidth(try b.shl(v, try b.constU64(16)), x.ty), v);
+                    }
+                    if (bits >= 16) {
+                        const sh: u64 = @as(u64, bits) - 8;
+                        const top_z = try b.cmp(.cmp_eq, try b.lsr(v, try b.constU64(sh)), zero);
+                        n = try b.select(.u64, top_z, try b.add(n, try b.constU64(8)), n);
+                        v = try b.select(.u64, top_z, try self.maskToWidth(try b.shl(v, try b.constU64(8)), x.ty), v);
+                    }
+                    inline for (.{ 4, 2, 1 }) |step| {
+                        const sh: u64 = @as(u64, bits) - step;
+                        const top_z = try b.cmp(.cmp_eq, try b.lsr(v, try b.constU64(sh)), zero);
+                        n = try b.select(.u64, top_z, try b.add(n, try b.constU64(step)), n);
+                        v = try b.select(.u64, top_z, try self.maskToWidth(try b.shl(v, try b.constU64(step)), x.ty), v);
+                    }
+                    const res = try b.select(.u64, is_zero, try b.constU64(bits), n);
+                    return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = res };
+                }
+                // `trailing_zeros`: binary search CTZ over `bits` width.
+                var v = sv;
+                var n = try b.constU64(0);
+                const is_zero = try b.cmp(.cmp_eq, v, zero);
+                if (bits >= 64) {
+                    const low_z = try b.cmp(.cmp_eq, try b.bitAnd(v, try b.constU64(0xFFFF_FFFF)), zero);
+                    n = try b.select(.u64, low_z, try b.add(n, try b.constU64(32)), n);
+                    v = try b.select(.u64, low_z, try b.lsr(v, try b.constU64(32)), v);
+                }
+                if (bits >= 32) {
+                    const low_z = try b.cmp(.cmp_eq, try b.bitAnd(v, try b.constU64(0xFFFF)), zero);
+                    n = try b.select(.u64, low_z, try b.add(n, try b.constU64(16)), n);
+                    v = try b.select(.u64, low_z, try b.lsr(v, try b.constU64(16)), v);
+                }
+                if (bits >= 16) {
+                    const low_z = try b.cmp(.cmp_eq, try b.bitAnd(v, try b.constU64(0xFF)), zero);
+                    n = try b.select(.u64, low_z, try b.add(n, try b.constU64(8)), n);
+                    v = try b.select(.u64, low_z, try b.lsr(v, try b.constU64(8)), v);
+                }
+                inline for (.{ .{ 4, 0xF }, .{ 2, 0x3 }, .{ 1, 0x1 } }) |pair| {
+                    const low_z = try b.cmp(.cmp_eq, try b.bitAnd(v, try b.constU64(pair[1])), zero);
+                    n = try b.select(.u64, low_z, try b.add(n, try b.constU64(pair[0])), n);
+                    v = try b.select(.u64, low_z, try b.lsr(v, try b.constU64(pair[0])), v);
+                }
+                const res = try b.select(.u64, is_zero, try b.constU64(bits), n);
+                return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = res };
+            }
+            return null;
+        }
+
+        if (args.len != 1) return null;
+        const arg = args[0];
+
+        if (x.kind != .int128) {
+            if (eq(u8, name, "min") or eq(u8, name, "max")) {
+                const av = try self.toScalar(x);
+                const bv = try self.toScalar(try self.lowerExprWithHint(arg, x.ty));
+                const cmp_op: Op = if (signed) .cmp_lt else .cmp_ult;
+                const a_lt_b = try b.cmp(cmp_op, av, bv);
+                const res = if (eq(u8, name, "min")) try b.select(.u64, a_lt_b, av, bv) else try b.select(.u64, a_lt_b, bv, av);
+                return .{ .kind = .scalar, .ty = x.ty, .val = res };
+            }
+            if (eq(u8, name, "div_ceil")) {
+                const zero = try b.constU64(0);
+                const one = try b.constU64(1);
+                if (signed) {
+                    const av = try self.signExtendFromType(try self.toScalar(x), x.ty);
+                    const bv = try self.signExtendFromType(try self.toScalar(try self.lowerExprWithHint(arg, x.ty)), x.ty);
+                    try self.emitBoundsCheck(try b.cmp(.cmp_ne, bv, zero));
+                    const q = try b.sdiv(av, bv);
+                    const r = try b.sub(av, try b.mul(q, bv));
+                    const has_rem = try b.cmp(.cmp_ne, r, zero);
+                    const same_sign = try b.cmp(.cmp_le, zero, try b.bitXor(av, bv));
+                    const bump = try b.bitAnd(has_rem, same_sign);
+                    const res = try b.add(q, try b.select(.u64, bump, one, zero));
+                    return .{ .kind = .scalar, .ty = x.ty, .val = try self.signExtendFromType(res, x.ty) };
+                }
+                const av = try self.maskToWidth(try self.toScalar(x), x.ty);
+                const bv = try self.maskToWidth(try self.toScalar(try self.lowerExprWithHint(arg, x.ty)), x.ty);
+                try self.emitBoundsCheck(try b.cmp(.cmp_ne, bv, zero));
+                const q = try b.udiv(av, bv);
+                const r = try b.urem(av, bv);
+                const has_rem = try b.cmp(.cmp_ne, r, zero);
+                return .{ .kind = .scalar, .ty = x.ty, .val = try b.add(q, try b.select(.u64, has_rem, one, zero)) };
+            }
+            if (eq(u8, name, "rotate_left") or eq(u8, name, "rotate_right")) {
+                const sv = try self.maskToWidth(try self.toScalar(x), x.ty);
+                const n_raw = try self.toScalar(try self.lowerExprWithHint(arg, typeck.TY_U32));
+                const w_mask = try b.constU64(@as(u64, bits) - 1);
+                const sh = try b.bitAnd(n_raw, w_mask);
+                const inv = try b.bitAnd(try b.sub(try b.constU64(bits), sh), w_mask);
+                const rotated = if (eq(u8, name, "rotate_left"))
+                    try b.bitOr(try b.shl(sv, sh), try b.lsr(sv, inv))
+                else
+                    try b.bitOr(try b.lsr(sv, sh), try b.shl(sv, inv));
+                const masked = try self.maskToWidth(rotated, x.ty);
+                return .{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(masked, x.ty) else masked };
+            }
+            if (eq(u8, name, "checked_shl") or eq(u8, name, "checked_shr")) {
+                const sv = try self.toScalar(x);
+                const n_v = try self.toScalar(try self.lowerExprWithHint(arg, typeck.TY_U32));
+                const ok = try b.cmp(.cmp_ult, n_v, try b.constU64(bits));
+                const raw_val = if (eq(u8, name, "checked_shl"))
+                    try self.maskToWidth(try b.shl(sv, n_v), x.ty)
+                else if (signed)
+                    try b.asr(sv, n_v)
+                else
+                    try b.lsr(try self.maskToWidth(sv, x.ty), n_v);
+                const val = if (signed and eq(u8, name, "checked_shl")) try self.signExtendFromType(raw_val, x.ty) else raw_val;
+                const opt_ty = try self.tctx.internOption(self.gpa, x.ty);
+                const slot = try self.emitEntryAlloca(16, 8);
+                try b.store64(slot, ok, 0);
+                try b.store64(slot, val, 8);
+                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+            }
+            if (eq(u8, name, "checked_add_signed")) {
+                const rhs_ty: TypeId = switch (x.ty) {
+                    typeck.TY_U8 => typeck.TY_I8,
+                    typeck.TY_U16 => typeck.TY_I16,
+                    typeck.TY_U32 => typeck.TY_I32,
+                    typeck.TY_USIZE => typeck.TY_ISIZE,
+                    else => typeck.TY_I64,
+                };
+                const bv = try self.signExtendFromType(try self.toScalar(try self.lowerExprWithHint(arg, rhs_ty)), rhs_ty);
+                const sum = try self.wideBinary(.plus, try self.widen(x, typeck.TY_I128), try self.widen(.{ .kind = .scalar, .ty = rhs_ty, .val = bv }, typeck.TY_I128));
+                const min_b = try self.const128(typeck.TY_I128, 0);
+                const max_b = try self.const128(typeck.TY_I128, (@as(u128, 1) << @as(u7, @intCast(bits))) - 1);
+                const ge_min = try b.cmp(.cmp_eq, (try self.wideBinary(.lt, sum, min_b)).val, try b.constU64(0));
+                const le_max = try b.cmp(.cmp_eq, (try self.wideBinary(.gt, sum, max_b)).val, try b.constU64(0));
+                const ok = try b.bitAnd(ge_min, le_max);
+                const opt_ty = try self.tctx.internOption(self.gpa, x.ty);
+                const slot = try self.emitEntryAlloca(16, 8);
+                try b.store64(slot, ok, 0);
+                try b.store64(slot, try self.maskToWidth(sum.val, x.ty), 8);
+                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+            }
+            if (eq(u8, name, "wrapping_add") or eq(u8, name, "wrapping_sub") or eq(u8, name, "wrapping_mul")) {
+                const av = try self.toScalar(x);
+                const bv = try self.toScalar(try self.lowerExprWithHint(arg, x.ty));
+                const raw = if (eq(u8, name, "wrapping_add"))
+                    try b.add(av, bv)
+                else if (eq(u8, name, "wrapping_sub"))
+                    try b.sub(av, bv)
+                else
+                    try b.mul(av, bv);
+                const masked = try self.maskToWidth(raw, x.ty);
+                return .{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(masked, x.ty) else masked };
+            }
+            if (eq(u8, name, "checked_add") or eq(u8, name, "checked_sub") or eq(u8, name, "checked_mul")) {
+                const op_c: lexer.TokenTag = if (eq(u8, name, "checked_add")) .plus else if (eq(u8, name, "checked_sub")) .minus else .star;
+                const rhs_v = try self.lowerExprWithHint(arg, x.ty);
+                const bound = @as(u128, 1) << (@as(u7, @intCast(bits)) - @as(u7, @intFromBool(signed)));
+                const min_b = try self.const128(typeck.TY_I128, if (signed) 0 -% bound else 0);
+                const max_b = try self.const128(typeck.TY_I128, bound - 1);
+                const res128 = try self.wideBinary(op_c, try self.widen(x, typeck.TY_I128), try self.widen(rhs_v, typeck.TY_I128));
+                const below = (try self.wideBinary(.lt, res128, min_b)).val;
+                const above = (try self.wideBinary(.gt, res128, max_b)).val;
+                const ok = try b.cmp(.cmp_eq, try b.bitOr(below, above), try b.constU64(0));
+                const val = if (signed) try self.signExtendFromType(res128.val, x.ty) else try self.maskToWidth(res128.val, x.ty);
+                const opt_ty = try self.tctx.internOption(self.gpa, x.ty);
+                const slot = try self.emitEntryAlloca(16, 8);
+                try b.store64(slot, ok, 0);
+                try b.store64(slot, val, 8);
+                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+            }
+        }
+
         const sat = eq(u8, name, "saturating_add") or eq(u8, name, "saturating_sub");
         if (x.kind != .int128 and !sat) return null;
         if (eq(u8, name, "pow")) return try self.pow128(x, try self.toScalar(try self.lowerExpr(arg)));
         const op: lexer.TokenTag = if (eq(u8, name, "checked_add") or eq(u8, name, "wrapping_add") or eq(u8, name, "saturating_add")) .plus else if (eq(u8, name, "checked_sub") or eq(u8, name, "wrapping_sub") or eq(u8, name, "saturating_sub")) .minus else if (eq(u8, name, "checked_mul") or eq(u8, name, "wrapping_mul")) .star else return null;
         const rhs = try self.lowerExprWithHint(arg, x.ty);
-        const signed = self.tctx.isSigned(x.ty);
         if (x.kind != .int128) {
-            const bits: u7 = @intCast(self.tctx.layoutOf(x.ty).size * 8);
-            const bound = @as(u128, 1) << (bits - @as(u7, @intFromBool(signed)));
+            const bound = @as(u128, 1) << (@as(u7, @intCast(bits)) - @as(u7, @intFromBool(signed)));
             const min = try self.const128(typeck.TY_I128, if (signed) 0 -% bound else 0);
             const max = try self.const128(typeck.TY_I128, bound - 1);
             const sum = try self.wideBinary(op, try self.widen(x, min.ty), try self.widen(rhs, min.ty));
@@ -2167,7 +2824,7 @@ const FnLowerer = struct {
             .amp => .{ .kind = .scalar, .ty = res_ty, .val = try self.b.bitAnd(a_val, b_val) },
             .pipe => .{ .kind = .scalar, .ty = res_ty, .val = try self.b.bitOr(a_val, b_val) },
             .caret => .{ .kind = .scalar, .ty = res_ty, .val = try self.b.bitXor(a_val, b_val) },
-            .shl => .{ .kind = .scalar, .ty = res_ty, .val = try self.b.shl(a_val, b_val) },
+            .shl => .{ .kind = .scalar, .ty = res_ty, .val = try self.maskToWidth(try self.b.shl(a_val, b_val), res_ty) },
             .shr => .{ .kind = .scalar, .ty = res_ty, .val = if (signed) try self.b.asr(a_val, b_val) else try self.b.lsr(a_val, b_val) },
             .eq_eq => .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, a_val, b_val) },
             .bang_eq => .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_ne, a_val, b_val) },
@@ -2179,9 +2836,34 @@ const FnLowerer = struct {
         };
     }
 
-    /// Structural derived `PartialEq` comparison over scalars, slices, Vec, structs, Option, and payload enums.
-    fn emitValueEq(self: *FnLowerer, lv: Val, rv: Val) anyerror!ValueId {
-        if (lv.kind == .int128 or rv.kind == .int128) return (try self.wideBinary(.eq_eq, lv, rv)).val;
+    /// Structural derived `PartialEq` comparison over scalars, slices, Vec, structs, Option, Result, and payload enums.
+    fn emitValueEq(self: *FnLowerer, lv_in: Val, rv_in: Val) anyerror!ValueId {
+        if (lv_in.kind == .int128 or rv_in.kind == .int128) return (try self.wideBinary(.eq_eq, lv_in, rv_in)).val;
+        var lv = lv_in;
+        var rv = rv_in;
+        // Dereference thin references `&T == &T` (e.g. `Option<&u8>` comparing `Some(&0xc3)`!)
+        while (lv.kind == .scalar and lv.ty < self.tctx.types.len and
+            (self.tctx.types.items(.tag)[lv.ty] == .ref_imm or self.tctx.types.items(.tag)[lv.ty] == .ref_mut or self.tctx.types.items(.tag)[lv.ty] == .box_ty) and
+            !self.tctx.isFatSlice(lv.ty) and !self.tctx.isFatDyn(lv.ty))
+        {
+            const inner = self.tctx.derefType(lv.ty);
+            if (self.tctx.isAggregate(inner)) {
+                lv = .{ .kind = .agg_ptr, .ty = inner, .val = lv.val };
+                break;
+            }
+            lv = try self.emitLoadTyped(lv.val, 0, inner);
+        }
+        while (rv.kind == .scalar and rv.ty < self.tctx.types.len and
+            (self.tctx.types.items(.tag)[rv.ty] == .ref_imm or self.tctx.types.items(.tag)[rv.ty] == .ref_mut or self.tctx.types.items(.tag)[rv.ty] == .box_ty) and
+            !self.tctx.isFatSlice(rv.ty) and !self.tctx.isFatDyn(rv.ty))
+        {
+            const inner = self.tctx.derefType(rv.ty);
+            if (self.tctx.isAggregate(inner)) {
+                rv = .{ .kind = .agg_ptr, .ty = inner, .val = rv.val };
+                break;
+            }
+            rv = try self.emitLoadTyped(rv.val, 0, inner);
+        }
         const ty = self.tctx.derefAll(lv.ty);
         if (ty >= self.tctx.types.len) return self.b.cmp(.cmp_eq, try self.toScalar(lv), try self.toScalar(rv));
         const tag = self.tctx.types.items(.tag)[ty];
@@ -2189,6 +2871,51 @@ const FnLowerer = struct {
             return self.sequenceEq(try self.coerceToByteSlice(lv), try self.coerceToByteSlice(rv));
         }
         switch (tag) {
+            .result_ty => {
+                const ok_ty = self.tctx.types.items(.a)[ty];
+                const err_ty = self.tctx.types.items(.b)[ty];
+                const lp = try self.toScalar(lv);
+                const rp = try self.toScalar(rv);
+                const lt = try self.b.load64(lp, 0);
+                const rt = try self.b.load64(rp, 0);
+                const same_tag = try self.b.cmp(.cmp_eq, lt, rt);
+                const z = try self.b.constU64(0);
+                const is_ok = try self.b.cmp(.cmp_eq, lt, z);
+
+                const check_blk = try self.b.createBlock();
+                const ok_blk = try self.b.createBlock();
+                const err_blk = try self.b.createBlock();
+                const done_blk = try self.b.createBlock();
+                const res_var = self.allocVarId();
+                try self.b.writeVar(res_var, self.b.current_block, same_tag);
+                try self.b.branch(same_tag, check_blk, done_blk);
+
+                self.b.switchToBlock(check_blk);
+                try self.b.sealBlock(check_blk);
+                try self.b.branch(is_ok, ok_blk, err_blk);
+
+                self.b.switchToBlock(ok_blk);
+                try self.b.sealBlock(ok_blk);
+                const ok_eq = if (ok_ty == typeck.TY_VOID)
+                    try self.b.constU64(1)
+                else
+                    try self.emitValueEq(try self.emitLoadTyped(lp, 8, ok_ty), try self.emitLoadTyped(rp, 8, ok_ty));
+                try self.b.writeVar(res_var, self.b.current_block, ok_eq);
+                try self.b.jump(done_blk);
+
+                self.b.switchToBlock(err_blk);
+                try self.b.sealBlock(err_blk);
+                const err_eq = if (err_ty == typeck.TY_VOID)
+                    try self.b.constU64(1)
+                else
+                    try self.emitValueEq(try self.emitLoadTyped(lp, 8, err_ty), try self.emitLoadTyped(rp, 8, err_ty));
+                try self.b.writeVar(res_var, self.b.current_block, err_eq);
+                try self.b.jump(done_blk);
+
+                self.b.switchToBlock(done_blk);
+                try self.b.sealBlock(done_blk);
+                return self.b.readVar(res_var, done_blk);
+            },
             .tuple, .range_ty => {
                 const len = if (tag == .tuple) self.tctx.types.items(.b)[ty] else 2;
                 var equal = try self.b.constU64(1);
@@ -2756,12 +3483,73 @@ const FnLowerer = struct {
 
     fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32) anyerror!Val {
         const tok_tags = self.lexed().tokens.items(.tag);
-        var last_id = path_tok;
+        var seg_toks: [8]u32 = undefined;
+        var seg_len: usize = 0;
         var t = path_tok;
         while (t < tok_tags.len and tok_tags[t] != .l_brace and tok_tags[t] != .eof) : (t += 1) {
-            if (tok_tags[t].isIdentLike() or tok_tags[t] == .kw_Self) last_id = t;
+            if (tok_tags[t].isIdentLike() or tok_tags[t] == .kw_Self) {
+                if (seg_len < 8) {
+                    seg_toks[seg_len] = t;
+                    seg_len += 1;
+                }
+            }
         }
-        const name_str = self.tokSlice(last_id);
+        if (seg_len == 0) return error.UnsupportedConstruct;
+        const name_str = self.tokSlice(seg_toks[seg_len - 1]);
+        const a = self.ast();
+        const field_nodes = a.extra_data.items[span_s..span_e];
+
+        // Check struct-like enum variant construction: `EnumName::Variant { field: val, ... }`!
+        if (seg_len >= 2) {
+            const owner_str = self.tokSlice(seg_toks[seg_len - 2]);
+            const enum_ty_opt: ?TypeId = if (std.mem.eql(u8, owner_str, "Self") and self.self_ty < self.tctx.types.len and self.tctx.types.items(.tag)[self.self_ty] == .enum_ty)
+                self.self_ty
+            else blk: {
+                const osym = try self.ws.interner.intern(self.gpa, owner_str);
+                const item_id = self.res.lookupType(osym) orelse break :blk null;
+                const ety = self.tctx.item_to_type.get(item_id) orelse break :blk null;
+                break :blk if (ety < self.tctx.types.len and self.tctx.types.items(.tag)[ety] == .enum_ty) ety else null;
+            };
+            if (enum_ty_opt) |ety| {
+                const vsym = try self.ws.interner.intern(self.gpa, name_str);
+                if (self.tctx.lookupEnumVariant(ety, vsym)) |vloc| {
+                    const layout = self.tctx.layoutOf(ety);
+                    const slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
+                    try self.b.store64(slot, try self.b.constU64(vloc.discr), 0);
+                    // Zero payload bytes before writing fields so padding is clean.
+                    if (layout.size > 8) {
+                        const z = try self.b.constU64(0);
+                        var zoff: u32 = 8;
+                        while (zoff + 8 <= layout.size) : (zoff += 8) try self.b.store64(slot, z, zoff);
+                    }
+                    for (field_nodes) |fnode| {
+                        if (a.nodes.items(.tag)[fnode] != .expr_struct_field) continue;
+                        const ftok = a.nodes.items(.main_tok)[fnode];
+                        const val_expr = a.nodes.items(.rhs)[fnode];
+                        const fsym = try self.ws.interner.intern(self.gpa, self.tokSlice(ftok));
+                        var off: u32 = 8;
+                        for (vloc.payload_tys, 0..) |pt, pidx| {
+                            const pl = self.tctx.layoutOf(pt);
+                            const al = @max(pl.@"align", 1);
+                            off = (off +| (al - 1)) & ~(al - 1);
+                            if (pidx < vloc.field_names.len and vloc.field_names[pidx] == fsym) {
+                                const fval: Val = if (val_expr != parser.null_node)
+                                    try self.lowerExprWithHint(val_expr, pt)
+                                else blk: {
+                                    const loc = self.lookupLocal(fsym) orelse return error.UnknownVariable;
+                                    break :blk try self.readLocal(loc);
+                                };
+                                try self.emitStoreTyped(slot, off, pt, fval);
+                                break;
+                            }
+                            off +|= pl.size;
+                        }
+                    }
+                    return .{ .kind = .agg_ptr, .ty = ety, .val = slot };
+                }
+            }
+        }
+
         const struct_ty: TypeId = if (std.mem.eql(u8, name_str, "Self"))
             self.self_ty
         else blk: {
@@ -2771,10 +3559,7 @@ const FnLowerer = struct {
         };
 
         const layout = self.tctx.layoutOf(struct_ty);
-        const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
-
-        const a = self.ast();
-        const field_nodes = a.extra_data.items[span_s..span_e];
+        const slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
 
         for (field_nodes) |fnode| {
             if (a.nodes.items(.tag)[fnode] != .expr_struct_field) {
@@ -2813,6 +3598,40 @@ const FnLowerer = struct {
             elem_ty = elem;
             has_hint = true;
         }
+        if (!has_hint and elems.len > 1) {
+            const a = self.ast();
+            const ntags = a.nodes.items(.tag);
+            const nlhss = a.nodes.items(.lhs);
+            const nrhss = a.nodes.items(.rhs);
+            const nmains = a.nodes.items(.main_tok);
+            for (elems) |en| {
+                if (ntags[en] == .expr_path and nrhss[en] == nlhss[en] + 1) {
+                    if (self.ws.interner.lookup(self.tokSlice(nlhss[en]))) |sym| {
+                        if (self.lookupLocal(sym)) |loc| {
+                            if (loc.ty != typeck.TY_ERROR and loc.ty != typeck.TY_U64) {
+                                elem_ty = loc.ty;
+                                has_hint = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if (ntags[en] == .expr_literal) {
+                    const lt = self.lexed().tokens.items(.tag)[nmains[en]];
+                    if (lt == .byte_lit) {
+                        elem_ty = typeck.TY_U8;
+                        has_hint = true;
+                        break;
+                    } else if (lt == .int_lit) {
+                        const it = inferIntLitType(self.tokSlice(nmains[en]), typeck.TY_ERROR);
+                        if (it != typeck.TY_U64) {
+                            elem_ty = it;
+                            has_hint = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         var lowered_vals: std.ArrayListUnmanaged(Val) = .empty;
         defer lowered_vals.deinit(self.gpa);
         try lowered_vals.ensureTotalCapacity(self.gpa, elems.len);
@@ -2836,21 +3655,46 @@ const FnLowerer = struct {
     }
 
     fn lowerArrayRepeat(self: *FnLowerer, val_node: NodeIndex, count_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
-        var elem_ty: TypeId = typeck.TY_U64;
+        var elem_ty: TypeId = typeck.TY_ERROR;
         if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .array) {
             elem_ty = self.tctx.types.items(.a)[hint_ty];
+        } else if (self.tctx.sliceElemType(hint_ty)) |se| {
+            elem_ty = se;
         }
-        const cnt_txt = self.tokSlice(self.ast().nodes.items(.main_tok)[count_node]);
-        const count: u32 = @intCast(typeck.parseRustInt(cnt_txt) orelse 0);
+        const raw_count = typeck.evalConstU64(self.ws, self.res, self.file_id, count_node, &self.subst, 0) orelse
+            (typeck.parseRustInt(self.tokSlice(self.ast().nodes.items(.main_tok)[count_node])) orelse 0);
+        const count = std.math.cast(u32, raw_count) orelse return error.UnsupportedConstruct;
         const elem_val = try self.lowerExprWithHint(val_node, elem_ty);
-        if (hint_ty == typeck.TY_ERROR and elem_val.ty != typeck.TY_ERROR) {
-            elem_ty = elem_val.ty;
+        if (elem_ty == typeck.TY_ERROR) {
+            elem_ty = if (elem_val.ty != typeck.TY_ERROR) elem_val.ty else typeck.TY_U64;
         }
         const elem_l = self.tctx.layoutOf(elem_ty);
-        const stride = @max(@as(u32, 1), elem_l.size);
-        const slot = try self.emitEntryAlloca(@max(stride * count, 8), @max(elem_l.@"align", 8));
-        for (0..count) |i| {
-            try self.emitStoreTyped(slot, @intCast(i * stride), elem_ty, elem_val);
+        const stride = @max(@as(u32, 1), (elem_l.size +| (@max(elem_l.@"align", 1) - 1)) & ~(@max(elem_l.@"align", 1) - 1));
+        const total_bytes = std.math.mul(u32, stride, count) catch return error.UnsupportedConstruct;
+        const slot = try self.emitEntryAlloca(@max(total_bytes, 8), @max(elem_l.@"align", 8));
+        if (count <= 16) {
+            for (0..count) |i| {
+                try self.emitStoreTyped(slot, @intCast(i * stride), elem_ty, elem_val);
+            }
+        } else {
+            const hdr = try self.b.createBlock();
+            const body = try self.b.createBlock();
+            const done = try self.b.createBlock();
+            const iv = self.allocVarId();
+            try self.b.writeVar(iv, self.b.current_block, try self.b.constU64(0));
+            try self.b.jump(hdr);
+            self.b.switchToBlock(hdr);
+            const cur = try self.b.readVar(iv, hdr);
+            try self.b.branch(try self.b.cmp(.cmp_ult, cur, try self.b.constU64(count)), body, done);
+            self.b.switchToBlock(body);
+            try self.b.sealBlock(body);
+            const dst_p = try self.b.gep(slot, cur, stride);
+            try self.emitStoreTyped(dst_p, 0, elem_ty, elem_val);
+            try self.b.writeVar(iv, self.b.current_block, try self.b.add(cur, try self.b.constU64(1)));
+            try self.b.jump(hdr);
+            try self.b.sealBlock(hdr);
+            self.b.switchToBlock(done);
+            try self.b.sealBlock(done);
         }
         const arr_ty = try self.tctx.internArray(self.gpa, elem_ty, count);
         return .{ .kind = .agg_ptr, .ty = arr_ty, .val = slot };
@@ -2991,6 +3835,18 @@ const FnLowerer = struct {
                 if (args.len == 1) try self.reserveVec(vec, elem, try self.toScalar(try self.lowerExpr(args[0])));
                 return vec;
             }
+            if (std.mem.eql(u8, owner, "Box") and std.mem.eql(u8, last_str, "new") and args.len == 1) {
+                const inner_hint: TypeId = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .box_ty)
+                    self.tctx.types.items(.a)[hint_ty]
+                else
+                    typeck.TY_ERROR;
+                const iv = try self.lowerExprWithHint(args[0], inner_hint);
+                const inner_ty = if (inner_hint != typeck.TY_ERROR) inner_hint else iv.ty;
+                const layout = self.tctx.layoutOf(inner_ty);
+                const heap_ptr = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(@max(layout.size, 8))});
+                try self.emitStoreTyped(heap_ptr, 0, inner_ty, iv);
+                return .{ .kind = .scalar, .ty = try self.tctx.internBox(self.gpa, inner_ty), .val = heap_ptr };
+            }
             if (std.mem.eql(u8, owner, "String")) {
                 const string = try self.tctx.internString(self.gpa);
                 if (std.mem.eql(u8, last_str, "new")) return self.newBuffer(string);
@@ -3006,6 +3862,33 @@ const FnLowerer = struct {
                     try self.b.store64(slot, try self.b.load64(vec.val, 16), 24);
                     return .{ .kind = .agg_ptr, .ty = try self.tctx.internResult(self.gpa, string, typeck.TY_U64), .val = slot };
                 }
+            }
+        }
+
+        // 2b. `core::mem::size_of::<T>()` / `core::mem::align_of::<T>()` compile-time layout folding!
+        if (args.len == 0 and (std.mem.eql(u8, last_str, "size_of") or std.mem.eql(u8, last_str, "align_of"))) {
+            const c_end = a.nodes.items(.rhs)[callee_node];
+            const last_tok = segs.toks[segs.len - 1];
+            const tok_tags = self.lexed().tokens.items(.tag);
+            var lt_pos: ?u32 = null;
+            var k = last_tok + 1;
+            while (k < c_end and k < tok_tags.len) : (k += 1) {
+                if (tok_tags[k] == .lt) {
+                    lt_pos = k;
+                    break;
+                }
+            }
+            if (lt_pos) |lt| {
+                var nodes = self.ast().nodes;
+                const saved = nodes.get(callee_node);
+                defer nodes.set(callee_node, saved);
+                nodes.items(.tag)[callee_node] = .ty_path;
+                nodes.items(.lhs)[callee_node] = lt + 1;
+                nodes.items(.rhs)[callee_node] = if (c_end > lt + 1) c_end - 1 else c_end;
+                const target_ty = try withSyntax(self.ws, self.file_id, self.macro_ast, resolveLowerType, .{ self.gpa, self.ws, self.res, self.tctx, self.file_id, callee_node, &self.subst });
+                const layout = self.tctx.layoutOf(target_ty);
+                const val = if (std.mem.eql(u8, last_str, "size_of")) layout.size else layout.@"align";
+                return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(val) };
             }
         }
 
@@ -3051,8 +3934,10 @@ const FnLowerer = struct {
                     return self.ioObject(&self.out.output_stream_ty, "__Output", &.{"fd"}, &.{try self.b.constU64(if (stderr) 2 else 1)});
             }
             if (args.len == 0 and std.mem.eql(u8, ns, "env") and std.mem.eql(u8, last_str, "args")) {
-                // The JIT entry ABI supplies no argv.
-                return self.ioObject(&self.out.args_iter_ty, "__Args", &.{"remaining"}, &.{try self.b.constU64(0)});
+                const g = try self.b.globalAddr(0);
+                const argc = try self.b.load64(g, 0);
+                const argv = try self.b.load64(g, 8);
+                return self.ioObject(&self.out.args_iter_ty, "__Args", &.{ "argc", "argv", "idx" }, &.{ argc, argv, try self.b.constU64(0) });
             }
         }
 
@@ -3097,13 +3982,50 @@ const FnLowerer = struct {
             return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = rv };
         }
 
-        // 7. Built-in `usize::from(x)` / `u64::from(x)` / `u32::from(x)`
-        if (segs.len >= 2 and std.mem.eql(u8, last_str, "from") and args.len == 1) {
+        // 7. Built-in `usize::from(x)` / `u64::from(x)` / `i64::from(x)` & `from_le_bytes` / `from_be_bytes`!
+        if (segs.len >= 2 and args.len == 1) {
             const ty_name = self.tokSlice(segs.toks[segs.len - 2]);
             if (primitiveFromName(ty_name)) |pty| {
-                const v = try self.lowerExpr(args[0]);
-                if (self.tctx.isInt128(pty)) return self.widen(v, pty);
-                return .{ .kind = .scalar, .ty = pty, .val = try self.toScalar(v) };
+                if (std.mem.eql(u8, last_str, "from")) {
+                    const v = try self.lowerExpr(args[0]);
+                    if (self.tctx.isInt128(pty)) return self.widen(v, pty);
+                    var s = try self.toScalar(v);
+                    if (self.tctx.isSigned(v.ty) and self.tctx.isSigned(pty)) {
+                        s = try self.signExtendFromType(s, v.ty);
+                    }
+                    return .{ .kind = .scalar, .ty = pty, .val = s };
+                }
+                const is_le = std.mem.eql(u8, last_str, "from_le_bytes");
+                const is_be = std.mem.eql(u8, last_str, "from_be_bytes");
+                if (is_le or is_be) {
+                    const n_bytes = self.tctx.layoutOf(pty).size;
+                    const arr_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, n_bytes);
+                    const arr_v = try self.lowerExprWithHint(args[0], arr_ty);
+                    const ptr = try self.toScalar(arr_v);
+                    if (self.tctx.isInt128(pty)) {
+                        var lo = try self.b.constU64(0);
+                        var hi = try self.b.constU64(0);
+                        var bi: u32 = 0;
+                        while (bi < 16) : (bi += 1) {
+                            const byte_v = try self.b.load8(ptr, bi);
+                            const logical = if (is_le) bi else 15 - bi;
+                            const shift_amt: u64 = @as(u64, logical & 7) * 8;
+                            const shifted = if (shift_amt == 0) byte_v else try self.b.shl(byte_v, try self.b.constU64(shift_amt));
+                            if (logical < 8) lo = try self.b.bitOr(lo, shifted) else hi = try self.b.bitOr(hi, shifted);
+                        }
+                        return pair128(pty, lo, hi);
+                    }
+                    var acc = try self.b.constU64(0);
+                    var bi: u32 = 0;
+                    while (bi < n_bytes) : (bi += 1) {
+                        const byte_v = try self.b.load8(ptr, bi);
+                        const shift_amt: u64 = if (is_le) @as(u64, bi) * 8 else @as(u64, n_bytes - 1 - bi) * 8;
+                        const shifted = if (shift_amt == 0) byte_v else try self.b.shl(byte_v, try self.b.constU64(shift_amt));
+                        acc = try self.b.bitOr(acc, shifted);
+                    }
+                    if (self.tctx.isSigned(pty)) acc = try self.signExtendFromType(acc, pty);
+                    return .{ .kind = .scalar, .ty = pty, .val = acc };
+                }
             }
         }
 
@@ -3164,14 +4086,24 @@ const FnLowerer = struct {
                         self.tctx.item_to_type.get(ti) orelse typeck.TY_ERROR
                     else
                         typeck.TY_ERROR;
-                    return self.emitGenericItemCall(meth_item, owner_ty, null, args);
+                    return self.emitGenericItemCall(meth_item, owner_ty, null, args, null, hint_ty);
+                }
+                // Synthesized `#[derive(Default)]` `Type::default()` / `Self::default()`!
+                if (args.len == 0 and std.mem.eql(u8, last_str, "default")) {
+                    const owner_ty: TypeId = if (std.mem.eql(u8, owner_str, "Self"))
+                        self.self_ty
+                    else if (self.res.lookupType(owner_sym)) |ti|
+                        self.tctx.item_to_type.get(ti) orelse typeck.TY_ERROR
+                    else
+                        typeck.TY_ERROR;
+                    if (owner_ty != typeck.TY_ERROR) return self.emitDefaultValue(owner_ty);
                 }
             }
         }
 
         // 11. Free function call (scoped via `use` imports first, then module/crate path, then global `fn_map`)!
         if (try self.resolveFreeFnItem(segs)) |fn_item| {
-            return self.emitGenericItemCall(fn_item, typeck.TY_ERROR, null, args);
+            return self.emitGenericItemCall(fn_item, typeck.TY_ERROR, null, args, null, hint_ty);
         }
 
         return error.UnknownFunction;
@@ -3223,8 +4155,14 @@ const FnLowerer = struct {
             }
         }
 
-        // Lookup in current file scope (covers `use crate::interpolate::interpolate;` & local fns).
+        // Lookup in current module scope FIRST (crucial when sibling mods like `mod arm` and `mod x86`
+        // define same-named helpers `gate`, `reject`, etc.), then file scope, then global `fn_map`.
         const leaf_sym = try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[segs.len - 1]));
+        if (self.scope != 0) {
+            if (self.res.lookupInScope(self.scope, leaf_sym)) |item| {
+                if (self.res.items.items(.kind)[item] == .fn_def) return item;
+            }
+        }
         if (self.file_id < self.res.file_scopes.items.len) {
             const fscope = self.res.file_scopes.items[self.file_id];
             if (self.res.lookupInScope(fscope, leaf_sym)) |item| {
@@ -3244,7 +4182,7 @@ const FnLowerer = struct {
             arg_tys[i] = eval_args[i].ty;
         }
         const ret_ty = try self.inferClosureRetType(closure_id, arg_tys[0..n_args], hint_ty);
-        const callee_id = try ensureClosureFn(self.gpa, self.ws, self.tctx, self.out, closure_id, arg_tys[0..n_args], ret_ty);
+        const callee_id = try ensureClosureFn(self.gpa, self.ws, self.res, self.tctx, self.out, closure_id, arg_tys[0..n_args], ret_ty);
         return self.emitPreEvaluatedCall(callee_id, env_val, eval_args[0..n_args]);
     }
 
@@ -3319,6 +4257,10 @@ const FnLowerer = struct {
                             const in_t = if (args.len >= 1) try self.inferAstExprType(fi, args[0], crec, arg_tys) else typeck.TY_USIZE;
                             return self.tctx.internOption(self.gpa, in_t);
                         }
+                        if (pe >= ps + 3) {
+                            const owner_nm = resolve.tokText(s, l, pe - 3);
+                            if (primitiveFromName(owner_nm)) |pty| return pty;
+                        }
                         // Calling a captured closure (e.g. `matched(m)` inside `|m| Ok(matched(m))` or `append(m, dst)` inside `replace`)!
                         const nm_sym = try self.ws.interner.intern(self.gpa, last_nm);
                         for (crec.captures.items) |cf| {
@@ -3337,10 +4279,44 @@ const FnLowerer = struct {
                 }
                 return typeck.TY_U64;
             },
+            .expr_struct_lit => {
+                const sn = resolve.tokText(s, l, main_tok);
+                if (std.mem.eql(u8, sn, "Self")) return crec.self_ty;
+                const ssym = try self.ws.interner.intern(self.gpa, sn);
+                if (self.res.lookupType(ssym)) |ti| {
+                    if (self.tctx.item_to_type.get(ti)) |sty| return sty;
+                }
+                return typeck.TY_U64;
+            },
+            .expr_index => {
+                const base_ty = try self.inferAstExprType(fi, lhs, crec, arg_tys);
+                if (self.tctx.sliceElemType(base_ty)) |elem| return elem;
+                const dty = self.tctx.derefAll(base_ty);
+                if (dty < self.tctx.types.len) {
+                    const dt = self.tctx.types.items(.tag)[dty];
+                    if (dt == .array or dt == .vec_ty) return self.tctx.types.items(.a)[dty];
+                }
+                return typeck.TY_U64;
+            },
+            .expr_cast => {
+                return withSyntax(self.ws, fi, crec.macro_ast, resolveLowerType, .{ self.gpa, self.ws, self.res, self.tctx, fi, rhs, &crec.subst });
+            },
             .expr_if => {
                 const elems = a.extra_data.items[lhs..rhs];
                 if (elems.len >= 3 and elems[2] == parser.null_node) return typeck.TY_VOID;
-                return self.inferAstExprType(fi, elems[1], crec, arg_tys);
+                const t1 = try self.inferAstExprType(fi, elems[1], crec, arg_tys);
+                if (elems.len >= 3 and elems[2] != parser.null_node) {
+                    const t2 = try self.inferAstExprType(fi, elems[2], crec, arg_tys);
+                    if (t1 < self.tctx.types.len and t2 < self.tctx.types.len and
+                        self.tctx.types.items(.tag)[t1] == .result_ty and self.tctx.types.items(.tag)[t2] == .result_ty)
+                    {
+                        const ok_t = if (self.tctx.types.items(.a)[t1] != typeck.TY_VOID) self.tctx.types.items(.a)[t1] else self.tctx.types.items(.a)[t2];
+                        const err_t = if (self.tctx.types.items(.b)[t1] != typeck.TY_VOID) self.tctx.types.items(.b)[t1] else self.tctx.types.items(.b)[t2];
+                        return self.tctx.internResult(self.gpa, ok_t, err_t);
+                    }
+                    if (t1 == typeck.TY_VOID or t1 == typeck.TY_NEVER) return t2;
+                }
+                return t1;
             },
             .expr_match => {
                 const items = a.extra_data.items[lhs..rhs];
@@ -3353,6 +4329,10 @@ const FnLowerer = struct {
                 if (rhs > lhs) {
                     const nm = resolve.tokText(s, l, rhs - 1);
                     if (std.mem.eql(u8, nm, "None")) return self.tctx.internOption(self.gpa, typeck.TY_USIZE);
+                    const nsym = try self.ws.interner.intern(self.gpa, nm);
+                    for (crec.captures.items) |cf| {
+                        if (cf.name == nsym) return cf.ty;
+                    }
                 }
                 return typeck.TY_U64;
             },
@@ -3392,7 +4372,7 @@ const FnLowerer = struct {
         const slot = self.res.traitMethodIndex(trait_sym, method) orelse return error.UnknownFunction;
         const item = self.res.trait_methods.get(.{ .owner_type = trait_sym, .method_name = method }) orelse return error.UnknownFunction;
         // Implementations receive only the data pointer. Use a thin pointee for erased Self.
-        const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, typeck.TY_U8, @splat(typeck.TY_ERROR), false);
+        const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, typeck.TY_U8, @splat(typeck.TY_ERROR), @splat(0), false);
         if (spec.param_len != args.len + 1 or !spec.params[0].self_is_ref) return error.UnsupportedConstruct;
         const abi = computeFnAbiFromSpec(self.tctx, item, NONE, &spec);
         var eval_args: [8]Val = undefined;
@@ -3406,6 +4386,13 @@ const FnLowerer = struct {
         return self.emitAbiCall(spec, abi, addr, data, eval_args[0..args.len]);
     }
 
+    const IterMode = union(enum) {
+        elements,
+        chunks_exact: ValueId,
+        windows: ValueId,
+        split: struct { pred: NodeIndex, done: VarId },
+    };
+
     const IterSpec = struct {
         source: Val,
         next_fn: ?ItemId = null,
@@ -3414,6 +4401,8 @@ const FnLowerer = struct {
         reverse: bool = false,
         borrow: bool = false,
         last: ?usize = null,
+        mode: IterMode = .elements,
+        flat_map_fn: ?NodeIndex = null,
     };
 
     const Adapter = struct {
@@ -3465,16 +4454,34 @@ const FnLowerer = struct {
         const eql = std.mem.eql;
         const previous = self.iterators.get(recv.val);
         const start = eql(u8, name, "iter") or eql(u8, name, "into_iter");
+        const is_chunks = eql(u8, name, "chunks_exact") and args.len == 1;
+        const is_windows = eql(u8, name, "windows") and args.len == 1;
+        const is_split = eql(u8, name, "split") and args.len == 1;
+        const is_flat_map = eql(u8, name, "flat_map") and args.len == 1;
         const consumer: ?Consumer = if (eql(u8, name, "count")) .count else if (eql(u8, name, "sum")) .sum else if (eql(u8, name, "collect")) .collect else if (previous != null and eql(u8, name, "next")) .next else null;
         const enumerate = eql(u8, name, "enumerate");
         const reverse = eql(u8, name, "rev");
         const copy = eql(u8, name, "copied") or eql(u8, name, "cloned");
         const map = eql(u8, name, "map");
         const filter = eql(u8, name, "filter");
-        if (!start and consumer == null and !enumerate and !reverse and !copy and !map and !filter) return null;
-        var spec = previous orelse (try self.iteratorSource(recv, eql(u8, name, "iter"))) orelse return null;
+        if (!start and !is_chunks and !is_windows and !is_split and !is_flat_map and consumer == null and !enumerate and !reverse and !copy and !map and !filter) return null;
+        var spec = previous orelse (try self.iteratorSource(recv, eql(u8, name, "iter") or is_chunks or is_windows or is_split)) orelse return null;
         if (consumer) |c| return try self.consumeIterator(spec, c, hint);
-        if (reverse) {
+        if (is_chunks) {
+            const n_v = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+            try self.emitBoundsCheck(try self.b.cmp(.cmp_ne, n_v, try self.b.constU64(0)));
+            spec.mode = .{ .chunks_exact = n_v };
+        } else if (is_windows) {
+            const n_v = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+            try self.emitBoundsCheck(try self.b.cmp(.cmp_ne, n_v, try self.b.constU64(0)));
+            spec.mode = .{ .windows = n_v };
+        } else if (is_split) {
+            const done_v = self.allocVarId();
+            try self.b.writeVar(done_v, self.b.current_block, try self.b.constU64(0));
+            spec.mode = .{ .split = .{ .pred = args[0], .done = done_v } };
+        } else if (is_flat_map) {
+            spec.flat_map_fn = args[0];
+        } else if (reverse) {
             if (spec.next_fn != null) return error.UnsupportedConstruct;
             spec.reverse = !spec.reverse;
         } else if (!start) {
@@ -3507,7 +4514,7 @@ const FnLowerer = struct {
                     if (self.tctx.structNameSym(ty)) |owner| {
                         if (self.ws.interner.lookup("clone")) |sym| {
                             if (self.res.lookupMethodOrTraitDefault(owner, sym)) |method|
-                                return self.emitGenericItemCall(method, ty, item, &.{});
+                                return self.emitGenericItemCall(method, ty, item, &.{}, null, typeck.TY_ERROR);
                         }
                     }
                 }
@@ -3556,27 +4563,151 @@ const FnLowerer = struct {
         const sequence = spec.source;
         var item: Val = undefined;
         if (spec.next_fn) |next| {
-            const opt = try self.emitGenericItemCall(next, self.tctx.derefAll(sequence.ty), sequence, &.{});
+            const opt = try self.emitGenericItemCall(next, self.tctx.derefAll(sequence.ty), sequence, &.{}, null, typeck.TY_ERROR);
             if (self.tctx.types.items(.tag)[opt.ty] != .option_ty) return error.UnsupportedConstruct;
             try self.b.branch(try self.b.load64(opt.val, 0), body, done);
             self.b.switchToBlock(body);
             try self.b.sealBlock(body);
             item = try self.emitLoadTyped(opt.val, 8, self.tctx.types.items(.a)[opt.ty]);
         } else {
-            const i = try self.b.readVar(spec.index, header);
-            const end = try self.b.readVar(spec.end, header);
-            try self.b.branch(try self.b.cmp(.cmp_ult, i, end), body, done);
-            self.b.switchToBlock(body);
-            try self.b.sealBlock(body);
-            const one = try self.b.constU64(1);
-            const advanced = if (spec.reverse) try self.b.sub(end, one) else try self.b.add(i, one);
-            try self.b.writeVar(if (spec.reverse) spec.end else spec.index, body, advanced);
-            const pos = if (spec.reverse) advanced else i;
             const elem = self.tctx.sliceElemType(sequence.ty) orelse self.tctx.types.items(.a)[self.tctx.derefAll(sequence.ty)];
-            const ptr = try self.b.gep(sequence.val, pos, @max(1, self.tctx.layoutOf(elem).size));
-            item = if (spec.borrow) .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, elem, false), .val = ptr } else try self.emitLoadTyped(ptr, 0, elem);
+            const elem_stride = @max(@as(u32, 1), self.tctx.layoutOf(elem).size);
+            const slice_ty = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false);
+            switch (spec.mode) {
+                .elements => {
+                    const i = try self.b.readVar(spec.index, header);
+                    const end = try self.b.readVar(spec.end, header);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, i, end), body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    const one = try self.b.constU64(1);
+                    const advanced = if (spec.reverse) try self.b.sub(end, one) else try self.b.add(i, one);
+                    try self.b.writeVar(if (spec.reverse) spec.end else spec.index, body, advanced);
+                    const pos = if (spec.reverse) advanced else i;
+                    const ptr = try self.b.gep(sequence.val, pos, elem_stride);
+                    item = if (spec.borrow) .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, elem, false), .val = ptr } else try self.emitLoadTyped(ptr, 0, elem);
+                },
+                .chunks_exact => |chunk_n| {
+                    const i = try self.b.readVar(spec.index, header);
+                    const end = try self.b.readVar(spec.end, header);
+                    const rem = try self.b.sub(end, i);
+                    const has = try self.b.bitAnd(try self.b.cmp(.cmp_ule, i, end), try self.b.cmp(.cmp_ule, chunk_n, rem));
+                    try self.b.branch(has, body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    try self.b.writeVar(spec.index, body, try self.b.add(i, chunk_n));
+                    item = .{ .kind = .slice, .ty = slice_ty, .val = try self.b.gep(sequence.val, i, elem_stride), .len = chunk_n };
+                },
+                .windows => |win_n| {
+                    const i = try self.b.readVar(spec.index, header);
+                    const end = try self.b.readVar(spec.end, header);
+                    const rem = try self.b.sub(end, i);
+                    const has = try self.b.bitAnd(try self.b.cmp(.cmp_ule, i, end), try self.b.cmp(.cmp_ule, win_n, rem));
+                    try self.b.branch(has, body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    try self.b.writeVar(spec.index, body, try self.b.add(i, try self.b.constU64(1)));
+                    item = .{ .kind = .slice, .ty = slice_ty, .val = try self.b.gep(sequence.val, i, elem_stride), .len = win_n };
+                },
+                .split => |sp| {
+                    const is_done = try self.b.readVar(sp.done, header);
+                    try self.b.branch(try self.b.cmp(.cmp_eq, is_done, try self.b.constU64(0)), body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    const start_i = try self.b.readVar(spec.index, body);
+                    const end = try self.b.readVar(spec.end, body);
+                    const scan_hdr = try self.b.createBlock();
+                    const scan_body = try self.b.createBlock();
+                    const scan_step = try self.b.createBlock();
+                    const hit_sep = try self.b.createBlock();
+                    const hit_end = try self.b.createBlock();
+                    const emit_blk = try self.b.createBlock();
+                    const cur_v = self.allocVarId();
+                    const seg_end_v = self.allocVarId();
+                    try self.b.writeVar(cur_v, body, start_i);
+                    try self.b.jump(scan_hdr);
+                    self.b.switchToBlock(scan_hdr);
+                    const cur = try self.b.readVar(cur_v, scan_hdr);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, cur, end), scan_body, hit_end);
+                    self.b.switchToBlock(scan_body);
+                    try self.b.sealBlock(scan_body);
+                    const eptr = try self.b.gep(sequence.val, cur, elem_stride);
+                    const pred_v = try self.invokeInlineCallable(sp.pred, .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, elem, false), .val = eptr }, typeck.TY_BOOL);
+                    try self.b.branch(try self.toScalar(pred_v), hit_sep, scan_step);
+                    self.b.switchToBlock(scan_step);
+                    try self.b.sealBlock(scan_step);
+                    try self.b.writeVar(cur_v, scan_step, try self.b.add(cur, try self.b.constU64(1)));
+                    try self.b.jump(scan_hdr);
+                    try self.b.sealBlock(scan_hdr);
+                    self.b.switchToBlock(hit_sep);
+                    try self.b.sealBlock(hit_sep);
+                    try self.b.writeVar(seg_end_v, hit_sep, cur);
+                    try self.b.writeVar(spec.index, hit_sep, try self.b.add(cur, try self.b.constU64(1)));
+                    try self.b.jump(emit_blk);
+                    self.b.switchToBlock(hit_end);
+                    try self.b.sealBlock(hit_end);
+                    try self.b.writeVar(seg_end_v, hit_end, end);
+                    try self.b.writeVar(sp.done, hit_end, try self.b.constU64(1));
+                    try self.b.jump(emit_blk);
+                    self.b.switchToBlock(emit_blk);
+                    try self.b.sealBlock(emit_blk);
+                    const seg_end = try self.b.readVar(seg_end_v, emit_blk);
+                    item = .{ .kind = .slice, .ty = slice_ty, .val = try self.b.gep(sequence.val, start_i, elem_stride), .len = try self.b.sub(seg_end, start_i) };
+                },
+            }
         }
         item = try self.applyAdapters(spec, spec.last, item, header);
+        if (spec.flat_map_fn) |fm_node| {
+            const sub_raw = try self.invokeInlineCallable(fm_node, item, typeck.TY_ERROR);
+            const sub = try self.coerceToByteSlice(sub_raw);
+            const sub_elem = self.tctx.sliceElemType(sub.ty) orelse typeck.TY_U8;
+            const sub_stride = @max(@as(u32, 1), self.tctx.layoutOf(sub_elem).size);
+            if (consumer == .collect) {
+                result.ty = try self.tctx.internVec(self.gpa, sub_elem);
+                try self.extendVec(result, sub);
+            } else {
+                const fm_hdr = try self.b.createBlock();
+                const fm_body = try self.b.createBlock();
+                const fm_done = try self.b.createBlock();
+                const fi_v = self.allocVarId();
+                try self.b.writeVar(fi_v, self.b.current_block, try self.b.constU64(0));
+                try self.b.jump(fm_hdr);
+                self.b.switchToBlock(fm_hdr);
+                const fi = try self.b.readVar(fi_v, fm_hdr);
+                try self.b.branch(try self.b.cmp(.cmp_ult, fi, sub.len), fm_body, fm_done);
+                self.b.switchToBlock(fm_body);
+                try self.b.sealBlock(fm_body);
+                const sub_item = try self.emitLoadTyped(try self.b.gep(sub.val, fi, sub_stride), 0, sub_elem);
+                switch (consumer) {
+                    .body => |loop| {
+                        const saved = self.locals.items.len;
+                        defer self.locals.shrinkRetainingCapacity(saved);
+                        try self.bindPattern(loop.pat, sub_item, sub_item.ty);
+                        _ = try self.lowerBlock(loop.block);
+                    },
+                    .sum, .count => {
+                        const value: Val = if (consumer == .count) .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(1) } else sub_item;
+                        const total = try self.b.readVar(acc, self.b.current_block);
+                        try self.b.writeVar(acc, self.b.current_block, try self.b.add(total, value.val));
+                    },
+                    else => {},
+                }
+                try self.b.writeVar(fi_v, self.b.current_block, try self.b.add(fi, try self.b.constU64(1)));
+                try self.b.jump(fm_hdr);
+                try self.b.sealBlock(fm_hdr);
+                self.b.switchToBlock(fm_done);
+                try self.b.sealBlock(fm_done);
+            }
+            if (!self.isTerminated()) try self.b.jump(header);
+            try self.b.sealBlock(header);
+            self.b.switchToBlock(done);
+            try self.b.sealBlock(done);
+            if (consumer == .count or consumer == .sum) {
+                const ty = if (consumer == .count) typeck.TY_USIZE else if (self.tctx.isInt(hint)) hint else sub_elem;
+                result = .{ .kind = .scalar, .ty = ty, .val = try self.b.readVar(acc, done) };
+            }
+            return result;
+        }
         switch (consumer) {
             .body => |loop| {
                 const saved = self.locals.items.len;
@@ -3631,15 +4762,28 @@ const FnLowerer = struct {
         const args = self.ast().methodCallArgs(call_node);
 
         // Evaluate receiver carefully: if it's an lvalue aggregate, preserve its address so `&mut self` mutates in place!
+        const recv_hint: TypeId = if (std.mem.eql(u8, meth_name, "concat") and args.len == 0) blk: {
+            if (self.tctx.sliceElemType(hint_ty)) |elem| {
+                const inner = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false);
+                break :blk try self.tctx.internSlice(self.gpa, inner);
+            }
+            break :blk typeck.TY_ERROR;
+        } else typeck.TY_ERROR;
         const recv_lv = try self.tryLowerLvalueAddr(recv_node);
         const recv: Val = if (recv_lv) |lv| blk: {
             if (self.tctx.isAggregate(lv.ty)) {
                 break :blk Val{ .kind = .agg_ptr, .ty = lv.ty, .val = lv.ptr };
             }
-            break :blk try self.lowerExpr(recv_node);
-        } else try self.lowerExpr(recv_node);
-        if (args.len == 1 and self.tctx.isInt(recv.ty)) {
-            if (try self.integerMethod(recv, meth_name, args[0])) |result| return result;
+            break :blk try self.lowerExprWithHint(recv_node, recv_hint);
+        } else try self.lowerExprWithHint(recv_node, recv_hint);
+        if (self.tctx.isInt(recv.ty)) {
+            if (try self.integerMethod(recv, meth_name, args)) |result| return result;
+        }
+        // Auto-deref `&int` receiver for methods like `w.to_le_bytes()` inside `.iter().flat_map(|w| w.to_le_bytes())`!
+        const deref_int_ty = self.tctx.derefAll(recv.ty);
+        if (deref_int_ty != recv.ty and self.tctx.isInt(deref_int_ty)) {
+            const loaded_int = try self.emitLoadTyped(try self.toScalar(recv), 0, deref_int_ty);
+            if (try self.integerMethod(loaded_int, meth_name, args)) |result| return result;
         }
 
         if (try self.iteratorMethod(recv, meth_name, args, hint_ty)) |result| return result;
@@ -3651,13 +4795,99 @@ const FnLowerer = struct {
         }
 
         const io_ty = self.tctx.derefAll(recv.ty);
-        if (self.out.output_stream_ty == io_ty and args.len == 1 and std.mem.eql(u8, meth_name, "write_all"))
-            return self.lowerWrite(recv, try self.coerceToByteSlice(try self.lowerExpr(args[0])));
-        if (self.out.args_iter_ty == io_ty and args.len == 0) {
-            if (std.mem.eql(u8, meth_name, "count"))
-                return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 0) };
-            if (std.mem.eql(u8, meth_name, "next"))
-                return self.emitOptionNone(try self.tctx.internOption(self.gpa, try self.tctx.internString(self.gpa)));
+        if (self.out.output_stream_ty == io_ty) {
+            if (args.len == 1 and std.mem.eql(u8, meth_name, "write_all"))
+                return self.lowerWrite(recv, try self.coerceToByteSlice(try self.lowerExpr(args[0])));
+            if (args.len == 1 and std.mem.eql(u8, meth_name, "write")) {
+                const data = try self.coerceToByteSlice(try self.lowerExpr(args[0]));
+                const res = try self.lowerWrite(recv, data);
+                const slot = try self.emitEntryAlloca(16, 8);
+                const tag_v = try self.b.load64(res.val, 0);
+                try self.b.store64(slot, tag_v, 0);
+                const err_v = try self.b.load64(res.val, 8);
+                const payload = try self.b.select(.u64, try self.b.cmp(.cmp_eq, tag_v, try self.b.constU64(0)), data.len, err_v);
+                try self.b.store64(slot, payload, 8);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internResult(self.gpa, typeck.TY_USIZE, typeck.TY_U64), .val = slot };
+            }
+            if (args.len == 0 and std.mem.eql(u8, meth_name, "flush")) {
+                const slot = try self.emitEntryAlloca(16, 8);
+                try self.b.store64(slot, try self.b.constU64(0), 0);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internResult(self.gpa, typeck.TY_VOID, typeck.TY_U64), .val = slot };
+            }
+        }
+        if (self.out.args_iter_ty == io_ty) {
+            if (args.len == 0 and std.mem.eql(u8, meth_name, "count")) {
+                const argc = try self.b.load64(recv.val, 0);
+                const idx = try self.b.load64(recv.val, 16);
+                const rem = try self.b.select(.u64, try self.b.cmp(.cmp_ult, idx, argc), try self.b.sub(argc, idx), try self.b.constU64(0));
+                try self.b.store64(recv.val, argc, 16);
+                return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = rem };
+            }
+            if (args.len == 0 and std.mem.eql(u8, meth_name, "next")) {
+                const str_ty = try self.tctx.internString(self.gpa);
+                const opt_ty = try self.tctx.internOption(self.gpa, str_ty);
+                const slot = try self.emitEntryAlloca(32, 8);
+                _ = try self.b.call(try self.helper(.args_next), .void, &.{ slot, recv.val });
+                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+            }
+            if (args.len == 1 and std.mem.eql(u8, meth_name, "skip")) {
+                const n = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+                const argc = try self.b.load64(recv.val, 0);
+                const idx = try self.b.load64(recv.val, 16);
+                const next_idx = try self.b.add(idx, n);
+                const clamped = try self.b.select(.u64, try self.b.cmp(.cmp_ult, next_idx, argc), next_idx, argc);
+                try self.b.store64(recv.val, clamped, 16);
+                return recv;
+            }
+            if (args.len == 1 and std.mem.eql(u8, meth_name, "nth")) {
+                const n = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+                const argc = try self.b.load64(recv.val, 0);
+                const idx = try self.b.load64(recv.val, 16);
+                const next_idx = try self.b.add(idx, n);
+                const clamped = try self.b.select(.u64, try self.b.cmp(.cmp_ult, next_idx, argc), next_idx, argc);
+                try self.b.store64(recv.val, clamped, 16);
+                const str_ty = try self.tctx.internString(self.gpa);
+                const opt_ty = try self.tctx.internOption(self.gpa, str_ty);
+                const slot = try self.emitEntryAlloca(32, 8);
+                _ = try self.b.call(try self.helper(.args_next), .void, &.{ slot, recv.val });
+                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+            }
+            if (args.len == 0 and std.mem.eql(u8, meth_name, "collect")) {
+                const str_ty = try self.tctx.internString(self.gpa);
+                const vec = try self.newVec(str_ty);
+                const opt_slot = try self.emitEntryAlloca(32, 8);
+                const hdr = try self.b.createBlock();
+                const body = try self.b.createBlock();
+                const done = try self.b.createBlock();
+                try self.b.jump(hdr);
+                self.b.switchToBlock(hdr);
+                _ = try self.b.call(try self.helper(.args_next), .void, &.{ opt_slot, recv.val });
+                try self.b.branch(try self.b.load64(opt_slot, 0), body, done);
+                self.b.switchToBlock(body);
+                try self.b.sealBlock(body);
+                const s_val = try self.emitLoadTyped(opt_slot, 8, str_ty);
+                try self.pushVec(vec, s_val);
+                try self.b.jump(hdr);
+                try self.b.sealBlock(hdr);
+                self.b.switchToBlock(done);
+                try self.b.sealBlock(done);
+                return vec;
+            }
+        }
+        // `Range::contains(&x)` / `RangeInclusive::contains(&x)`!
+        if (io_ty < self.tctx.types.len and self.tctx.types.items(.tag)[io_ty] == .range_ty and args.len == 1 and std.mem.eql(u8, meth_name, "contains")) {
+            const elem_ty = self.tctx.types.items(.a)[io_ty];
+            const inclusive = self.tctx.types.items(.b)[io_ty] != 0;
+            const lo = try self.b.load64(recv.val, 0);
+            const hi = try self.b.load64(recv.val, 8);
+            var item_v = try self.lowerExpr(args[0]);
+            const item_deref = self.tctx.derefType(item_v.ty);
+            if (item_deref != item_v.ty) item_v = try self.emitLoadTyped(try self.toScalar(item_v), 0, item_deref);
+            const x_s = try self.toScalar(item_v);
+            const signed = self.tctx.isSigned(item_v.ty) or self.tctx.isSigned(elem_ty);
+            const ge_lo = try self.b.cmp(if (signed) .cmp_le else .cmp_ule, lo, x_s);
+            const le_hi = try self.b.cmp(if (inclusive) (if (signed) .cmp_le else .cmp_ule) else (if (signed) .cmp_lt else .cmp_ult), x_s, hi);
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.bitAnd(ge_lo, le_hi) };
         }
         if (self.out.byte_matches_ty == io_ty and args.len == 0 and std.mem.eql(u8, meth_name, "count")) {
             const ptr = try self.b.load64(recv.val, 0);
@@ -3675,12 +4905,157 @@ const FnLowerer = struct {
             return self.bytePosition(bytes, needle, reverse);
         }
 
-        if (std.mem.eql(u8, meth_name, "get") and args.len == 1) {
+        if ((std.mem.eql(u8, meth_name, "get") or std.mem.eql(u8, meth_name, "get_mut")) and args.len == 1) {
             const base_ty = self.tctx.derefAll(recv.ty);
             if (recv.kind == .slice or (base_ty < self.tctx.types.len and switch (self.tctx.types.items(.tag)[base_ty]) {
                 .array, .vec_ty, .string_ty => true,
                 else => false,
             })) return self.sliceAccess(recv, args[0], null, true);
+        }
+
+        // Sequence methods shared across `&[T]` / `&mut [T]` / `[T; N]` / `Vec<T>` / `String` / `&str`:
+        // `first`, `first_mut`, `last`, `last_mut`, `starts_with`, `ends_with`, `copy_from_slice`, `fill`, `to_vec`, `concat`
+        {
+            const base_ty = self.tctx.derefAll(recv.ty);
+            const is_seq = recv.kind == .slice or (base_ty < self.tctx.types.len and switch (self.tctx.types.items(.tag)[base_ty]) {
+                .array, .vec_ty, .string_ty => true,
+                else => false,
+            });
+            if (is_seq) {
+                if ((std.mem.eql(u8, meth_name, "first") or std.mem.eql(u8, meth_name, "first_mut")) and args.len == 0) {
+                    const sl = try self.coerceToByteSlice(recv);
+                    const elem_ty = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
+                    const is_mut = std.mem.eql(u8, meth_name, "first_mut");
+                    const ref_elem_ty = try self.tctx.internRef(self.gpa, elem_ty, is_mut);
+                    const opt_ty = try self.tctx.internOption(self.gpa, ref_elem_ty);
+                    const has_any = try self.b.cmp(.cmp_ne, sl.len, try self.b.constU64(0));
+                    const slot = try self.emitEntryAlloca(16, 8);
+                    try self.b.store64(slot, has_any, 0);
+                    try self.b.store64(slot, sl.val, 8);
+                    return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+                }
+                if ((std.mem.eql(u8, meth_name, "last") or std.mem.eql(u8, meth_name, "last_mut")) and args.len == 0) {
+                    const sl = try self.coerceToByteSlice(recv);
+                    const elem_ty = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
+                    const elem_sz = @max(@as(u32, 1), self.tctx.layoutOf(elem_ty).size);
+                    const is_mut = std.mem.eql(u8, meth_name, "last_mut");
+                    const ref_elem_ty = try self.tctx.internRef(self.gpa, elem_ty, is_mut);
+                    const opt_ty = try self.tctx.internOption(self.gpa, ref_elem_ty);
+                    const has_any = try self.b.cmp(.cmp_ne, sl.len, try self.b.constU64(0));
+                    const last_idx = try self.b.sub(sl.len, try self.b.constU64(1));
+                    const elem_ptr = try self.b.gep(sl.val, last_idx, elem_sz);
+                    const slot = try self.emitEntryAlloca(16, 8);
+                    try self.b.store64(slot, has_any, 0);
+                    try self.b.store64(slot, elem_ptr, 8);
+                    return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+                }
+                if ((std.mem.eql(u8, meth_name, "starts_with") or std.mem.eql(u8, meth_name, "ends_with")) and args.len == 1) {
+                    const sl = try self.coerceToByteSlice(recv);
+                    const elem_ty = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
+                    const stride = @max(@as(u32, 1), self.tctx.layoutOf(elem_ty).size);
+                    const needle = try self.coerceToByteSlice(try self.lowerExprWithHint(args[0], sl.ty));
+                    const is_end = std.mem.eql(u8, meth_name, "ends_with");
+                    const long_enough = try self.b.cmp(.cmp_ule, needle.len, sl.len);
+                    const cmp_blk = try self.b.createBlock();
+                    const done_blk = try self.b.createBlock();
+                    const res_v = self.allocVarId();
+                    try self.b.writeVar(res_v, self.b.current_block, try self.b.constU64(0));
+                    try self.b.branch(long_enough, cmp_blk, done_blk);
+                    self.b.switchToBlock(cmp_blk);
+                    try self.b.sealBlock(cmp_blk);
+                    const sub_ptr = if (is_end) try self.b.gep(sl.val, try self.b.sub(sl.len, needle.len), stride) else sl.val;
+                    const sub_sl = Val{ .kind = .slice, .ty = sl.ty, .val = sub_ptr, .len = needle.len };
+                    try self.b.writeVar(res_v, self.b.current_block, try self.sequenceEq(sub_sl, needle));
+                    try self.b.jump(done_blk);
+                    self.b.switchToBlock(done_blk);
+                    try self.b.sealBlock(done_blk);
+                    return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.readVar(res_v, done_blk) };
+                }
+                if (std.mem.eql(u8, meth_name, "copy_from_slice") and args.len == 1) {
+                    const dst = try self.coerceToByteSlice(recv);
+                    const src_sl = try self.coerceToByteSlice(try self.lowerExprWithHint(args[0], dst.ty));
+                    try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, dst.len, src_sl.len));
+                    const elem_ty = self.tctx.sliceElemType(dst.ty) orelse typeck.TY_U8;
+                    const stride = @max(@as(u32, 1), self.tctx.layoutOf(elem_ty).size);
+                    const total_bytes = try self.b.mul(dst.len, try self.b.constU64(stride));
+                    const hdr = try self.b.createBlock();
+                    const body = try self.b.createBlock();
+                    const done = try self.b.createBlock();
+                    const iv = self.allocVarId();
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.constU64(0));
+                    try self.b.jump(hdr);
+                    self.b.switchToBlock(hdr);
+                    const cur = try self.b.readVar(iv, hdr);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, cur, total_bytes), body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    const bv = try self.b.load8(try self.b.gep(src_sl.val, cur, 1), 0);
+                    try self.b.store8(try self.b.gep(dst.val, cur, 1), bv, 0);
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.add(cur, try self.b.constU64(1)));
+                    try self.b.jump(hdr);
+                    try self.b.sealBlock(hdr);
+                    self.b.switchToBlock(done);
+                    try self.b.sealBlock(done);
+                    return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+                }
+                if (std.mem.eql(u8, meth_name, "fill") and args.len == 1) {
+                    const dst = try self.coerceToByteSlice(recv);
+                    const elem_ty = self.tctx.sliceElemType(dst.ty) orelse typeck.TY_U8;
+                    const stride = @max(@as(u32, 1), self.tctx.layoutOf(elem_ty).size);
+                    const fill_v = try self.lowerExprWithHint(args[0], elem_ty);
+                    const hdr = try self.b.createBlock();
+                    const body = try self.b.createBlock();
+                    const done = try self.b.createBlock();
+                    const iv = self.allocVarId();
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.constU64(0));
+                    try self.b.jump(hdr);
+                    self.b.switchToBlock(hdr);
+                    const cur = try self.b.readVar(iv, hdr);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, cur, dst.len), body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    try self.emitStoreTyped(try self.b.gep(dst.val, cur, stride), 0, elem_ty, fill_v);
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.add(cur, try self.b.constU64(1)));
+                    try self.b.jump(hdr);
+                    try self.b.sealBlock(hdr);
+                    self.b.switchToBlock(done);
+                    try self.b.sealBlock(done);
+                    return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+                }
+                if (std.mem.eql(u8, meth_name, "to_vec") and args.len == 0) {
+                    const sl = try self.coerceToByteSlice(recv);
+                    const elem_ty = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
+                    const vec = try self.newVec(elem_ty);
+                    try self.extendVec(vec, sl);
+                    return vec;
+                }
+                if (std.mem.eql(u8, meth_name, "concat") and args.len == 0) {
+                    const outer = try self.coerceToByteSlice(recv);
+                    const inner_ty = self.tctx.sliceElemType(outer.ty) orelse typeck.TY_SLICE_U8;
+                    const elem_ty = self.tctx.sliceElemType(inner_ty) orelse typeck.TY_U8;
+                    const outer_stride = @max(@as(u32, 1), self.tctx.layoutOf(inner_ty).size);
+                    const vec = try self.newVec(elem_ty);
+                    const hdr = try self.b.createBlock();
+                    const body = try self.b.createBlock();
+                    const done = try self.b.createBlock();
+                    const iv = self.allocVarId();
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.constU64(0));
+                    try self.b.jump(hdr);
+                    self.b.switchToBlock(hdr);
+                    const cur = try self.b.readVar(iv, hdr);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, cur, outer.len), body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    const inner_val = try self.emitLoadTyped(try self.b.gep(outer.val, cur, outer_stride), 0, inner_ty);
+                    try self.extendVec(vec, inner_val);
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.add(cur, try self.b.constU64(1)));
+                    try self.b.jump(hdr);
+                    try self.b.sealBlock(hdr);
+                    self.b.switchToBlock(done);
+                    try self.b.sealBlock(done);
+                    return vec;
+                }
+            }
         }
 
         // 1. Built-in slice / `&str` methods: `.len()`, `.is_empty()`, `.as_bytes()`, `.get(i)`, `.last()`, `.parse::<u32>()`.
@@ -3753,7 +5128,29 @@ const FnLowerer = struct {
             }
             if (std.mem.eql(u8, meth_name, "len")) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 8) };
             if (std.mem.eql(u8, meth_name, "is_empty")) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(recv.val, 8), try self.b.constU64(0)) };
-            if (std.mem.eql(u8, meth_name, "as_slice") or std.mem.eql(u8, meth_name, "as_bytes")) return self.coerceToByteSlice(recv);
+            if (std.mem.eql(u8, meth_name, "as_slice") or std.mem.eql(u8, meth_name, "as_mut_slice") or std.mem.eql(u8, meth_name, "as_bytes")) return self.coerceToByteSlice(recv);
+            if (std.mem.eql(u8, meth_name, "pop") and args.len == 0) {
+                const len = try self.b.load64(recv.val, 8);
+                const opt_ty = try self.tctx.internOption(self.gpa, elem);
+                const layout = self.tctx.layoutOf(opt_ty);
+                const slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
+                const has = try self.b.cmp(.cmp_ne, len, try self.b.constU64(0));
+                try self.b.store64(slot, has, 0);
+                const some_blk = try self.b.createBlock();
+                const done_blk = try self.b.createBlock();
+                try self.b.branch(has, some_blk, done_blk);
+                self.b.switchToBlock(some_blk);
+                try self.b.sealBlock(some_blk);
+                const new_len = try self.b.sub(len, try self.b.constU64(1));
+                try self.b.store64(recv.val, new_len, 8);
+                const stride = @max(@as(u32, 1), self.tctx.layoutOf(elem).size);
+                const elem_v = try self.emitLoadTyped(try self.b.gep(try self.b.load64(recv.val, 0), new_len, stride), 0, elem);
+                try self.emitStoreTyped(slot, 8, elem, elem_v);
+                try self.b.jump(done_blk);
+                self.b.switchToBlock(done_blk);
+                try self.b.sealBlock(done_blk);
+                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+            }
             if (string and std.mem.eql(u8, meth_name, "as_str")) {
                 var bytes = try self.coerceToByteSlice(recv);
                 bytes.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
@@ -3809,6 +5206,76 @@ const FnLowerer = struct {
             if (std.mem.eql(u8, meth_name, "and_then") and args.len == 1) {
                 return self.lowerOptionAndThen(opt_ptr, inner_ty, args[0], hint_ty);
             }
+            if (std.mem.eql(u8, meth_name, "take") and args.len == 0) {
+                const layout = self.tctx.layoutOf(deref_ty);
+                const copy_slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
+                try self.emitCopyBytes(copy_slot, opt_ptr, layout.size);
+                try self.b.store64(opt_ptr, try self.b.constU64(0), 0);
+                return .{ .kind = .agg_ptr, .ty = deref_ty, .val = copy_slot };
+            }
+            if ((std.mem.eql(u8, meth_name, "ok_or") or std.mem.eql(u8, meth_name, "ok_or_else")) and args.len == 1) {
+                const is_else = std.mem.eql(u8, meth_name, "ok_or_else");
+                const err_hint: TypeId = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
+                    self.tctx.types.items(.b)[hint_ty]
+                else
+                    typeck.TY_ERROR;
+                const eager_err: ?Val = if (!is_else) try self.lowerExprWithHint(args[0], err_hint) else null;
+                const tag_v = try self.b.load64(opt_ptr, 0);
+                const some_blk = try self.b.createBlock();
+                const none_blk = try self.b.createBlock();
+                const merge_blk = try self.b.createBlock();
+                try self.b.branch(try self.b.cmp(.cmp_ne, tag_v, try self.b.constU64(0)), some_blk, none_blk);
+
+                self.b.switchToBlock(none_blk);
+                try self.b.sealBlock(none_blk);
+                const ev = if (eager_err) |e| e else try self.invokeInlineCallableZero(args[0], err_hint);
+                const err_ty = if (err_hint != typeck.TY_ERROR) err_hint else ev.ty;
+                const res_ty = try self.tctx.internResult(self.gpa, inner_ty, err_ty);
+                const res_l = self.tctx.layoutOf(res_ty);
+                const out_slot = try self.emitEntryAlloca(@max(res_l.size, 8), @max(res_l.@"align", 8));
+                try self.b.store64(out_slot, try self.b.constU64(1), 0);
+                if (err_ty != typeck.TY_VOID) try self.emitStoreTyped(out_slot, 8, err_ty, ev);
+                try self.b.jump(merge_blk);
+
+                self.b.switchToBlock(some_blk);
+                try self.b.sealBlock(some_blk);
+                try self.b.store64(out_slot, try self.b.constU64(0), 0);
+                if (inner_ty != typeck.TY_VOID) {
+                    const iv = try self.emitLoadTyped(opt_ptr, 8, inner_ty);
+                    try self.emitStoreTyped(out_slot, 8, inner_ty, iv);
+                }
+                try self.b.jump(merge_blk);
+
+                self.b.switchToBlock(merge_blk);
+                try self.b.sealBlock(merge_blk);
+                return .{ .kind = .agg_ptr, .ty = res_ty, .val = out_slot };
+            }
+            if (std.mem.eql(u8, meth_name, "filter") and args.len == 1) {
+                const layout = self.tctx.layoutOf(deref_ty);
+                const out_slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
+                try self.b.store64(out_slot, try self.b.constU64(0), 0);
+                const tag_v = try self.b.load64(opt_ptr, 0);
+                const check_blk = try self.b.createBlock();
+                const keep_blk = try self.b.createBlock();
+                const done_blk = try self.b.createBlock();
+                try self.b.branch(try self.b.cmp(.cmp_ne, tag_v, try self.b.constU64(0)), check_blk, done_blk);
+
+                self.b.switchToBlock(check_blk);
+                try self.b.sealBlock(check_blk);
+                const ref_ptr = try self.b.gep(opt_ptr, try self.b.constU64(8), 1);
+                const ref_ty = try self.tctx.internRef(self.gpa, inner_ty, false);
+                const pred_v = try self.invokeInlineCallable(args[0], .{ .kind = .scalar, .ty = ref_ty, .val = ref_ptr }, typeck.TY_BOOL);
+                try self.b.branch(try self.toScalar(pred_v), keep_blk, done_blk);
+
+                self.b.switchToBlock(keep_blk);
+                try self.b.sealBlock(keep_blk);
+                try self.emitCopyBytes(out_slot, opt_ptr, layout.size);
+                try self.b.jump(done_blk);
+
+                self.b.switchToBlock(done_blk);
+                try self.b.sealBlock(done_blk);
+                return .{ .kind = .agg_ptr, .ty = deref_ty, .val = out_slot };
+            }
         }
 
         // 6. Built-in `Result<T, E>` methods & combinators: `.is_ok()`, `.is_err()`, `.unwrap()`, `.expect()`, `.ok()`, `.map()`.
@@ -3845,8 +5312,55 @@ const FnLowerer = struct {
                 }
                 return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
             }
+            if (std.mem.eql(u8, meth_name, "unwrap_err") or std.mem.eql(u8, meth_name, "expect_err")) {
+                for (args) |arg_n| _ = try self.lowerExpr(arg_n);
+                if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
+                const tag_v = try self.b.load64(res_ptr, 0);
+                try self.emitBoundsCheck(try self.b.cmp(.cmp_ne, tag_v, try self.b.constU64(0)));
+                if (err_ty == typeck.TY_VOID) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+                return self.emitLoadTyped(res_ptr, 8, err_ty);
+            }
             if (std.mem.eql(u8, meth_name, "map") and args.len == 1) {
                 return self.lowerResultMap(res_ptr, ok_ty, err_ty, args[0], hint_ty);
+            }
+            if (std.mem.eql(u8, meth_name, "map_err") and args.len == 1) {
+                const err_hint: TypeId = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
+                    self.tctx.types.items(.b)[hint_ty]
+                else
+                    typeck.TY_ERROR;
+                const tag_v = try self.b.load64(res_ptr, 0);
+                const ok_blk = try self.b.createBlock();
+                const err_blk = try self.b.createBlock();
+                const merge_blk = try self.b.createBlock();
+                try self.b.branch(try self.b.cmp(.cmp_eq, tag_v, try self.b.constU64(0)), ok_blk, err_blk);
+
+                self.b.switchToBlock(err_blk);
+                try self.b.sealBlock(err_blk);
+                const old_err = if (err_ty == typeck.TY_VOID)
+                    Val{ .kind = .void_val, .ty = typeck.TY_VOID }
+                else
+                    try self.emitLoadTyped(res_ptr, 8, err_ty);
+                const mapped_err = try self.invokeInlineCallable(args[0], old_err, err_hint);
+                const new_err_ty = if (err_hint != typeck.TY_ERROR) err_hint else mapped_err.ty;
+                const out_res_ty = try self.tctx.internResult(self.gpa, ok_ty, new_err_ty);
+                const out_l = self.tctx.layoutOf(out_res_ty);
+                const out_slot = try self.emitEntryAlloca(@max(out_l.size, 8), @max(out_l.@"align", 8));
+                try self.b.store64(out_slot, try self.b.constU64(1), 0);
+                if (new_err_ty != typeck.TY_VOID) try self.emitStoreTyped(out_slot, 8, new_err_ty, mapped_err);
+                try self.b.jump(merge_blk);
+
+                self.b.switchToBlock(ok_blk);
+                try self.b.sealBlock(ok_blk);
+                try self.b.store64(out_slot, try self.b.constU64(0), 0);
+                if (ok_ty != typeck.TY_VOID) {
+                    const ov = try self.emitLoadTyped(res_ptr, 8, ok_ty);
+                    try self.emitStoreTyped(out_slot, 8, ok_ty, ov);
+                }
+                try self.b.jump(merge_blk);
+
+                self.b.switchToBlock(merge_blk);
+                try self.b.sealBlock(merge_blk);
+                return .{ .kind = .agg_ptr, .ty = out_res_ty, .val = out_slot };
             }
         }
 
@@ -3870,7 +5384,7 @@ const FnLowerer = struct {
                         cur_ty = inner;
                     } else break;
                 }
-                return self.emitGenericItemCall(meth_item, deref_ty, cur_val, args);
+                return self.emitGenericItemCall(meth_item, deref_ty, cur_val, args, self.ast().method_turbofish.get(call_node), hint_ty);
             }
         }
 
@@ -3886,6 +5400,81 @@ const FnLowerer = struct {
         }
 
         return error.UnknownFunction;
+    }
+
+    /// Evaluates a 0-argument inline callable (closure `|| expr` or 0-arg local closure/fn).
+    fn invokeInlineCallableZero(self: *FnLowerer, fn_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
+        const a = self.ast();
+        const tag = a.nodes.items(.tag)[fn_node];
+        if (tag == .expr_closure) {
+            const cinfo = a.closureInfo(fn_node);
+            return self.lowerExprWithHint(cinfo.body, hint_ty);
+        }
+        if (tag == .expr_path) {
+            const segs = self.collectPathSegments(a.nodes.items(.lhs)[fn_node], a.nodes.items(.rhs)[fn_node]);
+            if (segs.len == 1) {
+                const sym = try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[0]));
+                if (self.lookupLocal(sym)) |loc| {
+                    const deref_ty = self.tctx.derefAll(loc.ty);
+                    if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .closure_ty) {
+                        const cid = self.tctx.types.items(.a)[deref_ty];
+                        const env_v = try self.readLocal(loc);
+                        const ret_ty = try self.inferClosureRetType(cid, &.{}, hint_ty);
+                        const callee_id = try ensureClosureFn(self.gpa, self.ws, self.res, self.tctx, self.out, cid, &.{}, ret_ty);
+                        return self.emitPreEvaluatedCall(callee_id, env_v, &.{});
+                    }
+                }
+            }
+            if (try self.resolveFreeFnItem(segs)) |fn_item| {
+                const callee_id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, fn_item, typeck.TY_ERROR, @splat(typeck.TY_ERROR));
+                return self.emitPreEvaluatedCall(callee_id, null, &.{});
+            }
+        }
+        return error.UnsupportedConstruct;
+    }
+
+    fn emitDefaultValue(self: *FnLowerer, ty: TypeId) anyerror!Val {
+        if (ty >= self.tctx.types.len) return .{ .kind = .scalar, .ty = ty, .val = try self.b.constU64(0) };
+        switch (self.tctx.types.items(.tag)[ty]) {
+            .prim => return .{ .kind = .scalar, .ty = ty, .val = try self.b.constU64(0) },
+            .option_ty => return self.emitOptionNone(ty),
+            .vec_ty => return self.newVec(self.tctx.types.items(.a)[ty]),
+            .string_ty => return self.newBuffer(ty),
+            .enum_ty => {
+                const eid = self.tctx.types.items(.a)[ty];
+                const v_start = self.tctx.enums.items(.variant_start)[eid];
+                const v_count = self.tctx.enums.items(.variant_count)[eid];
+                const def_idx = @min(self.tctx.enums.items(.default_variant_idx)[eid], if (v_count > 0) v_count - 1 else 0);
+                const vi = v_start + def_idx;
+                const discr = self.tctx.enum_variants.items(.discr)[vi];
+                const vloc = typeck.EnumVariantLoc{ .index = def_idx, .discr = discr, .payload_tys = &.{} };
+                return self.emitEnumVariant(ty, vloc, &.{});
+            },
+            .struct_ty => {
+                // If the struct has an explicit `Default::default()` impl, prefer it!
+                if (self.tctx.structNameSym(ty)) |osym| {
+                    if (self.ws.interner.lookup("default")) |dsym| {
+                        if (self.res.lookupMethod(osym, dsym)) |meth_item| {
+                            return self.emitGenericItemCall(meth_item, ty, null, &.{}, null, ty);
+                        }
+                    }
+                }
+                const layout = self.tctx.layoutOf(ty);
+                const slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
+                const sid = self.tctx.types.items(.a)[ty];
+                const f_start = self.tctx.structs.items(.field_start)[sid];
+                const f_len = self.tctx.structs.items(.field_len)[sid];
+                for (0..f_len) |idx| {
+                    const fi = f_start + idx;
+                    const foff = self.tctx.fields.items(.offset)[fi];
+                    const fty = self.tctx.fields.items(.ty)[fi];
+                    const fv = try self.emitDefaultValue(fty);
+                    try self.emitStoreTyped(slot, foff, fty, fv);
+                }
+                return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+            },
+            else => return .{ .kind = .scalar, .ty = ty, .val = try self.b.constU64(0) },
+        }
     }
 
     /// Evaluates an inline callable argument (closure `|x| ...`, named fn `is_valid_cap_letter`,
@@ -3933,7 +5522,7 @@ const FnLowerer = struct {
                         const cid = self.tctx.types.items(.a)[deref_ty];
                         const env_v = try self.readLocal(loc);
                         const ret_ty = try self.inferClosureRetType(cid, &.{arg_val.ty}, hint_ty);
-                        const callee_id = try ensureClosureFn(self.gpa, self.ws, self.tctx, self.out, cid, &.{arg_val.ty}, ret_ty);
+                        const callee_id = try ensureClosureFn(self.gpa, self.ws, self.res, self.tctx, self.out, cid, &.{arg_val.ty}, ret_ty);
                         return self.emitPreEvaluatedCall(callee_id, env_v, &.{arg_val});
                     }
                 }
@@ -4156,21 +5745,37 @@ const FnLowerer = struct {
         return .{ .kind = .agg_ptr, .ty = out_res_ty, .val = out_slot };
     }
 
-    /// Monomorphizes & calls a function/method item (handling generic type parameters `<A, N>` / `<F, E>`!).
-    fn emitGenericItemCall(self: *FnLowerer, item_id: ItemId, self_ty: TypeId, self_recv: ?Val, arg_nodes: []const NodeIndex) anyerror!Val {
+    /// Monomorphizes & calls a function/method item (handling generic type params `<A, N>`,
+    /// const generics `<const N: usize>`, AND `impl Fn(...)` parameters!).
+    fn emitGenericItemCall(
+        self: *FnLowerer,
+        item_id: ItemId,
+        self_ty: TypeId,
+        self_recv: ?Val,
+        arg_nodes: []const NodeIndex,
+        turbofish: ?[2]u32,
+        hint_ty: TypeId,
+    ) anyerror!Val {
         const fi = self.res.items.items(.file_id)[item_id];
         const node = self.res.items.items(.ast_node)[item_id];
+        const target_ast = &self.ws.files.items(.ast)[fi];
+        const finfo = target_ast.fnInfo(node);
         const gparams = try typeck.extractFnGenericParams(self.gpa, self.ws, fi, node);
 
-        // Fast path: non-generic function/method!
-        if (gparams.len == 0) {
+        var has_impl_trait = false;
+        for (finfo.params) |pnode| {
+            const p_rhs = target_ast.nodes.items(.rhs)[pnode];
+            if (p_rhs != parser.null_node and target_ast.nodes.items(.tag)[p_rhs] == .ty_impl_trait) {
+                has_impl_trait = true;
+                break;
+            }
+        }
+
+        // Fast path: non-generic function/method with no `impl Trait` params!
+        if (gparams.len == 0 and !has_impl_trait) {
             const callee_id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item_id, self_ty, @splat(typeck.TY_ERROR));
             return self.emitDirectCall(callee_id, self_recv, arg_nodes);
         }
-
-        // Generic function/method: evaluate args first, infer generic param bindings from param annotations!
-        const target_ast = &self.ws.files.items(.ast)[fi];
-        const finfo = target_ast.fnInfo(node);
 
         var eval_args: [8]Val = undefined;
         const n_args = @min(arg_nodes.len, 8);
@@ -4179,6 +5784,91 @@ const FnLowerer = struct {
         }
 
         var type_args: [4]TypeId = @splat(typeck.TY_ERROR);
+        var const_args: [4]u64 = @splat(0);
+        var has_const_arg: [4]bool = @splat(false);
+
+        // 1. Parse explicit turbofish `::<1>`, `::<4>`, `::<u64>` if present.
+        if (turbofish) |tf| {
+            const tok_tags = self.lexed().tokens.items(.tag);
+            var seg_s = tf[0];
+            var k = tf[0];
+            var depth: u32 = 0;
+            var g_idx: usize = 0;
+            var c_idx: usize = 0;
+            var t_idx: usize = 0;
+            while (k <= tf[1] and g_idx < gparams.len) : (k += 1) {
+                const at_end = (k == tf[1]);
+                if (!at_end) {
+                    switch (tok_tags[k]) {
+                        .lt, .l_paren, .l_bracket => depth += 1,
+                        .gt, .r_paren, .r_bracket => depth -|= 1,
+                        .shr => depth -|= 2,
+                        else => {},
+                    }
+                }
+                if (at_end or (depth == 0 and tok_tags[k] == .comma)) {
+                    if (k > seg_s) {
+                        if (gparams.is_const[g_idx]) {
+                            if (c_idx < 4) {
+                                const txt = self.tokSlice(seg_s);
+                                if (typeck.parseRustInt(txt)) |v| {
+                                    const_args[c_idx] = v;
+                                    has_const_arg[c_idx] = true;
+                                } else if (self.ws.interner.lookup(txt)) |csym| {
+                                    if (self.subst.lookupConst(csym)) |v| {
+                                        const_args[c_idx] = v;
+                                        has_const_arg[c_idx] = true;
+                                    }
+                                }
+                                c_idx += 1;
+                            }
+                        } else if (t_idx < 4) {
+                            t_idx += 1;
+                        }
+                        g_idx += 1;
+                    }
+                    seg_s = k + 1;
+                }
+            }
+        }
+
+        // 2. Infer const generic `N` from expected return type (`Result<[u8; 4], E>` or `[u8; 4]`)!
+        if (hint_ty != typeck.TY_ERROR and hint_ty < self.tctx.types.len) {
+            var target_arr_len: ?u64 = null;
+            const htag = self.tctx.types.items(.tag)[hint_ty];
+            if (htag == .array) {
+                target_arr_len = self.tctx.types.items(.b)[hint_ty];
+            } else if (htag == .result_ty) {
+                const ok_ty = self.tctx.types.items(.a)[hint_ty];
+                if (ok_ty < self.tctx.types.len and self.tctx.types.items(.tag)[ok_ty] == .array) {
+                    target_arr_len = self.tctx.types.items(.b)[ok_ty];
+                }
+            } else if (htag == .option_ty) {
+                const in_ty = self.tctx.types.items(.a)[hint_ty];
+                if (in_ty < self.tctx.types.len and self.tctx.types.items(.tag)[in_ty] == .array) {
+                    target_arr_len = self.tctx.types.items(.b)[in_ty];
+                }
+            }
+            if (target_arr_len) |alen| {
+                var c_idx: usize = 0;
+                for (0..gparams.len) |gi| {
+                    if (gparams.is_const[gi]) {
+                        if (c_idx < 4 and !has_const_arg[c_idx]) {
+                            const_args[c_idx] = alen;
+                            has_const_arg[c_idx] = true;
+                        }
+                        c_idx += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Bind explicit generic type params & `impl Trait` params from evaluated arguments!
+        var explicit_type_param_count: usize = 0;
+        for (0..gparams.len) |gi| {
+            if (!gparams.is_const[gi]) explicit_type_param_count += 1;
+        }
+        var impl_trait_cursor: usize = explicit_type_param_count;
         var arg_cursor: usize = 0;
         for (finfo.params) |pnode| {
             const p_lhs = target_ast.nodes.items(.lhs)[pnode];
@@ -4187,22 +5877,30 @@ const FnLowerer = struct {
             if (arg_cursor >= n_args) break;
             const actual_ty = eval_args[arg_cursor].ty;
             arg_cursor += 1;
-            if (p_rhs != parser.null_node and target_ast.nodes.items(.tag)[p_rhs] == .ty_path) {
+            if (p_rhs != parser.null_node and target_ast.nodes.items(.tag)[p_rhs] == .ty_impl_trait) {
+                if (impl_trait_cursor < 4) {
+                    type_args[impl_trait_cursor] = actual_ty;
+                    impl_trait_cursor += 1;
+                }
+            } else if (p_rhs != parser.null_node and target_ast.nodes.items(.tag)[p_rhs] == .ty_path) {
                 const ps = target_ast.nodes.items(.lhs)[p_rhs];
                 const pe = target_ast.nodes.items(.rhs)[p_rhs];
                 if (pe > ps) {
                     const ptxt = resolve.tokText(self.ws.files.items(.src)[fi], &self.ws.files.items(.lexed)[fi], pe - 1);
                     const psym = try self.ws.interner.intern(self.gpa, ptxt);
-                    for (0..@min(gparams.len, 4)) |gi| {
-                        if (gparams.syms[gi] == psym) {
-                            type_args[gi] = actual_ty;
+                    var t_i: usize = 0;
+                    for (0..gparams.len) |gi| {
+                        if (gparams.is_const[gi]) continue;
+                        if (gparams.syms[gi] == psym and t_i < 4) {
+                            type_args[t_i] = actual_ty;
                         }
+                        t_i += 1;
                     }
                 }
             }
         }
 
-        const callee_id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item_id, self_ty, type_args);
+        const callee_id = try ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tctx, self.out, item_id, self_ty, type_args, const_args);
         return self.emitPreEvaluatedCall(callee_id, self_recv, eval_args[0..n_args]);
     }
 
@@ -4307,6 +6005,24 @@ const FnLowerer = struct {
         return self.tokSlice(last_id);
     }
 
+    fn extractPatStructLeafName(self: *const FnLowerer, pat_node: NodeIndex) []const u8 {
+        const tok_tags = self.lexed().tokens.items(.tag);
+        var t = self.ast().nodes.items(.main_tok)[pat_node];
+        var last_id = t;
+        while (t < tok_tags.len and tok_tags[t] != .l_brace and tok_tags[t] != .eof) : (t += 1) {
+            if (tok_tags[t].isAnyKeywordOrIdent()) last_id = t;
+        }
+        return self.tokSlice(last_id);
+    }
+
+    fn lowerPatLitVal(self: *FnLowerer, pat_node: NodeIndex, target_ty: TypeId) anyerror!ValueId {
+        const a = self.ast();
+        const tok = a.nodes.items(.main_tok)[pat_node];
+        const is_neg = a.nodes.items(.lhs)[pat_node] == 1;
+        const lv = try self.toScalar(try self.lowerLiteral(tok, target_ty));
+        return if (is_neg) try self.b.sub(try self.b.constU64(0), lv) else lv;
+    }
+
     /// Returns `null` if pattern always matches (irrefutable), or boolean `ValueId` condition otherwise.
     fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyerror!?ValueId {
         if (pat_node == parser.null_node) return null;
@@ -4320,15 +6036,15 @@ const FnLowerer = struct {
         const sty_tag = if (sty < self.tctx.types.len) self.tctx.types.items(.tag)[sty] else typeck.TypeTag.prim;
 
         switch (ptag) {
-            .pat_wild => return null,
+            .pat_wild, .pat_rest => return null,
             .pat_or => {
                 const lc = (try self.emitPatCondition(lhs, scrut)) orelse return null;
                 const rc = (try self.emitPatCondition(rhs, scrut)) orelse return null;
                 return try self.b.bitOr(lc, rc);
             },
             .pat_lit => {
-                const lv = try self.lowerLiteral(main_tok, scrut.ty);
-                return try self.b.cmp(.cmp_eq, try self.toScalar(scrut), try self.toScalar(lv));
+                const lv = try self.lowerPatLitVal(pat_node, scrut.ty);
+                return try self.b.cmp(.cmp_eq, try self.toScalar(scrut), lv);
             },
             .pat_range => {
                 const r_op = self.lexed().tokens.items(.tag)[main_tok];
@@ -4337,11 +6053,17 @@ const FnLowerer = struct {
                 const signed = self.tctx.isSigned(scrut.ty);
                 var cond: ?ValueId = null;
                 if (lhs != parser.null_node) {
-                    const lo_v = try self.toScalar(try self.lowerLiteral(a.nodes.items(.main_tok)[lhs], scrut.ty));
+                    const lo_v = if (lhs < a.nodes.len and a.nodes.items(.tag)[lhs] == .pat_lit)
+                        try self.lowerPatLitVal(lhs, scrut.ty)
+                    else
+                        try self.toScalar(try self.lowerLiteral(a.nodes.items(.main_tok)[lhs], scrut.ty));
                     cond = try self.b.cmp(if (signed) .cmp_le else .cmp_ule, lo_v, sv);
                 }
                 if (rhs != parser.null_node) {
-                    const hi_v = try self.toScalar(try self.lowerLiteral(a.nodes.items(.main_tok)[rhs], scrut.ty));
+                    const hi_v = if (rhs < a.nodes.len and a.nodes.items(.tag)[rhs] == .pat_lit)
+                        try self.lowerPatLitVal(rhs, scrut.ty)
+                    else
+                        try self.toScalar(try self.lowerLiteral(a.nodes.items(.main_tok)[rhs], scrut.ty));
                     const hi_c = if (inclusive)
                         try self.b.cmp(if (signed) .cmp_le else .cmp_ule, sv, hi_v)
                     else
@@ -4354,21 +6076,67 @@ const FnLowerer = struct {
                 const derefed = try self.emitLoadTyped(try self.toScalar(scrut), 0, self.tctx.derefType(scrut.ty));
                 return self.emitPatCondition(lhs, derefed);
             },
+            .pat_tuple => {
+                if (sty_tag != .tuple) return null;
+                const inner_pats = a.extra_data.items[lhs..rhs];
+                var cond: ?ValueId = null;
+                for (inner_pats, 0..) |ip, i| {
+                    if (a.nodes.items(.tag)[ip] == .pat_rest) break;
+                    const field = self.tupleField(sty, @intCast(i)) orelse break;
+                    const fv = try self.emitLoadTyped(try self.toScalar(scrut), field.offset, field.ty);
+                    if (try self.emitPatCondition(ip, fv)) |fc| {
+                        cond = if (cond) |c| try self.b.bitAnd(c, fc) else fc;
+                    }
+                }
+                return cond;
+            },
             .pat_path, .pat_ident => {
                 const txt = if (ptag == .pat_path and rhs > lhs) self.tokSlice(rhs - 1) else self.tokSlice(main_tok);
                 if (sty_tag == .option_ty and std.mem.eql(u8, txt, "None")) {
                     const tag_v = try self.b.load64(try self.toScalar(scrut), 0);
                     return try self.b.cmp(.cmp_eq, tag_v, try self.b.constU64(0));
                 }
+                const sym = try self.ws.interner.intern(self.gpa, txt);
                 if (sty_tag == .enum_ty) {
-                    const vsym = try self.ws.interner.intern(self.gpa, txt);
-                    if (self.tctx.lookupEnumVariant(sty, vsym)) |vloc| {
-                        const discr = if (self.tctx.enumHasPayload(sty))
+                    if (self.tctx.lookupEnumVariant(sty, sym)) |vloc| {
+                        const has_payload = self.tctx.enumHasPayload(sty);
+                        const discr = if (has_payload)
                             try self.b.load64(try self.toScalar(scrut), 0)
                         else
                             try self.toScalar(scrut);
-                        return try self.b.cmp(.cmp_eq, discr, try self.b.constU64(vloc.discr));
+                        const expected: u64 = if (!has_payload and self.tctx.layoutOf(sty).size == 4)
+                            @bitCast(@as(i64, @as(i32, @truncate(@as(i64, @bitCast(vloc.discr))))))
+                        else
+                            vloc.discr;
+                        return try self.b.cmp(.cmp_eq, discr, try self.b.constU64(expected));
                     }
+                }
+                // Check scoped/global `const` patterns (e.g. `CALL => ...`, `RET => ...`, `PROTECTED => ...`, `START if guard => ...`)!
+                if (ptag == .pat_path or (ptag == .pat_ident and lhs == parser.null_node and rhs == parser.null_node)) {
+                    if (self.lookupScopedConst(sym)) |c_item| {
+                        const cv = try self.lowerConstItem(c_item);
+                        return try self.emitValueEq(scrut, cv);
+                    }
+                    if (ptag == .pat_path and rhs >= lhs + 3) {
+                        const segs = self.collectPathSegments(lhs, rhs);
+                        if (segs.len >= 2) {
+                            const owner_str = self.tokSlice(segs.toks[segs.len - 2]);
+                            const owner_sym: SymId = if (std.mem.eql(u8, owner_str, "Self"))
+                                self.tctx.structNameSym(self.self_ty) orelse .empty
+                            else
+                                try self.ws.interner.intern(self.gpa, owner_str);
+                            if (owner_sym != .empty) {
+                                if (self.res.lookupAssocConst(owner_sym, sym)) |c_item| {
+                                    const cv = try self.lowerConstItem(c_item);
+                                    return try self.emitValueEq(scrut, cv);
+                                }
+                            }
+                        }
+                    }
+                }
+                // `x @ subpat` binding with sub-pattern condition!
+                if (ptag == .pat_ident and lhs != parser.null_node) {
+                    return self.emitPatCondition(lhs, scrut);
                 }
                 return null;
             },
@@ -4423,8 +6191,102 @@ const FnLowerer = struct {
                             try self.b.load64(try self.toScalar(scrut), 0)
                         else
                             try self.toScalar(scrut);
-                        return try self.b.cmp(.cmp_eq, discr, try self.b.constU64(vloc.discr));
+                        const tag_ok = try self.b.cmp(.cmp_eq, discr, try self.b.constU64(vloc.discr));
+                        if (!self.tctx.enumHasPayload(sty) or inner_pats.len == 0) return tag_ok;
+                        // Short-circuit sub-pattern checks only when discriminant matches!
+                        const chk_blk = try self.b.createBlock();
+                        const done_blk = try self.b.createBlock();
+                        const res_v = self.allocVarId();
+                        try self.b.writeVar(res_v, self.b.current_block, try self.b.constU64(0));
+                        try self.b.branch(tag_ok, chk_blk, done_blk);
+                        self.b.switchToBlock(chk_blk);
+                        try self.b.sealBlock(chk_blk);
+                        var sub_ok = try self.b.constU64(1);
+                        var off: u32 = 8;
+                        for (inner_pats, 0..) |ip, idx| {
+                            if (a.nodes.items(.tag)[ip] == .pat_rest) break;
+                            const pt = if (idx < vloc.payload_tys.len) vloc.payload_tys[idx] else typeck.TY_U64;
+                            const fl = self.tctx.layoutOf(pt);
+                            const al = @max(fl.@"align", 1);
+                            off = (off +| (al - 1)) & ~(al - 1);
+                            const pv = try self.emitLoadTyped(try self.toScalar(scrut), off, pt);
+                            if (try self.emitPatCondition(ip, pv)) |ic| {
+                                sub_ok = try self.b.bitAnd(sub_ok, ic);
+                            }
+                            off +|= fl.size;
+                        }
+                        try self.b.writeVar(res_v, self.b.current_block, sub_ok);
+                        try self.b.jump(done_blk);
+                        self.b.switchToBlock(done_blk);
+                        try self.b.sealBlock(done_blk);
+                        return try self.b.readVar(res_v, done_blk);
                     }
+                }
+                return null;
+            },
+            .pat_struct => {
+                const vname = self.extractPatStructLeafName(pat_node);
+                const inner_pats = a.extra_data.items[lhs..rhs];
+                if (sty_tag == .enum_ty) {
+                    const vsym = try self.ws.interner.intern(self.gpa, vname);
+                    if (self.tctx.lookupEnumVariant(sty, vsym)) |vloc| {
+                        const discr = if (self.tctx.enumHasPayload(sty))
+                            try self.b.load64(try self.toScalar(scrut), 0)
+                        else
+                            try self.toScalar(scrut);
+                        const tag_ok = try self.b.cmp(.cmp_eq, discr, try self.b.constU64(vloc.discr));
+                        if (!self.tctx.enumHasPayload(sty) or inner_pats.len == 0) return tag_ok;
+                        const chk_blk = try self.b.createBlock();
+                        const done_blk = try self.b.createBlock();
+                        const res_v = self.allocVarId();
+                        try self.b.writeVar(res_v, self.b.current_block, try self.b.constU64(0));
+                        try self.b.branch(tag_ok, chk_blk, done_blk);
+                        self.b.switchToBlock(chk_blk);
+                        try self.b.sealBlock(chk_blk);
+                        var sub_ok = try self.b.constU64(1);
+                        for (inner_pats) |fp| {
+                            const ftag = a.nodes.items(.tag)[fp];
+                            if (ftag == .pat_rest) continue;
+                            if (ftag != .pat_field) continue;
+                            const fname = try self.ws.interner.intern(self.gpa, self.tokSlice(a.nodes.items(.main_tok)[fp]));
+                            const sub_pat = a.nodes.items(.lhs)[fp];
+                            var off: u32 = 8;
+                            for (vloc.payload_tys, 0..) |pt, pidx| {
+                                const pl = self.tctx.layoutOf(pt);
+                                const al = @max(pl.@"align", 1);
+                                off = (off +| (al - 1)) & ~(al - 1);
+                                if (pidx < vloc.field_names.len and vloc.field_names[pidx] == fname) {
+                                    const pv = try self.emitLoadTyped(try self.toScalar(scrut), off, pt);
+                                    if (try self.emitPatCondition(sub_pat, pv)) |ic| {
+                                        sub_ok = try self.b.bitAnd(sub_ok, ic);
+                                    }
+                                    break;
+                                }
+                                off +|= pl.size;
+                            }
+                        }
+                        try self.b.writeVar(res_v, self.b.current_block, sub_ok);
+                        try self.b.jump(done_blk);
+                        self.b.switchToBlock(done_blk);
+                        try self.b.sealBlock(done_blk);
+                        return try self.b.readVar(res_v, done_blk);
+                    }
+                }
+                if (sty_tag == .struct_ty) {
+                    var cond: ?ValueId = null;
+                    for (inner_pats) |fp| {
+                        const ftag = a.nodes.items(.tag)[fp];
+                        if (ftag == .pat_rest or ftag != .pat_field) continue;
+                        const fname = try self.ws.interner.intern(self.gpa, self.tokSlice(a.nodes.items(.main_tok)[fp]));
+                        const sub_pat = a.nodes.items(.lhs)[fp];
+                        if (self.tctx.lookupStructField(sty, fname)) |floc| {
+                            const fv = try self.emitLoadTyped(try self.toScalar(scrut), floc.offset, floc.ty);
+                            if (try self.emitPatCondition(sub_pat, fv)) |fc| {
+                                cond = if (cond) |c| try self.b.bitAnd(c, fc) else fc;
+                            }
+                        }
+                    }
+                    return cond;
                 }
                 return null;
             },
@@ -4432,7 +6294,7 @@ const FnLowerer = struct {
         }
     }
 
-    /// Binds all variables in `pat_node` against `val` (including `ref byte`, `&b`, `Some(x)`, `Ok(x)`, `Err(e)`, enum payloads).
+    /// Binds all variables in `pat_node` against `val` (including `ref byte`, `&b`, `Some(x)`, `Ok(x)`, `Err(e)`, struct & enum payloads).
     fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty: TypeId) anyerror!void {
         if (pat_node == parser.null_node) return;
         const a = self.ast();
@@ -4445,10 +6307,60 @@ const FnLowerer = struct {
         const sty_tag = if (sty < self.tctx.types.len) self.tctx.types.items(.tag)[sty] else typeck.TypeTag.prim;
 
         switch (ptag) {
-            .pat_wild, .pat_lit, .pat_range, .pat_or => {},
+            .pat_wild, .pat_lit, .pat_range, .pat_rest => {},
+            .pat_or => {
+                // If an or-pattern carries bindings (e.g. `A(x) | B(x)`), check if the first alternative matches
+                // and bind from whichever alternative matched; for binding-free or-patterns (`4 | 11 | 13`), no-op.
+                if (self.patHasBindings(lhs)) {
+                    const left_cond = try self.emitPatCondition(lhs, val);
+                    if (left_cond) |lc| {
+                        const l_blk = try self.b.createBlock();
+                        const r_blk = try self.b.createBlock();
+                        const m_blk = try self.b.createBlock();
+                        try self.b.branch(lc, l_blk, r_blk);
+                        const saved = self.locals.items.len;
+                        self.b.switchToBlock(l_blk);
+                        try self.b.sealBlock(l_blk);
+                        try self.bindPattern(lhs, val, declared_ty);
+                        const l_added = self.locals.items[saved..];
+                        // Promote each newly bound scalar var to a shared Braun VarId across both arms.
+                        var shared_vars: [8]LocalBinding = undefined;
+                        const n_b = @min(l_added.len, 8);
+                        for (0..n_b) |bi| {
+                            shared_vars[bi] = l_added[bi];
+                            if (l_added[bi].kind == .scalar_var) {
+                                const sv = self.allocVarId();
+                                try self.b.writeVar(sv, self.b.current_block, try self.b.readVar(l_added[bi].slot_a, self.b.current_block));
+                                shared_vars[bi].slot_a = sv;
+                            }
+                        }
+                        try self.b.jump(m_blk);
+                        self.locals.shrinkRetainingCapacity(saved);
+                        self.b.switchToBlock(r_blk);
+                        try self.b.sealBlock(r_blk);
+                        try self.bindPattern(rhs, val, declared_ty);
+                        for (0..n_b) |bi| {
+                            if (shared_vars[bi].kind == .scalar_var) {
+                                if (self.lookupLocal(shared_vars[bi].name)) |rl| {
+                                    const rv = try self.toScalar(try self.readLocal(rl));
+                                    try self.b.writeVar(shared_vars[bi].slot_a, self.b.current_block, rv);
+                                }
+                            }
+                        }
+                        try self.b.jump(m_blk);
+                        self.locals.shrinkRetainingCapacity(saved);
+                        self.b.switchToBlock(m_blk);
+                        try self.b.sealBlock(m_blk);
+                        for (0..n_b) |bi| try self.locals.append(self.gpa, shared_vars[bi]);
+                    } else {
+                        try self.bindPattern(lhs, val, declared_ty);
+                    }
+                }
+            },
             .pat_tuple => {
-                if (sty_tag != .tuple or rhs - lhs != self.tctx.types.items(.b)[sty]) return error.UnsupportedConstruct;
+                if (sty_tag != .tuple) return error.UnsupportedConstruct;
                 for (a.extra_data.items[lhs..rhs], 0..) |pat, i| {
+                    if (a.nodes.items(.tag)[pat] == .pat_rest) break;
                     const field = self.tupleField(sty, @intCast(i)) orelse return error.UnsupportedConstruct;
                     try self.bindPayloadPattern(pat, val.val, field.offset, field.ty);
                 }
@@ -4462,18 +6374,17 @@ const FnLowerer = struct {
             .pat_ident => {
                 const name = try self.ws.interner.intern(self.gpa, self.tokSlice(main_tok));
                 try self.bindVal(name, val, declared_ty);
+                if (lhs != parser.null_node) try self.bindPattern(lhs, val, declared_ty);
             },
             .pat_path => {
                 if (rhs > lhs) {
                     const txt = self.tokSlice(rhs - 1);
                     if (std.mem.eql(u8, txt, "None") or std.mem.eql(u8, txt, "_")) return;
-                    // Don't bind unit enum variants as variables!
-                    if (sty_tag == .enum_ty) {
-                        const vsym = try self.ws.interner.intern(self.gpa, txt);
-                        if (self.tctx.lookupEnumVariant(sty, vsym) != null) return;
-                    }
-                    const name = try self.ws.interner.intern(self.gpa, txt);
-                    try self.bindVal(name, val, declared_ty);
+                    const sym = try self.ws.interner.intern(self.gpa, txt);
+                    // Don't bind unit enum variants or constants as variables!
+                    if (sty_tag == .enum_ty and self.tctx.lookupEnumVariant(sty, sym) != null) return;
+                    if (self.lookupScopedConst(sym) != null) return;
+                    try self.bindVal(sym, val, declared_ty);
                 }
             },
             .pat_tuple_struct => {
@@ -4511,6 +6422,7 @@ const FnLowerer = struct {
                     if (self.tctx.lookupEnumVariant(sty, vsym)) |vloc| {
                         var off: u32 = 8;
                         for (inner_pats, 0..) |ip, idx| {
+                            if (a.nodes.items(.tag)[ip] == .pat_rest) break;
                             const pt = if (idx < vloc.payload_tys.len) vloc.payload_tys[idx] else typeck.TY_U64;
                             const fl = self.tctx.layoutOf(pt);
                             const al = @max(fl.@"align", 1);
@@ -4520,9 +6432,80 @@ const FnLowerer = struct {
                         }
                     }
                 }
+                if (sty_tag == .struct_ty) {
+                    for (inner_pats, 0..) |ip, idx| {
+                        if (a.nodes.items(.tag)[ip] == .pat_rest) break;
+                        const floc = self.tctx.lookupStructFieldByIndex(sty, @intCast(idx)) orelse break;
+                        try self.bindPayloadPattern(ip, try self.toScalar(val), floc.offset, floc.ty);
+                    }
+                }
+            },
+            .pat_struct => {
+                const vname = self.extractPatStructLeafName(pat_node);
+                const inner_pats = a.extra_data.items[lhs..rhs];
+                if (sty_tag == .enum_ty) {
+                    const vsym = try self.ws.interner.intern(self.gpa, vname);
+                    if (self.tctx.lookupEnumVariant(sty, vsym)) |vloc| {
+                        for (inner_pats) |fp| {
+                            const ftag = a.nodes.items(.tag)[fp];
+                            if (ftag == .pat_rest) continue;
+                            const fname = try self.ws.interner.intern(self.gpa, self.tokSlice(a.nodes.items(.main_tok)[fp]));
+                            const sub_pat = if (ftag == .pat_field) a.nodes.items(.lhs)[fp] else fp;
+                            var off: u32 = 8;
+                            for (vloc.payload_tys, 0..) |pt, pidx| {
+                                const pl = self.tctx.layoutOf(pt);
+                                const al = @max(pl.@"align", 1);
+                                off = (off +| (al - 1)) & ~(al - 1);
+                                if (pidx < vloc.field_names.len and vloc.field_names[pidx] == fname) {
+                                    try self.bindPayloadPattern(sub_pat, try self.toScalar(val), off, pt);
+                                    break;
+                                }
+                                off +|= pl.size;
+                            }
+                        }
+                    }
+                } else if (sty_tag == .struct_ty) {
+                    for (inner_pats) |fp| {
+                        const ftag = a.nodes.items(.tag)[fp];
+                        if (ftag == .pat_rest) continue;
+                        const fname = try self.ws.interner.intern(self.gpa, self.tokSlice(a.nodes.items(.main_tok)[fp]));
+                        const sub_pat = if (ftag == .pat_field) a.nodes.items(.lhs)[fp] else fp;
+                        if (self.tctx.lookupStructField(sty, fname)) |floc| {
+                            try self.bindPayloadPattern(sub_pat, try self.toScalar(val), floc.offset, floc.ty);
+                        }
+                    }
+                }
             },
             else => {},
         }
+    }
+
+    fn patHasBindings(self: *const FnLowerer, pat_node: NodeIndex) bool {
+        if (pat_node == parser.null_node) return false;
+        const a = self.ast();
+        const tag = a.nodes.items(.tag)[pat_node];
+        const lhs = a.nodes.items(.lhs)[pat_node];
+        const rhs = a.nodes.items(.rhs)[pat_node];
+        return switch (tag) {
+            .pat_wild, .pat_lit, .pat_range, .pat_rest => false,
+            .pat_ident => true,
+            .pat_ref => self.patHasBindings(lhs),
+            .pat_field => self.patHasBindings(lhs),
+            .pat_or => self.patHasBindings(lhs) or self.patHasBindings(rhs),
+            .pat_tuple, .pat_tuple_struct, .pat_struct => blk: {
+                for (a.extra_data.items[lhs..rhs]) |sub| {
+                    if (self.patHasBindings(sub)) break :blk true;
+                }
+                break :blk false;
+            },
+            .pat_path => blk: {
+                if (rhs <= lhs) break :blk false;
+                const txt = self.tokSlice(rhs - 1);
+                if (txt.len == 0 or (txt[0] >= 'A' and txt[0] <= 'Z') or std.mem.eql(u8, txt, "_")) break :blk false;
+                break :blk true;
+            },
+            else => false,
+        };
     }
 
     /// Binds a payload field at `(base_ptr + offset)`, supporting `ref byte` (`(rhs & 2) != 0`)
@@ -4627,7 +6610,13 @@ const FnLowerer = struct {
         self.b.switchToBlock(else_blk);
         try self.b.sealBlock(else_blk);
         if (else_node != parser.null_node) {
-            const else_v = try self.coercePair(try self.lowerExprWithHint(else_node, if (result_ty != typeck.TY_VOID) result_ty else hint_ty), if (result_ty != typeck.TY_VOID) result_ty else hint_ty);
+            const else_hint: TypeId = if (hint_ty != typeck.TY_ERROR)
+                hint_ty
+            else if (result_ty != typeck.TY_VOID and result_ty != typeck.TY_U64)
+                result_ty
+            else
+                typeck.TY_ERROR;
+            const else_v = try self.coercePair(try self.lowerExprWithHint(else_node, else_hint), else_hint);
             if (!self.isTerminated()) {
                 any_reaches_merge = true;
                 if (else_v.kind == .agg_ptr) {
@@ -4650,6 +6639,8 @@ const FnLowerer = struct {
                     if (result_kind == .void_val) {
                         result_ty = else_v.ty;
                         result_kind = .scalar;
+                    } else if (result_ty == typeck.TY_U64 and else_v.ty != typeck.TY_U64 and self.tctx.isInt(else_v.ty)) {
+                        result_ty = else_v.ty;
                     }
                 }
                 try self.b.jump(merge_blk);
@@ -4708,20 +6699,34 @@ const FnLowerer = struct {
         for (arms, 0..) |arm_node, arm_idx| {
             const pat_node = a.nodes.items(.lhs)[arm_node];
             const body_node = a.nodes.items(.rhs)[arm_node];
+            const guard_opt = a.match_arm_guards.get(arm_node);
             const is_last = (arm_idx + 1 == arms.len);
 
             const arm_blk = try self.b.createBlock();
-            const next_blk = if (!is_last) try self.b.createBlock() else merge_blk;
+            const next_blk = if (!is_last or guard_opt != null) try self.b.createBlock() else merge_blk;
 
-            var is_unconditional = is_last;
-            if (!is_unconditional) {
-                if (try self.emitPatCondition(pat_node, scrut)) |cond_v| {
-                    try self.b.branch(cond_v, arm_blk, next_blk);
+            var is_unconditional = (is_last and guard_opt == null);
+            const pat_cond: ?ValueId = if (is_unconditional) null else try self.emitPatCondition(pat_node, scrut);
+            if (guard_opt) |guard_expr| {
+                const guard_blk = try self.b.createBlock();
+                if (pat_cond) |cond_v| {
+                    try self.b.branch(cond_v, guard_blk, next_blk);
                 } else {
-                    is_unconditional = true;
+                    try self.b.jump(guard_blk);
                 }
-            }
-            if (is_unconditional) {
+                self.b.switchToBlock(guard_blk);
+                try self.b.sealBlock(guard_blk);
+                const saved_g = self.locals.items.len;
+                try self.bindPattern(pat_node, scrut, scrut.ty);
+                const gv = try self.toScalar(try self.lowerExprWithHint(guard_expr, typeck.TY_BOOL));
+                self.locals.shrinkRetainingCapacity(saved_g);
+                if (!self.isTerminated()) {
+                    try self.b.branch(gv, arm_blk, next_blk);
+                }
+            } else if (pat_cond) |cond_v| {
+                try self.b.branch(cond_v, arm_blk, next_blk);
+            } else {
+                is_unconditional = true;
                 try self.b.jump(arm_blk);
             }
 
@@ -4763,9 +6768,12 @@ const FnLowerer = struct {
                 }
                 break;
             }
-            if (!is_last) {
+            if (!is_last or guard_opt != null) {
                 self.b.switchToBlock(next_blk);
                 try self.b.sealBlock(next_blk);
+                if (is_last) {
+                    try self.b.jump(merge_blk);
+                }
             }
         }
 
@@ -4831,8 +6839,45 @@ const FnLowerer = struct {
         const iter_node = elems[1];
         const body_node = elems[2];
 
+        // 2. For `for x in [[...], ...]` (arrays of untyped byte arrays) or `for op in [0x01, ...]`,
+        //    if the array literal elements are untyped integer literals used as `&[u8]` in `body`, hint `u8`!
         if (a.nodes.items(.tag)[iter_node] != .expr_range) {
-            const source = try self.lowerExpr(iter_node);
+            var iter_hint: TypeId = typeck.TY_ERROR;
+            if (a.nodes.items(.tag)[iter_node] == .expr_array) {
+                const el_s = a.nodes.items(.lhs)[iter_node];
+                const el_e = a.nodes.items(.rhs)[iter_node];
+                if (el_e > el_s and a.nodes.items(.tag)[a.extra_data.items[el_s]] == .expr_array) {
+                    // Array of untyped literal arrays (e.g. `[[0x49, 0x89, 0xc7], ...]`) -> default inner elem to `u8` if all literals fit in `u8`!
+                    var all_u8 = true;
+                    for (a.extra_data.items[el_s..el_e]) |sub_arr| {
+                        if (a.nodes.items(.tag)[sub_arr] != .expr_array) {
+                            all_u8 = false;
+                            break;
+                        }
+                        const ss = a.nodes.items(.lhs)[sub_arr];
+                        const se = a.nodes.items(.rhs)[sub_arr];
+                        for (a.extra_data.items[ss..se]) |lit_n| {
+                            if (a.nodes.items(.tag)[lit_n] != .expr_literal) {
+                                all_u8 = false;
+                                break;
+                            }
+                            const iv = typeck.parseRustInt(self.tokSlice(a.nodes.items(.main_tok)[lit_n])) orelse 256;
+                            if (iv > 255) {
+                                all_u8 = false;
+                                break;
+                            }
+                        }
+                        if (!all_u8) break;
+                    }
+                    if (all_u8) {
+                        const first_sub = a.extra_data.items[el_s];
+                        const sub_len: u32 = a.nodes.items(.rhs)[first_sub] - a.nodes.items(.lhs)[first_sub];
+                        const inner_arr = try self.tctx.internArray(self.gpa, typeck.TY_U8, sub_len);
+                        iter_hint = try self.tctx.internArray(self.gpa, inner_arr, el_e - el_s);
+                    }
+                }
+            }
+            const source = try self.lowerExprWithHint(iter_node, iter_hint);
             const iter = self.iterators.get(source.val) orelse
                 (try self.iteratorSource(source, false)) orelse return error.UnsupportedConstruct;
             return self.consumeIterator(iter, .{ .body = .{ .pat = pat_node, .block = body_node } }, typeck.TY_VOID);
@@ -4979,6 +7024,45 @@ const FnLowerer = struct {
                 false;
             return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(@intFromBool(enabled)) };
         }
+        if (eql(u8, name, "matches")) {
+            var mp = try parser.parseMatchesFromTokens(self.gpa, self.src(), &self.lexed().tokens, first, limit);
+            defer mp.deinit(self.gpa);
+            if (mp.ast.summary.error_count != 0) return error.UnsupportedConstruct;
+            try self.out.macro_asts.ensureUnusedCapacity(self.gpa, 1);
+            const tree = try self.gpa.create(parser.Ast);
+            tree.* = mp.ast;
+            mp.ast = .{};
+            self.out.macro_asts.appendAssumeCapacity(tree);
+            const saved = self.macro_ast;
+            self.macro_ast = tree;
+            defer self.macro_ast = saved;
+
+            const scrut = try self.lowerExpr(mp.expr);
+            const pcond = try self.emitPatCondition(mp.pat, scrut);
+            if (mp.guard == parser.null_node) {
+                return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = pcond orelse try self.b.constU64(1) };
+            }
+            const g_blk = try self.b.createBlock();
+            const d_blk = try self.b.createBlock();
+            const res_v = self.allocVarId();
+            try self.b.writeVar(res_v, self.b.current_block, try self.b.constU64(0));
+            if (pcond) |pc| {
+                try self.b.branch(pc, g_blk, d_blk);
+            } else {
+                try self.b.jump(g_blk);
+            }
+            self.b.switchToBlock(g_blk);
+            try self.b.sealBlock(g_blk);
+            const saved_loc = self.locals.items.len;
+            try self.bindPattern(mp.pat, scrut, scrut.ty);
+            const gv = try self.toScalar(try self.lowerExprWithHint(mp.guard, typeck.TY_BOOL));
+            self.locals.shrinkRetainingCapacity(saved_loc);
+            try self.b.writeVar(res_v, self.b.current_block, gv);
+            try self.b.jump(d_blk);
+            self.b.switchToBlock(d_blk);
+            try self.b.sealBlock(d_blk);
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.readVar(res_v, d_blk) };
+        }
         const assertion = if (std.mem.startsWith(u8, name, "debug_")) name[6..] else name;
         const plain = eql(u8, assertion, "assert");
         const ne = eql(u8, assertion, "assert_ne");
@@ -5011,19 +7095,43 @@ const FnLowerer = struct {
             const vec = try self.newVec(elem);
             if (parsed.is_repeat) {
                 const count = try self.toScalar(try self.lowerExprWithHint(args[1], typeck.TY_USIZE));
-                const header = try self.b.createBlock();
-                const body = try self.b.createBlock();
-                const done = try self.b.createBlock();
-                try self.b.jump(header);
-                self.b.switchToBlock(header);
-                try self.b.branch(try self.b.cmp(.cmp_ult, try self.b.load64(vec.val, 8), count), body, done);
-                self.b.switchToBlock(body);
-                try self.b.sealBlock(body);
-                try self.pushVec(vec, try self.cloneElement(elem, value));
-                try self.b.jump(header);
-                try self.b.sealBlock(header);
-                self.b.switchToBlock(done);
-                try self.b.sealBlock(done);
+                try self.reserveVec(vec, elem, count);
+                if (value.kind == .scalar) {
+                    const stride = @max(@as(u32, 1), self.tctx.layoutOf(elem).size);
+                    const base_ptr = try self.b.load64(vec.val, 0);
+                    const iv = self.allocVarId();
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.constU64(0));
+                    const header = try self.b.createBlock();
+                    const body = try self.b.createBlock();
+                    const done = try self.b.createBlock();
+                    try self.b.jump(header);
+                    self.b.switchToBlock(header);
+                    const cur = try self.b.readVar(iv, header);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, cur, count), body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    try self.emitStoreTyped(try self.b.gep(base_ptr, cur, stride), 0, elem, value);
+                    try self.b.writeVar(iv, self.b.current_block, try self.b.add(cur, try self.b.constU64(1)));
+                    try self.b.jump(header);
+                    try self.b.sealBlock(header);
+                    self.b.switchToBlock(done);
+                    try self.b.sealBlock(done);
+                    try self.b.store64(vec.val, count, 8);
+                } else {
+                    const header = try self.b.createBlock();
+                    const body = try self.b.createBlock();
+                    const done = try self.b.createBlock();
+                    try self.b.jump(header);
+                    self.b.switchToBlock(header);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, try self.b.load64(vec.val, 8), count), body, done);
+                    self.b.switchToBlock(body);
+                    try self.b.sealBlock(body);
+                    try self.pushVec(vec, try self.cloneElement(elem, value));
+                    try self.b.jump(header);
+                    try self.b.sealBlock(header);
+                    self.b.switchToBlock(done);
+                    try self.b.sealBlock(done);
+                }
             } else {
                 try self.pushVec(vec, value);
                 for (args[1..]) |arg| try self.pushVec(vec, try self.lowerExprWithHint(arg, elem));
@@ -5142,6 +7250,17 @@ fn collectIdentRefsInSubtree(
             try out.put(gpa, sym, {});
             continue;
         }
+        if (tag == .expr_macro_call) {
+            var t = lhss[n];
+            const e = rhss[n];
+            while (t < e and t < tok_tags.len) : (t += 1) {
+                if (tok_tags[t].isIdentLike()) {
+                    const sym = try ws.interner.intern(gpa, resolve.tokText(src, lexed, t));
+                    try out.put(gpa, sym, {});
+                }
+            }
+            continue;
+        }
         try pushNodeChildren(gpa, ast, n, lhss[n], rhss[n], &stack);
     }
 }
@@ -5172,7 +7291,12 @@ fn pushNodeChildren(
         .expr_closure => {
             try stack.append(gpa, rhs);
         },
-        .expr_binary, .expr_assign, .expr_index, .expr_array_repeat, .expr_while, .expr_match_arm, .expr_let_cond, .expr_range => {
+        .expr_match_arm => {
+            try stack.append(gpa, lhs);
+            try stack.append(gpa, rhs);
+            if (ast.match_arm_guards.get(n)) |g| try stack.append(gpa, g);
+        },
+        .expr_binary, .expr_assign, .expr_index, .expr_array_repeat, .expr_while, .expr_let_cond, .expr_range => {
             try stack.append(gpa, lhs);
             try stack.append(gpa, rhs);
         },
@@ -5236,6 +7360,7 @@ fn lowerFunction(
         .out = out,
         .opts = opts,
         .file_id = fi,
+        .scope = res.items.items(.scope)[spec.item_id],
         .item_id = spec.item_id,
         .self_ty = spec.self_ty,
         .subst = spec.subst,
@@ -5335,6 +7460,7 @@ fn lowerClosureFunction(
         .out = out,
         .opts = opts,
         .file_id = fi,
+        .scope = crec.scope,
         .item_id = NONE,
         .self_ty = spec.self_ty,
         .subst = spec.subst,

@@ -321,11 +321,24 @@ pub const enc = struct {
         const immhi: u32 = (u21_bits >> 2) & 0x7FFFF;
         return 0x1000_0000 | (immlo << 29) | (immhi << 5) | rd;
     }
+
+    pub inline fn adrp(rd: u5, page_delta: i21) u32 {
+        const u21_bits: u32 = @as(u21, @bitCast(page_delta));
+        const immlo: u32 = u21_bits & 0x3;
+        const immhi: u32 = (u21_bits >> 2) & 0x7FFFF;
+        return 0x9000_0000 | (immlo << 29) | (immhi << 5) | rd;
+    }
 };
 
 // ============================================================================
 // Compiled Artifact (Flat AArch64 Machine Words + Rodata + Entry Offsets)
 // ============================================================================
+
+pub const GlobalPatch = struct {
+    word_idx: u32,
+    offset: u32,
+    rd: u5,
+};
 
 pub const CompiledModule = struct {
     /// Machine code words followed by 4-byte-aligned embedded rodata words.
@@ -334,10 +347,13 @@ pub const CompiledModule = struct {
     code_words: u32 = 0,
     /// Byte offset of each function in the flat image (always 4-byte aligned).
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
+    /// Patch sites for `.global_addr` (4 reserved instruction words each).
+    global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
 
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
+        self.global_patches.deinit(allocator);
     }
 
     pub fn asBytes(self: *const CompiledModule) []const u8 {
@@ -424,7 +440,7 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     for (module.functions.items) |*func| {
         const start_word: u32 = @intCast(out.words.items.len);
         out.fn_byte_offsets.appendAssumeCapacity(start_word * 4);
-        try compileFunction(allocator, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches);
+        try compileFunction(allocator, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches, &out.global_patches);
     }
 
     out.code_words = @intCast(out.words.items.len);
@@ -483,6 +499,7 @@ fn compileFunction(
     call_patches: *std.ArrayListUnmanaged(CallPatch),
     fn_addr_patches: *std.ArrayListUnmanaged(FnAddrPatch),
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
+    global_patches: *std.ArrayListUnmanaged(GlobalPatch),
 ) CodegenError!void {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
@@ -508,9 +525,16 @@ fn compileFunction(
 
     var call_positions: std.ArrayListUnmanaged(u32) = .empty;
 
+    var any_out_of_order = false;
     const recordUse = struct {
-        inline fn f(ends: []u32, v: ValueId, pos: u32) void {
-            if (v < ends.len and pos > ends[v]) ends[v] = pos;
+        inline fn f(starts: []u32, ends: []u32, out_of_order: *bool, v: ValueId, pos: u32) void {
+            if (v < ends.len) {
+                if (pos > ends[v]) ends[v] = pos;
+                if (starts[v] == NONE or pos < starts[v]) {
+                    if (starts[v] != NONE and pos < starts[v]) out_of_order.* = true;
+                    starts[v] = pos;
+                }
+            }
         }
     }.f;
 
@@ -520,7 +544,11 @@ fn compileFunction(
             def_block[i] = @intCast(b_idx);
             const op = ops[i];
             if (op.producesValue() and op != .stack_alloc) {
-                iv_start[i] = i;
+                if (iv_start[i] == NONE or i < iv_start[i]) {
+                    iv_start[i] = i;
+                } else if (iv_start[i] < i) {
+                    any_out_of_order = true;
+                }
                 if (i > iv_end[i]) iv_end[i] = i;
             }
             if (op == .call or op == .call_indirect or op == .syscall or op == .memchr) {
@@ -555,26 +583,26 @@ fn compileFunction(
                 .sfi_store8,
                 .sfi_store64,
                 => {
-                    recordUse(iv_end, lhss[i], i);
-                    recordUse(iv_end, rhss[i], i);
+                    recordUse(iv_start, iv_end, &any_out_of_order, lhss[i], i);
+                    recordUse(iv_start, iv_end, &any_out_of_order, rhss[i], i);
                 },
                 .select, .memchr => {
-                    recordUse(iv_end, lhss[i], i);
-                    recordUse(iv_end, rhss[i], i);
-                    recordUse(iv_end, auxs[i], i);
+                    recordUse(iv_start, iv_end, &any_out_of_order, lhss[i], i);
+                    recordUse(iv_start, iv_end, &any_out_of_order, rhss[i], i);
+                    recordUse(iv_start, iv_end, &any_out_of_order, auxs[i], i);
                 },
                 .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .ret, .copy => {
-                    recordUse(iv_end, lhss[i], i);
+                    recordUse(iv_start, iv_end, &any_out_of_order, lhss[i], i);
                 },
                 .call, .call_indirect, .syscall => {
-                    if (op == .call_indirect) recordUse(iv_end, auxs[i], i);
-                    for (func.callArgsOf(i)) |a| recordUse(iv_end, a, i);
+                    if (op == .call_indirect) recordUse(iv_start, iv_end, &any_out_of_order, auxs[i], i);
+                    for (func.callArgsOf(i)) |a| recordUse(iv_start, iv_end, &any_out_of_order, a, i);
                 },
                 .phi => {
                     // Phi incoming values are read at the end of their predecessor block.
                     for (func.phiArgsOf(i)) |inc| {
                         const pred_end = func.blocks.items[inc.block].inst_end - 1;
-                        recordUse(iv_end, inc.value, pred_end);
+                        recordUse(iv_start, iv_end, &any_out_of_order, inc.value, pred_end);
                     }
                 },
                 else => {},
@@ -692,14 +720,29 @@ fn compileFunction(
         }
     }
 
-    for (0..n_insts) |i_usize| {
-        const i: u32 = @intCast(i_usize);
+    const alloc_order = if (any_out_of_order) blk: {
+        const ord = try scratch.alloc(u32, n_insts);
+        for (ord, 0..) |*slot, idx| slot.* = @intCast(idx);
+        const Ctx = struct {
+            starts: []const u32,
+            fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                if (ctx.starts[a] != ctx.starts[b]) return ctx.starts[a] < ctx.starts[b];
+                return a < b;
+            }
+        };
+        std.mem.sort(u32, ord, Ctx{ .starts = iv_start }, Ctx.lessThan);
+        break :blk ord;
+    } else null;
+
+    for (0..n_insts) |ord_idx| {
+        const i: u32 = if (alloc_order) |ord| ord[ord_idx] else @intCast(ord_idx);
         if (ops[i] == .param or iv_start[i] == NONE) continue;
+        const cur_start = iv_start[i];
 
         var chosen: ?u5 = null;
         if (crosses_call[i] == 0) {
             for (CALLER_REGS) |r| {
-                if (reg_free_at[r] <= i) {
+                if (reg_free_at[r] <= cur_start) {
                     chosen = r;
                     break;
                 }
@@ -707,7 +750,7 @@ fn compileFunction(
         }
         if (chosen == null) {
             for (callee_pool) |r| {
-                if (reg_free_at[r] <= i) {
+                if (reg_free_at[r] <= cur_start) {
                     chosen = r;
                     used_callee_mask |= (@as(u32, 1) << r);
                     break;
@@ -845,6 +888,14 @@ fn compileFunction(
                     const patch_idx: u32 = @intCast(code.items.len);
                     try code.append(allocator, enc.NOP); // Patched to `adr rd, #delta`
                     try rodata_patches.append(scratch, .{ .word_idx = patch_idx, .rodata_offset = lhss[i], .rd = rd });
+                    if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
+                .global_addr => {
+                    if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+                    const rd = dstRegOr(dst, SCR0);
+                    const patch_idx: u32 = @intCast(code.items.len);
+                    try code.appendSlice(allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                    try global_patches.append(allocator, .{ .word_idx = patch_idx, .offset = lhss[i], .rd = rd });
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .copy => {

@@ -92,6 +92,10 @@ pub const ResolveResult = struct {
     trait_methods: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
     /// `(owner_type, assoc_type_name)` -> `ItemId` (`type Captures = ...; type Error = ...;`)
     assoc_types: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
+    /// `(owner_type, assoc_const_name)` -> `ItemId` (`impl T { const FOO: u64 = ...; }`)
+    assoc_consts: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
+    /// `scope` -> list of enum `ItemId`s imported via `use EnumName::*;`
+    scope_enum_globs: std.AutoHashMapUnmanaged(ScopeId, std.ArrayListUnmanaged(ItemId)) = .empty,
     /// All `impl Trait for Type` blocks (including blanket `impl<'a, M: Trait> Trait for &'a M`).
     trait_impls: std.ArrayListUnmanaged(TraitImplRow) = .empty,
     /// Derived traits (`#[derive(Clone, Copy, PartialEq, ...)]`) per struct/enum `ItemId`.
@@ -142,6 +146,10 @@ pub const ResolveResult = struct {
         self.trait_method_order.deinit(gpa);
         self.trait_methods.deinit(gpa);
         self.assoc_types.deinit(gpa);
+        self.assoc_consts.deinit(gpa);
+        var eglobs = self.scope_enum_globs.valueIterator();
+        while (eglobs.next()) |list| list.deinit(gpa);
+        self.scope_enum_globs.deinit(gpa);
         self.trait_impls.deinit(gpa);
         self.item_derives.deinit(gpa);
         self.file_scopes.deinit(gpa);
@@ -177,6 +185,15 @@ pub const ResolveResult = struct {
 
     pub inline fn lookupAssocType(self: *const ResolveResult, owner_type: SymId, assoc_name: SymId) ?ItemId {
         return self.assoc_types.get(.{ .owner_type = owner_type, .method_name = assoc_name });
+    }
+
+    pub inline fn lookupAssocConst(self: *const ResolveResult, owner_type: SymId, const_name: SymId) ?ItemId {
+        return self.assoc_consts.get(.{ .owner_type = owner_type, .method_name = const_name });
+    }
+
+    pub fn enumGlobsInScope(self: *const ResolveResult, scope: ScopeId) []const ItemId {
+        const list = self.scope_enum_globs.get(scope) orelse return &.{};
+        return list.items;
     }
 
     pub fn hasTraitImpl(self: *const ResolveResult, owner_type: SymId, trait_name: SymId) bool {
@@ -332,22 +349,25 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
         const resolveds = out.items.items(.resolved);
 
         for (dirty_imports.items) |item_id| {
-            if (resolveds[item_id]) continue;
             const kind = kinds[item_id];
+            if (resolveds[item_id] and kind != .use_import) continue;
             const scope = scopes[item_id];
             const fi = file_ids[item_id];
             const node = ast_nodes[item_id];
 
             if (kind == .extern_crate) {
                 resolveds[item_id] = true;
-                try bindScope(gpa, &out, scope, names[item_id], item_id);
+                _ = try bindScope(gpa, &out, scope, names[item_id], item_id);
                 progress = true;
             } else if (kind == .use_import) {
-                const imported = try resolveUseNode(gpa, ws, &out, fi, scope, node, item_id);
-                if (imported) {
+                const res_u = try resolveUseNode(gpa, ws, &out, fi, scope, node, item_id);
+                if (res_u.added_any) progress = true;
+                if (res_u.all_resolved and !res_u.has_glob) {
                     resolveds[item_id] = true;
-                    progress = true;
                 } else {
+                    if (res_u.all_resolved) resolveds[item_id] = true;
+                    // Keep glob/unresolved imports active until fixpoint settles so transitive
+                    // `pub use` -> `use crate::*` -> `use super::*` chains propagate completely.
                     try next_dirty.append(gpa, item_id);
                 }
             }
@@ -442,8 +462,8 @@ fn collectItems(
                         try out.method_map.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
                     }
                 } else {
-                    try bindScope(gpa, out, scope, name_sym, item_id);
-                    try bindScope(gpa, out, 0, name_sym, item_id);
+                    _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                    _ = try bindScope(gpa, out, 0, name_sym, item_id);
                     if (!out.fn_map.contains(name_sym)) {
                         try out.fn_map.put(gpa, name_sym, item_id);
                     }
@@ -466,8 +486,8 @@ fn collectItems(
                 if (ast.derive_flags.get(node)) |df| {
                     try out.item_derives.put(gpa, item_id, df);
                 }
-                try bindScope(gpa, out, scope, name_sym, item_id);
-                try bindScope(gpa, out, 0, name_sym, item_id);
+                _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                _ = try bindScope(gpa, out, 0, name_sym, item_id);
                 if (!out.type_map.contains(name_sym)) {
                     try out.type_map.put(gpa, name_sym, item_id);
                 }
@@ -489,8 +509,8 @@ fn collectItems(
                 if (ast.derive_flags.get(node)) |df| {
                     try out.item_derives.put(gpa, item_id, df);
                 }
-                try bindScope(gpa, out, scope, name_sym, item_id);
-                try bindScope(gpa, out, 0, name_sym, item_id);
+                _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                _ = try bindScope(gpa, out, 0, name_sym, item_id);
                 if (!out.type_map.contains(name_sym)) {
                     try out.type_map.put(gpa, name_sym, item_id);
                 }
@@ -509,8 +529,8 @@ fn collectItems(
                     .ast_node = node,
                     .resolved = true,
                 });
-                try bindScope(gpa, out, scope, name_sym, item_id);
-                try bindScope(gpa, out, 0, name_sym, item_id);
+                _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                _ = try bindScope(gpa, out, 0, name_sym, item_id);
                 if (!out.type_map.contains(name_sym)) {
                     try out.type_map.put(gpa, name_sym, item_id);
                 }
@@ -558,7 +578,7 @@ fn collectItems(
                 if (owner_type != .empty and !in_trait_def) {
                     try out.assoc_types.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
                 } else if (!in_trait_def) {
-                    try bindScope(gpa, out, scope, name_sym, item_id);
+                    _ = try bindScope(gpa, out, scope, name_sym, item_id);
                     if (!out.type_map.contains(name_sym)) {
                         try out.type_map.put(gpa, name_sym, item_id);
                     }
@@ -583,9 +603,13 @@ fn collectItems(
                     .resolved = true,
                 });
                 if (name_sym != .empty) {
-                    try bindScope(gpa, out, scope, name_sym, item_id);
-                    if (owner_type == .empty and !out.const_map.contains(name_sym)) {
-                        try out.const_map.put(gpa, name_sym, item_id);
+                    if (owner_type != .empty) {
+                        try out.assoc_consts.put(gpa, .{ .owner_type = owner_type, .method_name = name_sym }, item_id);
+                    } else {
+                        _ = try bindScope(gpa, out, scope, name_sym, item_id);
+                        if (!out.const_map.contains(name_sym)) {
+                            try out.const_map.put(gpa, name_sym, item_id);
+                        }
                     }
                 }
             },
@@ -617,7 +641,7 @@ fn collectItems(
                 });
                 try out.scope_parent.put(gpa, mod_scope, scope);
                 try out.mod_scopes.put(gpa, item_id, mod_scope);
-                try bindScope(gpa, out, scope, name_sym, item_id);
+                _ = try bindScope(gpa, out, scope, name_sym, item_id);
                 // Inline module `mod foo { ... }` has rhs != null_node.
                 if (rhss[node] != parser.null_node) {
                     const sub_items = ast.extra_data.items[lhss[node]..rhss[node]];
@@ -697,117 +721,208 @@ fn isRefBlanketImpl(
     return false;
 }
 
-fn resolveUseNode(
+const UseResolveStatus = struct {
+    all_resolved: bool = true,
+    added_any: bool = false,
+    has_glob: bool = false,
+};
+
+fn addEnumGlob(gpa: Allocator, out: *ResolveResult, scope: ScopeId, enum_item: ItemId) Allocator.Error!bool {
+    const gop = try out.scope_enum_globs.getOrPut(gpa, scope);
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    for (gop.value_ptr.items) |existing| {
+        if (existing == enum_item) return false;
+    }
+    try gop.value_ptr.append(gpa, enum_item);
+    return true;
+}
+
+fn resolveUseTree(
     gpa: Allocator,
     ws: *workspace.Workspace,
     out: *ResolveResult,
     file_id: FileId,
-    scope: ScopeId,
-    node: NodeIndex,
+    dest_scope: ScopeId,
+    base_scope: ?ScopeId,
+    is_root: bool,
+    start_tok: u32,
+    end_tok: u32,
     item_id: ItemId,
-) Allocator.Error!bool {
-    const ast = &ws.files.items(.ast)[file_id];
+) Allocator.Error!UseResolveStatus {
     const lexed = &ws.files.items(.lexed)[file_id];
     const src = ws.files.items(.src)[file_id];
     const tok_tags = lexed.tokens.items(.tag);
-    const start_tok = ast.nodes.items(.lhs)[node];
-    const end_tok = ast.nodes.items(.rhs)[node];
+    var status: UseResolveStatus = .{};
 
-    // Walk prefix segments (e.g. `crate::interpolate::` or `grep_matcher::`) to resolve exact target scope!
-    var cur_scope: ?ScopeId = null;
     var t = start_tok;
-    if (t < end_tok and t < tok_tags.len and tok_tags[t] == .colon_colon) t += 1;
+    while (t < end_tok and t < tok_tags.len and (tok_tags[t] == .comma or tok_tags[t] == .semi)) t += 1;
+    if (t >= end_tok or t >= tok_tags.len) return status;
 
-    // Consume only segments followed by ::, leaving the leaf (including an alias) intact.
+    var cur_scope: ?ScopeId = base_scope;
+    var cur_enum_item: ?ItemId = null;
+    if (t < end_tok and tok_tags[t] == .colon_colon) t += 1;
+
     const first = t;
     while (t + 1 < end_tok and t + 1 < tok_tags.len and
         tok_tags[t].isAnyKeywordOrIdent() and tok_tags[t + 1] == .colon_colon) : (t += 2)
     {
         if (tok_tags[t] == .kw_super) {
-            cur_scope = out.scope_parent.get(cur_scope orelse scope) orelse return false;
-        } else if (t == first and tok_tags[t] == .kw_crate) {
+            cur_scope = out.scope_parent.get(cur_scope orelse dest_scope) orelse {
+                status.all_resolved = false;
+                return status;
+            };
+            cur_enum_item = null;
+        } else if (is_root and t == first and tok_tags[t] == .kw_crate) {
             const cid = ws.files.items(.crate_id)[file_id];
             const root_fi = ws.crates.items(.root_file)[cid];
-            if (root_fi >= out.file_scopes.items.len) return false;
+            if (root_fi >= out.file_scopes.items.len) {
+                status.all_resolved = false;
+                return status;
+            }
             cur_scope = out.file_scopes.items[root_fi];
-        } else if (t == first and tok_tags[t] == .kw_self) {
-            cur_scope = scope;
+            cur_enum_item = null;
+        } else if (is_root and t == first and tok_tags[t] == .kw_self) {
+            cur_scope = dest_scope;
+            cur_enum_item = null;
         } else {
             const sym = try ws.interner.intern(gpa, tokText(src, lexed, t));
-            if (t == first) {
+            if (is_root and t == first) {
                 const cid = ws.files.items(.crate_id)[file_id];
                 const start = ws.crates.items(.dep_start)[cid];
                 const len = ws.crates.items(.dep_len)[cid];
                 // Cargo aliases are local to the importing crate.
+                var found_dep = false;
                 for (ws.crate_dep_edges.items[start..][0..len]) |edge| {
                     if (edge.alias != sym) continue;
                     const root = ws.crates.items(.root_file)[edge.to];
-                    if (root >= out.file_scopes.items.len) return false;
-                    cur_scope = out.file_scopes.items[root];
-                    break;
-                } else if (out.lookupInScope(scope, sym)) |local_mod| {
-                    if (out.mod_scopes.get(local_mod)) |ms| {
-                        cur_scope = ms;
-                    } else {
-                        cur_scope = out.crate_scopes.get(sym);
+                    if (root >= out.file_scopes.items.len) {
+                        status.all_resolved = false;
+                        return status;
                     }
-                } else {
-                    cur_scope = out.crate_scopes.get(sym);
+                    cur_scope = out.file_scopes.items[root];
+                    found_dep = true;
+                    break;
                 }
-                if (cur_scope != null) continue;
+                if (found_dep) continue;
+                if (out.lookupInScope(dest_scope, sym)) |local_item| {
+                    if (out.mod_scopes.get(local_item)) |ms| {
+                        cur_scope = ms;
+                        continue;
+                    }
+                    if (out.items.items(.kind)[local_item] == .enum_def) {
+                        cur_enum_item = local_item;
+                        continue;
+                    }
+                }
+                if (out.crate_scopes.get(sym)) |cs| {
+                    cur_scope = cs;
+                    continue;
+                }
+                if (out.lookupType(sym)) |ti| {
+                    if (out.items.items(.kind)[ti] == .enum_def) {
+                        cur_enum_item = ti;
+                        continue;
+                    }
+                }
+                status.all_resolved = false;
+                return status;
             }
-            const module = out.lookupInScope(cur_scope orelse scope, sym) orelse return false;
-            cur_scope = out.mod_scopes.get(module) orelse return false;
+            const lookup_scope = cur_scope orelse dest_scope;
+            const target_item = out.lookupInScope(lookup_scope, sym) orelse {
+                status.all_resolved = false;
+                return status;
+            };
+            if (out.mod_scopes.get(target_item)) |ms| {
+                cur_scope = ms;
+                cur_enum_item = null;
+            } else if (out.items.items(.kind)[target_item] == .enum_def) {
+                cur_enum_item = target_item;
+            } else {
+                status.all_resolved = false;
+                return status;
+            }
         }
     }
 
-    if (t >= end_tok or t >= tok_tags.len) return false;
+    if (t >= end_tok or t >= tok_tags.len) {
+        status.all_resolved = false;
+        return status;
+    }
+
     if (tok_tags[t] == .star) {
-        const source = cur_scope orelse return false;
+        status.has_glob = true;
+        if (cur_enum_item) |eitem| {
+            if (try addEnumGlob(gpa, out, dest_scope, eitem)) status.added_any = true;
+            return status;
+        }
+        const source = cur_scope orelse {
+            status.all_resolved = false;
+            return status;
+        };
         var idx = out.scope_tail.get(source);
         while (idx) |i| {
-            // bindScope can grow scope_entries, so copy before appending.
             const entry = out.scope_entries.get(i);
-            try bindScope(gpa, out, scope, entry.name, entry.item);
+            if (try bindScope(gpa, out, dest_scope, entry.name, entry.item)) status.added_any = true;
             idx = entry.previous;
         }
-        return true;
+        // Also propagate enum globs from `source` into `dest_scope` (e.g. `use super::*;` in nested tests).
+        const src_eglobs_len = out.enumGlobsInScope(source).len;
+        for (0..src_eglobs_len) |ei| {
+            const eitem = out.enumGlobsInScope(source)[ei];
+            if (try addEnumGlob(gpa, out, dest_scope, eitem)) status.added_any = true;
+        }
+        return status;
     }
 
-    // Bind leaf import(s): either `{A, B as C, ...}` or single leaf `Foo [as Bar]`.
-    var bound_any = false;
-    const leaf_start = if (tok_tags[t] == .l_brace) t + 1 else t;
+    if (tok_tags[t] == .l_brace) {
+        var k = t + 1;
+        var elem_start = k;
+        var depth: u32 = 1;
+        while (k < end_tok and k < tok_tags.len and depth > 0) : (k += 1) {
+            switch (tok_tags[k]) {
+                .l_brace => depth += 1,
+                .r_brace => {
+                    depth -= 1;
+                    if (depth == 0) {
+                        if (k > elem_start) {
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, item_id);
+                            if (!sub.all_resolved) status.all_resolved = false;
+                            if (sub.added_any) status.added_any = true;
+                            if (sub.has_glob) status.has_glob = true;
+                        }
+                        break;
+                    }
+                },
+                .comma => {
+                    if (depth == 1) {
+                        if (k > elem_start) {
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, is_root and cur_scope == null, elem_start, k, item_id);
+                            if (!sub.all_resolved) status.all_resolved = false;
+                            if (sub.added_any) status.added_any = true;
+                            if (sub.has_glob) status.has_glob = true;
+                        }
+                        elem_start = k + 1;
+                    }
+                },
+                else => {},
+            }
+        }
+        return status;
+    }
+
+    // Single leaf: `Foo [as Bar]` or `self [as Bar]`
     var orig_ident: ?u32 = null;
     var alias_ident: ?u32 = null;
     var saw_as = false;
-    var k = leaf_start;
+    var k = t;
     while (k < end_tok and k < tok_tags.len) : (k += 1) {
         const tag = tok_tags[k];
         if (tag == .kw_as) {
             saw_as = true;
-        } else if (tag.isIdentLike()) {
-            if (saw_as) {
-                alias_ident = k;
-            } else {
-                orig_ident = k;
-            }
-        } else if (tag == .comma or tag == .r_brace or tag == .semi) {
-            if (orig_ident) |oid| {
-                const orig_sym = try ws.interner.intern(gpa, tokText(src, lexed, oid));
-                const bind_sym = if (alias_ident) |aid|
-                    try ws.interner.intern(gpa, tokText(src, lexed, aid))
-                else
-                    orig_sym;
-                const target = (if (cur_scope) |cs| out.lookupInScope(cs, orig_sym) else null) orelse
-                    out.lookupInScope(0, orig_sym) orelse
-                    item_id;
-                try bindScope(gpa, out, scope, bind_sym, target);
-                out.items.items(.name)[item_id] = bind_sym;
-                bound_any = true;
-            }
-            orig_ident = null;
-            alias_ident = null;
-            saw_as = false;
+        } else if (tag.isIdentLike() or tag == .kw_self) {
+            if (saw_as) alias_ident = k else orig_ident = k;
+        } else if (tag == .semi or tag == .comma or tag == .r_brace) {
+            break;
         }
     }
     if (orig_ident) |oid| {
@@ -818,12 +933,34 @@ fn resolveUseNode(
             orig_sym;
         const target = (if (cur_scope) |cs| out.lookupInScope(cs, orig_sym) else null) orelse
             out.lookupInScope(0, orig_sym) orelse
-            item_id;
-        try bindScope(gpa, out, scope, bind_sym, target);
-        out.items.items(.name)[item_id] = bind_sym;
-        bound_any = true;
+            blk: {
+                status.all_resolved = false;
+                break :blk item_id;
+            };
+        if (target != item_id) {
+            if (try bindScope(gpa, out, dest_scope, bind_sym, target)) status.added_any = true;
+            out.items.items(.name)[item_id] = bind_sym;
+        } else if (cur_scope == null) {
+            _ = try bindScope(gpa, out, dest_scope, bind_sym, item_id);
+            out.items.items(.name)[item_id] = bind_sym;
+        }
     }
-    return bound_any;
+    return status;
+}
+
+fn resolveUseNode(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    out: *ResolveResult,
+    file_id: FileId,
+    scope: ScopeId,
+    node: NodeIndex,
+    item_id: ItemId,
+) Allocator.Error!UseResolveStatus {
+    const ast = &ws.files.items(.ast)[file_id];
+    const start_tok = ast.nodes.items(.lhs)[node];
+    const end_tok = ast.nodes.items(.rhs)[node];
+    return resolveUseTree(gpa, ws, out, file_id, scope, null, true, start_tok, end_tok, item_id);
 }
 
 fn extractTypeHeadSym(gpa: Allocator, ws: *workspace.Workspace, file_id: FileId, ty_node: NodeIndex) Allocator.Error!SymId {
@@ -876,8 +1013,8 @@ fn addItem(gpa: Allocator, out: *ResolveResult, row: ItemRow) Allocator.Error!It
     return id;
 }
 
-fn bindScope(gpa: Allocator, out: *ResolveResult, scope: ScopeId, name: SymId, item: ItemId) Allocator.Error!void {
-    if (name == .empty) return;
+fn bindScope(gpa: Allocator, out: *ResolveResult, scope: ScopeId, name: SymId, item: ItemId) Allocator.Error!bool {
+    if (name == .empty) return false;
     const key = packScopeKey(scope, name);
     if (!out.scope_map.contains(key)) {
         try out.scope_map.put(gpa, key, item);
@@ -885,7 +1022,9 @@ fn bindScope(gpa: Allocator, out: *ResolveResult, scope: ScopeId, name: SymId, i
         const previous = if (tail.found_existing) tail.value_ptr.* else null;
         tail.value_ptr.* = @intCast(out.scope_entries.len);
         try out.scope_entries.append(gpa, .{ .scope = scope, .name = name, .item = item, .previous = previous });
+        return true;
     }
+    return false;
 }
 
 fn kahnTopoSort(

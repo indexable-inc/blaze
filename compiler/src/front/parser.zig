@@ -107,6 +107,7 @@ pub const NodeTag = enum(u8) {
     pat_tuple_struct,
     pat_or,
     pat_rest,
+    pat_field,
     pat_macro,
 
     // Types
@@ -185,6 +186,16 @@ pub const Ast = struct {
     test_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     /// Items annotated with `#[derive(...)]`.
     derive_flags: std.AutoHashMapUnmanaged(NodeIndex, DeriveFlags) = .empty,
+    /// Match arm guards (`expr_match_arm` -> guard expr node).
+    match_arm_guards: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
+    /// Method call turbofish token spans (`expr_method_call` -> `{ open_lt + 1, close_gt }`).
+    method_turbofish: std.AutoHashMapUnmanaged(NodeIndex, [2]u32) = .empty,
+    /// Struct-like enum variant field name tokens (`enum_variant` -> `{ extra_start, count }`).
+    enum_variant_field_names: std.AutoHashMapUnmanaged(NodeIndex, [2]u32) = .empty,
+    /// Enum variants annotated with `#[default]`.
+    default_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+    /// Structs / enums annotated with `#[repr(C)]`.
+    repr_c_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
 
     pub fn deinit(self: *Ast, gpa: Allocator) void {
         self.nodes.deinit(gpa);
@@ -194,6 +205,11 @@ pub const Ast = struct {
         self.should_panic_nodes.deinit(gpa);
         self.test_nodes.deinit(gpa);
         self.derive_flags.deinit(gpa);
+        self.match_arm_guards.deinit(gpa);
+        self.method_turbofish.deinit(gpa);
+        self.enum_variant_field_names.deinit(gpa);
+        self.default_nodes.deinit(gpa);
+        self.repr_c_nodes.deinit(gpa);
         self.* = .{};
     }
 
@@ -283,6 +299,11 @@ pub const Ast = struct {
         if (extra_start == null_node) return &.{};
         const count = self.extra_data.items[extra_start];
         return self.extra_data.items[extra_start + 1 .. extra_start + 1 + count];
+    }
+
+    pub fn enumVariantFieldNames(self: *const Ast, variant_node: NodeIndex) ?[]const u32 {
+        const span = self.enum_variant_field_names.get(variant_node) orelse return null;
+        return self.extra_data.items[span[0] .. span[0] + span[1]];
     }
 
     pub const ClosureInfo = struct {
@@ -377,6 +398,45 @@ pub fn parseExprsFromTokens(gpa: Allocator, src: []const u8, tokens: *const Toke
     const span = try p.pushSpan(out.args.items);
     out.ast.nodes.items(.lhs)[0] = span.start;
     out.ast.nodes.items(.rhs)[0] = span.end;
+    return out;
+}
+
+pub const ParsedMatchesMacro = struct {
+    ast: Ast,
+    expr: NodeIndex = null_node,
+    pat: NodeIndex = null_node,
+    guard: NodeIndex = null_node,
+
+    pub fn deinit(self: *ParsedMatchesMacro, gpa: Allocator) void {
+        self.ast.deinit(gpa);
+    }
+};
+
+/// Parse `matches!(expr, pat [if guard] [,])` from a half-open token range.
+pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32) Allocator.Error!ParsedMatchesMacro {
+    var out = ParsedMatchesMacro{ .ast = .{} };
+    errdefer out.deinit(gpa);
+    var p = Parser{
+        .gpa = gpa,
+        .src = src,
+        .tags = tokens.items(.tag)[0..end_tok],
+        .starts = tokens.items(.start),
+        .lens = tokens.items(.len),
+        .pos = start_tok,
+        .ast = &out.ast,
+    };
+    _ = try p.addNode(.root, start_tok, 0, 0);
+    out.expr = try p.parseExpr(true);
+    if (!p.eat(.comma)) {
+        _ = try p.recordError();
+        return out;
+    }
+    out.pat = try p.parsePattern();
+    if (p.eat(.kw_if)) {
+        out.guard = try p.parseExpr(true);
+    }
+    _ = p.eat(.comma);
+    if (p.peek() != .eof) _ = try p.recordError();
     return out;
 }
 
@@ -505,6 +565,8 @@ const Parser = struct {
         is_ignore: bool = false,
         is_should_panic: bool = false,
         is_test: bool = false,
+        is_default: bool = false,
+        is_repr_c: bool = false,
         derives: DeriveFlags = .{},
     };
 
@@ -513,6 +575,8 @@ const Parser = struct {
         if (meta.is_test) try self.ast.test_nodes.put(self.gpa, node, {});
         if (meta.is_should_panic) try self.ast.should_panic_nodes.put(self.gpa, node, {});
         if (meta.is_ignore) try self.ast.ignore_nodes.put(self.gpa, node, {});
+        if (meta.is_default) try self.ast.default_nodes.put(self.gpa, node, {});
+        if (meta.is_repr_c) try self.ast.repr_c_nodes.put(self.gpa, node, {});
         if (meta.derives.any()) try self.ast.derive_flags.put(self.gpa, node, meta.derives);
     }
 
@@ -531,7 +595,7 @@ const Parser = struct {
             {
                 meta.is_test = true;
             }
-            if (lbr + 1 < end_tok and self.tags[lbr + 1] == .ident) {
+            if (lbr + 1 < end_tok and self.tags[lbr + 1].isIdentLike()) {
                 const attr_name = self.tokSlice(lbr + 1);
                 if (std.mem.eql(u8, attr_name, "should_panic")) {
                     meta.is_should_panic = true;
@@ -546,6 +610,15 @@ const Parser = struct {
                         self.tags[lbr + 4] == .r_paren)
                     {
                         meta.is_cfg_test = true;
+                    }
+                } else if (std.mem.eql(u8, attr_name, "default")) {
+                    meta.is_default = true;
+                } else if (std.mem.eql(u8, attr_name, "repr")) {
+                    var k = lbr + 2;
+                    while (k < end_tok) : (k += 1) {
+                        if (self.tags[k] == .ident and std.mem.eql(u8, self.tokSlice(k), "C")) {
+                            meta.is_repr_c = true;
+                        }
                     }
                 } else if (std.mem.eql(u8, attr_name, "derive")) {
                     var k = lbr + 2;
@@ -997,10 +1070,11 @@ const Parser = struct {
         if (self.eat(.l_brace)) {
             while (self.peek() != .r_brace and self.peek() != .eof) {
                 const before = self.pos;
-                _ = try self.skipOuterAttrs();
+                const vmeta = try self.skipOuterAttrsMeta();
                 if (self.peek() == .r_brace) break;
                 const vtok = self.advance();
                 var payload_extra: u32 = null_node;
+                var field_name_span: ?[2]u32 = null;
                 if (self.peek() == .l_paren) {
                     _ = self.advance();
                     var p_tys: std.ArrayListUnmanaged(NodeIndex) = .empty;
@@ -1023,14 +1097,17 @@ const Parser = struct {
                     _ = self.advance();
                     var p_tys: std.ArrayListUnmanaged(NodeIndex) = .empty;
                     defer p_tys.deinit(self.gpa);
+                    var f_names: std.ArrayListUnmanaged(u32) = .empty;
+                    defer f_names.deinit(self.gpa);
                     while (self.peek() != .r_brace and self.peek() != .eof) {
                         const fb = self.pos;
                         _ = try self.skipOuterAttrs();
                         self.parseVisibility();
-                        if (self.peek().isIdentLike()) _ = self.advance();
+                        const ftok = if (self.peek().isIdentLike()) self.advance() else self.pos;
                         if (self.eat(.colon)) {
                             const pt = try self.parseType();
                             try p_tys.append(self.gpa, pt);
+                            try f_names.append(self.gpa, ftok);
                         }
                         if (!self.eat(.comma) and self.pos == fb and self.peek() != .r_brace) _ = self.advance();
                     }
@@ -1039,13 +1116,19 @@ const Parser = struct {
                         payload_extra = @intCast(self.ast.extra_data.items.len);
                         try self.ast.extra_data.append(self.gpa, @intCast(p_tys.items.len));
                         try self.ast.extra_data.appendSlice(self.gpa, p_tys.items);
+                        const fn_start: u32 = @intCast(self.ast.extra_data.items.len);
+                        try self.ast.extra_data.appendSlice(self.gpa, f_names.items);
+                        field_name_span = .{ fn_start, @intCast(f_names.items.len) };
                     }
                 }
                 var discr: NodeIndex = null_node;
                 if (self.eat(.eq)) {
                     discr = try self.parseExpr(true);
                 }
-                try variants.append(self.gpa, try self.addNode(.enum_variant, vtok, payload_extra, discr));
+                const vnode = try self.addNode(.enum_variant, vtok, payload_extra, discr);
+                if (vmeta.is_default) try self.ast.default_nodes.put(self.gpa, vnode, {});
+                if (field_name_span) |fns| try self.ast.enum_variant_field_names.put(self.gpa, vnode, fns);
+                try variants.append(self.gpa, vnode);
                 if (!self.eat(.comma)) {
                     if (self.pos == before and self.peek() != .r_brace) _ = self.advance();
                 }
@@ -1729,10 +1812,14 @@ const Parser = struct {
                         lhs = try self.addNode(.expr_field, field_tok, lhs, field_tok);
                     } else if (self.peek().isAnyKeywordOrIdent()) {
                         const name_tok = self.advance();
-                        // Optional turbofish `.<T>`
+                        // Optional turbofish `::<T>` / `::<N>`
+                        var tf_span: ?[2]u32 = null;
                         if (self.peek() == .colon_colon and self.peekAt(1) == .lt) {
-                            _ = self.advance();
+                            _ = self.advance(); // ::
+                            const lt_tok = self.pos;
                             self.skipAngleBalanced();
+                            const end_gt = if (self.pos > lt_tok + 1) self.pos - 1 else lt_tok + 1;
+                            tf_span = .{ lt_tok + 1, end_gt };
                         }
                         if (self.peek() == .l_paren) {
                             _ = self.advance();
@@ -1751,7 +1838,9 @@ const Parser = struct {
                             const extra_start: u32 = @intCast(self.ast.extra_data.items.len);
                             try self.ast.extra_data.append(self.gpa, @intCast(args.items.len));
                             try self.ast.extra_data.appendSlice(self.gpa, args.items);
-                            lhs = try self.addNode(.expr_method_call, name_tok, lhs, extra_start);
+                            const mnode = try self.addNode(.expr_method_call, name_tok, lhs, extra_start);
+                            if (tf_span) |tf| try self.ast.method_turbofish.put(self.gpa, mnode, tf);
+                            lhs = mnode;
                         } else {
                             lhs = try self.addNode(.expr_field, name_tok, lhs, dot_tok);
                         }
@@ -1811,12 +1900,15 @@ const Parser = struct {
                 if (self.peek() == .r_brace) break;
                 const arm_tok = self.pos;
                 const pat = try self.parsePattern();
+                var guard_expr: NodeIndex = null_node;
                 if (self.eat(.kw_if)) {
-                    _ = try self.parseExpr(true);
+                    guard_expr = try self.parseExpr(true);
                 }
                 _ = self.eat(.fat_arrow);
                 const body = try self.parseStmtOrArmExpr();
-                try arms.append(self.gpa, try self.addNode(.expr_match_arm, arm_tok, pat, body));
+                const arm_node = try self.addNode(.expr_match_arm, arm_tok, pat, body);
+                if (guard_expr != null_node) try self.ast.match_arm_guards.put(self.gpa, arm_node, guard_expr);
+                try arms.append(self.gpa, arm_node);
                 _ = self.eat(.comma);
                 if (self.pos == before) _ = self.advance();
             }
@@ -2005,9 +2097,12 @@ const Parser = struct {
                 return self.addNode(.pat_slice, tok, span.start, span.end);
             },
             .minus, .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => {
-                if (self.peek() == .minus) _ = self.advance();
+                const is_neg: u32 = if (self.peek() == .minus) blk: {
+                    _ = self.advance();
+                    break :blk 1;
+                } else 0;
                 const lit_tok = self.advance();
-                const lit_node = try self.addNode(.pat_lit, lit_tok, 0, 0);
+                const lit_node = try self.addNode(.pat_lit, lit_tok, is_neg, 0);
                 if (self.peek() == .dot_dot or self.peek() == .dot_dot_eq or self.peek() == .dot_dot_dot) {
                     const rtok = self.advance();
                     const rhs = if (self.isRangePatEnd()) try self.parseSinglePattern() else null_node;
@@ -2088,16 +2183,18 @@ const Parser = struct {
                         _ = try self.skipOuterAttrs();
                         if (self.peek() == .r_brace) break;
                         if (self.eat(.dot_dot)) {
+                            try elems.append(self.gpa, try self.addNode(.pat_rest, before, 0, 0));
                             _ = self.eat(.comma);
                             break;
                         }
-                        _ = self.eat(.kw_ref);
-                        _ = self.eat(.kw_mut);
+                        const is_ref: u32 = if (self.eat(.kw_ref)) 2 else 0;
+                        const is_mut: u32 = if (self.eat(.kw_mut)) 1 else 0;
                         const ftok = self.advance();
                         if (self.eat(.colon)) {
-                            try elems.append(self.gpa, try self.parsePattern());
+                            const sub = try self.parsePattern();
+                            try elems.append(self.gpa, try self.addNode(.pat_field, ftok, sub, 0));
                         } else {
-                            try elems.append(self.gpa, try self.addNode(.pat_ident, ftok, null_node, null_node));
+                            try elems.append(self.gpa, try self.addNode(.pat_ident, ftok, null_node, is_ref | is_mut));
                         }
                         if (!self.eat(.comma) and self.pos == before and self.peek() != .r_brace) _ = self.advance();
                     }
