@@ -438,7 +438,7 @@ pub fn collectRsFiles(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
         paths.deinit(allocator);
     }
     while (try walker.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".rs")) continue;
+        if (entry.kind != .file or (!std.mem.endsWith(u8, entry.basename, ".bl") and !std.mem.endsWith(u8, entry.basename, ".rs"))) continue;
         const path = try std.fs.path.join(allocator, &.{ root_dir, entry.path });
         errdefer allocator.free(path);
         try paths.append(allocator, path);

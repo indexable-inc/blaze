@@ -431,7 +431,7 @@ pub const Daemon = struct {
         return quit;
     }
 };
-test "resident daemon" {
+test "resident daemon watches .bl and .rs replacements" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
@@ -440,14 +440,18 @@ test "resident daemon" {
     defer std.testing.allocator.free(sock);
     const io = std.testing.io;
     try tmp.dir.writeFile(io, .{ .sub_path = "a.rs", .data = "fn f(){1}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.bl", .data = "fn g(){1}" });
     const cfg = DaemonConfig{ .workspace_dir = dir, .store_dir = dir, .socket_path = sock };
     const d = try Daemon.start(std.testing.allocator, cfg);
     defer d.stop();
-    try std.testing.expectEqual(1, (try Client.ping(sock)).total_items);
+    try std.testing.expectEqual(2, (try Client.ping(sock)).total_items);
     try tmp.dir.writeFile(io, .{ .sub_path = "tmp", .data = "fn f(){2}" });
     try tmp.dir.rename("tmp", tmp.dir, "a.rs", io);
     try std.testing.expectEqual(1, (try Client.request(sock, .dirty_items, &.{0})).body_only_changed_count);
     try std.testing.expectEqual(1, (try Client.queryFile(sock, "a.rs")).body_only_changed_count);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp", .data = "fn g(){2}" });
+    try tmp.dir.rename("tmp", tmp.dir, "b.bl", io);
+    try std.testing.expectEqual(1, (try Client.queryFile(sock, "b.bl")).body_only_changed_count);
     try std.testing.expectEqual(0, (try Client.dirtyItems(sock)).body_only_changed_count);
     try std.testing.expectEqual(Status.ok, (try Client.shutdown(sock)).status);
     d.stop();

@@ -742,6 +742,9 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
         out.fn_frame_sizes.appendAssumeCapacity(std.math.cast(u16, c.frame) orelse return error.FrameTooLarge);
     }
 
+    const data_start = std.mem.alignForward(usize, out.bytes.items.len, m.rodata_alignment);
+    while (out.bytes.items.len < data_start) try out.bytes.append(a, 0x90); // NOP
+    out.code_len = std.math.cast(u32, data_start) orelse return error.BranchOutOfRange;
     if (m.rodata.items.len > std.math.maxInt(usize) - out.bytes.items.len) return error.RipOutOfRange;
     try out.bytes.appendSlice(a, m.rodata.items);
     for (refs.items) |ref| {

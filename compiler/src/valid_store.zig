@@ -603,7 +603,7 @@ pub fn importPath(gpa: Allocator, io: Io, path: Bytes, opts: workspace.LoadOptio
     const start = now(io);
     var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, opts);
     defer ws.deinit(gpa);
-    const single = std.mem.endsWith(u8, path, ".rs");
+    const single = workspace.isSource(path);
     var base = if (single) std.fs.path.dirname(path) orelse "." else path;
     if (single and std.mem.eql(u8, std.fs.path.basename(base), "src")) {
         const parent = std.fs.path.dirname(base) orelse ".";

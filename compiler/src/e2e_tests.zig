@@ -2040,18 +2040,23 @@ fn runValId(id: valid_store.ValId) !u64 {
     try testing.expectEqual(id, parsed);
     var ws = try valid_store.loadWorkspace(gpa, testing.io, parsed, false);
     defer ws.deinit(gpa);
+    return checkAndRunWorkspace(&ws);
+}
+
+fn checkAndRunWorkspace(ws: *workspace.Workspace) !u64 {
+    const gpa = testing.allocator;
     try testing.expectEqual(@as(u32, 0), ws.totalParseErrors());
     try testing.expectEqual(@as(u32, 0), ws.totalInvalidTokens());
 
-    var res = try resolve.resolveWorkspace(gpa, &ws);
+    var res = try resolve.resolveWorkspace(gpa, ws);
     defer res.deinit(gpa);
     try testing.expectEqual(@as(u32, 0), res.error_count);
 
-    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    var tctx = try typeck.checkWorkspace(gpa, ws, &res);
     defer tctx.deinit(gpa);
 
     try testing.expectEqual(0, tctx.error_count);
-    var lowered_jit = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+    var lowered_jit = try lower.lowerWorkspace(gpa, ws, &res, &tctx, .{
         .mode = .native,
         .emit_macho_entry = false,
     });
@@ -2955,4 +2960,63 @@ test "e2e: nested match and if infer large tuple payloads after a leading None" 
     ;
     const result = try compileRunAndVerifyMachO(testing.allocator, testing.io, "branch_payload", src, "/tmp/blaze_e2e_branch_payload", 42);
     try testing.expectEqual(@as(u64, 42), result.jit_ret);
+}
+
+test "multi-file .bl crate runs, tests, patches and exports with source paths intact" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const root = try dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const old = try Cache.install(root);
+    defer Cache.restore(old);
+
+    try dir.createDirPath(io, "app/src");
+    try dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n" });
+    // Return a value to the JIT caller. FD 1 belongs to the Zig test protocol.
+    const source = "mod math;\nfn main() -> u64 { math::answer() }\n";
+    const suite = "\n#[test] fn positive() { assert!(answer() > 0); }\n";
+    const replacement = "pub fn answer() -> u64 { 73 }";
+    try dir.writeFile(io, .{ .sub_path = "app/src/main.bl", .data = source });
+    try dir.writeFile(io, .{ .sub_path = "app/src/math.bl", .data = "pub fn answer() -> u64 { 42 }" ++ suite });
+    try dir.writeFile(io, .{ .sub_path = "delta.bl", .data = replacement });
+    const app = try dir.realPathFileAlloc(io, "app", gpa);
+    defer gpa.free(app);
+    const delta = try dir.realPathFileAlloc(io, "delta.bl", gpa);
+    defer gpa.free(delta);
+    const output = try std.fs.path.join(gpa, &.{ root, "export" });
+    defer gpa.free(output);
+
+    {
+        var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, app, .{ .include_tests = true });
+        defer ws.deinit(gpa);
+        try testing.expectEqual(1, (try runUpstreamTests(&ws, null)).passed);
+    }
+    const saved = try valid_store.importPath(gpa, io, app, .{ .jobs = 1 });
+    defer gpa.free(saved.cache_path);
+    try testing.expectEqual(2, saved.file_count);
+    try testing.expectEqual(42, try runValId(saved.val_id));
+    const patch = try valid_store.patchValId(gpa, io, saved.val_id, delta);
+    try testing.expectEqual(1, patch.patched_files);
+    try testing.expectEqual(73, try runValId(patch.new_val_id));
+
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const id = valid_store.formatValId(patch.new_val_id);
+    try testing.expectEqual(0, try @import("main.zig").cmdExport(gpa, io, &.{ &id, "--bl", output }, &writer));
+    const main_src = try dir.readFileAlloc(io, "export/src/main.bl", gpa, .limited(4096));
+    defer gpa.free(main_src);
+    try testing.expectEqualStrings(source, main_src);
+    const math_src = try dir.readFileAlloc(io, "export/src/math.bl", gpa, .limited(4096));
+    defer gpa.free(math_src);
+    try testing.expectEqualStrings(replacement ++ suite, math_src);
+
+    try dir.writeFile(io, .{ .sub_path = "app/src/math.rs", .data = "pub fn answer() -> u64 { 99 }" });
+    const entry = try dir.realPathFileAlloc(io, "app/src/main.bl", gpa);
+    defer gpa.free(entry);
+    var ws = try workspace.Workspace.loadFromPath(gpa, io, entry);
+    defer ws.deinit(gpa);
+    try testing.expectEqual(42, try checkAndRunWorkspace(&ws));
 }

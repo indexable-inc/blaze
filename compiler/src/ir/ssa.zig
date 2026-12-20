@@ -377,6 +377,7 @@ pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
+    rodata_alignment: u32 = 1,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
 
@@ -404,8 +405,13 @@ pub const Module = struct {
     }
 
     pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {
-        if (bytes.len >= 4) {
-            const aligned = std.mem.alignForward(usize, self.rodata.items.len, 8);
+        return self.addAlignedRodata(allocator, bytes, if (bytes.len >= 4) 8 else 1);
+    }
+
+    pub fn addAlignedRodata(self: *Module, allocator: Allocator, bytes: []const u8, alignment: u32) !u32 {
+        self.rodata_alignment = @max(self.rodata_alignment, alignment);
+        if (alignment > 1) {
+            const aligned = std.mem.alignForward(usize, self.rodata.items.len, alignment);
             const old_len = self.rodata.items.len;
             if (aligned > old_len) {
                 try self.rodata.resize(allocator, aligned);

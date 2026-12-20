@@ -254,19 +254,19 @@ pub const Workspace = struct {
         });
     }
 
-    /// Loads either a single `.rs` source file (plus sibling `mod` files) OR a Cargo workspace/crate directory.
+    /// Loads a single .bl or .rs file with its modules, or a workspace directory.
     pub fn loadFromPath(gpa: Allocator, io: std.Io, path: []const u8) !Workspace {
         return loadFromPathWithOptions(gpa, io, path, .{});
     }
 
     pub fn loadFromPathWithOptions(gpa: Allocator, io: std.Io, path: []const u8, opts: LoadOptions) !Workspace {
-        if (std.mem.endsWith(u8, path, ".rs")) {
+        if (isSource(path)) {
             var ws = try initEmpty(gpa, opts.include_tests);
             ws.compute_content_hashes = opts.compute_content_hashes;
             errdefer ws.deinit(gpa);
 
             const base = std.fs.path.basename(path);
-            const stem = if (std.mem.endsWith(u8, base, ".rs")) base[0 .. base.len - 3] else base;
+            const stem = sourceStem(base);
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
             var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
@@ -407,8 +407,8 @@ pub const Workspace = struct {
         defer gpa.free(file_path);
         const parent_dir = std.fs.path.dirname(file_path) orelse ".";
         const base_name = std.fs.path.basename(file_path);
-        const is_dir_root = is_crate_root or std.mem.eql(u8, base_name, "mod.rs");
-        const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
+        const stem = sourceStem(base_name);
+        const is_dir_root = is_crate_root or isDirRoot(base_name);
 
         for (pending.items) |pm| {
             const mod_path = if (self.files.items(.ast)[file_id].module_paths.get(pm.node)) |path|
@@ -471,10 +471,7 @@ pub const Workspace = struct {
             const file_id: FileId = @intCast(ws.files.len);
             row.path = try ws.interner.intern(gpa, rel);
             by_sym[row.path.index()] = file_id;
-            const is_root_file = if (members.items[crate_id].lib_path) |lib| std.mem.eql(u8, lib, rel) else std.mem.endsWith(u8, rel, "/lib.rs") or
-                std.mem.endsWith(u8, rel, "/main.rs") or
-                std.mem.eql(u8, rel, "lib.rs") or
-                std.mem.eql(u8, rel, "main.rs");
+            const is_root_file = if (members.items[crate_id].lib_path) |lib| std.mem.eql(u8, lib, rel) else isRootName(std.fs.path.basename(rel));
 
             if (is_root_file and roots[crate_id] == NONE) {
                 roots[crate_id] = file_id;
@@ -520,11 +517,8 @@ pub const Workspace = struct {
 
         const base_name = std.fs.path.basename(rel);
         const cid = ws.files.items(.crate_id)[fid];
-        const is_dir_root = (ws.crates.items(.root_file)[cid] == fid) or
-            std.mem.eql(u8, base_name, "mod.rs") or
-            std.mem.eql(u8, base_name, "lib.rs") or
-            std.mem.eql(u8, base_name, "main.rs");
-        const stem = if (std.mem.endsWith(u8, base_name, ".rs")) base_name[0 .. base_name.len - 3] else base_name;
+        const is_dir_root = ws.crates.items(.root_file)[cid] == fid or isDirRoot(base_name);
+        const stem = sourceStem(base_name);
 
         for (f_ast.rootItems()) |node| {
             if (tags[node] != .item_mod or rhss[node] != parser.null_node) continue;
@@ -545,19 +539,17 @@ pub const Workspace = struct {
                     if (sym.index() >= by_sym.len) break :blk null;
                     break :blk if (by_sym[sym.index()] != NONE) by_sym[sym.index()] else null;
                 }
-                if (!is_dir_root) {
-                    for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
-                        const path = std.fmt.bufPrint(&buf, "{s}{s}/{s}{s}", .{ prefix, stem, mod_name, suffix }) catch continue;
+                for (module_suffixes) |suffix| {
+                    for ([_]bool{ true, false }) |nested| {
+                        if (nested and is_dir_root) continue;
+                        const path = if (nested)
+                            try std.fmt.bufPrint(&buf, "{s}{s}/{s}{s}", .{ prefix, stem, mod_name, suffix })
+                        else
+                            try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, mod_name, suffix });
                         const sym = ws.interner.lookup(path) orelse continue;
                         if (sym.index() >= by_sym.len) continue;
                         if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
                     }
-                }
-                for ([_][]const u8{ ".rs", "/mod.rs" }) |suffix| {
-                    const path = std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ prefix, mod_name, suffix }) catch continue;
-                    const sym = ws.interner.lookup(path) orelse continue;
-                    if (sym.index() >= by_sym.len) continue;
-                    if (by_sym[sym.index()] != NONE) break :blk by_sym[sym.index()];
                 }
                 break :blk null;
             };
@@ -599,6 +591,29 @@ fn isIgnoredDir(name: []const u8) bool {
         std.mem.eql(u8, name, "zig-out") or std.mem.eql(u8, name, ".zig-cache");
 }
 
+pub const source_extensions = [_][]const u8{ ".bl", ".rs" };
+pub const module_suffixes = [_][]const u8{ ".bl", "/mod.bl", ".rs", "/mod.rs" };
+
+pub fn isSource(path: []const u8) bool {
+    for (source_extensions) |ext| {
+        if (std.mem.endsWith(u8, path, ext)) return true;
+    }
+    return false;
+}
+
+fn sourceStem(base: []const u8) []const u8 {
+    return if (isSource(base)) base[0 .. base.len - 3] else base;
+}
+
+fn isRootName(base: []const u8) bool {
+    const stem = sourceStem(base);
+    return stem.len != base.len and (std.mem.eql(u8, stem, "lib") or std.mem.eql(u8, stem, "main"));
+}
+
+fn isDirRoot(base: []const u8) bool {
+    return isRootName(base) or (isSource(base) and std.mem.eql(u8, sourceStem(base), "mod"));
+}
+
 fn resolveModFilePath(
     gpa: Allocator,
     io: std.Io,
@@ -607,40 +622,38 @@ fn resolveModFilePath(
     is_dir_root: bool,
     mod_name: []const u8,
 ) !?[]u8 {
-    if (!is_dir_root) {
-        const p1 = try std.fmt.allocPrint(gpa, "{s}/{s}/{s}.rs", .{ parent_dir, parent_stem, mod_name });
-        if (fileExistsAnyPath(io, p1)) return p1;
-        gpa.free(p1);
-
-        const p2 = try std.fmt.allocPrint(gpa, "{s}/{s}/{s}/mod.rs", .{ parent_dir, parent_stem, mod_name });
-        if (fileExistsAnyPath(io, p2)) return p2;
-        gpa.free(p2);
+    for (module_suffixes) |suffix| {
+        for ([_]bool{ true, false }) |nested| {
+            if (nested and is_dir_root) continue;
+            const path = if (nested)
+                try std.fmt.allocPrint(gpa, "{s}/{s}/{s}{s}", .{ parent_dir, parent_stem, mod_name, suffix })
+            else
+                try std.fmt.allocPrint(gpa, "{s}/{s}{s}", .{ parent_dir, mod_name, suffix });
+            errdefer gpa.free(path);
+            if (try pathExists(io, path)) return path;
+            gpa.free(path);
+        }
     }
-
-    const p3 = try std.fmt.allocPrint(gpa, "{s}/{s}.rs", .{ parent_dir, mod_name });
-    if (fileExistsAnyPath(io, p3)) return p3;
-    gpa.free(p3);
-
-    const p4 = try std.fmt.allocPrint(gpa, "{s}/{s}/mod.rs", .{ parent_dir, mod_name });
-    if (fileExistsAnyPath(io, p4)) return p4;
-    gpa.free(p4);
 
     return null;
 }
 
-fn fileExistsAnyPath(io: std.Io, path: []const u8) bool {
-    if (std.fs.path.isAbsolute(path)) {
-        const dir_name = std.fs.path.dirname(path) orelse "/";
-        const base = std.fs.path.basename(path);
-        var dir = std.Io.Dir.openDirAbsolute(io, dir_name, .{}) catch return false;
-        defer dir.close(io);
-        var f = dir.openFile(io, base, .{}) catch return false;
-        f.close(io);
-        return true;
-    }
-    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
-    f.close(io);
+pub fn pathExists(io: std.Io, path: []const u8) !bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
     return true;
+}
+
+pub fn implicitSource(tmp: Allocator, io: std.Io, dir: []const u8, stem: []const u8) !?[]const u8 {
+    for (source_extensions) |ext| {
+        const path = try std.fmt.allocPrint(tmp, "{s}/{s}{s}", .{ dir, stem, ext });
+        errdefer tmp.free(path);
+        if (try pathExists(io, path)) return path;
+        tmp.free(path);
+    }
+    return null;
 }
 
 fn readFileAnyPath(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -922,7 +935,10 @@ const CargoGraph = struct {
         for (self.packages.items, 0..) |pkg, idx| {
             const i: CrateId = @intCast(idx);
             if (i >= first_disk_dep) {
-                const root = try std.fs.path.join(self.tmp, &.{ pkg.dir, pkg.m.lib_path orelse "src/lib.rs" });
+                const root = if (pkg.m.lib_path) |path|
+                    try std.fs.path.join(self.tmp, &.{ pkg.dir, path })
+                else
+                    (try implicitSource(self.tmp, self.io, pkg.dir, "src/lib")) orelse return error.FileNotFound;
                 const name = pkg.m.lib_name orelse if (pkg.locked != null) pkg.m.package.name else pkg.alias;
                 const normalized = try normalizeCrateName(self.tmp, name);
                 if (pkg.locked) |locked| {
@@ -1230,7 +1246,7 @@ const Batch = struct {
             const directory = entry.kind == .directory;
             if (directory) {
                 if (isIgnoredDir(entry.name)) continue;
-            } else if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".rs")) continue;
+            } else if (entry.kind != .file or !isSource(entry.name)) continue;
             const path = if (root) try alloc.dupe(u8, entry.name) else try std.fs.path.join(alloc, &.{ parent, entry.name });
             try pending.append(alloc, .{ .path = path, .directory = directory });
         }

@@ -88,10 +88,10 @@ fn printUsage(w: anytype) !void {
         \\Usage:
         \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
         \\  blaze patch <b3:val_id> <delta_file> [--stats]
-        \\  blaze export <b3:val_id> [--rs <out_dir>] [--macho <out_bin>] [--stats]
+        \\  blaze export <b3:val_id> [--bl <out_dir> | --rs <out_dir>] [--macho <out_bin>] [--stats]
         \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
         \\
-        \\  ValIds use b3: followed by 64 hex digits. Export requires --rs or --macho.
+        \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
         \\  Build requires -o or --emit-ixtv. Both outputs may be requested together.
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
@@ -104,14 +104,6 @@ fn printUsage(w: anytype) !void {
 fn diagnose(comptime fmt: []const u8, values: anytype) error{Diagnosed} {
     std.debug.print("blaze: error: " ++ fmt ++ "\n", values);
     return error.Diagnosed;
-}
-
-fn exists(io: Io, path: []const u8) !bool {
-    Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    return true;
 }
 
 fn readManifest(tmp: Allocator, io: Io, dir: []const u8) !manifest.Manifest {
@@ -153,7 +145,10 @@ const Target = struct {
 
         fn defaultPath(self: Package, tmp: Allocator, io: Io) ![]const u8 {
             return switch (self.data.bins.items.len) {
-                0 => self.dir,
+                0 => if (self.data.lib_path) |rel|
+                    (try workspace.implicitSource(tmp, io, self.dir, "src/main")) orelse try std.fs.path.join(tmp, &.{ self.dir, rel })
+                else
+                    try defaultEntry(tmp, io, self.dir),
                 1 => try self.binary(tmp, io, self.data.bins.items[0]),
                 else => return diagnose("multiple binaries in '{s}', select one with --bin <name>", .{self.dir}),
             };
@@ -161,30 +156,46 @@ const Target = struct {
 
         fn binary(self: Package, tmp: Allocator, io: Io, entry: manifest.TargetEntry) ![]const u8 {
             if (entry.path) |rel| return std.fs.path.join(tmp, &.{ self.dir, rel });
-            if (std.mem.eql(u8, entry.name, self.data.package.name)) {
-                const main_path = try std.fs.path.join(tmp, &.{ self.dir, "src/main.rs" });
-                if (try exists(io, main_path)) return main_path;
+            if (try self.implicitBinary(tmp, io, entry.name)) |path| return path;
+            return diagnose("no source found for binary '{s}' in '{s}'", .{ entry.name, self.dir });
+        }
+
+        fn implicitBinary(self: Package, tmp: Allocator, io: Io, name: Bytes) !?Bytes {
+            if (name.len == 0 or eq(name, ".") or eq(name, "..") or !eq(name, std.fs.path.basename(name))) return null;
+            for (workspace.source_extensions) |ext| {
+                if (eq(name, self.data.package.name)) {
+                    const main_path = try std.fmt.allocPrint(tmp, "{s}/src/main{s}", .{ self.dir, ext });
+                    if (try workspace.pathExists(io, main_path)) return main_path;
+                }
+                const flat = try std.fmt.allocPrint(tmp, "{s}/src/bin/{s}{s}", .{ self.dir, name, ext });
+                if (try workspace.pathExists(io, flat)) return flat;
+                const nested = try std.fmt.allocPrint(tmp, "{s}/src/bin/{s}/main{s}", .{ self.dir, name, ext });
+                if (try workspace.pathExists(io, nested)) return nested;
             }
-            const flat = try std.fmt.allocPrint(tmp, "{s}/src/bin/{s}.rs", .{ self.dir, entry.name });
-            if (try exists(io, flat)) return flat;
-            return std.fs.path.join(tmp, &.{ self.dir, "src/bin", entry.name, "main.rs" });
+            return null;
         }
     };
+
+    fn defaultEntry(tmp: Allocator, io: Io, dir: Bytes) !Bytes {
+        if (try workspace.implicitSource(tmp, io, dir, "src/main")) |path| return path;
+        return (try workspace.implicitSource(tmp, io, dir, "src/lib")) orelse dir;
+    }
 
     fn selectPath(self: Target, tmp: Allocator, io: Io, executable: bool) ![]const u8 {
         var base: []const u8 = ".";
         var name: ?[]const u8 = null;
         if (self.positional) |arg| {
-            if (try exists(io, arg)) {
-                if (self.pkg == null and self.bin == null) return arg;
+            if (try workspace.pathExists(io, arg)) {
+                if (self.pkg == null and self.bin == null and (!executable or workspace.isSource(arg))) return arg;
                 base = arg;
             } else {
                 name = arg;
             }
         }
         const cargo = try std.fs.path.join(tmp, &.{ base, "Cargo.toml" });
-        if (!try exists(io, cargo)) {
+        if (!try workspace.pathExists(io, cargo)) {
             if (name) |arg| return diagnose("path '{s}' does not exist and no Cargo.toml was found", .{arg});
+            if (self.pkg == null and self.bin == null) return if (executable) defaultEntry(tmp, io, base) else base;
             return diagnose("no '{s}' found, specify a source path", .{cargo});
         }
         if (name == null and self.pkg == null and self.bin == null and !executable) return base;
@@ -219,6 +230,16 @@ const Target = struct {
             }
         }
         if (binary_path) |path| return path;
+        if (self.bin) |wanted| {
+            for (packages) |pkg| {
+                if (self.pkg) |package| if (!eq(package, pkg.data.package.name)) continue;
+                if (name) |arg| if (!eq(arg, pkg.data.package.name)) continue;
+                const path = try pkg.implicitBinary(tmp, io, wanted) orelse continue;
+                if (binary_path != null) return diagnose("multiple binaries named '{s}', select one with -p", .{wanted});
+                binary_path = path;
+            }
+            if (binary_path) |path| return path;
+        }
         if (self.bin == null) {
             if (selected) |pkg| {
                 if (executable) return pkg.defaultPath(tmp, io);
@@ -446,7 +467,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
 
     // A file target owns crate zero. Its Cargo dependencies provide symbols,
     // but their private test suites are not part of this invocation.
-    if (test_mode and std.mem.endsWith(u8, path, ".rs")) {
+    if (test_mode and workspace.isSource(path)) {
         var kept: usize = 0;
         for (res.test_items.items) |entry| {
             const file = res.items.items(.file_id)[entry.item_id];
@@ -870,7 +891,7 @@ const Input = struct {
         if (self.id != null) return 0;
         const ms = elapsedMs(start, end);
         if (!self.quiet and (stats or std.c.isatty(2) != 0)) {
-            std.debug.print("hint: imported {d} .rs files in {d:.2} ms — use 'blaze import .' + 'blaze run b3:...' or 'blaze daemon' for 0.00 ms parse\n", .{ files, ms });
+            std.debug.print("hint: imported {d} source files in {d:.2} ms — use 'blaze import .' + 'blaze run b3:...' or 'blaze daemon' for 0.00 ms parse\n", .{ files, ms });
         }
         return ms;
     }
@@ -921,19 +942,26 @@ fn cmdPatch(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
     return 0;
 }
 
-fn cmdExport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
+pub fn cmdExport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
     if (args.len == 0) return diagnose("export requires a ValId", .{});
     const id = try requireId(args[0]);
-    var rs: ?Bytes = null;
+    var source_dir: ?Bytes = null;
     var binary: ?Bytes = null;
     var stats = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (eq(arg, "--stats")) stats = true else if (eq(arg, "--rs")) rs = try nextValue(args, &i) else if (eq(arg, "--macho")) binary = try nextValue(args, &i) else return diagnose("unexpected argument '{s}'", .{arg});
+        if (eq(arg, "--stats")) {
+            stats = true;
+        } else if (eq(arg, "--bl") or eq(arg, "--rs")) {
+            if (source_dir != null) return diagnose("specify only one source output directory", .{});
+            source_dir = try nextValue(args, &i);
+        } else if (eq(arg, "--macho")) {
+            binary = try nextValue(args, &i);
+        } else return diagnose("unexpected argument '{s}'", .{arg});
     }
-    if (rs == null and binary == null) return diagnose("export requires --rs or --macho", .{});
-    if (rs) |dir| {
+    if (source_dir == null and binary == null) return diagnose("export requires --bl, --rs or --macho", .{});
+    if (source_dir) |dir| {
         const start = Io.Clock.Timestamp.now(io, .boot);
         const res = try valid_store.exportRs(gpa, io, id, dir);
         try stdout.print("exported {d} files ({d} bytes) to {s}\n", .{ res.file_count, res.total_bytes, dir });
