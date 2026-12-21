@@ -1,6 +1,6 @@
 # Points a release channel at a version, after installing that version the way users do on a
 # clean machine of every system it was built for, and running a program with it.
-#   gh workflow run channel.yml -f channel=stable -f version=0.20261202.1
+#   gh workflow run channel.yml -f channel=stable -f version=0.20261202.0
 name: channel
 
 on:
@@ -10,7 +10,7 @@ on:
         type: choice
         options: [stable, canary]
       version:
-        description: A published version, such as 0.20261202.1
+        description: A published version, such as 0.20261202.0
         required: true
 
 permissions: {}
@@ -23,23 +23,11 @@ env:
 
 jobs:
   install:
-    strategy:
-      matrix:
-        os: [macos-15, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - name: Install it and run a program
-        run: |
-          curl -fsSL --retry 3 https://ix.dev/blaze | sh -s -- --version "$VERSION"
-          export PATH="$HOME/.blaze/bin:$PATH"
-          test "$(blaze --version | awk '{print $2; exit}')" = "$VERSION"
-          mkdir -p hello/src && cd hello
-          printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n' > Cargo.toml
-          printf 'fn main() { println!("hello from blaze"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n' > src/main.rs
-          blaze check
-          test "$(blaze run)" = "hello from blaze"
-          blaze test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install.yml
+    with:
+      version: ${{ inputs.version }}
 
   point:
     needs: install
