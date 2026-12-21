@@ -1,0 +1,228 @@
+// Immutable Zig BZEX01 bundle. Publish by replacement only.
+// Seal covers count, sorted directory, padding and blocks.
+const std = @import("std");
+const store = @import("item_store.zig");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const Id = store.Hash;
+const B = []const u8;
+const magic = "BZEX01Z1";
+const page = 16384;
+const Flags = packed struct(u64) { compressed: bool, reserved: u63 = 0 };
+const Row = extern struct {
+    id: Id,
+    offset: u64,
+    stored: u64,
+    size: u64,
+    flags: u64,
+    fn less(_: void, l: Row, r: Row) bool {
+        return std.mem.lessThan(u8, &l.id, &r.id);
+    }
+};
+pub const Entry = struct { bytes: B, compress: bool = false };
+pub fn hash(bytes: B) Id {
+    var id: Id = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &id, .{});
+    return id;
+}
+pub fn write(a: A, io: Io, dir: Io.Dir, path: B, entries: []const Entry) !void {
+    const rows = try a.alloc(Row, entries.len);
+    defer a.free(rows);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    const index = std.mem.sliceAsBytes(rows);
+    try buf.resize(a, 48 + index.len);
+    @memcpy(buf.items[0..8], magic);
+    std.mem.writeInt(u64, buf.items[40..48], entries.len, .little);
+    for (entries, rows) |e, *row| {
+        const size = e.bytes.len;
+        const start = buf.items.len;
+        var stored: usize = 0;
+        if (e.compress and size >= 8 and size <= std.math.maxInt(u32)) {
+            stored = compress(e.bytes, try buf.addManyAsSlice(a, size - 1)) orelse 0;
+            buf.shrinkRetainingCapacity(start + stored);
+        }
+        const compressed = stored != 0;
+        if (!compressed) {
+            @memset(try buf.addManyAsSlice(a, -%start & (page - 1)), 0);
+            try buf.appendSlice(a, e.bytes);
+            stored = size;
+        }
+        row.* = .{ .id = hash(e.bytes), .offset = buf.items.len - stored, .stored = stored, .size = size, .flags = @bitCast(Flags{ .compressed = compressed }) };
+    }
+    std.mem.sortUnstable(Row, rows, {}, Row.less);
+    for (rows, 0..) |row, i| if (i != 0 and !Row.less({}, rows[i - 1], row)) return error.DuplicateId;
+    @memcpy(buf.items[48..][0..index.len], index);
+    buf.items[8..40].* = hash(buf.items[40..]);
+    var tmp = try dir.createFileAtomic(io, path, .{ .replace = true });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, buf.items);
+    try tmp.file.sync(io);
+    try tmp.replace(io);
+}
+pub const Extent = struct {
+    mapping: []align(std.heap.page_size_min) const u8,
+    rows: []const Row,
+    values: []B,
+    arena: std.heap.ArenaAllocator,
+    pub fn deinit(self: *Extent) void {
+        store.releaseMapping(self.mapping);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+    /// Borrowed until deinit. Verification is paid once at open.
+    pub fn lookup(self: *const Extent, id: Id) ?B {
+        var lo: usize = 0;
+        var hi = self.rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, &self.rows[mid].id, &id)) {
+                .eq => return self.values[mid],
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+};
+pub fn open(a: A, io: Io, dir: Io.Dir, path: B) !Extent {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    const len = try file.length(io);
+    if (len < 48) {
+        @branchHint(.unlikely);
+        return error.Corrupt;
+    }
+    const b = try store.mapReadOnly(file, io, len);
+    errdefer store.releaseMapping(b);
+    if (!std.mem.eql(u8, b[0..8], magic) or !std.mem.eql(u8, b[8..40], &hash(b[40..]))) return error.Corrupt;
+    const count = std.mem.readInt(u64, b[40..48], .little);
+    if (count > (len - 48) / @sizeOf(Row)) return error.Corrupt;
+    const end = 48 + count * @sizeOf(Row);
+    const rows = std.mem.bytesAsSlice(Row, b[48..end]);
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const values = try arena.allocator().alloc(B, count);
+    for (rows, values, 0..) |row, *value, i| {
+        const flags: Flags = @bitCast(row.flags);
+        if (flags.reserved != 0 or (i > 0 and !Row.less({}, rows[i - 1], row)) or row.offset < end or row.offset > len or row.stored > len - row.offset) return error.Corrupt;
+        const block = b[row.offset..][0..row.stored];
+        if (flags.compressed) {
+            if (row.size > std.math.maxInt(u32) or row.size <= row.stored or row.size / 256 > row.stored) return error.Corrupt;
+            const out = try arena.allocator().alloc(u8, row.size);
+            try decompress(block, out);
+            value.* = out;
+        } else {
+            if (row.offset % page != 0 or row.size != row.stored) return error.Corrupt;
+            value.* = block;
+        }
+        if (!std.mem.eql(u8, &row.id, &hash(value.*))) return error.Corrupt;
+    }
+    return .{ .mapping = b, .arena = arena, .rows = rows, .values = values };
+}
+
+// LZ4 token: literal count in high nibble, match count minus four in low.
+// A saturated nibble is extended by a run of 255 bytes and one remainder.
+fn putLength(dst: []u8, pos: *usize, len: usize) bool {
+    if (len < 15) return true;
+    const extra = len - 15;
+    const n = extra / 255;
+    if (dst.len - pos.* <= n) return false;
+    @memset(dst[pos.*..][0..n], 255);
+    dst[pos.* + n] = @intCast(extra % 255);
+    pos.* += n + 1;
+    return true;
+}
+
+fn emitLiterals(dst: []u8, pos: *usize, literals: []const u8, match: usize) bool {
+    if (pos.* == dst.len) return false;
+    dst[pos.*] = @intCast(@as(u8, @min(literals.len, 15)) * 16 + @min(match, 15));
+    pos.* += 1;
+    if (!putLength(dst, pos, literals.len) or literals.len > dst.len - pos.*) return false;
+    @memcpy(dst[pos.*..][0..literals.len], literals);
+    pos.* += literals.len;
+    return true;
+}
+
+fn bucketAt(src: B, i: usize) usize {
+    return (std.mem.readInt(u64, src[i..][0..8], .little) *% 889523592379 << 24) >> 50;
+}
+/// Independent block, no dictionary. Provide n + n/255 + 16 bytes for worst case.
+pub fn compress(src: []const u8, dst: []u8) ?usize {
+    var table: [16384]u16 = @splat(0);
+    var anchor: usize = 0;
+    var i: usize = 1;
+    var pos: usize = 0;
+    while (i <= src.len -| 12) {
+        const word = std.mem.readInt(u32, src[i..][0..4], .little);
+        const bucket = bucketAt(src, i);
+        const distance = @as(u16, @truncate(i)) -% table[bucket];
+        table[bucket] = @truncate(i);
+        if (distance == 0 or std.mem.readInt(u32, src[i - distance ..][0..4], .little) != word) {
+            i += 1 + ((i - anchor) >> 6);
+            continue;
+        }
+        var start = i;
+        while (start > anchor and start > distance and src[start - 1] == src[start - distance - 1]) start -= 1;
+        i += 4;
+        const end = src.len - 5;
+        while (end - i >= 8) : (i += 8) {
+            const diff = std.mem.readInt(u64, src[i..][0..8], .little) ^ std.mem.readInt(u64, src[i - distance ..][0..8], .little);
+            if (diff != 0) {
+                i += @ctz(diff) / 8;
+                break;
+            }
+        }
+        while (i < end and src[i] == src[i - distance]) i += 1;
+        const match = i - start - 4;
+        if (!emitLiterals(dst, &pos, src[anchor..start], match) or dst.len - pos < 2) return null;
+        std.mem.writeInt(u16, dst[pos..][0..2], @intCast(distance), .little);
+        pos += 2;
+        if (!putLength(dst, &pos, match)) return null;
+        anchor = i;
+    }
+    if (!emitLiterals(dst, &pos, src[anchor..], 0)) return null;
+    return pos;
+}
+
+fn getLength(src: []const u8, pos: *usize, nibble: u8) !usize {
+    var len: usize = nibble;
+    if (len == 15) while (true) {
+        if (pos.* == src.len) return error.Corrupt;
+        const b = src[pos.*];
+        pos.* += 1;
+        len = std.math.add(usize, len, b) catch return error.Corrupt;
+        if (b != 255) break;
+    };
+    return len;
+}
+
+pub fn decompress(src: []const u8, dst: []u8) !void {
+    var pos: usize = 0;
+    var out: usize = 0;
+    while (pos < src.len) {
+        const token = src[pos];
+        pos += 1;
+        const n = try getLength(src, &pos, token >> 4);
+        if (n > src.len - pos or n > dst.len - out) return error.Corrupt;
+        @memcpy(dst[out..][0..n], src[pos..][0..n]);
+        pos += n;
+        out += n;
+        if (pos == src.len and out == dst.len and token & 15 == 0) return;
+        if (src.len - pos < 2) return error.Corrupt;
+        const offset = std.mem.readInt(u16, src[pos..][0..2], .little);
+        pos += 2;
+        if (offset == 0 or offset > out) return error.Corrupt;
+        const extra = try getLength(src, &pos, token & 15);
+        if (dst.len - out < 4 or extra > dst.len - out - 4) return error.Corrupt;
+        // Double the initialized pattern each pass, keeping memcpy disjoint.
+        const base = out - offset;
+        const end = out + 4 + extra;
+        while (out < end) {
+            const chunk = @min(out - base, end - out);
+            @memcpy(dst[out..][0..chunk], dst[base..][0..chunk]);
+            out += chunk;
+        }
+    }
+    return error.Corrupt;
+}
