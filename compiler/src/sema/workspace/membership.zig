@@ -60,10 +60,10 @@ pub fn collect(graph: *CargoGraph, base: Bytes, root: manifest.Manifest) !Set {
             for (deps) |dep| {
                 const inherited = if (dep.workspace) root.findWorkspaceDependency(dep.name) else null;
                 const path = (if (inherited) |d| d.path else dep.path) orelse continue;
-                const resolved = try std.fs.path.resolveAlloc(a, &.{ if (dep.workspace) "." else rel, path });
+                const resolved = try @import("discovery.zig").resolvePath(a, &.{ if (dep.workspace) "." else rel, path });
                 const child = if (std.fs.path.isAbsolute(resolved)) blk: {
                     const abs = try std.Io.Dir.cwd().realPathFileAlloc(graph.io, base, a);
-                    break :blk try std.fs.path.relativeAlloc(a, abs, null, abs, resolved);
+                    break :blk @import("discovery.zig").logicalPath(try std.fs.path.relativeAlloc(a, abs, null, abs, resolved));
                 } else resolved;
                 if (std.fs.path.isAbsolute(child) or std.mem.eql(u8, child, "..") or std.mem.startsWith(u8, child, "../") or excluded(&root, child)) continue;
                 try set.add(a, if (child.len == 0) "." else child);
@@ -89,7 +89,7 @@ fn less(_: void, a: Bytes, b: Bytes) bool {
 // rather than following links recursively or retaining one fd per level.
 fn expand(graph: *CargoGraph, base: Bytes, pattern: Bytes) ![]const Bytes {
     const a = graph.tmp;
-    const path = try std.fs.path.resolveAlloc(a, &.{pattern});
+    const path = try @import("discovery.zig").resolvePath(a, &.{pattern});
     if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, path, "..") or std.mem.startsWith(u8, path, "../")) return error.MemberOutsideWorkspace;
     var paths: Paths = .empty;
     try paths.append(a, ".");
@@ -105,7 +105,7 @@ fn expand(graph: *CargoGraph, base: Bytes, pattern: Bytes) ![]const Bytes {
         while (index < paths.items.len) : (index += 1) {
             const parent = paths.items[index];
             if (!wildcard) {
-                const child = try std.fs.path.resolveAlloc(a, &.{ parent, part });
+                const child = try @import("discovery.zig").resolvePath(a, &.{ parent, part });
                 if (!glob or try @import("discovery.zig").pathExists(graph.io, try std.fs.path.join(a, &.{ base, child }))) try next.append(a, child);
                 continue;
             }
@@ -116,7 +116,7 @@ fn expand(graph: *CargoGraph, base: Bytes, pattern: Bytes) ![]const Bytes {
             while (try it.next(graph.io)) |entry| {
                 if (entry.kind != .directory and (recursive or entry.kind != .sym_link)) continue;
                 if (!recursive and !try matches(part, entry.name)) continue;
-                const child = try std.fs.path.resolveAlloc(a, &.{ parent, entry.name });
+                const child = try @import("discovery.zig").resolvePath(a, &.{ parent, entry.name });
                 if (recursive) try paths.append(a, child) else try next.append(a, child);
             }
         }

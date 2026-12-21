@@ -256,7 +256,7 @@ const Node = struct {
         for (ast.rootItems()) |n| {
             const name = discovery.moduleName(ast, lexed, data, n, ws.include_tests, .skip) orelse continue;
             const file = if (ast.module_paths.get(n)) |custom| blk: {
-                const path = try std.fs.path.resolveAlloc(a, &.{ dir, custom });
+                const path = try discovery.resolvePath(a, &.{ dir, custom });
                 break :blk discovery.Located{ .path = path, .size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size };
             } else try discovery.locate(a, io, dir, base, self.depth == 0, name) orelse continue;
             try self.children.append(a, .{ .index = n, .path = file.path, .size = file.size });
@@ -606,6 +606,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     const jobs = try tmp.alloc(Job, specs.len);
     for (jobs, specs) |*job, spec| {
         job.* = .{ .spec = spec };
+        job.spec.root_path = try discovery.sourcePath(tmp, spec.root_path);
         job.spec.cfg.is_test = ws.include_tests;
     }
     defer for (jobs) |*job| {

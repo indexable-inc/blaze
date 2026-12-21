@@ -45,17 +45,19 @@ test "e2e 22: unified ValId roundtrip (import -> check b3:... -> run b3:... -> p
     const saved = try valid_store.importPath(gpa, io, root, app, .{ .jobs = 1 });
     defer gpa.free(saved.cache_path);
     try testing.expectEqual(2, saved.file_count);
-    try testing.expectEqual(42, try runValId(root, saved.val_id));
     const patch = try valid_store.patchValId(gpa, io, root, saved.val_id, delta);
     try testing.expectEqual(1, patch.patched_files);
     try testing.expectEqual(1, patch.untouched_files);
     try testing.expect(!std.mem.eql(u8, &saved.val_id, &patch.new_val_id));
-    try testing.expectEqual(132, try runValId(root, patch.new_val_id));
     const exported = try valid_store.exportRs(gpa, io, root, patch.new_val_id, output);
     try testing.expectEqual(2, exported.file_count);
     const src = try dir.readFileAlloc(io, "export/src/main.rs", gpa, .limited(4096));
     defer gpa.free(src);
     try testing.expectEqualStrings(prefix ++ replacement ++ suffix, src);
+
+    // Check both immutable snapshots after patching and exporting on disk.
+    try testing.expectEqual(42, try runValId(root, saved.val_id));
+    try testing.expectEqual(132, try runValId(root, patch.new_val_id));
 }
 
 fn checkRipgrep(ws: *workspace.Workspace) !void {
@@ -118,18 +120,11 @@ test "multi-file .bl crate runs, tests, patches and exports with source paths in
     const output = try std.fs.path.join(gpa, &.{ root, "export" });
     defer gpa.free(output);
 
-    {
-        var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, app, .{ .include_tests = true });
-        defer ws.deinit(gpa);
-        try testing.expectEqual(1, (try runUpstreamTests(&ws, null)).passed);
-    }
     const saved = try valid_store.importPath(gpa, io, root, app, .{ .jobs = 1 });
     defer gpa.free(saved.cache_path);
     try testing.expectEqual(2, saved.file_count);
-    try testing.expectEqual(42, try runValId(root, saved.val_id));
     const patch = try valid_store.patchValId(gpa, io, root, saved.val_id, delta);
     try testing.expectEqual(1, patch.patched_files);
-    try testing.expectEqual(73, try runValId(root, patch.new_val_id));
 
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -142,6 +137,13 @@ test "multi-file .bl crate runs, tests, patches and exports with source paths in
     defer gpa.free(math_src);
     try testing.expectEqualStrings(replacement ++ suite, math_src);
 
+    {
+        var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, app, .{ .include_tests = true });
+        defer ws.deinit(gpa);
+        try testing.expectEqual(1, (try runUpstreamTests(&ws, null)).passed);
+    }
+    try testing.expectEqual(42, try runValId(root, saved.val_id));
+    try testing.expectEqual(73, try runValId(root, patch.new_val_id));
     try dir.writeFile(io, .{ .sub_path = "app/src/math.rs", .data = "pub fn answer() -> u64 { 99 }" });
     const entry = try dir.realPathFileAlloc(io, "app/src/main.bl", gpa);
     defer gpa.free(entry);

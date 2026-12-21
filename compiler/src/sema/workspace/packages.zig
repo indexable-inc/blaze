@@ -105,7 +105,7 @@ pub const Package = struct {
 fn addPatches(self: *CargoGraph, base: []const u8, patches: []const manifest.PatchSpec) !void {
     for (patches) |patch| {
         const path = patch.path orelse continue;
-        try self.patches.put(self.tmp, patch.package orelse patch.name, try std.fs.path.resolveAlloc(self.tmp, &.{ base, path }));
+        try self.patches.put(self.tmp, patch.package orelse patch.name, try @import("discovery.zig").resolvePath(self.tmp, &.{ base, path }));
     }
 }
 
@@ -114,7 +114,7 @@ pub fn discoverSources(self: *CargoGraph, start: []const u8) ![]const u8 {
     var origin = start;
     if (config) |loaded| {
         if (loaded.config.vendoredDirectory()) |path| {
-            const vendor = try std.fs.path.resolveAlloc(self.tmp, &.{ loaded.config_root, path });
+            const vendor = try @import("discovery.zig").resolvePath(self.tmp, &.{ loaded.config_root, path });
             self.vendor = vendor;
             // Packaged crates can ship a standalone lockfile and workspace.
             // Resolve them in the consuming project's source context.
@@ -376,7 +376,7 @@ pub fn register(self: *CargoGraph, dir: []const u8, m: manifest.Manifest) !void 
 }
 pub fn canonical(self: *CargoGraph, path: []const u8) ![]const u8 {
     if (self.dirs.getKey(path)) |known| return known;
-    return std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp);
+    return @import("discovery.zig").logicalPath(try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp));
 }
 
 pub fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency, opts: LoadOptions) !?[]const u8 {

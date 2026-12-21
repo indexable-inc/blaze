@@ -74,7 +74,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
             const prefix = if (pkg.dir.len > base.len) pkg.dir[base.len + 1 ..] else "";
             try ws.crates.append(gpa, .{ .name = try ws.interner.intern(gpa, try normalizeCrateName(tmp, name)), .edition = try ws.interner.intern(gpa, edition), .sysroot_tier = .std, .root_file = NONE, .file_start = 0, .file_len = 0, .dep_start = 0, .dep_len = 0 });
             const cfg = pkg.cfg;
-            try members.append(tmp, .{ .cfg = cfg, .edition = edition, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.resolveAlloc(tmp, &.{ prefix, p }) else null });
+            try members.append(tmp, .{ .cfg = cfg, .edition = edition, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try @import("discovery.zig").resolvePath(tmp, &.{ prefix, p }) else null });
         }
         batch.members = members.items;
         if (mode != .auto or opts.auto_lex_telemetry) {
@@ -116,7 +116,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
             if (root.* == NONE and member.lib_path == null) {
                 for (graph.packages.items[member.crate_id].m.bins.items) |target| {
                     const path = target.path orelse continue;
-                    const resolved = try std.fs.path.resolveAlloc(tmp, &.{ member.prefix, path });
+                    const resolved = try @import("discovery.zig").resolvePath(tmp, &.{ member.prefix, path });
                     const sym = ws.interner.lookup(resolved) orelse continue;
                     const id = by_sym[sym.index()];
                     if (id == NONE or batch.files[id].owner.? != member.crate_id) continue;

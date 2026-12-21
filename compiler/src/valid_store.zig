@@ -7,6 +7,7 @@ const Io = std.Io;
 const cwd = Io.Dir.cwd;
 const workspace = @import("sema/workspace/mod.zig");
 const Workspace = workspace.Workspace;
+const discovery = @import("sema/workspace/discovery.zig");
 const lexer = @import("front/lexer.zig");
 const parser = @import("front/parser/mod.zig");
 const macro = @import("front/macro/mod.zig");
@@ -180,11 +181,14 @@ fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: 
     try w.num(0);
     var manifests: u32 = 0;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
+    // Archive paths always use '/', even when the caller passes a native
+    // Windows directory. Only disk operations use the original spelling.
+    const prefix = if (single) try discovery.sourcePath(a, base.?) else null;
     if (base) |dir| {
         for (0..ws.files.len + 1) |i| {
-            var parent: ?Bytes = if (i == 0) "" else std.fs.path.dirname(try relative(ws.interner.get(ws.files.items(.path)[i - 1]), if (single) dir else null));
+            var parent: ?Bytes = if (i == 0) "" else std.fs.path.dirname(try relative(ws.interner.get(ws.files.items(.path)[i - 1]), prefix));
             while (parent) |p| : (parent = std.fs.path.dirname(p)) {
-                const rel = try join(a, &.{ p, "Cargo.toml" });
+                const rel = discovery.logicalPath(try join(a, &.{ p, "Cargo.toml" }));
                 if ((try seen.getOrPut(a, rel)).found_existing) break;
                 const data = cwd().readFileAlloc(io, try join(a, &.{ dir, rel }), a, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
                     error.FileNotFound => continue,
@@ -228,7 +232,7 @@ fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: 
     for (0..ws.files.len) |i| {
         const f = ws.files.get(i);
         const path = ws.interner.get(f.path);
-        const rel = try relative(path, if (single) base else null);
+        const rel = try relative(path, prefix);
         var original = f.src;
         if (base) |dir| {
             const disk = if (single or std.fs.path.isAbsolute(path)) path else try join(a, &.{ dir, path });
