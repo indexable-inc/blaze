@@ -51,10 +51,10 @@ const Place = struct {
         }
     }
 };
-const Op = enum { read, take, write, shared, exclusive, escape, escape_ref, activate, split, arm, join, backedge, exit_loop, loop_start, loop_once, diverge };
-const Event = struct { op: Op, id: u32, node: u32 = none, indirect: bool = false, holder: u32 = none, until: u32 = 0, next: u32 = none };
-const Change = struct { before: State, merged: ?State = null, arms: usize = 0, seen: usize = 0, node: u32 };
-const Fork = struct { loop: bool = false, once: bool = false, exits: std.AutoHashMapUnmanaged(u32, State) = .empty, count: u32, changes: std.AutoHashMapUnmanaged(u32, Change) = .empty, dirty: std.ArrayList(u32) = .empty, arm: usize = 1, reachable: usize = 0, dead: bool = false };
+const Op = enum { read, take, write, shared, exclusive, escape, escape_ref, activate, split, arm, join, backedge, break_to, loop_start, unconditional_loop, diverge };
+const Event = struct { label: u32 = none, op: Op, id: u32, node: u32 = none, indirect: bool = false, holder: u32 = none, until: u32 = 0, next: u32 = none };
+const Change = struct { last_exit: usize = 0, before: State, merged: ?State = null, arms: usize = 0, seen: usize = 0, node: u32 };
+const Fork = struct { kind: Op, label: u32, entry_dead: bool, count: u32, changes: std.AutoHashMapUnmanaged(u32, Change) = .empty, dirty: std.ArrayList(u32) = .empty, arm: usize = 1, reachable: usize = 0 };
 const Body = struct {
     a: A,
     issues: *std.ArrayList(Issue),
@@ -73,6 +73,7 @@ const Body = struct {
     tok: []const u32,
     unsafe_scope: bool,
     returns_ref: bool,
+    dead: bool = false,
     top: u32 = none,
     temporary: u32 = none,
     names: std.StringHashMapUnmanaged(u32) = .empty,
@@ -221,8 +222,21 @@ const Body = struct {
             }
         }
     }
-    fn walk(b: *Body, n: u32, op: Op) E!void {
+    // The parser consumes a label immediately before the block or loop token.
+    fn labelBefore(b: *Body, t: u32) u32 {
+        return if (t >= 2 and b.is(t - 1, ":") and b.lex.tokens.items(.tag)[t - 2] == .lifetime) t - 2 else none;
+    }
+    fn walk(b: *Body, n: u32, requested: Op) E!void {
         if (n == none) return;
+        // Borrowing a value expression materializes a temporary. Its operands
+        // are evaluated by value, even when the tail is itself a place.
+        const op: Op = switch (requested) {
+            .exclusive, .shared => switch (b.tag[n]) {
+                .expr_path, .expr_field, .expr_paren, .expr_unary, .expr_index => requested,
+                else => .take,
+            },
+            else => requested,
+        };
         const l = b.left[n];
         const r = b.right[n];
         const t = b.tok[n];
@@ -230,14 +244,18 @@ const Body = struct {
         switch (b.tag[n]) {
             .expr_block => {
                 defer b.restore(start);
+                const label = b.labelBefore(t);
+                if (label != none) try b.events.append(b.a, .{ .op = .split, .id = b.count(), .label = label });
                 const stmts = b.list(n);
                 for (stmts, 0..) |s, i| try b.walk(s, if (i + 1 == stmts.len) op else .read);
+                if (label != none) try b.marker(.join);
             },
             .stmt_expr, .expr_paren, .expr_try_block, .expr_const_block => try b.walk(l, op),
             .stmt_expr_semi, .expr_await, .expr_try, .expr_cast => try b.walk(l, .take),
             .expr_break => {
                 try b.walk(l, .take);
-                try b.marker(.exit_loop);
+                const label = if (b.lex.tokens.items(.tag)[t + 1] == .lifetime) t + 1 else none;
+                try b.events.append(b.a, .{ .op = .break_to, .id = b.count(), .label = label });
             },
             .stmt_item => {
                 // The parser recovers a call spelled with the reserved word
@@ -346,7 +364,7 @@ const Body = struct {
             .expr_loop, .expr_while, .expr_for => {
                 defer b.restore(start);
                 if (b.tag[n] == .expr_for) try b.walk(b.list(n)[1], .take);
-                try b.marker(if (b.tag[n] == .expr_loop) .loop_once else .loop_start);
+                try b.events.append(b.a, .{ .op = if (b.tag[n] == .expr_loop) .unconditional_loop else .loop_start, .id = b.count(), .label = b.labelBefore(t) });
                 if (b.tag[n] == .expr_for) try b.bind(b.list(n)[0], .unknown, true);
                 if (b.tag[n] == .expr_while) try b.walk(l, .read);
                 try b.walk(switch (b.tag[n]) {
@@ -382,13 +400,49 @@ const Body = struct {
         }
         v.state = state;
     }
+    // A break is another reachable arm of its target. Visit outer journals
+    // first to recover each binding's state on entry to that target.
+    fn recordBreak(b: *Body, label: u32) E!void {
+        if (b.dead) return;
+        b.dead = true;
+        var k = b.forks.items.len;
+        while (k > 0) {
+            k -= 1;
+            const target = &b.forks.items[k];
+            if (label == none) {
+                if (target.kind == .split) continue;
+            } else if (target.label == none or !b.is(target.label, b.text(label))) continue;
+            target.reachable += 1;
+            for (b.forks.items[k..]) |*frame| for (frame.dirty.items) |id| {
+                if (id >= target.count) continue;
+                const row = try target.changes.getOrPut(b.a, id);
+                const c = row.value_ptr;
+                if (!row.found_existing) {
+                    const change = frame.changes.get(id).?;
+                    c.* = .{ .before = change.before, .node = change.node };
+                }
+                if (c.last_exit == target.reachable) continue;
+                c.last_exit = target.reachable;
+                const state = b.locals.items[id].state;
+                c.merged = if (c.merged) |x| merge(x, state) else state;
+                c.arms += 1;
+            };
+            return;
+        }
+    }
     fn finish(b: *Body, op: Op) E!void {
         const f = &b.forks.items[b.forks.items.len - 1];
-        if (!f.dead) f.reachable += 1;
+        // Only conditional loops have an implicit exit before the body.
+        // Falling off the end of `loop` is strictly a backedge.
+        if (f.kind == .loop_start and !f.entry_dead) f.reachable += 1;
+        const falls_through = !b.dead and f.kind != .unconditional_loop;
+        if (falls_through) f.reachable += 1;
         for (f.dirty.items) |id| {
             const c = f.changes.getPtr(id).?;
             const v = &b.locals.items[id];
-            if (!f.dead) {
+            if (!b.dead and op == .backedge and v.state == .moved)
+                try b.diag(c.node, "move_in_loop", "value moved on a previous loop iteration");
+            if (falls_through) {
                 c.merged = if (c.merged) |x| merge(x, v.state) else v.state;
                 c.arms += 1;
             }
@@ -396,23 +450,18 @@ const Body = struct {
         }
         if (op == .arm) {
             f.arm += 1;
-            f.dead = false;
+            b.dead = f.entry_dead;
             f.dirty.clearRetainingCapacity();
             return;
         }
         var done = b.forks.pop().?;
+        b.dead = done.reachable == 0;
         var it = done.changes.iterator();
         while (it.next()) |entry| {
             const c = entry.value_ptr;
             var state = c.merged orelse continue;
-            if (op == .backedge and state == .moved) try b.diag(if (c.node == none) 0 else c.node, "move_in_loop", "value moved on a previous loop iteration");
-            if ((op == .backedge and !done.once) or c.arms < done.reachable) state = merge(state, c.before);
+            if (c.arms < done.reachable) state = merge(state, c.before);
             try b.set(entry.key_ptr.*, state, c.node);
-        }
-        var exits = done.exits.iterator();
-        while (exits.next()) |entry| {
-            const id = entry.key_ptr.*;
-            try b.set(id, if (done.once) entry.value_ptr.* else merge(b.locals.items[id].state, entry.value_ptr.*), none);
         }
     }
     fn projection(b: *Body, root: *Place, node: u32) E!*Place {
@@ -440,26 +489,9 @@ const Body = struct {
         for (b.events.items, 0..) |*e, index| {
             if (e.node == none) {
                 switch (e.op) {
-                    .split, .loop_start, .loop_once => try b.forks.append(b.a, .{ .count = e.id, .loop = e.op != .split, .once = e.op == .loop_once }),
-                    .exit_loop => {
-                        var k = b.forks.items.len;
-                        while (k > 0) {
-                            k -= 1;
-                            const f = &b.forks.items[k];
-                            if (!f.loop) continue;
-                            for (b.forks.items[k..]) |*frame| for (frame.dirty.items) |id| {
-                                if (id >= f.count) continue;
-                                const out = try f.exits.getOrPut(b.a, id);
-                                const state = b.locals.items[id].state;
-                                out.value_ptr.* = if (out.found_existing) merge(out.value_ptr.*, state) else state;
-                            };
-                            break;
-                        }
-                        if (b.forks.items.len > 0) b.forks.items[b.forks.items.len - 1].dead = true;
-                    },
-                    .diverge => if (b.forks.items.len > 0) {
-                        b.forks.items[b.forks.items.len - 1].dead = true;
-                    },
+                    .split, .loop_start, .unconditional_loop => try b.forks.append(b.a, .{ .count = e.id, .kind = e.op, .label = e.label, .entry_dead = b.dead }),
+                    .break_to => try b.recordBreak(e.label),
+                    .diverge => b.dead = true,
                     else => try b.finish(e.op),
                 }
                 continue;
@@ -470,7 +502,7 @@ const Body = struct {
             const moving = whole and e.op == .take and v.kind == .owned;
             const writing = e.op == .write or e.op == .exclusive;
             const through = e.indirect or (!whole and (v.kind == .shared or v.kind == .exclusive));
-            if (e.op != .write or !whole) switch (v.state) {
+            if (!b.dead and (e.op != .write or !whole)) switch (v.state) {
                 .moved => try b.diag(n, "use_after_move", "use of a moved value"),
                 .empty, .maybe => try b.diag(n, "uninitialized", "binding is not initialized on every path"),
                 .ready => {},
@@ -561,5 +593,29 @@ pub fn check(ws: *const Workspace, res: *const resolve.ResolveResult, ctx: *cons
         }
         try b.walk(info.body, if (b.returns_ref) .escape else .take);
         try b.run();
+    }
+}
+
+test "borrowck temporary places and definite assignment at labeled exits" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { src: S, uninitialized: bool = false }{
+        .{ .src = "fn f(x:i32){ let r=&mut { x }; drop(x); drop(r); }" },
+        .{ .src = "fn f(b:bool){ let x:i32; if b { loop {} } else { x=1; } drop(x); }" },
+        .{ .src = "fn f(b:bool){ let mut x; 'l: { loop { x=1; if b { return; } break 'l; } } drop(x); }" },
+        .{ .src = "fn f(b:bool){ let mut x; 'l: loop { for i in 0..3 { x=i; if b { break 'l; } } } drop(x); }" },
+        .{ .src = "fn f(b:bool){ let mut x; 'l: { loop { if b { break 'l; } x=1; break 'l; } } drop(x); }", .uninitialized = true },
+        .{ .src = "fn f(b:bool){ let mut x; loop { if b { x=1; break; } break; } drop(x); }", .uninitialized = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("while checking {s}\n", .{case.src});
+        var ws = try Workspace.loadFromSource(a, "example", case.src);
+        defer ws.deinit(a);
+        try std.testing.expectEqual(0, ws.totalParseErrors());
+        var res = try resolve.resolveWorkspace(a, &ws);
+        defer res.deinit(a);
+        var ctx = try @import("typeck/check.zig").checkWorkspace(a, &ws, &res);
+        defer ctx.deinit(a);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.uninitialized)), ctx.error_count);
+        if (case.uninitialized) try std.testing.expectEqualStrings("uninitialized", ctx.diagnostics.items[0].kind);
     }
 }

@@ -32,6 +32,25 @@ const frontendFailed = @import("check_cmd.zig").frontendFailed;
 const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
 const TestEnv = @import("test_env.zig").TestEnv;
 
+// Workspace loading currently returns only an error tag for a failed
+// expansion. A leading compile_error! is unconditional. Don't attribute
+// errors to later invocations which could be under cfg or in a macro body.
+fn expansionFailure(tmp: Allocator, io: Io, path: Bytes, pkg: ?Target.Package) !typeck.Diagnostic {
+    var diag = typeck.Diagnostic{ .kind = "CompileError", .file = path, .message = "macro expansion failed (compile_error! or invalid cfg_select!)" };
+    const root = if (workspace.isSource(path)) path else if (pkg) |p|
+        if (p.data.lib_path) |rel| try std.fs.path.join(tmp, &.{ p.dir, rel }) else (try workspace.implicitSource(tmp, io, p.dir, "src/lib")) orelse return diag
+    else
+        return diag;
+    const src = try workspace.readSource(.cwd(), io, tmp, root);
+    const tokens = try @import("../front/lexer.zig").lex(tmp, src);
+    const tags = tokens.tokens.items(.tag);
+    if (tags.len < 6 or !eq(tokens.slice(src, 0), "compile_error") or tags[1] != .bang or
+        tags[2] != .l_paren or (tags[3] != .str_lit and tags[3] != .raw_str_lit) or tags[4] != .r_paren) return diag;
+    diag.file = root;
+    diag.message = src[tokens.tokens.items(.start)[0] .. tokens.tokens.items(.start)[4] + 1];
+    return diag;
+}
+
 // The shared driver parallelizes fail-fast waves only. On a body error,
 // replay the selected roots for diagnostics, stopping as soon as the
 // requested budget is full. Never codegen a partially recovered module.
@@ -97,6 +116,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     var no_cache = false;
     var inc_path: ?Bytes = null;
     var sfi_fast = false;
+    var climb_progress = false;
     var timeout_ms: u32 = 5000;
     var include_tests = test_mode;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
@@ -114,6 +134,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 continue;
             }
             // JIT tests write directly to the caller's descriptors.
+            if (eq(arg, "--climb-progress")) {
+                climb_progress = true;
+                continue;
+            }
             if (eq(arg, "--nocapture") or eq(arg, "--show-output")) continue;
             if (eq(arg, "--exact")) {
                 exact = true;
@@ -214,7 +238,9 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     }
     const input = try Input.select(target, scratch.allocator(), io, environ, !test_mode);
     const path = input.path;
-    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, path, environ, list) else .{ .environ = environ };
+    // Listing and running must select the same package features. Binary
+    // discovery stays deferred until after listing and filtering.
+    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, path, environ, false) else .{ .environ = environ };
     defer test_env.deinit(gpa);
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
@@ -243,6 +269,9 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .jobs = jobs,
         .compute_content_hashes = false,
         .include_tests = include_tests,
+        // An ancestor lock describes the consumer's optional dependencies.
+        // The package's own tests request its declared defaults directly.
+        .features = if (test_env.pending) |pkg| pkg.data.default_features.items else &.{},
         .environ = environ,
         .resolve_cargo_lock = true,
     };
@@ -256,7 +285,9 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     defer if (dir) |d| if (cache_dir == null) d.close(io);
     // Probe binds the source inventory and compiler identity. A lazy snapshot
     // is valid only for the release tier and has a separate compilation policy.
-    const tier: u8 = @intFromBool(release_mode or lazy_slots);
+    // Optimize native test bodies before starting their execution timers.
+    // Keep test cfg, assertions and panic handling independent of optimization.
+    const tier: u8 = @intFromBool(test_mode or release_mode or lazy_slots);
     const probe = if (dir) |d| try artifact_cache.Probe.init(
         .{ .a = gpa, .io = io, .dir = d },
         tmp,
@@ -292,7 +323,20 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         if (!unified) if (counts) |line| try stdout.print("blaze run: {s}\n", .{line});
         return @truncate(result);
     };
-    var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, load, patches.policy(), null);
+    var load_input = input;
+    load_input.json_errors = false;
+    var ws = @import("check_cmd.zig").loadPatched(load_input, gpa, io, load, patches.policy(), null) catch |err| {
+        const diag: typeck.Diagnostic = if (err == error.CompileError)
+            try expansionFailure(tmp, io, path, test_env.pending)
+        else
+            .{ .kind = @errorName(err), .file = path };
+        if (target.json_errors) {
+            try emitDiagnostics(io, &.{diag}, true);
+            return error.Diagnosed;
+        }
+        if (err == error.CompileError) return diagnose("{s}: {s}: {s}", .{ diag.file, diag.kind, diag.message });
+        return err;
+    };
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
@@ -342,6 +386,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             for (res.test_items.items) |entry| try stdout.print("{s}: test\n", .{entry.qualified_name});
             if (!input.quiet) try stdout.print("{d} tests, 0 benchmarks\n", .{kept});
             return 0;
+        }
+        if (kept == 0) {
+            const end = Io.Clock.Timestamp.now(io, .boot);
+            return testReport(&view, stdout, show_stats, parse_ms, 0, 0, 0, 0, .{ t0, t1, t2, end, end, end, end, end });
         }
         try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
     }
@@ -397,11 +445,11 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         try pruneRun(gpa, &lowered, test_mode);
         if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
         _ = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
-            .level = if (release_mode) .release else .dev,
+            .level = if (tier == 1) .release else .dev,
             .hot_cold_layout = true,
             .jobs = jobs,
         });
-        if (release_mode) try pruneRun(gpa, &lowered, test_mode);
+        if (tier == 1) try pruneRun(gpa, &lowered, test_mode);
         if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     }
     const t4 = Io.Clock.Timestamp.now(io, .boot);
@@ -460,6 +508,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.name});
                 continue;
             }
+            if (climb_progress) try Io.File.stderr().writeStreamingAll(io, @import("../climb.zig").test_start);
             const start = Io.Clock.Timestamp.now(io, .boot);
             const outcome = try runTest(arena, entry, timeout_ms);
             const ok = outcome == .pass;
