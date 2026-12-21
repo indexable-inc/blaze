@@ -215,3 +215,98 @@ pub const Pack = struct {
         words[at + 1] = enc.addImm(rd, rd, @truncate(target), false);
     }
 };
+
+const ssa = @import("../ir/ssa.zig");
+
+/// A build borrows mapped code through the final merge. All metadata lives
+/// in the build arena. A shard is shared by every instance of one dependency.
+pub const Build = struct {
+    const Shard = struct {
+        config: Config,
+        pack: ?Pack,
+        records: std.ArrayList(Record) = .empty,
+        seen: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+    };
+    const Candidate = struct {
+        shard: *Shard,
+        facts: summary.FnSummary,
+        key: Hash,
+    };
+    store: Store,
+    arena: Allocator,
+    compiler: Hash,
+    tier: u8,
+    shards: std.AutoHashMapUnmanaged(Hash, *Shard) = .empty,
+    candidates: []?Candidate = &.{},
+    hits: []?*const Verified = &.{},
+    pending: []bool = &.{},
+    count: usize = 0,
+
+    pub fn deinit(b: *Build) void {
+        var it = b.shards.valueIterator();
+        while (it.next()) |s| if (s.*.pack) |*p| p.deinit();
+        b.store.dir.close(b.store.io);
+    }
+
+    pub fn prepare(b: *Build, n: usize) !void {
+        b.candidates = try b.arena.alloc(?Candidate, n);
+        @memset(b.candidates, null);
+        b.hits = try b.arena.alloc(?*const Verified, n);
+        @memset(b.hits, null);
+        b.pending = try b.arena.alloc(bool, n);
+        @memset(b.pending, true);
+    }
+
+    pub fn consider(b: *Build, dep: Hash, m: *const ssa.Module, i: usize) !void {
+        const f = &m.functions.items[i];
+        if (f.name.len == 0 or f.insts.len == 0) return;
+        for (f.insts.items(.op)) |op| switch (op) {
+            .call, .call_indirect, .syscall, .str_ptr, .global_addr, .extern_addr, .fn_ptr => return,
+            else => {},
+        };
+        const slot = try b.shards.getOrPut(b.arena, dep);
+        if (!slot.found_existing) {
+            errdefer _ = b.shards.remove(dep);
+            const cfg = Config{ .dep_valid = summary.depKey(dep, "native-leaves-v1", b.compiler, jit.target_tag, b.tier), .opt_tier = b.tier };
+            const s = try b.arena.create(Shard);
+            s.* = .{ .config = cfg, .pack = try b.store.load(b.arena, cfg) };
+            slot.value_ptr.* = s;
+        }
+        const s = slot.value_ptr.*;
+        // The concrete SSA and physical signature subsume substitutions,
+        // including any workspace-specific specialization or inlining.
+        const facts = summary.summarize(m, f, &.{});
+        const key = s.config.key(f.name, facts.fn_valid);
+        if (s.pack) |*pack| if (pack.keys.get(key)) |idx| {
+            const v: *const Verified = @ptrCast(&pack.rows[idx]);
+            const e = v.entry();
+            if (!std.mem.eql(u8, &e.summary.fn_valid, &facts.fn_valid) or !e.summary.flags.is_leaf or
+                e.calls.len + e.pointers.len + e.constants.len + e.global_patches.len + e.extern_patches.len + e.extern_syms.len != 0 or
+                e.summary.clobber_mask != summary.computeArm64ClobberMask(e.words)) return error.Corrupt;
+            b.hits[i] = v;
+            b.pending[i] = false;
+            return;
+        };
+        b.candidates[i] = .{ .shard = s, .facts = facts, .key = key };
+    }
+
+    /// Called before worker arenas are released, only for patch-free leaves.
+    pub fn capture(b: *Build, i: usize, name: Bytes, words: []const u32, frame: u32, mask: u32) !void {
+        const c = b.candidates[i] orelse return;
+        const s = c.shard;
+        if (words.len == 0 or (try s.seen.getOrPut(b.arena, c.key)).found_existing) return;
+        var facts = c.facts;
+        facts.clobber_mask = mask;
+        try s.records.append(b.arena, .{ .path = name, .mono = facts.fn_valid, .entry = .{ .compiled_key = c.key, .summary = facts, .words = words, .frame_size = frame, .opt_tier = b.tier } });
+    }
+
+    pub fn publish(b: *Build) !void {
+        var it = b.shards.valueIterator();
+        while (it.next()) |ptr| {
+            const s = ptr.*;
+            if (s.records.items.len == 0) continue;
+            if (s.pack) |p| for (p.rows) |row| try s.records.append(b.arena, row.record);
+            try b.store.save(b.arena, s.config, s.records.items);
+        }
+    }
+};
