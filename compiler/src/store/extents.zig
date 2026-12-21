@@ -7,7 +7,9 @@ const A = std.mem.Allocator;
 const Id = store.Hash;
 const B = []const u8;
 const magic = "BZEX01Z1";
-const page = 16384;
+const fs_caps = @import("fs_caps.zig");
+// Bundles can move between mounts. Only the common alignment is a wire invariant.
+const min_alignment = 4096;
 const Flags = packed struct(u64) { compressed: bool, reserved: u63 = 0 };
 const Row = extern struct {
     id: Id,
@@ -26,6 +28,15 @@ pub fn hash(bytes: B) Id {
     return id;
 }
 pub fn write(a: A, io: Io, dir: Io.Dir, path: B, entries: []const Entry) !void {
+    var tmp = try dir.createFileAtomic(io, path, .{ .replace = true });
+    defer tmp.deinit(io);
+    // Probe the actual destination inode so a mount change cannot suppress sync.
+    const strategy = fs_caps.strategyFor(fs_caps.probeHandle(tmp.file.handle));
+    try writeWithStrategy(a, io, &tmp, entries, strategy);
+}
+
+fn writeWithStrategy(a: A, io: Io, tmp: *Io.File.Atomic, entries: []const Entry, strategy: fs_caps.FsStrategy) !void {
+    const page: usize = strategy.preferred_io_align;
     const rows = try a.alloc(Row, entries.len);
     defer a.free(rows);
     var buf: std.ArrayList(u8) = .empty;
@@ -38,7 +49,7 @@ pub fn write(a: A, io: Io, dir: Io.Dir, path: B, entries: []const Entry) !void {
         const size = e.bytes.len;
         const start = buf.items.len;
         var stored: usize = 0;
-        if (e.compress and size >= 8 and size <= std.math.maxInt(u32)) {
+        if (e.compress and !strategy.skip_userspace_compression and size >= 8 and size <= std.math.maxInt(u32)) {
             stored = compress(e.bytes, try buf.addManyAsSlice(a, size - 1)) orelse 0;
             buf.shrinkRetainingCapacity(start + stored);
         }
@@ -54,10 +65,8 @@ pub fn write(a: A, io: Io, dir: Io.Dir, path: B, entries: []const Entry) !void {
     for (rows, 0..) |row, i| if (i != 0 and !Row.less({}, rows[i - 1], row)) return error.DuplicateId;
     @memcpy(buf.items[48..][0..index.len], index);
     buf.items[8..40].* = hash(buf.items[40..]);
-    var tmp = try dir.createFileAtomic(io, path, .{ .replace = true });
-    defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, buf.items);
-    try tmp.file.sync(io);
+    if (!strategy.skip_fsync) try tmp.file.sync(io);
     try tmp.replace(io);
 }
 pub const Extent = struct {
@@ -113,12 +122,30 @@ pub fn open(a: A, io: Io, dir: Io.Dir, path: B) !Extent {
             try decompress(block, out);
             value.* = out;
         } else {
-            if (row.offset % page != 0 or row.size != row.stored) return error.Corrupt;
+            if (row.offset % min_alignment != 0 or row.size != row.stored) return error.Corrupt;
             value.* = block;
         }
         if (!std.mem.eql(u8, &row.id, &hash(value.*))) return error.Corrupt;
     }
     return .{ .mapping = b, .arena = arena, .rows = rows, .values = values };
+}
+
+test "store extents retain mount alignment and tmpfs bypasses compression" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const body: [1200]u8 = @splat(42);
+    for ([_]fs_caps.FsKind{ .ext4, .apfs, .refs, .btrfs, .zfs, .tmpfs }) |kind| {
+        const strategy = fs_caps.strategyFor(kind);
+        var file = try tmp.dir.createFileAtomic(t.io, "pack", .{ .replace = true });
+        defer file.deinit(t.io);
+        try writeWithStrategy(t.allocator, t.io, &file, &.{.{ .bytes = &body, .compress = kind == .tmpfs }}, strategy);
+        var pack = try open(t.allocator, t.io, tmp.dir, "pack");
+        defer pack.deinit();
+        try t.expectEqual(@as(u64, strategy.preferred_io_align), pack.rows[0].offset);
+        try t.expectEqual(0, pack.rows[0].flags);
+        try t.expectEqualStrings(&body, pack.values[0]);
+    }
 }
 
 // LZ4 token: literal count in high nibble, match count minus four in low.

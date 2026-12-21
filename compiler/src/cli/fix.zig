@@ -7,6 +7,7 @@ const workspace = @import("../sema/workspace.zig");
 const manifest = @import("../front/manifest.zig");
 const lexer = @import("../front/lexer.zig");
 const cas = @import("../cas.zig");
+const fs_caps = @import("../store/fs_caps.zig");
 const common = @import("common.zig");
 const eq = common.eq;
 const join = std.fs.path.join;
@@ -170,7 +171,8 @@ const Edit = struct {
 };
 const Warning = struct { file: Bytes, line: usize, column: usize, rule: Bytes };
 const Entry = struct { file: Bytes, before: Bytes, after: Bytes };
-const Change = struct { file: Bytes, old: Bytes, new: Bytes };
+const Change = struct { file: Bytes, old: Bytes, new: Bytes, snapshot: ?Snapshot = null };
+const Snapshot = struct { dir: Io.Dir, path: Bytes };
 fn isId(s: Bytes) bool {
     return s.len == 64 and std.mem.findNone(u8, s, "0123456789abcdef") == null;
 }
@@ -248,11 +250,37 @@ const Plan = struct {
         try tmp.replace(p.io);
     }
 
+    fn absolute(p: Plan, dir: Io.Dir, path: Bytes) !Bytes {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try dir.realPath(p.io, &buf);
+        return join(p.a, &.{ buf[0..len], path });
+    }
+
+    // Clone into the destination directory, then verify the staged inode.
+    // Concurrent edits must never publish different bytes under a planned digest.
+    fn publishClone(p: Plan, src: Snapshot, dir: Io.Dir, path: Bytes, expected: Bytes, permissions: ?Io.File.Permissions) !void {
+        if ((try src.dir.statFile(p.io, src.path, .{ .follow_symlinks = false })).kind != .file) return error.InvalidPath;
+        var nonce: [16]u8 = undefined;
+        p.io.random(&nonce);
+        const tmp = try join(p.a, &.{ std.fs.path.dirname(path) orelse ".", try fmt(p.a, ".blaze-{x}", .{nonce}) });
+        _ = try fs_caps.clonePath(p.io, try p.absolute(src.dir, src.path), try p.absolute(dir, tmp));
+        errdefer dir.deleteFile(p.io, tmp) catch |err| std.debug.print("cleanup failed for {s}: {t}\n", .{ tmp, err });
+        if ((try dir.statFile(p.io, tmp, .{ .follow_symlinks = false })).kind != .file) return error.InvalidPath;
+        {
+            const file = try dir.openFile(p.io, tmp, .{ .mode = .read_write });
+            defer file.close(p.io);
+            if (!eq(expected, try p.read(dir, tmp))) return error.WorkspaceChanged;
+            if (permissions) |mode| try file.setPermissions(p.io, mode);
+            try file.sync(p.io);
+        }
+        try dir.rename(tmp, dir, path, p.io);
+    }
+
     fn save(p: Plan, store: Io.Dir, changes: []const Change) !Bytes {
         const entries = try p.a.alloc(Entry, changes.len);
         for (changes, entries) |ch, *entry| {
             entry.* = .{ .file = ch.file, .before = try digest(p.a, ch.old), .after = try digest(p.a, ch.new) };
-            try p.atomic(store, entry.before, ch.old, .default_file);
+            try p.publishClone(.{ .dir = p.dir, .path = ch.file }, store, entry.before, ch.old, null);
         }
         const data = try std.json.Stringify.valueAlloc(p.a, entries, .{});
         const id = try digest(p.a, data);
@@ -274,18 +302,19 @@ const Plan = struct {
             const current = try p.read(p.dir, e.file);
             if (eq(saved, current)) continue;
             if (!eq(e.after, try digest(p.a, current))) return error.FileChangedSinceFix;
-            try changes.append(p.a, .{ .file = e.file, .old = current, .new = saved });
+            try changes.append(p.a, .{ .file = e.file, .old = current, .new = saved, .snapshot = .{ .dir = store, .path = e.before } });
         }
         try p.commit(changes.items);
     }
 
-    fn replace(p: Plan, file: Bytes, expected: Bytes, data: Bytes) !void {
+    fn replace(p: Plan, file: Bytes, expected: Bytes, data: Bytes, snapshot: ?Snapshot) !void {
         var parent = std.fs.path.dirname(file);
         while (parent) |path| : (parent = std.fs.path.dirname(path)) {
             if ((try p.dir.statFile(p.io, path, .{ .follow_symlinks = false })).kind != .directory) return error.InvalidPath;
         }
         const stat = try p.dir.statFile(p.io, file, .{ .follow_symlinks = false });
         if (stat.kind != .file or !eq(expected, try p.read(p.dir, file))) return error.WorkspaceChanged;
+        if (snapshot) |src| return p.publishClone(src, p.dir, file, data, stat.permissions);
         try p.atomic(p.dir, file, data, stat.permissions);
     }
     fn commit(p: Plan, changes: []const Change) !void {
@@ -293,10 +322,10 @@ const Plan = struct {
         errdefer while (written > 0) {
             written -= 1;
             const ch = changes[written];
-            p.replace(ch.file, ch.new, ch.old) catch |err| std.debug.print("rollback failed for {s}: {t}\n", .{ ch.file, err });
+            p.replace(ch.file, ch.new, ch.old, null) catch |err| std.debug.print("rollback failed for {s}: {t}\n", .{ ch.file, err });
         };
         for (changes) |ch| {
-            try p.replace(ch.file, ch.old, ch.new);
+            try p.replace(ch.file, ch.old, ch.new, ch.snapshot);
             written += 1;
             if (!cas.idEql(cas.hashRaw(ch.new), cas.hashRaw(try p.read(p.dir, ch.file)))) return error.VerificationFailed;
         }
@@ -487,4 +516,24 @@ test "main.check fix validates all blobs before undo and unwinds a partial write
     try store.writeFile(p.io, .{ .sub_path = try digest(p.a, rustText), .data = "corrupt" });
     try testing.expectError(error.CorruptCheckpoint, p.restoreCheckpoint(store, id));
     for (changes) |ch| try testing.expectEqualStrings(ch.new, try p.read(tmp.dir, ch.file));
+}
+
+test "main.check fix cloned checkpoints survive in-place edits before and after restore" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const p = Plan{ .a = arena.allocator(), .io = testing.io, .dir = tmp.dir };
+    var store = try p.checkpoints(true);
+    defer store.close(p.io);
+    const ch = Change{ .file = "src/lib.rs", .old = rustText, .new = "fn changed() {}" };
+    const id = try p.save(store, &.{ch});
+    const blob = try digest(p.a, ch.old);
+    for (0..2) |_| {
+        try tmp.dir.writeFile(p.io, .{ .sub_path = ch.file, .data = ch.new });
+        try testing.expectEqualStrings(ch.old, try p.read(store, blob));
+        try p.restoreCheckpoint(store, id);
+        try testing.expectEqualStrings(ch.old, try p.read(tmp.dir, ch.file));
+    }
 }
