@@ -14,8 +14,8 @@
 //! the text, a row of tools/gate.txt.
 //!
 //! The instance: the layouts of the store's records changed (hir-ty's check_cache pages, the
-//! frozen name tables) with a test of the previous layout each time; others (blaze-kernel's
-//! tables, blaze-vfs's journal) changed their magic with none, and nothing said so.
+//! frozen name tables) with a test of the previous layout each time; others (blaze-vfs's
+//! journal) changed their magic with none, and nothing said so.
 
 #![forbid(unsafe_code)]
 

@@ -110,7 +110,6 @@ blaze-sort	14
 blaze-spawn	2
 blaze-sql	4
 blaze-ssh	8
-blaze-state	3
 blaze-std	754
 blaze-surface	73
 blaze-swiss	13

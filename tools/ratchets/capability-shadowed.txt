@@ -37,7 +37,6 @@ blaze-remote	2
 blaze-scope	2
 blaze-solve	8
 blaze-sql	55
-blaze-state	1
 blaze-std	11
 blaze-typeck	22
 blaze-verify	2

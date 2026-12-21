@@ -362,9 +362,6 @@ crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
 crates/blaze-native/src/descriptor.rs	MH_MAGIC_64	none
 crates/blaze-native/src/descriptor/so.rs	MAGIC	none
 crates/blaze-native/src/layout.rs	LAYOUT_VERSION	none
-crates/blaze-p2p/src/wire.rs	BZP2P_MAGIC	not persisted: UDP peer frame header
-crates/blaze-p2p/src/wire.rs	IXTP_MAGIC	not persisted: UDP peer frame header
-crates/blaze-p2p/src/wire.rs	WIRE_VERSION	not persisted: UDP peer frame header
 # blaze-fetch tests previous_magic_is_refused via its re-export. No local blaze-pack test yet.
 crates/blaze-pack/src/pack.rs	MAGIC	none
 crates/blaze-parquet/src/lib.rs	MAGIC	none
@@ -440,12 +437,6 @@ crates/blaze-script/src/engine.rs	STATUS_FORMAT	not persisted: a status line's f
 crates/blaze-script/src/finding.rs	SCHEMA	none
 crates/blaze-search/src/signals.rs	BSG1_MAGIC	none
 crates/blaze-search/src/signals.rs	BSG1_VERSION	none
-crates/blaze-security/src/cap_lock.rs	CAP_LOCK_MAGIC	none
-crates/blaze-security/src/cap_lock.rs	CAP_LOCK_VERSION	none
-crates/blaze-security/src/hop_chain.rs	HOP_CHAIN_MAGIC	none
-crates/blaze-security/src/hop_chain.rs	HOP_CHAIN_WIRE_VERSION	none
-crates/blaze-security/src/sbom.rs	SBOM_MAGIC	none
-crates/blaze-security/src/sbom.rs	SBOM_VERSION	none
 crates/blaze-sh/src/schema.rs	SCHEMA_MARKER_KEY	not persisted: in-memory shell schema record sentinel key
 crates/blaze-sh/src/schema.rs	SCHEMA_SUBJECT_KEY	not persisted: in-memory shell schema record subject key
 crates/blaze-shell/src/layout.rs	MAX_LAYOUT_COLS	not persisted: terminal grid size bound
@@ -467,13 +458,6 @@ crates/blaze-sqlite/src/lib.rs	MAIN_SCHEMA_C	none
 crates/blaze-sqlite/src/lib.rs	XINFO_SCHEMA	none
 crates/blaze-ssh/src/proto.rs	MAGIC	not persisted: SSH session framing wire magic
 crates/blaze-ssh/src/proto.rs	PROTOCOL_VERSION	not persisted: SSH session framing wire protocol version
-crates/blaze-state/src/diff.rs	MAX_SCHEMA_WALK	not persisted: compile-time cap on schema diff traversal
-crates/blaze-state/src/layout.rs	LAYOUT_FLAGS	not persisted: compile-time bitmask flags for RawStructLayout
-crates/blaze-state/src/layout.rs	MAX_LAYOUT_FIELDS	not persisted: compile-time cap on RawStructLayout field count
-crates/blaze-state/src/layout.rs	MAX_LAYOUT_VARIANTS	not persisted: compile-time cap on RawStructLayout variant count
-crates/blaze-state/src/layout.rs	TYPE_LAYOUT_DOMAIN	not persisted: BLAKE3 domain separator for TypeLayoutId
-crates/blaze-state/src/root.rs	SCHEMA_HASH	none
-crates/blaze-state/src/schema.rs	SCHEMA_HASH	none
 crates/blaze-std/src/archive.rs	ARCHIVE_MAGIC	none
 crates/blaze-std/src/autodiff.rs	PURE_IR_VERSION	none
 crates/blaze-std/src/autodiff.rs	PURE_IR_WIRE_MAGIC	none
