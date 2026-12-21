@@ -373,3 +373,38 @@ test "swarm3 CString validates and terminates borrowed and owned bytes" {
         \\}
     );
 }
+
+test "swarm3 result comparison constrains generic method parse" {
+    try check(
+        \\struct Input { text: String }
+        \\impl Input {
+        \\    fn value<T: std::str::FromStr>(&self) -> Result<Option<T>, T::Err> {
+        \\        Ok(Some(self.text.parse()?))
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    let flag = Input { text: String::from("true") };
+        \\    let parsed = flag.value();
+        \\    assert_eq!(parsed, Ok(Some(true)));
+        \\}
+    );
+}
+
+test "swarm3 fold tuple retains inferred borrowed element" {
+    try check(
+        \\trait Size { fn size(&self) -> usize; }
+        \\impl Size for str { fn size(&self) -> usize { self.len() } }
+        \\#[test] fn check() {
+        \\    let words = ["ab", "c"].iter().fold((Vec::new(), 0), |(mut words, n), word| {
+        \\        words.push(*word);
+        \\        (words, n + 1)
+        \\    }).0;
+        \\    let mut sum = 0;
+        \\    let mut joined = String::new();
+        \\    for word in words.iter() { sum += word.size(); joined.push_str(word); }
+        \\    assert_eq!(joined, "abc");
+        \\    assert_eq!(Some("abc").map(Size::size), Some(3));
+        \\    assert_eq!(sum, 3);
+        \\}
+    );
+}

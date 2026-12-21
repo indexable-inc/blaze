@@ -65,12 +65,13 @@ pub fn lowerWithRoots(gpa: Allocator, ws: *workspace.Workspace, res: *const reso
     };
 }
 
-// Block declarations already have nominal IDs. Index their inherent methods
+// Block declarations already have nominal IDs. Index their methods
 // before workers start, keeping the resolver's shared tables immutable.
 fn registerBlockMethods(gpa: Allocator, scratch: Allocator, ws: *workspace.Workspace, res: *resolve.ResolveResult) !void {
     if (res.block_types.count() == 0) return;
     var visited: std.AutoHashMapUnmanaged(resolve.BlockNode, void) = .empty;
     var cloned = false;
+    var cloned_traits = false;
     var blocks = res.block_types.keyIterator();
     while (blocks.next()) |key| {
         const block = key.block.node;
@@ -87,11 +88,43 @@ fn registerBlockMethods(gpa: Allocator, scratch: Allocator, ws: *workspace.Works
             const node = lhs[stmt];
             if (node == parser.null_node or tags[node] != .item_impl or ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
             const info = ast.implInfo(node);
-            if (info.is_negative or info.trait_ty != parser.null_node or info.self_ty == parser.null_node or tags[info.self_ty] != .ty_path) continue;
+            if (info.is_negative or info.self_ty == parser.null_node or tags[info.self_ty] != .ty_path) continue;
             const start = lhs[info.self_ty];
             if (rhs[info.self_ty] != start + 1) continue;
             const symbol = ws.interner.lookup(resolve.tokText(src, lexed, start)) orelse continue;
             const owner = res.blockType(fi, block, symbol) orelse continue;
+            const scope = res.items.items(.scope)[owner];
+            var trait: SymId = .empty;
+            if (info.trait_ty != parser.null_node) {
+                if (tags[info.trait_ty] != .ty_path) continue;
+                const token_tags = lexed.tokens.items(.tag);
+                const start_tok = lhs[info.trait_ty];
+                const first = start_tok + @as(u32, @intFromBool(token_tags[start_tok] == .colon_colon));
+                const end = rhs[info.trait_ty];
+                var leaf = first;
+                while (leaf + 2 < end and token_tags[leaf + 1] == .colon_colon) leaf += 2;
+                if (leaf + 1 != end or token_tags[leaf] != .ident) continue;
+                trait = try ws.interner.intern(gpa, resolve.tokText(src, lexed, leaf));
+                if (!cloned_traits) {
+                    res.trait_impls = try res.trait_impls.clone(scratch);
+                    res.first_impl = try res.first_impl.clone(scratch);
+                    res.item_trait_methods = try res.item_trait_methods.clone(scratch);
+                    res.next_method = try res.next_method.clone(scratch);
+                    cloned_traits = true;
+                }
+                const head = try res.first_impl.getOrPut(scratch, owner);
+                try res.trait_impls.append(scratch, .{
+                    .scope = scope,
+                    .self_type = symbol,
+                    .trait_name = trait,
+                    .trait_item = res.pathType(ws, fi, scope, first, leaf, trait, null) orelse if (first == leaf) res.lookupType(trait) else null,
+                    .next_for_owner = if (head.found_existing) head.value_ptr.* else null,
+                    .is_ref_blanket = false,
+                    .file_id = fi,
+                    .impl_node = node,
+                });
+                head.value_ptr.* = res.trait_impls.items.len - 1;
+            }
             for (info.members) |member| {
                 if (tags[member] != .item_fn or ast.cfg_disabled_nodes.contains(member) or (!ws.include_tests and ast.cfg_test_nodes.contains(member))) continue;
                 if (!cloned) {
@@ -102,11 +135,18 @@ fn registerBlockMethods(gpa: Allocator, scratch: Allocator, ws: *workspace.Works
                 }
                 const name = try ws.interner.intern(gpa, resolve.tokText(src, lexed, ast.fnInfo(member).name_tok));
                 const method: ItemId = @intCast(res.items.len);
-                const entry = try res.inherent_methods.getOrPut(scratch, .{ .owner = owner, .name = name });
-                if (entry.found_existing) return error.AmbiguousMethod;
-                entry.value_ptr.* = method;
+                if (trait == .empty) {
+                    const entry = try res.inherent_methods.getOrPut(scratch, .{ .owner = owner, .name = name });
+                    if (entry.found_existing) return error.AmbiguousMethod;
+                    entry.value_ptr.* = method;
+                } else {
+                    const entry = try res.item_trait_methods.getOrPut(scratch, .{ .owner = owner, .name = name });
+                    if (entry.found_existing) try res.next_method.put(scratch, method, entry.value_ptr.*);
+                    entry.value_ptr.* = method;
+                }
+
                 try res.declaring_block.put(scratch, method, block);
-                try res.items.append(scratch, .{ .kind = .method_def, .name = name, .scope = res.items.items(.scope)[owner], .owner_type = symbol, .trait_name = .empty, .file_id = fi, .ast_node = member, .impl_node = node, .resolved = true });
+                try res.items.append(scratch, .{ .kind = .method_def, .name = name, .scope = scope, .owner_type = symbol, .trait_name = trait, .file_id = fi, .ast_node = member, .impl_node = node, .resolved = true });
             }
         }
     }
@@ -136,6 +176,7 @@ fn lowerWorkspaceImpl(
     var storage = std.heap.ArenaAllocator.init(gpa);
     defer storage.deinit();
     try registerBlockMethods(gpa, storage.allocator(), ws, &local);
+    try @import("../traits/selection.zig").registerRelaxedDefaults(storage.allocator(), ws, &local);
     out.array_methods_start = local.items.len;
     try lower_traits.registerArrays(gpa, ws, &local);
     defer if (local.items.len != out.array_methods_start) local.items.deinit(gpa);
@@ -257,6 +298,7 @@ fn lowerWorkspaceImpl(
     defer batch.deinit(gpa);
     var next: usize = 0;
     while (next < out.work_queue.items.len) {
+        if (opts.collect_errors > 1 and out.diagnostics.items.len >= opts.collect_errors) return out;
         const pending = out.work_queue.items.len - next;
         if (!parallel or pending < 16 or out.module.rodata.items.len >= published or out.fn_specs.items.len >= published or tctx.types.len >= published) {
             const begin = if (profile) |p| p.now() else 0;

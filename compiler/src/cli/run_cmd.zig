@@ -43,28 +43,11 @@ fn lowerTests(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.Reso
     const failure = if (lower.lowerWorkspace(gpa, ws, res, tc, fast)) |module| return module else |err| err;
     if (failure == error.OutOfMemory) return failure;
 
-    var local = res.*;
-    var out: lower.LoweredModule = .{ .array_methods_start = res.items.len };
-    errdefer out.deinit(gpa);
-    try @import("../sema/lower/traits.zig").registerArrays(gpa, ws, &local);
-    defer if (local.items.len != res.items.len) local.items.deinit(gpa);
-    const files = local.items.items(.file_id);
-    if (ws.interner.lookup("into_iter")) |method| {
-        for (local.items.items(.name), local.items.items(.kind), 0..) |name, kind, i| {
-            if (name == method and kind == .method_def)
-                try out.into_iter_items.put(gpa, .{ .file = files[i], .node = local.items.items(.ast_node)[i] }, @intCast(i));
-        }
-    }
-    for (local.test_items.items) |entry| {
-        if (entry.ignored) continue;
-        _ = try lower.ensureMonoFn(gpa, ws, &local, tc, &out, entry.item_id, typeck.TY_ERROR, @splat(typeck.TY_ERROR));
-    }
-    var next: usize = 0;
-    while (next < out.work_queue.items.len and out.diagnostics.items.len < opts.collect_errors) : (next += 1) {
-        try @import("../sema/lower/core/driver.zig").lowerSingleFunction(gpa, ws, &local, tc, &out, opts, out.work_queue.items[next]);
-    }
-    if (out.diagnostics.items.len == 0) return failure;
-    return out;
+    // Replay through the same driver so local impls and test roots agree.
+    var recovered = try lower.lowerWorkspace(gpa, ws, res, tc, opts);
+    if (recovered.diagnostics.items.len != 0) return recovered;
+    recovered.deinit(gpa);
+    return failure;
 }
 
 fn pruneRun(gpa: Allocator, lowered: *lower.LoweredModule, tests: bool) !void {

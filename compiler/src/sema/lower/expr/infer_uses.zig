@@ -260,6 +260,9 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                             const params = self.tctx.fnSigParams(sig);
                             if (ai >= params.len) break;
                             const ty = params[ai].ty;
+                            if (kind == .vector and !borrowed) {
+                                if (try @import("../call/infer_generic.zig").vectorArgumentHint(self, item, cargs, ai, ty)) |hint| return hint;
+                            }
                             if (kind == .vector and borrowed) {
                                 if (self.tctx.sliceElemType(ty)) |elem| {
                                     const tag = self.tctx.types.items(.tag)[elem];
@@ -373,6 +376,14 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                     var source_node = args[0];
                     if (tags[source_node] == .expr_unary) source_node = lhss[source_node];
                     if (tags[source_node] == .expr_index) source_node = lhss[source_node];
+                    if (kind == .array and tags[source_node] == .expr_method_call and a.methodCallArgs(source_node).len == 0) {
+                        const method = self.tokSlice(a.nodes.items(.main_tok)[source_node]);
+                        if (std.mem.eql(u8, method, "to_le_bytes") or std.mem.eql(u8, method, "to_be_bytes") or std.mem.eql(u8, method, "to_ne_bytes")) {
+                            if (try self.hintReceiverType(lhss[source_node], stmts, n)) |ty| {
+                                if (self.tctx.isInt(self.tctx.derefAll(ty))) return typeck.TY_SLICE_U8;
+                            }
+                        }
+                    }
                     if (self.lookupLocal(try self.localPathSym(source_node))) |local| {
                         const ty = self.tctx.derefAll(local.ty);
                         elem_ty = self.tctx.sliceElemType(local.ty);
@@ -493,6 +504,13 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                         const callee = parsed.ast.nodes.items(.lhs)[call];
                         if (mtags[callee] != .expr_path) continue;
                         const path = self.collectPathSegments(parsed.ast.nodes.items(.lhs)[callee], parsed.ast.nodes.items(.rhs)[callee]);
+                        if (kind == .other and !wrapped and path.len == 1 and std.mem.eql(u8, self.tokSlice(path.toks[0]), "Ok")) {
+                            const args = parsed.ast.callArgs(call);
+                            if (args.len == 1) {
+                                if (try self.hintReceiverType(args[0], &.{}, call)) |payload|
+                                    return try self.tctx.internResult(self.gpa, payload, typeck.TY_ERROR);
+                            }
+                        }
                         const item = try self.hintCallItem(path) orelse continue;
                         const sig = self.tctx.fn_sigs.get(item) orelse continue;
                         var ty = sig.ret_ty;

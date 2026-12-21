@@ -305,7 +305,12 @@ pub const Bounds = struct {
     }
 
     pub fn next(b: *Bounds, lower: *FnLowerer, generic: []const u8) ?u32 {
-        const tags = lower.lexed().tokens.items(.tag);
+        return b.nextIn(lower.src(), lower.lexed(), generic);
+    }
+
+    fn nextIn(b: *Bounds, src: []const u8, lexed: *const lexer.LexResult, generic: []const u8) ?u32 {
+        const tags = lexed.tokens.items(.tag);
+
         while (b.i < b.end) {
             const i = b.i;
             b.i += 1;
@@ -317,7 +322,7 @@ pub const Bounds = struct {
                 if (i + 1 < b.end and tags[i + 1] == .colon and i > b.start and
                     (tags[i - 1] == .lt or tags[i - 1] == .comma or tags[i - 1] == .kw_where))
                 {
-                    b.matching = std.mem.eql(u8, lower.tokSlice(i), generic);
+                    b.matching = std.mem.eql(u8, resolve.tokText(src, lexed, i), generic);
                     b.bound_start = i + 2;
                 }
                 if (b.matching and tags[i] == .plus) b.bound_start = i + 1;
@@ -363,6 +368,54 @@ pub fn scanTraitBounds(self: *FnLowerer, trait: TargetTrait, generic: []const u8
             if (target.* != typeck.TY_ERROR and target.* != ty) return error.UnsupportedConstruct;
             target.* = ty;
             break;
+        }
+    }
+}
+
+// A trailing ?Sized relaxes the implicit Sized bound. Preserve the positive
+// predicate when the resolver has not populated the blanket default index.
+pub fn registerRelaxedDefaults(scratch: Allocator, ws: *const workspace.Workspace, res: *resolve.ResolveResult) !void {
+    const original = res.blanket_defaults;
+    var cloned = false;
+    for (res.trait_impls.items) |row| {
+        if (row.blanket_bound != null or row.is_ref_blanket or row.self_type == .empty) continue;
+        const tree = &ws.files.items(.ast)[row.file_id];
+        const info = tree.implInfo(row.impl_node);
+        if (info.is_negative or info.self_ty == parser.null_node or tree.nodes.items(.tag)[info.self_ty] != .ty_path) continue;
+        const start = tree.nodes.items(.main_tok)[row.impl_node] + 1;
+        const end = tree.nodes.items(.rhs)[info.self_ty];
+        const lexed = &ws.files.items(.lexed)[row.file_id];
+        const tags = lexed.tokens.items(.tag);
+        if (tags[start] != .lt or tags[end] != .l_brace or end != tree.nodes.items(.lhs)[info.self_ty] + 1) continue;
+        const src = ws.files.items(.src)[row.file_id];
+        const generic = ws.interner.get(row.self_type);
+        var bounds = Bounds{ .start = start, .i = start, .end = end };
+        const positive = bounds.nextIn(src, lexed, generic) orelse continue;
+        const relaxed = bounds.nextIn(src, lexed, generic) orelse continue;
+        if (tags[positive] != .ident or relaxed != positive + 2 or tags[relaxed] != .question or
+            relaxed + 2 >= end or tags[relaxed + 2] != .gt or
+            !std.mem.eql(u8, resolve.tokText(src, lexed, relaxed + 1), "Sized")) continue;
+        const bound = ws.interner.lookup(resolve.tokText(src, lexed, positive)) orelse continue;
+        for (res.traitMethods(row.trait_name)) |name| {
+            const method = res.trait_methods.get(.{ .owner_type = row.trait_name, .method_name = name }) orelse continue;
+            const decl = &ws.files.items(.ast)[res.items.items(.file_id)[method]];
+            if (decl.fnInfo(res.items.items(.ast_node)[method]).body == parser.null_node) continue;
+            for (info.members) |member| {
+                const item = res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
+                if (res.items.items(.name)[item] == name) break;
+            } else {
+                if (!cloned) {
+                    res.blanket_defaults = try original.clone(scratch);
+                    cloned = true;
+                }
+                const slot = try res.blanket_defaults.getOrPut(scratch, name);
+                if (!slot.found_existing) {
+                    slot.value_ptr.* = .empty;
+                } else if (original.get(name)) |old| {
+                    if (slot.value_ptr.items.ptr == old.items.ptr) slot.value_ptr.* = try old.clone(scratch);
+                }
+                try slot.value_ptr.append(scratch, .{ .method = method, .bound = bound });
+            }
         }
     }
 }

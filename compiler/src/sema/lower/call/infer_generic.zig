@@ -368,3 +368,52 @@ pub fn resolveTypeNodeIn(self: *FnLowerer, row: resolve.ItemRow, node: NodeIndex
     });
     return aliases.get(name) orelse ty;
 }
+
+// Resolve a vector's element layout before emitting its initializer. An
+// associated type in Vec<O::Item> can depend on an O supplied later in the
+// call. Inspect declarations only, preserving argument evaluation order.
+pub fn vectorArgumentHint(self: *FnLowerer, item: ItemId, args: []const NodeIndex, index: usize, formal_ty: TypeId) Allocator.Error!?TypeId {
+    const fi = self.res.items.items(.file_id)[item];
+    const tree = &self.ws.files.items(.ast)[fi];
+    const params = tree.fnInfo(self.res.items.items(.ast_node)[item]).params;
+    if (params.len != args.len or args.len < 2) return null;
+    const target = tree.nodes.items(.rhs)[params[index]];
+    if (target == parser.null_node or tree.nodes.items(.tag)[target] != .ty_path) return null;
+    if (formal_ty != typeck.TY_ERROR and self.tctx.types.items(.tag)[formal_ty] != .vec_ty) return null;
+    const impl_node = self.res.items.items(.impl_node)[item];
+    if (impl_node == parser.null_node) return null;
+    const generics = try typeck.extractImplGenericParams(self.gpa, self.ws, fi, impl_node);
+    var bindings = typeck.TypeSubst{};
+    bindings.setItemScope(self.res, item);
+    for (params, args, 0..) |param, arg, i| {
+        if (i == index) continue;
+        const formal = tree.nodes.items(.rhs)[param];
+        if (formal == parser.null_node) continue;
+        const path = tree.nodes.get(formal);
+        if (path.tag != .ty_path or path.rhs != path.lhs + 1) continue;
+        const sym = self.ws.interner.lookup(resolve.tokText(self.ws.files.items(.src)[fi], &self.ws.files.items(.lexed)[fi], path.lhs)) orelse continue;
+        if (genericIndex(generics, sym) == null) continue;
+        const expr = self.ast().nodes.get(arg);
+        const borrowed = expr.tag == .expr_unary and self.lexed().tokens.items(.tag)[expr.main_tok] == .amp;
+        const name = try self.localPathSym(if (borrowed) expr.lhs else arg);
+        if (name == .empty) continue;
+        var ty = if (self.lookupLocal(name)) |local| local.ty else blk: {
+            const decl = self.lookupScopedConst(name) orelse continue;
+            const file = self.res.items.items(.file_id)[decl];
+            const node = self.ws.files.items(.ast)[file].nodes.items(.lhs)[self.res.items.items(.ast_node)[decl]];
+            if (node == parser.null_node) continue;
+            var scope = typeck.TypeSubst{};
+            scope.setItemScope(self.res, decl);
+            break :blk try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, file, node, &scope);
+        };
+        if (ty == typeck.TY_ERROR or FnLowerer.typeHasParam(self.tctx, ty)) continue;
+        if (borrowed) ty = try self.tctx.internRef(self.gpa, ty, self.lexed().tokens.items(.tag)[expr.main_tok + 1] == .kw_mut);
+        if (bindings.lookup(sym)) |previous| {
+            if (previous != ty) return null;
+        } else bindings.add(sym, ty);
+    }
+    if (bindings.len == 0) return null;
+    const vec = try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, fi, target, &bindings);
+    if (self.tctx.types.items(.tag)[vec] != .vec_ty or self.tctx.types.items(.a)[vec] == typeck.TY_ERROR or FnLowerer.typeHasParam(self.tctx, vec)) return null;
+    return vec;
+}

@@ -28,9 +28,15 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
 
     // Short-circuit `&&` and `||` with proper CFG branching.
     if (op_tag == .amp_amp or op_tag == .pipe_pipe) {
+        // Each lazy boolean operand has its own temporary scope. Release its
+        // guards on the path that created them, before joining control flow.
+        const guard_start = self.held_locks.items.len;
+        defer self.held_locks.shrinkRetainingCapacity(guard_start);
         const lv = try self.lowerExpr(lhs_node);
         if (self.recovering and lv.ty == typeck.TY_ERROR) return self.poisonVal();
         const lc = try self.toScalar(lv);
+        try self.releaseLocks(guard_start, 0);
+        self.held_locks.shrinkRetainingCapacity(guard_start);
         const rhs_blk = try self.b.createBlock();
         const merge_blk = try self.b.createBlock();
         const res_var = self.allocVarId();
@@ -48,6 +54,7 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
         const rv = try self.lowerExpr(rhs_node);
         if (self.recovering and rv.ty == typeck.TY_ERROR) return self.poisonVal();
         if (!self.isTerminated()) {
+            try self.releaseLocks(guard_start, 0);
             try self.b.writeVar(res_var, self.b.current_block, try self.toScalar(rv));
             try self.b.jump(merge_blk);
         }

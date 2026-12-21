@@ -680,3 +680,164 @@ test "empty slice casts infer element alignment from tuple fields" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "block-local impl inherits a trait default method" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "local_impl",
+        \\trait Value { fn raw(&self) -> u32; fn value(&self) -> u32 { self.raw() + 1 } }
+        \\#[test] fn check_local_impl() {
+        \\    struct Local;
+        \\    impl Value for Local { fn raw(&self) -> u32 { 41 } }
+        \\    assert_eq!(Local.value(), 42);
+        \\    struct Count(u32);
+        \\    impl ::core::default::Default for Count { fn default() -> Self { Count(19) } }
+        \\    assert_eq!(Count::default().0, 19);
+        \\    const N: usize = 8;
+        \\    let xs = [Local.value(); N];
+        \\    assert_eq!(xs.len(), 8);
+        \\    assert_eq!(xs[7], 42);
+        \\    const ENABLE: bool = true;
+        \\    let sized = [0u8; if ENABLE { 2 * 3 } else { 0 }];
+        \\    assert_eq!(sized.len(), 6);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "raw pointer identity terminates on recursive structs" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "pointer_eq",
+        \\#[derive(PartialEq)] struct Node { next: *const Node }
+        \\#[test] fn check_identity() {
+        \\    let a = Node { next: 0usize as *const Node };
+        \\    let b = Node { next: 0usize as *const Node };
+        \\    let x = Node { next: &a as *const Node };
+        \\    let y = Node { next: &b as *const Node };
+        \\    assert!(a == b);
+        \\    assert!(x != y);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "project associated types through distinct nominal reference and value impls" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "projection",
+        \\trait Ops { type Payload; }
+        \\struct Table<T>(T);
+        \\impl<T> Ops for &Table<T> { type Payload = T; }
+        \\impl<T> Ops for Table<T> { type Payload = u16; }
+        \\fn width<O: Ops>(ops: O) -> usize { core::mem::size_of::<O::Payload>() }
+        \\#[test] fn check_width() {
+        \\    let table = Table(17u64);
+        \\    assert_eq!(width(&table), 8);
+        \\    assert_eq!(width(table), 2);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "boxed function pointer uses the ordinary ABI through FnMut" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "box_fn",
+        \\fn add(a: usize, b: usize) -> usize { a + b }
+        \\fn wrap(f: impl FnMut(usize, usize) -> usize) -> Box<dyn FnMut(usize, usize) -> usize> {
+        \\    Box::new(f)
+        \\}
+        \\#[test] fn check_box() {
+        \\    let mut f = wrap(add);
+        \\    assert_eq!(f(13, 29), 42);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "borrow Self again for a method implemented on a nominal reference" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "reborrow",
+        \\trait Ops { fn yes(&self) -> bool; }
+        \\struct Table<T> { a: u64, b: T }
+        \\impl<T> Ops for &Table<T> { fn yes(&self) -> bool { self.a == 17 } }
+        \\fn valid<O: Ops>(ops: O) -> bool { ops.yes() }
+        \\#[test] fn check_borrow() {
+        \\    let table = Table { a: 17, b: 9u8 };
+        \\    assert!(valid(&table));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "relaxed blanket default supplies integer bytes for untyped slices" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "relaxed",
+        \\trait Source {}
+        \\trait Word { fn word(&mut self) -> u32 { 0x04030201 } }
+        \\impl<R: Source + ?Sized> Word for R {}
+        \\struct Thing;
+        \\impl Source for Thing {}
+        \\fn read(r: &mut (impl Word + ?Sized)) -> u32 { r.word() }
+        \\#[test] fn check_word() {
+        \\    let mut src = Thing;
+        \\    let mut bytes = [0; 8];
+        \\    bytes[..4].copy_from_slice(&src.word().to_le_bytes());
+        \\    bytes[4..].copy_from_slice(&read(&mut src).to_be_bytes());
+        \\    assert_eq!(bytes, [1u8, 2, 3, 4, 4, 3, 2, 1]);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "infer vector stride from an associated type bound by a later argument" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "vector_projection",
+        \\trait Ops { type Payload; }
+        \\struct Table<T>(T);
+        \\impl<T> Ops for &Table<T> { type Payload = T; }
+        \\static TABLE: Table<u8> = Table(0);
+        \\struct Buffer<O> { ops: O }
+        \\impl<O: Ops> Buffer<O> {
+        \\    fn second(items: Vec<O::Payload>, ops: O) -> O::Payload where O::Payload: Copy { items[1] }
+        \\}
+        \\#[test] fn check_stride() {
+        \\    assert_eq!(Buffer::second(vec![1, 2, 3], &TABLE), 2);
+        \\    let items = vec![1, 3, 5];
+        \\    let value = Buffer::second(items, &TABLE); assert_eq!(value, 3);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "option predicate keeps a temporary guard through the statement" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "guard_temp",
+        \\use std::cell::Cell;
+        \\struct Guard<'a>(&'a Cell<bool>);
+        \\impl Drop for Guard<'_> {
+        \\    fn drop(&mut self) { self.0.set(false); }
+        \\}
+        \\fn acquire(flag: &Cell<bool>) -> Option<Guard<'_>> {
+        \\    flag.set(true);
+        \\    Some(Guard(flag))
+        \\}
+        \\fn observe(present: bool, live: bool) { assert!(present && live); }
+        \\#[test] fn check_guard() {
+        \\    let flag = Cell::new(false);
+        \\    observe(acquire(&flag).is_some(), flag.get());
+        \\    assert!(acquire(&flag).is_some() && !flag.get());
+        \\    assert!(true || acquire(&flag).is_some());
+        \\    assert!(!flag.get());
+        \\    let owned = acquire(&flag);
+        \\    assert!(owned.is_some());
+        \\    assert!(flag.get());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

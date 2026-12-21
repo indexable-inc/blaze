@@ -534,6 +534,18 @@ pub fn pathMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, na
             return .{ .item = method, .ty = ty };
     }
     const generic = declaring != .empty or (simple and !is_self and self.subst.lookup(owner) != null);
+    // A trait method used as a callable takes Self from its first
+    // argument. Resolve only an impl of the trait named by the path.
+    if (!generic and call != null and call.?.first != null) trait_path: {
+        const trait = if (try self.scopedOwner(segs)) |decl| blk: {
+            if (self.res.items.items(.kind)[decl] != .trait_def) break :trait_path;
+            break :blk self.res.items.items(.name)[decl];
+        } else if (simple) owner else break :trait_path;
+        const receiver = self.tctx.derefAll(call.?.first.?);
+        const concrete = self.concreteOwner(receiver, .empty);
+        const item = self.lookupTraitMethod(receiver, concrete, trait, name) orelse break :trait_path;
+        if (self.takesReceiver(item) and self.matchesPathCall(item, receiver, call.?)) return .{ .item = item, .ty = receiver };
+    }
     const nominal = receiverItem(self.tctx, ty);
     if (generic) {
         if (self.boundPathMethod(owner, ty, symbol, name)) |method| return .{ .item = method, .ty = ty };
