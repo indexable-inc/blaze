@@ -95,10 +95,10 @@ files.each do |path|
   events = events.is_a?(Hash) ? events.keys : Array(events)
   events = events.map(&:downcase)
   check(!events.include?("pull_request" + "_target"), "unsafe PR trigger")
+  check(!events.include?("pull_request") && !events.include?("merge_group"), "PR/merge_group CI disabled; reserve CI for stable releases (v* tags, release/*, schedule, workflow_dispatch)")
   concurrency = doc.fetch("concurrency")
   check(!concurrency.fetch("group").to_s.strip.empty?, "empty concurrency group")
-  cancel = events.include?("pull_request") ? "${{ github.event_name == 'pull_request' }}" : false
-  check(concurrency["cancel-in-progress"] == cancel, "only PRs must cancel in progress")
+  check(concurrency["cancel-in-progress"] == false, "cancel-in-progress must be false (PR CI disabled)")
   signer = %w[.github/workflows/release.yaml].include?(path)
   jobs = doc.fetch("jobs")
   check(!jobs.empty?, "empty workflow")

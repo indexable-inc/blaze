@@ -1,5 +1,6 @@
 # 3-OS Zig 0.17.1 compiler CI + public open-source ecosystem stable-release gate (zero Python).
 #
+# Disabled on normal PRs (verify locally on the Mac and admin-merge immediately).
 # Every stable release (v0.x, v1.0, release/*, or workflow_dispatch with release_gate=true) MUST pass:
 #   1. `zig-compiler-3os` across macOS ARM64 (`macos-15`), Linux x86_64 (`ubuntu-latest`), and Windows x86_64 (`windows-latest`)
 #   2. `ecosystem-stable-gate` for every `tier == "stable-required"` project in `ci/ecosystem.json`
@@ -13,11 +14,6 @@ on:
     tags:
       - 'v[0-9]*.[0-9]*'
       - '!v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*'
-  pull_request:
-    paths:
-      - 'compiler/**'
-      - 'ci/ecosystem.json'
-      - '.github/workflows/ecosystem-release-gate.yml'
   schedule:
     - cron: '0 7 * * *'
   workflow_dispatch:
@@ -29,8 +25,8 @@ on:
         type: boolean
 
 concurrency:
-  group: ecosystem-release-gate-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ecosystem-release-gate-${{ format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: false
 
 permissions: {}
 

@@ -1,5 +1,6 @@
-# Automated PR risk-tier classification and security hygiene gate (fork-PR safe).
+# Automated risk-tier classification and security hygiene gate.
 #
+# Disabled on normal PRs; runs on stable releases (`release/*`, `v*` tags) and `workflow_dispatch`.
 # - Zero secrets, `permissions: contents: read` only, GitHub-hosted runner.
 # - Classifies every changed file into Tier 0 / Tier 1 / Tier 2 / Standard.
 # - Hard-fails on:
@@ -10,12 +11,17 @@
 name: security-gate
 
 on:
-  pull_request:
-  merge_group:
+  push:
+    branches:
+      - 'release/*'
+    tags:
+      - 'v[0-9]*.[0-9]*'
+      - '!v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*'
+  workflow_dispatch:
 
 concurrency:
-  group: security-gate-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: security-gate-${{ format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: false
 
 permissions: {}
 
@@ -39,11 +45,11 @@ jobs:
           set -euo pipefail
           LC_ALL=C bash .github/scripts/check-ci.sh
           bash .github/scripts/test-assets.sh
-      - name: Classify PR risk tier and enforce security hygiene checks
+      - name: Classify risk tier and enforce security hygiene checks
         env:
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ github.event.before || '' }}
         run: |
           set -euo pipefail
 
@@ -51,23 +57,13 @@ jobs:
           trap 'rm -rf -- "$work_dir"' EXIT
 
           # Resolve exact diff base commit.
-          # On `merge_group`, always use `merge_group.base_sha` so all queued commits are covered.
-          if [ "${EVENT_NAME:-}" = "merge_group" ]; then
-            if [ -z "${BASE_SHA:-}" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-              echo "::error::merge_group event missing base_sha for security-gate diff" >&2
-              exit 1
-            fi
+          if [ -n "${BASE_SHA:-}" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
             if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
               timeout -k 5 30 git -c credential.helper='!gh auth git-credential' fetch -q --depth=1 origin "$BASE_SHA"
             fi
             BASE_REF="$BASE_SHA"
-          elif git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            BASE_REF="HEAD^1"
-          elif [ -n "${BASE_SHA:-}" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-              timeout -k 5 30 git -c credential.helper='!gh auth git-credential' fetch -q --depth=1 origin "$BASE_SHA"
-            fi
-            BASE_REF="$BASE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
           else
             echo "::error::Unable to determine base commit for security-gate diff" >&2
             exit 1

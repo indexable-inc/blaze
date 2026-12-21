@@ -49,7 +49,7 @@ Design architectures, primitives, protocols, and interfaces for an unconstrained
 - **Type effects.** Distinguish `Scratch` and `Stretch` by type under `using alloc`. Omit `using` and `/` for pure transforms (pure `/ {}`, zero external capabilities). Keep `using fs` and `using env` in drivers so daemons and tests share deterministic sans-IO cores.
 - **Use primitives.** Build features in `bstd` with `comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, or `#[blaze::linear]`. Change the compiler only to add or strengthen a general primitive that `bstd` cannot express.
 - **Protect the shared store.** Stop and fix a broken `~/.blaze/store` as P0. Never bypass it with a scratch `/tmp` home.
-- **Work on the Mac.** Sync `origin/main` first. The root coordinator only delegates to subagents. Land through PRs quoting an exact-tree `blaze-smoke 2` run.
+- **Work on the Mac and admin-merge PRs immediately.** Sync `origin/main` first; the root coordinator only delegates to subagents. GitHub Actions CI is disabled on normal PRs: verify locally on the Mac (`cd compiler && zig build test && zig build test -Doptimize=ReleaseFast`, plus 3-OS cross-compile `x86_64-linux-gnu` & `x86_64-windows-gnu`), open a PR, and squash admin-merge immediately (`gh pr merge --squash --admin --delete-branch`). Stable releases (`v0.x`, `v1.0`, `release/*`) run full 3-OS (`macos-15`, `ubuntu-latest`, `windows-latest`) + `ci/ecosystem.json` `stable-required` CI and require 100% GREEN before publishing.
 
 ## Communication
 

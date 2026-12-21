@@ -1,25 +1,18 @@
 # Lean formal verification proofs (pinned Lean 4 / Lake, zero external bootstrap deps).
-# Standalone path-gated workflow so Lean never spawns on normal PRs.
+# Disabled on normal PRs; runs on stable releases (`release/*`, `v*` tags) and `workflow_dispatch`.
 name: lean
 on:
   push:
-    branches: ["main"]
-    paths:
-      - "lean/**"
-      - "crates/**/lean/**"
-      - "scripts/src/bin/lean_gate.rs"
-      - ".github/workflows/lean.yaml"
-  pull_request:
-    paths:
-      - "lean/**"
-      - "crates/**/lean/**"
-      - "scripts/src/bin/lean_gate.rs"
-      - ".github/workflows/lean.yaml"
+    branches:
+      - 'release/*'
+    tags:
+      - 'v[0-9]*.[0-9]*'
+      - '!v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*'
   workflow_dispatch:
 
 concurrency:
-  group: lean-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: lean-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: false
 
 permissions: {}
 

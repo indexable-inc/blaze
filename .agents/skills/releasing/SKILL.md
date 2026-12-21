@@ -31,7 +31,9 @@ milestone numbers so users know *when* to re-try blaze and what unlocked.
 
 ### Mandatory Stable-Release Gate (3-OS Zig Compiler + Open-Source Ecosystem)
 
-Every stable release (`0.x`, `0.x.y`, `1.0`) **MUST** pass `.github/workflows/ecosystem-release-gate.yml` before tagging or publishing:
+GitHub Actions CI is **disabled on normal PRs** (normal PRs verify locally on the Mac via `zig build test` Debug & ReleaseFast + 3-OS cross-compile `x86_64-linux-gnu` & `x86_64-windows-gnu` and admin-merge immediately via `gh pr merge --squash --admin`). CI is reserved strictly for stable releases (`v0.x`, `v0.x.y`, `v1.0`, `release/*`), daily schedule, and `workflow_dispatch`.
+
+Every stable release (`v0.x`, `v0.x.y`, `v1.0`, `release/*`) **MUST** pass `.github/workflows/ecosystem-release-gate.yml` **100% GREEN** before publishing:
 
 1. **3-OS Zig `0.17.1` compiler build (`zig-compiler-3os`):** `compiler/` builds cleanly with Zig `0.17.1` and passes CLI smoke + host-supported tests on all three platforms — **`macOS ARM64` (`macos-15`)**, **`Linux x86_64` (`ubuntu-latest`)**, and **`Windows x86_64` (`windows-latest`)**.
 2. **Open-source ecosystem registry (`ecosystem-stable-gate`):** every `tier = "stable-required"` project in `ci/ecosystem.json` (`BurntSushi/ripgrep`, `indexable-inc/hello`, `crates/blaze-std/bl`, plus any promoted OSS projects) builds and passes all smoke checks fail-closed. (`tier = "climbing"` projects report non-blocking progress in `$GITHUB_STEP_SUMMARY`.)
