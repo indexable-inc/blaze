@@ -1,4 +1,4 @@
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const l1 = @import("../../l1_frontier.zig");

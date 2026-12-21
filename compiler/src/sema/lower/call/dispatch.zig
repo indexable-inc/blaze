@@ -1,3 +1,5 @@
+const emitCall = @import("abi.zig").emitCall;
+const registry = @import("registry.zig");
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -77,17 +79,24 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         try resolveAliasOwner(self, segs, declared_owner.?)
     else
         typeck.TY_ERROR;
-    const builtin_alias: ?[]const u8 = switch (self.tctx.types.items(.tag)[alias_ty]) {
-        .map_ty => "HashMap",
-        .set_ty => "HashSet",
-        .atomic_ty => "Atomic",
-        .vec_ty => if (self.isDeque(alias_ty)) "VecDeque" else if (self.tctx.types.items(.b)[alias_ty] == 0) "Vec" else null,
-        .string_ty => "String",
-        .box_ty => if (self.tctx.types.items(.b)[alias_ty] == 0) "Box" else "Arc",
-        .cell_ty => if (self.tctx.isManuallyDrop(alias_ty)) "ManuallyDrop" else if (self.tctx.isMaybeUninit(alias_ty)) "MaybeUninit" else if (self.tctx.types.items(.b)[alias_ty] == 0) "Cell" else "UnsafeCell",
+    const builtin_alias: ?registry.Owner = switch (self.tctx.types.items(.tag)[alias_ty]) {
+        .map_ty => .HashMap,
+        .set_ty => .HashSet,
+        .atomic_ty => .Atomic,
+        .vec_ty => if (self.isDeque(alias_ty)) .VecDeque else if (self.tctx.types.items(.b)[alias_ty] == 0) .Vec else null,
+        .string_ty => .String,
+        .box_ty => if (self.tctx.types.items(.b)[alias_ty] == 0) .Box else .Arc,
+        .cell_ty => if (self.tctx.isManuallyDrop(alias_ty)) .ManuallyDrop else if (self.tctx.isMaybeUninit(alias_ty)) .MaybeUninit else if (self.tctx.types.items(.b)[alias_ty] == 0) .Cell else .UnsafeCell,
         else => null,
     };
     const scoped_owner = if (builtin_alias == null) declared_owner else null;
+    const imported_owner = self.importedOwner(segs);
+    const ns = if (imported_owner) |alias| self.ws.interner.get(alias.name) else if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
+    const namespace_id = registry.owner(ns);
+    const module_id = registry.module(self, segs, scoped_owner, imported_fn, imported_owner, namespace_id);
+    const member_name = if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str;
+    const op = registry.operation(last_str);
+    const member_op = if (imported_fn != null) registry.operation(member_name) else op;
     const site: CallSite = .{
         .a = a,
         .args = args,
@@ -97,6 +106,14 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         .path_end = path_end,
         .segs = segs,
         .last_str = last_str,
+        .op = op,
+        .namespace = namespace_id,
+        .owner_name = if (builtin_alias) |b| @tagName(b) else ns,
+        .owner = builtin_alias orelse namespace_id,
+        .module = module_id,
+        .member_name = member_name,
+        .member_op = member_op,
+        .function = registry.Function.lookup(if (segs.len == 1 and imported_fn == null) .mem else module_id, member_op),
         .declared_owner = declared_owner,
         .alias_ty = alias_ty,
         .builtin_alias = builtin_alias,
@@ -107,9 +124,8 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (try @import("resolve_call.zig").associatedCall(self, &site, path_turbofish)) |value| return value;
     }
     if (declared_owner == null and (segs.len >= 2 or imported_fn != null) and args.len == 1) {
-        const owner = if (imported_fn) |alias| self.ws.interner.get(alias.namespace) else if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
-        if (std.mem.eql(u8, owner, "Bound")) {
-            const tag = std.meta.stringToEnum(BoundTag, if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str) orelse return error.UnsupportedConstruct;
+        if ((if (imported_fn != null) module_id else namespace_id) == .Bound) {
+            const tag = std.meta.stringToEnum(BoundTag, member_name) orelse return error.UnsupportedConstruct;
             if (tag == .Unbounded) return error.UnsupportedConstruct;
             const hint = try self.variantHint(segs, path_end, hint_ty, .enum_ty, null);
             const elem = self.tctx.boundElem(hint) orelse typeck.TY_ERROR;
@@ -118,8 +134,8 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         }
     }
     if (scoped_owner == null and args.len == 1) {
-        const namespace = if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
-        if (std.mem.eql(u8, namespace, "Arc") and std.mem.eql(u8, last_str, "as_ptr")) {
+        const namespace = if (imported_owner == null) namespace_id else registry.owner(self.tokSlice(segs.toks[segs.len - 2]));
+        if (namespace == .Arc and site.op == .as_ptr) {
             const arg = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
             const arc = self.tctx.derefType(arg.ty);
             if (self.tctx.types.items(.tag)[arc] != .box_ty or self.tctx.types.items(.b)[arc] != 1)
@@ -128,7 +144,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             ptr.ty = try self.tctx.internPtr(self.gpa, self.tctx.derefType(arc), false);
             return ptr;
         }
-        if (std.mem.eql(u8, namespace, "Cursor") and std.mem.eql(u8, last_str, "new")) {
+        if (namespace == .Cursor and site.op == .new) {
             // The slice reader advances its own (data, remaining) pair.
             const input = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
             const ty = self.tctx.derefAll(input.ty);
@@ -138,7 +154,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             }
             return self.coerceToByteSlice(input);
         }
-        if (std.mem.eql(u8, namespace, "panic") and std.mem.eql(u8, last_str, "catch_unwind")) {
+        if (namespace == .panic and site.op == .catch_unwind) {
             const hinted = self.tctx.types.items(.tag)[hint_ty] == .result_ty;
             const ok_hint = if (hinted) self.tctx.types.items(.a)[hint_ty] else typeck.TY_ERROR;
             if (self.opts.mode == .sfi) {
@@ -154,7 +170,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             try b.store64(frame, try b.load64(top, 0), 0);
             try b.store64(top, frame, 0);
             const sym = try self.out.module.internExternSym(self.gpa, "_setjmp");
-            const resumed = try b.callIndirect(try b.externAddr(sym), .u64, &.{try b.add(frame, try b.constU64(16))});
+            const resumed = try emitCall(b, .{ .indirect = try b.externAddr(sym) }, .u64, &.{try b.add(frame, try b.constU64(16))});
             const normal = try b.createBlock();
             const caught = try b.createBlock();
             const done = try b.createBlock();
@@ -184,7 +200,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             try b.sealBlock(done);
             return .{ .kind = .agg_ptr, .ty = ty, .val = result };
         }
-        if ((segs.len == 1 or std.mem.eql(u8, namespace, "cmp")) and std.mem.eql(u8, last_str, "Reverse")) {
+        if ((segs.len == 1 or namespace == .cmp) and site.op == .Reverse) {
             const key = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
             const ty = try reverseType(self, key.ty);
             const layout = self.tctx.layoutOf(ty);
@@ -229,25 +245,21 @@ pub const CallSite = struct {
     last_str: []const u8,
     declared_owner: ?ItemId,
     alias_ty: TypeId,
-    builtin_alias: ?[]const u8,
+    builtin_alias: ?registry.Owner,
     scoped_owner: ?ItemId,
     imported_fn: ?resolve.ResolveResult.BuiltinAlias,
 
-    pub fn member(site: *const CallSite, self: *FnLowerer, comptime module: []const u8) ?[]const u8 {
-        const symbols = &self.ws.interner;
-        if (site.imported_fn) |alias|
-            return if (std.mem.eql(u8, symbols.get(alias.namespace), module)) symbols.get(alias.name) else null;
-        const path = site.segs;
-        if (site.scoped_owner != null or path.len < 2) return null;
-        const alias = self.importedOwner(path);
-        const owner = if (alias) |a| symbols.get(a.name) else self.tokSlice(path.toks[path.len - 2]);
-        if (!std.mem.eql(u8, owner, module)) return null;
-        if (path.len > 3 and !std.mem.eql(u8, module, "aarch64") and !std.mem.eql(u8, module, "atomic")) return null;
-        if (path.len >= 3 or alias != null) {
-            const first = if (alias) |a| symbols.get(a.namespace) else self.tokSlice(path.toks[0]);
-            if (!std.mem.eql(u8, first, "std") and !std.mem.eql(u8, first, "core") and !std.mem.eql(u8, first, "arch") and !std.mem.eql(u8, first, "sync")) return null;
-        }
-        return site.last_str;
+    op: ?registry.Op,
+    namespace: ?registry.Owner,
+    owner_name: []const u8,
+    owner: ?registry.Owner,
+    module: ?registry.Owner,
+    member_name: []const u8,
+    member_op: ?registry.Op,
+    function: ?registry.Function,
+
+    pub fn member(site: *const CallSite, expected: registry.Owner) ?[]const u8 {
+        return if (site.module == expected) site.member_name else null;
     }
 };
 

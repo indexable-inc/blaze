@@ -7,11 +7,11 @@ const Io = std.Io;
 const verify_bundle = @import("../ir/verify_bundle.zig");
 const verify_packet = @import("../ir/verify_packet.zig");
 const valid_store = @import("../valid_store.zig");
-const workspace = @import("../sema/workspace.zig");
-const resolve = @import("../sema/resolve.zig");
+const workspace = @import("../sema/workspace/mod.zig");
+const resolve = @import("../sema/resolve/mod.zig");
 const typeck = @import("../sema/typeck.zig");
 const lower = @import("../sema/lower.zig");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
 const macho = @import("../codegen/macho.zig");
@@ -294,7 +294,7 @@ const bzfn = @import("../store/dep_fn_cache.zig");
 
 fn matchLeaves(cache: *bzfn.Build, ws: *const workspace.Workspace, lowered: *const lower.LoweredModule, origins: []const u32, jobs: u32) !void {
     cache.lookup = .batched;
-    try @import("../sema/lower/core/driver.zig").matchRegistryLeaves(cache, ws, lowered, origins);
+    try @import("../sema/lower/core/driver/mod.zig").matchRegistryLeaves(cache, ws, lowered, origins);
     try cache.matchBatch(&lowered.module, jobs);
 }
 
@@ -389,7 +389,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             stats.preparse_hits += 1;
             const end = Io.Clock.Timestamp.now(io, .boot);
             if (show_stats) try stdout.print("blaze build: preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 emit_ms={d:.3} inputs={d} discovery_ns={d} hash_ns={d} daemon_ns={d} daemon_hit={} cache_hit_ns={d} reused={d} raw={d} disk={d} total_ms={d:.3}\n", .{ @as(f64, @floatFromInt(stats.materialize_ns)) / 1e6, stats.file_count, stats.discovery_ns, stats.hash_ns, stats.daemon_ns, stats.daemon_hit, stats.hit_ns.?, stats.reused, stats.raw, stats.disk, elapsedMs(t0, end) });
-            if (unified) try emitReport(.{ .header = .{ .command = "build", .subject = std.fs.path.basename(output.?), .summary = "Restored cached binary", .status = .ok, .total_ms = elapsedMs(t0, end) } });
+            if (unified) try emitReport(io, .{ .header = .{ .command = "build", .subject = std.fs.path.basename(output.?), .summary = "Restored cached binary", .status = .ok, .total_ms = elapsedMs(t0, end) } });
             return 0;
         }
     };
@@ -407,7 +407,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
-    if (show_stats) if (hint) |h| try legacyHint(h);
+    if (show_stats) if (hint) |h| try legacyHint(io, h);
     const artifact = if (probe) |p| blk: {
         try artifact_cache.cacheExports(p.c, &ws, p.index.features_hash, mode, stats);
         if (show_stats) try stdout.print("reused_deps={d}\n", .{stats.dep_reused});
@@ -421,7 +421,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, options.silent)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
-    const lowering = @import("../sema/lower/core/driver.zig");
+    const lowering = @import("../sema/lower/core/driver/mod.zig");
     var profile = lowering.Profile{ .io = io };
     var exports: std.ArrayList(ssa.FnId) = .empty;
     defer exports.deinit(gpa);
@@ -442,7 +442,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         if (options.silent) return 1;
         if (unified and !target.json_errors) {
             const diagnostics = try checkDiagnostics(scratch.allocator(), &ws, lowered.diagnostics.items, lowered.diagnostics.items.len);
-            try emitReport(report.errorReport(common.command, path, "Lowering failed", diagnostics));
+            try emitReport(io, report.errorReport(common.command, path, "Lowering failed", diagnostics));
         } else try emitDiagnostics(io, lowered.diagnostics.items, target.json_errors);
         return 1;
     }
@@ -538,7 +538,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             try writeBundle(gpa, io, dest, bundle, show_stats);
             if (sidecar) |json| try verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
             if (output == null and packet_path == null) {
-                if (unified) try build_view.emit(generated_bundle);
+                if (unified) try build_view.emit(io, generated_bundle);
                 return 0;
             }
         }
@@ -571,7 +571,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
                 if (builtin.os.tag != .windows) try file.setPermissions(io, .fromMode(0o755));
             }
         }
-        if (unified) try build_view.emit(generated);
+        if (unified) try build_view.emit(io, generated);
         if (show_stats) {
             const emitted = Io.Clock.Timestamp.now(io, .boot);
             try stdout.print(
@@ -650,7 +650,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (show_stats) try stdout.print("delta_applied={} dirty_pages={d}\n", .{ stats.delta_applied, stats.dirty_pages });
     if (options.exporting and !unified) try stdout.print("exported macho {s} ({d} code words)\n", .{ options.out.?, compiled.code_words });
     const t6 = Io.Clock.Timestamp.now(io, .boot);
-    if (unified) try build_view.emit(t5);
+    if (unified) try build_view.emit(io, t5);
 
     if (show_stats) {
         try stdout.print(
@@ -689,7 +689,7 @@ const BuildView = struct {
     hint: ?report.Hint,
     times: [5]Io.Clock.Timestamp,
 
-    fn emit(self: BuildView, generated: Io.Clock.Timestamp) !void {
+    fn emit(self: BuildView, io: Io, generated: Io.Clock.Timestamp) !void {
         const end = Io.Clock.Timestamp.now(self.io, .boot);
         const t = self.times;
         const name = std.fs.path.basename(self.path);
@@ -697,7 +697,7 @@ const BuildView = struct {
         const kb = @as(f64, @floatFromInt(bytes)) / 1024;
         const a = self.arena;
         const fmt = std.fmt.allocPrint;
-        try emitReport(.{
+        try emitReport(io, .{
             .header = .{
                 .command = "build",
                 .subject = name,

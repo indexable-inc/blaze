@@ -1,6 +1,6 @@
 //! Pruned SSA promotion for private, uniformly accessed stack words.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const l1 = @import("../../l1_frontier.zig");
 const dom = @import("dom.zig");
 const remap = @import("remap.zig");

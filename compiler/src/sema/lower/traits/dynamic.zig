@@ -1,3 +1,4 @@
+const emitCall = @import("../call/abi.zig").emitCall;
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -211,7 +212,7 @@ pub fn dropDynObject(self: *FnLowerer, value: Val) anyerror!void {
         try b.branch(try b.cmp(.cmp_eq, try b.load32(entry, 4), try b.constU64(vtable_magic)), invoke, done);
         b.switchToBlock(invoke);
         try b.sealBlock(invoke);
-        _ = try b.callIndirect(try relativeTarget(self, entry), .void, &.{value.val});
+        _ = try emitCall(b, .{ .indirect = try relativeTarget(self, entry) }, .void, &.{value.val});
         try b.jump(done);
     } else {
         // Neither lazy tables nor iter.zig's single-slot tables guarantee a
@@ -350,7 +351,8 @@ pub fn emitDynCallPrepared(self: *FnLowerer, recv: Val, name: []const u8, args: 
     } else if (is_read) {
         eval_args[0] = try self.readDestination(args[0], false);
     } else {
-        for (args, 0..) |node, i| eval_args[i] = try self.lowerExprWithHint(node, spec.params[i + 1].ty);
+        for (args, 0..) |node, i|
+            eval_args[i] = try @import("../call/construct.zig").lowerOperand(self, node, spec.params[i + 1].ty, .virtual);
     }
     // Each signed PIC relocation is relative to its own slot.
     const entry = try self.b.gep(recv.len, try self.b.constU64(slot), 4);

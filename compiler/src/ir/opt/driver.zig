@@ -1,5 +1,5 @@
 const spec = @import("specialize.zig");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
 const licm = @import("licm.zig");
 const sroa = @import("sroa.zig");

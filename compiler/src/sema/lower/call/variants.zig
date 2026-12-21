@@ -1,3 +1,4 @@
+const emitCall = @import("abi.zig").emitCall;
 const root = @import("../../lower.zig");
 const std = root.std;
 const workspace = root.workspace;
@@ -25,26 +26,27 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
     const alias_ty = site.alias_ty;
     const builtin_alias = site.builtin_alias;
     const scoped_owner = site.scoped_owner;
-    if (site.member(self, "aarch64")) |name| {
+    if (site.member(.aarch64)) |name| {
         if (std.meta.stringToEnum(resolve.NeonIntrinsic, name)) |op|
             return try self.lowerNeon(op, args);
         if (try self.lowerNeonFamily(name, args)) |v| return v;
     }
-    if (site.member(self, "thread")) |name| {
-        if (args.len == 1 and std.mem.eql(u8, name, "sleep")) {
+    if (site.function != null and site.function.? == .thread) {
+        const function = site.function.?.thread;
+        if (args.len == 1 and function == .sleep) {
             const duration = (try lowerArgument(self, args[0], typeck.TY_DURATION) orelse return try self.poisonVal());
             if (duration.ty != typeck.TY_DURATION) return error.UnsupportedConstruct;
             _ = try self.b.call(try self.helper(.thread_sleep), .void, &.{try self.toScalar(duration)});
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (args.len == 0 and std.mem.eql(u8, name, "yield_now")) {
+        if (args.len == 0 and function == .yield_now) {
             _ = try self.b.call(try self.helper(.thread_yield), .void, &.{});
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (args.len == 0 and std.mem.eql(u8, name, "panicking"))
+        if (args.len == 0 and function == .panicking)
             return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (self.opts.mode == .native) try self.b.load64(try self.b.globalAddr(runtime_helpers.PANICKING_OFF), 0) else try self.b.constU64(0) };
     }
-    if (args.len == 1 and segs.len >= 2 and std.mem.eql(u8, last_str, "force") and
+    if (args.len == 1 and segs.len >= 2 and site.op == .force and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "LazyLock") and scoped_owner == null)
     {
         var forced = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
@@ -58,14 +60,14 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "hint") and scoped_owner == null)
     {
         // A spin hint may be a no-op on the single-threaded target.
-        if (std.mem.eql(u8, last_str, "spin_loop"))
+        if (site.op == .spin_loop)
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
-        if (std.mem.eql(u8, last_str, "unreachable_unchecked")) {
+        if (site.op == .unreachable_unchecked) {
             try self.emitTrap(101);
             return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
         }
     }
-    if (segs.len >= 2 and args.len == 2 and std.mem.eql(u8, last_str, "fmt")) {
+    if (segs.len >= 2 and args.len == 2 and site.op == .fmt) {
         const trait_name = self.tokSlice(segs.toks[segs.len - 2]);
         const hex = std.mem.eql(u8, trait_name, "LowerHex");
         if (hex or std.mem.eql(u8, trait_name, "Display") or std.mem.eql(u8, trait_name, "Debug")) {
@@ -81,10 +83,10 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
                     prefix.len = try self.b.select(.u64, alt.val, prefix.len, try self.b.constU64(0));
                     try self.extendVec(dest, prefix);
                     try self.formatValue(dest, receiver, "x");
-                    return try self.formatOk();
+                    return try @import("../expr/format.zig").writerResult(self, dest);
                 }
                 try self.formatValue(dest, receiver, if (std.mem.eql(u8, trait_name, "Debug")) "?" else "");
-                return try self.formatOk();
+                return try @import("../expr/format.zig").writerResult(self, dest);
             };
             return try self.emitDirectCall(id, receiver, args[1..]);
         }
@@ -95,17 +97,17 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
         const module = if (alias) |resolved| self.ws.interner.get(resolved.namespace) else self.tokSlice(segs.toks[segs.len - 3]);
         if (std.mem.eql(u8, owner, "Error") and std.mem.eql(u8, module, "io")) {
             const io_ty = try self.tctx.internIoError(self.gpa);
-            if (args.len == 0 and std.mem.eql(u8, last_str, "last_os_error")) {
+            if (args.len == 0 and site.op == .last_os_error) {
                 const sym = try self.out.module.internExternSym(self.gpa, "__error");
-                const ptr = try self.b.callIndirect(try self.b.externAddr(sym), .ptr, &.{});
+                const ptr = try emitCall(&self.b, .{ .indirect = try self.b.externAddr(sym) }, .ptr, &.{});
                 const code = try self.b.load32(ptr, 0);
                 return .{ .kind = .scalar, .ty = io_ty, .val = try self.signExtendFromType(code, typeck.TY_I32) };
             }
-            if (args.len == 1 and std.mem.eql(u8, last_str, "from_raw_os_error")) {
+            if (args.len == 1 and site.op == .from_raw_os_error) {
                 const code = (try lowerArgument(self, args[0], typeck.TY_I32) orelse return try self.poisonVal());
                 return .{ .kind = .scalar, .ty = io_ty, .val = try self.signExtendFromType(try self.toScalar(code), typeck.TY_I32) };
             }
-            if (args.len == 1 and std.mem.eql(u8, last_str, "from")) {
+            if (args.len == 1 and site.op == .from) {
                 const source = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
                 if (source.ty == io_ty) return source;
                 if (source.ty != typeck.TY_I64) {
@@ -114,8 +116,8 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
                 }
                 return .{ .kind = .scalar, .ty = io_ty, .val = try self.b.bitOr(try self.b.constU64(io_kind_tag), try self.b.bitAnd(source.val, try self.b.constU64(0xffffffff))) };
             }
-            if ((args.len == 1 and std.mem.eql(u8, last_str, "other")) or
-                (args.len == 2 and std.mem.eql(u8, last_str, "new")))
+            if ((args.len == 1 and site.op == .other) or
+                (args.len == 2 and site.op == .new))
             {
                 const kind = if (args.len == 1) try self.b.constU64(other_code) else try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
                 const input = (try lowerArgument(self, args[args.len - 1], typeck.TY_ERROR) orelse return try self.poisonVal());
@@ -128,22 +130,21 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
     if (args.len == 1) {
         if (self.parsePathTarget(callee_node, hint_ty)) |target| return try self.parseValue(target, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         const imported = self.importedOwner(segs);
-        const namespace = builtin_alias orelse if (imported) |alias| self.ws.interner.get(alias.name) else if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
-        if ((segs.len >= 3 or imported != null) and std.mem.eql(u8, namespace, "Error")) {
+        const namespace = site.owner_name;
+        if ((segs.len >= 3 or imported != null) and site.owner == .Error) {
             const module = if (imported) |alias| self.ws.interner.get(alias.namespace) else self.tokSlice(segs.toks[segs.len - 3]);
-            if (std.mem.eql(u8, module, "anyhow") and (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "from") or std.mem.eql(u8, last_str, "msg")))
+            if (std.mem.eql(u8, module, "anyhow") and (site.op == .new or site.op == .from or site.op == .msg))
                 return try self.eraseError((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), try self.tctx.internAnyhowError(self.gpa, self.ws));
         }
-        const fn_name = site.member(self, "atomic") orelse "";
-        if (std.mem.eql(u8, fn_name, "fence") or std.mem.eql(u8, fn_name, "compiler_fence")) {
+        if (site.function != null and site.function.? == .atomic) {
             try self.checkAtomicOrder(args[0], .fence);
             try self.b.atomicFence();
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (scoped_owner == null and std.mem.eql(u8, namespace, "Box") and
-            (std.mem.eql(u8, last_str, "into_raw") or std.mem.eql(u8, last_str, "from_raw")))
+        if (scoped_owner == null and site.owner == .Box and
+            (site.op == .into_raw or site.op == .from_raw))
         {
-            const into = std.mem.eql(u8, last_str, "into_raw");
+            const into = site.op == .into_raw;
             // Box<T> fixes the target of an inferred raw pointer cast in from_raw.
             const input_hint = if (!into and hint_ty < self.tctx.types.len and
                 self.tctx.types.items(.tag)[hint_ty] == .box_ty and self.tctx.types.items(.b)[hint_ty] == 0)
@@ -160,27 +161,27 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
             if ((self.tctx.isFatSlice(input.ty) or self.tctx.isDstRef(input.ty)) != (input.kind == .slice)) return error.UnsupportedConstruct;
             return input;
         }
-        if (scoped_owner == null and std.mem.eql(u8, last_str, "new")) {
-            if (std.mem.eql(u8, namespace, "Mutex") or std.mem.eql(u8, namespace, "RwLock") or std.mem.eql(u8, namespace, "RefCell")) {
+        if (scoped_owner == null and site.op == .new) {
+            if (site.owner == .Mutex or site.owner == .RwLock or site.owner == .RefCell) {
                 const inner = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .mutex_ty)
                     self.tctx.types.items(.a)[hint_ty]
                 else
                     typeck.TY_ERROR;
                 const payload = (try lowerOwnedArgument(self, args[0], inner) orelse return try self.poisonVal());
-                return try self.newLock(payload, if (std.mem.eql(u8, namespace, "RefCell"))
+                return try self.newLock(payload, if (site.owner == .RefCell)
                     try self.tctx.internRefCell(self.gpa, payload.ty)
                 else
-                    try self.tctx.internLock(self.gpa, payload.ty, std.mem.eql(u8, namespace, "RwLock")));
+                    try self.tctx.internLock(self.gpa, payload.ty, site.owner == .RwLock));
             }
         }
-        if (scoped_owner == null and (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "get_mut"))) {
-            const pointer = std.mem.eql(u8, namespace, "AtomicPtr");
+        if (scoped_owner == null and (site.op == .new or site.op == .get_mut)) {
+            const pointer = site.owner == .AtomicPtr;
             const scalar_ty = if (self.tctx.types.items(.tag)[alias_ty] == .atomic_ty)
                 self.tctx.types.items(.a)[alias_ty]
             else
                 typeck.atomicScalarType(namespace);
             if (pointer or scalar_ty != null) {
-                if (std.mem.eql(u8, last_str, "get_mut")) {
+                if (site.op == .get_mut) {
                     const receiver = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
                     if (self.tctx.types.items(.tag)[receiver.ty] != .ref_mut) return error.UnsupportedConstruct;
                     const cell = try self.loadThroughRefs(receiver);
@@ -203,7 +204,7 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
                 return .{ .kind = .agg_ptr, .ty = try self.tctx.internAtomic(self.gpa, inner), .val = slot };
             }
         }
-        if (scoped_owner == null and (std.mem.eql(u8, namespace, "Cell") or std.mem.eql(u8, namespace, "UnsafeCell")) and std.mem.eql(u8, last_str, "new")) {
+        if (scoped_owner == null and (site.owner == .Cell or site.owner == .UnsafeCell) and site.op == .new) {
             const cell_ty = if (builtin_alias != null) alias_ty else hint_ty;
             const explicit = if (segs.len >= 2 and builtin_alias == null)
                 segmentTurbofish(self.lexed(), segs.toks[segs.len - 2], segs.toks[segs.len - 1] - 1)
@@ -219,16 +220,16 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
                 self.tctx.types.items(.tag)[hinted_inner] != .generic_param and
                 self.tctx.types.items(.tag)[hinted_inner] != .type_var;
             const value = (try lowerOwnedArgument(self, args[0], if (hinted) hinted_inner else typeck.TY_ERROR) orelse return try self.poisonVal());
-            return try self.cellValue(value, try self.tctx.internCell(self.gpa, if (hinted) hinted_inner else value.ty, std.mem.eql(u8, namespace, "UnsafeCell")));
+            return try self.cellValue(value, try self.tctx.internCell(self.gpa, if (hinted) hinted_inner else value.ty, site.owner == .UnsafeCell));
         }
-        if (std.mem.eql(u8, last_str, "black_box") and (segs.len == 1 or std.mem.eql(u8, namespace, "hint")))
+        if (site.op == .black_box and (segs.len == 1 or site.owner == .hint))
             return try lowerOwnedArgument(self, args[0], hint_ty) orelse return try self.poisonVal();
     }
 
     if (scoped_owner == null and segs.len >= 2 and args.len == 1 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "Cow")) {
-        const owned = std.mem.eql(u8, last_str, "Owned");
-        const from = std.mem.eql(u8, last_str, "from");
-        if (from or owned or std.mem.eql(u8, last_str, "Borrowed")) {
+        const owned = site.op == .Owned;
+        const from = site.op == .from;
+        if (from or owned or site.op == .Borrowed) {
             const hinted = hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .cow_ty;
             const source = (try lowerOwnedArgument(self, args[0], if (owned and hinted) try self.cowOwnedType(hint_ty) else typeck.TY_ERROR) orelse return try self.poisonVal());
             if (from) return try self.cowFrom(source, hint_ty);
@@ -268,7 +269,7 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
     }
 
     // 1. Built-in `Some(v)`, `Ok(v)`, `Err(e)`
-    if (std.mem.eql(u8, last_str, "Some") and args.len == 1) {
+    if (site.op == .Some and args.len == 1) {
         const opt_hint = try self.variantHint(segs, path_end, hint_ty, .option_ty, null);
         const inner_hint = if (opt_hint < self.tctx.types.len and self.tctx.types.items(.tag)[opt_hint] == .option_ty)
             self.tctx.types.items(.a)[opt_hint]
@@ -277,8 +278,8 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
         const iv = (try lowerOwnedArgument(self, args[0], inner_hint) orelse return try self.poisonVal());
         return try self.emitOptionSome(iv, opt_hint);
     }
-    const is_ok = std.mem.eql(u8, last_str, "Ok");
-    if (args.len == 1 and (is_ok or std.mem.eql(u8, last_str, "Err"))) {
+    const is_ok = site.op == .Ok;
+    if (args.len == 1 and (is_ok or site.op == .Err)) {
         const result_hint = try self.variantHint(segs, path_end, hint_ty, .result_ty, null);
         const payload_hint = if (result_hint < self.tctx.types.len and self.tctx.types.items(.tag)[result_hint] == .result_ty)
             (if (is_ok) self.tctx.types.items(.a)[result_hint] else self.tctx.types.items(.b)[result_hint])

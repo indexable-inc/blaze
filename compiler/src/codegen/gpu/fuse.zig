@@ -4,7 +4,7 @@
 //! buffers in order, followed by one shared tid.
 const std = @import("std");
 const gpu = @import("mod.zig");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const validate = @import("../../ir/opt/validate.zig").validateFunc;
 const Builder = ssa.SsaBuilder;
 const Id = ssa.ValueId;

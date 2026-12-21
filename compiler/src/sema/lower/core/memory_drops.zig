@@ -1,3 +1,4 @@
+const emitCall = @import("../call/abi.zig").emitCall;
 const lower = @import("../../lower.zig");
 const lower_traits = @import("../traits.zig");
 const lower_stdlib = @import("../stdlib.zig");
@@ -259,7 +260,7 @@ pub fn emitTrap(self: *FnLowerer, exit_code: u64) !void {
         try b.store64(top, try b.load64(frame, 0), 0);
         try b.store64(try b.globalAddr(runtime_helpers.PANICKING_OFF), try b.constU64(1), 0);
         const sym = try self.out.module.internExternSym(self.gpa, "_longjmp");
-        _ = try b.callIndirect(try b.externAddr(sym), .void, &.{ try b.add(frame, try b.constU64(16)), try b.constU64(1) });
+        _ = try emitCall(b, .{ .indirect = try b.externAddr(sym) }, .void, &.{ try b.add(frame, try b.constU64(16)), try b.constU64(1) });
         try b.jump(abort);
         b.switchToBlock(abort);
         try b.sealBlock(abort);

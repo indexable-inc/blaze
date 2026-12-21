@@ -17,11 +17,11 @@ const IterCmp = @import("adapters.zig").IterCmp;
 const chainRangeHint = @import("adapters.zig").chainRangeHint;
 
 fn unitStride(self: *FnLowerer, spec: IterSpec) bool {
-    if (spec.builtin != .none or spec.next_fn != null or spec.mode != .elements or spec.cycle or spec.flat_map != null) return false;
+    if (!spec.indexedElements() or spec.cycle) return false;
     var current = spec.last;
     while (current) |id| : (current = self.adapters.items[id].previous) switch (self.adapters.items[id].op) {
         .copy, .map => {},
-        else => return false,
+        .step, .zip, .filter, .take_while, .skip_while, .filter_map, .skip, .take, .enumerate => return false,
     };
     return true;
 }
@@ -29,13 +29,13 @@ fn unitStride(self: *FnLowerer, spec: IterSpec) bool {
 fn checkReverse(self: *FnLowerer, spec: IterSpec) !void {
     if (spec.cycle or spec.flat_map != null or (spec.mode != .elements and spec.mode != .chunks and spec.mode != .windows)) return error.UnsupportedConstruct;
     switch (spec.builtin) {
-        .none, .chars, .char_indices, .chain => {},
-        else => return error.UnsupportedConstruct,
+        .none, .custom, .chars, .char_indices, .chain => {},
+        .peekable, .local_peek, .repeat, .repeat_with, .from_fn, .directory, .dyn_iter, .argv, .causes, .path_ancestors, .buf_lines => return error.UnsupportedConstruct,
     }
     var current = spec.last;
     while (current) |id| : (current = self.adapters.items[id].previous) switch (self.adapters.items[id].op) {
         .skip, .take, .take_while, .skip_while => return error.UnsupportedConstruct,
-        else => {},
+        .step, .zip, .map, .filter, .filter_map, .copy, .enumerate => {},
     };
 }
 
@@ -169,7 +169,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     if (args.len == 0 and eql(u8, name, "peekable")) {
         const inner = previous orelse (try self.iteratorSource(recv, false)) orelse return null;
         const range = self.tctx.types.items(.tag)[base_ty] == .range_ty and self.tctx.rangeKind(base_ty) == .exclusive;
-        if (previous != null or (stored == null and !range and inner.next_fn == null)) {
+        if (previous != null or (stored == null and !range and inner.builtin != .custom)) {
             return try self.iteratorHandle(.{
                 .source = try self.iteratorHandle(inner),
                 .builtin = .local_peek,
@@ -399,7 +399,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             spec = (try self.iteratorSource(vec, false)) orelse return error.UnsupportedConstruct;
             spec.reverse = backwards;
         }
-        if (spec.mode != .elements or spec.builtin != .none or spec.next_fn != null or spec.flat_map != null or spec.mutable) return error.UnsupportedConstruct;
+        if (!spec.indexedElements() or spec.mutable) return error.UnsupportedConstruct;
         var stage_id = spec.last;
         while (stage_id) |id| {
             const stage = self.adapters.items[id];
@@ -492,7 +492,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         spec.last = self.adapters.items.len - 1;
     } else if (take or skip) {
         const n = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
-        if (spec.cycle or spec.last != null or spec.mode != .elements or spec.builtin != .none or spec.next_fn != null or spec.flat_map != null) {
+        if (spec.cycle or spec.last != null or !spec.indexedElements()) {
             const remaining = self.allocVarId();
             try self.b.writeVar(remaining, self.b.current_block, n);
             try self.adapters.append(self.gpa, .{ .previous = spec.last, .op = if (take) .{ .take = remaining } else .{ .skip = remaining } });
@@ -549,7 +549,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     // advanced by a separate closure body, so give it a shared concrete
     // cursor. Only precompute pure views of an immutable contiguous source.
     if (map and args.len == 1 and previous != null and previous.?.last == null and spec.borrow and !spec.mutable and
-        !spec.cycle and spec.mode == .elements and spec.builtin == .none and spec.next_fn == null and spec.flat_map == null and
+        !spec.cycle and spec.indexedElements() and
         self.lock_binding != parser.null_node and self.lock_binding < self.ast().nodes.len and
         self.ast().nodes.items(.tag)[self.lock_binding] == .expr_method_call)
     {

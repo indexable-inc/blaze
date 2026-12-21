@@ -3,7 +3,7 @@
 //! (including signedness), control flow and every module-relative reference.
 //! These IDs are local to a single module, not cross-module cache keys.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const Edges = @import("remap.zig").Edges;
 const Allocator = std.mem.Allocator;
 pub const ValId = @import("../../valid_store.zig").ValId;

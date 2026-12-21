@@ -3,7 +3,7 @@ const std = @import("std");
 const msl = @import("msl.zig");
 const archive = @import("archive_cache.zig");
 const Obj = msl.Obj;
-const max = @import("../../ir/ssa.zig").MAX_PARAMS - 1;
+const max = @import("../../ir/ssa/mod.zig").MAX_PARAMS - 1;
 const Batch = struct { scope: Obj, cmd: Obj, enc: Obj };
 const Slot = struct { data: []align(4) u8, buffer: Obj };
 

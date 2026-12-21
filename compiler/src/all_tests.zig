@@ -2,7 +2,7 @@
 comptime {
     _ = @import("sema/lower.zig");
     _ = @import("front_tests.zig");
-    _ = @import("climb_tests.zig");
+    _ = @import("climb/tests.zig");
     _ = @import("report/report_tests.zig");
     _ = @import("backend_tests.zig");
     _ = @import("e2e_tests.zig");

@@ -1,6 +1,6 @@
 //! Plan all natural-loop moves against original IDs, then permute once.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const dom = @import("dom.zig");
 const l1 = @import("../../l1_frontier.zig");
 const Allocator = std.mem.Allocator;

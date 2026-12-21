@@ -98,13 +98,6 @@ fn parseIntMagnitude(txt: []const u8) ?u128 {
     return if (seen) value else null;
 }
 
-inline fn parseCharLit(txt: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, txt, "'\\u{")) return root.parseByteOrCharLit(txt);
-    if (txt.len < 7 or !std.mem.endsWith(u8, txt, "}'")) return null;
-    const cp = std.fmt.parseInt(u32, txt[4 .. txt.len - 2], 16) catch return null;
-    return if (cp > 0x10ffff or (cp >= 0xd800 and cp <= 0xdfff)) null else cp;
-}
-
 fn fillArray(self: *FnLowerer, elems: []const NodeIndex, elem: TypeId, image: *Image, stride: usize, size: u32) anyerror!bool {
     const tc = self.tctx;
     const a = self.ast();
@@ -127,7 +120,7 @@ fn fillArray(self: *FnLowerer, elems: []const NodeIndex, elem: TypeId, image: *I
             if (fields.len != 2) return false;
             for (fields, 0..) |f, j| {
                 if (f == parser.null_node or tags[f] != .expr_literal or kinds[toks[f]] != .char_lit) break :fast;
-                const cp = parseCharLit(root.resolve.tokText(src, lex, toks[f])) orelse return false;
+                const cp = root.lexer.charValue(root.resolve.tokText(src, lex, toks[f])) orelse return false;
                 std.mem.writeInt(u32, dst[j * 4 ..][0..4], @intCast(cp), .little);
             }
             continue;
@@ -142,7 +135,7 @@ fn fillArray(self: *FnLowerer, elems: []const NodeIndex, elem: TypeId, image: *I
                     if (!fitsIntegerWidth(tc, elem, size, mag, false)) return error.InvalidLiteral;
                     break :blk mag;
                 },
-                .byte_lit, .char_lit => |k| if (elem == (if (k == .char_lit) typeck.TY_CHAR else typeck.TY_U8)) parseCharLit(txt) orelse return false else return false,
+                .byte_lit, .char_lit => |k| if (elem == (if (k == .char_lit) typeck.TY_CHAR else typeck.TY_U8)) root.lexer.charValue(txt) orelse return false else return false,
                 else => break :fast,
             };
             inline for (.{ 1, 2, 4, 8 }) |n| if (size == n) {
@@ -330,7 +323,7 @@ fn encode(self: *FnLowerer, node: NodeIndex, ty: TypeId, image: *Image) anyerror
         .kw_true, .kw_false => |k| if (ty == typeck.TY_BOOL and !neg) @intFromBool(k == .kw_true) else return false,
         .char_lit, .byte_lit => |k| blk: {
             if (neg or (!cast and ty != (if (k == .char_lit) typeck.TY_CHAR else typeck.TY_U8))) return false;
-            break :blk parseCharLit(txt) orelse return false;
+            break :blk root.lexer.charValue(txt) orelse return false;
         },
         .int_lit => blk: {
             if (!tc.isInt(ty)) return false;
@@ -394,10 +387,7 @@ const RodataData = struct {
             if (access == .read_index and tc.types.items(.tag)[data.ty] == .array and tc.isInt(tc.types.items(.a)[data.ty]))
                 return .{ .kind = .agg_ptr, .ty = data.ty, .val = ptr };
             // Each use of a by-value constant can be mutated independently.
-            const layout = self.tctx.layoutOf(data.ty);
-            const slot = try self.emitEntryAlloca(@max(8, layout.size), @max(8, layout.@"align"));
-            try self.emitCopyBytes(slot, ptr, data.bytes);
-            return .{ .kind = .agg_ptr, .ty = data.ty, .val = slot };
+            return self.emitSnapshot(ptr, data.ty);
         }
         if (data.count) |n| return .{ .kind = .slice, .ty = data.ty, .val = ptr, .len = try self.b.constU64(n) };
         if (data.mode == .reference) return .{ .kind = .scalar, .ty = data.ty, .val = ptr };
@@ -648,9 +638,7 @@ pub fn lowerArrayLit(self: *FnLowerer, start: u32, end: u32, hint: TypeId) anyer
                 const layout = self.tctx.layoutOf(ty);
                 if (layout.size != 0 and layout.size == image.items.len) {
                     const off = try self.out.module.addAlignedRodata(self.gpa, image.items, layout.@"align");
-                    const slot = try self.emitEntryAlloca(@max(8, layout.size), @max(8, layout.@"align"));
-                    try self.emitCopyBytes(slot, try self.b.strPtr(off, layout.size), layout.size);
-                    return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+                    return self.emitSnapshot(try self.b.strPtr(off, layout.size), ty);
                 }
             }
         }

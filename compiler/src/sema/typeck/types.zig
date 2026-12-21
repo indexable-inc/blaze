@@ -1,8 +1,8 @@
 const std = @import("std");
 const cas = @import("../../cas.zig");
-const parser = @import("../../front/parser.zig");
-const workspace = @import("../workspace.zig");
-const resolve = @import("../resolve.zig");
+const parser = @import("../../front/parser/mod.zig");
+const workspace = @import("../workspace/mod.zig");
+const resolve = @import("../resolve/mod.zig");
 const generics_mod = @import("generics.zig");
 const GenericParamList = generics_mod.GenericParamList;
 

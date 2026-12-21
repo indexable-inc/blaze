@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("ssa.zig");
+const ssa = @import("ssa/mod.zig");
 const verify_packet = @import("verify_packet.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
 const x86_64 = @import("../codegen/x86_64.zig");
@@ -527,9 +527,9 @@ test "IXTB1 removes only unread private stack slots from the packet graph" {
 
 test "IXTB1 aggregate projection" {
     const a = std.testing.allocator;
-    var ws = try @import("../sema/workspace.zig").Workspace.loadFromSource(a, "shallow", "struct Point { x:i64, y:i64 } pub extern \"C\" fn sum(p:Point) -> i64 { p.x + p.y }");
+    var ws = try @import("../sema/workspace/mod.zig").Workspace.loadFromSource(a, "shallow", "struct Point { x:i64, y:i64 } pub extern \"C\" fn sum(p:Point) -> i64 { p.x + p.y }");
     defer ws.deinit(a);
-    var res = try @import("../sema/resolve.zig").resolveWorkspace(a, &ws);
+    var res = try @import("../sema/resolve/mod.zig").resolveWorkspace(a, &ws);
     defer res.deinit(a);
     var ctx = try @import("../sema/typeck.zig").checkWorkspace(a, &ws, &res);
     defer ctx.deinit(a);

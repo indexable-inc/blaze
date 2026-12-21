@@ -1,3 +1,4 @@
+const registry = @import("../call/registry.zig");
 const lowerOwnedArgument = @import("../call/construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("../call.zig").lowerArgument;
 const root = @import("../../lower.zig");
@@ -6,7 +7,7 @@ const typeck = root.typeck;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 const ReaderAdapterOp = FnLowerer.ReaderAdapterOp;
-const poisonErrorType = @import("resolve_method.zig").poisonErrorType;
+const poisonErrorType = @import("resolve_method/mod.zig").poisonErrorType;
 const conversionHint = @import("sequence.zig").conversionHint;
 const SequenceComparison = @import("ordering.zig").SequenceComparison;
 const Search = @import("ordering.zig").Search;
@@ -22,7 +23,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     const args = context.args;
 
     const cell_ty = self.tctx.derefAll(recv.ty);
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "get") and
+    if (args.len == 0 and context.op == .get and
         (self.tctx.types.items(.tag)[cell_ty] == .generic_param or self.tctx.isInt(cell_ty) or cell_ty == typeck.TY_CHAR or cell_ty == typeck.TY_ERROR))
     {
         if (try nonZeroParam(self, recv_node)) |primitive| {
@@ -34,16 +35,16 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     if (args.len == 0) {
         if (self.tctx.structNameSym(cell_ty)) |sym| {
             const name = self.ws.interner.get(sym);
-            if (std.mem.eql(u8, meth_name, "get")) {
+            if (context.op == .get) {
                 if (nonZeroField(self, cell_ty, name)) |field|
                     return self.emitLoadTyped((try self.loadThroughRefs(recv)).val, field.offset, field.ty);
             }
             if (std.mem.eql(u8, name, "PoisonError") or std.mem.eql(u8, name, "$sync::PoisonError")) {
-                if (std.mem.eql(u8, meth_name, "to_string"))
+                if (context.op == .to_string)
                     return self.copyBuffer(try self.tctx.internString(self.gpa), try self.literalBytes("poisoned lock", typeck.TY_SLICE_U8));
-                const taking = std.mem.eql(u8, meth_name, "into_inner");
-                const mutable = std.mem.eql(u8, meth_name, "get_mut");
-                if (taking or mutable or std.mem.eql(u8, meth_name, "get_ref")) {
+                const taking = context.op == .into_inner;
+                const mutable = context.op == .get_mut;
+                if (taking or mutable or context.op == .get_ref) {
                     const field = self.tctx.lookupStructFieldByIndex(cell_ty, 0) orelse return error.UnsupportedConstruct;
                     const base = if (recv.ty == cell_ty and recv.kind == .scalar)
                         if (recv_lv) |lv| lv.ptr else (try self.referenceValue(recv, mutable)).val
@@ -64,8 +65,8 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     }
     if (self.tctx.types.items(.tag)[cell_ty] == .weak_ty and args.len == 0) {
         const weak = try self.loadThroughRefs(recv);
-        if (std.mem.eql(u8, meth_name, "clone")) return self.emitDeepClone(weak, weak.ty);
-        if (std.mem.eql(u8, meth_name, "upgrade")) {
+        if (context.op == .clone) return self.emitDeepClone(weak, weak.ty);
+        if (context.op == .upgrade) {
             const shared = try self.tctx.internArc(self.gpa, self.tctx.types.items(.a)[cell_ty]);
             const result = try self.emitOptionSome(.{ .kind = .scalar, .ty = shared, .val = weak.val }, typeck.TY_ERROR);
             const b = &self.b;
@@ -98,20 +99,20 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     if (self.tctx.types.items(.tag)[cell_ty] == .mutex_ty) {
         const ref_cell = self.tctx.types.items(.b)[cell_ty] == 2;
         const rw = self.tctx.types.items(.b)[cell_ty] == 1;
-        const replacing = ref_cell and args.len == 1 and std.mem.eql(u8, meth_name, "replace");
-        const resetting = ref_cell and args.len == 0 and std.mem.eql(u8, meth_name, "take");
+        const replacing = ref_cell and args.len == 1 and context.op == .replace;
+        const resetting = ref_cell and args.len == 0 and context.op == .take;
         const reading = if (ref_cell)
-            std.mem.eql(u8, meth_name, "borrow") or std.mem.eql(u8, meth_name, "try_borrow")
+            context.op == .borrow or context.op == .try_borrow
         else
-            rw and (std.mem.eql(u8, meth_name, "read") or std.mem.eql(u8, meth_name, "try_read"));
+            rw and (context.op == .read or context.op == .try_read);
         const writing = if (ref_cell)
-            std.mem.eql(u8, meth_name, "borrow_mut") or std.mem.eql(u8, meth_name, "try_borrow_mut")
+            context.op == .borrow_mut or context.op == .try_borrow_mut
         else if (rw)
-            std.mem.eql(u8, meth_name, "write") or std.mem.eql(u8, meth_name, "try_write")
+            context.op == .write or context.op == .try_write
         else
-            std.mem.eql(u8, meth_name, "lock") or std.mem.eql(u8, meth_name, "try_lock");
-        const taking = std.mem.eql(u8, meth_name, "into_inner");
-        const direct = taking or std.mem.eql(u8, meth_name, "get_mut");
+            context.op == .lock or context.op == .try_lock;
+        const taking = context.op == .into_inner;
+        const direct = taking or context.op == .get_mut;
         if (replacing or resetting or (args.len == 0 and (reading or writing or direct))) {
             const cell = try self.loadThroughRefs(recv);
             const inner = self.tctx.types.items(.a)[cell_ty];
@@ -192,10 +193,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     if (self.tctx.structNameSym(cell_ty)) |once_sym| {
         if (std.mem.eql(u8, self.ws.interner.get(once_sym), "$std::sync::Once")) {
             const once = try self.loadThroughRefs(recv);
-            if (args.len == 0 and std.mem.eql(u8, meth_name, "is_completed")) {
+            if (args.len == 0 and context.op == .is_completed) {
                 return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.atomicLoad(.u64, once.val), try self.b.constU64(1)) };
             }
-            if (args.len == 1 and std.mem.eql(u8, meth_name, "call_once")) {
+            if (args.len == 1 and context.op == .call_once) {
                 const init_blk = try self.b.createBlock();
                 const done_blk = try self.b.createBlock();
                 const retry = try self.b.createBlock();
@@ -234,7 +235,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         return self.onceLockMethod(try self.loadThroughRefs(recv), meth_name, args);
     if (self.tctx.types.items(.tag)[cell_ty] == .atomic_ty)
         return self.atomicMethod(try self.loadThroughRefs(recv), meth_name, args);
-    if (args.len == 2 and (std.mem.eql(u8, meth_name, "fetch_add") or std.mem.eql(u8, meth_name, "fetch_sub"))) {
+    if (args.len == 2 and (context.op == .fetch_add or context.op == .fetch_sub)) {
         if (try nominalAtomic(self, cell_ty)) |atomic_ty| {
             var cell = try self.loadThroughRefs(recv);
             cell.ty = atomic_ty;
@@ -243,44 +244,44 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     }
     if (self.tctx.types.items(.tag)[cell_ty] == .cell_ty) {
         const cell = try self.loadThroughRefs(recv);
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "into_inner")) try self.consumeLocal(recv_node, .move);
+        if (args.len == 0 and context.op == .into_inner) try self.consumeLocal(recv_node, .move);
         const inner = self.tctx.types.items(.a)[cell_ty];
         if (self.tctx.isMaybeUninit(cell_ty)) {
-            if (args.len == 0 and (std.mem.eql(u8, meth_name, "assume_init") or std.mem.eql(u8, meth_name, "assume_init_read"))) {
+            if (args.len == 0 and (context.op == .assume_init or context.op == .assume_init_read)) {
                 if (self.tctx.isAggregate(inner)) return self.emitSnapshot(cell.val, inner);
                 return self.emitLoadTyped(cell.val, 0, inner);
             }
-            const mut_ref = std.mem.eql(u8, meth_name, "assume_init_mut");
-            if (args.len == 0 and (mut_ref or std.mem.eql(u8, meth_name, "assume_init_ref"))) {
+            const mut_ref = context.op == .assume_init_mut;
+            if (args.len == 0 and (mut_ref or context.op == .assume_init_ref)) {
                 const ref_ty = try self.tctx.internRef(self.gpa, inner, mut_ref);
                 return .{ .kind = .scalar, .ty = ref_ty, .val = cell.val };
             }
-            if (args.len == 0 and std.mem.eql(u8, meth_name, "assume_init_drop")) {
+            if (args.len == 0 and context.op == .assume_init_drop) {
                 try self.dropValue(try self.emitLoadTyped(cell.val, 0, inner));
                 return .{ .kind = .void_val, .ty = typeck.TY_VOID };
             }
-            const mutable = std.mem.eql(u8, meth_name, "as_mut_ptr");
-            if (args.len == 0 and (mutable or std.mem.eql(u8, meth_name, "as_ptr")))
+            const mutable = context.op == .as_mut_ptr;
+            if (args.len == 0 and (mutable or context.op == .as_ptr))
                 return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, inner, mutable), .val = cell.val };
-            if (args.len == 1 and std.mem.eql(u8, meth_name, "write")) {
+            if (args.len == 1 and context.op == .write) {
                 try self.emitStoreTyped(cell.val, 0, inner, (try lowerOwnedArgument(self, args[0], inner) orelse return self.poisonVal()));
                 return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, inner, true), .val = cell.val };
             }
             return error.UnsupportedConstruct;
         }
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "into_inner"))
+        if (args.len == 0 and context.op == .into_inner)
             return self.emitLoadTyped(cell.val, 0, inner);
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "get_mut"))
+        if (args.len == 0 and context.op == .get_mut)
             return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, inner, true), .val = cell.val };
         const unsafe_cell = self.tctx.types.items(.b)[cell_ty] == 2;
-        if (args.len == 0 and std.mem.eql(u8, meth_name, if (unsafe_cell) "get" else "as_ptr"))
+        if (args.len == 0 and (if (unsafe_cell) context.op == .get else context.op == .as_ptr))
             return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, inner, true), .val = cell.val };
         if (unsafe_cell) return error.UnsupportedConstruct;
 
-        const replace = args.len == 1 and std.mem.eql(u8, meth_name, "replace");
-        const take = args.len == 0 and std.mem.eql(u8, meth_name, "take");
-        const set = args.len == 1 and std.mem.eql(u8, meth_name, "set");
-        const get = args.len == 0 and std.mem.eql(u8, meth_name, "get");
+        const replace = args.len == 1 and context.op == .replace;
+        const take = args.len == 0 and context.op == .take;
+        const set = args.len == 1 and context.op == .set;
+        const get = args.len == 0 and context.op == .get;
         if (get) {
             if (!try self.isCopyPayload(inner)) return error.UnsupportedConstruct;
             return self.emitSnapshot(cell.val, inner);
@@ -300,21 +301,21 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         }
     }
     if (self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] == .string_ty) {
-        if (args.len == 1 and (std.mem.eql(u8, meth_name, "write_str") or std.mem.eql(u8, meth_name, "write_fmt") or std.mem.eql(u8, meth_name, "pad"))) {
+        if (args.len == 1 and (context.op == .write_str or context.op == .write_fmt or context.op == .pad)) {
             try self.extendVec(try self.loadThroughRefs(recv), (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
-            return self.formatOk();
+            return @import("../expr/format.zig").writerResult(self, recv);
         }
-        if (args.len == 1 and std.mem.eql(u8, meth_name, "write_char")) {
+        if (args.len == 1 and context.op == .write_char) {
             const ch = (try lowerArgument(self, args[0], typeck.TY_CHAR) orelse return self.poisonVal());
             try self.pushChar(try self.loadThroughRefs(recv), try self.toScalar(ch));
-            return self.formatOk();
+            return @import("../expr/format.zig").writerResult(self, recv);
         }
-        if (args.len == 1 and std.mem.eql(u8, meth_name, "debug_struct")) {
+        if (args.len == 1 and context.op == .debug_struct) {
             try self.extendVec(recv, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
             try self.formatLiteral(recv, " { ");
             return recv;
         }
-        if (args.len == 2 and std.mem.eql(u8, meth_name, "field")) {
+        if (args.len == 2 and context.op == .field) {
             const key = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
             const value = (try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return self.poisonVal());
             try self.extendVec(recv, key);
@@ -323,9 +324,9 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             try self.formatLiteral(recv, ", ");
             return recv;
         }
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "finish")) {
+        if (args.len == 0 and context.op == .finish) {
             try self.formatLiteral(recv, "}");
-            return self.formatOk();
+            return @import("../expr/format.zig").writerResult(self, recv);
         }
     }
 
@@ -335,20 +336,20 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         // operations can inherit the expected result width (never counts).
         if (recv.ty == typeck.TY_U64 and self.loops.items.len != 0 and self.tctx.isInt(hint_ty) and hint_ty != recv.ty and
             self.ast().nodes.items(.tag)[recv_node] == .expr_path and
-            (std.meta.stringToEnum(FnLowerer.IntEndian, meth_name) != null or
-                std.mem.eql(u8, meth_name, "rotate_left") or std.mem.eql(u8, meth_name, "rotate_right")))
+            (registry.narrow(FnLowerer.IntEndian, context.op) != null or
+                context.op == .rotate_left or context.op == .rotate_right))
             input = try self.convertPrimitive(input, hint_ty);
         if (try self.integerMethod(input, meth_name, args)) |result| return result;
     }
     if (cell_ty == typeck.TY_BOOL and args.len == 1 and
-        (std.mem.eql(u8, meth_name, "then") or std.mem.eql(u8, meth_name, "then_some")))
+        (context.op == .then or context.op == .then_some))
     {
         const flag = try self.toScalar(try self.loadThroughRefs(recv));
-        if (std.mem.eql(u8, meth_name, "then"))
+        if (context.op == .then)
             return self.lowerConditionalOption(flag, .{ .lazy = args[0] }, hint_ty);
         return self.lowerConditionalOption(flag, .{ .eager = args[0] }, hint_ty);
     }
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "try_into") and cell_ty < self.tctx.types.len) {
+    if (args.len == 0 and context.op == .try_into and cell_ty < self.tctx.types.len) {
         if (self.tctx.isInt(recv.ty)) {
             const inferred = try conversionHint(self, call_node, hint_ty, recv.ty);
             const target = if (self.tctx.types.items(.tag)[inferred] == .result_ty) self.tctx.types.items(.a)[inferred] else inferred;
@@ -362,12 +363,12 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         if (try self.floatMethod(recv, cell_ty, meth_name, args)) |result| return result;
     }
 
-    if (args.len == 1 and std.mem.eql(u8, meth_name, "map") and
+    if (args.len == 1 and context.op == .map and
         cell_ty < self.tctx.types.len and self.tctx.types.items(.tag)[cell_ty] == .array and
         !self.iterators.contains(recv.val))
         return self.lowerArrayTransform(recv, args[0], hint_ty);
-    const retain_mut = std.mem.eql(u8, meth_name, "retain_mut");
-    if (args.len == 1 and (retain_mut or std.mem.eql(u8, meth_name, "retain")) and cell_ty < self.tctx.types.len) {
+    const retain_mut = context.op == .retain_mut;
+    if (args.len == 1 and (retain_mut or context.op == .retain) and cell_ty < self.tctx.types.len) {
         const tag = self.tctx.types.items(.tag)[cell_ty];
         if (tag == .vec_ty or (!retain_mut and (tag == .map_ty or tag == .set_ty))) {
             const base = try self.loadThroughRefs(recv);
@@ -383,19 +384,19 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             return self.compactSequence(seq, elem, base.val, .{ .retain = .{ .predicate = args[0], .mutable = retain_mut } });
         }
     }
-    const dedup: ?SequenceComparison = if (args.len == 0 and std.mem.eql(u8, meth_name, "dedup"))
+    const dedup: ?SequenceComparison = if (args.len == 0 and context.op == .dedup)
         .natural
-    else if (args.len == 1 and std.mem.eql(u8, meth_name, "dedup_by_key"))
+    else if (args.len == 1 and context.op == .dedup_by_key)
         .{ .key = args[0] }
-    else if (args.len == 1 and std.mem.eql(u8, meth_name, "dedup_by"))
+    else if (args.len == 1 and context.op == .dedup_by)
         .{ .comparator = args[0] }
     else
         null;
-    const sort_order: ?SequenceComparison = if (args.len == 0 and (std.mem.eql(u8, meth_name, "sort") or std.mem.eql(u8, meth_name, "sort_unstable")))
+    const sort_order: ?SequenceComparison = if (args.len == 0 and (context.op == .sort or context.op == .sort_unstable))
         .natural
-    else if (args.len == 1 and (std.mem.eql(u8, meth_name, "sort_by_key") or std.mem.eql(u8, meth_name, "sort_unstable_by_key")))
+    else if (args.len == 1 and (context.op == .sort_by_key or context.op == .sort_unstable_by_key))
         .{ .key = args[0] }
-    else if (args.len == 1 and (std.mem.eql(u8, meth_name, "sort_by") or std.mem.eql(u8, meth_name, "sort_unstable_by")))
+    else if (args.len == 1 and (context.op == .sort_by or context.op == .sort_unstable_by))
         .{ .comparator = args[0] }
     else
         null;
@@ -416,7 +417,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         }
     }
     if (recv.kind == .scalar and recv.ty == self.tctx.derefAll(recv.ty) and args.len == 1 and
-        (std.mem.eql(u8, meth_name, "set_ip") or std.mem.eql(u8, meth_name, "set_port")))
+        (context.op == .set_ip or context.op == .set_port))
     {
         const owner = @import("../stdlib.zig").netOwner(self, recv.ty);
         if (owner == .SocketAddr or owner == .SocketAddrV4) {
@@ -438,8 +439,8 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         if (try self.dequeMethod(recv_node, recv, meth_name, args)) |result| return result;
     }
     // A computed receiver can reach dispatch with an already materialized Entry.
-    const eager = args.len == 1 and std.mem.eql(u8, meth_name, "or_insert");
-    if ((eager or (args.len == 0 and std.mem.eql(u8, meth_name, "or_default"))) and self.tctx.types.items(.tag)[recv.ty] == .enum_ty) {
+    const eager = args.len == 1 and context.op == .or_insert;
+    if ((eager or (args.len == 0 and context.op == .or_default)) and self.tctx.types.items(.tag)[recv.ty] == .enum_ty) {
         if (self.tctx.lookupEnumVariant(recv.ty, try self.ws.interner.intern(self.gpa, "Occupied"))) |variant| {
             if (variant.payload_tys.len == 1) {
                 const slot = variant.payload_tys[0];
@@ -458,21 +459,21 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     }
     if (try self.collectionMethod(recv_node, recv, meth_name, args)) |result| return result;
     var iterator_hint = hint_ty;
-    if (std.mem.eql(u8, meth_name, "collect") or std.mem.eql(u8, meth_name, "sum") or std.mem.eql(u8, meth_name, "product")) {
+    if (context.op == .collect or context.op == .sum or context.op == .product) {
         if (self.ast().method_turbofish.get(call_node)) |span| {
             const end = span[1] + @as(u32, @intFromBool(self.lexed().tokens.items(.tag)[span[1]] == .shr));
             const explicit = try self.resolveTypeSpan(span[0], end);
             if (explicit != typeck.TY_ERROR) iterator_hint = explicit;
         }
     }
-    if (std.meta.stringToEnum(ReaderAdapterOp, meth_name) != null) {
+    if (registry.narrow(ReaderAdapterOp, context.op) != null) {
         if (try self.readerMethod(recv, recv_lv, meth_name, args)) |value| return value;
     }
     if (try self.iteratorMethod(recv, meth_name, args, iterator_hint)) |result| {
-        if (std.mem.eql(u8, meth_name, "into_iter") or std.mem.eql(u8, meth_name, "into_values")) try self.consumeLocal(recv_node, .move);
+        if (context.op == .into_iter or context.op == .into_values) try self.consumeLocal(recv_node, .move);
         return result;
     }
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "by_ref")) {
+    if (args.len == 0 and context.op == .by_ref) {
         const ty = self.tctx.derefAll(recv.ty);
         if (self.tctx.structNameSym(ty)) |owner| {
             if (self.ws.interner.lookup("next")) |next| {
@@ -481,7 +482,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             }
         }
     }
-    return @import("io_slice.zig").dispatch(self, context, recv);
+    return @import("io_slice/mod.zig").dispatch(self, context, recv);
 }
 
 fn nonZeroField(self: *FnLowerer, ty: typeck.TypeId, name: []const u8) ?typeck.FieldLoc {

@@ -3,12 +3,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cas = @import("../cas.zig");
 const pool_api = @import("../fast/work_pool.zig");
-const lexer = @import("../front/lexer.zig");
-const parser = @import("../front/parser.zig");
+const discovery = @import("workspace/discovery.zig");
+const parser = @import("../front/parser/mod.zig");
 const manifest = @import("../front/manifest.zig");
-const macro = @import("../front/macro.zig");
+const macro = @import("../front/macro/mod.zig");
 
-const api = @import("workspace.zig");
+const api = @import("workspace/mod.zig");
 const Workspace = api.Workspace;
 const Worker = pool_api.WorkerCtx;
 const dep_store = @import("../store/item_store.zig");
@@ -163,34 +163,6 @@ const Job = struct {
 };
 
 /// All retained data belongs to a workspace arena, including generated modules.
-pub fn parseDisk(a: Allocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv) !api.SourceFileRow {
-    return parseFile(a, null, io, ws, id, path, cfg, null);
-}
-
-fn parseFile(a: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv, digest: ?*cas.ContentId) !api.SourceFileRow {
-    var data = try api.readStamped(std.Io.Dir.cwd(), io, a, path, digest);
-    const raw = data;
-    var lexed = try lexer.lex(a, data);
-    const dir = std.fs.path.dirname(path) orelse ".";
-    if (macro.MacroEngine.expansion(data) != .none or std.mem.find(u8, data, "macro_use") != null) {
-        // Expansion tokens die here. Only rendered source survives the next file.
-        const tmp = if (scratch) |arena| arena.allocator() else a;
-        defer if (scratch) |arena| {
-            _ = arena.reset(.retain_capacity);
-        };
-        if (try macro.MacroEngine.expandLexed(tmp, data, &lexed.tokens, cfg, .{ .io = io, .base_dir = dir })) |expanded| {
-            lexed.deinit(a);
-            data = if (scratch != null) try a.dupe(u8, expanded) else expanded;
-            lexed = try lexer.lex(a, data);
-        }
-    }
-    if (digest) |out| {
-        if (api.externalInput(raw, cfg.*)) out.* = cas.hashRaw(&(out.* ++ cas.hashRaw(data)));
-    }
-    const ast = try parser.parseWithCfg(a, data, &lexed.tokens, cfg);
-    return .{ .path = .empty, .crate_id = id, .src = data, .lexed = lexed, .ast = ast, .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", data) else cas.zero_id, .owns_src = true, .batch_owned = true };
-}
-
 const Child = struct {
     index: parser.NodeIndex,
     path: []const u8,
@@ -232,7 +204,7 @@ const Node = struct {
 
     fn load(self: *Node, a: Allocator, scratch: *std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace) !void {
         if (!self.parsed) {
-            self.row = try parseFile(a, scratch, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg, if (self.job.key == null and self.job.heap_key != null) &self.digest else null);
+            self.row = try @import("workspace/batch.zig").parseDisk(a, scratch, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg, if (self.job.key == null and self.job.heap_key != null) &self.digest else null);
             // Only the root is running until finishParse publishes its children.
             // A textual hint affects scheduling only, never macro visibility.
             if (self.depth == 0) self.job.imports_macros = std.mem.find(u8, self.row.src, "macro_use") != null;
@@ -245,16 +217,11 @@ const Node = struct {
         if (self.depth >= 16) return;
         const base = std.fs.path.basename(self.path);
         for (ast.rootItems()) |n| {
-            if (ast.cfg_disabled_nodes.contains(n) or (!ws.include_tests and ast.cfg_test_nodes.contains(n))) continue;
-            if (ast.nodes.items(.tag)[n] != .item_mod or ast.nodes.items(.rhs)[n] != parser.null_node) continue;
-            const kw = ast.nodes.items(.main_tok)[n];
-            if (kw + 1 >= lexed.tokens.len) continue;
-            const name = lexed.slice(data, kw + 1);
-            if (name.len == 0) continue;
+            const name = discovery.moduleName(ast, lexed, data, n, ws.include_tests, .skip) orelse continue;
             const file = if (ast.module_paths.get(n)) |custom| blk: {
                 const path = try std.fs.path.resolveAlloc(a, &.{ dir, custom });
-                break :blk Located{ .path = path, .size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size };
-            } else try locate(a, io, dir, base, self.depth == 0, name) orelse continue;
+                break :blk discovery.Located{ .path = path, .size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size };
+            } else try discovery.locate(a, io, dir, base, self.depth == 0, name) orelse continue;
             try self.children.append(a, .{ .index = n, .path = file.path, .size = file.size });
         }
     }
@@ -272,25 +239,6 @@ const Node = struct {
         return id;
     }
 };
-
-pub const Located = struct { path: []u8, size: u64 };
-pub fn locate(a: Allocator, io: std.Io, dir: []const u8, base: []const u8, root: bool, name: []const u8) !?Located {
-    const rust = [_][]const u8{ ".rs", "/mod.rs", ".bl", "/mod.bl" };
-    const suffixes = if (std.mem.endsWith(u8, base, ".rs")) rust else api.module_suffixes;
-    for (suffixes) |suffix| {
-        for ([_]bool{ true, false }) |nested| {
-            if (nested and (root or api.isDirRoot(base))) continue;
-            const path = if (nested) try std.fmt.allocPrint(a, "{s}/{s}/{s}{s}", .{ dir, api.sourceStem(base), name, suffix }) else try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, name, suffix });
-            const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
-                a.free(path);
-                if (err == error.FileNotFound) continue;
-                return err;
-            };
-            return .{ .path = path, .size = stat.size };
-        }
-    }
-    return null;
-}
 
 fn isCratesIo(pkg: *const manifest.LockPackage) bool {
     const source = pkg.source orelse return false;
@@ -629,12 +577,14 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     const probe_start = std.Io.Clock.awake.now(io);
     var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
     // All workers borrow one registry directory until publication completes.
+    const home_path = api.lookupEnv(opts.environ, "HOME");
+    const heaps = opts.heapsEnabled();
     for (specs) |spec| {
-        if (spec.locked == null and !(opts.heap_policy == .all and opts.heapsEnabled() and api.lookupEnv(opts.environ, "HOME") != null)) continue;
-        const home = try std.Io.Dir.openDirAbsolute(io, api.lookupEnv(opts.environ, "HOME") orelse return error.MissingHome, .{});
+        if (spec.locked == null and !(opts.heap_policy == .all and heaps and home_path != null)) continue;
+        const home = try std.Io.Dir.openDirAbsolute(io, home_path orelse return error.MissingHome, .{});
         defer home.close(io);
         tasks.scope = try registry.Registry.open(std.heap.smp_allocator, io, home);
-        tasks.scope.?.heaps = opts.heapsEnabled();
+        tasks.scope.?.heaps = heaps;
         break;
     }
     defer if (tasks.scope) |*scope| scope.close();

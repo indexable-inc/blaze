@@ -315,5 +315,5 @@ test "swarm21c mixed-width reversed slice iterator lt, u128 div_ceil, and IPv4 p
 }
 
 test {
-    _ = @import("swarm21f_tests.zig");
+    _ = @import("swarm21f_tests/mod.zig");
 }

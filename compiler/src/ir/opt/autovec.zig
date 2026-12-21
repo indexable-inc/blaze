@@ -1,5 +1,5 @@
 //! Match a closed byte-search kernel before mutating any ID.
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const F = ssa.Function;
 
 fn constant(f: *const F, id: u32, n: u64) bool {

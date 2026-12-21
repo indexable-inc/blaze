@@ -117,9 +117,7 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
         // once at the root so earlier writes cannot change later fields.
         var slot = tuple.val;
         if (source == .expr and a.nodes.items(.tag)[source.expr] != .expr_tuple) {
-            const layout = self.tctx.layoutOf(tuple.ty);
-            slot = try self.emitEntryAlloca(layout.size, layout.@"align");
-            try self.emitCopyBytes(slot, tuple.val, layout.size);
+            slot = (try self.emitSnapshot(tuple.val, tuple.ty)).val;
             try self.consumeLocal(source.expr, .move);
         }
         for (targets, 0..) |target, i| {

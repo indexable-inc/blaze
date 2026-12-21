@@ -1,3 +1,4 @@
+const emitCall = @import("../call/abi.zig").emitCall;
 const root = @import("../../lower.zig");
 const std = root.std;
 const ssa = root.ssa;
@@ -6,7 +7,7 @@ const NodeIndex = root.NodeIndex;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 const LvalueAddr = FnLowerer.LvalueAddr;
-const isTcpStream = @import("resolve_method.zig").isTcpStream;
+const isTcpStream = @import("resolve_method/mod.zig").isTcpStream;
 
 pub fn readExact(self: *FnLowerer, node: NodeIndex, reader: Val, place: ?LvalueAddr, arg: NodeIndex) anyerror!Val {
     const b = &self.b;
@@ -67,7 +68,7 @@ pub fn yieldAndRetry(self: *FnLowerer, retry: ssa.BlockId) !void {
     const os = self.ws.files.items(.ast)[self.file_id].cfg_env.target_os;
     if (std.mem.eql(u8, os, "macos") or std.mem.eql(u8, os, "linux")) {
         const sym = try self.out.module.internExternSym(self.gpa, "sched_yield");
-        _ = try self.b.callIndirect(try self.b.externAddr(sym), .u64, &.{});
+        _ = try emitCall(&self.b, .{ .indirect = try self.b.externAddr(sym) }, .u64, &.{});
     }
     try self.b.jump(retry);
     try self.b.sealBlock(retry);

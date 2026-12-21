@@ -5,10 +5,10 @@ const cache = @import("artifact_cache.zig");
 // BZDH03LE. Tight SoA columns, u32 indices and lengths relative to any
 // page-aligned base. Bump the domain on frontend or column layout changes.
 
-const api = @import("../sema/workspace.zig");
-const parser = @import("../front/parser.zig");
+const api = @import("../sema/workspace/mod.zig");
+const parser = @import("../front/parser/mod.zig");
 const lexer = @import("../front/lexer.zig");
-const Cfg = @import("../front/macro.zig").CfgEnv;
+const Cfg = @import("../front/macro/mod.zig").CfgEnv;
 const store = @import("item_store.zig");
 const cas = @import("../cas.zig");
 const A = std.mem.Allocator;
@@ -200,7 +200,8 @@ const maps = @typeInfo(parser.Ast).@"struct".field_names[5..];
 
 const Encoder = struct {
     a: A,
-    buf: std.ArrayList(u8) = .empty,
+    // Columns are written in place, so the bytes need their elements' alignment.
+    buf: std.ArrayListAligned(u8, .@"4") = .empty,
     fn word(e: *Encoder, n: usize) !void {
         const v = std.math.cast(u32, n) orelse return error.TooLarge;
         try e.buf.appendSlice(e.a, &std.mem.toBytes(v));
@@ -231,6 +232,7 @@ const Encoder = struct {
     }
     fn columns(e: *Encoder, comptime T: type, list: std.MultiArrayList(T)) !void {
         try e.word(list.len);
+        comptime for (std.enums.values(@TypeOf(list).Field)) |f| std.debug.assert(@alignOf(@FieldType(T, @tagName(f))) <= 4);
         const size = @TypeOf(list).capacityInBytes(list.len);
         const bytes = try e.buf.addManyAsSlice(e.a, std.mem.alignForward(usize, size, 4));
         @memset(bytes[size..], 0);
@@ -420,7 +422,7 @@ fn decode(a: A, b: []align(std.heap.page_size_min) const u8, id: u32, cfg: Cfg, 
 // Cache file-local discrimination keys. Only the workspace can rebind a spelling
 // to its nominal owner. Member ranges reuse the AST's mapped u32 column.
 const trait_magic = "BZTR01LE";
-const resolve = @import("../sema/resolve.zig");
+const resolve = @import("../sema/resolve/mod.zig");
 const Name = extern struct {
     start: u32,
     len: u32,

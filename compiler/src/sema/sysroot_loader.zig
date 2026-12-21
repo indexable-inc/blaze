@@ -1,6 +1,6 @@
 //! Discover the Blaze sysroot and Rust library independently of the caller's cwd.
 const std = @import("std");
-const workspace = @import("workspace.zig");
+const workspace = @import("workspace/mod.zig");
 const Workspace = workspace.Workspace;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -34,15 +34,19 @@ fn isVendoredLibrary(io: Io, candidate: []const u8) !bool {
         else => return err,
     };
     defer library.close(io);
-    const config = library.statFile(io, ".cargo/config.toml", .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    const vendor = library.statFile(io, "vendor", .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    return config.kind == .file and vendor.kind == .directory;
+    const Marker = struct { name: []const u8, kind: Io.File.Kind };
+    var valid = true;
+    for ([_]Marker{
+        .{ .name = ".cargo/config.toml", .kind = .file },
+        .{ .name = "vendor", .kind = .directory },
+    }) |marker| {
+        const stat = library.statFile(io, marker.name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        if (stat.kind != marker.kind) valid = false;
+    }
+    return valid;
 }
 
 fn discover(gpa: Allocator, io: Io, start_dir: []const u8, tree: Tree) !?[]u8 {
@@ -73,17 +77,18 @@ pub fn locateLibrary(gpa: Allocator, io: Io, start_dir: []const u8) !?[]u8 {
     return discover(gpa, io, start_dir, .library);
 }
 
+fn verifySyntax(ws: *const Workspace) !void {
+    if (ws.totalParseErrors() != 0 or ws.totalInvalidTokens() != 0) return error.InvalidSysrootSyntax;
+}
+
 /// Require direct module edges from lib.bl, so unrelated nested files cannot
 /// mask a missing sysroot module.
 pub fn verifyModules(ws: *const Workspace) !void {
-    if (ws.totalParseErrors() != 0 or ws.totalInvalidTokens() != 0) return error.InvalidSysrootSyntax;
+    try verifySyntax(ws);
     if (ws.crates.len == 0) return error.MissingSysroot;
     const root = ws.crates.items(.root_file)[0];
-    const required = std.StaticStringMap(u8).initComptime(.{
-        .{ "borrow", 0 }, .{ "collections", 1 }, .{ "io", 2 },
-        .{ "iter", 3 },   .{ "sync", 4 },        .{ "alloc", 5 },
-    });
-    var seen: std.StaticBitSet(required.keys().len) = .empty;
+    const Module = enum { borrow, collections, io, iter, sync, alloc };
+    var missing: std.EnumSet(Module) = .full;
     var edges = ws.mod_files.iterator();
     while (edges.next()) |edge| {
         if (edge.key_ptr.* >> 32 != root) continue;
@@ -94,9 +99,9 @@ pub fn verifyModules(ws: *const Workspace) !void {
         else
             workspace.sourceStem(base);
         const module = if (std.mem.endsWith(u8, child, "alloc/slab.bl")) "alloc" else name;
-        if (required.get(module)) |index| seen.set(index);
+        if (std.meta.stringToEnum(Module, module)) |id| missing.remove(id);
     }
-    if (seen.count() != required.keys().len) {
+    if (missing.count() != 0) {
         @branchHint(.unlikely);
         return error.MissingSysrootModule;
     }
@@ -133,7 +138,7 @@ pub const SysrootCache = struct {
     }
 };
 
-const resolve = @import("resolve.zig");
+const resolve = @import("resolve/mod.zig");
 const loader = @import("parallel_loader.zig");
 const sysroot_name = "blaze_sysroot";
 
@@ -161,8 +166,7 @@ pub fn attachSysroot(gpa: Allocator, io: Io, ws: *Workspace, start_dir: []const 
         .root_path = root,
         .cfg = .{ .is_test = false },
     }});
-    if (staged.totalParseErrors() != 0 or staged.totalInvalidTokens() != 0)
-        return error.InvalidSysrootSyntax;
+    try verifySyntax(&staged);
 
     const id: u32 = @intCast(ws.crates.len);
     const start: u32 = @intCast(ws.files.len);
@@ -231,11 +235,12 @@ pub fn findSysrootType(ws: *const Workspace, res: *const resolve.ResolveResult, 
     return findItem(ws, res, file_suffix, type_name, &.{ .struct_def, .enum_def });
 }
 
-fn findItem(ws: *const Workspace, res: *const resolve.ResolveResult, suffix: []const u8, name: []const u8, kinds: []const resolve.ItemKind) ?resolve.ItemId {
+fn findItem(ws: *const Workspace, res: *const resolve.ResolveResult, suffix: []const u8, name: []const u8, comptime kinds: []const resolve.ItemKind) ?resolve.ItemId {
+    const accepted = comptime std.EnumSet(resolve.ItemKind).initMany(kinds);
     const crate = findSysrootCrate(ws) orelse return null;
     const sym = ws.interner.lookup(name) orelse return null;
     for (res.items.items(.name), 0..) |candidate, i| {
-        if (candidate != sym or std.mem.indexOfScalar(resolve.ItemKind, kinds, res.items.items(.kind)[i]) == null) continue;
+        if (candidate != sym or !accepted.contains(res.items.items(.kind)[i])) continue;
         const file = res.items.items(.file_id)[i];
         if (file >= ws.files.len or ws.files.items(.crate_id)[file] != crate) continue;
         if (std.mem.endsWith(u8, ws.interner.get(ws.files.items(.path)[file]), suffix)) return @intCast(i);

@@ -1,7 +1,7 @@
 //! Scalar doubles live in GPRs between instructions. Both ABIs allow
 //! clobbering xmm0 and xmm1 without saving them.
 const enc = @import("enc.zig");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 
 const from_rax = "\x66\x48\x0f\x6e\xc0";
 const from_r10 = "\x66\x49\x0f\x6e\xca";

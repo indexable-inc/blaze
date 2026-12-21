@@ -55,6 +55,10 @@ fn formatFill(self: *FnLowerer, dest: Val, fill: []const u8, count: ValueId) !vo
     const literal = try self.literalBytes(fill, typeck.TY_SLICE_U8);
     const loop = try FormatLoop.begin(self, count);
     try self.extendVec(dest, literal);
+    const advance = try self.b.createBlock();
+    try self.b.branch(try writerError(self, dest), loop.done, advance);
+    self.b.switchToBlock(advance);
+    try self.b.sealBlock(advance);
     try loop.end(self);
 }
 
@@ -115,6 +119,39 @@ fn formatField(self: *FnLowerer, dest: Val, value: Val, ty: TypeId, spec: []cons
 }
 
 pub fn formatValue(self: *FnLowerer, dest: Val, arg: Val, spec: []const u8) anyerror!void {
+    return emitValue(self, dest, arg, spec, null);
+}
+
+const Failure = struct {
+    done: BlockId,
+    result: Val,
+
+    fn check(failure: Failure, self: *FnLowerer, tag: ValueId) !void {
+        const b = &self.b;
+        try b.store64(failure.result.val, tag, 0);
+        const next = try b.createBlock();
+        try b.branch(tag, failure.done, next);
+        b.switchToBlock(next);
+        try b.sealBlock(next);
+    }
+};
+
+fn writerError(self: *FnLowerer, dest: Val) !ValueId {
+    const b = &self.b;
+    const marker = @import("../../runtime_helpers/vector.zig").TextWriter.marker;
+    const stream = try b.cmp(.cmp_eq, try b.load64(dest.val, 16), try b.constU64(marker));
+    return b.select(.u64, stream, try b.load64(dest.val, 8), try b.constU64(0));
+}
+
+// The erased Formatter can be reached through several layers of &mut.
+pub fn writerResult(self: *FnLowerer, receiver: Val) anyerror!Val {
+    const dest = try self.loadThroughRefs(receiver);
+    const result = try self.formatOk();
+    try self.b.store64(result.val, try writerError(self, dest), 0);
+    return result;
+}
+
+fn emitValue(self: *FnLowerer, dest: Val, arg: Val, spec: []const u8, failure: ?Failure) anyerror!void {
     // Preserve Box<dyn Error>'s owned message when formatting a borrowed field.
     const value = try self.loadThroughRefs(arg);
     const debug = std.mem.eql(u8, spec, "?") or std.mem.eql(u8, spec, "#?");
@@ -236,12 +273,12 @@ pub fn formatValue(self: *FnLowerer, dest: Val, arg: Val, spec: []const u8) anye
         (self.tctx.types.items(.tag)[ty] == .cow_ty and self.tctx.types.items(.a)[ty] == typeck.TY_STR))
         return self.extendVec(dest, value);
     if (self.tctx.structNameSym(ty) != null)
-        return callFormatterWithFlags(self, dest, value, try self.formatMethod(ty, "Display"), std.mem.eql(u8, spec, "#"));
+        return callFormatterWithFlags(self, dest, value, try self.formatMethod(ty, "Display"), std.mem.eql(u8, spec, "#"), failure);
     return error.UnsupportedConstruct;
 }
 
 pub fn callFormatter(self: *FnLowerer, dest: Val, value: Val, id: FnId) anyerror!void {
-    return callFormatterWithFlags(self, dest, value, id, false);
+    return callFormatterWithFlags(self, dest, value, id, false, null);
 }
 
 // Formatter erases to &mut String. Place its 8-aligned descriptor at
@@ -249,7 +286,7 @@ pub fn callFormatter(self: *FnLowerer, dest: Val, value: Val, id: FnId) anyerror
 // alternate without changing the writer ABI or reading past a String.
 // A nested write! gets its own descriptor and copies back any growth.
 const alternate_bit = 8;
-fn callFormatterWithFlags(self: *FnLowerer, dest: Val, value: Val, id: FnId, alternate: bool) anyerror!void {
+fn callFormatterWithFlags(self: *FnLowerer, dest: Val, value: Val, id: FnId, alternate: bool, failure: ?Failure) anyerror!void {
     const string = try self.tctx.internString(self.gpa);
     const size = self.tctx.layoutOf(string).size;
     const formatter = try self.tctx.internRef(self.gpa, string, true);
@@ -261,8 +298,12 @@ fn callFormatterWithFlags(self: *FnLowerer, dest: Val, value: Val, id: FnId, alt
     try self.emitCopyBytes(slot, dest.val, size);
     const result = try self.emitPreEvaluatedCall(id, value, &.{.{ .kind = .scalar, .ty = formatter, .val = slot }});
     try self.emitCopyBytes(dest.val, slot, size);
-    if (self.tctx.types.items(.tag)[result.ty] == .result_ty)
-        try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, try self.b.load64(result.val, 0), try self.b.constU64(0)));
+    if (self.tctx.types.items(.tag)[result.ty] == .result_ty) {
+        const tag = try self.b.load64(result.val, 0);
+        if (failure) |exit| return exit.check(self, tag);
+        // format! promises an owned String and cannot return fmt::Error.
+        try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, tag, try self.b.constU64(0)));
+    }
 }
 
 pub fn formatterAlternate(self: *FnLowerer, receiver: Val) anyerror!Val {
@@ -285,8 +326,11 @@ pub fn lowerFormat(self: *FnLowerer, args: []const NodeIndex, mode: enum { forma
         .struct_ty, .enum_ty => v,
         else => try self.loadThroughRefs(v),
     } else null;
-    // Only String and Vec<u8> can be formatted into directly. An io::Write
-    // receiver owns its layout and must receive bytes through its methods.
+    const fmt = if (args.len > index) try decodeFormat(self, args[index]) else null;
+    defer if (fmt) |text| self.gpa.free(text);
+    // Preserve one write for literal-only writeln!, including its newline.
+    // A field may recurse arbitrarily deeply before producing its last byte.
+    const fields = if (fmt) |text| std.mem.indexOfScalar(u8, text, '{') != null else false;
     const direct: ?Val = if (writer) |w| switch (self.tctx.types.items(.tag)[w.ty]) {
         .string_ty => w,
         .vec_ty => switch (self.bufferElem(w.ty)) {
@@ -294,31 +338,48 @@ pub fn lowerFormat(self: *FnLowerer, args: []const NodeIndex, mode: enum { forma
             typeck.TY_ERROR => try self.inferVecReceiver(args[0], w, typeck.TY_U8),
             else => return error.UnsupportedConstruct,
         },
-        else => null,
+        else => if (fields) try @import("../stdlib/io.zig").textWriter(self, w) else null,
     } else null;
     const dest = direct orelse try self.newBuffer(try self.tctx.internString(self.gpa));
-    if (args.len > index) self.formatInto(dest, args[index..]) catch |err| switch (err) {
+    const failure: ?Failure = if (direct != null and fields) .{ .done = try self.b.createBlock(), .result = try self.formatOk() } else null;
+    if (fmt) |text| emitFormat(self, dest, text, args[index + 1 ..], failure) catch |err| switch (err) {
         error.PoisonedOperand => return self.poisonVal(),
         else => return err,
     };
     if (mode == .writeln) try self.formatLiteral(dest, "\n");
     const receiver = writer orelse return dest;
-    if (direct != null) return self.formatOk();
+    if (failure) |exit| {
+        try self.b.store64(exit.result.val, try writerError(self, dest), 0);
+        try self.b.jump(exit.done);
+        self.b.switchToBlock(exit.done);
+        try self.b.sealBlock(exit.done);
+        return exit.result;
+    }
+    if (direct != null) return writerResult(self, dest);
     const bytes = try self.coerceToByteSlice(dest);
     return self.emitWriterAll(receiver, bytes, .formatted);
 }
 
 pub fn formatInto(self: *FnLowerer, dest: Val, args: []const NodeIndex) anyerror!void {
-    const tok = self.ast().nodes.items(.main_tok)[args[0]];
+    if (args.len == 0) return error.UnsupportedConstruct;
+    const fmt = try decodeFormat(self, args[0]);
+    defer self.gpa.free(fmt);
+    return emitFormat(self, dest, fmt, args[1..], null);
+}
+
+fn decodeFormat(self: *FnLowerer, node: NodeIndex) ![]u8 {
+    const tok = self.ast().nodes.items(.main_tok)[node];
     const tag = self.lexed().tokens.items(.tag)[tok];
     if (tag != .str_lit and tag != .raw_str_lit) return error.UnsupportedConstruct;
-    const fmt = try lexer.unescapeStringLit(self.gpa, self.tokSlice(tok), tag);
-    defer self.gpa.free(fmt);
+    return lexer.unescapeStringLit(self.gpa, self.tokSlice(tok), tag);
+}
+
+fn emitFormat(self: *FnLowerer, dest: Val, fmt: []const u8, args: []const NodeIndex, failure: ?Failure) anyerror!void {
     // Named arguments are bindings, not assignments. Evaluate each expression
     // once in source order even when a field is repeated or reordered.
-    const values = try self.gpa.alloc(struct { name: SymId, value: Val }, args.len - 1);
+    const values = try self.gpa.alloc(struct { name: SymId, value: Val }, args.len);
     defer self.gpa.free(values);
-    for (args[1..], values) |node, *entry| {
+    for (args, values) |node, *entry| {
         const nodes = self.ast().nodes;
         if (nodes.items(.tag)[node] == .expr_assign) {
             if (self.lexed().tokens.items(.tag)[nodes.items(.main_tok)[node]] != .eq) return error.UnsupportedConstruct;
@@ -358,7 +419,9 @@ pub fn formatInto(self: *FnLowerer, dest: Val, args: []const NodeIndex) anyerror
         };
         // Implicit captures can refer to a failed initializer in an earlier statement.
         if (self.recovering and arg.ty == typeck.TY_ERROR) return error.PoisonedOperand;
-        try self.formatValue(dest, arg, if (split < field.len) field[split + 1 ..] else "");
+        if (failure) |exit| try exit.check(self, try writerError(self, dest));
+        try emitValue(self, dest, arg, if (split < field.len) field[split + 1 ..] else "", failure);
+        if (failure) |exit| try exit.check(self, try writerError(self, dest));
         start = close + 1;
     }
     try self.formatLiteral(dest, fmt[start..]);

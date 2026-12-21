@@ -8,7 +8,7 @@ const arm = @import("../codegen/aarch64.zig").enc;
 const types = @import("../codegen/aarch64/types.zig");
 const lower = @import("../sema/lower.zig");
 const jit = @import("../codegen/jit.zig");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const slots = @import("slot_table.zig");
 const enc = @import("tier0_aarch64.zig").enc;
 const Allocator = std.mem.Allocator;
@@ -74,7 +74,7 @@ pub const Demand = struct {
 
     fn body(self: *Demand, a: Allocator, out: *lower.LoweredModule, id: lower.FnId) !void {
         if (out.module.functions.items[id].blocks.items.len != 0) return;
-        try @import("../sema/lower/core/driver.zig").lowerSingleFunction(a, self.ws, &self.res, self.tc, out, self.opts, id);
+        try @import("../sema/lower/core/driver/mod.zig").lowerSingleFunction(a, self.ws, &self.res, self.tc, out, self.opts, id);
         if (out.module.functions.items[id].blocks.items.len == 0) return error.MissingBody;
         self.lowered_fn_count += 1;
     }
@@ -160,7 +160,7 @@ pub const LazyJitEngine = struct {
     data_start: usize = 0,
     speculative: @import("speculative_jit.zig").SpeculativeJit = .{},
     active_calls: usize = 0,
-    lock: std.atomic.Mutex = .unlocked,
+    lock: @import("../fast/sync.zig").Lock = .{},
 
     /// On success takes ownership of module (allocated with a). Do not move
     /// the engine after init or destroy it while guest calls are in flight.
@@ -227,6 +227,7 @@ pub const LazyJitEngine = struct {
     }
 
     pub fn deinit(self: *LazyJitEngine) void {
+        // Join outside the engine lock so a parked worker can observe stop.
         self.speculative.deinit();
         const a = self.table.allocator;
         self.records.deinit(a);
@@ -278,7 +279,7 @@ pub const LazyJitEngine = struct {
     }
 
     pub fn promote(self: *LazyJitEngine, id: ssa.FnId) !usize {
-        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        self.lock.lock();
         defer self.lock.unlock();
         const version = self.table.spans[id].version;
         if (version == 3 or (version == 2 and self.cache == null)) return @atomicLoad(usize, &self.table.slots[id], .acquire);
@@ -301,7 +302,7 @@ pub const LazyJitEngine = struct {
 
     pub fn promoteTier1(self: *LazyJitEngine, id: ssa.FnId) !void {
         if (id >= self.table.slots.len) return error.InvalidSlot;
-        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        self.lock.lock();
         defer self.lock.unlock();
         if (self.table.spans[id].version != 3) _ = try self.compile(id, true);
     }
@@ -368,13 +369,10 @@ pub const LazyJitEngine = struct {
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
         const a = scratch.allocator();
-        while (!self.lock.tryLock()) {
-            if (self.speculative.stop.load(.acquire)) return;
-            std.atomic.spinLoopHint();
-        }
+        self.lock.lock();
         const snapshot = blk: {
             defer self.lock.unlock();
-            if (self.active_calls == 0 or id >= self.table.slots.len or self.table.spans[id].version != 1) return;
+            if (self.speculative.stop.load(.acquire) or self.active_calls == 0 or id >= self.table.slots.len or self.table.spans[id].version != 1) return;
             const key = try self.compiledKey(a, id);
             break :blk .{ .key = key, .summary = (try self.record(id)).summary };
         };
@@ -386,10 +384,7 @@ pub const LazyJitEngine = struct {
             if (self.cache) |store| try store.saveFn(a, result);
             break :blk result;
         };
-        while (!self.lock.tryLock()) {
-            if (self.speculative.stop.load(.acquire)) return;
-            std.atomic.spinLoopHint();
-        }
+        self.lock.lock();
         defer self.lock.unlock();
         if (self.active_calls == 0 or self.speculative.stop.load(.acquire) or self.table.spans[id].version != 1) return;
         _ = try self.publish(a, id, entry, true);
@@ -501,7 +496,7 @@ pub const LazyJitEngine = struct {
     }
 
     pub fn beginCall(self: *LazyJitEngine) void {
-        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        self.lock.lock();
         defer self.lock.unlock();
         self.active_calls += 1;
         // Uncached engines compile the entry eagerly during init.
@@ -509,7 +504,7 @@ pub const LazyJitEngine = struct {
     }
 
     pub fn endCall(self: *LazyJitEngine) void {
-        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        self.lock.lock();
         defer self.lock.unlock();
         // Close publication before run_cmd snapshots spans and the lazy
         // index. Private emission may finish without delaying this return.

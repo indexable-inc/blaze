@@ -75,8 +75,8 @@ fn sliceEndpoint(self: *FnLowerer, pair: Val, field: typeck.FieldLoc, len: Value
 }
 
 /// Indexing and get share element strides and bounds. Only indexing traps.
-pub fn sliceAccess(self: *FnLowerer, base: Val, index: NodeIndex, bounds: ?union(enum) { pair: [2]ValueId, range: Val }, mode: enum { checked, optional, optional_mut, unchecked, unchecked_mut }) anyerror!Val {
-    const mutable = mode == .optional_mut or mode == .unchecked_mut;
+pub fn sliceAccess(self: *FnLowerer, base: Val, index: NodeIndex, bounds: ?union(enum) { pair: [2]ValueId, range: Val }, mode: AccessMode) anyerror!Val {
+    const mutable = mode.isMutable();
     const ty = self.tctx.derefAll(base.ty);
     const is_string = ty == typeck.TY_STR or (ty < self.tctx.types.len and
         (self.tctx.types.items(.tag)[ty] == .string_ty or
@@ -107,7 +107,7 @@ pub fn sliceAccess(self: *FnLowerer, base: Val, index: NodeIndex, bounds: ?union
     }
     const nodes = self.ast().nodes;
     var start: ValueId = undefined;
-    var end: ?ValueId = null;
+    var end: ValueId = undefined;
     var inclusive = false;
     if (bounds != null and bounds.? == .pair) {
         start = bounds.?.pair[0];
@@ -133,34 +133,28 @@ pub fn sliceAccess(self: *FnLowerer, base: Val, index: NodeIndex, bounds: ?union
             end = try sliceEndpoint(self, idx, self.tupleField(idx.ty, 1) orelse return error.UnsupportedConstruct, len, false);
         } else {
             if (is_string) return error.UnsupportedConstruct;
-            start = try self.toScalar(idx);
+            return elementAccess(self, .{ .slice = .{ .ptr = ptr, .len = len, .elem = elem } }, try self.toScalar(idx), mode);
         }
     }
 
     const address = try self.b.gep(ptr, start, @max(self.tctx.layoutOf(elem).size, 1));
-    var ok: ValueId = undefined;
-    var result: Val = undefined;
-    if (end) |last| {
-        const within = try self.b.cmp(if (inclusive) .cmp_ult else .cmp_ule, last, len);
-        // Advance only an in-bounds inclusive endpoint. In particular, get(..=usize::MAX)
-        // must reject the range without wrapping its end to the first byte.
-        const stop = if (inclusive) try self.b.add(last, try self.b.select(.u64, within, try self.b.constU64(1), try self.b.constU64(0))) else last;
-        ok = try self.b.bitAnd(within, try self.b.cmp(.cmp_ule, start, stop));
-        if (is_string) {
-            const begin_ok = try self.stringBoundary(ptr, len, start);
-            const end_ok = try self.stringBoundary(ptr, len, stop);
-            ok = try self.b.bitAnd(ok, try self.b.bitAnd(begin_ok, end_ok));
-        }
-        const inner = if (is_string) typeck.TY_STR else try self.tctx.internSlice(self.gpa, elem);
-        result = .{ .kind = .slice, .ty = try self.tctx.internRef(self.gpa, inner, mutable), .val = address, .len = try self.b.sub(stop, start) };
-    } else {
-        ok = try self.b.cmp(.cmp_ult, start, len);
-        result = .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, elem, mutable), .val = address };
+    const within = try self.b.cmp(if (inclusive) .cmp_ult else .cmp_ule, end, len);
+    // Advance only an in-bounds inclusive endpoint. In particular, get(..=usize::MAX)
+    // must reject the range without wrapping its end to the first byte.
+    const stop = if (inclusive) try self.b.add(end, try self.b.select(.u64, within, try self.b.constU64(1), try self.b.constU64(0))) else end;
+    var ok = try self.b.bitAnd(within, try self.b.cmp(.cmp_ule, start, stop));
+    if (is_string) {
+        const begin_ok = try self.stringBoundary(ptr, len, start);
+        const end_ok = try self.stringBoundary(ptr, len, stop);
+        ok = try self.b.bitAnd(ok, try self.b.bitAnd(begin_ok, end_ok));
     }
-    if (mode != .optional and mode != .optional_mut) {
-        if (mode == .checked) try self.emitBoundsCheck(ok);
-        return result;
-    }
+    const inner = if (is_string) typeck.TY_STR else try self.tctx.internSlice(self.gpa, elem);
+    const result: Val = .{ .kind = .slice, .ty = try self.tctx.internRef(self.gpa, inner, mutable), .val = address, .len = try self.b.sub(stop, start) };
+    if (try mode.check(self, ok)) |valid| return optionalRef(self, result, valid);
+    return result;
+}
+
+fn optionalRef(self: *FnLowerer, result: Val, ok: ValueId) !Val {
     const opt = try self.tctx.internOption(self.gpa, result.ty);
     const slot = try self.emitEntryAlloca(self.tctx.layoutOf(opt).size, 8);
     try self.b.store64(slot, ok, 0);
@@ -205,4 +199,55 @@ pub fn lowerSliceConversion(self: *FnLowerer, recv: NodeIndex, name: []const u8,
         return try self.coerceToByteSlice(spec.source);
     }
     return null;
+}
+
+pub const AccessMode = enum {
+    checked,
+    checked_mut,
+    optional,
+    optional_mut,
+    unchecked,
+    unchecked_mut,
+
+    fn isMutable(mode: AccessMode) bool {
+        return switch (mode) {
+            .checked, .optional, .unchecked => false,
+            .checked_mut, .optional_mut, .unchecked_mut => true,
+        };
+    }
+
+    // A predicate survives only when it becomes the Option discriminant.
+    fn check(mode: AccessMode, self: *FnLowerer, valid: ValueId) !?ValueId {
+        switch (mode) {
+            .checked, .checked_mut => try self.emitBoundsCheck(valid),
+            .optional, .optional_mut => return valid,
+            .unchecked, .unchecked_mut => {},
+        }
+        return null;
+    }
+};
+
+const Elements = union(enum) {
+    slice: struct { ptr: ValueId, len: ValueId, elem: TypeId },
+    deque: Val,
+};
+
+/// Test the logical index before translating it to a physical deque slot.
+pub fn elementAccess(self: *FnLowerer, elements: Elements, index: ValueId, mode: AccessMode) anyerror!Val {
+    const len = switch (elements) {
+        .slice => |view| view.len,
+        .deque => |deque| try self.b.load64(deque.val, 8),
+    };
+    const predicate = try mode.check(self, try self.b.cmp(.cmp_ult, index, len));
+    const elem = switch (elements) {
+        .slice => |view| view.elem,
+        .deque => |deque| self.bufferElem(deque.ty),
+    };
+    const address = switch (elements) {
+        .slice => |view| try self.b.gep(view.ptr, index, @max(self.tctx.layoutOf(elem).size, 1)),
+        .deque => |deque| try self.dequePtr(deque, index),
+    };
+    const result: Val = .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, elem, mode.isMutable()), .val = address };
+    if (predicate) |valid| return optionalRef(self, result, valid);
+    return result;
 }

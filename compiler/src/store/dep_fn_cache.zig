@@ -217,7 +217,7 @@ pub const Pack = struct {
     }
 };
 
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 
 /// A build borrows mapped code through the final merge. All metadata lives
 /// in the build arena. A shard is shared by every instance of one dependency.

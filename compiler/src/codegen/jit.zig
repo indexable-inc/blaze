@@ -9,7 +9,7 @@ const darwin_jit = arm_host and builtin.os.tag.isDarwin();
 const X86Module = @import("x86_64.zig").CompiledModule;
 const Allocator = std.mem.Allocator;
 const aarch64 = @import("aarch64.zig");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 
 const FnId = ssa.FnId;
 const CompiledModule = aarch64.CompiledModule;
@@ -531,7 +531,7 @@ pub const Lazy = struct {
     externs: []usize = &.{},
     cursor: usize,
     count: usize = 0,
-    lock: std.atomic.Mutex = .unlocked,
+    lock: @import("../fast/sync.zig").Lock = .{},
 
     pub fn deinit(self: *Lazy) void {
         for (self.slots.items) |slot| {
@@ -630,7 +630,7 @@ pub const Lazy = struct {
 
     pub fn promote(self: *Lazy, id: FnId) !void {
         if (!supported_host) return error.UnsupportedPlatform;
-        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        self.lock.lock();
         defer self.lock.unlock();
         const slot = self.slots.items[id];
         if (@atomicLoad(usize, &slot.target, .acquire) != @intFromPtr(&blaze_lazy_enter)) return;

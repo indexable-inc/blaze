@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const Module = ssa.Module;
 const types = @import("types.zig");

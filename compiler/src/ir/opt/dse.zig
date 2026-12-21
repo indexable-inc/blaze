@@ -2,7 +2,7 @@
 //! with no intervening potential observer or overlapping write. Eviction
 //! forgets an opportunity, never evidence of an alias.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const Bits = @import("../../l1_frontier.zig").DenseBitset;
 const Id = ssa.ValueId;
 const Function = ssa.Function;

@@ -16,8 +16,8 @@ const std = @import("std");
 const testing = std.testing;
 const Io = std.Io;
 
-const workspace = @import("sema/workspace.zig");
-const resolve = @import("sema/resolve.zig");
+const workspace = @import("sema/workspace/mod.zig");
+const resolve = @import("sema/resolve/mod.zig");
 const typeck = @import("sema/typeck.zig");
 const lower = @import("sema/lower.zig");
 const opt = @import("ir/opt.zig");
@@ -3518,7 +3518,6 @@ test "e2e 16: build accepts GNU target triples and emits ELF and PE" {
 }
 
 test "reachable test lowering across files preserves filtered roots and panic metadata" {
-    @import("cli/common.zig").cli_io = testing.io;
     if (@import("builtin").cpu.arch != .aarch64 or @import("builtin").os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const a = testing.allocator;
@@ -3558,7 +3557,6 @@ test "reachable test lowering across files preserves filtered roots and panic me
 test "test watchdog reports timeout even for should_panic and continues" {
     if (@import("builtin").cpu.arch != .aarch64 or @import("builtin").os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
-    @import("cli/common.zig").cli_io = io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
@@ -3657,7 +3655,7 @@ test "demand lowering skips dead dependencies and retains indirect and dyn targe
     try testing.expect(ws.interner.lookup("dead_root") != null);
     var tc = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tc.deinit(gpa);
-    const driver = @import("sema/lower/core/driver.zig");
+    const driver = @import("sema/lower/core/driver/mod.zig");
     var profile = driver.Profile{ .io = io };
     var roots: std.ArrayList(lower.FnId) = .empty;
     defer roots.deinit(gpa);

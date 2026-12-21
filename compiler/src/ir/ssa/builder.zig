@@ -1,0 +1,658 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const graph = @import("graph.zig");
+const ssa = @import("mod.zig");
+const ValueId = ssa.ValueId;
+const VarId = ssa.VarId;
+const BlockId = ssa.BlockId;
+const FnId = ssa.FnId;
+const IrType = ssa.IrType;
+const Op = ssa.Op;
+const Neon = ssa.Neon;
+const VectorOp = ssa.VectorOp;
+const SMULH = ssa.SMULH;
+const Inst = ssa.Inst;
+const Function = ssa.Function;
+const MAX_PARAMS = ssa.MAX_PARAMS;
+const NONE = ssa.NONE;
+
+/// Single-pass Braun et al. (2013) SSA builder backed by flat `MultiArrayList(Inst)`.
+///
+/// Supports arbitrary forward/backward control flow, unsealed loop headers, automatic
+/// minimal phi insertion, and recursive trivial-phi elimination. Calling `finish()`
+/// linearizes blocks into a dense, contiguous, block-ordered `Function`.
+pub const SsaBuilder = struct {
+    pub const VarKey = struct {
+        block: BlockId,
+        var_id: VarId,
+    };
+
+    const DefContext = struct {
+        pub fn hash(_: DefContext, k: VarKey) u64 {
+            return (@as(u64, k.block) *% 0x9e3779b97f4a7c15) ^ (@as(u64, k.var_id) *% 0xd6e8feb86659fd93);
+        }
+        pub fn eql(_: DefContext, a: VarKey, b: VarKey) bool {
+            return a.block == b.block and a.var_id == b.var_id;
+        }
+    };
+
+    const IncompletePhi = struct {
+        var_id: VarId,
+        phi: ValueId,
+    };
+
+    const BuilderBlock = struct {
+        preds: std.ArrayListUnmanaged(BlockId) = .empty,
+        phis: std.ArrayListUnmanaged(ValueId) = .empty,
+        body: std.ArrayListUnmanaged(ValueId) = .empty,
+        incomplete_phis: std.ArrayListUnmanaged(IncompletePhi) = .empty,
+        sealed: bool = false,
+        terminated: bool = false,
+
+        fn deinit(self: *BuilderBlock, allocator: Allocator) void {
+            self.preds.deinit(allocator);
+            self.phis.deinit(allocator);
+            self.body.deinit(allocator);
+            self.incomplete_phis.deinit(allocator);
+        }
+    };
+
+    const PendingStore8 = struct { ptr: ValueId = NONE, base_off: u32 = 0, len: u8 = 0, bytes: [8]u8 = undefined };
+    allocator: Allocator,
+    name: []const u8,
+    param_types: [MAX_PARAMS]IrType = @splat(.void),
+    param_count: u8 = 0,
+    ret_type: IrType = .u64,
+
+    insts: std.MultiArrayList(Inst) = .{},
+    call_args: std.ArrayListUnmanaged(ValueId) = .empty,
+    blocks: std.ArrayListUnmanaged(BuilderBlock) = .empty,
+    current_block: BlockId = 0,
+
+    pending_store: PendingStore8 = .{},
+
+    // Braun SSA state
+    current_def: std.HashMapUnmanaged(VarKey, ValueId, DefContext, 80) = .empty,
+    var_types: std.AutoHashMapUnmanaged(VarId, IrType) = .empty,
+    phi_nodes: std.ArrayListUnmanaged(graph.PhiNode) = .empty,
+    inputs: std.ArrayListUnmanaged(ssa.PhiIncoming) = .empty,
+    uses: std.ArrayListUnmanaged(graph.PhiUse) = .empty,
+    redirect: std.ArrayListUnmanaged(ValueId) = .empty,
+
+    pub fn init(allocator: Allocator, name: []const u8, params: []const IrType, ret_type: IrType) !SsaBuilder {
+        std.debug.assert(params.len <= MAX_PARAMS);
+        var b: SsaBuilder = .{
+            .allocator = allocator,
+            .name = name,
+            .ret_type = ret_type,
+            .param_count = @intCast(params.len),
+        };
+        for (params, 0..) |pt, i| {
+            b.param_types[i] = pt;
+        }
+        return b;
+    }
+
+    pub fn deinit(self: *SsaBuilder) void {
+        self.insts.deinit(self.allocator);
+        self.call_args.deinit(self.allocator);
+        for (self.blocks.items) |*blk| blk.deinit(self.allocator);
+        self.blocks.deinit(self.allocator);
+        self.current_def.deinit(self.allocator);
+        self.var_types.deinit(self.allocator);
+        self.inputs.deinit(self.allocator);
+        self.uses.deinit(self.allocator);
+        self.phi_nodes.deinit(self.allocator);
+        self.redirect.deinit(self.allocator);
+    }
+
+    pub fn createBlock(self: *SsaBuilder) !BlockId {
+        const id: BlockId = @intCast(self.blocks.items.len);
+        try self.blocks.append(self.allocator, .{});
+        return id;
+    }
+
+    pub fn switchToBlock(self: *SsaBuilder, blk: BlockId) void {
+        self.flushPendingStores();
+        self.current_block = blk;
+    }
+
+    pub fn sealBlock(self: *SsaBuilder, blk: BlockId) !void {
+        if (self.blocks.items[blk].sealed) return;
+        // Take ownership of incomplete_phis to allow recursive mutations safely.
+        var pending = self.blocks.items[blk].incomplete_phis;
+        self.blocks.items[blk].incomplete_phis = .empty;
+        defer pending.deinit(self.allocator);
+
+        self.blocks.items[blk].sealed = true;
+        for (pending.items) |item| {
+            _ = try graph.addPhiOperands(self, item.var_id, item.phi);
+        }
+    }
+
+    pub fn resolve(self: *const SsaBuilder, val: ValueId) ValueId {
+        var cur = val;
+        while (cur < self.redirect.items.len and self.redirect.items[cur] != NONE) {
+            cur = self.redirect.items[cur];
+        }
+        return cur;
+    }
+
+    fn appendRawInst(self: *SsaBuilder, inst: Inst) !ValueId {
+        const id: ValueId = @intCast(self.insts.len);
+        if (self.pending_store.len != 0) try self.insts.ensureUnusedCapacity(self.allocator, 9);
+        try self.insts.append(self.allocator, inst);
+        return id;
+    }
+
+    fn emitBody(self: *SsaBuilder, inst: Inst) !ValueId {
+        if (self.pending_store.len != 0) try self.blocks.items[self.current_block].body.ensureUnusedCapacity(self.allocator, 9);
+        const id = try self.appendRawInst(inst);
+        try self.blocks.items[self.current_block].body.append(self.allocator, id);
+        return id;
+    }
+
+    fn addPred(self: *SsaBuilder, target: BlockId, pred: BlockId) !void {
+        const preds = &self.blocks.items[target].preds;
+        for (preds.items) |p| {
+            if (p == pred) return;
+        }
+        try preds.append(self.allocator, pred);
+    }
+
+    // --- Braun SSA variable interface ---
+
+    pub fn writeVar(self: *SsaBuilder, var_id: VarId, blk: BlockId, val: ValueId) !void {
+        const resolved = self.resolve(val);
+        try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, resolved);
+        const ty = self.insts.items(.ty)[resolved];
+        try self.var_types.put(self.allocator, var_id, ty);
+    }
+
+    pub fn readVar(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {
+        if (self.current_def.getPtr(.{ .block = blk, .var_id = var_id })) |v| {
+            if (self.redirect.items.len != 0) v.* = self.resolve(v.*);
+            return v.*;
+        }
+        return graph.readVarRecursive(self, var_id, blk);
+    }
+
+    pub fn createPhiNode(self: *SsaBuilder, blk: BlockId, ty: IrType) !ValueId {
+        const id = try self.appendRawInst(.{
+            .op = .phi,
+            .ty = ty,
+            .lhs = 0,
+            .rhs = @intCast(self.phi_nodes.items.len),
+            .aux = blk,
+        });
+        try self.blocks.items[blk].phis.append(self.allocator, id);
+        try self.phi_nodes.append(self.allocator, .{});
+        return id;
+    }
+
+    // --- Instruction builders ---
+
+    pub fn constU64(self: *SsaBuilder, val: u64) !ValueId {
+        return self.constTyped(.u64, val);
+    }
+
+    pub fn constTyped(self: *SsaBuilder, ty: IrType, val: u64) !ValueId {
+        return self.constant(ty, val, false);
+    }
+    fn constant(self: *SsaBuilder, ty: IrType, val: u64, comptime reserved: bool) (if (reserved) ValueId else Allocator.Error!ValueId) {
+        // Emit a fresh instruction slot: lowering fixups (e.g. Vec element stride patches)
+        // mutate placeholder const_u64 instructions in place before finish().
+        const inst = Inst.makeConst(ty, val);
+        return if (reserved) self.emitReserved(inst) else try self.emitBody(inst);
+    }
+    fn emitReserved(self: *SsaBuilder, inst: Inst) ValueId {
+        const id: ValueId = @intCast(self.insts.len);
+        self.insts.appendAssumeCapacity(inst);
+        self.blocks.items[self.current_block].body.appendAssumeCapacity(id);
+        return id;
+    }
+
+    pub fn param(self: *SsaBuilder, idx: u8) !ValueId {
+        std.debug.assert(idx < self.param_count);
+        return self.emitBody(.{
+            .op = .param,
+            .ty = self.param_types[idx],
+            .aux = idx,
+        });
+    }
+
+    pub fn strPtr(self: *SsaBuilder, rodata_offset: u32, len: u32) !ValueId {
+        return self.emitBody(.{
+            .op = .str_ptr,
+            .ty = .ptr,
+            .lhs = rodata_offset,
+            .rhs = len,
+        });
+    }
+
+    pub fn binop(self: *SsaBuilder, op: Op, ty: IrType, lhs: ValueId, rhs: ValueId) !ValueId {
+        if (op == .udiv or op == .sdiv or op == .urem) self.flushPendingStores();
+        return self.emitBody(.{
+            .op = op,
+            .ty = ty,
+            .lhs = self.resolve(lhs),
+            .rhs = self.resolve(rhs),
+        });
+    }
+
+    pub fn add(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.add, .u64, lhs, rhs);
+    }
+
+    pub fn sub(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.sub, .u64, lhs, rhs);
+    }
+
+    pub fn mul(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.mul, .u64, lhs, rhs);
+    }
+
+    pub fn umulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.umulh, .u64, lhs, rhs);
+    }
+
+    pub fn addsC(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.adds_c, .u64, lhs, rhs);
+    }
+
+    pub fn subsB(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.subs_b, .u64, lhs, rhs);
+    }
+
+    pub fn udiv(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.udiv, .u64, lhs, rhs);
+    }
+
+    pub fn sdiv(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.sdiv, .u64, lhs, rhs);
+    }
+
+    pub fn urem(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.urem, .u64, lhs, rhs);
+    }
+
+    pub fn bitAnd(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.bit_and, .u64, lhs, rhs);
+    }
+
+    pub fn bitOr(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.bit_or, .u64, lhs, rhs);
+    }
+
+    pub fn bitXor(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.bit_xor, .u64, lhs, rhs);
+    }
+
+    pub fn shl(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.shl, .u64, lhs, rhs);
+    }
+
+    pub fn lsr(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        const a = self.resolve(lhs);
+        const b = self.resolve(rhs);
+        const ops = self.insts.items(.op);
+        if (a < ops.len and b < ops.len and ops[a] == .const_u64 and ops[b] == .const_u64) {
+            const va = self.insts.get(a).constVal();
+            const vb = self.insts.get(b).constVal();
+            return self.constTyped(.u64, va >> @truncate(vb));
+        }
+        return self.binop(.lsr, .u64, lhs, rhs);
+    }
+
+    pub fn asr(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.asr, .u64, lhs, rhs);
+    }
+
+    pub fn cmp(self: *SsaBuilder, op: Op, lhs: ValueId, rhs: ValueId) !ValueId {
+        std.debug.assert(op.isCompare());
+        return self.binop(op, .i1, lhs, rhs);
+    }
+
+    pub fn fadd(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fadd, .u64, lhs, rhs);
+    }
+
+    pub fn fsub(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fsub, .u64, lhs, rhs);
+    }
+
+    pub fn fmul(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fmul, .u64, lhs, rhs);
+    }
+
+    pub fn fdiv(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.binop(.fdiv, .u64, lhs, rhs);
+    }
+
+    pub fn fneg(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .fneg, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn fsqrt(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .fsqrt, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn u64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .u64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn i64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .i64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn f64ToU64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .f64_to_u64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn f64ToI64(self: *SsaBuilder, lhs: ValueId) !ValueId {
+        return self.emitBody(.{ .op = .f64_to_i64, .ty = .u64, .lhs = self.resolve(lhs) });
+    }
+
+    pub fn select(self: *SsaBuilder, ty: IrType, cond: ValueId, true_val: ValueId, false_val: ValueId) !ValueId {
+        return self.emitBody(.{
+            .op = .select,
+            .ty = ty,
+            .lhs = self.resolve(cond),
+            .rhs = self.resolve(true_val),
+            .aux = self.resolve(false_val),
+        });
+    }
+
+    pub fn stackAlloc(self: *SsaBuilder, size_bytes: u32, alignment: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{
+            .op = .stack_alloc,
+            .ty = .ptr,
+            .lhs = size_bytes,
+            .rhs = if (alignment == 0) 8 else alignment,
+        });
+    }
+
+    pub fn atomicLoad(self: *SsaBuilder, ty: IrType, ptr: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{
+            .op = .atomic_load,
+            .ty = ty,
+            .lhs = self.resolve(ptr),
+        });
+    }
+
+    pub fn atomicStore(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{
+            .op = .atomic_store,
+            .ty = ty,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(val),
+        });
+    }
+
+    fn atomicRmw(self: *SsaBuilder, comptime op: Op, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.binop(op, ty, ptr, val);
+    }
+
+    pub fn atomicRmwAdd(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_add, ty, ptr, val);
+    }
+
+    pub fn atomicRmwSub(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_sub, ty, ptr, val);
+    }
+
+    pub fn atomicRmwXchg(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_xchg, ty, ptr, val);
+    }
+
+    pub fn atomicRmwAnd(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_and, ty, ptr, val);
+    }
+
+    pub fn atomicRmwOr(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_or, ty, ptr, val);
+    }
+
+    pub fn atomicRmwXor(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_xor, ty, ptr, val);
+    }
+
+    pub fn atomicCas(self: *SsaBuilder, ty: IrType, ptr: ValueId, expected: ValueId, desired: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{
+            .op = .atomic_cas,
+            .ty = ty,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(expected),
+            .aux = self.resolve(desired),
+        });
+    }
+
+    pub fn atomicFence(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{
+            .op = .atomic_fence,
+            .ty = .void,
+        });
+    }
+
+    pub fn load8(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .load8, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
+    }
+
+    pub fn load32(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .load32, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
+    }
+
+    pub fn load64(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .load64, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
+    }
+
+    fn emitPackedStore(self: *SsaBuilder, op: Op, ptr: ValueId, val: u64, offset: u32) void {
+        const id = self.constant(.u64, val, true);
+        _ = self.emitReserved(.{ .op = op, .ty = .void, .lhs = ptr, .rhs = id, .aux = offset });
+    }
+
+    fn flushPendingStores(self: *SsaBuilder) void {
+        if (self.pending_store.len == 0) return;
+        const p = self.pending_store;
+        self.pending_store.len = 0;
+        if (p.len == 8) {
+            self.emitPackedStore(.store64, p.ptr, std.mem.readInt(u64, &p.bytes, .little), p.base_off);
+            return;
+        }
+        var off: u32 = 0;
+        if (p.len >= 4) {
+            self.emitPackedStore(.store32, p.ptr, std.mem.readInt(u32, p.bytes[0..4], .little), p.base_off);
+            off = 4;
+        }
+        while (off < p.len) : (off += 1) {
+            self.emitPackedStore(.store8, p.ptr, p.bytes[off], p.base_off + off);
+        }
+    }
+
+    pub fn store8(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        const p = self.resolve(ptr);
+        const v = self.resolve(val);
+        if (v >= self.insts.len or self.insts.items(.op)[v] != .const_u64) {
+            self.flushPendingStores();
+            _ = try self.emitBody(.{ .op = .store8, .ty = .void, .lhs = p, .rhs = v, .aux = offset });
+            return;
+        }
+        const byte: u8 = @truncate(self.insts.items(.lhs)[v]);
+        const pending = &self.pending_store;
+        if (pending.len != 0 and (pending.ptr != p or offset != @as(u64, pending.base_off) + pending.len)) self.flushPendingStores();
+        if (pending.len == 0) {
+            // Seven bytes need at most four constant/store pairs. Raw phi
+            // and body appends preserve this space until the run is flushed.
+            try self.insts.ensureUnusedCapacity(self.allocator, 8);
+            try self.blocks.items[self.current_block].body.ensureUnusedCapacity(self.allocator, 8);
+            pending.ptr = p;
+            pending.base_off = offset;
+        }
+        pending.bytes[pending.len] = byte;
+        pending.len += 1;
+        if (pending.len == 8) self.flushPendingStores();
+    }
+
+    pub fn store32(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .store32, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
+    }
+
+    pub fn store64(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .store64, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
+    }
+
+    pub fn gep(self: *SsaBuilder, base: ValueId, idx: ValueId, scale: u32) !ValueId {
+        const b = self.resolve(base);
+        const i = self.resolve(idx);
+        if (self.insts.items(.op)[i] == .const_u64 and self.insts.items(.lhs)[i] == 0 and self.insts.items(.rhs)[i] == 0) {
+            return b;
+        }
+        return self.emitBody(.{
+            .op = .gep,
+            .ty = .ptr,
+            .lhs = b,
+            .rhs = i,
+            .aux = scale,
+        });
+    }
+
+    pub fn fnPtr(self: *SsaBuilder, callee_fn_id: FnId) !ValueId {
+        return self.emitBody(.{ .op = .fn_ptr, .ty = .ptr, .aux = callee_fn_id });
+    }
+
+    pub fn globalAddr(self: *SsaBuilder, byte_offset: u32) !ValueId {
+        return self.emitBody(.{ .op = .global_addr, .ty = .ptr, .lhs = byte_offset });
+    }
+
+    pub fn externAddr(self: *SsaBuilder, sym_id: u32) !ValueId {
+        return self.emitBody(.{ .op = .extern_addr, .ty = .ptr, .lhs = sym_id });
+    }
+
+    pub fn callIndirect(self: *SsaBuilder, callee_ptr: ValueId, ret_type: IrType, args: []const ValueId) !ValueId {
+        return self.emitCall(.call_indirect, self.resolve(callee_ptr), ret_type, args);
+    }
+
+    pub fn call(self: *SsaBuilder, callee: FnId, ret_type: IrType, args: []const ValueId) !ValueId {
+        return self.emitCall(.call, callee, ret_type, args);
+    }
+
+    fn emitCall(self: *SsaBuilder, comptime op: Op, callee: u32, ret_type: IrType, args: []const ValueId) !ValueId {
+        self.flushPendingStores();
+        std.debug.assert(args.len <= (if (op == .syscall) 6 else MAX_PARAMS));
+        const start: u32 = @intCast(self.call_args.items.len);
+        try self.call_args.ensureUnusedCapacity(self.allocator, args.len);
+        for (args) |a| self.call_args.appendAssumeCapacity(self.resolve(a));
+        return self.emitBody(.{
+            .op = op,
+            .ty = ret_type,
+            .lhs = start,
+            .rhs = @intCast(args.len),
+            .aux = callee,
+        });
+    }
+
+    pub fn smulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.emitCall(.syscall, SMULH, .u64, &.{ lhs, rhs });
+    }
+    pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
+        return self.vector(op.vectorOp(), a, b, dest);
+    }
+    pub fn vector(self: *SsaBuilder, op: VectorOp, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
+        if (a == NONE or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
+        var args = [3]ValueId{ a, b, dest };
+        if (b == NONE) args[1] = dest;
+        const count = op.arity();
+        const result = try self.emitCall(.syscall, op.encode(), op.resultType(), args[0..count]);
+        return if (dest == NONE) result else dest;
+    }
+
+    pub fn syscall(self: *SsaBuilder, sys_num: u32, args: []const ValueId) !ValueId {
+        if (sys_num == SMULH or VectorOp.decode(sys_num) != null) return error.ReservedSyscall;
+        return self.emitCall(.syscall, sys_num, .u64, args);
+    }
+
+    pub fn memchr(self: *SsaBuilder, ptr: ValueId, needle_byte: ValueId, len: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{
+            .op = .memchr,
+            .ty = .u64,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(needle_byte),
+            .aux = self.resolve(len),
+        });
+    }
+
+    pub fn sfiLoad8(self: *SsaBuilder, idx: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .sfi_load8, .ty = .u64, .lhs = self.resolve(idx) });
+    }
+
+    pub fn sfiStore8(self: *SsaBuilder, idx: ValueId, val: ValueId) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .sfi_store8, .ty = .void, .lhs = self.resolve(idx), .rhs = self.resolve(val) });
+    }
+
+    pub fn sfiLoad64(self: *SsaBuilder, idx: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .sfi_load64, .ty = .u64, .lhs = self.resolve(idx) });
+    }
+
+    pub fn sfiStore64(self: *SsaBuilder, idx: ValueId, val: ValueId) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .sfi_store64, .ty = .void, .lhs = self.resolve(idx), .rhs = self.resolve(val) });
+    }
+
+    pub fn jump(self: *SsaBuilder, target: BlockId) !void {
+        self.flushPendingStores();
+        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        try self.addPred(target, self.current_block);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{ .op = .jump, .ty = .void, .aux = target });
+    }
+
+    pub fn branch(self: *SsaBuilder, cond: ValueId, true_blk: BlockId, false_blk: BlockId) !void {
+        self.flushPendingStores();
+        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        try self.addPred(true_blk, self.current_block);
+        try self.addPred(false_blk, self.current_block);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{
+            .op = .branch,
+            .ty = .void,
+            .lhs = self.resolve(cond),
+            .rhs = true_blk,
+            .aux = false_blk,
+        });
+    }
+
+    pub fn ret(self: *SsaBuilder, val: ?ValueId) !void {
+        self.flushPendingStores();
+        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{
+            .op = .ret,
+            .ty = .void,
+            .lhs = if (val) |v| self.resolve(v) else NONE,
+        });
+    }
+
+    /// Finalizes the Braun SSA graph into a dense, contiguous, block-ordered `Function`.
+    /// All trivial phis are stripped and all operand `ValueId`s are densely remapped in O(n).
+    pub fn finish(self: *SsaBuilder) !Function {
+        self.flushPendingStores();
+
+        for (0..self.blocks.items.len) |i| try self.sealBlock(@intCast(i));
+        return graph.linearize(self);
+    }
+};

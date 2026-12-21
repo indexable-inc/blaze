@@ -1,6 +1,6 @@
 //! Partial evaluation of direct calls left after the first inlining round.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const cloneFunction = @import("../verify_packet.zig").cloneFunction;
 
 pub const max_clones = 16;

@@ -2,7 +2,7 @@
 //! registers even when the producer (e.g. load32) has narrower provenance.
 //! No reassociation or contraction permission is encoded on scalar FP ops.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const A = std.mem.Allocator;
 const Id = ssa.ValueId;
 const Inst = ssa.Inst;

@@ -410,7 +410,7 @@ test "swarm3 fold tuple retains inferred borrowed element" {
 }
 
 test "lower uneven waves preserve serial function IDs and call targets" {
-    const driver = @import("core/driver.zig");
+    const driver = @import("core/driver/mod.zig");
     const gpa = std.heap.smp_allocator;
     // Each caller discovers a distinct leaf. Publishing in completion order
     // would permute the second wave's IDs and the calls into that wave.

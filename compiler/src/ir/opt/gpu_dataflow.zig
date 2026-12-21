@@ -3,7 +3,7 @@
 //! end at definition. Phi operands are read at predecessor terminators.
 //! Pressure counts overlapping retained value intervals, not physical registers.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const Pool = @import("../../codegen/gpu/ring_pool.zig").Pool;
 pub const supported = @import("../../codegen/gpu/msl.zig").supported;
 const Allocator = std.mem.Allocator;

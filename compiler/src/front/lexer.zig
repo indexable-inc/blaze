@@ -1040,6 +1040,37 @@ test "all token columns and counts match scalar scans through four vectors" {
     }
 }
 
+/// The value of a byte or character literal, quotes included. Null when it is malformed.
+pub fn charValue(raw: []const u8) ?u32 {
+    const s = if (raw.len != 0 and raw[0] == 'b') raw[1..] else raw;
+    if (s.len < 3 or s[0] != '\'' or s[s.len - 1] != '\'') return null;
+    const body = s[1 .. s.len - 1];
+    if (body[0] != '\\') return if (std.unicode.utf8ValidateSlice(body) and (std.unicode.utf8ByteSequenceLength(body[0]) catch return null) == body.len) std.unicode.utf8Decode(body) catch null else null;
+    if (body.len == 2) return switch (body[1]) {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' => 0,
+        '\\', '\'', '"' => |c| c,
+        else => null,
+    };
+    if (body.len == 4 and body[1] == 'x') return std.fmt.parseInt(u8, body[2..], 16) catch null;
+    if (body.len < 5 or !std.mem.startsWith(u8, body, "\\u{") or body[body.len - 1] != '}') return null;
+    const cp = std.fmt.parseInt(u21, body[3 .. body.len - 1], 16) catch return null;
+    return if (std.unicode.utf8ValidCodepoint(cp)) cp else null;
+}
+
+test "charValue decodes every escape and refuses malformed literals" {
+    const cases = [_]struct { []const u8, ?u32 }{
+        .{ "'a'", 'a' },       .{ "b'('", '(' },             .{ "'\\''", '\'' }, .{ "b'\\\\'", '\\' },
+        .{ "b'\\xff'", 0xff }, .{ "'\\u{1F600}'", 0x1f600 },
+        .{ "'é'", 0xe9 },
+        .{ "'\\0'", 0 },       .{ "'\\u{D800}'", null },     .{ "'ab'", null },  .{ "'\\q'", null },
+        .{ "''", null },
+    };
+    for (cases) |c| try std.testing.expectEqual(c[1], charValue(c[0]));
+}
+
 pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 {
     const c_string = ttag == .c_str_lit or ttag == .raw_c_str_lit;
     const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
@@ -1064,7 +1095,7 @@ pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 
                         if (i + 1 >= inner.len or inner[i + 1] != '\n') return error.InvalidLiteral;
                         i += 1;
                     }
-                    while (i + 1 < inner.len and (inner[i + 1] == ' ' or inner[i + 1] == '\t')) i += 1;
+                    while (i + 1 < inner.len and std.mem.findScalar(u8, " \t\r\n", inner[i + 1]) != null) i += 1;
                 },
                 'n' => try buf.append(gpa, '\n'),
                 'r' => try buf.append(gpa, '\r'),

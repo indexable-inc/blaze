@@ -5,11 +5,9 @@ const parser = root.parser;
 const typeck = root.typeck;
 const NodeIndex = root.NodeIndex;
 const TypeId = root.TypeId;
-const ValueId = root.ValueId;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 const inferIntLitType = root.inferIntLitType;
-const parseByteOrCharLit = root.parseByteOrCharLit;
 
 pub fn lowerLiteral(self: *FnLowerer, tok: u32, hint_ty: TypeId) !Val {
     const ttag = self.lexed().tokens.items(.tag)[tok];
@@ -49,16 +47,11 @@ pub fn lowerLiteral(self: *FnLowerer, tok: u32, hint_ty: TypeId) !Val {
             return .{ .kind = .scalar, .ty = typeck.TY_F64, .val = try self.b.constU64(@bitCast(fv)) };
         },
         .byte_lit => {
-            const bval = parseByteOrCharLit(text);
-            return .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try self.b.constU64(bval) };
+            const value = lexer.charValue(text) orelse return error.InvalidLiteral;
+            return .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try self.b.constU64(value) };
         },
         .char_lit => {
-            const cval = if (std.mem.startsWith(u8, text, "'\\u{")) blk: {
-                if (!std.mem.endsWith(u8, text, "}'")) return error.InvalidLiteral;
-                const cp = std.fmt.parseInt(u32, text[4 .. text.len - 2], 16) catch return error.InvalidLiteral;
-                if (cp > 0x10ffff or (cp >= 0xd800 and cp <= 0xdfff)) return error.InvalidLiteral;
-                break :blk cp;
-            } else parseByteOrCharLit(text);
+            const cval = lexer.charValue(text) orelse return error.InvalidLiteral;
             return .{ .kind = .scalar, .ty = typeck.TY_CHAR, .val = try self.b.constU64(cval) };
         },
         .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit => {
@@ -93,13 +86,6 @@ pub fn byteArrayLiteral(self: *FnLowerer, node: NodeIndex) !?[]u8 {
 pub fn byteStringType(self: *FnLowerer, len: usize) !TypeId {
     const array_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, @intCast(len));
     return self.tctx.internRef(self.gpa, array_ty, false);
-}
-
-pub fn copyArray(self: *FnLowerer, src_ptr: ValueId, array_ty: TypeId) !Val {
-    const layout = self.tctx.layoutOf(array_ty);
-    const slot = try self.emitEntryAlloca(@max(layout.size, 1), layout.@"align");
-    try self.emitCopyBytes(slot, src_ptr, layout.size);
-    return .{ .kind = .agg_ptr, .ty = array_ty, .val = slot };
 }
 
 // Like &Path, &CStr has a distinct reference identity but shares a

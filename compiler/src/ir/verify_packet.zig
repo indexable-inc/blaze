@@ -1,7 +1,7 @@
 //! IXTV1 wire format. Packet verification checks framing, not translation equivalence.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("ssa.zig");
+const ssa = @import("ssa/mod.zig");
 
 pub const MAGIC = "IXTV1";
 pub const VERSION: u8 = 1;

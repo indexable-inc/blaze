@@ -138,7 +138,7 @@ pub fn benchmark() !void {
 }
 
 const gpu = @import("mod.zig");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 
 /// Hash exact columns, never struct padding, spare capacity, or host pointers.
 /// Each variable-size field contributes a fixed-size digest.
@@ -161,7 +161,7 @@ fn canonicalId(f: *const ssa.Function) [32]u8 {
 pub fn cachedEmit(a: Allocator, io: Io, f: *const ssa.Function, target: gpu.GpuTarget) ![]u8 {
     if (target == .metal_msl) return gpu.emitKernel(a, f, target);
     try gpu.verifyGpuSafe(f);
-    const home = @import("../../sema/workspace.zig").lookupEnv(.empty, "HOME") orelse return error.NoHome;
+    const home = @import("../../sema/workspace/mod.zig").lookupEnv(.empty, "HOME") orelse return error.NoHome;
     const parent = try Io.Dir.openDirAbsolute(io, home, .{});
     defer parent.close(io);
     const dir = try parent.createDirPathOpen(io, ".blaze/store/gpu/extents", .{});
@@ -172,7 +172,7 @@ pub fn cachedEmit(a: Allocator, io: Io, f: *const ssa.Function, target: gpu.GpuT
         .nvidia_ptx => @embedFile("ptx.zig"),
         .spirv, .wgsl => @embedFile("wgsl_spirv.zig"),
     };
-    const profile = hash(&(hash(@embedFile("mod.zig")) ++ hash(@embedFile("../../ir/ssa.zig")) ++ hash(emitter)));
+    const profile = hash(&(hash(@embedFile("mod.zig")) ++ hash(ssa.source_bytes) ++ hash(emitter)));
     const key = blobKey(&canonicalId(f), f.name, @tagName(target), &profile);
     if (try cache.get(key)) |found| {
         var hit = found;

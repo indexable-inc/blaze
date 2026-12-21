@@ -1,7 +1,7 @@
 //! Per-function identity and the smaller set of facts observable by callers.
 const std = @import("std");
 const cpu_features = @import("../cpu_features.zig");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const Blake3 = std.crypto.hash.Blake3;
 pub const FnValId = [32]u8;
 pub const CompiledKey = [32]u8;

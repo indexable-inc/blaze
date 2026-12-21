@@ -1,0 +1,274 @@
+//! Opcode semantics and operand layout for columnar SSA.
+pub const IrType = enum(u8) {
+    void = 0,
+    i1 = 1,
+    u8 = 2,
+    u32 = 3,
+    u64 = 4,
+    ptr = 5,
+
+    pub fn isInt(self: IrType) bool {
+        return switch (self) {
+            .i1, .u8, .u32, .u64 => true,
+            .void, .ptr => false,
+        };
+    }
+
+    pub fn isIntOrPtr(self: IrType) bool {
+        return self != .void;
+    }
+};
+
+/// Share the effectful variadic instruction layout for operand remapping,
+/// liveness and memory barriers. Reserve a class outside Darwin syscalls.
+pub const Neon = enum(u8) {
+    load,
+    splat,
+    eq,
+    and_,
+    or_,
+    xor,
+    max,
+    min,
+    shrn,
+    tbl,
+    sum,
+    pmax,
+    rev16,
+    pub const decode = VectorOp.decode;
+    pub fn binary(self: Neon) bool {
+        return self.vectorOp().binary();
+    }
+    pub fn vectorResult(self: Neon) bool {
+        return self.vectorOp().vectorResult();
+    }
+    pub fn vectorOp(self: Neon) VectorOp {
+        return switch (self) {
+            inline else => |op| @field(VectorOp, @tagName(op)),
+        };
+    }
+};
+
+/// Internal operations share the existing variadic operand table. Keep
+/// source-level intrinsic overload resolution limited to the Neon subset.
+pub const SMULH = 0x534d0000;
+pub const VectorOp = enum(u8) {
+    load,
+    splat,
+    eq,
+    and_,
+    or_,
+    xor,
+    max,
+    min,
+    shrn,
+    tbl,
+    sum,
+    pmax,
+    rev16,
+    vload128,
+    vstore128,
+    vsplat64,
+    vsplat32,
+    vadd_u64x2,
+    vmul_u64x2,
+    vadd_f64x2,
+    vmla_f64x2,
+    vadd_u32x4,
+    vmla_u32x4,
+    vsum_u64x2,
+    vand128,
+    vxor128,
+    viota64,
+    pub fn encode(self: VectorOp) u32 {
+        return base + @as(u32, @backingInt(self));
+    }
+    const base: u32 = 0x4e450000;
+    pub fn decode(aux: u32) ?VectorOp {
+        if (aux < base or aux >= base + @typeInfo(VectorOp).@"enum".field_names.len) return null;
+        return @fromBackingInt(@intCast(aux - base));
+    }
+    pub fn arity(self: VectorOp) u32 {
+        return 1 + @as(u32, @intFromBool(self.binary() or self == .shrn)) + @as(u32, @intFromBool(self.vectorResult()));
+    }
+    pub fn resultType(self: VectorOp) IrType {
+        return if (self.vectorResult() or self == .vstore128) .void else .u64;
+    }
+    pub fn binary(self: VectorOp) bool {
+        return switch (self) {
+            .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128 => true,
+            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64 => false,
+        };
+    }
+    pub fn vectorResult(self: VectorOp) bool {
+        return switch (self) {
+            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64 => true,
+        };
+    }
+};
+
+pub const Op = enum(u8) {
+    // Constants, parameters, and rodata pointers
+    const_u64 = 0,
+    param = 1,
+    str_ptr = 2,
+
+    // Arithmetic & bitwise
+    add = 3,
+    sub = 4,
+    mul = 5,
+    udiv = 6,
+    sdiv = 7,
+    urem = 8,
+    bit_and = 9,
+    bit_or = 10,
+    bit_xor = 11,
+    shl = 12,
+    lsr = 13,
+    asr = 14,
+
+    // Comparisons & conditional select
+    cmp_eq = 15,
+    cmp_ne = 16,
+    cmp_lt = 17,
+    cmp_le = 18,
+    cmp_ult = 19,
+    cmp_ule = 20,
+    select = 21,
+
+    // Stack & memory
+    stack_alloc = 22,
+    load8 = 23,
+    load32 = 24,
+    load64 = 25,
+    store8 = 26,
+    store32 = 27,
+    store64 = 28,
+    gep = 29,
+
+    // Control flow & SSA
+    block = 30,
+    jump = 31,
+    branch = 32,
+    phi = 33,
+    call = 34,
+    ret = 35,
+
+    // Systems intrinsics & SFI 4 GiB uxtw memory ops
+    syscall = 36,
+    memchr = 37,
+    sfi_load8 = 38,
+    sfi_store8 = 39,
+    sfi_load64 = 40,
+    sfi_store64 = 41,
+
+    // Internal forwarding / dead slot used during construction & optimization
+    copy = 42,
+    nop = 43,
+
+    umulh = 44,
+    adds_c = 45,
+    subs_b = 46,
+    fn_ptr = 47,
+    call_indirect = 48,
+    global_addr = 49,
+
+    // IEEE-754 f64 scalar ops (bit patterns carried in 64-bit GPRs)
+    fadd = 50,
+    fsub = 51,
+    fmul = 52,
+    fdiv = 53,
+    fcmp_eq = 54,
+    fcmp_ne = 55,
+    fcmp_lt = 56,
+    fcmp_le = 57,
+    fneg = 58,
+    fsqrt = 59,
+    u64_to_f64 = 60,
+    i64_to_f64 = 61,
+    f64_to_u64 = 62,
+    f64_to_i64 = 63,
+    extern_addr = 64, // lhs indexes Module.extern_syms.
+
+    atomic_load = 65,
+    atomic_store = 66,
+    atomic_rmw_add = 67,
+    atomic_rmw_sub = 68,
+    atomic_rmw_xchg = 69,
+    atomic_rmw_and = 70,
+    atomic_rmw_or = 71,
+    atomic_rmw_xor = 72,
+    atomic_cas = 73,
+    atomic_fence = 74,
+
+    // Only these positions carry ValueIds. All other fields are immediates
+    // or indices into separate tables (phi inputs are visited by block).
+    pub const Operands = enum { none, lhs, pair, triple, arguments, indirect };
+
+    const Kind = enum { terminator, statement, effectful, value, pure, binary, commutative, comparison, equality, dead };
+    const Info = struct { operands: Operands, kind: Kind };
+
+    fn info(self: Op) Info {
+        return switch (self) {
+            .jump => .{ .operands = .none, .kind = .terminator },
+            .branch, .ret => .{ .operands = .lhs, .kind = .terminator },
+            .block, .atomic_fence => .{ .operands = .none, .kind = .statement },
+            .store8, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
+            .atomic_load => .{ .operands = .lhs, .kind = .effectful },
+            .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .{ .operands = .pair, .kind = .effectful },
+            .atomic_cas => .{ .operands = .triple, .kind = .effectful },
+            .call, .syscall => .{ .operands = .arguments, .kind = .effectful },
+            .call_indirect => .{ .operands = .indirect, .kind = .effectful },
+            .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => .{ .operands = .none, .kind = .pure },
+            .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
+            .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fadd, .fsub, .fmul, .fdiv => .{ .operands = .pair, .kind = .binary },
+            .add, .mul, .umulh, .adds_c, .bit_and, .bit_or, .bit_xor => .{ .operands = .pair, .kind = .commutative },
+            .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{ .operands = .pair, .kind = .comparison },
+            .cmp_eq, .cmp_ne => .{ .operands = .pair, .kind = .equality },
+            .gep => .{ .operands = .pair, .kind = .pure },
+            .select => .{ .operands = .triple, .kind = .pure },
+            .param, .phi, .stack_alloc => .{ .operands = .none, .kind = .value },
+            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
+            .memchr => .{ .operands = .triple, .kind = .value },
+            .nop => .{ .operands = .none, .kind = .dead },
+        };
+    }
+
+    pub fn operands(self: Op) Operands {
+        return self.info().operands;
+    }
+
+    pub fn isTerminator(self: Op) bool {
+        return self.info().kind == .terminator;
+    }
+
+    pub fn isSideEffecting(self: Op) bool {
+        const k = self.info().kind;
+        return k == .terminator or k == .statement or k == .effectful;
+    }
+
+    pub fn isPureValue(self: Op) bool {
+        return self.info().kind == .pure or self.isBinary();
+    }
+
+    pub fn isCommutative(self: Op) bool {
+        const k = self.info().kind;
+        return k == .commutative or k == .equality;
+    }
+
+    pub fn isBinary(self: Op) bool {
+        const k = self.info().kind;
+        return k == .binary or k == .commutative or k == .comparison or k == .equality;
+    }
+
+    pub fn isCompare(self: Op) bool {
+        const k = self.info().kind;
+        return k == .comparison or k == .equality;
+    }
+
+    pub fn producesValue(self: Op) bool {
+        const k = self.info().kind;
+        return k != .terminator and k != .statement and k != .dead;
+    }
+};

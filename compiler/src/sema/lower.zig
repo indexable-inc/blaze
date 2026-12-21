@@ -63,13 +63,13 @@ pub const std = @import("std");
 pub const Allocator = std.mem.Allocator;
 pub const cas = @import("../cas.zig");
 pub const lexer = @import("../front/lexer.zig");
-pub const parser = @import("../front/parser.zig");
-pub const ssa = @import("../ir/ssa.zig");
-pub const workspace = @import("workspace.zig");
-pub const resolve = @import("resolve.zig");
+pub const parser = @import("../front/parser/mod.zig");
+pub const ssa = @import("../ir/ssa/mod.zig");
+pub const workspace = @import("workspace/mod.zig");
+pub const resolve = @import("resolve/mod.zig");
 pub const typeck = @import("typeck.zig");
 pub const runtime_helpers = @import("runtime_helpers.zig");
-pub const macro = @import("../front/macro.zig");
+pub const macro = @import("../front/macro/mod.zig");
 
 pub const SymId = cas.SymId;
 pub const ItemId = resolve.ItemId;
@@ -121,7 +121,7 @@ pub const LoopCtx = core_types.LoopCtx;
 pub const isPtrType = core_types.isPtrType;
 pub const TestPath = core_types.TestPath;
 
-const core_driver = @import("lower/core/driver.zig");
+const core_driver = @import("lower/core/driver/mod.zig");
 pub const lowerWorkspace = core_driver.lowerWorkspace;
 pub const computeFnAbiFromSpec = core_driver.computeFnAbiFromSpec;
 pub const emitTestEntry = core_driver.emitTestEntry;
@@ -139,7 +139,6 @@ pub const lowerClosureBody = core_body.lowerClosureBody;
 pub const intLiteralSuffix = core_body.intLiteralSuffix;
 pub const inferIntLitType = core_body.inferIntLitType;
 pub const primitiveFromName = core_body.primitiveFromName;
-pub const parseByteOrCharLit = core_body.parseByteOrCharLit;
 pub const resolveLowerType = core_body.resolveLowerType;
 pub const resolveLowerTypeInAst = core_body.resolveLowerTypeInAst;
 

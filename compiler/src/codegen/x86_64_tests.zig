@@ -1,7 +1,7 @@
 //! Byte-level regression tests. Decode instruction boundaries so immediate
 //! bytes and relative displacements cannot masquerade as forbidden opcodes.
 const std = @import("std");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
 const verify_packet = @import("../ir/verify_packet.zig");
 const x = @import("x86_64.zig");

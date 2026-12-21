@@ -1,6 +1,6 @@
 const std = @import("std");
-const workspace = @import("../workspace.zig");
-const resolve = @import("../resolve.zig");
+const workspace = @import("../workspace/mod.zig");
+const resolve = @import("../resolve/mod.zig");
 const types_mod = @import("types.zig");
 const TypeId = types_mod.TypeId;
 const TY_U8 = types_mod.TY_U8;
@@ -559,6 +559,21 @@ test "borrowck moves depend on ownership, live loans and control flow" {
     try expectAnalysis("fn f(x:String){ for i in 0..2 { drop(x); } }", "move_in_loop");
     try expectAnalysis("fn f(b:bool){ let x:i32; if b { x=1; } drop(x); }", "uninitialized");
     try expectAnalysis("fn f(b:bool){ let x:i32; if b { x=1; } else { x=2; } drop(x); }", null);
+}
+
+test "borrowck follows continue, panic and the end of if-let bindings" {
+    try expectAnalysis("fn f(){ for i in 0..2 { let x=String::new(); if i==0 { drop(x); continue; } drop(x); } }", null);
+    try expectAnalysis("fn f(x:String,b:bool){ loop { if b { drop(x); continue; } break; } }", "move_in_loop");
+    try expectAnalysis("fn f(x:String,b:bool){ 'o: loop { loop { if b { drop(x); continue 'o; } break 'o; } } }", "move_in_loop");
+    try expectAnalysis("fn f(b:bool){ let x:i32; while b { if b { continue; } x=1; break; } drop(x); }", "uninitialized");
+    try expectAnalysis("fn f(x:String,b:bool){ if b { drop(x); panic!(\"no\"); } drop(x); }", null);
+    try expectAnalysis("fn f(x:String){ panic!(\"{}\", x); }", null);
+    try expectAnalysis("fn f(){ let mut c:Option<i32>=None; if let Some(c)=&mut c { drop(c); } else { c=Some(1); } }", null);
+    try expectAnalysis("fn f(){ let c:Option<i32>=None; if let Some(c)=&c { drop(c); } else { c=Some(1); } }", "immutable_assignment");
+}
+
+test "enum discriminants accept byte and character literals" {
+    try expectAnalysis("#[repr(u8)] enum D { A = b'(', B = b'\\'', C = 'x' as u8 } fn f(){}", null);
 }
 
 test "borrowck distinguishes binding mutability, reference mutability and unsafe scope" {

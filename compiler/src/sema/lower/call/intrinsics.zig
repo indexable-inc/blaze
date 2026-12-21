@@ -1,3 +1,4 @@
+const registry = @import("registry.zig");
 const root = @import("../../lower.zig");
 const std = root.std;
 const lexer = root.lexer;
@@ -31,7 +32,7 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
 
     if (segs.len >= 2) {
         const ns = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
-        if (scoped_owner == null and args.len == 2 and std.mem.eql(u8, ns, "char") and std.mem.eql(u8, last_str, "from_digit")) {
+        if (scoped_owner == null and args.len == 2 and site.namespace == .char and site.op == .from_digit) {
             const num = try self.toScalar(try lowerArgument(self, args[0], typeck.TY_U32) orelse return try self.poisonVal());
             const radix = try self.toScalar(try lowerArgument(self, args[1], typeck.TY_U32) orelse return try self.poisonVal());
             try self.emitBoundsCheck(try self.scalarRange(radix, 2, 36));
@@ -40,9 +41,9 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
             const offset = try self.b.select(.u64, decimal, try self.b.constU64('0'), try self.b.constU64('a' - 10));
             return try self.scalarOption(typeck.TY_CHAR, try self.b.add(num, offset), valid);
         }
-        const layout_array = args.len == 1 and std.mem.eql(u8, last_str, "array");
-        const unchecked = std.mem.eql(u8, last_str, "from_size_align_unchecked");
-        if (scoped_owner == null and std.mem.eql(u8, ns, "Layout") and args.len == 2 and (unchecked or std.mem.eql(u8, last_str, "from_size_align"))) {
+        const layout_array = args.len == 1 and site.op == .array;
+        const unchecked = site.op == .from_size_align_unchecked;
+        if (scoped_owner == null and site.namespace == .Layout and args.len == 2 and (unchecked or site.op == .from_size_align)) {
             const bytes = try self.toScalar(try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal());
             const alignment = try self.toScalar(try lowerArgument(self, args[1], typeck.TY_USIZE) orelse return try self.poisonVal());
             const layout_ty = try self.tctx.internAllocLayout(self.gpa, self.ws);
@@ -64,8 +65,8 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
             try self.b.store64(slot, alignment, 16);
             return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
         }
-        if (scoped_owner == null and std.mem.eql(u8, ns, "Layout") and
-            (layout_array or (args.len == 0 and std.mem.eql(u8, last_str, "new"))))
+        if (scoped_owner == null and site.namespace == .Layout and
+            (layout_array or (args.len == 0 and site.op == .new)))
         {
             const span = path_turbofish orelse return error.UnsupportedConstruct;
             const elem = try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1]);
@@ -88,12 +89,12 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
             try self.b.store64(slot, try self.b.constU64(layout.@"align"), off + 8);
             return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
         }
-        const alloc_ns = scoped_owner == null and std.mem.eql(u8, ns, "alloc") and (segs.len == 2 or
+        const alloc_ns = scoped_owner == null and site.namespace == .alloc and (segs.len == 2 or
             (segs.len == 3 and (std.mem.eql(u8, self.tokSlice(segs.toks[0]), "std") or
                 std.mem.eql(u8, self.tokSlice(segs.toks[0]), "alloc"))));
-        const dealloc = args.len == 2 and std.mem.eql(u8, last_str, "dealloc");
+        const dealloc = args.len == 2 and site.op == .dealloc;
         if (alloc_ns and (dealloc or (args.len == 1 and
-            (std.mem.eql(u8, last_str, "alloc") or std.mem.eql(u8, last_str, "alloc_zeroed")))))
+            (site.op == .alloc or site.op == .alloc_zeroed))))
         {
             const ptr = if (dealloc) try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())) else undefined;
             const layout = (try lowerArgument(self, args[args.len - 1], typeck.TY_ERROR) orelse return try self.poisonVal());
@@ -137,17 +138,17 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
             }
             return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, typeck.TY_U8, true), .val = data };
         }
-        if (alloc_ns and args.len == 1 and std.mem.eql(u8, last_str, "handle_alloc_error")) {
+        if (alloc_ns and args.len == 1 and site.op == .handle_alloc_error) {
             _ = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
             try self.emitTrap(101);
             return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
         }
-        if (scoped_owner == null and args.len == 1 and std.mem.eql(u8, ns, "process") and std.mem.eql(u8, last_str, "exit")) {
+        if (scoped_owner == null and args.len == 1 and site.namespace == .process and site.op == .exit) {
             const status = (try lowerArgument(self, args[0], typeck.TY_I32) orelse return try self.poisonVal());
             try emitExit(&self.b, self.opts, self.abi.ssa_ret_type, status.val);
             return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
         }
-        if (scoped_owner == null and args.len == 1 and std.mem.eql(u8, last_str, "lock")) {
+        if (scoped_owner == null and args.len == 1 and site.op == .lock) {
             inline for (standard_streams) |stream| {
                 if (std.mem.eql(u8, ns, @tagName(stream.handle))) {
                     const input = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
@@ -156,10 +157,10 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
                 }
             }
         }
-        if (scoped_owner == null and (std.mem.eql(u8, ns, "BufReader") or std.mem.eql(u8, ns, "BufWriter")) and
-            ((args.len == 1 and std.mem.eql(u8, last_str, "new")) or (args.len == 2 and std.mem.eql(u8, last_str, "with_capacity"))))
+        if (scoped_owner == null and (site.namespace == .BufReader or site.namespace == .BufWriter) and
+            ((args.len == 1 and site.op == .new) or (args.len == 2 and site.op == .with_capacity)))
         {
-            if (std.mem.eql(u8, ns, "BufReader")) return try self.newBufReader(args);
+            if (site.namespace == .BufReader) return try self.newBufReader(args);
             const capacity = if (args.len == 2) (try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal()).val else try self.b.constU64(8192);
             const inner = (try lowerArgument(self, args[args.len - 1], typeck.TY_ERROR) orelse return try self.poisonVal());
             const ty = try self.tctx.internBufWriter(self.gpa, self.ws, inner.ty);
@@ -171,115 +172,115 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
             try self.emitStoreTyped(slot, 24, inner.ty, inner);
             return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
         }
-        if (args.len > 0 and (std.mem.eql(u8, ns, "Read") or std.mem.eql(u8, ns, "BufRead") or std.mem.eql(u8, ns, "BufReader") or std.mem.eql(u8, ns, "Take")) and
-            (std.meta.stringToEnum(ReadOp, last_str) != null or std.meta.stringToEnum(ReaderAdapterOp, last_str) != null or
-                std.mem.eql(u8, last_str, "lines") or std.mem.eql(u8, last_str, "get_ref") or std.mem.eql(u8, last_str, "get_mut") or std.mem.eql(u8, last_str, "into_inner")))
+        if (args.len > 0 and (site.namespace == .Read or site.namespace == .BufRead or site.namespace == .BufReader or site.namespace == .Take) and
+            (registry.narrow(ReadOp, site.op) != null or registry.narrow(ReaderAdapterOp, site.op) != null or
+                site.op == .lines or site.op == .get_ref or site.op == .get_mut or site.op == .into_inner))
         {
             const reader = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
             if (try self.readerMethod(reader, null, last_str, args[1..])) |value| return value;
-            if (args.len == 2 and (std.mem.eql(u8, last_str, "read") or std.mem.eql(u8, last_str, "read_to_end")))
-                return try self.lowerFdRead(reader, args[1], std.mem.eql(u8, last_str, "read_to_end"));
+            if (args.len == 2 and (site.op == .read or site.op == .read_to_end))
+                return try self.lowerFdRead(reader, args[1], site.op == .read_to_end);
             return error.UnsupportedConstruct;
         }
         if (scoped_owner == null and args.len == 1) {
-            const file = std.mem.eql(u8, ns, "File");
-            const owned = std.mem.eql(u8, ns, "OwnedFd");
-            const from_raw = std.mem.eql(u8, ns, "FromRawFd");
-            if ((file or std.mem.eql(u8, ns, "FromRawHandle")) and std.mem.eql(u8, last_str, "from_raw_handle")) {
+            const file = site.namespace == .File;
+            const owned = site.namespace == .OwnedFd;
+            const from_raw = site.namespace == .FromRawFd;
+            if ((file or site.namespace == .FromRawHandle) and site.op == .from_raw_handle) {
                 const handle = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
                 const ty = try self.tctx.internHost(self.gpa, self.ws, .File);
                 const slot = try self.emitEntryAlloca(8, 8);
                 try self.b.store64(slot, try self.toScalar(handle), 0);
                 return Val{ .kind = .agg_ptr, .ty = ty, .val = slot };
             }
-            if ((file or owned or from_raw) and std.mem.eql(u8, last_str, "from_raw_fd")) {
+            if ((file or owned or from_raw) and site.op == .from_raw_fd) {
                 const descriptor = (try lowerArgument(self, args[0], typeck.TY_I32) orelse return try self.poisonVal());
                 const kind: resolve.HostType = if (owned or (from_raw and self.tctx.hostType(.OwnedFd) == hint_ty)) .OwnedFd else .File;
                 return try self.wrapFd(try self.tctx.internHost(self.gpa, self.ws, kind), try self.toScalar(descriptor));
             }
-            if (file and std.mem.eql(u8, last_str, "from")) {
+            if (file and site.op == .from) {
                 const source = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
                 if (self.tctx.hostType(.OwnedFd) != source.ty) return error.UnsupportedConstruct;
                 return try self.wrapFd(try self.tctx.internHost(self.gpa, self.ws, .File), try self.b.load32(source.val, 0));
             }
-            if (std.meta.stringToEnum(FdMethod, last_str)) |method| {
+            if (registry.narrow(FdMethod, site.op)) |method| {
                 const trait: []const u8 = switch (method) {
                     .as_fd => "AsFd",
                     .as_raw_fd => "AsRawFd",
                     .into_raw_fd => "IntoRawFd",
                     .try_clone_to_owned => "BorrowedFd",
                 };
-                if (std.mem.eql(u8, ns, trait) or file or owned or std.mem.eql(u8, ns, "BorrowedFd")) {
+                if (std.mem.eql(u8, ns, trait) or file or owned or site.namespace == .BorrowedFd) {
                     if (try self.fsMethod((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), last_str, &.{})) |value| return value;
                     return error.UnsupportedConstruct;
                 }
             }
         }
         if (scoped_owner == null and args.len == 0 and
-            ((std.mem.eql(u8, ns, "OpenOptions") and std.mem.eql(u8, last_str, "new")) or
-                (std.mem.eql(u8, ns, "File") and std.mem.eql(u8, last_str, "options"))))
+            ((site.namespace == .OpenOptions and site.op == .new) or
+                (site.namespace == .File and site.op == .options)))
             return try self.newOpenOptions();
-        if (scoped_owner == null and args.len == 1 and std.mem.eql(u8, ns, "File")) {
-            if (std.mem.eql(u8, last_str, "create_new"))
+        if (scoped_owner == null and args.len == 1 and site.namespace == .File) {
+            if (site.op == .create_new)
                 return try self.openFile(args[0], try self.b.constU64(0xa02), try self.b.constU64(0o666));
-            const create = std.mem.eql(u8, last_str, "create");
-            if (create or std.mem.eql(u8, last_str, "open"))
+            const create = site.op == .create;
+            if (create or site.op == .open)
                 return try self.openFile(args[0], try self.b.constU64(if (create) 0x601 else 0), try self.b.constU64(0o666));
         }
-        if (args.len == 1 and (std.mem.eql(u8, ns, "Metadata") or std.mem.eql(u8, ns, "MetadataExt") or
-            (scoped_owner == null and std.mem.eql(u8, ns, "File") and std.mem.eql(u8, last_str, "metadata"))))
+        if (args.len == 1 and (site.namespace == .Metadata or site.namespace == .MetadataExt or
+            (scoped_owner == null and site.namespace == .File and site.op == .metadata)))
         {
             if (try self.fsMethod((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), last_str, &.{})) |value| return value;
             return unknownFunction(self, call_node, segs);
         }
-        if (args.len == 0 and std.mem.eql(u8, ns, "process") and std.mem.eql(u8, last_str, "id"))
+        if (args.len == 0 and site.namespace == .process and site.op == .id)
             return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = try self.b.syscall(20, &.{}) };
-        if (std.mem.eql(u8, ns, "fs")) {
+        if (site.namespace == .fs) {
             const fs = @import("../stdlib.zig");
-            if (args.len == 1 and std.mem.eql(u8, last_str, "remove_dir_all")) {
+            if (args.len == 1 and site.op == .remove_dir_all) {
                 const path = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal();
                 return try removeDirAll(self, try self.coerceToByteSlice(path));
             }
-            if (std.meta.stringToEnum(fs.PathMutation, last_str)) |op| {
+            if (registry.narrow(fs.PathMutation, site.op)) |op| {
                 if (args.len != @as(usize, if (op == .rename) 2 else 1)) return unknownFunction(self, call_node, segs);
                 var paths: [2]Val = undefined;
                 for (args, 0..) |arg, i| paths[i] = try self.coerceToByteSlice(try lowerArgument(self, arg, typeck.TY_ERROR) orelse return try self.poisonVal());
                 return try fs.mutatePaths(self, op, paths[0..args.len]);
             }
-            const directory = std.mem.eql(u8, last_str, "read_dir");
-            const link = std.mem.eql(u8, last_str, "symlink_metadata");
-            const canonical = std.mem.eql(u8, last_str, "canonicalize");
-            if (args.len == 1 and (directory or link or canonical or std.mem.eql(u8, last_str, "metadata"))) {
+            const directory = site.op == .read_dir;
+            const link = site.op == .symlink_metadata;
+            const canonical = site.op == .canonicalize;
+            if (args.len == 1 and (directory or link or canonical or site.op == .metadata)) {
                 return try self.fsQuery(try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())), if (directory) .fs_read_dir else if (link) .fs_symlink_metadata else if (canonical) .fs_canonicalize else .fs_metadata);
             }
-            const as_string = std.mem.eql(u8, last_str, "read_to_string");
-            if (args.len == 1 and (as_string or std.mem.eql(u8, last_str, "read"))) {
+            const as_string = site.op == .read_to_string;
+            if (args.len == 1 and (as_string or site.op == .read)) {
                 return try self.lowerFsRead(try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())), as_string);
             }
-            if (args.len == 2 and std.mem.eql(u8, last_str, "write")) {
+            if (args.len == 2 and site.op == .write) {
                 const path = try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
                 return try self.lowerWrite(path, try self.coerceToByteSlice((try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return try self.poisonVal())));
             }
         }
-        if (std.mem.eql(u8, ns, "io")) {
-            if (args.len == 1 and std.mem.eql(u8, last_str, "read_to_string"))
+        if (site.namespace == .io) {
+            if (args.len == 1 and site.op == .read_to_string)
                 return try self.readString((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
-            if (args.len == 2 and std.mem.eql(u8, last_str, "copy")) {
+            if (args.len == 2 and site.op == .copy) {
                 const reader = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
                 return try self.transferBytes(reader, .{ .writer = (try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return try self.poisonVal()) });
             }
         }
-        if (std.mem.eql(u8, ns, "io") and args.len == 1 and std.mem.eql(u8, last_str, "repeat")) {
+        if (site.namespace == .io and args.len == 1 and site.op == .repeat) {
             const byte = (try lowerArgument(self, args[0], typeck.TY_U8) orelse return try self.poisonVal());
             const ty = try self.tctx.internIoAdapter(self.gpa, self.ws, .Repeat);
             const slot = try self.emitEntryAlloca(1, 1);
             try self.emitStoreTyped(slot, 0, typeck.TY_U8, byte);
             return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
         }
-        if (args.len == 0 and std.mem.eql(u8, ns, "io")) {
-            if (std.mem.eql(u8, last_str, "empty"))
+        if (args.len == 0 and site.namespace == .io) {
+            if (site.op == .empty)
                 return try self.literalBytes("", try self.tctx.internIoAdapter(self.gpa, self.ws, .Empty));
-            if (std.mem.eql(u8, last_str, "sink"))
+            if (site.op == .sink)
                 return .{ .kind = .agg_ptr, .ty = try self.tctx.internIoAdapter(self.gpa, self.ws, .Sink), .val = try self.emitEntryAlloca(1, 1) };
 
             inline for (standard_streams) |stream| {
@@ -290,52 +291,11 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
                 }
             }
         }
-        if (std.mem.eql(u8, ns, "env")) {
-            if (args.len == 0 and std.mem.eql(u8, last_str, "home_dir")) return try self.envDir(.home);
-            if (args.len == 0 and std.mem.eql(u8, last_str, "temp_dir")) return try self.envDir(.temp);
-            if (args.len == 1 and std.mem.eql(u8, last_str, "split_paths")) {
-                var paths = try self.coerceToByteSlice(try self.loadThroughRefs((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())));
-                paths.ty = typeck.TY_SLICE_U8;
-                var spec = (try self.iteratorSource(paths, false)) orelse return error.UnsupportedConstruct;
-                spec.mode = .{ .split = .{
-                    .pred = try self.iterCallable(parser.null_node),
-                    .delimiter = try self.b.constU64(':'),
-                    .done = try self.iteratorCounter(),
-                    .kind = .plain,
-                    .yield_path_buf = true,
-                } };
-                return try self.iteratorHandle(spec);
-            }
-            const os = std.mem.eql(u8, last_str, "var_os");
-            if (args.len == 1 and (os or std.mem.eql(u8, last_str, "var")))
-                return try self.envVar(try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())), os);
-            if (args.len == 0 and std.mem.eql(u8, last_str, "current_dir"))
-                return try self.fsQuery(try self.literalBytes(".", typeck.TY_SLICE_U8), .fs_canonicalize);
-            if (args.len == 0 and std.mem.eql(u8, last_str, "current_exe")) {
-                const g = try self.b.globalAddr(0);
-                const argc = try self.b.load64(g, 0);
-                const argv = try self.b.load64(g, 8);
-                const iter = try self.ioObject(&self.out.args_iter_ty, "__Args", &.{ "argc", "argv", "idx" }, &.{ argc, argv, try self.b.constU64(0) });
-                const opt = try self.emitEntryAlloca(32, 8);
-                _ = try self.b.call(try self.helper(.args_next), .void, &.{ opt, iter.val });
-                const has = try self.b.load64(opt, 0);
-                const zero = try self.b.constU64(0);
-                const ptr = try self.b.select(.u64, has, try self.b.load64(opt, 8), zero);
-                const len = try self.b.select(.u64, has, try self.b.load64(opt, 16), zero);
-                return try self.fsQuery(.{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = ptr, .len = len }, .fs_canonicalize);
-            }
-        }
-        const os_args = std.mem.eql(u8, last_str, "args_os");
-        if (args.len == 0 and std.mem.eql(u8, ns, "env") and (os_args or std.mem.eql(u8, last_str, "args"))) {
-            const g = try self.b.globalAddr(0);
-            const argc = try self.b.load64(g, 0);
-            const argv = try self.b.load64(g, 8);
-            return try self.ioObject(if (os_args) &self.out.args_os_iter_ty else &self.out.args_iter_ty, if (os_args) "__ArgsOs" else "__Args", &.{ "argc", "argv", "idx" }, &.{ argc, argv, try self.b.constU64(0) });
-        }
+        if (site.namespace == .env) return environment(self, site.op, args);
     }
 
     const scans = @import("../stdlib.zig");
-    if (std.meta.stringToEnum(scans.ByteScan, last_str)) |op| scan: {
+    if (registry.narrow(scans.ByteScan, site.op)) |op| scan: {
         if (args.len != op.arity()) break :scan;
         const ns = if (segs.len > 1) self.tokSlice(segs.toks[segs.len - 2]) else "";
         switch (op) {
@@ -384,27 +344,27 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
     }
 
     // 6. Built-in SFI 4 GiB `uxtw` memory intrinsics
-    if (std.mem.eql(u8, last_str, "sfi_load8") and args.len == 1) {
+    if (site.op == .sfi_load8 and args.len == 1) {
         const idx = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         return .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try self.b.sfiLoad8(idx) };
     }
-    if (std.mem.eql(u8, last_str, "sfi_store8") and args.len == 2) {
+    if (site.op == .sfi_store8 and args.len == 2) {
         const idx = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         const val = try self.toScalar((try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return try self.poisonVal()));
         try self.b.sfiStore8(idx, val);
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    if (std.mem.eql(u8, last_str, "sfi_load64") and args.len == 1) {
+    if (site.op == .sfi_load64 and args.len == 1) {
         const idx = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.sfiLoad64(idx) };
     }
-    if (std.mem.eql(u8, last_str, "sfi_store64") and args.len == 2) {
+    if (site.op == .sfi_store64 and args.len == 2) {
         const idx = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         const val = try self.toScalar((try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return try self.poisonVal()));
         try self.b.sfiStore64(idx, val);
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    if (std.mem.eql(u8, last_str, "blaze_syscall") and args.len >= 1) {
+    if (site.op == .blaze_syscall and args.len >= 1) {
         const num_txt = self.tokSlice(self.ast().nodes.items(.main_tok)[args[0]]);
         const sys_num: u32 = @intCast(typeck.parseRustInt(num_txt) orelse 1);
         var sargs: [6]ValueId = undefined;
@@ -416,7 +376,7 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
         return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = rv };
     }
 
-    if (segs.len >= 2 and args.len == 2 and std.mem.eql(u8, last_str, "from_str_radix")) {
+    if (segs.len >= 2 and args.len == 2 and site.op == .from_str_radix) {
         if (primitiveFromName(self.tokSlice(segs.toks[segs.len - 2]))) |pty| {
             if (self.tctx.isInt(pty) and !self.tctx.isInt128(pty)) {
                 const input = try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
@@ -427,7 +387,7 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
 
     // Share method lowering for integer byte conversions and binary i128/u128 calls.
     if (segs.len >= 2 and (args.len == 2 or (args.len == 1 and
-        (std.mem.eql(u8, last_str, "to_le_bytes") or std.mem.eql(u8, last_str, "to_be_bytes") or std.mem.eql(u8, last_str, "to_ne_bytes")))))
+        (site.op == .to_le_bytes or site.op == .to_be_bytes or site.op == .to_ne_bytes))))
     {
         if (primitiveFromName(self.tokSlice(segs.toks[segs.len - 2]))) |pty| {
             if (self.tctx.isInt128(pty) or (args.len == 1 and self.tctx.isInt(pty))) {
@@ -449,37 +409,34 @@ const NeonCall = union(enum) {
     lane_q,
 };
 
-const neon_names = std.StaticStringMap(NeonCall).initComptime(.{
-    .{ "vld1q_u8", NeonCall{ .op = .load } },
-    .{ "vdupq_n_u8", NeonCall{ .op = .splat } },
-    .{ "vceqq_u8", NeonCall{ .op = .eq } },
-    .{ "vandq_u8", NeonCall{ .op = .and_ } },
-    .{ "vorrq_u8", NeonCall{ .op = .or_ } },
-    .{ "veorq_u8", NeonCall{ .op = .xor } },
-    .{ "vmaxvq_u8", NeonCall{ .op = .max } },
-    .{ "vminvq_u8", NeonCall{ .op = .min } },
-    .{ "vaddvq_u8", NeonCall{ .op = .sum } },
-    .{ "vshrn_n_u16", NeonCall{ .op = .shrn } },
-    .{ "vqtbl1q_u8", NeonCall{ .op = .tbl } },
-    .{ "vpmaxq_u8", NeonCall{ .op = .pmax } },
-    .{ "vrev16q_u8", NeonCall{ .op = .rev16 } },
-    .{ "vreinterpretq_u16_u8", NeonCall.halfwords },
-    .{ "vreinterpretq_u64_u8", NeonCall.doublewords },
-    .{ "vreinterpret_u64_u8", NeonCall.bits },
-    .{ "vget_lane_u64", NeonCall.lane },
-    .{ "vgetq_lane_u64", NeonCall.lane_q },
-});
+const neon_calls = blk: {
+    var table: std.EnumArray(registry.Op, ?NeonCall) = .initFill(null);
+    table.set(.vld1q_u8, NeonCall{ .op = .load });
+    table.set(.vdupq_n_u8, NeonCall{ .op = .splat });
+    table.set(.vceqq_u8, NeonCall{ .op = .eq });
+    table.set(.vandq_u8, NeonCall{ .op = .and_ });
+    table.set(.vorrq_u8, NeonCall{ .op = .or_ });
+    table.set(.veorq_u8, NeonCall{ .op = .xor });
+    table.set(.vmaxvq_u8, NeonCall{ .op = .max });
+    table.set(.vminvq_u8, NeonCall{ .op = .min });
+    table.set(.vaddvq_u8, NeonCall{ .op = .sum });
+    table.set(.vshrn_n_u16, NeonCall{ .op = .shrn });
+    table.set(.vqtbl1q_u8, NeonCall{ .op = .tbl });
+    table.set(.vpmaxq_u8, NeonCall{ .op = .pmax });
+    table.set(.vrev16q_u8, NeonCall{ .op = .rev16 });
+    table.set(.vreinterpretq_u16_u8, NeonCall.halfwords);
+    table.set(.vreinterpretq_u64_u8, NeonCall.doublewords);
+    table.set(.vreinterpret_u64_u8, NeonCall.bits);
+    table.set(.vget_lane_u64, NeonCall.lane);
+    table.set(.vgetq_lane_u64, NeonCall.lane_q);
+    break :blk table;
+};
 
 pub fn lowerNeon(self: *FnLowerer, site: *const CallSite, generic: ?[2]u32) anyerror!?Val {
-    const name = if (site.imported_fn) |alias| self.ws.interner.get(alias.name) else site.last_str;
-    const call = neon_names.get(name) orelse return null;
-    const path = site.segs;
-    if (site.imported_fn) |alias| {
-        if (!std.mem.eql(u8, self.ws.interner.get(alias.namespace), "aarch64")) return null;
-    } else if (path.len > 1 and site.scoped_owner == null) {
-        const owner = if (self.importedOwner(path)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(path.toks[path.len - 2]);
-        if (!std.mem.eql(u8, owner, "aarch64")) return null;
-    } else return null;
+    const call = neon_calls.get(site.member_op orelse return null) orelse return null;
+    if (site.imported_fn != null) {
+        if (site.module != .aarch64) return null;
+    } else if (site.scoped_owner != null or site.namespace != .aarch64) return null;
 
     const args = site.args;
     const immediate = call == .lane or call == .lane_q or (call == .op and call.op == .shrn);
@@ -533,4 +490,49 @@ pub fn lowerNeon(self: *FnLowerer, site: *const CallSite, generic: ?[2]u32) anye
             return .{ .kind = .agg_ptr, .ty = bytes, .val = result };
         },
     }
+}
+
+pub fn environment(self: *FnLowerer, op: ?@import("registry.zig").Op, args: []const root.NodeIndex) anyerror!?Val {
+    if (args.len == 0 and op == .home_dir) return try self.envDir(.home);
+    if (args.len == 0 and op == .temp_dir) return try self.envDir(.temp);
+    if (args.len == 1 and op == .split_paths) {
+        var paths = try self.coerceToByteSlice(try self.loadThroughRefs((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())));
+        paths.ty = typeck.TY_SLICE_U8;
+        var spec = (try self.iteratorSource(paths, false)) orelse return error.UnsupportedConstruct;
+        spec.mode = .{ .split = .{
+            .pred = try self.iterCallable(parser.null_node),
+            .delimiter = try self.b.constU64(':'),
+            .done = try self.iteratorCounter(),
+            .kind = .plain,
+            .yield_path_buf = true,
+        } };
+        return try self.iteratorHandle(spec);
+    }
+    const os = op == .var_os;
+    if (args.len == 1 and (os or op == .@"var"))
+        return try self.envVar(try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())), os);
+    if (args.len == 0 and op == .current_dir)
+        return try self.fsQuery(try self.literalBytes(".", typeck.TY_SLICE_U8), .fs_canonicalize);
+    if (args.len == 0 and op == .current_exe) {
+        const iter = try arguments(self, false);
+        const opt = try self.emitEntryAlloca(32, 8);
+        _ = try self.b.call(try self.helper(.args_next), .void, &.{ opt, iter.val });
+        const has = try self.b.load64(opt, 0);
+        const zero = try self.b.constU64(0);
+        const ptr = try self.b.select(.u64, has, try self.b.load64(opt, 8), zero);
+        const len = try self.b.select(.u64, has, try self.b.load64(opt, 16), zero);
+        return try self.fsQuery(.{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = ptr, .len = len }, .fs_canonicalize);
+    }
+    const os_args = op == .args_os;
+    if (args.len == 0 and (os_args or op == .args)) {
+        return try arguments(self, os_args);
+    }
+    return null;
+}
+
+fn arguments(self: *FnLowerer, os: bool) !Val {
+    const g = try self.b.globalAddr(0);
+    const argc = try self.b.load64(g, 0);
+    const argv = try self.b.load64(g, 8);
+    return self.ioObject(if (os) &self.out.args_os_iter_ty else &self.out.args_iter_ty, if (os) "__ArgsOs" else "__Args", &.{ "argc", "argv", "idx" }, &.{ argc, argv, try self.b.constU64(0) });
 }

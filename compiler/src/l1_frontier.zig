@@ -1,5 +1,5 @@
 const std = @import("std");
-const ssa = @import("ir/ssa.zig");
+const ssa = @import("ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 

@@ -1654,7 +1654,7 @@ test "env.index project pin and shell delta" {
 }
 
 const registry = @import("registry_store.zig");
-const Workspace = @import("../sema/workspace.zig").Workspace;
+const Workspace = @import("../sema/workspace/mod.zig").Workspace;
 
 test "registry BZDH maps expanded source, token and AST columns across atomic replacement" {
     const t = std.testing;
@@ -1768,7 +1768,7 @@ test "registry parallel loader shares a multi-block module tree and honors opt-o
         var ws = try Workspace.initEmpty(gpa, false);
         defer ws.deinit(gpa);
         const vars = [_:null]?[*:0]const u8{ home_env.ptr, if (i == 2) "BLAZE_NO_DEP_HEAP=1" else "BLAZE_NO_DEP_HEAP=0" };
-        const opts = @import("../sema/workspace.zig").LoadOptions{ .environ = .{ .block = .{ .slice = &vars } }, .jobs = 3 };
+        const opts = @import("../sema/workspace/mod.zig").LoadOptions{ .environ = .{ .block = .{ .slice = &vars } }, .jobs = 3 };
         var input = spec;
         if (i == 3) input.cfg.features = &.{"different"};
         if (i >= 2) {
@@ -1799,7 +1799,7 @@ const mono_hash: [32]u8 = @splat(0);
 /// Compile a chain of distinct functions, with a load from the pack's constant
 /// data at the bottom. Keep the backend's unpatched words as an independent oracle.
 fn compileChain(a: std.mem.Allocator, count: usize) ![]dep.Record {
-    const ssa = @import("../ir/ssa.zig");
+    const ssa = @import("../ir/ssa/mod.zig");
     const types = @import("../codegen/aarch64/types.zig");
     const backend = @import("../codegen/aarch64/function.zig");
     var module: ssa.Module = .{};
@@ -2141,7 +2141,7 @@ test "os_fast resolved std workspace parity" {
     const alloc = arena.allocator();
     const io = std.testing.io;
     const root = "../library/std";
-    var ws = try @import("../sema/workspace.zig").Workspace.loadFromPathWithOptions(std.heap.smp_allocator, io, root, .{ .compute_content_hashes = false });
+    var ws = try @import("../sema/workspace/mod.zig").Workspace.loadFromPathWithOptions(std.heap.smp_allocator, io, root, .{ .compute_content_hashes = false });
     defer ws.deinit(std.heap.smp_allocator);
     var files: std.StringHashMapUnmanaged(void) = .empty;
     var dirs: std.StringHashMapUnmanaged(void) = .empty;

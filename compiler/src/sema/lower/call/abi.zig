@@ -1,4 +1,4 @@
-const movesByValue = @import("../traits/ownership.zig").movesByValue;
+const lowerOperand = @import("construct.zig").lowerOperand;
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -46,10 +46,23 @@ fn forkTestProcess(reporter: usize) callconv(.c) c_int {
     return pid;
 }
 
+const CallTarget = union(enum) {
+    direct: FnId,
+    indirect: ValueId,
+};
+
+pub fn emitCall(b: *root.ssa.SsaBuilder, target: CallTarget, ret: IrType, args: []const ValueId) !ValueId {
+    if (args.len > pack_index + 1) return error.TooManyParams;
+    return switch (target) {
+        .direct => |id| b.call(id, ret, args),
+        .indirect => |addr| b.callIndirect(addr, ret, args),
+    };
+}
+
 pub fn emitExternCall(self: *FnLowerer, item_id: resolve.ItemId, args: []const NodeIndex) anyerror!Val {
     const row = self.res.items.get(item_id);
     const decl = self.ws.files.items(.ast)[row.file_id].fnInfo(row.ast_node);
-    var values: [8]ValueId = undefined;
+    var values: [pack_index + 1]ValueId = undefined;
     if (args.len > values.len) return error.TooManyParams;
     const nodes = &self.ws.files.items(.ast)[row.file_id].nodes;
     const tags = self.ws.files.items(.lexed)[row.file_id].tokens.items(.tag);
@@ -77,19 +90,21 @@ pub fn emitExternCall(self: *FnLowerer, item_id: resolve.ItemId, args: []const N
         else => if (isPtrType(self.tctx, ret)) .ptr else return error.UnsupportedConstruct,
     };
     const name = self.res.link_names.get(item_id) orelse self.ws.interner.get(row.name);
-    const result = if (runtime_helpers.NestedJit.supported and self.opts.test_panic_addr != 0 and args.len == 1 and std.mem.eql(u8, name, "pthread_jit_write_protect_np")) blk: {
-        const target = try self.b.constTyped(.ptr, @intFromPtr(&runtime_helpers.NestedJit.protect));
-        break :blk try self.b.callIndirect(target, ir, values[0..1]);
+    var operands: []const ValueId = values[0..args.len];
+    const address = if (runtime_helpers.NestedJit.supported and self.opts.test_panic_addr != 0 and args.len == 1 and std.mem.eql(u8, name, "pthread_jit_write_protect_np")) blk: {
+        break :blk try self.b.constTyped(.ptr, @intFromPtr(&runtime_helpers.NestedJit.protect));
     } else if (@import("builtin").os.tag != .windows and std.options.enable_segfault_handler and self.opts.test_panic_addr != 0 and args.len == 0 and ret == typeck.TY_I32 and std.mem.eql(u8, name, "fork")) blk: {
         var action: std.posix.Sigaction = undefined;
         std.posix.sigaction(.SEGV, null, &action);
-        const reporter = try self.b.constU64(@intFromPtr(action.handler.sigaction));
-        const target = try self.b.constTyped(.ptr, @intFromPtr(&forkTestProcess));
-        break :blk try self.b.callIndirect(target, ir, &.{reporter});
+        values[0] = try self.b.constU64(@intFromPtr(action.handler.sigaction));
+        operands = values[0..1];
+        break :blk try self.b.constTyped(.ptr, @intFromPtr(&forkTestProcess));
     } else blk: {
         const sym = try self.out.module.internExternSym(self.gpa, name);
-        break :blk try self.b.callIndirect(try self.b.externAddr(sym), ir, values[0..args.len]);
+        break :blk try self.b.externAddr(sym);
     };
+    const target: CallTarget = .{ .indirect = address };
+    const result = try emitCall(&self.b, target, ir, operands);
     // A diverging foreign call has no result and no normal successor.
     if (ret == typeck.TY_NEVER) try self.emitTrap(101);
     if (ir == .void) return .{ .kind = .void_val, .ty = ret };
@@ -123,8 +138,7 @@ pub fn emitFnPointerCall(self: *FnLowerer, callee: Val, args: []const NodeIndex)
     for (args, 0..) |arg, i| {
         const ty = self.tctx.extra_types.items[start + 1 + i];
         spec.params[i + skip] = .{ .name = .empty, .ty = ty, .is_self = false, .self_is_ref = false };
-        values[i] = try lowerArgument(self, arg, ty) orelse return self.poisonVal();
-        if (movesByValue(self.tctx, ty)) try self.consumeLocal(arg, .move);
+        values[i] = try lowerOperand(self, arg, ty, .parameter) orelse return self.poisonVal();
     }
     const abi = try computeFnAbiFromSpec(self.tctx, NONE, NONE, &spec);
     if (erased) {
@@ -155,22 +169,64 @@ pub fn emitDirectCall(self: *FnLowerer, callee_id: FnId, self_recv: ?Val, arg_no
     var eval_args: [max_params]Val = undefined;
     var n_eval: usize = 0;
 
-    var arg_idx: usize = 0;
     for (spec.params[0..spec.param_len]) |p| {
         if (p.is_self) continue;
-        if (arg_idx >= arg_nodes.len) break;
-        eval_args[n_eval] = try lowerArgument(self, arg_nodes[arg_idx], p.ty) orelse return self.poisonVal();
-        if (movesByValue(self.tctx, p.ty)) try self.consumeLocal(arg_nodes[arg_idx], .move);
-        if (p.ty < self.tctx.types.len and self.tctx.types.items(.tag)[p.ty] == .vec_ty and self.tctx.types.items(.b)[p.ty] == 1)
-            eval_args[n_eval] = try self.iteratorArgument(eval_args[n_eval], self.bufferElem(p.ty));
+        if (n_eval == arg_nodes.len) break;
+        const value = try lowerOperand(self, arg_nodes[n_eval], p.ty, .parameter) orelse return self.poisonVal();
+        eval_args[n_eval] = if (p.ty < self.tctx.types.len and self.tctx.types.items(.tag)[p.ty] == .vec_ty and self.tctx.types.items(.b)[p.ty] == 1)
+            try self.iteratorArgument(value, self.bufferElem(p.ty))
+        else
+            value;
         n_eval += 1;
-        arg_idx += 1;
     }
     return self.emitPreEvaluatedCall(callee_id, self_recv, eval_args[0..n_eval]);
 }
 
 pub fn emitPreEvaluatedCall(self: *FnLowerer, callee_id: FnId, self_recv: ?Val, eval_args: []const Val) anyerror!Val {
     return self.emitAbiCall(self.out.fn_specs.items[callee_id], self.out.fn_abis.items[callee_id], null, self_recv, eval_args);
+}
+
+fn adjustReceiver(self: *FnLowerer, p: root.MonoParamSpec, input: Val) anyerror!Val {
+    var receiver = input;
+    // A ref binding on a borrowed closure argument can supply &&T
+    // to a method whose &self ABI expects just &T.
+    if (p.self_is_ref and self.tctx.derefAll(receiver.ty) == self.tctx.derefAll(p.ty)) {
+        const target = self.tctx.derefType(p.ty);
+        // Borrow the descriptor or reference itself, including &self when Self = &T.
+        const target_tag = self.tctx.types.items(.tag)[target];
+        // Autoderef can expose the referent before selecting an impl for &T.
+        // Reborrow it before passing the address of Self to the callee.
+        if (target_tag == .ref_imm and self.tctx.derefType(target) == receiver.ty)
+            receiver = try self.referenceValue(receiver, false);
+        if (receiver.ty == target and !isPairType(self.tctx, p.ty) and
+            (receiver.kind == .dyn_obj or target_tag == .ref_imm or target_tag == .ref_mut or isRawPointer(self.tctx, target)))
+        {
+            // A returned iterator can retain &self beyond this frame.
+            if (receiver.kind == .dyn_obj) {
+                if (@import("../expr.zig").takeMethodRecvPlace(self, target)) |ptr|
+                    return Val{ .kind = .scalar, .ty = p.ty, .val = ptr };
+            }
+            return try self.referenceValue(receiver, self.tctx.types.items(.tag)[p.ty] == .ref_mut);
+        }
+        // Owned primitives and fieldless enum discriminants need storage for &self.
+        if (receiver.ty == target and target != p.ty and
+            (target_tag == .prim or (target_tag == .enum_ty and !self.tctx.enumHasPayload(target))) and
+            !isPairType(self.tctx, p.ty))
+        {
+            const layout = self.tctx.layoutOf(target);
+            const slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
+            try self.emitStoreTyped(slot, 0, target, receiver);
+            return .{ .kind = .scalar, .ty = p.ty, .val = slot };
+        }
+        while (receiver.kind == .scalar and receiver.ty != p.ty) {
+            const inner = self.tctx.derefType(receiver.ty);
+            if (inner == receiver.ty or inner == target) break;
+            receiver = try self.emitLoadTyped(receiver.val, 0, inner);
+        }
+    }
+    if (!p.self_is_ref and self.tctx.derefAll(receiver.ty) == p.ty)
+        return try self.loadThroughRefs(receiver);
+    return receiver;
 }
 
 pub fn emitAbiCall(self: *FnLowerer, spec: MonoFnSpec, callee_abi: FnAbi, indirect: ?ValueId, self_recv: ?Val, eval_args: []const Val) anyerror!Val {
@@ -195,49 +251,9 @@ pub fn emitAbiCall(self: *FnLowerer, spec: MonoFnSpec, callee_abi: FnAbi, indire
             if (!p.is_self and arg_idx < eval_args.len) arg_idx += 1;
             continue;
         }
-        const v: Val = if (p.is_self) blk: {
-            var receiver = self_recv orelse return error.UnsupportedConstruct;
-            // A ref binding on a borrowed closure argument can supply &&T
-            // to a method whose &self ABI expects just &T.
-            if (p.self_is_ref and self.tctx.derefAll(receiver.ty) == self.tctx.derefAll(p.ty)) {
-                const target = self.tctx.derefType(p.ty);
-                // Borrow the descriptor or reference itself, including &self when Self = &T.
-                const target_tag = self.tctx.types.items(.tag)[target];
-                // Autoderef can expose the referent before selecting an impl for &T.
-                // Reborrow it before passing the address of Self to the callee.
-                if (target_tag == .ref_imm and self.tctx.derefType(target) == receiver.ty)
-                    receiver = try self.referenceValue(receiver, false);
-                if (receiver.ty == target and !isPairType(self.tctx, p.ty) and
-                    (receiver.kind == .dyn_obj or target_tag == .ref_imm or target_tag == .ref_mut or isRawPointer(self.tctx, target)))
-                {
-                    // A returned iterator can retain &self beyond this frame.
-                    if (receiver.kind == .dyn_obj) {
-                        if (@import("../expr.zig").takeMethodRecvPlace(self, target)) |ptr|
-                            break :blk Val{ .kind = .scalar, .ty = p.ty, .val = ptr };
-                    }
-                    break :blk try self.referenceValue(receiver, self.tctx.types.items(.tag)[p.ty] == .ref_mut);
-                }
-                // Owned primitives and fieldless enum discriminants need storage for &self.
-                if (receiver.ty == target and target != p.ty and
-                    (self.tctx.types.items(.tag)[target] == .prim or
-                        (self.tctx.types.items(.tag)[target] == .enum_ty and !self.tctx.enumHasPayload(target))) and
-                    !isPairType(self.tctx, p.ty))
-                {
-                    const layout = self.tctx.layoutOf(target);
-                    const slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
-                    try self.emitStoreTyped(slot, 0, target, receiver);
-                    break :blk .{ .kind = .scalar, .ty = p.ty, .val = slot };
-                }
-                while (receiver.kind == .scalar and receiver.ty != p.ty) {
-                    const inner = self.tctx.derefType(receiver.ty);
-                    if (inner == receiver.ty or inner == target) break;
-                    receiver = try self.emitLoadTyped(receiver.val, 0, inner);
-                }
-            }
-            if (!p.self_is_ref and self.tctx.derefAll(receiver.ty) == p.ty)
-                break :blk try self.loadThroughRefs(receiver);
-            break :blk receiver;
-        } else blk: {
+        const v: Val = if (p.is_self)
+            try adjustReceiver(self, p, self_recv orelse return error.UnsupportedConstruct)
+        else blk: {
             if (arg_idx >= eval_args.len) return error.UnsupportedConstruct;
             const a_val = eval_args[arg_idx];
             arg_idx += 1;
@@ -262,6 +278,7 @@ pub fn emitAbiCall(self: *FnLowerer, spec: MonoFnSpec, callee_abi: FnAbi, indire
         }
     }
 
+    if (n_args != callee_abi.ssa_param_count) return error.UnsupportedConstruct;
     if (callee_abi.needsPack()) {
         const overflow = call_args[pack_index..n_args];
         const pack = try self.emitEntryAlloca(@intCast(overflow.len * 8), 8);
@@ -269,10 +286,8 @@ pub fn emitAbiCall(self: *FnLowerer, spec: MonoFnSpec, callee_abi: FnAbi, indire
         call_args[pack_index] = pack;
     }
     const physical_args = call_args[0..callee_abi.physicalCount()];
-    const ret_v = if (indirect) |addr|
-        try self.b.callIndirect(addr, callee_abi.ssa_ret_type, physical_args)
-    else
-        try self.b.call(callee_abi.fn_id, callee_abi.ssa_ret_type, physical_args);
+    const target: CallTarget = if (indirect) |addr| .{ .indirect = addr } else .{ .direct = callee_abi.fn_id };
+    const ret_v = try emitCall(&self.b, target, callee_abi.ssa_ret_type, physical_args);
     if (callee_abi.has_sret) {
         if (isPairType(self.tctx, callee_abi.ret_ty)) {
             return self.emitLoadTyped(sret_slot, 0, callee_abi.ret_ty);

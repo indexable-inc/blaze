@@ -213,7 +213,7 @@ pub fn iteratorSource(self: *FnLowerer, recv: Val, borrow: bool) !?IterSpec {
         .unbounded = unbounded,
         .end = end,
         .index = try self.iteratorCounter(),
-        .next_fn = next_fn,
+        .builtin = if (next_fn) |method| .{ .custom = method } else .none,
         .borrow = borrow or (ty != recv.ty and !owned_cursor) or recv.kind == .slice,
         // IntoIterator preserves &mut, while .iter() takes a shared reborrow.
         .mutable = !borrow and self.tctx.types.items(.tag)[recv.ty] == .ref_mut,
@@ -240,12 +240,13 @@ pub fn pollIterator(self: *FnLowerer, spec: IterSpec) anyerror!Val {
         .causes => try self.nextCause(spec),
         .chain => |rhs| try self.chainNext(spec, rhs),
         .buf_lines => |reader| try self.bufLinesNext(reader.ptr, reader.kind),
-        .none => blk: {
+        .none => return error.UnsupportedConstruct,
+        .custom => |next| blk: {
             const ty = self.tctx.derefAll(sequence.ty);
             const method = if (spec.reverse)
                 self.lookupTraitMethod(ty, self.tctx.structNameSym(ty) orelse return error.UnsupportedConstruct, self.ws.interner.lookup("DoubleEndedIterator") orelse return error.UnsupportedConstruct, self.ws.interner.lookup("next_back") orelse return error.UnsupportedConstruct)
             else
-                spec.next_fn;
+                next;
             break :blk try self.emitGenericItemCall(method orelse return error.UnsupportedConstruct, ty, sequence, &.{}, null, typeck.TY_ERROR);
         },
     };

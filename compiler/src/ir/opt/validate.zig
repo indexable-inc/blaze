@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const l1 = @import("../../l1_frontier.zig");
 const Op = ssa.Op;
 const Function = ssa.Function;

@@ -1,7 +1,7 @@
 pub const typeck = @import("../typeck.zig");
 pub const std = @import("std");
 pub const Allocator = std.mem.Allocator;
-pub const ssa = @import("../../ir/ssa.zig");
+pub const ssa = @import("../../ir/ssa/mod.zig");
 
 pub const FnId = ssa.FnId;
 pub const SsaBuilder = ssa.SsaBuilder;

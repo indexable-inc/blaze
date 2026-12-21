@@ -1,7 +1,7 @@
 //! Affine SSA recurrences. Keep proofs local to a single-entry loop spine.
 //! No dominator or use tables on functions without a candidate.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const F = ssa.Function;
 const A = std.mem.Allocator;
 

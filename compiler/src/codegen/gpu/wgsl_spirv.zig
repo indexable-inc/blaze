@@ -1,5 +1,5 @@
 const std = @import("std");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const Module = struct {
     a: std.mem.Allocator,
     w: std.ArrayList(u32) = .empty,

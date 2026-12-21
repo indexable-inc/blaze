@@ -3,7 +3,7 @@
 //! even across word overflow. For n = qP + r, element i occurs q + (i < r)
 //! times. Visiting min(n,P) entries never introduces a speculative read.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const scev = @import("scev.zig");
 const F = ssa.Function;
 const A = std.mem.Allocator;

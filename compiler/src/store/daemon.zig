@@ -401,13 +401,7 @@ pub const Daemon = struct {
     // Claim a live handle before dereferencing it. No allocation survives stop.
     next: ?*Daemon = null,
     var live: ?*Daemon = null;
-    var locked = std.atomic.Value(bool).init(false);
-    fn lock() void {
-        while (locked.swap(true, .acquire)) std.atomic.spinLoopHint();
-    }
-    fn unlock() void {
-        locked.store(false, .release);
-    }
+    var live_lock: @import("../fast/sync.zig").Lock = .{};
 
     pub fn start(gpa: Alloc, cfg: DaemonConfig) !*Daemon {
         if (os != .macos) return error.UnsupportedPlatform;
@@ -488,21 +482,21 @@ pub const Daemon = struct {
             utility.join();
         }
         d.thread = try std.Thread.spawn(.{}, run, .{ d, utility });
-        lock();
+        live_lock.lock();
         d.next = live;
         live = d;
-        unlock();
+        live_lock.unlock();
         return d;
     }
 
     pub fn stop(self: *Daemon) void {
         if (os != .macos) unreachable;
-        lock();
+        live_lock.lock();
         var link = &live;
         while (link.*) |d| {
             if (d == self) {
                 link.* = d.next;
-                unlock();
+                live_lock.unlock();
                 send(d.wake[1], "x") catch |err| std.log.err("daemon wake: {t}", .{err});
                 d.thread.join();
                 d.requests.deinit();
@@ -520,7 +514,7 @@ pub const Daemon = struct {
             }
             link = &d.next;
         }
-        unlock();
+        live_lock.unlock();
     }
 
     pub fn watchedFileCount(self: *const Daemon) usize {

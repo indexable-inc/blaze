@@ -10,7 +10,7 @@ pub const Table = struct {
     base: usize,
     len: usize,
     offsets: []const u32,
-    functions: []const @import("../ir/ssa.zig").Function,
+    functions: []const @import("../ir/ssa/mod.zig").Function,
     fn lookup(t: Table, pc: usize) ?usize {
         const off = pc -% t.base;
         if (off >= t.len) return null;

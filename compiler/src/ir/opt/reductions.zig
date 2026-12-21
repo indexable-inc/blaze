@@ -1,6 +1,6 @@
 //! Isolated kernels can have one contiguous fill store or read-only reductions.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 const none = ssa.NONE;

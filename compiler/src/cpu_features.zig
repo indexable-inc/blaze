@@ -22,8 +22,7 @@ pub const CpuFeatures = packed struct(u64) {
     }
     pub fn native() CpuFeatures {
         if (comptime builtin.cpu.arch != .aarch64) return .{};
-        if (state.load(.acquire) != .ready) initialize();
-        return snapshot;
+        return (snapshot.get(probe) catch unreachable).*;
     }
 };
 pub const native = CpuFeatures.native;
@@ -34,21 +33,14 @@ pub fn portableMask() u64 {
     return (CpuFeatures{}).mask();
 }
 
-const State = enum(u8) { cold, probing, ready };
-var state = std.atomic.Value(State).init(.cold);
-var snapshot: CpuFeatures = undefined;
+var snapshot: @import("fast/sync.zig").Once(CpuFeatures) = .{};
 
-fn initialize() void {
-    if (state.cmpxchgStrong(.cold, .probing, .acquire, .acquire) == null) {
-        snapshot = switch (builtin.os.tag) {
-            .macos => probeDarwin(),
-            .linux => probeLinux(),
-            else => .{},
-        };
-        state.store(.ready, .release);
-    } else {
-        while (state.load(.acquire) != .ready) std.atomic.spinLoopHint();
-    }
+fn probe() error{}!CpuFeatures {
+    return switch (builtin.os.tag) {
+        .macos => probeDarwin(),
+        .linux => probeLinux(),
+        else => .{},
+    };
 }
 
 // Also permit first-use initialization in embedders without constructors.

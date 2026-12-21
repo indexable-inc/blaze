@@ -19,19 +19,19 @@ pub const accel_binary_ast = @import("accel/binary_ast.zig");
 pub const accel_pgo_tier_up = @import("accel/pgo_tier_up.zig");
 pub const cas = @import("cas.zig");
 pub const lexer = @import("front/lexer.zig");
-pub const parser = @import("front/parser.zig");
+pub const parser = @import("front/parser/mod.zig");
 pub const manifest = @import("front/manifest.zig");
-pub const macro = @import("front/macro.zig");
-pub const workspace = @import("sema/workspace.zig");
-pub const resolve = @import("sema/resolve.zig");
+pub const macro = @import("front/macro/mod.zig");
+pub const workspace = @import("sema/workspace/mod.zig");
+pub const resolve = @import("sema/resolve/mod.zig");
 pub const typeck = @import("sema/typeck.zig");
 pub const lower = @import("sema/lower.zig");
-pub const ssa = @import("ir/ssa.zig");
+pub const ssa = @import("ir/ssa/mod.zig");
 pub const l1_frontier = @import("l1_frontier.zig");
 pub const opt = @import("ir/opt.zig");
 pub const aarch64 = @import("codegen/aarch64.zig");
 pub const gh_fetch = @import("store/gh_fetch.zig");
-pub const climb = @import("climb.zig");
+pub const climb = @import("climb/mod.zig");
 pub const jit = @import("codegen/jit.zig");
 pub const macho = @import("codegen/macho.zig");
 pub const x86_64 = @import("codegen/x86_64.zig");
@@ -59,7 +59,6 @@ const cmdDaemon = @import("cli/store_cmd.zig").cmdDaemon;
 pub const std_options: std.Options = if (builtin.os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
 
 pub fn main(init: std.process.Init) u8 {
-    common.cli_io = init.io;
     common.cfg = OutputConfig.init(null, null);
     return dispatch(init) catch |err| {
         if (err != error.Diagnosed) {
@@ -210,10 +209,10 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     const io = init.io;
     if (eq(cmd, "ood-info") or eq(cmd, "bench-ood")) {
         if (args.len != 0) return diagnose("{s} takes no arguments", .{cmd});
-        if (eq(cmd, "ood-info") and common.cfg.unified()) try emitReport(try wire.buildAccelInfoReport(init.arena.allocator())) else if (eq(cmd, "ood-info")) try wire.cmdAccelInfo(stdout) else try wire.cmdBenchAccel(gpa, io, stdout);
+        if (eq(cmd, "ood-info") and common.cfg.unified()) try emitReport(io, try wire.buildAccelInfoReport(init.arena.allocator())) else if (eq(cmd, "ood-info")) try wire.cmdAccelInfo(stdout) else try wire.cmdBenchAccel(gpa, io, stdout);
         return 0;
     }
-    if (eq(cmd, "explain")) return cmdExplain(args, stdout);
+    if (eq(cmd, "explain")) return cmdExplain(io, args, stdout);
     if (eq(cmd, "repl") or eq(cmd, "eval") or eq(cmd, "mcp")) return @import("cli/repl_cmd.zig").run(init, cmd, args, stdout);
     if (eq(cmd, "toolchain") or eq(cmd, "self")) return @import("cli/toolchain_cmd.zig").command(init, cmd, args, stdout);
     if (eq(cmd, "check") or eq(cmd, "build") or eq(cmd, "run")) {
@@ -310,11 +309,11 @@ fn printUsage(w: anytype) !void {
     , .{});
 }
 
-fn cmdExplain(args: []const Bytes, stdout: *Io.Writer) !u8 {
+fn cmdExplain(io: Io, args: []const Bytes, stdout: *Io.Writer) !u8 {
     if (args.len > 1) return diagnose("explain takes at most one topic (fast-run, inc-test, superopt, or all)", .{});
     const topic = if (args.len == 0) "all" else args[0];
     const rep = report.explainReport(topic) orelse return diagnose("unknown explain topic '{s}' (expected fast-run, inc-test, superopt, or all)", .{topic});
-    if (common.cfg.report_html) |path| try report.writeHtmlReport(common.cli_io, path, rep);
+    if (common.cfg.report_html) |path| try report.writeHtmlReport(io, path, rep);
     try report.render(rep, common.cfg.format, stdout);
     return 0;
 }

@@ -1,8 +1,8 @@
 const std = @import("std");
-const workspace = @import("../workspace.zig");
-const resolve = @import("../resolve.zig");
+const workspace = @import("../workspace/mod.zig");
+const resolve = @import("../resolve/mod.zig");
 const lexer = @import("../../front/lexer.zig");
-const parser = @import("../../front/parser.zig");
+const parser = @import("../../front/parser/mod.zig");
 const cas = @import("../../cas.zig");
 
 // windows-sys generates its API with include! and windows_link::link!.

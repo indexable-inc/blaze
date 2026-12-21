@@ -1,5 +1,5 @@
 const enc = @import("enc.zig");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 
 pub fn emit(c: anytype, x: ssa.Inst) !void {
     const b = c.b;

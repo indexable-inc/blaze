@@ -225,7 +225,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
             {
                 const n = try self.b.constU64(self.tctx.types.items(.b)[hint_ty]);
                 try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, v.len, n));
-                return self.copyArray(v.val, hint_ty);
+                return self.emitSnapshot(v.val, hint_ty);
             }
             if (v.ty < self.tctx.types.len and self.tctx.types.items(.tag)[v.ty] == .cow_ty) {
                 var view = try self.coerceToByteSlice(v);
@@ -242,7 +242,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
                     return .{ .kind = .slice, .ty = hint_ty, .val = v.val, .len = try self.b.constU64(self.tctx.types.items(.b)[inner_ty]) };
                 }
                 if (byte_array and inner_ty != hint_ty) return error.InvalidLiteral;
-                return self.copyArray(v.val, inner_ty);
+                return self.emitSnapshot(v.val, inner_ty);
             }
             if (v.kind == .dyn_obj and self.tctx.types.items(.tag)[inner_ty] == .dyn_callable) return v;
             if (v.kind == .dyn_obj) return self.coerceToDynTrait(v, inner_ty);
