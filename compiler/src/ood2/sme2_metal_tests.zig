@@ -1,0 +1,150 @@
+const std = @import("std");
+const sme = @import("sme2_512bit.zig");
+const metal = @import("metal_zerocopy.zig");
+const testing = std.testing;
+const print = std.debug.print;
+const mib = 1024 * 1024;
+
+extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+
+test "M5 Max streaming vector length" {
+    try testing.expect(sme.hasSme2());
+    try testing.expectEqual(@as(usize, 2), try sme.memchr("abcabc", 'c'));
+    try testing.expectEqual(@as(usize, 64), sme.probeSvlBytes());
+}
+
+test "memchr across every alignment, length, and first match" {
+    var kernel = try sme.emitSme2Memchr256();
+    defer kernel.deinit();
+    var storage: [576]u8 align(64) = undefined;
+    for (0..64) |offset| {
+        const needle: u8 = @truncate(offset * 73);
+        @memset(&storage, ~needle);
+        for (0..513) |len| {
+            const data = storage[offset..][0..len];
+            // A hit just outside the slice must not affect the result.
+            storage[offset + len] = needle;
+            try testing.expectEqual(sme.scalarMemchr(data.ptr, len, needle), kernel.run(data.ptr, len, needle));
+            storage[offset + len] = ~needle;
+            for (data, 0..) |*byte, i| {
+                byte.* = needle;
+                const first = sme.scalarMemchr(data.ptr, len, needle);
+                try testing.expectEqual(first, kernel.run(data.ptr, len, needle));
+                if (i + 1 < len) {
+                    data[len - 1] = needle;
+                    try testing.expectEqual(first, kernel.run(data.ptr, len, needle));
+                    data[len - 1] = ~needle;
+                }
+                byte.* = ~needle;
+            }
+        }
+    }
+}
+
+test "memchr reduction rejects disjoint nonzero differences and preserves vector order" {
+    var kernel = try sme.emitSme2Memchr256();
+    defer kernel.deinit();
+    var data: [2 * 8192 + 257]u8 = undefined;
+    for (0..256) |n| {
+        const needle: u8 = @intCast(n);
+        for (&data, 0..) |*byte, i| byte.* = needle ^ (@as(u8, 1) << @as(u3, @truncate(i / 64)));
+        try testing.expectEqual(data.len, kernel.run(&data, data.len, needle));
+        // Later vectors have hits in earlier lanes, including the final tail.
+        for ([_]usize{ 16640, 16384, 16383, 12345, 8193, 8192, 8191, 1024, 960, 897, 834, 771, 767, 0 }) |index| {
+            data[index] = needle;
+            try testing.expectEqual(index, kernel.run(&data, data.len, needle));
+        }
+    }
+}
+
+test "byte classes across all values, alignments and tails" {
+    var kernel = try sme.emitSme2ByteClassScan();
+    defer kernel.deinit();
+    var input: [576]u8 align(64) = undefined;
+    var expected: [640]u8 align(64) = undefined;
+    var actual: [640]u8 align(64) = undefined;
+    for (&input, 0..) |*b, i| b.* = @truncate(i * 137);
+    for (0..64) |offset| {
+        const src = input[offset..].ptr;
+        const start = 64 - offset;
+        for (0..514) |len| {
+            @memset(&expected, 0xab);
+            @memset(&actual, 0xab);
+            sme.scalarByteClassScan(src, len, expected[start..].ptr);
+            kernel.run(src, len, actual[start..].ptr);
+            try testing.expectEqualSlices(u8, &expected, &actual);
+            @memset(&actual, 0xab);
+            sme.neonByteClassScan(src, len, actual[start..].ptr);
+            try testing.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
+}
+
+// One warm-up then median latency. The memory barrier keeps repeated
+// read-only searches and repeated writes observable to the optimizer.
+fn rate(comptime func: anytype, args: anytype) f64 {
+    const samples = if (@import("builtin").mode == .fast) 11 else 5;
+    var times: [samples]u64 = undefined;
+    for (0..times.len + 1) |i| {
+        asm volatile ("" ::: .{ .memory = true });
+        const start = clock_gettime_nsec_np(.UPTIME_RAW);
+        const result = @call(.auto, func, args);
+        if (@TypeOf(result) != void) std.mem.doNotOptimizeAway(result);
+        asm volatile ("" ::: .{ .memory = true });
+        const elapsed = clock_gettime_nsec_np(.UPTIME_RAW) - start;
+        if (i != 0) times[i - 1] = elapsed;
+    }
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    return @as(f64, @floatFromInt(args[args.len - 2])) / @as(f64, @floatFromInt(times[times.len / 2]));
+}
+
+fn report(name: []const u8, len: usize, scalar: f64, neon: f64, stream: f64) void {
+    print("\n{s} {d} MiB input GB/s  scalar {d:.2}  NEON {d:.2}  SME2 {d:.2}  SME2/scalar {d:.2}x  SME2/NEON {d:.2}x", .{ name, len / mib, scalar, neon, stream, stream / scalar, stream / neon });
+}
+
+test "streaming vs NEON and scalar" {
+    var search = try sme.emitSme2Memchr256();
+    defer search.deinit();
+    var classify = try sme.emitSme2ByteClassScan();
+    defer classify.deinit();
+    const alloc = testing.allocator;
+    const input = try alloc.alloc(u8, 32 * mib);
+    defer alloc.free(input);
+    const out = try alloc.alloc(u8, input.len);
+    defer alloc.free(out);
+    for (input, 0..) |*b, i| b.* = @intCast(i % 255);
+    for ([_]usize{ 4 * mib, 32 * mib }) |len| {
+        const needle: u8 = 255;
+        const find = .{ input.ptr, len, needle };
+        const scan = .{ input.ptr, len, out.ptr };
+        try testing.expectEqual(len, @call(.auto, sme.neonMemchr64, find));
+        try testing.expectEqual(len, search.run(input.ptr, len, needle));
+        report("memchr miss", len, rate(sme.scalarMemchr, find), rate(sme.neonMemchr64, find), rate(@TypeOf(search).run, .{search} ++ find));
+        const scalar = rate(sme.scalarByteClassScan, scan);
+        const neon = rate(sme.neonByteClassScan, scan);
+        const stream = rate(@TypeOf(classify).run, .{classify} ++ scan);
+        report("byte class", len, scalar, neon, stream);
+        print("  SME2 R+W {d:.2} GB/s", .{2 * stream});
+    }
+    print("\n", .{});
+}
+
+fn gpuReport(name: []const u8, m: anytype) void {
+    print("\n{s} dispatch {d:.4} ms  GPU {d:.4} ms  total {d:.4} ms  GPU input {d:.2} GB/s  R+W {d:.2} GB/s  CPU 1 thread {d:.4} ms ({d:.2}x)  {d} threads {d:.4} ms ({d:.2}x)", .{
+        name, m.dispatch_ms, m.gpu_ms, m.total_ms, m.throughput_gbps, m.traffic_gbps, m.single_ms, m.single_ms / m.total_ms, m.threads, m.multi_ms, m.multi_ms / m.total_ms,
+    });
+}
+
+test "Metal shared buffers vs CPU, partial groups and 64 MiB" {
+    var ctx = try metal.MetalContext.init();
+    defer ctx.deinit();
+    try testing.expect(ctx.device_name.len > 0);
+    print("\n{s}  MSL compile {d:.3} ms  speedups vs warm wall time", .{ ctx.device_name, ctx.compile_ms });
+    for ([_]usize{ 4, 68, 16452, 64 * mib }) |size| {
+        const m = try ctx.benchmark(testing.allocator, size);
+        print("\n{d} bytes", .{size});
+        gpuReport("byte_scan_64", m.scan);
+        gpuReport("hash_mix_u32", m.hash);
+    }
+    print("\n", .{});
+}
