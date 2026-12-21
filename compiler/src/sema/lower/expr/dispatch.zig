@@ -77,6 +77,7 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
         .expr_literal => return self.lowerLiteral(main_tok, hint_ty),
         .expr_path => {
             if (self.parsePathTarget(node, hint_ty)) |target| {
+                try self.out.prepareClosure(self.gpa);
                 // Function items carry their identity in the monomorphized callable type.
                 const id: u32 = @intCast(self.out.closures.items.len);
                 const ty = try self.tctx.internClosure(self.gpa, id, typeck.TY_VOID);

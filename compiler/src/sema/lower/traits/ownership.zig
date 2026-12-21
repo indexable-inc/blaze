@@ -157,7 +157,7 @@ pub fn emitDeepClone(self: *FnLowerer, value: Val, ty: TypeId) anyerror!Val {
 pub fn isMemDrop(self: *FnLowerer, segs: PathSegs) !bool {
     const root_node = self.tokSlice(segs.toks[0]);
     if (segs.len == 1) {
-        const sym = try self.ws.interner.intern(self.gpa, root_node);
+        const sym = self.ws.interner.lookup(root_node) orelse return true;
         if (self.lookupLocal(sym) != null or self.lookupBlockUse(sym) != null) return false;
         if (self.res.lookupInScope(self.scope, sym)) |item|
             return self.res.items.items(.kind)[item] != .fn_def;
@@ -394,9 +394,10 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
     }
     const owner = self.tctx.structNameSym(ty) orelse return error.UnsupportedConstruct;
     if (self.ws.interner.lookup("Drop")) |trait_sym| {
-        const method = try self.ws.interner.intern(self.gpa, "drop");
-        if (self.lookupTraitMethod(ty, owner, trait_sym, method)) |item|
-            _ = try self.emitGenericItemCall(item, ty, value, &.{}, null, typeck.TY_VOID);
+        if (self.ws.interner.lookup("drop")) |method| {
+            if (self.lookupTraitMethod(ty, owner, trait_sym, method)) |item|
+                _ = try self.emitGenericItemCall(item, ty, value, &.{}, null, typeck.TY_VOID);
+        }
     }
     // Drop sees the intact value. Its mutations determine which fields remain live.
     if (value.kind == .agg_ptr)

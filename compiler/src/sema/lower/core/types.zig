@@ -187,6 +187,8 @@ pub const StructuralOp = enum { clone, eq, debug, drop };
 
 const BodyScanSlice = struct { slot_start: u32, slot_len: u32, mut_start: u32, mut_len: u32 };
 pub const LoweredModule = struct {
+    pub const published: FnId = 1 << 31;
+    pub const StructuralKey = struct { op: StructuralOp, ty: TypeId };
     pub const VtableSlotKey = struct { trait_item: ItemId, slot: u32 };
     pub const LazyVtable = struct {
         trait_item: ItemId,
@@ -198,6 +200,7 @@ pub const LoweredModule = struct {
 
     pub const static_capacity = 1024 * 1024;
     pub const StaticSlot = struct { offset: u32, initializer: ?TypeId = null };
+    wave_parent: ?*const LoweredModule = null,
     array_methods_start: usize = 0,
     body_scan_cache: std.AutoHashMapUnmanaged(ItemId, BodyScanSlice) = .empty,
     body_scan_syms: std.ArrayListUnmanaged(SymId) = .empty,
@@ -226,7 +229,7 @@ pub const LoweredModule = struct {
 
     // Demand-driven monomorphization & runtime helper caches
     mono_map: std.AutoHashMapUnmanaged(MonoKey, FnId) = .empty,
-    structural_fns: std.AutoHashMapUnmanaged(struct { op: StructuralOp, ty: TypeId }, FnId) = .empty,
+    structural_fns: std.AutoHashMapUnmanaged(StructuralKey, FnId) = .empty,
     closure_fn_map: std.AutoHashMapUnmanaged(ClosureCallKey, FnId) = .empty,
     closures: std.ArrayListUnmanaged(ClosureRecord) = .empty,
     work_queue: std.ArrayListUnmanaged(FnId) = .empty,
@@ -245,6 +248,11 @@ pub const LoweredModule = struct {
     byte_matches_ty: ?TypeId = null,
     bytes_eq_fn: ?FnId = null,
     validate_utf8_fn: ?FnId = null,
+
+    pub fn prepareClosure(self: *LoweredModule, gpa: Allocator) !void {
+        const parent = self.wave_parent orelse return;
+        if (self.closures.items.ptr == parent.closures.items.ptr) self.closures = try parent.closures.clone(gpa);
+    }
 
     pub fn addDiagnostic(self: *LoweredModule, gpa: Allocator, diag: Diagnostic) Allocator.Error!void {
         var owned = diag;

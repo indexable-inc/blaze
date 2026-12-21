@@ -159,6 +159,7 @@ pub fn inferCallableOutput(
     const has_output = close + 2 < end and tags[close + 1] == .arrow;
     const input = if (count == 1) inputs[0] else typeck.TY_ERROR;
     if (kind == .closure_ty) {
+        if (self.out.wave_parent) |parent| if (self.tctx.types.items(.a)[callable] < parent.closures.items.len) return error.RequiresOwner;
         const record = &self.out.closures.items[self.tctx.types.items(.a)[callable]];
         // Reborrow each argument using the bound's mutability and pointee,
         // even when the call supplies a mutable reference or a fixed array.

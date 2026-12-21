@@ -222,6 +222,7 @@ fn borrowedIndex(self: *FnLowerer, ty: TypeId, idx: Val, mutable: bool) !?root.F
     // The shared mono resolver only binds impl-only arguments for From.
     var spec = self.out.fn_specs.items[id];
     if (spec.subst.lookup(sym) == null) {
+        if (self.out.wave_parent != null) return error.RequiresOwner;
         spec.subst = subst;
         spec.params[1].ty = idx.ty;
         spec.ret_ty = try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, fi, info.ret_ty, &subst);

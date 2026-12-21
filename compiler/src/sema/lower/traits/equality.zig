@@ -337,6 +337,7 @@ pub fn emitEqBody(self: *FnLowerer, lv: Val, rv: Val) anyerror!ValueId {
 
 // Publish before lowering fields so recursive Vec and Box edges emit calls.
 pub fn structuralHelper(self: *FnLowerer, op: StructuralOp, ty: TypeId) anyerror!FnId {
+    if (self.out.wave_parent) |parent| if (parent.structural_fns.get(.{ .op = op, .ty = ty })) |id| return id | root.LoweredModule.published;
     if (self.out.structural_fns.get(.{ .op = op, .ty = ty })) |id| return id;
     const name: []const u8 = switch (op) {
         .drop => "__blaze_drop",

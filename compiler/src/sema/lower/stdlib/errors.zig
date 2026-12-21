@@ -44,7 +44,7 @@ pub fn errorWithCause(self: *FnLowerer, input: Val, ty: TypeId, context: union(e
     const bytes = try b.add(msg_offset, msg_len);
     const base = try self.b.call(try self.helper(.box_alloc), .ptr, &.{bytes});
     const payload = if (prefix == 0) base else try self.b.gep(base, try self.b.constU64(prefix), 1);
-    try self.b.store64(payload, try self.b.constU64(input.ty), 0);
+    try self.b.store64(payload, try self.b.constU64(try self.tctx.runtimeType(input.ty)), 0);
     const next = if (cause) |source| blk: {
         const ptr = try self.b.gep(payload, try self.b.constU64(cause_offset), 1);
         try self.emitStoreTyped(ptr, 0, ty, source);

@@ -14,6 +14,7 @@ const collectIdentRefsInSubtree = root.collectIdentRefsInSubtree;
 
 /// Lowers a closure expression into a zero-cost stack-allocated environment struct!
 pub fn lowerClosureExpr(self: *FnLowerer, closure_node: NodeIndex) anyerror!Val {
+    try self.out.prepareClosure(self.gpa);
     const cinfo = self.ast().closureInfo(closure_node);
 
     // Collect all outer local names referenced inside this closure body (excluding closure's own params).

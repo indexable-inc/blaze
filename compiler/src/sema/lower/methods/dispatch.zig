@@ -345,7 +345,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             const actual = try self.b.load64(payload, 0);
             const ptr = try self.b.gep(payload, try self.b.constU64(16), 1);
             const result = try self.emitOptionSome(.{ .kind = .scalar, .ty = reference, .val = ptr }, typeck.TY_ERROR);
-            try self.b.store64(result.val, try self.b.cmp(.cmp_eq, actual, try self.b.constU64(target)), 0);
+            try self.b.store64(result.val, try self.b.cmp(.cmp_eq, actual, try self.b.constU64(try self.tctx.runtimeType(target))), 0);
             return result;
         }
     }
