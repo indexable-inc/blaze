@@ -34,7 +34,7 @@ const Input = @import("target.zig").Input;
 const frontendFailed = @import("check_cmd.zig").frontendFailed;
 const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
 
-fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId) !void {
+fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId, pending: ?[]bool) !void {
     var roots: [3]ssa.FnId = undefined;
     var count: usize = 0;
     for ([_]?ssa.FnId{ lowered.entry_fn, lowered.main_fn, if (packet) |id| id.* else null }) |root| {
@@ -46,6 +46,10 @@ fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId)
     if (count == 0) return;
     const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, roots[0..count]);
     defer gpa.free(remap);
+    // Stable compaction moves IDs only toward the front, including new clones.
+    if (pending) |dirty| for (remap, 0..) |id, old| {
+        if (id != ssa.NONE) dirty[id] = dirty[old];
+    };
     if (lowered.entry_fn) |id| lowered.entry_fn = remap[id];
     if (lowered.main_fn) |id| lowered.main_fn = remap[id];
     if (packet) |id| id.* = remap[id.*];
@@ -348,19 +352,37 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     var fn_idx = lowered.main_fn orelse lowered.entry_fn orelse 0;
     if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
     const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
-    try pruneBuild(gpa, &lowered, packet_id);
+    const before_prune = lowered.module.functions.items.len;
+    try pruneBuild(gpa, &lowered, packet_id, null);
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const pre_fns = if (bundle_path != null) try verify_bundle.cloneModuleFunctions(gpa, &lowered.module) else null;
     defer if (pre_fns) |fns| verify_bundle.freeClonedFunctions(gpa, fns);
     var pre = if (packet_path != null) try verify_packet.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
     defer if (pre) |*f| f.deinit(gpa);
-    const fused = options.release and options.build_target == .aarch64_macos and packet_path == null and bundle_path == null and options.super_path == null and options.load.jobs == 0;
-    const opt_stats: opt.OptStats = if (fused) .{} else try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+    const optimization_inputs = lowered.module.functions.items.len;
+    const prune_release = options.release and packet_path == null and bundle_path == null;
+    var after_opt: usize = undefined;
+    const opt_stats = if (prune_release) optimized: {
+        const driver = @import("../ir/opt/driver.zig");
+        var dirty: []bool = undefined;
+        var totals = try driver.rounds(gpa, &lowered.module, .{ .jobs = options.load.jobs }, &dirty);
+        defer gpa.free(dirty);
+        after_opt = lowered.module.functions.items.len;
+        try pruneBuild(gpa, &lowered, null, dirty);
+        const remaining = dirty[0..lowered.module.functions.items.len];
+        if (std.mem.findScalar(bool, remaining, true) != null) {
+            const final = try driver.runBatch(.release, gpa, &lowered.module, remaining, options.load.jobs, null, null, true);
+            inline for (.{ "folded", "cse_hits", "strength_reduced", "dce_removed", "blocks_reordered", "l1_slab_hits", "l1_overflow_allocs" }) |name| @field(totals, name) += @field(final, name);
+            // Final cleanup can remove additional indirect references.
+            try pruneBuild(gpa, &lowered, null, null);
+        }
+        break :optimized totals;
+    } else try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
         .level = if (options.release) .release else .dev,
         .hot_cold_layout = packet_path == null and bundle_path == null,
         .jobs = options.load.jobs,
     });
-    if (!fused and options.release and packet_path == null and bundle_path == null) try pruneBuild(gpa, &lowered, null);
+    if (!prune_release) after_opt = lowered.module.functions.items.len;
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
     const build_view: BuildView = .{
@@ -454,21 +476,9 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         .sfi_aarch64_v1
     else
         .sc_sfi_guard4g;
-    var compiled = if (fused) try @import("../codegen/aarch64/module.zig").compileOptimizedModuleFused(gpa, &lowered.module, cg_mode) else try aarch64.compileModule(gpa, &lowered.module, cg_mode);
+    var compiled = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
     defer compiled.deinit(gpa);
-    if (fused) {
-        // Inlining can remove the last reference to a function. The fused API
-        // returns linked words, so a changed FnId layout needs fresh relocations.
-        const before = lowered.module.functions.items.len;
-        try pruneBuild(gpa, &lowered, null);
-        if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
-        if (before != lowered.module.functions.items.len) {
-            const compact = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
-            compiled.deinit(gpa);
-            compiled = compact;
-        }
-        if (show_stats) try stdout.print("fused=true files={d} functions_before_prune={d} functions_after_prune={d}\n", .{ ws.files.len, before, lowered.module.functions.items.len });
-    }
+    if (show_stats) try stdout.print("files={d} functions_lowered={d} optimization_inputs={d} functions_before_prune={d} functions_after_prune={d} functions_emitted={d}\n", .{ ws.files.len, before_prune, optimization_inputs, after_opt, lowered.module.functions.items.len, compiled.fn_byte_offsets.items.len });
     if (options.function_map) for (lowered.module.functions.items, compiled.fn_byte_offsets.items) |func, off| std.debug.print("fn {x} {s}\n", .{ off, func.name });
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
