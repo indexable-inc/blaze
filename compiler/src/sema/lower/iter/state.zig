@@ -51,6 +51,17 @@ const LazyState = struct {
 
     fn capture(s: *LazyState, call: *IterCallable) !void {
         const parent = s.parent;
+        // SSA bindings belong to the parent. Capture their values there and
+        // carry only lexical type information into the boxed iterator helper.
+        var frame: FnLowerer.IteratorFrame = undefined;
+        const returned = parent.item_id != call.owner;
+        if (returned) try call.enterProducer(parent, &frame);
+        defer if (returned) IterCallable.leaveProducer(parent, &frame);
+        call.producer_id = null;
+        if (returned) {
+            call.producer_id = s.child.iterator_producers.items.len;
+            try s.child.iterator_producers.append(parent.gpa, .{ .start = 0, .end = 0, .self_ty = parent.self_ty, .subst = parent.subst });
+        }
         const saved = parent.macro_ast;
         parent.macro_ast = call.macro_ast;
         defer parent.macro_ast = saved;
@@ -215,5 +226,5 @@ pub const Consumer = union(enum) {
     position: NodeIndex,
     rposition: NodeIndex,
     collect,
-    body: struct { pat: NodeIndex, block: NodeIndex },
+    body: struct { pat: NodeIndex, block: NodeIndex, first_cursor: VarId, exit: ?root.BlockId = null },
 };

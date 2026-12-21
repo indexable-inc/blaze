@@ -311,3 +311,20 @@ test "lowered semantics inclusive slice" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "indexed constant table reads stay independent of mutable copies" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\mod table { pub const DATA: [u8; 8] = [8,7,6,5,4,3,2,1]; }
+        \\fn rank(i: usize) -> u8 { table::DATA[i] }
+        \\#[test] fn check_index() {
+        \\    let mut local = table::DATA;
+        \\    local[7] = 9;
+        \\    assert_eq!(rank(0), 8);
+        \\    assert_eq!(rank(7), 1);
+        \\    assert_eq!(local[7], 9);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

@@ -113,6 +113,27 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
     var item: Val = undefined;
     if (spec.flat_map) |flat| {
         const upstream = self.iterators.get(sequence.val) orelse return error.UnsupportedConstruct;
+        // Drain a returned mapper directly into the for body. Nested adapters
+        // can have arbitrary cursor state, not just a contiguous byte range.
+        // A cursor created before this loop may already have a partially consumed inner buffer.
+        if (consumer == .body and spec.index >= consumer.body.first_cursor and spec.last == null and !spec.reverse and
+            flat.mapper != null and flat.mapper.?.producer_id != null)
+        {
+            const opt = try self.consumeIterator(upstream, .next, typeck.TY_ERROR);
+            try self.b.branch(try self.b.load64(opt.val, 0), body, done);
+            self.b.switchToBlock(body);
+            try self.b.sealBlock(body);
+            const outer = try self.emitLoadTyped(opt.val, 8, self.tctx.types.items(.a)[opt.ty]);
+            const inner = try flat.mapper.?.invoke(self, outer, typeck.TY_ERROR);
+            var loop = consumer.body;
+            loop.exit = loop.exit orelse done;
+            _ = try self.consumeIterator(try self.forIterator(inner), .{ .body = loop }, hint);
+            try self.b.jump(header);
+            try self.b.sealBlock(header);
+            self.b.switchToBlock(done);
+            try self.b.sealBlock(done);
+            return result;
+        }
         const refill = try self.b.createBlock();
         const mapped = try self.b.createBlock();
         const i = try self.b.readVar(spec.index, header);
@@ -452,7 +473,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                     const slot = try self.emitEntryAlloca(input.size, input.@"align");
                     try self.emitStoreTyped(slot, 0, item.ty, item);
                     const callable = if (consumer == .min_by_key) consumer.min_by_key else consumer.max_by_key;
-                    break :blk try self.iterCallable(callable).invoke(self, .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, item.ty, false), .val = slot }, typeck.TY_ERROR);
+                    break :blk try (try self.iterCallable(callable)).invoke(self, .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, item.ty, false), .val = slot }, typeck.TY_ERROR);
                 } else item;
                 const key_layout = self.tctx.layoutOf(key.ty);
                 const saved = if (keyed) try self.emitEntryAlloca(key_layout.size, key_layout.@"align") else result.val;
@@ -511,13 +532,17 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         .body => |loop| {
             const saved = self.locals.items.len;
             defer self.locals.shrinkRetainingCapacity(saved);
-            try self.bindPattern(loop.pat, item, item.ty);
-            try self.loops.append(self.gpa, .{ .continue_blk = header, .break_blk = done, .break_var = null, .break_ty = typeck.TY_VOID, .has_break_val = false });
+            try self.loops.append(self.gpa, .{ .continue_blk = header, .break_blk = loop.exit orelse done, .break_var = null, .break_ty = typeck.TY_VOID, .has_break_val = false });
             defer _ = self.loops.pop();
+            const cleanup = self.held_locks.items.len;
+            defer self.held_locks.shrinkRetainingCapacity(cleanup);
+            try self.bindPattern(loop.pat, item, item.ty);
+            try self.trackBindings(saved, true, .local);
             _ = try self.lowerBlock(loop.block);
+            if (!self.isTerminated()) try self.releaseLocks(cleanup, 0);
         },
         .any, .all => |node| {
-            const pred = try self.toScalar(try self.iterCallable(node).invoke(self, item, typeck.TY_BOOL));
+            const pred = try self.toScalar(try (try self.iterCallable(node)).invoke(self, item, typeck.TY_BOOL));
             try self.b.writeVar(acc, self.b.current_block, pred);
             if (consumer == .any) try self.b.branch(pred, done, header) else try self.b.branch(pred, header, done);
         },
@@ -568,7 +593,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         },
         .command_args => |cmd| try self.commandArg(cmd, item),
         .for_each => |node| {
-            _ = try self.iterCallable(node).invoke(self, item, typeck.TY_VOID);
+            _ = try (try self.iterCallable(node)).invoke(self, item, typeck.TY_VOID);
         },
         .collect => {
             if (fallible_collect) {
@@ -623,7 +648,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                 const index_cur = try self.b.readVar(acc, self.b.current_block);
                 const index = if (consumer == .rposition) try self.b.sub(index_cur, try self.b.constU64(1)) else index_cur;
                 const pred_node = if (consumer == .rposition) consumer.rposition else consumer.position;
-                const pred = try self.iterCallable(pred_node).invoke(self, item, typeck.TY_BOOL);
+                const pred = try (try self.iterCallable(pred_node)).invoke(self, item, typeck.TY_BOOL);
                 const next_acc = if (consumer == .rposition) index else try self.b.add(index_cur, try self.b.constU64(1));
                 try self.b.writeVar(acc, self.b.current_block, next_acc);
                 const found = try self.b.createBlock();
@@ -632,7 +657,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                 try self.b.sealBlock(found);
                 item = .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = index };
             }
-            if (consumer == .find) try self.filterItem(self.iterCallable(consumer.find), item, header);
+            if (consumer == .find) try self.filterItem(try self.iterCallable(consumer.find), item, header);
             // A nested iterator returned by next must outlive this SSA frame.
             if (self.iterators.get(item.val)) |inner| {
                 const inner_hint = self.tctx.dynIteratorItem(self.ws, spec.item_hint) orelse typeck.TY_ERROR;

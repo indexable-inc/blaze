@@ -368,10 +368,10 @@ pub const ConstRodataVal = union(enum) {
     rodata: RodataData,
     slice_getter: SliceGetter,
     none,
-    fn emit(data: @This(), self: *FnLowerer, item: root.ItemId, address: bool) anyerror!root.Val {
+    fn emit(data: @This(), self: *FnLowerer, item: root.ItemId, access: Access) anyerror!root.Val {
         switch (data) {
-            .none => return expr.lowerItemAccess(self, item, address, typeck.TY_ERROR),
-            .rodata => |d| return d.emit(self, address),
+            .none => return expr.lowerItemAccess(self, item, access == .address, typeck.TY_ERROR),
+            .rodata => |d| return d.emit(self, access),
             .slice_getter => |g| {
                 const ptr = try self.b.call(g.fn_id, .ptr, &.{});
                 if (g.count) |n| return .{ .kind = .slice, .ty = g.ty, .val = ptr, .len = try self.b.constU64(n) };
@@ -386,9 +386,13 @@ const RodataData = struct {
     bytes: u32,
     count: ?u32,
     mode: enum { value, reference, static },
-    fn emit(data: @This(), self: *FnLowerer, address: bool) !root.Val {
+    fn emit(data: @This(), self: *FnLowerer, access: Access) !root.Val {
         const ptr = try self.b.strPtr(data.off, data.bytes);
         if (data.mode == .value) {
+            // Reading a primitive array element cannot mutate or move the table.
+            const tc = self.tctx;
+            if (access == .read_index and tc.types.items(.tag)[data.ty] == .array and tc.isInt(tc.types.items(.a)[data.ty]))
+                return .{ .kind = .agg_ptr, .ty = data.ty, .val = ptr };
             // Each use of a by-value constant can be mutated independently.
             const layout = self.tctx.layoutOf(data.ty);
             const slot = try self.emitEntryAlloca(@max(8, layout.size), @max(8, layout.@"align"));
@@ -397,7 +401,7 @@ const RodataData = struct {
         }
         if (data.count) |n| return .{ .kind = .slice, .ty = data.ty, .val = ptr, .len = try self.b.constU64(n) };
         if (data.mode == .reference) return .{ .kind = .scalar, .ty = data.ty, .val = ptr };
-        if (data.mode == .static and !address) return self.emitLoadTyped(ptr, 0, data.ty);
+        if (data.mode == .static and access != .address) return self.emitLoadTyped(ptr, 0, data.ty);
         return .{ .kind = .agg_ptr, .ty = data.ty, .val = ptr };
     }
 };
@@ -553,10 +557,12 @@ fn makeGetter(self: *FnLowerer, item: root.ItemId, ty: TypeId, table: ?Table) an
     return id;
 }
 
-pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, receiver: TypeId) anyerror!root.Val {
+pub const Access = enum { value, address, read_index };
+
+pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, access: Access, receiver: TypeId) anyerror!root.Val {
     // Associated constants can depend on the entire impl substitution.
     if (receiver != typeck.TY_ERROR or self.res.items.items(.owner_type)[item] != .empty)
-        return expr.lowerItemAccess(self, item, address, receiver);
+        return expr.lowerItemAccess(self, item, access == .address, receiver);
     if (self.out.wave_parent) |parent| {
         if (parent.const_rodata_cache.get(item)) |data| {
             var inherited = data;
@@ -565,10 +571,10 @@ pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, recei
                 .rodata => |*d| d.off |= root.LoweredModule.published,
                 .slice_getter => |*getter| getter.fn_id |= root.LoweredModule.published,
             }
-            return inherited.emit(self, item, address);
+            return inherited.emit(self, item, access);
         }
     }
-    if (self.out.const_rodata_cache.get(item)) |data| return data.emit(self, item, address);
+    if (self.out.const_rodata_cache.get(item)) |data| return data.emit(self, item, access);
     var cursor = self.active_const;
     while (cursor) |active| : (cursor = active.previous) {
         if (active.item == item) return error.ConstCycle;
@@ -581,10 +587,10 @@ pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, recei
     const a = ctx.ast();
     const init = a.nodes.items(.rhs)[node];
     const type_node = a.nodes.items(.lhs)[node];
-    if (init == parser.null_node or type_node == parser.null_node) return expr.lowerItemAccess(self, item, address, receiver);
+    if (init == parser.null_node or type_node == parser.null_node) return expr.lowerItemAccess(self, item, access == .address, receiver);
     if (self.res.declaring_block.get(item)) |block| try ctx.bindEnclosingItems(block);
     const ty = try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, ctx.file_id, type_node, &ctx.localSubst());
-    if (ty == typeck.TY_ERROR or ty >= self.tctx.types.len) return expr.lowerItemAccess(self, item, address, receiver);
+    if (ty == typeck.TY_ERROR or ty >= self.tctx.types.len) return expr.lowerItemAccess(self, item, access == .address, receiver);
     const tc = ctx.tctx;
     if (tc.isInt(ty)) {
         const operand = signedOperand(&ctx, init);
@@ -606,7 +612,7 @@ pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, recei
     if (!tc.isInt(ty) and isFlatConstantType(tc, ty) and (tag == .enum_ty or tc.layoutOf(ty).size < 8)) {
         _ = try literalImage(&ctx, init, ty, buffer(&ctx));
     }
-    if (static and tag == .lazy_lock_ty) return expr.lowerItemAccess(self, item, address, receiver);
+    if (static and tag == .lazy_lock_ty) return expr.lowerItemAccess(self, item, access == .address, receiver);
     const existing = self.out.static_getter_fns.get(item) orelse blk: {
         const parent = self.out.wave_parent orelse break :blk null;
         const id = parent.static_getter_fns.get(item) orelse break :blk null;
@@ -617,17 +623,17 @@ pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, recei
             // Each static must have one address across every body.
             if (static and self.out.wave_parent != null) return error.RequiresOwner;
             try self.out.const_rodata_cache.put(self.gpa, item, .{ .rodata = data });
-            return data.emit(self, address);
+            return data.emit(self, access);
         }
     }
     if (!static) {
         const data = try tableGetter(&ctx, item, ty, init);
         try self.out.const_rodata_cache.put(self.gpa, item, data);
-        return data.emit(self, item, address);
+        return data.emit(self, item, access);
     }
     const getter = existing orelse try makeGetter(self, item, ty, null);
     const ptr = try self.b.call(getter, .ptr, &.{});
-    if (!address and tag != .atomic_ty and tag != .once_lock_ty) return self.emitLoadTyped(ptr, 0, ty);
+    if (access != .address and tag != .atomic_ty and tag != .once_lock_ty) return self.emitLoadTyped(ptr, 0, ty);
     return .{ .kind = .agg_ptr, .ty = ty, .val = ptr };
 }
 

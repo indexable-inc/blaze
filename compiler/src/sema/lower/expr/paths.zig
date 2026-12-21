@@ -133,6 +133,10 @@ fn targetConstant(self: *FnLowerer, name: []const u8) !?Val {
 }
 
 pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end_tok: u32, hint_ty: TypeId) !Val {
+    return lowerPathForAccess(self, path_node, start_tok, end_tok, hint_ty, .value);
+}
+
+pub fn lowerPathForAccess(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end_tok: u32, hint_ty: TypeId, access: @import("../demand_lower.zig").Access) !Val {
     // Macro expansion can leave a standalone $crate:: qualifier before
     // a nested macro or an empty expansion. It has no value of its own.
     const tags = self.lexed().tokens.items(.tag);
@@ -289,7 +293,7 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
             return .{ .kind = .scalar, .ty = if (self.tctx.isInt(hint_ty)) hint_ty else typeck.TY_USIZE, .val = try self.b.constU64(cval) };
         }
         if (self.lookupScopedConst(sym)) |c_item| {
-            return self.lowerConstItem(c_item);
+            return self.lowerItemAccess(c_item, access, typeck.TY_ERROR);
         }
         if (importedBound(self, sym) == .Unbounded) return self.emitBound(self.tctx.boundElem(hint_ty) orelse typeck.TY_ERROR, .Unbounded, null);
         if (scopedVariant(self, sym)) |found| {
@@ -319,7 +323,7 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
         const sym = try self.ws.interner.intern(self.gpa, last_str);
         if (self.res.lookupInScope(scope, sym)) |item| {
             const kind = self.res.items.items(.kind)[item];
-            if (kind == .const_def or kind == .static_def) return self.lowerConstItem(item);
+            if (kind == .const_def or kind == .static_def) return self.lowerItemAccess(item, access, typeck.TY_ERROR);
         }
     }
 
@@ -432,7 +436,7 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
                 const bytes = receiver == typeck.TY_SLICE_U8 or self.tctx.types.items(.a)[receiver] == typeck.TY_U8;
                 if (self.ws.interner.lookup(if (bytes) "[u8]" else "slice")) |symbol| {
                     if (self.res.lookupAssocConstWithTraits(self.ws, null, symbol, const_sym)) |item|
-                        return self.lowerItemAccess(item, false, receiver);
+                        return self.lowerItemAccess(item, .value, receiver);
                 }
             }
         }
@@ -444,7 +448,7 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
                 const trait_name = self.res.items.items(.trait_name)[self.item_id];
                 if (trait_name != .empty) {
                     if (self.res.lookupAssocConstWithTraits(self.ws, null, trait_name, const_sym)) |item|
-                        return self.lowerItemAccess(item, false, receiver);
+                        return self.lowerItemAccess(item, .value, receiver);
                 }
             }
             if (self.tctx.lookupEnumVariant(self.self_ty, const_sym)) |variant|

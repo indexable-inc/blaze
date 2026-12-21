@@ -298,7 +298,7 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
                 paths.ty = typeck.TY_SLICE_U8;
                 var spec = (try self.iteratorSource(paths, false)) orelse return error.UnsupportedConstruct;
                 spec.mode = .{ .split = .{
-                    .pred = self.iterCallable(parser.null_node),
+                    .pred = try self.iterCallable(parser.null_node),
                     .delimiter = try self.b.constU64(':'),
                     .done = try self.iteratorCounter(),
                     .kind = .plain,

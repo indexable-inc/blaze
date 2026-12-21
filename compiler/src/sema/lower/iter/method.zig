@@ -487,7 +487,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     } else if (is_split) {
         const pattern_node = if (is_lines) parser.null_node else args[@intFromBool(limited)];
         spec.mode = .{ .split = .{
-            .pred = self.iterCallable(pattern_node),
+            .pred = try self.iterCallable(pattern_node),
             .done = try self.iteratorCounter(),
             .kind = if (is_lines) .lines else if (is_matches) .matches else if (is_match_indices) .match_indices else if (inclusive) .inclusive else if (terminator) .terminator else .plain,
         } };
@@ -547,7 +547,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             .source = try self.iteratorHandle(spec),
             .index = try self.iteratorCounter(),
             .end = try self.iteratorCounter(),
-            .flat_map = .{ .mapper = if (flatten) null else self.iterCallable(args[0]), .data = try self.iteratorCounter() },
+            .flat_map = .{ .mapper = if (flatten) null else try self.iterCallable(args[0]), .data = try self.iteratorCounter() },
         };
     } else if (reverse) {
         try checkReverse(self, spec);
@@ -562,7 +562,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             .previous = spec.last,
             .op = if (enumerate) .{ .enumerate = .{ .counter = try self.iteratorCounter(), .reverse = spec.reverse } } else if (copy) .{ .copy = eql(u8, name, "cloned") } else blk: {
                 if (args.len != 1) return error.UnsupportedConstruct;
-                const callback = self.iterCallable(args[0]);
+                const callback = try self.iterCallable(args[0]);
                 if (map) break :blk .{ .map = callback };
                 if (filter_map) break :blk .{ .filter_map = callback };
                 if (take_while) break :blk .{ .take_while = callback };
