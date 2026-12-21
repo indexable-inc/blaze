@@ -127,11 +127,11 @@ fn width(op: ssa.Op) []const u8 {
     };
 }
 
-const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
+pub const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
 const std = @import("std");
-const Obj = *anyopaque;
-const Str = [*:0]const u8;
-const Size = extern struct { x: usize, y: usize = 1, z: usize = 1 };
+pub const Obj = *anyopaque;
+pub const Str = [*:0]const u8;
+pub const Size = extern struct { x: usize, y: usize = 1, z: usize = 1 };
 fn open(path: Str) !Obj {
     return std.c.dlopen(path, .{ .NOW = true }) orelse error.FrameworkLoadFailed;
 }
@@ -141,7 +141,7 @@ fn close(h: Obj) void {
 fn symbol(h: Obj, name: Str) !Obj {
     return std.c.dlsym(h, name) orelse error.MissingSymbol;
 }
-const Runtime = struct {
+pub const Runtime = struct {
     objc: Obj,
     foundation: Obj,
     metal: Obj,
@@ -151,7 +151,7 @@ const Runtime = struct {
     push: *const fn () callconv(.c) Obj,
     pop: *const fn (Obj) callconv(.c) void,
     create: *const fn () callconv(.c) ?Obj,
-    fn init() !Runtime {
+    pub fn init() !Runtime {
         const objc = try open("/usr/lib/libobjc.A.dylib");
         errdefer close(objc);
         const foundation = try open("/System/Library/Frameworks/Foundation.framework/Foundation");
@@ -170,13 +170,13 @@ const Runtime = struct {
             .create = @ptrCast(@alignCast(try symbol(metal, "MTLCreateSystemDefaultDevice"))),
         };
     }
-    fn deinit(r: Runtime) void {
+    pub fn deinit(r: Runtime) void {
         close(r.metal);
         close(r.foundation);
         close(r.objc);
     }
     // Darwin passes variadic arguments on the stack. Match each method ABI exactly.
-    fn send(r: Runtime, comptime R: type, obj: Obj, selector: Str, args: anytype) R {
+    pub fn send(r: Runtime, comptime R: type, obj: Obj, selector: Str, args: anytype) R {
         const Fn = switch (args.len) {
             0 => fn (Obj, Obj) callconv(.c) R,
             1 => fn (Obj, Obj, @TypeOf(args[0])) callconv(.c) R,
@@ -188,71 +188,31 @@ const Runtime = struct {
         const f: *const Fn = @ptrCast(@alignCast(r.msg));
         return @call(.auto, f, .{ obj, r.sel(selector) } ++ args);
     }
-    fn release(r: Runtime, obj: Obj) void {
+    pub fn release(r: Runtime, obj: Obj) void {
         r.send(void, obj, "release", .{});
     }
-    fn string(r: Runtime, str: Str) !Obj {
+    pub fn string(r: Runtime, str: Str) !Obj {
         const cls = r.class("NSString") orelse return error.NoNSString;
         return r.send(?Obj, cls, "stringWithUTF8String:", .{str}) orelse error.StringCreationFailed;
     }
-    fn utf8(r: Runtime, obj: Obj) []const u8 {
+    pub fn utf8(r: Runtime, obj: Obj) []const u8 {
         return std.mem.span(r.send(Str, obj, "UTF8String", .{}));
     }
-    fn failure(r: Runtime, err: ?Obj) error{MetalFailure} {
+    pub fn failure(r: Runtime, err: ?Obj) error{MetalFailure} {
         if (err) |e| std.log.err("Metal: {s}", .{r.utf8(r.send(Obj, e, "localizedDescription", .{}))});
         return error.MetalFailure;
-    }
-    fn pipeline(r: Runtime, dev: Obj, lib: Obj, name: Str) !Obj {
-        const func = r.send(?Obj, lib, "newFunctionWithName:", .{try r.string(name)}) orelse return error.MissingFunction;
-        defer r.release(func);
-        var err: ?Obj = null;
-        return r.send(?Obj, dev, "newComputePipelineStateWithFunction:error:", .{ func, &err }) orelse r.failure(err);
     }
 };
 
 /// Synchronous dispatch. Caller supplies exclusive page-aligned VM regions
 /// covering all shader accesses. Returns the GPU command duration in us.
-pub fn run(a: Allocator, source: []const u8, name: []const u8, buffers: []const []u8, count: usize) !f64 {
-    if (!supported) return error.UnsupportedPlatform;
-    if (count == 0 or count > std.math.maxInt(u32) or buffers.len >= ssa.MAX_PARAMS) return error.InvalidLength;
-    const src = try a.dupeSentinel(u8, source, 0);
-    defer a.free(src);
-    const entry = try a.dupeSentinel(u8, name, 0);
-    defer a.free(entry);
-    const r = try Runtime.init();
-    defer r.deinit();
-    const pool = r.push();
-    defer r.pop(pool);
-    const dev = r.create() orelse return error.MetalUnavailable;
-    defer r.release(dev);
-    if (!r.send(bool, dev, "hasUnifiedMemory", .{})) return error.RequiresUnifiedMemory;
-    var err: ?Obj = null;
-    const lib = r.send(?Obj, dev, "newLibraryWithSource:options:error:", .{ try r.string(src.ptr), @as(?Obj, null), &err }) orelse return r.failure(err);
-    defer r.release(lib);
-    const pipe = try r.pipeline(dev, lib, entry.ptr);
-    defer r.release(pipe);
-    const queue = r.send(?Obj, dev, "newCommandQueue", .{}) orelse return error.NoQueue;
-    defer r.release(queue);
-    var objects: [ssa.MAX_PARAMS]Obj = undefined;
-    var n: usize = 0;
-    defer for (objects[0..n]) |obj| r.release(obj);
-    const page = std.heap.pageSize();
-    for (buffers, 0..) |buf, i| {
-        if (buf.len == 0 or buf.len % page != 0 or @intFromPtr(buf.ptr) % page != 0) return error.InvalidBuffer;
-        objects[i] = r.send(?Obj, dev, "newBufferWithBytesNoCopy:length:options:deallocator:", .{ buf.ptr, buf.len, @as(usize, 0), @as(?Obj, null) }) orelse return error.BufferAllocationFailed;
-        n += 1;
-    }
-    const cmd = r.send(?Obj, queue, "commandBuffer", .{}) orelse return error.NoCommandBuffer;
-    const enc = r.send(?Obj, cmd, "computeCommandEncoder", .{}) orelse return error.NoEncoder;
-    r.send(void, enc, "setComputePipelineState:", .{pipe});
-    for (objects[0..n], 0..) |obj, i| r.send(void, enc, "setBuffer:offset:atIndex:", .{ obj, @as(usize, 0), i });
-    const threads = @min(count, 256, r.send(usize, pipe, "maxTotalThreadsPerThreadgroup", .{}));
-    r.send(void, enc, "dispatchThreads:threadsPerThreadgroup:", .{ Size{ .x = count }, Size{ .x = threads } });
-    r.send(void, enc, "endEncoding", .{});
-    r.send(void, cmd, "commit", .{});
-    r.send(void, cmd, "waitUntilCompleted", .{});
-    if (r.send(usize, cmd, "status", .{}) != 4) return r.failure(r.send(?Obj, cmd, "error", .{}));
-    const duration = r.send(f64, cmd, "GPUEndTime", .{}) - r.send(f64, cmd, "GPUStartTime", .{});
-    if (!(duration > 0)) return error.InvalidGpuTime;
-    return duration * 1e6;
+pub fn run(a: Allocator, io: std.Io, source: []const u8, name: []const u8, buffers: []const []u8, count: usize) !f64 {
+    var p = try @import("ring_pool.zig").Pool.wrap(a, io, buffers);
+    defer p.deinit();
+    const pipe = try p.pipeline(source, name);
+    var indices: [ssa.MAX_PARAMS]usize = undefined;
+    for (indices[0..buffers.len], 0..) |*index, i| index.* = i;
+    try p.begin();
+    try p.dispatch(pipe, indices[0..buffers.len], count, @min(count, 256));
+    return p.finish();
 }

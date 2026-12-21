@@ -2157,6 +2157,7 @@ test "GPU SSA scaled add and loop emit on all targets" {
                         .spirv => unreachable,
                     };
                     try testing.expect(std.mem.find(u8, bytes, marker) != null);
+                    if (target == .nvidia_ptx) try testing.expect(std.mem.find(u8, bytes, "mad.wide.u32") != null);
                     try testing.expect(std.mem.find(u8, bytes, f.name) != null);
                 },
             }
@@ -2195,7 +2196,7 @@ test "GPU SSA live Metal zero-copy parity" {
         const source = try gpu.emitKernel(a, &f, .metal_msl);
         defer a.free(source);
         @memset(out, 0);
-        const us = try gpu.msl.run(a, source, f.name, &.{ std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(y), std.mem.sliceAsBytes(out) }, n);
+        const us = try gpu.msl.run(a, testing.io, source, f.name, &.{ std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(y), std.mem.sliceAsBytes(out) }, n);
         for (x, y, out) |p, q, r| try testing.expectEqual(p *% 3 +% q, r);
         std.debug.print("Metal {s} {d}/{d} elements, {d:.2} us, {d:.2} GB/s\n", .{ f.name, n, n, us, n * 12 / (us * 1000) });
     }
@@ -2222,7 +2223,83 @@ test "GPU SSA contended atomic increment" {
         const page = try std.heap.page_allocator.alloc(u32, std.heap.pageSize() / 4);
         defer std.heap.page_allocator.free(page);
         page[0] = 0;
-        _ = try gpu.msl.run(a, source, f.name, &.{std.mem.sliceAsBytes(page)}, 4096);
+        _ = try gpu.msl.run(a, testing.io, source, f.name, &.{std.mem.sliceAsBytes(page)}, 4096);
         try testing.expectEqual(4096, page[0]);
+    }
+}
+
+test "GPU archive cold and warm" {
+    try gpu.archive_cache.benchmark();
+}
+test "GPU tiles reduction transpose and GEMM" {
+    try gpu.tiles.checkTargets();
+    try gpu.tiles.benchmark();
+}
+test "GPU producer consumer fusion" {
+    try gpu.fuse.checkTargets();
+    try gpu.fuse.benchmark();
+}
+test "GPU CLI Rust to Metal" {
+    try @import("cli/gpu_cmd.zig").liveTest();
+}
+
+test "GPU persistent batched shared slots" {
+    const a = testing.allocator;
+    const n = 1 << 20;
+    const bytes = n * 4;
+    var pool = try gpu.ring_pool.Pool.init(a, testing.io, &.{ bytes, bytes, bytes });
+    defer pool.deinit();
+    const x = pool.words(0);
+    const y = pool.words(1);
+    for (x, y, 0..) |*v, *w, i| {
+        v.* = @intCast(i);
+        w.* = 17;
+    }
+    if (!gpu.msl.supported) {
+        try testing.expectError(error.UnsupportedPlatform, pool.begin());
+        return;
+    }
+    var f = try gpuKernel(false);
+    defer f.deinit(a);
+    const source = try gpu.emitKernel(a, &f, .metal_msl);
+    defer a.free(source);
+    const pipe = try pool.pipeline(source, f.name);
+    try testing.expectEqual(pipe, try pool.pipeline(source, f.name));
+    try testing.expectError(error.NoBatch, pool.finish());
+    const repeats = 16;
+    for (0..2) |batch| {
+        try pool.begin();
+        try testing.expectError(error.BatchActive, pool.begin());
+        try testing.expectError(error.InvalidBuffer, pool.dispatch(pipe, &.{ 0, 1, 3 }, n, 256));
+        for (0..repeats) |i| try pool.dispatch(pipe, if (i % 2 == 0) &.{ 0, 1, 2 } else &.{ 2, 1, 0 }, n, 256);
+        const us = try pool.finish();
+        if (batch == 1) std.debug.print("Metal batch {d:.2} us, {d:.2} us/dispatch, {d:.2} GB/s\n", .{ us, us / repeats, bytes * 3 * repeats / (us * 1000) });
+    }
+    var scale: u32 = 1;
+    var bias: u32 = 0;
+    for (0..2 * repeats) |_| {
+        scale *%= 3;
+        bias = bias *% 3 +% 17;
+    }
+    try testing.expectEqual(x.ptr, pool.words(0).ptr);
+    for (x, 0..) |v, i| try testing.expectEqual(@as(u32, @intCast(i)) *% scale +% bias, v);
+}
+
+test "GPU CLI emits from disk and reads cached results" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+    try tmp.dir.writeFile(io, .{ .sub_path = "map.rs", .data = "pub fn kernel(tid: u32) -> u32 { (tid * 3) ^ 90 }" });
+    const path = try tmp.dir.realPathFileAlloc(io, "map.rs", a);
+    defer a.free(path);
+    const cli = @import("cli/gpu_cmd.zig");
+    for ([_][]const u8{ "--target=ptx", "--target=spirv", "--target=wgsl", "--target=metal" }) |arg| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        for (0..2) |_| try testing.expectEqual(0, try cli.command(a, io, &.{ "emit", arg, path }, &out.writer));
+        const bytes = out.written();
+        try testing.expect(bytes.len > 0);
+        try testing.expectEqualSlices(u8, bytes[0 .. bytes.len / 2], bytes[bytes.len / 2 ..]);
     }
 }
