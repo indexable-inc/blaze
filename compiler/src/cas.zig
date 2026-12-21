@@ -15,6 +15,11 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 
+/// Ephemeral table hashing and simulation only, outside ContentId.
+pub const m5_alien = @import("accel/m5_alien.zig");
+pub const pacgaHash64 = m5_alien.pacgaHash64;
+pub const aeseMix128 = m5_alien.aeseMix128;
+
 pub const ContentId = [32]u8;
 pub const ItemKey = [32]u8;
 
