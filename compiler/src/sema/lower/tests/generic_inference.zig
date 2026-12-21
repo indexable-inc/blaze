@@ -591,3 +591,24 @@ test "ffi imports dispatch to the nominal core impl and respect local owners" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "path calls prefer scoped functions and preserve pointer addresses" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "path_priority",
+        \\mod thread { pub fn available_parallelism() -> usize { 47 } }
+        \\mod mem { pub fn size_of<T>() -> usize { 41 } }
+        \\use mem::size_of;
+        \\use core::ptr::with_exposed_provenance_mut as exposed;
+        \\#[test] fn check_paths() {
+        \\    assert_eq!(thread::available_parallelism(), 47usize);
+        \\    assert_eq!(size_of::<u8>(), 41usize);
+        \\    let a: *const u32 = core::ptr::without_provenance(13usize);
+        \\    let b = std::ptr::without_provenance_mut::<u32>(17usize);
+        \\    let c = core::ptr::with_exposed_provenance::<u16>(23usize);
+        \\    let d: *mut u8 = exposed(29usize);
+        \\    assert_eq!(a as usize + b as usize + c as usize + d as usize, 82usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

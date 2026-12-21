@@ -336,7 +336,7 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
 
     const scans = @import("../stdlib.zig");
     if (std.meta.stringToEnum(scans.ByteScan, last_str)) |op| scan: {
-        if (args.len != op.arity() or try self.resolveFreeFnItem(segs) != null) break :scan;
+        if (args.len != op.arity()) break :scan;
         const ns = if (segs.len > 1) self.tokSlice(segs.toks[segs.len - 2]) else "";
         switch (op) {
             .likely, .unlikely => {

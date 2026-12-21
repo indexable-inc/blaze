@@ -166,10 +166,14 @@ pub fn cowFrom(self: *FnLowerer, source: Val, hint_ty: TypeId) anyerror!Val {
 
 pub fn convertInto(self: *FnLowerer, recv: Val, hint_ty: TypeId) anyerror!Val {
     if (hint_ty == typeck.TY_ERROR or hint_ty >= self.tctx.types.len) return recv;
-    if (hint_ty == recv.ty) return try self.callFromImpl(self.concreteOwner(hint_ty, .empty), hint_ty, recv, null) orelse recv;
+    const htag = self.tctx.types.items(.tag)[hint_ty];
+    const owner = if (htag == .box_ty) self.ws.interner.lookup(if (self.tctx.types.items(.b)[hint_ty] == 0) "Box" else "Arc") orelse .empty else self.concreteOwner(hint_ty, .empty);
+    if (owner != .empty or hint_ty == recv.ty) {
+        if (try self.callFromImpl(owner, hint_ty, recv, null)) |converted| return converted;
+    }
+    if (hint_ty == recv.ty) return recv;
     if (self.tctx.types.items(.tag)[hint_ty] == .cow_ty) return self.cowFrom(recv, hint_ty);
     const deref_ty = self.tctx.derefAll(recv.ty);
-    const htag = self.tctx.types.items(.tag)[hint_ty];
     if (htag == .box_ty and self.tctx.isFatSlice(hint_ty))
         return self.boxSlice(recv, if (self.tctx.types.items(.b)[hint_ty] == 0) "Box" else "Arc", self.tctx.derefType(hint_ty));
     if (self.isBoxedError(hint_ty)) return self.boxErrorMessage(hint_ty, recv);
@@ -190,16 +194,6 @@ pub fn convertInto(self: *FnLowerer, recv: Val, hint_ty: TypeId) anyerror!Val {
         (recv_is_str or recv_is_bytes))
     {
         return self.copyBuffer(hint_ty, recv);
-    }
-    const target: ?SymId = switch (htag) {
-        .prim => if (self.tctx.builtinOwner(hint_ty)) |name| self.ws.interner.lookup(name) else null,
-        .vec_ty => if (self.tctx.types.items(.b)[hint_ty] == 0) self.ws.interner.lookup("Vec") else null,
-        .string_ty => self.ws.interner.lookup("String"),
-        .box_ty => self.ws.interner.lookup(if (self.tctx.types.items(.b)[hint_ty] == 0) "Box" else "Arc"),
-        else => self.tctx.structNameSym(hint_ty),
-    };
-    if (target) |target_sym| {
-        if (try self.callFromImpl(target_sym, hint_ty, recv, null)) |converted| return converted;
     }
     // A scalar reference must become an aggregate address before the sret copy.
     if (deref_ty == hint_ty and self.tctx.isAggregate(hint_ty)) {
@@ -229,6 +223,11 @@ pub fn fromCandidates(self: *FnLowerer, ty: TypeId, symbol: SymId, trait: SymId,
     return selection.overloads(self.res, .symbol, trait, symbol.index(), name);
 }
 
+fn vectorField(self: *FnLowerer, ty: TypeId, name: []const u8) !typeck.FieldLoc {
+    const sym = self.ws.interner.lookup(name) orelse return error.UnsupportedConstruct;
+    return self.tctx.lookupStructField(ty, sym) orelse error.UnsupportedConstruct;
+}
+
 pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv: Val, infer_item: ?ItemId) anyerror!?Val {
     const recv_is_str = self.tctx.derefAll(recv.ty) == typeck.TY_STR;
     var best: ?PathMethod = null;
@@ -252,6 +251,7 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
         var bindings = typeck.TypeSubst{};
         var constants: [4]u64 = @splat(0);
         var present: [4]bool = @splat(false);
+        var source_ty = recv.ty;
         const ast = &self.ws.files.items(.ast)[fi];
         bindings.setItemScope(self.res, from_item);
         if (generics.len != 0) {
@@ -274,7 +274,28 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
                         inferCallType(self.tctx, generics, &inferred, self.tctx.types.items(.a)[formal], self.tctx.types.items(.a)[recv.ty], false);
                 }
             }
-            try self.inferSourceType(generics, &inferred, self.tctx.fnSigParams(sig)[0].ty, recv.ty, false);
+            // Match the compact vector as alloc::Vec<T> with the allocator default from its declaration.
+            if (tags[recv.ty] == .vec_ty and self.tctx.types.items(.b)[recv.ty] == 0 and tags[formal] == .struct_ty) {
+                const item = FnLowerer.receiverItem(self.tctx, formal);
+                if (item == NONE) continue;
+                const row = self.res.items.get(item);
+                const crate = self.ws.files.items(.crate_id)[row.file_id];
+                if (!std.mem.eql(u8, self.ws.interner.get(row.name), "Vec") or
+                    !std.mem.eql(u8, self.ws.interner.get(self.ws.crates.items(.name)[crate]), "alloc")) continue;
+                const params = try typeck.extractItemGenericParams(self.gpa, self.ws, row.file_id, row.ast_node);
+                if (params.len != 2) continue;
+                var sub = typeck.TypeSubst{};
+                sub.setItemScope(self.res, item);
+                var key = typeck.GenericTypeKey{ .item_id = item };
+                for (params.defaults[0..params.len], 0..) |def, i| {
+                    const arg = if (i == 0) self.tctx.types.items(.a)[recv.ty] else if (def) |s| try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, row.file_id, s.start, s.end, &sub) else break;
+                    sub.add(params.syms[i], arg);
+                    key.setTypeArg(i, arg);
+                }
+                if (sub.len != params.len) continue;
+                source_ty = try typeck.instantiateGenericType(self.gpa, self.ws, self.res, self.tctx, key, sub);
+            }
+            try self.inferSourceType(generics, &inferred, formal, source_ty, false);
             var ci: usize = 0;
             for (generics.syms[0..generics.len], 0..) |sym, i| {
                 if (generics.is_const[i]) {
@@ -298,31 +319,19 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
         const fspec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, from_item, declared, inferred, constants, true);
         if (fspec.param_len != 1) continue;
         const pty = fspec.params[0].ty;
-        if (pty == recv.ty) {
-            if (exact) return error.UnknownFunction;
-            source_args = inferred;
-            source_consts = constants;
-            best = .{ .item = from_item, .ty = declared };
-            if (infer_item == null) break;
-            exact = true;
-            continue;
-        }
-        if (!exact and self.tctx.types.items(.tag)[pty] == .ref_imm and
-            self.tctx.types.items(.tag)[recv.ty] == .ref_mut and
-            self.tctx.derefType(pty) == self.tctx.derefType(recv.ty))
-        {
-            source_args = inferred;
-            source_consts = constants;
-            best = .{ .item = from_item, .ty = declared };
-            continue;
-        }
-        if (best == null and ((self.tctx.derefAll(pty) == typeck.TY_STR and recv_is_str) or
-            (self.tctx.isInt(pty) and self.tctx.isInt(recv.ty))))
-        {
-            source_args = inferred;
-            source_consts = constants;
-            best = .{ .item = from_item, .ty = declared };
-        }
+        const same = pty == source_ty;
+        if (exact and same) return error.UnknownFunction;
+        if (exact) continue;
+        const reborrow = self.tctx.types.items(.tag)[pty] == .ref_imm and
+            self.tctx.types.items(.tag)[recv.ty] == .ref_mut and self.tctx.derefType(pty) == self.tctx.derefType(recv.ty);
+        const compatible = (self.tctx.derefAll(pty) == typeck.TY_STR and recv_is_str) or
+            (self.tctx.isInt(pty) and self.tctx.isInt(recv.ty));
+        if (!same and !reborrow and (best != null or !compatible)) continue;
+        source_args = inferred;
+        source_consts = constants;
+        best = .{ .item = from_item, .ty = declared };
+        exact = same;
+        if (exact and infer_item == null) break;
     }
     if (best == null and infer_item == null and recv.ty == target_ty) {
         if (self.blanketMethod(target_ty, name, trait)) |item| {
@@ -333,8 +342,21 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
     }
     if (best) |method| {
         const callee_id = try root.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tctx, self.out, method.item, method.ty, source_args, source_consts);
-        const eval_recv = if (self.tctx.isInt(self.out.fn_specs.items[callee_id].params[0].ty) and self.tctx.isInt(recv.ty))
-            Val{ .kind = .scalar, .ty = self.out.fn_specs.items[callee_id].params[0].ty, .val = try self.toScalar(recv) }
+        const param = self.out.fn_specs.items[callee_id].params[0].ty;
+        const eval_recv = if (self.tctx.types.items(.tag)[recv.ty] == .vec_ty and self.tctx.types.items(.tag)[param] == .struct_ty) blk: {
+            // Move (ptr, len, cap) into the selected Rust layout. Check all
+            // three words before emitting stores into an unfamiliar sysroot.
+            const buf = try vectorField(self, param, "buf");
+            const inner = try vectorField(self, buf.ty, "inner");
+            const ptr = try vectorField(self, inner.ty, "ptr");
+            const cap = try vectorField(self, inner.ty, "cap");
+            const len = try vectorField(self, param, "len");
+            if (self.tctx.layoutOf(param).size != 24 or buf.offset != 0 or inner.offset != 0 or ptr.offset != 0 or cap.offset != 8 or len.offset != 16) return error.UnsupportedConstruct;
+            const slot = try self.emitEntryAlloca(24, 8);
+            for ([_]u32{ 0, 16, 8 }, 0..) |offset, i| try self.b.store64(slot, try self.b.load64(recv.val, offset), @intCast(i * 8));
+            break :blk Val{ .kind = .agg_ptr, .ty = param, .val = slot };
+        } else if (self.tctx.isInt(param) and self.tctx.isInt(recv.ty))
+            Val{ .kind = .scalar, .ty = param, .val = try self.toScalar(recv) }
         else
             recv;
         return try self.emitPreEvaluatedCall(callee_id, null, &.{eval_recv});
@@ -384,6 +406,12 @@ pub fn moduleScope(self: *FnLowerer, tokens: []const u32) Allocator.Error!?resol
 }
 
 pub fn resolveFreeFnItem(self: *FnLowerer, segs: PathSegs) !?ItemId {
+    if (try scopedFunction(self, segs)) |item| return item;
+    if (segs.len != 1 or segs.start != segs.toks[0]) return null;
+    return self.res.lookupFn(try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[0])));
+}
+
+pub fn scopedFunction(self: *FnLowerer, segs: PathSegs) !?ItemId {
     // A leading :: survives in start but not in toks. Preserve external
     // crate paths and resolve legacy absolute functions from the crate
     // root before a same-named local or sibling function can shadow them.
@@ -453,5 +481,5 @@ pub fn resolveFreeFnItem(self: *FnLowerer, segs: PathSegs) !?ItemId {
             if (self.res.items.items(.kind)[item] == .fn_def) return item;
         }
     }
-    return self.res.lookupFn(leaf_sym);
+    return null;
 }
