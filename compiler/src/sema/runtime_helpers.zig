@@ -731,11 +731,11 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
     const raw = try b.cmp(.cmp_eq, kind, zero);
-    const consume = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.consume)));
-    const read = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.read)));
-    const append = try b.cmp(.cmp_ule, try b.constU64(@intFromEnum(ReadOp.read_until)), op);
-    const line = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.read_line)));
-    const delimited = try b.cmp(.cmp_ult, op, try b.constU64(@intFromEnum(ReadOp.read_to_end)));
+    const consume = try b.cmp(.cmp_eq, op, try b.constU64(@backingInt(ReadOp.consume)));
+    const read = try b.cmp(.cmp_eq, op, try b.constU64(@backingInt(ReadOp.read)));
+    const append = try b.cmp(.cmp_ule, try b.constU64(@backingInt(ReadOp.read_until)), op);
+    const line = try b.cmp(.cmp_eq, op, try b.constU64(@backingInt(ReadOp.read_line)));
+    const delimited = try b.cmp(.cmp_ult, op, try b.constU64(@backingInt(ReadOp.read_to_end)));
     const delim = try b.select(.u64, line, try b.constU64('\n'), arg);
     const scratch = try b.stackAlloc(24, 8);
     const start = try b.load64(try b.select(.ptr, append, dst, rdr), 8);
@@ -812,7 +812,7 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     const len = try b.readVar(2, ready);
     const expose = try b.createBlock();
     const take = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.fill_buf))), expose, take);
+    try b.branch(try b.cmp(.cmp_eq, op, try b.constU64(@backingInt(ReadOp.fill_buf))), expose, take);
     try enter(&b, expose);
     try b.store64(out, zero, 0);
     try b.store64(out, ptr, 8);
@@ -883,7 +883,7 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     const total = try b.sub(try b.load64(dst, 8), start);
     const check = try b.createBlock();
     const result = try b.createBlock();
-    const string = try b.cmp(.cmp_eq, op, try b.constU64(@intFromEnum(ReadOp.read_to_string)));
+    const string = try b.cmp(.cmp_eq, op, try b.constU64(@backingInt(ReadOp.read_to_string)));
     try b.branch(try b.bitOr(line, string), check, result);
     try enter(&b, check);
     const appended = try b.gep(try b.load64(dst, 0), start, 1);
@@ -1236,21 +1236,21 @@ pub fn emitFsMetadata(gpa: Allocator, comptime source: MetadataSource) !ssa.Func
     // Darwin stat64 starts with signed dev_t, mode_t, nlink_t, then ino64_t.
     const shift = try b.constU64(32);
     const dev = try b.asr(try b.shl(try b.load32(stat, 0), shift), shift);
-    try b.store64(out, dev, 8 + @intFromEnum(MetadataField.dev));
-    try b.store64(out, try b.load64(stat, 8), 8 + @intFromEnum(MetadataField.ino));
-    try b.store64(out, try b.lsr(mode_links, try b.constU64(16)), 8 + @intFromEnum(MetadataField.nlink));
-    try b.store64(out, try b.load32(stat, 16), 8 + @intFromEnum(MetadataField.uid));
-    try b.store64(out, try b.load32(stat, 20), 8 + @intFromEnum(MetadataField.gid));
+    try b.store64(out, dev, 8 + @backingInt(MetadataField.dev));
+    try b.store64(out, try b.load64(stat, 8), 8 + @backingInt(MetadataField.ino));
+    try b.store64(out, try b.lsr(mode_links, try b.constU64(16)), 8 + @backingInt(MetadataField.nlink));
+    try b.store64(out, try b.load32(stat, 16), 8 + @backingInt(MetadataField.uid));
+    try b.store64(out, try b.load32(stat, 20), 8 + @backingInt(MetadataField.gid));
     // Darwin dev_t and blksize_t are signed 32-bit values.
     inline for (.{ MetadataField.rdev, MetadataField.blksize }, .{ 24, 112 }) |field, src| {
         const value = try b.asr(try b.shl(try b.load32(stat, src), shift), shift);
-        try b.store64(out, value, 8 + @intFromEnum(field));
+        try b.store64(out, value, 8 + @backingInt(field));
     }
-    try b.store64(out, try b.load64(stat, 64), 8 + @intFromEnum(MetadataField.ctime));
-    try b.store64(out, try b.load64(stat, 104), 8 + @intFromEnum(MetadataField.blocks));
+    try b.store64(out, try b.load64(stat, 64), 8 + @backingInt(MetadataField.ctime));
+    try b.store64(out, try b.load64(stat, 104), 8 + @backingInt(MetadataField.blocks));
     // Darwin stat64: skip st_ctimespec (status change) before st_birthtimespec.
     inline for (.{ MetadataTime.accessed, MetadataTime.modified, MetadataTime.created }, .{ 32, 48, 80 }) |field, src| {
-        const dst = 8 + @intFromEnum(field); // Result tag
+        const dst = 8 + @backingInt(field); // Result tag
         try b.store64(out, try b.load64(stat, src), dst);
         try b.store64(out, try b.load64(stat, src + 8), dst + 8);
     }
@@ -2144,8 +2144,8 @@ pub fn closeOwned(b: *SsaBuilder, slots: ValueId, offset: u32) !void {
     try enter(b, next);
 }
 
-/// Command holds a Vec of NUL-terminated strings followed by three fd
-/// selectors. Keep both ends of every pipe owned until fork succeeds.
+/// The spawn copy contains argv, three fd selectors and an optional
+/// NUL-terminated working directory (pointer and byte length).
 /// The fourth pipe reports child setup errors and closes on successful exec.
 pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_spawn", &.{ .ptr, .ptr }, .u64);
@@ -2194,6 +2194,14 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     try b.sealBlock(loop);
     try enter(&b, setup);
     try b.store64(dst, zero, 0);
+    const cwd = try b.load64(cmd, 48);
+    const validate_dir = try b.createBlock();
+    const setup_io = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, cwd, zero), setup_io, validate_dir);
+    try enter(&b, validate_dir);
+    const cwd_len = try b.load64(cmd, 56);
+    try b.branch(try b.cmp(.cmp_ult, try b.memchr(cwd, zero, cwd_len), cwd_len), failed, setup_io);
+    try enter(&b, setup_io);
     const dev = try b.stackAlloc(16, 8);
     try b.store64(dev, try b.constU64(0x6c756e2f7665642f), 0);
     try b.store64(dev, try b.constU64('l'), 8);
@@ -2254,6 +2262,13 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     const rejected = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, pid, zero), exec, parent);
     try enter(&b, exec);
+    const change_dir = try b.createBlock();
+    const redirect_io = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, cwd, zero), redirect_io, change_dir);
+    try enter(&b, change_dir);
+    try spawnCheck(&b, try b.syscall(12, &.{cwd}), err, rejected); // chdir
+    try b.jump(redirect_io);
+    try enter(&b, redirect_io);
     inline for (0..3) |n| {
         const owned = try b.load64(slots, n * 16);
         const spec = try b.load64(cmd, 24 + n * 8);
@@ -2487,3 +2502,40 @@ pub fn emitEnvVar(gpa: Allocator, extend: FnId) !ssa.Function {
     try b.ret(one);
     return b.finish();
 }
+
+/// Keep the memory operation behind an indirect call so the optimizer
+/// cannot eliminate unused reads or forward a preceding write.
+pub fn emitVolatileCopy(gpa: Allocator, comptime width: u32) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, std.fmt.comptimePrint("__blaze_volatile_copy_{d}", .{width}), &.{ .ptr, .ptr }, .void);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    const dst = try b.param(0);
+    const src = try b.param(1);
+    switch (width) {
+        1 => try b.store8(dst, try b.load8(src, 0), 0),
+        4 => try b.store32(dst, try b.load32(src, 0), 0),
+        8 => try b.store64(dst, try b.load64(src, 0), 0),
+        else => @compileError("unsupported volatile access width"),
+    }
+    try b.ret(null);
+    return b.finish();
+}
+
+// Apple Silicon applies JIT permissions to every MAP_JIT region on the
+// thread, including the caller. Keep the requested mode logical between
+// copies and enter write mode only on the native side of the call.
+pub const NestedJit = struct {
+    pub const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
+    threadlocal var writing: bool = false;
+    extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+
+    pub fn protect(enabled: c_int) callconv(.c) void {
+        writing = enabled == 0;
+    }
+
+    pub fn copy(dst: [*]u8, src: [*]const u8, len: usize) callconv(.c) void {
+        if (writing) pthread_jit_write_protect_np(0);
+        @memmove(dst[0..len], src[0..len]);
+        if (writing) pthread_jit_write_protect_np(1);
+    }
+};

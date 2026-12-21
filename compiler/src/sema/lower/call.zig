@@ -791,7 +791,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             const program = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
             const cmd = Val{ .kind = .agg_ptr, .ty = try self.tctx.internHost(self.gpa, self.ws, .Command), .val = try self.emitEntryAlloca(48, 8) };
             for (0..6) |i| try self.b.store64(cmd.val, try self.b.constU64(if (i < 3) 0 else std.math.maxInt(u64) - 3), @intCast(i * 8));
-            try self.commandArg(cmd, program);
+            try @import("stdlib.zig").commandProgram(self, cmd, program);
             return cmd;
         }
         if (std.mem.eql(u8, owner, "Stdio")) {
@@ -1007,28 +1007,23 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (args.len == 1 and std.mem.eql(u8, owner, "IpAddr") and std.mem.eql(u8, last_str, "V6")) {
             const ip = try self.lowerExpr(args[0]);
             if (@import("stdlib.zig").netOwner(self, ip.ty) != .Ipv6Addr) return error.UnsupportedConstruct;
-            return ip;
+            // Keep both variants one word wide across tuple and call boundaries.
+            const ptr = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(16)});
+            try self.emitCopyBytes(ptr, ip.val, 16);
+            const ty = try self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, owner));
+            return .{ .kind = .scalar, .ty = ty, .val = try self.b.bitOr(ptr, try self.b.constU64(1 << 63)) };
         }
         if (args.len == 1 and std.mem.eql(u8, owner, "IpAddr") and std.mem.eql(u8, last_str, "V4")) {
             const net = @import("stdlib.zig");
             const ip = try self.lowerExpr(args[0]);
             if (net.netOwner(self, ip.ty) != .Ipv4Addr and ip.ty != typeck.TY_U32) return error.UnsupportedConstruct;
-            return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = try net.netWord(self, ip, ip.ty) };
+            return .{ .kind = .scalar, .ty = try self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, owner)), .val = try net.netWord(self, ip, ip.ty) };
         }
         if (args.len == 1 and std.mem.eql(u8, owner, "SocketAddr") and from_source and a.nodes.items(.tag)[args[0]] == .expr_tuple) {
             const net = @import("stdlib.zig");
             const parts = a.extra_data.items[a.nodes.items(.lhs)[args[0]]..a.nodes.items(.rhs)[args[0]]];
             if (parts.len != 2) return error.UnsupportedConstruct;
-            const octets = try self.tctx.internArray(self.gpa, typeck.TY_U8, 4);
-            const ip = try self.lowerExprWithHint(parts[0], octets);
-            if (ip.ty != octets and ip.ty != typeck.TY_U32 and net.netOwner(self, ip.ty) != .Ipv4Addr and net.netOwner(self, ip.ty) != .IpAddr)
-                return error.UnsupportedConstruct;
-            const word = try net.netWord(self, ip, ip.ty);
-            const port = try self.toScalar(try self.lowerExprWithHint(parts[1], typeck.TY_U16));
-            // Generic IPv4 socket addresses carry the port above four network-order octets.
-            const addr_ty = try self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, owner));
-            const high = try self.b.shl(try self.b.bitAnd(port, try self.b.constU64(65535)), try self.b.constU64(32));
-            return .{ .kind = .scalar, .ty = addr_ty, .val = try self.b.bitOr(word, high) };
+            return net.socketFromPair(self, parts[0], parts[1]);
         }
         if (std.mem.eql(u8, owner, "Ipv4Addr") and ((args.len == 4 and std.mem.eql(u8, last_str, "new")) or (args.len == 1 and from_source))) return ipv4Call(self, args);
         if (std.mem.eql(u8, owner, "TcpListener") and args.len == 1 and std.mem.eql(u8, last_str, "bind")) return tcpCall(self, args, true);
@@ -1195,7 +1190,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             break :blk typeck.TY_ERROR;
         };
         const concrete = if (typeHasUnknown(self.tctx, elem)) try inferChannelElement(self, call_node) else elem;
-        if (typeHasUnknown(self.tctx, concrete) or concrete == typeck.TY_VOID) return error.UnsupportedConstruct;
+        if (typeHasUnknown(self.tctx, concrete)) return error.UnsupportedConstruct;
         // The deferred consumer sees the shared Vec header even after reserve
         // relocates its backing storage. The fourth word records receiver drop.
         const queue = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(32)});
@@ -1216,14 +1211,18 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (!self.isTerminated()) {
             // Guard ownership lives in the binding, not its borrowed reference.
             const sym = try self.localPathSym(arg);
+            var dropped_guard = false;
             if (sym != .empty) {
                 if (self.localIndex(sym)) |index| {
                     for (self.held_locks.items, 0..) |held, i| {
-                        if (held.binding == index) try self.releaseGuard(i);
+                        if (held.binding == index) {
+                            if (held.drop_item != null) dropped_guard = true;
+                            try self.releaseGuard(i);
+                        }
                     }
                 }
             }
-            try self.dropValue(value);
+            if (!dropped_guard) try self.dropValue(value);
         }
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
@@ -1825,18 +1824,46 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             const trait = if (owner) |id| self.res.items.items(.name)[id] else try self.ws.interner.intern(self.gpa, name);
             const method = try self.ws.interner.intern(self.gpa, last_str);
             const decl = self.res.trait_methods.get(.{ .owner_type = trait, .method_name = method });
+            if (owner == null and !qualified and args.len == 2 and std.mem.eql(u8, name, "PartialEq") and std.mem.eql(u8, last_str, "eq")) {
+                const left = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+                const right = try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return self.poisonVal();
+                return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.emitGenericEq(left, right) };
+            }
             const write_all = args.len == 2 and self.explicitStdOwner(trait_path) and
                 std.mem.eql(u8, name, "Write") and std.mem.eql(u8, last_str, "write_all");
+            if (!qualified and is_trait and decl != null and !self.takesReceiver(decl.?) and hint_ty != typeck.TY_ERROR and hint_ty < self.tctx.types.len) infer_self: {
+                const row = self.res.items.get(decl.?);
+                const ast = &self.ws.files.items(.ast)[row.file_id];
+                const ret = ast.fnInfo(row.ast_node).ret_ty;
+                if (ret == parser.null_node) break :infer_self;
+                const path = ast.nodes.get(ret);
+                if (path.tag != .ty_path) break :infer_self;
+                const lex = &self.ws.files.items(.lexed)[row.file_id];
+                const src = self.ws.files.items(.src)[row.file_id];
+                const tags = lex.tokens.items(.tag);
+                var leaf = path.lhs;
+                while (leaf + 2 < path.rhs and tags[leaf + 1] == .colon_colon) leaf += 2;
+                if (leaf >= path.rhs) break :infer_self;
+                const head = resolve.tokText(src, lex, leaf);
+                if (path.rhs == path.lhs + 1 and std.mem.eql(u8, head, "Self")) {
+                    qualified_ty = hint_ty;
+                } else if (leaf + 3 < path.rhs and tags[leaf + 1] == .lt and std.mem.eql(u8, resolve.tokText(src, lex, leaf + 2), "Self")) {
+                    const tag = self.tctx.types.items(.tag)[hint_ty];
+                    if ((tag == .result_ty and tags[leaf + 3] == .comma and std.mem.eql(u8, head, "Result")) or
+                        (tag == .option_ty and tags[leaf + 3] == .gt and std.mem.eql(u8, head, "Option")))
+                        qualified_ty = self.tctx.types.items(.a)[hint_ty];
+                }
+            }
             if (is_trait and qualified_ty != typeck.TY_ERROR and decl != null and !self.takesReceiver(decl.?)) {
                 const symbol = self.concreteOwner(qualified_ty, .empty);
-                const item = self.traitMethodOrDefault(qualified_ty, symbol, trait, method) orelse return unknownFunction(self, call_node, segs);
+                const item = try @import("traits.zig").arrayMethod(self, qualified_ty, trait, method) orelse self.traitMethodOrDefault(qualified_ty, symbol, trait, method) orelse return unknownFunction(self, call_node, segs);
                 return self.emitGenericItemCall(item, qualified_ty, null, args, path_turbofish, hint_ty);
             }
             if (args.len != 0 and is_trait and (write_all or (decl != null and self.takesReceiver(decl.?)))) {
                 const recv = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
                 const ty = self.tctx.derefAll(recv.ty);
                 const symbol = self.concreteOwner(ty, .empty);
-                if (self.traitMethodOrDefault(ty, symbol, trait, method)) |item|
+                if (try @import("traits.zig").arrayMethod(self, ty, trait, method) orelse self.traitMethodOrDefault(ty, symbol, trait, method)) |item|
                     return self.emitGenericItemCall(item, ty, recv, args[1..], path_turbofish, hint_ty);
                 if (write_all) {
                     if (try self.collectionMethod(args[0], recv, last_str, args[1..])) |value| return value;
@@ -2587,15 +2614,59 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                 const stag = a.nodes.items(.tag)[stmt];
                 if (stag == .stmt_let) {
                     const info = a.letInfo(stmt);
-                    const ty = if (info.ty != parser.null_node)
+                    var ty = if (info.ty != parser.null_node)
                         try resolveLowerTypeInAst(ctx.macro_ast orelse &self.ws.files.items(.ast)[fi], self.gpa, self.ws, self.res, self.tctx, fi, info.ty, &substWithUses(ctx.subst, &ctx.use_aliases))
                     else
                         try self.inferAstExprType(fi, info.init_expr, ctx, bindings);
+                    if (info.ty == parser.null_node and ctx.closure != null and self.tctx.types.items(.tag)[ty] == .array and
+                        info.init_expr != parser.null_node and a.nodes.items(.tag)[info.init_expr] == .expr_array_repeat)
+                    {
+                        // Use the same later argument constraints as body lowering.
+                        var frame: @import("iter.zig").IteratorFrame = .{
+                            .file_id = fi,
+                            .scope = ctx.subst.scope orelse self.res.file_scopes.items[fi],
+                            .item_id = NONE,
+                            .self_ty = ctx.self_ty,
+                            .subst = ctx.subst,
+                            .macro_ast = ctx.macro_ast,
+                            .use_aliases = ctx.use_aliases,
+                        };
+                        frame.exchange(self);
+                        defer frame.exchange(self);
+                        const sym = try typeck.extractPatNameInAst(a, self.gpa, self.ws, fi, info.pat);
+                        if (try self.inferLocalInitHint(sym, info.init_expr, stmts[index + 1 ..])) |hint| {
+                            const elem = self.arrayElemHint(hint);
+                            if (elem != typeck.TY_ERROR) ty = try self.tctx.internArray(self.gpa, elem, self.tctx.types.items(.b)[ty]);
+                        }
+                    }
                     try self.inferBindings(fi, ctx.macro_ast, info.pat, ty, bindings);
                 } else if (stag == .stmt_expr or stag == .stmt_expr_semi) {
                     const expr = a.nodes.items(.lhs)[stmt];
                     const tail = stag == .stmt_expr and index + 1 == stmts.len;
                     const kind = a.nodes.items(.tag)[expr];
+                    // read_to_end fixes an unannotated destination's element
+                    // type before a closure returning that buffer gets its ABI.
+                    if (!tail and kind == .expr_method_call) {
+                        var call = expr;
+                        while (a.nodes.items(.tag)[call] == .expr_method_call) : (call = a.nodes.items(.lhs)[call]) {
+                            const args = a.methodCallArgs(call);
+                            const method = resolve.tokText(s, l, a.nodes.items(.main_tok)[call]);
+                            if (args.len != 1 or !std.mem.eql(u8, method, "read_to_end")) continue;
+                            if (a.nodes.items(.tag)[args[0]] != .expr_unary or a.nodes.items(.rhs)[args[0]] != 1) break;
+                            const dest = a.nodes.items(.lhs)[args[0]];
+                            if (a.nodes.items(.tag)[dest] != .expr_path) break;
+                            const sym = self.ws.interner.lookup(resolve.tokText(s, l, a.nodes.items(.main_tok)[dest])) orelse break;
+                            var i = bindings.items.len;
+                            while (i != 0) {
+                                i -= 1;
+                                const binding = &bindings.items[i];
+                                if (binding.name != sym) continue;
+                                if (self.tctx.types.items(.tag)[binding.ty] == .vec_ty and self.bufferElem(binding.ty) == typeck.TY_ERROR)
+                                    binding.ty = try self.tctx.internVec(self.gpa, typeck.TY_U8);
+                                break;
+                            }
+                        }
+                    }
                     if (!tail and kind != .expr_return and (ctx.returns == null or switch (kind) {
                         .expr_try, .expr_if, .expr_match, .expr_block, .expr_break, .expr_continue, .expr_macro_call => false,
                         else => true,
@@ -2648,6 +2719,9 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
             while (bang < rhs and l.tokens.items(.tag)[bang] != .bang) bang += 1;
             if (bang > main_tok and bang < rhs) {
                 const name = resolve.tokText(s, l, bang - 1);
+                if (std.mem.eql(u8, name, "vec") and bang + 3 == rhs) return self.tctx.internVec(self.gpa, typeck.TY_ERROR);
+                if (std.mem.eql(u8, name, "vec") and bang + 3 < rhs and l.tokens.items(.tag)[bang + 2] == .int_lit)
+                    return self.tctx.internVec(self.gpa, inferIntLitType(resolve.tokText(s, l, bang + 2), typeck.TY_I32));
                 if (std.mem.eql(u8, name, "format")) return self.tctx.internString(self.gpa);
                 if (std.mem.eql(u8, name, "panic") or std.mem.eql(u8, name, "unreachable") or
                     std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "unimplemented")) return typeck.TY_NEVER;
@@ -2655,6 +2729,10 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
             return if (ctx.closure == null) typeck.TY_ERROR else typeck.TY_VOID;
         },
         .expr_paren, .expr_unsafe_block => return self.inferAstExprType(fi, lhs, ctx, bindings),
+        .expr_range => {
+            const elem = try self.inferAstExprType(fi, if (rhs != parser.null_node) rhs else lhs, ctx, bindings);
+            return self.tctx.internRange(self.gpa, elem);
+        },
         .expr_field => {
             const base = try self.inferAstExprType(fi, lhs, ctx, bindings);
             if (std.mem.eql(u8, resolve.tokText(s, l, main_tok), "0")) {
@@ -2810,7 +2888,11 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
             const map_error = result and eq(u8, method, "map_err");
             const lazy_error = option and eq(u8, method, "ok_or_else");
             const chain = (option or result) and eq(u8, method, "and_then");
-            const map = (option or result or kind == .array) and eq(u8, method, "map");
+            const iterator = kind == .range_ty or (kind == .vec_ty and second == 1);
+            if (iterator and eq(u8, method, "collect") and main_tok + 3 < l.tokens.len and
+                std.mem.eql(u8, resolve.tokText(s, l, main_tok + 3), "Vec"))
+                return self.tctx.internVec(self.gpa, payload);
+            const map = (option or result or kind == .array or iterator) and eq(u8, method, "map");
             if (args.len == 1 and (map or chain or map_error or lazy_error)) {
                 const input = if (map_error) second else payload;
                 const inputs: []const TypeId = if (lazy_error) &.{} else &.{input};
@@ -2841,6 +2923,7 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                     }
                 };
                 if (chain) return output;
+                if (iterator) return self.tctx.internVecIter(self.gpa, output);
                 if (map_error or lazy_error) return self.tctx.internResult(self.gpa, payload, output);
                 if (option) return self.tctx.internOption(self.gpa, output);
                 if (result) return self.tctx.internResult(self.gpa, output, second);
@@ -2870,6 +2953,7 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                     return spec.ret_ty;
                 }
             }
+            if (args.len == 1 and (eq(u8, method, "any") or eq(u8, method, "all"))) return typeck.TY_BOOL;
             if (args.len == 0) {
                 if (eq(u8, method, "to_owned") or eq(u8, method, "to_string")) return self.tctx.internString(self.gpa);
                 if (eq(u8, method, "clone")) return base_recv;
@@ -3108,6 +3192,7 @@ pub fn finishInlineReturn(self: *FnLowerer, exit: *InlineExit, value: Val) anyer
             exit.slot = try self.emitEntryAlloca(layout.size, layout.@"align");
         }
     }
+    if (exit.ty != typeck.TY_VOID and value.kind == .agg_ptr) try self.refineAggregate(exit.slot, &exit.ty, value.ty);
     if (exit.ty != typeck.TY_VOID)
         try self.emitStoreTyped(exit.slot, 0, exit.ty, try self.coercePair(value, exit.ty));
     try self.b.jump(exit.join.?);
@@ -3513,7 +3598,7 @@ pub fn inferCallableOutput(
     const lex = &self.ws.files.items(.lexed)[fi];
     const tags = lex.tokens.items(.tag);
     const target_src = self.ws.files.items(.src)[fi];
-    if (trait_tok + 4 >= end or tags[trait_tok + 1] != .l_paren) return;
+    if (trait_tok + 2 >= end or tags[trait_tok + 1] != .l_paren) return;
     const trait = resolve.tokText(target_src, lex, trait_tok);
     if (!std.mem.eql(u8, trait, "FnOnce") and !std.mem.eql(u8, trait, "FnMut") and !std.mem.eql(u8, trait, "Fn")) return;
     const kind = self.tctx.types.items(.tag)[callable];
@@ -3553,7 +3638,8 @@ pub fn inferCallableOutput(
             else => {},
         }
     }
-    if (close + 2 >= end or tags[close + 1] != .arrow) return;
+    if (close >= end) return;
+    const has_output = close + 2 < end and tags[close + 1] == .arrow;
     const input = if (count == 1) inputs[0] else typeck.TY_ERROR;
     if (kind == .closure_ty) {
         const record = &self.out.closures.items[self.tctx.types.items(.a)[callable]];
@@ -3567,6 +3653,7 @@ pub fn inferCallableOutput(
                 return error.UnsupportedConstruct;
             record.bound_inputs[i] = ty;
         }
+        if (!has_output) return;
         // A concrete bound takes precedence over a surrounding expression hint.
         const start = close + 2;
         var stop = start;
@@ -3594,7 +3681,18 @@ pub fn inferCallableOutput(
             self.tctx.isIoError(self.tctx.types.items(.b)[output]) and self.tctx.types.items(.a)[output] != typeck.TY_ERROR)
             record.bound_output = output;
     }
+    if (!has_output) return;
     const output_tok = close + 2;
+    if (output_tok + 3 < end and tags[output_tok + 1] == .lt and tags[output_tok + 3] == .gt and
+        std.mem.eql(u8, resolve.tokText(target_src, lex, output_tok), "Vec"))
+    {
+        const sym = self.ws.interner.lookup(resolve.tokText(target_src, lex, output_tok + 2)) orelse return;
+        const slot = genericIndex(params, sym) orelse return;
+        if (types[slot] != typeck.TY_ERROR) return;
+        const result = if (kind == .fn_ptr) self.tctx.extra_types.items[self.tctx.types.items(.a)[callable]] else try self.inferClosureRetType(self.tctx.types.items(.a)[callable], inputs[0..count], typeck.TY_ERROR);
+        if (self.tctx.types.items(.tag)[result] == .vec_ty) types[slot] = self.tctx.types.items(.a)[result];
+        return;
+    }
     const bare = output_tok + 1 == end or switch (tags[output_tok + 1]) {
         .comma, .gt, .plus => true,
         else => false,
@@ -3752,6 +3850,22 @@ pub fn externScalar(self: *FnLowerer, ty: TypeId, value: ValueId) !ValueId {
     return self.maskToWidth(try self.signExtendFromType(value, ty), ty);
 }
 
+// The Debug JIT inherits Zig's crash reporter, which turns synchronous
+// faults into SIGABRT. Drop only that handler in the forked test process.
+fn forkTestProcess(reporter: usize) callconv(.c) c_int {
+    const pid = std.c.fork();
+    if (pid != 0) return pid;
+    const posix = std.posix;
+    for ([_]posix.SIG{ .BUS, .SEGV, .ILL, .FPE }) |sig| {
+        var action: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &action);
+        if (@intFromPtr(action.handler.sigaction) == reporter) {
+            posix.sigaction(sig, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        }
+    }
+    return pid;
+}
+
 pub fn emitExternCall(self: *FnLowerer, row: resolve.ItemRow, args: []const NodeIndex) anyerror!Val {
     const decl = self.ws.files.items(.ast)[row.file_id].fnInfo(row.ast_node);
     var values: [8]ValueId = undefined;
@@ -3782,8 +3896,19 @@ pub fn emitExternCall(self: *FnLowerer, row: resolve.ItemRow, args: []const Node
         else => if (isPtrType(self.tctx, ret)) .ptr else return error.UnsupportedConstruct,
     };
     const name = row.link_name orelse self.ws.interner.get(row.name);
-    const sym = try self.out.module.internExternSym(self.gpa, name);
-    const result = try self.b.callIndirect(try self.b.externAddr(sym), ir, values[0..args.len]);
+    const result = if (runtime_helpers.NestedJit.supported and self.opts.test_panic_addr != 0 and args.len == 1 and std.mem.eql(u8, name, "pthread_jit_write_protect_np")) blk: {
+        const target = try self.b.constTyped(.ptr, @intFromPtr(&runtime_helpers.NestedJit.protect));
+        break :blk try self.b.callIndirect(target, ir, values[0..1]);
+    } else if (std.options.enable_segfault_handler and self.opts.test_panic_addr != 0 and args.len == 0 and ret == typeck.TY_I32 and std.mem.eql(u8, name, "fork")) blk: {
+        var action: std.posix.Sigaction = undefined;
+        std.posix.sigaction(.SEGV, null, &action);
+        const reporter = try self.b.constU64(@intFromPtr(action.handler.sigaction));
+        const target = try self.b.constTyped(.ptr, @intFromPtr(&forkTestProcess));
+        break :blk try self.b.callIndirect(target, ir, &.{reporter});
+    } else blk: {
+        const sym = try self.out.module.internExternSym(self.gpa, name);
+        break :blk try self.b.callIndirect(try self.b.externAddr(sym), ir, values[0..args.len]);
+    };
     // A diverging foreign call has no result and no normal successor.
     if (ret == typeck.TY_NEVER) try self.emitTrap(101);
     if (ir == .void) return .{ .kind = .void_val, .ty = ret };
@@ -4103,7 +4228,7 @@ pub fn emitGenericItemCall(
 
     // A callback's output can be constrained only by the expected result,
     // e.g. a function taking F: FnOnce() -> T and returning Result<T, E>.
-    if (hint_ty < self.tctx.types.len and (self.tctx.types.items(.tag)[hint_ty] == .result_ty or self.tctx.types.items(.tag)[hint_ty] == .enum_ty)) {
+    if (hint_ty < self.tctx.types.len and (self.tctx.types.items(.tag)[hint_ty] == .result_ty or self.tctx.types.items(.tag)[hint_ty] == .enum_ty or self.tctx.channelElem(hint_ty) != null)) {
         if (self.tctx.fn_sigs.get(item_id)) |sig| {
             inferCallType(self.tctx, gparams, &type_args, sig.ret_ty, hint_ty, false);
         }
@@ -4160,6 +4285,26 @@ pub fn emitFnPointerCall(self: *FnLowerer, callee: Val, args: []const NodeIndex)
         values[i] = try lowerArgument(self, arg, ty) orelse return self.poisonVal();
     }
     const abi = try computeFnAbiFromSpec(self.tctx, NONE, NONE, &spec);
+    if (erased and self.tctx.types.items(.tag)[ptr.ty] == .ref_imm) {
+        // A borrowed function item carries code but no environment.
+        const plain = try self.b.createBlock();
+        const captured = try self.b.createBlock();
+        try self.b.branch(try self.b.cmp(.cmp_eq, ptr.val, try self.b.constU64(0)), plain, captured);
+        var exit = InlineExit{ .body = parser.null_node, .ty = spec.ret_ty };
+        self.b.switchToBlock(captured);
+        try self.b.sealBlock(captured);
+        try self.finishInlineReturn(&exit, try self.emitAbiCall(spec, abi, code, env, values[0..args.len]));
+        self.b.switchToBlock(plain);
+        try self.b.sealBlock(plain);
+        spec.param_len -= 1;
+        for (0..args.len) |i| spec.params[i] = spec.params[i + 1];
+        const plain_abi = try computeFnAbiFromSpec(self.tctx, NONE, NONE, &spec);
+        try self.finishInlineReturn(&exit, try self.emitAbiCall(spec, plain_abi, code, null, values[0..args.len]));
+        self.b.switchToBlock(exit.join.?);
+        try self.b.sealBlock(exit.join.?);
+        if (exit.ty == typeck.TY_VOID) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+        return self.emitLoadTyped(exit.slot, 0, exit.ty);
+    }
     return self.emitAbiCall(spec, abi, code, env, values[0..args.len]);
 }
 
@@ -4415,7 +4560,9 @@ fn tcpCall(self: *FnLowerer, args: []const NodeIndex, listen: bool) anyerror!Val
     try b.store32(sa, try net.netWord(self, addr, addr.ty), 4);
     const ns = if (args.len == 2) try self.toScalar(try self.lowerExprWithHint(args[1], typeck.TY_DURATION)) else null;
     const valid = if (ns) |n| try b.select(.u64, try b.cmp(.cmp_eq, n, zero), try b.sub(zero, try b.constU64(22)), zero) else zero;
-    const fd = try tcpStep(self, valid, 97, &.{ try b.constU64(2), one, zero });
+    // A tagged IPv6 address cannot be sent through an AF_INET socket.
+    const checked = if (addr.kind == .scalar) try b.select(.u64, try b.cmp(.cmp_lt, addr.val, zero), try b.sub(zero, try b.constU64(47)), valid) else valid;
+    const fd = try tcpStep(self, checked, 97, &.{ try b.constU64(2), one, zero });
     const start = if (ns != null) try tcpStep(self, fd, 92, &.{ fd, four, four }) else fd;
     var rc = try tcpStep(self, start, if (listen) 104 else 98, &.{ fd, sa, try b.constU64(16) });
     if (listen) rc = try tcpStep(self, rc, 106, &.{ fd, try b.constU64(128) });

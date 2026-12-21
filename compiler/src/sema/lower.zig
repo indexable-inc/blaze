@@ -245,7 +245,7 @@ pub const LoweredTest = struct {
     ignored: bool,
 };
 
-pub const Helper = enum { path_separator, thread_sleep, thread_yield, spawn_process, wait_process, env_var, utf8_error, str_boundary, replace_str, chars, lowercase, repeat, vec_reserve_elem, capture, file_open, fd_is_terminal, file_metadata, buf_read, fd_read_to_end, fs_read, fs_write, fd_write_all, fs_metadata, fs_symlink_metadata, fs_canonicalize, fs_read_dir, fmt_u64, fmt_i64, bstr_escape, bstr_unescape, memrchr, memchr_count, udiv128, box_alloc, args_next, f64_exp };
+pub const Helper = enum { volatile8, volatile32, volatile64, path_separator, thread_sleep, thread_yield, spawn_process, wait_process, env_var, utf8_error, str_boundary, replace_str, chars, lowercase, repeat, vec_reserve_elem, capture, file_open, fd_is_terminal, file_metadata, buf_read, fd_read_to_end, fs_read, fs_write, fd_write_all, fs_metadata, fs_symlink_metadata, fs_canonicalize, fs_read_dir, fmt_u64, fmt_i64, bstr_escape, bstr_unescape, memrchr, memchr_count, udiv128, box_alloc, args_next, f64_exp };
 
 pub const VtableKey = struct { concrete_ty: TypeId, trait_ty: TypeId };
 
@@ -264,6 +264,7 @@ pub const LoweredModule = struct {
 
     pub const static_capacity = 1024 * 1024;
     pub const StaticSlot = struct { offset: u32, initializer: ?TypeId = null };
+    array_methods_start: usize = 0,
     body_scan_cache: std.AutoHashMapUnmanaged(ItemId, BodyScanSlice) = .empty,
     body_scan_syms: std.ArrayListUnmanaged(SymId) = .empty,
     fast_mono_cache: std.AutoHashMapUnmanaged(u64, FnId) = .empty,
@@ -467,7 +468,7 @@ pub fn lowerWorkspace(
 fn lowerWorkspaceImpl(
     gpa: Allocator,
     ws: *workspace.Workspace,
-    res: *const resolve.ResolveResult,
+    original: *const resolve.ResolveResult,
     tctx: *typeck.TypeContext,
     opts: LowerOptions,
     reported: *bool,
@@ -482,6 +483,11 @@ fn lowerWorkspaceImpl(
     errdefer out.deinit(gpa);
     errdefer reported.* = out.reported_single;
 
+    var local = original.*;
+    out.array_methods_start = original.items.len;
+    try lower_traits.registerArrays(gpa, ws, &local);
+    defer if (local.items.len != original.items.len) local.items.deinit(gpa);
+    const res = &local;
     const kinds = res.items.items(.kind);
     const names = res.items.items(.name);
     const file_ids = res.items.items(.file_id);
@@ -849,7 +855,7 @@ pub const FnLowerer = struct {
     // Only accept locks whose lexical release point is known.
     lock_binding: NodeIndex = parser.null_node,
     lock_probe: NodeIndex = parser.null_node,
-    held_locks: std.ArrayListUnmanaged(struct { slot: ValueId, delta: ValueId, depth: usize, binding: ?usize }) = .empty,
+    held_locks: std.ArrayListUnmanaged(struct { slot: ValueId, delta: ValueId = NONE, depth: usize, binding: ?usize, file_offset: ?u32 = null, drop_item: ?ItemId = null, drop_ty: TypeId = typeck.TY_VOID }) = .empty,
     reported_location: bool = false,
     iterators: std.AutoHashMapUnmanaged(ValueId, IterSpec) = .empty,
     adapters: std.ArrayListUnmanaged(Adapter) = .empty,
@@ -866,6 +872,7 @@ pub const FnLowerer = struct {
     file_id: FileId,
     scope: resolve.ScopeId = 0,
     item_id: ItemId,
+    closure_body: NodeIndex = parser.null_node,
     self_ty: TypeId,
     subst: typeck.TypeSubst,
     abi: FnAbi,
@@ -1262,8 +1269,13 @@ pub const FnLowerer = struct {
                 if (rows[self.tctx.derefType(v.ty)] != rows[self.tctx.derefType(ty)]) return error.UnsupportedConstruct;
                 return .{ .kind = .dyn_obj, .ty = ty, .val = v.val, .len = v.len };
             }
-            if (source_tag != .closure_ty) return error.UnsupportedConstruct;
             const signature = if (function_pointer) ty else self.tctx.types.items(.a)[self.tctx.derefType(ty)];
+            if (source_tag == .fn_ptr and (source_kind == .ref_imm or source_kind == .ref_mut)) {
+                if (self.tctx.derefType(v.ty) != signature) return error.UnsupportedConstruct;
+                // A null environment requests the ordinary function ABI.
+                return .{ .kind = .dyn_obj, .ty = ty, .val = try self.b.constU64(0), .len = try self.b.load64(v.val, 0) };
+            }
+            if (source_tag != .closure_ty) return error.UnsupportedConstruct;
             const start = self.tctx.types.items(.a)[signature];
             const count = self.tctx.types.items(.b)[signature];
             if (count >= max_params) return error.TooManyParams;
@@ -1546,7 +1558,19 @@ pub const FnLowerer = struct {
             if (offset == 0 and ty == val.ty) {
                 if (self.iterators.get(val.val)) |spec| try self.iterators.put(self.gpa, dst, spec);
             }
+            if (dst == val.val) return;
+            for (self.held_locks.items) |held| {
+                if (held.slot == dst) {
+                    if (held.file_offset) |off| try runtime_helpers.closeOwned(&self.b, dst, off);
+                }
+            }
             try self.emitCopyBytes(dst, val.val, layout.size);
+            // Invalidate the moved descriptor only on the executed edge.
+            for (self.held_locks.items) |held| {
+                if (held.slot == val.val) {
+                    if (held.file_offset) |off| try self.b.store64(val.val, try self.b.constU64(std.math.maxInt(u64)), off);
+                }
+            }
             return;
         }
         return self.storeScalar(ptr, offset, ty, try self.toScalar(val), self.tctx.layoutOf(ty).size);
@@ -1583,6 +1607,9 @@ pub const FnLowerer = struct {
             .file_open => runtime_helpers.emitFileOpen(self.gpa),
             .fd_is_terminal => runtime_helpers.emitFdIsTerminal(self.gpa),
             .path_separator => runtime_helpers.emitPathSeparator(self.gpa),
+            .volatile8 => runtime_helpers.emitVolatileCopy(self.gpa, 1),
+            .volatile32 => runtime_helpers.emitVolatileCopy(self.gpa, 4),
+            .volatile64 => runtime_helpers.emitVolatileCopy(self.gpa, 8),
             .thread_sleep => runtime_helpers.emitThreadSleep(self.gpa),
             .thread_yield => runtime_helpers.emitThreadYield(self.gpa),
             .buf_read => runtime_helpers.emitBufRead(self.gpa, try ensureVecExtendFn(self.gpa, self.out), try ensureValidateUtf8Fn(self.gpa, self.out)),
@@ -1660,8 +1687,97 @@ pub const FnLowerer = struct {
         try self.b.sealBlock(ok_blk);
     }
 
+    pub fn trackFiles(self: *FnLowerer, first: usize, initialized: bool) !void {
+        const file = self.tctx.hostType(.File);
+        const drop_trait = self.ws.interner.lookup("Drop");
+        const drop_method = if (drop_trait != null) self.ws.interner.lookup("drop") else null;
+        for (self.locals.items[first..], first..) |loc, index| {
+            if (file) |file_ty| {
+                if (loc.kind == .agg_slot) try self.trackFileFields(index, file_ty, loc.ty, 0, initialized);
+            }
+            if (drop_trait) |trait_sym| {
+                if (drop_method) |method_sym| {
+                    if (loc.ty < self.tctx.types.len and
+                        self.tctx.types.items(.tag)[loc.ty] == .struct_ty and
+                        self.tctx.layoutOf(loc.ty).size == 0)
+                    {
+                        if (self.tctx.structNameSym(loc.ty)) |owner| {
+                            if (self.lookupTraitMethod(loc.ty, owner, trait_sym, method_sym)) |item| {
+                                const alive = try self.emitEntryAlloca(8, 8);
+                                try self.b.store64(alive, try self.b.constU64(if (initialized) 1 else 0), 0);
+                                const slot = if (loc.kind == .agg_slot) loc.slot_a else try self.emitEntryAlloca(8, 8);
+                                try self.held_locks.append(self.gpa, .{
+                                    .slot = slot,
+                                    .delta = alive,
+                                    .depth = self.loops.items.len,
+                                    .binding = index,
+                                    .drop_item = item,
+                                    .drop_ty = loc.ty,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn trackFileFields(self: *FnLowerer, index: usize, file: TypeId, ty: TypeId, offset: u32, initialized: bool) !void {
+        if (ty == file) {
+            const slot = self.locals.items[index].slot_a;
+            if (!initialized) try self.b.store64(slot, try self.b.constU64(std.math.maxInt(u64)), offset);
+            try self.held_locks.append(self.gpa, .{
+                .slot = slot,
+                .file_offset = offset,
+                .binding = index,
+                .depth = self.loops.items.len,
+            });
+            return;
+        }
+        const types = &self.tctx.types;
+        const count = switch (types.items(.tag)[ty]) {
+            .tuple => types.items(.b)[ty],
+            .struct_ty => self.tctx.structs.items(.field_len)[types.items(.a)[ty]],
+            else => return,
+        };
+        for (0..count) |i| {
+            const field = self.tupleField(ty, @intCast(i)) orelse self.tctx.lookupStructFieldByIndex(ty, @intCast(i)) orelse return;
+            if (self.tctx.layoutOf(field.ty).size >= self.tctx.layoutOf(file).size)
+                try self.trackFileFields(index, file, field.ty, offset + field.offset, initialized);
+        }
+    }
+
+    pub fn moveFileTail(self: *FnLowerer, val: Val, start: usize) !Val {
+        if (val.kind != .agg_ptr) return val;
+        for (self.held_locks.items[start..]) |held| {
+            if (held.file_offset == null or held.slot != val.val) continue;
+            const layout = self.tctx.layoutOf(val.ty);
+            var moved = val;
+            moved.val = try self.emitEntryAlloca(layout.size, layout.@"align");
+            try self.emitStoreTyped(moved.val, 0, val.ty, val);
+            return moved;
+        }
+        return val;
+    }
+
     pub fn releaseGuard(self: *FnLowerer, index: usize) !void {
         const held = self.held_locks.items[index];
+        if (held.file_offset) |off| return runtime_helpers.closeOwned(&self.b, held.slot, off);
+        if (held.drop_item) |item| {
+            const flag = try self.b.load64(held.delta, 0);
+            const live = try self.b.cmp(.cmp_ne, flag, try self.b.constU64(0));
+            const run_blk = try self.b.createBlock();
+            const done_blk = try self.b.createBlock();
+            try self.b.branch(live, run_blk, done_blk);
+            self.b.switchToBlock(run_blk);
+            try self.b.sealBlock(run_blk);
+            try self.b.store64(held.delta, try self.b.constU64(0), 0);
+            _ = try self.emitGenericItemCall(item, held.drop_ty, .{ .kind = .agg_ptr, .ty = held.drop_ty, .val = held.slot }, &.{}, null, typeck.TY_VOID);
+            if (!self.isTerminated()) try self.b.jump(done_blk);
+            self.b.switchToBlock(done_blk);
+            try self.b.sealBlock(done_blk);
+            return;
+        }
         // Each reader owns one count. Failed and already dropped guards own zero.
         const state = try self.b.load64(held.slot, 0);
         try self.b.store64(held.slot, try self.b.sub(state, try self.b.load64(held.delta, 0)), 0);
@@ -1680,9 +1796,9 @@ pub const FnLowerer = struct {
 
     pub fn emitReturnVal(self: *FnLowerer, val: Val) !void {
         if (self.isTerminated()) return;
+        if (self.abi.has_sret) try self.emitStoreTyped(self.sret_ptr, 0, self.abi.ret_ty, val);
         try self.releaseLocks(0, 0);
         if (self.abi.has_sret) {
-            try self.emitStoreTyped(self.sret_ptr, 0, self.abi.ret_ty, val);
             try self.b.ret(null);
         } else if (self.abi.ssa_ret_type == .void) {
             try self.b.ret(null);
@@ -2782,6 +2898,7 @@ pub fn lowerClosureBody(
     try lowerer.use_aliases.appendSlice(gpa, crec.use_aliases.items);
     try lowerer.local_glob_enums.appendSlice(gpa, crec.local_glob_enums.items);
     const cinfo = lowerer.ast().closureInfo(crec.node);
+    lowerer.closure_body = cinfo.body;
     try walkSlotLocals(gpa, ws, fi, lowerer.ast(), cinfo.body, &lowerer.slot_locals, &lowerer.mutated_locals, &lowerer.node_stack);
 
     const alloca_blk = try lowerer.b.createBlock();

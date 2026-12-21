@@ -134,6 +134,7 @@ pub fn instantiatedOwner(self: *FnLowerer, item: ItemId, ty: TypeId) ?TypeId {
 }
 
 pub fn concreteOwner(self: *FnLowerer, ty: TypeId, fallback: SymId) SymId {
+    if (ty < self.tctx.types.len and self.tctx.types.items(.tag)[ty] == .string_ty) return self.ws.interner.lookup("String") orelse fallback;
     if (self.tctx.structNameSym(ty)) |symbol| return symbol;
     const builtin = self.tctx.builtinOwner(ty) orelse return fallback;
     return self.ws.interner.lookup(builtin) orelse fallback;
@@ -591,8 +592,14 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
     const signed = self.tctx.isSigned(x.ty);
 
     if (typeck.IntegerLog.parse(name, args.len)) |method| return try self.integerLog(x, method, args);
-    if (signed and args.len == 0 and eq(u8, name, "unsigned_abs")) {
-        const target: TypeId = switch (x.ty) {
+    if (args.len == 0 and eq(u8, name, "wrapping_neg")) {
+        if (x.kind == .int128) return try self.negate128(x);
+        const masked = try self.maskToWidth(try b.sub(try b.constU64(0), try self.toScalar(x)), x.ty);
+        return .{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(masked, x.ty) else masked };
+    }
+    const diff = args.len == 1 and eq(u8, name, "abs_diff");
+    if (diff or (signed and args.len == 0 and eq(u8, name, "unsigned_abs"))) {
+        const target: TypeId = if (!signed) x.ty else switch (x.ty) {
             typeck.TY_I8 => typeck.TY_U8,
             typeck.TY_I16 => typeck.TY_U16,
             typeck.TY_I32 => typeck.TY_U32,
@@ -601,6 +608,16 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
             typeck.TY_ISIZE => typeck.TY_USIZE,
             else => return null,
         };
+        if (diff) {
+            const y = try self.lowerExprWithHint(args[0], x.ty);
+            const less = try self.emitGenericLt(x, y);
+            if (x.kind == .int128) {
+                const delta = try self.wideBinary(.minus, x, y);
+                return try self.convertPrimitive(try self.select128(less, try self.negate128(delta), delta), target);
+            }
+            const delta = try b.select(.u64, less, try b.sub(y.val, x.val), try b.sub(x.val, y.val));
+            return .{ .kind = .scalar, .ty = target, .val = try self.maskToWidth(delta, target) };
+        }
         const v = try self.convertPrimitive(x, typeck.TY_U128);
         const negative = try b.cmp(.cmp_lt, v.len, try b.constU64(0));
         return try self.convertPrimitive(try self.select128(negative, try self.negate128(v), v), target);
@@ -3205,13 +3222,21 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     if (try @import("stdlib.zig").mpscMethod(self, recv, time_ty, meth_name, args, hint_ty, recv_node)) |res| return res;
     if (args.len == 1 and std.mem.eql(u8, meth_name, "spawn") and self.tctx.hostType(.Scope) == self.tctx.derefAll(recv.ty))
         return self.spawnThread(args[0]);
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "join")) {
+    const finished = std.mem.eql(u8, meth_name, "is_finished");
+    if (args.len == 0 and (finished or std.mem.eql(u8, meth_name, "join"))) {
         const dyn_sym = self.tctx.dynTraitSym(recv.ty);
         const marker = dyn_sym orelse self.tctx.structNameSym(recv.ty);
         if (marker != null and std.mem.eql(u8, self.ws.interner.get(marker.?), typeck.TypeContext.join_handle_name)) {
-            const result = if (dyn_sym != null)
-                try self.emitFnPointerCall(recv, &.{})
-            else blk: {
+            const result = if (dyn_sym != null) blk: {
+                var task = try self.loadThroughRefs(recv);
+                const state = task.val;
+                if (finished) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.load64(state, 8) };
+                task.val = try self.b.load64(state, 0);
+                const output = try self.emitFnPointerCall(task, &.{});
+                try self.b.store64(state, try self.b.constU64(1), 8);
+                break :blk output;
+            } else blk: {
+                if (finished) return error.UnsupportedConstruct;
                 const task = self.tctx.lookupStructFieldByIndex(recv.ty, 0) orelse return error.UnsupportedConstruct;
                 const env = Val{ .kind = .agg_ptr, .ty = task.ty, .val = recv.val };
                 break :blk try self.emitClosureCall(task.ty, env, &.{}, typeck.TY_ERROR);
@@ -5175,6 +5200,10 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         }
     }
 
+    if (self.ws.interner.lookup(meth_name)) |sym| {
+        if (try @import("traits.zig").arrayMethod(self, deref_ty, null, sym)) |item|
+            return self.emitGenericItemCall(item, deref_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+    }
     // 7. User-defined inherent method, trait impl method, inherited trait default method,
     //    OR blanket `impl<'a, M: Trait> Trait for &'a M` dispatch.
     if (self.tctx.structNameSym(deref_ty)) |owner_sym| {
@@ -5729,7 +5758,11 @@ fn readExact(self: *FnLowerer, node: NodeIndex, reader: Val, place: ?LvalueAddr,
     try b.sealBlock(body);
     dest.val = try b.gep(dest.val, pos, 1);
     dest.len = try b.sub(dest.len, pos);
-    const step = try self.readFromPlace(source, ty, dest);
+    const base = self.tctx.derefAll(ty);
+    const step = if (isTcpStream(self, base))
+        try self.fdReadBuffer(try @import("stdlib.zig").netWord(self, reader, base), dest)
+    else
+        try self.readFromPlace(source, ty, dest);
     const n = try b.load64(step.val, 8);
     const failed = try b.load64(step.val, 0);
     try b.writeVar(offset, b.current_block, try b.select(.u64, failed, pos, try b.add(pos, n)));
