@@ -457,7 +457,7 @@ impl str {
     pub fn to_lowercase(&self) -> String {
         // SAFETY: `to_ascii_lowercase` preserves ASCII bytes, so the converted
         // prefix remains valid UTF-8.
-        let (mut s, rest) = unsafe { convert_while_ascii(self, u8::to_ascii_lowercase) };
+        let (mut s, rest) = unsafe { convert_ascii_prefix::<b'A'>(self, u8::to_ascii_lowercase) };
 
         let prefix_len = s.len();
 
@@ -672,7 +672,7 @@ impl str {
     pub fn to_uppercase(&self) -> String {
         // SAFETY: `to_ascii_uppercase` preserves ASCII bytes, so the converted
         // prefix remains valid UTF-8.
-        let (mut s, rest) = unsafe { convert_while_ascii(self, u8::to_ascii_uppercase) };
+        let (mut s, rest) = unsafe { convert_ascii_prefix::<b'a'>(self, u8::to_ascii_uppercase) };
 
         for c in rest.chars() {
             match conversions::to_upper(c) {
@@ -964,6 +964,15 @@ pub(crate) unsafe fn from_boxed_utf8_unchecked_in<A: crate::alloc::Allocator>(
 #[inline]
 #[cfg(not(no_global_oom_handling))]
 pub unsafe fn convert_while_ascii(s: &str, convert: fn(&u8) -> u8) -> (String, &str) {
+    // SAFETY: Forward the caller's ASCII guarantee.
+    unsafe { convert_ascii_prefix::<0>(s, convert) }
+}
+
+// Same safety contract as convert_while_ascii. FIRST is the first letter
+// to toggle for case conversion, or zero for an arbitrary mapping.
+#[inline]
+#[cfg(not(no_global_oom_handling))]
+unsafe fn convert_ascii_prefix<const FIRST: u8>(s: &str, convert: fn(&u8) -> u8) -> (String, &str) {
     // Process the input in chunks of 16 bytes to enable auto-vectorization.
     // Previously the chunk size depended on the size of `usize`,
     // but on 32-bit platforms with sse or neon is also the better choice.
@@ -975,6 +984,39 @@ pub unsafe fn convert_while_ascii(s: &str, convert: fn(&u8) -> u8) -> (String, &
     let mut out_slice = out.spare_capacity_mut();
 
     let mut ascii_prefix_len = 0_usize;
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if FIRST != 0 {
+        use core::arch::aarch64::{
+            vandq_u8, vcleq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
+            vst1q_u8, vsubq_u8,
+        };
+
+        // SAFETY: The target enables NEON. Memory bounds are detailed below.
+        unsafe {
+            while let Some((block, rest)) = slice.split_first_chunk::<64>() {
+                // SAFETY: Four unaligned loads cover exactly this block.
+                let [a, b, c, d] = {
+                    let p = block.as_ptr();
+                    [vld1q_u8(p), vld1q_u8(p.add(16)), vld1q_u8(p.add(32)), vld1q_u8(p.add(48))]
+                };
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) >= 128 {
+                    break;
+                }
+                for (i, v) in [a, b, c, d].into_iter().enumerate() {
+                    // Wrapping subtraction maps exactly the selected letters to 0..=25.
+                    let letters = vcleq_u8(vsubq_u8(v, vdupq_n_u8(FIRST)), vdupq_n_u8(25));
+                    let folded = veorq_u8(v, vandq_u8(letters, vdupq_n_u8(0x20)));
+                    // SAFETY: Spare capacity covers the input, advanced in lockstep.
+                    vst1q_u8(out_slice.as_mut_ptr().add(i * 16).cast(), folded);
+                }
+                ascii_prefix_len += 64;
+                slice = rest;
+                out_slice = &mut out_slice[64..];
+            }
+        }
+    }
+
     let mut is_ascii = [false; N];
 
     while slice.len() >= N {

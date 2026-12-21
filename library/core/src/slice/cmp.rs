@@ -143,6 +143,28 @@ where
         // not to overflow because it exists in memory;
         unsafe {
             let size = crate::intrinsics::unchecked_mul(len, Self::SIZE);
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64", target_feature = "neon"))]
+            if Self::SIZE == 1 && size.wrapping_sub(16) <= 16 {
+                return crate::intrinsics::const_eval_select!(
+                    @capture { a: *const u8 = lhs.cast(), b: *const u8 = rhs.cast(), n: usize = size } -> bool:
+                    if const {
+                        // SAFETY: Both byte ranges are readable as established above.
+                        unsafe { compare_bytes(a, b, n) == 0 }
+                    } else {
+                        use crate::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+
+                        // SAFETY: For 16..=32 bytes, the first and last vectors
+                        // cover the entire range, possibly with overlap. BytewiseEq
+                        // guarantees initialized bytes without provenance.
+                        unsafe {
+                            let end = n - 16;
+                            let x = veorq_u8(vld1q_u8(a), vld1q_u8(b));
+                            let y = veorq_u8(vld1q_u8(a.add(end)), vld1q_u8(b.add(end)));
+                            vmaxvq_u8(vorrq_u8(x, y)) == 0
+                        }
+                    }
+                );
+            }
             compare_bytes(lhs as _, rhs as _, size) == 0
         }
     }
