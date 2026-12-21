@@ -31,6 +31,7 @@ comptime {
     _ = @import("store/store_tests/registry.zig");
     _ = @import("store/store_tests/system.zig");
     _ = @import("store/history.zig");
+    _ = @import("store/vring.zig");
     if (@import("builtin").os.tag != .windows) _ = @import("store/history_tests.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/cert_store.zig");
