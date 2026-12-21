@@ -563,7 +563,7 @@ test "vendor discovery validates package identity in versioned and bare director
     }
 }
 
-fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, callee_name: []const u8) !void {
+fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, comptime consumer: enum { mix, sort_slice, allocate }) !void {
     const Workspace = @import("sema/workspace.zig").Workspace;
     const sysroot_loader = @import("sema/sysroot_loader.zig");
     const resolve = @import("sema/resolve.zig");
@@ -575,9 +575,15 @@ fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, callee_name: [
 
     var ws = try Workspace.loadFromSourceWithOptions(gpa, io, crate_name, src, .{});
     defer ws.deinit(gpa);
-    _ = try sysroot_loader.attachSysroot(gpa, io, &ws, ".") orelse return error.MissingSysroot;
+    const sysroot = try sysroot_loader.attachSysroot(gpa, io, &ws, ".") orelse return error.MissingSysroot;
+    if (consumer == .allocate) {
+        try ws.crate_dep_edges.append(gpa, .{ .from = 0, .to = sysroot, .alias = ws.crates.items(.name)[sysroot] });
+        ws.crates.items(.dep_len)[0] = 1;
+    }
     var res = try resolve.resolveWorkspace(gpa, &ws);
     defer res.deinit(gpa);
+    if (consumer == .allocate and sysroot_loader.findAllocFn(&ws, &res, "allocate") == null)
+        return error.MissingSlabAllocate;
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
     var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = false });
@@ -591,7 +597,7 @@ fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, callee_name: [
     for (insts.items(.op), insts.items(.aux)) |op, id| {
         if (op != .call) continue;
         const callee = &ir_funcs[id];
-        if (callee.insts.len != 0 and std.mem.indexOf(u8, callee.name, callee_name) != null) break;
+        if (callee.insts.len != 0 and std.mem.indexOf(u8, callee.name, @tagName(consumer)) != null) break;
     } else return error.MissingCompiledSysrootCall;
 
     _ = try opt.optimizeModule(gpa, &lowered.module);
@@ -601,6 +607,24 @@ fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, callee_name: [
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
     try t.expectEqual(@as(u64, 42), try arena.call0(main));
+    if (consumer == .allocate) {
+        const before = try residentBytes();
+        const start = std.Io.Clock.Timestamp.now(io, .boot);
+        for (0..4) |_| try t.expectEqual(@as(u64, 42), try arena.call0(main));
+        const elapsed = start.durationTo(.now(io, .boot)).raw.nanoseconds;
+        const after = try residentBytes();
+        std.debug.print("slab: 100000 recycle pairs in {d} ns, RSS {d} -> {d} bytes\n", .{ elapsed, before, after });
+        // Permit one incidental page fault after the warm-up run.
+        try t.expect(after <= before + std.heap.pageSize());
+    }
+}
+
+fn residentBytes() !u64 {
+    var count = std.c.TASK.VM.INFO_COUNT;
+    var info: std.c.task_vm_info_data_t = undefined;
+    if (std.c.task_info(std.c.mach_task_self(), std.c.TASK.VM.INFO, @ptrCast(&info), &count) != 0)
+        return error.TaskInfoFailed;
+    return info.resident_size;
 }
 
 test "compiled sysroot sort_slice executes for consumer Vec and slice sort" {
@@ -625,7 +649,7 @@ test "compiled sysroot sort_slice executes for consumer Vec and slice sort" {
         \\    42
         \\}
     ;
-    try expectSysrootConsumer("sysroot_sort_consumer", src, "sort_slice");
+    try expectSysrootConsumer("sysroot_sort_consumer", src, .sort_slice);
 }
 
 test "compiled sysroot hash_map::mix executes for consumer HashMap" {
@@ -670,5 +694,41 @@ test "compiled sysroot hash_map::mix executes for consumer HashMap" {
         \\    42
         \\}
     ;
-    try expectSysrootConsumer("sysroot_map_consumer", src, "mix");
+    try expectSysrootConsumer("sysroot_map_consumer", src, .mix);
+}
+
+test "climb compiled sysroot slab reuses zeroed blocks with flat resident memory" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const src =
+        \\use blaze_sysroot::alloc::slab::{Pool, allocate, release};
+        \\fn main() -> i32 {
+        \\    let mut pool = Pool::new();
+        \\    unsafe {
+        \\        let first = allocate(&mut pool, 32usize);
+        \\        if first as usize == 0 || first as usize % 32 != 0 { return 1; }
+        \\        let mut p = first;
+        \\        let mut i = 0usize;
+        \\        while i < 25000 {
+        \\            let mut j = 0usize;
+        \\            while j < 32 {
+        \\                *p.add(j) = 255u8;
+        \\                j += 1;
+        \\            }
+        \\            release(&mut pool, p, 32usize);
+        \\            p = allocate(&mut pool, 32usize);
+        \\            if p != first { return 2; }
+        \\            j = 0;
+        \\            while j < 32 {
+        \\                if *p.add(j) != 0 { return 3; }
+        \\                j += 1;
+        \\            }
+        \\            i += 1;
+        \\        }
+        \\        release(&mut pool, p, 32usize);
+        \\    }
+        \\    if pool.slab_count() != 1 { return 4; }
+        \\    42
+        \\}
+    ;
+    try expectSysrootConsumer("sysroot_slab_consumer", src, .allocate);
 }

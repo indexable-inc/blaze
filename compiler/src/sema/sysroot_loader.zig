@@ -79,8 +79,11 @@ pub fn verifyModules(ws: *const Workspace) !void {
     if (ws.totalParseErrors() != 0 or ws.totalInvalidTokens() != 0) return error.InvalidSysrootSyntax;
     if (ws.crates.len == 0) return error.MissingSysroot;
     const root = ws.crates.items(.root_file)[0];
-    const required = [_][]const u8{ "borrow", "collections", "io", "iter", "sync" };
-    var seen: std.StaticBitSet(required.len) = .empty;
+    const required = std.StaticStringMap(u8).initComptime(.{
+        .{ "borrow", 0 }, .{ "collections", 1 }, .{ "io", 2 },
+        .{ "iter", 3 },   .{ "sync", 4 },        .{ "alloc", 5 },
+    });
+    var seen: std.StaticBitSet(required.keys().len) = .empty;
     var edges = ws.mod_files.iterator();
     while (edges.next()) |edge| {
         if (edge.key_ptr.* >> 32 != root) continue;
@@ -90,11 +93,13 @@ pub fn verifyModules(ws: *const Workspace) !void {
             path.basename(path.dirname(child) orelse return error.InvalidSysrootPath)
         else
             workspace.sourceStem(base);
-        for (required, 0..) |expected, index| {
-            if (std.mem.eql(u8, name, expected)) seen.set(index);
-        }
+        const module = if (std.mem.endsWith(u8, child, "alloc/slab.bl")) "alloc" else name;
+        if (required.get(module)) |index| seen.set(index);
     }
-    if (seen.count() != required.len) return error.MissingSysrootModule;
+    if (seen.count() != required.keys().len) {
+        @branchHint(.unlikely);
+        return error.MissingSysrootModule;
+    }
 }
 
 /// Single-slot snapshot for one compilation session. Borrowed workspaces
@@ -216,6 +221,10 @@ pub fn attachSysroot(gpa: Allocator, io: Io, ws: *Workspace, start_dir: []const 
 
 pub fn findSysrootFn(ws: *const Workspace, res: *const resolve.ResolveResult, file_suffix: []const u8, fn_name: []const u8) ?resolve.ItemId {
     return findItem(ws, res, file_suffix, fn_name, &.{.fn_def});
+}
+
+pub fn findAllocFn(ws: *const Workspace, res: *const resolve.ResolveResult, name: []const u8) ?resolve.ItemId {
+    return findSysrootFn(ws, res, "alloc/slab.bl", name);
 }
 
 pub fn findSysrootType(ws: *const Workspace, res: *const resolve.ResolveResult, file_suffix: []const u8, type_name: []const u8) ?resolve.ItemId {

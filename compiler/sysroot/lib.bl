@@ -1,3 +1,5 @@
+#[path = "alloc/slab.bl"]
+pub mod alloc;
 pub mod borrow;
 pub mod collections;
 pub mod io;
