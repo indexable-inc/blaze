@@ -21,6 +21,9 @@ const Config = struct {
     protocols: bundle.IngressSet = .{ .ixtp01 = true },
     caps: bundle.CapLimits = .{ .fuel = 1000000, .memory_bytes = 64 << 20 },
     irreversible: bool = false,
+    code: ?Bytes = null,
+    isa: ?bundle.Isa = null,
+    tv: ?[32]u8 = null,
     key: ?Bytes = null,
     out: ?Bytes = null,
     dry_run: bool = false,
@@ -122,9 +125,10 @@ pub fn run(init: std.process.Init, args: []const Bytes, out: *Io.Writer) !u8 {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        const Flag = enum { dry, json, irreversible, key, out };
+        const Flag = enum { dry, json, irreversible, key, out, code, isa, tv };
         const special = std.StaticStringMap(Flag).initComptime(.{
             .{ "--dry-run", .dry }, .{ "--json", .json }, .{ "--irreversible", .irreversible },
+            .{ "--code", .code },   .{ "--isa", .isa },   .{ "--tv-cert", .tv },
             .{ "--key", .key },     .{ "--out", .out },
         });
         if (special.get(arg)) |flag| {
@@ -132,6 +136,15 @@ pub fn run(init: std.process.Init, args: []const Bytes, out: *Io.Writer) !u8 {
                 .dry => flags.dry_run = true,
                 .json => flags.json = true,
                 .irreversible => flags.irreversible = true,
+                .code => flags.code = try common.nextValue(args, &i),
+                .isa => flags.isa = std.meta.stringToEnum(bundle.Isa, try common.nextValue(args, &i)) orelse return error.InvalidIsa,
+                .tv => {
+                    const hex = try common.nextValue(args, &i);
+                    if (hex.len != 64) return error.InvalidCertificateDigest;
+                    var digest: [32]u8 = undefined;
+                    _ = try std.fmt.hexToBytes(&digest, hex);
+                    flags.tv = digest;
+                },
                 .key => flags.key = try common.nextValue(args, &i),
                 .out => flags.out = try common.nextValue(args, &i),
             }
@@ -142,49 +155,57 @@ pub fn run(init: std.process.Init, args: []const Bytes, out: *Io.Writer) !u8 {
             path = arg;
         }
     }
+    if (flags.code != null and path != null) return error.UnexpectedArgument;
+    if (flags.code == null and flags.isa != null) return error.IsaRequiresCode;
     const target = path orelse ".";
     var dir = if (ws.isSource(target)) std.fs.path.dirname(target) orelse "." else target;
     if (ws.isSource(target) and eq(std.fs.path.basename(dir), "src")) dir = std.fs.path.dirname(dir) orelse ".";
     var c: Config = .{};
-    try c.metadata(a, io, dir, "Cargo.toml");
-    try c.metadata(a, io, dir, "blaze.toml");
+    if (flags.code == null) {
+        try c.metadata(a, io, dir, "Cargo.toml");
+        try c.metadata(a, io, dir, "blaze.toml");
+    }
     for (pairs.items) |pair| try c.set(pair[0], pair[1]);
-    const app = c.app orelse if (ws.isSource(target)) std.fs.path.stem(target) else std.fs.path.basename(try cwd().realPathFileAlloc(io, dir, a));
+    const app = c.app orelse if (flags.code) |file| std.fs.path.stem(file) else if (ws.isSource(target)) std.fs.path.stem(target) else std.fs.path.basename(try cwd().realPathFileAlloc(io, dir, a));
     try bundle.validateName(app);
     if (!flags.dry_run and c.endpoint == null) return error.MissingEndpoint;
-    var nonce: [16]u8 = undefined;
-    io.random(&nonce);
-    const tmp = try std.fmt.allocPrint(a, ".blaze-deploy-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
-    try cwd().createDir(io, tmp, if (windows) .default_dir else .fromMode(0o700));
-    defer cwd().deleteTree(io, tmp) catch |e| std.log.err("cleanup {s}: {s}", .{ tmp, @errorName(e) });
-    const code_path = try std.fs.path.join(a, &.{ tmp, "code" });
-    const cert_path = try std.fs.path.join(a, &.{ tmp, "cert" });
     const x86 = @import("builtin").cpu.arch == .x86_64;
-    var grants: ?ws.UsingCapabilities = null;
-    {
-        const result = try @import("build_cmd.zig").emitBuild(init.gpa, io, out, .{
-            .target = .{ .positional = target, .quiet = true },
-            .silent = true,
-            .stats = false,
-            .sfi = true,
-            .bti = true,
-            .build_target = if (x86) .x86_64_sfi else .aarch64_macos,
-            .out = code_path,
-            .bundle = cert_path,
-            .load = .{ .using_capabilities = &grants, .resolve_cargo_lock = true, .environ = init.minimal.environ, .compute_content_hashes = false },
-        });
-        if (result != 0) return result;
-    }
-    const g = grants orelse return error.MissingWorkspace;
-    if ((!g.net and c.caps.allow_net_peer != null) or (!g.rpc and c.caps.rpc_mask != 0) or (!g.cas and c.caps.cas_prefix_bits != 0)) return error.UndeclaredCapability;
-    const code = try cwd().readFileAlloc(io, code_path, a, .limited(bundle.max_code_len));
-    const cert = try cwd().readFileAlloc(io, cert_path, a, .limited(128 << 20));
+    var tv = flags.tv;
+    const code = if (flags.code) |file| try cwd().readFileAlloc(io, file, a, .limited(bundle.max_code_len)) else blk: {
+        var nonce: [16]u8 = undefined;
+        io.random(&nonce);
+        const tmp = try std.fmt.allocPrint(a, ".blaze-deploy-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
+        try cwd().createDir(io, tmp, if (windows) .default_dir else .fromMode(0o700));
+        defer cwd().deleteTree(io, tmp) catch |e| std.log.err("cleanup {s}: {s}", .{ tmp, @errorName(e) });
+        const code_path = try std.fs.path.join(a, &.{ tmp, "code" });
+        const cert_path = try std.fs.path.join(a, &.{ tmp, "cert" });
+
+        var grants: ?ws.UsingCapabilities = null;
+        {
+            const result = try @import("build_cmd.zig").emitBuild(init.gpa, io, out, .{
+                .target = .{ .positional = target, .quiet = true },
+                .silent = true,
+                .stats = false,
+                .sfi = true,
+                .bti = true,
+                .build_target = if (x86) .x86_64_sfi else .aarch64_macos,
+                .out = code_path,
+                .bundle = cert_path,
+                .load = .{ .using_capabilities = &grants, .resolve_cargo_lock = true, .environ = init.minimal.environ, .compute_content_hashes = false },
+            });
+            if (result != 0) return result;
+        }
+        const g = grants orelse return error.MissingWorkspace;
+        if ((!g.net and c.caps.allow_net_peer != null) or (!g.rpc and c.caps.rpc_mask != 0) or (!g.cas and c.caps.cas_prefix_bits != 0)) return error.UndeclaredCapability;
+        if (tv == null) tv = cas.hashRaw(try cwd().readFileAlloc(io, cert_path, a, .limited(128 << 20)));
+        break :blk try cwd().readFileAlloc(io, code_path, a, .limited(bundle.max_code_len));
+    };
     const bytes = try bundle.DeployPackage.encode(a, code, .{
         .app_name = app,
         .protocols = c.protocols,
         .caps = c.caps,
-        .isa = if (x86) .sfi_x86_64 else .sfi_aarch64,
-        .tv_cert_digest = cas.hashRaw(cert),
+        .isa = flags.isa orelse if (x86) .sfi_x86_64 else .sfi_aarch64,
+        .tv_cert_digest = tv orelse bundle.keyedDomainHash("SC01-TV-CERT-v1", &.{&cas.hashRaw(code)}),
         .reversibility = if (c.irreversible or flags.irreversible) .irreversible else .idempotent,
     }, try signingKey(a, io, init.minimal.environ, flags.key));
     const m = (try bundle.DeployPackage.decode(bytes)).manifest;
@@ -199,7 +220,7 @@ pub fn run(init: std.process.Init, args: []const Bytes, out: *Io.Writer) !u8 {
     if (!flags.dry_run) {
         const endpoint = c.endpoint.?;
         switch (c.transport orelse if (isHttp(endpoint)) Transport.http else Transport.ixtp01) {
-            .http => try post(a, io, endpoint, bytes, &id),
+            .http => try post(a, io, endpoint, bytes, &m.bundle_id),
             .ixtp01 => try submit(io, endpoint, bytes),
         }
     }
@@ -210,7 +231,7 @@ pub fn run(init: std.process.Init, args: []const Bytes, out: *Io.Writer) !u8 {
     const peer = if (m.caps.allow_net_peer) |p| cas.formatHex(p) else null;
     const caps = .{ .fuel = m.caps.fuel, .memory_bytes = m.caps.memory_bytes, .cas_prefix = std.fmt.bytesToHex(m.caps.cas_prefix, .lower), .cas_prefix_bits = m.caps.cas_prefix_bits, .rpc_mask = m.caps.rpc_mask, .allow_net_peer = peer };
     if (flags.json) {
-        try std.json.Stringify.value(.{ .app = m.app_name, .val_id = &val, .bundle_id = &id, .protocols = names.items, .caps = caps, .size_bytes = bytes.len, .reversibility = m.reversibility }, .{}, out);
+        try std.json.Stringify.value(.{ .app = m.app_name, .publisher_pubkey = &cas.formatHex(m.publisher_pubkey), .val_id = &val, .bundle_id = &id, .protocols = names.items, .caps = caps, .size_bytes = bytes.len, .reversibility = m.reversibility }, .{}, out);
         try out.writeByte('\n');
     } else try out.print("{s} {s}  size_bytes={d}\nval_id={s}\nbundle_id={s}\nprotocols={s}\ncaps={s}\n", .{ if (flags.dry_run) "Verified" else "Admitted", app, bytes.len, val, id, try std.mem.join(a, ",", names.items), try std.json.Stringify.valueAlloc(a, caps, .{}) });
     return 0;
@@ -228,12 +249,11 @@ fn post(a: A, io: Io, endpoint: Bytes, bytes: Bytes, id: Bytes) !void {
     defer client.deinit();
     var buf: [8192]u8 = undefined;
     var response = Io.Writer.fixed(&buf);
-    const result = try client.fetch(.{ .location = .{ .uri = uri }, .method = .POST, .payload = bytes, .response_writer = &response, .redirect_behavior = .unhandled, .extra_headers = &.{
-        .{ .name = "Content-Type", .value = "application/octet-stream" }, .{ .name = "X-Blaze-Bundle-Id", .value = id },
+    const result = try client.fetch(.{ .location = .{ .uri = uri }, .method = .POST, .keep_alive = false, .payload = bytes, .response_writer = &response, .redirect_behavior = .unhandled, .extra_headers = &.{
+        .{ .name = "Content-Type", .value = "application/octet-stream" },
     } });
-    if (result.status.class() != .success) return error.AdmissionRejected;
-    const ack = try std.json.parseFromSliceLeaky(struct { admitted: bool, bundle_id: Bytes }, a, response.buffered(), .{ .ignore_unknown_fields = true });
-    if (!ack.admitted or !eq(ack.bundle_id, id)) return error.InvalidAdmission;
+    if (result.status != .ok) return error.AdmissionRejected;
+    if (!eq(response.buffered(), id)) return error.InvalidAdmission;
 }
 
 fn resolve(io: Io, endpoint: Bytes) !Ip {
@@ -299,21 +319,22 @@ fn receiveHttp(server: *Io.net.Server, buf: []u8) anyerror!usize {
     var r = try http.receiveHead();
     try testing.expectEqual(.POST, r.head.method);
     try testing.expectEqualStrings("/_deploy", r.head.target);
-    var id: [64]u8 = @splat(0);
+    var host = false;
+    var close = false;
     var content = false;
     var it = r.iterateHeaders();
     while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "X-Blaze-Bundle-Id") and h.value.len == 64) @memcpy(&id, h.value);
+        if (std.ascii.eqlIgnoreCase(h.name, "Host")) host = h.value.len != 0;
+        if (std.ascii.eqlIgnoreCase(h.name, "Connection")) close = std.ascii.eqlIgnoreCase(h.value, "close");
         if (std.ascii.eqlIgnoreCase(h.name, "Content-Type")) content = eq(h.value, "application/octet-stream");
     }
-    try testing.expect(content);
+    try testing.expect(content and host and close);
     const n = r.head.content_length orelse return error.MissingLength;
     if (n > buf.len) return error.TooLarge;
     var scratch: [512]u8 = undefined;
     try (try r.readerExpectContinue(&scratch)).readSliceAll(buf[0..n]);
     const pkg = try bundle.DeployPackage.decode(buf[0..n]);
-    try testing.expectEqualSlices(u8, &cas.formatHex(pkg.manifest.bundle_id), &id);
-    try r.respond("{\"admitted\":true,\"bundle_id\":\"" ++ id ++ "\"}", .{ .keep_alive = false });
+    try r.respond(&pkg.manifest.bundle_id, .{ .keep_alive = false });
     return n;
 }
 
@@ -372,6 +393,14 @@ test "main.deploy signs .bl crate and verifies live HTTP and IXTP01 admission" {
     const key = try std.fs.path.join(a, &.{ dir, "seed" });
     const dest = try std.fs.path.join(a, &.{ dir, "out.scap" });
     var out = Io.Writer.Allocating.init(a);
+    const raw = try std.fs.path.join(a, &.{ dir, "raw.bin" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "raw.bin", .data = "\xc3" });
+    try testing.expectEqual(0, try run(init, &.{ "--code", raw, "--isa", "sfi_x86_64", "--key", key, "--out", dest, "--dry-run", "--json" }, &out.writer));
+    const signed = try bundle.DeployPackage.decode(try tmp.dir.readFileAlloc(io, "out.scap", a, .limited(8192)));
+    try testing.expectEqualSlices(u8, "\xc3", signed.code);
+    try testing.expectEqual(bundle.keyedDomainHash("SC01-TV-CERT-v1", &.{&signed.manifest.val_id}), signed.manifest.tv_cert_digest);
+    const json = try std.json.parseFromSliceLeaky(struct { publisher_pubkey: Bytes }, a, out.written(), .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings(&cas.formatHex(signed.manifest.publisher_pubkey), json.publisher_pubkey);
     try testing.expectError(error.UndeclaredCapability, run(init, &.{ dir, "--dry-run", "--key", key, "--cap-net", "abababababababababababababababababababababababababababababababab" }, &out.writer));
     try tmp.dir.writeFile(io, .{ .sub_path = "src/main.bl", .data = "fn main(__cap_net: i64) { let net: i64 = __cap_net; }" });
     try testing.expectError(error.UndeclaredCapability, run(init, &.{ dir, "--dry-run", "--key", key, "--cap-net", "abababababababababababababababababababababababababababababababab" }, &out.writer));
