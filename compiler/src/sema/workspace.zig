@@ -544,7 +544,7 @@ pub const Workspace = struct {
         for (0..batch.files.len) |i| try ws.linkBatchChildren(gpa, tmp, @intCast(i), by_sym);
 
         for (roots, members.items) |root, member| {
-            if (root != NONE and member.has_macros) try expandModuleTree(&ws, gpa, .{ .batch = by_sym }, root, member.cfg);
+            if (root != NONE and member.has_macros) try expandModuleTree(&ws, gpa, .{ .batch = .{ .paths = by_sym, .io = io, .jobs = opts.jobs } }, root, member.cfg);
         }
 
         // Compute minimal transitive sysroot closure across all active crates.
@@ -1459,7 +1459,7 @@ const CargoGraph = struct {
             try commitExpanded(ws, gpa, self.tmp, i, row);
             if (self.memory_root and row.crate_id == 0) continue;
             const source: ModuleSource = if (row.path.index() < self.batch_paths.len and self.batch_paths[row.path.index()] == i)
-                .{ .batch = self.batch_paths }
+                .{ .batch = .{ .paths = self.batch_paths, .io = self.io, .jobs = jobs } }
             else
                 .{ .disk = self.io };
             try source.discover(ws, gpa, self.tmp, @intCast(i), ws.crates.items(.root_file)[row.crate_id] == i, 0, cfg);
@@ -1561,20 +1561,22 @@ fn commitExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, next
 
 pub const ModuleSource = union(enum) {
     disk: std.Io,
-    batch: []const FileId,
+    batch: struct { paths: []const FileId, io: std.Io, jobs: u32 },
 
     fn discover(self: ModuleSource, ws: *Workspace, gpa: Allocator, tmp: Allocator, id: FileId, root: bool, depth: u32, cfg: macro.CfgEnv) !void {
         switch (self) {
             .disk => |io| try ws.loadDiskChildren(gpa, io, id, root, depth, cfg),
-            .batch => |paths| try ws.linkBatchChildren(gpa, tmp, id, paths),
+            .batch => |paths| try ws.linkBatchChildren(gpa, tmp, id, paths.paths),
         }
     }
 };
 
 pub fn mayExpand(row: SourceFileRow, scope: *macro.MacroEngine) bool {
     const tags = row.lexed.tokens.items(.tag);
-    for (tags, 0..) |tag, i| {
-        if (tag != .bang or i == 0 or !tags[i - 1].isIdentLike()) continue;
+    var pos: usize = 1;
+    while (std.mem.findScalarPos(u8, std.mem.sliceAsBytes(tags), pos, @backingInt(lexer.TokenTag.bang))) |i| {
+        pos = i + 1;
+        if (!tags[i - 1].isIdentLike()) continue;
         if (i + 1 >= tags.len or !macro.isOpenDelim(tags[i + 1])) continue;
         if (scope.findDefIndex(row.lexed.slice(row.src, i - 1)) != null) return true;
     }
@@ -1582,47 +1584,146 @@ pub fn mayExpand(row: SourceFileRow, scope: *macro.MacroEngine) bool {
 }
 
 pub fn expandModuleTree(ws: *Workspace, gpa: Allocator, source: ModuleSource, root: FileId, cfg: macro.CfgEnv) !void {
-    var scope = macro.MacroEngine.init(gpa);
-    defer scope.deinit();
-    var ancestors: [129]FileId = undefined;
-    try expandModule(ws, gpa, source, root, cfg, &scope, &ancestors, 0);
+    var tree = ExpansionTree{ .ws = ws, .gpa = gpa, .source = source, .cfg = cfg, .scope = macro.MacroEngine.init(gpa) };
+    defer tree.scope.deinit();
+    defer if (tree.pool) |lease| lease.release();
+    try tree.visit(root, 0, null);
 }
 
-// Walk declarations in source order. A normal module inherits the prefix at
-// its declaration. Only macro_use leaves its definitions in the caller.
-fn expandModule(ws: *Workspace, gpa: Allocator, source: ModuleSource, id: FileId, cfg: macro.CfgEnv, scope: *macro.MacroEngine, ancestors: []FileId, depth: u32) !void {
-    if (depth >= ancestors.len) return error.ModuleDepthExceeded;
-    if (std.mem.indexOfScalar(FileId, ancestors[0..depth], id) != null) return error.ModuleCycle;
-    ancestors[depth] = id;
-    const original = ws.files.get(id);
-    if (scope.defs.items.len != 0 and mayExpand(original, scope)) {
-        const alloc = switch (source) {
-            .batch => ws.shards[0].allocator(),
-            .disk => gpa, // Crate-local workspace backed by the worker arena.
+const ExpansionTree = struct {
+    ws: *Workspace,
+    gpa: Allocator,
+    source: ModuleSource,
+    cfg: macro.CfgEnv,
+    scope: macro.MacroEngine,
+    ancestors: [129]FileId = undefined,
+    pool: ?pool_api.SharedPoolLease = null,
+
+    const Child = struct {
+        id: FileId,
+        input: []const u8,
+        result: ParsedFileSlot = .{},
+    };
+    const Tasks = struct {
+        tree: *ExpansionTree,
+        children: []*Child,
+        fn work(self: *Tasks, i: usize, w: *pool_api.WorkerCtx) void {
+            const child = self.children[i];
+            child.result.row = self.tree.expand(child.id, w.worker_id) catch |err| {
+                child.result.failure = err;
+                return;
+            };
+        }
+    };
+
+    fn expand(self: *ExpansionTree, id: FileId, worker: usize) !?SourceFileRow {
+        const row = self.ws.files.get(id);
+        // Disk jobs use the loader's thread-safe ArenaAllocator over smp_allocator.
+        const alloc = switch (self.source) {
+            .disk => self.gpa,
+            .batch => self.ws.shards[worker].allocator(),
         };
-        if (try macro.MacroEngine.expandLexed(alloc, original.src, &original.lexed.tokens, &cfg, .{ .inherited = scope.defs.items, .file_path = ws.interner.get(original.path) })) |src| {
-            var arena = std.heap.ArenaAllocator.init(gpa);
-            defer arena.deinit();
-            const next = try parseExpanded(alloc, original, src, cfg, ws.compute_content_hashes);
-            try commitExpanded(ws, gpa, arena.allocator(), id, next);
-            try source.discover(ws, gpa, arena.allocator(), id, depth == 0, depth, cfg);
+        var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer scratch.deinit();
+        const src = try macro.MacroEngine.expandLexed(scratch.allocator(), row.src, &row.lexed.tokens, &self.cfg, .{ .inherited = self.scope.defs.items, .file_path = self.ws.interner.get(row.path) }) orelse return null;
+        return try parseExpanded(alloc, row, try alloc.dupe(u8, src), self.cfg, self.ws.compute_content_hashes);
+    }
+
+    // Plan across module boundaries while the visible prefix is unchanged.
+    // Declaration and macro_use barriers are resolved only by the ordered walk.
+    const Plan = std.array_hash_map.Auto(FileId, Child);
+    fn collect(self: *ExpansionTree, plan: *Plan, tmp: Allocator, row_id: FileId, nodes: []const parser.NodeIndex, depth: u32) Allocator.Error!void {
+        if (depth >= self.ancestors.len) return;
+        const row = self.ws.files.get(row_id);
+        for (nodes) |node| {
+            if (row.ast.cfg_disabled_nodes.contains(node) or (!self.ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
+            if (row.ast.nodes.items(.tag)[node] == .item_macro_rules) break;
+            const id = self.ws.lookupModFile(row_id, node) orelse continue;
+            const child = self.ws.files.get(id);
+            if (child.crate_id != row.crate_id) continue;
+            const entry = try plan.getOrPut(tmp, id);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .{ .id = id, .input = child.src };
+                try self.collect(plan, tmp, id, child.ast.rootItems(), depth + 1);
+            }
+            if (hasMacroAttr(row, row.ast.nodes.items(.main_tok)[node], "macro_use")) break;
         }
     }
-    const row = ws.files.get(id);
-    for (row.ast.rootItems()) |node| {
-        if (row.ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
-        const kw = row.ast.nodes.items(.main_tok)[node];
-        if (row.ast.nodes.items(.tag)[node] == .item_macro_rules) {
-            const end = row.ast.nodes.items(.rhs)[node];
-            try scope.registerDeclaration(row.src, &row.lexed.tokens, kw, end);
-        } else if (ws.lookupModFile(id, node)) |child| {
-            if (ws.files.items(.crate_id)[child] != row.crate_id) continue;
-            const mark = scope.defs.items.len;
-            try expandModule(ws, gpa, source, child, cfg, scope, ancestors, depth + 1);
-            if (!hasMacroAttr(row, kw, "macro_use")) scope.defs.shrinkRetainingCapacity(mark);
+
+    fn run(self: *ExpansionTree, plan: *Plan, tmp: Allocator) !void {
+        var jobs: std.ArrayListUnmanaged(*Child) = .empty;
+        for (plan.values()) |*child| {
+            if (mayExpand(self.ws.files.get(child.id), &self.scope)) try jobs.append(tmp, child);
+        }
+        if (jobs.items.len == 0) return;
+        if (jobs.items.len == 1) {
+            const child = jobs.items[0];
+            child.result.row = self.expand(child.id, 0) catch |err| {
+                child.result.failure = err;
+                return;
+            };
+            return;
+        }
+        // Disk expansion runs inside the loader pool. Reacquiring its shared
+        // lease would deadlock. Bound the nested pool by available file work.
+        if (self.pool == null) self.pool = switch (self.source) {
+            .disk => |io| try pool_api.acquirePool(io, @intCast(@min(18, jobs.items.len))),
+            .batch => |b| try pool_api.acquirePool(b.io, b.jobs),
+        };
+        // Publish by FileId in visit, independent of dispatch order.
+        std.mem.sortUnstable(*Child, jobs.items, {}, struct {
+            fn larger(_: void, l: *Child, r: *Child) bool {
+                return l.input.len > r.input.len;
+            }
+        }.larger);
+        var tasks = Tasks{ .tree = self, .children = jobs.items };
+        self.pool.?.pool.parallelForSteal(jobs.items.len, &tasks, Tasks.work);
+    }
+
+    fn visit(self: *ExpansionTree, id: FileId, depth: u32, inherited: ?*Plan) anyerror!void {
+        if (depth >= self.ancestors.len) return error.ModuleDepthExceeded;
+        if (std.mem.indexOfScalar(FileId, self.ancestors[0..depth], id) != null) return error.ModuleCycle;
+        self.ancestors[depth] = id;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        var plan = inherited;
+        if (self.scope.defs.items.len != 0) {
+            const slot = if (plan) |p| p.getPtr(id) else null;
+            // Generated modules and aliases can change the input after planning.
+            const next = if (slot != null and slot.?.input.ptr == self.ws.files.items(.src)[id].ptr) blk: {
+                if (slot.?.result.failure) |err| return err;
+                break :blk slot.?.result.row;
+            } else if (mayExpand(self.ws.files.get(id), &self.scope)) try self.expand(id, 0) else null;
+            if (next) |expanded| {
+                try commitExpanded(self.ws, self.gpa, tmp, id, expanded);
+                try self.source.discover(self.ws, self.gpa, tmp, id, false, depth, self.cfg);
+            }
+        }
+        const row = self.ws.files.get(id);
+        const nodes = row.ast.rootItems();
+        var local: Plan = .empty;
+        for (nodes, 0..) |node, i| {
+            if (row.ast.cfg_disabled_nodes.contains(node) or (!self.ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
+            const kw = row.ast.nodes.items(.main_tok)[node];
+            if (row.ast.nodes.items(.tag)[node] == .item_macro_rules) {
+                try self.scope.registerDeclaration(row.src, &row.lexed.tokens, kw, row.ast.nodes.items(.rhs)[node]);
+                plan = null;
+            } else if (self.ws.lookupModFile(id, node)) |child| {
+                if (self.ws.files.items(.crate_id)[child] != row.crate_id) continue;
+                const mark = self.scope.defs.items.len;
+                if (plan == null and mark != 0) {
+                    local.clearRetainingCapacity();
+                    try self.collect(&local, tmp, id, nodes[i..], depth + 1);
+                    try self.run(&local, tmp);
+                    plan = &local;
+                }
+                try self.visit(child, depth + 1, plan);
+                if (hasMacroAttr(row, kw, "macro_use")) plan = null else self.scope.defs.shrinkRetainingCapacity(mark);
+            }
         }
     }
-}
+};
 
 const ParsedFileSlot = struct {
     compile_error: bool = false,

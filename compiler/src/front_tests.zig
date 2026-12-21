@@ -2428,3 +2428,73 @@ test "front: worker scratch reuse keeps earlier expanded modules alive" {
         try testing.expectEqualStrings(name, row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1));
     }
 }
+
+test "workspace: inherited cfg_if keeps declaration order and macro_use scope across workers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"scope_probe\"\nversion = \"1.0.0\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data =
+        \\#[macro_use] mod defs;
+        \\mod z;
+        \\mod private;
+        \\mod y;
+        \\#[macro_use] mod change;
+        \\mod b;
+        \\mod a;
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/defs.rs", .data =
+        \\macro_rules! cfg_if { ($($t:tt)*) => {}; }
+        \\macro_rules! emit { () => { struct Early; } }
+    });
+    // The child can be scheduled before its parent produces a shadowing declaration.
+    try tmp.dir.createDirPath(io, "src/private");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/private.rs", .data =
+        \\cfg_if! { if #[cfg(all())] { macro_rules! emit { () => { struct Hidden; } } } }
+        \\mod h;
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/change.rs", .data = "macro_rules! emit { () => { struct Late; } }" });
+    inline for (.{ "z", "y", "b", "a", "private/h" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/" ++ name ++ ".rs", .data =
+            \\cfg_if! { if #[cfg(any())] { struct Disabled; } else { emit!{} } }
+            \\struct Tail;
+        });
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    var serial = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .jobs = 1 });
+    defer serial.deinit(gpa);
+    var parallel = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .jobs = 4 });
+    defer parallel.deinit(gpa);
+    try testing.expectEqual(9, serial.files.len);
+    try testing.expectEqual(serial.files.len, parallel.files.len);
+    try testing.expectEqual(0, serial.totalParseErrors());
+    try testing.expectEqual(0, parallel.totalParseErrors());
+    var checked: usize = 0;
+    for (0..serial.files.len) |i| {
+        const row = serial.files.get(i);
+        const other = parallel.files.get(i);
+        const file = serial.interner.get(row.path);
+        try testing.expectEqualStrings(file, parallel.interner.get(other.path));
+        try testing.expectEqualStrings(row.src, other.src);
+        try testing.expectEqualSlices(u32, row.ast.rootItems(), other.ast.rootItems());
+        const name = std.fs.path.basename(file);
+        if (name.len != "a.rs".len) continue;
+        const expected: []const u8 = switch (name[0]) {
+            'z', 'y' => "Early",
+            'b', 'a' => "Late",
+            'h' => "Hidden",
+            else => return error.UnexpectedFile,
+        };
+        const roots = row.ast.rootItems();
+        try testing.expectEqual(2, roots.len);
+        for (roots, [_][]const u8{ expected, "Tail" }) |node, ident| {
+            try testing.expectEqual(parser.NodeTag.item_struct, row.ast.nodes.items(.tag)[node]);
+            try testing.expectEqualStrings(ident, row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1));
+        }
+        checked += 1;
+    }
+    try testing.expectEqual(5, checked);
+}

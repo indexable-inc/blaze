@@ -852,7 +852,8 @@ pub const MacroEngine = struct {
                         try std.fs.path.join(a, &.{ opts.base_dir.?, dir });
                 }
                 const included = try lexToMTokens(a, content, 0);
-                return try self.expandItems(included, cfg_env, nested, depth + 1) orelse included;
+                const runs = try self.expandItems(included, cfg_env, nested, depth + 1) orelse return included;
+                return try std.mem.concat(a, MToken, runs);
             },
             .include_str => {
                 const path = try extractFirstStringArg(a, args);
@@ -987,10 +988,12 @@ pub const MacroEngine = struct {
                     try substInto(a, rule.template, &bindings, rep_stack[0..0], &rep_stack, call_hygiene, out);
                     const raw_out = out.items;
                     // Filter disabled `#[cfg(...)]` branches BEFORE expanding nested macros inside them!
-                    const active_out = try self.filterCfgItems(raw_out, cfg_env);
+                    const single_call = raw_out.len >= 4 and raw_out[0].tag.isIdentLike() and raw_out[1].tag == .bang and isOpenDelim(raw_out[2].tag) and findMatchingDelim(raw_out, 2) == raw_out.len - 1;
+                    // A complete call is an opaque token tree to the cfg filter.
+                    const active_out = if (single_call) raw_out else try self.filterCfgItems(raw_out, cfg_env);
                     if (cur_depth + 1 < opts.max_depth and active_out.len >= 4 and
                         active_out[0].tag.isIdentLike() and active_out[1].tag == .bang and
-                        isOpenDelim(active_out[2].tag) and findMatchingDelim(active_out, 2) == active_out.len - 1)
+                        isOpenDelim(active_out[2].tag) and (single_call or findMatchingDelim(active_out, 2) == active_out.len - 1))
                     {
                         const name = active_out[0].text;
                         if (!isQualifiedBuiltin(name)) {
@@ -1004,7 +1007,7 @@ pub const MacroEngine = struct {
                             }
                         }
                     }
-                    return self.expandStream(active_out, cfg_env, opts, cur_depth + 1);
+                    return self.expandActive(active_out, cfg_env, opts, cur_depth + 1);
                 }
             }
             return error.NoMatchingRule;
@@ -1140,7 +1143,11 @@ pub const MacroEngine = struct {
             @branchHint(.unlikely);
             return error.MaxExpansionDepth;
         }
-        const toks = try self.filterCfgItems(input, cfg_env);
+        return self.expandActive(try self.filterCfgItems(input, cfg_env), cfg_env, opts, depth);
+    }
+
+    fn expandActive(self: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError![]const MToken {
+        if (depth >= opts.max_depth) return error.MaxExpansionDepth;
         const a = self.alloc();
         var out: std.ArrayListUnmanaged(MToken) = .empty;
 
@@ -1338,6 +1345,9 @@ pub const MacroEngine = struct {
             try bytes.appendSlice(gpa, src[cursor..]);
             return try bytes.toOwnedSlice(gpa);
         }
+        try engine.defs.ensureTotalCapacityPrecise(a, opts.inherited.len);
+        try engine.shadows.ensureTotalCapacityPrecise(a, opts.inherited.len);
+        try engine.latest.ensureTotalCapacity(a, @intCast(opts.inherited.len));
         for (opts.inherited) |def| try engine.pushDef(def);
         var lib = MacroEngine.init(gpa);
         defer lib.deinit();
@@ -1348,14 +1358,14 @@ pub const MacroEngine = struct {
             local.imports = &imports;
         }
         const expanded = try engine.expandItems(toks, cfg_env, local, 0) orelse return null;
-        return try renderTokens(gpa, expanded);
+        return try renderRuns(gpa, expanded);
     }
 
-    fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError!?[]const MToken {
+    fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError!?[]const []const MToken {
         const a = engine.alloc();
-        var out: std.ArrayListUnmanaged(MToken) = .empty;
+        var out: std.ArrayListUnmanaged([]const MToken) = .empty;
         var scopes: std.ArrayListUnmanaged(struct { mark: usize, module: bool }) = .empty;
-        // Copy unchanged runs only when a replacement is committed.
+        // Borrow runs until rendering. Only include! needs contiguous tokens.
         var pending: usize = 0;
 
         var i: usize = 0;
@@ -1411,7 +1421,7 @@ pub const MacroEngine = struct {
                     else
                         (findMatchingDelim(toks, after_attr + 2) orelse return error.NoMatchingRule) + 1;
                     if (skip_end < toks.len and toks[skip_end].tag == .semi) skip_end += 1;
-                    try out.appendSlice(a, toks[pending..i]);
+                    try out.append(a, toks[pending..i]);
                     pending = skip_end;
                     i = skip_end;
                     continue;
@@ -1463,8 +1473,8 @@ pub const MacroEngine = struct {
                 const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
                 if (toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
                 const repl = try engine.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, depth);
-                try out.appendSlice(a, toks[pending..i]);
-                try out.appendSlice(a, repl);
+                try out.append(a, toks[pending..i]);
+                try out.append(a, repl);
                 i = close + 1;
                 pending = i;
                 continue;
@@ -1477,9 +1487,8 @@ pub const MacroEngine = struct {
                     const inner = toks[id + 3 .. close];
                     if (engine.expandCallTokens(name, toks[id].location, inner, cfg_env, opts, depth)) |repl| {
                         const filtered = try engine.filterCfgItems(repl, cfg_env);
-                        if (pending == 0) try out.ensureTotalCapacity(a, toks.len);
-                        try out.appendSlice(a, toks[pending..i]);
-                        try out.appendSlice(a, filtered);
+                        try out.append(a, toks[pending..i]);
+                        try out.append(a, filtered);
                         i = close + 1;
                         // Consume trailing `;` after an item-producing macro call `foo!(...);`.
                         const item_scope = scopes.items.len == 0 or scopes.items[scopes.items.len - 1].module;
@@ -1503,7 +1512,7 @@ pub const MacroEngine = struct {
         }
 
         if (pending == 0) return null;
-        try out.appendSlice(a, toks[pending..]);
+        try out.append(a, toks[pending..]);
         return out.items;
     }
 
@@ -1975,6 +1984,18 @@ fn substInto(
 ) ExpandError!void {
     var i: usize = 0;
     while (i < tmpl.len) {
+        // Stamp literal runs together, reserving once per run.
+        if (tmpl[i].tag != .dollar) {
+            const start = i;
+            while (i < tmpl.len and tmpl[i].tag != .dollar) i += 1;
+            try out.ensureUnusedCapacity(a, i - start);
+            for (tmpl[start..i]) |literal| {
+                var tok = literal;
+                if (tok.hygiene == 0) tok.hygiene = hygiene;
+                out.appendAssumeCapacity(tok);
+            }
+            continue;
+        }
         // ignore still drives findRepCount through its nested capture.
         if (i + 5 < tmpl.len and tmpl[i].tag == .dollar and tmpl[i + 1].tag == .l_brace and tmpl[i + 3].tag == .l_paren) {
             const op = tmpl[i + 2].text;
@@ -2203,20 +2224,28 @@ fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hyg
 }
 
 fn renderTokens(gpa: Allocator, toks: []const MToken) Allocator.Error![]u8 {
+    return renderRuns(gpa, &.{toks});
+}
+
+fn renderRuns(gpa: Allocator, runs: []const []const MToken) Allocator.Error![]u8 {
+    var prev: ?TokenTag = null;
     var total: usize = 0;
-    for (toks, 0..) |tok, i| {
-        total += tok.text.len + @intFromBool(i > 0 and needsSpaceBetween(toks[i - 1].tag, tok.tag));
-    }
+    for (runs) |run| for (run) |tok| {
+        total += tok.text.len + @intFromBool(prev != null and needsSpaceBetween(prev.?, tok.tag));
+        prev = tok.tag;
+    };
     const buf = try gpa.alloc(u8, total);
     var pos: usize = 0;
-    for (toks, 0..) |tok, i| {
-        if (i > 0 and needsSpaceBetween(toks[i - 1].tag, tok.tag)) {
+    prev = null;
+    for (runs) |run| for (run) |tok| {
+        if (prev != null and needsSpaceBetween(prev.?, tok.tag)) {
             buf[pos] = ' ';
             pos += 1;
         }
         @memcpy(buf[pos..][0..tok.text.len], tok.text);
         pos += tok.text.len;
-    }
+        prev = tok.tag;
+    };
     return buf;
 }
 
