@@ -1,7 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 const now = @import("platform.zig").now;
 
 pub const VTableFn = *const fn (acc: u64, state: u64) callconv(.c) u64;
@@ -61,7 +59,7 @@ pub const DevirtEngine = struct {
         errdefer a.free(swaps);
         @memset(swaps, 0);
         const size = std.mem.alignForward(usize, (2 * count + kernels) * @sizeOf(Block), std.heap.pageSize());
-        const mem = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(size);
         errdefer std.posix.munmap(mem);
         self.* = .{
             .allocator = a,
@@ -137,10 +135,7 @@ const Code = struct {
     n: usize = 0,
 
     fn publish(c: *const Code, dest: *Block) usize {
-        pthread_jit_write_protect_np(0);
-        @memcpy(dest[0..c.n], c.words[0..c.n]);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(dest, c.n * 4);
+        @import("../tier0/tier0_aarch64.zig").publishJitBytes(std.mem.sliceAsBytes(dest[0..c.n]), std.mem.sliceAsBytes(c.words[0..c.n]));
         return @intFromPtr(dest);
     }
     fn emit(c: *Code, w: u32) void {

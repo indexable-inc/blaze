@@ -11,7 +11,7 @@ const lower = @import("../sema/lower.zig");
 const ssa = @import("../ir/ssa.zig");
 const opt = @import("../ir/opt.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
-const LazyJitEngine = @import("../tier0/lazy_stub.zig").LazyJitEngine;
+const demand_jit = @import("../tier0/demand.zig");
 const jit = @import("../codegen/jit.zig");
 const report = @import("../report/mod.zig");
 const common = @import("common.zig");
@@ -339,7 +339,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .json_errors = target.json_errors,
     };
     const demand = !lazy_slots and probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and !sfi_fast;
-    var state: @import("../tier0/demand.zig").Demand = .{ .ws = &ws, .res = res, .tc = &tctx, .opts = opts };
+    var state: demand_jit.Demand = .{ .ws = &ws, .res = res, .tc = &tctx, .opts = opts };
     defer state.deinit(gpa);
     var lowered = (if (demand) state.start(gpa) else if (test_mode) lowerTests(gpa, &ws, &res, &tctx, opts) else lower.lowerWorkspace(gpa, &ws, &res, &tctx, opts)) catch |err| {
         if (err == error.NoMain) return diagnose("no `fn main` found in {s}", .{path});
@@ -409,7 +409,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         return result;
     }
     var lazy: jit.Lazy = undefined;
-    var engine: LazyJitEngine = undefined;
+    var engine: demand_jit.LazyJitEngine = undefined;
     var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
     defer if (demand) lazy.deinit();
     if (demand) state.attach(&lazy, &lowered);
@@ -489,7 +489,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     if (lazy_slots) {
         compiled.code_words = @intCast(engine.table.cursor / 4);
         if (show_stats) {
-            const counts = try std.fmt.allocPrint(tmp, "lazy_compiled={d}/{d}", .{ engine.compiled_count, engine.table.slots.len });
+            const counts = try std.fmt.allocPrint(tmp, "lazy_compiled={d}/{d}", .{ engine.backend.count, engine.table.slots.len });
             if (unified) view.lazy_stats = counts else try stdout.print("blaze run: {s}\n", .{counts});
         }
     }
@@ -606,7 +606,7 @@ const ExecutionReport = struct {
 
 const artifact_cache = @import("../store/artifact_cache.zig");
 const images = @import("../store/jit_image.zig");
-fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image, engine: ?*const LazyJitEngine) !u64 {
+fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image, engine: ?*const demand_jit.LazyJitEngine) !u64 {
     var guard = arena.installCrashBacktrace();
     defer guard.deinit();
     switch (image.kind) {

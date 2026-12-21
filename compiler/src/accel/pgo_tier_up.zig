@@ -228,7 +228,7 @@ pub const AdaptiveJitEngine = struct {
         const boundary = std.heap.pageSize();
         const start = std.mem.alignForward(usize, specs.len * 12, boundary);
         const size = std.mem.alignForward(usize, specs.len * max_slot_words * 4, boundary);
-        const mem = try std.posix.mmap(null, start + 2 * size, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(start + 2 * size);
         errdefer std.posix.munmap(mem);
         const trampoline_region: [*][3]u32 = @ptrCast(mem.ptr);
         pthread_jit_write_protect_np(0);

@@ -3,8 +3,8 @@
 const std = @import("std");
 const p = std.posix;
 const c = std.c;
-const sfi = @import("inproc_sfi_exec.zig");
-const supported = @import("in_daemon_sfi.zig").supported;
+const sfi = @import("in_daemon_sfi.zig");
+const supported = sfi.supported;
 const now = @import("platform.zig").now;
 
 pub const TestEntry = []const u32;
@@ -20,8 +20,6 @@ pub const BatchReport = struct {
 
 const Jump = [32]u64;
 extern "c" fn siglongjmp(*Jump, c_int) noreturn;
-extern "c" fn pthread_jit_write_protect_np(c_int) void;
-extern "c" fn sys_icache_invalidate(*anyopaque, usize) void;
 extern fn blaze_batch_call(*Jump, usize, *sfi.SfiHostCtx, usize, u64, *u64) c_int;
 
 // Keep returns-twice semantics entirely outside Zig's optimizer. Save
@@ -78,53 +76,6 @@ fn fault(sig: p.SIG, info: *const p.siginfo_t, raw: ?*anyopaque) callconv(.c) vo
     }
 }
 
-const leave = 0xd61f0300;
-const trap = 0xd4200000;
-const size = 65536;
-
-// Snapshot before verification. BRK is terminal like BR x24. No host
-// calls: the deadline thunks own x25 and x30. x27 is read-only.
-fn prepare(engine: *sfi.SfiEngine, words: TestEntry) !usize {
-    if (words.len > engine.staging.len) return error.ImageTooLarge;
-    const buf = &engine.staging;
-    var breaks = std.StaticBitSet(size / 4).empty;
-    for (words, 0..) |w, i| {
-        if (w == 0xd63f0320 or w == 0xd61f02e0 or w & 0xffc003ff == 0xf100037b) return error.ReservedGate;
-        if (w == trap) breaks.set(i);
-        buf[i] = if (w == trap) leave else w;
-    }
-    try sfi.verifySfiStrict(buf[0..words.len]);
-    var end = words.len;
-    for (0..words.len) |i| {
-        if (breaks.isSet(i)) buf[i] = trap;
-        const w = buf[i];
-        const direct = w & 0xfc000000 == 0x14000000;
-        if (!direct and w & 0x7e000000 != 0x34000000 and w & 0xff000010 != 0x54000000) continue;
-        const delta: i32 = if (direct) @as(i26, @truncate(@as(i32, @bitCast(w)))) else @as(i19, @truncate(@as(i32, @bitCast(w)) >> 5));
-        if (delta > 0) continue;
-        if (end + 7 > buf.len) return error.ImageTooLarge;
-        const forward: u32 = @intCast(end - i);
-        buf[i] = if (direct) 0x14000000 | forward else (w & 0xff00001f) | (forward << 5);
-        const back: u32 = @bitCast(delta - @as(i32, @intCast(forward)) - 6);
-        buf[end..][0..7].* = .{
-            0xd53b421e, // mrs x30, nzcv
-            0xd53be059, // mrs x25, cntvct_el0
-            0xeb1b033f, // cmp x25, x27
-            0x54000043, // b.lo +8
-            0xd61f02e0, // br x23 (timeout)
-            0xd51b421e, // msr nzcv, x30
-            0x14000000 | (back & 0x03ffffff),
-        };
-        end += 7;
-    }
-    const bytes = std.mem.sliceAsBytes(buf[0..end]);
-    pthread_jit_write_protect_np(0);
-    @memcpy(engine.code[0..bytes.len], bytes);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(engine.code.ptr, bytes.len);
-    return bytes.len;
-}
-
 fn ticks() u64 {
     return asm volatile ("mrs %[v], cntvct_el0"
         : [v] "=r" (-> u64),
@@ -132,14 +83,13 @@ fn ticks() u64 {
 }
 
 fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32) !Outcome {
-    const len = try prepare(engine, words);
-    const base = engine.ctx.guest_base;
+    const len = try engine.prepareBatch(words);
+    const guest = &engine.guest;
+    const heap = guest.heap();
     // MADV_FREE alone permits stale reads until reclamation. Clear all
     // four writable pages, including on the first run after a fault.
-    @memset(base[0..size], 0);
-    if (c.madvise(@ptrCast(@alignCast(base)), size, c.MADV.FREE) != 0) return error.ResetFailed;
-    engine.ctx.fuel_exhausted = 0;
-    var frame = Recovery{ .start = @intFromPtr(engine.code.ptr), .len = len };
+    if (c.madvise(@ptrCast(@alignCast(heap.ptr)), heap.len, c.MADV.FREE) != 0) return error.ResetFailed;
+    var frame = Recovery{ .start = @intFromPtr(guest.code.ptr), .len = len };
     const slot: *volatile ?*Recovery = &current;
     slot.* = &frame;
     defer slot.* = null;
@@ -148,8 +98,8 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32) !Outcome {
     );
     const deadline = ticks() + hz * ms / 1000;
     var result: u64 = undefined;
-    if (blaze_batch_call(&frame.jump, frame.start, &engine.ctx, @intFromPtr(base), deadline, &result) != 0) return .trapped;
-    if (engine.ctx.fuel_exhausted != 0 or ticks() >= deadline) return .timeout;
+    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr), deadline, &result) != 0) return .trapped;
+    if (guest.ctx.fuel_exhausted != 0 or ticks() >= deadline) return .timeout;
     return if (result == 0) .passed else .failed;
 }
 
@@ -171,13 +121,8 @@ const Worker = struct {
     index: usize,
 
     fn start(self: *Worker, index: usize) !void {
-        self.* = .{ .engine = try sfi.SfiEngine.init(), .index = index };
+        self.* = .{ .engine = try sfi.SfiEngine.init(.batch), .index = index };
         errdefer self.engine.deinit();
-        const page = std.heap.pageSize();
-        const slab = self.engine.slab;
-        if (c.mprotect(@ptrCast(@alignCast(slab.ptr)), page, .{}) != 0 or
-            c.mprotect(@ptrCast(@alignCast(slab.ptr + size)), page, .{ .READ = true, .WRITE = true }) != 0) return error.GuardFailed;
-        self.engine.ctx.guest_base = slab.ptr + page;
         self.thread = try std.Thread.spawn(.{}, work, .{self});
     }
     fn stop(self: *Worker) void {

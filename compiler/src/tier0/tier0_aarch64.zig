@@ -15,7 +15,21 @@ pub const enc = struct {
     pub const BTI_C: u32 = 0xd503245f;
 
     pub const Cond = enum(u4) {
-        eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le, al,
+        eq,
+        ne,
+        cs,
+        cc,
+        mi,
+        pl,
+        vs,
+        vc,
+        hi,
+        ls,
+        ge,
+        lt,
+        gt,
+        le,
+        al,
 
         pub const hs: Cond = .cs;
         pub const lo: Cond = .cc;
@@ -114,7 +128,7 @@ pub const enc = struct {
     }
 
     pub inline fn cset(rd: u5, cond: Cond) u32 {
-        return if (cond == .al) movz(rd, 1, 0) else 0x9a9f07e0 | ((@as(u32, @intFromEnum(cond)) ^ 1) << 12) | rd;
+        return if (cond == .al) movz(rd, 1, 0) else 0x9a9f07e0 | ((@as(u32, @backingInt(cond)) ^ 1) << 12) | rd;
     }
 
     pub inline fn addImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
@@ -136,7 +150,7 @@ pub const enc = struct {
     }
 
     pub inline fn bCond(cond: Cond, imm19: i19) u32 {
-        return 0x54000000 | (bits(u19, imm19) << 5) | @intFromEnum(cond);
+        return 0x54000000 | (bits(u19, imm19) << 5) | @backingInt(cond);
     }
 
     pub inline fn cbz(rt: u5, imm19: i19) u32 {
@@ -215,7 +229,6 @@ fn encodeAddress(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 {
     };
 }
 
-
 const jit_supported = @import("builtin").os.tag.isDarwin() and @import("builtin").cpu.arch == .aarch64;
 
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
@@ -238,19 +251,29 @@ pub fn mapJitSlab(size: usize) ![]align(std.heap.page_size_min) u8 {
     );
 }
 
+/// Caller owns dst and enters with JIT writes disabled. Publish the
+/// copied range before making its entry pointer visible.
+pub fn publishJitBytes(dst: []u8, bytes: []const u8) void {
+    if (jit_supported) pthread_jit_write_protect_np(0);
+    @memcpy(dst[0..bytes.len], bytes);
+    if (jit_supported) pthread_jit_write_protect_np(1);
+    if (@import("builtin").os.tag.isDarwin()) sys_icache_invalidate(dst.ptr, bytes.len);
+}
+
+/// Return the populated range. munmap rounds up to the whole mapping.
+pub fn loadJitBytes(bytes: []const u8) ![]align(std.heap.page_size_min) u8 {
+    const mem = try mapJitSlab(bytes.len);
+    publishJitBytes(mem, bytes);
+    return mem[0..bytes.len];
+}
+
 /// Executes trusted code in-process. The entry must follow the C ABI, including
 /// returning via LR. This does not install an SFI return gate or a slot table.
 pub fn runJitRaw(code: []const u32, arg0: u64, arg1: u64, arg2: u64) !u64 {
     if (!jit_supported) return error.UnsupportedPlatform;
     const bytes = std.mem.sliceAsBytes(code);
-    const mem = try mapJitSlab(bytes.len);
+    const mem = try loadJitBytes(bytes);
     defer std.posix.munmap(mem);
-    {
-        pthread_jit_write_protect_np(0);
-        defer pthread_jit_write_protect_np(1);
-        @memcpy(mem[0..bytes.len], bytes);
-    }
-    sys_icache_invalidate(mem.ptr, bytes.len);
     const entry: *const fn (u64, u64, u64) callconv(.c) u64 = @ptrCast(mem.ptr);
     return entry(arg0, arg1, arg2);
 }
@@ -279,7 +302,8 @@ pub fn verifySfiStrict(words: []const u32, allow_standard_ret: bool) !void {
 
         // Only inspect real operands. Immediate bits often look like reserved registers.
         if (word & 0x1f00_0000 == 0x1000_0000 or // ADR, ADRP
-            word & 0x7e00_0000 == 0x3400_0000) { // CBZ, CBNZ
+            word & 0x7e00_0000 == 0x3400_0000)
+        { // CBZ, CBNZ
             try checkSfiReg(word, 0);
             continue;
         }
@@ -288,8 +312,11 @@ pub fn verifySfiStrict(words: []const u32, allow_standard_ret: bool) !void {
                 try checkSfiReg(word, 0);
                 continue;
             },
-            0x9100_0000, 0xd100_0000, // ADD, SUB immediate
-            0x3900_0000, 0xb900_0000, 0xf900_0000, // STR/LDR B, W, X
+            0x9100_0000,
+            0xd100_0000, // ADD, SUB immediate
+            0x3900_0000,
+            0xb900_0000,
+            0xf900_0000, // STR/LDR B, W, X
             => {},
             0xa980_0000, 0xa880_0000, 0xa900_0000 => { // STP/LDP pre, post, signed
                 try checkSfiReg(word, 10);
@@ -300,10 +327,17 @@ pub fn verifySfiStrict(words: []const u32, allow_standard_ret: bool) !void {
                     try checkSfiReg(word, 10);
                 } else if (word & 0xffe0_0c00 != 0x9a80_0400) { // CSINC (including CSET)
                     switch (word & 0xffe0_fc00) {
-                        0x8b00_0000, 0xcb00_0000, 0xeb00_0000, // ADD, SUB, SUBS
-                        0x8a00_0000, 0xaa00_0000, 0xca00_0000, // AND, ORR, EOR
-                        0x9ac0_0800, 0x9ac0_0c00, // UDIV, SDIV
-                        0x9ac0_2000, 0x9ac0_2400, 0x9ac0_2800, // LSLV, LSRV, ASRV
+                        0x8b00_0000,
+                        0xcb00_0000,
+                        0xeb00_0000, // ADD, SUB, SUBS
+                        0x8a00_0000,
+                        0xaa00_0000,
+                        0xca00_0000, // AND, ORR, EOR
+                        0x9ac0_0800,
+                        0x9ac0_0c00, // UDIV, SDIV
+                        0x9ac0_2000,
+                        0x9ac0_2400,
+                        0x9ac0_2800, // LSLV, LSRV, ASRV
                         => {},
                         // Includes BL, BLR, exceptions and system instructions.
                         else => return error.SfiForbiddenInstruction,
@@ -392,11 +426,45 @@ const Writer = struct {
 };
 
 pub const Op = enum(u8) {
-    const_i64, mov, add, sub, mul, sdiv, udiv, srem, urem,
-    bit_and, bit_or, bit_xor, shl, lsr, asr, neg,
-    cmp_eq, cmp_ne, cmp_slt, cmp_sle, cmp_sgt, cmp_sge, cmp_ult, cmp_ule, cmp_ugt, cmp_uge,
-    load_local, store_local, load_arg, load_mem64, store_mem64, adrp_addr,
-    label, jmp, br_if, br_if_not, call_slot, call_direct, ret,
+    const_i64,
+    mov,
+    add,
+    sub,
+    mul,
+    sdiv,
+    udiv,
+    srem,
+    urem,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    lsr,
+    asr,
+    neg,
+    cmp_eq,
+    cmp_ne,
+    cmp_slt,
+    cmp_sle,
+    cmp_sgt,
+    cmp_sge,
+    cmp_ult,
+    cmp_ule,
+    cmp_ugt,
+    cmp_uge,
+    load_local,
+    store_local,
+    load_arg,
+    load_mem64,
+    store_mem64,
+    adrp_addr,
+    label,
+    jmp,
+    br_if,
+    br_if_not,
+    call_slot,
+    call_direct,
+    ret,
 };
 
 /// imm holds constants, argument/local indices, labels, slots or byte offsets.
@@ -513,7 +581,7 @@ pub const Tier0Emitter = struct {
                 .cmp_eq, .cmp_ne, .cmp_slt, .cmp_sle, .cmp_sgt, .cmp_sge, .cmp_ult, .cmp_ule, .cmp_ugt, .cmp_uge => {
                     const conditions = [_]enc.Cond{ .eq, .ne, .lt, .le, .gt, .ge, .cc, .ls, .hi, .cs };
                     try w.put(enc.cmpReg(l, r));
-                    try w.put(enc.cset(d, conditions[@intFromEnum(inst.op) - @intFromEnum(Op.cmp_eq)]));
+                    try w.put(enc.cset(d, conditions[@backingInt(inst.op) - @backingInt(Op.cmp_eq)]));
                 },
                 .load_arg => {
                     if (imm < 0 or imm >= desc.param_count) return error.InvalidArgument;

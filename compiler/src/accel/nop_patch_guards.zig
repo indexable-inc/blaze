@@ -119,7 +119,7 @@ pub const Guards = struct {
     pub fn init() !Guards {
         if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.UnsupportedTarget;
         const size = std.mem.alignForward(usize, word_count * 4, std.heap.pageSize());
-        const mem = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(size);
         const code: *[word_count]u32 = @ptrCast(mem.ptr);
         var table: PatchSiteTable = undefined;
         pthread_jit_write_protect_np(0);

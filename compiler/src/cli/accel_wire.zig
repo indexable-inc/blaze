@@ -690,7 +690,6 @@ pub fn runSfiFast(a: Allocator, _: Io, stdout: anytype, m: *const ssa.Module, id
             try words.append(a, base | (regs[y] << 16) | (regs[x] << 5) | rd);
         }
     } else return error.MissingReturn;
-    try sfi.checkSfiGuestCode(words.items);
     var guest = try sfi.loadGuest(words.items);
     defer guest.deinit();
     const result = try sfi.invoke(&guest, 0, 8);

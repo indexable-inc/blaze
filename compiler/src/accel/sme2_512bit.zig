@@ -2,9 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-
 pub fn hasSme2() bool {
     if (!supported) return false;
     var flag: c_int = 0;
@@ -17,11 +14,7 @@ const JitPage = struct {
     fn init(words: []const u32) !JitPage {
         if (!supported) return error.UnsupportedPlatform;
         const src = std.mem.sliceAsBytes(words);
-        const page = try std.posix.mmap(null, src.len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
-        pthread_jit_write_protect_np(0);
-        @memcpy(page, src);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(page.ptr, page.len);
+        const page = try @import("../tier0/tier0_aarch64.zig").loadJitBytes(src);
         return .{ .bytes = page };
     }
     fn deinit(self: JitPage) void {
