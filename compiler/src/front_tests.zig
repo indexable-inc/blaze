@@ -1327,3 +1327,274 @@ test "front regression: occurs check rejects recursive bindings in both directio
     try testing.expectEqual(v, tc.resolveType(v));
     try testing.expect(tc.unify(v, typeck.TY_U8));
 }
+
+test "manifest: crates.io patch aliases, literal paths, dotted tables and index URL" {
+    const gpa = testing.allocator;
+    var m = try manifest.parse(gpa,
+        \\[patch.crates-io]
+        \\rustc-std-workspace-core = { path = 'rustc-std-workspace-core' }
+        \\alias = { package = "actual", path = "local/actual" }
+        \\[patch.crates-io.dotted]
+        \\path = 'local/dotted'
+        \\[patch."https://github.com/rust-lang/crates.io-index"]
+        \\indexed = { path = "local/indexed" }
+        \\[patch.other]
+        \\ignored = { path = "other" }
+    );
+    defer m.deinit(gpa);
+    try testing.expectEqual(4, m.patches.items.len);
+    for (m.patches.items, [_][]const u8{ "rustc-std-workspace-core", "alias", "dotted", "indexed" }, [_][]const u8{ "rustc-std-workspace-core", "local/actual", "local/dotted", "local/indexed" }) |patch, name, path| {
+        try testing.expectEqualStrings(name, patch.name);
+        try testing.expectEqualStrings(path, patch.path.?);
+    }
+    try testing.expectEqualStrings("actual", m.patches.items[1].package.?);
+}
+
+test "manifest: Cargo config vendor replacement chains and cycles" {
+    const gpa = testing.allocator;
+    const start = "[source.crates-io]\nreplace-with = 'vendored-sources'\n[source.vendored-sources]\n";
+    var direct = try manifest.parseCargoConfig(gpa, start ++
+        \\directory = 'vendor'
+        \\[patch.crates-io]
+        \\local = { path = 'fork' }
+    );
+    defer direct.deinit(gpa);
+    try testing.expectEqualStrings("vendor", direct.vendoredDirectory().?);
+    try testing.expectEqual(1, direct.patches.items.len);
+    try testing.expectEqualStrings("fork", direct.patches.items[0].path.?);
+    var chain = try manifest.parseCargoConfig(gpa, start ++
+        \\replace-with = "mirror"
+        \\[source.mirror]
+        \\directory = "mirror/files"
+    );
+    defer chain.deinit(gpa);
+    try testing.expectEqualStrings("mirror/files", chain.vendoredDirectory().?);
+    var cycle = try manifest.parseCargoConfig(gpa, start ++ "replace-with = 'crates-io'");
+    defer cycle.deinit(gpa);
+    try testing.expect(cycle.vendoredDirectory() == null);
+}
+
+test "workspace: nested member inherits vendor and patch sources with and without Cargo.lock" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".cargo");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".cargo/config.toml", .data =
+        \\[source.crates-io]
+        \\replace-with = 'local'
+        \\[source.local]
+        \\directory = 'vendor'
+        \\[patch.crates-io]
+        \\fixture-config = { path = 'config-fork' }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["member"]
+        \\[patch.crates-io]
+        \\fork = { package = "fixture-patched", path = 'local-fork' }
+    });
+    try tmp.dir.createDirPath(io, "member/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "member/src/lib.rs", .data = "pub struct Root;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "member/Cargo.toml", .data =
+        \\[package]
+        \\name = "fixture-member"
+        \\version = "1.0.0"
+        \\[dependencies]
+        \\fixture-vendor = "1"
+        \\renamed = { package = "fixture-patched", version = "1" }
+        \\fixture-config = "1"
+    });
+    inline for (.{ "vendor/unusual", "local-fork", "config-fork", "vendor/fixture-vendor", "vendor/fixture-patched" }, .{ "fixture-vendor", "fixture-patched", "fixture-config", "unrelated", "fixture-patched" }) |dir, name| {
+        try tmp.dir.createDirPath(io, dir ++ "/src");
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname = \"" ++ name ++ "\"\nversion = \"1.0.0\"\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "pub struct Item;" });
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "member/src/lib.rs", gpa);
+    defer gpa.free(path);
+    for ([_]bool{ false, true }) |locked| {
+        if (locked) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data =
+                \\version = 4
+                \\[[package]]
+                \\name = "fixture-vendor"
+                \\version = "1.0.0"
+                \\source = "registry+https://github.com/rust-lang/crates.io-index"
+                \\[[package]]
+                \\name = "fixture-patched"
+                \\version = "1.0.0"
+                \\source = "registry+https://github.com/rust-lang/crates.io-index"
+            });
+            try tmp.dir.createDirPath(io, "vendor/fixture-vendor-1.0.0");
+            try tmp.dir.writeFile(io, .{ .sub_path = "vendor/fixture-vendor-1.0.0/Cargo.toml", .data = "[package]\nname = \"fixture-vendor\"\nversion = \"1.0.1\"\n" });
+        }
+        var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .resolve_cargo_lock = locked });
+        defer ws.deinit(gpa);
+        try testing.expectEqual(4, ws.crates.len);
+        try testing.expectEqual(3, ws.crate_dep_edges.items.len);
+        for ([_][]const u8{ "vendor/unusual/src/lib.rs", "local-fork/src/lib.rs", "config-fork/src/lib.rs" }) |suffix| {
+            for (ws.files.items(.path)) |sym| {
+                if (std.mem.endsWith(u8, ws.interner.get(sym), suffix)) break;
+            } else return error.MissingDependencySource;
+        }
+    }
+
+    try tmp.dir.createDirPath(io, "vendor/consumer/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/consumer/src/lib.rs", .data = "pub struct Consumer;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/consumer/Cargo.toml", .data =
+        \\[package]
+        \\name = "consumer"
+        \\version = "1.0.0"
+        \\[workspace]
+        \\[dependencies]
+        \\fixture-vendor = "1"
+        \\fixture-patched = "1"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/consumer/Cargo.lock", .data =
+        \\version = 4
+        \\[[package]]
+        \\name = "fixture-vendor"
+        \\version = "1.9.0"
+    });
+    const nested = try tmp.dir.realPathFileAlloc(io, "vendor/consumer/src/lib.rs", gpa);
+    defer gpa.free(nested);
+    var consumer = try Workspace.loadFromPathWithOptions(gpa, io, nested, .{ .resolve_cargo_lock = true });
+    defer consumer.deinit(gpa);
+    try testing.expectEqual(3, consumer.crates.len);
+    for (consumer.files.items(.path)) |sym| {
+        if (std.mem.endsWith(u8, consumer.interner.get(sym), "local-fork/src/lib.rs")) break;
+    } else return error.MissingDependencySource;
+}
+
+test "sysroot: locate and cache the parsed Blaze modules" {
+    const loader = @import("sema/workspace.zig").sysroot_loader;
+    const gpa = testing.allocator;
+    const path = try loader.locateSysroot(gpa, testing.io, ".") orelse return error.MissingSysroot;
+    defer gpa.free(path);
+    var cache: loader.SysrootCache = .{};
+    defer cache.deinit(gpa);
+    const ws = try cache.load(gpa, testing.io, path);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    try loader.verifyModules(ws);
+    try testing.expect(ws == try cache.load(gpa, testing.io, path));
+}
+
+test "vendor: locate a library with both config and source directory" {
+    const loader = @import("sema/workspace.zig").sysroot_loader;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "library/.cargo");
+    try tmp.dir.createDirPath(io, "library/vendor/member");
+    try tmp.dir.writeFile(io, .{ .sub_path = "library/.cargo/config.toml", .data = "" });
+    const start = try tmp.dir.realPathFileAlloc(io, "library/vendor/member", gpa);
+    defer gpa.free(start);
+    const library = try loader.locateLibrary(gpa, io, start) orelse return error.MissingLibrary;
+    defer gpa.free(library);
+    try testing.expectEqualStrings(std.fs.path.dirname(std.fs.path.dirname(start).?).?, library);
+}
+
+test "workspace: unlocked roots filter optional patches and honor defaults" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "consumer"
+        \\version = "1.0.0"
+        \\[features]
+        \\default = ["dep:active"]
+        \\[dependencies]
+        \\active = { version = "1", optional = true }
+        \\[dependencies.core]
+        \\package = "disabled"
+        \\version = "1"
+        \\optional = true
+        \\[patch.crates-io]
+        \\active = { path = "active" }
+        \\disabled = { path = "disabled" }
+    });
+    inline for (.{ "active", "disabled" }) |name| {
+        try tmp.dir.createDirPath(io, name ++ "/src");
+        try tmp.dir.writeFile(io, .{ .sub_path = name ++ "/Cargo.toml", .data = "[package]\nname = \"" ++ name ++ "\"\nversion = \"1.0.0\"\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = name ++ "/src/lib.rs", .data = "" });
+    }
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data = "" });
+    const path = try tmp.dir.realPathFileAlloc(io, "src/lib.rs", gpa);
+    defer gpa.free(path);
+    var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .resolve_cargo_lock = false });
+    defer ws.deinit(gpa);
+    try testing.expectEqual(2, ws.crates.len);
+    for (ws.files.items(.path)) |sym| {
+        if (std.mem.endsWith(u8, ws.interner.get(sym), "/active/src/lib.rs")) break;
+    } else return error.MissingDependencySource;
+}
+
+test "workspace: ancestor lock prunes unavailable optional defaults but rejects missing required dependencies" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "vendor/consumer-1.0.0/src");
+    try tmp.dir.createDirPath(io, ".cargo");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".cargo/config.toml", .data =
+        \\[source.crates-io]
+        \\replace-with = "local"
+        \\[source.local]
+        \\directory = "vendor"
+    });
+    // The vendor tree can contain crates used only by other consumers.
+    try tmp.dir.createDirPath(io, "vendor/unicode-width-1.0.0/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/unicode-width-1.0.0/Cargo.toml", .data =
+        \\[package]
+        \\name = "unicode-width"
+        \\version = "1.0.0"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/unicode-width-1.0.0/src/lib.rs", .data = "pub struct Width;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data =
+        \\version = 4
+        \\[[package]]
+        \\name = "consumer"
+        \\version = "1.0.0"
+        \\source = "registry+https://github.com/rust-lang/crates.io-index"
+    });
+    const package =
+        \\[package]
+        \\name = "consumer"
+        \\version = "1.0.0"
+    ;
+    const manifest_path = "vendor/consumer-1.0.0/Cargo.toml";
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest_path, .data = package ++ "\n" ++
+        \\[features]
+        \\default = ["unicode", "plain"]
+        \\unicode = ["dep:width"]
+        \\plain = []
+        \\extra = []
+        \\[dependencies]
+        \\width = { package = "unicode-width", version = "1", optional = true }
+    });
+    const source = "vendor/consumer-1.0.0/src/lib.rs";
+    try tmp.dir.writeFile(io, .{ .sub_path = source, .data =
+        \\#[cfg(feature = "unicode")] fn wide() {}
+        \\#[cfg(feature = "plain")] fn narrow() {}
+        \\#[cfg(feature = "extra")] fn explicit() {}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, source, gpa);
+    defer gpa.free(path);
+    var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .resolve_cargo_lock = true, .features = &.{"extra"} });
+    defer ws.deinit(gpa);
+    try testing.expectEqual(1, ws.crates.len);
+    var out = try resolve.resolveWorkspace(gpa, &ws);
+    defer out.deinit(gpa);
+    try testing.expectEqual(3, out.items.len);
+    const explicit = ws.interner.lookup("explicit") orelse return error.MissingBinding;
+    try testing.expect(std.mem.indexOfScalar(cas.SymId, out.items.items(.name), explicit) != null);
+    const narrow = ws.interner.lookup("narrow") orelse return error.MissingBinding;
+    try testing.expect(std.mem.indexOfScalar(cas.SymId, out.items.items(.name), narrow) != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = manifest_path, .data = package ++ "\n[dependencies]\nunicode-width = \"1\"\n" });
+    try testing.expectError(error.MissingLockedPackage, Workspace.loadFromPathWithOptions(gpa, io, path, .{ .resolve_cargo_lock = true }));
+}

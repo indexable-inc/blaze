@@ -197,9 +197,9 @@ fn cargoManifest(tmp: Allocator, io: Io, dir: []const u8) !?manifest.Manifest {
     return try manifest.parse(tmp, bytes);
 }
 
-const LocalPackage = struct { dir: []const u8, member: bool, m: manifest.Manifest };
+const LocalPackage = struct { dir: []const u8, member: bool, patched: bool, m: manifest.Manifest };
 
-fn discoverPackages(tmp: Allocator, io: Io, root: []const u8) ![]LocalPackage {
+fn discoverPackages(tmp: Allocator, io: Io, root: []const u8) !struct { packages: []LocalPackage, vendor: ?[]const u8 } {
     var packages: std.ArrayList(LocalPackage) = .empty;
     const workspace = try cargoManifest(tmp, io, root) orelse return error.MissingWorkspaceManifest;
     var dirs: CargoDirs = .empty;
@@ -213,6 +213,22 @@ fn discoverPackages(tmp: Allocator, io: Io, root: []const u8) ![]LocalPackage {
         }
     }
     const member_end = dirs.items.len;
+    var patches: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var vendor: ?[]const u8 = null;
+    const config = try manifest.loadCargoConfigUpwards(tmp, io, root);
+    if (config) |loaded| {
+        if (loaded.config.vendoredDirectory()) |path|
+            vendor = try std.fs.path.resolveAlloc(tmp, &.{ loaded.config_root, path });
+    }
+    for ([_][]const manifest.PatchSpec{ workspace.patches.items, if (config) |loaded| loaded.config.patches.items else &.{} }, 0..) |specs, i| {
+        const base = if (i == 0) root else if (config) |loaded| loaded.config_root else continue;
+        for (specs) |patch| {
+            const path = patch.path orelse continue;
+            const dir = try std.fs.path.resolveAlloc(tmp, &.{ base, path });
+            try patches.put(tmp, dir, patch.package orelse patch.name);
+            try dirs.append(tmp, dir);
+        }
+    }
     var visited: std.StringHashMapUnmanaged(void) = .empty;
     var pos: usize = 0;
     while (pos < dirs.items.len) : (pos += 1) {
@@ -225,23 +241,30 @@ fn discoverPackages(tmp: Allocator, io: Io, root: []const u8) ![]LocalPackage {
             }
         }
         if (m.package.name.len != 0)
-            try packages.append(tmp, .{ .dir = dir, .member = pos < member_end, .m = m });
+            try packages.append(tmp, .{ .dir = dir, .member = pos < member_end, .patched = std.mem.eql(u8, patches.get(dir) orelse "", m.package.name), .m = m });
     }
-    return packages.items;
+    return .{ .packages = packages.items, .vendor = vendor };
 }
 
 fn localPackages(a: Allocator, tmp: Allocator, io: Io, root: []const u8, index: PackageIndex, nodes: []CrateNode) !void {
-    for (try discoverPackages(tmp, io, root)) |local| {
+    const discovery = try discoverPackages(tmp, io, root);
+    for (discovery.packages) |local| {
         const m = local.m;
         const candidates = index.get(m.package.name) orelse continue;
         for (candidates.items) |id| {
             const n = &nodes[id];
-            if (n.source != null) continue;
+            if (n.source != null and (!local.patched or !registrySource(n) or m.package.version.len == 0)) continue;
             if (m.package.version.len != 0 and !std.mem.eql(u8, n.version, m.package.version)) continue;
             n.is_workspace_member = local.member;
             try n.locate(a, io, try a.dupe(u8, local.dir), m);
         }
     }
+    if (discovery.vendor) |base| try locateRegistry(a, tmp, io, &.{base}, nodes, true);
+}
+
+fn registrySource(n: *const CrateNode) bool {
+    const source = n.source orelse return false;
+    return std.mem.startsWith(u8, source, "registry+") or std.mem.startsWith(u8, source, "sparse+");
 }
 
 fn cargoHome(tmp: Allocator, opts: DagOptions) !?[]const u8 {
@@ -252,6 +275,9 @@ fn cargoHome(tmp: Allocator, opts: DagOptions) !?[]const u8 {
 }
 
 fn registryPackages(a: Allocator, tmp: Allocator, io: Io, home: []const u8, nodes: []CrateNode) !void {
+    for (nodes) |*n| {
+        if (n.dir_path == null and registrySource(n)) break;
+    } else return;
     const src = try std.fs.path.join(tmp, &.{ home, "registry", "src" });
     var dirs: CargoDirs = .empty;
     try cargoChildren(tmp, io, src, &dirs);
@@ -260,25 +286,32 @@ fn registryPackages(a: Allocator, tmp: Allocator, io: Io, home: []const u8, node
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
     }.less);
+    try locateRegistry(a, tmp, io, dirs.items, nodes, false);
+}
+
+fn locateRegistry(a: Allocator, tmp: Allocator, io: Io, bases: []const []const u8, nodes: []CrateNode, vendored: bool) !void {
     for (nodes) |*n| {
-        const source = n.source orelse continue;
-        if (!std.mem.startsWith(u8, source, "registry+") and !std.mem.startsWith(u8, source, "sparse+")) continue;
+        if (n.dir_path != null or !registrySource(n)) continue;
         if (std.mem.findAny(u8, n.name, "/\\") != null or std.mem.findAny(u8, n.version, "/\\") != null)
             return error.InvalidLockedPackage;
         const leaf = try std.fmt.allocPrint(tmp, "{s}-{s}", .{ n.name, n.version });
-        for (dirs.items) |base| {
-            const dir = try std.fs.path.join(tmp, &.{ base, leaf });
-            const m = try cargoManifest(tmp, io, dir) orelse continue;
-            if (!std.mem.eql(u8, m.package.name, n.name) or !std.mem.eql(u8, m.package.version, n.version))
-                return error.RegistryPackageMismatch;
-            try n.locate(a, io, try a.dupe(u8, dir), m);
-            break;
+        const leaves = [_][]const u8{ leaf, n.name };
+        found: for (bases) |base| {
+            for (leaves[0..if (vendored) @as(usize, 2) else 1]) |candidate| {
+                const dir = try std.fs.path.join(tmp, &.{ base, candidate });
+                const m = try cargoManifest(tmp, io, dir) orelse continue;
+                if (!std.mem.eql(u8, m.package.name, n.name) or !std.mem.eql(u8, m.package.version, n.version)) {
+                    return error.RegistryPackageMismatch;
+                }
+                try n.locate(a, io, try a.dupe(u8, dir), m);
+                break :found;
+            }
         }
     }
 }
 
 fn manifestNodes(a: Allocator, tmp: Allocator, io: Io, root: []const u8) ![]CrateNode {
-    const packages = try discoverPackages(tmp, io, root);
+    const packages = (try discoverPackages(tmp, io, root)).packages;
     const nodes = try a.alloc(CrateNode, packages.len);
     var paths: std.StringHashMapUnmanaged(usize) = .empty;
     var names: std.StringHashMapUnmanaged(?usize) = .empty;

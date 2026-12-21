@@ -39,7 +39,88 @@ pub const PackageInfo = struct {
     description: ?[]const u8 = null,
 };
 
+pub const PatchSpec = struct {
+    name: []const u8,
+    package: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+};
+
+pub const SourceSpec = struct {
+    name: []const u8,
+    replace_with: ?[]const u8 = null,
+    directory: ?[]const u8 = null,
+};
+
+pub const CargoConfig = struct {
+    sources: std.ArrayListUnmanaged(SourceSpec) = .empty,
+    patches: std.ArrayListUnmanaged(PatchSpec) = .empty,
+    decoded: std.heap.ArenaAllocator.State = .init,
+    owned_src: ?[]u8 = null,
+
+    pub fn deinit(self: *CargoConfig, gpa: Allocator) void {
+        self.sources.deinit(gpa);
+        self.patches.deinit(gpa);
+        self.decoded.promote(gpa).deinit();
+        if (self.owned_src) |src| gpa.free(src);
+        self.* = .{};
+    }
+
+    pub fn vendoredDirectory(self: *const CargoConfig) ?[]const u8 {
+        var name: []const u8 = "crates-io";
+        var seen: [8][]const u8 = undefined;
+        for (0..seen.len + 1) |hop| {
+            for (self.sources.items) |source| {
+                if (!std.mem.eql(u8, name, source.name)) continue;
+                const next = source.replace_with orelse return source.directory;
+                if (hop == seen.len) return null;
+                seen[hop] = name;
+                for (seen[0 .. hop + 1]) |prev| if (std.mem.eql(u8, prev, next)) return null;
+                name = next;
+                break;
+            } else return null;
+        }
+        return null;
+    }
+};
+
+/// Borrows src. Escaped strings and list storage belong to the result.
+pub fn parseCargoConfig(gpa: Allocator, src: []const u8) !CargoConfig {
+    var config = CargoConfig{};
+    errdefer config.deinit(gpa);
+    const parsed = try parseDocument(gpa, src, &config);
+    // Config mode only populates patches and decoded strings on the manifest.
+    config.patches = parsed.patches;
+    config.decoded = parsed.decoded;
+    return config;
+}
+
+/// Caller frees config_root separately. The config owns its backing file.
+pub fn loadCargoConfigUpwards(gpa: Allocator, io: std.Io, start_dir: []const u8) !?struct { config_root: []u8, config: CargoConfig } {
+    const cwd = std.Io.Dir.cwd();
+    const start = try cwd.realPathFileAlloc(io, start_dir, gpa);
+    defer gpa.free(start);
+    var dir: []const u8 = start;
+    while (true) {
+        for ([_][]const u8{ "config.toml", "config" }) |file| {
+            const path = try std.fs.path.join(gpa, &.{ dir, ".cargo", file });
+            defer gpa.free(path);
+            const src = cwd.readFileAlloc(io, path, gpa, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            errdefer gpa.free(src);
+            const root = try gpa.dupe(u8, dir);
+            errdefer gpa.free(root);
+            var config = try parseCargoConfig(gpa, src);
+            config.owned_src = src;
+            return .{ .config_root = root, .config = config };
+        }
+        dir = std.fs.path.dirname(dir) orelse return null;
+    }
+}
+
 pub const Manifest = struct {
+    patches: std.ArrayListUnmanaged(PatchSpec) = .empty,
     decoded: std.heap.ArenaAllocator.State = .init,
     feature_names: Strings = .empty,
     default_features: Strings = .empty,
@@ -63,6 +144,7 @@ pub const Manifest = struct {
 
     pub fn deinit(self: *Manifest, gpa: Allocator) void {
         self.decoded.promote(gpa).deinit();
+        self.patches.deinit(gpa);
         self.feature_names.deinit(gpa);
         self.default_features.deinit(gpa);
         for (self.feature_values.items) |*values| values.deinit(gpa);
@@ -126,12 +208,29 @@ const SectionKind = enum {
     bin,
     test_target,
     dep_subtable,
+    patches,
+    patch_subtable,
+    source,
     other,
 };
 
 const DepBucket = enum { normal, dev, build, workspace };
 
 pub fn parse(gpa: Allocator, src: []const u8) ParseError!Manifest {
+    return parseDocument(gpa, src, null);
+}
+
+fn patchHeader(header: []const u8) ?[]const u8 {
+    const patch = splitDottedKey(header) orelse return null;
+    if (!std.mem.eql(u8, patch.head, "patch")) return null;
+    const sub = splitDottedKey(patch.tail);
+    const registry = trimQuotes(if (sub) |pair| pair.head else patch.tail);
+    if (!std.mem.eql(u8, registry, "crates-io") and
+        !std.mem.eql(u8, registry, "https://github.com/rust-lang/crates.io-index")) return null;
+    return if (sub) |pair| trimQuotes(pair.tail) else "";
+}
+
+fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) ParseError!Manifest {
     var m = Manifest{};
     errdefer m.deinit(gpa);
 
@@ -163,7 +262,17 @@ pub fn parse(gpa: Allocator, src: []const u8) ParseError!Manifest {
             active_target_cfg = null;
             active_dep_index = null;
 
-            if (is_array_table) {
+            const patch_name = if (is_array_table) null else patchHeader(header);
+            if (patch_name) |name| {
+                section = if (name.len == 0) .patches else .patch_subtable;
+                if (name.len != 0) try m.patches.append(gpa, .{ .name = name });
+            } else if (config) |cfg| {
+                section = .other;
+                if (!is_array_table and std.mem.startsWith(u8, header, "source.")) {
+                    section = .source;
+                    try cfg.sources.append(gpa, .{ .name = trimQuotes(header["source.".len..]) });
+                }
+            } else if (is_array_table) {
                 if (std.mem.eql(u8, header, "bin")) {
                     section = .bin;
                     try m.bins.append(gpa, .{});
@@ -251,6 +360,31 @@ pub fn parse(gpa: Allocator, src: []const u8) ParseError!Manifest {
         const key = std.mem.trim(u8, key_raw, " \t");
 
         switch (section) {
+            .source => {
+                const sources = config.?.sources.items;
+                const source = &sources[sources.len - 1];
+                if (std.mem.eql(u8, key, "replace-with")) {
+                    source.replace_with = try cur.readStringValue(gpa);
+                } else if (std.mem.eql(u8, key, "directory")) {
+                    source.directory = try cur.readStringValue(gpa);
+                } else cur.skipValue();
+            },
+            .patches => {
+                if (cur.peek() == '{') {
+                    var dep = Dependency{ .name = trimQuotes(key) };
+                    defer dep.features.deinit(gpa);
+                    try cur.parseInlineDepTable(gpa, &dep);
+                    try m.patches.append(gpa, .{ .name = dep.name, .package = dep.package, .path = dep.path });
+                } else cur.skipValue();
+            },
+            .patch_subtable => {
+                const patch = &m.patches.items[m.patches.items.len - 1];
+                if (std.mem.eql(u8, key, "package")) {
+                    patch.package = try cur.readStringValue(gpa);
+                } else if (std.mem.eql(u8, key, "path")) {
+                    patch.path = try cur.readStringValue(gpa);
+                } else cur.skipValue();
+            },
             .features => {
                 const name = trimQuotes(key);
                 try m.feature_names.append(gpa, name);

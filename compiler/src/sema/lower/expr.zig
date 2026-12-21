@@ -2407,11 +2407,12 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
         }
         const id = try ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tctx, self.out, item, owner_ty, type_args, const_args);
         const spec = self.out.fn_specs.items[id];
-        var inputs: [max_params]TypeId = undefined;
-        for (spec.params[0..spec.param_len], 0..) |param, i| {
-            inputs[i] = param.ty;
-        }
-        const ty = try self.tctx.internFnPtr(self.gpa, spec.ret_ty, inputs[0..spec.param_len]);
+        const params = spec.params[0..spec.param_len];
+        var small: [64]TypeId = undefined;
+        const inputs = if (params.len <= small.len) small[0..params.len] else try self.gpa.alloc(TypeId, params.len);
+        defer if (params.len > small.len) self.gpa.free(inputs);
+        for (params, inputs) |param, *input| input.* = param.ty;
+        const ty = try self.tctx.internFnPtr(self.gpa, spec.ret_ty, inputs);
         return .{ .kind = .scalar, .ty = ty, .val = try self.b.fnPtr(id) };
     }
     const starts = self.lexed().tokens.items(.start);
