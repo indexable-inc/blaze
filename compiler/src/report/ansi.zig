@@ -43,17 +43,26 @@ pub const Rgb = struct {
 };
 
 pub const Palette = struct {
-    pub const obsidian = Rgb.hex(0x1E2430);
-    pub const slate = Rgb.hex(0x8B95A7);
-    pub const dim_rail = Rgb.hex(0x4B5568);
-    pub const ink = Rgb.hex(0xF3F5F9);
-    pub const emerald = Rgb.hex(0x34D399);
-    pub const cyan = Rgb.hex(0x38BDF8);
-    pub const amber = Rgb.hex(0xFBBF24);
-    pub const coral = Rgb.hex(0xF87171);
-    pub const violet = Rgb.hex(0xA78BFA);
+    // Surfaces & monochrome chrome
+    pub const midnight = Rgb.hex(0x0F172A);
+    pub const indigo_pill = Rgb.hex(0x1E1B4B);
+    pub const box_border = Rgb.hex(0x334155);
+    pub const dim_rail = Rgb.hex(0x475569);
+    pub const slate = Rgb.hex(0x64748B);
+    pub const silver = Rgb.hex(0x94A3B8);
+    pub const ice = Rgb.hex(0xCBD5E1);
+    pub const ink = Rgb.hex(0xEEF2FF);
+
+    // Cool obsidian semantic accents (zero orange / amber / yellow)
+    pub const glacier = Rgb.hex(0x2DD4BF);
+    pub const glacier_bright = Rgb.hex(0x5EEAD4);
+    pub const ice_cyan = Rgb.hex(0x7DD3FC);
+    pub const sky = Rgb.hex(0x38BDF8);
     pub const indigo = Rgb.hex(0x818CF8);
-    pub const teal = Rgb.hex(0x2DD4BF);
+    pub const periwinkle = Rgb.hex(0xA5B4FC);
+    pub const violet = Rgb.hex(0xA78BFA);
+    pub const pale_violet = Rgb.hex(0xC084FC);
+    pub const crimson = Rgb.hex(0xFB7185);
 };
 
 pub const Caps = struct {
@@ -76,37 +85,44 @@ pub const Caps = struct {
 
 pub fn severityColor(sev: model.Severity) Rgb {
     return switch (sev) {
-        .ok => Palette.emerald,
-        .hint => Palette.teal,
-        .info => Palette.cyan,
-        .warn => Palette.amber,
-        .err => Palette.coral,
+        .ok => Palette.glacier,
+        .hint => Palette.indigo,
+        .info => Palette.ice_cyan,
+        .warn => Palette.pale_violet,
+        .err => Palette.crimson,
+    };
+}
+
+pub fn severityBg(sev: model.Severity) Rgb {
+    return switch (sev) {
+        .hint => Palette.indigo_pill,
+        .ok, .info, .warn, .err => Palette.midnight,
     };
 }
 
 pub fn phaseColor(kind: model.PhaseKind) Rgb {
     return switch (kind) {
-        .lex => Palette.teal,
-        .parse => Palette.indigo,
-        .sema => Palette.cyan,
+        .lex => Palette.sky,
+        .parse => Palette.ice,
+        .sema => Palette.indigo,
         .lower => Palette.violet,
-        .opt => Palette.amber,
-        .codegen => Palette.emerald,
-        .jit => Palette.coral,
-        .link => Palette.indigo,
-        .exec => Palette.cyan,
-        .cache => Palette.emerald,
-        .io => Palette.teal,
+        .opt => Palette.glacier,
+        .codegen => Palette.silver,
+        .jit => Palette.indigo,
+        .link => Palette.ice,
+        .exec => Palette.sky,
+        .cache => Palette.glacier,
+        .io => Palette.silver,
         .other => Palette.slate,
     };
 }
 
 pub fn climbColor(status: model.ClimbStatus) Rgb {
     return switch (status) {
-        .pass => Palette.emerald,
-        .lex, .parse, .sema => Palette.amber,
-        .lower, .opt, .codegen => Palette.violet,
-        .exec, .timeout, .fail => Palette.coral,
+        .pass => Palette.glacier,
+        .lex, .parse, .sema => Palette.indigo,
+        .lower, .opt, .codegen => Palette.pale_violet,
+        .exec, .timeout, .fail => Palette.crimson,
         .skipped => Palette.slate,
     };
 }
@@ -189,8 +205,8 @@ pub const Pen = struct {
             .ansi256 => try self.bold(),
             .truecolor => {
                 try self.bold();
-                try self.fg(Palette.cyan);
-                try self.bg(Palette.obsidian);
+                try self.fg(Palette.ice_cyan);
+                try self.bg(Palette.midnight);
             },
         }
         try self.writer.writeAll(text);
@@ -213,7 +229,7 @@ pub const Pen = struct {
     pub fn badge(self: Pen, sev: model.Severity, text: []const u8) Error!void {
         try self.bold();
         try self.fg(severityColor(sev));
-        try self.bg(Palette.obsidian);
+        try self.bg(severityBg(sev));
         try self.writer.writeAll(text);
         try self.reset();
     }
@@ -233,7 +249,7 @@ pub const Pen = struct {
     pub fn rightAlignedTiming(self: Pen, left_width: usize, ms_text: []const u8) Error!void {
         const free = self.caps.width -| left_width;
         try self.padSpaces(@max(1, free -| utf8DisplayWidth(ms_text)));
-        try self.dim();
+        try self.fg(Palette.slate);
         try self.writer.writeAll(ms_text);
         try self.reset();
     }

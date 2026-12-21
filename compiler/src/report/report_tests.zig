@@ -312,7 +312,8 @@ test "standalone hint uses styled pills only on rich terminals" {
         const text = out.written();
         switch (fmt) {
             .tty => {
-                try has(text, "⚡ ");
+                try has(text, "◆ ");
+                try absent(text, "⚡");
                 try has(text, "\x1b[38;2;");
                 try absent(text, "`");
                 try absent(text, "'");
@@ -363,7 +364,9 @@ test "explain topics render cleanly across all five projections" {
             try r.render(rep, fmt, &out.writer);
             try t.expect(out.written().len > 0);
             if (fmt == .tty) {
-                try has(out.written(), "╭─ fix:");
+                try has(out.written(), "╭─");
+                try has(out.written(), "◆ fix:");
+                try absent(out.written(), "⚡");
                 try absent(out.written(), "`");
             } else if (fmt == .plain) {
                 try linesOnly(out.written());
@@ -371,4 +374,152 @@ test "explain topics render cleanly across all five projections" {
         }
     }
     try t.expectEqual(@as(?r.Report, null), r.explainReport("unknown-topic"));
+}
+
+fn isWarmOrangeOrYellow(red: u8, green: u8, blue: u8) bool {
+    return red >= 160 and @as(i16, red) - @as(i16, blue) > 40 and @as(i16, green) - @as(i16, blue) > 20;
+}
+
+fn expectNoWarmAnsiRgb(text: []const u8) !void {
+    var i: usize = 0;
+    while (std.mem.findPos(u8, text, i, "\x1b[")) |start| {
+        i = start + 2;
+        const end = std.mem.findScalarPos(u8, text, i, 'm') orelse break;
+        const seq = text[i..end];
+        i = end + 1;
+        if (!std.mem.startsWith(u8, seq, "38;2;") and !std.mem.startsWith(u8, seq, "48;2;")) continue;
+        var parts = std.mem.splitScalar(u8, seq[5..], ';');
+        const red = try std.fmt.parseInt(u8, parts.next() orelse return error.InvalidAnsiRgb, 10);
+        const green = try std.fmt.parseInt(u8, parts.next() orelse return error.InvalidAnsiRgb, 10);
+        const blue = try std.fmt.parseInt(u8, parts.next() orelse return error.InvalidAnsiRgb, 10);
+        if (isWarmOrangeOrYellow(red, green, blue)) {
+            std.debug.print("Warm ANSI RGB found: {d};{d};{d}\n", .{ red, green, blue });
+            return error.WarmColorDetected;
+        }
+    }
+}
+
+fn expectNoWarmHexColors(text: []const u8) !void {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, text, i, '#')) |pos| {
+        i = pos + 1;
+        if (pos + 7 > text.len) break;
+        const hex = text[pos + 1 .. pos + 7];
+        var is_hex = true;
+        for (hex) |c| {
+            if (!std.ascii.isHex(c)) {
+                is_hex = false;
+                break;
+            }
+        }
+        if (!is_hex) continue;
+        if (pos + 7 < text.len and std.ascii.isHex(text[pos + 7])) continue;
+        const val = try std.fmt.parseInt(u24, hex, 16);
+        const red: u8 = @truncate(val >> 16);
+        const green: u8 = @truncate(val >> 8);
+        const blue: u8 = @truncate(val);
+        if (isWarmOrangeOrYellow(red, green, blue)) {
+            std.debug.print("Warm HTML hex color found: #{s}\n", .{hex});
+            return error.WarmColorDetected;
+        }
+    }
+}
+
+test "cool obsidian skin emits zero orange/amber colors and zero lightning emoji in TTY and HTML" {
+    const all_phases = [_]r.PhaseBar{
+        .{ .name = "lex", .kind = .lex, .duration_ms = 5 },
+        .{ .name = "parse", .kind = .parse, .duration_ms = 5 },
+        .{ .name = "sema", .kind = .sema, .duration_ms = 5 },
+        .{ .name = "lower", .kind = .lower, .duration_ms = 5 },
+        .{ .name = "opt", .kind = .opt, .duration_ms = 5 },
+        .{ .name = "cg", .kind = .codegen, .duration_ms = 5 },
+        .{ .name = "jit", .kind = .jit, .duration_ms = 5 },
+        .{ .name = "link", .kind = .link, .duration_ms = 5 },
+        .{ .name = "exec", .kind = .exec, .duration_ms = 5 },
+        .{ .name = "cache", .kind = .cache, .duration_ms = 5 },
+        .{ .name = "io", .kind = .io, .duration_ms = 5 },
+        .{ .name = "other", .kind = .other, .duration_ms = 5 },
+    };
+    const all_climbs = [_]r.ClimbRow{
+        .{ .depth = 0, .name = "c-pass", .version = "1.0", .status = .pass, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-lex", .version = "1.0", .status = .lex, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-parse", .version = "1.0", .status = .parse, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-sema", .version = "1.0", .status = .sema, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-lower", .version = "1.0", .status = .lower, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-opt", .version = "1.0", .status = .opt, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-cg", .version = "1.0", .status = .codegen, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-exec", .version = "1.0", .status = .exec, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-fail", .version = "1.0", .status = .fail, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-time", .version = "1.0", .status = .timeout, .elapsed_ms = 1 },
+        .{ .depth = 1, .name = "c-skip", .version = "1.0", .status = .skipped, .elapsed_ms = 1 },
+    };
+    const all_diags = [_]r.Diagnostic{
+        .{ .severity = .ok, .title = "ok `a`" },
+        .{ .severity = .info, .title = "info `b`" },
+        .{ .severity = .hint, .title = "hint `c`" },
+        .{ .severity = .warn, .title = "warn `d`" },
+        .{ .severity = .err, .title = "err `e`", .risk_badge = "high", .risk_high = true },
+    };
+
+    var full = r.sampleRipgrepReport();
+    full.phases = &all_phases;
+    full.climb_rows = &all_climbs;
+    full.diagnostics = &all_diags;
+
+    const reports = [_]r.Report{
+        r.sampleRipgrepReport(),
+        full,
+        r.explainReport("all").?,
+        .{ .header = .{ .command = "check", .subject = "warn-case", .status = .warn, .summary = "Warning check" } },
+    };
+
+    const banned = [_][]const u8{
+        "⚡",
+        "251;191;36",
+        "245;158;11",
+        "234;88;12",
+        "#fbbf24",
+        "#f59e0b",
+        "#ea580c",
+        "--gold",
+    };
+
+    for (reports) |rep| {
+        var tty_out = Buffer.init(t.allocator);
+        defer tty_out.deinit();
+        try r.render(rep, .tty, &tty_out.writer);
+        const tty_text = tty_out.written();
+        for (banned) |needle| try absent(tty_text, needle);
+        try expectNoWarmAnsiRgb(tty_text);
+
+        var html_out = Buffer.init(t.allocator);
+        defer html_out.deinit();
+        try r.render(rep, .html, &html_out.writer);
+        const html_text = html_out.written();
+        for (banned) |needle| try absent(html_text, needle);
+        try expectNoWarmHexColors(html_text);
+    }
+
+    // Verify core Cool Obsidian palette tokens appear in sample renders.
+    var tty_sample = Buffer.init(t.allocator);
+    defer tty_sample.deinit();
+    try r.render(r.sampleRipgrepReport(), .tty, &tty_sample.writer);
+    try has(tty_sample.written(), "38;2;125;211;252"); // ice-cyan code pills
+    try has(tty_sample.written(), "48;2;15;23;42"); // deep midnight pill bg
+    try has(tty_sample.written(), "38;2;129;140;248"); // periwinkle-indigo hints / FixBox
+    try has(tty_sample.written(), "38;2;45;212;191"); // glacier-mint success
+    try has(tty_sample.written(), "38;2;192;132;252"); // pale-violet warnings
+    try has(tty_sample.written(), "38;2;251;113;133"); // rose-crimson errors
+    try has(tty_sample.written(), "38;2;51;65;85"); // subtle slate FixBox border
+    try has(tty_sample.written(), "◆ fix:");
+    try has(tty_sample.written(), "◆ hint");
+
+    var html_sample = Buffer.init(t.allocator);
+    defer html_sample.deinit();
+    try r.render(r.sampleRipgrepReport(), .html, &html_sample.writer);
+    try has(html_sample.written(), "#07090f");
+    try has(html_sample.written(), "#0d111a");
+    try has(html_sample.written(), "rgba(148,163,184,.14)");
+    try has(html_sample.written(), "◆ Fix · ");
+    try has(html_sample.written(), "◆ hint");
 }
