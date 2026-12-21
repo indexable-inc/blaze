@@ -2,13 +2,6 @@ name: release
 
 on:
   push:
-    branches: [main]
-    paths:
-      - 'crates/**'
-      - 'library/**'
-      - 'vendor/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
     tags: ["v[0-9]*"]
   workflow_dispatch:
     inputs:
@@ -38,7 +31,7 @@ env:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
     runs-on: ubuntu-26.04-arm

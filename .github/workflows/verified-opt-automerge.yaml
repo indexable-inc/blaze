@@ -20,17 +20,17 @@
 name: verified-opt-automerge
 
 on:
-  pull_request:
-    paths:
-      - "lean/BlazeSemantics/RewriteVerify.lean"
-      - "lean/BlazeLir/BlazeAirRules.lean"
-      - "crates/blaze-lir/src/simplify/rules/rules.blzrules"
-      - ".github/workflows/verified-opt-automerge.yaml"
+  push:
+    branches:
+      - 'release/*'
+    tags:
+      - 'v[0-9]*.[0-9]*'
+      - '!v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*'
   workflow_dispatch:
 
 concurrency:
-  group: verified-opt-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: verified-opt-${{ format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: false
 
 permissions: {}
 

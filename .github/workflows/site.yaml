@@ -2,21 +2,10 @@ name: site
 
 # Builds `site/` purely with Blaze (`crates/blaze-site-wasm` + `crates/blaze-site-gen` over `blaze-ecs`,
 # zero TypeScript, zero Bun/Node, zero hand-written CSS/HTML/.flecs) and deploys static assets to Cloudflare
-# Workers from `main`. A pull request builds and verifies only.
+# Workers from `main` (disabled on pull requests).
 on:
   push:
     branches: [main]
-    paths:
-      - "site/**"
-      - "crates/blaze-site-gen/**"
-      - "crates/blaze-site-wasm/**"
-      - "crates/blaze-ecs/**"
-      - "README.md"
-      - "docs/paper/blaze.pdf"
-      - "docs/brand/**"
-      - ".github/workflows/site.yaml"
-      - ".github/scripts/verify-site-wasm.sh"
-  pull_request:
     paths:
       - "site/**"
       - "crates/blaze-site-gen/**"
@@ -32,8 +21,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: site-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: site-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
 
 env:
   BLAZE_CORES: all

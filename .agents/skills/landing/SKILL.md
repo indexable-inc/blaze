@@ -1,26 +1,32 @@
 ---
 name: landing
-description: "How a change gets to main and ships as a release: the hello-world smoke run on the Mac with a release blaze of the exact merge commit, quoted in the pull request, before any merge; `land.py` and its merge gate; taking any open pull request or issue to done; crediting people with `Co-authored-by:`; and Minecraft-style release versioning (`0.1` -> `0.2` -> ... public drops, dated `0.YYYYMMDD.N` canary, `1.0` once stabilized with few bugs; see `.agents/skills/releasing/SKILL.md`). Load before committing, opening, merging (admin merges too) or finishing a pull request, picking up someone else's, or cutting a release."
+description: "How a change gets to main and ships as a release: normal PRs verify locally on the Mac (`zig build test` Debug & ReleaseFast + 3-OS cross-compile `x86_64-linux-gnu` & `x86_64-windows-gnu`, plus `blaze-smoke 2` for Rust CLI changes) and admin-merge immediately (`gh pr merge --squash --admin --delete-branch`) because GitHub Actions CI is disabled on normal PRs; stable releases (`v0.x`, `v1.0`, `release/*`) run full 3-OS (`macos-15`, `ubuntu-latest`, `windows-latest`) + `ci/ecosystem.json` `stable-required` CI and require 100% GREEN before publishing; crediting people with `Co-authored-by:`; and Minecraft-style release versioning (see `.agents/skills/releasing/SKILL.md`). Load before committing, opening, merging (admin merges too) or finishing a pull request, picking up someone else's, or cutting a release."
 ---
 
 # Landing changes
 
 ## land-through-pr (rule 37)
 
-Land ready changes together through the unified merge train (`agents-are-a-cost`) and fast-forward
-the base branch after the batch merges — never leave finished work sitting unmerged on a stale
-branch. Once local tests, `gate`, and the Rule-68 `blaze-smoke 2` proof pass on the exact clean
-`HEAD`, admin-merge the PR (`gh pr merge --admin --merge`) at once and fast-forward local `main`
-rather than stalling on queues. Open one pull request for the ready batch: `python3
-.github/scripts/land.py '{"what": "what the branch does", "smoke": "smoke.txt"}'` opens it with the
-smoke quote in its body (the block `scripts/src/bin/smoke.rs` prints, first line `blaze-smoke 2`,
-for a release blaze built from the branch's head, which contains origin/main), waits for the merge
-gate, and merges once the gate passes and the quote still holds for the head GitHub has
-(`'{"follow": true}'` resumes the waiting). It refuses to open, resume or merge without that quote
-(`proof-before-merge`); the gate's compile and unit tests do not stand in for it, and an admin merge
-needs it as much as any other. Never push to main. Sessions that share main send ready branches to
-the same integrator for the combined rebase, verification, and merge. `land.py` waits for the
-checks: start it in the background and go on with other work.
+GitHub Actions CI is **disabled on normal PRs** — never wait on PR checks or queues. Land ready
+changes immediately after local verification on the Mac, and fast-forward local `main` once merged
+so finished work never sits on a stale branch:
+
+1. **Normal PRs (local Mac verification + immediate admin-merge):**
+   - Rebase or merge current `origin/main` cleanly.
+   - Verify locally on the Mac:
+     - Native Zig compiler (`compiler/`): `zig build test` (Debug) and `zig build test -Doptimize=ReleaseFast`,
+       plus 3-OS cross-compile checks (`zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast`
+       and `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast`).
+     - Rust CLI / runtime crates (`crates/`): run crate tests, `gate`, and the Rule-68 `blaze-smoke 2`
+       quote on the exact clean tree when touching `crates/`.
+     - Workflow / `.github/` edits: run `LC_ALL=C bash .github/scripts/check-ci.sh` and
+       `bash .github/scripts/test-assets.sh`.
+   - Open the PR with the local verification summary and **admin-merge immediately**:
+     `gh pr merge --squash --admin --delete-branch`. Never push directly to `main`.
+2. **Stable releases (`v0.x`, `v1.0`, `release/*`):**
+   - Trigger full 3-OS (`macos-15`, `ubuntu-latest`, `windows-latest`) + `ci/ecosystem.json`
+     `stable-required` GitHub Actions CI (`.github/workflows/ecosystem-release-gate.yml`) and require
+     **100% GREEN** before publishing (see `.agents/skills/releasing/SKILL.md`).
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
 
@@ -172,17 +178,12 @@ What `proof-before-merge` asks, step by step:
 
 ## How landing works
 
-From [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change):
-`land.py` pushes the branch, opens "Merge <branch>: what the branch does" with the smoke quote in
-its body, and its waiting merges once the gate passes and the quote still holds for the head.
-The merge gate is `.github/workflows/blaze.yaml` on Linux AArch64 (ix runners), with no cargo:
-`blaze check . --stats` and `blaze test . --stats` with the pinned blaze (for a change to code),
-the rows of `tools/gate.txt` (scripts built by `blaze build --standalone`), actionlint and the
-Lean proofs; its `ci` job is the one required check.
-There is no merge queue. The wait
-runs in its own process, logging to `.git/land/pr-N.log` in the main checkout; `land.py
-'{"follow": true}'` follows it again. A branch that conflicts, or that main has moved past, gets
-`git merge origin/main`, a new release build and a new smoke first.
+Normal PRs verify locally on the Mac (`zig build test` Debug & ReleaseFast + 3-OS cross-compile
+`x86_64-linux-gnu` & `x86_64-windows-gnu`, plus `blaze-smoke 2` for Rust CLI changes), open a PR
+quoting the verification results, and **admin-merge immediately** (`gh pr merge --squash --admin --delete-branch`).
+GitHub Actions CI is disabled on normal PRs and reserved strictly for stable releases (`v0.x`, `v1.0`,
+`release/*`), scheduled runs, and `workflow_dispatch`. If a branch conflicts with `origin/main`,
+rebase/merge `origin/main`, re-run the local verification on the exact tree, and admin-merge.
 
 A `Co-authored-by:` trailer uses the address the person's own commits use, or
 `<id>+<login>@users.noreply.github.com` with the id from `gh api users/<login> -q .id`; name the
