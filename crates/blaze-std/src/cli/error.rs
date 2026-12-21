@@ -776,7 +776,7 @@ fn write_suggested_command<W: fmt::Write>(
 }
 
 // ---------------------------------------------------------------------------
-// TTY-aware error renderer (`design-ux` compliant)
+// TTY-aware error renderer
 // ---------------------------------------------------------------------------
 
 /// Format a [`CliError`] for `spec` and `args` into `out` with zero heap allocation.
@@ -983,7 +983,7 @@ impl fmt::Display for ShortSafe {
     }
 }
 
-/// Write a code token following `design-ux`: bold with zero literal backticks in colored mode,
+/// Write a code token: bold with zero literal backticks in colored mode,
 /// backtick-delimited in plain / no-color mode.
 fn write_code<W: fmt::Write>(
     out: &mut W,
@@ -1002,7 +1002,7 @@ fn write_code<W: fmt::Write>(
 }
 
 /// Write prose that may contain `` `code` `` spans: strips paired backticks and bolds code spans
-/// in colored mode (`design-ux` `Pen::inline_rich` rule); preserves backticks verbatim when
+/// in colored mode; preserves backticks verbatim when
 /// `!opts.color`.
 fn write_inline_rich<W: fmt::Write>(
     out: &mut W,
@@ -1153,7 +1153,7 @@ fn write_fix_box<W: fmt::Write>(
 
     // Content row: `  │  Did you mean   <cmd>  │`
     // On narrow terminals where the command overflows `inner`, leave the right border open so
-    // copy-pasting never splits a shell command (`design-ux` rule).
+    // copy-pasting never splits a shell command.
     write_spaces(out, INDENT)?;
     write!(out, "{}", palette.border.paint(g.v))?;
     out.write_str("  ")?;

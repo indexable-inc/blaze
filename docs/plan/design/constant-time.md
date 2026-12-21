@@ -83,7 +83,7 @@ ret
 
 ## 4. Verification and Planted-Bug Controls
 
-Per Blaze's testing discipline (`testing` skill, rule 23), verification includes both positive/negative cases and a planted-bug control:
+Per Blaze's testing discipline (`bstd` skill), verification includes both positive/negative cases and a planted-bug control:
 
 - **`crates/blaze-lir/src/const_time.rs` unit tests:**
   1. Branchless `Op::Select` + integer arithmetic/bitwise ops over secret inputs pass with 0 violations.

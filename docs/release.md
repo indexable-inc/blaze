@@ -17,7 +17,7 @@ dated `0.YYYYMMDD.N` tags (`promote_stable=false`) so engineering ships continuo
 burning public version numbers. `1.0` is cut once the core Rust drop-in contract is stabilized
 with few bugs on real macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates);
 after `1.0`, releases continue on `1.x` (or year-based drops) and `2.0` is reserved for a genuine
-full-stack paradigm shift. See `.agents/skills/releasing/SKILL.md`.
+full-stack paradigm shift. See [landing](../.agents/skills/landing/SKILL.md).
 
 ## Where the bytes are
 

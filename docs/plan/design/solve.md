@@ -225,7 +225,7 @@ overlap | disjoint | may_overlap`, `orphan @a => ok | not_local | uncovered(i)`.
 `rigid <..>` (an alias marked rigid), `?N`/`?iN`/`?fN`, `!N`, `{3}` and `_`.
 `src/testing/parse.rs` parses, `world.rs` lowers each case's items into one portable table and
 answers `Facts` (impl buckets per shape with their fingerprint columns), `tys.rs` is the arena,
-`run.rs` checks each goal from one starting state. Controls (testing skill, `blaze_sim::control`):
+`run.rs` checks each goal from one starting state. Controls (bstd skill, `blaze_sim::control`):
 a coinductive cycle taken as inductive must fail the cycle cases; a prefilter that drops a
 wildcard must fail the prefilter's property against the truth, at every alignment. Wake lists
 and rescan are tested equal on the staggered load (`testing/stagger.rs`), which

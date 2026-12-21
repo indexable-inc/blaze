@@ -1152,7 +1152,7 @@ impl core_fmt::Display for Stopped {
 
 impl core::error::Error for Stopped {}
 
-/// A safeguard a test turns off to prove its oracle sees the bug (skill `testing`, planted-bug
+/// A safeguard a test turns off to prove its oracle sees the bug (skill `bstd`, planted-bug
 /// controls). Always [`Plant::None`] outside this crate's tests: only their constructor
 /// (`Io::planted`) sets another.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

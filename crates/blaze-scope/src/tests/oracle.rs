@@ -520,7 +520,7 @@ struct Ref<'w> {
     /// The imports a stall resolved through a later segment's undecided lookup taken as absent
     /// (R5; KNOWN r5g).
     middle_stalled: BTreeSet<Bk>,
-    /// A rule broken on purpose, to show the comparison catches it (the testing skill's
+    /// A rule broken on purpose, to show the comparison catches it (the bstd skill's
     /// planted-bug control); `None` in every real run.
     bug: Option<Bug>,
 }

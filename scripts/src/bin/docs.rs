@@ -94,10 +94,8 @@ const TREE: [&str; 11] =
 const PLAN_ROOTS: [&str; 7] = ["crates", "scripts", "scripts-release", "tools", "pins", "library", "agents"];
 const PLAN_RATCHET: &str = "tools/ratchets/plan-frontmatter.txt";
 const SWITCHES_FILE: &str = "tools/switches.txt";
-/// Not checked for the docs they name: docs/ itself (its links are), the history, others' code,
-/// the harness's vendored crates (as vendor/) and the flecs skills, about other projects.
-const NOT_OURS: [&str; 6] =
-    ["docs/", "library/", "vendor/", "crates/harness/vendor/", ".agents/skills/flecs/", ".agents/skills/flecs-ui/"];
+/// Check docs/ links separately and skip upstream code, including the harness's vendored crates.
+const NOT_OURS: [&str; 4] = ["docs/", "library/", "vendor/", "crates/harness/vendor/"];
 const PLAN_RATCHET_HEAD: &str = "# Legacy `status: plan` docs that do not yet declare `phase: unstarted | partial | unwired`.
 # `blaze run -q -p scripts --bin docs -- check` refuses any new plan doc missing `phase:`, and
 # refuses any entry here that now declares `phase:`, is no longer a plan, or no longer exists.
