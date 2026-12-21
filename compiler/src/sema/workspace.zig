@@ -788,6 +788,8 @@ const CargoGraph = struct {
         m: manifest.Manifest,
         cfg: macro.CfgEnv = .{},
         locked: ?*const manifest.LockPackage = null,
+        // Vendored registry sources share path semantics, but not checksum cache eligibility.
+        published: bool = false,
         alias: []const u8 = "",
         edge_start: u32 = 0,
         enabled: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -1060,6 +1062,8 @@ const CargoGraph = struct {
     }
 
     fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency) !?[]const u8 {
+        // A published path refers to the author's checkout, never to our filesystem.
+        if (pkg.published) return null;
         var base = pkg.dir;
         var path = dep.path;
         if (dep.workspace) {
@@ -1225,6 +1229,7 @@ const CargoGraph = struct {
                         if (i == 0 and overrides.contains(sym)) continue;
                         const id = overrides.get(sym) orelse blk: {
                             var locked: ?*const manifest.LockPackage = null;
+                            var published = false;
                             const dir = try self.depDir(pkg, &dep) orelse registry: {
                                 const name = dep.package orelse dep.name;
                                 if (self.patches.get(name)) |path| {
@@ -1232,11 +1237,16 @@ const CargoGraph = struct {
                                     if (!std.mem.eql(u8, m.package.name, name)) return error.PatchPackageMismatch;
                                     break :registry try self.canonical(path);
                                 }
-                                if (self.lock == null) break :registry try self.vendorDir(dep, null) orelse continue;
+                                if (self.lock == null) {
+                                    published = true;
+                                    break :registry try self.vendorDir(dep, null) orelse continue;
+                                }
                                 const selected = try self.lockedDep(pkg, dep) orelse {
                                     if (is_dev) continue;
                                     return error.MissingLockedPackage;
                                 };
+                                if (selected.source) |source| published = std.mem.startsWith(u8, source, "registry+") or std.mem.startsWith(u8, source, "sparse+");
+                                if (pkg.published and dep.path != null and !published) return error.InvalidLockedPackage;
                                 if (try self.vendorDir(dep, selected)) |path| break :registry path;
                                 // Only registry sources may reuse packs keyed by a registry checksum.
                                 locked = selected;
@@ -1249,7 +1259,7 @@ const CargoGraph = struct {
                             if (!entry.found_existing) {
                                 const m = try self.read(dir) orelse return error.MissingDependencyManifest;
                                 entry.value_ptr.* = @intCast(self.packages.items.len);
-                                try self.packages.append(self.tmp, .{ .dir = dir, .m = m, .locked = locked, .alias = dep.name });
+                                try self.packages.append(self.tmp, .{ .dir = dir, .m = m, .locked = locked, .published = published, .alias = dep.name });
                             }
                             const child = &self.packages.items[entry.value_ptr.*];
                             const before = child.enabled.items.len;
