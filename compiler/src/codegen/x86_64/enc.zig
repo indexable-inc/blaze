@@ -43,7 +43,9 @@ fn shift(b: Buf, a: Allocator, ext: u8, dst: Reg, count: u8) !void {
 // mod=00 with base 5 would be RIP-relative. Force a zero disp8 there.
 fn mem(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, d: i32) !void {
     const mode: u8 = if (d == 0 and low(base) != 5) 0 else if (fits8(d)) 1 else 2;
+    if (width == 16) try b.append(a, 0x66);
     try rex(b, a, width == 64, num(r), 0, num(base), width == 8 and num(r) >= 4);
+    if (op == 0xb7) try b.append(a, 0x0f);
     try b.appendSlice(a, &.{ op, (mode << 6) | (low(r) << 3) | low(base) });
     if (low(base) == 4) try b.append(a, 0x24);
     if (mode == 1) try imm(b, a, @as(i8, @intCast(d)));
@@ -221,6 +223,12 @@ pub fn loadBase32(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
 }
 pub fn loadRsp32(b: Buf, a: Allocator, r: Reg, d: i32) !void {
     try mem(b, a, 32, 0x8b, r, .rsp, d);
+}
+pub fn loadBase16(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
+    try mem(b, a, 32, 0xb7, r, base, d);
+}
+pub fn storeBase16(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
+    try mem(b, a, 16, 0x89, r, base, d);
 }
 pub fn loadBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
     try mem(b, a, 8, 0x8a, r, base, d);

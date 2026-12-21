@@ -1,0 +1,173 @@
+//! Scalar SysV and Win64 argument assignment. GPR homes hold raw bits
+//! across instructions, including across calls that clobber XMM registers.
+const std = @import("std");
+const common = @import("../common.zig");
+const enc = @import("enc.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const Loc = common.Loc;
+const Slot = union(enum) { loc: Loc, xmm: u8 };
+const Cursor = struct {
+    regs: []const u5,
+    win: bool,
+    stack: u32,
+    gp: usize = 0,
+    fp: u8 = 0,
+
+    fn next(self: *Cursor, ty: ssa.IrType) Slot {
+        if (self.win) {
+            const index = self.gp;
+            self.gp += 1;
+            if (index < self.regs.len) {
+                if (ty.isFloat()) return .{ .xmm = @intCast(index) };
+                return .{ .loc = .{ .tag = .reg, .val = self.regs[index] } };
+            }
+        } else if (ty.isFloat()) {
+            if (self.fp < 8) {
+                defer self.fp += 1;
+                return .{ .xmm = self.fp };
+            }
+        } else if (self.gp < self.regs.len) {
+            defer self.gp += 1;
+            return .{ .loc = .{ .tag = .reg, .val = self.regs[self.gp] } };
+        }
+        defer self.stack += 8;
+        return .{ .loc = .{ .tag = .spill, .val = self.stack } };
+    }
+};
+
+const rax: Loc = .{ .tag = .reg, .val = 0 };
+
+pub fn fromXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
+    try c.b.append(c.a, 0x66);
+    if (ty == .f64) try c.b.append(c.a, 0x48);
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0x7e, 0xc0 | index << 3 });
+}
+
+pub fn toXmm(c: anytype, index: u8, ty: ssa.IrType) !void {
+    try c.b.append(c.a, 0x66);
+    if (ty == .f64) try c.b.append(c.a, 0x48);
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0x6e, 0xc0 | index << 3 });
+}
+
+pub fn parameters(c: anytype, regs: []const u5, shadow: u32) !void {
+    if (c.f.param_count > ssa.MAX_PARAMS) return error.TooManyCallArgs;
+    var slots: [ssa.MAX_PARAMS]Slot = undefined;
+    var cursor = Cursor{ .regs = regs, .win = shadow != 0, .stack = @as(u32, @intCast(c.frame)) + 16 + shadow };
+    for (c.f.param_types[0..c.f.param_count], 0..) |ty, i| {
+        if (ty.isVector() or (c.strict and (ty.isFloat() or ty == .u16))) return error.UnsupportedOp;
+        slots[i] = cursor.next(ty);
+    }
+    var params: std.ArrayListUnmanaged(common.Move) = .empty;
+    const ops = c.f.insts.items(.op);
+    const aux = c.f.insts.items(.aux);
+    var delayed = false;
+    for (ops, 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {
+        if (aux[i] >= c.f.param_count) return error.TooManyCallArgs;
+        switch (slots[aux[i]]) {
+            .loc => |src| try params.append(c.tmp, .{ .dst = c.loc[i], .src = src }),
+            .xmm => delayed = true,
+        }
+        const ty = c.f.param_types[aux[i]];
+        if (ty == .u16 or ty == .f32) delayed = true;
+    };
+    try c.parallel(params.items);
+    // Do not overwrite a source of the parallel moves above.
+    if (delayed) for (ops, 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {
+        const ty = c.f.param_types[aux[i]];
+        switch (slots[aux[i]]) {
+            .xmm => |index| try fromXmm(c, index, ty),
+            .loc => {
+                if (ty != .u16 and ty != .f32) continue;
+                try c.read(@intCast(i), .rax);
+                if (ty == .u16) try narrow(c) else try enc.movReg32(c.b, c.a, .rax, .rax);
+            },
+        }
+        try c.emitMove(c.loc[i], rax);
+    };
+}
+
+pub fn arguments(c: anytype, args: []const u32, regs: []const u5, shadow: u32, syscall: bool) !void {
+    if (syscall and args.len > regs.len) return error.TooManyCallArgs;
+    var cursor = Cursor{ .regs = regs, .win = !syscall and shadow != 0, .stack = shadow };
+    var moves: [6]common.Move = undefined;
+    var count: usize = 0;
+    for (args, 0..) |v, j| {
+        const ty = c.f.insts.items(.ty)[v];
+        if (syscall and ty.isFloat()) return error.UnsupportedOp;
+        switch (cursor.next(ty)) {
+            .loc => |dst| {
+                if (dst.tag == .spill) {
+                    try c.emitMove(dst, c.loc[v]);
+                } else {
+                    moves[count] = .{ .dst = if (syscall and j == 3) .{ .tag = .reg, .val = @backingInt(enc.Reg.r10) } else dst, .src = c.loc[v] };
+                    count += 1;
+                }
+            },
+            .xmm => |index| {
+                try c.read(v, .rax);
+                try toXmm(c, index, ty);
+            },
+        }
+    }
+    try c.parallel(moves[0..count]);
+}
+
+pub fn narrow(c: anytype) !void {
+    try c.b.appendSlice(c.a, "\x0f\xb7\xc0"); // movzx eax,ax
+}
+
+pub fn signed(c: anytype, x: ssa.Inst) !void {
+    if (c.f.insts.items(.ty)[x.lhs] != .u16) return;
+    switch (x.op) {
+        .asr => try c.b.appendSlice(c.a, "\x48\x0f\xbf\xc0"),
+        .sdiv, .cmp_lt, .cmp_le => try c.b.appendSlice(c.a, "\x48\x0f\xbf\xc0\x4d\x0f\xbf\xd2"),
+        else => {},
+    }
+}
+
+test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
+    const x86 = @import("../x86_64.zig");
+    const a = std.testing.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    const types = [_]ssa.IrType{ .ptr, .f32, .u16, .f32 };
+    var b = try ssa.SsaBuilder.init(a, "mixed", &types, .f32);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const ptr = try b.param(0);
+    const x = try b.param(1);
+    const word = try b.param(2);
+    const y = try b.param(3);
+    try b.store16(ptr, try b.binop(.asr, .u16, word, try b.constU64(17)), 2);
+    _ = try b.atomicRmwAdd(.u16, ptr, try b.load16(ptr, 2));
+    try b.ret(try b.fadd(x, y));
+    const id = try m.addFunction(a, try b.finish());
+
+    var caller = try ssa.SsaBuilder.init(a, "caller", &types, .f32);
+    defer caller.deinit();
+    caller.switchToBlock(try caller.createBlock());
+    try caller.sealBlock(0);
+    var args: [types.len]u32 = undefined;
+    for (&args, 0..) |*arg, i| arg.* = try caller.param(@intCast(i));
+    try caller.ret(try caller.call(id, .f32, &args));
+    const call_id = try m.addFunction(a, try caller.finish());
+
+    for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
+        var c = try x86.compileModule(a, &m, mode);
+        defer c.deinit(a);
+        const code = c.functionBytes(id);
+        for ([_][]const u8{
+            "\x48\x0f\xbf\xc0",
+            "\x48\xc1\xf8\x01",
+            "\x66\x41\x89\x42\x02",
+            "\x41\x0f\xb7\x42\x02",
+            "\x66\xf0\x41\x0f\xc1\x02",
+            "\xf3\x0f\x58\xc1",
+            "\x66\x0f\x6e\xc0",
+        }) |bytes| try std.testing.expect(std.mem.count(u8, code, bytes) > 0);
+        const second: u8 = if (mode == .native) 0xc8 else 0xd8;
+        try std.testing.expect(std.mem.count(u8, code, &.{ 0x66, 0x0f, 0x7e, second }) > 0);
+        try std.testing.expect(std.mem.count(u8, c.functionBytes(call_id), &.{ 0x66, 0x0f, 0x6e, second }) > 0);
+    }
+}

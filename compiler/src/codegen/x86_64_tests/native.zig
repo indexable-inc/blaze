@@ -23,9 +23,11 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.externAddr(sym);
     _ = try b.gep(ptr, d, 2);
     try b.store8(ptr, n, 0);
+    try b.store16(ptr, n, 2);
     try b.store32(ptr, n, 4);
     try b.store64(ptr, n, 8);
     _ = try b.load8(ptr, 0);
+    _ = try b.load16(ptr, 2);
     _ = try b.load32(ptr, 4);
     _ = try b.load64(ptr, 8);
     try b.sfiStore8(n, d);

@@ -130,7 +130,7 @@ pub fn verifyPacketWithVisitor(bytes: []const u8, expected_isa: u8, visitor: any
 /// Function.deinit owns the columns and side tables. The immutable name is
 /// borrowed from the module, just as in the original Function.
 pub fn cloneFunction(gpa: Allocator, src: *const ssa.Function) !ssa.Function {
-    var dst = ssa.Function{ .name = src.name, .param_types = src.param_types, .param_count = src.param_count, .ret_type = src.ret_type };
+    var dst = ssa.Function{ .name = src.name, .attrs = src.attrs, .param_types = src.param_types, .param_count = src.param_count, .ret_type = src.ret_type };
     errdefer dst.deinit(gpa);
     dst.insts = try src.insts.clone(gpa);
     inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
@@ -252,8 +252,8 @@ const Graph = struct {
                 };
                 try w.inst(op, dst, try g.use(x.lhs, i), try g.use(x.rhs, i), aux, 0);
             },
-            .load8, .load32, .load64, .sfi_load8, .sfi_load64 => try w.inst(10, dst, try g.use(x.lhs, i), 0, 0, if (x.op == .sfi_load8 or x.op == .sfi_load64) 0 else x.rhs),
-            .store8, .store32, .store64, .sfi_store8, .sfi_store64 => try w.inst(11, 0, try g.use(x.lhs, i), try g.use(x.rhs, i), 0, if (x.op == .sfi_store8 or x.op == .sfi_store64) 0 else x.aux),
+            .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64 => try w.inst(10, dst, try g.use(x.lhs, i), 0, 0, if (x.op == .sfi_load8 or x.op == .sfi_load64) 0 else x.rhs),
+            .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64 => try w.inst(11, 0, try g.use(x.lhs, i), try g.use(x.rhs, i), 0, if (x.op == .sfi_store8 or x.op == .sfi_store64) 0 else x.aux),
             .call => {
                 if (x.rhs > 2) return error.UnsupportedCallArity;
                 if (@as(u64, x.lhs) + x.rhs > g.f.call_args.items.len) return error.BadCall;

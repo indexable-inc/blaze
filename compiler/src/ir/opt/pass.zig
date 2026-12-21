@@ -68,9 +68,9 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     if (release) {
         for (ops) |op| {
             if (op == .stack_alloc) has_stack_alloc = true;
-            if (op == .store8 or op == .store32 or op == .store64) has_store = true;
+            if (op.isStore()) has_store = true;
             // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .load8 or op == .load32 or op == .load64) pure_count += 1;
+            if (op.isPureValue() or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
         }
         while (table_cap < pure_count * 2) table_cap *= 2;
     } else {
@@ -132,7 +132,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     if (release and has_store) _ = @import("dse.zig").run(func, forwarding_local);
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = forwarding_local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = canonical, .is_const = is_const, .const_val = const_val };
-    var narrow_masks: [2]ValueId = @splat(NONE);
+    var narrow_masks: [3]ValueId = @splat(NONE);
 
     const Scope = struct { last: u32, mark: usize };
     var scopes: std.ArrayListUnmanaged(Scope) = .empty;
@@ -166,7 +166,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 }
             }
             switch (op) {
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .jump, .ret => try stores.flush(),
+                .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .jump, .ret => try stores.flush(),
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => {
                     try stores.flush();
                     stores.clear();
@@ -306,8 +306,8 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         _ = try scalar.intern(i, key);
                     }
                 },
-                .load8, .load32, .load64, .store8, .store32, .store64 => {
-                    const is_store = op == .store8 or op == .store32 or op == .store64;
+                .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => {
+                    const is_store = op.isStore();
                     const offset = if (is_store) &auxs[i] else &rhss[i];
                     var ptr = canonical[lhss[i]];
                     var hops: usize = 0;
@@ -351,18 +351,13 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .param, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
             }
 
-            const width: u8 = switch (op) {
-                .load8, .store8 => 1,
-                .load32, .store32 => 4,
-                .load64, .store64 => 8,
-                else => 0,
-            };
+            const width = op.accessWidth();
             const ptr = lhss[i];
-            if (op == .store8 or op == .store32 or op == .store64) {
+            if (op.isStore()) {
                 try stores.store(i, width);
             } else if (width != 0 and ptr < orig_n and ops[ptr] == .stack_alloc and @as(u64, rhss[i]) + width <= lhss[ptr]) {
                 if (stores.get(ptr, rhss[i], width)) |v| {
-                    const mask: u64 = if (width == 1) 0xff else 0xffffffff;
+                    const mask: u64 = if (width == 1) 0xff else if (width == 2) 0xffff else 0xffffffff;
                     if (width == 8 or (is_const.get(v) and const_val[v] <= mask)) {
                         canonical[i] = v;
                         if (is_const.get(v)) {
@@ -374,7 +369,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         is_const.set(i);
                         func.insts.set(i, Inst.makeConst(ty, const_val[i]));
                     } else {
-                        const m = &narrow_masks[@intFromBool(width == 4)];
+                        const m = &narrow_masks[@ctz(width)];
                         if (m.* == NONE) {
                             if (hoisted_consts.items.len == max_hoisted) continue;
                             m.* = @intCast(orig_n + hoisted_consts.items.len);

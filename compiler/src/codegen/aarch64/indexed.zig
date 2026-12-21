@@ -23,13 +23,15 @@ pub fn indexed(
 
     // Large spill offsets use SCR2 as address scratch. Load the store
     // value last and reuse SCR0 for spilled load results after addressing.
-    const load = op == .load8 or op == .load32 or op == .load64;
+    const load = op == .load8 or op == .load16 or op == .load32 or op == .load64;
     const rt = if (load) emit.dstRegOr(locs[i], types.SCR0) else try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[rhs[i]], types.SCR2);
     try code.append(allocator, switch (op) {
         .load8 => enc.ldrbReg(rt, base, index),
+        .load16 => enc.ldrHRegShift(rt, base, index, shifted),
         .load32 => enc.ldrWRegShift(rt, base, index, shifted),
         .load64 => enc.ldrRegShift(rt, base, index, shifted),
         .store8 => enc.strbReg(rt, base, index),
+        .store16 => enc.strHRegShift(rt, base, index, shifted),
         .store32 => enc.strWRegShift(rt, base, index, shifted),
         .store64 => enc.strRegShift(rt, base, index, shifted),
         else => return error.UnsupportedOp,
