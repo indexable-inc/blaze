@@ -65,11 +65,11 @@ if [ "$install_pinned" = "true" ]; then
     fi
 
     if command -v timeout >/dev/null 2>&1; then
-      timeout -k 30 300 sh "$installer" --version "$version" --no-toolchain --no-completions --no-man --verbose
+      timeout -k 30 300 sh "$installer" --version "$version" --minimal
     elif command -v gtimeout >/dev/null 2>&1; then
-      gtimeout -k 30 300 sh "$installer" --version "$version" --no-toolchain --no-completions --no-man --verbose
+      gtimeout -k 30 300 sh "$installer" --version "$version" --minimal
     else
-      sh "$installer" --version "$version" --no-toolchain --no-completions --no-man --verbose
+      sh "$installer" --version "$version" --minimal
     fi
   fi
 

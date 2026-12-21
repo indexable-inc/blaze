@@ -46,6 +46,7 @@ const sum = tier0_aarch64.FunctionDesc{
 };
 
 test "Tier-0 AArch64: live MAP_JIT arithmetic, bitwise, shifts, comparisons, branches, loops" {
+    try @import("../../e2e_tests.zig").requireAppleSilicon();
     const Case = struct { tier0_aarch64.Op, i64, i64, i64, ?u1 };
     for ([_]Case{
         .{ .add, 19, 23, 42, null },
@@ -92,6 +93,7 @@ test "Tier-0 AArch64: live MAP_JIT arithmetic, bitwise, shifts, comparisons, bra
 }
 
 test "Tier-0 AArch64: live MAP_JIT recursion (fib) with local stack frame" {
+    try @import("../../e2e_tests.zig").requireAppleSilicon();
     var code = try Emitter.compileFunction(allocator, .{
         .param_count = 1,
         .local_count = 2,
@@ -121,8 +123,9 @@ test "Tier-0 AArch64: live MAP_JIT recursion (fib) with local stack frame" {
 }
 
 test "Tier-0 AArch64: live MAP_JIT > 2 MiB ADRP+ADD positive and negative offsets" {
+    try @import("../../e2e_tests.zig").requireAppleSilicon();
     const slab = try tier0_aarch64.mapJitSlab(3 * 1024 * 1024);
-    defer std.posix.munmap(slab);
+    defer @import("../../store/os_fast.zig").unmapPages(slab);
     inline for (.{
         .{ 0, 0x280128, 0xCAFE_BABE_1234_5678 },
         .{ 0x280000, 0x40, 0xDEAD_BEEF_0123_4567 },
@@ -151,7 +154,7 @@ test "Tier-0 AArch64: SfiAArch64_v1_Strict mode live exec + zero x18/x26..x30 ve
     defer words.deinit(allocator);
     try Emitter.compileFunctionInto(&words, allocator, sum, opts);
     try tier0_aarch64.verifySfiStrict(words.items, true);
-    try equal(55, try run(words.items, 10, 0, 0));
+    if (@import("../../codegen/executable_memory.zig").live) try equal(55, try run(words.items, 10, 0, 0));
     opts.strict_zero_lr_ret = true;
     try Emitter.compileFunctionInto(&words, allocator, sum, opts);
     try tier0_aarch64.verifySfiStrict(words.items, false);
@@ -203,6 +206,7 @@ test "Tier-0 AArch64: 100,000-instruction single-pass throughput benchmark" {
 }
 
 test "SlotTableJit: live MAP_JIT 1-slot hot-swap (8 -> 64 instructions, < 50 us, zero caller rewrite)" {
+    try @import("../../e2e_tests.zig").requireAppleSilicon();
     var jit = try slot_table.SlotTableJit.init(allocator, 64, 1024 * 1024);
     defer jit.deinit();
     var caller = try Emitter.compileFunction(allocator, .{
@@ -265,16 +269,41 @@ test "SlotTableJit: live MAP_JIT 1-slot hot-swap (8 -> 64 instructions, < 50 us,
 const verifyImage = @import("../../e2e_tests.zig").verifyImage;
 
 test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS clonefile dirty-page-only patch + codesign --verify --strict" {
-    var nonce: u64 = undefined;
-    io.random(std.mem.asBytes(&nonce));
-    var buffers: [3][96]u8 = undefined;
-    const prefix = "/tmp/blaze_delta_test_{x}_";
-    const base = try std.fmt.bufPrint(&buffers[0], prefix ++ "base", .{nonce});
-    const patched = try std.fmt.bufPrint(&buffers[1], prefix ++ "patched", .{nonce});
-    const grown = try std.fmt.bufPrint(&buffers[2], prefix ++ "grown", .{nonce});
-    defer std.Io.Dir.deleteFileAbsolute(io, base) catch {};
-    defer std.Io.Dir.deleteFileAbsolute(io, patched) catch {};
-    defer std.Io.Dir.deleteFileAbsolute(io, grown) catch {};
+    // The system signature check and ARM64 entry point require Apple silicon.
+    if (comptime builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    try exerciseDelta(true);
+}
+
+test "MachO Delta: encode, rehash and relocate ARM64 slots" {
+    try exerciseDelta(false);
+}
+
+fn checkPatch(path: []const u8, cache: *const macho_delta.CodeDirCache, offset: u32, words: []const u32) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const code = std.mem.sliceAsBytes(words);
+    const actual = try allocator.alloc(u8, code.len);
+    defer allocator.free(actual);
+    try equal(code.len, try file.readPositionalAll(io, actual, offset));
+    try std.testing.expectEqualSlices(u8, code, actual);
+    const hashes = std.mem.sliceAsBytes(cache.page_hashes);
+    const table = try allocator.alloc(u8, hashes.len);
+    defer allocator.free(table);
+    try equal(hashes.len, try file.readPositionalAll(io, table, cache.hash_table_file_off));
+    try std.testing.expectEqualSlices(u8, hashes, table);
+}
+
+fn exerciseDelta(comptime execute: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const base = try std.fs.path.join(allocator, &.{ root, "base" });
+    defer allocator.free(base);
+    const patched = try std.fs.path.join(allocator, &.{ root, "patched" });
+    defer allocator.free(patched);
+    const grown = try std.fs.path.join(allocator, &.{ root, "grown" });
+    defer allocator.free(grown);
 
     var entry = [_]u32{ enc.stpPre(29, 30, 31, -2), enc.NOP, enc.ldpPost(29, 30, 31, 2), enc.RET };
     const spec = macho_delta.EmitSpec{
@@ -291,7 +320,7 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
     entry[1] = macho_delta.blBetween(macho_delta.fnFileOffset(&layout, 0) + 4, macho_delta.fnFileOffset(&layout, 1));
 
     const cold_start = Clock.now(io);
-    var emitted = try macho_delta.emitSignedMachOFile(allocator, base, spec);
+    var emitted = try macho_delta.emitSignedMachOFile(allocator, io, base, spec);
     const cold_us = @as(f64, @floatFromInt(cold_start.durationTo(Clock.now(io)).nanoseconds)) / 1000.0;
     defer emitted.cache.deinit(allocator);
     try expect(emitted.cache.n_code_slots >= 32);
@@ -304,14 +333,16 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
     const round_trip = try cache.serializeSidecar(allocator);
     defer allocator.free(round_trip);
     try std.testing.expectEqualSlices(u8, sidecar, round_trip);
-    try verifyImage(base, 10);
+    if (execute) try verifyImage(base, 10);
 
     const delta_start = Clock.now(io);
-    const stats = try macho_delta.patchFunctionDelta(allocator, base, patched, &cache, 1, &.{ enc.movz(0, 42, 0), enc.RET });
+    const stats = try macho_delta.patchFunctionDelta(allocator, io, base, patched, &cache, 1, &.{ enc.movz(0, 42, 0), enc.RET });
     const delta_us = @as(f64, @floatFromInt(delta_start.durationTo(Clock.now(io)).nanoseconds)) / 1000.0;
     try expect(stats.dirty_pages_rehashed >= 1 and stats.dirty_pages_rehashed <= 2);
-    try expect(stats.used_clonefile and !stats.used_growth_page);
-    try verifyImage(patched, 42);
+    try expect(!stats.used_growth_page);
+    if (execute) try expect(stats.used_clonefile);
+    try checkPatch(patched, &cache, stats.new_file_off, &.{ enc.movz(0, 42, 0), enc.RET });
+    if (execute) try verifyImage(patched, 42);
 
     var replacement: [24]u32 = undefined;
     replacement[0] = enc.movz(0, 55, 0);
@@ -319,11 +350,13 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
     replacement[23] = enc.RET;
     try expect(@sizeOf(@TypeOf(replacement)) > cache.fn_slots[1].capacity);
     const growth_start = Clock.now(io);
-    const growth = try macho_delta.patchFunctionDelta(allocator, patched, grown, &cache, 1, &replacement);
+    const growth = try macho_delta.patchFunctionDelta(allocator, io, patched, grown, &cache, 1, &replacement);
     const growth_us = @as(f64, @floatFromInt(growth_start.durationTo(Clock.now(io)).nanoseconds)) / 1000.0;
-    try expect(growth.used_clonefile and growth.used_growth_page);
+    try expect(growth.used_growth_page);
+    if (execute) try expect(growth.used_clonefile);
+    try checkPatch(grown, &cache, growth.new_file_off, &replacement);
     try expect(growth.dirty_pages_rehashed >= 1 and growth.dirty_pages_rehashed <= 2);
-    try verifyImage(grown, 77);
+    if (execute) try verifyImage(grown, 77);
     std.debug.print("\n[MACHO_DELTA] mode={s} total_bytes={d} total_pages={d} cold_us={d:.1} delta_us={d:.1} dirty_pages={d} growth_us={d:.1} growth_dirty_pages={d} clonefile={}\n", .{
         @tagName(builtin.mode),     emitted.total_bytes, cache.n_code_slots,          cold_us,              delta_us,
         stats.dirty_pages_rehashed, growth_us,           growth.dirty_pages_rehashed, stats.used_clonefile,
@@ -331,6 +364,7 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
 }
 
 test "LayoutDict: O(1) polymorphic MAP_JIT generic_swap, generic_slice_copy, generic_find_eq across u8, u32, u64, 16B, 24B, 13B" {
+    try @import("../../e2e_tests.zig").requireAppleSilicon();
     try equal(16, @sizeOf(layout_dict.LayoutDict));
     var rt = try layout_dict.GenericRuntime.init(allocator);
     defer rt.deinit();

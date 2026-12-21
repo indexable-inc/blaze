@@ -119,7 +119,7 @@ const JitPage = struct {
     }
     fn deinit(self: JitPage) void {
         if (!supported) return;
-        std.posix.munmap(self.bytes);
+        @import("../store/os_fast.zig").munmap(self.bytes);
     }
 };
 

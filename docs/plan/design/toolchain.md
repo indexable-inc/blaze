@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`, cut by scripts-release/src/bin/toolchain_cut.rs. blaze reads them from a per-user read-only shelf, `<home>/.blaze/toolchain/`, verified when opened (crates/blaze-cli/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix."
+summary: "How blaze gives every crate its standard libraries with nothing in the manifest. The toolchain is records (crates/blaze-toolchain): one source pack per crate (core, alloc, std and what they are built from, bstd and the crates beneath it) in blaze-fetch's pack form, listed by one manifest record whose id is `crates/blaze-toolchain/PINNED`, cut by scripts-release/src/bin/toolchain_cut.rs. blaze reads them from a per-user read-only shelf, `<home>/.blaze/toolchain/`, verified when opened (crates/blaze-cli-source/src/toolchain.rs); the implicit dependencies are one rule, blaze-unit-graph `implicit`; a blaze-edition manifest that still names bstd gets Cli rule 9 with its fix."
 ---
 # The toolchain as records
 
@@ -56,7 +56,7 @@ digest: the manifest and every pack. Read-only to a build. Decided against the o
 
 The home is a driver fact: `main` reads `HOME` at the edge, beside `PWD`, and the shelf is
 reached through bstd's home capability, `Fs::home`, as a read-only folder handle on the shelf
-(`crates/blaze-cli/src/toolchain.rs`, `HomeShelf`); every name read is 64 hex digits. Neither the
+(`crates/blaze-cli-source/src/toolchain.rs`, `HomeShelf`); every name read is 64 hex digits. Neither the
 path nor the home enters a key or a record. Two blaze versions coexist: two ids, two manifests, shared packs. `~/.blaze`'s
 other folders and `~/.cache/blaze` are the old blaze's and are never read.
 

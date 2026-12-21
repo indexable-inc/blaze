@@ -42,8 +42,9 @@ fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, comptime consu
 
     _ = try opt.optimizeModule(gpa, &lowered.module);
     try opt.validateModule(gpa, &lowered.module);
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = try aarch64.compileForTest(gpa, &lowered.module);
     defer compiled.deinit(gpa);
+    try @import("../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
     try t.expectEqual(@as(u64, 42), try arena.call0(main));

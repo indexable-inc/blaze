@@ -151,8 +151,8 @@ pub fn emitMmapMachO(out_path: []const u8, payload: []const u8, opts: EmitOption
         errdefer _ = std.c.close(fd);
         if (std.c.ftruncate(fd, @intCast(total_file_size)) != 0) return error.TruncateFailed;
         {
-            const mapped = try std.posix.mmap(null, total_file_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-            defer std.posix.munmap(mapped);
+            const mapped = try @import("../store/os_fast.zig").mmap(null, total_file_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+            defer @import("../store/os_fast.zig").munmap(mapped);
             const hash_start = sig_off + CS_SUPERBLOB_HDR + hash_offset_in_cd;
             const hashes = mapped[hash_start..][0 .. n_code_slots * CS_HASH_SIZE];
             var ctx: Pages = .{

@@ -445,9 +445,9 @@ pub const MappedAstSlab = struct {
             defer _ = std.c.close(fd);
             const len = try @import("platform.zig").mappingSize(fd);
             if (len < 64) return error.IntegrityMismatch;
-            break :blk std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch return error.MapFailed;
+            break :blk @import("../store/os_fast.zig").mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch return error.MapFailed;
         };
-        errdefer std.posix.munmap(mapping);
+        errdefer @import("../store/os_fast.zig").munmap(mapping);
         return .{ .mapping = mapping, .view = try verify(mapping, pool) };
     }
     pub fn fromSliceVerified(bytes: []const u8) LoadError!AstView {
@@ -471,7 +471,7 @@ pub const MappedAstSlab = struct {
     }
     pub fn deinit(self: *MappedAstSlab) void {
         if (builtin.os.tag == .windows) unreachable; // No POSIX mapping can be opened here.
-        std.posix.munmap(self.mapping);
+        @import("../store/os_fast.zig").munmap(self.mapping);
         self.* = undefined;
     }
     pub fn walkRootItems(self: *const MappedAstSlab) WalkStats {

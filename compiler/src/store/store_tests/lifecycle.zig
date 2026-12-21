@@ -184,7 +184,7 @@ test "store gc: slices revalidate a late lease, replacement and manifest" {
     try t.expect(try collector.step(null));
     try t.expectEqual(0, collector.report.reclaimed_entries);
     collector = try gc.Sweep.prepare(arena.allocator(), io, root, cfg, .live);
-    try root.writeFile(io, .{ .sub_path = "cache/manifest.head", .data = "protected" });
+    try root.writeFile(io, .{ .sub_path = "cache/manifest.log", .data = "protected" });
     try t.expect(try collector.step(null));
     try t.expectEqual(0, collector.report.reclaimed_entries);
     const status = try gc.Sweep.prepare(arena.allocator(), io, root, cfg, .status);

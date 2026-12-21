@@ -1,8 +1,7 @@
 # Tiered High-Scrutiny Code Ownership for Blaze
 #
 # Paths are grouped into three security scrutiny tiers; any PR touching these
-# paths automatically requests review from `@andrewgazelka` and is classified
-# by `.github/workflows/security-gate.yaml`.
+# paths automatically requests review from `@andrewgazelka`.
 
 # -----------------------------------------------------------------------------
 # Tier 0: Trust Root (maximum scrutiny — bootstrap, formal proofs, CI/CD)
@@ -23,8 +22,6 @@
 /crates/blaze-pqc/ @andrewgazelka
 /crates/blaze-ed25519/ @andrewgazelka
 /crates/blaze-sha256/ @andrewgazelka
-/crates/blaze-security/ @andrewgazelka
-/crates/blaze-ifc/ @andrewgazelka
 /crates/blaze-sfi-verify/ @andrewgazelka
 /crates/blaze-spawn/ @andrewgazelka
 /crates/blaze-sys/ @andrewgazelka

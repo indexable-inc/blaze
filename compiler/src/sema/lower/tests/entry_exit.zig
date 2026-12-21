@@ -180,11 +180,8 @@ test "filtered tests run through the panic boundary and preserve pair values" {
 test "ripgrep searcher lines with upstream Match" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const root_node = "/Volumes/Projects/tmp/big-repos/ripgrep/crates/";
-    var dir = std.Io.Dir.openDirAbsolute(io, root_node, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const root_node = @import("fixtures").ripgrep_root ++ "/crates/";
+    var dir = try std.Io.Dir.cwd().openDir(io, root_node, .{});
     defer dir.close(io);
     const lines = try dir.readFileAlloc(io, "searcher/src/lines.rs", gpa, .limited(1024 * 1024));
     defer gpa.free(lines);
@@ -308,8 +305,9 @@ test "JIT per-test watchdog kills infinite loop test and continues to next test"
     });
     defer out.deinit(gpa);
     try std.testing.expectEqual(2, out.test_fns.items.len);
-    var compiled = try arm.compileModule(gpa, &out.module, .native);
+    var compiled = try arm.compileForTest(gpa, &out.module);
     defer compiled.deinit(gpa);
+    try @import("../../../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
     const tests = out.test_fns.items;

@@ -135,10 +135,12 @@ fn binary() !S {
         };
         return path;
     }
-    return error.SkipZigTest;
+    return error.MissingInstalledCompiler;
 }
 
 pub fn live(src: S, expected: lang.Error!u64) !void {
+    // Only successful cases invoke the CLI's AArch64 JIT. Negative cases run check.
+    if (expected) |_| try @import("../e2e_tests.zig").requireArmJit() else |_| {}
     const exe = try binary();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

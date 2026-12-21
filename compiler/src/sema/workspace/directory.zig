@@ -13,7 +13,6 @@ const lexMode = @import("mod.zig").lexMode;
 const Workspace = @import("mod.zig").Workspace;
 const detectSysrootTier = @import("mod.zig").detectSysrootTier;
 const normalizeCrateName = @import("mod.zig").normalizeCrateName;
-const lookupEnv = @import("mod.zig").lookupEnv;
 const MemberMeta = @import("discovery.zig").MemberMeta;
 const linkBatchChildren = @import("discovery.zig").linkBatchChildren;
 const source_extensions = @import("discovery.zig").source_extensions;
@@ -44,7 +43,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
     const mode = lexMode(opts);
     var scope: ?registry.Registry = null;
     if (opts.heap_policy == .all and opts.heapsEnabled() and mode == .auto and !opts.auto_lex_telemetry) {
-        if (lookupEnv(opts.environ, "HOME")) |home_path| {
+        if (opts.registryHome()) |home_path| {
             const home = try std.Io.Dir.openDirAbsolute(io, home_path, .{});
             defer home.close(io);
             scope = try registry.Registry.open(tmp, io, home);
@@ -75,7 +74,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
             const prefix = if (pkg.dir.len > base.len) pkg.dir[base.len + 1 ..] else "";
             try ws.crates.append(gpa, .{ .name = try ws.interner.intern(gpa, try normalizeCrateName(tmp, name)), .edition = try ws.interner.intern(gpa, edition), .sysroot_tier = .std, .root_file = NONE, .file_start = 0, .file_len = 0, .dep_start = 0, .dep_len = 0 });
             const cfg = pkg.cfg;
-            try members.append(tmp, .{ .cfg = cfg, .edition = edition, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.resolveAlloc(tmp, &.{ prefix, p }) else null });
+            try members.append(tmp, .{ .cfg = cfg, .edition = edition, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try @import("discovery.zig").resolvePath(tmp, &.{ prefix, p }) else null });
         }
         batch.members = members.items;
         if (mode != .auto or opts.auto_lex_telemetry) {
@@ -117,7 +116,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
             if (root.* == NONE and member.lib_path == null) {
                 for (graph.packages.items[member.crate_id].m.bins.items) |target| {
                     const path = target.path orelse continue;
-                    const resolved = try std.fs.path.resolveAlloc(tmp, &.{ member.prefix, path });
+                    const resolved = try @import("discovery.zig").resolvePath(tmp, &.{ member.prefix, path });
                     const sym = ws.interner.lookup(resolved) orelse continue;
                     const id = by_sym[sym.index()];
                     if (id == NONE or batch.files[id].owner.? != member.crate_id) continue;
@@ -295,17 +294,13 @@ test "manifest library root controls reachability of nested test modules" {
 }
 
 test "BZDH workspace and module snapshots invalidate on a same-size syntax edit" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const a = t.allocator;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     defer a.free(root);
-    const home = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{root}, 0);
-    defer a.free(home);
-    const vars = [_:null]?[*:0]const u8{ home.ptr, "BLAZE_NO_DEP_HEAP=0" };
-    const opts = LoadOptions{ .heap_policy = .all, .jobs = 3, .environ = .{ .block = .{ .slice = &vars } } };
+    const opts = LoadOptions{ .heap_policy = .all, .jobs = 3, .registry_home = root };
     try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "mod child;" });
     const path = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", a);
     defer a.free(path);

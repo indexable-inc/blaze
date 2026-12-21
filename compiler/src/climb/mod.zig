@@ -142,7 +142,7 @@ pub fn buildUnifiedReport(a: Allocator, subject: []const u8, dag: *const CrateDa
 
 pub fn runCli(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
     var buf: [4096]u8 = undefined;
-    var stderr: Io.File.Writer = .init(.stderr(), io, &buf);
+    var stderr: Io.File.Writer = .initStreaming(.stderr(), io, &buf);
     const status = try runCliWithOutput(gpa, io, args, stdout, &stderr.interface, null, null);
     try stderr.interface.flush();
     return status;

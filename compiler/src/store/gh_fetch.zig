@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const cwd = Io.Dir.cwd;
@@ -45,7 +46,7 @@ pub fn parseRemoteSpec(raw: S) error{InvalidRemoteSpec}!?RemoteSpec {
 
 fn env(e: std.process.Environ, comptime name: [:0]const u8) ?S {
     if (builtin.os.tag != .windows) if (e.getPosix(name)) |v| return v;
-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+    return if (os_fast.getenv(name)) |v| std.mem.span(v) else null;
 }
 
 fn home(a: A, e: std.process.Environ, comptime key: [:0]const u8, comptime suffix: S) !S {
@@ -69,10 +70,10 @@ fn run(a: A, io: Io, argv: []const S) !void {
     if (res.term != .exited or res.term.exited != 0) return error.FetchCommandFailed;
 }
 
-fn extract(a: A, io: Io, tmp: S, url: S, checksum: ?S) !void {
+pub fn extract(a: A, io: Io, tmp: S, url: S, checksum: ?S) !void {
     const tar = try fmt(a, "{s}.tar.gz", .{tmp});
     defer cwd().deleteFile(io, tar) catch {};
-    try run(a, io, &.{ "curl", "-fsSL", "-o", tar, url });
+    try run(a, io, &.{ "curl", "-fsSL", "--retry", "3", "-o", tar, url });
     if (checksum) |expected| {
         const bytes = try cwd().readFileAlloc(io, tar, a, .limited(512 * 1024 * 1024));
         defer a.free(bytes);
@@ -80,7 +81,18 @@ fn extract(a: A, io: Io, tmp: S, url: S, checksum: ?S) !void {
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         if (!eq(expected, &std.fmt.bytesToHex(digest, .lower))) return error.CrateChecksumMismatch;
     }
-    try run(a, io, &.{ "tar", "-xzf", tar, "-C", tmp, "--strip-components=1" });
+    // Extract through the directory handle. Host tar tools disagree about
+    // drive letters, backslashes and long paths on Windows.
+    const dir = try cwd().openDir(io, tmp, .{});
+    defer dir.close(io);
+    const file = try cwd().openFile(io, tar, .{});
+    defer file.close(io);
+    var input_buffer: [16384]u8 = undefined;
+    var input = file.reader(io, &input_buffer);
+    const window = try a.alloc(u8, std.compress.flate.max_window_len);
+    defer a.free(window);
+    var gzip: std.compress.flate.Decompress = .init(&input.interface, .gzip, window);
+    try std.tar.extract(io, dir, &gzip.reader, .{ .strip_components = 1 });
 }
 
 fn clone(a: A, io: Io, tmp: S, s: RemoteSpec) !void {
@@ -141,7 +153,7 @@ pub fn resolve(gpa: A, io: Io, e: std.process.Environ, s: RemoteSpec, opts: Fetc
         if (try exists(io, lock)) {
             const bytes = try cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024));
             const cargo = opts.cargo_home_override orelse try home(a, e, "CARGO_HOME", ".cargo");
-            count = try prefetch(a, io, cargo, try parseLock(a, bytes));
+            count = try fetchLocked(a, io, cargo, bytes);
             break;
         }
         if (dir.len <= root.len) break;
@@ -150,6 +162,11 @@ pub fn resolve(gpa: A, io: Io, e: std.process.Environ, s: RemoteSpec, opts: Fetc
     const owned = try gpa.dupe(u8, path);
     errdefer gpa.free(owned);
     return .{ .path = owned, .repo_root = try gpa.dupe(u8, root), .cache_hit = hit, .has_cargo_lock = count != null, .prefetched_crates = count orelse 0 };
+}
+
+/// Caller owns the scratch arena. A cold cache may need several downloads.
+pub fn fetchLocked(a: A, io: Io, cargo: S, bytes: S) !usize {
+    return prefetch(a, io, cargo, try parseLock(a, bytes));
 }
 
 const Crate = struct { name: S = "", version: S = "", source: S = "", checksum: ?S = null, id: S = "" };
@@ -175,7 +192,7 @@ fn parseLock(a: A, bytes: S) ![]Crate {
                 if (eq(key, field)) @field(c, field) = val[1 .. val.len - 1];
             }
         }
-        if (!std.mem.startsWith(u8, c.source, "registry+")) continue;
+        if (!std.mem.startsWith(u8, c.source, "registry+") and !std.mem.startsWith(u8, c.source, "sparse+")) continue;
         if (!valid(c.name, "_-") or !valid(c.version, ".+-_")) return error.InvalidCrate;
         c.id = try fmt(a, "{s}-{s}", .{ c.name, c.version });
         errdefer a.free(c.id);
@@ -188,11 +205,16 @@ fn fetchCrate(io: Io, base: S, c: Crate) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const checksum = c.checksum orelse return error.MissingRegistryChecksum;
+    if (checksum.len != 64) return error.InvalidRegistryChecksum;
+    for (checksum) |ch| if (!std.ascii.isHex(ch)) return error.InvalidRegistryChecksum;
+    if (!eq(c.source, "registry+https://github.com/rust-lang/crates.io-index") and
+        !eq(c.source, "sparse+https://index.crates.io/")) return error.UnsupportedRegistry;
     const dest = try fmt(a, "{s}/blaze-crates-io/{s}", .{ base, c.id });
     const tmp = try stage(a, io, dest);
     errdefer cwd().deleteTree(io, tmp) catch {};
     const url = try fmt(a, "https://static.crates.io/crates/{s}/{s}.crate", .{ c.name, c.id });
-    try extract(a, io, tmp, url, c.checksum);
+    try extract(a, io, tmp, url, checksum);
     if (!try exists(io, try fmt(a, "{s}/Cargo.toml", .{tmp}))) return error.MissingManifest;
     try publish(io, tmp, dest, try fmt(a, "{s}/Cargo.toml", .{dest}));
 }
@@ -307,4 +329,13 @@ test "registry entries only" {
     try t.expectEqual(@as(usize, 1), crates.len);
     try t.expectEqualStrings("foo-bar-1.0.0+meta", crates[0].id);
     try t.expectError(error.InvalidCrate, parseLock(t.allocator, packages ++ "name = \"../bad\""));
+}
+
+test "cold fetch rejects unverified or foreign crates before downloading" {
+    const pkg: Crate = .{ .name = "demo", .version = "1", .id = "demo-1", .source = "registry+test" };
+    try t.expectError(error.MissingRegistryChecksum, fetchCrate(t.io, ".", pkg));
+    var foreign = pkg;
+    const digest: [64]u8 = @splat(48);
+    foreign.checksum = &digest;
+    try t.expectError(error.UnsupportedRegistry, fetchCrate(t.io, ".", foreign));
 }

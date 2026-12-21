@@ -70,6 +70,7 @@ test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
     try opt.validateModule(a, &mod);
     var compiled = try aarch64.compileModule(a, &mod, .native);
     defer compiled.deinit(a);
+    try @import("../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     const edges = [_]u8{ 0, 1, 0x7f, 0x80, 0xfe, 0xff };
@@ -123,6 +124,7 @@ test "MAP_JIT native signed and unsigned compare branches and CBZ fall through o
             branches += 1;
         }
         try testing.expectEqual(@as(usize, 1), branches);
+        try @import("../e2e_tests.zig").requireArmJit();
         var arena = try jit.JitArena.load(a, &compiled);
         defer arena.deinit();
         for (fusionEdges) |l| {
@@ -161,6 +163,7 @@ test "MAP_JIT native CMP feeds CSEL and CSETM directly and STR uses XZR" {
         if (w & 0xffff_ffe0 == enc.csetm(0, .cc)) seen |= 4;
     }
     try testing.expectEqual(@as(u3, 7), seen);
+    try @import("../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     for (fusionEdges) |l| {
@@ -199,6 +202,7 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
         if (w & 0xffff_fc00 == enc.stur(0, 0, 3)) seen |= 8;
     }
     try testing.expectEqual(@as(u4, 15), seen);
+    try @import("../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     for (2..6) |i| {

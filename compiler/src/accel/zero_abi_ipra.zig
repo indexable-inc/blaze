@@ -101,7 +101,7 @@ pub const Jit = struct {
     pub fn init() !Jit {
         if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.UnsupportedTarget;
         const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(std.heap.pageSize());
-        errdefer std.posix.munmap(mem);
+        errdefer @import("../store/os_fast.zig").munmap(mem);
         var jit: Jit = .{ .mem = mem, .blocks = @ptrCast(mem.ptr), .counts = undefined };
         for (jit.blocks, &jit.counts, 0..) |*block, *count, i| {
             var code = Code{};
@@ -111,7 +111,7 @@ pub const Jit = struct {
         return jit;
     }
     pub fn deinit(j: *Jit) void {
-        std.posix.munmap(j.mem);
+        @import("../store/os_fast.zig").munmap(j.mem);
     }
     pub fn stats(j: *const Jit, abi: Abi) CodeStats {
         return j.counts[@backingInt(abi)];

@@ -187,9 +187,9 @@ test "budget exhaustion and four-input variable shifts" {
 }
 fn flip(fd: c_int, offset: usize) !void {
     var b: [1]u8 = undefined;
-    try eq(1, std.c.pread(fd, &b, 1, @intCast(offset)));
+    try eq(1, @import("../store/os_fast.zig").pread(fd, &b, 1, @intCast(offset)));
     b[0] ^= 1;
-    try eq(1, std.c.pwrite(fd, &b, 1, @intCast(offset)));
+    try eq(1, @import("../store/os_fast.zig").pwrite(fd, &b, 1, @intCast(offset)));
 }
 test "ValId warm lookup, persistence and one-bit corruption" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;

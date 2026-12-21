@@ -204,6 +204,7 @@ const MatcherFixture = struct {
 };
 
 test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> MAP_JIT + signed Mach-O exits 0" {
+    try @import("../e2e_tests.zig").requireAppleSilicon();
     const gpa = testing.allocator;
     const io = testing.io;
 

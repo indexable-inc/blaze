@@ -276,7 +276,7 @@ pub const MappedCache = struct {
     blob: Str,
     pub fn deinit(s: MappedCache) void {
         if (@import("builtin").os.tag == .windows) unreachable; // No POSIX mapping can be opened here.
-        std.posix.munmap(s.mapping);
+        @import("../store/os_fast.zig").munmap(s.mapping);
     }
     pub fn openAndVerify(path: [*:0]const u8) !MappedCache {
         if (@import("builtin").os.tag == .windows) return error.Unsupported;
@@ -285,8 +285,8 @@ pub const MappedCache = struct {
         defer _ = c.close(fd);
         const len = @import("platform.zig").mappingSize(fd) catch return error.StatFailed;
         if (len < 64) return bad;
-        const buf = try std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-        errdefer std.posix.munmap(buf);
+        const buf = try @import("../store/os_fast.zig").mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        errdefer @import("../store/os_fast.zig").munmap(buf);
         const h = std.mem.bytesAsValue(Header, buf[0..64]);
         if (!std.mem.eql(u8, &h.magic, "BXEC") or h.version != 1 or h.flags != 0 or h.total_bytes != buf.len or !std.mem.eql(u8, &seal(buf[0..32], buf[64..]), &h.file_digest)) return bad;
         const mid = 64 + @as(u64, h.verdict_count) * @sizeOf(V);

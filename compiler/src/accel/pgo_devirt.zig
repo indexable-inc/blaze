@@ -60,7 +60,7 @@ pub const DevirtEngine = struct {
         @memset(swaps, 0);
         const size = std.mem.alignForward(usize, (2 * count + kernels) * @sizeOf(Block), std.heap.pageSize());
         const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(size);
-        errdefer std.posix.munmap(mem);
+        errdefer @import("../store/os_fast.zig").munmap(mem);
         self.* = .{
             .allocator = a,
             .config = config,
@@ -80,7 +80,7 @@ pub const DevirtEngine = struct {
     }
 
     pub fn deinit(self: *DevirtEngine) void {
-        std.posix.munmap(self.mapping);
+        @import("../store/os_fast.zig").munmap(self.mapping);
         self.allocator.free(self.slot_table[0..self.profiles.len]);
         self.allocator.free(self.profiles);
         self.allocator.free(self.swap_ns);

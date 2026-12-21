@@ -5,7 +5,7 @@ import BlazeVerifiedBootstrap.RefCompiler
 # BlazeVerifiedBootstrap.QttErasure — Formally Verified Quantitative Type Theory (`{0, 1, ω}`) Ghost Erasure & Linear Safety
 
 Formalizes Blaze's Quantitative Type Theory (`{Zero, One, Many}` usage semiring, Atkey 2018 /
-McBride 2016 / `blaze-qtt`) directly on top of `BlazeVerifiedBootstrap.MiniBlaze` and
+McBride 2016) directly on top of `BlazeVerifiedBootstrap.MiniBlaze` and
 `BlazeVerifiedBootstrap.RefCompiler`:
 
 1. **The `{0, 1, ω}` Usage Semiring (`Qty`)**:

@@ -2,6 +2,7 @@
 //! physical pages. Only lend windows of at most cap bytes: longer slices
 //! alias themselves, violating ordinary copy and mutable-borrow contracts.
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const os = @import("builtin").os.tag;
 
 /// The caller owns the read/write cursors. A window beginning in the first
@@ -32,7 +33,7 @@ pub const VirtualRing = struct {
         if (self.aliased) {
             switch (os) {
                 .macos => Mach.unmap(self.bytes),
-                .linux => std.posix.munmap(@alignCast(self.bytes)),
+                .linux => os_fast.munmap(@alignCast(self.bytes)),
                 .windows => Windows.unmap(self.bytes),
                 else => unreachable,
             }
@@ -46,26 +47,10 @@ const Mach = struct {
     const fixed_overwrite = 0x4000;
     const inherit_none = 2;
 
-    extern "c" fn mach_vm_allocate(task: u32, address: *u64, size: u64, flags: c_int) c_int;
-    extern "c" fn mach_vm_deallocate(task: u32, address: u64, size: u64) c_int;
-    extern "c" fn mach_vm_remap(
-        target: u32,
-        address: *u64,
-        size: u64,
-        mask: u64,
-        flags: c_int,
-        source: u32,
-        source_address: u64,
-        copy: c_int,
-        current: *c_int,
-        maximum: *c_int,
-        inheritance: u32,
-    ) c_int;
-
     fn map(cap: usize) ![]u8 {
-        const task = std.c.mach_task_self();
+        const task = os_fast.Mach.taskSelf();
         var base: u64 = 0;
-        if (mach_vm_allocate(task, &base, 2 * cap, anywhere) != 0)
+        if (os_fast.Mach.mach_vm_allocate(task, &base, 2 * cap, anywhere) != 0)
             return error.MachAllocateFailed;
         const bytes = @as([*]u8, @ptrFromInt(base))[0 .. 2 * cap];
         errdefer unmap(bytes);
@@ -75,13 +60,13 @@ const Mach = struct {
         var second = base + cap;
         var current: c_int = 0;
         var maximum: c_int = 0;
-        if (mach_vm_remap(task, &second, cap, 0, fixed_overwrite, task, base, 0, &current, &maximum, inherit_none) != 0)
+        if (os_fast.Mach.mach_vm_remap(task, &second, cap, 0, fixed_overwrite, task, base, 0, &current, &maximum, inherit_none) != 0)
             return error.MachRemapFailed;
         return bytes;
     }
 
     fn unmap(bytes: []u8) void {
-        const result = mach_vm_deallocate(std.c.mach_task_self(), @intFromPtr(bytes.ptr), bytes.len);
+        const result = os_fast.Mach.mach_vm_deallocate(os_fast.Mach.taskSelf(), @intFromPtr(bytes.ptr), bytes.len);
         std.debug.assert(result == 0);
     }
 };
@@ -98,10 +83,10 @@ const Linux = struct {
 
         // The reservation owns every address MAP_FIXED can displace.
         // One munmap also unwinds any partially installed views.
-        const bytes = try std.posix.mmap(null, 2 * cap, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        errdefer std.posix.munmap(bytes);
+        const bytes = try os_fast.mmap(null, 2 * cap, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        errdefer os_fast.munmap(bytes);
         for (0..2) |i| {
-            _ = try std.posix.mmap(
+            _ = try os_fast.mmap(
                 @alignCast(bytes.ptr + i * cap),
                 cap,
                 .{ .READ = true, .WRITE = true },
@@ -118,12 +103,6 @@ const Windows = struct {
     const Handle = *anyopaque;
     const Alloc = *const fn (?Handle, ?[*]u8, usize, u32, u32, ?*anyopaque, u32) callconv(.winapi) ?[*]u8;
     const View = *const fn (Handle, Handle, [*]u8, u64, usize, u32, u32, ?*anyopaque, u32) callconv(.winapi) ?[*]u8;
-    extern "kernel32" fn GetModuleHandleW(name: [*:0]const u16) callconv(.winapi) ?Handle;
-    extern "kernel32" fn GetProcAddress(module: Handle, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn CreateFileMappingW(file: Handle, attrs: ?*anyopaque, protect: u32, high: u32, low: u32, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
-    extern "kernel32" fn CloseHandle(handle: Handle) callconv(.winapi) i32;
-    extern "kernel32" fn VirtualFree(address: [*]u8, size: usize, flags: u32) callconv(.winapi) i32;
-    extern "kernel32" fn UnmapViewOfFile(address: [*]u8) callconv(.winapi) i32;
 
     const reserve_placeholder = 0x2000 | 0x40000;
     const preserve_placeholder = 2;
@@ -136,36 +115,36 @@ const Windows = struct {
         if (cap % (64 * 1024) != 0) return null;
         // Resolve the placeholder APIs at runtime so older hosts can load
         // the executable and use a single linear allocation.
-        const module = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernelbase.dll")) orelse return null;
-        const alloc: Alloc = @ptrCast(GetProcAddress(module, "VirtualAlloc2") orelse return null);
-        const view: View = @ptrCast(GetProcAddress(module, "MapViewOfFile3") orelse return null);
+        const module = os_fast.Win.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernelbase.dll")) orelse return null;
+        const alloc: Alloc = @ptrCast(os_fast.Win.GetProcAddress(module, "VirtualAlloc2") orelse return null);
+        const view: View = @ptrCast(os_fast.Win.GetProcAddress(module, "MapViewOfFile3") orelse return null);
         const invalid: Handle = @ptrFromInt(std.math.maxInt(usize));
         const size: u64 = cap;
-        const section = CreateFileMappingW(invalid, null, read_write, @truncate(size >> 32), @truncate(size), null) orelse return null;
-        defer _ = CloseHandle(section);
+        const section = os_fast.Win.CreateFileMappingW(invalid, null, read_write, @truncate(size >> 32), @truncate(size), null) orelse return null;
+        defer _ = os_fast.Win.CloseHandle(section);
 
         const base = alloc(null, null, 2 * cap, reserve_placeholder, no_access, null, 0) orelse return null;
-        if (VirtualFree(base, cap, release | preserve_placeholder) == 0) {
-            _ = VirtualFree(base, 0, release);
+        if (os_fast.Win.VirtualFree(base, cap, release | preserve_placeholder) == 0) {
+            _ = os_fast.Win.VirtualFree(base, 0, release);
             return null;
         }
         const second = base + cap;
         _ = view(section, std.os.windows.current_process, base, 0, cap, replace_placeholder, read_write, null, 0) orelse {
-            _ = VirtualFree(base, 0, release);
-            _ = VirtualFree(second, 0, release);
+            _ = os_fast.Win.VirtualFree(base, 0, release);
+            _ = os_fast.Win.VirtualFree(second, 0, release);
             return null;
         };
         _ = view(section, std.os.windows.current_process, second, 0, cap, replace_placeholder, read_write, null, 0) orelse {
-            _ = UnmapViewOfFile(base);
-            _ = VirtualFree(second, 0, release);
+            _ = os_fast.Win.UnmapViewOfFile(base);
+            _ = os_fast.Win.VirtualFree(second, 0, release);
             return null;
         };
         return base[0 .. 2 * cap];
     }
 
     fn unmap(bytes: []u8) void {
-        _ = UnmapViewOfFile(bytes.ptr + bytes.len / 2);
-        _ = UnmapViewOfFile(bytes.ptr);
+        _ = os_fast.Win.UnmapViewOfFile(bytes.ptr + bytes.len / 2);
+        _ = os_fast.Win.UnmapViewOfFile(bytes.ptr);
     }
 };
 

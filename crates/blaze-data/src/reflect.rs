@@ -2,7 +2,7 @@
 //! `FieldDesc`, `TypeReflect`, `ReflectType`).
 //!
 //! Shared across `bstd::reflect`, `bstd::ecs::reflect`, and zero-copy V1 -> V2 schema derivation
-//! (`blaze-state`) so field offsets, sizes, alignments, and type tags have one canonical
+//! so field offsets, sizes, alignments, and type tags have one canonical
 //! representation (Rule 30).
 
 #![blaze::sans_io]
@@ -292,7 +292,7 @@ impl FieldDesc {
 /// Deterministic comptime reflection metadata for a `#[blaze::reflect]` type.
 ///
 /// Consumed directly by `inline for`, `bstd::ecs::reflect` (Flecs Explorer schemas), and
-/// zero-copy V1 -> V2 schema derivation (`blaze-state` / `bstd::storage`).
+/// zero-copy V1 -> V2 schema derivation (`bstd::storage`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeReflect {
     /// Short type name (e.g. `"Transform2D"`).

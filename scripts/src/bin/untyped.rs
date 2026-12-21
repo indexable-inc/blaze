@@ -11,8 +11,8 @@
 //! the rule, but blaze cannot yet check its own crates, so its baseline says `unmeasured` and
 //! nothing held the count: `Result<_, String>` kept spreading, and an error `String` also
 //! cannot take an allocator, which blocks the allocator work. This holds the count from the
-//! text, with no compiler, as `allocs` holds the global heap's: a gate step of the `scripts`
-//! job (.github/workflows/blaze.yaml), beside `allocs`, until the lint's baseline joins the
+//! text, with no compiler, as `allocs` holds the global heap's: a row of
+//! tools/gate.txt, beside `allocs`, until the lint's baseline joins the
 //! gate.
 //!
 //! Test code, the text scanner primitives, file/crate helpers and `added_lines` are

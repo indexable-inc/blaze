@@ -161,7 +161,9 @@ const JitArena = @import("../jit.zig").JitArena;
 const live_x86 = @import("builtin").cpu.arch == .x86_64;
 
 fn publish(m: *ssa.Module) !JitArena {
-    var image = try x.compileModule(a, m, .native);
+    // JitArena.callN uses the host C ABI, including Win64 argument registers and shadow space.
+    const abi: x.CodegenMode = if (@import("builtin").os.tag == .windows) .native_win64 else .native;
+    var image = try x.compileModule(a, m, abi);
     defer image.deinit(a);
     return JitArena.load(a, &image);
 }

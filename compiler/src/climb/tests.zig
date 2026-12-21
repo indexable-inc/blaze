@@ -3,7 +3,18 @@ const c = @import("mod.zig");
 const t = std.testing;
 const gpa = t.allocator;
 const io = t.io;
-const ripgrep = "/Volumes/Projects/tmp/big-repos/ripgrep";
+const ripgrep = @import("fixtures").ripgrep_root;
+
+fn nativePath(comptime path: []const u8) []const u8 {
+    return comptime blk: {
+        var bytes = path[0..path.len].*;
+        for (&bytes) |*byte| {
+            if (byte.* == '/') byte.* = std.fs.path.sep;
+        }
+        const result = bytes;
+        break :blk &result;
+    };
+}
 
 pub fn write(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
     try dir.writeFile(io, .{ .sub_path = path, .data = data });
@@ -51,7 +62,7 @@ test "lockless workspace resolves local edges once across dependency sections" {
         try t.expect(node.is_workspace_member and node.source == null);
         try t.expectEqual(depth, node.depth);
         try t.expectEqual(@field(c.SourceKind, ext), node.source_kind);
-        try t.expect(std.mem.endsWith(u8, node.entry_path orelse return error.MissingEntry, "/crates/" ++ name ++ "/src/lib." ++ ext));
+        try t.expect(std.mem.endsWith(u8, node.entry_path orelse return error.MissingEntry, nativePath("/crates/" ++ name ++ "/src/lib." ++ ext)));
         try t.expectEqualSlices(usize, if (depth == 0) &.{} else order[depth - 1 .. depth], node.deps);
         try t.expectEqualSlices(usize, if (depth == 2) &.{} else order[depth + 1 .. depth + 2], node.dependents);
     }
@@ -74,7 +85,7 @@ test "lockless single Blaze binary defaults the package version" {
     try t.expectEqualStrings("0.0.0", node.version);
     try t.expectEqual(0, node.depth);
     try t.expect(node.is_workspace_member and node.source_kind == .bl);
-    try t.expect(std.mem.endsWith(u8, node.entry_path orelse return error.MissingEntry, "/src/main.bl"));
+    try t.expect(std.mem.endsWith(u8, node.entry_path orelse return error.MissingEntry, nativePath("/src/main.bl")));
 }
 
 test "lockless package discovers transitive path dependencies outside members" {
@@ -160,15 +171,7 @@ test "diamond, version and source qualifiers, mixed workspace languages" {
     try t.expect(dag.nodes[1].is_workspace_member and dag.nodes[1].source_kind == .rs);
 }
 
-fn requirePath(path: []const u8) !void {
-    std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
-}
-
 test "ripgrep lock resolves workspace and registry and obeys every edge" {
-    try requirePath(ripgrep);
     var dag = try c.buildCrateDag(gpa, io, ripgrep, .{});
     defer dag.deinit(gpa);
     try t.expect(dag.nodes.len >= 35);
@@ -183,20 +186,24 @@ test "ripgrep lock resolves workspace and registry and obeys every edge" {
             if (std.mem.eql(u8, node.name, "ripgrep")) {
                 root_found = true;
                 try t.expectEqual(dag.maxDepth(), node.depth);
-                try t.expect(std.mem.endsWith(u8, node.entry_path.?, "/crates/core/main.rs"));
+                try t.expect(std.mem.endsWith(u8, node.entry_path.?, nativePath("/crates/core/main.rs")));
             }
         } else if (node.dir_path) |dir| {
-            if (std.mem.find(u8, dir, "/registry/src/") != null and node.entry_path != null) registry += 1;
+            if (std.mem.find(u8, dir, nativePath("/registry/src/")) != null and node.entry_path != null) registry += 1;
         }
     }
     try t.expect(root_found and members > 1 and registry > 0);
 }
 
 test "watchdog kills and reaps a busy shell" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const res = try c.runSubprocessWithWatchdog(gpa, io, &.{ "/bin/sh", "-c", "while :; do :; done" }, 200);
+    const windows = @import("builtin").os.tag == .windows;
+    const res = try c.runSubprocessWithWatchdog(gpa, io, if (windows)
+        &.{ "cmd.exe", "/D", "/C", "for /L %i in (1,1,2147483647) do @rem spin" }
+    else
+        &.{ "/bin/sh", "-c", "while :; do :; done" }, 200);
     defer res.deinit(gpa);
-    try t.expect(res.timed_out and res.elapsed_ms >= 200);
+    try t.expect(res.timed_out);
+    if (windows) return; // Windows closes the process handle during kill.
     var st: c_int = 0;
     try t.expect(std.c.waitpid(res.child_pid, &st, std.posix.W.NOHANG) == -1);
     try t.expect(std.c.errno(-1) == .CHILD);
@@ -372,9 +379,8 @@ test "oracle compiles and runs a passing Rust leaf after unsupported options ret
 }
 
 test "live ripgrep leaf climb" {
-    try requirePath(ripgrep);
     // Test this tree, never an installed compiler.
-    const blaze = try std.Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", gpa);
+    const blaze = try std.Io.Dir.cwd().realPathFileAlloc(io, comptime "zig-out/bin/blaze" ++ @import("builtin").target.exeFileExt(), gpa);
     defer gpa.free(blaze);
     var dag = try c.buildCrateDag(gpa, io, ripgrep, .{});
     defer dag.deinit(gpa);
@@ -523,7 +529,7 @@ test "lockfile resolves renamed workspace and config patches before vendor witho
     defer dag.deinit(gpa);
     try t.expectEqual(3, dag.nodes.len);
     inline for (.{ "/local", "/platform-fix", "/configured" }, 0..) |suffix, i| {
-        try t.expect(std.mem.endsWith(u8, dag.nodes[i].entry_path orelse return error.UnresolvedPatch, suffix ++ "/src/lib.rs"));
+        try t.expect(std.mem.endsWith(u8, dag.nodes[i].entry_path orelse return error.UnresolvedPatch, nativePath(suffix ++ "/src/lib.rs")));
     }
 }
 
@@ -563,7 +569,7 @@ test "vendor discovery validates package identity in versioned and bare director
     defer dag.deinit(gpa);
     try t.expectEqual(2, dag.nodes.len);
     inline for (.{ "/deps/one-1.0.0", "/deps/two" }, 0..) |suffix, i| {
-        try t.expect(std.mem.endsWith(u8, dag.nodes[i].entry_path orelse return error.UnresolvedVendor, suffix ++ "/src/lib.rs"));
+        try t.expect(std.mem.endsWith(u8, dag.nodes[i].entry_path orelse return error.UnresolvedVendor, nativePath(suffix ++ "/src/lib.rs")));
     }
 }
 

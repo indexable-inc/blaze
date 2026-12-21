@@ -23,6 +23,8 @@ by path or from stdin with `-`. Reject unknown, missing or mistyped fields by na
 
 ## Agent instructions
 
+Written for the model that maintains the repo, per [Audience](../../../AGENTS.md#audience):
+terse, searchable, one home per fact.
 Put a missing fact in the tool result where the agent needs it. For a task-specific
 procedure, name the trigger in the skill description and check incoming anchors
 when renaming headings. In worker briefs, agree on shared signatures and invariants,

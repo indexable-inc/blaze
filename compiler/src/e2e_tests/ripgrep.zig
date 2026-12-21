@@ -135,6 +135,7 @@ test "e2e 3: real grep-matcher ByteSet + Match + memchr::memchr -> MAP_JIT + sig
 // ============================================================================
 
 test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + counter) -> codesign + live file search" {
+    try @import("../e2e_tests.zig").requireAppleSilicon();
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -235,12 +236,9 @@ test "e2e 13: upstream ripgrep CLI search binary (grep_matcher + lines + fnv + c
 }
 
 test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+fnv+pathutil+counter+escape)" {
+    try @import("../e2e_tests.zig").requireAppleSilicon();
     const gpa = testing.allocator;
     const io = testing.io;
-    Io.Dir.cwd().access(io, ripgrep_root, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
 
     const driver_src =
         \\use std::borrow::Cow;

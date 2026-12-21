@@ -1,6 +1,7 @@
 // Executable images are already signed by the Mach-O writer. Never wrap them
 // in an extent header, patch them in place or hardlink a writable output.
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const os = @import("builtin").os.tag;
 const store = @import("item_store.zig");
 const hash = @import("extents.zig").hash;
@@ -34,8 +35,6 @@ pub fn stage(io: Io, dir: Io.Dir, bytes: []const u8) !Id {
     return id;
 }
 
-extern "c" fn fclonefileat(src: c_int, dst_dir: c_int, dst: [*:0]const u8, flags: u32) c_int;
-
 // Pin the verified source via its open descriptor and rename a fresh sibling
 // over the destination only once cloning succeeds, including for running apps.
 fn clone(io: Io, file: Io.File, path: []const u8) !bool {
@@ -44,7 +43,7 @@ fn clone(io: Io, file: Io.File, path: []const u8) !bool {
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     const tmp = ".blaze-" ++ std.fmt.bytesToHex(nonce, .lower) ++ "\x00";
-    switch (std.posix.errno(fclonefileat(file.handle, parent.handle, tmp[0 .. tmp.len - 1 :0], 0))) {
+    switch (std.posix.errno(os_fast.fclonefileat(file.handle, parent.handle, tmp[0 .. tmp.len - 1 :0], 0))) {
         .SUCCESS => {},
         .XDEV, .OPNOTSUPP => return false,
         else => |err| return std.posix.unexpectedErrno(err),
@@ -245,7 +244,7 @@ pub fn buildMachO(a: A, io: Io, dir: Io.Dir, project: Id, key: Id, out: Bytes, m
     }
     const file = try root.openFile(io, leaf, .{});
     defer file.close(io);
-    try file.sync(io);
+    try @import("publication.zig").order(io, file);
     const mapping = try store.mapReadOnly(file, io, header.total_size);
     defer store.releaseMapping(mapping);
     try std.crypto.hash.Blake3.hashParallel(mapping, &header.image, .{}, a, io);

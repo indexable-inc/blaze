@@ -132,7 +132,7 @@ pub const Batch = struct {
             if (directory) {
                 if (isIgnoredDir(name)) return;
             } else if (kind != .file or !isSource(name)) return;
-            const path = if (self.parent.len == 0) try self.alloc.dupe(u8, name) else try std.fs.path.join(self.alloc, &.{ self.parent, name });
+            const path = if (self.parent.len == 0) try self.alloc.dupe(u8, name) else try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.parent, name });
             if (directory and excluded(&self.batch.root, path)) return;
             var entry = Entry{ .path = path, .directory = directory };
             if (!directory) {

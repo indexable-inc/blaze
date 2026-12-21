@@ -154,7 +154,7 @@ pub const SpeculativeDaemon = struct {
         if (dir < 0) return error.OpenDirectory;
         errdefer close(dir);
         const slab = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(65536);
-        errdefer std.posix.munmap(slab);
+        errdefer @import("../store/os_fast.zig").munmap(slab);
         const kq = c.kqueue();
         if (kq < 0) return error.Kqueue;
         errdefer close(kq);
@@ -204,7 +204,7 @@ pub const SpeculativeDaemon = struct {
         close(self.shutdown_pipe[0]);
         close(self.kq);
         if (c.unlink(self.sock_path.ptr) != 0) std.log.err("unlink {s}: {s}", .{ self.sock_path, @tagName(c.errno(-1)) });
-        std.posix.munmap(self.slab);
+        @import("../store/os_fast.zig").munmap(self.slab);
         const allocator = self.allocator;
         allocator.free(self.watch_path);
         allocator.free(self.sock_path);
@@ -227,7 +227,7 @@ pub const SpeculativeDaemon = struct {
         const buf = &self.sources[next];
         var n: usize = 0;
         while (n < buf.len) {
-            const got = c.pread(self.watch_fd, buf[n..].ptr, buf.len - n, @intCast(n));
+            const got = @import("../store/os_fast.zig").pread(self.watch_fd, buf[n..].ptr, buf.len - n, @intCast(n));
             if (got < 0 and c.errno(got) == .INTR) continue;
             if (got < 0) return error.ReadSource;
             if (got == 0) break;

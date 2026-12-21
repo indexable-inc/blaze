@@ -78,109 +78,22 @@ For a CI failure, the last line of the harness step lists which scripts failed.
 
 ## CI
 
-CI is one merge gate, `blaze.yaml`, that takes minutes, and four workflows of their own. Every
-job of the gate runs on Linux AArch64 on an ix runner ([ix runners](#ix-runners)).
-
-| Workflow | Event | What runs |
+| Workflow | When | What runs |
 |---|---|---|
-| `blaze.yaml` (`changes`) | pull request, merge-queue entry, push to main | a path filter in the job's shell: whether the change touches a file the `blaze` job reads (below) |
-| `blaze.yaml` (`scripts`) | every change | `scripts/src/bin/gate.rs` over every row of `tools/gate.txt` (as `just lint`), no Python: the agent rules, the docs, `rustcsites`, `changed`, the invariants, the Lean sources, the lint table, the hash domains, and the ratchets of `tools/ratchets` and of persisted layouts |
-| `blaze.yaml` (`lean`) | every change | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [v2/plan/proofs.md](plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
-| `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
-| `blaze.yaml` (`blaze`) | a change of code | on a 64-vCPU ix runner, with pinned v2 `blaze` (`.github/blaze-cli-version`, `.github/actions/blaze`, persistent `$HOME/.blaze`): `blaze check . --stats` and `blaze test . --stats` |
-| `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
-| `release.yaml` | a `v0.*` tag, by hand | `blaze`, `blaze-launcher`, `blaze-fact-shim`, and the pinned v2 toolchain shelf built per AArch64 target with `blaze build --release` and published to R2 (`blaze-releases`) and GitHub Releases |
-| `site.yaml` | a change of the site, by hand | builds and checks `site/`; a push to main deploys it |
+| `ci.yml` | every pull request and push to main | the native compiler's full test suite on macOS arm64, Linux arm64, Linux x86-64 and Windows x86-64, and `zig fmt --check` |
+| `ecosystem.yml` | daily, on release tags, and when `ci/` changes | `ci/ecosystem.sh`: open-source projects from `ci/ecosystem.json`, built and run by an optimized compiler |
+| `release.yaml`, `site.yaml`, `lean.yaml` | switched off in the repository settings | the older Rust compiler's release, the site, the Lean proofs |
 
-The `blaze` job runs only for a change that touches a file it reads; any other change runs the
-rest alone. The `changes` job's filter in `blaze.yaml` names those files: `crates/`, `apps/`, `vendor/`,
-`library/`, `pins/`, `scripts/`, `tools/astlog/`, `.cargo/`, `.github/`, `Cargo.toml`,
-`Cargo.lock` and `.rustfmt.toml`. It names what is code rather than what is not,
-so a new directory of documents, benches or harnesses runs no build; a change with no base (a run
-by hand) or whose file list GitHub refuses counts as code. When the `blaze` job starts reading a
-new file, add it there.
+`ci` is the one check the `main` ruleset requires: it passes when every system passed. Admins can
+merge without it. Both workflows run the same commands you run locally:
 
-Every job that runs a script (`scripts`, `lean`, and `release`) takes its job-scoped built
-scripts (`bins.sh <job>`) from `.github/actions/script`: standalone binaries kept in the Actions
-cache under a key covering every input of their build (`key.sh` hashes every unchecksummed
-package in `scripts`'s `Cargo.lock` closure). A hit builds nothing and takes seconds; a miss
-builds only that job's binaries with `blaze build --standalone -p scripts --bin <name>`
-(`build.sh`) and saves them. `local.sh CACHE [JOB]` runs the same steps outside Actions, with a
-directory for the cache.
+```sh
+cd compiler && zig build test --summary all && zig fmt --check .
+ci/ecosystem.sh ripgrep     # one project, with the `blaze` on PATH
+```
 
-A change reaches main through a **pull request** alone
-([contributing.md](contributing.md#landing-a-change)), merged once `ci` passes on it: a change
-that does not type-check, breaks a unit test or fails a script's check does not merge.
-
-No check refuses a pull request for its formatting: `fmt.yaml` formats main after each push and
-commits the result as `fmt`. Run `blaze fmt --all` before pushing all the same, so that the
-diff of a pull request is its change.
-
-`scripts/src/bin/lint_ratchet.rs` (`suite: "rustcsites"`) fails when blaze's code gains a place that
-starts rustc, rustdoc or cargo ([no-rustc.md](no-rustc.md)).
-
-The repository has zero Python (`tools/gate.txt` runs pure Rust binaries from `scripts/src/bin/`,
-and `scripts/src/bin/docs.rs` refuses any `.py` file anywhere in the tree).
-
-### ix runners
-
-blaze's CI runs on indexable's own GitHub Actions runners, ix's
-([ix.dev/docs/runners](https://ix.dev/docs/runners)), with no switch to turn it off, and on
-Linux AArch64 alone: ix has no x86-64 capacity today (its runner plane refuses a job for an
-architecture it has no node for, and an `x64` job then waits a day), so every Linux job runs on
-`arm64`, builds there and tests there.
-
-**TODO(x86-64): blaze's x86-64 tests are missing.** No job runs blaze's tests on Linux x86-64
-until ix has x86-64 capacity.
-
-- The `blaze` job runs on `[ix, arm64, ix-cpu-64, blaze]`: 64 vCPUs, and memory that
-  grows on demand up to 256 GiB, where a hosted runner has 4 vCPUs and 16 GB.
-- The small jobs (`changes`, `scripts`, `lean`, `workflows`, `ci`, llvm.yaml's `publish`) run on
-  `[ix, arm64]`, ix's default size.
-- Jobs holding a long-lived secret run on **cold** runners, `[ix, arm64, ix-mode-cold]`: booted
-  from the base image every time, never snapshotted and never a seed, so nothing an earlier job
-  left is there and nothing they leave reaches a later one. They are fmt (the bot token) and
-  site (Cloudflare's).
-
-Every warm ix runner is a fork of the snapshot of the last green job on main with the same
-labels, its disk included: the checkout and `$HOME/.blaze` (store, toolchain shelf, and sources). No swap is
-made on ix: its scrub
-refuses to snapshot a machine with swap on. The image is Ubuntu 24.04 with build-essential, git,
-gh, jq, python3 and Nix, and lacks some of what a hosted image has: `.github/actions/rustup`
-installs rustup when there is none (for `site.yaml`'s wasm32 renderer), and an `apt-get install` first fetches the package lists the image does
-not ship.
-
-A run off main never becomes a snapshot, and before every snapshot ix's scrub removes what a job
-could leave for the next (processes, the job's credentials, git credentials and logins, `/tmp`),
-since a fork's pull request restores the same snapshots. A pull request from a fork runs only
-once a maintainer approves it: the repository's fork pull request policy is
-`all_external_contributors`, and no workflow uses `pull_request_target`.
-
-What stays on GitHub's hosted runners, and why: llvm.yaml's builds, and release.yaml's builds and publish. Its macOS build is of what
-users run on a Mac, and its Linux builds run on hosted Ubuntu 22.04 so that what links them asks
-for an old glibc; the ix image's glibc is 2.39. Windows, which ix does not serve, is hosted too.
-**TODO(sysroot)**: blaze has no `--sysroot`; it finds crt objects and libc through
-`$CC_<triple> -print-search-dirs`, and no sysroot archives are built. A driver given one
-(`CC_aarch64_unknown_linux_gnu="gcc --sysroot=<glibc 2.34 tree>"`) finds the old glibc's files,
-but blaze's linker then takes the ELF interpreter from inside that tree, as libc's directory is not
-an FHS one (`crates/blaze-native`), so the binaries would not run elsewhere.
-Once blaze links against an old glibc sysroot, these move to ix.
-
-### Concurrency, the check and the ruleset
-
-On a pull request a newer push cancels the gate's run before it. Pushes to main share one
-concurrency group (`blaze-refs/heads/main`) that never cancels the run in progress.
-
-`ci` is the gate's job that says whether everything that ran passed, and it is the one check
-the branch rules require. A job that is renamed or split does not change it. It is red when a
-job failed or was cancelled, and when a job its tier expected did not run and succeed.
-
-The repository ruleset `main` (Settings, Rules) is active and holds the default branch to three
-rules: a change needs `ci` to have passed on its commit (not strict: the branch need not be up to
-date with main), the branch can't be deleted, and it can't be force-pushed. There is no merge
-queue (removed 2026-10-27). Repository admins bypass the
-rules (`bypass_actors`), for repairs; work lands through pull requests. `gh api repos/indexable-inc/blaze/rulesets/25516056`
-shows the rules, and Insights, Rule insights what they refused.
+`.github/actions/zig` installs Zig, checked against its SHA-256. It is the only place that names
+Zig's version for CI. No workflow runs the checks in `tools/gate.txt`; run those yourself for changes under `crates/`.
 
 What is known to be wrong is written down, says why, and does not fail the run. Once it comes
 out right, it fails the run until it is taken off the list:

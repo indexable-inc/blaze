@@ -669,7 +669,7 @@ test "directory and preloaded batches agree in largest-first order" {
     const list = try discoverRsFiles(g, root);
     defer freeDiscoveredFiles(g, list);
     try std.testing.expectEqual(3, list.len);
-    try std.testing.expect(std.mem.endsWith(u8, list[1].path, "/a.rs"));
+    try std.testing.expectEqualStrings("a.rs", std.fs.path.basename(list[1].path));
     const loaded = try preloadFiles(g, list);
     defer freePreloadedFiles(g, loaded);
     var a = try slicePreloadedParallel(g, loaded, 1);

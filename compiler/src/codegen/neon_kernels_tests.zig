@@ -6,7 +6,7 @@ const E = K.NeonEnc;
 const eq = std.testing.expectEqual;
 const NOT_FOUND = K.NOT_FOUND;
 const alloc = std.testing.allocator;
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
 test "NEON immediate encodings" {
     try std.testing.expectEqual(0x4f305464, E.shl4S(4, 3, 16));
     try std.testing.expectEqual(0x6f2c0425, E.ushr4S(5, 1, 20));

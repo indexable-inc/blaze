@@ -314,7 +314,7 @@ pub const MappedFile = struct {
     pub const Backing = enum { empty, mmap, arena, heap };
     pub fn deinit(self: *MappedFile, allocator: A) void {
         switch (self.backing) {
-            .mmap => if (darwin) std.posix.munmap(self.mapping) else self.mapping.destroy(std.Io.Threaded.global_single_threaded.io()),
+            .mmap => if (darwin) @import("../store/os_fast.zig").munmap(self.mapping) else self.mapping.destroy(std.Io.Threaded.global_single_threaded.io()),
             .heap => allocator.free(self.data),
             .empty, .arena => {},
         }
@@ -356,7 +356,7 @@ fn readFile(path: []const u8, mode: ReadMode, arena: ?*BumpArena, allocator: ?A)
     // Auto avoids mappings for small files while bounding arena consumption.
     if (mode == .mmap or (mode == .auto and (len >= 64 * 1024 or len > arena.?.remaining()))) {
         const map = if (darwin)
-            try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0)
+            try @import("../store/os_fast.zig").mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0)
         else
             try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true, .write = false } });
         return .{ .data = if (darwin) map else map.memory, .mapping = map, .backing = .mmap };
@@ -373,7 +373,7 @@ fn readFile(path: []const u8, mode: ReadMode, arena: ?*BumpArena, allocator: ?A)
     if (darwin) {
         var off: usize = 0;
         while (off < len) {
-            const rc = std.c.pread(file, buf.ptr + off, @min(len - off, 1 << 30), @intCast(off));
+            const rc = @import("../store/os_fast.zig").pread(file, buf.ptr + off, @min(len - off, 1 << 30), @intCast(off));
             if (rc < 0) {
                 if (std.c.errno(rc) == .INTR) continue;
                 return error.ReadFailed;

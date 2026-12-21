@@ -479,7 +479,7 @@ pub fn emitVolatileCopy(gpa: Allocator, comptime width: u32) !ssa.Function {
 pub const NestedJit = struct {
     pub const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
     threadlocal var writing: bool = false;
-    extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+    const pthread_jit_write_protect_np = @import("../../store/os_fast.zig").pthread_jit_write_protect_np;
 
     pub fn protect(enabled: c_int) callconv(.c) void {
         writing = enabled == 0;

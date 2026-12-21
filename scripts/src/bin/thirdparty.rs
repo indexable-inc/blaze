@@ -10,8 +10,8 @@
 //! Why (2026-11-15): Andrew decided the compiler has no third-party crates ("we should have 0
 //! third party"). Measured on main that day: 413 third-party packages in the lock graph, 102 named
 //! directly by workspace crates. This holds the count per crate and lets it only fall, as
-//! `allocs` and `untyped` hold theirs: a gate step of the `scripts` job
-//! (.github/workflows/blaze.yaml). docs/plan/third-party.md says what replaces each package.
+//! `allocs` and `untyped` hold theirs: a row of
+//! tools/gate.txt. docs/plan/third-party.md says what replaces each package.
 //!
 //! It adds nothing to the graph it counts: it starts no cargo and reads the manifests and
 //! Cargo.lock with blaze-toml (through blaze-script's `toml`), the workspace's own reader.

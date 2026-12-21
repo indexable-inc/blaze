@@ -43,7 +43,7 @@ pub const Snapshot = struct {
     key: store.Key,
     pub fn open(a: A, io: std.Io, opts: workspace.LoadOptions, ws: *const workspace.Workspace, res: *const Resolve) !?Snapshot {
         if (opts.heap_policy != .all or !opts.heapsEnabled() or ws.totalParseErrors() != 0 or res.error_count != 0 or ws.dep_packs.count() != 0) return null;
-        const path = workspace.lookupEnv(opts.environ, "HOME") orelse return null;
+        const path = opts.registryHome() orelse return null;
         const home = try std.Io.Dir.openDirAbsolute(io, path, .{});
         defer home.close(io);
         const ids = try a.alloc(cas.ContentId, ws.files.len);

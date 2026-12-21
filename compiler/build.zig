@@ -43,6 +43,20 @@ fn buildBlaze(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run blaze CLI").dependOn(&run.step);
 
+    // A single cached host step supplies both suites, including cross builds.
+    const fetch = b.addRunArtifact(b.addExecutable(.{
+        .name = "ripgrep-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ripgrep_fixture.zig"),
+            .target = b.graph.host,
+            .link_libc = true,
+        }),
+    }));
+    const fixtures = b.addOptions();
+    fixtures.addOptionPathUntracked("ripgrep_root", fetch.addOutputDirectoryArg2("ripgrep", .{}));
+    const cargo_home = fetch.addOutputDirectoryArg2("cargo", .{});
+    b.step("fixtures", "Fetch the pinned ripgrep tree and locked registry sources").dependOn(&fetch.step);
+
     // Compile steps without output consumers use -fno-emit-bin.
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
@@ -59,6 +73,7 @@ fn buildBlaze(b: *std.Build) void {
             .link_libc = true,
         });
         tests.addImport("outlines", outlines);
+        tests.addOptions("fixtures", fixtures);
         check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
         // Zig discovers tests in transitive imports too. Scope full runs by
         // namespace so shared code does not run hardware tests in the PR gate.
@@ -70,12 +85,15 @@ fn buildBlaze(b: *std.Build) void {
             "main.",              "codegen.aarch64.", "codegen.pe_coff_tests.", "lang.",                "cli.accel_wire.",
             "sema.",              "l1_frontier.",     "know.",
         } else &.{ "accel.", "codegen.neon_kernels", "valid_store." };
-        const runner = b.addRunArtifact(b.addTest(.{
+        const binary = b.addTest(.{
             .name = name,
             .root_module = tests,
             .filters = selected,
             .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
-        }));
+        });
+        const runner = b.addRunArtifact(binary);
+        runner.addDirectoryArg2(cargo_home, .{ .make_absolute = true });
+        if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         // Tests drive the installed CLI and projects on disk, which are not build inputs.
         runner.has_side_effects = true;
         // Timings need the machine to themselves.
@@ -90,7 +108,7 @@ fn buildBlaze(b: *std.Build) void {
 fn needsCli(b: *std.Build, filters: []const []const u8) bool {
     if (filters.len == 0) return true;
     // Match descriptions too (e.g. "JIT arena"). The CLI UX test also uses zig-out.
-    inline for (.{ "lang/lang_tests", "e2e_tests/cli", "e2e_tests/library" }) |suite| {
+    inline for (.{ "lang/lang_tests", "e2e_tests/cli", "climb/tests", "e2e_tests/library" }) |suite| {
         const namespace = comptime blk: {
             var name = suite.*;
             for (&name) |*c| {

@@ -16,14 +16,14 @@ pub fn emitReport(io: Io, rep: report.Report) !void {
         .tty, .plain => false,
     };
     var buf: [4096]u8 = undefined;
-    var file: Io.File.Writer = .init(if (machine and !eq(command, "run")) .stdout() else .stderr(), io, &buf);
+    var file: Io.File.Writer = .initStreaming(if (machine and !eq(command, "run")) .stdout() else .stderr(), io, &buf);
     try report.render(rep, cfg.format, &file.interface);
     try file.interface.flush();
 }
 
 pub fn legacyHint(io: Io, h: report.Hint) !void {
     var buf: [1024]u8 = undefined;
-    var file: Io.File.Writer = .init(.stderr(), io, &buf);
+    var file: Io.File.Writer = .initStreaming(.stderr(), io, &buf);
     try report.renderHint(h, cfg.format, &file.interface);
     try file.interface.flush();
 }
@@ -83,7 +83,7 @@ pub fn positiveOption(comptime name: Bytes, args: []const Bytes, i: *usize) !?u3
 pub fn emitDiagnostics(io: Io, diags: []const typeck.Diagnostic, json_errors: bool) !void {
     if (diags.len == 0) return;
     var buf: [4096]u8 = undefined;
-    var stderr: Io.File.Writer = .init(.stderr(), io, &buf);
+    var stderr: Io.File.Writer = .initStreaming(.stderr(), io, &buf);
     const w = &stderr.interface;
     for (diags) |diag| {
         if (json_errors) {

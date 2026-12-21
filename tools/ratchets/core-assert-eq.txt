@@ -22,7 +22,6 @@ harness-chat	21
 harness-ghostty-config	21
 harness-learn	21
 harness-native	385
-harness-native-ecs	1
 harness-native-flecs	5
 harness-native-kip	11
 harness-proto	20

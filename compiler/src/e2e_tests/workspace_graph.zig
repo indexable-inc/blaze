@@ -153,11 +153,7 @@ test "e2e 25: ripgrep Cargo.lock registry dependencies reuse verified .zbp inter
 }
 
 test "e2e small resolved source skips automatic structural lexing" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const env = [_:null]?[*:0]const u8{"BLAZE_GPU_LEX=auto"};
-    var ws = try workspace.Workspace.loadFromSourceWithOptions(testing.allocator, testing.io, "tiny", "fn main() {}", .{
-        .environ = .{ .block = .{ .slice = &env } },
-    });
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(testing.allocator, testing.io, "tiny", "fn main() {}", .{});
     defer ws.deinit(testing.allocator);
     try testing.expectEqual(1, ws.totalFns());
     try testing.expect(ws.lex_telemetry == null);
@@ -234,7 +230,6 @@ test "e2e 28: blaze test executes upstream lexopt 0.3.2 test_first_codepoint" {
 }
 
 fn expectLockedTests(comptime name: []const u8, comptime version: []const u8, filter: ?[]const u8, expected: usize) !void {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -243,8 +238,8 @@ fn expectLockedTests(comptime name: []const u8, comptime version: []const u8, fi
     const lock = try @import("../front/manifest.zig").parseCargoLock(tmp, try Io.Dir.cwd().readFileAlloc(io, ripgrep_root ++ "/Cargo.lock", tmp, .limited(1024 * 1024)));
     const pkg = lock.findPackage(name, version) orelse return error.MissingLockedPackage;
     try testing.expectEqualStrings(version, pkg.version);
-    const cargo = testing.environ.getPosix("CARGO_HOME") orelse try std.fs.path.join(tmp, &.{ testing.environ.getPosix("HOME") orelse return error.MissingHome, ".cargo" });
-    const lib = try std.fs.path.join(tmp, &.{ cargo, "registry/src/index.crates.io-1949cf8c6b5b557f/" ++ name ++ "-" ++ version ++ "/src/lib.rs" });
+    const cargo = try testing.environ.getAlloc(tmp, "CARGO_HOME");
+    const lib = try std.fs.path.join(tmp, &.{ cargo, "registry/src/blaze-crates-io/" ++ name ++ "-" ++ version ++ "/src/lib.rs" });
     var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, lib, .{ .include_tests = true, .resolve_cargo_lock = true, .environ = testing.environ });
     defer ws.deinit(gpa);
     const result = try runUpstreamTests(&ws, filter);

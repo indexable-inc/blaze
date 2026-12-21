@@ -1,0 +1,33 @@
+# Real open-source projects, built and run by an optimized compiler (ci/ecosystem.json).
+# Add a project with a pull request to that file.
+name: ecosystem
+
+on:
+  schedule:
+    - cron: '0 7 * * *'
+  push:
+    branches: ['release/*']
+    tags: ['v*']
+  pull_request:
+    paths: ['ci/**', '.github/workflows/ecosystem.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ecosystem-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ecosystem:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+      - run: zig build -Doptimize=ReleaseFast
+        working-directory: compiler
+      - run: PATH="$PWD/compiler/zig-out/bin:$PATH" ci/ecosystem.sh

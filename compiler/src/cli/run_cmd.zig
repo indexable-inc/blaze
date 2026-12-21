@@ -198,23 +198,9 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     defer test_env.deinit(gpa);
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    // Mirror the Darwin entry point's argc/argv/envp globals for std::env::args and std::env::var_os.
     const tmp = scratch.allocator();
-    const original_env: []const ?[*:0]const u8 = if (@hasField(@TypeOf(environ.block), "slice"))
-        environ.block.slice
-    else
-        &.{};
-    const env_slice = try test_env.merged(tmp, original_env);
     const argc = guest.len + 1;
-    // Child exec and std::env::var_os read envp immediately after the argv terminator.
-    const argv = try tmp.alloc(?[*:0]const u8, argc + 1 + env_slice.len + 1);
-    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
-    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
-    argv[argc] = null;
-    @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
-    argv[argc + 1 + env_slice.len] = null;
-
-    const trace_exit = if (@import("builtin").os.tag != .windows and !sfi_fast) if (std.c.getenv("BLAZE_BACKTRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false else false;
+    const trace_exit = !sfi_fast and eq(workspace.lookupEnv(environ, "BLAZE_BACKTRACE") orelse "", "1");
     if (lazy_slots and !jit.Lazy.supported_host) return diagnose("--lazy requires Apple Silicon macOS", .{});
     if (lazy_slots and (shared.release or sfi_fast)) return diagnose("--lazy conflicts with --release and --sfi-fast", .{});
     const unified = common.cfg.unified() and (test_mode or shared.stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
@@ -236,13 +222,14 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     // is valid only for the release tier and has a separate compilation policy.
     // Optimize native test bodies before starting their execution timers.
     // Keep test cfg, assertions and panic handling independent of optimization.
+    const linux_jit = builtin.os.tag == .linux and builtin.cpu.arch == .aarch64;
     const tier: u8 = @intFromBool(test_mode or shared.release or lazy_slots);
     const probe = if (dir) |d| try artifact_cache.Probe.init(
         .{ .a = gpa, .io = io, .dir = d },
         tmp,
         path,
         "jit",
-        try std.fmt.allocPrint(tmp, "BZJIT02/{s}/{d}/{s}/{x}/{s}", .{ images.target_tag, tier, if (lazy_slots) "lazy" else "module", load.featureKey(), input.example_dir orelse "" }),
+        try std.fmt.allocPrint(tmp, "BZJIT02/{s}/{d}/{s}/{x}/{s}", .{ images.target_tag, tier, if (lazy_slots) "lazy" else if (linux_jit) "linux-svc-v1" else "module", load.featureKey(), input.example_dir orelse "" }),
         load,
     ) else null;
     if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| hit_block: {
@@ -259,6 +246,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             break :blk &loaded_hit;
         };
         defer if (!lazy_slots) arena.deinit();
+        const argv = try guestArgs(tmp, path, guest, environ, null);
         std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
         std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
         const t6 = Io.Clock.Timestamp.now(io, .boot);
@@ -355,7 +343,12 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         }
         try test_env.discover(gpa, &ws, &res, load, shared.release);
     }
+    // Discovery supplies CARGO_BIN_EXE_* for both env! and the guest's envp.
+    const env = if (test_mode) try test_env.merged(tmp) else null;
+    const guest_env = if (env) |*map| map else null;
+    const argv = try guestArgs(tmp, path, guest, environ, guest_env);
     const opts: lower.LowerOptions = .{
+        .guest_env = guest_env,
         .jobs = shared.jobs,
         .mode = .native,
         .emit_macho_entry = false,
@@ -452,7 +445,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     }
     var lazy: jit.Lazy = undefined;
     var engine: demand_jit.LazyJitEngine = undefined;
-    var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, if (linux_jit) .linux_jit else .native);
     defer if (demand) lazy.deinit();
     if (demand) state.attach(&lazy, &lowered);
     defer compiled.deinit(gpa);
@@ -711,10 +704,11 @@ test "main.run workspace examples with dev dependencies and arguments" {
     });
     const root = try dir.dir.realPathFileAlloc(io, ".", a);
     var out = Io.Writer.Allocating.init(a);
-    for ([_]Bytes{ "demo", "nested", "custom" }) |name|
-        try t.expectEqual(42, try execute(t.allocator, io, .empty, &.{ root, "-p", "app", "--example", name, "--", "hello" }, &out.writer, false, null));
     for ([_][]const Bytes{ &.{ root, "--example", "demo" }, &.{ root, "--example", "missing" }, &.{ root, "--example", "nested", "--bin", "app" }, &.{ root, "--bin", "app", "--example", "nested" } }) |args|
         try t.expectError(error.Diagnosed, execute(t.allocator, io, .empty, args, &out.writer, false, null));
+    try @import("../e2e_tests.zig").requireArmJit();
+    for ([_]Bytes{ "demo", "nested", "custom" }) |name|
+        try t.expectEqual(42, try execute(t.allocator, io, .empty, &.{ root, "-p", "app", "--example", name, "--", "hello" }, &out.writer, false, null));
 }
 
 test "main.run feature flags separate warm run images and reach build and test" {
@@ -752,9 +746,28 @@ test "main.run feature flags separate warm run images and reach build and test" 
     const build = @import("build_cmd.zig").cmdBuild;
     try t.expectEqual(1, try build(init, &.{ root, "--json-errors", "--features=base,extra" }, &out.writer));
     try t.expectEqual(1, try execute(t.allocator, t.io, .empty, &.{ root, "--features", "pg", "--list" }, &out.writer, true, null));
+    try @import("../e2e_tests.zig").requireArmJit();
     for (0..2) |_| {
         try t.expectEqual(7, try execute(t.allocator, t.io, .empty, &.{root}, &out.writer, false, dir.dir));
         try t.expectEqual(8, try execute(t.allocator, t.io, .empty, &.{ root, "--no-default-features" }, &out.writer, false, dir.dir));
         try t.expectEqual(1, try execute(t.allocator, t.io, .empty, &.{ root, "--all-features" }, &out.writer, false, dir.dir));
     }
+}
+
+// Child exec and std::env::var_os read envp immediately after the argv terminator.
+fn guestArgs(tmp: Allocator, path: Bytes, guest: []const Bytes, environ: std.process.Environ, env: ?*const std.process.Environ.Map) ![]?[*:0]const u8 {
+    const env_slice = if (env) |map|
+        (try map.createPosixBlock(tmp, .{})).slice
+    else if (builtin.os.tag == .windows) blk: {
+        const map = try environ.createMap(tmp);
+        break :blk (try map.createPosixBlock(tmp, .{})).slice;
+    } else environ.block.slice;
+    const argc = guest.len + 1;
+    const argv = try tmp.alloc(?[*:0]const u8, argc + 1 + env_slice.len + 1);
+    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
+    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
+    argv[argc] = null;
+    @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
+    argv[argc + 1 + env_slice.len] = null;
+    return argv;
 }

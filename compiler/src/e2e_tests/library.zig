@@ -14,6 +14,7 @@ const compileNative = @import("../e2e_tests.zig").compileNative;
 const checkSignature = @import("../e2e_tests.zig").checkSignature;
 
 test "e2e 10: u128 atto_usd + &dyn Trait vtable + String + Iterator + Darwin fs::read -> MAP_JIT + codesign Mach-O" {
+    try @import("../e2e_tests.zig").requireAppleSilicon();
     const io = testing.io;
     const path = "/tmp/blaze_e2e_rung2_input.txt";
     const input = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
@@ -88,6 +89,7 @@ test "e2e 10: u128 atto_usd + &dyn Trait vtable + String + Iterator + Darwin fs:
 // ============================================================================
 
 test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/slice + repr(C) size_of + Darwin env::args" {
+    try @import("../e2e_tests.zig").requireAppleSilicon();
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -253,6 +255,7 @@ test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/
 }
 
 test "e2e 14: Rung-4 hermetic — macro_rules!, [T; N] const generics, BTreeMap/HashMap/HashSet, read_dir, let-else" {
+    try @import("../e2e_tests.zig").requireAppleSilicon();
     const io = testing.io;
     const dir = Io.Dir.cwd();
     const root = "/tmp/blaze_e2e14_dir";

@@ -96,20 +96,23 @@ smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
   and codex-features, which need no model, network or credentials). What a runner without a
   GPU cannot build or test is listed with why in the entry's `excluded`.
 
-## 3-OS Zig Compiler & Open-Source Ecosystem Stable Gate
+## Before a stable release
 
-Every stable release (`0.x`, `0.x.y`, `1.0`, or `release/*`) **must** pass `.github/workflows/ecosystem-release-gate.yml` before tagging or publishing:
+Both must pass on the commit being tagged:
 
-1. **3-OS Zig `0.17.1` compiler matrix (`zig-compiler-3os`):** `compiler/` builds cleanly with Zig `0.17.1` and passes CLI smoke + host-supported tests on **`macOS ARM64` (`macos-15`)**, **`Linux x86_64` (`ubuntu-latest`)**, and **`Windows x86_64` (`windows-latest`)**.
-2. **Declarative open-source ecosystem gate (`ci/ecosystem.json` -> `ecosystem-stable-gate`):** every `tier = "stable-required"` project (`BurntSushi/ripgrep`, `indexable-inc/hello`, `crates/blaze-std/bl`) must build and pass every smoke check fail-closed. Projects marked `tier = "climbing"` (e.g. `sharkdp/hyperfine`, `sharkdp/fd`, `XAMPPRocky/tokei`) run non-blocking and report progress to `$GITHUB_STEP_SUMMARY`; external maintainers can add their public repo with a 5-line PR to `ci/ecosystem.json`.
+1. `ci.yml`: the native compiler's tests on macOS, Linux and Windows.
+2. `ecosystem.yml`: every `stable-required` project in `ci/ecosystem.json` builds and passes its
+   smoke commands. `climbing` projects are reported and block nothing.
 
-Daily dated canary tags (`v0.YYYYMMDD.N`) remain non-blocking. Maintainers can dry-run the exact fail-closed gate before tagging via `workflow_dispatch` with `release_gate=true`.
+Then install the archive with `site/install.sh` in an empty home on each system and run
+`blaze run` and `blaze test` on a new project. Publish only after that works. Two releases in
+December 2026 were published without this step, and could not run on the Macs people had.
 
 ## Hermetic CI
 
 Every external GitHub Action under `.github/` (workflows and composite actions) is pinned to an immutable 40-character
-commit SHA (zero floating major tags). The legacy C99 Stage-0 bootstrap (`tools/mblaze`) has been
-removed in favor of the native Zig `0.17.1` `blaze` compiler under `compiler/`.
+commit SHA (zero floating major tags). The compiler under
+`compiler/` builds with Zig `0.17.1`; there is no C bootstrap.
 
 ## Installing a channel
 

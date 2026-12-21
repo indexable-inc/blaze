@@ -33,7 +33,7 @@ RUN apt-get update \
 ENV BLAZE_HOME=/opt/blaze
 ENV PATH="/opt/blaze/bin:${PATH}"
 RUN curl -q --tlsv1.2 --proto '=https' --proto-redir '=https' -fsSL https://ix.dev/blaze -o /tmp/install.sh \
- && sh /tmp/install.sh --version "${BLAZE_VERSION}" --no-completions --no-man \
+ && sh /tmp/install.sh --version "${BLAZE_VERSION}" --minimal \
  && mkdir -p /opt/blaze/store \
  && rm /tmp/install.sh
 

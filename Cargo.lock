@@ -1574,15 +1574,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-ifc"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-pqc",
- "blaze-sfi-verify",
-]
-
-[[package]]
 name = "blaze-impls"
 version = "0.0.0"
 dependencies = [
@@ -1619,16 +1610,6 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-text",
-]
-
-[[package]]
-name = "blaze-kernel"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-hash",
- "blaze-own",
- "blaze-qtt",
 ]
 
 [[package]]
@@ -2003,15 +1984,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-p2p"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-ed25519",
- "blaze-pqc",
-]
-
-[[package]]
 name = "blaze-pack"
 version = "0.0.0"
 dependencies = [
@@ -2128,10 +2100,6 @@ dependencies = [
  "blaze-ids",
  "blaze-own",
 ]
-
-[[package]]
-name = "blaze-qtt"
-version = "0.0.0"
 
 [[package]]
 name = "blaze-query"
@@ -2378,15 +2346,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-security"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-ed25519",
- "blaze-std",
-]
-
-[[package]]
 name = "blaze-semver"
 version = "0.0.0"
 dependencies = [
@@ -2499,21 +2458,6 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-state"
-version = "0.0.0"
-dependencies = [
- "blaze-cbor",
- "blaze-data",
- "blaze-format-core",
- "blaze-hex",
- "blaze-ids",
- "blaze-machine",
- "blaze-own",
- "blaze-sim",
- "blaze-tab",
 ]
 
 [[package]]

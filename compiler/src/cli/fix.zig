@@ -271,7 +271,7 @@ const Plan = struct {
             defer file.close(p.io);
             if (!eq(expected, try p.read(dir, tmp))) return error.WorkspaceChanged;
             if (permissions) |mode| try file.setPermissions(p.io, mode);
-            try file.sync(p.io);
+            try publication.order(p.io, file);
         }
         try dir.rename(tmp, dir, path, p.io);
     }

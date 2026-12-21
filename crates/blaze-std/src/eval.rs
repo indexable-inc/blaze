@@ -85,7 +85,7 @@
 //! # Left out, and what each waits for
 //!
 //! - `Eval::stored(..)`, over the store and the remote cache: a kept entry there is bytes
-//!   (blaze-kernel's `Entry`), and a result has no encoding until `bstd::data` exists.
+//!   and a result has no encoding until `bstd::data` exists.
 //! - A generic `EvalKey` for structs by reflection: no crate in the tree uses `for const` field
 //!   loops outside tests yet, so a struct's key is a hand-written impl over its fields.
 //! - `f32` and `f64` keys: equal values must give equal keys, and `0.0 == -0.0` with two bit

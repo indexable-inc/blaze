@@ -14,8 +14,8 @@ between arena and heap collections. Choose storage by lifetime. Keep the vector 
    Supply `using alloc: Alloc<'_>` where storage grows. If helpers could mix providers,
    thread the scope's borrowed `BrandedAlloc` with `cap::BrandedVec`. Never infer allocator
    identity from a matching lifetime alone.
-3. Preserve the old guarantees. [RegionVec](../../../crates/blaze-mem/src/region_vec.rs)
-   reserves addresses and commits pages in place. Replace retained pointers with checked
+3. Preserve the old guarantees. `RegionVec`, since deleted,
+   reserved addresses and committed pages in place. Replace retained pointers with checked
    indices or establish stable storage before migrating. Preserve maximum lengths and
    failure behavior. Reserve known, validated counts before interleaving bump allocations.
 4. Account for every element and block on success, early return and failure.

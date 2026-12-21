@@ -1,7 +1,7 @@
 ---
 status: plan
 phase: partial
-built: [crates/blaze-lint/src/marks.rs, crates/blaze-lint/src/engine.rs, crates/blaze-emit/src/enc.rs]
+built: [crates/blaze-lint/src/marks.rs, crates/blaze-lint/src/engine.rs, crates/blaze-enc-a64/src/enc.rs]
 unbuilt: [crates/blaze-lir/src/const_time.rs]
 summary: "First-class PL constant-time verification stack across blaze-lint, blaze-lir, and blaze-emit: two-level information-flow control (Secret<T>/Choice + #[blaze::constant_time]), constant-time-preserving compilation (CT-PC) that prevents branch reintroduction, and ARMv8.4 FEAT_DIT hardware timing enforcement on Apple Silicon and ARM64 servers."
 date: 2026-12-03
@@ -10,7 +10,7 @@ date: 2026-12-03
 
 ## Where it stands
 
-- Built: `#![blaze::constant_time]` / `#[blaze::constant_time]` scope tracking and `blaze::constant_time` division lint (`crates/blaze-lint/src/marks.rs`, `crates/blaze-lint/src/engine.rs`), and AArch64 `FEAT_DIT` (`msr DIT, #1` / `msr DIT, #0`) instruction encoders (`crates/blaze-emit/src/enc.rs`).
+- Built: `#![blaze::constant_time]` / `#[blaze::constant_time]` scope tracking and `blaze::constant_time` division lint (`crates/blaze-lint/src/marks.rs`, `crates/blaze-lint/src/engine.rs`), and AArch64 `FEAT_DIT` (`msr DIT, #1` / `msr DIT, #0`) instruction encoders (`crates/blaze-enc-a64/src/enc.rs`).
 - Not built: `bstd::Secret<T>` / `Choice` surface types, SSA constant-time information-flow verifier (`crates/blaze-lir/src/const_time.rs`, deferred until `FnAttrs::CONSTANT_TIME` is wired end-to-end), and CT-PC optimizer preservation flags.
 
 Cryptographic code in mainstream Rust relies on fragile conventions (`subtle`, `black_box` barriers) that LLVM is legally allowed to undo during optimization: turning branchless `select` masks back into conditional branches, folding Barrett reductions into variable-latency `udiv`, or spilling secret masks into table lookups. Because blaze owns the entire stack—surface linter (`crates/blaze-lint`), low-level SSA IR (`crates/blaze-lir`), and native codegen (`crates/blaze-emit`)—constant-time execution is enforced as a first-class compiler property rather than a best-effort library idiom.
@@ -58,9 +58,9 @@ Owning `crates/blaze-lir` and `crates/blaze-emit` lets blaze enforce CT-PC direc
 
 Even branchless, division-free machine code can exhibit operand-dependent microarchitectural latency (e.g. early-out multipliers, zero-value data speculation, or data-memory-dependent prefetchers such as DMP on Apple Silicon) unless the core is placed in Data Independent Timing mode (`PSTATE.DIT = 1`).
 
-`crates/blaze-emit/src/enc.rs` provides verified AArch64 `FEAT_DIT` encoders (pinned in `crates/blaze-emit/src/enc_tests.rs` against ARM ARM DDI 0487 C5.2.4 / C6.2 and Apple Silicon's ARMv8.4 assembler):
+`crates/blaze-enc-a64/src/enc.rs` provides verified AArch64 `FEAT_DIT` encoders (pinned in `crates/blaze-enc-a64/src/enc_tests.rs` against ARM ARM DDI 0487 C5.2.4 / C6.2 and Apple Silicon's ARMv8.4 assembler):
 
-| Helper (`crates/blaze-emit/src/enc.rs`) | Assembly | Encoding | Purpose |
+| Helper (`crates/blaze-enc-a64/src/enc.rs`) | Assembly | Encoding | Purpose |
 | --- | --- | --- | --- |
 | `enc::msr_dit_enable()` | `msr dit, #1` | `0xd503_415f` | Set `PSTATE.DIT = 1` on CT entry |
 | `enc::msr_dit_disable()` | `msr dit, #0` | `0xd503_405f` | Clear `PSTATE.DIT = 0` |
@@ -94,7 +94,7 @@ Per Blaze's testing discipline (`bstd` skill), verification includes both positi
   6. **Planted-bug control:** disabling stack-slot taint propagation (`propagate_slots = false`) on test #5 misses the violation (`0 violations`), proving test #5 genuinely exercises spill tracking.
   7. Callee policy check: unverified callee flags `SecretCall`, `allowed_callees` permits the call while preserving return taint, and `declassify_callees` clears return taint.
 - **`crates/blaze-lint/src/tests.rs` (`constant_time_scope_and_div_lint`):** verifies `#![blaze::constant_time]` / `#[blaze::constant_time]` parsing, `RootMarks` and `Scope` key isolation, child-scope propagation, `/`/`/=`/`%`/`%=` detection, `#[expect(blaze::constant_time, reason = "..")]` suppression (refusing bare `#[expect]` without a reason), and silence on Barrett/bitwise code.
-- **`crates/blaze-emit/src/enc_tests.rs`:** pins exact binary fields and hex constants for `msr_dit_enable`, `msr_dit_disable`, `mrs_dit`, and `msr_dit_reg`.
+- **`crates/blaze-enc-a64/src/enc_tests.rs`:** pins exact binary fields and hex constants for `msr_dit_enable`, `msr_dit_disable`, `mrs_dit`, and `msr_dit_reg`.
 
 ## 5. Remaining Work
 

@@ -74,7 +74,7 @@ const CompileBatch = struct {
                 batch.failures[id] = err;
                 return;
             };
-            if (batch.mode == .native and !leaf(f)) {
+            if (!batch.mode.isSfi() and !leaf(f)) {
                 batch.results[idx].is_leaf = false;
                 return;
             }
@@ -211,7 +211,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     if (count != 0) {
         const order = try scratch.alloc(usize, count);
         const results = try scratch.alloc(FnCompiled, count);
-        const masks = if (ipra and mode == .native) try scratch.alloc(u32, count) else null;
+        const masks = if (ipra and !mode.isSfi()) try scratch.alloc(u32, count) else null;
         if (masks) |table| @memset(table, FULL_CALLER_SAVED);
         const lease = if (count >= 16) work_pool.acquireSharedPool() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

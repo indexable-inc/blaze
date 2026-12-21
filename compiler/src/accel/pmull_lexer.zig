@@ -14,7 +14,7 @@ pub const Token = packed struct(u64) {
 };
 
 pub fn prefixXor(bits: u64) u64 {
-    if (arm) {
+    if (comptime @import("builtin").cpu.has(.aarch64, .aes)) {
         const Pair = @Vector(2, u64);
         const product = asm (
             \\ pmull %[out].1q, %[a].1d, %[b].1d
