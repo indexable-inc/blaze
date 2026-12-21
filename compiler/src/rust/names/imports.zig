@@ -1,0 +1,494 @@
+//! Import worklist. A read subscribes to its binding, even on a miss. Globs
+//! subscribe to module deltas, so adding one item never rescans a module.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const defs = @import("defs.zig");
+const Symbols = @import("tt.zig").Symbols;
+const Symbol = ids.Symbol;
+const Def = ids.Def;
+const Ns = defs.Namespace;
+const Vis = defs.Visibility;
+const A = std.mem.Allocator;
+const Map = std.AutoHashMapUnmanaged;
+const List = std.ArrayList;
+const spaces = [_]Ns{ .types, .values, .macros };
+const none = std.math.maxInt(u32);
+
+pub const Use = struct {
+    scope: Def,
+    path: []const Symbol,
+    alias: ?Symbol = null,
+    glob: bool = false,
+    global: bool = false,
+    vis: Vis,
+    place: defs.Place,
+    token: @import("../syntax/tree.zig").Token,
+};
+
+pub const Key = struct { scope: Def, ns: Ns, name: Symbol };
+const Module = struct {
+    parent: Def = .none,
+    keys: List(Key) = .empty,
+    globs: List(u32) = .empty,
+};
+const Binding = struct {
+    def: Def,
+    vis: Vis,
+    problem: ?defs.Code = null,
+};
+const Slot = struct {
+    winner: ?Binding = null,
+    weak: bool = true,
+    first: u32 = none,
+    watch: u32 = none,
+};
+const Contribution = struct { key: Key, id: u32 };
+const Candidate = struct {
+    binding: ?Binding,
+    next: u32,
+    glob: bool,
+};
+const Watch = struct { id: u32, next: u32 };
+const Pending = struct {
+    use: Use,
+    source: ?Def = null,
+    resolved: ?Def = null,
+    problem: ?defs.Code = null,
+    queued: bool = false,
+};
+const Event = union(enum) { check: u32, change: Key };
+const Search = struct {
+    scope: Def,
+    path: []const Symbol,
+    global: bool,
+    ns: Ns,
+    use: ?u32 = null,
+};
+const Answer = struct {
+    binding: ?Binding = null,
+    rest: u32 = 0,
+    problem: ?defs.Code = null,
+};
+
+pub const Table = struct {
+    a: A,
+    symbols: *Symbols,
+    root: Def,
+    edition: ids.Edition,
+    crate_kw: Symbol,
+    self_kw: Symbol,
+    super_kw: Symbol,
+    underscore: Symbol,
+    prelude: ?Def = null,
+    faults: List(defs.Fault) = .empty,
+    modules: Map(Def, Module) = .empty,
+    externs: Map(Symbol, Def) = .empty,
+    slots: Map(Key, Slot) = .empty,
+    uses: List(Pending) = .empty,
+    positions: Map(defs.Place, u32) = .empty,
+    watches: List(Watch) = .empty,
+    watched: Map(Contribution, void) = .empty,
+    candidates: List(Candidate) = .empty,
+    contributions: Map(Contribution, u32) = .empty,
+    events: List(Event) = .empty,
+
+    pub fn init(a: A, symbols: *Symbols, root: Def, edition: ids.Edition) !Table {
+        var t: Table = .{
+            .a = a,
+            .root = root,
+            .symbols = symbols,
+            .edition = edition,
+            .crate_kw = try sym(symbols, "crate"),
+            .self_kw = try sym(symbols, "self"),
+            .super_kw = try sym(symbols, "super"),
+            .underscore = try sym(symbols, "_"),
+        };
+        try t.module(root, .none);
+        return t;
+    }
+
+    pub fn module(t: *Table, def: Def, parent: Def) !void {
+        (try t.ensureModule(def)).parent = parent;
+    }
+
+    fn ensureModule(t: *Table, def: Def) !*Module {
+        const entry = try t.modules.getOrPut(t.a, def);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        return entry.value_ptr;
+    }
+
+    pub fn names(t: *const Table, scope: Def) []const Key {
+        return if (t.modules.get(scope)) |m| m.keys.items else &.{};
+    }
+
+    pub fn copyPublic(t: *Table, other: *const Table) !void {
+        var it = other.modules.iterator();
+        while (it.next()) |pair| {
+            const scope = pair.key_ptr.*;
+            if (t.names(scope).len != 0) continue;
+            try t.module(scope, pair.value_ptr.parent);
+            for (pair.value_ptr.keys.items) |key| {
+                const res = other.lookup(scope, key.ns, key.name) orelse continue;
+                try t.define(scope, key.ns, key.name, res.def, .public);
+            }
+        }
+    }
+
+    pub fn external(t: *Table, name: Symbol, def: Def) !void {
+        try t.externs.put(t.a, name, def);
+        _ = try t.ensureModule(def);
+        try t.changed(.{ .scope = .none, .name = name, .ns = .types });
+    }
+
+    pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
+        if (name == t.underscore or name == .empty) return;
+        const key: Key = .{ .scope = scope, .name = name, .ns = ns };
+        if (t.contributions.get(.{ .key = key, .id = none })) |i| {
+            const old = t.candidates.items[i].binding.?;
+            if (old.def != def) {
+                try t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(@backingInt(name)) });
+                return;
+            }
+        }
+        try t.offer(key, none, .{ .def = def, .vis = vis });
+    }
+
+    pub fn add(t: *Table, use: Use) !void {
+        const id: u32 = @intCast(t.uses.items.len);
+        try t.positions.put(t.a, use.place, id);
+        try t.uses.append(t.a, .{ .use = use });
+        try t.enqueue(id);
+    }
+
+    fn enqueue(t: *Table, id: u32) !void {
+        if (t.uses.items[id].queued) return;
+        t.uses.items[id].queued = true;
+        try t.events.append(t.a, .{ .check = id });
+    }
+
+    fn visible(t: *const Table, vis: Vis, from: Def) bool {
+        if (vis == .public) return true;
+        var cur = from;
+        while (cur != Def.none) {
+            if (cur == vis.restricted) return true;
+            cur = (t.modules.get(cur) orelse return false).parent;
+            if (cur == from) return false;
+        }
+        return false;
+    }
+
+    fn wider(t: *const Table, a: Vis, b: Vis) bool {
+        return a == .public or (b == .restricted and t.visible(a, b.restricted));
+    }
+
+    fn changed(t: *Table, key: Key) !void {
+        if (t.slots.get(key)) |slot| {
+            var i = slot.watch;
+            while (i != none) {
+                const w = t.watches.items[i];
+                try t.enqueue(w.id);
+                i = w.next;
+            }
+        }
+        if (t.modules.get(key.scope)) |m| {
+            if (m.globs.items.len != 0) try t.events.append(t.a, .{ .change = key });
+        }
+    }
+
+    fn getSlot(t: *Table, key: Key) !*Slot {
+        const entry = try t.slots.getOrPut(t.a, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        return entry.value_ptr;
+    }
+
+    fn offer(t: *Table, key: Key, id: u32, binding: ?Binding) !void {
+        const source: Contribution = .{ .key = key, .id = id };
+        if (binding == null and !t.contributions.contains(source)) return;
+        const slot = try t.getSlot(key);
+        const entry = try t.contributions.getOrPut(t.a, source);
+        if (!entry.found_existing) {
+            if (slot.first == none) {
+                const m = try t.ensureModule(key.scope);
+                try m.keys.append(t.a, key);
+            }
+            entry.value_ptr.* = @intCast(t.candidates.items.len);
+            try t.candidates.append(t.a, .{ .next = slot.first, .glob = id != none and t.uses.items[id].use.glob, .binding = binding });
+            slot.first = entry.value_ptr.*;
+        } else {
+            const prev = &t.candidates.items[entry.value_ptr.*].binding;
+            if (std.meta.eql(prev.*, binding)) return;
+            prev.* = binding;
+        }
+        var best: ?Binding = if (entry.found_existing) null else slot.winner;
+        var weak = if (entry.found_existing) true else slot.weak;
+        var i = slot.first;
+        while (i != none) {
+            const c = t.candidates.items[i];
+            i = if (entry.found_existing) c.next else none;
+            const b = c.binding orelse continue;
+            if (!weak and c.glob) continue;
+            if (best == null or weak != c.glob) {
+                best = b;
+                weak = c.glob;
+            } else if (best.?.def != b.def) {
+                best.?.problem = if (weak) .ambiguous else .duplicate;
+            } else if (t.wider(b.vis, best.?.vis)) best.?.vis = b.vis;
+        }
+        slot.weak = weak;
+        if (std.meta.eql(slot.winner, best)) return;
+        slot.winner = best;
+        try t.changed(key);
+    }
+
+    fn read(t: *const Table, key: Key, subscriber: ?u32) A.Error!?Binding {
+        if (subscriber) |id| {
+            // Only the mutable solver supplies a subscription.
+            const table = @constCast(t);
+            const entry = try table.watched.getOrPut(t.a, .{ .key = key, .id = id });
+            if (!entry.found_existing) {
+                const slot = try table.getSlot(key);
+                try table.watches.append(t.a, .{ .id = id, .next = slot.watch });
+                slot.watch = @intCast(t.watches.items.len - 1);
+            }
+        }
+        if (key.scope == Def.none) return .{ .def = t.externs.get(key.name) orelse return null, .vis = .public };
+        return (t.slots.get(key) orelse return null).winner;
+    }
+
+    fn search(t: *const Table, q: Search) A.Error!Answer {
+        if (q.path.len == 0) return .{};
+        var i: usize = 0;
+        const first = q.path[0];
+        const old = t.edition == .rust2015;
+        var scope = q.scope;
+        var lexical = !q.global;
+        if (first == t.crate_kw) {
+            scope = t.root;
+            lexical = false;
+            i = 1;
+        } else if (first == t.self_kw or first == t.super_kw) {
+            lexical = false;
+            if (first == t.self_kw) i = 1;
+            while (i < q.path.len and q.path[i] == t.super_kw) : (i += 1) {
+                scope = (t.modules.get(scope) orelse return .{}).parent;
+                if (scope == Def.none) return .{};
+            }
+        } else if (old and (q.use != null or q.global)) {
+            scope = t.root;
+            lexical = false;
+        } else if (q.global) scope = .none;
+        var found: Binding = .{ .def = scope, .vis = .public };
+        while (i < q.path.len) : (i += 1) {
+            const ns = if (i + 1 == q.path.len) q.ns else Ns.types;
+            var key: Key = .{ .scope = scope, .ns = ns, .name = q.path[i] };
+            var result = try t.read(key, q.use);
+            if (result == null and lexical and i == 0 and !old and ns == .types) {
+                key.scope = .none;
+                result = try t.read(key, q.use);
+            }
+            if (result == null and lexical and i == 0 and t.prelude != null and q.use == null) {
+                key.scope = t.prelude.?;
+                result = try t.read(key, null);
+            }
+            found = result orelse return .{};
+            if (found.problem) |issue| return .{ .problem = issue };
+            if (!t.visible(found.vis, q.scope)) return .{ .problem = .private };
+            scope = found.def;
+            if (i + 1 < q.path.len and !t.modules.contains(scope)) return .{ .binding = found, .rest = @intCast(q.path.len - i - 1) };
+        }
+        return .{ .binding = found };
+    }
+
+    pub fn lookup(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?defs.Res {
+        const slot = t.slots.get(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
+        const b = slot.winner orelse return null;
+        if (b.problem != null or b.vis != .public) return null;
+        return .{ .def = b.def };
+    }
+
+    fn query(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) Answer {
+        return t.search(.{ .scope = scope, .ns = ns, .path = path, .global = global }) catch unreachable; // No subscriptions, no allocations.
+    }
+
+    pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Partial {
+        const a = t.query(scope, ns, path, global);
+        return .{ .res = .{ .def = (a.binding orelse return null).def }, .unresolved = a.rest };
+    }
+
+    pub fn problem(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Code {
+        return t.query(scope, ns, path, global).problem;
+    }
+
+    pub fn imported(t: *const Table, place: defs.Place) ?defs.Partial {
+        const id = t.positions.get(place) orelse return null;
+        const u = t.uses.items[id];
+        return .{ .res = if (u.resolved) |d| .{ .def = d } else .err };
+    }
+
+    fn spread(t: *Table, id: u32, key: Key) !void {
+        const pending = t.uses.items[id];
+        if (pending.source != key.scope) return;
+        const u = pending.use;
+        const b = t.slots.get(key).?.winner;
+        var binding: ?Binding = null;
+        if (b) |v| {
+            if (t.visible(v.vis, u.scope)) {
+                binding = v;
+                if (t.wider(v.vis, u.vis)) binding.?.vis = u.vis;
+            }
+        }
+        try t.offer(.{ .scope = u.scope, .ns = key.ns, .name = key.name }, id, binding);
+    }
+
+    fn check(t: *Table, id: u32) !void {
+        const p = &t.uses.items[id];
+        const u = p.use;
+        p.queued = false;
+        p.problem = null;
+        p.resolved = null;
+        if (u.path.len == 0) return;
+        const self_leaf = u.path.len > 1 and u.path[u.path.len - 1] == t.self_kw;
+        const path = if (self_leaf) u.path[0 .. u.path.len - 1] else u.path;
+        const name = u.alias orelse path[path.len - 1];
+        var failure: ?defs.Code = null;
+        for (spaces) |ns| {
+            if ((u.glob or self_leaf) and ns != .types) break;
+            const a = try t.search(.{ .scope = u.scope, .ns = ns, .path = path, .global = u.global, .use = id });
+            if (a.problem) |issue| failure = issue;
+            var imported_binding: ?Binding = null;
+            if (a.binding) |b| {
+                if (a.rest == 0) {
+                    if (u.glob) {
+                        if (t.modules.contains(b.def) and b.def != u.scope) p.resolved = b.def;
+                    } else {
+                        if (p.resolved == null) p.resolved = b.def;
+                        imported_binding = .{ .def = b.def, .vis = u.vis };
+                        if (!t.wider(b.vis, u.vis)) {
+                            imported_binding.?.vis = b.vis;
+                            p.problem = .private;
+                        }
+                    }
+                }
+            }
+            if (!u.glob and name != t.underscore) try t.offer(.{ .scope = u.scope, .name = name, .ns = ns }, id, imported_binding);
+        }
+        if (p.resolved == null) p.problem = failure orelse .unresolved_import;
+        if (u.glob and p.resolved != p.source) {
+            if (p.source) |old| {
+                for (t.names(old)) |key| try t.offer(.{ .scope = u.scope, .name = key.name, .ns = key.ns }, id, null);
+            }
+            p.source = p.resolved;
+            if (p.source) |src| {
+                try t.modules.getPtr(src).?.globs.append(t.a, id);
+                for (t.names(src)) |key| try t.spread(id, key);
+            }
+        }
+    }
+
+    pub fn solve(t: *Table) !void {
+        var i: usize = 0;
+        while (i < t.events.items.len) : (i += 1) {
+            // A self-invalidating alias cycle cannot yield a usable fixed point.
+            if (i > 64 * (1 + t.uses.items.len + t.contributions.count() + t.watches.items.len)) {
+                const u = t.uses.items[0].use;
+                try t.faults.append(t.a, .{ .place = u.place, .token = u.token, .code = .gap, .text = "unstable import cycle" });
+                break;
+            }
+            switch (t.events.items[i]) {
+                .check => |id| try t.check(id),
+                .change => |key| for (t.modules.get(key.scope).?.globs.items) |id| try t.spread(id, key),
+            }
+        }
+        t.events.clearRetainingCapacity();
+    }
+
+    pub fn finish(t: *Table) !void {
+        try t.solve();
+        for (t.uses.items) |p| {
+            const u = p.use;
+            var issue = p.problem;
+            if (!u.glob and u.path.len != 0) {
+                const name = u.alias orelse u.path[u.path.len - 1];
+                for (spaces) |ns| {
+                    const key: Key = .{ .scope = u.scope, .ns = ns, .name = name };
+                    const slot = t.slots.get(key) orelse continue;
+                    if (slot.winner) |b| {
+                        if (b.problem == .duplicate) issue = .duplicate;
+                    }
+                }
+            }
+            if (issue) |code| try t.faults.append(t.a, .{ .place = u.place, .token = u.token, .code = code, .text = if (u.path.len == 0) "empty import" else t.symbols.get(@backingInt(u.path[u.path.len - 1])) });
+        }
+    }
+};
+
+fn sym(s: *Symbols, text: []const u8) !Symbol {
+    return @fromBackingInt(try s.intern(text));
+}
+
+test "rust.names imports wake late aliases, retract shadowed globs and preserve privacy" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(Symbols);
+    try s.init(a);
+    defer s.deinit();
+    const c: ids.Crate = @fromBackingInt(1);
+    const root = try Def.init(c, 0);
+    const left = try Def.init(c, 1);
+    const right = try Def.init(c, 2);
+    const x = try Def.init(c, 3);
+    const y = try Def.init(c, 4);
+    var t = try Table.init(a, s, root, .rust2021);
+    const l = try sym(s, "l");
+    const r = try sym(s, "r");
+    const item = try sym(s, "item");
+    const alias = try sym(s, "alias");
+    const secret = try sym(s, "hidden");
+    try t.module(left, root);
+    try t.module(right, root);
+    try t.define(root, .types, l, left, .public);
+    try t.define(root, .types, r, right, .public);
+    const at: defs.Place = .{ .buffer = @fromBackingInt(0), .node = .none };
+    const glob: Use = .{ .scope = root, .path = &.{l}, .glob = true, .vis = .public, .place = at, .token = @fromBackingInt(0) };
+    var single = glob;
+    single.glob = false;
+    single.path = &.{item};
+    single.alias = alias;
+    single.place.node = @fromBackingInt(1);
+    try t.add(single);
+    try t.add(glob);
+    var other = glob;
+    other.place.node = @fromBackingInt(2);
+    other.path = &.{r};
+    try t.add(other);
+    try t.solve();
+    try t.define(left, .values, item, x, .public);
+    try t.define(left, .types, secret, x, .{ .restricted = left });
+    try t.solve();
+    try testing.expectEqual(x, t.lookup(root, .values, alias).?.def);
+    try testing.expectEqual(defs.Code.private, t.problem(right, .types, &.{ t.crate_kw, l, secret }, false).?);
+    try testing.expect(t.lookup(root, .types, secret) == null);
+    try t.define(right, .values, item, y, .public);
+    try t.solve();
+    try testing.expectEqual(defs.Code.ambiguous, t.problem(root, .values, &.{item}, false).?);
+    try testing.expect(t.lookup(root, .values, alias) == null);
+    try t.define(root, .values, item, y, .public);
+    try t.define(root, .types, item, x, .public);
+    try t.finish();
+    try testing.expectEqual(0, t.faults.items.len);
+    try testing.expectEqual(x, t.imported(single.place).?.res.def);
+    try testing.expectEqual(y, t.lookup(root, .values, alias).?.def);
+    try testing.expectEqual(1, t.resolve(root, .values, &.{ alias, item }, false).?.unresolved);
+
+    const dep = try Def.init(@fromBackingInt(2), 0);
+    var consumer = try Table.init(a, s, dep, .rust2024);
+    try consumer.external(alias, root);
+    try consumer.copyPublic(&t);
+    try testing.expectEqual(y, consumer.resolve(dep, .values, &.{ alias, item }, true).?.res.def);
+    consumer.prelude = root;
+    try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, false).?.res.def);
+    consumer.edition = .rust2015;
+    try testing.expect(consumer.resolve(dep, .types, &.{alias}, true) == null);
+}
