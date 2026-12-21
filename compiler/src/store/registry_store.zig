@@ -2,7 +2,7 @@
 // a separate directory lifetime from workspace compaction and collection.
 const std = @import("std");
 const cache = @import("artifact_cache.zig");
-// BZDH02LE. Tight SoA columns, u32 indices and lengths relative to any
+// BZDH03LE. Tight SoA columns, u32 indices and lengths relative to any
 // page-aligned base. Bump the domain on frontend or column layout changes.
 
 const api = @import("../sema/workspace.zig");
@@ -15,7 +15,7 @@ const A = std.mem.Allocator;
 const B = []const u8;
 const Io = std.Io;
 const Id = cas.ContentId;
-const magic = "BZDH02LE";
+const magic = "BZDH03LE";
 
 pub const metadata = "@blaze.inputs";
 
@@ -174,7 +174,7 @@ pub fn identity(registry_id: Id, root: B) Id {
     return cas.hashDomain(magic, &(registry_id ++ cas.hashRaw(root)));
 }
 const Edge = extern struct { node: u32, child: u32 };
-const File = struct { path: B, row: api.SourceFileRow, edges: []const Edge };
+const File = struct { path: B, row: api.SourceFileRow, edges: []const Edge, traits: TraitSummary };
 pub const Heap = struct {
     mapping: []align(std.heap.page_size_min) const u8,
     files: []const File,
@@ -258,6 +258,7 @@ const Encoder = struct {
             try e.word(child - start);
         }
         std.mem.writeInt(u32, e.buf.items[pos..][0..4], @intCast((e.buf.items.len - pos - 4) / 8), .little);
+        try encodeTraits(e, ws, index);
     }
 };
 
@@ -339,7 +340,7 @@ const Decoder = struct {
         }
         const edges: []const Edge = @alignCast(std.mem.bytesAsSlice(Edge, try d.take(@as(usize, try d.word()) * 8)));
         for (edges) |edge| if (edge.node >= ast.nodes.len or edge.child >= count) return error.Corrupt;
-        return .{ .path = path, .edges = edges, .row = .{ .src = src, .path = .empty, .crate_id = id, .batch_owned = true, .owns_src = false, .content_id = if (hash) digest else cas.zero_id, .ast = ast, .lexed = .{ .tokens = tokens, .invalid_count = invalid, .doc_comment_count = docs } } };
+        return .{ .path = path, .edges = edges, .traits = try decodeTraits(d, &ast), .row = .{ .src = src, .path = .empty, .crate_id = id, .batch_owned = true, .owns_src = false, .content_id = if (hash) digest else cas.zero_id, .ast = ast, .lexed = .{ .tokens = tokens, .invalid_count = invalid, .doc_comment_count = docs } } };
     }
 };
 // Graph cfg strings die before the Workspace. Retain one snapshot per crate.
@@ -399,4 +400,215 @@ fn decode(a: A, b: []align(std.heap.page_size_min) const u8, id: u32, cfg: Cfg, 
     for (files) |*file| file.* = try d.file(id, count, snapshot, hash);
     if (d.rest.len != 0) return error.Corrupt;
     return .{ .mapping = b, .files = files };
+}
+
+// Heap construction precedes interning, import resolution and ItemId assignment.
+// Cache file-local discrimination keys. Only the workspace can rebind a spelling
+// to its nominal owner. Member ranges reuse the AST's mapped u32 column.
+const trait_magic = "BZTR01LE";
+const resolve = @import("../sema/resolve.zig");
+const Name = extern struct {
+    start: u32,
+    len: u32,
+    fn intern(buf: *std.ArrayList(u8), a: A, bytes: B) !Name {
+        const start = std.math.cast(u32, buf.items.len) orelse return error.TooLarge;
+        const len = std.math.cast(u32, bytes.len) orelse return error.TooLarge;
+        try buf.appendSlice(a, bytes);
+        return .{ .start = start, .len = len };
+    }
+    fn valid(name: Name, bytes: B) bool {
+        return name.start <= bytes.len and name.len <= bytes.len - name.start;
+    }
+    fn get(name: Name, bytes: B) B {
+        return bytes[name.start..][0..name.len];
+    }
+};
+const Impl = extern struct {
+    node: u32,
+    trait_ty: u32,
+    self_ty: u32,
+    first: u32,
+    count: u32,
+    owner: Name,
+    trait: Name,
+};
+const Method = extern struct {
+    node: u32,
+    name: Name,
+    fn less(_: void, x: Method, y: Method) bool {
+        return x.node < y.node;
+    }
+};
+pub const TraitSummary = struct {
+    impls: []const Impl,
+    methods: []const Method,
+    names: B,
+    extra: []const u32,
+
+    fn lookup(comptime T: type, rows: []const T, node: u32) ?T {
+        var lo: usize = 0;
+        var hi = rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (rows[mid].node == node) return rows[mid];
+            if (rows[mid].node < node) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+    pub fn implInfo(s: TraitSummary, node: u32) ?struct { info: parser.Ast.ImplInfo, owner: B, trait: B } {
+        const row = lookup(Impl, s.impls, node) orelse return null;
+        return .{ .owner = row.owner.get(s.names), .trait = row.trait.get(s.names), .info = .{
+            .trait_ty = row.trait_ty,
+            .self_ty = row.self_ty,
+            .members = s.extra[row.first..][0..row.count],
+        } };
+    }
+    pub fn methodName(s: TraitSummary, node: u32) ?B {
+        const row = lookup(Method, s.methods, node) orelse return null;
+        return row.name.get(s.names);
+    }
+};
+
+pub fn traitSummaries(a: A, ws: *const api.Workspace) ![]?*const TraitSummary {
+    const out = try a.alloc(?*const TraitSummary, ws.files.len);
+    @memset(out, null);
+    for (ws.dep_heaps.items) |heap| {
+        const start = ws.crates.items(.file_start)[heap.files[0].row.crate_id];
+        for (heap.files, start..) |*file, id| {
+            // Expansion can replace a mapped file after publication.
+            if (file.traits.impls.len != 0 and ws.files.items(.ast)[id].nodes.bytes == file.row.ast.nodes.bytes)
+                out[id] = &file.traits;
+        }
+    }
+    return out;
+}
+
+fn encodeTraits(e: *Encoder, ws: *const api.Workspace, id: u32) !void {
+    const ast = &ws.files.items(.ast)[id];
+    const lexed = &ws.files.items(.lexed)[id];
+    const src = ws.files.items(.src)[id];
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(e.a);
+    var methods: std.ArrayList(Method) = .empty;
+    defer methods.deinit(e.a);
+    try e.buf.appendSlice(e.a, trait_magic);
+    const pos = e.buf.items.len;
+    try e.word(0);
+    const tags = ast.nodes.items(.tag);
+    if (ast.summary.impl_count != 0) for (tags, 0..) |tag, i| {
+        if (tag != .item_impl) continue;
+        const node: u32 = @intCast(i);
+        const info = ast.implInfo(node);
+        if (info.is_negative or info.self_ty == parser.null_node) continue;
+        const row = Impl{
+            .node = node,
+            .trait_ty = info.trait_ty,
+            .self_ty = info.self_ty,
+            .first = ast.nodes.items(.lhs)[node] + 2,
+            .count = @intCast(info.members.len),
+            .owner = try Name.intern(&names, e.a, resolve.extractTypeHead(ws, id, info.self_ty)),
+            .trait = try Name.intern(&names, e.a, resolve.extractTypeHead(ws, id, info.trait_ty)),
+        };
+        try e.buf.appendSlice(e.a, std.mem.asBytes(&row));
+        for (info.members) |member| {
+            if (tags[member] != .item_fn) continue;
+            const bytes = resolve.tokText(src, lexed, ast.fnInfo(member).name_tok);
+            try methods.append(e.a, .{ .node = member, .name = try Name.intern(&names, e.a, bytes) });
+        }
+    };
+    const n = (e.buf.items.len - pos - 4) / @sizeOf(Impl);
+    std.mem.writeInt(u32, e.buf.items[pos..][0..4], @intCast(n), .little);
+    std.mem.sortUnstable(Method, methods.items, {}, Method.less);
+    try e.word(methods.items.len);
+    try e.buf.appendSlice(e.a, std.mem.sliceAsBytes(methods.items));
+    try e.string(names.items);
+}
+
+fn traitRows(d: *Decoder, comptime T: type, limit: usize) ![]const T {
+    const n: usize = try d.word();
+    if (n > limit or n > d.rest.len / @sizeOf(T) or @intFromPtr(d.rest.ptr) % @alignOf(T) != 0) return error.Corrupt;
+    return @alignCast(std.mem.bytesAsSlice(T, try d.take(n * @sizeOf(T))));
+}
+fn decodeTraits(d: *Decoder, ast: *const parser.Ast) !TraitSummary {
+    if (!std.mem.eql(u8, try d.take(8), trait_magic)) return error.Corrupt;
+    const n = ast.nodes.len;
+    const impls = try traitRows(d, Impl, n);
+    const methods = try traitRows(d, Method, n);
+    const names = try d.string();
+    const extra = ast.extra_data.items;
+    for (impls, 0..) |row, i| {
+        if (row.node >= n or (i != 0 and row.node <= impls[i - 1].node) or
+            row.self_ty >= n or (row.trait_ty != parser.null_node and row.trait_ty >= n) or
+            row.first < 2 or row.first > extra.len or row.count > extra.len - row.first or
+            !row.owner.valid(names) or !row.trait.valid(names)) return error.Corrupt;
+        if (ast.nodes.items(.lhs)[row.node] != row.first - 2 or ast.nodes.items(.rhs)[row.node] != row.first + row.count or
+            extra[row.first - 2] != row.trait_ty or extra[row.first - 1] != row.self_ty) return error.Corrupt;
+        for (extra[row.first..][0..row.count]) |member| if (member >= n) return error.Corrupt;
+    }
+    for (methods, 0..) |row, i| {
+        if (row.node >= n or (i != 0 and row.node <= methods[i - 1].node) or !row.name.valid(names)) return error.Corrupt;
+    }
+    return .{ .impls = impls, .methods = methods, .names = names, .extra = extra };
+}
+
+test "sema.registry BZTR01 relocatable impl and method names validate before lookup" {
+    const t = std.testing;
+    const a = t.allocator;
+    var ws = try api.Workspace.loadFromSource(a, "dep", "struct X; trait T { fn run(); } impl T for X { fn run() {} }");
+    defer ws.deinit(a);
+    const ast = &ws.files.items(.ast)[0];
+    var e = Encoder{ .a = a };
+    defer e.buf.deinit(a);
+    try encodeTraits(&e, &ws, 0);
+    const b = e.buf.items;
+    var d = Decoder{ .a = a, .rest = b };
+    const index = try decodeTraits(&d, ast);
+    try t.expectEqual(1, index.impls.len);
+    const imp = index.implInfo(index.impls[0].node) orelse return error.MissingImpl;
+    try t.expectEqualStrings("X", imp.owner);
+    try t.expectEqualStrings("T", imp.trait);
+    try t.expectEqual(1, imp.info.members.len);
+    try t.expectEqualStrings("run", index.methodName(imp.info.members[0]) orelse return error.MissingMethod);
+    for (0..b.len) |cut| {
+        d.rest = b[0..cut];
+        try t.expectError(error.Corrupt, decodeTraits(&d, ast));
+    }
+    for ([_]usize{ 0, 8, 12, 12 + @offsetOf(Impl, "first"), 12 + @offsetOf(Impl, "count"), 12 + @offsetOf(Impl, "owner"), 12 + @sizeOf(Impl), 16 + @sizeOf(Impl) + @offsetOf(Method, "name") }) |offset| {
+        const orig = b[offset..][0..4].*;
+        @memset(b[offset..][0..4], 255);
+        d.rest = b;
+        try t.expectError(error.Corrupt, decodeTraits(&d, ast));
+        b[offset..][0..4].* = orig;
+    }
+}
+
+test "sema.registry BZTR01 mapped summary rebinds IDs during resolution" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var scope = try Registry.open(a, t.io, tmp.dir);
+    defer scope.close();
+    const key: Id = @splat(28);
+    var ws = try api.Workspace.loadFromSource(a, "dep", "struct X; trait T { fn run(); } impl T for X { fn run() {} }");
+    defer ws.deinit(a);
+    try scope.writeHeap(scratch, key, &ws, 0);
+    try ws.dep_heaps.ensureUnusedCapacity(a, 1);
+    ws.dep_heaps.appendAssumeCapacity(try scope.openHeap(scratch, key, 0, .{}, true));
+    const original = ws.files.get(0);
+    var mapped = ws.dep_heaps.items[0].files[0].row;
+    mapped.path = original.path;
+    ws.files.set(0, mapped);
+    defer ws.files.set(0, original);
+    const summaries = try traitSummaries(a, &ws);
+    defer a.free(summaries);
+    try t.expect(summaries[0] != null);
+    var result = try resolve.resolveWorkspaceSerial(a, &ws);
+    defer result.deinit(a);
+    const owner = result.lookupType(try ws.interner.intern(a, "X")) orelse return error.MissingOwner;
+    try t.expect(result.hasItemTraitImpl(owner, try ws.interner.intern(a, "T")));
+    try t.expect(result.lookupItemMethod(owner, try ws.interner.intern(a, "run")) != null);
 }
