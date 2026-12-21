@@ -16,6 +16,9 @@
 
 set -eu
 
+# The stable version, then its archives' checksums. ci/stamp-install.sh fills this in when stable moves.
+pinned=''
+
 say() { printf '%s\n' "$*"; }
 fail() {
     printf 'error: %s\n' "$1" >&2
@@ -58,6 +61,7 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 130' HUP INT TERM
 
+    if [ -z "$version" ] && [ "$channel" = stable ]; then version=${pinned%%[!0-9.]*}; fi
     if [ -z "$version" ]; then
         version=$(get "$releases/channels/$channel") || fail "could not reach $releases" "Is the network up?"
     fi
@@ -120,8 +124,12 @@ download() {
     asset=blaze-v$version-$target.tar.$kind
     base=$releases/v$version
     say "Downloading blaze $version for $target"
-    get "$base/SHA256SUMS" > "$tmp/sums" 2>"$tmp/error" ||
-        fail "there is no blaze release $version, or the network failed." "$(cat "$tmp/error")"
+    if [ "$version" = "${pinned%%[!0-9.]*}" ]; then
+        printf '%s\n' "$pinned" > "$tmp/sums"
+    else
+        get "$base/SHA256SUMS" > "$tmp/sums" 2>"$tmp/error" ||
+            fail "there is no blaze release $version, or the network failed." "$(cat "$tmp/error")"
+    fi
     want=$(awk -v name="$asset" '$2 == name { print $1 }' "$tmp/sums")
     [ -n "$want" ] || fail "blaze $version has no build for $target." "https://github.com/indexable-inc/blaze/releases"
 
