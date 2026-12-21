@@ -51,10 +51,10 @@ const Place = struct {
         }
     }
 };
-const Op = enum { read, take, write, shared, exclusive, escape, escape_ref, activate, split, arm, join, backedge, break_to, loop_start, unconditional_loop, diverge };
+const Op = enum { read, take, write, shared, exclusive, escape, escape_ref, activate, split, arm, join, backedge, break_to, continue_to, loop_start, unconditional_loop, diverge };
 const Event = struct { label: u32 = none, op: Op, id: u32, node: u32 = none, indirect: bool = false, holder: u32 = none, until: u32 = 0, next: u32 = none };
-const Change = struct { last_exit: usize = 0, before: State, merged: ?State = null, arms: usize = 0, seen: usize = 0, node: u32 };
-const Fork = struct { kind: Op, label: u32, entry_dead: bool, count: u32, changes: std.AutoHashMapUnmanaged(u32, Change) = .empty, dirty: std.ArrayList(u32) = .empty, arm: usize = 1, reachable: usize = 0 };
+const Change = struct { last_jump: usize = 0, before: State, merged: ?State = null, arms: usize = 0, seen: usize = 0, node: u32 };
+const Fork = struct { kind: Op, label: u32, entry_dead: bool, count: u32, changes: std.AutoHashMapUnmanaged(u32, Change) = .empty, dirty: std.ArrayList(u32) = .empty, arm: usize = 1, reachable: usize = 0, jumps: usize = 0 };
 const Body = struct {
     a: A,
     issues: *std.ArrayList(Issue),
@@ -257,6 +257,7 @@ const Body = struct {
                 const label = if (b.lex.tokens.items(.tag)[t + 1] == .lifetime) t + 1 else none;
                 try b.events.append(b.a, .{ .op = .break_to, .id = b.count(), .label = label });
             },
+            .expr_continue => try b.events.append(b.a, .{ .op = .continue_to, .id = b.count(), .label = l }),
             .stmt_item => {
                 // The parser recovers a call spelled with the reserved word
                 // "use" as a use tree. Preserve its local reads during recovery.
@@ -267,6 +268,10 @@ const Body = struct {
                 var j = t;
                 while (j < r and !b.is(j, "!")) j += 1;
                 if (j > t and j + 1 < r) {
+                    for ([_]S{ "panic", "unreachable", "todo", "unimplemented" }) |name| if (b.is(j - 1, name)) {
+                        try b.arguments(n, j + 2, r);
+                        return b.marker(.diverge);
+                    };
                     for ([_]S{ "println", "print", "eprintln", "eprint", "format", "format_args", "assert", "assert_eq", "assert_ne", "dbg" }) |name| if (b.is(j - 1, name)) return b.arguments(n, j + 2, r);
                 }
                 if (j > t and b.is(j - 1, "asm")) {
@@ -346,7 +351,11 @@ const Body = struct {
                 try b.walk(parts[0], .read);
                 try b.marker(.split);
                 for (parts[1..], 0..) |arm, i| {
-                    if (i > 0) try b.marker(.arm);
+                    if (i > 0) {
+                        // Bindings of an `if let` condition end before `else`.
+                        b.restore(start);
+                        try b.marker(.arm);
+                    }
                     try b.walk(arm, op);
                 }
                 try b.marker(.join);
@@ -400,9 +409,10 @@ const Body = struct {
         }
         v.state = state;
     }
-    // A break is another reachable arm of its target. Visit outer journals
-    // first to recover each binding's state on entry to that target.
-    fn recordBreak(b: *Body, label: u32) E!void {
+    // A break is another reachable arm of its target. So is a continue when
+    // the loop condition can then end the loop. Visit outer journals first
+    // to recover each binding's state on entry to that target.
+    fn recordJump(b: *Body, op: Op, label: u32) E!void {
         if (b.dead) return;
         b.dead = true;
         var k = b.forks.items.len;
@@ -412,7 +422,9 @@ const Body = struct {
             if (label == none) {
                 if (target.kind == .split) continue;
             } else if (target.label == none or !b.is(target.label, b.text(label))) continue;
-            target.reachable += 1;
+            const exits = op == .break_to or target.kind == .loop_start;
+            if (exits) target.reachable += 1;
+            target.jumps += 1;
             for (b.forks.items[k..]) |*frame| for (frame.dirty.items) |id| {
                 if (id >= target.count) continue;
                 const row = try target.changes.getOrPut(b.a, id);
@@ -421,9 +433,12 @@ const Body = struct {
                     const change = frame.changes.get(id).?;
                     c.* = .{ .before = change.before, .node = change.node };
                 }
-                if (c.last_exit == target.reachable) continue;
-                c.last_exit = target.reachable;
+                if (c.last_jump == target.jumps) continue;
+                c.last_jump = target.jumps;
                 const state = b.locals.items[id].state;
+                if (op == .continue_to and state == .moved)
+                    try b.diag(c.node, "move_in_loop", "value moved on a previous loop iteration");
+                if (!exits) continue;
                 c.merged = if (c.merged) |x| merge(x, state) else state;
                 c.arms += 1;
             };
@@ -490,7 +505,7 @@ const Body = struct {
             if (e.node == none) {
                 switch (e.op) {
                     .split, .loop_start, .unconditional_loop => try b.forks.append(b.a, .{ .count = e.id, .kind = e.op, .label = e.label, .entry_dead = b.dead }),
-                    .break_to => try b.recordBreak(e.label),
+                    .break_to, .continue_to => try b.recordJump(e.op, e.label),
                     .diverge => b.dead = true,
                     else => try b.finish(e.op),
                 }

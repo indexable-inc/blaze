@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const lexer = @import("../../front/lexer.zig");
 const parser = @import("../../front/parser/mod.zig");
 const workspace = @import("../workspace/mod.zig");
 const resolve = @import("../resolve/mod.zig");
@@ -281,6 +282,7 @@ fn evalInt(comptime T: type, ast: *const parser.Ast, ws: *const workspace.Worksp
         .expr_literal => return switch (lexed.tokens.items(.tag)[main_tok]) {
             .kw_true => 1,
             .kw_false => 0,
+            .char_lit, .byte_lit => lexer.charValue(resolve.tokText(src, lexed, main_tok)) orelse null,
             else => parseIntLiteral(T, resolve.tokText(src, lexed, main_tok)),
         },
         .expr_paren => return evalInt(T, ast, ws, res, ctx, file_id, lhs, subst, depth + 1),

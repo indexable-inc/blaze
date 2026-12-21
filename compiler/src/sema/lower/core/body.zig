@@ -515,27 +515,6 @@ pub fn inferIntLitType(raw: []const u8, hint_ty: TypeId) TypeId {
 
 pub const primitiveFromName = typeck.primitiveFromName;
 
-pub fn parseByteOrCharLit(raw: []const u8) u64 {
-    var s = raw;
-    if (std.mem.startsWith(u8, s, "b'")) s = s[2..] else if (std.mem.startsWith(u8, s, "'")) s = s[1..];
-    if (std.mem.endsWith(u8, s, "'")) s = s[0 .. s.len - 1];
-    if (s.len == 0) return 0;
-    if (s[0] == '\\' and s.len >= 2) {
-        return switch (s[1]) {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            '0' => 0,
-            '\\' => '\\',
-            '\'' => '\'',
-            '"' => '"',
-            'x' => if (s.len >= 4) (std.fmt.parseInt(u8, s[2..4], 16) catch 0) else 0,
-            else => s[1],
-        };
-    }
-    return std.unicode.utf8Decode(s) catch s[0];
-}
-
 // Generic arguments live in token spans. Recover tuple boundaries before
 // resolving their fields, since the path resolver only handles unit tuples.
 pub fn resolveLowerType(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tc: *typeck.TypeContext, fi: FileId, node: NodeIndex, subst: *const typeck.TypeSubst) Allocator.Error!TypeId {

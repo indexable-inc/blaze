@@ -139,7 +139,6 @@ pub const lowerClosureBody = core_body.lowerClosureBody;
 pub const intLiteralSuffix = core_body.intLiteralSuffix;
 pub const inferIntLitType = core_body.inferIntLitType;
 pub const primitiveFromName = core_body.primitiveFromName;
-pub const parseByteOrCharLit = core_body.parseByteOrCharLit;
 pub const resolveLowerType = core_body.resolveLowerType;
 pub const resolveLowerTypeInAst = core_body.resolveLowerTypeInAst;
 

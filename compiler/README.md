@@ -26,6 +26,7 @@ says 5 tests, yours did not run.
    Expansion feeds new modules back into loading until nothing changes.
 3. **Resolve names.** `sema/resolve` builds the item table. `sema/trait_index` answers "which impl?".
 4. **Check types.** `sema/typeck`, then `sema/borrowck`. `blaze check` stops here.
+   It does not yet type-check function bodies, so a wrong type or unknown method inside one passes.
 5. **Lower.** `sema/lower` starts at the entry points and turns only reachable, monomorphized
    functions into SSA.
 6. **Optimize.** `ir/opt` over the columnar SSA in `ir/ssa`.
