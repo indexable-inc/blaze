@@ -822,3 +822,17 @@ test "native IPRA propagates x10 through a forward call chain" {
         try std.testing.expectEqual(42, try jit.runJitRaw(image.words.items, 37, 0, 0));
     }
 }
+
+test "peephole selects shifted arms only with dead flags and a single entry" {
+    const arms = [_]u32{ 0x9240012a, enc.cbz(10, 5), enc.addRegLsl(11, 9, 9, 1), enc.addImm(10, 11, 1, false), enc.movReg(0, 10), enc.b(3), enc.lsrImm(10, 9, 1), enc.movReg(0, 10) };
+    const tail = [_]u32{enc.RET};
+    try expectStream(&(arms ++ tail), &.{ 0xf240013f, arms[2] & ~@as(u32, 31), enc.csel(11, 11, 0, .eq), enc.addImm(0, 0, 1, false), arms[6], enc.csel(0, 10, 0, .eq), enc.RET });
+    const live = arms ++ [_]u32{ enc.csel(0, 0, 9, .eq), enc.RET };
+    try expectStream(&live, &live);
+    const entry = [_]u32{enc.cbz(3, 7)} ++ arms ++ tail;
+    try expectStream(&entry, &entry);
+    var alias = arms ++ tail;
+    alias[4] = enc.movReg(9, 10);
+    alias[7] = alias[4];
+    try expectStream(&alias, &alias);
+}

@@ -125,7 +125,7 @@ fn pair(a: u32, b: u32) ?u32 {
 fn flagsDead(words: []const u32) bool {
     for (words[0..@min(words.len, 12)]) |w| {
         if (w == enc.RET or w & 0xff800000 == 0xf1000000 or w & 0xff200000 == 0xeb000000) return true;
-        if (move(w) or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
+        if (move(w) or w & 0xff800000 == 0xf2800000 or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
             w & 0xff800000 == 0x91000000 or w & 0xff000000 == 0x8b000000) continue;
         return false;
     }
@@ -141,6 +141,44 @@ fn diamond(w: []const u32) ?u32 {
     if (w[1] == enc.movz(d, 0, 0) and w[3] == enc.movz(d, 1, 0)) return enc.cset(d, cond);
     if (w[1] == enc.movz(d, 1, 0) and w[3] == enc.movz(d, 0, 0)) return enc.cset(d, cond.invert());
     return null;
+}
+
+// CBZ preserves NZCV. Follow one already emitted back edge to prove
+// the next iteration overwrites the flags before replacing AND by TST.
+fn latchFlagsDead(words: []const u32, start: usize, emitted: []const u32, map: []const u32) bool {
+    const tail = words[start..];
+    if (flagsDead(tail)) return true;
+    for (tail[0..@min(tail.len, 12)], 0..) |w, j| {
+        if (w >> 26 == 0b000101) {
+            const target: usize = @intCast(Branch.direct.target(w, start + j));
+            return target < map.len and flagsDead(emitted[map[target]..]);
+        }
+        if (!move(w) and w & 0xff800000 != 0x91000000 and w & 0xff200000 != 0x8b000000) return false;
+    }
+    return false;
+}
+
+// AND; CBZ; ADD shifted; ADD immediate; MOV; B; LSR; MOV.
+// Both paths define t and copy it to d. Use d for the speculative
+// addition and preserve the intermediate register on the taken edge.
+fn shiftedDiamond(w: []const u32) ?[6]u32 {
+    const t = rd(w[0]);
+    const x = rn(w[0]);
+    const tmp = rd(w[2]);
+    const d = rd(w[4]);
+    if (t == 31 or x == 31 or tmp == 31 or d == 31 or
+        x == t or x == d or x == tmp or t == tmp or t == d or tmp == d) return null;
+    if (w[1] != enc.cbz(t, 5) or w[2] & 0xffe003ff != enc.addRegLsl(tmp, x, 0, 0) or rm(w[2]) != x or
+        w[3] & 0xff8003ff != enc.addImm(t, tmp, 0, false) or w[4] != enc.movReg(d, t) or
+        w[5] != enc.b(3) or w[6] & 0xffc0ffff != enc.lsrImm(t, x, 0) or w[7] != w[4]) return null;
+    return .{
+        w[0] | 0x6000001f,
+        (w[2] & ~@as(u32, 31)) | d,
+        enc.csel(tmp, tmp, d, .eq),
+        (w[3] & ~@as(u32, 1023)) | (@as(u32, d) << 5) | d,
+        w[6],
+        enc.csel(d, t, d, .eq),
+    };
 }
 
 pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, patches: Patches) types.CodegenError!usize {
@@ -167,6 +205,20 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         const w = words[i..];
         const a = w[0];
         map[i] = out;
+        if (a & 0xff800000 == 0x92000000 and w.len >= 8) {
+            if (shiftedDiamond(w)) |seq| fuse: {
+                for (1..8) |j| if (entries[i + j].incoming != @as(u2, @intFromBool(j == 6))) break :fuse;
+                if (!dead(w[8..], rd(a), false) or !latchFlagsDead(words, i + 8, words[0..out], map[0..i])) break :fuse;
+                for (seq, 0..) |word, j| {
+                    map[i + j] = out;
+                    words[out] = word;
+                    out += 1;
+                }
+                @memset(map[i + 6 ..][0..2], out);
+                i += 8;
+                continue;
+            }
+        }
         if (identity(a)) {
             i += 1;
             continue;
