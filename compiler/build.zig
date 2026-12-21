@@ -1,8 +1,15 @@
 //! Zig 0.17.1. Use `zig build check` for analysis or `zig build test -Dfilter=ixtb`
 //! for a focused run. Repeat -Dfilter to select the union of matching tests.
 const std = @import("std");
+const zig = @import("builtin").zig_version;
 
-pub fn build(b: *std.Build) void {
+// Select before analysis so another Zig reports this line, not an API mismatch.
+pub const build = if (zig.major == 0 and zig.minor == 17) buildBlaze else @compileError(std.fmt.comptimePrint(
+    "blaze needs Zig 0.17.1, but this is {d}.{d}.{d}. Run `which -a zig` and put 0.17.1 first on PATH (~/.local/zig on the shared Mac).",
+    .{ zig.major, zig.minor, zig.patch },
+));
+
+fn buildBlaze(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug information") orelse
