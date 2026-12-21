@@ -42,6 +42,7 @@ pub const NodeTag = enum(u8) {
     item_const,
     item_static,
     item_macro_rules,
+    item_builtin_macro,
     item_macro_call,
 
     // Sub-item components
@@ -641,6 +642,7 @@ const Parser = struct {
     const AttrMeta = struct {
         no_std: bool = false,
         no_core: bool = false,
+        builtin_macro: bool = false,
         count: u32 = 0,
         link_name: ?u32 = null,
         module_path: ?[]const u8 = null,
@@ -687,6 +689,7 @@ const Parser = struct {
         }
         if (start < end_tok and self.tags[start].isIdentLike()) {
             const attr_name = self.tokSlice(start);
+            if (std.mem.eql(u8, attr_name, "rustc_builtin_macro")) meta.builtin_macro = true;
             if (start + 1 == end_tok and std.mem.eql(u8, attr_name, "no_std")) {
                 meta.no_std = true;
             } else if (start + 1 == end_tok and std.mem.eql(u8, attr_name, "no_core")) {
@@ -820,6 +823,9 @@ const Parser = struct {
     }
 
     fn parseItem(self: *Parser) Allocator.Error!NodeIndex {
+        return self.parseItemContext(false);
+    }
+    fn parseItemContext(self: *Parser, foreign: bool) Allocator.Error!NodeIndex {
         if (self.depth >= max_depth) {
             _ = self.advance();
             return self.recordError();
@@ -830,11 +836,15 @@ const Parser = struct {
         const attr_meta = try self.skipOuterAttrsMeta();
         self.parseVisibility();
 
+        if (foreign and self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "safe") and (self.peekAt(1) == .kw_fn or self.peekAt(1) == .kw_static)) _ = self.advance();
         // Item modifiers: `default`, `const`, `async`, `unsafe`, `auto`, `extern ("ABI")?`.
         if (self.peek() == .kw_default and self.peekAt(1) != .bang) {
             _ = self.advance();
         }
-        if (self.peek() == .kw_const and self.peekAt(1) == .kw_fn) {
+        if (self.peek() == .kw_const and switch (self.peekAt(1)) {
+            .kw_fn, .kw_impl, .kw_trait, .kw_unsafe, .kw_extern => true,
+            else => false,
+        }) {
             _ = self.advance();
         }
         if (self.peek() == .kw_async and (self.peekAt(1) == .kw_fn or self.peekAt(1) == .kw_unsafe)) {
@@ -868,6 +878,18 @@ const Parser = struct {
 
         self.ast.summary.item_count += 1;
 
+        if (self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "final") and self.peekAt(1) == .kw_fn) _ = self.advance();
+        if (self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "macro") and self.peekAt(1).isIdentLike()) {
+            const tok = self.advance();
+            const name = self.advance();
+            if (self.peek() == .l_paren) _ = self.skipBalancedAny();
+            if (self.peek() != .l_brace) return self.recordError();
+            const end = self.skipBalancedAny();
+            self.ast.summary.macro_def_count += 1;
+            const node = try self.addNode(if (attr_meta.builtin_macro) .item_builtin_macro else .item_macro_rules, tok, name, end);
+            try self.recordAttrs(attr_meta, node);
+            return node;
+        }
         const item_node = switch (self.peek()) {
             .kw_fn => try self.parseFnItem(),
             .kw_struct => try self.parseStructItem(false),
@@ -888,7 +910,7 @@ const Parser = struct {
             .kw_mod => try self.parseModItem(),
             .kw_macro_rules => blk: {
                 if (self.peekAt(1) == .bang) {
-                    break :blk try self.parseMacroRulesItem();
+                    break :blk try self.parseMacroRulesItem(attr_meta.builtin_macro);
                 }
                 break :blk try self.parseItemMacroCall();
             },
@@ -920,7 +942,7 @@ const Parser = struct {
                 continue;
             }
             if (self.eat(.semi)) continue;
-            try members.append(self.gpa, try self.parseItem());
+            try members.append(self.gpa, try self.parseItemContext(true));
             if (self.pos == before) _ = self.advance();
         }
         _ = self.eat(.r_brace);
@@ -975,7 +997,7 @@ const Parser = struct {
         return self.recordError();
     }
 
-    fn parseMacroRulesItem(self: *Parser) Allocator.Error!NodeIndex {
+    fn parseMacroRulesItem(self: *Parser, builtin_macro: bool) Allocator.Error!NodeIndex {
         const tok = self.advance(); // macro_rules
         _ = self.advance(); // !
         const name_tok = self.advance();
@@ -985,7 +1007,7 @@ const Parser = struct {
             _ = self.eat(.semi);
         }
         self.ast.summary.macro_def_count += 1;
-        return self.addNode(.item_macro_rules, tok, name_tok, body_end);
+        return self.addNode(if (builtin_macro) .item_builtin_macro else .item_macro_rules, tok, name_tok, body_end);
     }
 
     fn parseItemMacroCall(self: *Parser) Allocator.Error!NodeIndex {
@@ -1074,7 +1096,7 @@ const Parser = struct {
                     const pat = try self.parsePattern();
                     var ty: NodeIndex = null_node;
                     if (self.eat(.colon)) {
-                        ty = try self.parseType();
+                        if (!self.eat(.dot_dot_dot)) ty = try self.parseType();
                     }
                     try self.scratch.append(self.gpa, try self.addNode(.fn_param, param_tok, pat, ty));
                 }
@@ -1272,7 +1294,7 @@ const Parser = struct {
         self.ast.summary.trait_count += 1;
 
         _ = try self.parseGenerics();
-        if (self.eat(.colon)) {
+        if (self.eat(.colon) or self.eat(.eq)) {
             self.skipTypeBoundsUntilBraceOrWhere();
         }
         _ = try self.parseWhereClause();
@@ -1305,7 +1327,7 @@ const Parser = struct {
 
         _ = try self.parseGenerics();
         _ = self.eat(.kw_const);
-        const negative = self.eat(.bang);
+        const negative = self.peekAt(1) != .l_brace and self.peekAt(1) != .kw_where and self.eat(.bang);
         const first_ty = try self.parseType();
         var trait_ty: NodeIndex = null_node;
         var self_ty: NodeIndex = first_ty;
@@ -1425,11 +1447,16 @@ const Parser = struct {
     }
 
     fn skipAngleBalanced(self: *Parser) void {
-        if (self.peek() != .lt) return;
+        if (self.peek() != .lt and self.peek() != .shl) return;
+        const double = self.peek() == .shl;
         _ = self.advance();
-        var depth: u32 = 1;
+        var depth: u32 = if (double) 2 else 1;
         while (self.peek() != .eof and depth > 0) {
             switch (self.peek()) {
+                .shl => {
+                    depth += 2;
+                    _ = self.advance();
+                },
                 .lt => {
                     depth += 1;
                     _ = self.advance();
@@ -1513,8 +1540,9 @@ const Parser = struct {
         return switch (self.peek()) {
             .kw_pub, .kw_fn, .kw_struct, .kw_enum, .kw_trait, .kw_impl, .kw_type, .kw_static, .kw_use, .kw_mod, .kw_extern => true,
             .kw_macro_rules => self.peekAt(1) == .bang,
+            .ident => std.mem.eql(u8, self.tokSlice(self.pos), "macro") and self.peekAt(1).isIdentLike(),
             .kw_union => self.peekAt(1).isIdentLike(),
-            .kw_const => self.peekAt(1) != .l_brace, // `const { ... }` is an expression; `const X` / `const fn` is an item.
+            .kw_const => self.peekAt(1) != .l_brace and self.peekAt(1) != .pipe and self.peekAt(1) != .pipe_pipe and self.peekAt(1) != .kw_move, // `const { ... }` is an expression; `const X` / `const fn` is an item.
             .kw_unsafe => switch (self.peekAt(1)) {
                 .kw_fn, .kw_trait, .kw_impl, .kw_extern => true,
                 else => false,
@@ -1715,6 +1743,7 @@ const Parser = struct {
     }
 
     fn parsePrefixExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        if (self.peek() == .pound) _ = try self.skipOuterAttrs();
         const tag = self.peek();
         switch (tag) {
             .minus, .bang, .star => {
@@ -1809,6 +1838,9 @@ const Parser = struct {
                     const blk = try self.parseBlock();
                     return self.addNode(.expr_const_block, tok, blk, null_node);
                 }
+                const tok = self.advance();
+                _ = self.eat(.kw_move);
+                if (self.peek() == .pipe or self.peek() == .pipe_pipe) return self.parseClosure(tok, allow_struct_lit);
                 return self.recordError();
             },
             .kw_try => {
@@ -1857,9 +1889,10 @@ const Parser = struct {
             },
             .l_paren => return self.parseParenOrTupleExpr(),
             .l_bracket => return self.parseArrayExpr(),
-            .lt => {
+            .lt, .shl => {
                 // Qualified path `<T as Trait>::Item`
                 const start_tok = self.advance();
+                if (self.tags[start_tok] == .shl) self.pending = .lt;
                 _ = try self.parseType();
                 if (self.eat(.kw_as)) {
                     _ = try self.parseType();
@@ -1895,7 +1928,7 @@ const Parser = struct {
         }
         while (self.peek() == .colon_colon) {
             _ = self.advance();
-            if (self.peek() == .lt) {
+            if (self.peek() == .lt or self.peek() == .shl) {
                 self.skipAngleBalanced();
             } else if (self.peek().isAnyKeywordOrIdent()) {
                 _ = self.advance();
@@ -2634,11 +2667,13 @@ const Parser = struct {
                     break :blk try self.addNode(.ty_fn_ptr, tok, params, ret);
                 }
                 // Higher-ranked trait bound `for<'a> Trait<'a>`
-                break :blk try self.parseTypePath();
+                break :blk try self.parseTypePath(allow_plus_bounds);
             },
-            .lt => blk: {
+            .lt, .shl => blk: {
                 // Qualified type `<T as Trait>::Item`
+                const double = self.peek() == .shl;
                 _ = self.advance();
+                if (double) self.pending = .lt;
                 _ = try self.parseType();
                 if (self.eat(.kw_as)) _ = try self.parseType();
                 _ = self.eatGt();
@@ -2653,7 +2688,7 @@ const Parser = struct {
                     _ = self.advance();
                     break :blk try self.addNode(.ty_infer, tok, 0, 0);
                 }
-                break :blk try self.parseTypePath();
+                break :blk try self.parseTypePath(allow_plus_bounds);
             },
         };
 
@@ -2661,7 +2696,7 @@ const Parser = struct {
         while (allow_plus_bounds and self.peek() == .plus) {
             // Only consume `+` inside type position when followed by lifetime, ident, `for`, `?`, or `(`.
             const next = self.peekAt(1);
-            if (next == .lifetime or next == .question or next == .kw_for or next == .kw_const or next == .colon_colon or next.isIdentLike() or next == .kw_Self) {
+            if ((next == .l_bracket and self.peekAt(2) == .kw_const and self.peekAt(3) == .r_bracket) or next == .lifetime or next == .question or next == .kw_for or next == .kw_const or next == .colon_colon or next.isIdentLike() or next == .kw_Self) {
                 _ = self.advance();
                 if (self.peek() == .lifetime) {
                     _ = self.advance();
@@ -2674,12 +2709,14 @@ const Parser = struct {
     }
 
     fn parseTypeBoundTerm(self: *Parser) Allocator.Error!NodeIndex {
+        if (self.peek() == .l_bracket and self.peekAt(1) == .kw_const and self.peekAt(2) == .r_bracket) self.pos += 3;
         _ = self.eat(.question);
         _ = self.eat(.tilde);
         _ = self.eat(.kw_const);
         if (self.peek() == .kw_for) {
             _ = self.advance();
             _ = try self.parseGenerics();
+            if (self.peek() == .l_bracket and self.peekAt(1) == .kw_const and self.peekAt(2) == .r_bracket) self.pos += 3;
         }
         if (self.peek() == .l_paren) {
             const tok = self.pos;
@@ -2690,10 +2727,10 @@ const Parser = struct {
             const tok = self.advance();
             return self.addNode(.ty_path, tok, tok, self.pos);
         }
-        return self.parseTypePath();
+        return self.parseTypePath(true);
     }
 
-    fn parseTypePath(self: *Parser) Allocator.Error!NodeIndex {
+    fn parseTypePath(self: *Parser, allow_double_angle: bool) Allocator.Error!NodeIndex {
         const start_tok = self.pos;
         _ = self.eat(.colon_colon);
         if (!self.peek().isAnyKeywordOrIdent()) {
@@ -2708,7 +2745,7 @@ const Parser = struct {
                 } else if (self.peek().isAnyKeywordOrIdent()) {
                     _ = self.advance();
                 } else break;
-            } else if (self.peek() == .lt) {
+            } else if (self.peek() == .lt or (allow_double_angle and self.peek() == .shl)) {
                 self.skipAngleBalanced();
             } else if (self.peek() == .l_paren) {
                 // `Fn(A, B) -> C`

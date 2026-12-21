@@ -470,8 +470,10 @@ pub const MacroEngine = struct {
                     const body_close = findMatchingDelim(toks, body_open) orelse break;
                     if (body_close > body_open) {
                         const body_toks = toks[body_open + 1 .. body_close];
-                        try self.registerMacroBody(name, body_toks);
-                        registered += 1;
+                        if (!builtinDeclaration(toks, i)) {
+                            try self.registerMacroBody(name, body_toks);
+                            registered += 1;
+                        }
                         i = body_close + 1;
                         continue;
                     }
@@ -487,17 +489,29 @@ pub const MacroEngine = struct {
     // The workspace has already parsed and cfg-filtered this declaration.
     // Borrow its stable source bytes and avoid reclassifying the whole call graph.
     pub fn registerDeclaration(self: *MacroEngine, src: []const u8, tokens: *const lexer.TokenList, kw: u32, end: u32) ExpandError!void {
-        if (end >= tokens.len or kw + 4 >= end) return error.NoMatchingRule;
+        if (end >= tokens.len or kw + 3 >= end) return error.NoMatchingRule;
         const tags = tokens.items(.tag);
-        if (!isOpenDelim(tags[kw + 3])) return error.NoMatchingRule;
         var limit = end;
         if (tags[limit - 1] == .semi) limit -= 1;
-        if (limit <= kw + 4 or tags[limit - 1] != matchingClose(tags[kw + 3])) return error.NoMatchingRule;
-        const decl = try tokenRange(self.alloc(), src, tokens, 0, kw + 2, limit - 1);
+        const legacy = tags[kw] == .kw_macro_rules;
+        const name = kw + @as(u32, if (legacy) 2 else 1);
+        if (limit <= name + 2 or !isOpenDelim(tags[name + 1])) return error.NoMatchingRule;
+        if (!legacy and tags[name + 1] == .l_paren) {
+            const decl = try tokenRange(self.alloc(), src, tokens, 0, name, limit);
+            const close = findMatchingDelim(decl, 1) orelse return error.NoMatchingRule;
+            if (close + 1 >= decl.len or decl[close + 1].tag != .l_brace or decl[decl.len - 1].tag != .r_brace) return error.NoMatchingRule;
+            return self.registerRules(decl[0].text, decl[1..], true);
+        }
+        if (tags[limit - 1] != matchingClose(tags[name + 1])) return error.NoMatchingRule;
+        const decl = try tokenRange(self.alloc(), src, tokens, 0, name, limit - 1);
         try self.registerMacroBody(decl[0].text, decl[2..]);
     }
 
     fn registerMacroBody(self: *MacroEngine, name: []const u8, body: []const MToken) Allocator.Error!void {
+        return self.registerRules(name, body, false);
+    }
+
+    fn registerRules(self: *MacroEngine, name: []const u8, body: []const MToken, shorthand: bool) Allocator.Error!void {
         const a = self.alloc();
         var rules: std.ArrayListUnmanaged(MacroRule) = .empty;
         var callees: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -510,11 +524,11 @@ pub const MacroEngine = struct {
                 continue;
             }
             const pat_close = findMatchingDelim(body, i) orelse break;
-            if (pat_close <= i or pat_close + 2 >= body.len or body[pat_close + 1].tag != .fat_arrow) {
+            if (pat_close <= i or pat_close + 2 >= body.len or (!shorthand and body[pat_close + 1].tag != .fat_arrow)) {
                 i += 1;
                 continue;
             }
-            const tmpl_open = pat_close + 2;
+            const tmpl_open = pat_close + @as(usize, if (shorthand) 1 else 2);
             if (!isOpenDelim(body[tmpl_open].tag)) {
                 i = tmpl_open;
                 continue;
@@ -983,11 +997,15 @@ pub const MacroEngine = struct {
             {
                 const attr_close = findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule;
                 const pred_close = findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule;
-                try out.appendSlice(a, toks[pending..i]);
-                i = if (evalCfgMTokens(cfg_env, toks[i + 4 .. pred_close]))
-                    attr_close + 1
-                else
-                    skipFollowingItem(toks, attr_close + 1);
+                const active = evalCfgMTokens(cfg_env, toks[i + 4 .. pred_close]);
+                var start = i;
+                if (!active) while (start > pending) {
+                    const prev = outerAttributeStart(toks, start);
+                    if (prev == start or prev < pending) break;
+                    start = prev;
+                };
+                try out.appendSlice(a, toks[pending..start]);
+                i = if (active) attr_close + 1 else skipFollowingItem(toks, attr_close + 1);
                 pending = i;
                 continue;
             }
@@ -1156,7 +1174,7 @@ pub const MacroEngine = struct {
                 const body_open = i + 3;
                 const body_close = findMatchingDelim(toks, body_open) orelse return error.NoMatchingRule;
                 if (body_close > body_open) {
-                    try engine.registerMacroBody(name, toks[body_open + 1 .. body_close]);
+                    if (!builtinDeclaration(toks, i)) try engine.registerMacroBody(name, toks[body_open + 1 .. body_close]);
                     i = body_close + 1;
                     continue;
                 }
@@ -1233,6 +1251,29 @@ test "macro_use sibling exposes generated modules before parsing" {
     try std.testing.expect(std.mem.indexOf(u8, expanded, "pub mod generated;") != null);
 }
 
+fn outerAttributeStart(toks: []const MToken, end: usize) usize {
+    if (end == 0 or toks[end - 1].tag != .r_bracket) return end;
+    var depth: usize = 1;
+    var j = end - 1;
+    while (j > 1) {
+        j -= 1;
+        if (toks[j].tag == .r_bracket) depth += 1;
+        if (toks[j].tag == .l_bracket) depth -= 1;
+        if (depth == 0) return if (toks[j - 1].tag == .pound) j - 1 else end;
+    }
+    return end;
+}
+
+fn builtinDeclaration(toks: []const MToken, kw: usize) bool {
+    var end = kw;
+    while (true) {
+        const start = outerAttributeStart(toks, end);
+        if (start == end) return false;
+        if (std.mem.eql(u8, toks[start + 2].text, "rustc_builtin_macro")) return true;
+        end = start;
+    }
+}
+
 fn skipFollowingItem(toks: []const MToken, start: usize) usize {
     var i = start;
     // Skip any chained outer attributes `#[...]`.
@@ -1241,6 +1282,15 @@ fn skipFollowingItem(toks: []const MToken, start: usize) usize {
     }
     // Only type contexts and turbofish introduce angle groups. A plain
     // comparison in a gated expression must not hide the next argument.
+    // A gated struct field can contain a closure with comma-separated parameters.
+    if (i + 2 < toks.len and toks[i].tag.isIdentLike() and toks[i + 1].tag == .colon and toks[i + 2].tag == .pipe) {
+        i += 3;
+        while (i < toks.len and toks[i].tag != .pipe) : (i += 1) {
+            if (isCloseDelim(toks[i].tag)) return i;
+            if (isOpenDelim(toks[i].tag)) i = findMatchingDelim(toks, i) orelse return toks.len;
+        }
+    }
+    const conditional = i < toks.len and toks[i].tag == .kw_if;
     var signature = false;
     var in_where = false;
     var angles: usize = 0;
@@ -1250,7 +1300,9 @@ fn skipFollowingItem(toks: []const MToken, start: usize) usize {
         if (tag == .semi) return i + 1;
         if (isOpenDelim(tag)) {
             const close = findMatchingDelim(toks, i) orelse return toks.len;
-            if (tag == .l_brace and angles == 0) return close + 1;
+            if (tag == .l_brace and angles == 0) {
+                if (!conditional or close + 1 >= toks.len or toks[close + 1].tag != .kw_else) return close + 1;
+            }
             i = close;
             continue;
         }
@@ -1441,8 +1493,8 @@ fn matchRange(
             const frag = pat[pi + 3].text;
             // A trailing $(,)? starts with a dollar, but the fragment stops at the comma.
             const follow: ?MToken = if (pi + 8 < pat.len and pat[pi + 4].tag == .dollar and
-                pat[pi + 5].tag == .l_paren and pat[pi + 6].tag == .comma and
-                pat[pi + 7].tag == .r_paren and pat[pi + 8].tag == .question)
+                pat[pi + 5].tag == .l_paren and (pat[pi + 6].tag == .comma or pat[pi + 6].tag == .semi) and
+                ((pat[pi + 7].tag == .r_paren and pat[pi + 8].tag == .question) or pat[pi + 7].tag == .ident))
                 pat[pi + 6]
             else if (pi + 4 < pat.len) pat[pi + 4] else null;
             const cap_end = captureFragment(input, ii, frag, follow) orelse return null;
@@ -1485,7 +1537,9 @@ fn matchRepItem(
     // If sub_pat is a single capture `$x:frag`, supply the repetition separator or rest_pat[0] as follow token!
     if (sub_pat.len == 4 and sub_pat[0].tag == .dollar and sub_pat[2].tag == .colon) {
         const follow: ?MToken = sep orelse (if (rest_pat.len > 0 and rest_pat[0].tag != .dollar) rest_pat[0] else null);
-        const cap_end = captureFragment(input, i_start, sub_pat[3].text, follow) orelse return null;
+        const frag = sub_pat[3].text;
+        const repeated_type = sep == null and (std.mem.eql(u8, frag, "ty") or std.mem.eql(u8, frag, "path"));
+        const cap_end = scanFragment(input, i_start, frag, follow, repeated_type) orelse return null;
         if (cap_end == i_start) return null;
         try bindings.appendRepeatedValue(a, sub_pat[1].text, .{ .tokens = .{
             .slice = input[i_start..cap_end],
@@ -1504,7 +1558,12 @@ fn matchRepItem(
 }
 
 fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?MToken) ?usize {
+    return scanFragment(input, start, frag, follow, false);
+}
+
+fn scanFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?MToken, repeated_type: bool) ?usize {
     if (start >= input.len) return null;
+    if (input[start].tag == .kw_mut and std.mem.eql(u8, frag, "expr")) return null;
 
     if (std.mem.eql(u8, frag, "ident")) {
         if (input[start].tag.isAnyKeywordOrIdent()) return start + 1;
@@ -1553,6 +1612,16 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
             if (angle_depth == 0) {
                 if (follow) |f| {
                     if (i > start and tokEql(input[i], f)) return i;
+                }
+                // In `$($t:ty)*` there is no separator. A new type after a
+                // completed path or group starts the next capture. Keep path
+                // continuations, generic arguments and bounds together.
+                if (repeated_type and i > start) {
+                    const prev = input[i - 1].tag;
+                    const next = input[i].tag;
+                    const complete = prev.isIdentLike() or prev == .kw_Self or prev == .gt or prev == .shr or isCloseDelim(prev);
+                    if (complete and (next.isIdentLike() or next == .kw_Self or next == .amp or next == .star or next == .l_bracket or
+                        (next == .l_paren and !prev.isIdentLike()))) return i;
                 }
             }
             if (isOpenDelim(input[i].tag)) {
@@ -1629,6 +1698,32 @@ fn substInto(
 ) ExpandError!void {
     var i: usize = 0;
     while (i < tmpl.len) {
+        // ignore still drives findRepCount through its nested capture.
+        if (i + 5 < tmpl.len and tmpl[i].tag == .dollar and tmpl[i + 1].tag == .l_brace and tmpl[i + 3].tag == .l_paren) {
+            const op = tmpl[i + 2].text;
+            if (std.mem.eql(u8, op, "count") and i + 7 < tmpl.len and tmpl[i + 4].tag == .dollar and tmpl[i + 6].tag == .r_paren and tmpl[i + 7].tag == .r_brace) {
+                const binding = bindings.get(tmpl[i + 5].text) orelse return error.NoMatchingRule;
+                const value = try resolveBinding(a, binding, indices) orelse return error.NoMatchingRule;
+                try value.materialize(a);
+                if (value.* != .list) return error.NoMatchingRule;
+                const text = try std.fmt.allocPrint(a, "{d}", .{value.list.items.len});
+                try out.append(a, .{ .tag = .int_lit, .text = text, .hygiene = hygiene });
+                i += 8;
+                continue;
+            }
+            if (std.mem.eql(u8, op, "index") and tmpl[i + 4].tag == .r_paren and tmpl[i + 5].tag == .r_brace) {
+                if (indices.len == 0) return error.NoMatchingRule;
+                const text = try std.fmt.allocPrint(a, "{d}", .{indices[indices.len - 1]});
+                try out.append(a, .{ .tag = .int_lit, .text = text, .hygiene = hygiene });
+                i += 6;
+                continue;
+            }
+            if (std.mem.eql(u8, op, "ignore") and i + 7 < tmpl.len and tmpl[i + 4].tag == .dollar and tmpl[i + 6].tag == .r_paren and tmpl[i + 7].tag == .r_brace) {
+                if (bindings.get(tmpl[i + 5].text) == null) return error.NoMatchingRule;
+                i += 8;
+                continue;
+            }
+        }
         // Repetition `$( ... ) sep? (* | + | ?)`
         if (tmpl[i].tag == .dollar and i + 1 < tmpl.len and tmpl[i + 1].tag == .l_paren) {
             const grp_close = findMatchingDelim(tmpl, i + 1) orelse return error.NoMatchingRule;
@@ -1666,6 +1761,41 @@ fn substInto(
                 }
             }
             i = next_i;
+            continue;
+        }
+
+        // ${concat(...)} creates one identifier in the expansion's hygiene.
+        if (i + 3 < tmpl.len and tmpl[i].tag == .dollar and tmpl[i + 1].tag == .l_brace and
+            std.mem.eql(u8, tmpl[i + 2].text, "concat") and tmpl[i + 3].tag == .l_paren)
+        {
+            const close = findMatchingDelim(tmpl, i + 3) orelse return error.NoMatchingRule;
+            if (close + 1 >= tmpl.len or tmpl[close + 1].tag != .r_brace) return error.NoMatchingRule;
+            var name: std.ArrayListUnmanaged(u8) = .empty;
+            var j = i + 4;
+            while (j < close) {
+                var part = tmpl[j];
+                if (part.tag == .dollar) {
+                    j += 1;
+                    if (j == close) return error.NoMatchingRule;
+                    const binding = bindings.get(tmpl[j].text) orelse return error.NoMatchingRule;
+                    const value = try resolveBinding(a, binding, indices) orelse return error.NoMatchingRule;
+                    if (value.* != .tokens or value.tokens.slice.len != 1) return error.NoMatchingRule;
+                    part = value.tokens.slice[0];
+                }
+                if (part.tag == .str_lit or part.tag == .raw_str_lit) {
+                    try name.appendSlice(a, try decodeStringToken(a, part));
+                } else if (part.tag.isAnyKeywordOrIdent() or part.tag == .int_lit) {
+                    try name.appendSlice(a, if (part.tag == .raw_ident) part.text[2..] else part.text);
+                } else return error.InvalidLiteral;
+                j += 1;
+                if (j == close) break;
+                if (tmpl[j].tag != .comma) return error.NoMatchingRule;
+                j += 1;
+            }
+            const joined = try lexToMTokens(a, name.items, hygiene);
+            if (joined.len != 1 or !joined[0].tag.isAnyKeywordOrIdent() or joined[0].text.len != name.items.len) return error.InvalidLiteral;
+            try out.append(a, joined[0]);
+            i = close + 2;
             continue;
         }
 
@@ -1813,6 +1943,7 @@ fn renderTokens(gpa: Allocator, toks: []const MToken) Allocator.Error![]u8 {
 }
 
 fn needsSpaceBetween(prev: TokenTag, next: TokenTag) bool {
+    if ((prev == .bang and next == .eq) or (prev == .colon and next == .colon_colon)) return true;
     if (next == .comma or next == .semi or next == .r_paren or next == .r_bracket or next == .colon_colon or next == .dot or next == .question) return false;
     if (prev == .l_paren or prev == .l_bracket or prev == .colon_colon or prev == .dot or prev == .pound or prev == .bang) return false;
     if (next == .l_paren and (prev.isIdentLike() or prev == .kw_pub)) return false;

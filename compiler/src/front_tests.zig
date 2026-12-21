@@ -1598,3 +1598,153 @@ test "workspace: ancestor lock prunes unavailable optional defaults but rejects 
     try tmp.dir.writeFile(io, .{ .sub_path = manifest_path, .data = package ++ "\n[dependencies]\nunicode-width = \"1\"\n" });
     try testing.expectError(error.MissingLockedPackage, Workspace.loadFromPathWithOptions(gpa, io, path, .{ .resolve_cargo_lock = true }));
 }
+
+test "front: foreign safety qualifiers and named C variadics" {
+    const src =
+        \\unsafe extern "C" { pub safe fn get() -> i32; pub safe static ID: i32; }
+        \\unsafe extern "C" fn log(n: i32, mut args: ...) {}
+    ;
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(2, ast.summary.fn_count);
+    try testing.expectEqual(2, ast.rootItems().len);
+}
+
+test "front: const items, trait bounds, closures and nested projections" {
+    const src =
+        \\pub const trait A { final fn f(); }
+        \\const impl A for u8 { fn f() {} }
+        \\impl ! {}
+        \\trait Thin = Sized;
+        \\const unsafe fn f(g: impl for<'a> [const] Fn(&'a u8) + [const] Copy) {
+        \\    let a = #[cold] const move |x| x;
+        \\    let b = const || 1;
+        \\    let c = <<T as A>::B as C>::D;
+        \\}
+        \\type X = Option<<T as A>::B>;
+        \\type Y = <<T as A>::B as C>::D;
+        \\const extern "C" fn end() {}
+    ;
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(8, ast.rootItems().len);
+    try testing.expectEqual(2, ast.summary.impl_count);
+}
+
+test "front: declarative macro forms and separator-free type captures" {
+    const src =
+        \\pub macro each { ($($t:ty)*) => { $(impl Flag for $t {})* } }
+        \\macro single($t:ty) { impl Flag for $t {} }
+        \\#[rustc_builtin_macro] pub macro intrinsic() {}
+    ;
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(3, ast.rootItems().len);
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+    for (ast.rootItems()[0..2]) |node| {
+        try engine.registerDeclaration(src, &lexed.tokens, ast.nodes.items(.main_tok)[node], ast.nodes.items(.rhs)[node]);
+    }
+    try testing.expectEqual(.item_builtin_macro, ast.nodes.items(.tag)[ast.rootItems()[2]]);
+    for ([_][]const u8{ "each", "single" }, [_][]const u8{ "() Vec<u8> i16 bool", "u8" }, [_]u32{ 4, 1 }) |name, args, count| {
+        const out = try engine.expandInvocation(gpa, name, args, &.{}, .{});
+        defer gpa.free(out);
+        var tokens = try lexer.lex(gpa, out);
+        defer tokens.deinit(gpa);
+        var expanded = try parser.parse(gpa, out, &tokens.tokens);
+        defer expanded.deinit(gpa);
+        try testing.expectEqual(0, expanded.summary.error_count);
+        try testing.expectEqual(count, expanded.summary.impl_count);
+    }
+}
+
+test "front: tuple metavariable expressions and token boundaries" {
+    const src =
+        \\macro_rules! fields {
+        \\    ($($t:ident)+) => {
+        \\        const N: usize = ${count($t)};
+        \\        $(${ignore($t)} fn ${concat(get_, $t)}(x: ::Pair) { x.${index()} })+
+        \\        const EXIT: fn() -> ! = exit;
+        \\    }
+        \\}
+    ;
+    const gpa = testing.allocator;
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    try engine.registerDeclaration(src, &lexed.tokens, 0, @intCast(lexed.tokens.len - 1));
+    const out = try engine.expandInvocation(gpa, "fields", "a b", &.{}, .{});
+    defer gpa.free(out);
+    const expected = "const N: usize = 2; fn get_a(x: ::Pair) { x.0 } fn get_b(x: ::Pair) { x.1 } const EXIT: fn() -> ! = exit;";
+    var want = try lexer.lex(gpa, expected);
+    defer want.deinit(gpa);
+    var got = try lexer.lex(gpa, out);
+    defer got.deinit(gpa);
+    try testing.expectEqual(want.tokens.len, got.tokens.len);
+    for (0..want.tokens.len) |i| try testing.expectEqualStrings(want.slice(expected, i), got.slice(out, i));
+}
+
+test "front: gated fragments retain adjacent fields and remove whole if chains" {
+    const gpa = testing.allocator;
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+    _ = try engine.registerFromSource(
+        \\macro_rules! make { () => {
+        \\    #[doc(hidden)] #[cfg(any())] struct Absent;
+        \\    fn f() {
+        \\        #[cfg(any())] if a { x() } else if b { y() } else { z() }
+        \\        S { #[cfg(any())] callback: |a: u8, b: u8| { a + b }, keep: 1 }
+        \\    }
+        \\} }
+    );
+    const out = try engine.expandInvocation(gpa, "make", "", &.{}, .{});
+    defer gpa.free(out);
+    for ([_][]const u8{ "doc", "Absent", "else", "callback", "u8" }) |removed|
+        try testing.expect(std.mem.indexOf(u8, out, removed) == null);
+    try testing.expect(std.mem.indexOf(u8, out, "keep") != null);
+}
+
+test "front: macro arm selection, optional suffix and built-in definitions" {
+    const gpa = testing.allocator;
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+    const n = try engine.registerFromSource(
+        \\#[rustc_builtin_macro(internal)] #[doc(hidden)] macro_rules! builtin { () => {} }
+        \\macro_rules! choose {
+        \\    (&$e:expr) => { shared };
+        \\    (&mut $e:expr) => { exclusive };
+        \\}
+        \\macro_rules! ty { ($t:ty $(; label: $name:ident)?) => { $t } }
+    );
+    try testing.expectEqual(2, n);
+    const selected = try engine.expandInvocation(gpa, "choose", "&mut [1]", &.{}, .{});
+    defer gpa.free(selected);
+    try testing.expectEqualStrings("exclusive", selected);
+    const ty = try engine.expandInvocation(gpa, "ty", "u8; label: abc", &.{}, .{});
+    defer gpa.free(ty);
+    try testing.expectEqualStrings("u8", ty);
+}
+
+test "front: local macro items, projected turbofish and cast shifts" {
+    const src = "fn f() { macro local($x:expr) { $x } let a = g::<<T as A>::B>; let b = 1 as u32 << n; }";
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(1, ast.summary.macro_def_count);
+}
