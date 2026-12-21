@@ -262,14 +262,22 @@ pub fn ensureMonoFnWithConsts(
     if (out.mono_map.get(key)) |existing| return existing;
 
     const known = if (out.wave_parent) |parent| parent.mono_map.get(key) else null;
-    const spec = if (known) |id| out.wave_parent.?.fn_specs.items[id] else try resolveFnSpec(gpa, ws, res, tctx, item_id, concrete_self, type_args_in, const_args_in, true);
+    var resolved: MonoFnSpec = undefined;
+    const spec = if (known) |id| &out.wave_parent.?.fn_specs.items[id] else blk: {
+        resolved = try resolveFnSpec(gpa, ws, res, tctx, item_id, concrete_self, type_args_in, const_args_in, true);
+        break :blk &resolved;
+    };
     const fn_id: FnId = @intCast(out.fn_abis.items.len);
-    const abi = try computeFnAbiFromSpec(tctx, item_id, fn_id, &spec);
+    const abi = if (known) |id| blk: {
+        var inherited = out.wave_parent.?.fn_abis.items[id];
+        inherited.fn_id = fn_id;
+        break :blk inherited;
+    } else try computeFnAbiFromSpec(tctx, item_id, fn_id, spec);
 
     // Reserve placeholder slot in `module.functions` so indices match `fn_id`.
     try out.module.functions.append(gpa, .{ .name = ws.interner.get(res.items.items(.name)[item_id]) });
     try out.fn_abis.append(gpa, abi);
-    try out.fn_specs.append(gpa, spec);
+    spec.copyTo(try out.fn_specs.addOne(gpa));
     try out.mono_map.put(gpa, key, fn_id);
     if (out.wave_parent != null) return fn_id;
     if (!out.fn_by_item.contains(item_id)) {
@@ -361,7 +369,7 @@ pub fn ensureClosureFn(
 
     try out.module.functions.append(gpa, .{ .name = "__blaze_closure" });
     try out.fn_abis.append(gpa, abi);
-    try out.fn_specs.append(gpa, spec);
+    spec.copyTo(try out.fn_specs.addOne(gpa));
     try out.closure_fn_map.put(gpa, key, fn_id);
     try out.work_queue.append(gpa, fn_id);
     return fn_id;

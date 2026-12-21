@@ -40,11 +40,13 @@ fn checkReverse(self: *FnLowerer, spec: IterSpec) !void {
 }
 
 fn iteratorToken(self: *FnLowerer, ty: TypeId) ?ValueId {
-    if (self.tupleField(ty, 1) != null) return null;
-    const field = self.tupleField(ty, 0) orelse return null;
-    const token = self.tctx.derefType(field.ty);
+    const tc = self.tctx;
+    if (ty >= tc.types.len or tc.types.items(.tag)[ty] != .tuple or tc.types.items(.b)[ty] != 1) return null;
+    const field = tc.extra_types.items[tc.types.items(.a)[ty]];
+    if (tc.types.items(.tag)[field] != .ptr_const) return null;
+    const token = tc.types.items(.a)[field];
     if (self.tctx.types.items(.tag)[token] != .array) return null;
-    if (self.tctx.types.items(.tag)[field.ty] != .ptr_const or self.tctx.types.items(.a)[token] != typeck.TY_VOID) return null;
+    if (self.tctx.types.items(.a)[token] != typeck.TY_VOID) return null;
     return self.tctx.types.items(.b)[token];
 }
 

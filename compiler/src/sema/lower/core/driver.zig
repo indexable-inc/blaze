@@ -296,6 +296,8 @@ fn lowerWorkspaceImpl(
         (@import("builtin").link_libc and gpa.vtable == std.heap.c_allocator.vtable));
     var batch: std.ArrayList(Slot) = .empty;
     defer batch.deinit(gpa);
+    var jobs: std.ArrayList(BodyJob) = .empty;
+    defer jobs.deinit(gpa);
     var next: usize = 0;
     while (next < out.work_queue.items.len) {
         if (opts.collect_errors > 1 and out.diagnostics.items.len >= opts.collect_errors) return out;
@@ -325,9 +327,17 @@ fn lowerWorkspaceImpl(
             w.used = false;
             w.ready = false;
         }
-        var wave = Wave{ .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = @max(16, out.static_end), .type_count = tctx.types.len };
-        wave.opts.print_error = false;
         const begin = if (profile) |p| p.now() else 0;
+        // Only change dispatch order. Slots, diagnostics and durable IDs
+        // retain the original discovery order even when workers steal jobs.
+        try jobs.resize(gpa, pending);
+        for (jobs.items, out.work_queue.items[next..], 0..) |*job, id, index| {
+            const spec = &out.fn_specs.items[id];
+            job.* = .{ .index = @intCast(index), .weight = BodyJob.estimate(ws, res, spec) };
+        }
+        std.mem.sortUnstable(BodyJob, jobs.items, {}, BodyJob.heavier);
+        var wave = Wave{ .jobs = jobs.items, .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = @max(16, out.static_end), .type_count = tctx.types.len };
+        wave.opts.print_error = false;
         lease.?.pool.parallelForLpt(pending, &wave, Wave.run);
         const joined = if (profile) |p| p.now() else 0;
         if (profile) |p| {
@@ -456,7 +466,29 @@ fn inherited(id: ?FnId) ?FnId {
     return if (id) |i| i | published else null;
 }
 
+const BodyJob = struct {
+    index: u32,
+    weight: u32,
+
+    fn heavier(_: void, a: BodyJob, b: BodyJob) bool {
+        return if (a.weight == b.weight) a.index < b.index else a.weight > b.weight;
+    }
+
+    // Parser nodes are postorder. The distance from the last signature
+    // node to the block approximates body size without walking the tree.
+    fn estimate(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, spec: *const MonoFnSpec) u32 {
+        if (spec.kind != .fn_item or spec.item_id >= res.items.len) return 0;
+        const ast = &ws.files.items(.ast)[spec.file_id];
+        const info = ast.fnInfo(res.items.items(.ast_node)[spec.item_id]);
+        if (info.body == parser.null_node) return 0;
+        if (info.ret_ty != parser.null_node) return info.body -| info.ret_ty;
+        if (info.params.len != 0) return info.body -| info.params[info.params.len - 1];
+        return ast.nodes.items(.rhs)[info.body] -| ast.nodes.items(.lhs)[info.body];
+    }
+};
+
 const Wave = struct {
+    jobs: []const BodyJob,
     gpa: Allocator,
     ws: *workspace.Workspace,
     res: *const resolve.ResolveResult,
@@ -469,7 +501,14 @@ const Wave = struct {
     static_start: u32,
     type_count: usize,
 
-    fn run(self: *Wave, i: usize, ctx: *pool.WorkerCtx) void {
+    fn sharedKey(self: *const Wave, key: lower.MonoKey) bool {
+        if (key.self_ty >= self.type_count) return false;
+        for (key.type_args) |ty| if (ty >= self.type_count) return false;
+        return true;
+    }
+
+    fn run(self: *Wave, rank: usize, ctx: *pool.WorkerCtx) void {
+        const i = self.jobs[rank].index;
         const slot = &self.slots[i];
         slot.* = .{ .id = self.out.work_queue.items[self.start + i] };
         const w = &self.workers[ctx.worker_id];
@@ -636,14 +675,11 @@ const Wave = struct {
             const key = entry.key_ptr.*;
             // IDs beyond the frozen prefix are worker-local, even if the
             // same numeric ID is assigned by an earlier publication.
-            const known = if (key.self_ty < self.type_count and
-                for (key.type_args) |ty| {
-                    if (ty >= self.type_count) break false;
-                } else true) parent.mono_map.get(key) else null;
+            const known = if (self.sharedKey(key)) parent.mono_map.get(key) else null;
             const signature = &local.fn_specs.items[entry.value_ptr.*];
             if (known == null and self.sharedSignature(signature, w.ws.interner.first_local)) {
                 const copy = try a.create(MonoFnSpec);
-                copy.* = signature.*;
+                signature.copyTo(copy);
                 slot.specs[entry.value_ptr.*] = copy;
             }
             slot.keys[entry.value_ptr.*] = if (known) |id| .{ .known = id } else .{ .item = key };
@@ -689,7 +725,15 @@ const Wave = struct {
         errdefer result.deinit(self.gpa);
         var fixups: std.ArrayList(u32) = .empty;
         for (result.insts.items(.op), 0..) |op, i| switch (op) {
-            .call, .fn_ptr, .str_ptr, .extern_addr => try fixups.append(a, @intCast(i)),
+            .call, .fn_ptr => {
+                const id = &result.insts.items(.aux)[i];
+                if (id.* & published != 0) {
+                    id.* &= ~published;
+                } else if (slot.keys[id.*] == .known) {
+                    id.* = slot.keys[id.*].known;
+                } else try fixups.append(a, @intCast(i));
+            },
+            .str_ptr, .extern_addr => try fixups.append(a, @intCast(i)),
             else => {},
         };
         slot.fixups = fixups.items;
@@ -718,11 +762,13 @@ const Wave = struct {
         const item = key.item_id;
         const name = self.res.items.items(.name)[item];
         const id: FnId = @intCast(out.fn_abis.items.len);
+        const entry = try out.mono_map.getOrPut(a, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        entry.value_ptr.* = id;
         const abi = try computeFnAbiFromSpec(self.tc, item, id, spec);
         try out.module.functions.append(a, .{ .name = self.ws.interner.get(name) });
         try out.fn_abis.append(a, abi);
-        try out.fn_specs.append(a, spec.*);
-        try out.mono_map.put(a, key, id);
+        spec.copyTo(try out.fn_specs.addOne(a));
         _ = try out.fn_by_item.getOrPutValue(a, item, id);
         if (self.res.items.items(.kind)[item] == .fn_def) _ = try out.fn_by_name.getOrPutValue(a, name, id);
         try out.work_queue.append(a, id);
@@ -884,6 +930,7 @@ const Wave = struct {
             },
             .structural => |*key| key.ty = try self.importType(slot, key.ty) orelse return false,
             .item => |*key| {
+                if (self.sharedKey(key.*)) continue;
                 key.self_ty = try self.importType(slot, key.self_ty) orelse return false;
                 for (&key.type_args) |*ty| ty.* = try self.importType(slot, ty.*) orelse return false;
             },
@@ -945,7 +992,7 @@ const Wave = struct {
                 };
                 unreachable;
             },
-            .item => |key| self.out.mono_map.get(key) orelse if (signature) |spec| try self.registerResolved(key, spec) else try lower_traits.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tc, self.out, key.item_id, key.self_ty, key.type_args, key.const_args),
+            .item => |key| if (signature) |spec| try self.registerResolved(key, spec) else self.out.mono_map.get(key) orelse try lower_traits.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tc, self.out, key.item_id, key.self_ty, key.type_args, key.const_args),
             .closure => |key| try lower.ensureClosureFn(self.gpa, self.ws, self.res, self.tc, self.out, key.closure_id, &key.arg_tys, key.ret_ty, key.abi),
         };
         const base = try module.addAlignedRodata(self.gpa, slot.data, slot.alignment);
@@ -1080,10 +1127,7 @@ fn buildBody(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.Resol
     // Lowering can grow fn_specs. Snapshot only the live parameters before it moves.
     const queued = &out.fn_specs.items[fn_id];
     var spec: MonoFnSpec = undefined;
-    inline for (comptime std.meta.fieldNames(MonoFnSpec)) |field| {
-        if (comptime !std.mem.eql(u8, field, "params")) @field(spec, field) = @field(queued, field);
-    }
-    @memcpy(spec.params[0..spec.param_len], queued.params[0..spec.param_len]);
+    queued.copyTo(&spec);
     const abi = out.fn_abis.items[fn_id];
     const result = switch (spec.kind) {
         .fn_item => lowerFunctionBody(gpa, ws, res, tctx, out, spec, abi, opts, scratch),
