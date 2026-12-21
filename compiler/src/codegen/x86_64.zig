@@ -214,7 +214,7 @@ const Bytes = std.ArrayListUnmanaged(u8);
 const Relocation = image.Relocation;
 const patch = image.patch;
 
-fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode) CodegenError!u16 {
+fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode) CodegenError!u32 {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     var c = Lower{
@@ -227,7 +227,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
         .refs = &result.refs,
     };
     try c.run();
-    return std.math.cast(u16, c.frame) orelse return error.FrameTooLarge;
+    return @intCast(c.frame);
 }
 
 pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) CodegenError!CompiledModule {
@@ -246,12 +246,12 @@ fn ArchConfig(comptime win: bool) type {
         pub const LINK_REGISTER = false;
         pub const REMAT_CONSTANTS = false;
         pub const NATIVE_CALLER_REGS = CALLER_REGS;
-        pub const MAX_FRAME = std.math.maxInt(u16);
+        pub const MAX_FRAME = std.math.maxInt(u24);
         pub fn guardedFrame(_: @This().CodegenMode) bool {
             return false;
         }
         pub fn validAlignment(al: u32) bool {
-            return al <= 16 and std.math.isPowerOfTwo(al);
+            return al <= 4096 and std.math.isPowerOfTwo(al);
         }
 
         pub const MAX_REGS = 16;
@@ -290,6 +290,7 @@ const Lower = struct {
     loc: []const Loc = &.{},
     edges: std.ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
+    alignment: u32 = 16,
     saves: []const u5 = &.{},
     fuel: bool = false,
     fn argRegs(c: *Lower) []const u5 {
@@ -300,6 +301,10 @@ const Lower = struct {
     }
     fn plan(c: *Lower) !void {
         for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
+            .stack_alloc => {
+                if (c.strict and c.f.insts.items(.rhs)[i] > 16) return error.FrameTooLarge;
+                c.alignment = @max(c.alignment, c.f.insts.items(.rhs)[i]);
+            },
             .param => if (c.f.insts.items(.aux)[i] >= (if (c.strict) @as(u32, Config.ARG_REGS.len) else Config.MAX_PARAMS)) return error.TooManyCallArgs,
             .call, .call_indirect => if (c.strict) return error.DirectCallForbiddenInSfi,
             .syscall => {
@@ -323,7 +328,16 @@ const Lower = struct {
             allocation.saved_callee[allocation.saved_callee_len..][0..2].* = .{ 7, 6 };
             allocation.saved_callee_len += 2;
         }
-        const extra = home + @as(u32, if (syscall) 16 else 0);
+        var extra = home + @as(u32, if (syscall) 16 else 0);
+        // The allocator aligns objects relative to the first local. Align
+        // that origin too, after outgoing arguments and saved registers.
+        if (c.alignment > 16) for (allocation.locs) |loc| {
+            if (loc.tag == .stack_obj) {
+                const origin = loc.val + extra;
+                extra += std.mem.alignForward(u32, origin, c.alignment) - origin;
+                break;
+            }
+        };
         if (allocation.frame_size + extra > Config.MAX_FRAME) return error.FrameTooLarge;
         if (extra != 0) for (allocation.locs) |*loc| {
             if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
@@ -342,7 +356,9 @@ const Lower = struct {
         const r: Reg = if (dst.tag == .reg) reg(dst) else if (src.tag == .reg) reg(src) else .r10;
         switch (src.tag) {
             .reg => if (reg(src) != r) try enc.movReg64(c.b, c.a, r, reg(src)),
-            .spill => try enc.loadRsp64(c.b, c.a, r, @intCast(src.val)),
+            .spill => if (c.alignment > 16 and src.val >= @as(u32, @intCast(c.frame))) {
+                try enc.loadBase64(c.b, c.a, r, .rbp, @as(i32, @intCast(src.val)) - c.frame);
+            } else try enc.loadRsp64(c.b, c.a, r, @intCast(src.val)),
             .stack_obj => {
                 if (c.strict) return error.UnconfinedMemForbiddenInSfi;
                 try enc.leaRspDisp(c.b, c.a, r, @intCast(src.val));
@@ -357,7 +373,7 @@ const Lower = struct {
     }
     fn finish(c: *Lower) !void {
         for (c.saves, 0..) |r, j| try enc.loadRsp64(c.b, c.a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
-        if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
+        if (c.alignment > 16) try enc.movReg64(c.b, c.a, .rsp, .rbp) else if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
         try enc.ret(c.b, c.a);
     }
@@ -383,7 +399,19 @@ const Lower = struct {
             try enc.pushReg(b, a, .rbp);
             try enc.movReg64(b, a, .rbp, .rsp);
         }
-        if (c.frame != 0) try enc.subImm64(b, a, .rsp, c.frame);
+        // Grow the Win64 stack one guard page at a time without __chkstk.
+        var remaining = c.frame;
+        if (c.mode == .native_win64) {
+            while (remaining >= 4096) : (remaining -= 4096) {
+                try enc.subImm64(b, a, .rsp, 4096);
+                try enc.loadRsp64(b, a, .r11, 0);
+            }
+        }
+        if (remaining != 0) try enc.subImm64(b, a, .rsp, remaining);
+        if (c.alignment > 16) {
+            if (c.mode == .native_win64 and remaining != 0) try enc.loadRsp64(b, a, .r11, 0);
+            try enc.andImm64(b, a, .rsp, -@as(i32, @intCast(c.alignment)));
+        }
         for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
         var params: std.ArrayListUnmanaged(common.Move) = .empty;
         for (c.f.insts.items(.op), 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {

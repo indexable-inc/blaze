@@ -71,7 +71,7 @@ const Counts = struct {
     adds: usize = 0,
 };
 
-fn inspect(code: []const u8, frame: u16) !Counts {
+fn inspect(code: []const u8, frame: u32) !Counts {
     try expect(frame % 16 == 0);
     var counts: Counts = .{};
     var pc: usize = 0;
@@ -600,4 +600,165 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
         try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
     }
     try expect(has(c.functionBytes(loop), "\x4c\x39\xd0\x0f\x84"));
+}
+
+const JitArena = @import("jit.zig").JitArena;
+const live_x86 = @import("builtin").cpu.arch == .x86_64;
+
+fn publish(m: *ssa.Module) !JitArena {
+    var image = try x.compileModule(a, m, .native);
+    defer image.deinit(a);
+    return JitArena.load(a, &image);
+}
+
+test "x86 live SSE2 arithmetic comparisons sqrt and integer conversions" {
+    if (comptime !live_x86) return error.SkipZigTest;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const cases = [_]struct { op: ssa.Op, input: u64, expected: u64 }{
+        .{ .op = .fadd, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 6)) },
+        .{ .op = .fsub, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 2)) },
+        .{ .op = .fmul, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 8)) },
+        .{ .op = .fdiv, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 2)) },
+        .{ .op = .fcmp_eq, .input = @bitCast(@as(f64, 2)), .expected = 1 },
+        .{ .op = .fcmp_ne, .input = @bitCast(@as(f64, 4)), .expected = 1 },
+        .{ .op = .fcmp_lt, .input = @bitCast(@as(f64, -1)), .expected = 1 },
+        .{ .op = .fcmp_le, .input = @bitCast(@as(f64, 4)), .expected = 0 },
+        .{ .op = .fsqrt, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 2)) },
+        .{ .op = .fneg, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, -4)) },
+        .{ .op = .i64_to_f64, .input = @bitCast(@as(i64, -4)), .expected = @bitCast(@as(f64, -4)) },
+        .{ .op = .f64_to_i64, .input = @bitCast(@as(f64, -4.75)), .expected = @bitCast(@as(i64, -4)) },
+        .{ .op = .u64_to_f64, .input = 0xc000000000000000, .expected = 0x43e8000000000000 },
+        .{ .op = .f64_to_u64, .input = 0x43e8000000000000, .expected = 0xc000000000000000 },
+    };
+    for (cases) |case| {
+        var b = try builder(@tagName(case.op));
+        defer b.deinit();
+        const v = try b.param(0);
+        const two = try b.constU64(@bitCast(@as(f64, 2)));
+        try b.ret(switch (case.op) {
+            .fsqrt => try b.fsqrt(v),
+            .fneg => try b.fneg(v),
+            .i64_to_f64 => try b.i64ToF64(v),
+            .f64_to_i64 => try b.f64ToI64(v),
+            .u64_to_f64 => try b.u64ToF64(v),
+            .f64_to_u64 => try b.f64ToU64(v),
+            .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try b.cmp(case.op, v, two),
+            .fadd, .fsub, .fmul, .fdiv => try b.binop(case.op, .u64, v, two),
+            else => unreachable,
+        });
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var arena = try publish(&m);
+    defer arena.deinit();
+    for (cases, 0..) |case, i| try std.testing.expectEqual(case.expected, try arena.call1(@intCast(i), case.input));
+}
+
+test "x86 live LOCK atomics return old values and update memory" {
+    if (comptime !live_x86) return error.SkipZigTest;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const ops = [_]ssa.Op{ .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_cas };
+    for (ops) |op| {
+        var b = try builder(@tagName(op));
+        defer b.deinit();
+        const p = try b.param(0);
+        const k = try b.constU64(5);
+        const old = switch (op) {
+            .atomic_store => blk: {
+                try b.atomicStore(.u64, p, k);
+                try b.atomicFence();
+                break :blk try b.atomicLoad(.u64, p);
+            },
+            .atomic_rmw_add => try b.atomicRmwAdd(.u64, p, k),
+            .atomic_rmw_sub => try b.atomicRmwSub(.u64, p, try b.constU64(2)),
+            .atomic_rmw_xchg => try b.atomicRmwXchg(.u64, p, try b.constU64(7)),
+            .atomic_rmw_and => try b.atomicRmwAnd(.u64, p, k),
+            .atomic_rmw_or => try b.atomicRmwOr(.u64, p, try b.constU64(2)),
+            .atomic_rmw_xor => try b.atomicRmwXor(.u64, p, k),
+            .atomic_cas => try b.atomicCas(.u64, p, try b.constU64(2), k),
+            else => unreachable,
+        };
+        try b.ret(old);
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var arena = try publish(&m);
+    defer arena.deinit();
+    var cell: u64 = 0;
+    for ([_]u64{ 5, 5, 10, 8, 7, 5, 7, 2, 5 }, [_]u64{ 5, 10, 8, 7, 5, 7, 2, 5, 5 }, 0..) |old, new, i| {
+        try std.testing.expectEqual(old, try arena.call1(@intCast(i), @intFromPtr(&cell)));
+        try std.testing.expectEqual(new, cell);
+    }
+}
+
+test "x86 live SSE2 memchr vector boundaries scalar tail and miss" {
+    if (comptime !live_x86) return error.SkipZigTest;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try builder("scan");
+    defer b.deinit();
+    var bytes: [38]u8 = @splat(0);
+    try b.ret(try b.memchr(try b.param(0), try b.constU64(255), try b.constU64(bytes.len)));
+    const scan = try m.addFunction(a, try b.finish());
+    var arena = try publish(&m);
+    defer arena.deinit();
+    for ([_]usize{ 0, 15, 16, 37 }) |i| {
+        bytes[i] = 255;
+        try std.testing.expectEqual(@as(u64, i), try arena.call1(scan, @intFromPtr(&bytes)));
+        bytes[i] = 0;
+    }
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
+}
+
+test "x86 live eight arguments recursive call and fused cmp jcc" {
+    if (comptime !live_x86) return error.SkipZigTest;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var leaf = try Builder.init(a, "decimal", &@as([8]ssa.IrType, @splat(.u64)), .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.sealBlock(0);
+    var value = try leaf.param(0);
+    const ten = try leaf.constU64(10);
+    for (1..8) |i| value = try leaf.add(try leaf.mul(value, ten), try leaf.param(@intCast(i)));
+    const local = try leaf.stackAlloc(128, 128);
+    try leaf.ret(try leaf.add(value, try leaf.bitAnd(local, try leaf.constU64(127))));
+    const target = try m.addFunction(a, try leaf.finish());
+    var b = try builder("recur");
+    defer b.deinit();
+    const n = try b.param(0);
+    const step = try b.createBlock();
+    const base = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ne, n, try b.constU64(0)), step, base);
+    try b.sealBlock(step);
+    b.switchToBlock(step);
+    const rec = try b.call(1, .u64, &.{try b.sub(n, try b.constU64(1))});
+    try b.ret(try b.add(n, rec));
+    try b.sealBlock(base);
+    b.switchToBlock(base);
+    var args: [8]ssa.ValueId = undefined;
+    for (&args, 1..) |*arg, i| arg.* = try b.constU64(@intCast(i));
+    try b.ret(try b.call(target, .u64, &args));
+    const entry = try m.addFunction(a, try b.finish());
+    var arena = try publish(&m);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(u64, 12345678), try arena.call1(entry, 0));
+    try std.testing.expectEqual(@as(u64, 12345733), try arena.call1(entry, 10));
+}
+
+test "x86 native frames exceed IXTV1 capacity" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try builder("large");
+    defer b.deinit();
+    const ptr = try b.stackAlloc(65536, 16);
+    try b.store64(ptr, try b.param(0), 65528);
+    try b.ret(try b.load64(ptr, 65528));
+    _ = try m.addFunction(a, try b.finish());
+    for ([_]x.CodegenMode{ .native, .native_win64 }) |mode| {
+        var image = try x.compileModule(a, &m, mode);
+        defer image.deinit(a);
+        try expect(image.fn_frame_sizes.items[0] >= 65536);
+    }
+    try std.testing.expectError(error.FrameTooLarge, x.compileModule(a, &m, .sfi_x86_64_v1_strict));
 }
