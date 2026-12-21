@@ -63,15 +63,15 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     const Case = struct { args: []const []const u8, env: []const u8 = "", exit: u8 = 0 };
     const program = if (windows) "program.exe" else "program";
     const output_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), program });
+    const host = @import("builtin");
+    const target = if (windows) "--target=x86_64-windows" else if (host.os.tag == .linux) "--target=x86_64-linux" else "--target=aarch64-macos";
     const cases = [_]Case{
         .{ .args = &.{ exe, "check", "main.bl" }, .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl", flag }, .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl" }, .env = "serde_derive", .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl", "--no-patches" } },
         .{ .args = &.{ exe, "check", "main.bl", flag }, .env = "thiserror-impl" },
-        .{ .args = &.{ exe, "build", "main.bl", flag, "--release", "-o", program } },
-        .{ .args = &.{output_path}, .exit = 42 },
-        .{ .args = &.{ exe, "run", "main.bl", flag }, .exit = 42 },
+        .{ .args = &.{ exe, "build", "main.bl", flag, target, "--release", "-o", program } },
     };
     var output: [cases.len][]const u8 = undefined;
     for (cases, 0..) |case, i| {
@@ -84,6 +84,16 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     try testing.expectEqualStrings(output[1], output[2]);
     try testing.expect(!std.mem.eql(u8, output[1], output[3]));
     try testing.expectEqualStrings(output[3], output[4]);
+
+    // Linux arm64 has an ARM JIT but no native ELF writer yet.
+    if (comptime host.cpu.arch == .x86_64 or host.os.tag == .macos) {
+        const native = try std.process.run(a, io, .{ .argv = &.{output_path}, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, native.term);
+    }
+    if (comptime @import("../codegen/jit.zig").arm_host) {
+        const live = try std.process.run(a, io, .{ .argv = &.{ exe, "run", "main.bl", flag }, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, live.term);
+    }
 }
 
 test "e2e 16: both output streams share one redirected file, and every command explains itself" {
