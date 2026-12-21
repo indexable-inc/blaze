@@ -947,6 +947,11 @@ pub const MacroEngine = struct {
             @branchHint(.unlikely);
             return error.MaxExpansionDepth;
         }
+        // Tail calls borrow the previous substitution as input. Alternate
+        // two buffers so a recursive token-tree walk retains only two
+        // generations of template output. Text lives in the source or arena.
+        var buffers: [2]std.ArrayListUnmanaged(MToken) = .{ .empty, .empty };
+        var write: u1 = 0;
         var cur_def = def;
         var cur_args = args;
         var cur_depth = depth;
@@ -969,7 +974,12 @@ pub const MacroEngine = struct {
                     var root: [1]MToken = undefined;
                     root[0] = .{ .tag = if (std.mem.eql(u8, cur_qualifier, "crate")) .kw_crate else .ident, .text = cur_qualifier };
                     try bindings.setSingle(a, "crate", &root, false);
-                    const raw_out = try substituteTemplate(a, rule.template, &bindings, call_hygiene);
+                    const out = &buffers[write];
+                    out.clearRetainingCapacity();
+                    try out.ensureTotalCapacity(a, rule.template.len + cur_args.len);
+                    var rep_stack: [16]usize = undefined;
+                    try substInto(a, rule.template, &bindings, rep_stack[0..0], &rep_stack, call_hygiene, out);
+                    const raw_out = out.items;
                     // Filter disabled `#[cfg(...)]` branches BEFORE expanding nested macros inside them!
                     const active_out = try self.filterCfgItems(raw_out, cfg_env);
                     if (cur_depth + 1 < opts.max_depth and active_out.len >= 4 and
@@ -982,6 +992,7 @@ pub const MacroEngine = struct {
                                 cur_def = self.defs.items[next_idx];
                                 cur_qualifier = "crate";
                                 cur_args = active_out[3 .. active_out.len - 1];
+                                write ^= 1;
                                 cur_depth += 1;
                                 continue :expand;
                             }
@@ -1088,6 +1099,14 @@ pub const MacroEngine = struct {
         return null;
     }
 
+    inline fn possibleCall(toks: []const MToken, i: usize) bool {
+        // name!, path::name! or ::path::name!
+        const rest = toks[i..];
+        return (rest.len > 2 and rest[1].tag == .bang) or
+            (rest.len > 4 and rest[3].tag == .bang) or
+            (rest.len > 5 and rest[0].tag == .colon_colon and rest[4].tag == .bang);
+    }
+
     // Return the name token so a replacement consumes the entire path while
     // line! and column! still refer to the identifier in the original input.
     fn localCall(toks: []const MToken, i: usize) ?usize {
@@ -1124,6 +1143,10 @@ pub const MacroEngine = struct {
         while (i < toks.len) {
             if (toks[i].tag == .kw_macro_rules and i + 3 < toks.len and isOpenDelim(toks[i + 3].tag)) {
                 i = (findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule) + 1;
+                continue;
+            }
+            if (!possibleCall(toks, i)) {
+                i += 1;
                 continue;
             }
             if (self.qualified(toks, i, opts)) |call| {
@@ -1263,6 +1286,25 @@ pub const MacroEngine = struct {
         var engine = MacroEngine.init(gpa);
         defer engine.deinit();
         const a = engine.alloc();
+        // The source probe also sees comments, strings and suffix matches.
+        // Reject those on the compact tag stream before materializing MToken.
+        // Keep cfg diagnostics and macro_use module loading on the full path.
+        if (opts.imports.len == 0 and opts.inherited.len == 0) {
+            const tags = tokens.items(.tag);
+            const starts = tokens.items(.start);
+            const lens = tokens.items(.len);
+            for (tags, 0..) |tag, i| {
+                if (tag == .bang and i != 0) {
+                    if (tags[i - 1] == .kw_macro_rules or (i >= 2 and tags[i - 2] == .colon_colon)) break;
+                    const name = src[starts[i - 1]..][0..lens[i - 1]];
+                    if (builtins.has(name)) break;
+                }
+                if (tag == .pound and i + 2 < tags.len and tags[i + 1] == .l_bracket) {
+                    const attr = src[starts[i + 2]..][0..lens[i + 2]];
+                    if (std.mem.eql(u8, attr, "cfg") or std.mem.eql(u8, attr, "macro_use")) break;
+                }
+            } else return null;
+        }
         const toks = try toMTokens(a, src, tokens, 0);
         // Only splice changed calls on the graph pass. The remaining source
         // already underwent local expansion and must retain its token spacing.
@@ -1406,6 +1448,10 @@ pub const MacroEngine = struct {
                 continue;
             }
 
+            if (!possibleCall(toks, i)) {
+                i += 1;
+                continue;
+            }
             if (opts.imports.len != 0) if (engine.qualified(toks, i, opts)) |call| {
                 const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
                 if (toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
@@ -1424,6 +1470,7 @@ pub const MacroEngine = struct {
                     const inner = toks[id + 3 .. close];
                     if (engine.expandCallTokens(name, toks[id].location, inner, cfg_env, opts, depth)) |repl| {
                         const filtered = try engine.filterCfgItems(repl, cfg_env);
+                        if (pending == 0) try out.ensureTotalCapacity(a, toks.len);
                         try out.appendSlice(a, toks[pending..i]);
                         try out.appendSlice(a, filtered);
                         i = close + 1;
@@ -1894,18 +1941,6 @@ fn scanFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?
     }
 }
 
-fn substituteTemplate(
-    a: Allocator,
-    tmpl: []const MToken,
-    bindings: *Bindings,
-    hygiene: HygieneId,
-) ExpandError![]const MToken {
-    var out: std.ArrayListUnmanaged(MToken) = .empty;
-    var rep_stack: [16]usize = undefined;
-    try substInto(a, tmpl, bindings, rep_stack[0..0], &rep_stack, hygiene, &out);
-    return out.items;
-}
-
 fn resolveBinding(a: Allocator, val: *BindingValue, indices: []const usize) Allocator.Error!?*BindingValue {
     var cur = val;
     for (indices) |idx| {
@@ -2141,12 +2176,13 @@ fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hyg
         const is_line = std.mem.eql(u8, word, "line");
         if (is_line or std.mem.eql(u8, word, "column")) {
             // Count Unicode scalars in the original source, including trivia.
-            for (src[scanned..starts[i]]) |byte| {
-                if (byte == '\n') {
-                    line += 1;
-                    column = 1;
-                } else if (byte & 0xc0 != 0x80) column += 1;
-            }
+            const gap = src[scanned..starts[i]];
+            const tail = if (std.mem.findScalarLast(u8, gap, '\n')) |last| blk: {
+                line += @intCast(std.mem.countScalar(u8, gap, '\n'));
+                column = 1;
+                break :blk gap[last + 1 ..];
+            } else gap;
+            for (tail) |byte| column += @intFromBool(byte & 0xc0 != 0x80);
             scanned = starts[i];
         }
         out[i - start] = .{
@@ -2212,6 +2248,7 @@ fn quoteAsRustString(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
 
 fn quoteAsRustByteString(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.ensureTotalCapacity(a, raw.len + 3);
     try out.appendSlice(a, "b\"");
     const hex = "0123456789abcdef";
     for (raw) |c| {

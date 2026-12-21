@@ -2288,3 +2288,56 @@ test "parser: struct field defaults with nested literals" {
     try testing.expectEqual(0, ast.summary.error_count);
     try testing.expectEqual(1, ast.rootItems().len);
 }
+
+test "front: literal rows preserve node order, spans and expression tails" {
+    const gpa = testing.allocator;
+    const rows: [32][18]u8 = @splat("[0x12, 0xAB],\n    ".*);
+    const src = "const X: T = [" ++ @as([32 * 18]u8, @bitCast(rows)) ++ "[1, 2][0], [3, 4,], [5; 2]];";
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    const tags = ast.nodes.items(.tag);
+    const first = std.mem.findScalar(parser.NodeTag, tags, .expr_array) orelse return error.MissingArray;
+    for (0..32) |i| {
+        const row = first + i * 3;
+        try testing.expectEqual(parser.NodeTag.expr_array, tags[row]);
+        const start = ast.nodes.items(.lhs)[row];
+        const end = ast.nodes.items(.rhs)[row];
+        try testing.expectEqualSlices(u32, &.{ @intCast(row - 2), @intCast(row - 1) }, ast.extra_data.items[start..end]);
+        const tok = ast.nodes.items(.main_tok)[row];
+        try testing.expectEqual(tok + 1, ast.nodes.items(.main_tok)[row - 2]);
+        try testing.expectEqual(tok + 3, ast.nodes.items(.main_tok)[row - 1]);
+    }
+    try testing.expectEqual(1, std.mem.countScalar(parser.NodeTag, tags, .expr_index));
+    try testing.expectEqual(1, std.mem.countScalar(parser.NodeTag, tags, .expr_array_repeat));
+}
+
+test "front: macro hints in comments and strings need no expansion allocation" {
+    const src =
+        \\// macro_rules! example
+        \\fn example() { trace!("include!"); }
+    ;
+    var lexed = try lexer.lex(testing.allocator, src);
+    defer lexed.deinit(testing.allocator);
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    try testing.expectEqual(null, try macro.MacroEngine.expandLexed(empty.allocator(), src, &lexed.tokens, &.{}, .{}));
+}
+
+test "front: recursive macro carries nested token trees across buffer reuse" {
+    const gpa = testing.allocator;
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+    _ = try engine.registerFromSource(
+        \\macro_rules! collect {
+        \\    ([$($out:tt)*]) => { [$($out)*] };
+        \\    ([$($out:tt)*] $item:tt $($rest:tt)*) => {
+        \\        collect!([$($out)* $item,] $($rest)*)
+        \\    };
+        \\}
+    );
+    const out = try engine.expandInvocation(gpa, "collect", "[] a (b,c) [d] e f g", &.{}, .{});
+    defer gpa.free(out);
+    try testing.expectEqualStrings("[a, (b, c), [d], e, f, g,]", out);
+}

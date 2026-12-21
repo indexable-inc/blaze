@@ -401,7 +401,9 @@ pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, c
     errdefer ast.deinit(gpa);
 
     const tok_count = tokens.len;
-    try ast.nodes.ensureTotalCapacity(gpa, tok_count / 2 + 16);
+    // Literal tables use one node per two tokens. Reserve exactly that
+    // rather than adding MultiArrayList's geometric growth margin.
+    try ast.nodes.setCapacity(gpa, tok_count / 2 + 16);
     try ast.extra_data.ensureTotalCapacity(gpa, tok_count / 2 + 16);
 
     // Reserve node 0 as `.root`.
@@ -2331,6 +2333,39 @@ const Parser = struct {
         _ = self.eat(.comma);
         while (self.peek() != .r_bracket and self.peek() != .eof) {
             const before = self.pos;
+            // Batch complete two-literal rows. Requiring the outer comma
+            // excludes postfix/infix continuations and repeat expressions.
+            if (self.depth + 1 < max_depth and self.peek() == .l_bracket) {
+                while (self.tags.len - self.pos >= 6) {
+                    const row = self.tags[self.pos..][0..6];
+                    if (row[0] != .l_bracket or !arrayLiteral(row[1]) or row[2] != .comma or
+                        !arrayLiteral(row[3]) or row[4] != .r_bracket or row[5] != .comma) break;
+                    self.pos += 6;
+                }
+                if (self.pos != before) {
+                    const count = (self.pos - before) / 6;
+                    const indices = try elems.reserve(self.gpa, count);
+                    const nodes = &self.ast.nodes;
+                    try nodes.ensureUnusedCapacity(self.gpa, 3 * count);
+                    const extra = &self.ast.extra_data;
+                    try extra.ensureUnusedCapacity(self.gpa, 2 * count);
+                    for (indices, 0..) |*index, i| {
+                        const open = before + @as(u32, @intCast(i * 6));
+                        const base: u32 = @intCast(nodes.len);
+                        const offset: u32 = @intCast(extra.items.len);
+                        inline for (.{ 1, 3 }) |delta| nodes.appendAssumeCapacity(.{
+                            .tag = .expr_literal,
+                            .main_tok = open + delta,
+                            .lhs = 0,
+                            .rhs = 0,
+                        });
+                        extra.appendSliceAssumeCapacity(&.{ base, base + 1 });
+                        nodes.appendAssumeCapacity(.{ .tag = .expr_array, .main_tok = open, .lhs = offset, .rhs = offset + 2 });
+                        index.* = base + 2;
+                    }
+                    continue;
+                }
+            }
             // Keep parseExprBp's depth recovery. Each complete literal here
             // occupies two tokens except for a final literal without a comma.
             while (self.depth < max_depth) {
