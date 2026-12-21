@@ -56,6 +56,50 @@ fn acyclic(func: *const Function, work: []BlockId, remaining: []u32) bool {
     return len == work.len;
 }
 
+// Count natural loops, not backedges. Latches that share a header seed a
+// single reverse walk. Dominance excludes backward edges in shuffled DAGs.
+fn loopDepths(scratch: Allocator, func: *const Function, work: []BlockId, depth: []u32) !void {
+    const dag = acyclic(func, work, depth);
+    @memset(depth, 0);
+    if (dag) return;
+    var dom = try @import("../ir/opt/dom.zig").computeDominators(scratch, func);
+    defer dom.deinit(scratch);
+    var seen = try @import("../l1_frontier.zig").DenseBitset.init(scratch, depth.len);
+    defer seen.deinit(scratch);
+    for (dom.rpo_order) |header| {
+        var len: usize = 0;
+        for (func.predsOf(header)) |tail| {
+            if (!dom.dominates(header, tail)) continue;
+            if (len == 0) {
+                work[0] = header;
+                seen.set(header);
+                len = 1;
+            }
+            if (seen.testAndSet(tail)) continue;
+            work[len] = tail;
+            len += 1;
+        }
+        // Skip the header so we never walk into the preheader.
+        var cursor: usize = 1;
+        while (cursor < len) : (cursor += 1) {
+            for (func.predsOf(work[cursor])) |pred| {
+                if (dom.rpo_num[pred] == NONE or seen.testAndSet(pred)) continue;
+                work[len] = pred;
+                len += 1;
+            }
+        }
+        for (work[0..len]) |b| {
+            depth[b] += 1;
+            seen.clear(b);
+        }
+    }
+}
+
+fn useCost(depth: u32) u32 {
+    const costs = [_]u32{ 1, 10, 100, 1000, 10000 };
+    return costs[@min(depth, costs.len - 1)];
+}
+
 // Seed the stack in ascending order so forward layouts converge in one
 // reverse traversal. Monotone inputs let us accumulate outputs by OR.
 fn propagate(func: *const Function, rows: []Row, work: []BlockId, queued: []bool, ids: []const ValueId, starts: []u32, ends: []u32) bool {
@@ -318,10 +362,21 @@ pub fn For(comptime Config: type) type {
                 if (Config.REMAT_CONSTANTS and op == .const_u64) {
                     locs[i] = .{ .tag = .remat, .val = @intCast(i) };
                 } else if (op.producesValue()) {
-                    var available = free;
+                    var allowed: u32 = std.math.maxInt(u32);
                     for (calls[cursor..count]) |call| {
                         if (call.pos >= uses.ends[i]) break;
-                        available &= ~call.killed;
+                        allowed &= ~call.killed;
+                    }
+                    var available = free & allowed;
+                    // A copy reads before writing. Transfer ownership of the
+                    // dying register, cancelling the old pending expiration.
+                    if (op == .copy and lhs[i] < i and uses.ends[lhs[i]] == i and locs[lhs[i]].tag == .reg) {
+                        const partner = preference[locs[lhs[i]].val];
+                        if (allowed & partner != 0) {
+                            available = partner;
+                            free |= partner;
+                            expire[i] &= ~partner;
+                        }
                     }
                     if (available == 0) return null;
                     // All loop depths are zero, so prefer the first free incoming.
@@ -365,49 +420,16 @@ pub fn For(comptime Config: type) type {
             const loop_depth = try scratch.alloc(u32, n_blocks);
             @memset(use_count, 0);
             @memset(use_weight, 0);
-            @memset(loop_depth, 0);
+
             const single_user = try scratch.alloc(u32, if (mode == .native) n_insts else 0);
             @memset(single_user, NONE);
             const Hint = struct { phi: ValueId = NONE, depth: u32 = 0 };
             const hints = try scratch.alloc(Hint, single_user.len);
             @memset(hints, .{});
-            const headers = try scratch.alloc(bool, n_blocks);
-            @memset(headers, false);
+
             var local_work: [128]BlockId = undefined;
             const work = if (n_blocks <= local_work.len) local_work[0..n_blocks] else try scratch.alloc(BlockId, n_blocks);
-            if (mode == .native and n_blocks > 1 and !acyclic(func, work, loop_depth)) {
-                @memset(loop_depth, 0);
-                var dom = try @import("../ir/opt/dom.zig").computeDominators(scratch, func);
-                defer dom.deinit(scratch);
-                const seen = try @import("../l1_frontier.zig").DenseBitset.init(scratch, n_blocks);
-                for (dom.rpo_order) |header| {
-                    for (func.predsOf(header)) |tail| {
-                        if (!dom.dominates(header, tail)) continue;
-                        headers[header] = true;
-                        // Mark the header first so the reverse walk stops there,
-                        // including when the latch is the header itself.
-                        work[0] = header;
-                        seen.set(header);
-                        var len: usize = 1;
-                        if (!seen.testAndSet(tail)) {
-                            work[len] = tail;
-                            len += 1;
-                        }
-                        var cursor: usize = 1;
-                        while (cursor < len) : (cursor += 1) {
-                            for (func.predsOf(work[cursor])) |pred| {
-                                if (dom.rpo_num[pred] == NONE or seen.testAndSet(pred)) continue;
-                                work[len] = pred;
-                                len += 1;
-                            }
-                        }
-                        for (work[0..len]) |b| {
-                            loop_depth[b] +|= 1;
-                            seen.clear(b);
-                        }
-                    }
-                }
-            }
+            if (mode == .native) try loopDepths(scratch, func, work, loop_depth) else @memset(loop_depth, 0);
 
             @memset(iv_start, NONE);
             @memset(iv_end, 0);
@@ -469,7 +491,7 @@ pub fn For(comptime Config: type) type {
                     }
                     if (self.users.len != 0) self.users[v] = pos;
                     self.counts[v] +|= 1;
-                    self.weights[v] +|= @as(u32, 1) << @intCast(@min(self.depths[block] *| 3, 16));
+                    self.weights[v] +|= useCost(self.depths[block]);
                     self.ends[v] = @max(self.ends[v], pos);
                     if (pos < v) self.unordered.* = true;
                     self.starts[v] = @min(self.starts[v], pos);
@@ -575,16 +597,9 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
-            for (func.blocks.items, headers) |blk, header| {
-                if (!header) continue;
-                for (blk.inst_start..blk.inst_end) |v| {
-                    if (ops[v] == .phi) use_weight[v] *|= 2;
-                }
-            }
-
             if (use_matrix) {
-                // Header flags are dead after weighting phi uses.
-                if (propagate(func, rows, work, headers, ids[0..count], iv_start, iv_end)) any_out_of_order = true;
+                const queued = try scratch.alloc(bool, n_blocks);
+                if (propagate(func, rows, work, queued, ids[0..count], iv_start, iv_end)) any_out_of_order = true;
             }
             // Transpose live-in sets: propagate one SSA value at a time, stopping
             // at its unique definition. Phi inputs were seeded at predecessor exits.
@@ -696,39 +711,6 @@ pub fn For(comptime Config: type) type {
 
             var active_vreg: [Config.MAX_REGS]ValueId = @splat(NONE);
 
-            // Parameters are simultaneously live at entry.
-            for (0..n_insts) |i_usize| {
-                const i: u32 = @intCast(i_usize);
-                if (ops[i] != .param or iv_start[i] == NONE) continue;
-                var chosen: ?u5 = null;
-                if (killed[i] != 0xffff) {
-                    for (caller_pool) |r| {
-                        if (killed[i] & (@as(u16, 1) << @intCast(r)) != 0) continue;
-                        if (reg_free_at[r] == 0) {
-                            chosen = r;
-                            break;
-                        }
-                    }
-                }
-                if (chosen == null) {
-                    for (callee_pool) |r| {
-                        if (reg_free_at[r] == 0) {
-                            chosen = r;
-                            used_callee_mask |= (@as(u32, 1) << r);
-                            break;
-                        }
-                    }
-                }
-                if (chosen) |r| {
-                    active_vreg[r] = i;
-                    reg_free_at[r] = iv_end[i] + 1;
-                    locs[i] = .{ .tag = .reg, .val = r };
-                } else {
-                    locs[i] = .{ .tag = .spill, .val = spill_count * 8 };
-                    spill_count += 1;
-                }
-            }
-
             const alloc_order = if (any_out_of_order) blk: {
                 const ord = try scratch.alloc(u32, n_insts);
                 // Stable scatter by start retains ValueId order for ties.
@@ -752,79 +734,87 @@ pub fn For(comptime Config: type) type {
                 break :blk ord[0..total];
             } else null;
 
-            for (0..(if (alloc_order) |ord| ord.len else n_insts)) |ord_idx| {
-                const i: u32 = if (alloc_order) |ord| ord[ord_idx] else @intCast(ord_idx);
-                if (ops[i] == .param or iv_start[i] == NONE) continue;
-                if (Config.REMAT_CONSTANTS and mode == .native and ops[i] == .const_u64) {
-                    locs[i] = .{ .tag = .remat, .val = i };
-                    continue;
-                }
-                if (!ops[i].producesValue() or ops[i] == .stack_alloc) continue;
-                const cur_start = iv_start[i];
+            // Parameters are simultaneously live at entry. Apply the same
+            // pressure policy even when parameters alone exhaust the pool.
+            for ([_]bool{ true, false }) |params| {
+                const order = if (params) null else alloc_order;
+                for (0..(if (order) |ord| ord.len else n_insts)) |ord_idx| {
+                    const i: u32 = if (order) |ord| ord[ord_idx] else @intCast(ord_idx);
+                    if ((ops[i] == .param) != params or iv_start[i] == NONE) continue;
+                    if (Config.REMAT_CONSTANTS and mode == .native and ops[i] == .const_u64) {
+                        locs[i] = .{ .tag = .remat, .val = i };
+                        continue;
+                    }
+                    if (!ops[i].producesValue() or ops[i] == .stack_alloc) continue;
+                    const cur_start = if (params) 0 else iv_start[i];
 
-                var allowed: [native_regs.len]u5 = undefined;
-                const eligible: []const u5 = if (killed[i] == 0) caller_pool else if (killed[i] == 0xffff) &.{} else blk: {
-                    var len: usize = 0;
-                    for (caller_pool) |r| {
-                        if (killed[i] & (@as(u16, 1) << @intCast(r)) != 0) continue;
-                        allowed[len] = r;
-                        len += 1;
-                    }
-                    break :blk allowed[0..len];
-                };
-                var chosen: ?u5 = null;
-                if (mode == .native) {
-                    // Only reuse a partner whose interval has ended. Check both
-                    // directions since scan order can differ from definition order.
-                    var depth: u32 = 0;
-                    const hint = hints[i];
-                    if (hint.phi != NONE) {
-                        chosen = freePartner(locs[hint.phi], cur_start, &reg_free_at, eligible, callee_pool);
-                        depth = hint.depth;
-                    }
-                    if (ops[i] == .phi) {
-                        for (func.phiArgsOf(i)) |inc| {
-                            if (inc.value >= n_insts or (chosen != null and loop_depth[inc.block] <= depth)) continue;
-                            chosen = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
-                            depth = loop_depth[inc.block];
+                    var allowed: [native_regs.len]u5 = undefined;
+                    const eligible: []const u5 = if (killed[i] == 0) caller_pool else if (killed[i] == 0xffff) &.{} else blk: {
+                        var len: usize = 0;
+                        for (caller_pool) |r| {
+                            if (killed[i] & (@as(u16, 1) << @intCast(r)) != 0) continue;
+                            allowed[len] = r;
+                            len += 1;
                         }
-                    }
-                }
-                for ([_][]const u5{ eligible, callee_pool }) |pool| {
-                    if (chosen != null) break;
-                    for (pool) |r| {
-                        if (reg_free_at[r] <= cur_start) {
-                            chosen = r;
-                            break;
+                        break :blk allowed[0..len];
+                    };
+                    var chosen: ?u5 = null;
+                    if (mode == .native) {
+                        // Only reuse a partner whose interval has ended. Check both
+                        // directions since scan order can differ from definition order.
+                        var depth: u32 = 0;
+                        const hint = hints[i];
+                        if (hint.phi != NONE) {
+                            chosen = freePartner(locs[hint.phi], cur_start, &reg_free_at, eligible, callee_pool);
+                            depth = hint.depth;
                         }
-                    }
-                }
-                if (chosen) |r| {
-                    if (std.mem.findScalar(u5, callee_pool, r) != null) used_callee_mask |= @as(u32, 1) << r;
-                }
-
-                if (mode == .native and chosen == null) {
-                    var victim = i;
-                    for ([_][]const u5{ eligible, callee_pool }) |pool| {
-                        for (pool) |r| {
-                            const v = active_vreg[r];
-                            if (use_weight[v] < use_weight[victim] or
-                                (use_weight[v] == use_weight[victim] and iv_end[v] > iv_end[victim]))
-                            {
-                                victim = v;
-                                chosen = r;
+                        if (ops[i] == .copy and lhss[i] < n_insts and cur_start == i and iv_end[lhss[i]] == i) {
+                            chosen = freePartner(locs[lhss[i]], i + 1, &reg_free_at, eligible, callee_pool) orelse chosen;
+                        }
+                        if (ops[i] == .phi) {
+                            for (func.phiArgsOf(i)) |inc| {
+                                if (inc.value >= n_insts or (chosen != null and loop_depth[inc.block] <= depth)) continue;
+                                chosen = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
+                                depth = loop_depth[inc.block];
                             }
                         }
                     }
-                    if (chosen != null) locs[victim] = .{ .tag = .spill, .val = 0 };
-                }
-                if (chosen) |r| {
-                    active_vreg[r] = i;
-                    reg_free_at[r] = iv_end[i] + 1;
-                    locs[i] = .{ .tag = .reg, .val = r };
-                } else {
-                    locs[i] = .{ .tag = .spill, .val = spill_count * 8 };
-                    spill_count += 1;
+                    for ([_][]const u5{ eligible, callee_pool }) |pool| {
+                        if (chosen != null) break;
+                        for (pool) |r| {
+                            if (reg_free_at[r] <= cur_start) {
+                                chosen = r;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen) |r| {
+                        if (std.mem.findScalar(u5, callee_pool, r) != null) used_callee_mask |= @as(u32, 1) << r;
+                    }
+
+                    if (mode == .native and chosen == null) {
+                        var victim = i;
+                        for ([_][]const u5{ eligible, callee_pool }) |pool| {
+                            for (pool) |r| {
+                                const v = active_vreg[r];
+                                if (use_weight[v] < use_weight[victim] or
+                                    (use_weight[v] == use_weight[victim] and iv_end[v] > iv_end[victim]))
+                                {
+                                    victim = v;
+                                    chosen = r;
+                                }
+                            }
+                        }
+                        if (chosen != null) locs[victim] = .{ .tag = .spill, .val = 0 };
+                    }
+                    if (chosen) |r| {
+                        active_vreg[r] = i;
+                        reg_free_at[r] = iv_end[i] + 1;
+                        locs[i] = .{ .tag = .reg, .val = r };
+                    } else {
+                        locs[i] = .{ .tag = .spill, .val = spill_count * 8 };
+                        spill_count += 1;
+                    }
                 }
             }
 
@@ -895,4 +885,93 @@ pub fn For(comptime Config: type) type {
             };
         }
     };
+}
+
+test "regalloc natural loop depth counts shared latches once and nested loops twice" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "nested", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const outer = try b.createBlock();
+    const inner = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(outer);
+    b.switchToBlock(outer);
+    try b.branch(x, outer, inner);
+    b.switchToBlock(inner);
+    try b.branch(x, inner, latch);
+    b.switchToBlock(latch);
+    try b.branch(x, outer, exit);
+    b.switchToBlock(exit);
+    try b.ret(x);
+    const func = try b.finish();
+    var work: [5]BlockId = undefined;
+    var depth: [5]u32 = undefined;
+    try loopDepths(a, &func, &work, &depth);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 1, 0 }, &depth);
+    for ([_]u32{ 1, 10, 100, 1000, 10000, 10000 }, 0..) |expected, d|
+        try std.testing.expectEqual(expected, useCost(@intCast(d)));
+}
+
+test "regalloc copy transfers a dying source and retains ownership until last use" {
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "copy", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    // SsaBuilder strips trivial copies at finish. Restore one in the
+    // finished stream so both register scans must process it.
+    const y = try b.add(x, x);
+    const z = try b.sub(y, y);
+    try b.ret(try b.add(y, z));
+    const func = try b.finish();
+    const ops = func.insts.items(.op);
+    const dest = std.mem.findScalar(Op, ops, .add).?;
+    const source = func.insts.items(.lhs)[dest];
+    ops[dest] = .copy;
+    func.insts.items(.rhs)[dest] = NONE;
+    const scan = try arm.referenceAllocate(a, &func, .native, &.{});
+    const fast = (try arm.tryForward(a, &func, &.{})).?;
+    try std.testing.expectEqualDeep(scan.locs, fast.locs);
+    try std.testing.expectEqualDeep(scan.locs[source], scan.locs[dest]);
+    try std.testing.expect(scan.locs[dest].val != scan.locs[dest + 1].val);
+}
+
+test "regalloc spills a cold parameter before a longer live loop condition" {
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const params: [26]ssa.IrType = @splat(.u64);
+    var b = try ssa.SsaBuilder.init(a, "pressure", &params, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    var cold: [25]ValueId = undefined;
+    for (&cold, 0..) |*v, i| v.* = try b.param(@intCast(i));
+    const hot = try b.param(25);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    try b.branch(hot, loop, exit);
+    b.switchToBlock(exit);
+    // Each cold value has two uses, as does hot. Only the loop weight
+    // distinguishes them, and hot would lose on the endpoint tiebreak.
+    var sum = try b.add(cold[0], cold[0]);
+    for (cold[1..]) |v| sum = try b.add(sum, try b.add(v, v));
+    try b.ret(try b.add(sum, hot));
+    const func = try b.finish();
+    const scan = try arm.allocate(a, &func, .native, &.{});
+    const cond = func.insts.items(.lhs)[func.blocks.items[loop].inst_end - 1];
+    try std.testing.expect(scan.locs[cond].tag == .reg);
+    try std.testing.expect(scan.frame_size > scan.spills_base);
 }

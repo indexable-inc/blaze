@@ -91,6 +91,7 @@ pub fn compileFunction(
     const block_word_off = try scratch.alloc(u32, n_blocks);
     @memset(block_word_off, 0);
 
+    var last_use: std.ArrayListUnmanaged(u32) = .empty;
     var branch_patches: std.ArrayListUnmanaged(BranchPatch) = .empty;
     const dom = if (mode.isSfi()) try @import("../../ir/opt.zig").computeDominators(scratch, func) else null;
     var div_trap_patches: std.ArrayListUnmanaged(u32) = .empty;
@@ -311,7 +312,16 @@ pub fn compileFunction(
                 .shl,
                 .lsr,
                 .asr,
-                => try arithmetic.integer(allocator, code, func, mode, locs, i, scratch, &div_trap_patches),
+                => {
+                    try arithmetic.integer(allocator, code, func, mode, locs, i, scratch, &div_trap_patches);
+                    // Preserve the local SSA death proof across a loop backedge.
+                    // A register MUL ends with its result word. The word pass also
+                    // checks adjacency and the actual operand registers.
+                    if (mode == .native and op == .mul and dst.tag == .reg and use_count[i] == 1 and
+                        i + 1 < blk.inst_end and allocation.single_user[i] == i + 1 and
+                        (ops[i + 1] == .add or ops[i + 1] == .sub))
+                        try last_use.append(scratch, @intCast(code.items.len - 1));
+                },
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try arithmetic.compare(allocator, code, func, mode, locs, i),
                 .fadd, .fsub, .fmul, .fdiv => try arithmetic.floatBinary(allocator, code, func, mode, locs, i),
                 .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.compare(allocator, code, func, mode, locs, i),
@@ -631,6 +641,14 @@ pub fn compileFunction(
     }
 
     try frame.finish(allocator, code, mode, &allocation, div_trap_patches.items, fuel_trap_patches.items, branch_patches.items, block_word_off);
+    if (mode == .native) code.items.len = try @import("peephole.zig").optimize(scratch, code.items, .strict, .{
+        .last_use = last_use.items,
+        .calls = call_patches.items,
+        .functions = fn_addr_patches.items,
+        .rodata = rodata_patches.items,
+        .globals = global_patches.items,
+        .externs = extern_patches.items,
+    });
     return frame_size;
 }
 
