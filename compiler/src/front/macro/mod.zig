@@ -141,6 +141,9 @@ pub const ExpansionDiagnostic = struct {
 };
 
 pub const ExpandOptions = struct {
+    edition: @import("../edition.zig").Edition = .rust2024,
+    input_origins: @import("../edition.zig").Origins = .{},
+    origins: ?*@import("../edition.zig").Origins = null,
     diagnostic: ?ExpansionDiagnostic.Sink = null,
     out_dir: ?*const std.StringHashMapUnmanaged([]u8) = null,
     file_path: []const u8 = "",

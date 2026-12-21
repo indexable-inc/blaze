@@ -31,10 +31,18 @@ pub fn decodeStringToken(a: Allocator, tok: MToken) error{ OutOfMemory, InvalidL
 // Hygienic Token Model & Transitive TextualEffect Classifier
 // ============================================================================
 
+const edition = @import("../edition.zig");
+pub const Context = struct {
+    edition: edition.Edition = .rust2024,
+    hygiene: HygieneId = 0,
+    origins: edition.Origins = .{},
+};
+
 pub const HygieneId = u32;
 
 pub const MToken = struct {
     tag: TokenTag,
+    edition: edition.Edition = .rust2024,
     text: []const u8,
     hygiene: HygieneId = 0,
     location: u32 = 1,
@@ -87,18 +95,18 @@ pub fn skipFollowingItem(toks: []const MToken, start: usize) usize {
     }
     return toks.len;
 }
-pub fn lexToMTokens(a: Allocator, src: []const u8, hygiene: HygieneId) Allocator.Error![]const MToken {
+pub fn lexToMTokens(a: Allocator, src: []const u8, context: Context) Allocator.Error![]const MToken {
     var lexed = try lexer.lex(a, src);
     defer lexed.deinit(a);
-    return toMTokens(a, src, &lexed.tokens, hygiene);
+    return toMTokens(a, src, &lexed.tokens, context);
 }
 
-pub fn toMTokens(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hygiene: HygieneId) Allocator.Error![]const MToken {
+pub fn toMTokens(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, context: Context) Allocator.Error![]const MToken {
     const n = if (tokens.len > 0) tokens.len - 1 else 0; // exclude .eof
-    return tokenRange(a, src, tokens, hygiene, 0, n);
+    return tokenRange(a, src, tokens, context, 0, n);
 }
 
-pub fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hygiene: HygieneId, start: usize, end: usize) Allocator.Error![]const MToken {
+pub fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, context: Context, start: usize, end: usize) Allocator.Error![]const MToken {
     const out = try a.alloc(MToken, end - start);
     const tags = tokens.items(.tag);
     const starts = tokens.items(.start);
@@ -124,36 +132,54 @@ pub fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList,
             .tag = tags[i],
             .text = word,
             .location = if (is_line) line else column,
-            .hygiene = hygiene,
+            .hygiene = context.hygiene,
+            .edition = context.origins.at(starts[i], context.edition),
         };
     }
     return out;
 }
 
 pub fn renderTokens(gpa: Allocator, toks: []const MToken) Allocator.Error![]u8 {
-    return renderRuns(gpa, &.{toks});
+    var track = Tracker{ .current = .rust2024, .origins = null };
+    return renderRuns(gpa, &.{toks}, &track);
 }
 
-pub fn renderRuns(gpa: Allocator, runs: []const []const MToken) Allocator.Error![]u8 {
+/// Track transitions in output byte coordinates. Re-lexing can join tokens,
+/// so a token index in the macro stream would be unstable.
+pub const Tracker = struct {
+    current: edition.Edition,
+    origins: ?*edition.Origins,
+
+    pub fn mark(self: *Tracker, gpa: Allocator, offset: usize, next: edition.Edition) Allocator.Error!void {
+        const origins = self.origins orelse return;
+        if (next == self.current) return;
+        try origins.record(gpa, offset, next);
+        self.current = next;
+    }
+};
+
+pub fn renderRuns(gpa: Allocator, runs: []const []const MToken, track: *Tracker) Allocator.Error![]u8 {
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(gpa);
+    try appendRuns(gpa, &bytes, runs, track);
+    return bytes.toOwnedSlice(gpa);
+}
+
+pub fn appendRuns(gpa: Allocator, bytes: *std.ArrayList(u8), runs: []const []const MToken, track: *Tracker) Allocator.Error!void {
     var prev: ?TokenTag = null;
     var total: usize = 0;
     for (runs) |run| for (run) |tok| {
         total += tok.text.len + @intFromBool(prev != null and needsSpaceBetween(prev.?, tok.tag));
         prev = tok.tag;
     };
-    const buf = try gpa.alloc(u8, total);
-    var pos: usize = 0;
+    if (bytes.capacity == 0) try bytes.ensureTotalCapacityPrecise(gpa, total) else try bytes.ensureUnusedCapacity(gpa, total);
     prev = null;
     for (runs) |run| for (run) |tok| {
-        if (prev != null and needsSpaceBetween(prev.?, tok.tag)) {
-            buf[pos] = ' ';
-            pos += 1;
-        }
-        @memcpy(buf[pos..][0..tok.text.len], tok.text);
-        pos += tok.text.len;
+        if (prev != null and needsSpaceBetween(prev.?, tok.tag)) bytes.appendAssumeCapacity(' ');
+        try track.mark(gpa, bytes.items.len, tok.edition);
+        bytes.appendSliceAssumeCapacity(tok.text);
         prev = tok.tag;
     };
-    return buf;
 }
 
 pub fn needsSpaceBetween(prev: TokenTag, next: TokenTag) bool {

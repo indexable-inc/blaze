@@ -15,7 +15,7 @@ const type_rules = @import("types.zig");
 pub fn parseGenerics(self: *Parser) Allocator.Error!NodeIndex {
     if (self.peek() != .lt) return null_node;
     const start_tok = self.pos;
-    self.skipAngleBalanced();
+    try self.skipAngleBalanced();
     return self.addNode(.generic_params, start_tok, start_tok, self.pos);
 }
 
@@ -100,6 +100,9 @@ pub fn parseFnItem(self: *Parser) Allocator.Error!NodeIndex {
 
     var body: NodeIndex = null_node;
     if (self.peek() == .l_brace) {
+        const enclosing = self.function_name;
+        self.function_name = name_tok;
+        defer self.function_name = enclosing;
         body = try blocks.parseBlock(self);
     } else {
         _ = self.eat(.semi);
@@ -274,7 +277,7 @@ pub fn parseTraitItem(self: *Parser) Allocator.Error!NodeIndex {
 
     _ = try parseGenerics(self);
     if (self.eat(.colon) or self.eat(.eq)) {
-        skipTypeBounds(self, .l_brace);
+        try skipTypeBounds(self, .l_brace);
     }
     _ = try parseWhereClause(self);
 
@@ -285,6 +288,8 @@ pub fn parseTraitItem(self: *Parser) Allocator.Error!NodeIndex {
 pub fn parseImplItem(self: *Parser) Allocator.Error!NodeIndex {
     const kw_tok = self.advance(); // impl
     self.ast.summary.impl_count += 1;
+    const name = if (self.peek().isIdentLike() and self.peekAt(1) == .colon) self.advance() else null;
+    if (name != null) _ = self.advance();
 
     _ = try parseGenerics(self);
     _ = self.eat(.kw_const);
@@ -301,10 +306,23 @@ pub fn parseImplItem(self: *Parser) Allocator.Error!NodeIndex {
             self_ty = try type_rules.parseType(self);
         }
     }
+    var capability: ?u32 = null;
+    if (self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "using")) {
+        _ = self.advance();
+        if (!self.peek().isIdentLike()) return self.recordError();
+        capability = self.advance();
+        if (!self.eat(.colon)) return self.recordError();
+        _ = try type_rules.parseType(self);
+    }
     _ = try parseWhereClause(self);
 
     const span = try decls.parseMembers(self, .normal, &.{ trait_ty, self_ty });
     const node = try self.addNode(.item_impl, kw_tok, span.start, span.end);
+    if (capability) |cap| try self.ast.impl_capabilities.put(self.gpa, node, cap);
+    if (name) |token| {
+        if (negative or trait_ty == null_node or self_ty == null_node) _ = try self.recordError();
+        try self.ast.named_impls.put(self.gpa, node, token);
+    }
     if (negative) try self.ast.negative_impls.put(self.gpa, node, {});
     return node;
 }
@@ -314,7 +332,7 @@ pub fn parseTypeAliasItem(self: *Parser) Allocator.Error!NodeIndex {
     const name_tok = if (self.peek().isIdentLike()) self.advance() else self.pos;
     _ = try parseGenerics(self);
     if (self.eat(.colon)) {
-        skipTypeBounds(self, .eq);
+        try skipTypeBounds(self, .eq);
     }
     _ = try parseWhereClause(self);
     var target: NodeIndex = null_node;
@@ -344,12 +362,12 @@ pub fn parseConstOrStaticItem(self: *Parser) Allocator.Error!NodeIndex {
     return self.addNode(if (is_const) .item_const else .item_static, kw_tok, ty, init_expr);
 }
 
-fn skipTypeBounds(self: *Parser, comptime stop: TokenTag) void {
+fn skipTypeBounds(self: *Parser, comptime stop: TokenTag) Allocator.Error!void {
     while (self.peek() != .eof and self.peek() != stop and self.peek() != .kw_where and self.peek() != .semi) {
         if (self.peek() == .l_paren or self.peek() == .l_bracket) {
             _ = self.skipBalanced(null);
         } else if (self.peek() == .lt) {
-            self.skipAngleBalanced();
+            try self.skipAngleBalanced();
         } else {
             _ = self.advance();
         }

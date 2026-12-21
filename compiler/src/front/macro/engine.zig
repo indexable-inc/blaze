@@ -14,7 +14,7 @@ const matchingClose = @import("token.zig").matchingClose;
 const findMatchingDelim = @import("token.zig").findMatchingDelim;
 const lexToMTokens = @import("token.zig").lexToMTokens;
 const tokenRange = @import("token.zig").tokenRange;
-const renderTokens = @import("token.zig").renderTokens;
+const token = @import("token.zig");
 const CfgEnv = @import("cfg.zig").CfgEnv;
 const Bindings = @import("match.zig").Bindings;
 const matchPattern = @import("match.zig").matchPattern;
@@ -56,6 +56,8 @@ pub const MacroEngine = struct {
     latest: std.StringHashMapUnmanaged(usize) = .empty,
     shadows: std.ArrayListUnmanaged(struct { name: []const u8, previous: ?usize }) = .empty,
     effects: std.ArrayListUnmanaged(TextualEffect) = .empty,
+    edition: @import("../edition.zig").Edition = .rust2024,
+    input_origins: @import("../edition.zig").Origins = .{},
     next_hygiene: HygieneId = 1,
 
     pub fn init(gpa: Allocator) MacroEngine {
@@ -151,7 +153,7 @@ pub const MacroEngine = struct {
     pub fn registerFromSource(self: *MacroEngine, src: []const u8) Allocator.Error!u32 {
         const a = self.alloc();
         const owned_src = try a.dupe(u8, src);
-        const toks = try lexToMTokens(a, owned_src, 0);
+        const toks = try lexToMTokens(a, owned_src, .{ .edition = self.edition });
 
         var registered: u32 = 0;
         var i: usize = 0;
@@ -190,13 +192,13 @@ pub const MacroEngine = struct {
         const name = kw + @as(u32, if (legacy) 2 else 1);
         if (limit <= name + 2 or !isOpenDelim(tags[name + 1])) return error.NoMatchingRule;
         if (!legacy and tags[name + 1] == .l_paren) {
-            const decl = try tokenRange(self.alloc(), src, tokens, 0, name, limit);
+            const decl = try tokenRange(self.alloc(), src, tokens, .{ .edition = self.edition, .origins = self.input_origins }, name, limit);
             const close = findMatchingDelim(decl, 1) orelse return error.NoMatchingRule;
             if (close + 1 >= decl.len or decl[close + 1].tag != .l_brace or decl[decl.len - 1].tag != .r_brace) return error.NoMatchingRule;
             return self.registerRules(decl[0].text, .{ .stable = decl[1..] }, .shorthand);
         }
         if (tags[limit - 1] != matchingClose(tags[name + 1])) return error.NoMatchingRule;
-        const decl = try tokenRange(self.alloc(), src, tokens, 0, name, limit - 1);
+        const decl = try tokenRange(self.alloc(), src, tokens, .{ .edition = self.edition, .origins = self.input_origins }, name, limit - 1);
         try self.registerRules(decl[0].text, .{ .stable = decl[2..] }, .rules);
     }
 
@@ -342,17 +344,18 @@ pub const MacroEngine = struct {
         const owned_args = try a.dupe(u8, args_src);
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
-        const arg_toks = try lexToMTokens(scratch.allocator(), owned_args, 0);
+        const arg_toks = try lexToMTokens(scratch.allocator(), owned_args, .{ .edition = opts.edition, .origins = opts.input_origins });
         self.budget = Budget.init(a, opts);
         self.budget.output = scratch.allocator();
         defer self.budget.output = a;
-        const expanded = try self.invoke(.{ .local = .{ .name = name, .location = 1 } }, arg_toks, cfg_env, opts, 0);
+        const expanded = try self.invoke(.{ .local = .{ .tag = .ident, .text = name, .edition = opts.edition } }, arg_toks, cfg_env, opts, 0);
         const filtered = try source.filterCfgItems(self, expanded, cfg_env);
-        return renderTokens(out_gpa, filtered);
+        var track = token.Tracker{ .origins = opts.origins, .current = opts.edition };
+        return token.renderRuns(out_gpa, &.{filtered}, &track);
     }
 
     pub const Target = union(enum) {
-        local: struct { name: []const u8, location: u32 },
+        local: MToken,
         qualified: struct { def: MacroDef, qualifier: []const u8 },
     };
 
@@ -363,7 +366,7 @@ pub const MacroEngine = struct {
         const site = self.budget.site;
         defer self.budget.site = site;
         const name = switch (target) {
-            .local => |call| call.name,
+            .local => |call| call.text,
             .qualified => |call| call.def.name,
         };
         try self.budget.enter(opts.file_path, name, depth);
@@ -378,7 +381,7 @@ pub const MacroEngine = struct {
             .local => |call| blk: {
                 if (builtins.get(name)) |kind| {
                     if (kind != .thread_local or self.findDefIndex(name) == null)
-                        break :blk try builtin_ops.expand(self, kind, call.location, args, cfg_env, opts, depth);
+                        break :blk try builtin_ops.expand(self, kind, call, args, cfg_env, opts, depth);
                 }
                 const idx = self.findDefIndex(name) orelse return error.UnknownMacro;
                 break :blk try self.expandRules(self.defs.items[idx], "crate", args, cfg_env, opts, depth);
@@ -413,7 +416,7 @@ pub const MacroEngine = struct {
                 var bindings = Bindings{};
                 if (try matchPattern(a, rule.pattern, cur_args, &bindings)) {
                     var root: [1]MToken = undefined;
-                    root[0] = .{ .tag = if (std.mem.eql(u8, cur_qualifier, "crate")) .kw_crate else .ident, .text = cur_qualifier };
+                    root[0] = .{ .tag = if (std.mem.eql(u8, cur_qualifier, "crate")) .kw_crate else .ident, .text = cur_qualifier, .edition = if (rule.template.len == 0) opts.edition else rule.template[0].edition };
                     try bindings.setSingle(a, "crate", &root, false);
                     const out = &buffers[write];
                     out.clearRetainingCapacity();

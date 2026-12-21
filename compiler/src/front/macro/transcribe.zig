@@ -43,10 +43,10 @@ const Output = struct {
         self.tokens.appendAssumeCapacity(value);
     }
 
-    fn appendNumber(self: Output, value: usize, hygiene: HygieneId) ExpandError!void {
+    fn appendNumber(self: Output, value: usize, hygiene: HygieneId, edition: @import("../edition.zig").Edition) ExpandError!void {
         try self.reserve(1);
         const text = try std.fmt.allocPrint(self.budget.text, "{d}", .{value});
-        self.tokens.appendAssumeCapacity(.{ .tag = .int_lit, .text = text, .hygiene = hygiene });
+        self.tokens.appendAssumeCapacity(.{ .tag = .int_lit, .text = text, .edition = edition, .hygiene = hygiene });
     }
 
     fn appendSlice(self: Output, values: []const MToken) ExpandError!void {
@@ -88,13 +88,13 @@ pub fn substInto(
                 const value = try resolveBinding(a, binding, indices) orelse return error.NoMatchingRule;
                 try value.materialize(a);
                 if (value.* != .list) return error.NoMatchingRule;
-                try out.appendNumber(value.list.items.len, hygiene);
+                try out.appendNumber(value.list.items.len, hygiene, tmpl[i].edition);
                 i += 8;
                 continue;
             }
             if (std.mem.eql(u8, op, "index") and tmpl[i + 4].tag == .r_paren and tmpl[i + 5].tag == .r_brace) {
                 if (indices.len == 0) return error.NoMatchingRule;
-                try out.appendNumber(indices[indices.len - 1], hygiene);
+                try out.appendNumber(indices[indices.len - 1], hygiene, tmpl[i].edition);
                 i += 6;
                 continue;
             }
@@ -167,7 +167,7 @@ pub fn substInto(
                 if (tmpl[j].tag != .comma) return error.NoMatchingRule;
                 j += 1;
             }
-            const joined = try lexToMTokens(a, name.items, hygiene);
+            const joined = try lexToMTokens(a, name.items, .{ .hygiene = hygiene, .edition = tmpl[i].edition });
             if (joined.len != 1 or !joined[0].tag.isAnyKeywordOrIdent() or joined[0].text.len != name.items.len) return error.InvalidLiteral;
             var ident = joined[0];
             ident.text = try budget.text.dupe(u8, ident.text);
@@ -186,9 +186,9 @@ pub fn substInto(
                         .tokens => |t| {
                             const wrap = t.group_expr and t.slice.len > 1 and
                                 !(t.slice[0].tag == .l_paren and findMatchingDelim(t.slice, 0) == t.slice.len - 1);
-                            if (wrap) try out.append(.{ .tag = .l_paren, .text = "(", .hygiene = hygiene });
+                            if (wrap) try out.append(.{ .tag = .l_paren, .text = "(", .edition = tmpl[i].edition, .hygiene = hygiene });
                             try out.appendSlice(t.slice);
-                            if (wrap) try out.append(.{ .tag = .r_paren, .text = ")", .hygiene = hygiene });
+                            if (wrap) try out.append(.{ .tag = .r_paren, .text = ")", .edition = tmpl[i].edition, .hygiene = hygiene });
                         },
                         .list, .raw_tt_slice => {},
                     }

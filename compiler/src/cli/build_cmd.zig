@@ -243,7 +243,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     defer res.deinit(gpa);
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
-    try @import("../sema/check/run.zig").check(gpa, &ws, &res, &tctx);
+    try @import("../sema/check/run.zig").checkForEmission(gpa, &ws, &res, &tctx);
     if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, options.silent)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 

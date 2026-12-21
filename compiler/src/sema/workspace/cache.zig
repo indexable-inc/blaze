@@ -74,7 +74,7 @@ pub fn restore(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool, gpa: Allo
     var blocks: std.ArrayList(Block) = .empty;
     for (self.snapshots, self.members) |*snap, member| {
         if (snap.ids.items.len == 0) continue;
-        snap.slot = opts.snapshotSlot("batch.stat.v1", self.base_dir, member.prefix, member.cfg);
+        snap.slot = opts.snapshotSlot("batch.stat.v1", self.base_dir, member.prefix, member.edition, member.cfg);
         snap.digests = try tmp.alloc(cas.ContentId, snap.ids.items.len);
         const pending = scope.mapPending(tmp, snap.slot) catch |err| switch (err) {
             error.FileNotFound, error.Corrupt, error.AccessDenied => continue,
@@ -145,9 +145,10 @@ pub fn hasMacroAttr(row: SourceFileRow, kw: u32, name: []const u8) bool {
     return false;
 }
 
-pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
+pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, edition: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("blaze.dep.interface.v8");
+    hash.update("blaze.dep.interface.v9");
+    hash.update(&cas.hashRaw(edition));
     hash.update(&cas.hashRaw(pkg.name));
     hash.update(&cas.hashRaw(pkg.version));
     hash.update(&cas.hashRaw(checksum));

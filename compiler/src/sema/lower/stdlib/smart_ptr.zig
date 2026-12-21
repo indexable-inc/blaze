@@ -161,7 +161,7 @@ fn reachesDestructor(self: *FnLowerer, ty: TypeId, seen: *std.AutoHashMapUnmanag
         .generic_param, .type_var => return true,
         .cell_ty => if (ctx.isManuallyDrop(ty) or ctx.isMaybeUninit(ty)) return false,
         .array => if (row.b == 0) return false,
-        .slice, .range_ty, .option_ty, .mutex_ty, .once_lock_ty, .lazy_lock_ty, .closure_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
+        .via, .slice, .range_ty, .option_ty, .mutex_ty, .once_lock_ty, .lazy_lock_ty, .closure_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
     }
     if ((try seen.getOrPut(self.gpa, ty)).found_existing) return false;
     if (row.tag == .struct_ty or row.tag == .enum_ty) {

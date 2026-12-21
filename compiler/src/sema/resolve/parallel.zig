@@ -64,6 +64,7 @@ pub const Extraction = struct {
     imports: std.ArrayList(Import) = .empty,
     names: std.ArrayList([]const u8) = .empty,
     decls: std.ArrayList(Decl) = .empty,
+    named: std.ArrayList(struct { name: LocalName, trait: LocalName, node: NodeIndex, scope: ScopeId }) = .empty,
     impls: std.ArrayList(struct { owner: LocalName, trait: LocalName, blanket: bool, bound: ?LocalName, node: NodeIndex, scope: ScopeId }) = .empty,
     scopes: u32 = 0,
     has_glob: bool = false,
@@ -100,6 +101,13 @@ pub const Extraction = struct {
             if (decl.is_blanket or decl.block != parser.null_node) continue;
             try dirty.append(gpa, .{ .item = first + imp.item, .start = imp.start, .end = imp.end });
         }
+        for (self.named.items) |imp| {
+            const scope = if (imp.scope == 0) out.file_scopes.items[fi] else base + (imp.scope - 1);
+            const name = ids[@backingInt(imp.name)];
+            const index: ResolveResult.WitnessId = @fromBackingInt(@intCast(out.witnesses.items.len));
+            try out.witnesses.append(gpa, .{ .name = name, .trait = ids[@backingInt(imp.trait)], .scope = scope, .file = fi, .node = imp.node });
+            _ = try out.witness_names.getOrPutValue(gpa, @import("scopes.zig").packScopeKey(scope, name), index);
+        }
         for (self.impls.items) |imp| try out.trait_impls.append(gpa, .{
             .scope = if (imp.scope == 0) out.file_scopes.items[fi] else base + (imp.scope - 1),
             .self_type = ids[@backingInt(imp.owner)],
@@ -134,6 +142,10 @@ pub const Extraction = struct {
                     .resolved = d.kind != .extern_crate and d.kind != .use_import,
                 },
             });
+            if (d.impl_node != parser.null_node and ws.files.items(.ast)[fi].named_impls.contains(d.impl_node)) {
+                try out.item_by_node.put(gpa, .{ .file = fi, .node = d.node }, item_id);
+                continue;
+            }
             if (d.is_foreign and d.kind == .fn_def) {
                 if (ws.files.items(.ast)[fi].link_names.get(d.node)) |tok| {
                     const lexed = &ws.files.items(.lexed)[fi];

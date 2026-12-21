@@ -76,6 +76,7 @@ pub const CrateRow = struct {
 };
 
 pub const SourceFileRow = struct {
+    origins: @import("../../front/edition.zig").Origins = .{},
     path: SymId,
     crate_id: CrateId,
     src: []const u8,
@@ -158,8 +159,8 @@ pub const LoadOptions = struct {
         return self.heap_policy != .disabled and !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
     }
 
-    pub fn snapshotSlot(self: LoadOptions, mode: []const u8, root: []const u8, name: []const u8, cfg: macro.CfgEnv) cas.ContentId {
-        const config = depPackKey(&.{ .name = name, .version = self.target }, mode, cfg, self.include_tests);
+    pub fn snapshotSlot(self: LoadOptions, mode: []const u8, root: []const u8, name: []const u8, edition: []const u8, cfg: macro.CfgEnv) cas.ContentId {
+        const config = depPackKey(&.{ .name = name, .version = self.target }, mode, edition, cfg, self.include_tests);
         return registry.identity(config, root);
     }
     expansion_failure: ?struct { arena: Allocator, result: *macro.ExpansionDiagnostic } = null,
@@ -191,7 +192,19 @@ pub fn lexMode(opts: LoadOptions) LexBatch.Mode {
     return .auto;
 }
 
+pub const Edition = @import("../../front/edition.zig").Edition;
 pub const Workspace = struct {
+    pub fn crateEdition(self: *const Workspace, id: CrateId) Edition {
+        return Edition.fromString(self.interner.get(self.crates.items(.edition)[id]));
+    }
+
+    pub fn editionAt(self: *const Workspace, file: FileId, token: u32) Edition {
+        const base = self.crateEdition(self.files.items(.crate_id)[file]);
+        const origins = self.files.items(.origins)[file];
+        if (origins.runs.items.len == 0) return base;
+        return origins.at(self.files.items(.lexed)[file].tokens.items(.start)[token], base);
+    }
+
     /// Directory members before macro expansion, or resolved files for single-root loads.
     lex_telemetry: ?LexBatch.Telemetry = null,
 
@@ -279,6 +292,7 @@ pub const Workspace = struct {
         const owns = self.files.items(.owns_src);
         for (0..self.files.len) |i| {
             if (self.files.items(.batch_owned)[i]) continue;
+            self.files.items(.origins)[i].deinit(gpa);
             asts[i].deinit(gpa);
             lexeds[i].deinit(gpa);
             if (owns[i]) gpa.free(srcs[i]);

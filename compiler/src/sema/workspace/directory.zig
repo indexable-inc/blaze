@@ -59,18 +59,17 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
         batch.shards = ws.shards;
         try batch.collect(tmp, pool);
         try graph.prepareRoot(opts);
-        const root = batch.root;
         try members.ensureTotalCapacity(tmp, graph.packages.items.len);
         try ws.crates.ensureTotalCapacity(gpa, graph.packages.items.len);
         for (graph.packages.items, 0..) |*pkg, i| {
             try graph.configureBuild(pkg, opts, i != 0);
             const m = pkg.m;
             const name = m.lib_name orelse if (m.package.name.len > 0) m.package.name else std.fs.path.basename(pkg.dir);
-            const edition = if (m.package.edition.len > 0) m.package.edition else root.workspace_edition orelse "2024";
+            const edition = @import("packages.zig").sourceEdition(m);
             const prefix = if (pkg.dir.len > base.len) pkg.dir[base.len + 1 ..] else "";
             try ws.crates.append(gpa, .{ .name = try ws.interner.intern(gpa, try normalizeCrateName(tmp, name)), .edition = try ws.interner.intern(gpa, edition), .sysroot_tier = .std, .root_file = NONE, .file_start = 0, .file_len = 0, .dep_start = 0, .dep_len = 0 });
             const cfg = pkg.cfg;
-            try members.append(tmp, .{ .cfg = cfg, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.resolveAlloc(tmp, &.{ prefix, p }) else null });
+            try members.append(tmp, .{ .cfg = cfg, .edition = edition, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.resolveAlloc(tmp, &.{ prefix, p }) else null });
         }
         batch.members = members.items;
         if (mode != .auto or opts.auto_lex_telemetry) {
@@ -335,6 +334,45 @@ test "workspace resolves .bl modules and later sibling macro imports without lea
                 try std.testing.expect(std.mem.find(u8, src, "exported") != null);
             }
             if (std.mem.eql(u8, name, "unrelated.bl")) try std.testing.expectEqualStrings("local!();", src);
+        }
+    }
+}
+
+test "edition inheritance agrees between workspace and standalone package loaders" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "member/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["member"]
+        \\[workspace.package]
+        \\edition = "2021"
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "member/src/lib.rs", .data =
+        \\macro_rules! pick { ($e:expr) => { fn new_arm() {} }; (_) => { fn old_arm() {} } }
+        \\pick!(_);
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const path = try tmp.dir.realPathFileAlloc(t.io, "member/src/lib.rs", a);
+    defer a.free(path);
+    inline for (.{ "edition.workspace = true", "edition = \"2024\"", "" }, .{ "2021", "2024", "2015" }) |setting, expected| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "member/Cargo.toml", .data = "[package]\nname = \"member\"\n" ++ setting });
+        for ([_][]const u8{ root, path }) |input| {
+            var ws = try Workspace.loadFromPathWithOptions(a, t.io, input, .{ .jobs = 1 });
+            defer ws.deinit(a);
+            const crate = ws.crates.get(0);
+            try t.expectEqualStrings(expected, ws.interner.get(crate.edition));
+            const file = ws.files.get(crate.root_file);
+            try t.expectEqual(1, file.ast.summary.fn_count);
+            for (file.ast.rootItems()) |node| {
+                if (file.ast.nodes.items(.tag)[node] != .item_fn) continue;
+                const chosen = file.lexed.slice(file.src, file.ast.fnInfo(node).name_tok);
+                try t.expectEqualStrings(if (std.mem.eql(u8, expected, "2024")) "new_arm" else "old_arm", chosen);
+                break;
+            } else return error.MissingExpandedFunction;
         }
     }
 }

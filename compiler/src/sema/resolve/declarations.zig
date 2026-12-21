@@ -174,6 +174,11 @@ pub fn collectItems(
                 const info = if (cached) |c| c.info else ast.implInfo(node);
                 const owner = try out.record(gpa, if (cached) |c| c.owner else extractTypeHead(ws, file_id, info.self_ty));
                 const trait = try out.record(gpa, if (cached) |c| c.trait else extractTypeHead(ws, file_id, info.trait_ty));
+                if (ast.named_impls.get(node)) |name| {
+                    try out.named.append(gpa, .{ .name = try out.record(gpa, tokText(src, lexed, name)), .trait = trait, .node = node, .scope = scope });
+                    try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, node, info.members);
+                    continue;
+                }
                 const param = if (owner == .empty) null else selfParamToken(ws, file_id, node, info.self_ty, out.names.items[@backingInt(owner) - 1]);
                 const blanket = param != null and tags[info.self_ty] == .ty_ref;
                 // Reference impls dispatch on the leading bound of the

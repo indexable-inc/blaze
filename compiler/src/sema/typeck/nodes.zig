@@ -124,6 +124,12 @@ pub fn resolveTypeInAst(
             if (bound == parser.null_node or tags[bound] != .ty_path) return TY_ERROR;
             return resolveTypePathTokens(gpa, ws, res, ctx, file_id, ast.nodes.items(.main_tok)[ty_node], rhss[bound], subst);
         },
+        .ty_via => {
+            const base = try resolveTypeInAst(ast, gpa, ws, res, ctx, file_id, lhss[ty_node], subst);
+            const witness = rhss[ty_node];
+            if (witness == parser.null_node or tags[witness] != .ty_path) return TY_ERROR;
+            return @import("contextual.zig").apply(gpa, ws, res, ctx, file_id, subst.scope orelse res.file_scopes.items[file_id], base, ast.nodes.items(.main_tok)[ty_node], rhss[witness]);
+        },
         .ty_path => {
             const start_tok = lhss[ty_node];
             const end_tok = rhss[ty_node];
@@ -149,6 +155,10 @@ pub fn resolveTypePathTokens(
 
     if (start_tok >= end_tok or start_tok >= tok_tags.len) return TY_ERROR;
 
+    if (end_tok - start_tok >= 3 and ws.files.items(.ast)[file_id].via_tokens.contains(end_tok - 2)) {
+        const base = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, start_tok, end_tok - 2, subst);
+        return @import("contextual.zig").apply(gpa, ws, res, ctx, file_id, subst.scope orelse res.file_scopes.items[file_id], base, end_tok - 2, end_tok);
+    }
     if (tok_tags[start_tok] == .kw_impl) {
         var buf: [32]u8 = undefined;
         const name = std.fmt.bufPrint(&buf, "$impl{d}_{d}", .{ file_id, start_tok }) catch unreachable;
@@ -173,9 +183,10 @@ pub fn resolveTypePathTokens(
         const hit = std.mem.eql(u8, entry.name, name);
         const sym = if (hit) entry.sym else try ws.interner.intern(gpa, name);
         if (subst.lookup(sym)) |ty| return ty;
-        if (hit and entry.scope == scope) return entry.ty;
+        const edition = ws.editionAt(file_id, start_tok);
+        if (hit and entry.scope == scope and entry.edition == edition) return entry.ty;
         const ty = try resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst, sym);
-        if (ty != TY_ERROR) entry.* = .{ .name = name, .scope = scope, .ty = ty, .sym = sym };
+        if (ty != TY_ERROR) entry.* = .{ .edition = edition, .name = name, .scope = scope, .ty = ty, .sym = sym };
         return ty;
     }
     return resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst, null);

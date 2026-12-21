@@ -30,6 +30,16 @@ pub fn member(b: anytype, n: u32, expected: u32) E!u32 {
         const bound = @import("goals.zig").singleBound(b, ty) orelse return b.unknown("generic method");
         return boundMethod(b, n, ty, bound, shared);
     }
+    if (b.ctx.types.items(.tag)[ty] == .via) {
+        const row = b.ctx.types.get(ty);
+        ty = row.a;
+        if (b.tag[n] == .expr_method_call) {
+            if (b.ws.interner.lookup(name)) |method| {
+                if (b.res.witness_methods.get(.{ .witness = @fromBackingInt(@intCast(row.b)), .name = method })) |item|
+                    return invoke(b, n, item, ty, shared, false);
+            }
+        }
+    }
     const tag = b.ctx.types.items(.tag)[ty];
     if (tag == .generic_param and b.tag[n] == .expr_method_call) {
         const bound = @import("goals.zig").singleBound(b, ty) orelse return b.unknown("generic method");
@@ -53,7 +63,7 @@ pub fn member(b: anytype, n: u32, expected: u32) E!u32 {
     if (tag == .struct_ty or tag == .enum_ty) {
         const owner = if (tag == .struct_ty) b.ctx.structs.items(.item_id)[id] else b.ctx.enums.items(.item_id)[id];
         if (owner >= b.res.items.len) return b.unknown("synthetic receiver");
-        if (b.res.lookupItemMethod(owner, sym)) |item| {
+        if (b.res.methodAt(.{ .item = owner }, b.sourceName(b.tok[n], sym))) |item| {
             if (b.res.next_method.contains(item)) return b.unknown("multiple method candidates");
             return invoke(b, n, item, ty, shared, false);
         }
@@ -403,7 +413,7 @@ fn integer(b: anytype, n: u32, ty: u32, sym: t.SymId) E!u32 {
     if (!b.closed) return b.unknown("integer extension method");
     const owner = b.ctx.builtinOwner(ty) orelse return b.unknown("primitive owner");
     if (b.ws.interner.lookup(owner)) |key| {
-        if (b.res.lookupMethodOrTraitDefault(key, sym)) |item| return invoke(b, n, item, ty, false, false);
+        if (b.res.methodAt(.{ .builtin = key }, b.sourceName(token, sym))) |item| return invoke(b, n, item, ty, false, false);
     }
     if (sym != .empty or std.meta.stringToEnum(Prelude, name) != null) return b.unknown("integer trait method");
 
