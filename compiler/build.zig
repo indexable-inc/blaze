@@ -60,6 +60,28 @@ fn buildBlaze(b: *std.Build) void {
     // Compile steps without output consumers use -fno-emit-bin.
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
+    // Everything a change needs before landing, in one parallel run.
+    const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
+    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("build.zig"), b.path("test_runner.zig") } }).step);
+    for ([_]std.Target.Query{
+        .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
+        .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
+    }) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
+        const foreign = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/{s}.zig", .{root})),
+            .target = b.resolveTargetQuery(query),
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        foreign.addImport("outlines", outlines);
+        foreign.addOptions("fixtures", fixtures);
+        const compile = if (std.mem.eql(u8, root, "main"))
+            b.addExecutable(.{ .name = "blaze", .root_module = foreign })
+        else
+            b.addTest(.{ .name = root, .root_module = foreign });
+        gate.dependOn(&compile.step);
+    };
     inline for (.{
         .{ "test", "all_tests", "Run compiler correctness tests" },
         .{ "test-bench", "bench_tests", "Run hardware and performance tests" },
@@ -101,6 +123,7 @@ fn buildBlaze(b: *std.Build) void {
         if (correctness) {
             if (needsCli(b, filters)) runner.step.dependOn(b.getInstallStep());
         }
+        if (correctness) gate.dependOn(&runner.step);
         b.step(step, description).dependOn(&runner.step);
     }
 }
