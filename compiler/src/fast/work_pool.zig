@@ -38,58 +38,12 @@ pub const BumpArena = struct {
     }
 };
 
-/// One owner, multiple thieves. Atomic slots protect delayed readers on ring reuse.
-pub fn ChaseLevDeque(comptime T: type, comptime cap_pow2: usize) type {
-    comptime std.debug.assert(cap_pow2 > 0 and (cap_pow2 & (cap_pow2 - 1)) == 0);
-    return struct {
-        const Self = @This();
-        top: Atomic(i64) align(64) = .init(0),
-        bottom: Atomic(i64) align(64) = .init(0),
-        buf: [cap_pow2]T align(64) = undefined,
-
-        fn slot(self: *Self, i: i64) *T {
-            return &self.buf[@intCast(i & (cap_pow2 - 1))];
-        }
-        /// Requires all thieves to be quiescent.
-        pub fn reset(self: *Self) void {
-            self.top.store(0, .monotonic);
-            self.bottom.store(0, .monotonic);
-        }
-        pub fn push(self: *Self, item: T) bool {
-            const b = self.bottom.load(.monotonic);
-            if (b - self.top.load(.acquire) >= cap_pow2) return false;
-            @atomicStore(T, self.slot(b), item, .monotonic);
-            self.bottom.store(b + 1, .release);
-            return true;
-        }
-        pub fn pop(self: *Self) ?T {
-            const b = self.bottom.load(.monotonic) - 1;
-            // SC store/load supplies the store-load barrier against steal.
-            self.bottom.store(b, .seq_cst);
-            const t = self.top.load(.seq_cst);
-            if (t >= b) {
-                defer self.bottom.store(b + 1, .release);
-                if (t > b) return null;
-                const item = @atomicLoad(T, self.slot(b), .monotonic);
-                if (self.top.cmpxchgStrong(t, t + 1, .seq_cst, .monotonic) != null) return null;
-                return item;
-            }
-            return @atomicLoad(T, self.slot(b), .monotonic);
-        }
-        pub fn steal(self: *Self) ?T {
-            while (true) {
-                const t = self.top.load(.seq_cst);
-                if (t >= self.bottom.load(.seq_cst)) return null;
-                const item = @atomicLoad(T, self.slot(t), .monotonic);
-                if (self.top.cmpxchgStrong(t, t + 1, .seq_cst, .monotonic) == null) return item;
-            }
-        }
-        pub fn len(self: *const Self) usize {
-            const t = self.top.load(.acquire);
-            return @intCast(std.math.clamp(self.bottom.load(.acquire) - t, 0, cap_pow2));
-        }
-    };
-}
+const chase = @import("chase_lev.zig");
+pub const ChaseLevDeque = chase.ChaseLevDeque;
+pub const Deque = chase.Deque;
+pub const CoreScratch = chase.CoreScratch;
+pub const WorkStealingScheduler = chase.WorkStealingScheduler;
+pub const runDynamicDag = chase.runDynamicDag;
 
 pub const WorkerCtx = struct { worker_id: usize, arena: *BumpArena };
 const WorkerSlot = struct {
