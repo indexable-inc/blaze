@@ -95,7 +95,7 @@ pub const Node = union(enum(u8)) {
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
-    item_trait: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
+    item_trait: struct { impl_vis: Index = .none, attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
     item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },
     item_impl: struct { attrs: List, vis: Index, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
     /// Also associated types: `bounds` and an absent `ty` occur there.
@@ -212,7 +212,7 @@ pub const Node = union(enum(u8)) {
     pat_macro: struct { path: Index, open: Token, args: Range },
 
     // Statements. An item, or a macro call in statement position, is its own node.
-    stmt_let: struct { attrs: List, pat: Index, ty: Index, init: Index, else_: Index },
+    stmt_let: struct { is_super: enum(u32) { no, yes } = .no, attrs: List, pat: Index, ty: Index, init: Index, else_: Index },
     /// `semi` tells `e;` from `e`.
     stmt_expr: struct { attrs: List, value: Index, semi: enum(u32) { no, yes } },
     /// `braces` or `semi` decide whether its value can be the block's tail.
@@ -266,6 +266,7 @@ pub const Node = union(enum(u8)) {
     expr_paren: struct { value: Index },
     /// `_` on the left of an assignment.
     expr_infer: struct {},
+    expr_builtin: struct { name: Token, args: Range },
     expr_macro: struct { path: Index, open: Token, args: Range },
     /// Attributes on an expression that has no attribute list of its own.
     expr_attrs: struct { attrs: List, value: Index },
