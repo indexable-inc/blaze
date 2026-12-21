@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "Load before builds, checks, tests, CI, releases, deploys, benchmarks, bisects, measurements, commands that can hang, subagent fan-out, and lane startup or cleanup. Covers JIT-first Blaze, parallel fast-mode Codex workers (`-c service_tier=fast`, subagents enabled) across file-disjoint worktrees, continuous task DAG & immediate fusion, bottom-up hill-climbing (`blaze climb` + `--collect-errors=200`), Debug inner loop / ReleaseFast end, hard `5 s` per-test JIT watchdog, and `.orc` swarm receipts for runs over two minutes. See `testing` for writing tests and `landing` for merge smoke."
+description: "Load before builds, checks, tests, CI, releases, deploys, benchmarks, bisects, measurements, commands that can hang, worker launches, and lane startup or cleanup. Covers JIT-first Blaze, parallel Codex CLI workers in warm slots, continuous task DAG & immediate fusion, bottom-up hill-climbing (`blaze climb` + `--collect-errors=200`), Debug checks and conditional release gates, hard `5 s` per-test JIT watchdog, and `.orc` swarm receipts for runs over two minutes. See `testing` for writing tests and `landing` for merge smoke."
 ---
 
 # Building, testing and measuring blaze
@@ -19,7 +19,7 @@ zero LLVM, and zero external linker. Keep `compiler/src/sema/lower/` split into 
 feature modules (`expr`, `call`, `methods`, `iter`, `traits`, `stdlib`). Feature workers use Debug only.
 Batch incremental `zig build`, filtered tests (Zig `--test-filter`, aim for under 5–20 s) and the
 targeted smoke in one shell command chained with `&&`. Never run ReleaseFast or cross-compiles
-in this loop. The coordinator runs both once at the final [landing gate](../landing/SKILL.md).
+in this loop. Normal PRs run warm Debug `(cd compiler && zig build test && zig fmt --check .)` (~5–15 s). Run ReleaseFast and the three-OS check once, only after the final rebase and only when installing `blaze-zig` or changing OS, codegen or release paths.
 Store verified builds in
 `~/.blaze/store` tagged by `(version, git-commit, tree-digest)`.
 
@@ -94,10 +94,7 @@ observe (real Linux/Win32/Darwin kernel behavior, syscalls, signing) — never f
 artifact builds; where CI cannot observe it either, stop and say what is missing. Whenever you
 observe a slow OS build runner or multi-job compile matrix doing work `--target` + `Sysroot::Pinned`
 can do on `ix-cpu-32`, collapse it onto the single fast runner and delete the slow runner jobs in
-the same wave (`whole-ports`, `sota-first`). On the Mac a dedicated verifier/builder subagent runs
-the builds on behalf of the root coordinator (write-only coding lanes run none:
-`fan-out-write-only`, `agents-are-a-cost`): at most three heavy builds at once in all, niced, each
-with its own target directory and outputs outside `/tmp`. Monitor disk use. Run measurements
+the same wave (`whole-ports`, `sota-first`). Limit the Mac to three concurrent heavy builds with isolated outputs. Run measurements
 supporting claims alone and report the load. Alternate base and new runs in the same window for
 the edit-loop table.
 
@@ -116,18 +113,13 @@ ready disjoint branches waiting for an entire wave to finish.
 
 ## file-disjoint-worktrees (rule 36)
 
-Give each parallel track its own isolated git worktree branched off `origin/main` (e.g.
-`/tmp/blaze-wt-<track>`). On every exit, preserve the diff or hand it off, then from the parent
-checkout run `git worktree remove "/tmp/blaze-wt-$track" && git worktree prune`. Two workers never
-edit the same file: keep modules `~300–600 LOC` (split before `~1,000 LOC`) so parallel tracks stay
-100% file-disjoint and fuse with zero merge conflicts. If two changes must touch one file, group
+Assign each file-disjoint worker one idle, clean slot in `/tmp/blaze-slot-1` through `/tmp/blaze-slot-4`. Run `git fetch origin main && git checkout -B <branch> origin/main` there with a fresh branch name. Keep each slot and its own `compiler/.zig-cache` warm between jobs. Never share caches or create throwaway worktrees. If two changes touch one file, group
 them into one track or serialize them with an explicit DAG edge. Never run `git stash` in a shared
 checkout, and never touch another track's worktree.
 
 ## clean-up-lane (rule 39)
 
-When a lane is done, delete what it made: its scratch homes and directories, any blaze process left
-running for it (a build's helper, by pid), and its merged branch.
+Preserve the handoff before freeing the slot. Clean up only lane scratch files, helper processes and merged branches.
 
 ## ledger-decides (rule 46)
 
@@ -143,37 +135,11 @@ See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run
 
 ## every-agent-has-a-task (rule 47)
 
-Start an agent only with a task: a decision row's id, or a named piece of a decision or design, with
-its outcome and its check in one line each, the paths it may touch and what done prints. A sub-agent
-takes its parent's task unless given its own. The agent app's sidebar lists tasks with their agents
-under them, so name the task for a person reading that list: what is being done, not who does it.
-
-See [docs/plan/design/tasks.md](../../../docs/plan/design/tasks.md).
+Give each worker a task, owned paths, expected outcome and verification command.
 
 ## agents-are-a-cost (rule 48)
 
-- **Root coordinator pure delegation:** When acting as root coordinator talking to the user, make
-  **NO** direct file-read, file-edit, search, or shell tool calls — only `invoke_subagent` /
-  `send_message` with crisp interface-first briefs (owned paths, contracts, checks).
-- **Parallel dispatch & `.orc` conflict-witness rule:** Optimize expected wall-clock time `E[T_done]`
-  via `blaze run -q -p scripts --bin swarm` + `tools/orc/{priors,machines}.tab`. Run any capped-core
-  falsifier or disjoint track `a` in parallel whenever `p * T_saved > (1 - p) * C_contention`; flag
-  **>50% speedup** opportunities with **`🚨`**. Skip or defer `a` ONLY with an `.orc` witness of a
-  concrete `(worker, file)` / dependency collision or `E[T_done | a] >= E[T_done | wait]` — never on
-  a binary "0 CPU" taboo or vague conflict risk. Never queue ready disjoint work "after wave N":
-  branch a file-disjoint worktree and launch it in the same turn.
-- **Continuous task DAG & immediate fusion (no wave barriers):** Record multi-step work in the task
-  DAG (`blaze run -q -p scripts --bin tasks`) with explicit `deps` and `touches`. Every time a
-  subagent finishes, immediately launch whatever it unblocked, and **fuse & land finished disjoint
-  tracks immediately** while longer debugging tracks continue — never stall green disjoint branches
-  waiting for an entire wave. If a fused batch contains one failing branch, drop only that branch,
-  verify the remaining exact tree, land the green tracks together, and clean up their worktrees and
-  branches.
-- **No option-picking stalls & `HOLD` on clean-store contention:** When multiple actionable gaps
-  surface across disjoint areas, briefly note any tradeoff and immediately launch all SOTA fixes in
-  parallel across disjoint worktrees (pausing only for truly irreversible or security/billing
-  decisions). Issue `HOLD` to heavy competing builds only on a concrete clean-store or contention
-  witness (`E[T_done | a] >= E[T_done | wait]`), keeping worktrees intact and resuming once clear.
+Never use subagents for coding or orchestration. Launch global `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` directly in parallel background shell jobs. Use `model_reasoning_effort=medium` for hard bugs. Start ready work as slots free up.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
@@ -204,8 +170,7 @@ On any confirmed stall before the kill, take a stack sample (`sample <pid>` on m
 and file (an `agents/kb/` entry via `scripts/src/bin/kb.rs` at least), and the fix is in blaze.
 Never wait a hang out, never rerun with a longer limit hoping it passes (`no-fallback`), and never
 let a script sleep and poll with no bound. A wait of more than a minute runs in the background with
-a notification when it ends; the root coordinator delegates builds and long jobs to subagents
-(`agents-are-a-cost`) and never sits in a foreground wait while the user or lanes need it.
+a notification when it ends.
 **Mandatory `.orc` gate, `at <t>` Bayesian checkpoints, & skeptical pre-mortem on every `>2 min`
 loop (CI, releases, full builds, deploys, long benchmarks):** Before launching any `>2 min` command,
 run `blaze run -q -p scripts --bin swarm` (`validate`/`start --bg --no-ui`/`calibrate`) backed by
@@ -237,7 +202,7 @@ never mixing two states.
 
 A new command, path or mode (a check on the new item layer, a new backend, a new store) is run end
 to end on a real project, hello-world first, on the day its first piece compiles and before more is
-built on it: by a dedicated verifier/builder subagent, with a release blaze of the exact tree
+built on it, using a Debug build of the exact tree
 (`measure-the-exact-tree`), and again after every round of lanes. It writes the profile from that
 first run (`slow-is-p0-traced`), and the run is read through it: what `blaze explain` cannot say
 about the run's time or memory is the run's first bug, fixed before the next piece. What that run
@@ -356,12 +321,7 @@ test passes end-to-end through the real new path and any replaced legacy path is
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. Install once with `bun add -g @openai/codex@latest` to save 4.7 s per launch. Set top-level
-   `service_tier = "fast"` in `~/.codex/config.toml` so parallel child agents inherit fast tier.
-3. Delegate multi-file reads and edits in one brief per worker (~5 s/step) instead of sequential
-   `read_file` turns. Allow independent child tasks and always use the global CLI
-   `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast`.
-4. Use `flash` for shell, git, verification and merge orchestration. Avoid `high` for these steps.
+2. Follow rules 36 and 48 for persistent slots and direct CLI launches.
 
 ## no-scratch-store-bypass (rule 105)
 
@@ -389,9 +349,7 @@ Target 🔅 `<100 ms` for one edit and 🧊 `10–60 s` for a cold self-build. B
 
 From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel):
 
-- Run each parallel track in an isolated file-disjoint worktree branched off `origin/main` (never
-  `git stash`; keep modules `~300–600 LOC` so tracks never collide), fuse and land finished tracks
-  immediately while longer tracks continue, and remove worker worktrees on exit (`clean-up-lane`).
+- Integrate verified tracks immediately and retain their warm slots.
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
 - Builds, tests, smokes and benchmarks run on the Mac (rule 34); in CI, cross-compile all targets in parallel on ONE fast runner (`ix-cpu-32` via `--target` + `Sysroot::Pinned`) and reserve OS-specific runners strictly for native kernel execution checks.

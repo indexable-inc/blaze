@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "Use before designing, changing or refactoring Blaze code, moving APIs, adding crates or lints, optimizing or fixing recurring failures. Default to Blaze type proofs for state transitions, bounds, verified inputs, region roles, effects and errors. Covers sans-IO architecture, whole-tree migrations, no-god-files modularity (~300–600 LOC, split before ~1,000 LOC) for 100% file-disjoint parallel fast-mode Codex workers with subagents and immediate fusion, syntax-aware edits and duplication checks. See testing for durable or concurrent state."
+description: "Use before designing, changing or refactoring Blaze code, moving APIs, adding crates or lints, optimizing or fixing recurring failures. Default to Blaze type proofs for state transitions, bounds, verified inputs, region roles, effects and errors. Covers sans-IO architecture, whole-tree migrations, no-god-files modularity (~300–600 LOC, split before ~1,000 LOC) for 100% file-disjoint parallel fast-mode Codex workers in persistent slots, syntax-aware edits and duplication checks. See testing for durable or concurrent state."
 ---
 
 # Changing code across blaze
@@ -83,7 +83,7 @@ Use the common lowerings in `own-the-language` (rule 55) for capabilities, linea
 and machines. Propagate `ErrA | ErrB` through callers and retain the cause when adding context.
 Never discard failures with `.ok()`, `continue` or `map_err(|_| Generic)`.
 
-On duplicate logic, scattered literals or redundant wrappers/sidecars, spawn a subagent to
+On duplicate logic, scattered literals or redundant wrappers/sidecars, assign one Codex worker to
 unify the home, sweep callers, ban copies via a gate or lint (`edit-rust-by-syntax`)
 and land the change. Filing an issue alone is insufficient.
 
@@ -544,8 +544,6 @@ as a crutch for first-party code.
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
 2. **Bottom-up DAG hill climbing (`blaze climb` + `--collect-errors=200`):** start from leaf crates (`depth 0` in `Cargo.lock` topological order) up to the root binary. Run `blaze climb <workspace> --json` (or `--collect-errors=200` with poison recovery) to get ALL deduplicated blocker clusters in ONE `< 2 s` pass ranked by Bellman EV (`crates_unlocked`, `hits`) — NEVER top-down 1-error serial loops.
-3. Assign disjoint worktrees by topic. Delegate multi-file reads and edits (~5 s/step) to global
-   `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast`.
-   Set `service_tier = "fast"` in `~/.codex/config.toml` for parallel child agents. Keep PRs and merges with the coordinator.
-4. Batch Debug build, filtered tests (`--test-filter`) and smoke in one command before review. Keep the 5 s JIT watchdog and differential `rustc` oracle on newly green leaves. Reserve ReleaseFast and three-OS checks for one final landing gate.
-5. Use `flash` for shell, Git, verification and merge orchestration. Integrate finished tracks immediately. After preserving changes, each worker exits its own `/tmp/blaze-wt-*` directory, removes it with `git worktree remove` and runs `git worktree prune` on exit.
+3. Never use subagents for coding or orchestration. Launch global `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` directly in parallel background shell jobs. Use `model_reasoning_effort=medium` for hard bugs.
+4. Assign each file-disjoint worker one idle, clean slot in `/tmp/blaze-slot-1` through `/tmp/blaze-slot-4`. Run `git fetch origin main && git checkout -B <branch> origin/main` there with a fresh branch name. Keep each slot and its own `compiler/.zig-cache` warm between jobs. Never share caches or create throwaway worktrees.
+5. Batch filtered Debug tests and smoke checks. The coordinator integrates ready tracks immediately. Normal PRs run warm Debug `(cd compiler && zig build test && zig fmt --check .)` (~5–15 s). Run ReleaseFast and the three-OS check once, only after the final rebase and only when installing `blaze-zig` or changing OS, codegen or release paths.
