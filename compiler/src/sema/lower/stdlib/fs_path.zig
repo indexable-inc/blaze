@@ -223,7 +223,8 @@ fn seekPosition(self: *FnLowerer, node: NodeIndex) anyerror!SeekPosition {
 }
 
 pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
-    if (try mpscMethod(self, recv, self.tctx.derefAll(recv.ty), name, args, typeck.TY_ERROR, parser.null_node)) |v| return v;
+    const operation = @import("../call/registry.zig").operation(name);
+    if (try mpscMethod(self, recv, self.tctx.derefAll(recv.ty), operation, args, typeck.TY_ERROR, parser.null_node)) |v| return v;
     if (try netMethod(self, recv, name, args)) |v| return v;
     if (try systemTimeMethod(self, recv, name, args)) |v| return v;
     const ty = self.tctx.derefAll(recv.ty);
@@ -255,7 +256,7 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
                 .try_clone_to_owned => return try self.fdSyscallResult(result, try runtime_helpers.cloneFd(&self.b, raw.val)),
             }
         }
-        if (tag == .read_dir_ty and std.mem.eql(u8, name, "next")) return try self.readDirNext(recv);
+        if (tag == .read_dir_ty and operation == .next) return try self.readDirNext(recv);
         if (self.tctx.hostType(.File) == ty) {
             if (std.mem.eql(u8, name, "metadata"))
                 return try self.fsQuery(try self.loadThroughRefs(recv), .file_metadata);

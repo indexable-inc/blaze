@@ -60,10 +60,6 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
         }
     }
 
-    if (self.ws.interner.lookup(meth_name)) |sym| {
-        if (try @import("../../traits.zig").arrayMethod(self, deref_ty, null, sym)) |item|
-            return emitGenericItemCallWithReceiver(self, item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
-    }
     // 7. User-defined inherent method, trait impl method, inherited trait default method,
     //    OR blanket `impl<'a, M: Trait> Trait for &'a M` dispatch.
     if (self.tctx.structNameSym(deref_ty)) |owner_sym| {
@@ -273,5 +269,5 @@ fn mapReceiverOwner(self: *FnLowerer, recv: root.NodeIndex) !?[]const u8 {
     const offset: usize = if (node == annotation) 1 else 2;
     if (path.len < offset) return null;
     const family = self.tokSlice(path.toks[path.len - offset]);
-    return if (std.mem.eql(u8, family, "HashMap") or std.mem.eql(u8, family, "BTreeMap")) family else null;
+    return @tagName(@import("../../call/dispatch.zig").Owner.mapFamily(family) orelse return null);
 }

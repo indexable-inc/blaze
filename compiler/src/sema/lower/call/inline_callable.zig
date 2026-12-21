@@ -56,6 +56,72 @@ pub fn lowerInlineBody(self: *FnLowerer, body: NodeIndex, hint: TypeId) anyerror
     return self.emitLoadTyped(exit.slot, 0, exit.ty);
 }
 
+pub fn associatedCallback(self: *FnLowerer, node: NodeIndex, arg: Val) anyerror!?Val {
+    const nodes = self.ast().nodes;
+    if (nodes.items(.tag)[node] != .expr_path) return null;
+    const path = self.collectPathSegments(nodes.items(.lhs)[node], nodes.items(.rhs)[node]);
+    if (path.len < 2) return null;
+    const owner = if (self.importedOwner(path)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(path.toks[path.len - 2]);
+    const name = self.tokSlice(path.toks[path.len - 1]);
+    const eq = std.mem.eql;
+    const tc = self.tctx;
+    if (try self.scopedOwner(path) != null) return null;
+    if (eq(u8, owner, "PathBuf") and eq(u8, name, "as_path") and tc.derefAll(arg.ty) == try self.pathBufType())
+        return try self.borrowedPath(arg);
+    if (root.primitiveFromName(owner)) |ty| {
+        if (tc.isInt(ty) and (eq(u8, name, "to_le_bytes") or eq(u8, name, "to_be_bytes") or eq(u8, name, "to_ne_bytes"))) {
+            const value = try self.loadThroughRefs(arg);
+            if (value.ty != ty) return null;
+            return self.integerMethod(value, name, &.{});
+        }
+    }
+    if (!eq(u8, name, "as_ref") and !eq(u8, name, "as_str") and !eq(u8, name, "as_slice") and
+        !eq(u8, name, "to_owned") and !eq(u8, name, "is_none") and !eq(u8, name, "is_some")) return null;
+    // Stop at the owner to preserve the pointer and metadata of fat boxes.
+    var value = arg;
+    while (value.kind == .scalar and value.ty < tc.types.len) {
+        const tag = tc.types.items(.tag)[value.ty];
+        if (tag != .ref_imm and tag != .ref_mut) break;
+        value = try self.emitLoadTyped(value.val, 0, tc.derefType(value.ty));
+    }
+    if (value.ty >= tc.types.len) return null;
+    const tag = tc.types.items(.tag)[value.ty];
+    if (tag == .box_ty and eq(u8, name, "as_ref") and (eq(u8, owner, "Box") or eq(u8, owner, "Arc") or eq(u8, owner, "Rc"))) {
+        value.ty = try tc.internRef(self.gpa, tc.derefType(value.ty), false);
+        return value;
+    }
+    if (tag == .string_ty and eq(u8, owner, "String") and eq(u8, name, "as_str")) {
+        var bytes = try self.coerceToByteSlice(value);
+        bytes.ty = try tc.internRef(self.gpa, typeck.TY_STR, false);
+        return bytes;
+    }
+    if (tag == .vec_ty or tag == .option_ty) {
+        const ty = try self.resolveTypeSpan(path.start, path.toks[path.len - 1] - 1);
+        if (tc.types.items(.tag)[ty] != tag) return null;
+        if (tag == .vec_ty and !self.isDeque(ty) and eq(u8, name, "as_slice")) {
+            var view = try self.coerceToByteSlice(value);
+            view.ty = try tc.internRef(self.gpa, try tc.internSlice(self.gpa, tc.types.items(.a)[value.ty]), false);
+            return view;
+        }
+    }
+    if (tc.derefAll(value.ty) == typeck.TY_STR and eq(u8, owner, "str") and eq(u8, name, "to_owned"))
+        return try self.copyBuffer(try tc.internString(self.gpa), value);
+    if (tag == .option_ty) {
+        if (eq(u8, name, "is_none") or eq(u8, name, "is_some")) {
+            const expected = try self.b.constU64(@intFromBool(eq(u8, name, "is_some")));
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(value.val, 0), expected) };
+        }
+        if (eq(u8, name, "as_ref")) {
+            const ref = try tc.internRef(self.gpa, tc.types.items(.a)[value.ty], false);
+            const opt = try self.emitOptionNone(try tc.internOption(self.gpa, ref));
+            try self.b.store64(opt.val, try self.b.load64(value.val, 0), 0);
+            try self.b.store64(opt.val, try self.b.gep(value.val, try self.b.constU64(8), 1), 8);
+            return opt;
+        }
+    }
+    return null;
+}
+
 /// Evaluates a 0-argument inline callable (closure `|| expr` or 0-arg local closure/fn).
 pub fn invokeInlineCallableZero(self: *FnLowerer, fn_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
     const a = self.ast();
@@ -74,10 +140,10 @@ pub fn invokeInlineCallableZero(self: *FnLowerer, fn_node: NodeIndex, hint_ty: T
                     return self.newBuffer(try self.tctx.internString(self.gpa));
                 if (std.mem.eql(u8, owner, "PathBuf"))
                     return self.newBuffer(try self.pathBufType());
-                if (hint_ty != typeck.TY_ERROR and ((self.tctx.types.items(.tag)[hint_ty] == .vec_ty and
-                    std.mem.eql(u8, owner, if (self.isDeque(hint_ty)) "VecDeque" else "Vec")) or
-                    std.mem.eql(u8, owner, "HashMap") or std.mem.eql(u8, owner, "BTreeMap") or
-                    std.mem.eql(u8, owner, "HashSet") or std.mem.eql(u8, owner, "BTreeSet")))
+                const ty = if (hint_ty == typeck.TY_ERROR) typeck.TY_ERROR else try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1);
+                const family = self.tctx.types.items(.tag)[ty];
+                if (family == self.tctx.types.items(.tag)[hint_ty] and
+                    ((family == .vec_ty and self.isDeque(ty) == self.isDeque(hint_ty)) or family == .map_ty or family == .set_ty))
                     return self.emitDefaultValue(hint_ty);
             }
             if (std.mem.eql(u8, owner, "Default") and std.mem.eql(u8, method, "default") and hint_ty != typeck.TY_ERROR)

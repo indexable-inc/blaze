@@ -246,8 +246,10 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                     qualified_ty = hint_ty;
                 } else if (leaf + 3 < path.rhs and tags[leaf + 1] == .lt and std.mem.eql(u8, resolve.tokText(src, lex, leaf + 2), "Self")) {
                     const tag = self.tctx.types.items(.tag)[hint_ty];
-                    if ((tag == .result_ty and tags[leaf + 3] == .comma and std.mem.eql(u8, head, "Result")) or
-                        (tag == .option_ty and tags[leaf + 3] == .gt and std.mem.eql(u8, head, "Option")))
+                    const sig = self.tctx.fn_sigs.get(decl.?) orelse break :infer_self;
+                    if (self.tctx.types.items(.tag)[sig.ret_ty] == tag and
+                        ((tag == .result_ty and tags[leaf + 3] == .comma) or
+                            (tag == .option_ty and tags[leaf + 3] == .gt)))
                         qualified_ty = self.tctx.types.items(.a)[hint_ty];
                 }
             }
@@ -289,7 +291,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             try self.resolveTypeSpan(segs.toks[0], segs.toks[segs.len - 1] - 1);
         if (segs.toks[segs.len - 2] + 2 == segs.toks[segs.len - 1] and hint_ty < self.tctx.types.len and
             self.tctx.types.items(.tag)[default_owner_ty] == self.tctx.types.items(.tag)[hint_ty] and
-            (std.mem.eql(u8, owner_str, "Vec") or std.mem.eql(u8, owner_str, "Option")))
+            (self.tctx.types.items(.tag)[hint_ty] == .option_ty or (self.tctx.types.items(.tag)[hint_ty] == .vec_ty and !self.isDeque(hint_ty))))
             return self.emitDefaultValue(hint_ty);
         if (default_owner_ty != typeck.TY_ERROR) return self.emitDefaultValue(default_owner_ty);
     }
@@ -455,8 +457,8 @@ fn mapSpelling(self: *FnLowerer, input: root.NodeIndex) ?SymId {
     const offset: usize = if (n.tag == .expr_call) 2 else 1;
     if (segs.len < offset) return null;
     const name = self.tokSlice(segs.toks[segs.len - offset]);
-    if (std.mem.eql(u8, name, "BTreeMap") or std.mem.eql(u8, name, "HashMap")) return self.ws.interner.lookup(name);
-    return null;
+    const family = @import("dispatch.zig").Owner.mapFamily(name) orelse return null;
+    return self.ws.interner.lookup(@tagName(family));
 }
 
 fn receiverMapOwner(self: *FnLowerer, input: root.NodeIndex) !?SymId {

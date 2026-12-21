@@ -79,7 +79,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         try resolveAliasOwner(self, segs, declared_owner.?)
     else
         typeck.TY_ERROR;
-    const builtin_alias: ?registry.Owner = switch (self.tctx.types.items(.tag)[alias_ty]) {
+    const builtin_alias: ?Owner = switch (self.tctx.types.items(.tag)[alias_ty]) {
         .map_ty => .HashMap,
         .set_ty => .HashSet,
         .atomic_ty => .Atomic,
@@ -92,8 +92,8 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
     const scoped_owner = if (builtin_alias == null) declared_owner else null;
     const imported_owner = self.importedOwner(segs);
     const ns = if (imported_owner) |alias| self.ws.interner.get(alias.name) else if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
-    const namespace_id = registry.owner(ns);
-    const module_id = registry.module(self, segs, scoped_owner, imported_fn, imported_owner, namespace_id);
+    const namespace_id = namespaceOwner(ns);
+    const module_id = resolveModule(self, segs, scoped_owner, imported_fn, imported_owner, namespace_id);
     const member_name = if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str;
     const op = registry.operation(last_str);
     const member_op = if (imported_fn != null) registry.operation(member_name) else op;
@@ -113,7 +113,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         .module = module_id,
         .member_name = member_name,
         .member_op = member_op,
-        .function = registry.Function.lookup(if (segs.len == 1 and imported_fn == null) .mem else module_id, member_op),
+        .function = Function.lookup(if (segs.len == 1 and imported_fn == null) .mem else module_id, member_op),
         .declared_owner = declared_owner,
         .alias_ty = alias_ty,
         .builtin_alias = builtin_alias,
@@ -134,7 +134,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         }
     }
     if (scoped_owner == null and args.len == 1) {
-        const namespace = if (imported_owner == null) namespace_id else registry.owner(self.tokSlice(segs.toks[segs.len - 2]));
+        const namespace = if (imported_owner == null) namespace_id else namespaceOwner(self.tokSlice(segs.toks[segs.len - 2]));
         if (namespace == .Arc and site.op == .as_ptr) {
             const arg = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
             const arc = self.tctx.derefType(arg.ty);
@@ -245,20 +245,20 @@ pub const CallSite = struct {
     last_str: []const u8,
     declared_owner: ?ItemId,
     alias_ty: TypeId,
-    builtin_alias: ?registry.Owner,
+    builtin_alias: ?Owner,
     scoped_owner: ?ItemId,
     imported_fn: ?resolve.ResolveResult.BuiltinAlias,
 
     op: ?registry.Op,
-    namespace: ?registry.Owner,
+    namespace: ?Owner,
     owner_name: []const u8,
-    owner: ?registry.Owner,
-    module: ?registry.Owner,
+    owner: ?Owner,
+    module: ?Owner,
     member_name: []const u8,
     member_op: ?registry.Op,
-    function: ?registry.Function,
+    function: ?Function,
 
-    pub fn member(site: *const CallSite, expected: registry.Owner) ?[]const u8 {
+    pub fn member(site: *const CallSite, expected: Owner) ?[]const u8 {
         return if (site.module == expected) site.member_name else null;
     }
 };
@@ -281,3 +281,134 @@ fn resolveAliasOwner(self: *FnLowerer, segs: FnLowerer.PathSegs, alias: root.Ite
     const item = self.res.pathType(self.ws, row.file_id, row.scope, path.lhs, path.rhs - 1, name, null) orelse return ty;
     return self.tctx.item_to_type.get(item) orelse ty;
 }
+
+pub const Owner = enum {
+    Arc,
+    Atomic,
+    AtomicPtr,
+    BTreeMap,
+    BTreeSet,
+    BorrowedFd,
+    Bound,
+    Box,
+    BufRead,
+    BufReader,
+    BufWriter,
+    ByteVec,
+    CStr,
+    CString,
+    Cell,
+    Clone,
+    Command,
+    Cursor,
+    Default,
+    Duration,
+    Error,
+    File,
+    FromRawFd,
+    FromRawHandle,
+    HashMap,
+    HashSet,
+    Instant,
+    IpAddr,
+    Ipv4Addr,
+    Ipv6Addr,
+    Layout,
+    ManuallyDrop,
+    MaybeUninit,
+    Metadata,
+    MetadataExt,
+    Mutex,
+    NonNull,
+    Once,
+    OpenOptions,
+    OsString,
+    OwnedFd,
+    PathBuf,
+    Rc,
+    Read,
+    RefCell,
+    RwLock,
+    SocketAddr,
+    Stdio,
+    String,
+    SystemTime,
+    Take,
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    UnsafeCell,
+    Vec,
+    VecDeque,
+    Weak,
+    Wrapping,
+    aarch64,
+    alloc,
+    arch,
+    array,
+    atomic,
+    char,
+    cmp,
+    core,
+    env,
+    fs,
+    hint,
+    io,
+    iter,
+    mem,
+    panic,
+    process,
+    ptr,
+    slice,
+    std,
+    sync,
+    thread,
+
+    // Hash and ordered maps currently share a layout and a TypeId.
+    pub fn mapFamily(name: []const u8) ?Owner {
+        const family = namespaceOwner(name);
+        return if (family == .BTreeMap or family == .HashMap) family else null;
+    }
+};
+
+const Alias = root.resolve.ResolveResult.BuiltinAlias;
+
+pub fn namespaceOwner(name: []const u8) ?Owner {
+    return std.StaticStringMap(Owner).initEnum().get(name);
+}
+
+// Only free functions use this root policy. Associated calls may have a
+// nominal owner or a substituted builtin type instead.
+pub fn resolveModule(self: *root.FnLowerer, path: root.FnLowerer.PathSegs, scoped: ?root.ItemId, imported: ?Alias, alias: ?Alias, namespace: ?Owner) ?Owner {
+    const symbols = &self.ws.interner;
+    if (imported) |a| return namespaceOwner(symbols.get(a.namespace));
+    if (scoped != null or path.len < 2) return null;
+    if (path.len > 3 and namespace != .aarch64 and namespace != .atomic) return null;
+    if (path.len >= 3 or alias != null) {
+        const first = namespaceOwner(if (alias) |a| symbols.get(a.namespace) else self.tokSlice(path.toks[0]));
+        if (first != .std and first != .core and first != .arch and first != .sync) return null;
+    }
+    return namespace;
+}
+
+// Resolved free functions have a module and a member. A renamed import
+// uses its original symbol here. A bare memory helper has no module.
+pub const Function = union(enum) {
+    thread: enum { sleep, yield_now, panicking },
+    iter: enum { empty, once, repeat, from_fn, repeat_with },
+    mem: enum { size_of_val, size_of, needs_drop, align_of },
+    slice: enum { from_raw_parts, from_raw_parts_mut, from_ref, from_mut },
+    atomic: enum { fence, compiler_fence },
+    ptr: enum { swap_nonoverlapping },
+
+    pub fn lookup(namespace: ?Owner, op: ?registry.Op) ?Function {
+        const key = namespace orelse return null;
+        inline for (@typeInfo(Function).@"union".field_names) |family| {
+            if (key == @field(Owner, family)) {
+                const member = registry.narrow(@FieldType(Function, family), op) orelse return null;
+                return @unionInit(Function, family, member);
+            }
+        }
+        return null;
+    }
+};

@@ -300,39 +300,7 @@ pub fn invokeCombinatorCallable(self: *FnLowerer, node: NodeIndex, arg: Val, hin
         return self.emitPreEvaluatedCall(id, null, &.{arg});
     }
 
-    if (path.len >= 2 and try self.scopedOwner(path) == null) {
-        const owner = if (self.importedOwner(path)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(path.toks[path.len - 2]);
-        const ty = self.tctx.derefAll(arg.ty);
-        const tag = self.tctx.types.items(.tag)[ty];
-        if (eq(u8, owner, "str") and eq(u8, name, "to_owned") and ty == typeck.TY_STR)
-            return self.copyBuffer(try self.tctx.internString(self.gpa), arg);
-        if (eq(u8, owner, "String") and eq(u8, name, "as_str") and tag == .string_ty) {
-            var view = try self.coerceToByteSlice(arg);
-            view.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
-            return view;
-        }
-        if (eq(u8, owner, "Vec") and eq(u8, name, "as_slice") and tag == .vec_ty) {
-            var view = try self.coerceToByteSlice(arg);
-            view.ty = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, self.tctx.types.items(.a)[ty]), false);
-            return view;
-        }
-        if (eq(u8, owner, "PathBuf") and eq(u8, name, "as_path") and ty == try self.pathBufType())
-            return self.borrowedPath(arg);
-        if (eq(u8, owner, "Option") and tag == .option_ty and (eq(u8, name, "is_some") or eq(u8, name, "is_none"))) {
-            const ptr = (try self.loadThroughRefs(arg)).val;
-            const present = try self.b.load64(ptr, 0);
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(if (eq(u8, name, "is_some")) .cmp_ne else .cmp_eq, present, try self.b.constU64(0)) };
-        }
-        if (eq(u8, name, "as_ref") and (eq(u8, owner, "Arc") or eq(u8, owner, "Box") or eq(u8, owner, "Rc"))) {
-            var box = arg;
-            while (self.tctx.types.items(.tag)[box.ty] == .ref_imm or self.tctx.types.items(.tag)[box.ty] == .ref_mut)
-                box = try self.emitLoadTyped(box.val, 0, self.tctx.derefType(box.ty));
-            if (self.tctx.types.items(.tag)[box.ty] == .box_ty) {
-                box.ty = try self.tctx.internRef(self.gpa, self.tctx.derefType(box.ty), false);
-                return box;
-            }
-        }
-    }
+    if (try @import("../call/inline_callable.zig").associatedCallback(self, node, arg)) |result| return result;
     return self.invokeInlineCallable(node, arg, hint);
 }
 

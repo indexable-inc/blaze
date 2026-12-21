@@ -336,9 +336,15 @@ fn lowerVecExtend(self: *FnLowerer, receiver: NodeIndex, args: []const NodeIndex
     const callee = a.nodes.items(.lhs)[source];
     if (a.nodes.items(.tag)[callee] != .expr_path) return null;
     const path = self.collectPathSegments(a.nodes.items(.lhs)[callee], a.nodes.items(.rhs)[callee]);
-    if (path.len < 2 or !std.mem.eql(u8, self.tokSlice(path.toks[path.len - 2]), "iter")) return null;
-    const name = self.tokSlice(path.toks[path.len - 1]);
-    if (!std.mem.eql(u8, name, "repeat") and !std.mem.eql(u8, name, "once")) return null;
+    const calls = @import("../call/dispatch.zig");
+    const registry = @import("../call/registry.zig");
+    if (path.len < 2) return null;
+    const op = registry.operation(self.tokSlice(path.toks[path.len - 1]));
+    if (op != .repeat and op != .once) return null;
+    if (try @import("../call/construct.zig").scopedFunction(self, path) != null) return null;
+    const alias = self.importedOwner(path);
+    const owner = if (alias) |binding| self.ws.interner.get(binding.name) else self.tokSlice(path.toks[path.len - 2]);
+    if (calls.resolveModule(self, path, try self.scopedOwner(path), null, alias, calls.namespaceOwner(owner)) != .iter) return null;
     const ty = self.tctx.derefAll(try self.hintReceiverType(receiver, &.{}, adapter) orelse return null);
     if (self.tctx.types.items(.tag)[ty] != .vec_ty or self.bufferElem(ty) == typeck.TY_ERROR) return null;
     const place = try self.lowerPlaceAddr(receiver, .receiver) orelse return error.UnsupportedConstruct;
@@ -347,7 +353,7 @@ fn lowerVecExtend(self: *FnLowerer, receiver: NodeIndex, args: []const NodeIndex
     else
         try self.loadThroughRefs(try self.emitLoadTyped(place.ptr, 0, place.ty));
     const input = try self.lowerExprWithHint(source, ty);
-    const taken = try self.iteratorMethod(input, "take", a.methodCallArgs(adapter), ty) orelse return error.UnsupportedConstruct;
+    const taken = try self.iteratorMethod(input, .take, a.methodCallArgs(adapter), ty) orelse return error.UnsupportedConstruct;
     _ = try self.consumeIterator(try self.forIterator(taken), .{ .extend = dest }, typeck.TY_VOID);
     return Val{ .kind = .void_val, .ty = typeck.TY_VOID };
 }

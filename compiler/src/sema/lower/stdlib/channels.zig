@@ -327,8 +327,9 @@ const ChannelCtrl = struct {
     }
 };
 
-pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex, hint_ty: TypeId, recv_node: NodeIndex) anyerror!?Val {
+pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, operation: ?@import("../call/registry.zig").Op, args: []const NodeIndex, hint_ty: TypeId, recv_node: NodeIndex) anyerror!?Val {
     if (ty >= self.tctx.types.len) return null;
+    if (FnLowerer.receiverItem(self.tctx, ty) != root.NONE) return null;
     const sym: SymId = if (self.tctx.types.items(.tag)[ty] == .generic_param)
         @fromBackingInt(@intCast(self.tctx.types.items(.a)[ty]))
     else
@@ -342,13 +343,13 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
     }
     const sender = std.mem.eql(u8, owner, "Sender");
     if (!sender and !std.mem.eql(u8, owner, "Receiver")) return null;
-    const timeout = std.mem.eql(u8, name, "recv_timeout");
-    const poll = std.mem.eql(u8, name, "try_recv");
+    const timeout = operation == .recv_timeout;
+    const poll = operation == .try_recv;
     if (sender) {
-        if (!(args.len == 0 and std.mem.eql(u8, name, "clone")) and !(args.len == 1 and std.mem.eql(u8, name, "send"))) return null;
+        if (!(args.len == 0 and operation == .clone) and !(args.len == 1 and operation == .send)) return null;
     } else if (timeout) {
         if (args.len != 1) return null;
-    } else if (args.len != 0 or !(poll or std.mem.eql(u8, name, "recv") or std.mem.eql(u8, name, "iter"))) return null;
+    } else if (args.len != 0 or !(poll or operation == .recv or operation == .iter)) return null;
 
     const lowerArgument = @import("../call.zig").lowerArgument;
     var sent: ?Val = null;
@@ -438,7 +439,7 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
         try ChannelCtrl.unlock(self, ctrl);
         return result;
     }
-    if (std.mem.eql(u8, name, "iter")) return try ChannelCtrl.iterator(self, queue, elem);
+    if (operation == .iter) return try ChannelCtrl.iterator(self, queue, elem);
     const ns = if (timeout) blk: {
         const duration = try lowerArgument(self, args[0], typeck.TY_DURATION) orelse return try self.poisonVal();
         if (duration.ty != typeck.TY_DURATION) return error.UnsupportedConstruct;

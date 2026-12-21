@@ -331,8 +331,10 @@ pub fn lowerPathForAccess(self: *FnLowerer, path_node: NodeIndex, start_tok: u32
     // Qualified associated constants & unit enum variants: `u64::MAX`, `Self::MAX`, `Hasher::PRIME`, `Option::None`, `LineTerminatorImp::CRLF`.
     if (segs.len >= 2) {
         const prev_str = self.tokSlice(segs.toks[segs.len - 2]);
-        if (std.mem.eql(u8, prev_str, "Option") and std.mem.eql(u8, last_str, "None")) {
-            return self.emitOptionNone(try self.variantHint(segs, end_tok, hint_ty, .option_ty, null));
+        if (std.mem.eql(u8, last_str, "None")) {
+            const ty = try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1);
+            if (self.tctx.types.items(.tag)[ty] == .option_ty)
+                return self.emitOptionNone(try self.variantHint(segs, end_tok, hint_ty, .option_ty, null));
         }
         const prim_ty_opt: ?TypeId = blk: {
             const ty = owner: {

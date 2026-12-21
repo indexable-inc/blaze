@@ -302,29 +302,21 @@ pub fn inferLocalInitHint(self: *FnLowerer, var_sym: SymId, init_node: NodeIndex
             if (tags[payload] != .expr_call or tags[lhss[payload]] != .expr_path) return null;
             const inner = lhss[payload];
             const ctor = self.collectPathSegments(lhss[inner], rhss[inner]);
-            if (ctor.len < 2 or ctor.toks[ctor.len - 2] + 2 != ctor.toks[ctor.len - 1] or
-                !std.mem.eql(u8, self.tokSlice(ctor.toks[ctor.len - 2]), "Vec")) return null;
+            if (ctor.len < 2 or ctor.toks[ctor.len - 2] + 2 != ctor.toks[ctor.len - 1]) return null;
+            const ty = try self.resolveTypeSpan(ctor.start, ctor.toks[ctor.len - 1] - 1);
+            if (self.tctx.types.items(.tag)[ty] != .vec_ty or self.isDeque(ty)) return null;
             const method = self.tokSlice(ctor.toks[ctor.len - 1]);
             if (std.mem.eql(u8, method, "new") or std.mem.eql(u8, method, "with_capacity"))
                 return self.inferLocalUses(var_sym, .result_vec, stmts, &.{});
             return null;
         }
         if (path.len < 2) break :blk false;
-        const owner = self.tokSlice(path.toks[path.len - 2]);
-        if (std.mem.eql(u8, owner, "HashSet") or std.mem.eql(u8, owner, "BTreeSet"))
-            return self.inferLocalUses(var_sym, .set, stmts, &.{});
-        if (std.mem.eql(u8, owner, "HashMap") or std.mem.eql(u8, owner, "BTreeMap"))
-            return self.inferLocalUses(var_sym, .map, stmts, &.{});
-        if (!std.mem.eql(u8, owner, "Vec")) {
-            const item = try self.scopedOwner(path) orelse break :blk false;
-            if (self.res.items.items(.kind)[item] != .type_alias) break :blk false;
-            const ty = self.tctx.item_to_type.get(item) orelse break :blk false;
-            switch (self.tctx.types.items(.tag)[ty]) {
-                .map_ty => return self.inferLocalUses(var_sym, .map, stmts, &.{}),
-                .set_ty => return self.inferLocalUses(var_sym, .set, stmts, &.{}),
-                .vec_ty => break :blk true,
-                else => break :blk false,
-            }
+        const ty = try self.resolveTypeSpan(path.start, path.toks[path.len - 1] - 1);
+        switch (self.tctx.types.items(.tag)[ty]) {
+            .map_ty => return self.inferLocalUses(var_sym, .map, stmts, &.{}),
+            .set_ty => return self.inferLocalUses(var_sym, .set, stmts, &.{}),
+            .vec_ty => if (self.isDeque(ty)) break :blk false,
+            else => break :blk false,
         }
         const method = self.tokSlice(path.toks[path.len - 1]);
         break :blk std.mem.eql(u8, method, "new") or std.mem.eql(u8, method, "with_capacity");
