@@ -586,6 +586,15 @@ test "library bodies float signs and special values" {
     , "true true 2147483648\ntrue true false\n");
 }
 
+test "library bodies float math module" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {} {}", 4f32.sqrt() == 2.0, (-2.5f64).round() == -3.0, 1.5f32.trunc() == 1.0);
+        \\    println!("{} {}", (-1.1f64).floor() == -2.0, 4.1f32.ceil() == 5.0);
+        \\}
+    , "true true true\ntrue true\n");
+}
+
 test "library bodies float abs exp and copysign" {
     try expectProgramOutput(
         \\fn main() {

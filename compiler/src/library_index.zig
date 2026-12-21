@@ -75,10 +75,14 @@ pub fn main(init: std.process.Init) !void {
         try emitMethods(&index, s);
     }
     try emitMethods(&index, module);
+    try w.writeAll("pub const ModuleFunction = struct { parent: []const u8, module: []const u8, member: Member, source: []const u8 };\npub const module_functions = [_]ModuleFunction{\n");
     for (args[5 .. args.len - 1]) |file| {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, file, a, .limited(8 << 20));
-        try emitMethods(&index, try Source.init(a, bytes));
+        const src = try Source.init(a, bytes);
+        try emitMethods(&index, src);
+        try emitModuleFunctions(&index, w, src, std.fs.path.stem(file));
     }
+    try w.writeAll("};\n");
     try index.writeGroups(w);
     try w.writeAll("pub const Declaration = struct { name: []const u8, source: []const u8, functions: []const []const u8 };\npub const declarations = [_]Declaration{\n");
     const intr = sources[3];
@@ -221,6 +225,11 @@ const Member = enum {
     overflowing_add_signed,
     overflowing_sub_signed,
     abs,
+    sqrt,
+    floor,
+    ceil,
+    round,
+    trunc,
     min,
     max,
     is_nan,
@@ -351,3 +360,28 @@ const Index = struct {
         try w.writeAll("};\n");
     }
 };
+
+// Keep free functions in their original module. A path in a wrapper can
+// refer to a different declaration with the same final segment.
+fn emitModuleFunctions(index: *Index, w: *std.Io.Writer, s: Source, parent: []const u8) !void {
+    const tags = s.tags();
+    for (tags, 0..) |tag, i| {
+        if (tag != .kw_mod or i == 0 or tags[i - 1] != .kw_pub or tags[i + 2] != .l_brace) continue;
+        const end = try s.close(i + 2);
+        var j = i + 3;
+        while (j < end) : (j += 1) {
+            if (tags[j] == .l_brace) {
+                j = try s.close(j);
+                continue;
+            }
+            if (tags[j] != .kw_fn) continue;
+            const first = publicFunctionStart(s, j) orelse continue;
+            const member = std.meta.stringToEnum(Member, s.text(j + 1)) orelse continue;
+            const open = std.mem.indexOfScalarPos(lexer.TokenTag, tags, j, .l_brace) orelse return error.MissingBody;
+            const last = try s.close(open);
+            try index.groups[@backingInt(member)].deps.collect(index.alloc, s, open, last, false);
+            try w.print(".{{.parent=\"{s}\",.module=\"{s}\",.member=.{s},.source=\"{f}\"}},\n", .{ parent, s.text(i + 1), @tagName(member), std.zig.fmtString(s.span(first, last)) });
+            j = last;
+        }
+    }
+}

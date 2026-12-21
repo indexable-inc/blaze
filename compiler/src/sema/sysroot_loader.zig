@@ -299,6 +299,24 @@ pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
             for (group.functions) |dep| try functions.put(gpa, dep, {});
         }
     }
+    var parent: ?[]const u8 = null;
+    var module: ?[]const u8 = null;
+    for (&outlines.module_functions) |*function| {
+        if (!requested.contains(function.member)) continue;
+        if (parent == null or !std.mem.eql(u8, parent.?, function.parent)) {
+            try w.writeAll(if (parent == null) "pub mod core {\n" else "} }\n");
+            parent = function.parent;
+            module = null;
+            try w.print("pub mod {s} {{\n", .{function.parent});
+        }
+        if (module == null or !std.mem.eql(u8, module.?, function.module)) {
+            if (module != null) try w.writeAll("}\n");
+            module = function.module;
+            try w.print("pub mod {s} {{ use crate::intrinsics;\n", .{function.module});
+        }
+        try w.print("{s}\n", .{function.source});
+    }
+    if (parent != null) try w.writeAll("} } }\n");
     try w.writeAll("pub mod intrinsics {\n");
     var included = std.StringHashMapUnmanaged(void).empty;
     defer included.deinit(gpa);

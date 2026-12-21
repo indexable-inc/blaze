@@ -548,7 +548,7 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
     const arity: usize = switch (op) {
         .unsupported => unreachable,
         .cold_path => 0,
-        .fabs, .exp, .bswap, .bitreverse => 1,
+        .sqrt, .ceil, .floor, .round, .trunc, .fabs, .exp, .bswap, .bitreverse => 1,
         .unchecked_shl, .unchecked_shr, .unchecked_div, .unchecked_rem => 2,
         .minimum_number_nsz_f32, .minimum_number_nsz_f64, .maximum_number_nsz_f32, .maximum_number_nsz_f64 => 2,
         .copysignf32, .copysignf64, .saturating_add, .saturating_sub => 2,
@@ -560,29 +560,15 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
     if (op == .cold_path) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     if (op == .transmute) return @import("resolve_call.zig").transmute(self, args[0], tf, hint);
     const input = try self.lowerExprWithHint(args[0], typeck.TY_ERROR);
-    if (op == .fabs or op == .exp or op == .copysignf32 or op == .copysignf64) {
-        if (!self.tctx.isFloat(input.ty)) return error.UnsupportedConstruct;
-        const b = &self.b;
-        if (op == .exp) {
-            const value = try b.call(try self.helper(.f64_exp), .u64, &.{input.val});
-            return .{ .kind = .scalar, .ty = input.ty, .val = if (input.ty == typeck.TY_F32) try self.expandF32(try self.packF32(value)) else value };
-        }
-        const magnitude = try b.bitAnd(input.val, try b.constU64(0x7fff_ffff_ffff_ffff));
-        const bits = if (op == .fabs) magnitude else blk: {
-            const sign = try self.lowerExprWithHint(args[1], input.ty);
-            break :blk try b.bitOr(magnitude, try b.bitAnd(sign.val, try b.constU64(1 << 63)));
-        };
-        return .{ .kind = .scalar, .ty = input.ty, .val = bits };
-    }
-    if (op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64 or op == .maximum_number_nsz_f32 or op == .maximum_number_nsz_f64) {
-        const ty = if (op == .minimum_number_nsz_f32 or op == .maximum_number_nsz_f32) typeck.TY_F32 else typeck.TY_F64;
-        const rhs = try self.lowerExprWithHint(args[1], ty);
-        if (input.ty != ty or rhs.ty != ty) return error.UnsupportedConstruct;
-        const minimum = op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64;
-        return .{ .kind = .scalar, .ty = ty, .val = try self.floatExtrema(input.val, rhs.val, minimum) };
+    const floats = @import("../methods/num_char.zig");
+    switch (op) {
+        inline .sqrt, .floor, .ceil, .round, .trunc => |operation| return floats.unaryFloat(self, input, @field(floats.UnaryFloat, @tagName(operation))),
+        .fabs, .exp, .copysignf32, .copysignf64, .minimum_number_nsz_f32, .minimum_number_nsz_f64, .maximum_number_nsz_f32, .maximum_number_nsz_f64 => return floats.floatIntrinsic(self, input, op, args),
+        else => {},
     }
     if (!self.tctx.isInt(input.ty)) return error.UnsupportedConstruct;
     return switch (op) {
+        .sqrt, .ceil, .floor, .round, .trunc => unreachable,
         .unchecked_shl, .unchecked_shr => integer.arithmetic(self, input, try self.lowerExprWithHint(args[1], typeck.TY_U32), if (op == .unchecked_shl) .shl else .shr, false),
         .rotate_left, .rotate_right => integer.rotate(self, input, try self.lowerExprWithHint(args[1], typeck.TY_U32), op == .rotate_left),
         .bswap => integer.permute(self, input, .bswap),

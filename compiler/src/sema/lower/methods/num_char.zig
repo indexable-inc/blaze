@@ -54,37 +54,64 @@ pub fn floatBitsType(ty: TypeId) TypeId {
     return if (ty == typeck.TY_F32) typeck.TY_U32 else typeck.TY_U64;
 }
 
-pub const FloatMethod = enum { sqrt, clamp, floor, ceil, round };
+pub const FloatMethod = enum { clamp };
 
 pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex) anyerror!?Val {
-    const op = std.meta.stringToEnum(FloatMethod, name) orelse return null;
-    const arity: usize = switch (op) {
-        .clamp => 2,
-        .sqrt, .floor, .ceil, .round => 0,
-    };
-    if (args.len != arity) return null;
+    _ = std.meta.stringToEnum(FloatMethod, name) orelse return null;
+    if (args.len != 2) return null;
     var value = recv;
     while (value.ty != ty) value = try self.emitLoadTyped(value.val, 0, self.tctx.derefType(value.ty));
-    const x = value.val;
+    const y = try self.lowerExprWithHint(args[0], ty);
+    const best = try self.floatExtrema(value.val, y.val, false);
+    const hi = try self.lowerExprWithHint(args[1], ty);
+    return Val{ .kind = .scalar, .ty = ty, .val = try self.floatExtrema(best, hi.val, true) };
+}
+
+pub fn floatIntrinsic(self: *FnLowerer, input: Val, op: root.resolve.Intrinsic, args: []const NodeIndex) anyerror!Val {
+    if (op == .fabs or op == .exp or op == .copysignf32 or op == .copysignf64) {
+        if (!self.tctx.isFloat(input.ty)) return error.UnsupportedConstruct;
+        const b = &self.b;
+        if (op == .exp) {
+            const value = try b.call(try self.helper(.f64_exp), .u64, &.{input.val});
+            return .{ .kind = .scalar, .ty = input.ty, .val = if (input.ty == typeck.TY_F32) try self.expandF32(try self.packF32(value)) else value };
+        }
+        const magnitude = try b.bitAnd(input.val, try b.constU64(0x7fff_ffff_ffff_ffff));
+        const bits = if (op == .fabs) magnitude else blk: {
+            const sign = try self.lowerExprWithHint(args[1], input.ty);
+            break :blk try b.bitOr(magnitude, try b.bitAnd(sign.val, try b.constU64(1 << 63)));
+        };
+        return .{ .kind = .scalar, .ty = input.ty, .val = bits };
+    }
+    if (op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64 or op == .maximum_number_nsz_f32 or op == .maximum_number_nsz_f64) {
+        const ty = if (op == .minimum_number_nsz_f32 or op == .maximum_number_nsz_f32) typeck.TY_F32 else typeck.TY_F64;
+        const rhs = try self.lowerExprWithHint(args[1], ty);
+        if (input.ty != ty or rhs.ty != ty) return error.UnsupportedConstruct;
+        const minimum = op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64;
+        return .{ .kind = .scalar, .ty = ty, .val = try self.floatExtrema(input.val, rhs.val, minimum) };
+    }
+    return error.UnsupportedIntrinsic;
+}
+
+pub const UnaryFloat = enum { sqrt, floor, ceil, round, trunc };
+
+pub fn unaryFloat(self: *FnLowerer, input: Val, op: UnaryFloat) !Val {
+    const ty = input.ty;
+    if (!self.tctx.isFloat(ty)) return error.UnsupportedConstruct;
+    const x = input.val;
     const b = &self.b;
     const result = switch (op) {
         .sqrt => blk: {
             const result_value = try b.fsqrt(x);
             break :blk if (ty == typeck.TY_F32) try self.expandF32(try self.packF32(result_value)) else result_value;
         },
-        .clamp => blk: {
-            const y = try self.lowerExprWithHint(args[0], ty);
-            const best = try self.floatExtrema(x, y.val, false);
-            const hi = try self.lowerExprWithHint(args[1], ty);
-            break :blk try self.floatExtrema(best, hi.val, true);
-        },
-        .floor, .ceil, .round => blk: {
+        .floor, .ceil, .round, .trunc => blk: {
             const sign = try b.bitAnd(x, try b.constU64(1 << 63));
             const mag = try b.bitXor(x, sign);
             const small = try b.cmp(.cmp_ult, mag, try b.constU64(@bitCast(@as(f64, 0x1p52))));
             const zero = try b.constU64(0);
             const safe = try b.select(.u64, small, mag, zero);
             const whole = try b.i64ToF64(try b.f64ToI64(safe));
+            if (op == .trunc) break :blk try b.select(.u64, small, try b.bitOr(sign, whole), x);
             const frac = try b.fsub(safe, whole);
             const bump = if (op == .round)
                 try b.cmp(.fcmp_le, try b.constU64(@bitCast(@as(f64, 0.5))), frac)
