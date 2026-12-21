@@ -27,6 +27,7 @@ fn checkCrate(crate_name: []const u8, source: []const u8) !void {
     try opt.validateModule(gpa, &out.module);
     var compiled = try arm.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
+    try @import("../../e2e_tests.zig").requireArmImage(&compiled);
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
     try std.testing.expect(try arena.callTestWithTimeout(out.test_fns.items[0].fn_id, 5000) == .passed);

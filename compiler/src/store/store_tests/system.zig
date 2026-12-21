@@ -299,7 +299,7 @@ test "OS externs stay in store/os_fast.zig" {
             const name = tokens.next().loc;
             // These symbols are defined by inline assembly in the compiler.
             if (std.mem.startsWith(u8, code[name.start..name.end], "blaze_")) continue;
-            std.debug.print("{s}: move {s} to store/os_fast.zig\n", .{entry.path, code[name.start..name.end]});
+            std.debug.print("{s}: move {s} to store/os_fast.zig\n", .{ entry.path, code[name.start..name.end] });
             return error.OsExternOutsidePlatformModule;
         }
     }

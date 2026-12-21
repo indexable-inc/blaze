@@ -28,6 +28,7 @@ fn run(src: []const u8) !void {
     try opt.validateModule(gpa, &out.module);
     var compiled = try arm.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
+    try @import("../../e2e_tests.zig").requireArmImage(&compiled);
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
     for (out.test_fns.items) |entry| {
@@ -255,6 +256,7 @@ test "SK1 wide radix accepts exact bounds and rejects overflow" {
     try opt.validateModule(gpa, &out.module);
     var compiled = try @import("../../codegen/aarch64.zig").compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
+    try @import("../../e2e_tests.zig").requireArmImage(&compiled);
     var arena = try @import("../../codegen/jit.zig").JitArena.load(gpa, &compiled);
     defer arena.deinit();
     const Case = struct { signed: bool = false, base: u64 = 16, text: []const u8, expected: ?u128 = null };

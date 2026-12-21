@@ -28,6 +28,7 @@ fn run(src: []const u8) !void {
     try opt.validateModule(gpa, &out.module);
     var compiled = try arm.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
+    try @import("../../e2e_tests.zig").requireArmImage(&compiled);
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
     for (out.test_fns.items) |entry| {

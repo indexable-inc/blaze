@@ -451,3 +451,14 @@ pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: 
 pub extern "c" fn siglongjmp(*[32]u64, c_int) noreturn;
 pub extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, actions: ?*anyopaque, attr: ?*anyopaque, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;
 pub extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+
+/// A negative NT timeout is a relative interval in 100 ns units.
+pub fn waitWindowsProcess(handle: W.HANDLE, timeout_ms: u64) !bool {
+    const ticks = std.math.cast(i64, timeout_ms *| 10000) orelse return error.Overflow;
+    const timeout = -ticks;
+    return switch (W.ntdll.NtWaitForSingleObject(handle, .FALSE, &timeout)) {
+        .SUCCESS => true,
+        .TIMEOUT => false,
+        else => |status| W.unexpectedStatus(status),
+    };
+}
