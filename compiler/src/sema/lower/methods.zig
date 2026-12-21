@@ -2623,7 +2623,7 @@ pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, re
             break :blk try self.emitLoadTyped(lv.ptr, 0, lv.ty);
         break :blk try self.lowerExprWithHint(recv_node, recv_hint);
     } else try self.lowerExprWithHint(recv_node, recv_hint);
-    if (self.opts.collect_errors > 1 and recv.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and recv.ty == typeck.TY_ERROR) return self.poisonVal();
     const target = if (hint_ty == typeck.TY_ERROR and (as_mut or (args.len == 0 and std.mem.eql(u8, meth_name, "as_ref"))))
         try self.traitBoundTarget(recv_node, recv.ty, if (as_mut) .AsMut else .AsRef)
     else
@@ -2688,7 +2688,7 @@ pub fn callRefBlanket(self: *FnLowerer, item: ItemId, recv: Val, call_node: Node
 }
 
 pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeIndex, meth_name: []const u8, hint_ty: TypeId, initial: Val, recv_lv: ?LvalueAddr, depth: usize) anyerror!Val {
-    if (self.opts.collect_errors > 1 and initial.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and initial.ty == typeck.TY_ERROR) return self.poisonVal();
     const args = self.ast().methodCallArgs(call_node);
     const unwrap_unchecked = args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_unchecked");
     const cloning = args.len == 0 and std.mem.eql(u8, meth_name, "clone");

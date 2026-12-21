@@ -307,10 +307,12 @@ pub const MacroEngine = struct {
         var pos: usize = 0;
         while (std.mem.indexOfScalarPos(u8, data, pos, '!')) |bang| {
             const prefix = std.mem.trimEnd(u8, data[0..bang], " \t\r\n");
-            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include_str", "include_bytes", "option_env", "cfg" }) |name| {
+            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include", "include_str", "include_bytes", "option_env", "cfg" }) |name| {
                 if (std.mem.endsWith(u8, prefix, name)) {
-                    if (comptime std.mem.startsWith(u8, name, "include_")) return .include;
-                    result = .local;
+                    if (comptime std.mem.startsWith(u8, name, "include")) {
+                        const start = prefix.len - name.len;
+                        if (start == 0 or !(std.ascii.isAlphanumeric(prefix[start - 1]) or prefix[start - 1] == '_' or prefix[start - 1] >= 128)) return .include;
+                    } else result = .local;
                 }
             }
             pos = bang + 1;
@@ -604,6 +606,23 @@ pub const MacroEngine = struct {
             const s = try std.fmt.allocPrint(a, "Some({s})", .{quoted});
             return lexToMTokens(a, s, self.nextHygiene());
         }
+        if (std.mem.eql(u8, name, "include")) {
+            const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
+            if (expanded.len >= 2 and expanded[1].tag == .bang) return error.UnknownMacro;
+            const path = extractFirstStringArg(expanded);
+            const content = for (opts.virtual_files) |vf| {
+                if (std.mem.eql(u8, vf.path, path)) break vf.content;
+            } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
+            var nested = opts;
+            if (std.fs.path.dirname(path)) |dir| {
+                nested.base_dir = if (std.fs.path.isAbsolute(dir) or opts.base_dir == null)
+                    dir
+                else
+                    try std.fs.path.join(a, &.{ opts.base_dir.?, dir });
+            }
+            const included = try lexToMTokens(a, content, 0);
+            return try self.expandItems(included, cfg_env, nested, depth + 1) orelse included;
+        }
         if (std.mem.eql(u8, name, "include_str")) {
             const path = extractFirstStringArg(args);
             for (opts.virtual_files) |vf| {
@@ -734,6 +753,8 @@ pub const MacroEngine = struct {
         const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         for (expanded) |tok| {
+            // A pending macro (for example env!("OUT_DIR")) is not literal path text.
+            if (tok.tag == .bang) return error.UnknownMacro;
             if (tok.tag == .comma) continue;
             if (tok.tag == .str_lit or tok.tag == .raw_str_lit) {
                 try buf.appendSlice(a, unquoteStr(tok.text));
@@ -795,7 +816,12 @@ pub const MacroEngine = struct {
                 const close = findMatchingDelim(toks, i + 2);
                 if (self.isExpandable(name)) {
                     const inner = toks[i + 3 .. close];
-                    const repl = try self.expandCallTokens(name, inner, cfg_env, opts, depth);
+                    const repl = self.expandCallTokens(name, inner, cfg_env, opts, depth) catch |err| {
+                        if (err != error.UnknownMacro or !std.mem.eql(u8, name, "include")) return err;
+                        try out.appendSlice(a, toks[i .. close + 1]);
+                        i = close + 1;
+                        continue;
+                    };
                     try out.appendSlice(a, repl);
                     i = close + 1;
                     // Consume trailing `;` after brace-less item macro call if followed by stmt boundary?
@@ -843,6 +869,7 @@ pub const MacroEngine = struct {
         return std.mem.eql(u8, name, "thread_local") or
             std.mem.eql(u8, name, "stringify") or
             std.mem.eql(u8, name, "concat") or
+            std.mem.eql(u8, name, "include") or
             std.mem.eql(u8, name, "include_str") or
             std.mem.eql(u8, name, "include_bytes") or
             self.findDefIndex(name) != null;
@@ -903,9 +930,15 @@ pub const MacroEngine = struct {
             try bytes.appendSlice(gpa, src[cursor..]);
             return try bytes.toOwnedSlice(gpa);
         }
-        var out: std.ArrayListUnmanaged(MToken) = .empty;
         try engine.defs.appendSlice(a, opts.inherited);
-        var scopes: std.ArrayListUnmanaged(usize) = .empty;
+        const expanded = try engine.expandItems(toks, cfg_env, opts, 0) orelse return null;
+        return try renderTokens(gpa, expanded);
+    }
+
+    fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError!?[]const MToken {
+        const a = engine.alloc();
+        var out: std.ArrayListUnmanaged(MToken) = .empty;
+        var scopes: std.ArrayListUnmanaged(struct { mark: usize, module: bool }) = .empty;
         // Copy unchanged runs only when a replacement is committed.
         var pending: usize = 0;
 
@@ -914,9 +947,13 @@ pub const MacroEngine = struct {
             if (toks[i].tag == .l_brace) {
                 const export_scope = i >= 6 and toks[i - 2].tag == .kw_mod and
                     toks[i - 3].tag == .r_bracket and std.mem.eql(u8, toks[i - 4].text, "macro_use");
-                try scopes.append(a, if (export_scope) std.math.maxInt(usize) else engine.defs.items.len);
+                try scopes.append(a, .{
+                    .mark = if (export_scope) std.math.maxInt(usize) else engine.defs.items.len,
+                    .module = i >= 2 and toks[i - 2].tag == .kw_mod,
+                });
             } else if (toks[i].tag == .r_brace) {
-                if (scopes.pop()) |mark| {
+                if (scopes.pop()) |scope| {
+                    const mark = scope.mark;
                     if (mark < engine.defs.items.len) engine.defs.shrinkRetainingCapacity(mark);
                 }
             }
@@ -963,6 +1000,10 @@ pub const MacroEngine = struct {
                     i = skip_end;
                     continue;
                 }
+                if (!active) {
+                    i = skipFollowingItem(toks, after_attr);
+                    continue;
+                }
             }
 
             // Register `macro_rules! name { ... }` and preserve it verbatim (without expanding its body).
@@ -1006,20 +1047,27 @@ pub const MacroEngine = struct {
                     const open_tag = toks[i + 2].tag;
                     const close = findMatchingDelim(toks, i + 2);
                     const inner = toks[i + 3 .. close];
-                    if (engine.expandCallTokens(name, inner, cfg_env, opts, 0)) |repl| {
+                    if (engine.expandCallTokens(name, inner, cfg_env, opts, depth)) |repl| {
                         const filtered = try engine.filterCfgItems(repl, cfg_env);
                         try out.appendSlice(a, toks[pending..i]);
                         try out.appendSlice(a, filtered);
                         i = close + 1;
                         // Consume trailing `;` after an item-producing macro call `foo!(...);`.
-                        if ((scopes.items.len == 0 or std.mem.eql(u8, name, "thread_local")) and i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
+                        const item_scope = scopes.items.len == 0 or scopes.items[scopes.items.len - 1].module;
+                        if ((item_scope or std.mem.eql(u8, name, "thread_local")) and i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
                             filtered.len > 0 and (filtered[filtered.len - 1].tag == .r_brace or filtered[filtered.len - 1].tag == .semi))
                         {
                             i += 1;
                         }
                         pending = i;
                         continue;
-                    } else |_| {}
+                    } else |err| {
+                        if (std.mem.eql(u8, name, "include")) {
+                            if (err != error.UnknownMacro) return err;
+                            i = close + 1;
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -1028,7 +1076,7 @@ pub const MacroEngine = struct {
 
         if (pending == 0) return null;
         try out.appendSlice(a, toks[pending..]);
-        return try renderTokens(gpa, out.items);
+        return out.items;
     }
 
     fn nextHygiene(self: *MacroEngine) HygieneId {
@@ -1057,7 +1105,7 @@ fn skipFollowingItem(toks: []const MToken, start: usize) usize {
         if (toks[i].tag == .l_brace) {
             return findMatchingDelim(toks, i) + 1;
         }
-        if (toks[i].tag == .semi) {
+        if (toks[i].tag == .semi or toks[i].tag == .comma) {
             return i + 1;
         }
         if (toks[i].tag == .l_paren or toks[i].tag == .l_bracket) {
@@ -1683,4 +1731,20 @@ fn isKnownPureBuiltin(name: []const u8) bool {
         if (std.mem.eql(u8, name, b)) return true;
     }
     return false;
+}
+
+test "pending include path preserves the invocation and sibling modules" {
+    const gpa = std.testing.allocator;
+    const expanded = try MacroEngine.expandSource(gpa, "#[macro_use] mod defs; declare!();", &.{}, .{
+        .virtual_files = &.{.{ .path = "defs.rs", .content =
+        \\macro_rules! declare { () => {
+        \\    pub mod generated;
+        \\    include!(concat!(env!("OUT_DIR"), "/private.rs"));
+        \\} }
+        }},
+    }) orelse return error.ExpectedExpansion;
+    defer gpa.free(expanded);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "pub mod generated;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "include") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "OUT_DIR") != null);
 }

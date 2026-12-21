@@ -595,6 +595,12 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                             const params = self.tctx.fnSigParams(sig);
                             if (ai >= params.len) break;
                             const ty = params[ai].ty;
+                            if (kind == .vector and borrowed) {
+                                if (self.tctx.sliceElemType(ty)) |elem| {
+                                    const tag = self.tctx.types.items(.tag)[elem];
+                                    if (tag == .generic_param or tag == .type_var) continue;
+                                }
+                            }
                             // A later generic consumer like Owned::new(value)
                             // doesn't constrain value until its parameter is bound.
                             if (ty == typeck.TY_ERROR or ty >= self.tctx.types.len or self.tctx.types.items(.tag)[ty] == .generic_param or
@@ -711,6 +717,12 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                         const params = self.tctx.fnSigParams(sig);
                         if (ai >= params.len) break;
                         const ty = params[ai].ty;
+                        if (kind == .vector and borrowed) {
+                            if (self.tctx.sliceElemType(ty)) |elem| {
+                                const tag = self.tctx.types.items(.tag)[elem];
+                                if (tag == .generic_param or tag == .type_var) continue;
+                            }
+                        }
                         return if (borrowed) self.tctx.derefAll(ty) else ty;
                     }
                 }
@@ -917,7 +929,7 @@ fn lowerStatement(self: *FnLowerer, block_node: NodeIndex, hint_ty: TypeId, stmt
                     else => false,
                 };
                 const binding_ty = if (inferred and init_val.ty < types.len and types.items(.tag)[init_val.ty] == kind) init_val.ty else decl_ty;
-                if (info.else_block != parser.null_node and !(self.opts.collect_errors > 1 and init_val.ty == typeck.TY_ERROR)) {
+                if (info.else_block != parser.null_node and !(self.recovering and init_val.ty == typeck.TY_ERROR)) {
                     if (try self.emitPatCondition(info.pat, init_val)) |matched| {
                         const match_blk = try self.b.createBlock();
                         const else_blk = try self.b.createBlock();
@@ -2408,7 +2420,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
             const target = self.tctx.derefType(v.ty);
             if (self.tctx.types.items(.tag)[v.ty] == .ref_imm and (self.tctx.isInt(target) or self.tctx.isFloat(target)))
                 v = try self.emitLoadTyped(v.val, 0, target);
-            if (self.opts.collect_errors > 1 and v.ty == typeck.TY_ERROR) return self.poisonVal();
+            if (self.recovering and v.ty == typeck.TY_ERROR) return self.poisonVal();
             if (self.tctx.wrappingInner(v.ty)) |inner| {
                 if (!self.tctx.isInt(inner)) return error.UnsupportedConstruct;
                 const x = try self.emitLoadTyped(v.val, 0, inner);
@@ -2428,7 +2440,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
             const target = self.tctx.derefType(v.ty);
             if (self.tctx.types.items(.tag)[v.ty] == .ref_imm and (self.tctx.isInt(target) or target == typeck.TY_BOOL))
                 v = try self.emitLoadTyped(v.val, 0, target);
-            if (self.opts.collect_errors > 1 and v.ty == typeck.TY_ERROR) return self.poisonVal();
+            if (self.recovering and v.ty == typeck.TY_ERROR) return self.poisonVal();
             if (self.tctx.wrappingInner(v.ty)) |inner| {
                 if (!self.tctx.isInt(inner)) return error.UnsupportedConstruct;
                 const x = try self.emitLoadTyped(v.val, 0, inner);
@@ -2475,7 +2487,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
 
             if (rtag == .expr_array and self.isEmptyArrayInit(rhs_node)) {
                 const array = try self.lowerExprWithHint(rhs_node, hint_ty);
-                if (self.opts.collect_errors > 1 and array.ty == typeck.TY_ERROR) return self.poisonVal();
+                if (self.recovering and array.ty == typeck.TY_ERROR) return self.poisonVal();
                 return self.coercePair(try self.referenceValue(array, is_mut), hint_ty);
             }
 
@@ -2500,7 +2512,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
                     self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[target]] == .star)
                 {
                     const operand = try self.lowerExpr(a.nodes.items(.lhs)[target]);
-                    if (self.opts.collect_errors > 1 and operand.ty == typeck.TY_ERROR) return self.poisonVal();
+                    if (self.recovering and operand.ty == typeck.TY_ERROR) return self.poisonVal();
                     if (is_mut and self.tctx.types.items(.tag)[operand.ty] == .box_ty and self.tctx.types.items(.b)[operand.ty] == 1) return error.UnsupportedConstruct;
                     // Keep the returned reference intact, including slice or dyn metadata.
                     if (try self.overloadedDeref(operand, is_mut)) |projected| return projected;
@@ -2553,7 +2565,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
             else
                 typeck.TY_ERROR;
             const v = try self.lowerExprWithHint(rhs_node, inner_hint);
-            if (self.opts.collect_errors > 1 and v.ty == typeck.TY_ERROR) return self.poisonVal();
+            if (self.recovering and v.ty == typeck.TY_ERROR) return self.poisonVal();
             if (v.lazy_payload_ref) {
                 if (is_mut) return error.UnsupportedConstruct;
                 return self.coercePair(v, hint_ty);
@@ -2592,7 +2604,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
             else
                 typeck.TY_ERROR;
             const operand = try self.lowerExprWithHint(rhs_node, inner_hint);
-            if (self.opts.collect_errors > 1 and operand.ty == typeck.TY_ERROR) return self.poisonVal();
+            if (self.recovering and operand.ty == typeck.TY_ERROR) return self.poisonVal();
             const v = try self.overloadedDeref(operand, false) orelse operand;
             if (v.kind == .slice and v.ty != operand.ty) return v;
             if (byte_array and v.kind == .slice and self.tctx.sliceElemType(v.ty) == typeck.TY_U8 and
@@ -2928,7 +2940,7 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
     // Short-circuit `&&` and `||` with proper CFG branching.
     if (op_tag == .amp_amp or op_tag == .pipe_pipe) {
         const lv = try self.lowerExpr(lhs_node);
-        if (self.opts.collect_errors > 1 and lv.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and lv.ty == typeck.TY_ERROR) return self.poisonVal();
         const lc = try self.toScalar(lv);
         const rhs_blk = try self.b.createBlock();
         const merge_blk = try self.b.createBlock();
@@ -2945,7 +2957,7 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
         self.b.switchToBlock(rhs_blk);
         try self.b.sealBlock(rhs_blk);
         const rv = try self.lowerExpr(rhs_node);
-        if (self.opts.collect_errors > 1 and rv.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and rv.ty == typeck.TY_ERROR) return self.poisonVal();
         if (!self.isTerminated()) {
             try self.b.writeVar(res_var, self.b.current_block, try self.toScalar(rv));
             try self.b.jump(merge_blk);
@@ -2971,18 +2983,18 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
         }
     }
     const lv = try self.lowerExprWithHint(lhs_node, lhs_hint);
-    if (self.opts.collect_errors > 1 and lv.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and lv.ty == typeck.TY_ERROR) return self.poisonVal();
     if (self.tctx.wrappingInner(lv.ty)) |inner| {
         // Snapshot the left operand before the right operand can mutate it.
         const x = try self.emitLoadTyped(lv.val, 0, inner);
         const rhs = try self.lowerExprWithHint(rhs_node, wrappingRhsHint(op_tag, lv.ty));
-        if (self.opts.collect_errors > 1 and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
         const result = try self.wrappingBinary(op_tag, x, rhs);
         if (result.ty == typeck.TY_BOOL) return result;
         return self.wrappingValue(lv.ty, result);
     }
     const rv = try self.lowerExprWithHint(rhs_node, lv.ty);
-    if (self.opts.collect_errors > 1 and rv.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and rv.ty == typeck.TY_ERROR) return self.poisonVal();
     if (lv.kind == .int128 or (rv.kind == .int128 and op_tag != .shl and op_tag != .shr))
         return self.wideBinary(op_tag, lv, rv);
 
@@ -3078,7 +3090,7 @@ pub fn wrappingBinary(self: *FnLowerer, op: lexer.TokenTag, x: Val, rhs: Val) an
 }
 
 pub fn assignWrapping(self: *FnLowerer, op: lexer.TokenTag, ptr: ValueId, inner: TypeId, rhs: Val) anyerror!Val {
-    if (self.opts.collect_errors > 1 and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
     const x = try self.emitLoadTyped(ptr, 0, inner);
     try self.emitStoreTyped(ptr, 0, inner, try self.wrappingBinary(op, x, rhs));
     return .{ .kind = .void_val, .ty = typeck.TY_VOID };
@@ -3231,7 +3243,7 @@ pub fn requireMutablePath(self: *FnLowerer, initial: TypeId, target: TypeId) !vo
 
 pub fn lowerIndexBase(self: *FnLowerer, node: NodeIndex, hint: TypeId, mutable: bool) anyerror!Val {
     var base = try self.lowerExprWithHint(node, hint);
-    if (self.opts.collect_errors > 1 and base.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and base.ty == typeck.TY_ERROR) return self.poisonVal();
     var depth: usize = 0;
     while (base.kind != .slice) {
         const ty = self.tctx.derefAll(base.ty);
@@ -3262,14 +3274,14 @@ pub fn derefIndexBase(self: *FnLowerer, base: Val, ty: TypeId, mutable: bool) an
 
 pub fn lowerIndexReference(self: *FnLowerer, node: NodeIndex, index: NodeIndex, mutable: bool) anyerror!Val {
     const base = try self.lowerExpr(node);
-    if (self.opts.collect_errors > 1 and base.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and base.ty == typeck.TY_ERROR) return self.poisonVal();
     return self.lowerIndexAddrWithVal(base, try self.lowerExpr(index), mutable);
 }
 
 // Keep fat references intact until the caller chooses to borrow, load or store.
 pub fn lowerIndexAddrWithVal(self: *FnLowerer, initial: Val, idx: Val, mutable: bool) anyerror!Val {
-    if (self.opts.collect_errors > 1 and initial.ty == typeck.TY_ERROR) return self.poisonVal();
-    if (self.opts.collect_errors > 1 and idx.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and initial.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and idx.ty == typeck.TY_ERROR) return self.poisonVal();
     var indexed = initial;
     const idx_ty = self.tctx.derefAll(idx.ty);
     var depth: usize = 0;
@@ -3430,7 +3442,7 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
         if (op_tag != .eq) return error.UnsupportedConstruct;
         const targets = a.extra_data.items[a.nodes.items(.lhs)[lhs_node]..a.nodes.items(.rhs)[lhs_node]];
         const tuple = try source.resolve(self, typeck.TY_ERROR);
-        if (self.opts.collect_errors > 1 and tuple.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and tuple.ty == typeck.TY_ERROR) return self.poisonVal();
         if (self.isTerminated() or (targets.len == 0 and tuple.ty == typeck.TY_VOID))
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         if (tuple.kind != .agg_ptr or self.tctx.types.items(.tag)[tuple.ty] != .tuple or
@@ -3474,13 +3486,13 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                 var loc = self.locals.items[li];
                 // Plain assignment establishes an unannotated local's type.
                 // Only compound operators need a valid previous value.
-                if (self.opts.collect_errors > 1 and loc.ty == typeck.TY_ERROR and op_tag != .eq) return self.poisonVal();
+                if (self.recovering and loc.ty == typeck.TY_ERROR and op_tag != .eq) return self.poisonVal();
                 if (op_tag != .eq) {
                     if (self.tctx.wrappingInner(loc.ty)) |inner|
                         return self.assignWrapping(op_tag, loc.slot_a, inner, try source.resolve(self, wrappingRhsHint(op_tag, loc.ty)));
                 }
                 const rhs = try source.resolve(self, loc.ty);
-                if (self.opts.collect_errors > 1 and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
+                if (self.recovering and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
                 if (op_tag == .eq and loc.ty == typeck.TY_ERROR and rhs.ty != typeck.TY_ERROR and rhs.kind != .void_val) {
                     const needs_slot = self.slot_locals.contains(sym) or self.tctx.types.items(.tag)[rhs.ty] == .box_ty;
                     loc.ty = rhs.ty;
@@ -3559,7 +3571,7 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
 
     // Case 2: Memory lvalue (`self.start = ...`, `(self.0).0[i] |= ...`, `arr[i] = ...`, `*p = ...`).
     if (try self.lowerPlaceAddr(lhs_node, .mutable)) |lv| {
-        if (self.opts.collect_errors > 1 and lv.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and lv.ty == typeck.TY_ERROR) return self.poisonVal();
         if (op_tag != .eq) {
             if (self.tctx.wrappingInner(lv.ty)) |inner|
                 return self.assignWrapping(op_tag, lv.ptr, inner, try source.resolve(self, wrappingRhsHint(op_tag, lv.ty)));
@@ -3572,7 +3584,7 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
             return self.emitGenericItemCall(item, lv.ty, target, &.{source.expr}, null, typeck.TY_VOID);
         }
         const rv = try source.resolve(self, lv.ty);
-        if (self.opts.collect_errors > 1 and rv.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and rv.ty == typeck.TY_ERROR) return self.poisonVal();
         if (op_tag == .plus_eq) {
             if (try self.tryAppendText(lv.ptr, lv.ty, rv)) |result| return result;
         }
@@ -3625,7 +3637,7 @@ pub fn inferPointerCast(self: *FnLowerer, source: TypeId, is_mut: bool) Allocato
 pub fn lowerCast(self: *FnLowerer, expr_node: NodeIndex, ty_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
     if (wildcardPointerMutability(self.ast(), self.lexed(), ty_node)) |is_mut| {
         const v = try self.lowerExpr(expr_node);
-        if (self.opts.collect_errors > 1 and v.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and v.ty == typeck.TY_ERROR) return self.poisonVal();
         const inferred = try self.inferPointerCast(v.ty, is_mut);
         const target = if (inferred != typeck.TY_ERROR)
             inferred
@@ -3643,7 +3655,7 @@ pub fn lowerCast(self: *FnLowerer, expr_node: NodeIndex, ty_node: NodeIndex, hin
 }
 
 pub fn castValue(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Val {
-    if (self.opts.collect_errors > 1 and v.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and v.ty == typeck.TY_ERROR) return self.poisonVal();
     if (self.tctx.isFatDyn(target_ty)) return self.coercePair(v, target_ty);
     // Raw casts between slice-tailed pointers preserve the metadata word
     // verbatim, even when the nominal pointee or element stride changes.
@@ -3727,13 +3739,13 @@ pub fn tryFromInteger(self: *FnLowerer, v: Val, target_ty: TypeId) !Val {
 pub fn lowerFieldExpr(self: *FnLowerer, field_tok: u32, recv_node: NodeIndex) anyerror!Val {
     const base_lv: LvalueAddr = (try self.lowerPlaceAddr(recv_node, .shared)) orelse blk: {
         const rv = try self.lowerExpr(recv_node);
-        if (self.opts.collect_errors > 1 and rv.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and rv.ty == typeck.TY_ERROR) return self.poisonVal();
         if (self.tctx.isDstRef(rv.ty)) break :blk try self.derefPlace(rv);
         break :blk LvalueAddr{ .ptr = try self.toScalar(rv), .ty = self.tctx.derefType(rv.ty) };
     };
     // Only reads may follow Deref here. Writes require a DerefMut projection.
     var base = base_lv;
-    if (self.opts.collect_errors > 1 and base_lv.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and base_lv.ty == typeck.TY_ERROR) return self.poisonVal();
     var seen: [64]TypeId = undefined;
     var depth: usize = 0;
     while (true) {
@@ -3763,7 +3775,7 @@ pub fn lowerFieldExpr(self: *FnLowerer, field_tok: u32, recv_node: NodeIndex) an
 pub fn lowerIndexExpr(self: *FnLowerer, base_node: NodeIndex, idx_node: NodeIndex) anyerror!Val {
     if (self.ast().nodes.items(.tag)[idx_node] == .expr_range) return self.lowerSliceRange(base_node, idx_node);
     const reference = try self.lowerIndexReference(base_node, idx_node, false);
-    if (self.opts.collect_errors > 1 and reference.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and reference.ty == typeck.TY_ERROR) return self.poisonVal();
     if (reference.kind == .slice) return reference;
     return self.emitLoadTyped(reference.val, 0, self.tctx.derefType(reference.ty));
 }
@@ -4640,7 +4652,7 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
     const lhs = a.nodes.items(.lhs)[pat_node];
     const rhs = a.nodes.items(.rhs)[pat_node];
     const main_tok = a.nodes.items(.main_tok)[pat_node];
-    if (self.opts.collect_errors > 1 and val.ty == typeck.TY_ERROR) {
+    if (self.recovering and val.ty == typeck.TY_ERROR) {
         switch (ptag) {
             .pat_ident => {
                 const name = try self.ws.interner.intern(self.gpa, self.tokSlice(main_tok));
@@ -4968,7 +4980,7 @@ pub fn lowerCondition(self: *FnLowerer, root_node: NodeIndex, failure: BlockId) 
         const is_let = a.nodes.items(.tag)[n] == .expr_let_cond;
         const pat = if (is_let) a.nodes.items(.lhs)[n] else parser.null_node;
         const value = try self.lowerExpr(if (is_let) a.nodes.items(.rhs)[n] else n);
-        if (self.opts.collect_errors > 1 and value.ty == typeck.TY_ERROR) return false;
+        if (self.recovering and value.ty == typeck.TY_ERROR) return false;
         const passed: ?ValueId = if (is_let) try self.emitPatCondition(pat, value) else try self.toScalar(value);
         const success = try self.b.createBlock();
         if (passed) |test_val| {
@@ -5014,7 +5026,7 @@ pub fn lowerIfExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: Type
 
     const then_v = try self.coercePair(try self.lowerExprWithHint(then_node, hint_ty), hint_ty);
     self.locals.shrinkRetainingCapacity(saved_then_locals);
-    if (self.opts.collect_errors > 1 and then_v.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and then_v.ty == typeck.TY_ERROR) return self.poisonVal();
     if (!self.isTerminated()) {
         any_reaches_merge = true;
         if (then_v.kind == .agg_ptr) {
@@ -5059,7 +5071,7 @@ pub fn lowerIfExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: Type
         else
             typeck.TY_ERROR;
         const else_v = try self.coercePair(try self.lowerExprWithHint(else_node, else_hint), else_hint);
-        if (self.opts.collect_errors > 1 and else_v.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and else_v.ty == typeck.TY_ERROR) return self.poisonVal();
         if (!self.isTerminated()) {
             any_reaches_merge = true;
             if (else_v.kind == .agg_ptr) {
@@ -5127,7 +5139,7 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
         if (ty != typeck.TY_ERROR) break ty;
     } else typeck.TY_ERROR;
     const scrut = try self.lowerExprWithHint(items[0], scrutinee_hint);
-    if (self.opts.collect_errors > 1 and scrut.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (self.recovering and scrut.ty == typeck.TY_ERROR) return self.poisonVal();
     var arms = items[1..];
     while (arms.len != 0 and a.cfg_disabled_nodes.contains(arms[arms.len - 1])) arms = arms[0 .. arms.len - 1];
     if (arms.len == 0) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
@@ -5173,7 +5185,7 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
             try self.bindPattern(pat_node, scrut, scrut.ty);
             const guard = try self.lowerExprWithHint(guard_expr, typeck.TY_BOOL);
             self.locals.shrinkRetainingCapacity(saved_g);
-            if (self.opts.collect_errors > 1 and guard.ty == typeck.TY_ERROR) return self.poisonVal();
+            if (self.recovering and guard.ty == typeck.TY_ERROR) return self.poisonVal();
             const gv = try self.toScalar(guard);
             if (!self.isTerminated()) {
                 try self.b.branch(gv, arm_blk, next_blk);
@@ -5191,7 +5203,7 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
         try self.bindPattern(pat_node, scrut, scrut.ty);
         const bv = try self.coercePair(try self.lowerExprWithHint(body_node, if (res_ty != typeck.TY_VOID) res_ty else hint_ty), if (res_ty != typeck.TY_VOID) res_ty else hint_ty);
         self.locals.shrinkRetainingCapacity(saved_locals);
-        if (self.opts.collect_errors > 1 and bv.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and bv.ty == typeck.TY_ERROR) return self.poisonVal();
 
         if (!self.isTerminated()) {
             any_merged = true;
@@ -6006,4 +6018,6 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
     return .{ .kind = .void_val, .ty = typeck.TY_VOID };
 }
 
-test { _ = @import("swarm3_tests.zig"); }
+test {
+    _ = @import("swarm3_tests.zig");
+}

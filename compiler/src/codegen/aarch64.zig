@@ -424,7 +424,7 @@ pub const CompiledModule = struct {
     code_words: u32 = 0,
     /// Byte offset of each function in the flat image (always 4-byte aligned).
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
-    fn_frame_sizes: std.ArrayListUnmanaged(u16) = .empty,
+    fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
     /// Patch sites for `.global_addr` (4 reserved instruction words each).
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
@@ -513,7 +513,7 @@ const FnCompiled = struct {
     rodata: std.ArrayListUnmanaged(RodataPatch) = .empty,
     globals: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     externs: std.ArrayListUnmanaged(ExternPatch) = .empty,
-    frame: CodegenError!u16 = undefined,
+    frame: CodegenError!u32 = undefined,
 };
 
 const CompileBatch = struct {
@@ -676,7 +676,7 @@ fn compileFunction(
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
-) CodegenError!u16 {
+) CodegenError!u32 {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     if (n_insts == 0 or n_blocks == 0) return 0;
@@ -882,9 +882,11 @@ fn compileFunction(
         if (ops[i] == .stack_alloc) {
             const sz = @max(lhss[i], 8);
             const al = @max(rhss[i], 8);
+            if (sz > std.math.maxInt(u24) or al > std.math.maxInt(u24)) return error.FrameTooLarge;
             local_bytes = alignUp(local_bytes, al);
             try stack_obj_rel.append(scratch, .{ .vreg = @intCast(i), .rel_off = local_bytes });
             local_bytes += sz;
+            if (local_bytes > std.math.maxInt(u24)) return error.FrameTooLarge;
         }
     }
     local_bytes = alignUp(local_bytes, 8);
@@ -1045,7 +1047,8 @@ fn compileFunction(
         alignUp(raw_frame_size, 4096)
     else
         raw_frame_size;
-    if (frame_size > std.math.maxInt(u16)) return error.FrameTooLarge;
+    // Native SP adjustments encode two 12-bit chunks. SFI fuel and IXTV1 still bound frames to 16 bits.
+    if (frame_size > std.math.maxInt(u24) or (mode.isSfi() and frame_size > std.math.maxInt(u16))) return error.FrameTooLarge;
 
     // Finalize concrete SP-relative offsets for stack objects & spills.
     for (stack_obj_rel.items) |obj| {
@@ -1662,7 +1665,9 @@ fn compileFunction(
                     try collectPhiMoves(scratch, func, b_idx, t_blk, locs, &t_moves);
                     try collectPhiMoves(scratch, func, b_idx, f_blk, locs, &f_moves);
 
-                    if (t_moves.items.len == 0 and f_moves.items.len == 0) {
+                    // Native functions can exceed the signed 19-bit CBNZ range. Use
+                    // the local CBZ skip and two 26-bit B edges even without phi moves.
+                    if (mode.isSfi() and t_moves.items.len == 0 and f_moves.items.len == 0) {
                         if (mode.isSfi() and t_blk <= b_idx) {
                             try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
                             const trap_patch: u32 = @intCast(code.items.len);
@@ -1792,7 +1797,7 @@ fn compileFunction(
             },
         }
     }
-    return @intCast(frame_size);
+    return frame_size;
 }
 
 // ============================================================================
@@ -1886,6 +1891,7 @@ fn emitAddImmLarge(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd:
         try code.append(allocator, enc.addImm(rd, rn, @intCast(imm), false));
     } else {
         const hi: u32 = imm >> 12;
+        if (hi > std.math.maxInt(u12)) return error.FrameTooLarge;
         const lo: u12 = @truncate(imm);
         try code.append(allocator, enc.addImm(rd, rn, @intCast(hi), true));
         if (lo > 0) try code.append(allocator, enc.addImm(rd, rd, lo, false));
@@ -2084,8 +2090,56 @@ test "native frameless leaves extract across two registers in either shift order
     var out = try compileModule(a, &module, .native);
     defer out.deinit(a);
     for (out.fn_byte_offsets.items, out.fn_frame_sizes.items) |offset, frame| {
-        try std.testing.expectEqual(@as(u16, 0), frame);
+        try std.testing.expectEqual(@as(u32, 0), frame);
         // Two entry moves, then EXTR Xd, X9, X10, #51.
         try std.testing.expectEqual(@as(u32, 0x93ca_cd20), out.words.items[offset / 4 + 2] & 0xffff_ffe0);
     }
+}
+
+test "native frames beyond 64 KiB preserve both SP immediate chunks and SFI limits" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "wide_frame", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const ptr = try b.stackAlloc(65552, 16);
+    try b.store64(ptr, try b.constU64(42), 65536);
+    try b.ret(try b.load64(ptr, 65536));
+    _ = try module.addFunction(a, try b.finish());
+
+    var out = try compileModule(a, &module, .native);
+    defer out.deinit(a);
+    try std.testing.expectEqual(@as(u32, 65552), out.fn_frame_sizes.items[0]);
+    const words = out.words.items;
+    try std.testing.expectEqualSlices(u32, &.{ enc.subImm(SP, SP, 16, true), enc.subImm(SP, SP, 16, false) }, words[0..2]);
+    try std.testing.expect(std.mem.indexOf(u32, words, &.{ enc.addImm(SP, SP, 16, true), enc.addImm(SP, SP, 16, false) }) != null);
+    try std.testing.expectError(error.FrameTooLarge, compileModule(a, &module, .sc_sfi_guard4g));
+}
+
+test "native conditional branches use full-range block edges even without phi moves" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "branch", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    try b.branch(try b.param(0), yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.constU64(1));
+    b.switchToBlock(no);
+    try b.ret(try b.constU64(0));
+    _ = try module.addFunction(a, try b.finish());
+    var out = try compileModule(a, &module, .native);
+    defer out.deinit(a);
+    const words = out.words.items;
+    for (words, 0..) |word, i| {
+        if (word & ~@as(u32, 31) != enc.cbz(0, 2)) continue;
+        try std.testing.expectEqual(enc.b(2), words[i + 1]);
+        try std.testing.expectEqual(enc.b(0), words[i + 2] & 0xfc00_0000);
+        return;
+    }
+    return error.MissingLocalBranch;
 }

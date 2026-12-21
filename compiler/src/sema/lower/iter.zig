@@ -643,7 +643,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         if (previous != null or cursor or chars or peekable or self.iteratorNextMethod(base_ty) != null) {
             const lhs = previous orelse try self.forIterator(recv);
             const input = try self.lowerExpr(args[0]);
-            if (self.opts.collect_errors > 1 and input.ty == typeck.TY_ERROR) return try self.poisonVal();
+            if (self.recovering and input.ty == typeck.TY_ERROR) return try self.poisonVal();
             const rhs = try self.forIterator(input);
             return try self.compareIterators(lhs, rhs, eql(u8, name, "eq"));
         }
@@ -854,7 +854,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         }
     } else if (is_chain) {
         const input = try self.lowerExpr(args[0]);
-        if (self.opts.collect_errors > 1 and input.ty == typeck.TY_ERROR) return try self.poisonVal();
+        if (self.recovering and input.ty == typeck.TY_ERROR) return try self.poisonVal();
         const rhs = try self.forIterator(input);
         spec = .{
             .source = try self.iteratorHandle(spec),
@@ -864,7 +864,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         };
     } else if (zip) {
         const other = try self.lowerExpr(args[0]);
-        if (self.opts.collect_errors > 1 and other.ty == typeck.TY_ERROR) return try self.poisonVal();
+        if (self.recovering and other.ty == typeck.TY_ERROR) return try self.poisonVal();
         var rhs = self.iterators.get(other.val) orelse (try self.iteratorSource(other, false)) orelse return error.UnsupportedConstruct;
         rhs.zip_reverse = spec.reverse;
         if (unitStride(self, spec) and unitStride(self, rhs)) {
@@ -881,7 +881,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         spec.last = self.adapters.items.len - 1;
     } else if (is_chunks or is_windows) {
         const width_arg = try self.lowerExprWithHint(args[0], typeck.TY_USIZE);
-        if (self.opts.collect_errors > 1 and width_arg.ty == typeck.TY_ERROR) return try self.poisonVal();
+        if (self.recovering and width_arg.ty == typeck.TY_ERROR) return try self.poisonVal();
         const width = try self.toScalar(width_arg);
         try self.emitBoundsCheck(try self.b.cmp(.cmp_ne, width, try self.b.constU64(0)));
         if (is_chunks and !partial_chunks) {
@@ -2148,7 +2148,7 @@ pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) a
             }
         }
         const source = try self.lowerExprWithHint(iter_node, iter_hint);
-        if (self.opts.collect_errors > 1 and source.ty == typeck.TY_ERROR) return try self.poisonVal();
+        if (self.recovering and source.ty == typeck.TY_ERROR) return try self.poisonVal();
         const iter = self.forIterator(source) catch |err| {
             if (err == error.UnsupportedConstruct) {
                 const tok = a.nodes.items(.main_tok)[iter_node];
@@ -2193,9 +2193,9 @@ pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) a
     }
 
     const start_val = try self.lowerExpr(r_lhs);
-    if (self.opts.collect_errors > 1 and start_val.ty == typeck.TY_ERROR) return try self.poisonVal();
+    if (self.recovering and start_val.ty == typeck.TY_ERROR) return try self.poisonVal();
     const end_val = try self.lowerExprWithHint(r_rhs, start_val.ty);
-    if (self.opts.collect_errors > 1 and end_val.ty == typeck.TY_ERROR) return try self.poisonVal();
+    if (self.recovering and end_val.ty == typeck.TY_ERROR) return try self.poisonVal();
     const idx_ty = if (start_val.ty != typeck.TY_ERROR) start_val.ty else typeck.TY_USIZE;
     const signed = self.tctx.isSigned(idx_ty);
 

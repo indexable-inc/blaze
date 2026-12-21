@@ -3020,3 +3020,56 @@ test "multi-file .bl crate runs, tests, patches and exports with source paths in
     defer ws.deinit(gpa);
     try testing.expectEqual(42, try checkAndRunWorkspace(&ws));
 }
+
+test "expected enum result specializes a callback with a wide payload" {
+    var ws = try workspace.Workspace.loadFromSource(testing.allocator, "enum_callback",
+        \\enum Parsed<T> { Special(u8), Ok(T), Err(u64) }
+        \\impl<T> Parsed<T> {
+        \\    fn chain<U>(self, mut f: impl FnMut(T) -> Parsed<U>) -> Parsed<U> {
+        \\        match self {
+        \\            Parsed::Special(s) => Parsed::Special(s),
+        \\            Parsed::Ok(x) => f(x),
+        \\            Parsed::Err(e) => Parsed::Err(e),
+        \\        }
+        \\    }
+        \\}
+        \\struct Wide { a: u64, b: u64, c: u64, d: u64, e: u64 }
+        \\fn low() -> Parsed<u64> { Parsed::Ok(42) }
+        \\fn parse() -> Parsed<Wide> {
+        \\    low().chain(|x| Parsed::Ok(Wide { a: 1, b: 2, c: 3, d: 4, e: x }))
+        \\}
+        \\fn main() -> i32 {
+        \\    match parse() { Parsed::Ok(w) => w.e as i32, _ => 1 }
+        \\}
+    );
+    defer ws.deinit(testing.allocator);
+    try testing.expectEqual(42, try checkAndRunWorkspace(&ws));
+}
+
+test "clone a borrowed boxed field through a slice iterator of references" {
+    var ws = try workspace.Workspace.loadFromSource(testing.allocator, "borrowed_props",
+        \\#[derive(Clone)]
+        \\struct Inner { value: i32 }
+        \\#[derive(Clone)]
+        \\struct Properties(Box<Inner>);
+        \\struct Hir { kind: usize, props: Properties }
+        \\impl Hir {
+        \\    fn properties(&self) -> &Properties { &self.props }
+        \\}
+        \\fn sum(hirs: &[&Hir]) -> i32 {
+        \\    let mut total = 0;
+        \\    for hir in hirs.iter() {
+        \\        let props = hir.properties().clone();
+        \\        total += props.0.value;
+        \\    }
+        \\    total
+        \\}
+        \\fn main() -> i32 {
+        \\    let a = Hir { kind: 0, props: Properties(Box::new(Inner { value: 13 })) };
+        \\    let b = Hir { kind: 0, props: Properties(Box::new(Inner { value: 29 })) };
+        \\    sum(&[&a, &b])
+        \\}
+    );
+    defer ws.deinit(testing.allocator);
+    try testing.expectEqual(42, try checkAndRunWorkspace(&ws));
+}

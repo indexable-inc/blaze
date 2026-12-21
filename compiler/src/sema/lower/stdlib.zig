@@ -185,7 +185,7 @@ pub fn collectionMethod(self: *FnLowerer, recv_node: NodeIndex, recv: Val, name:
         (tag == .vec_ty or tag == .string_ty or tag == .map_ty or tag == .set_ty))
     {
         const input = try self.lowerExpr(args[0]);
-        if (self.opts.collect_errors > 1 and input.ty == typeck.TY_ERROR) return try self.poisonVal();
+        if (self.recovering and input.ty == typeck.TY_ERROR) return try self.poisonVal();
         const spec = self.forIterator(input) catch |err| {
             if (err == error.UnsupportedConstruct) self.noteError("UnsupportedIterator", name, args[0], "extend requires an iterable argument");
             return err;
@@ -272,7 +272,7 @@ pub fn collectionEntry(self: *FnLowerer, receiver: NodeIndex, name: []const u8, 
     else
         return null;
     const recv = try self.lowerExpr(a.nodes.items(.lhs)[node]);
-    if (self.opts.collect_errors > 1 and recv.ty == typeck.TY_ERROR) return try self.poisonVal();
+    if (self.recovering and recv.ty == typeck.TY_ERROR) return try self.poisonVal();
     const ty = self.tctx.derefAll(recv.ty);
     if (self.tctx.types.items(.tag)[ty] != .map_ty) return error.UnsupportedConstruct;
     const key = try self.lowerExprWithHint(keys[0], self.tctx.types.items(.a)[ty]);
@@ -297,7 +297,7 @@ pub fn applyEntryModifiers(self: *FnLowerer, node: NodeIndex, reference: Val) an
 
 // Scan once. A hit leaves the cursor on the matching record, a miss at len.
 pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp, value: ?Val, calls: EntryCalls) anyerror!Val {
-    if (self.opts.collect_errors > 1 and (recv.ty == typeck.TY_ERROR or key.ty == typeck.TY_ERROR or
+    if (self.recovering and (recv.ty == typeck.TY_ERROR or key.ty == typeck.TY_ERROR or
         (value != null and value.?.ty == typeck.TY_ERROR))) return try self.poisonVal();
     var ty = self.tctx.derefAll(recv.ty);
     const map = self.tctx.types.items(.tag)[ty] == .map_ty;

@@ -116,7 +116,7 @@ pub fn constructTupleStruct(self: *FnLowerer, declared: TypeId, args: anytype) a
 /// conversions that would otherwise erase its type.
 pub fn lowerArgument(self: *FnLowerer, node: NodeIndex, hint: TypeId) anyerror!?Val {
     const value = try self.lowerExprWithHint(node, hint);
-    if (self.opts.collect_errors > 1 and value.ty == typeck.TY_ERROR) return null;
+    if (self.recovering and value.ty == typeck.TY_ERROR) return null;
     return value;
 }
 
@@ -429,7 +429,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
     if (segs.len == 1) {
         const sym = try self.ws.interner.intern(self.gpa, last_str);
         if (self.lookupLocal(sym)) |loc| {
-            if (self.opts.collect_errors > 1 and loc.ty == typeck.TY_ERROR) return self.poisonVal();
+            if (self.recovering and loc.ty == typeck.TY_ERROR) return self.poisonVal();
             const deref_ty = self.tctx.derefAll(loc.ty);
             if (deref_ty < self.tctx.types.len and (self.tctx.types.items(.tag)[deref_ty] == .fn_ptr or
                 self.tctx.types.items(.tag)[deref_ty] == .dyn_callable))
@@ -439,6 +439,30 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .closure_ty) {
                 const env_val = try self.loadThroughRefs(try self.readLocal(loc));
                 return self.emitClosureCall(deref_ty, env_val, args, hint_ty);
+            }
+        }
+    }
+
+    // Resolve qualified enum variants before prelude names such as Ok and Err.
+    if (segs.len >= 2) {
+        const enum_str = self.tokSlice(segs.toks[segs.len - 2]);
+        const enum_sym = try self.ws.interner.intern(self.gpa, enum_str);
+        if (scoped_owner orelse (if (segs.len == 2 and !self.explicitStdOwner(segs)) self.res.lookupType(enum_sym) else null)) |type_item| {
+            const enum_ty: ?TypeId = if (alias_ty != typeck.TY_ERROR) alias_ty else self.tctx.item_to_type.get(type_item);
+            if (enum_ty) |base| {
+                const tags = self.tctx.types.items(.tag);
+                const ids = self.tctx.types.items(.a);
+                const items = self.tctx.enums.items(.item_id);
+                if (base < tags.len and tags[base] == .enum_ty) {
+                    // The declaration may still have a generic payload. Use the
+                    // instantiated layout only for the same nominal enum.
+                    const ety = if (hint_ty < tags.len and tags[hint_ty] == .enum_ty and
+                        items[ids[base]] != workspace.NONE and items[ids[base]] == items[ids[hint_ty]]) hint_ty else base;
+                    const var_sym = try self.ws.interner.intern(self.gpa, last_str);
+                    if (self.tctx.lookupEnumVariant(ety, var_sym)) |vloc| {
+                        return self.lowerVariantCall(ety, vloc, args);
+                    }
+                }
             }
         }
     }
@@ -1461,23 +1485,6 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             self.tctx.structs.items(.is_tuple)[self.tctx.types.items(.a)[sty]])
         {
             return self.constructTupleStruct(sty, args);
-        }
-    }
-
-    // 9. Enum variant constructor `Enum::Variant(args...)` (e.g. `LineTerminatorImp::Byte(b)`, `Ref::Number(i)`, `LineMatchKind::Confirmed(pos)`)!
-    if (segs.len >= 2) {
-        const enum_str = self.tokSlice(segs.toks[segs.len - 2]);
-        const enum_sym = try self.ws.interner.intern(self.gpa, enum_str);
-        if (scoped_owner orelse (if (segs.len == 2 and !self.explicitStdOwner(segs)) self.res.lookupType(enum_sym) else null)) |type_item| {
-            const enum_ty: ?TypeId = if (alias_ty != typeck.TY_ERROR) alias_ty else self.tctx.item_to_type.get(type_item);
-            if (enum_ty) |ety| {
-                if (ety < self.tctx.types.len and self.tctx.types.items(.tag)[ety] == .enum_ty) {
-                    const var_sym = try self.ws.interner.intern(self.gpa, last_str);
-                    if (self.tctx.lookupEnumVariant(ety, var_sym)) |vloc| {
-                        return self.lowerVariantCall(ety, vloc, args);
-                    }
-                }
-            }
         }
     }
 
@@ -3376,7 +3383,7 @@ pub fn emitGenericItemCall(
         target_ast.nodes.items(.lhs)[finfo.params[0]] == parser.null_node and effective_args.len != 0)
     {
         const recv_val = try self.lowerExpr(effective_args[0]);
-        if (self.opts.collect_errors > 1 and recv_val.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and recv_val.ty == typeck.TY_ERROR) return self.poisonVal();
         effective_recv = recv_val;
         effective_args = effective_args[1..];
         const recv_owner = receiverItem(self.tctx, owner_ty);
@@ -3428,7 +3435,7 @@ pub fn emitGenericItemCall(
             break :blk typeck.TY_ERROR;
         } else typeck.TY_ERROR;
         eval_args[ai] = try self.lowerExprWithHint(effective_args[ai], arg_hint);
-        if (self.opts.collect_errors > 1 and eval_args[ai].ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and eval_args[ai].ty == typeck.TY_ERROR) return self.poisonVal();
         if (pi < finfo.params.len and self.iterators.contains(eval_args[ai].val)) {
             const param = target_ast.nodes.items(.rhs)[finfo.params[pi]];
             if (param == parser.null_node) continue;
@@ -3534,7 +3541,7 @@ pub fn emitGenericItemCall(
 
     // A callback's output can be constrained only by the expected result,
     // e.g. a function taking F: FnOnce() -> T and returning Result<T, E>.
-    if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty) {
+    if (hint_ty < self.tctx.types.len and (self.tctx.types.items(.tag)[hint_ty] == .result_ty or self.tctx.types.items(.tag)[hint_ty] == .enum_ty)) {
         if (self.tctx.fn_sigs.get(item_id)) |sig| {
             inferCallType(self.tctx, gparams, &type_args, sig.ret_ty, hint_ty, false);
         }
@@ -3617,7 +3624,7 @@ pub fn emitPreEvaluatedCall(self: *FnLowerer, callee_id: FnId, self_recv: ?Val, 
 }
 
 pub fn emitAbiCall(self: *FnLowerer, spec: MonoFnSpec, callee_abi: FnAbi, indirect: ?ValueId, self_recv: ?Val, eval_args: []const Val) anyerror!Val {
-    if (self.opts.collect_errors > 1) {
+    if (self.recovering) {
         if (self_recv) |recv| if (recv.ty == typeck.TY_ERROR) return self.poisonVal();
         for (eval_args) |arg| if (arg.ty == typeck.TY_ERROR) return self.poisonVal();
     }
