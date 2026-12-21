@@ -148,6 +148,16 @@ fn emitMethods(index: *Index, s: Source) !void {
         const end = try s.close(brace);
         var j = brace + 1;
         while (j < end) : (j += 1) {
+            if (s.tags()[j] == .kw_const and s.tags()[j + 1] == .ident and s.tags()[j + 2] == .colon) {
+                const member = std.meta.stringToEnum(Member, s.text(j + 1)) orelse continue;
+                const last = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), j, .semi) orelse return error.InvalidDeclaration;
+                const group = &index.groups[@backingInt(member)];
+                const first = if (s.tags()[j - 1] == .kw_pub) j - 1 else j;
+                try group.source.writer.print("impl {s} {{ {s} }}\n", .{ s.span(i + 1, brace - 1), s.span(first, last) });
+                try group.deps.collect(index.alloc, s, j, last, false);
+                j = last;
+                continue;
+            }
             if (s.tags()[j] != .kw_fn) continue;
             const open = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), j, .l_brace) orelse return error.MissingBody;
             const last = try s.close(open);
@@ -211,6 +221,14 @@ const Member = enum {
     overflowing_add_signed,
     overflowing_sub_signed,
     abs,
+    is_nan,
+    is_infinite,
+    is_finite,
+    SIGN_MASK,
+    is_sign_positive,
+    is_sign_negative,
+    to_bits,
+    from_bits,
     copysign,
     exp,
     is_positive,
@@ -274,7 +292,7 @@ const Dependencies = struct {
             if (tags[i] != .ident) continue;
             const prev = tags[i - 1];
             if (prev != .dot and prev != .colon_colon and !local) continue;
-            if (tags[i + 1] != .l_paren and tags[i + 1] != .colon_colon) continue;
+            if (prev != .colon_colon and tags[i + 1] != .l_paren and tags[i + 1] != .colon_colon) continue;
             const name = s.text(i);
             if (prev == .colon_colon and std.mem.eql(u8, s.text(i - 2), "intrinsics")) {
                 try self.functions.put(a, name, {});

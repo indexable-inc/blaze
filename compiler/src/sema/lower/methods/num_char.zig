@@ -58,20 +58,19 @@ pub fn floatQueryType(ty: TypeId, name: []const u8) ?TypeId {
     if (ty != typeck.TY_F32 and ty != typeck.TY_F64) return null;
     return switch (std.meta.stringToEnum(FloatMethod, name) orelse return null) {
         .classify => typeck.TY_FP_CATEGORY,
-        .to_bits => floatBitsType(ty),
-        .is_nan, .is_finite, .is_infinite, .is_normal, .is_subnormal => typeck.TY_BOOL,
+        .is_normal, .is_subnormal => typeck.TY_BOOL,
         .sqrt, .min, .max, .clamp, .floor, .ceil, .round => null,
     };
 }
 
-pub const FloatMethod = enum { classify, to_bits, is_infinite, is_normal, is_subnormal, is_finite, is_nan, sqrt, min, max, clamp, floor, ceil, round };
+pub const FloatMethod = enum { classify, is_normal, is_subnormal, sqrt, min, max, clamp, floor, ceil, round };
 
 pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex) anyerror!?Val {
     const op = std.meta.stringToEnum(FloatMethod, name) orelse return null;
     const arity: usize = switch (op) {
         .min, .max => 1,
         .clamp => 2,
-        .classify, .to_bits, .is_infinite, .is_normal, .is_subnormal, .is_finite, .is_nan, .sqrt, .floor, .ceil, .round => 0,
+        .classify, .is_normal, .is_subnormal, .sqrt, .floor, .ceil, .round => 0,
     };
     if (args.len != arity) return null;
     var value = recv;
@@ -79,18 +78,14 @@ pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, ar
     const x = value.val;
     const b = &self.b;
     const result = switch (op) {
-        .to_bits, .classify, .is_nan, .is_infinite, .is_finite, .is_normal, .is_subnormal => {
+        .classify, .is_normal, .is_subnormal => {
             // Signless IEEE encodings increase from zero through infinity, then NaNs.
             const single = ty == typeck.TY_F32;
             const bits = if (single) try self.packF32(x) else x;
-            if (op == .to_bits) return Val{ .kind = .scalar, .ty = floatBitsType(ty), .val = bits };
             const mag = try b.bitAnd(bits, try b.constU64(if (single) 0x7fff_ffff else 0x7fff_ffff_ffff_ffff));
             const inf = try b.constU64(if (single) 0x7f80_0000 else 0x7ff0_0000_0000_0000);
             const min_normal = try b.constU64(if (single) 1 << 23 else 1 << 52);
             const answer = switch (op) {
-                .is_nan => try b.cmp(.cmp_ult, inf, mag),
-                .is_infinite => try b.cmp(.cmp_eq, mag, inf),
-                .is_finite => try b.cmp(.cmp_ult, mag, inf),
                 .is_normal => try b.bitAnd(try b.cmp(.cmp_ule, min_normal, mag), try b.cmp(.cmp_ult, mag, inf)),
                 .is_subnormal => try b.bitAnd(try b.cmp(.cmp_ne, mag, try b.constU64(0)), try b.cmp(.cmp_ult, mag, min_normal)),
                 .classify => blk: {

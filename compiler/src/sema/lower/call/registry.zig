@@ -214,7 +214,6 @@ pub const Op = enum {
     forget,
     from,
     from_be_bytes,
-    from_bits,
     from_digit,
     from_fn,
     from_iter,

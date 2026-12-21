@@ -576,6 +576,16 @@ test "library bodies powers and division boundaries" {
     , "true true true\n-128 2147483647 -1\n");
 }
 
+test "library bodies float signs and special values" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let neg = f32::from_bits(0x80000000u32);
+        \\    println!("{} {} {}", neg.is_sign_negative(), 0.0f64.is_sign_positive(), neg.to_bits());
+        \\    println!("{} {} {}", f32::NAN.is_nan(), f64::NEG_INFINITY.is_infinite(), f64::NAN.is_finite());
+        \\}
+    , "true true 2147483648\ntrue true false\n");
+}
+
 test "library bodies float abs exp and copysign" {
     try expectProgramOutput(
         \\fn main() {

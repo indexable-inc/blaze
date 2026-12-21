@@ -65,12 +65,6 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
         };
         if (prim_ty) |pty| {
             if (self.tctx.isFloat(pty)) {
-                if (site.op == .from_bits) {
-                    const bits_ty = floatBitsType(pty);
-                    const bits = (try lowerArgument(self, args[0], bits_ty) orelse return self.poisonVal());
-                    if (bits.ty != bits_ty) return error.UnsupportedConstruct;
-                    return .{ .kind = .scalar, .ty = pty, .val = if (pty == typeck.TY_F32) try self.expandF32(bits.val) else bits.val };
-                }
                 if (floatQueryType(pty, last_str) != null) {
                     const value = (try lowerArgument(self, args[0], pty) orelse return self.poisonVal());
                     if (value.ty != pty) return error.UnsupportedConstruct;
