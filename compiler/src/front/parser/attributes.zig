@@ -156,7 +156,7 @@ fn applyAttr(self: *Parser, meta: *AttrMeta, start: u32, end_tok: u32, depth: u3
             .derive => {
                 var k = start + 1;
                 while (k < end_tok) : (k += 1) {
-                    if (self.tags[k] == .ident) {
+                    if (self.tags[k] == .ident and (k + 1 == end_tok or self.tags[k + 1] != .colon_colon)) {
                         if (DeriveNames.get(self.tokSlice(k))) |trait| switch (trait) {
                             .Clone => meta.derives.clone = true,
                             .Copy => meta.derives.copy = true,
@@ -165,7 +165,13 @@ fn applyAttr(self: *Parser, meta: *AttrMeta, start: u32, end_tok: u32, depth: u3
                             .Debug => meta.derives.debug = true,
                             .Default => meta.derives.default = true,
                             .Hash => meta.derives.hash = true,
-                        };
+                        } else {
+                            // Patches reparse their output. Any non-native derive
+                            // left on an active item still needs expansion.
+                            const registry = @import("../../lang/patches/registry.zig");
+                            const owner = registry.crateForDerive(self.tokSlice(k));
+                            if (owner == null or !std.mem.eql(u8, owner.?, "std")) meta.derives.unexpanded = true;
+                        }
                     }
                 }
             },

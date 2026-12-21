@@ -198,6 +198,7 @@ pub fn expandLexed(
     const a = engine.alloc();
     engine.edition = opts.edition;
     engine.budget = Budget.init(a, opts);
+    if (opts.max_depth == null) engine.budget.max_depth = try @import("budget.zig").recursionLimit(a, src, tokens);
     // The source probe also sees comments, strings and suffix matches.
     // Reject those on the compact tag stream before materializing MToken.
     // Keep cfg diagnostics and macro_use module loading on the full path.

@@ -62,7 +62,9 @@ fn loadDiskFileAndMods(
     // A worker's local workspace uses its arena directly. Post-import
     // discovery runs after join and can reuse the first shard.
     const alloc = if (self.shards.len == 0) gpa else self.shards[0].allocator();
-    var row = try @import("batch.zig").parseDisk(alloc, null, io, self, crate_id, self.crateEdition(crate_id), file_path, &cfg_env, null);
+    const root = if (self.crates.len == 0) 0 else self.crates.items(.root_file)[crate_id];
+    const recursion_limit = try @import("expansion.zig").rootLimit(self, alloc, root);
+    var row = try @import("batch.zig").parseDisk(.{ .alloc = alloc, .io = io, .ws = self, .owner = crate_id, .edition = self.crateEdition(crate_id), .path = file_path, .cfg = &cfg_env, .limit = recursion_limit });
     const file_id: FileId = @intCast(self.files.len);
     row.path = try self.interner.intern(gpa, file_path);
     try self.files.append(gpa, row);
@@ -111,7 +113,7 @@ pub fn loadDiskChildren(self: *Workspace, gpa: Allocator, io: std.Io, file_id: F
     }
 }
 
-pub const MemberMeta = struct { cfg: macro.CfgEnv, edition: []const u8, prefix: []const u8, crate_id: CrateId, lib_path: ?[]const u8, has_macros: bool = false };
+pub const MemberMeta = struct { cfg: macro.CfgEnv, edition: []const u8, prefix: []const u8, crate_id: CrateId, lib_path: ?[]const u8, has_macros: bool = false, recursion_limit: ?u32 = null };
 pub fn linkBatchChildren(ws: *Workspace, gpa: Allocator, tmp: Allocator, fid: FileId, by_sym: []const FileId) !void {
     const rel = ws.interner.get(ws.files.items(.path)[fid]);
     const f_ast = &ws.files.items(.ast)[fid];

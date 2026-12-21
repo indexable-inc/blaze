@@ -106,7 +106,7 @@ pub const TestEnv = struct {
         return self;
     }
 
-    pub fn discover(self: *TestEnv, gpa: Allocator, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, extra_deps: []const workspace.DepSpec, release: bool) !void {
+    pub fn discover(self: *TestEnv, gpa: Allocator, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, load: workspace.LoadOptions, release: bool) !void {
         const pkg = self.pending orelse return;
         const item_files = res.items.items(.file_id);
         const file_paths = ws.files.items(.path);
@@ -128,13 +128,13 @@ pub const TestEnv = struct {
         if (!need_bins) return;
         var arena = self.storage.promote(gpa);
         defer self.storage = arena.state;
-        try self.binaries(gpa, arena.allocator(), pkg, extra_deps, release);
+        try self.binaries(gpa, arena.allocator(), pkg, load, release);
         self.pending = null;
     }
 
-    fn binaries(self: *TestEnv, gpa: Allocator, tmp: Allocator, pkg: Target.Package, extra_deps: []const workspace.DepSpec, release: bool) !void {
+    fn binaries(self: *TestEnv, gpa: Allocator, tmp: Allocator, pkg: Target.Package, load: workspace.LoadOptions, release: bool) !void {
         var bin_deps: std.ArrayList(workspace.DepSpec) = .empty;
-        try bin_deps.appendSlice(tmp, extra_deps);
+        try bin_deps.appendSlice(tmp, load.deps);
         const lib_src: ?Bytes = if (pkg.data.lib_path) |rel|
             try std.fs.path.join(tmp, &.{ pkg.dir, rel })
         else
@@ -155,11 +155,27 @@ pub const TestEnv = struct {
         for (pkg.data.bins.items) |entry| {
             const src = try pkg.binary(tmp, self.io, entry);
             const name = if (entry.name.len != 0) entry.name else std.fs.path.stem(src);
-            try self.buildBin(gpa, tmp, name, src, bin_deps.items, release);
+            try self.buildBin(.{
+                .gpa = gpa,
+                .tmp = tmp,
+                .name = name,
+                .src = src,
+                .bin_deps = bin_deps.items,
+                .load = load,
+                .release = release,
+            });
         }
         if (pkg.data.bins.items.len == 0 and pkg.data.package.name.len != 0) {
             if (try workspace.implicitSource(tmp, self.io, pkg.dir, "src/main")) |src|
-                try self.buildBin(gpa, tmp, pkg.data.package.name, src, bin_deps.items, release);
+                try self.buildBin(.{
+                    .gpa = gpa,
+                    .tmp = tmp,
+                    .name = pkg.data.package.name,
+                    .src = src,
+                    .bin_deps = bin_deps.items,
+                    .load = load,
+                    .release = release,
+                });
         }
         const base = try std.fs.path.join(tmp, &.{ pkg.dir, "src", "bin" });
         var dir = Io.Dir.openDirAbsolute(self.io, base, .{ .iterate = true }) catch |err| switch (err) {
@@ -171,11 +187,35 @@ pub const TestEnv = struct {
         while (try it.next(self.io)) |entry| {
             if (entry.kind == .directory or !workspace.isSource(entry.name)) continue;
             const src = try std.fs.path.join(tmp, &.{ base, entry.name });
-            try self.buildBin(gpa, tmp, std.fs.path.stem(src), src, bin_deps.items, release);
+            try self.buildBin(.{
+                .gpa = gpa,
+                .tmp = tmp,
+                .name = std.fs.path.stem(src),
+                .src = src,
+                .bin_deps = bin_deps.items,
+                .load = load,
+                .release = release,
+            });
         }
     }
 
-    fn buildBin(self: *TestEnv, gpa: Allocator, tmp: Allocator, name: Bytes, src: Bytes, bin_deps: []const workspace.DepSpec, release: bool) !void {
+    fn buildBin(self: *TestEnv, options: struct {
+        gpa: Allocator,
+        tmp: Allocator,
+        name: Bytes,
+        src: Bytes,
+        bin_deps: []const workspace.DepSpec,
+        load: workspace.LoadOptions,
+        release: bool,
+    }) !void {
+        const gpa = options.gpa;
+        const tmp = options.tmp;
+        const name = options.name;
+        const src = options.src;
+        const bin_deps = options.bin_deps;
+        const load = options.load;
+        const release = options.release;
+
         const key = try std.fmt.allocPrint(tmp, "CARGO_BIN_EXE_{s}", .{name});
         for (self.variables.items) |v| if (eq(v.key, key)) return;
         if (self.temp_dir == null) {
@@ -192,6 +232,9 @@ pub const TestEnv = struct {
         try self.outputs.append(tmp, output);
         var buf: [512]u8 = undefined;
         var sink = Io.Writer.Discarding.init(&buf);
+        var binary_load = load;
+        binary_load.deps = bin_deps;
+        binary_load.include_tests = false;
         const status = try emitBuild(gpa, self.io, &sink.writer, .{
             .silent = true,
             .target = .{ .positional = src, .quiet = true },
@@ -204,7 +247,7 @@ pub const TestEnv = struct {
             .out = output,
             .release = release,
             .stats = false,
-            .load = .{ .deps = bin_deps, .resolve_cargo_lock = true, .compute_content_hashes = false, .environ = self.environ },
+            .load = binary_load,
         });
         if (status != 0) return diagnose("could not build test binary '{s}' from '{s}'", .{ name, src });
         try self.put(tmp, key, output);

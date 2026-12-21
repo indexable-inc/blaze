@@ -66,6 +66,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     defer filters.deinit(gpa);
     var exact = false;
     var list = false;
+    var library_only = false;
     var harness = false;
     var selection: enum { normal, ignored, all } = .normal;
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -80,7 +81,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     var sfi_fast = false;
     var climb_progress = false;
     var timeout_ms: u32 = 5000;
-    defer shared.deps.deinit(gpa);
+    defer shared.deinit(gpa);
 
     var i: usize = 0;
     var patches = try @import("check_cmd.zig").PatchOptions.init(environ);
@@ -101,6 +102,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             if (eq(arg, "--nocapture") or eq(arg, "--show-output")) continue;
             if (eq(arg, "--exact")) {
                 exact = true;
+                continue;
+            }
+            if (!harness and eq(arg, "--lib")) {
+                library_only = true;
                 continue;
             }
             if (eq(arg, "--list")) {
@@ -178,7 +183,14 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             target.positional = arg;
         }
     }
-    const input = try Input.select(target, scratch.allocator(), io, environ, shared.command);
+    var input = try Input.select(target, scratch.allocator(), io, environ, shared.command);
+    if (library_only) {
+        if (target.bin != null or input.id != null or workspace.isSource(input.path))
+            return diagnose("--lib requires a package", .{});
+        const a = scratch.allocator();
+        const pkg = try common.readManifest(a, io, input.path);
+        input.path = if (pkg.lib_path) |rel| try std.fs.path.join(a, &.{ input.path, rel }) else try workspace.implicitSource(a, io, input.path, "src/lib") orelse return diagnose("no library target in '{s}'", .{input.path});
+    }
     const path = input.path;
     // Listing and running must select the same package features. Binary
     // discovery stays deferred until after listing and filtering.
@@ -206,14 +218,12 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     if (lazy_slots and !jit.Lazy.supported_host) return diagnose("--lazy requires Apple Silicon macOS", .{});
     if (lazy_slots and (shared.release or sfi_fast)) return diagnose("--lazy conflicts with --release and --sfi-fast", .{});
     const unified = common.cfg.unified() and (test_mode or shared.stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
-    const load: workspace.LoadOptions = .{
-        .deps = shared.deps.items,
-        .jobs = shared.jobs,
+    const load: workspace.LoadOptions = shared.withSelection(.{
+        .example_dir = input.example_dir,
         .compute_content_hashes = false,
-        .include_tests = shared.tests,
         .environ = environ,
         .resolve_cargo_lock = true,
-    };
+    });
     const dir = if (!patches.all and patches.len == 0 and !test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
         if (cache_dir) |d| break :blk d;
         if (workspace.lookupEnv(load.environ, "BLAZE_STORE_DIR")) |root| break :blk try images.openStoreDir(io, root);
@@ -232,7 +242,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         tmp,
         path,
         "jit",
-        try std.fmt.allocPrint(tmp, "BZJIT02/{s}/{d}/{s}", .{ images.target_tag, tier, if (lazy_slots) "lazy" else "module" }),
+        try std.fmt.allocPrint(tmp, "BZJIT02/{s}/{d}/{s}/{x}/{s}", .{ images.target_tag, tier, if (lazy_slots) "lazy" else "module", load.featureKey(), input.example_dir orelse "" }),
         load,
     ) else null;
     if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| hit_block: {
@@ -290,6 +300,19 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
     try @import("../sema/check/run.zig").checkForEmission(gpa, &ws, &res, &tctx);
+    // An unsupported derive can leave a perfectly lowerable test body.
+    // Require expansion before listing, reusing or running any test.
+    if (test_mode) {
+        var derives = res.item_derives.iterator();
+        while (derives.next()) |entry| {
+            if (!entry.value_ptr.unexpanded) continue;
+            const id = entry.key_ptr.*;
+            const file = res.items.items(.file_id)[id];
+            const node = res.items.items(.ast_node)[id];
+            const name_tok = ws.files.items(.ast)[file].nodes.items(.main_tok)[node] + 1;
+            try @import("../sema/typeck/intern.zig").recordError(&tctx, gpa, &ws, file, name_tok, "UnexpandedDerive", "cannot run tests with an unexpanded derive");
+        }
+    }
     if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, false)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
@@ -330,7 +353,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             const end = Io.Clock.Timestamp.now(io, .boot);
             return execution.testReport(io, &view, stdout, shared.stats, parse_ms, 0, 0, 0, 0, .{ t0, t1, t2, end, end, end, end, end });
         }
-        try test_env.discover(gpa, &ws, &res, shared.deps.items, shared.release);
+        try test_env.discover(gpa, &ws, &res, load, shared.release);
     }
     const opts: lower.LowerOptions = .{
         .jobs = shared.jobs,
@@ -399,7 +422,21 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     if (incremental and !no_cache) {
         const alloc = scratch.allocator();
         const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, environ), "inc_exec.bxec" });
-        const stats = try wire.runIncrementalTestsWithCases(gpa, io, stdout, &lowered.module, lowered.test_fns.items, cache_path, timeout_ms, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, !unified, if (unified) &view.cases else null, argc, @intFromPtr(argv.ptr));
+        const stats = try wire.runIncrementalTests(stdout, .{
+            .gpa = gpa,
+            .io = io,
+            .module = &lowered.module,
+            .tests = lowered.test_fns.items,
+            .cache_path = cache_path,
+            .timeout_ms = timeout_ms,
+            .panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
+            .ignored = &ignored,
+            .emit_lines = !unified,
+            .cases_out = if (unified) &view.cases else null,
+            .argc = argc,
+            .argv_ptr = @intFromPtr(argv.ptr),
+            .feature_key = load.featureKey(),
+        });
         view.hits = stats.cache_hits;
         view.executed = stats.executed_tests;
         const end = Io.Clock.Timestamp.now(io, .boot);
@@ -556,5 +593,168 @@ test "tier0.run lazy restores Tier-1 closure before parsing without sharing the 
         const stats = out.written()[before..];
         try t.expectEqual(i == 1, std.mem.find(u8, stats, "preparse_hits=1") != null);
         if (i == 1) try t.expect(std.mem.find(u8, stats, "lazy_compiled=0/") != null);
+    }
+}
+
+test "main.test a rejecting derive cannot pass a test cold or warm" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    try tmp.dir.createDirPath(io, "mymac/src");
+    try tmp.dir.createDirPath(io, "app/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["mymac", "app"]
+        \\resolver = "2"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mymac/Cargo.toml", .data =
+        \\[package]
+        \\name = "mymac"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\
+        \\[lib]
+        \\proc-macro = true
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mymac/src/lib.rs", .data =
+        \\use proc_macro::TokenStream;
+        \\
+        \\#[proc_macro_derive(Boom)]
+        \\pub fn boom(_item: TokenStream) -> TokenStream {
+        \\    "compile_error!(\"boom\");".parse().unwrap()
+        \\}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\
+        \\[dependencies]
+        \\mymac = { path = "../mymac" }
+    });
+    const rejecting =
+        \\pub fn ok() -> u32 {
+        \\    1
+        \\}
+        \\
+        \\#[cfg(test)]
+        \\mod tests {
+        \\    use super::ok;
+        \\    use mymac::Boom;
+        \\
+        \\    #[derive(Boom)]
+        \\    struct Fail;
+        \\
+        \\    #[test]
+        \\    fn a_test_that_should_not_run() {
+        \\        assert_eq!(ok(), 1);
+        \\        let _ = Fail;
+        \\    }
+        \\}
+    ;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const cache = try std.fs.path.join(t.allocator, &.{ root, "tests.bxec" });
+    defer t.allocator.free(cache);
+    const args = [_]Bytes{ root, "-p", "app", "--lib", "--inc-cache", cache };
+    // Warm the verdict cache with the same test before adding a rejecting
+    // derive. The executable body itself hasn't changed.
+    const valid = try std.mem.replaceOwned(u8, t.allocator, rejecting, "#[derive(Boom)]", "");
+    defer t.allocator.free(valid);
+    for ([_]Bytes{ rejecting, valid, rejecting, rejecting }, [_]u8{ 1, 0, 1, 1 }) |src, expected| {
+        if (expected == 0 and !(builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)) continue;
+        try tmp.dir.writeFile(io, .{ .sub_path = "app/src/lib.rs", .data = src });
+        var out = Io.Writer.Allocating.init(t.allocator);
+        defer out.deinit();
+        try t.expectEqual(expected, try execute(t.allocator, io, .empty, &args, &out.writer, true, tmp.dir));
+        if (expected != 0) try t.expect(std.mem.find(u8, out.written(), "passed") == null);
+    }
+}
+
+test "main.run workspace examples with dev dependencies and arguments" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    for ([_]Bytes{ "app/examples/nested", "app/src", "app/custom/a/b/c/d", "util/src", "util/examples" }) |path| try dir.dir.createDirPath(io, path);
+    try dir.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["app", "util"]
+    });
+    try dir.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\[dev-dependencies]
+        \\util = { path = "../util" }
+        \\[[example]]
+        \\name = "custom"
+        \\path = "custom/a/b/c/d/demo.rs"
+    });
+    try dir.dir.writeFile(io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn offset() -> i32 { 2 }" });
+    try dir.dir.writeFile(io, .{ .sub_path = "util/Cargo.toml", .data = "[package]\nname = \"util\"\n" });
+    try dir.dir.writeFile(io, .{ .sub_path = "util/src/lib.rs", .data = "pub fn answer() -> i32 { 40 }" });
+    try dir.dir.writeFile(io, .{ .sub_path = "util/examples/demo.rs", .data = "fn main() -> i32 { 1 }" });
+    for ([_]Bytes{ "app/examples/demo.rs", "app/examples/nested/main.rs", "app/custom/a/b/c/d/demo.rs" }) |path| try dir.dir.writeFile(io, .{ .sub_path = path, .data =
+        \\fn main() -> i32 {
+        \\    let mut args = std::env::args();
+        \\    let _prog = args.next();
+        \\    if let Some(arg) = args.next() {
+        \\        if arg.len() == 5 { return util::answer() + app::offset(); }
+        \\    }
+        \\    0
+        \\}
+    });
+    const root = try dir.dir.realPathFileAlloc(io, ".", a);
+    var out = Io.Writer.Allocating.init(a);
+    for ([_]Bytes{ "demo", "nested", "custom" }) |name|
+        try t.expectEqual(42, try execute(t.allocator, io, .empty, &.{ root, "-p", "app", "--example", name, "--", "hello" }, &out.writer, false, null));
+    for ([_][]const Bytes{ &.{ root, "--example", "demo" }, &.{ root, "--example", "missing" }, &.{ root, "--example", "nested", "--bin", "app" }, &.{ root, "--bin", "app", "--example", "nested" } }) |args|
+        try t.expectError(error.Diagnosed, execute(t.allocator, io, .empty, args, &out.writer, false, null));
+}
+
+test "main.run feature flags separate warm run images and reach build and test" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try dir.dir.createDirPath(t.io, "src");
+    try dir.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "featprobe"
+        \\version = "0.1.0"
+        \\[features]
+        \\default = ["base"]
+        \\base = []
+        \\pg = []
+        \\extra = ["pg"]
+    });
+    try dir.dir.writeFile(t.io, .{ .sub_path = "src/main.rs", .data =
+        \\#[cfg(feature = "base")]
+        \\fn main() -> i32 { 7 }
+        \\#[cfg(not(feature = "base"))]
+        \\fn main() -> i32 { 8 }
+        \\#[cfg(feature = "pg")]
+        \\pub fn bad() -> u32 { "not a number" }
+    });
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    var out = Io.Writer.Allocating.init(a);
+    var init: std.process.Init = undefined;
+    init.gpa = t.allocator;
+    init.io = t.io;
+    init.minimal.environ = .empty;
+    const build = @import("build_cmd.zig").cmdBuild;
+    try t.expectEqual(1, try build(init, &.{ root, "--json-errors", "--features=base,extra" }, &out.writer));
+    try t.expectEqual(1, try execute(t.allocator, t.io, .empty, &.{ root, "--features", "pg", "--list" }, &out.writer, true, null));
+    for (0..2) |_| {
+        try t.expectEqual(7, try execute(t.allocator, t.io, .empty, &.{root}, &out.writer, false, dir.dir));
+        try t.expectEqual(8, try execute(t.allocator, t.io, .empty, &.{ root, "--no-default-features" }, &out.writer, false, dir.dir));
+        try t.expectEqual(1, try execute(t.allocator, t.io, .empty, &.{ root, "--all-features" }, &out.writer, false, dir.dir));
     }
 }

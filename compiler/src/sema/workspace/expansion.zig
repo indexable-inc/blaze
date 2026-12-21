@@ -81,8 +81,14 @@ pub fn mayExpand(row: SourceFileRow, scope: *macro.MacroEngine) bool {
     return false;
 }
 
+pub fn rootLimit(ws: *const Workspace, alloc: Allocator, root: FileId) !?u32 {
+    if (root == NONE) return null;
+    const row = ws.files.get(root);
+    return try macro.recursionLimit(alloc, row.src, &row.lexed.tokens);
+}
+
 pub fn expandModuleTree(ws: *Workspace, gpa: Allocator, source: ModuleSource, root: FileId, cfg: macro.CfgEnv) !void {
-    var tree = ExpansionTree{ .ws = ws, .gpa = gpa, .source = source, .cfg = cfg, .scope = macro.MacroEngine.init(gpa) };
+    var tree = ExpansionTree{ .limit = try rootLimit(ws, gpa, root), .ws = ws, .gpa = gpa, .source = source, .cfg = cfg, .scope = macro.MacroEngine.init(gpa) };
     defer tree.scope.deinit();
     tree.scope.edition = ws.crateEdition(ws.files.items(.crate_id)[root]);
     tree.exports = macro.MacroEngine.init(gpa);
@@ -98,6 +104,7 @@ const ExpansionTree = struct {
     gpa: Allocator,
     source: ModuleSource,
     cfg: macro.CfgEnv,
+    limit: ?u32,
     scope: macro.MacroEngine,
     exports: macro.MacroEngine = undefined,
     imports: std.AutoHashMapUnmanaged(FileId, std.ArrayList(macro.MacroDef)) = .empty,
@@ -262,11 +269,11 @@ const ExpansionTree = struct {
             for (tags, 0..) |tag, i| {
                 if (tag == .kw_crate and i + 3 < tags.len and tags[i + 1] == .colon_colon and tags[i + 3] == .bang) tags[i] = .ident;
             }
-            qualified = try macro.MacroEngine.expandLexed(a, row.src, &tokens, &self.cfg, .{ .edition = self.scope.edition, .input_origins = row.origins, .origins = &first, .imports = &.{.{ .alias = "crate", .package_name = "crate", .engine = &self.exports }} });
+            qualified = try macro.MacroEngine.expandLexed(a, row.src, &tokens, &self.cfg, .{ .max_depth = self.limit, .edition = self.scope.edition, .input_origins = row.origins, .origins = &first, .imports = &.{.{ .alias = "crate", .package_name = "crate", .engine = &self.exports }} });
         }
         const text = qualified orelse row.src;
         const lexed = if (qualified != null) try lexer.lex(a, text) else row.lexed;
-        const local = try macro.MacroEngine.expandLexed(a, text, &lexed.tokens, &self.cfg, .{ .edition = self.scope.edition, .input_origins = if (qualified != null) first else row.origins, .origins = &last, .inherited = inherited, .file_path = self.ws.interner.get(row.path) });
+        const local = try macro.MacroEngine.expandLexed(a, text, &lexed.tokens, &self.cfg, .{ .max_depth = self.limit, .edition = self.scope.edition, .input_origins = if (qualified != null) first else row.origins, .origins = &last, .inherited = inherited, .file_path = self.ws.interner.get(row.path) });
         const src = local orelse qualified orelse return null;
         var next = try parseExpanded(alloc, row, try alloc.dupe(u8, src), self.cfg, self.ws.compute_content_hashes);
         next.origins.runs = try (if (local != null) last else first).runs.clone(alloc);

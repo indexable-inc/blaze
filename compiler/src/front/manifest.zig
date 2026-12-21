@@ -36,6 +36,7 @@ pub const PackageInfo = struct {
     name: []const u8 = "",
     version: []const u8 = "",
     edition: []const u8 = "",
+    autoexamples: bool = true,
     version_workspace: bool = false,
     edition_workspace: bool = false,
     rust_version: ?[]const u8 = null,
@@ -138,10 +139,12 @@ pub const Manifest = struct {
     has_workspace: bool = false,
     workspace_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
     workspace_version: ?[]const u8 = null,
+    workspace_defaults: ?Strings = null,
     workspace_exclude: Strings = .empty,
     workspace_edition: ?[]const u8 = null,
     workspace_rust_version: ?[]const u8 = null,
     workspace_members: std.ArrayListUnmanaged([]const u8) = .empty,
+    examples: std.ArrayListUnmanaged(TargetEntry) = .empty,
     bins: std.ArrayListUnmanaged(TargetEntry) = .empty,
     tests: std.ArrayListUnmanaged(TargetEntry) = .empty,
     dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
@@ -158,9 +161,11 @@ pub const Manifest = struct {
         for ([_][]Dependency{ self.dependencies.items, self.workspace_dependencies.items, self.dev_dependencies.items, self.build_dependencies.items }) |deps| {
             for (deps) |*dep| dep.features.deinit(gpa);
         }
+        if (self.workspace_defaults) |*defaults| defaults.deinit(gpa);
         self.workspace_exclude.deinit(gpa);
         self.workspace_members.deinit(gpa);
         self.workspace_dependencies.deinit(gpa);
+        self.examples.deinit(gpa);
         self.bins.deinit(gpa);
         self.tests.deinit(gpa);
         self.dependencies.deinit(gpa);

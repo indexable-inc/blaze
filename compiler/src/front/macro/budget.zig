@@ -30,7 +30,7 @@ pub const Budget = struct {
     site: struct { file: []const u8 = "", name: []const u8 = "" } = .{},
 
     pub fn init(a: Allocator, opts: ExpandOptions) Budget {
-        return .{ .text = a, .output = a, .tokens = opts.max_tokens, .calls = opts.max_calls, .max_depth = opts.max_depth, .diagnostic = opts.limit };
+        return .{ .text = a, .output = a, .tokens = opts.max_tokens, .calls = opts.max_calls, .max_depth = opts.max_depth orelse default_depth, .diagnostic = opts.limit };
     }
 
     pub fn enter(self: *Budget, file: []const u8, name: []const u8, depth: u32) error{ MaxExpansionDepth, ExpansionLimit }!void {
@@ -66,3 +66,49 @@ pub const Budget = struct {
         @memcpy(info.name[0..info.name_len], name[0..info.name_len]);
     }
 };
+
+const lexer = @import("../lexer.zig");
+
+/// Read only leading inner attributes. A module, string, comment, or macro
+/// template mentioning the attribute cannot change the caller's budget.
+pub fn recursionLimit(a: Allocator, src: []const u8, tokens: *const lexer.TokenList) error{ OutOfMemory, InvalidLiteral }!u32 {
+    const tags = tokens.items(.tag);
+    var i: usize = 0;
+    while (i + 3 < tags.len and tags[i] == .pound and tags[i + 1] == .bang and tags[i + 2] == .l_bracket) {
+        i += 3;
+        const start = tokens.items(.start)[i];
+        if (std.mem.eql(u8, src[start..][0..tokens.items(.len)[i]], "recursion_limit")) {
+            if (i + 3 >= tags.len or tags[i + 1] != .eq or (tags[i + 2] != .str_lit and tags[i + 2] != .raw_str_lit) or tags[i + 3] != .r_bracket) return error.InvalidLiteral;
+            const lit = i + 2;
+            const text = src[tokens.items(.start)[lit]..][0..tokens.items(.len)[lit]];
+            const value = try lexer.unescapeStringLit(a, text, tags[lit]);
+            defer a.free(value);
+            for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidLiteral;
+            return std.fmt.parseInt(u32, value, 10) catch return error.InvalidLiteral;
+        }
+        var brackets: usize = 1;
+        while (i < tags.len and brackets != 0) : (i += 1) {
+            if (tags[i] == .l_bracket) brackets += 1;
+            if (tags[i] == .r_bracket) brackets -= 1;
+        }
+    }
+    return default_depth;
+}
+
+pub const default_depth = 128;
+
+test "item expansion counts tail calls at the exact crate limit" {
+    const expander = @import("mod.zig").MacroEngine;
+    const t = std.testing;
+    const src =
+        \\macro_rules! outer { () => { inner!() } }
+        \\macro_rules! inner { () => { fn emitted() {} } }
+        \\outer!();
+    ;
+    const result = try expander.expandSource(t.allocator, "#![recursion_limit = r\"2\"]\n" ++ src, &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer t.allocator.free(result);
+    var limit: Limit = undefined;
+    try t.expectError(error.MaxExpansionDepth, expander.expandSource(t.allocator, "#![recursion_limit = \"1\"]\n" ++ src, &.{}, .{ .limit = &limit }));
+    try t.expectEqualStrings("inner", limit.macroName());
+    try t.expectError(error.InvalidLiteral, expander.expandSource(t.allocator, "#![recursion_limit = \"no\"]\n" ++ src, &.{}, .{}));
+}

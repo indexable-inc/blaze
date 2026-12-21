@@ -124,13 +124,30 @@ pub const CargoGraph = struct {
         if (self.packages.items.len != 0 and self.packages.items[0].dir.len != 0) {
             const start = self.root_dir orelse self.packages.items[0].dir;
             const origin = try discoverSources(self, start);
+            // These are the selected roots. Dependencies appended during
+            // resolution get their own defaults from incoming edges.
+            for (self.packages.items) |*pkg| try pkg.configure(self.tmp, !opts.no_default_features, &.{});
             if (opts.resolve_cargo_lock) try readLock(self, origin);
             // Apply explicit requests after pruning implicit defaults.
-            try self.packages.items[0].configure(self.tmp, false, opts.features);
+            if (opts.all_features) {
+                for (self.packages.items) |*pkg| try pkg.configureAll(self.tmp);
+            }
+            for (opts.features) |feature| {
+                var found = false;
+                for (self.packages.items) |*pkg| {
+                    if (try pkg.request(self.tmp, feature)) found = true;
+                }
+                if (!found) return error.UnknownFeature;
+            }
         }
     }
 
     pub fn resolve(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions, root_source: ?DiskSource) !void {
+        try self.resolveEdges(ws, gpa, opts, root_source);
+        try self.resolveFiles(ws, gpa, opts);
+    }
+
+    pub fn resolveEdges(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions, root_source: ?DiskSource) !void {
         const paths = opts.cargoPaths();
         if (root_source) |source| self.packages.items[0].source = source;
         var overrides: std.AutoHashMapUnmanaged(SymId, CrateId) = .empty;
@@ -142,6 +159,20 @@ pub const CargoGraph = struct {
             try overrides.put(self.tmp, sym, id);
             try self.packages.append(self.tmp, .{ .dir = "", .m = .{}, .source = .{ .name = name, .path = dep.path } });
             try ws.crate_dep_edges.append(gpa, .{ .from = 0, .to = id, .alias = sym });
+        }
+        // The example and package library are separate crates. Only the example
+        // has dev edges, and both use the package's selected features.
+        if (opts.example_dir != null) {
+            const root = self.packages.items[0];
+            if (root.m.lib_path != null or try implicitSource(self.tmp, self.io, root.dir, "src/lib") != null) {
+                const name = try normalizeCrateName(self.tmp, root.m.lib_name orelse root.m.package.name);
+                const id: CrateId = @intCast(self.packages.items.len);
+                var lib = Package{ .dir = root.dir, .m = root.m, .alias = name };
+                try lib.configure(self.tmp, false, root.enabled.items);
+                try self.packages.append(self.tmp, lib);
+                try self.dirs.put(self.tmp, root.dir, id);
+                try ws.crate_dep_edges.append(gpa, .{ .from = 0, .to = id, .alias = try ws.interner.intern(gpa, name) });
+            }
         }
         // Feature requests can arrive through longer paths. Replay the affected
         // suffix until no previously visited package gains a feature.
@@ -159,11 +190,11 @@ pub const CargoGraph = struct {
                     pkg.edge_start = if (i == 0) 0 else @intCast(ws.crate_dep_edges.items.len);
                     break :blk [_][]const manifest.Dependency{
                         pkg.m.dependencies.items,
-                        if (i == 0 and opts.include_tests) pkg.m.dev_dependencies.items else &.{},
+                        if (i == 0 and (opts.include_tests or opts.example_dir != null)) pkg.m.dev_dependencies.items else &.{},
                     };
                 };
                 for (groups, 0..) |deps, group| {
-                    const is_dev = group == 1;
+                    const allow_missing_dev = group == 1 and opts.example_dir == null;
                     for (deps) |raw_dep| {
                         const pkg = &self.packages.items[i];
                         var dep = raw_dep;
@@ -187,10 +218,13 @@ pub const CargoGraph = struct {
                                 }
                                 if (self.lock == null) {
                                     published = true;
-                                    break :registry try vendorDir(self, dep, null) orelse continue;
+                                    break :registry try vendorDir(self, dep, null) orelse {
+                                        if (opts.example_dir != null) return error.MissingRegistrySource;
+                                        continue;
+                                    };
                                 }
                                 const selected = try lockedDep(self, pkg, dep) orelse {
-                                    if (is_dev) continue;
+                                    if (allow_missing_dev) continue;
                                     return error.MissingLockedPackage;
                                 };
                                 if (selected.source) |source| published = std.mem.startsWith(u8, source, "registry+") or std.mem.startsWith(u8, source, "sparse+");
@@ -199,7 +233,7 @@ pub const CargoGraph = struct {
                                 // Only registry sources may reuse packs keyed by a registry checksum.
                                 locked = selected;
                                 break :registry registryDir(self, paths, selected) catch |err| {
-                                    if (is_dev and (err == error.MissingRegistrySource or err == error.FileNotFound)) continue;
+                                    if (allow_missing_dev and (err == error.MissingRegistrySource or err == error.FileNotFound)) continue;
                                     return err;
                                 };
                             };
@@ -223,6 +257,9 @@ pub const CargoGraph = struct {
                 }
             }
         }
+    }
+
+    pub fn resolveFiles(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions) !void {
         // Package indices reserve crate IDs even before any disk source is loaded.
         const loader = @import("../parallel_loader.zig");
         const first_unloaded = ws.crates.len;
@@ -277,6 +314,19 @@ pub const CargoGraph = struct {
         // Batch inputs are sorted by path, so nested members can interleave too.
         if (ws.files.len != initial_len or !std.sort.isSorted(CrateId, ws.files.items(.crate_id), {}, std.sort.asc(CrateId)))
             try self.groupFiles(ws, gpa);
+        // A later source patch can require another parse even when the
+        // original AST had no macros. Preserve the resolved features once
+        // per crate before the temporary manifest arena is released.
+        if (ws.shards.len != 0) {
+            const a = ws.shards[0].allocator();
+            const saved = try self.tmp.alloc([]const []const u8, self.packages.items.len);
+            for (self.packages.items, saved) |pkg, *slot| {
+                const copy = try a.alloc([]const u8, pkg.cfg.features.len);
+                for (copy, pkg.cfg.features) |*dest, name| dest.* = try a.dupe(u8, name);
+                slot.* = copy;
+            }
+            for (ws.files.items(.ast), ws.files.items(.crate_id)) |*ast, id| ast.cfg_env.features = saved[id];
+        }
     }
 
     pub fn groupFiles(self: *CargoGraph, ws: *Workspace, gpa: Allocator) !void {
@@ -450,8 +500,10 @@ const ImportTasks = struct {
             if (dep.engine.defs.items.len != 0) break;
         } else return null;
         const cfg = self.graph.packages.items[row.crate_id].cfg;
+        const root = self.ws.crates.items(.root_file)[row.crate_id];
+        const limit = try @import("expansion.zig").rootLimit(self.ws, alloc, root);
         var origins: @import("../../front/edition.zig").Origins = .{};
-        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .edition = self.ws.crateEdition(row.crate_id), .input_origins = row.origins, .origins = &origins, .imports = deps, .file_path = self.ws.interner.get(row.path) }) orelse return null;
+        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .max_depth = limit, .edition = self.ws.crateEdition(row.crate_id), .input_origins = row.origins, .origins = &origins, .imports = deps, .file_path = self.ws.interner.get(row.path) }) orelse return null;
         var next = try parseExpanded(alloc, row, src, cfg, self.ws.compute_content_hashes);
         next.origins = origins;
         return next;

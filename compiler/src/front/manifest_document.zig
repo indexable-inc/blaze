@@ -29,7 +29,7 @@ const Section = union(enum) {
 fn beginSection(gpa: Allocator, m: *Manifest, config: ?*CargoConfig, header: []const u8, array: bool) Allocator.Error!Section {
     if (array) {
         if (config != null) return .other;
-        const list = if (std.mem.eql(u8, header, "bin")) &m.bins else if (std.mem.eql(u8, header, "test")) &m.tests else return .other;
+        const list = if (std.mem.eql(u8, header, "bin")) &m.bins else if (std.mem.eql(u8, header, "example")) &m.examples else if (std.mem.eql(u8, header, "test")) &m.tests else return .other;
         const entry = try list.addOne(gpa);
         entry.* = .{};
         return .{ .target = entry };
@@ -99,7 +99,7 @@ const table_headers = std.StaticStringMap(enum { package, features, lib, workspa
     .{ "workspace.package", .workspace_package },
 });
 
-const package_keys = std.StaticStringMap(enum { name, version, version_workspace, edition, edition_workspace, rust_version, rust_version_workspace, build, license, description }).initComptime(.{
+const package_keys = std.StaticStringMap(enum { name, version, version_workspace, edition, edition_workspace, rust_version, rust_version_workspace, build, autoexamples, license, description }).initComptime(.{
     .{ "name", .name },
     .{ "version", .version },
     .{ "version.workspace", .version_workspace },
@@ -108,6 +108,7 @@ const package_keys = std.StaticStringMap(enum { name, version, version_workspace
     .{ "rust-version", .rust_version },
     .{ "rust-version.workspace", .rust_version_workspace },
     .{ "build", .build },
+    .{ "autoexamples", .autoexamples },
     .{ "license", .license },
     .{ "description", .description },
 });
@@ -200,6 +201,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) Par
                     .edition_workspace => m.package.edition_workspace = cur.readBoolValue(),
                     .rust_version => m.package.rust_version = try cur.readStringValue(gpa),
                     .rust_version_workspace => m.package.rust_version_workspace = cur.readBoolValue(),
+                    .autoexamples => m.package.autoexamples = cur.readBoolValue(),
                     .build => m.package.build = try cur.readStringValue(gpa),
                     .license => m.package.license = try cur.readStringValue(gpa),
                     .description => m.package.description = try cur.readStringValue(gpa),
@@ -220,6 +222,9 @@ pub fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) Par
             .workspace => {
                 if (std.mem.eql(u8, key, "members")) {
                     try cur.readStringArray(gpa, &m.workspace_members);
+                } else if (std.mem.eql(u8, key, "default-members")) {
+                    if (m.workspace_defaults == null) m.workspace_defaults = .empty;
+                    try cur.readStringArray(gpa, &m.workspace_defaults.?);
                 } else if (std.mem.eql(u8, key, "exclude")) {
                     try cur.readStringArray(gpa, &m.workspace_exclude);
                 } else {

@@ -247,7 +247,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
             frontier.prefetchRead(&ws.files.items(.ast)[file_ids[id + 8]]);
         if ((kind != .method_def and kind != .const_def) or out.items.items(.flags)[id].is_blanket) continue;
         const node = out.items.items(.impl_node)[id];
-        if (node == parser.null_node) continue;
+        if (node == parser.null_node or out.declaring_block.contains(@intCast(id))) continue;
         if (ws.files.items(.ast)[file_ids[id]].named_impls.get(node)) |tok| {
             const file = file_ids[id];
             const sym = ws.interner.lookup(tokText(ws.files.items(.src)[file], &ws.files.items(.lexed)[file], tok)) orelse continue;

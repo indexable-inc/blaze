@@ -36,6 +36,7 @@ pub const Target = struct {
     positional: ?[]const u8 = null,
     pkg: ?[]const u8 = null,
     bin: ?[]const u8 = null,
+    example: ?Bytes = null,
 
     pub fn reporting(self: Target) bool {
         return self.json_errors or self.collect_errors > 1;
@@ -95,6 +96,31 @@ pub const Target = struct {
             return diagnose("no source found for binary '{s}' in '{s}'", .{ entry.name, self.dir });
         }
 
+        fn examplePath(self: Package, tmp: Allocator, io: Io, name: Bytes) !?Bytes {
+            var explicit: ?manifest.TargetEntry = null;
+            for (self.data.examples.items) |entry| {
+                if (!eq(entry.name, name)) continue;
+                if (explicit != null) return diagnose("duplicate example '{s}' in '{s}'", .{ name, self.dir });
+                explicit = entry;
+            }
+            if (explicit) |entry| {
+                if (entry.path) |rel| {
+                    const path = try std.fs.path.join(tmp, &.{ self.dir, rel });
+                    if (!workspace.isSource(path) or !try workspace.pathExists(io, path))
+                        return diagnose("invalid source '{s}' for example '{s}'", .{ path, name });
+                    return path;
+                }
+            } else if (!self.data.package.autoexamples) return null;
+            if (name.len == 0 or eq(name, ".") or eq(name, "..") or !eq(name, std.fs.path.basename(name))) return null;
+            const stem = try std.fs.path.join(tmp, &.{ "examples", name });
+            const flat = try workspace.implicitSource(tmp, io, self.dir, stem);
+            const nested = try workspace.implicitSource(tmp, io, self.dir, try std.fs.path.join(tmp, &.{ stem, "main" }));
+            if (flat != null and nested != null) return diagnose("duplicate example '{s}' in '{s}'", .{ name, self.dir });
+            if (flat == null and nested == null and explicit != null)
+                return diagnose("no source found for example '{s}' in '{s}'", .{ name, self.dir });
+            return flat orelse nested;
+        }
+
         fn implicitBinary(self: Package, tmp: Allocator, io: Io, name: Bytes) !?Bytes {
             if (name.len == 0 or eq(name, ".") or eq(name, "..") or !eq(name, std.fs.path.basename(name))) return null;
             for (workspace.source_extensions) |ext| {
@@ -116,12 +142,12 @@ pub const Target = struct {
         return (try workspace.implicitSource(tmp, io, dir, "src/lib")) orelse dir;
     }
 
-    fn selectPath(self: Target, tmp: Allocator, io: Io, executable: bool) ![]const u8 {
+    fn selectPath(self: Target, tmp: Allocator, io: Io, executable: bool) !Input {
         var base: []const u8 = ".";
         var name: ?[]const u8 = null;
         if (self.positional) |arg| {
             if (try workspace.pathExists(io, arg)) {
-                if (self.pkg == null and self.bin == null and (!executable or workspace.isSource(arg))) return arg;
+                if (self.pkg == null and self.bin == null and self.example == null and (!executable or workspace.isSource(arg))) return .{ .path = arg };
                 base = arg;
             } else {
                 name = arg;
@@ -130,20 +156,38 @@ pub const Target = struct {
         const cargo = try std.fs.path.join(tmp, &.{ base, "Cargo.toml" });
         if (!try workspace.pathExists(io, cargo)) {
             if (name) |arg| return diagnose("path '{s}' does not exist and no Cargo.toml was found", .{arg});
-            if (self.pkg == null and self.bin == null) return if (executable) defaultEntry(tmp, io, base) else base;
+            if (self.pkg == null and self.bin == null and self.example == null) return .{ .path = if (executable) try defaultEntry(tmp, io, base) else base };
             return diagnose("no '{s}' found, specify a source path", .{cargo});
         }
-        if (name == null and self.pkg == null and self.bin == null and !executable) return base;
+        if (name == null and self.pkg == null and self.bin == null and self.example == null and !executable) return .{ .path = base };
 
         const root = try readManifest(tmp, io, base);
-        const packages = try tmp.alloc(Package, root.workspace_members.items.len + 1);
-        packages[0] = .{ .dir = base, .data = root };
-        if (name == null and self.pkg == null and self.bin == null) {
-            return packages[0].defaultPath(tmp, io);
+        var graph = @import("../sema/workspace/graph.zig").CargoGraph{ .tmp = tmp, .io = io };
+        const members = try @import("../sema/workspace/membership.zig").collect(&graph, base, root);
+        var candidates: std.ArrayList(Package) = .empty;
+        for (members.entries.items) |member| {
+            if (name == null and self.pkg == null and !member.selected) continue;
+            const dir = if (eq(member.rel, ".")) base else try std.fs.path.join(tmp, &.{ base, member.rel });
+            try candidates.append(tmp, .{ .dir = dir, .data = member.data });
         }
-        for (root.workspace_members.items, 1..) |member, index| {
-            const dir = try std.fs.path.join(tmp, &.{ base, member });
-            packages[index] = .{ .dir = dir, .data = try readManifest(tmp, io, dir) };
+        const packages = candidates.items;
+        if (name == null and self.pkg == null and self.bin == null and self.example == null) {
+            if (packages.len != 1) return diagnose("expected one default package, select one with -p", .{});
+            return .{ .path = try packages[0].defaultPath(tmp, io) };
+        }
+
+        if (self.example) |wanted| {
+            var result: ?Input = null;
+            for (packages) |pkg| {
+                const pkg_name = pkg.data.package.name;
+                if (pkg_name.len == 0) continue;
+                if (self.pkg) |package| if (!eq(package, pkg_name)) continue;
+                if (name) |arg| if (!eq(arg, pkg_name)) continue;
+                const path = try pkg.examplePath(tmp, io, wanted) orelse continue;
+                if (result != null) return diagnose("multiple examples named '{s}', select one with -p", .{wanted});
+                result = .{ .path = path, .example_dir = pkg.dir };
+            }
+            return result orelse return diagnose("unknown example '{s}'", .{wanted});
         }
 
         var selected: ?Package = null;
@@ -164,7 +208,7 @@ pub const Target = struct {
                 binary_path = try pkg.binary(tmp, io, entry);
             }
         }
-        if (binary_path) |path| return path;
+        if (binary_path) |path| return .{ .path = path };
         if (self.bin) |wanted| {
             for (packages) |pkg| {
                 if (self.pkg) |package| if (!eq(package, pkg.data.package.name)) continue;
@@ -173,12 +217,12 @@ pub const Target = struct {
                 if (binary_path != null) return diagnose("multiple binaries named '{s}', select one with -p", .{wanted});
                 binary_path = path;
             }
-            if (binary_path) |path| return path;
+            if (binary_path) |path| return .{ .path = path };
         }
-        if (self.bin == null) {
+        if (self.bin == null and self.example == null) {
             if (selected) |pkg| {
-                if (executable) return pkg.defaultPath(tmp, io);
-                return pkg.dir;
+                if (executable) return .{ .path = try pkg.defaultPath(tmp, io) };
+                return .{ .path = pkg.dir };
             }
         }
         const targets = if (available.items.len == 0) "(none)" else try std.mem.join(tmp, ", ", available.items);
@@ -214,29 +258,41 @@ pub fn parseDepSpec(arg: []const u8) ?workspace.DepSpec {
 
 pub const Input = struct {
     has_cargo_lock: bool = false,
+    example_dir: ?Bytes = null,
     json_errors: bool = false,
     path: Bytes,
     id: ?valid_store.ValId = null,
     quiet: bool = false,
 
     pub fn select(target: Target, tmp: Allocator, io: Io, environ: std.process.Environ, command: Command) !Input {
+        if (target.example != null and target.bin != null) return diagnose("--example conflicts with --bin", .{});
         var local = target;
         var locked = false;
         if (target.positional) |arg| {
-            if (valid_store.parseValId(arg)) |id| return .{ .path = arg, .id = id, .json_errors = target.json_errors };
+            if (valid_store.parseValId(arg)) |id| {
+                if (target.example != null) return diagnose("--example requires a package", .{});
+                return .{ .path = arg, .id = id, .json_errors = target.json_errors };
+            }
             if (try remoteInput(tmp, io, environ, arg, target.refresh)) |remote| {
                 local.positional = remote.path;
                 locked = remote.has_cargo_lock;
             }
         }
-        return .{ .has_cargo_lock = locked, .path = try local.selectPath(tmp, io, commands.get(command).executable), .quiet = target.quiet, .json_errors = target.json_errors };
+        var input = try local.selectPath(tmp, io, commands.get(command).executable);
+        input.has_cargo_lock = locked;
+        input.quiet = target.quiet;
+        input.json_errors = target.json_errors;
+        return input;
     }
 
     pub fn load(self: Input, gpa: Allocator, io: Io, options: workspace.LoadOptions) !workspace.Workspace {
+        if (self.id != null and options.hasFeatureSelection()) return diagnose("feature selection requires a source manifest", .{});
+        var load_options = options;
+        load_options.workspace_selection = .defaults;
         const result = if (self.id) |id|
             valid_store.loadWorkspace(gpa, io, id, options.include_tests)
         else
-            workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, options);
+            workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, load_options);
         return result catch |err| {
             if (!self.json_errors) return err;
             try emitDiagnostics(io, &.{.{ .kind = @errorName(err), .file = self.path }}, true);
@@ -274,6 +330,26 @@ pub const Options = struct {
     tests: bool = false,
     deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty,
 
+    features: std.ArrayListUnmanaged(Bytes) = .empty,
+    all_features: bool = false,
+    no_default_features: bool = false,
+
+    pub fn deinit(self: *Options, gpa: Allocator) void {
+        self.features.deinit(gpa);
+        self.deps.deinit(gpa);
+    }
+
+    pub fn withSelection(self: *const Options, base: workspace.LoadOptions) workspace.LoadOptions {
+        var load = base;
+        load.deps = self.deps.items;
+        load.jobs = self.jobs;
+        load.include_tests = self.tests;
+        load.features = self.features.items;
+        load.no_default_features = self.no_default_features;
+        load.all_features = self.all_features;
+        return load;
+    }
+
     pub fn consume(self: *Options, gpa: Allocator, target: *Target, args: []const Bytes, i: *usize) !bool {
         if (self.command == .import_source) {
             if (refreshFlag(args[i.*])) {
@@ -281,9 +357,26 @@ pub const Options = struct {
                 return true;
             }
         } else if (try target.option(args, i)) return true;
+        if (self.command == .run and (eq(args[i.*], "--example") or std.mem.startsWith(u8, args[i.*], "--example="))) {
+            if (target.example != null) return diagnose("duplicate --example", .{});
+            const value = if (eq(args[i.*], "--example")) try common.nextValue(args, i) else args[i.*]["--example=".len..];
+            if (value.len == 0 or value[0] == '-') return diagnose("expected a name after --example", .{});
+            target.example = value;
+            return true;
+        }
         if (try tryJobs(args, i, &self.jobs)) return true;
         const arg = args[i.*];
-        if (eq(arg, "--stats")) {
+        if (self.command != .import_source and eq(arg, "--all-features")) {
+            self.all_features = true;
+        } else if (self.command != .import_source and eq(arg, "--no-default-features")) {
+            self.no_default_features = true;
+        } else if (self.command != .import_source and (eq(arg, "--features") or eq(arg, "-F") or std.mem.startsWith(u8, arg, "--features="))) {
+            const list = if (std.mem.startsWith(u8, arg, "--features=")) arg["--features=".len..] else try common.nextValue(args, i);
+            var names = std.mem.tokenizeAny(u8, list, ", \t\r\n");
+            const before = self.features.items.len;
+            while (names.next()) |name| try self.features.append(gpa, name);
+            if (self.features.items.len == before) return diagnose("empty feature list", .{});
+        } else if (eq(arg, "--stats")) {
             self.stats = true;
         } else if (eq(arg, "--release") and commands.get(self.command).release) {
             self.release = true;
@@ -433,13 +526,33 @@ pub fn parseBuild(init: std.process.Init, args: []const Bytes, shared: *Options,
         .bti = sfi_bti,
         .stats = shared.stats,
         .release = shared.release,
-        .load = .{
-            .deps = shared.deps.items,
-            .jobs = shared.jobs,
+        .load = shared.withSelection(.{
             .compute_content_hashes = false,
-            .include_tests = shared.tests,
             .resolve_cargo_lock = true,
             .environ = init.minimal.environ,
-        },
+        }),
     };
+}
+
+test "main.workspace globs select a package and load the virtual root" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers = ['crates/*']\n" });
+    try tmp.dir.createDirPath(t.io, "crates/a/src");
+    try tmp.dir.createDirPath(t.io, "crates/b/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/a/Cargo.toml", .data = "[package]\nname='a'\n[dependencies]\nb={path='../b'}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/b/Cargo.toml", .data = "[package]\nname='b'" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/a/src/main.rs", .data = "fn main() { b::hello(); }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/b/src/lib.rs", .data = "pub fn hello() {}" });
+    const target = Target{ .positional = root, .pkg = "a" };
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "crates/a" }), (try target.selectPath(a, t.io, false)).path);
+    var ws = try (Input{ .path = root }).load(t.allocator, t.io, .{});
+    defer ws.deinit(t.allocator);
+    try t.expectEqual(2, ws.crates.len);
+    try t.expectEqual(2, ws.files.len);
 }
