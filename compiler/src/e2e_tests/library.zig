@@ -566,6 +566,16 @@ test "library bodies checked and wrapping shifts" {
     , "2 true\n-2 true 32768\n");
 }
 
+test "library bodies powers and division boundaries" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let hi = 1u128 << 126;
+        \\    println!("{} {} {}", (hi - 1).next_power_of_two() == hi, 129u8.checked_next_power_of_two().is_none(), 4u8.is_multiple_of(2));
+        \\    println!("{} {} {}", i8::MIN.wrapping_div(-1), i32::MIN.saturating_div(-1), (-9i64).wrapping_rem(4));
+        \\}
+    , "true true true\n-128 2147483647 -1\n");
+}
+
 test "library bodies float abs exp and copysign" {
     try expectProgramOutput(
         \\fn main() {

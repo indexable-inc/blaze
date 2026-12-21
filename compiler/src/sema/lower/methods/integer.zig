@@ -149,28 +149,8 @@ fn countLimb(self: *FnLowerer, raw: ValueId, bits: u8, op: Count) !ValueId {
 pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
     const b = &self.b;
     const eq = std.mem.eql;
-    const bits: u8 = @intCast(@max(@as(u32, 1), self.tctx.layoutOf(x.ty).size) * 8);
-    const signed = self.tctx.isSigned(x.ty);
-
     if (typeck.IntegerLog.parse(name, args.len)) |method| return try self.integerLog(x, method, args);
     if (args.len == 0) {
-        if (!signed and eq(u8, name, "next_power_of_two")) {
-            const zero = try b.constU64(0);
-            if (x.kind == .int128) {
-                const one = try self.const128(x.ty, 1);
-                const is_zero = try b.cmp(.cmp_eq, try b.bitOr(x.val, x.len), zero);
-                const v = try self.wideAddSub(try self.select128(is_zero, one, x), one, true, null);
-                // A set bit in the upper limb fills the entire lower limb.
-                const lo = try b.select(.u64, try b.cmp(.cmp_eq, v.len, zero), try self.spreadHighBit(v.val, 64), try b.constU64(std.math.maxInt(u64)));
-                const filled = pair128(x.ty, lo, try self.spreadHighBit(v.len, 64));
-                return try self.wideAddSub(filled, one, false, null);
-            }
-            const one = try b.constU64(1);
-            const value = try self.maskToWidth(try self.toScalar(x), x.ty);
-            const v = try b.select(.u64, try b.cmp(.cmp_eq, value, zero), zero, try b.sub(value, one));
-            const rounded = try b.add(try self.spreadHighBit(v, bits), one);
-            return .{ .kind = .scalar, .ty = x.ty, .val = try self.maskToWidth(rounded, x.ty) };
-        }
         const is_le = eq(u8, name, "to_le_bytes") or eq(u8, name, "to_ne_bytes");
         const is_be = eq(u8, name, "to_be_bytes");
         if (is_le or is_be) {
