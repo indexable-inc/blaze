@@ -428,8 +428,17 @@ fn watchWait(pid: std.posix.pid_t, status: *c_int, flags: c_int) !bool {
     }
 }
 
+// Only the test driver emits this record, immediately before arming its
+// own hard per-test timer. Ordinary output must never renew a watchdog.
+pub const test_start = "{\"blaze_test_start\":true}\n";
+
 pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64) !SubprocessResult {
+    return watchProcess(gpa, io, argv, timeout_ms, false);
+}
+
+fn watchProcess(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64, progress: bool) !SubprocessResult {
     if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
+    var deadline = timeout_ms;
     const start = Io.Clock.Timestamp.now(io, .boot);
     var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
     const pid = child.id.?;
@@ -460,7 +469,7 @@ pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u
             };
             if (done) {
                 child.id = null;
-            } else if (elapsed >= timeout_ms) {
+            } else if (elapsed >= deadline) {
                 std.posix.kill(pid, .KILL) catch |err| switch (err) {
                     error.ProcessNotFound => {},
                     else => return err,
@@ -475,7 +484,7 @@ pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u
             }
         }
         // Descendants can retain a pipe after the direct child exits.
-        const delay: c_int = if (child.id == null) 0 else @intCast(@min(10, timeout_ms - elapsed));
+        const delay: c_int = if (child.id == null) 0 else @intCast(@min(10, deadline - elapsed));
         const ready = std.c.poll(&fds, fds.len, delay);
         if (ready < 0) {
             if (std.c.errno(ready) == .INTR) continue;
@@ -487,7 +496,25 @@ pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u
             if (fd.revents & std.c.POLL.NVAL != 0) return error.InvalidPipe;
             // Continue consuming beyond the capture limit to avoid backpressure.
             const n = try std.posix.read(fd.fd, &buf);
-            try stream.appendSlice(gpa, buf[0..@min(n, limit - stream.items.len)]);
+            const before = stream.items.len;
+            try stream.appendSlice(gpa, buf[0..@min(n, limit - before)]);
+            if (progress and stream == &streams[1] and stream.items.len > before) {
+                // Include partial records split across reads. Give the parent
+                // time to reap a timed-out child and publish its diagnostic.
+                const offset = before -| (test_start.len - 1);
+                const tail = stream.items[offset..];
+                if (std.mem.find(u8, tail, test_start) != null) {
+                    deadline = watchElapsed(io, start) +| timeout_ms +| 500;
+                    // Control records must not crowd out captured diagnostics.
+                    var records = std.mem.splitSequence(u8, tail, test_start);
+                    var kept: usize = 0;
+                    while (records.next()) |part| {
+                        std.mem.copyForwards(u8, tail[kept..][0..part.len], part);
+                        kept += part.len;
+                    }
+                    stream.items.len = offset + kept;
+                }
+            }
             if (n == 0 or (child.id == null and stream.items.len == limit)) fd.fd = -1;
         }
     }
@@ -866,7 +893,7 @@ pub const ClimbReport = struct {
 
 fn rejectedOptions(s: []const u8) bool {
     return (std.mem.find(u8, s, "unexpected or incomplete option") != null or std.mem.find(u8, s, "unknown option") != null) and
-        (std.mem.find(u8, s, "--collect-errors") != null or std.mem.find(u8, s, "--json-errors") != null or std.mem.find(u8, s, "--timeout-ms") != null);
+        (std.mem.find(u8, s, "--collect-errors") != null or std.mem.find(u8, s, "--json-errors") != null or std.mem.find(u8, s, "--timeout-ms") != null or std.mem.find(u8, s, "--climb-progress") != null);
 }
 
 fn dependencyAliases(tmp: Allocator, package: manifest.Manifest) !std.StringHashMapUnmanaged(std.ArrayList([]const u8)) {
@@ -950,10 +977,10 @@ const ClimbPool = struct {
             }
         }
         const legacy_len = args.items.len;
-        try args.appendSlice(tmp, &.{ pool.collect, "--json-errors", pool.timeout });
+        try args.appendSlice(tmp, &.{ pool.collect, "--json-errors", pool.timeout, "--climb-progress" });
         while (true) {
             const json = pool.json.load(.acquire);
-            const proc = try runSubprocessWithWatchdog(scratch, pool.io, if (json) args.items else args.items[0..legacy_len], opts.timeout_ms);
+            const proc = try watchProcess(scratch, pool.io, if (json) args.items else args.items[0..legacy_len], opts.timeout_ms, json);
             defer proc.deinit(scratch);
             r.elapsed_ms += proc.elapsed_ms;
             if (json and !proc.timed_out and rejectedOptions(proc.stderr)) {
@@ -995,6 +1022,12 @@ const ClimbPool = struct {
                 if (json) {
                     r.errors = try parseJsonErrors(a, proc.stderr);
                     if (r.errors.len == 0) r.errors = try parseJsonErrors(a, proc.stdout);
+                    for (r.errors) |diag| {
+                        if (std.mem.eql(u8, diag.error_class, "TestTimeout")) {
+                            r.status = .TIMEOUT;
+                            break;
+                        }
+                    }
                 }
                 if (r.errors.len == 0) r.errors = try parseStderrErrors(a, try a.dupe(u8, proc.stderr));
                 if (r.status == .FAIL_EXEC and r.errors.len != 0) r.status = classifyFailure(r.errors[0].error_class);

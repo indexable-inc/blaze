@@ -882,3 +882,52 @@ test "climb raw slice constructors infer pointer casts from the slice element" {
     defer ws.deinit(gpa);
     try @import("sema/lower/tests.zig").runLoweredTests(&ws, "cast_slice", 1);
 }
+
+test "test command accepts empty and test-free library crates after validation" {
+    const common = @import("cli/common.zig");
+    const saved = common.cli_io;
+    common.cli_io = io;
+    defer common.cli_io = saved;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "src");
+    try write(tmp.dir, "Cargo.toml", "[package]\nname = \"empty\"\nversion = \"1.0.0\"\n");
+    for ([_][]const u8{ "", "pub fn value() -> u32 { 1 }" }) |source| {
+        try write(tmp.dir, "src/lib.rs", source);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try t.expectEqual(0, try @import("cli/run_cmd.zig").execute(gpa, io, .empty, &.{root}, &out.writer, true, null));
+        try t.expect(std.mem.find(u8, out.written(), "0 passed; 0 failed") != null);
+    }
+}
+
+test "climb preserves a named test timeout after the compilation budget" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "src");
+    try write(tmp.dir, "src/lib.rs", "");
+    const package = "name = \"tiny\"\nversion = \"1.0.0\"\n";
+    try write(tmp.dir, "Cargo.toml", "[package]\n" ++ package);
+    try write(tmp.dir, "Cargo.lock", "[[package]]\n" ++ package);
+    try write(tmp.dir, "fixture", "#!/bin/sh\nprintf '%s' '" ++ c.test_start ++ "' >&2\n" ++
+        \\sleep 0.3
+        \\echo '{"kind":"TestTimeout","symbol":"slow"}' >&2
+        \\exit 1
+        \\
+    );
+    try tmp.dir.setFilePermissions(io, "fixture", .fromMode(0o755), .{});
+    const fixture = try tmp.dir.realPathFileAlloc(io, "fixture", gpa);
+    defer gpa.free(fixture);
+    var dag = try c.buildCrateDag(gpa, io, root, .{ .cargo_home = root });
+    defer dag.deinit(gpa);
+    const report = try c.runClimb(gpa, io, &dag, .{ .blaze_bin = fixture, .timeout_ms = 200 });
+    defer report.deinit(gpa);
+    const result = report.results[0];
+    try t.expectEqual(c.CrateStatus.TIMEOUT, result.status);
+    try t.expectEqualStrings("slow", result.errors[0].symbol_or_construct);
+}
