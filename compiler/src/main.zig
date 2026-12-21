@@ -947,12 +947,13 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
         }
         try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
     }
+    const trace_exit = if (@import("builtin").os.tag != .windows and !sfi_fast) if (std.c.getenv("BLAZE_BACKTRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false else false;
     var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = .native,
         .emit_macho_entry = false,
         .test_mode = test_mode,
         .test_filter = null,
-        .test_panic_addr = if (test_mode) @intFromPtr(&jit.blazeTestPanicUnwind) else 0,
+        .test_panic_addr = if (test_mode) @intFromPtr(&jit.blazeTestPanicUnwind) else if (trace_exit) @intFromPtr(&jit.traceExit) else 0,
         .print_error = !target.reporting() and !unified,
         .collect_errors = target.collect_errors,
         .json_errors = target.json_errors,
@@ -1012,6 +1013,9 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
     argv[argc + 1 + env_slice.len] = null;
 
+    const previous_module = jit.current_module;
+    jit.current_module = &lowered.module;
+    defer jit.current_module = previous_module;
     if (incremental and !no_cache) {
         const alloc = scratch.allocator();
         const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "inc_exec.bxec" });
@@ -1068,6 +1072,8 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
         return diagnose("no `fn main` found in {s}", .{path});
     };
 
+    var crash_guard = arena.installCrashBacktrace();
+    defer crash_guard.deinit();
     const main_abi = original_abi.?;
     const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
     if (main_abi.ssa_param_count != expected_params) {

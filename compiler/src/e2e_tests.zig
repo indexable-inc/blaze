@@ -75,7 +75,7 @@ fn compileRunAndVerifyMachO(
     var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
 
-    var arena = try jit.JitArena.load(gpa, &compiled_jit);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
@@ -285,7 +285,7 @@ test "e2e 2: real Rust fib(10), sum_slice(&[u8]), and impl Match -> live MAP_JIT
     var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
 
-    var arena = try jit.JitArena.load(gpa, &compiled);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
 
     // Direct call to `fib(10)` -> 55
@@ -616,7 +616,7 @@ test "e2e 6: signed remainder, Option<&[u8]>, u64::MAX inclusive range, const ar
 
     var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
-    var arena = try jit.JitArena.load(gpa, &compiled);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
 
     // 10 (signed_rem == -3) + 3 (u64::MAX-2..=u64::MAX) + (10+32+2+3=47) + 5 ("hello".len()) = 65
@@ -842,7 +842,7 @@ test "e2e 7: matcher_crate_e2e — unmodified upstream ripgrep grep-matcher -> M
 
     var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
-    var arena = try jit.JitArena.load(gpa, &compiled_jit);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
@@ -1187,7 +1187,7 @@ fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct { pas
     try opt.validateModule(gpa, &lowered.module);
     var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
-    var arena = try jit.JitArena.load(gpa, &compiled);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
     var passed: usize = 0;
     var failed: usize = 0;
@@ -1495,7 +1495,7 @@ test "e2e 12: Rung-3 data enums + match destructuring + const/bitwise + Box/Vec/
     try opt.validateModule(gpa, &lowered_jit.module);
     var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
-    var arena = try jit.JitArena.load(gpa, &compiled_jit);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
@@ -2044,6 +2044,10 @@ fn runValId(id: valid_store.ValId) !u64 {
 }
 
 fn checkAndRunWorkspace(ws: *workspace.Workspace) !u64 {
+    return checkAndRunWorkspaceWith(ws, jit.JitArena.call0);
+}
+
+fn checkAndRunWorkspaceWith(ws: *workspace.Workspace, comptime run: anytype) !u64 {
     const gpa = testing.allocator;
     try testing.expectEqual(@as(u32, 0), ws.totalParseErrors());
     try testing.expectEqual(@as(u32, 0), ws.totalInvalidTokens());
@@ -2069,9 +2073,9 @@ fn checkAndRunWorkspace(ws: *workspace.Workspace) !u64 {
     var compiled_jit = try aarch64.compileModule(gpa, &lowered_jit.module, .native);
     defer compiled_jit.deinit(gpa);
 
-    var arena = try jit.JitArena.load(gpa, &compiled_jit);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
-    return arena.call0(lowered_jit.main_fn orelse return error.MissingMain);
+    return run(&arena, lowered_jit.main_fn orelse return error.MissingMain);
 }
 
 test "e2e 22: unified ValId roundtrip (import -> check b3:... -> run b3:... -> patch -> export --rs)" {
@@ -3072,4 +3076,110 @@ test "clone a borrowed boxed field through a slice iterator of references" {
     );
     defer ws.deinit(testing.allocator);
     try testing.expectEqual(42, try checkAndRunWorkspace(&ws));
+}
+
+test "runtime proof: RuntimeCaps truth table" {
+    const caps = @import("sema/runtime_caps.zig");
+    comptime {
+        std.debug.assert(caps.CURRENT.parallelEnabled());
+        for (0..16) |mask| {
+            const c: caps.RuntimeCaps = .{
+                .real_threads = mask & 1 != 0,
+                .thread_safe_alloc = mask & 2 != 0,
+                .real_mutex = mask & 4 != 0,
+                .real_arc = mask & 8 != 0,
+            };
+            std.debug.assert(c.parallelEnabled() == (mask == 15));
+        }
+    }
+}
+
+test "runtime proof: live JIT crash backtrace" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    var ws = try workspace.Workspace.loadFromSource(testing.allocator, "fault",
+        \\#[inline(never)]
+        \\fn trigger_fault() -> i64 {
+        \\    if std::thread::available_parallelism().unwrap().get() == 0 { return 1; }
+        \\    let p: *const i64 = 0 as *const i64;
+        \\    unsafe { *p }
+        \\}
+        \\fn main() -> i64 { trigger_fault() }
+    );
+    defer ws.deinit(testing.allocator);
+    _ = try checkAndRunWorkspaceWith(&ws, captureCrash);
+}
+
+fn captureCrash(arena: *jit.JitArena, id: u32) !u64 {
+    var pipe: [2]c_int = undefined;
+    if (std.c.pipe(&pipe) != 0) return error.PipeFailed;
+    defer _ = std.c.close(pipe[0]);
+    const start = Io.Clock.Timestamp.now(testing.io, .boot);
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.close(pipe[0]);
+        if (std.c.dup2(pipe[1], 2) < 0) std.c._exit(2);
+        _ = std.c.close(pipe[1]);
+        _ = arena.call0(id) catch std.c._exit(3);
+        std.c._exit(0);
+    }
+    _ = std.c.close(pipe[1]);
+    if (pid < 0) return error.ForkFailed;
+    var buf: [8192]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(pipe[0], buf[len..].ptr, buf.len - len);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    var status: c_int = 0;
+    while (std.c.waitpid(pid, &status, 0) < 0) if (std.posix.errno(-1) != .INTR) return error.WaitFailed;
+    const ms = elapsedMs(start, Io.Clock.Timestamp.now(testing.io, .boot));
+    const trace = buf[0..len];
+    std.debug.print("{s}fork through wait {d:.3} ms\n", .{trace,ms});
+    const sig = status & 127;
+    try testing.expect(sig == @intFromEnum(std.posix.SIG.SEGV) or sig == @intFromEnum(std.posix.SIG.BUS));
+    try testing.expect(std.mem.startsWith(u8, trace, "blaze crash: SIG"));
+    try testing.expect(std.mem.find(u8, trace, " at 0x") != null);
+    try testing.expect(std.mem.find(u8, trace, "\n  #0 0x") != null);
+    try testing.expect(std.mem.find(u8, trace, "trigger_fault +0x") != null);
+    try testing.expect(ms < 50);
+    return 0;
+}
+
+test "runtime proof: parallel walker large boxed entries" {
+    if (@import("builtin").cpu.arch != .aarch64 or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var ws = try workspace.Workspace.loadFromSource(testing.allocator, "walker",
+        \\use std::sync::{Arc, Mutex};
+        \\struct BigEntry { id: u64, buf: [u64; 160], tag: u64 }
+        \\fn work(total: &Arc<Mutex<u64>>, id: u64) {
+        \\    let entry = Box::new(BigEntry { id: id, buf: [7u64; 160], tag: id + 100 });
+        \\    let mut sum = entry.id + entry.tag;
+        \\    for i in 0..160usize { sum += entry.buf[i]; }
+        \\    let mut guard = total.lock().unwrap();
+        \\    *guard += sum;
+        \\}
+        \\fn main() -> u64 {
+        \\    if std::thread::available_parallelism().unwrap().get() < 1 { return 0; }
+        \\    let total = Arc::new(Mutex::new(0u64));
+        \\    let other = total.clone();
+        \\    std::thread::scope(|s| {
+        \\        s.spawn(|| { work(&total, 1); });
+        \\        s.spawn(|| { work(&other, 2); });
+        \\    });
+        \\    let result = *total.lock().unwrap();
+        \\    result
+        \\}
+    );
+    defer ws.deinit(testing.allocator);
+    try testing.expectEqual(2446, try checkAndRunWorkspaceWith(&ws, timedWalker));
+}
+
+fn timedWalker(arena: *jit.JitArena, id: u32) !u64 {
+    const start = Io.Clock.Timestamp.now(testing.io, .boot);
+    const result = try arena.call0(id);
+    const ms = elapsedMs(start, Io.Clock.Timestamp.now(testing.io, .boot));
+    std.debug.print("walker {d:.3} ms\n", .{ms});
+    try testing.expect(ms < 100);
+    return result;
 }
