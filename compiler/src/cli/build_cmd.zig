@@ -58,7 +58,21 @@ fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId,
     if (packet) |id| id.* = remap[id.*];
 }
 
-const BuildTarget = enum { aarch64_macos, x86_64_sfi, x86_64_linux, x86_64_windows };
+const BuildTarget = enum {
+    aarch64_macos,
+    x86_64_sfi,
+    x86_64_linux,
+    x86_64_windows,
+
+    fn triple(self: BuildTarget) Bytes {
+        return switch (self) {
+            .aarch64_macos => "aarch64-apple-darwin",
+            .x86_64_linux => "x86_64-unknown-linux-gnu",
+            .x86_64_windows => "x86_64-pc-windows-gnu",
+            .x86_64_sfi => "x86_64-sfi",
+        };
+    }
+};
 
 pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
     const gpa = init.gpa;
@@ -298,7 +312,12 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const cache: ?artifact_cache.ArtifactCache = if (dir) |d| .{ .a = gpa, .io = io, .dir = d } else null;
     const executable = !sfi_mode;
     const mode = try std.fmt.allocPrint(tmp, "build/patches-v1/{s}/{}/{}/{}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release });
-    var probe = if (cache) |c| try artifact_cache.Probe.init(c, tmp, path, std.fs.path.basename(output.?), mode, options.load) else null;
+    var load = options.load;
+    load.target = options.build_target.triple();
+    // The emitter consumes ASTs only. Avoid initializing Metal solely to
+    // compute an unused digest and structural count after parsing.
+    load.auto_lex_telemetry = false;
+    var probe = if (cache) |c| try artifact_cache.Probe.init(c, tmp, path, std.fs.path.basename(output.?), mode, load) else null;
     if (probe) |*p| {
         p.timings = stats;
         if (builtin.os.tag == .macos and !builtin.is_test) p.socket = try std.fs.path.join(tmp, &.{ try valid_store.resolveCacheDir(tmp, options.load.environ), "daemon.sock" });
@@ -315,9 +334,15 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     };
     const contracts = @import("../lang/contracts.zig");
     const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
-    var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, options.load, options.patch_policy, if (lowered_source) |unit| unit.source else null);
+    var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, load, options.patch_policy, if (lowered_source) |unit| unit.source else null);
     defer ws.deinit(gpa);
-    if (show_stats) try reportPatchMatches(tmp, io, stdout, &ws, options);
+    if (show_stats) {
+        var source_bytes: usize = 0;
+        for (ws.files.items(.src)) |src| source_bytes += src.len;
+        try stdout.print("global_registry_hits={d} source_bytes={d} lex_batch_us={d:.1}\n", .{ ws.global_registry_hits, source_bytes, if (ws.lex_telemetry) |t| t.elapsed_us else @as(f64, 0) });
+        try stdout.print("dep_probe_ns={d} parse_expand_ns={d} dep_pack_misses={d}\n", .{ ws.dep_probe_ns, ws.parse_expand_ns, ws.dep_pack_misses });
+        try reportPatchMatches(tmp, io, stdout, &ws, options);
+    }
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
@@ -402,12 +427,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         .arena = scratch.allocator(),
         .io = io,
         .path = output orelse packet_path orelse bundle_path.?,
-        .triple = switch (options.build_target) {
-            .aarch64_macos => "aarch64-apple-darwin",
-            .x86_64_linux => "x86_64-unknown-linux-gnu",
-            .x86_64_windows => "x86_64-pc-windows-msvc",
-            .x86_64_sfi => "x86_64-sfi",
-        },
+        .triple = load.target,
         .mode = if (sfi_mode) "SFI" else switch (options.build_target) {
             .aarch64_macos => "native arm64 Mach-O",
             .x86_64_linux => "native x86_64 ELF",
@@ -650,12 +670,8 @@ pub fn cmdPatches(init: std.process.Init, args: []const Bytes, stdout: anytype) 
 }
 
 fn reportPatchMatches(tmp: Allocator, io: Io, stdout: anytype, ws: *const workspace.Workspace, options: BuildOptions) !void {
-    const triple: Bytes = switch (options.build_target) {
-        .aarch64_macos => "aarch64-apple-darwin",
-        .x86_64_linux => "x86_64-unknown-linux-gnu",
-        .x86_64_windows => "x86_64-pc-windows-gnu",
-        .x86_64_sfi => return,
-    };
+    if (options.build_target == .x86_64_sfi) return;
+    const triple = options.build_target.triple();
     for (ws.crates.items(.name), ws.crates.items(.root_file)) |name, root| {
         if (root >= ws.files.len) continue;
         const file = ws.interner.get(ws.files.items(.path)[root]);

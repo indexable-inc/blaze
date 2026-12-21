@@ -73,6 +73,8 @@ pub const LoadOptions = struct {
     build_scripts: ?struct { cache: *runner.Cache, allocator: Allocator, files: []const runner.Pair = &.{} } = null,
     features: []const []const u8 = &.{},
     dep_interface_only: bool = false,
+    /// Automatic structural telemetry is optional for consumers of parsed ASTs.
+    auto_lex_telemetry: bool = true,
     compute_content_hashes: bool = true,
     resolve_cargo_lock: bool = false,
     environ: std.process.Environ = .empty,
@@ -96,9 +98,13 @@ pub const Workspace = struct {
 
     shards: []*std.heap.ArenaAllocator = &.{},
     compute_content_hashes: bool = true,
+    /// Wall times for build --stats, measured across the worker joins.
+    dep_probe_ns: i96 = 0,
+    parse_expand_ns: i96 = 0,
+    global_registry_hits: usize = 0,
     dep_pack_hits: usize = 0,
     dep_pack_misses: usize = 0,
-    dep_packs: std.AutoHashMapUnmanaged(CrateId, dep_store.MappedZbp) = .empty,
+    dep_packs: std.AutoHashMapUnmanaged(CrateId, @import("parallel_loader.zig").Interface) = .empty,
     interner: cas.StringInterner,
     crates: std.MultiArrayList(CrateRow) = .{},
     files: std.MultiArrayList(SourceFileRow) = .{},
@@ -110,10 +116,51 @@ pub const Workspace = struct {
     sysroot_present: [3]bool = .{ false, false, false },
     include_tests: bool = false,
 
+    fn needsBatch(self: *Workspace, io: std.Io, sources: []const []const u8, mode: LexBatch.Mode) !bool {
+        if (mode == .gpu) return true;
+        var bytes: usize = 0;
+        for (sources) |src| bytes = try std.math.add(usize, bytes, src.len);
+        if (bytes >= 4 * 1024 * 1024) return true;
+        if (mode == .auto) return false;
+
+        // Explicit CPU telemetry uses the original slices, without a slab.
+        const simd = @import("../fast/simd_lex.zig");
+        const start = std.Io.Clock.awake.now(io);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        var total: usize = 0;
+        for (sources) |src| {
+            hash.update(src);
+            var blocks = std.mem.window(u8, src, 64, 64);
+            while (blocks.next()) |block| {
+                var masks: [1]simd.Masks = undefined;
+                simd.scanBlocks(block, &masks);
+                const m = masks[0];
+                total += @popCount(m.newline | m.quote | m.brace | m.comment);
+            }
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        const us = @as(f64, @floatFromInt(@max(1, start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds))) / 1000;
+        self.lex_telemetry = .{
+            .backend = if (@import("builtin").cpu.arch.endian() == .little and bytes >= 64) .neon_parallel else .scalar,
+            .total_bytes = bytes,
+            .file_count = sources.len,
+            .elapsed_us = us,
+            .throughput_gb_s = @as(f64, @floatFromInt(bytes)) / us / 1000,
+            .structural_tokens = total,
+            .workspace_blake3 = digest,
+        };
+        return false;
+    }
+
     fn scanResolved(self: *Workspace, gpa: Allocator, io: std.Io, opts: LoadOptions) !void {
-        var batch = try LexBatch.init(gpa, self.files.items(.src));
+        const sources = self.files.items(.src);
+        const mode = lexMode(opts);
+        if (mode == .auto and !opts.auto_lex_telemetry) return;
+        if (!try self.needsBatch(io, sources, mode)) return;
+        var batch = try LexBatch.init(gpa, sources);
         defer batch.deinit();
-        self.lex_telemetry = try batch.run(io, lexMode(opts));
+        self.lex_telemetry = try batch.run(io, mode);
     }
 
     pub fn initEmpty(gpa: Allocator, include_tests: bool) !Workspace {
@@ -439,11 +486,16 @@ pub const Workspace = struct {
                 try members.append(tmp, .{ .cfg = cfg, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.join(tmp, &.{ prefix, p }) else null });
             }
             batch.members = members.items;
-            const sources = try tmp.alloc([]const u8, batch.files.len);
-            for (batch.files, sources) |file, *src| src.* = file.data;
-            var prelex = try LexBatch.init(tmp, sources);
-            defer prelex.deinit();
-            ws.lex_telemetry = try prelex.runWithPool(io, lexMode(opts), pool);
+            const mode = lexMode(opts);
+            if (mode != .auto or opts.auto_lex_telemetry) {
+                const sources = try tmp.alloc([]const u8, batch.files.len);
+                for (batch.files, sources) |file, *src| src.* = file.data;
+                if (try ws.needsBatch(io, sources, mode)) {
+                    var prelex = try LexBatch.init(tmp, sources);
+                    defer prelex.deinit();
+                    ws.lex_telemetry = try prelex.runWithPool(io, mode, pool);
+                }
+            }
             try batch.parseAll(tmp, pool);
         }
         const results = batch.results;
@@ -1366,7 +1418,7 @@ const CargoGraph = struct {
         while (iter.next()) |entry| {
             const target = entry.value_ptr.*;
             const src = if (ws.dep_packs.getPtr(entry.key_ptr.*)) |pack|
-                (pack.lookup("@blaze.inputs") orelse return error.InvalidDepPack).export_slice[1..]
+                pack.macros
             else
                 target.source.items;
             if (src.len != 0) _ = try target.engine.registerFromSource(src);
