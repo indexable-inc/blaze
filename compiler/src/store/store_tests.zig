@@ -506,14 +506,19 @@ test "store BZEX01 block boundaries, wrapped offsets and short output" {
     }
 }
 
-test "store live build BZEX01 hit, root edit and corrupt extent repair" {
+test "store live build BZEX01 hit, same-mtime edit and corrupt extent repair" {
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try deps.DepCache.openDir(io, tmp.dir);
     defer dir.close(io);
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { util::answer() }" });
+    const source = try tmp.dir.createFile(io, "main.rs", .{});
+    defer source.close(io);
+    const fixed = std.Io.Timestamp.fromNanoseconds(1_700_000_000_000_000_000);
+    try source.writePositionalAll(io, "fn main() -> i32 { util::answer() + 0 }", 0);
+    try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = fixed } });
+    const original = try source.stat(io);
     try tmp.dir.writeFile(io, .{ .sub_path = "util.rs", .data = "pub fn answer() -> i32 { 7 }" });
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -531,14 +536,18 @@ test "store live build BZEX01 hit, root edit and corrupt extent repair" {
     const first = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
     try tmp.dir.deleteFile(io, "program");
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns != null and stats.reused == 1 and stats.mapped == 1);
+    try t.expect(stats.hit_ns != null and stats.preparse_hits == 1);
     try t.expectEqual(before, (try dir.statFile(io, "manifest.blpd", .{})).size);
     try t.expectEqualSlices(u8, first, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
     try t.expect(stats.disk < stats.raw);
     std.debug.print("BZEX01 hit {d} ns, {d}/{d} bytes\n", .{ stats.hit_ns.?, stats.disk, stats.raw });
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { util::answer() + 1 }" });
+    try source.writePositionalAll(io, "1", "fn main() -> i32 { util::answer() + ".len);
+    try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = fixed } });
+    const edited = try source.stat(io);
+    try t.expectEqual(original.size, edited.size);
+    try t.expectEqual(original.mtime, edited.mtime);
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns == null and stats.reused == 1);
+    try t.expect(stats.hit_ns == null and stats.preparse_hits == 0 and stats.reused == 1);
     const changed = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
     try t.expect(!std.mem.eql(u8, first, changed));
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
@@ -546,8 +555,46 @@ test "store live build BZEX01 hit, root edit and corrupt extent repair" {
     const path = std.fmt.bytesToHex(stats.artifact, .lower);
     try dir.writeFile(io, .{ .sub_path = &path, .data = "corrupt" });
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
-    try t.expect(stats.hit_ns == null and stats.reused == 1);
+    try t.expect(stats.hit_ns == null and stats.preparse_hits == 0 and stats.reused == 1);
     try t.expectEqualSlices(u8, changed, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
     try t.expect(stats.hit_ns != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "added.rs", .data = "fn unused() {}" });
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expectEqual(0, stats.preparse_hits);
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expectEqual(1, stats.preparse_hits);
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.rs", .data = "fn other() {}" });
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expectEqual(0, stats.preparse_hits);
+    try tmp.dir.deleteFile(io, "added.rs");
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expectEqual(0, stats.preparse_hits);
+    var release = opts;
+    release.release = true;
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, release));
+    try t.expectEqual(0, stats.preparse_hits);
+}
+
+test "store live run restores a JIT image before parsing and executes edited code" {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try deps.DepCache.openDir(io, tmp.dir);
+    defer dir.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 7 }" });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
+    var sink = std.Io.Writer.Allocating.init(a);
+    const run = @import("../cli/run_cmd.zig").execute;
+    try t.expectEqual(7, try run(gpa, io, .empty, &.{path}, &sink.writer, false, dir));
+    try t.expectEqual(7, try run(gpa, io, .empty, &.{ path, "--stats" }, &sink.writer, false, dir));
+    try t.expect(std.mem.find(u8, sink.written(), "preparse_hits=1 lex_parse_ms=0.000") != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 8 }" });
+    try t.expectEqual(8, try run(gpa, io, .empty, &.{path}, &sink.writer, false, dir));
 }

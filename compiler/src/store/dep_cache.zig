@@ -92,6 +92,7 @@ const Bytes = []const u8;
 const builtin = @import("builtin");
 
 pub const Stats = struct {
+    preparse_hits: usize = 0,
     mapped: usize = 0,
     reused: usize = 0,
     hit_ns: ?i96 = null,
@@ -137,31 +138,7 @@ fn recover(cache: DepCache, id: ValId) !?Hit {
 
 // The loader has already expanded macros. Cache the ordered export signatures
 // and body identities separately so an edit need only reslice changed files.
-pub fn buildKey(cache: DepCache, ws: *const @import("../sema/workspace.zig").Workspace, name: Bytes, mode: Bytes, stats: *Stats) !Key {
-    const compiler = try compilerId(cache.io);
-    var h = Hash.init(.{});
-    addField(&h, mode);
-    addField(&h, name);
-    h.update(&.{@intFromBool(ws.include_tests)});
-    const modules_len = ws.mod_files.count();
-    inline for (.{ ws.crates.len, ws.crate_dep_edges.items.len, modules_len, ws.files.len }) |len| h.update(std.mem.asBytes(&len));
-    for (0..ws.crates.len) |i| {
-        const c = ws.crates.get(i);
-        addField(&h, ws.interner.get(c.name));
-        addField(&h, ws.interner.get(c.edition));
-        h.update(&.{@backingInt(c.sysroot_tier)});
-        h.update(std.mem.asBytes(&c.root_file));
-    }
-    for (ws.crate_dep_edges.items) |edge| {
-        h.update(std.mem.asBytes(&edge.from));
-        h.update(std.mem.asBytes(&edge.to));
-        addField(&h, ws.interner.get(edge.alias));
-    }
-    var modules = ws.mod_files.iterator();
-    while (modules.next()) |e| {
-        h.update(std.mem.asBytes(e.key_ptr));
-        h.update(std.mem.asBytes(e.value_ptr));
-    }
+pub fn cacheExports(cache: DepCache, ws: *const ws_api.Workspace, compiler: ValId, stats: *Stats) !void {
     const keys = try cache.a.alloc(ValId, ws.files.len);
     defer cache.a.free(keys);
     const files = try cache.a.alloc(usize, ws.files.len);
@@ -169,8 +146,7 @@ pub fn buildKey(cache: DepCache, ws: *const @import("../sema/workspace.zig").Wor
     var count: usize = 0;
     for (0..ws.files.len) |i| {
         const file = ws.files.get(i);
-        addField(&h, ws.interner.get(file.path));
-        h.update(std.mem.asBytes(&file.crate_id));
+        if (file.crate_id == 0) continue;
         const cfg = &file.ast.cfg_env;
         var features = Hash.init(.{});
         features.update(&compiler);
@@ -181,8 +157,6 @@ pub fn buildKey(cache: DepCache, ws: *const @import("../sema/workspace.zig").Wor
         features.final(&config);
         const key = Key{ .crate_name = ws.interner.get(ws.crates.items(.name)[file.crate_id]), .ver = "exports-v2", .content_blake3 = bzex.hash(file.src), .features_hash = config };
         const file_id = key.valId();
-        h.update(&file_id);
-        if (file.crate_id == 0) continue;
         keys[count] = file_id;
         files[count] = i;
         count += 1;
@@ -199,7 +173,6 @@ pub fn buildKey(cache: DepCache, ws: *const @import("../sema/workspace.zig").Wor
             if (try recover(cache, value)) |existing| {
                 var hit = existing;
                 defer hit.deinit();
-                h.update(&value);
                 if (hit.bytes.len != 0 and hit.bytes.ptr == hit.extent.mapping.ptr + hit.extent.rows[0].offset) stats.mapped += 1;
                 stats.reused += 1;
                 continue;
@@ -224,12 +197,8 @@ pub fn buildKey(cache: DepCache, ws: *const @import("../sema/workspace.zig").Wor
             slot.value_ptr.* = try cache.stage(table.items, table.items.len >= 256);
             try changes.append(cache.a, .{ .key = key, .id = slot.value_ptr.* });
         }
-        h.update(slot.value_ptr);
     }
     if (changes.items.len != 0) try blpd.insertMany(cache.a, cache.io, cache.dir, changes.items);
-    var id: ValId = undefined;
-    h.final(&id);
-    return .{ .crate_name = name, .ver = "binary-v1", .content_blake3 = id, .features_hash = compiler };
 }
 
 pub fn restore(cache: DepCache, key: Key, path: Bytes, exec: bool, stats: *Stats) !bool {
@@ -252,3 +221,179 @@ pub fn emit(io: Io, path: Bytes, bytes: Bytes, exec: bool) !void {
     if (builtin.os.tag != .windows and exec) try file.file.setPermissions(io, .fromMode(0o755));
     try file.replace(io);
 }
+
+const ws_api = @import("../sema/workspace.zig");
+const Paths = std.StringHashMapUnmanaged(void);
+
+/// The mutable index only tells us where to scan. Binary keys always
+/// require a fresh sorted inventory and a digest of every file.
+pub const Probe = struct {
+    c: DepCache,
+    a: std.mem.Allocator,
+    index: Key,
+    started: i96,
+    pub fn init(c: DepCache, a: std.mem.Allocator, path: Bytes, name: Bytes, mode: Bytes, o: ws_api.LoadOptions) !Probe {
+        var h = Hash.init(.{});
+        addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, ".", a));
+        addField(&h, path);
+        addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, path, a));
+        addField(&h, mode);
+        h.update(&.{ @intFromBool(o.include_tests), @intFromBool(o.resolve_cargo_lock), @intFromBool(o.dep_interface_only), @intFromBool(o.compute_content_hashes) });
+        h.update(std.mem.asBytes(&o.jobs));
+        inline for (.{ "HOME", "CARGO_HOME", "BLAZE_SYSROOT" }) |env| addField(&h, ws_api.lookupEnv(o.environ, env) orelse "");
+        h.update(std.mem.asBytes(&o.features.len));
+        for (o.features) |f| addField(&h, f);
+        for (o.deps) |d| {
+            addField(&h, d.name);
+            addField(&h, d.path);
+            addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, d.path, a));
+        }
+        var id: ValId = undefined;
+        h.final(&id);
+        return .{ .c = c, .a = a, .started = Io.Timestamp.now(c.io, .real).nanoseconds, .index = .{ .crate_name = name, .ver = "roots-v1", .features_hash = try compilerId(c.io), .content_blake3 = id } };
+    }
+    pub fn fetch(self: Probe, key: Key) !?Hit {
+        const id = try blpd.lookup(self.c.a, self.c.io, self.c.dir, key.valId()) orelse return null;
+        return recover(self.c, id);
+    }
+    pub fn lookup(self: Probe) !?Key {
+        var hit = try self.fetch(self.index) orelse return null;
+        defer hit.deinit();
+        return self.scan(hit.bytes, null);
+    }
+    pub fn record(self: Probe, ws: *const ws_api.Workspace) !?Key {
+        var roots: Paths = .empty;
+        var expected: Paths = .empty;
+        for (0..ws.files.len) |i| {
+            const f = ws.files.get(i);
+            const path = ws.interner.get(f.path);
+            const full = Io.Dir.cwd().realPathFileAlloc(self.c.io, path, self.a) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            const parent = std.fs.path.dirname(full) orelse return null;
+            try expected.put(self.a, full, {});
+            var dir = parent;
+            for (0..5) |_| {
+                if (std.mem.eql(u8, std.fs.path.basename(dir), ".zig-cache")) {
+                    dir = parent;
+                    break;
+                }
+                if (try ws_api.pathExists(self.c.io, try std.fs.path.join(self.a, &.{ dir, "Cargo.toml" }))) break;
+                dir = std.fs.path.dirname(dir) orelse {
+                    dir = parent;
+                    break;
+                };
+            } else dir = parent;
+            try roots.put(self.a, dir, {});
+        }
+        var data: std.ArrayList(u8) = .empty;
+        var it = roots.keyIterator();
+        while (it.next()) |r| {
+            try data.appendSlice(self.a, r.*);
+            try data.append(self.a, 0);
+        }
+        if (data.items.len == 0) return null;
+        const key = try self.scan(data.items, &expected) orelse return null;
+        _ = try blpd.commit(self.c.a, self.c.io, self.c.dir, &.{.{ .key = self.index.valId(), .id = try self.c.stage(data.items, true) }});
+        return key;
+    }
+    fn scan(self: Probe, data: Bytes, expected: ?*Paths) !?Key {
+        return self.inventory(data, expected) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.UnstableInput, error.AccessDenied => null,
+            else => return err,
+        };
+    }
+    fn inventory(self: Probe, data: Bytes, expected: ?*Paths) !Key {
+        const a = self.a;
+        const io = self.c.io;
+        var paths: Paths = .empty;
+        var seen: Paths = .empty;
+        var h = Hash.init(.{});
+        h.update(&self.index.valId());
+        var roots = std.mem.tokenizeScalar(u8, data, 0);
+        while (roots.next()) |root| {
+            var parent: ?Bytes = root;
+            while (parent) |p| : (parent = std.fs.path.dirname(p)) {
+                if ((try seen.getOrPut(a, p)).found_existing) break;
+                for ([_]Bytes{ "Cargo.toml", "Cargo.lock", ".cargo/config", ".cargo/config.toml" }) |leaf| {
+                    const path = try std.fs.path.join(a, &.{ p, leaf });
+                    if (try ws_api.pathExists(io, path)) try paths.put(a, path, {});
+                }
+            }
+            const dir = try Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
+            defer dir.close(io);
+            var walk = try dir.walkSelectively(a);
+            defer walk.deinit();
+            while (try walk.next(io)) |e| {
+                if (e.kind == .directory) {
+                    if (!std.mem.eql(u8, e.basename, ".git") and !std.mem.eql(u8, e.basename, ".blaze") and !std.mem.eql(u8, e.basename, "target") and !std.mem.eql(u8, e.basename, ".zig-cache")) try walk.enter(io, e);
+                    continue;
+                }
+                if (e.kind == .sym_link) {
+                    const resolved = try dir.realPathFileAlloc(io, e.path, a);
+                    if (!std.mem.startsWith(u8, resolved, root) or resolved.len <= root.len or resolved[root.len] != std.fs.path.sep) return error.UnstableInput;
+                    addField(&h, e.path);
+                    addField(&h, resolved);
+                    if (!ws_api.isSource(e.basename)) continue;
+                }
+                if (!ws_api.isSource(e.basename) and !std.mem.eql(u8, e.basename, "Cargo.toml") and !std.mem.eql(u8, e.basename, "Cargo.lock")) continue;
+                try paths.put(a, try std.fs.path.join(a, &.{ root, e.path }), {});
+            }
+        }
+        const names = try a.alloc(Bytes, paths.count());
+        var it = paths.keyIterator();
+        for (names) |*n| n.* = it.next().?.*;
+        std.mem.sortUnstable(Bytes, names, {}, less);
+        const sums = try a.alloc(?ValId, names.len);
+        var group: Io.Group = .init;
+        const lanes = @min(8, names.len);
+        for (0..lanes) |i| group.async(io, digest, .{ self.c, names, sums, i, lanes });
+        try group.await(io);
+        for (names, sums) |path, sum| {
+            const id = sum orelse return error.UnstableInput;
+            // The loader can replace f.src with macro-expanded bytes. Bind
+            // the image to the original disk bytes and reject concurrent edits.
+            if (expected) |map| {
+                _ = map.remove(path);
+                if ((try Io.Dir.cwd().statFile(io, path, .{})).ctime.nanoseconds >= self.started) return error.UnstableInput;
+            }
+            addField(&h, path);
+            h.update(&id);
+        }
+        if (expected) |map| if (map.count() != 0) return error.UnstableInput;
+        var key = self.index;
+        key.ver = "image-v1";
+        h.final(&key.content_blake3);
+        return key;
+    }
+    fn less(_: void, x: Bytes, y: Bytes) bool {
+        return std.mem.lessThan(u8, x, y);
+    }
+    fn digest(c: DepCache, names: []const Bytes, sums: []?ValId, start: usize, stride: usize) Io.Cancelable!void {
+        var i = start;
+        while (i < names.len) : (i += stride) {
+            sums[i] = hashFile(c.io, names[i]) catch |err| {
+                std.log.warn("cache input {s}: {s}", .{ names[i], @errorName(err) });
+                sums[i] = null;
+                continue;
+            };
+        }
+    }
+    fn hashFile(io: Io, path: Bytes) !ValId {
+        const file = try Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        var buf: [64 * 1024]u8 = undefined;
+        var h = Hash.init(.{});
+        var offset: u64 = 0;
+        while (true) {
+            const n = try file.readPositional(io, &.{&buf}, offset);
+            if (n == 0) break;
+            h.update(buf[0..n]);
+            offset += n;
+        }
+        var id: ValId = undefined;
+        h.final(&id);
+        return id;
+    }
+};
