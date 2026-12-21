@@ -1,0 +1,357 @@
+//! Prefix type constructors, digits for parameters. A rule is its head
+//! followed by a space and its obligation, if any.
+const std = @import("std");
+const ids = @import("../../ids.zig");
+const defs = @import("../../names/defs.zig");
+const q = @import("../../items/query.zig");
+const ty = @import("../ty.zig");
+const infer = @import("../infer.zig");
+const root = @import("root.zig");
+const Def = ids.Def;
+const T = ty.Term;
+pub fn id(c: u8) Def {
+    return .fromRaw(c);
+}
+const params = [_]q.Generics.Param{
+    .{ .name = .empty, .def = id('0'), .sort = .ty },
+    .{ .name = .empty, .def = id('1'), .sort = .ty },
+};
+fn gens(n: usize) q.Generics {
+    return .{ .parent = null, .start = 0, .own = params[0..n], .has_self = false, .late_regions = 0 };
+}
+const Row = struct {
+    g: q.Generics = gens(0),
+    tr: q.Trait = .{ .items = &.{}, .flags = .{} },
+    im: ?q.Impl = null,
+    lang: ?q.LangItem = null,
+    bound: [1]T = .{.err},
+    value: ?T = null,
+    sig: ?q.Signature = null,
+};
+pub const World = struct {
+    ts: ty.Types,
+    rows: [192]Row = @splat(.{}),
+    end: u8 = 128,
+    pub fn init(_: std.mem.Allocator, ts: ty.Types) World {
+        return .{ .ts = ts };
+    }
+    pub fn deinit(_: *World) void {}
+    pub fn setup(w: *World) !void {
+        for ("ABCDEFGHIJKLMNOPQRSTUVWXYZ") |c| {
+            w.rows[c].g = gens(if (contains("FGBNUQHR", c)) 2 else 1);
+            w.rows[c].g.has_self = true;
+        }
+        for ("ISCLNTUDP", [_]q.LangItem{ .iterator, .sized, .copy, .clone, .@"fn", .tuple_trait, .unsize, .destruct, .fn_ptr_trait }) |c, l| w.rows[c].lang = l;
+        w.rows['A'].tr.flags.auto = true;
+        w.rows['Q'].lang = .fn_once;
+        w.rows['Q'].tr.items = &.{comptime id('=')};
+        w.rows['='].lang = .fn_once_output;
+        w.rows['='].g = gens(2);
+        w.rows['E'].lang = .future_trait;
+        w.rows['H'].lang = .async_fn;
+        w.rows['R'].lang = .coroutine;
+        w.rows['V'].lang = .freeze;
+        w.rows['V'].tr.flags.auto = true;
+        w.rows['Y'].bound[0] = try w.goal("X0");
+        w.rows['Z'].bound[0] = try w.goal("Y0");
+        w.rows['J'].tr.items = &.{comptime id('@')};
+        w.rows['@'].g = gens(1);
+        w.rows['@'].bound[0] = try w.goal("I%0");
+        w.rows['m'].g = gens(1);
+        w.rows['!'].value = try w.parse("&r");
+        w.rows['#'].value = try w.parse("0");
+        w.rows['$'].value = try w.parse("0");
+        for ("hkj") |c| {
+            const input = try w.parse(if (c == 'k') "'x" else "x");
+            const tys = try w.ts.list(&.{ .of(.ty, input), .of(.ty, if (c == 'j') try w.parse("p") else .bool) });
+            w.rows[c].sig = .{ .regions = @intFromBool(c == 'k'), .sig = try w.ts.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }), .constness = .not, .has_self = false };
+        }
+        for ([_][]const u8{
+            "Ii",  "Im0 I0", "J0 I0", "F00",   "Fbi",      "G01 F10",
+            "B00", "Bbi",    "O0 L0", "Lb",    "N&01 N01", "-An",
+            "Xb",  "Yb",     "Zb",    "W0 W0",
+        }) |rule| try w.add(rule);
+    }
+    fn contains(text: []const u8, c: u8) bool {
+        return std.mem.indexOfScalar(u8, text, c) != null;
+    }
+    pub fn add(w: *World, rule: []const u8) !void {
+        const r = &w.rows[w.end];
+        var it = std.mem.tokenizeScalar(u8, rule, ' ');
+        const h = w.ts.get(try w.goal(it.next().?)).is_trait;
+        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = .not }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
+        if (it.next()) |b| r.bound[0] = try w.goal(b);
+        if (it.next() != null) return error.BadRule;
+        r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
+        w.end += 1;
+    }
+    fn read(w: *World, src: *[]const u8) anyerror!T {
+        const c = src.*[0];
+        src.* = src.*[1..];
+        const ts = w.ts;
+        return switch (c) {
+            '0', '1' => ts.make(.{ .param = .{ .index = c - '0', .name = .empty } }),
+            'x' => .i32,
+            'y' => .bool,
+            's' => .prim(.str),
+            'u' => .unit,
+            'v' => .never,
+            'i', 'n', 'r', 'b' => ts.make(.{ .adt = .{ .def = id(c), .args = .no_args } }),
+            'm' => ts.make(.{ .adt = .{ .def = id(c), .args = try w.single(src) } }),
+            '%' => ts.make(.{ .alias = .{ .kind = .projection, .def = id('@'), .args = try w.single(src) } }),
+            't' => ts.make(.{ .tuple = .{ .elems = try w.single(src) } }),
+            'a' => ts.make(.{ .slice = .{ .elem = try w.read(src) } }),
+            'g', 'p', 'c' => ts.make(.{ .coroutine = .{ .def = id(c), .args = .no_args } }),
+            'l' => ts.make(.{ .array = .{ .elem = try w.read(src), .len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 4, .w1 = 0, .w2 = 0, .w3 = 0 } }) } }),
+            'h', 'k', 'j' => ts.make(.{ .closure = .{ .def = id(c), .args = .no_args } }),
+            'f' => ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = w.rows['h'].sig.?.sig } }),
+            '&', '*', '\'' => ts.make(.{ .ref = .{ .ty = try w.read(src), .region = if (c == '\'') try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } }) else .re_erased, .mutability = if (c == '*') .mut else .not } }),
+            'd' => blk: {
+                const p = try ts.make(.{ .exists_trait = .{ .trait = id(src.*[0]), .args = .no_args } });
+                src.* = src.*[1..];
+                break :blk ts.make(.{ .dynamic = .{ .regions = 0, .preds = try ts.list(&.{.of(.ty, p)}), .region = .re_erased } });
+            },
+            else => error.BadType,
+        };
+    }
+    fn single(w: *World, src: *[]const u8) !T {
+        return w.ts.list(&.{.of(.ty, try w.read(src))});
+    }
+    pub fn parse(w: *World, text: []const u8) !T {
+        var src = text;
+        const out = try w.read(&src);
+        if (src.len != 0) return error.BadType;
+        return out;
+    }
+    pub fn goal(w: *World, text: []const u8) !T {
+        const pos: usize = @intFromBool(text[0] == '-');
+        const c = text[pos];
+        var src = text[pos + 1 ..];
+        if (src[0] == ' ') src = src[1..];
+        const regions: u32 = @intFromBool(contains(src, '\''));
+        if (c == '=') {
+            const self = try w.read(&src);
+            const input = try w.read(&src);
+            const args = try w.ts.list(&.{ .of(.ty, self), .of(.ty, input) });
+            return w.ts.make(.{ .is_projection = .{ .regions = regions, .def = id(c), .args = args, .term = .of(.ty, try w.parse(src)) } });
+        }
+        if (c == '@') {
+            const args = try w.single(&src);
+            return w.ts.make(.{ .is_projection = .{ .regions = regions, .def = id(c), .args = args, .term = .of(.ty, try w.parse(src)) } });
+        }
+        const first = ty.Arg.of(.ty, try w.read(&src));
+        const args = if (src.len == 0) try w.ts.list(&.{first}) else try w.ts.list(&.{ first, .of(.ty, try w.parse(src)) });
+        return w.ts.make(.{ .is_trait = .{ .regions = regions, .trait = id(c), .args = args, .polarity = if (pos == 1) .negative else .positive, .constness = .not } });
+    }
+    pub fn lang(w: *World, comptime l: q.LangItem) ?Def {
+        for (&w.rows, 0..) |*r, i| if (r.lang == l) return id(@intCast(i));
+        return null;
+    }
+    pub fn langOf(w: *World, d: Def) ?q.LangItem {
+        return w.rows[d.index].lang;
+    }
+    pub fn trait(w: *World, d: Def) q.Error!*const q.Trait {
+        return &w.rows[d.index].tr;
+    }
+    pub fn impl(w: *World, d: Def) q.Error!*const q.Impl {
+        return &w.rows[d.index].im.?;
+    }
+    pub fn generics(w: *World, d: Def) q.Error!*const q.Generics {
+        return &w.rows[d.index].g;
+    }
+    pub fn predicates(w: *World, d: Def) q.Error![]const T {
+        const b = &w.rows[d.index].bound;
+        return if (b[0] == T.err) &.{} else b;
+    }
+    pub const superPredicates = predicates;
+    pub const itemBounds = predicates;
+    pub fn typeOf(w: *World, d: Def) q.Error!T {
+        return w.rows[d.index].value orelse error.Reported;
+    }
+    pub fn signature(w: *World, d: Def) q.Error!q.Signature {
+        return w.rows[d.index].sig orelse error.Reported;
+    }
+    pub fn callable(w: *World, d: Def) q.Error!q.Callable {
+        return .{ .kind = .fn_, .signature = try w.signature(d), .captures = .no_args };
+    }
+    pub fn coroutine(_: *World, d: Def) q.Error!q.Coroutine {
+        return .{ .kind = switch (d.index) {
+            'g' => .gen,
+            'p' => .future,
+            'c' => .plain,
+            else => return error.Reported,
+        }, .resume_ty = .unit, .yield_ty = .i32, .output = .bool, .fields = .no_args };
+    }
+    pub fn parent(_: *World, d: Def) ?Def {
+        return if (d == id('@')) id('J') else if (d == id('=')) id('Q') else null;
+    }
+    pub fn name(_: *World, d: Def) ids.Symbol {
+        return @fromBackingInt(if (d == id('$')) @as(u32, '@') else d.raw());
+    }
+    pub fn kind(_: *World, d: Def) defs.Kind {
+        return switch (d.index) {
+            '$', '@', '=' => .assoc_type,
+            'A'...'Z' => .trait,
+            'h', 'k', 'j' => .closure,
+            128...191 => .impl,
+            else => .struct_,
+        };
+    }
+    fn record(comptime c: u8, comptime fields: []const Def) q.Adt {
+        return .{ .kind = .struct_, .variants = &.{.{ .def = id(c), .constructor = null, .shape = .tuple, .fields = fields, .discriminant = .previous_plus_one }}, .repr = .{} };
+    }
+    const recursive = record('r', &.{id('!')});
+    const adapter = record('m', &.{id('#')});
+    const unit = record('i', &.{});
+    pub fn adt(_: *World, d: Def) q.Error!*const q.Adt {
+        return switch (d.index) {
+            'r' => &recursive,
+            'm' => &adapter,
+            'i', 'n', 'b' => &unit,
+            else => error.Reported,
+        };
+    }
+    pub const Iterator = struct {
+        w: *World,
+        tr: Def,
+        key: q.SelfKey,
+        i: u8 = 128,
+        pub fn next(it: *Iterator) ?Def {
+            while (it.i < it.w.end) {
+                const i = it.i;
+                it.i += 1;
+                const im = it.w.rows[i].im.?;
+                if (im.trait.?.def != it.tr) continue;
+                const key = q.SelfKey.of(it.w.ts, im.self);
+                if (key == .any or it.key == .any or std.meta.eql(key, it.key)) return id(i);
+            }
+            return null;
+        }
+    };
+    pub fn implsOf(w: *World, tr: Def, key: q.SelfKey) Iterator {
+        return .{ .w = w, .tr = tr, .key = key };
+    }
+};
+
+test "rust.types trait rules, projections, objects, higher ranked calls and recursive auto traits" {
+    const a = std.testing.allocator;
+    const global = try a.create(ty.Global);
+    defer a.destroy(global);
+    try global.init(a);
+    defer global.deinit();
+    const local = try a.create(ty.Types.Local);
+    defer a.destroy(local);
+    try local.init(a);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = global, .local = local };
+    var w = World.init(a, ts);
+    defer w.deinit();
+    try w.setup();
+    var cache: root.Cache = .{};
+    var table = infer.Table.init(a, ts);
+    defer table.deinit();
+    var count: usize = 0;
+    const Group = struct { env: []const u8 = "", yes: []const u8 = "", no: []const u8 = "" };
+    for ([_]Group{
+        .{
+            .yes = "Ii Imi Immi Immmi Immmmmmmmmmi Ji Jmi Jmmi Jmmmi Jmmmmmmmmmmi @ii @mimi @mmimmi",
+            .no = "Ib Imb Immb Immmb Immmmmmmmmmb Jb Jmb Jmmb Jmmmb Jmmmmmmmmmmb @ib @mii @immi",
+        },
+        .{
+            .yes = "Fii Fbi Fbb Fxx Fyy Fmimi F&x&x Gii Gib Gbb Gxx Gyy Gmimi G&x&x",
+            .no = "Fib Fix Fxy Fyx Fmii Fimi F&xx Gbi Gix Gxy Gyx Gmii Gimi G&xx",
+        },
+        .{
+            .yes = "Bii Bbi Bbb Bxx Byy Bmimi B&x&x Ob Ox Oy Otx O&x Of Oh Ok",
+            .no = "Bib Bix Bxy Byx Bmii Bimi B&xx Oi On Or Omi Oti O*x Oax",
+        },
+        .{
+            .yes = "Nhtx N&htx N&&htx N&&&htx Nftx N&ftx Nkt'x",
+            .no = "Nhty N&hty N&&hty N&&&hty Nfty N&fty Nkt'y Nhu Nitx",
+        },
+        .{
+            .yes = "Ai Ar A&r Amr Ammr Atmr A&mr A*mr Aax A&x A*y Ah Ak Af",
+            .no = "An A&n A*n Amn Ammn Atmn A&mn A*mn Aan At&n",
+        },
+        .{
+            .yes = "Sx Sy Si Sr Smi Su Stx Sty S&x S*x S&ax S&s S&dX Sh Sk Sf",
+            .no = "Ss Sax Say SdX SdY SdZ",
+        },
+        .{
+            .yes = "Cx Cy Cu Ctx Cty Cttx C&x C&i C&s Cf Ch Ck Lx Ly Lu Ltx Lty Lttx L&x L&i L&s Lf Lh Lk",
+            .no = "Ci Cb Cti C*x C*i Cax Cs Li Lti L*x L*i Lax Ls",
+        },
+        .{
+            .yes = "Tu Ttx Tty Tti Tttx Tt&x Pf Dx Dy Di Db Dr Dtx D&x Df",
+            .no = "Tx Ty Ti T&x Tf Th Px Py Pi Pu Ptx P&f Ph Pk",
+        },
+        .{
+            .yes = "Xb Yb Zb XdX XdY XdZ YdY YdZ ZdZ UdZdX UdZdY UdYdX",
+            .no = "Xi Yi Zi YdX ZdX ZdY UdXdZ UdYdZ",
+        },
+        .{
+            .yes = "Ig Ep Rcu Hjtx Qhtx Qkt'x =htxy =kt'xy Ulxax Ulyay Clx Llx Vx Vr",
+            .no = "Ip Eg Rcx Hhtx Hjty Qhty Qkt'y =htxx =kt'xx Ulxay Ulyax Cli Lli",
+        },
+        .{ .env = "Z0", .yes = "Z0 Y0 X0" },
+        .{ .env = "I0", .yes = "I0 Im0 J0 Jm0 @00" },
+        .{ .env = "J0", .yes = "I%0" },
+        .{ .env = "Fi0", .yes = "Fi0 G0i Fii" },
+    }) |g| {
+        const env = if (g.env.len == 0) T.no_args else try ts.list(&.{.of(.ty, try w.goal(g.env))});
+        var s = root.Solver(*World).init(&w, &table, &cache, env);
+        for ([_][]const u8{ g.yes, g.no }, 0..) |line, i| {
+            var it = std.mem.tokenizeScalar(u8, line, ' ');
+            while (it.next()) |text| {
+                const expected: @FieldType(root.Result, "status") = if (i == 0) .yes else .no;
+                const goal = try w.goal(text);
+                const answer = s.prove(goal) catch |err| {
+                    std.debug.print("goal {s} under {s}\n", .{ text, g.env });
+                    return err;
+                };
+                if (answer.status != expected) std.debug.print("goal {s} under {s}\n", .{ text, g.env });
+                try std.testing.expectEqual(expected, answer.status);
+                count += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(270, count);
+}
+
+// zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
+test "rust.types adapter chain throughput and recursion limits" {
+    const a = std.testing.allocator;
+    var global: ty.Global = undefined;
+    try global.init(a);
+    defer global.deinit();
+    var local: ty.Types.Local = undefined;
+    try local.init(a);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = &global, .local = &local };
+    var w = World.init(a, ts);
+    defer w.deinit();
+    try w.setup();
+    var cache: root.Cache = .{};
+    var table = infer.Table.init(a, ts);
+    defer table.deinit();
+    var s = root.Solver(*World).init(&w, &table, &cache, .no_args);
+    const text = "I" ++ "mmmmmmmmmmmmmmmmmmmm" ++ "i";
+    const goal20 = try w.goal(text);
+    const start = now();
+    try std.testing.expect((try s.prove(goal20)).status == .yes);
+    const cold = now() - start;
+    if (@import("builtin").mode == .fast) {
+        const n = 1000000;
+        const begin = now();
+        for (0..n) |_| try std.testing.expect((try s.prove(goal20)).status == .yes);
+        const elapsed = now() - begin;
+        std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
+    }
+    try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
+    try std.testing.expect((try s.prove(try w.goal("I" ++ "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm" ++ "b"))).status == .overflow);
+    const failed = try s.prove(try w.goal("Jmb"));
+    try std.testing.expectEqual(try w.goal("Ib"), failed.failed.?);
+}
+fn now() i128 {
+    return std.Io.Timestamp.now(std.testing.io, .boot).nanoseconds;
+}
