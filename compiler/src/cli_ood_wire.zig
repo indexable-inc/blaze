@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const reports = @import("report/mod.zig");
 const main = @import("main.zig");
 const ssa = main.ssa;
 const lower = main.lower;
@@ -148,6 +149,35 @@ pub fn cmdOodInfo(stdout: anytype) !void {
     defer gpu.deinit();
     try stdout.print("blaze ood-info: metal_device=\"{s}\" unified_memory=true metal_compile_ms={d:.3}\n", .{ gpu.device_name, gpu.compile_ms });
 }
+/// Report strings and chip storage live in the caller's report arena.
+pub fn buildOodInfoReport(a: Allocator) !reports.Report {
+    const hw = if (is_darwin_arm64) @import("ood/ldnp_branchless_sme2.zig").probeHwFeatures() else {};
+    const sme2 = is_darwin_arm64 and hw.feat_sme2 and sme.hasSme2();
+    const svl = if (is_darwin_arm64) @max(hw.sme_svl_bytes, sme.probeSvlBytes()) else 0;
+    const supported = is_darwin_arm64 and sfi.supported;
+    const device: ?[]const u8 = if (is_darwin_arm64) gpu: {
+        const ctx = @import("ood2/metal_zerocopy.zig").MetalContext.init() catch |err| {
+            if (err == error.MetalUnavailable) break :gpu null;
+            return err;
+        };
+        defer ctx.deinit();
+        break :gpu try a.dupe(u8, ctx.device_name);
+    } else null;
+    return .{
+        .header = .{ .command = "ood-info", .subject = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag), .status = .ok, .summary = "Hardware capabilities" },
+        .metrics = try a.dupe(reports.MetricChip, &.{
+            .{ .label = "CPUs", .value = try std.fmt.allocPrint(a, "{d}", .{try std.Thread.getCpuCount()}) },
+            .{ .label = "L1D", .value = if (is_darwin_arm64) try std.fmt.allocPrint(a, "{d} B", .{hw.l1d_bytes}) else "unknown" },
+            .{ .label = "L1I", .value = if (is_darwin_arm64) try std.fmt.allocPrint(a, "{d} B", .{hw.l1i_bytes}) else "unknown" },
+            .{ .label = "Cacheline", .value = if (is_darwin_arm64) try std.fmt.allocPrint(a, "{d} B", .{hw.cacheline_bytes}) else "unknown" },
+            .{ .label = "SME2", .value = if (sme2) "available" else "unavailable", .tone = if (sme2) .ok else .warn },
+            .{ .label = "SVL", .value = try std.fmt.allocPrint(a, "{d} B", .{svl}) },
+            .{ .label = "SFI", .value = if (supported) "supported" else "unsupported", .tone = if (supported) .ok else .warn },
+            .{ .label = "Metal GPU", .value = device orelse "unavailable", .tone = if (device != null) .ok else .warn },
+        }),
+    };
+}
+
 pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
     if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     const specs = [_]lazy.FnSpec{.{.callees=&.{1}}, .{}};
@@ -192,8 +222,8 @@ pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
     }
 }
 
-pub const IncTestStats = struct { passed: usize = 0, failed: usize = 0, executed_tests: usize = 0, cache_hits: usize = 0, impure_forced: usize = 0, code_words: u32 = 0, elapsed_ns: u64 = 0 };
-const TestState = struct { expect_panic: ?bool = null, status: enum { cached, ok, failed, timeout } = .cached };
+pub const IncTestStats = struct { timed_out: usize = 0, passed: usize = 0, failed: usize = 0, executed_tests: usize = 0, cache_hits: usize = 0, impure_forced: usize = 0, code_words: u32 = 0, elapsed_ns: u64 = 0 };
+const TestState = struct { duration_ms: f64 = 0, expect_panic: ?bool = null, status: enum { cached, ok, failed, timeout } = .cached };
 const LazySuite = struct {
     gpa: Allocator, module: *const ssa.Module, states: []TestState, timeout_ms: u32,
     arena: ?jit.JitArena = null, words: u32 = 0,
@@ -205,13 +235,19 @@ const LazySuite = struct {
             self.words = code.code_words;
         }
         const state = &self.states[id];
+        const start = inc.now();
         const outcome = try self.arena.?.callTestWithTimeout(id, self.timeout_ms);
+        state.duration_ms = @as(f64, @floatFromInt(inc.now() - start)) / 1e6;
         state.status = if (outcome == .timed_out) .timeout else if (if (state.expect_panic.?) outcome == .panicked else outcome == .passed) .ok else .failed;
         return .{ .exit_code = @intFromBool(state.status != .ok) };
     }
 };
 
 pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, timeout_ms: u32, panic_addr: u64, ignored: *usize) !IncTestStats {
+    return runIncrementalTestsWithCases(gpa, io, stdout, module, tests, cache_path, timeout_ms, panic_addr, ignored, true, null);
+}
+
+pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, timeout_ms: u32, panic_addr: u64, ignored: *usize, emit_lines: bool, cases_out: ?*std.ArrayList(reports.TestCase)) !IncTestStats {
     if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -288,7 +324,18 @@ pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *con
         const status = states[t.fn_id].status;
         if (t.ignored) ignored.* += 1 else if (status == .failed or status == .timeout) stats.failed += 1 else stats.passed += 1;
         const label: []const u8 = if (t.ignored) "ignored" else switch (status) { .cached => "ok (cached)", .ok => "ok", .failed => "FAILED", .timeout => "TIMEOUT" };
-        try stdout.print("test {s} ... {s}\n", .{ t.name, label });
+        if (!t.ignored and status == .timeout) stats.timed_out += 1;
+        if (cases_out) |cases| try cases.append(gpa, .{
+            .name = t.name,
+            .status = if (t.ignored) .ignored else switch (status) {
+                .cached, .ok => .pass,
+                .failed => .fail,
+                .timeout => .timeout,
+            },
+            .duration_ms = states[t.fn_id].duration_ms,
+            .detail = if (!t.ignored and status == .cached) "cached" else null,
+        });
+        if (emit_lines) try stdout.print("test {s} ... {s}\n", .{ t.name, label });
     }
     if (report.executed_tests > 0) {
         // runSuite treats every stored verdict as success. Persist only passes.
@@ -346,6 +393,16 @@ test "incremental .bl cold warm and selective edit" {
         var ignored: usize = 0;
         const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&main.jit.blazeTestPanicUnwind), &ignored);
         try std.testing.expect(r.passed == 2 and r.cache_hits == hits and r.executed_tests == 2 - hits);
+        const before = out.written().len;
+        var cases: std.ArrayList(reports.TestCase) = .empty;
+        defer cases.deinit(std.testing.allocator);
+        _ = try runIncrementalTestsWithCases(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&main.jit.blazeTestPanicUnwind), &ignored, false, &cases);
+        try std.testing.expectEqual(before, out.written().len);
+        try std.testing.expectEqual(2, cases.items.len);
+        for (cases.items) |case| {
+            try std.testing.expectEqual(.pass, case.status);
+            try std.testing.expectEqualStrings("cached", case.detail orelse return error.ExpectedCacheHit);
+        }
     }
 }
 test "superopt carry identity saves cycles and persists" {
@@ -368,6 +425,8 @@ test "OOD discovery and speculation" {
     const l = try f.compile("fn main()->i32 { 42 }", false);
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
     try cmdOodInfo(&out.writer);
+    const hardware = try buildOodInfoReport(f.arena.allocator());
+    try std.testing.expectEqual(8, hardware.metrics.len);
     const r = try runSpeculativePass(std.testing.allocator, &l.module, l.main_fn.?);
     try std.testing.expect(out.written().len > 0 and r.compiled_total > 0);
 }

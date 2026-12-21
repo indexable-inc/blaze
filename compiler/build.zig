@@ -50,6 +50,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_climb_tests = b.addRunArtifact(climb_tests);
 
+    const report_tests = b.addTest(.{
+        .name = "report_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/report/report_tests.zig"),
+            .target = target,
+            .link_libc = true,
+            .optimize = optimize,
+        }),
+    });
+    const run_report_tests = b.addRunArtifact(report_tests);
+
     const backend_tests = b.addTest(.{
         .name = "backend_tests",
         .root_module = b.createModule(.{
@@ -289,6 +300,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all blaze unit & live Apple Silicon E2E tests");
     test_step.dependOn(&run_front_tests.step);
     test_step.dependOn(&run_climb_tests.step);
+    test_step.dependOn(&run_report_tests.step);
     test_step.dependOn(&run_backend_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
     test_step.dependOn(&run_store_tests.step);

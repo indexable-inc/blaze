@@ -301,3 +301,54 @@ test "presentation overrides leave the borrowed report and machine data intact" 
     }
     try t.expectEqualStrings("ripgrep 16.0.0", report.header.subject);
 }
+
+test "standalone hint uses styled pills only on rich terminals" {
+    _ = r.tty;
+    _ = r.ansi;
+    for (formats) |fmt| {
+        var out = Buffer.init(t.allocator);
+        defer out.deinit();
+        try r.renderHint(r.importHint("1 ms"), fmt, &out.writer);
+        const text = out.written();
+        switch (fmt) {
+            .tty => {
+                try has(text, "⚡ ");
+                try has(text, "\x1b[38;2;");
+                try absent(text, "`");
+                try absent(text, "'");
+            },
+            .plain => try linesOnly(text),
+            .agent, .html, .json => try t.expectEqual(0, text.len),
+        }
+    }
+}
+
+test "output options consume only their own values" {
+    var cfg = r.OutputConfig.init(null, null);
+    var i: usize = 0;
+    const args = &[_][]const u8{ "--format", "json", "--report-html=report.html", "--format=bad" };
+    try t.expect(try cfg.consume(args, &i));
+    try t.expectEqual(r.Format.json, cfg.format);
+    i += 1;
+    try t.expect(try cfg.consume(args, &i));
+    try t.expectEqualStrings("report.html", cfg.report_html.?);
+    i += 1;
+    try t.expectError(error.InvalidFormat, cfg.consume(args, &i));
+}
+
+test "writeHtmlReport succeeds through an existing symlinked parent directory" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const dest = try std.fs.path.join(t.allocator, &.{ root, "link", "report.html" });
+    defer t.allocator.free(dest);
+    try r.writeHtmlReport(io, dest, r.sampleRipgrepReport());
+    const written = try tmp.dir.readFileAlloc(io, "real/report.html", t.allocator, .limited(256 * 1024));
+    defer t.allocator.free(written);
+    try has(written, "<!DOCTYPE html>");
+    try has(written, "ripgrep 16.0.0");
+}

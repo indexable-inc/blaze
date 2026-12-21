@@ -1,5 +1,6 @@
 //! Borrowed report constructors and streaming projections. The caller owns
 //! the underlying data and flushes the writer after the last report.
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub const model = @import("model.zig");
@@ -286,4 +287,71 @@ pub fn sampleRipgrepReport() Report {
     }};
     report.footer = "Preview includes test and dependency diagnostics.";
     return report;
+}
+
+pub const renderHint = tty.renderHint;
+
+pub fn detectFormatFromEnv(is_tty: bool, flag: ?Format) Format {
+    const no = std.mem.span(std.c.getenv("NO_COLOR") orelse "");
+    const force = std.mem.span(std.c.getenv("CLICOLOR_FORCE") orelse "");
+    const ci = std.mem.span(std.c.getenv("CI") orelse "");
+    return detectFormat(is_tty, no.len != 0, force.len != 0 and !std.mem.eql(u8, force, "0"), ci.len != 0 and !std.mem.eql(u8, ci, "0") and !std.ascii.eqlIgnoreCase(ci, "false"), flag);
+}
+
+pub const OutputConfig = struct {
+    explicit_format: ?Format = null,
+    format: Format = .plain,
+    report_html: ?[]const u8 = null,
+
+    pub fn init(flag: ?Format, path: ?[]const u8) OutputConfig {
+        const is_tty = if (builtin.os.tag == .windows) false else std.c.isatty(2) != 0;
+        return .{ .explicit_format = flag, .format = detectFormatFromEnv(is_tty, flag), .report_html = path };
+    }
+
+    pub fn unified(self: OutputConfig) bool {
+        return self.format == .tty or self.explicit_format != null or self.report_html != null;
+    }
+
+    /// Caller advances past the flag. Consume only a separate value here.
+    pub fn consume(self: *OutputConfig, args: []const []const u8, i: *usize) !bool {
+        const arg = args[i.*];
+        for ([_][]const u8{ "--format", "--report-html" }) |name| {
+            const invalid = if (std.mem.eql(u8, name, "--format")) error.InvalidFormat else error.MissingReportPath;
+            const value = if (std.mem.eql(u8, arg, name)) blk: {
+                if (i.* + 1 >= args.len or std.mem.startsWith(u8, args[i.* + 1], "--")) return invalid;
+                i.* += 1;
+                break :blk args[i.*];
+            } else if (std.mem.startsWith(u8, arg, name) and arg.len > name.len and arg[name.len] == '=') arg[name.len + 1 ..] else continue;
+            if (value.len == 0) return invalid;
+            if (std.mem.eql(u8, name, "--format")) {
+                self.format = parseFormat(value) orelse return invalid;
+                self.explicit_format = self.format;
+            } else self.report_html = value;
+            return true;
+        }
+        return false;
+    }
+};
+
+pub fn writeHtmlReport(io: std.Io, path: []const u8, rep: Report) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len != 0) {
+            if (cwd.openDir(io, dir, .{})) |opened| {
+                opened.close(io);
+            } else |err| {
+                if (err != error.FileNotFound) return err;
+                try cwd.createDirPath(io, dir);
+            }
+        }
+    }
+    const file = if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.createFileAbsolute(io, path, .{})
+    else
+        try cwd.createFile(io, path, .{});
+    defer file.close(io);
+    var buf: [8192]u8 = undefined;
+    var out = file.writer(io, &buf);
+    try render(rep, .html, &out.interface);
+    try out.interface.flush();
 }

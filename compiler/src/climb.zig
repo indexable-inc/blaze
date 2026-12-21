@@ -1,4 +1,5 @@
 //! Cargo lockfile and manifest traversal, test execution and blocker prioritization.
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -994,7 +995,71 @@ pub fn writeReportJson(writer: anytype, dag: *const CrateDag, report: *const Cli
     try writer.writeAll("\n");
 }
 
+const ui = @import("report/mod.zig");
+
+/// The caller owns the arena and keeps the climb results alive through rendering.
+pub fn buildUnifiedReport(a: Allocator, subject: []const u8, dag: *const CrateDag, r: *const ClimbReport) !ui.Report {
+    const rows = try a.alloc(ui.ClimbRow, r.results.len);
+    var aggregate_ms: f64 = 0;
+    var diff_failed = false;
+    for (r.results, rows) |result, *row| {
+        row.* = .{
+            .depth = result.depth,
+            .name = result.name,
+            .version = result.version,
+            .status = switch (result.status) {
+                .PASS => .pass,
+                .FAIL_EXEC => .exec,
+                .BLOCKED_LOWER => .lower,
+                .BLOCKED_TYPECK => .sema,
+                .BLOCKED_PARSE => .parse,
+                .TIMEOUT => .timeout,
+                .UNRESOLVED => .skipped,
+            },
+            .elapsed_ms = @floatFromInt(result.elapsed_ms),
+            .passed_tests = result.passed_tests,
+            .failed_tests = result.failed_tests,
+            .diff_status = @tagName(result.diff_status),
+        };
+        aggregate_ms += row.elapsed_ms;
+        if (result.diff_status != .skipped and result.diff_status != .match) diff_failed = true;
+    }
+    const blockers = try a.alloc(ui.BlockerRow, r.blockers.len);
+    for (r.blockers, blockers) |b, *row| row.* = .{
+        .bellman_ev = b.bellman_ev,
+        .hits = std.math.cast(u32, b.total_hits) orelse return error.Overflow,
+        .exclusive_crates = std.math.cast(u32, b.crates_exclusively_blocked_count) orelse return error.Overflow,
+        .affected_crates = std.math.cast(u32, b.crates_affected.len) orelse return error.Overflow,
+        .module_path = b.suggested_lower_module.path(),
+        .error_class = b.error_class,
+        .symbol = b.symbol_or_construct,
+    };
+    var rep = ui.climbReport(subject, aggregate_ms, rows, blockers);
+    if (diff_failed) {
+        rep.header.status = .err;
+        rep.header.summary = "Differential check failed";
+    }
+    const s = StatusSummary.fromResults(r.results);
+    rep.metrics = try a.dupe(ui.MetricChip, &.{
+        .{ .label = "Crates", .value = try std.fmt.allocPrint(a, "{d}", .{dag.nodes.len}) },
+        .{ .label = "Leaves", .value = try std.fmt.allocPrint(a, "{d}", .{dag.leafCount()}) },
+        .{ .label = "Max depth", .value = try std.fmt.allocPrint(a, "{d}", .{dag.maxDepth()}) },
+        .{ .label = "Passed", .value = try std.fmt.allocPrint(a, "{d}", .{s.pass}), .tone = .ok },
+        .{ .label = "Blockers", .value = try std.fmt.allocPrint(a, "{d}", .{blockers.len}), .tone = if (blockers.len == 0) .ok else .err },
+    });
+    return rep;
+}
+
 pub fn runCli(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype) !u8 {
+    var buf: [4096]u8 = undefined;
+    var stderr: Io.File.Writer = .init(.stderr(), io, &buf);
+    const status = try runCliWithOutput(gpa, io, args, stdout, &stderr.interface, null, null);
+    try stderr.interface.flush();
+    return status;
+}
+
+pub fn runCliWithOutput(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype, stderr: anytype, explicit_format: ?ui.Format, report_html: ?[]const u8) !u8 {
+    var cfg: ui.OutputConfig = .{ .explicit_format = explicit_format, .report_html = report_html };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -1005,6 +1070,7 @@ pub fn runCli(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype)
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         const eq = std.mem.eql;
+        if (try cfg.consume(args, &i)) continue;
         if (eq(u8, arg, "--json")) {
             json = true;
         } else if (eq(u8, arg, "--diff-rustc")) {
@@ -1036,10 +1102,24 @@ pub fn runCli(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype)
     if (opts.blaze_bin.len == 0) opts.blaze_bin = std.process.executablePathAlloc(io, tmp) catch "blaze-zig";
     var dag = try buildCrateDag(gpa, io, root orelse return error.MissingRoot, .{});
     defer dag.deinit(gpa);
+    const start = Io.Clock.Timestamp.now(io, .boot);
     const report = try runClimb(gpa, io, &dag, opts);
     defer report.deinit(gpa);
+    const elapsed = watchElapsed(io, start);
     if (opts.emit_repros_dir) |dir| _ = try emitRepros(gpa, io, dir, &dag, &report);
-    if (json) try writeReportJson(stdout, &dag, &report) else try writeReportTable(stdout, &dag, &report);
+    const is_tty = if (builtin.os.tag == .windows) false else std.c.isatty(1) != 0;
+    cfg.format = ui.detectFormatFromEnv(is_tty, cfg.explicit_format);
+    const unified = !json and cfg.unified();
+    if (unified or cfg.report_html != null) {
+        var rep = try buildUnifiedReport(tmp, root orelse return error.MissingRoot, &dag, &report);
+        rep.header.total_ms = @floatFromInt(elapsed);
+        if (cfg.report_html) |path| try ui.writeHtmlReport(io, path, rep);
+        if (unified) switch (cfg.format) {
+            .plain, .tty => try ui.render(rep, cfg.format, stderr),
+            .json, .agent, .html => try ui.render(rep, cfg.format, stdout),
+        };
+    }
+    if (json) try writeReportJson(stdout, &dag, &report) else if (!unified) try writeReportTable(stdout, &dag, &report);
     for (report.results) |r| {
         if (r.status != .PASS or (r.diff_status != .skipped and r.diff_status != .match)) return 1;
     }

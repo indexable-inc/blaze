@@ -45,18 +45,7 @@ pub fn render(r: m.Report, o: m.RenderOptions, writer: *Writer) Error!void {
     for (r.fixes) |fix| try card(p, fix);
     for (r.hints) |h| {
         try w.writeByte('\n');
-        if (o.unicode) try w.writeAll("⚡ ");
-        try p.badge(.hint, h.label);
-        try w.writeByte(' ');
-        try p.inlineRich(h.text);
-        if (h.command) |cmd| {
-            if (std.mem.find(u8, h.text, cmd) == null) {
-                try w.writeByte(' ');
-                try p.code(cmd);
-            }
-        }
-        if (h.metric) |metric| try muted(p, metric);
-        try w.writeByte('\n');
+        try hintLine(p, h);
     }
     if (r.tests) |tests| try testResults(p, tests);
     if (r.climb_rows.len > 0) try climb(p, r.climb_rows);
@@ -390,4 +379,33 @@ test "lines projection escapes raw source bytes even across buffer drains" {
         .footer = (@as([1024]u8, @splat(122)) ++ "\x1b│"),
     }, .{ .unicode = false, .color = false }, &out.writer);
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "z\\x1b\\xe2\\x94\\x82\n"));
+}
+
+pub fn renderHint(h: m.Hint, format: m.Format, writer: *Writer) Error!void {
+    switch (format) {
+        .tty => try hintLine(.{ .writer = writer, .caps = a.Caps.rich(88) }, h),
+        .plain => {
+            var buf: [512]u8 = undefined;
+            var lines = Lines{ .sink = writer, .writer = .{ .buffer = &buf, .vtable = &.{ .drain = Lines.drain } } };
+            try hintLine(.{ .writer = &lines.writer, .caps = a.Caps.plain(88) }, h);
+            try lines.writer.flush();
+        },
+        .html, .agent, .json => {},
+    }
+}
+
+fn hintLine(p: Pen, h: m.Hint) Error!void {
+    const w = p.writer;
+    if (p.caps.unicode) try w.writeAll("⚡ ");
+    try p.badge(.hint, h.label);
+    try w.writeByte(' ');
+    try p.inlineRich(h.text);
+    if (h.command) |cmd| {
+        if (std.mem.find(u8, h.text, cmd) == null) {
+            try w.writeByte(' ');
+            try p.code(cmd);
+        }
+    }
+    if (h.metric) |metric| try muted(p, metric);
+    try w.writeByte('\n');
 }
