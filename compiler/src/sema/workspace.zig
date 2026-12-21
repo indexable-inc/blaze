@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const registry = @import("../store/registry_store.zig");
 const cas = @import("../cas.zig");
 const pool_api = @import("../fast/work_pool.zig");
 const lexer = @import("../front/lexer.zig");
@@ -67,6 +68,15 @@ pub const DepSpec = struct {
 };
 
 pub const LoadOptions = struct {
+    pub fn heapsEnabled(self: LoadOptions) bool {
+        return self.heap_policy != .disabled and !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
+    }
+
+    pub fn snapshotSlot(self: LoadOptions, mode: []const u8, root: []const u8, name: []const u8, cfg: macro.CfgEnv) cas.ContentId {
+        const config = depPackKey(&.{ .name = name, .version = self.target }, mode, cfg, self.include_tests);
+        return registry.identity(config, root);
+    }
+    heap_policy: enum { registry_only, all, disabled } = .registry_only,
     target: []const u8 = "aarch64-apple-darwin",
     patch_policy: manifest.patches.PatchPolicy = .{},
     /// Caller owns the cache arena across workspace loads.
@@ -468,6 +478,16 @@ pub const Workspace = struct {
         const base = try graph.canonical(dir_path);
         graph.root_dir = base;
         var batch = Batch{ .dir = dir, .io = io, .base_dir = base, .members = undefined, .graph = &graph, .compute_content_hashes = opts.compute_content_hashes, .shards = undefined };
+        var scope: ?registry.Registry = null;
+        if (opts.heap_policy == .all and opts.heapsEnabled() and lexMode(opts) == .auto and !opts.auto_lex_telemetry) {
+            if (lookupEnv(opts.environ, "HOME")) |home_path| {
+                const home = try std.Io.Dir.openDirAbsolute(io, home_path, .{});
+                defer home.close(io);
+                scope = try registry.Registry.open(tmp, io, home);
+                batch.scope = &scope.?;
+            }
+        }
+        defer if (scope) |*store| store.close();
         {
             const lease = try pool_api.acquirePool(io, opts.jobs);
             defer lease.release();
@@ -500,7 +520,7 @@ pub const Workspace = struct {
                     ws.lex_telemetry = try prelex.runWithPool(io, mode, pool);
                 }
             }
-            try batch.parseAll(tmp, pool);
+            try batch.parseAll(tmp, pool, gpa, &ws, opts);
         }
         const results = batch.results;
         try ws.files.ensureTotalCapacity(gpa, batch.files.len);
@@ -548,7 +568,14 @@ pub const Workspace = struct {
         for (0..batch.files.len) |i| try ws.linkBatchChildren(gpa, tmp, @intCast(i), by_sym);
 
         for (roots, members.items) |root, member| {
-            if (root != NONE and member.has_macros) try expandModuleTree(&ws, gpa, .{ .batch = .{ .paths = by_sym, .io = io, .jobs = opts.jobs } }, root, member.cfg);
+            if (root != NONE and member.has_macros and !batch.hit(member.crate_id)) try expandModuleTree(&ws, gpa, .{ .batch = .{ .paths = by_sym, .io = io, .jobs = opts.jobs } }, root, member.cfg);
+        }
+
+        if (batch.scope != null) {
+            const lease = try pool_api.acquirePool(io, opts.jobs);
+            defer lease.release();
+            lease.pool.parallelFor(batch.snapshots.len, &batch, Batch.persist);
+            for (batch.snapshots) |snapshot| if (snapshot.failure) |err| return err;
         }
 
         // Compute minimal transitive sysroot closure across all active crates.
@@ -1533,7 +1560,7 @@ const ImportTasks = struct {
     }
 };
 
-fn parseExpanded(alloc: Allocator, row: SourceFileRow, src: []u8, cfg: macro.CfgEnv, hash: bool) !SourceFileRow {
+pub fn parseExpanded(alloc: Allocator, row: SourceFileRow, src: []u8, cfg: macro.CfgEnv, hash: bool) !SourceFileRow {
     const lexed = try lexer.lex(alloc, src);
     const ast = try parser.parseWithCfg(alloc, src, &lexed.tokens, &cfg);
     return .{
@@ -1548,7 +1575,7 @@ fn parseExpanded(alloc: Allocator, row: SourceFileRow, src: []u8, cfg: macro.Cfg
     };
 }
 
-fn commitExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, next: SourceFileRow) !void {
+pub fn commitExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, next: SourceFileRow) !void {
     const row = ws.files.get(i);
     const ast = next.ast;
     const lexed = next.lexed;
@@ -1757,10 +1784,23 @@ const ParsedFileSlot = struct {
 };
 const limit = 32 * 1024 * 1024;
 
+pub fn sourceStamp(stat: std.Io.File.Stat) cas.ContentId {
+    return cas.hashDomain("bzdh.stat.v1", &(std.mem.toBytes(stat.inode) ++ std.mem.toBytes(stat.size) ++ std.mem.toBytes(stat.mtime.nanoseconds) ++ std.mem.toBytes(stat.ctime.nanoseconds)));
+}
+
+pub fn externalInput(raw: []const u8, cfg: macro.CfgEnv) bool {
+    return macro.MacroEngine.expansion(raw) == .include or std.mem.find(u8, raw, "macro_use") != null or cfg.is_test;
+}
+
 pub fn readSource(dir: std.Io.Dir, io: std.Io, alloc: Allocator, path: []const u8) ![]u8 {
+    return readStamped(dir, io, alloc, path, null);
+}
+pub fn readStamped(dir: std.Io.Dir, io: std.Io, alloc: Allocator, path: []const u8, stamp: ?*cas.ContentId) ![]u8 {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
-    const size = (try file.stat(io)).size;
+    const stat = try file.stat(io);
+    if (stamp) |out| out.* = sourceStamp(stat);
+    const size = stat.size;
     var full_buf: ?[]u8 = null;
     if (size < limit) {
         // A single contiguous read covers the data and the growth probe.
@@ -1819,7 +1859,105 @@ const Batch = struct {
     graph: *CargoGraph,
     root: manifest.Manifest = undefined,
     manifest_error: ?anyerror = null,
-    const Input = struct { path: []u8, data: []u8, expand: macro.MacroEngine.Expansion };
+    scope: ?*registry.Registry = null,
+    snapshots: []Snapshot = &.{},
+    ws: *Workspace = undefined,
+    const Snapshot = struct {
+        ids: std.ArrayList(u32) = .empty,
+        slot: cas.ContentId = undefined,
+        digests: []cas.ContentId = &.{},
+        heap: ?registry.Heap = null,
+        pending: ?registry.Pending = null,
+        hit: bool = false,
+        failure: ?anyerror = null,
+    };
+    fn hit(self: *Batch, id: u32) bool {
+        return self.scope != null and self.snapshots[id].hit;
+    }
+
+    fn persist(self: *Batch, i: usize, _: *pool_api.WorkerCtx) void {
+        const snap = &self.snapshots[i];
+        if (snap.hit or snap.ids.items.len == 0) return;
+        for (snap.ids.items) |id| if (self.results[id].compile_error) return;
+        for (snap.ids.items, snap.digests) |id, *digest| digest.* = self.files[id].digest;
+        self.scope.?.writeSnapshot(std.heap.smp_allocator, snap.slot, self.ws, @intCast(i), snap.ids.items, snap.digests) catch |err| switch (err) {
+            error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => {},
+            else => snap.failure = err,
+        };
+    }
+
+    const Block = struct {
+        pending: registry.Pending,
+        index: usize,
+        fn verify(blocks: []Block, i: usize, _: *pool_api.WorkerCtx) void {
+            blocks[i].pending.hashBlock(blocks[i].index);
+        }
+    };
+
+    // Only re-render files that may observe inputs outside the directory.
+    // A changed stamp on an ordinary file leaves its old digest unmatched.
+    fn fingerprint(self: *Batch, i: usize, w: *pool_api.WorkerCtx) void {
+        const file = &self.files[i];
+        const expected = file.expected orelse return;
+        if (cas.idEql(expected, file.digest)) return;
+        self.results[i].row = self.parseFile(self.shards[w.worker_id].allocator(), i) catch |err| {
+            self.results[i].failure = err;
+            return;
+        };
+    }
+
+    fn restore(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool, gpa: Allocator, opts: LoadOptions) !void {
+        const scope = self.scope.?;
+        self.snapshots = try tmp.alloc(Snapshot, self.members.len);
+        @memset(self.snapshots, .{});
+        defer for (self.snapshots) |snap| {
+            if (snap.pending) |pending| pending.deinit();
+        };
+
+        for (self.files, 0..) |file, i| {
+            const id = matchOwningCrate(file.path, self.members);
+            try self.snapshots[id].ids.append(tmp, @intCast(i));
+        }
+        var blocks: std.ArrayList(Block) = .empty;
+        for (self.snapshots, self.members) |*snap, member| {
+            if (snap.ids.items.len == 0) continue;
+            snap.slot = opts.snapshotSlot("batch.stat.v1", self.base_dir, member.prefix, member.cfg);
+            snap.digests = try tmp.alloc(cas.ContentId, snap.ids.items.len);
+            const pending = scope.mapPending(tmp, snap.slot) catch |err| switch (err) {
+                error.FileNotFound, error.Corrupt, error.AccessDenied => continue,
+                else => return err,
+            };
+            snap.pending = pending;
+            for (0..pending.leaves.len) |i| try blocks.append(tmp, .{ .pending = pending, .index = i });
+        }
+        pool.parallelForSteal(blocks.items.len, blocks.items, Block.verify);
+        for (self.snapshots, self.members) |*snap, member| {
+            const pending = snap.pending orelse continue;
+            const heap = pending.finish(self.shards[0].allocator(), member.crate_id, member.cfg, false) catch |err| switch (err) {
+                error.Corrupt => continue,
+                else => return err,
+            };
+            if (heap.files.len != snap.ids.items.len) continue;
+            snap.heap = heap;
+            for (heap.files, snap.ids.items) |file, id| self.files[id].expected = file.digest;
+        }
+        pool.parallelForSteal(self.files.len, self, fingerprint);
+        for (self.snapshots) |*snap| {
+            const heap = snap.heap orelse continue;
+            for (heap.files, snap.ids.items) |file, id| {
+                if (self.results[id].failure) |err| return err;
+                if (!cas.idEql(file.digest, self.files[id].digest) or !std.mem.eql(u8, file.path, self.files[id].path)) break;
+            } else {
+                if (self.compute_content_hashes) heap.restoreContentIds();
+                try self.ws.dep_heaps.append(gpa, heap);
+                snap.pending = null;
+                snap.hit = true;
+                for (heap.files, snap.ids.items) |file, id| self.results[id].row = file.row;
+            }
+        }
+    }
+
+    const Input = struct { path: []u8, data: []u8 = &.{}, digest: cas.ContentId = undefined, expected: ?cas.ContentId = null, size: usize = 0, expand: macro.MacroEngine.Expansion = .none };
     const Entry = struct { path: []u8, directory: bool };
     const Task = struct {
         entry: Entry,
@@ -1829,7 +1967,12 @@ const Batch = struct {
     };
     fn parseFile(self: *Batch, alloc: Allocator, idx: usize) !SourceFileRow {
         const path = self.files[idx].path;
-        var data = self.files[idx].data;
+        const input = &self.files[idx];
+        if (self.scope != null) {
+            input.data = try readStamped(self.dir, self.io, alloc, path, &input.digest);
+            input.expand = macro.MacroEngine.expansion(input.data);
+        }
+        var data = input.data;
         // Discovery and parsing can use different shards. Both live until workspace teardown.
         const crate_id = matchOwningCrate(path, self.members);
         const cfg_env = self.members[crate_id].cfg;
@@ -1852,6 +1995,7 @@ const Batch = struct {
                 data = expanded;
             }
         }
+        if (self.scope != null and externalInput(input.data, cfg_env)) input.digest = cas.hashRaw(&(input.digest ++ cas.hashRaw(data)));
         const ast = try parser.parseWithCfg(alloc, data, &lexed.tokens, &cfg_env);
         return .{ .path = .empty, .crate_id = crate_id, .src = data, .lexed = lexed, .ast = ast, .content_id = if (self.compute_content_hashes) cas.hashDomain("blaze.src.v1", data) else cas.zero_id, .owns_src = true, .batch_owned = true };
     }
@@ -1892,8 +2036,13 @@ const Batch = struct {
             if (entry.directory) {
                 try self.list(entry.path, alloc, &pending);
             } else {
-                const data = try readSource(self.dir, self.io, alloc, entry.path);
-                try task.inputs.append(alloc, .{ .path = entry.path, .data = data, .expand = macro.MacroEngine.expansion(data) });
+                if (self.scope != null) {
+                    const stat = try self.dir.statFile(self.io, entry.path, .{});
+                    try task.inputs.append(alloc, .{ .path = entry.path, .size = @intCast(stat.size), .digest = sourceStamp(stat) });
+                } else {
+                    const data = try readSource(self.dir, self.io, alloc, entry.path);
+                    try task.inputs.append(alloc, .{ .path = entry.path, .data = data, .expand = macro.MacroEngine.expansion(data) });
+                }
             }
             entry = pending.pop() orelse break;
         }
@@ -1976,12 +2125,21 @@ const Batch = struct {
             }
         }.less);
     }
-    fn parseAll(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool) !void {
+    fn parseAll(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool, gpa: Allocator, ws: *Workspace, opts: LoadOptions) !void {
         const n = self.files.len;
         self.results = try tmp.alloc(ParsedFileSlot, n);
         @memset(self.results, .{});
         var parse = Parse{ .batch = self, .order = try tmp.alloc(usize, n) };
-        for (parse.order, 0..) |*slot, i| slot.* = i;
+        self.ws = ws;
+        if (self.scope != null) try self.restore(tmp, pool, gpa, opts);
+        var count: usize = 0;
+        for (self.results, 0..) |result, i| {
+            if (result.failure) |err| return err;
+            if (result.row != null) continue;
+            parse.order[count] = i;
+            count += 1;
+        }
+        parse.order = parse.order[0..count];
         std.mem.sortUnstable(usize, parse.order, self.files, struct {
             fn larger(files: []Input, a: usize, b: usize) bool {
                 // Includes incur extra reads even when the source itself is tiny.
@@ -1990,6 +2148,7 @@ const Batch = struct {
                 return cost(left) > cost(right);
             }
             fn cost(file: Input) usize {
+                if (file.size != 0) return file.size;
                 return switch (file.expand) {
                     .none => file.data.len,
                     .local => file.data.len * 4,
@@ -1997,7 +2156,7 @@ const Batch = struct {
                 };
             }
         }.larger);
-        pool.parallelForLpt(n, &parse, Parse.work);
+        pool.parallelForLpt(count, &parse, Parse.work);
     }
 };
 
@@ -2199,5 +2358,32 @@ test "manifest library root controls reachability of nested test modules" {
             count += 1;
         }
         try std.testing.expectEqual(2, count);
+    }
+}
+
+test "BZDH workspace and module snapshots invalidate on a same-size syntax edit" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const home = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{root}, 0);
+    defer a.free(home);
+    const vars = [_:null]?[*:0]const u8{ home.ptr, "BLAZE_NO_DEP_HEAP=0" };
+    const opts = LoadOptions{ .heap_policy = .all, .jobs = 3, .environ = .{ .block = .{ .slice = &vars } } };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "mod child;" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "lib.rs", a);
+    defer a.free(path);
+    for ([_][]const u8{ root, path }) |input| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "child.rs", .data = "pub fn good() {}" });
+        for (0..4) |i| {
+            if (i == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "child.rs", .data = "pub fn good() {(" });
+            var ws = try Workspace.loadFromPathWithOptions(a, t.io, input, opts);
+            defer ws.deinit(a);
+            try t.expectEqual(i % 2, ws.dep_heaps.items.len);
+            try t.expectEqual(i >= 2, ws.totalParseErrors() != 0);
+        }
     }
 }

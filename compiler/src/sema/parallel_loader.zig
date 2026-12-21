@@ -47,6 +47,7 @@ const Job = struct {
     local: ?Workspace = null,
     root_size: u64 = 0,
     imports_macros: bool = false,
+    validation: []Validation = &.{},
     pending: usize = 0,
     failed: bool = false,
     defs: bool = false,
@@ -59,7 +60,11 @@ const Job = struct {
     heap_key: ?cas.ContentId = null,
 
     fn probe(self: *Job, opts: api.LoadOptions, shared: ?registry.Registry) !void {
-        const pkg = self.spec.locked orelse return;
+        const pkg = self.spec.locked orelse {
+            if (opts.heap_policy == .all and shared != null and shared.?.heaps)
+                self.heap_key = opts.snapshotSlot("modules.stat.v1", self.spec.root_path, self.spec.name, self.spec.cfg);
+            return;
+        };
         const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
         if (checksum.len == 0) return error.MissingRegistryChecksum;
         for (checksum) |c| if (!std.ascii.isHex(c)) return error.InvalidRegistryChecksum;
@@ -118,6 +123,7 @@ const Job = struct {
         const edition = try ws.interner.intern(gpa, "2024");
         const start: u32 = @intCast(ws.files.len);
         if (self.heap) |heap| {
+            if (self.key == null and ws.compute_content_hashes) heap.restoreContentIds();
             for (heap.files, 0..) |file, i| {
                 var row = file.row;
                 row.path = try ws.interner.intern(gpa, file.path);
@@ -158,11 +164,12 @@ const Job = struct {
 
 /// All retained data belongs to a workspace arena, including generated modules.
 pub fn parseDisk(a: Allocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv) !api.SourceFileRow {
-    return parseFile(a, null, io, ws, id, path, cfg);
+    return parseFile(a, null, io, ws, id, path, cfg, null);
 }
 
-fn parseFile(a: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv) !api.SourceFileRow {
-    var data = try api.readSource(std.Io.Dir.cwd(), io, a, path);
+fn parseFile(a: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv, digest: ?*cas.ContentId) !api.SourceFileRow {
+    var data = try api.readStamped(std.Io.Dir.cwd(), io, a, path, digest);
+    const raw = data;
     var lexed = try lexer.lex(a, data);
     const dir = std.fs.path.dirname(path) orelse ".";
     if (macro.MacroEngine.expansion(data) != .none or std.mem.find(u8, data, "macro_use") != null) {
@@ -176,6 +183,9 @@ fn parseFile(a: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *
             data = if (scratch != null) try a.dupe(u8, expanded) else expanded;
             lexed = try lexer.lex(a, data);
         }
+    }
+    if (digest) |out| {
+        if (api.externalInput(raw, cfg.*)) out.* = cas.hashRaw(&(out.* ++ cas.hashRaw(data)));
     }
     const ast = try parser.parseWithCfg(a, data, &lexed.tokens, cfg);
     return .{ .path = .empty, .crate_id = id, .src = data, .lexed = lexed, .ast = ast, .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", data) else cas.zero_id, .owns_src = true, .batch_owned = true };
@@ -192,6 +202,7 @@ const Node = struct {
     path: []const u8,
     size: u64,
     depth: u32,
+    digest: cas.ContentId = undefined,
     row: api.SourceFileRow = undefined,
     children: std.ArrayListUnmanaged(Child) = .empty,
     failure: ?anyerror = null,
@@ -221,7 +232,7 @@ const Node = struct {
 
     fn load(self: *Node, a: Allocator, scratch: *std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace) !void {
         if (!self.parsed) {
-            self.row = try parseFile(a, scratch, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg);
+            self.row = try parseFile(a, scratch, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg, if (self.job.key == null and self.job.heap_key != null) &self.digest else null);
             // Only the root is running until finishParse publishes its children.
             // A textual hint affects scheduling only, never macro visibility.
             if (self.depth == 0) self.job.imports_macros = std.mem.find(u8, self.row.src, "macro_use") != null;
@@ -323,7 +334,22 @@ const Tasks = struct {
         const job = &self.jobs[i];
         const key = job.heap_key orelse return;
         if (job.root == null) return;
-        self.scope.?.writeHeap(std.heap.smp_allocator, key, self.ws, job.spec.crate_id) catch |err| switch (err) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const inputs = if (job.key == null) blk: {
+            const crate = self.ws.crates.get(job.spec.crate_id);
+            const stamps = arena.allocator().alloc(cas.ContentId, crate.file_len) catch |err| {
+                job.failure = err;
+                return;
+            };
+            for (stamps, 0..) |*stamp, offset| {
+                const path = self.ws.interner.get(self.ws.files.items(.path)[crate.file_start + offset]);
+                const node = job.paths.get(path) orelse return;
+                stamp.* = node.digest;
+            }
+            break :blk stamps;
+        } else null;
+        self.scope.?.writeSnapshot(std.heap.smp_allocator, key, self.ws, job.spec.crate_id, null, inputs) catch |err| switch (err) {
             error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => {},
             else => job.failure = err,
         };
@@ -333,6 +359,35 @@ const Tasks = struct {
         job.write(&self.scope.?, self.ws) catch |err| {
             job.failure = err;
         };
+    }
+};
+
+// Recheck the original inputs and module choices, including previously
+// absent modules and higher-priority paths that appeared since publication.
+const Validation = struct {
+    job: *Job,
+    index: usize,
+    valid: bool = false,
+    fn verify(self: *Validation, a: Allocator, scratch: *std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace) !void {
+        const job = self.job;
+        const files = job.heap.?.files;
+        const file = files[self.index];
+        const path = file.path;
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        const stamp = api.sourceStamp(stat);
+        if (!cas.idEql(stamp, file.digest)) {
+            const data = try api.readSource(.cwd(), io, a, path);
+            if (!api.externalInput(data, job.spec.cfg)) return;
+            const expanded = try macro.MacroEngine.expandSource(a, data, &job.spec.cfg, .{ .io = io, .base_dir = std.fs.path.dirname(path) orelse "." }) orelse data;
+            if (!cas.idEql(cas.hashRaw(&(stamp ++ cas.hashRaw(expanded))), file.digest)) return;
+        }
+        var node = Node{ .job = job, .path = path, .size = stat.size, .depth = if (self.index == 0) 0 else 1, .best_depth = 0, .parsed = true, .row = file.row };
+        try node.load(a, scratch, io, ws);
+        if (node.children.items.len != file.edges.len) return;
+        for (node.children.items, file.edges) |child, edge| {
+            if (child.index != edge.node or !std.mem.eql(u8, child.path, files[edge.child].path)) return;
+        }
+        self.valid = true;
     }
 };
 
@@ -348,6 +403,7 @@ const WorkItem = struct {
         expand: *Job,
         block: struct { job: *Job, index: usize },
         decode: *Job,
+        validate: *Validation,
     },
 
     fn heavier(_: void, a: WorkItem, b: WorkItem) std.math.Order {
@@ -457,15 +513,48 @@ const Scheduler = struct {
         return null;
     }
 
+    fn validate(self: *Scheduler, job: *Job) !void {
+        if (job.failure != null) return;
+        if (job.heap) |heap| {
+            if (job.key != null) return;
+            job.validation = try self.tmp.alloc(Validation, heap.files.len);
+            job.pending = heap.files.len;
+            for (job.validation, 0..) |*check, i| {
+                check.* = .{ .job = job, .index = i };
+                try self.push(.{ .priority = .{ .bytes = @intCast(heap.files[i].row.src.len) }, .payload = .{ .validate = check } });
+            }
+            return;
+        }
+        try self.miss(job);
+    }
+    fn miss(self: *Scheduler, job: *Job) !void {
+        if (job.heap) |*heap| heap.deinit();
+        job.heap = null;
+        self.populate = true;
+        job.root = try self.enqueue(job, job.spec.root_path, 0, 0);
+    }
+    fn verified(job: *Job) bool {
+        for (job.validation) |check| if (!check.valid) return false;
+        return true;
+    }
+
     fn worker(self: *Scheduler, _: usize, w: *Worker) void {
         const a = self.ws.shards[w.worker_id].allocator();
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
         while (self.take()) |item| {
             switch (item.payload) {
+                .validate => |check| {
+                    var temp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                    defer temp.deinit();
+                    check.verify(temp.allocator(), &scratch, self.io, self.ws) catch {
+                        // A failed probe is a miss. The normal loader owns diagnostics.
+                        check.valid = false;
+                    };
+                },
                 .block => |block| block.job.mapped.?.hashBlock(block.index),
                 .decode => |job| {
-                    job.heap = job.mapped.?.finish(a, job.spec.crate_id, job.spec.cfg, self.ws.compute_content_hashes) catch |err| blk: {
+                    job.heap = job.mapped.?.finish(a, job.spec.crate_id, job.spec.cfg, job.key != null and self.ws.compute_content_hashes) catch |err| blk: {
                         if (err != error.Corrupt) job.failure = err;
                         job.mapped.?.deinit();
                         break :blk null;
@@ -496,14 +585,15 @@ const Scheduler = struct {
                         self.failure = err;
                     };
                 },
-                .decode => |job| {
-                    if (job.heap == null and job.failure == null) {
-                        self.populate = true;
-                        job.root = self.enqueue(job, job.spec.root_path, 0, 0) catch |err| blk: {
-                            self.failure = err;
-                            break :blk null;
-                        };
-                    }
+                .decode => |job| self.validate(job) catch |err| {
+                    self.failure = err;
+                },
+                .validate => |check| {
+                    const job = check.job;
+                    job.pending -= 1;
+                    if (job.pending == 0 and !verified(job)) self.miss(job) catch |err| {
+                        self.failure = err;
+                    };
                 },
                 .expand => {},
             };
@@ -540,11 +630,11 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
     // All workers borrow one registry directory until publication completes.
     for (specs) |spec| {
-        if (spec.locked == null) continue;
+        if (spec.locked == null and !(opts.heap_policy == .all and opts.heapsEnabled() and api.lookupEnv(opts.environ, "HOME") != null)) continue;
         const home = try std.Io.Dir.openDirAbsolute(io, api.lookupEnv(opts.environ, "HOME") orelse return error.MissingHome, .{});
         defer home.close(io);
         tasks.scope = try registry.Registry.open(std.heap.smp_allocator, io, home);
-        tasks.scope.?.heaps = !std.mem.eql(u8, api.lookupEnv(opts.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
+        tasks.scope.?.heaps = opts.heapsEnabled();
         break;
     }
     defer if (tasks.scope) |*scope| scope.close();

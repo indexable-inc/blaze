@@ -184,6 +184,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
                 total_errors,
             },
         );
+        try stdout.print("bzdh_hits={d}\n", .{ws.dep_heaps.items.len});
         if (ws.dep_pack_hits != 0 or ws.dep_pack_misses != 0) {
             try stdout.print("dep_packs={d}/{d}\n", .{ ws.dep_pack_hits, ws.dep_pack_misses });
         }
@@ -320,12 +321,17 @@ const lang = @import("../lang/mod.zig");
 const scripts = @import("../front/build_script_patches.zig");
 const entries = lang.registry.PatchRegistry.entries;
 
+// Both command parsers pass every option here before Target consumes
+// refresh flags. Build passes only the patch policy on to loadPatched.
+threadlocal var bypass_heaps = false;
+
 pub const PatchOptions = struct {
     names: [entries.len + scripts.entries.len]Bytes = undefined,
     len: usize = 0,
     all: bool = false,
 
     pub fn init(env: std.process.Environ) !PatchOptions {
+        bypass_heaps = false;
         var result: PatchOptions = .{};
         var names = std.mem.tokenizeScalar(u8, workspace.lookupEnv(env, "BLAZE_DISABLE_PATCHES") orelse "", ',');
         while (names.next()) |part| {
@@ -349,6 +355,7 @@ pub const PatchOptions = struct {
     }
     pub fn consume(self: *PatchOptions, args: []const Bytes, i: *usize) !bool {
         const arg = args[i.*];
+        if (@import("target.zig").refreshFlag(arg)) bypass_heaps = true;
         if (eq(arg, "--no-patches")) {
             self.all = true;
         } else if (eq(arg, "--disable-patch")) {
@@ -373,7 +380,9 @@ pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOpt
         defer load_mutex.unlock(io);
         const previous = lang.setDisabled(config);
         defer lang.restoreDisabled(previous);
-        break :blk if (source) |src| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(input.path), src, opts) else try input.load(gpa, io, opts);
+        var load = opts;
+        load.heap_policy = if (bypass_heaps or policy.disable_all or policy.disabled_crates.len != 0) .disabled else .all;
+        break :blk if (source) |src| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(input.path), src, load) else try input.load(gpa, io, load);
     };
     errdefer ws.deinit(gpa);
     if (config.disable_all) return ws;
@@ -383,41 +392,41 @@ pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOpt
     defer gpa.free(names);
     names[0] = "std";
     @memcpy(names[1..], config.disabled_crates);
-    // readSource already handles .bl files. Only replace changed Rust rows.
-    for (0..ws.files.len) |i| {
-        var row = ws.files.get(i);
-        if (!std.mem.endsWith(u8, ws.interner.get(row.path), ".rs")) continue;
-        const src = try lang.patchRust(gpa, row.src, &row.lexed, .{ .disabled_crates = names }) orelse continue;
-        errdefer gpa.free(src);
-        var lexed = try @import("../front/lexer.zig").lex(gpa, src);
-        errdefer lexed.deinit(gpa);
-        const parser = @import("../front/parser.zig");
-        var cfg = row.ast.cfg_env;
-        cfg.is_test = opts.include_tests;
-        if (cfg.features.len == 0) cfg.features = opts.features;
-        var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg);
-        errdefer ast.deinit(gpa);
-        // Added impls can move out-of-line module node indices.
-        var children: std.StringHashMapUnmanaged(workspace.FileId) = .empty;
-        defer children.deinit(gpa);
-        const prefix = @as(u64, i) << 32;
-        for (row.ast.rootItems()) |node| {
-            const child = ws.lookupModFile(@intCast(i), node) orelse continue;
-            try children.put(gpa, row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1), child);
-            _ = ws.mod_files.remove(prefix | node);
-        }
-        if (children.count() != 0) for (ast.rootItems()) |node| {
-            if (ast.nodes.items(.tag)[node] != .item_mod or ast.nodes.items(.rhs)[node] != parser.null_node or ast.cfg_disabled_nodes.contains(node)) continue;
-            const name = lexed.slice(src, ast.nodes.items(.main_tok)[node] + 1);
-            if (children.get(name)) |child| try ws.mod_files.put(gpa, prefix | node, child);
-        };
-        if (!row.batch_owned) {
-            row.ast.deinit(gpa);
-            row.lexed.deinit(gpa);
-            if (row.owns_src) gpa.free(row.src);
-        }
-        const cas = @import("../cas.zig");
-        ws.files.set(i, .{ .path = row.path, .crate_id = row.crate_id, .src = src, .lexed = lexed, .ast = ast, .owns_src = true, .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", src) else cas.zero_id });
+    const lease = try pool.acquirePool(io, opts.jobs);
+    defer lease.release();
+    try @import("../sema/parallel_loader.zig").ensureShards(gpa, &ws, lease.pool.threadCount());
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const results = try tmp.alloc(anyerror!?workspace.SourceFileRow, ws.files.len);
+    var patches = PatchTasks{ .ws = &ws, .names = names, .opts = opts, .results = results };
+    // Patches may shift module node indices. Keep the tables frozen until
+    // every worker has finished, then rebind edges in file order.
+    lease.pool.parallelForSteal(results.len, &patches, PatchTasks.work);
+    for (results, 0..) |result, i| {
+        if (try result) |next| try workspace.commitExpanded(&ws, gpa, tmp, i, next);
     }
     return ws;
 }
+
+const pool = @import("../fast/work_pool.zig");
+const PatchTasks = struct {
+    ws: *const workspace.Workspace,
+    names: []const Bytes,
+    opts: workspace.LoadOptions,
+    results: []anyerror!?workspace.SourceFileRow,
+
+    fn work(self: *PatchTasks, i: usize, w: *pool.WorkerCtx) void {
+        self.results[i] = self.patch(self.ws.shards[w.worker_id].allocator(), i);
+    }
+
+    fn patch(self: *PatchTasks, a: Allocator, i: usize) !?workspace.SourceFileRow {
+        const row = self.ws.files.get(i);
+        if (!std.mem.endsWith(u8, self.ws.interner.get(row.path), ".rs")) return null;
+        const src = try lang.patchRust(a, row.src, &row.lexed, .{ .disabled_crates = self.names }) orelse return null;
+        var cfg = row.ast.cfg_env;
+        cfg.is_test = self.opts.include_tests;
+        if (cfg.features.len == 0) cfg.features = self.opts.features;
+        return try workspace.parseExpanded(a, row, src, cfg, self.ws.compute_content_hashes);
+    }
+};
