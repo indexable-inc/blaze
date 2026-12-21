@@ -277,9 +277,12 @@ pub fn lockedDep(self: *CargoGraph, pkg: *const Package, dep: manifest.Dependenc
             // may be newer than the manifest’s minimum requirement.
             requirement = null;
             const version = parts.next() orelse break;
+            const from = parts.next();
             for (lock.packages.items) |*candidate| {
-                if (std.mem.eql(u8, candidate.name, name) and std.mem.eql(u8, candidate.version, version))
-                    return candidate;
+                if (!std.mem.eql(u8, candidate.name, name) or !std.mem.eql(u8, candidate.version, version)) continue;
+                // Cargo names the source when two share a name and version.
+                if (from) |source| if (!manifest.Source.named(candidate.source, source)) continue;
+                return candidate;
             }
             return null;
         }
@@ -309,6 +312,66 @@ pub fn registryDir(self: *CargoGraph, paths: LoadOptions.CargoPaths, pkg: *const
         self.manifests.clearRetainingCapacity();
         return findRegistryDir(self, paths, pkg);
     };
+}
+
+/// The packages of one checkout, nearest the root first.
+pub const GitRepo = struct { dirs: []const []const u8, unreadable: ?anyerror };
+
+pub fn gitDir(self: *CargoGraph, paths: LoadOptions.CargoPaths, pkg: *const manifest.LockPackage, fetch_locked: ?LoadOptions.FetchLocked) ![]const u8 {
+    const commit = (try manifest.Source.parse(pkg.source)).?.git.commit;
+    const entry = try self.git_repos.getOrPut(self.tmp, commit);
+    if (!entry.found_existing) {
+        errdefer _ = self.git_repos.remove(commit);
+        const checkouts = @import("../../store/git_checkout.zig");
+        const home = try paths.cargoHome(self.tmp);
+        const root = try checkouts.find(self.tmp, self.io, home, commit) orelse fetched: {
+            const fetch = fetch_locked orelse return error.MissingGitCheckout;
+            try fetch(self.tmp, self.io, home, self.lock_bytes orelse "", pkg);
+            break :fetched try checkouts.find(self.tmp, self.io, home, commit) orelse return error.MissingGitCheckout;
+        };
+        entry.value_ptr.* = try indexGitRepo(self, root);
+    }
+    for (entry.value_ptr.dirs) |dir| {
+        const m = (try read(self, dir)).?;
+        if (std.mem.eql(u8, m.package.name, pkg.name) and std.mem.eql(u8, m.package.version, pkg.version)) return canonical(self, dir);
+    }
+    return entry.value_ptr.unreadable orelse error.MissingGitPackage;
+}
+
+/// A dependency names only the repository. Its folder is found by package
+/// name, so read every manifest once. Breadth first and sorted: when two
+/// folders hold the same package the choice does not depend on the disk.
+fn indexGitRepo(self: *CargoGraph, root: []const u8) !GitRepo {
+    var found: std.ArrayList([]const u8) = .empty;
+    var unreadable: ?anyerror = null;
+    var queue: std.ArrayList([]const u8) = .empty;
+    try queue.append(self.tmp, root);
+    var at: usize = 0;
+    while (at < queue.items.len) : (at += 1) {
+        const path = queue.items[at];
+        // Repositories hold broken manifests as test data. One matters only
+        // if the package is then missing.
+        if (read(self, path)) |m| {
+            if (m != null and m.?.package.name.len != 0) try found.append(self.tmp, path);
+        } else |err| {
+            if (err == error.OutOfMemory) return err;
+            unreadable = unreadable orelse err;
+        }
+        var dir = try openDirAnyPath(self.io, path, .{ .iterate = true });
+        defer dir.close(self.io);
+        const first = queue.items.len;
+        var iter = dir.iterate();
+        while (try iter.next(self.io)) |child| {
+            if (child.kind != .directory or child.name[0] == '.' or std.mem.eql(u8, child.name, "target")) continue;
+            try queue.append(self.tmp, try std.fs.path.join(self.tmp, &.{ path, child.name }));
+        }
+        std.mem.sortUnstable([]const u8, queue.items[first..], {}, struct {
+            fn less(_: void, l: []const u8, r: []const u8) bool {
+                return std.mem.lessThan(u8, l, r);
+            }
+        }.less);
+    }
+    return .{ .dirs = found.items, .unreadable = unreadable };
 }
 
 fn findRegistryDir(self: *CargoGraph, paths: LoadOptions.CargoPaths, pkg: *const manifest.LockPackage) ![]const u8 {

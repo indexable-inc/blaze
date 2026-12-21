@@ -35,6 +35,8 @@ comptime {
     _ = @import("store/compact_index.zig");
     _ = @import("store/cert_store.zig");
     _ = @import("store/gh_fetch.zig");
+    _ = @import("store/git_checkout.zig");
+    _ = @import("front/package_source.zig");
     _ = @import("tier0/tier0_tests/aarch64.zig");
     _ = @import("tier0/tier0_tests/lazy.zig");
     _ = @import("tier0/tier0_tests/specialization.zig");

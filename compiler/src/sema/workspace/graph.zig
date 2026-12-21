@@ -22,6 +22,7 @@ const vendorDir = @import("packages.zig").vendorDir;
 const readLock = @import("packages.zig").readLock;
 const lockedDep = @import("packages.zig").lockedDep;
 const registryDir = @import("packages.zig").registryDir;
+const gitDir = @import("packages.zig").gitDir;
 const read = @import("packages.zig").read;
 const canonical = @import("packages.zig").canonical;
 const depDir = @import("packages.zig").depDir;
@@ -41,6 +42,7 @@ pub const CargoGraph = struct {
     vendor: ?[]const u8 = null,
     vendor_index: ?std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = null,
     registry_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
+    git_repos: std.StringHashMapUnmanaged(@import("packages.zig").GitRepo) = .empty,
     tmp: Allocator,
     io: std.Io,
     packages: std.ArrayListUnmanaged(Package) = .empty,
@@ -228,11 +230,18 @@ pub const CargoGraph = struct {
                                     if (allow_missing_dev) continue;
                                     return error.MissingLockedPackage;
                                 };
-                                if (selected.source) |source| published = std.mem.startsWith(u8, source, "registry+") or std.mem.startsWith(u8, source, "sparse+");
+                                const source = try manifest.Source.parse(selected.source);
+                                published = source != null and source.? == .registry;
                                 if (pkg.published and dep.path != null and !published) return error.InvalidLockedPackage;
                                 if (try vendorDir(self, dep, selected)) |path| break :registry path;
-                                // Only registry sources may reuse packs keyed by a registry checksum.
+                                // A checksum or a commit names the content, so its pack can be reused.
                                 locked = selected;
+                                if (source) |from| if (from == .git) {
+                                    break :registry gitDir(self, paths, selected, opts.fetch_locked) catch |err| {
+                                        if (allow_missing_dev and err == error.MissingGitCheckout) continue;
+                                        return err;
+                                    };
+                                };
                                 break :registry registryDir(self, paths, selected, opts.fetch_locked) catch |err| {
                                     if (allow_missing_dev and (err == error.MissingRegistrySource or err == error.FileNotFound)) continue;
                                     return err;

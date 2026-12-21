@@ -95,7 +95,7 @@ fn lockedDependency(index: PackageIndex, nodes: []const CrateNode, spec: []const
         if (version) |v| if (!std.mem.eql(u8, n.version, v)) continue;
         if (src) |s| {
             if (s.len < 2 or s[0] != '(' or s[s.len - 1] != ')') return error.InvalidCargoLock;
-            if (!std.mem.eql(u8, n.source orelse continue, s[1 .. s.len - 1])) continue;
+            if (!manifest.Source.named(n.source, s)) continue;
         }
         if (found != null) return error.AmbiguousLockedDependency;
         found = id;
@@ -261,8 +261,7 @@ fn localPackages(a: Allocator, tmp: Allocator, io: Io, root: []const u8, index: 
 }
 
 fn registrySource(n: *const CrateNode) bool {
-    const source = n.source orelse return false;
-    return std.mem.startsWith(u8, source, "registry+") or std.mem.startsWith(u8, source, "sparse+");
+    return manifest.Source.isRegistry(n.source) catch false;
 }
 
 fn cargoHome(tmp: Allocator, opts: DagOptions) !?[]const u8 {

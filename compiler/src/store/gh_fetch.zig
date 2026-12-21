@@ -6,6 +6,7 @@ const cwd = Io.Dir.cwd;
 const A = std.mem.Allocator;
 const fmt = std.fmt.allocPrint;
 const S = []const u8;
+const Source = @import("../front/package_source.zig").Source;
 pub const RemoteSpec = struct { owner: S, repo: S, ref: S, subpath: S };
 pub const FetchOptions = struct { refresh: bool = false, cache_root_override: ?S = null, cargo_home_override: ?S = null };
 pub const ResolvedRemote = struct { path: []u8, repo_root: []u8, has_cargo_lock: bool, cache_hit: bool, prefetched_crates: usize };
@@ -108,7 +109,7 @@ fn clone(a: A, io: Io, tmp: S, s: RemoteSpec) !void {
 
 var stage_seq: std.atomic.Value(u64) = .init(0);
 
-fn stage(a: A, io: Io, dest: S) !S {
+pub fn stage(a: A, io: Io, dest: S) !S {
     try cwd().createDirPath(io, std.fs.path.dirname(dest).?);
     const id = stage_seq.fetchAdd(1, .monotonic);
     const tmp = try fmt(a, "{s}.tmp.{d}.{d}", .{ dest, Io.Clock.Timestamp.now(io, .boot).raw.nanoseconds, id });
@@ -116,7 +117,7 @@ fn stage(a: A, io: Io, dest: S) !S {
     return tmp;
 }
 
-fn publish(io: Io, tmp: S, dest: S, marker: S) !void {
+pub fn publish(io: Io, tmp: S, dest: S, marker: S) !void {
     cwd().rename(tmp, cwd(), dest, io) catch |err| {
         if (!try exists(io, marker)) return err;
         try cwd().deleteTree(io, tmp);
@@ -192,7 +193,7 @@ fn parseLock(a: A, bytes: S) ![]Crate {
                 if (eq(key, field)) @field(c, field) = val[1 .. val.len - 1];
             }
         }
-        if (!std.mem.startsWith(u8, c.source, "registry+") and !std.mem.startsWith(u8, c.source, "sparse+")) continue;
+        if (c.source.len == 0 or !try Source.isRegistry(c.source)) continue;
         if (!valid(c.name, "_-") or !valid(c.version, ".+-_")) return error.InvalidCrate;
         c.id = try fmt(a, "{s}-{s}", .{ c.name, c.version });
         errdefer a.free(c.id);
@@ -208,8 +209,8 @@ fn fetchCrate(io: Io, base: S, c: Crate) !void {
     const checksum = c.checksum orelse return error.MissingRegistryChecksum;
     if (checksum.len != 64) return error.InvalidRegistryChecksum;
     for (checksum) |ch| if (!std.ascii.isHex(ch)) return error.InvalidRegistryChecksum;
-    if (!eq(c.source, "registry+https://github.com/rust-lang/crates.io-index") and
-        !eq(c.source, "sparse+https://index.crates.io/")) return error.UnsupportedRegistry;
+    const source = try Source.parse(c.source) orelse return error.UnsupportedRegistry;
+    if (source != .registry or !source.registry.crates_io) return error.UnsupportedRegistry;
     const dest = try fmt(a, "{s}/blaze-crates-io/{s}", .{ base, c.id });
     const tmp = try stage(a, io, dest);
     errdefer cwd().deleteTree(io, tmp) catch {};

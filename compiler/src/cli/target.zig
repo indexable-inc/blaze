@@ -261,6 +261,11 @@ pub fn missingSource(path: Bytes) anyerror {
 }
 
 fn fetchLocked(tmp: Allocator, io: Io, cargo: Bytes, bytes: Bytes, pkg: *const manifest.LockPackage) !void {
+    if (try manifest.Source.parse(pkg.source)) |source| switch (source) {
+        .git => |git| return @import("../store/git_checkout.zig").fetch(tmp, io, cargo, git.url, git.commit) catch |err|
+            return diagnose("cannot fetch {s} {s} from {s} at {s} ({t})", .{ pkg.name, pkg.version, git.url, git.commit, err }),
+        .registry => {},
+    };
     _ = gh_fetch.fetchLocked(tmp, io, cargo, bytes) catch |err|
         return diagnose("missing {s} {s} in '{s}/registry/src', fetch failed ({t}). Run `cargo fetch --locked` in the project", .{ pkg.name, pkg.version, cargo, err });
 }
