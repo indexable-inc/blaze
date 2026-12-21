@@ -837,6 +837,7 @@ const Parser = struct {
         self.parseVisibility();
 
         if (foreign and self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "safe") and (self.peekAt(1) == .kw_fn or self.peekAt(1) == .kw_static)) _ = self.advance();
+        if (self.startsPureFn()) _ = self.advance();
         // Item modifiers: `default`, `const`, `async`, `unsafe`, `auto`, `extern ("ABI")?`.
         if (self.peek() == .kw_default and self.peekAt(1) != .bang) {
             _ = self.advance();
@@ -1113,6 +1114,18 @@ const Parser = struct {
             ret_ty = try self.parseType();
         }
 
+        if (self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "using")) {
+            _ = self.advance();
+            while (true) {
+                if (!self.peek().isIdentLike()) {
+                    _ = try self.recordError();
+                    break;
+                }
+                _ = self.advance();
+                if (self.eat(.colon)) _ = try self.parseType();
+                if (!self.eat(.comma)) break;
+            }
+        }
         _ = try self.parseWhereClause();
 
         var body: NodeIndex = null_node;
@@ -1536,11 +1549,14 @@ const Parser = struct {
         return self.addNode(.stmt_expr, self.ast.nodes.items(.main_tok)[expr], expr, null_node);
     }
 
+    fn startsPureFn(self: *const Parser) bool {
+        return self.peek() == .ident and self.peekAt(1) == .kw_fn and std.mem.eql(u8, self.tokSlice(self.pos), "pure");
+    }
     fn startsItem(self: *const Parser) bool {
         return switch (self.peek()) {
             .kw_pub, .kw_fn, .kw_struct, .kw_enum, .kw_trait, .kw_impl, .kw_type, .kw_static, .kw_use, .kw_mod, .kw_extern => true,
             .kw_macro_rules => self.peekAt(1) == .bang,
-            .ident => std.mem.eql(u8, self.tokSlice(self.pos), "macro") and self.peekAt(1).isIdentLike(),
+            .ident => self.startsPureFn() or (std.mem.eql(u8, self.tokSlice(self.pos), "macro") and self.peekAt(1).isIdentLike()),
             .kw_union => self.peekAt(1).isIdentLike(),
             .kw_const => self.peekAt(1) != .l_brace and self.peekAt(1) != .pipe and self.peekAt(1) != .pipe_pipe and self.peekAt(1) != .kw_move, // `const { ... }` is an expression; `const X` / `const fn` is an item.
             .kw_unsafe => switch (self.peekAt(1)) {
@@ -1584,8 +1600,13 @@ const Parser = struct {
         return self.parseExprBp(1, allow_struct_lit);
     }
 
+    fn startsWithBinding(self: *const Parser) bool {
+        return self.peek() == .ident and self.peekAt(1).isIdentLike() and self.peekAt(2) == .eq and std.mem.eql(u8, self.tokSlice(self.pos), "with");
+    }
+
     fn isBlockExprStart(self: *const Parser) bool {
         return switch (self.peek()) {
+            .ident => self.startsWithBinding(),
             .l_brace, .kw_if, .kw_match, .kw_while, .kw_loop => true,
             .kw_for => self.peekAt(1) != .lt,
             .kw_unsafe, .kw_const, .kw_try => self.peekAt(1) == .l_brace,
@@ -1804,6 +1825,12 @@ const Parser = struct {
     }
 
     fn parsePrimaryExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+        if (self.startsWithBinding()) {
+            self.pos += 3;
+            _ = try self.parseExpr(false);
+            if (self.peek() != .l_brace) return self.recordError();
+            return self.parseBlock();
+        }
         const tag = self.peek();
         switch (tag) {
             .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => {
@@ -2551,6 +2578,7 @@ const Parser = struct {
         self.depth += 1;
         defer self.depth -= 1;
 
+        if (self.startsPureFn()) _ = self.advance();
         const tok = self.pos;
         const base = switch (self.peek()) {
             .bang => blk: {
