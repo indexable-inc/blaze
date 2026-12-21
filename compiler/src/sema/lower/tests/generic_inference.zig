@@ -612,3 +612,25 @@ test "path calls prefer scoped functions and preserve pointer addresses" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "reflexive From inside a nested iterator result" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "reflexive_from",
+        \\struct Failure(u32);
+        \\impl From<u32> for Failure { fn from(n: u32) -> Self { Failure(n + 1) } }
+        \\fn next(input: Result<u32, Failure>) -> Option<Result<u32, Failure>> {
+        \\    match input {
+        \\        Ok(n) => Some(Ok(n)),
+        \\        Err(err) => return Some(Err(From::from(err))),
+        \\    }
+        \\}
+        \\#[test] fn check_identity() {
+        \\    match next(Err(Failure(41))) {
+        \\        Some(Err(e)) => assert_eq!(e.0, 41),
+        \\        _ => panic!(),
+        \\    }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

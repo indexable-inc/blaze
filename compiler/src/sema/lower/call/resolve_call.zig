@@ -281,9 +281,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
 
         // Resolve the owner just like a field type, preserving
         // scoped imports and explicit generic arguments.
-        if (alias_ty == typeck.TY_ERROR and scoped_owner == null and segs.toks[segs.len - 2] + 2 == segs.toks[segs.len - 1] and
-            hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .box_ty and
-            std.mem.eql(u8, owner_str, if (self.tctx.types.items(.b)[hint_ty] == 0) "Box" else "Arc"))
+        if (inferredBoxOwner(self, site, owner_str))
             return self.emitDefaultValue(hint_ty);
         const default_owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (segs.len == 2 and std.mem.eql(u8, owner_str, "Self"))
             self.self_ty
@@ -634,6 +632,7 @@ pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?
             const qualified = owner_sym == trait and (scoped_owner == null or self.res.items.items(.kind)[scoped_owner.?] == .trait_def);
             if (!qualified and method != null and self.res.items.items(.trait_name)[method.?.item] != trait) break :from_call;
             const target = if (qualified) hint_ty else owner_ty;
+            if (inferredBoxOwner(self, site, owner_str)) return null;
             if (target == typeck.TY_ERROR) break :from_call;
             const owner_item = receiverItem(self.tctx, target);
             const symbol = self.concreteOwner(target, owner_sym);
@@ -654,4 +653,13 @@ pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?
         if (method) |selected| return try self.emitGenericItemCall(selected.item, selected.ty, null, args, path_turbofish, hint_ty);
     }
     return null;
+}
+
+fn inferredBoxOwner(self: *FnLowerer, site: *const CallSite, owner: []const u8) bool {
+    const segs = site.segs;
+    const ty = site.hint_ty;
+    return site.alias_ty == typeck.TY_ERROR and site.scoped_owner == null and
+        segs.toks[segs.len - 2] + 2 == segs.toks[segs.len - 1] and
+        ty < self.tctx.types.len and self.tctx.types.items(.tag)[ty] == .box_ty and
+        std.mem.eql(u8, owner, if (self.tctx.types.items(.b)[ty] == 0) "Box" else "Arc");
 }

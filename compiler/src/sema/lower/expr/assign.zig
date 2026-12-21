@@ -39,7 +39,7 @@ pub const AssignSource = union(enum) {
     }
 };
 
-pub fn tryAppendText(self: *FnLowerer, ptr: ValueId, ty: TypeId, rhs: Val) !?Val {
+pub fn tryAppendText(self: *FnLowerer, ptr: ValueId, ty: TypeId, rhs: Val) !?TypeId {
     const tag = self.tctx.types.items(.tag)[ty];
     if (tag != .string_ty and tag != .cow_ty) return null;
     // Cow's AddAssign<&str> fixes its target to str, including when a
@@ -52,7 +52,7 @@ pub fn tryAppendText(self: *FnLowerer, ptr: ValueId, ty: TypeId, rhs: Val) !?Val
     const target = Val{ .kind = .agg_ptr, .ty = text_ty, .val = ptr };
     const string = if (tag == .cow_ty) try self.cowOwned(target, text_ty, true) else target;
     try self.extendVec(string, rhs);
-    return Val{ .kind = .void_val, .ty = typeck.TY_VOID };
+    return text_ty;
 }
 
 fn lowerStructAssign(self: *FnLowerer, op: lexer.TokenTag, ptr: ValueId, ty: TypeId, source: AssignSource) anyerror!Val {
@@ -197,7 +197,10 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                     self.locals.items[li].ty = loc.ty;
                 }
                 if (op_tag == .plus_eq and loc.kind == .agg_slot) {
-                    if (try self.tryAppendText(loc.slot_a, loc.ty, rhs)) |result| return result;
+                    if (try self.tryAppendText(loc.slot_a, loc.ty, rhs)) |text_ty| {
+                        self.locals.items[li].ty = text_ty;
+                        return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+                    }
                 }
                 if (op_tag == .eq and loc.kind == .agg_slot and
                     self.tctx.types.items(.tag)[loc.ty] == .vec_ty and self.refinesVecElem(loc.ty, rhs.ty))
@@ -269,7 +272,7 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
         const rv = if (op_tag != .eq and self.tctx.isInt(lv.ty)) try integerOperand(self, operand) else operand;
         if (self.recovering and rv.ty == typeck.TY_ERROR) return self.poisonVal();
         if (op_tag == .plus_eq) {
-            if (try self.tryAppendText(lv.ptr, lv.ty, rv)) |result| return result;
+            if (try self.tryAppendText(lv.ptr, lv.ty, rv) != null) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
         if (op_tag == .eq) {
             try self.emitStoreTyped(lv.ptr, 0, lv.ty, rv);

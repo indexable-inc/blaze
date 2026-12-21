@@ -337,13 +337,8 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
         exact = same;
         if (exact and infer_item == null) break;
     }
-    if (best == null and infer_item == null and recv.ty == target_ty) {
-        if (self.blanketMethod(target_ty, name, trait)) |item| {
-            const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, target_ty, source_args, source_consts, true);
-            if (spec.param_len == 1 and spec.params[0].ty == recv.ty and spec.ret_ty == target_ty)
-                best = .{ .item = item, .ty = target_ty };
-        }
-    }
+    // From<T> for T is reflexive even without a loaded core blanket impl.
+    if (best == null and infer_item == null and target_ty != typeck.TY_ERROR and recv.ty == target_ty) return recv;
     if (best) |method| {
         const callee_id = try root.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tctx, self.out, method.item, method.ty, source_args, source_consts);
         const param = self.out.fn_specs.items[callee_id].params[0].ty;
