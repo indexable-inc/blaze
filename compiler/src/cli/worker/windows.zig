@@ -1,16 +1,13 @@
 //! CreateProcess supplies synchronous child handles and an overlapped reply pipe.
 const std = @import("std");
 const Io = std.Io;
-const windows = std.os.windows;
+
 const allocator = std.heap.page_allocator;
 
 pub const marker = "--internal-jit-worker";
-extern "kernel32" fn GetFileType(handle: windows.HANDLE) callconv(.winapi) u32;
-
 pub fn entry(io: Io) !u8 {
-    const file_type_pipe = 3;
-    if (GetFileType(Io.File.stdin().handle) != file_type_pipe or
-        GetFileType(Io.File.stdout().handle) != file_type_pipe) return 126;
+    if ((try Io.File.stdin().stat(io)).kind != .named_pipe or
+        (try Io.File.stdout().stat(io)).kind != .named_pipe) return 126;
     child_io = io;
     try @import("server.zig").serve();
     return 0;

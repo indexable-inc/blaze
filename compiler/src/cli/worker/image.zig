@@ -9,16 +9,30 @@ const images = @import("../../store/jit_image.zig");
 const Allocator = std.mem.Allocator;
 const Arg = ?[*:0]const u8;
 
-const DlInfo = extern struct { name: ?[*:0]const u8, base: ?*anyopaque, symbol: ?[*:0]const u8, addr: ?*anyopaque };
-extern "c" fn dladdr(addr: *const anyopaque, info: *DlInfo) c_int;
+fn containsCallback(info: *std.c.dl_phdr_info, _: usize, ctx: ?*anyopaque) callconv(.c) c_int {
+    const value: *const u64 = @ptrCast(@alignCast(ctx.?));
+    var anchor = false;
+    var found = false;
+    for (info.phdr[0..info.phnum]) |segment| {
+        if (segment.type != .LOAD) continue;
+        const start = info.addr + segment.vaddr;
+        anchor = anchor or @intFromPtr(&jit.blazeTestPanicUnwind) -% start < segment.memsz;
+        found = found or value.* -% start < segment.memsz;
+    }
+    return @intFromBool(anchor and found);
+}
 
 fn hostPointer(value: u64) bool {
     if (comptime !jit.arm_host) return false;
     if (value == @intFromPtr(&jit.blazeTestPanicUnwind)) return true;
     if (value == 0) return false;
-    var anchor: DlInfo = undefined;
-    var candidate: DlInfo = undefined;
-    return dladdr(@ptrFromInt(value), &candidate) != 0 and dladdr(@ptrCast(&jit.blazeTestPanicUnwind), &anchor) != 0 and candidate.base == anchor.base;
+    if (comptime builtin.os.tag == .linux) {
+        var candidate = value;
+        return std.c.dl_iterate_phdr(containsCallback, &candidate) != 0;
+    }
+    var anchor: std.c.dl_info = undefined;
+    var candidate: std.c.dl_info = undefined;
+    return std.c.dladdr(@ptrFromInt(value), &candidate) != 0 and std.c.dladdr(@ptrCast(&jit.blazeTestPanicUnwind), &anchor) != 0 and candidate.fbase == anchor.fbase;
 }
 
 // Compiler callbacks, including the panic landing pad, move across exec.
@@ -153,7 +167,7 @@ pub fn load(a: Allocator, bytes: []const u8) !Loaded {
     return .{ .arena = arena, .ids = ids };
 }
 
-test "worker refuses truncated and corrupted test handover" {
+test "main.worker refuses truncated and corrupted test handover" {
     if (comptime !jit.arm_host) return error.SkipZigTest;
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
@@ -171,7 +185,7 @@ test "worker refuses truncated and corrupted test handover" {
     try std.testing.expectError(error.Corrupt, load(a, damaged));
 }
 
-test "worker relocates compiler callbacks and rebuilds argv and envp" {
+test "main.worker relocates compiler callbacks and rebuilds argv and envp" {
     if (comptime !jit.arm_host) return error.SkipZigTest;
     const t = std.testing;
     var scratch = std.heap.ArenaAllocator.init(t.allocator);

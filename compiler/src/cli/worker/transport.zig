@@ -6,18 +6,23 @@ const darwin = builtin.os.tag == .macos;
 const supported = builtin.cpu.arch == .aarch64 and (darwin or builtin.os.tag == .linux);
 const now = @import("../../accel/platform.zig").now;
 const os = @import("../../store/os_fast.zig");
-const control = 3;
+var control: c_int = undefined;
+var linux_spawn_lock: @import("../../fast/sync.zig").Lock = .{};
 const marker = "__BLAZE_JIT_WORKER_FD";
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // Before CLI parsing, including in the Zig test runner. No process.Init yet.
 fn startup() callconv(.c) void {
-    const value = c.getenv(marker) orelse return;
-    if (!std.mem.eql(u8, std.mem.span(value), "3")) return;
+    const first = std.mem.span(c.environ[0] orelse return);
+    if (!std.mem.startsWith(u8, first, marker ++ "=")) return;
+    control = std.fmt.parseInt(c_int, first[marker.len + 1 ..], 10) catch return;
+    if (control < 0) return;
     var kind: c_int = undefined;
     var len: c.socklen_t = @sizeOf(c_int);
     if (c.getsockopt(control, c.SOL.SOCKET, c.SO.TYPE, &kind, &len) != 0 or kind != c.SOCK.STREAM) return;
-    if (unsetenv(marker) != 0 or !closeOnExec(control)) c._exit(126);
+    if (!closeOnExec(control)) c._exit(126);
+    // Drop the private entry before a test can inspect or inherit it.
+    const env = std.mem.span(c.environ);
+    std.mem.copyForwards(?[*:0]u8, env, c.environ[1 .. env.len + 1]);
     @import("server.zig").serve() catch c._exit(125);
     c._exit(0);
 }
@@ -33,16 +38,6 @@ comptime {
 fn closeOnExec(fd: c_int) bool {
     return c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) == 0;
 }
-
-const Actions = if (darwin) c.posix_spawn_file_actions_t else extern struct {
-    allocated: c_int,
-    used: c_int,
-    actions: ?*anyopaque,
-    padding: [16]c_int,
-};
-extern "c" fn posix_spawn_file_actions_init(actions: *Actions) c_int;
-extern "c" fn posix_spawn_file_actions_destroy(actions: *Actions) c_int;
-extern "c" fn posix_spawn_file_actions_adddup2(actions: *Actions, fd: c_int, new_fd: c_int) c_int;
 
 pub const Process = struct {
     fd: c_int,
@@ -61,23 +56,27 @@ pub const Process = struct {
         const a = std.heap.page_allocator;
         const env = try a.alloc(?[*:0]const u8, parent.len + 2);
         defer a.free(env);
-        env[0] = marker ++ "=3";
+
         @memcpy(env[1..][0..parent.len], parent);
         env[parent.len + 1] = null;
 
+        if (!darwin) linux_spawn_lock.lock();
+        defer if (!darwin) linux_spawn_lock.unlock();
         var pair: [2]c_int = undefined;
         const flags = if (darwin) 0 else c.SOCK.CLOEXEC;
         if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM | flags, 0, &pair) != 0) return error.WorkerSocketFailed;
-        if (pair[1] == control) std.mem.swap(c_int, &pair[0], &pair[1]);
+
         errdefer _ = c.close(pair[0]);
         defer _ = c.close(pair[1]);
         if (darwin and (!closeOnExec(pair[0]) or !closeOnExec(pair[1]))) return error.WorkerSocketFailed;
-        var actions: Actions = undefined;
-        if (posix_spawn_file_actions_init(&actions) != 0) return error.WorkerActionsFailed;
-        defer _ = posix_spawn_file_actions_destroy(&actions);
-        if (posix_spawn_file_actions_adddup2(&actions, pair[1], control) != 0) return error.WorkerActionsFailed;
+        var buf: [64]u8 = undefined;
+        env[0] = try std.fmt.bufPrintSentinel(&buf, marker ++ "={d}", .{pair[1]}, 0);
         var pid: c_int = undefined;
         if (darwin) {
+            var actions: c.posix_spawn_file_actions_t = undefined;
+            if (c.posix_spawn_file_actions_init(&actions) != 0) return error.WorkerActionsFailed;
+            defer _ = c.posix_spawn_file_actions_destroy(&actions);
+            if (c.posix_spawn_file_actions_addinherit_np(&actions, pair[1]) != 0) return error.WorkerActionsFailed;
             // Exclude unrelated descriptors, including other workers' sockets
             // created concurrently before their F_SETFD.
             var attr: c.posix_spawnattr_t = undefined;
@@ -89,7 +88,10 @@ pub const Process = struct {
                 if (c.posix_spawn_file_actions_addinherit_np(&actions, fd) != 0) return error.WorkerActionsFailed;
             }
             if (os.posix_spawn(&pid, path, @ptrCast(&actions), @ptrCast(&attr), &argv, env.ptr) != 0) return error.WorkerSpawnFailed;
-        } else if (os.posix_spawn(&pid, path, &actions, null, &argv, env.ptr) != 0) return error.WorkerSpawnFailed;
+        } else {
+            if (c.fcntl(pair[1], c.F.SETFD, @as(c_int, 0)) != 0) return error.WorkerSocketFailed;
+            if (os.posix_spawn(&pid, path, null, null, &argv, env.ptr) != 0) return error.WorkerSpawnFailed;
+        }
         return .{ .pid = pid, .fd = pair[0] };
     }
 
