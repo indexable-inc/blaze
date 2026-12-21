@@ -319,6 +319,16 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
+pub fn isColdFunctionName(name: []const u8) bool {
+    for ([_][]const u8{
+        "panic",        "abort",               "unreachable",     "unwrap_failed",     "expect_failed",
+        "bounds_check", "index_out_of_bounds", "slice_end_index", "slice_start_index",
+    }) |needle| {
+        if (std.mem.find(u8, name, needle) != null) return true;
+    }
+    return false;
+}
+
 pub const Function = struct {
     name: []const u8,
     param_types: [8]IrType = @splat(.void),
@@ -337,6 +347,21 @@ pub const Function = struct {
         self.block_preds.deinit(allocator);
         self.phi_incomings.deinit(allocator);
         self.call_args.deinit(allocator);
+    }
+
+    pub fn isColdBlock(self: *const Function, blk_id: BlockId, module_opt: ?*const Module) bool {
+        const blk = self.blocks.items[blk_id];
+        const ops = self.insts.items(.op);
+        const auxs = self.insts.items(.aux);
+        for (blk.inst_start..blk.inst_end) |i| {
+            if (ops[i] == .syscall and auxs[i] == 1) return true;
+            if (ops[i] == .call) {
+                const module = module_opt orelse continue;
+                const funcs = module.functions.items;
+                if (auxs[i] < funcs.len and isColdFunctionName(funcs[auxs[i]].name)) return true;
+            }
+        }
+        return false;
     }
 
     pub fn instCount(self: *const Function) usize {
@@ -490,6 +515,7 @@ pub const SsaBuilder = struct {
         }
     };
 
+    const PendingStore8 = struct { ptr: ValueId = NONE, base_off: u32 = 0, len: u8 = 0, bytes: [8]u8 = undefined };
     allocator: Allocator,
     name: []const u8,
     param_types: [8]IrType = @splat(.void),
@@ -501,11 +527,14 @@ pub const SsaBuilder = struct {
     blocks: std.ArrayListUnmanaged(BuilderBlock) = .empty,
     current_block: BlockId = 0,
 
+    pending_store: PendingStore8 = .{},
+
     // Braun SSA state
     current_def: std.AutoHashMapUnmanaged(VarKey, ValueId) = .empty,
     var_types: std.AutoHashMapUnmanaged(VarId, IrType) = .empty,
     phi_nodes: std.AutoHashMapUnmanaged(ValueId, PhiNode) = .empty,
     redirect: std.ArrayListUnmanaged(ValueId) = .empty,
+    has_redirects: bool = false,
 
     pub fn init(allocator: Allocator, name: []const u8, params: []const IrType, ret_type: IrType) !SsaBuilder {
         std.debug.assert(params.len <= 8);
@@ -541,6 +570,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn switchToBlock(self: *SsaBuilder, blk: BlockId) void {
+        self.flushPendingStores();
         self.current_block = blk;
     }
 
@@ -558,7 +588,7 @@ pub const SsaBuilder = struct {
     }
 
     fn resolve(self: *const SsaBuilder, val: ValueId) ValueId {
-        if (val == NONE) return NONE;
+        if (!self.has_redirects or val == NONE) return val;
         var cur = val;
         while (cur < self.redirect.items.len and self.redirect.items[cur] != NONE) {
             cur = self.redirect.items[cur];
@@ -568,12 +598,13 @@ pub const SsaBuilder = struct {
 
     fn appendRawInst(self: *SsaBuilder, inst: Inst) !ValueId {
         const id: ValueId = @intCast(self.insts.len);
+        if (self.pending_store.len != 0) try self.insts.ensureUnusedCapacity(self.allocator, 9);
         try self.insts.append(self.allocator, inst);
-        try self.redirect.append(self.allocator, NONE);
         return id;
     }
 
     fn emitBody(self: *SsaBuilder, inst: Inst) !ValueId {
+        if (self.pending_store.len != 0) try self.blocks.items[self.current_block].body.ensureUnusedCapacity(self.allocator, 9);
         const id = try self.appendRawInst(inst);
         try self.blocks.items[self.current_block].body.append(self.allocator, id);
         return id;
@@ -670,6 +701,12 @@ pub const SsaBuilder = struct {
         }
 
         // Trivial phi: redirect all references from `phi` to `same`.
+        const old_len = self.redirect.items.len;
+        if (old_len < self.insts.len) {
+            try self.redirect.resize(self.allocator, self.insts.len);
+            @memset(self.redirect.items[old_len..], NONE);
+        }
+        self.has_redirects = true;
         node.removed = true;
         self.redirect.items[phi] = same;
         self.insts.items(.op)[phi] = .copy;
@@ -706,11 +743,23 @@ pub const SsaBuilder = struct {
     // --- Instruction builders ---
 
     pub fn constU64(self: *SsaBuilder, val: u64) !ValueId {
-        return self.emitBody(Inst.makeConst(.u64, val));
+        return self.constTyped(.u64, val);
     }
 
     pub fn constTyped(self: *SsaBuilder, ty: IrType, val: u64) !ValueId {
-        return self.emitBody(Inst.makeConst(ty, val));
+        return self.constant(ty, val, false);
+    }
+    fn constant(self: *SsaBuilder, ty: IrType, val: u64, comptime reserved: bool) (if (reserved) ValueId else Allocator.Error!ValueId) {
+        // Emit a fresh instruction slot: lowering fixups (e.g. Vec element stride patches)
+        // mutate placeholder const_u64 instructions in place before finish().
+        const inst = Inst.makeConst(ty, val);
+        return if (reserved) self.emitReserved(inst) else try self.emitBody(inst);
+    }
+    fn emitReserved(self: *SsaBuilder, inst: Inst) ValueId {
+        const id: ValueId = @intCast(self.insts.len);
+        self.insts.appendAssumeCapacity(inst);
+        self.blocks.items[self.current_block].body.appendAssumeCapacity(id);
+        return id;
     }
 
     pub fn param(self: *SsaBuilder, idx: u8) !ValueId {
@@ -793,6 +842,14 @@ pub const SsaBuilder = struct {
     }
 
     pub fn lsr(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        const a = self.resolve(lhs);
+        const b = self.resolve(rhs);
+        const ops = self.insts.items(.op);
+        if (a < ops.len and b < ops.len and ops[a] == .const_u64 and ops[b] == .const_u64) {
+            const va = self.insts.get(a).constVal();
+            const vb = self.insts.get(b).constVal();
+            return self.constTyped(.u64, va >> @truncate(vb));
+        }
         return self.binop(.lsr, .u64, lhs, rhs);
     }
 
@@ -856,6 +913,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn stackAlloc(self: *SsaBuilder, size_bytes: u32, alignment: u32) !ValueId {
+        self.flushPendingStores();
         return self.emitBody(.{
             .op = .stack_alloc,
             .ty = .ptr,
@@ -865,35 +923,88 @@ pub const SsaBuilder = struct {
     }
 
     pub fn load8(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
         return self.emitBody(.{ .op = .load8, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
     pub fn load32(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
         return self.emitBody(.{ .op = .load32, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
     pub fn load64(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
+        self.flushPendingStores();
         return self.emitBody(.{ .op = .load64, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
+    fn emitPackedStore(self: *SsaBuilder, op: Op, ptr: ValueId, val: u64, offset: u32) void {
+        const id = self.constant(.u64, val, true);
+        _ = self.emitReserved(.{ .op = op, .ty = .void, .lhs = ptr, .rhs = id, .aux = offset });
+    }
+
+    fn flushPendingStores(self: *SsaBuilder) void {
+        if (self.pending_store.len == 0) return;
+        const p = self.pending_store;
+        self.pending_store.len = 0;
+        if (p.len == 8) {
+            self.emitPackedStore(.store64, p.ptr, std.mem.readInt(u64, &p.bytes, .little), p.base_off);
+            return;
+        }
+        var off: u32 = 0;
+        if (p.len >= 4) {
+            self.emitPackedStore(.store32, p.ptr, std.mem.readInt(u32, p.bytes[0..4], .little), p.base_off);
+            off = 4;
+        }
+        while (off < p.len) : (off += 1) {
+            self.emitPackedStore(.store8, p.ptr, p.bytes[off], p.base_off + off);
+        }
+    }
+
     pub fn store8(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
-        _ = try self.emitBody(.{ .op = .store8, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
+        const p = self.resolve(ptr);
+        const v = self.resolve(val);
+        if (v >= self.insts.len or self.insts.items(.op)[v] != .const_u64) {
+            self.flushPendingStores();
+            _ = try self.emitBody(.{ .op = .store8, .ty = .void, .lhs = p, .rhs = v, .aux = offset });
+            return;
+        }
+        const byte: u8 = @truncate(self.insts.items(.lhs)[v]);
+        const pending = &self.pending_store;
+        if (pending.len != 0 and (pending.ptr != p or offset != @as(u64, pending.base_off) + pending.len)) self.flushPendingStores();
+        if (pending.len == 0) {
+            // Seven bytes need at most four constant/store pairs. Raw phi
+            // and body appends preserve this space until the run is flushed.
+            try self.insts.ensureUnusedCapacity(self.allocator, 8);
+            try self.blocks.items[self.current_block].body.ensureUnusedCapacity(self.allocator, 8);
+            pending.ptr = p;
+            pending.base_off = offset;
+        }
+        pending.bytes[pending.len] = byte;
+        pending.len += 1;
+        if (pending.len == 8) self.flushPendingStores();
     }
 
     pub fn store32(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        self.flushPendingStores();
         _ = try self.emitBody(.{ .op = .store32, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
     }
 
     pub fn store64(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        self.flushPendingStores();
         _ = try self.emitBody(.{ .op = .store64, .ty = .void, .lhs = self.resolve(ptr), .rhs = self.resolve(val), .aux = offset });
     }
 
     pub fn gep(self: *SsaBuilder, base: ValueId, idx: ValueId, scale: u32) !ValueId {
+        const b = self.resolve(base);
+        const i = self.resolve(idx);
+        if (self.insts.items(.op)[i] == .const_u64 and self.insts.items(.lhs)[i] == 0 and self.insts.items(.rhs)[i] == 0) {
+            return b;
+        }
         return self.emitBody(.{
             .op = .gep,
             .ty = .ptr,
-            .lhs = self.resolve(base),
-            .rhs = self.resolve(idx),
+            .lhs = b,
+            .rhs = i,
             .aux = scale,
         });
     }
@@ -919,6 +1030,7 @@ pub const SsaBuilder = struct {
     }
 
     fn emitCall(self: *SsaBuilder, op: Op, callee: u32, ret_type: IrType, args: []const ValueId) !ValueId {
+        self.flushPendingStores();
         std.debug.assert(args.len <= 8);
         const start: u32 = @intCast(self.call_args.items.len);
         for (args) |a| {
@@ -934,6 +1046,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn syscall(self: *SsaBuilder, sys_num: u32, args: []const ValueId) !ValueId {
+        self.flushPendingStores();
         std.debug.assert(args.len <= 6);
         const start: u32 = @intCast(self.call_args.items.len);
         for (args) |a| {
@@ -949,6 +1062,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn memchr(self: *SsaBuilder, ptr: ValueId, needle_byte: ValueId, len: ValueId) !ValueId {
+        self.flushPendingStores();
         return self.emitBody(.{
             .op = .memchr,
             .ty = .u64,
@@ -959,22 +1073,27 @@ pub const SsaBuilder = struct {
     }
 
     pub fn sfiLoad8(self: *SsaBuilder, idx: ValueId) !ValueId {
+        self.flushPendingStores();
         return self.emitBody(.{ .op = .sfi_load8, .ty = .u64, .lhs = self.resolve(idx) });
     }
 
     pub fn sfiStore8(self: *SsaBuilder, idx: ValueId, val: ValueId) !void {
+        self.flushPendingStores();
         _ = try self.emitBody(.{ .op = .sfi_store8, .ty = .void, .lhs = self.resolve(idx), .rhs = self.resolve(val) });
     }
 
     pub fn sfiLoad64(self: *SsaBuilder, idx: ValueId) !ValueId {
+        self.flushPendingStores();
         return self.emitBody(.{ .op = .sfi_load64, .ty = .u64, .lhs = self.resolve(idx) });
     }
 
     pub fn sfiStore64(self: *SsaBuilder, idx: ValueId, val: ValueId) !void {
+        self.flushPendingStores();
         _ = try self.emitBody(.{ .op = .sfi_store64, .ty = .void, .lhs = self.resolve(idx), .rhs = self.resolve(val) });
     }
 
     pub fn jump(self: *SsaBuilder, target: BlockId) !void {
+        self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);
         try self.addPred(target, self.current_block);
         self.blocks.items[self.current_block].terminated = true;
@@ -982,6 +1101,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn branch(self: *SsaBuilder, cond: ValueId, true_blk: BlockId, false_blk: BlockId) !void {
+        self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);
         try self.addPred(true_blk, self.current_block);
         try self.addPred(false_blk, self.current_block);
@@ -996,6 +1116,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn ret(self: *SsaBuilder, val: ?ValueId) !void {
+        self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{
@@ -1008,6 +1129,7 @@ pub const SsaBuilder = struct {
     /// Finalizes the Braun SSA graph into a dense, contiguous, block-ordered `Function`.
     /// All trivial phis are stripped and all operand `ValueId`s are densely remapped in O(n).
     pub fn finish(self: *SsaBuilder) !Function {
+        self.flushPendingStores();
         // Seal any unsealed blocks cleanly before linearization.
         for (0..self.blocks.items.len) |b_idx| {
             if (!self.blocks.items[b_idx].sealed) {
@@ -1028,17 +1150,120 @@ pub const SsaBuilder = struct {
         };
         errdefer out.deinit(self.allocator);
 
-        const total_est = old_len + self.blocks.items.len;
-        try out.insts.ensureTotalCapacity(self.allocator, total_est);
+        const old_ops = self.insts.items(.op);
+        const old_tys = self.insts.items(.ty);
+        const old_lhss = self.insts.items(.lhs);
+        const old_rhss = self.insts.items(.rhs);
+        const old_auxs = self.insts.items(.aux);
+
+        // For large functions (e.g. static table builders), coalesced constant stores and
+        // folded shifts leave millions of unreferenced const_u64 slots. Strip dead const_u64s
+        // here (after all lowering fixups have run) so out.insts and opt never allocate for them.
+        const strip_dead_consts = old_len > 2048;
+        var kept_est: usize = self.blocks.items.len + old_len;
+        const used_const: ?[]bool = if (strip_dead_consts) blk: {
+            const used = try self.allocator.alloc(bool, old_len);
+            @memset(used, false);
+            var dead_consts: usize = 0;
+            const mark = struct {
+                inline fn f(builder: *const SsaBuilder, u: []bool, v: ValueId) void {
+                    if (v == NONE) return;
+                    const r = if (builder.has_redirects) builder.resolve(v) else v;
+                    if (r < u.len) u[r] = true;
+                }
+            }.f;
+            for (self.blocks.items) |*b| {
+                for (b.phis.items) |phi_id| {
+                    const node = self.phi_nodes.get(phi_id).?;
+                    if (node.removed) continue;
+                    for (node.incomings.items) |inc| mark(self, used, inc.value);
+                }
+                for (b.body.items) |old_id| {
+                    switch (old_ops[old_id]) {
+                        .const_u64 => dead_consts += 1,
+                        .param, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .phi, .nop, .copy => {},
+                        .add,
+                        .sub,
+                        .mul,
+                        .umulh,
+                        .adds_c,
+                        .subs_b,
+                        .udiv,
+                        .sdiv,
+                        .urem,
+                        .bit_and,
+                        .bit_or,
+                        .bit_xor,
+                        .shl,
+                        .lsr,
+                        .asr,
+                        .cmp_eq,
+                        .cmp_ne,
+                        .cmp_lt,
+                        .cmp_le,
+                        .cmp_ult,
+                        .cmp_ule,
+                        .fadd,
+                        .fsub,
+                        .fmul,
+                        .fdiv,
+                        .fcmp_eq,
+                        .fcmp_ne,
+                        .fcmp_lt,
+                        .fcmp_le,
+                        .sfi_store8,
+                        .sfi_store64,
+                        .store8,
+                        .store32,
+                        .store64,
+                        .gep,
+                        => {
+                            mark(self, used, old_lhss[old_id]);
+                            mark(self, used, old_rhss[old_id]);
+                        },
+                        .select, .memchr => {
+                            mark(self, used, old_lhss[old_id]);
+                            mark(self, used, old_rhss[old_id]);
+                            mark(self, used, old_auxs[old_id]);
+                        },
+                        .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret => {
+                            mark(self, used, old_lhss[old_id]);
+                        },
+                        .call, .call_indirect, .syscall => {
+                            if (old_ops[old_id] == .call_indirect) mark(self, used, old_auxs[old_id]);
+                            const start = old_lhss[old_id];
+                            const argc = old_rhss[old_id];
+                            for (self.call_args.items[start .. start + argc]) |a| mark(self, used, a);
+                        },
+                    }
+                }
+            }
+            var live_consts: usize = 0;
+            for (old_ops, used) |op, u| {
+                if (op == .const_u64 and u) live_consts += 1;
+            }
+            kept_est -= (dead_consts -| live_consts);
+            break :blk used;
+        } else null;
+        defer if (used_const) |u| self.allocator.free(u);
+
+        try out.insts.ensureTotalCapacity(self.allocator, kept_est);
         try out.blocks.ensureTotalCapacity(self.allocator, self.blocks.items.len);
+
+        var pred_count: usize = 0;
+        for (self.blocks.items) |*blk| pred_count += blk.preds.items.len;
+        try out.block_preds.ensureTotalCapacity(self.allocator, pred_count);
+        try out.call_args.ensureTotalCapacity(self.allocator, self.call_args.items.len);
+
+        var incoming_count: usize = 0;
 
         // Pass 1: Lay out blocks contiguously and compute old -> new ValueId mapping.
         for (self.blocks.items, 0..) |*blk, b_idx| {
             const preds_start: u32 = @intCast(out.block_preds.items.len);
-            try out.block_preds.appendSlice(self.allocator, blk.preds.items);
+            out.block_preds.appendSliceAssumeCapacity(blk.preds.items);
             const inst_start: u32 = @intCast(out.insts.len);
 
-            try out.insts.append(self.allocator, .{
+            out.insts.appendAssumeCapacity(.{
                 .op = .block,
                 .ty = .void,
                 .aux = @intCast(b_idx),
@@ -1048,8 +1273,9 @@ pub const SsaBuilder = struct {
                 const node = self.phi_nodes.get(phi_id).?;
                 if (node.removed) continue;
                 const new_id: ValueId = @intCast(out.insts.len);
+                incoming_count += node.incomings.items.len;
                 remap[phi_id] = new_id;
-                try out.insts.append(self.allocator, .{
+                out.insts.appendAssumeCapacity(.{
                     .op = .phi,
                     .ty = node.ty,
                     .lhs = 0,
@@ -1059,11 +1285,18 @@ pub const SsaBuilder = struct {
             }
 
             for (blk.body.items) |old_id| {
-                const inst = self.insts.get(old_id);
-                if (inst.op == .nop or inst.op == .copy) continue;
+                const op = old_ops[old_id];
+                if (op == .nop or op == .copy) continue;
+                if (used_const) |used| if (op == .const_u64 and !used[old_id]) continue;
                 const new_id: ValueId = @intCast(out.insts.len);
                 remap[old_id] = new_id;
-                try out.insts.append(self.allocator, inst);
+                out.insts.appendAssumeCapacity(.{
+                    .op = op,
+                    .ty = old_tys[old_id],
+                    .lhs = old_lhss[old_id],
+                    .rhs = old_rhss[old_id],
+                    .aux = old_auxs[old_id],
+                });
             }
 
             const inst_end: u32 = @intCast(out.insts.len);
@@ -1084,12 +1317,14 @@ pub const SsaBuilder = struct {
         const mapVal = struct {
             inline fn f(builder: *const SsaBuilder, map: []const ValueId, v: ValueId) ValueId {
                 if (v == NONE) return NONE;
+                if (!builder.has_redirects) return map[v];
                 const r = builder.resolve(v);
                 return map[r];
             }
         }.f;
 
         // First populate phi incomings from builder phi_nodes.
+        try out.phi_incomings.ensureTotalCapacity(self.allocator, incoming_count);
         for (self.blocks.items) |*blk| {
             for (blk.phis.items) |old_phi_id| {
                 const node = self.phi_nodes.get(old_phi_id).?;
@@ -1097,7 +1332,7 @@ pub const SsaBuilder = struct {
                 const new_phi_id = remap[old_phi_id];
                 const start: u32 = @intCast(out.phi_incomings.items.len);
                 for (node.incomings.items) |inc| {
-                    try out.phi_incomings.append(self.allocator, .{
+                    out.phi_incomings.appendAssumeCapacity(.{
                         .block = inc.block,
                         .value = mapVal(self, remap, inc.value),
                     });
@@ -1164,7 +1399,7 @@ pub const SsaBuilder = struct {
                     const argc = rhss[i];
                     const new_start: u32 = @intCast(out.call_args.items.len);
                     for (self.call_args.items[old_start .. old_start + argc]) |a| {
-                        try out.call_args.append(self.allocator, mapVal(self, remap, a));
+                        out.call_args.appendAssumeCapacity(mapVal(self, remap, a));
                     }
                     lhss[i] = new_start;
                 },

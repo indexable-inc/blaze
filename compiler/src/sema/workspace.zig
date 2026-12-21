@@ -74,7 +74,7 @@ pub const LoadOptions = struct {
 };
 
 pub const Workspace = struct {
-    shards: []std.heap.ArenaAllocator = &.{},
+    shards: []*std.heap.ArenaAllocator = &.{},
     compute_content_hashes: bool = true,
     dep_pack_hits: usize = 0,
     dep_pack_misses: usize = 0,
@@ -108,7 +108,10 @@ pub const Workspace = struct {
             lexeds[i].deinit(gpa);
             if (owns[i]) gpa.free(srcs[i]);
         }
-        for (self.shards) |*shard| shard.deinit();
+        for (self.shards) |shard| {
+            shard.deinit();
+            gpa.destroy(shard);
+        }
         gpa.free(self.shards);
         self.files.deinit(gpa);
         self.crates.deinit(gpa);
@@ -205,7 +208,7 @@ pub const Workspace = struct {
         var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
         graph.memory_root = true;
         try graph.register("", .{});
-        try graph.resolve(&ws, gpa, opts);
+        try graph.resolve(&ws, gpa, opts, null);
         return ws;
     }
 
@@ -280,37 +283,11 @@ pub const Workspace = struct {
                 if (m != null) base_dir = ancestor;
             }
             try graph.register(base_dir, m orelse .{});
-            try ws.addDiskCrate(gpa, io, stem, path, graph.packages.items[0].cfg);
-            try graph.resolve(&ws, gpa, opts);
+            try graph.resolve(&ws, gpa, opts, .{ .name = stem, .path = path });
             return ws;
         }
         return loadWorkspaceDir(gpa, io, path, opts);
     }
-    fn addDiskCrate(self: *Workspace, gpa: Allocator, io: std.Io, crate_name: []const u8, root_path: []const u8, cfg: macro.CfgEnv) !void {
-        var cfg_env = cfg;
-        cfg_env.is_test = self.include_tests;
-        const crate_id: CrateId = @intCast(self.crates.len);
-        const file_start: FileId = @intCast(self.files.len);
-        const name_sym = try self.interner.intern(gpa, crate_name);
-        const ed_sym = try self.interner.intern(gpa, "2024");
-
-        const root_file_id = try self.loadDiskFileAndMods(gpa, io, crate_id, root_path, true, 0, cfg_env);
-        try expandModuleTree(self, gpa, .{ .disk = io }, root_file_id, cfg_env);
-        const tier = detectSysrootTier(&self.files.items(.ast)[root_file_id].summary);
-        self.recordSysrootTier(tier);
-
-        try self.crates.append(gpa, .{
-            .name = name_sym,
-            .edition = ed_sym,
-            .sysroot_tier = tier,
-            .root_file = root_file_id,
-            .file_start = file_start,
-            .file_len = @intCast(self.files.len - file_start),
-            .dep_start = 0,
-            .dep_len = 0,
-        });
-    }
-
     fn loadDiskFileAndMods(
         self: *Workspace,
         gpa: Allocator,
@@ -326,40 +303,13 @@ pub const Workspace = struct {
                 if (owner == crate_id and path.index() == sym.index()) return @intCast(idx);
             }
         }
-        const raw_data = try readFileAnyPath(gpa, io, file_path);
-        const expanded = macro.MacroEngine.expandSource(gpa, raw_data, &cfg_env, .{
-            .io = io,
-            .base_dir = std.fs.path.dirname(file_path) orelse ".",
-        }) catch |err| {
-            gpa.free(raw_data);
-            return err;
-        };
-        const data = if (expanded) |exp| blk: {
-            gpa.free(raw_data);
-            break :blk exp;
-        } else raw_data;
-        var committed = false;
-        errdefer if (!committed) gpa.free(data);
-
-        var lexed = try lexer.lex(gpa, data);
-        errdefer if (!committed) lexed.deinit(gpa);
-        var ast = try parser.parseWithCfg(gpa, data, &lexed.tokens, &cfg_env);
-        errdefer if (!committed) ast.deinit(gpa);
-
+        // A worker's local workspace uses its arena directly. Post-import
+        // discovery runs after join and can reuse the first shard.
+        const alloc = if (self.shards.len == 0) gpa else self.shards[0].allocator();
+        var row = try @import("parallel_loader.zig").parseDisk(alloc, io, self, crate_id, file_path, &cfg_env);
         const file_id: FileId = @intCast(self.files.len);
-        const path_sym = try self.interner.intern(gpa, file_path);
-        const content_id = if (self.compute_content_hashes) cas.hashDomain("blaze.src.v1", data) else cas.zero_id;
-
-        try self.files.append(gpa, .{
-            .path = path_sym,
-            .crate_id = crate_id,
-            .src = data,
-            .lexed = lexed,
-            .ast = ast,
-            .content_id = content_id,
-            .owns_src = true,
-        });
-        committed = true;
+        row.path = try self.interner.intern(gpa, file_path);
+        try self.files.append(gpa, row);
 
         try self.loadDiskChildren(gpa, io, file_id, is_crate_root, depth, cfg_env);
         return file_id;
@@ -407,21 +357,20 @@ pub const Workspace = struct {
         defer gpa.free(file_path);
         const parent_dir = std.fs.path.dirname(file_path) orelse ".";
         const base_name = std.fs.path.basename(file_path);
-        const stem = sourceStem(base_name);
         const is_dir_root = is_crate_root or isDirRoot(base_name);
 
         for (pending.items) |pm| {
             const mod_path = if (self.files.items(.ast)[file_id].module_paths.get(pm.node)) |path|
                 try std.fs.path.resolveAlloc(gpa, &.{ parent_dir, path })
             else
-                try resolveModFilePath(gpa, io, parent_dir, stem, is_dir_root, pm.name) orelse continue;
+                (try @import("parallel_loader.zig").locate(gpa, io, parent_dir, base_name, is_dir_root, pm.name) orelse continue).path;
             defer gpa.free(mod_path);
             const child_fid = try self.loadDiskFileAndMods(gpa, io, crate_id, mod_path, false, depth + 1, cfg_env);
             try self.mod_files.put(gpa, (@as(u64, file_id) << 32) | @as(u64, pm.node), child_fid);
         }
     }
 
-    const MemberMeta = struct { cfg: macro.CfgEnv, prefix: []const u8, crate_id: CrateId, lib_path: ?[]const u8 };
+    const MemberMeta = struct { cfg: macro.CfgEnv, prefix: []const u8, crate_id: CrateId, lib_path: ?[]const u8, has_macros: bool = false };
     fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: LoadOptions) !Workspace {
         var ws = Workspace{ .compute_content_hashes = opts.compute_content_hashes, .interner = try cas.StringInterner.initCapacity(gpa, 4096, 65536), .include_tests = opts.include_tests };
         errdefer ws.deinit(gpa);
@@ -438,8 +387,7 @@ pub const Workspace = struct {
             const lease = try pool_api.acquirePool(io, opts.jobs);
             defer lease.release();
             const pool = lease.pool;
-            ws.shards = try gpa.alloc(std.heap.ArenaAllocator, pool.threadCount());
-            for (ws.shards) |*shard| shard.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            try @import("parallel_loader.zig").ensureShards(gpa, &ws, pool.threadCount());
             batch.shards = ws.shards;
             try batch.collect(tmp, pool);
             const root = batch.root;
@@ -468,6 +416,7 @@ pub const Workspace = struct {
             if (slot.failure) |err| return err;
             var row = slot.row.?;
             const crate_id = row.crate_id;
+            if (row.ast.summary.macro_def_count != 0) members.items[crate_id].has_macros = true;
             const file_id: FileId = @intCast(ws.files.len);
             row.path = try ws.interner.intern(gpa, rel);
             by_sym[row.path.index()] = file_id;
@@ -489,7 +438,7 @@ pub const Workspace = struct {
         for (0..batch.files.len) |i| try ws.linkBatchChildren(gpa, tmp, @intCast(i), by_sym);
 
         for (roots, members.items) |root, member| {
-            if (root != NONE) try expandModuleTree(&ws, gpa, .{ .batch = by_sym }, root, member.cfg);
+            if (root != NONE and member.has_macros) try expandModuleTree(&ws, gpa, .{ .batch = by_sym }, root, member.cfg);
         }
 
         // Compute minimal transitive sysroot closure across all active crates.
@@ -501,7 +450,7 @@ pub const Workspace = struct {
             }
         }
 
-        try graph.resolve(&ws, gpa, opts);
+        try graph.resolve(&ws, gpa, opts, null);
         return ws;
     }
 
@@ -601,7 +550,7 @@ pub fn isSource(path: []const u8) bool {
     return false;
 }
 
-fn sourceStem(base: []const u8) []const u8 {
+pub fn sourceStem(base: []const u8) []const u8 {
     return if (isSource(base)) base[0 .. base.len - 3] else base;
 }
 
@@ -610,32 +559,8 @@ fn isRootName(base: []const u8) bool {
     return stem.len != base.len and (std.mem.eql(u8, stem, "lib") or std.mem.eql(u8, stem, "main"));
 }
 
-fn isDirRoot(base: []const u8) bool {
+pub fn isDirRoot(base: []const u8) bool {
     return isRootName(base) or (isSource(base) and std.mem.eql(u8, sourceStem(base), "mod"));
-}
-
-fn resolveModFilePath(
-    gpa: Allocator,
-    io: std.Io,
-    parent_dir: []const u8,
-    parent_stem: []const u8,
-    is_dir_root: bool,
-    mod_name: []const u8,
-) !?[]u8 {
-    for (module_suffixes) |suffix| {
-        for ([_]bool{ true, false }) |nested| {
-            if (nested and is_dir_root) continue;
-            const path = if (nested)
-                try std.fmt.allocPrint(gpa, "{s}/{s}/{s}{s}", .{ parent_dir, parent_stem, mod_name, suffix })
-            else
-                try std.fmt.allocPrint(gpa, "{s}/{s}{s}", .{ parent_dir, mod_name, suffix });
-            errdefer gpa.free(path);
-            if (try pathExists(io, path)) return path;
-            gpa.free(path);
-        }
-    }
-
-    return null;
 }
 
 pub fn pathExists(io: std.Io, path: []const u8) !bool {
@@ -675,7 +600,7 @@ pub fn normalizeCrateName(gpa: Allocator, name: []const u8) ![]u8 {
     return buf;
 }
 
-fn envVar(name: [*:0]const u8) ?[]const u8 {
+pub fn envVar(name: [*:0]const u8) ?[]const u8 {
     return std.mem.span(std.c.getenv(name) orelse return null);
 }
 
@@ -689,7 +614,9 @@ const CargoGraph = struct {
     packages: std.ArrayListUnmanaged(Package) = .empty,
     dirs: std.StringHashMapUnmanaged(CrateId) = .empty,
     manifests: std.StringHashMapUnmanaged(?manifest.Manifest) = .empty,
+    const DiskSource = struct { name: []const u8, path: []const u8 };
     const Package = struct {
+        source: ?DiskSource = null,
         dir: []const u8,
         m: manifest.Manifest,
         cfg: macro.CfgEnv = .{},
@@ -856,20 +783,19 @@ const CargoGraph = struct {
         return try self.canonical(if (std.fs.path.isAbsolute(rel)) rel else try std.fs.path.join(self.tmp, &.{ base, rel }));
     }
 
-    fn resolve(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions) !void {
+    fn resolve(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions, root_source: ?DiskSource) !void {
+        if (root_source) |source| self.packages.items[0].source = source;
         if (opts.resolve_cargo_lock and self.packages.items.len != 0 and self.packages.items[0].dir.len != 0) try self.readLock(self.packages.items[0].dir);
         var overrides: std.AutoHashMapUnmanaged(SymId, CrateId) = .empty;
         for (opts.deps) |dep| {
             const name = try normalizeCrateName(self.tmp, dep.name);
             const sym = try ws.interner.intern(gpa, name);
             if (overrides.contains(sym)) continue;
-            const id: CrateId = @intCast(ws.crates.len);
-            try ws.addDiskCrate(gpa, self.io, name, dep.path, .{});
+            const id: CrateId = @intCast(self.packages.items.len);
             try overrides.put(self.tmp, sym, id);
-            try self.packages.append(self.tmp, .{ .dir = "", .m = .{} });
+            try self.packages.append(self.tmp, .{ .dir = "", .m = .{}, .source = .{ .name = name, .path = dep.path } });
             try ws.crate_dep_edges.append(gpa, .{ .from = 0, .to = id, .alias = sym });
         }
-        const first_disk_dep = self.packages.items.len;
         // Feature requests can arrive through longer paths. Replay the affected
         // suffix until no previously visited package gains a feature.
         const explicit_edges = ws.crate_dep_edges.items.len;
@@ -932,19 +858,24 @@ const CargoGraph = struct {
                 }
             }
         }
-        for (self.packages.items, 0..) |pkg, idx| {
-            const i: CrateId = @intCast(idx);
-            if (i >= first_disk_dep) {
+        // Package indices reserve crate IDs even before any disk source is loaded.
+        const loader = @import("parallel_loader.zig");
+        const first_unloaded = ws.crates.len;
+        const specs = try self.tmp.alloc(loader.CrateLoadSpec, self.packages.items.len - first_unloaded);
+        for (self.packages.items[first_unloaded..], specs, first_unloaded..) |pkg, *spec, idx| {
+            const source = pkg.source orelse blk: {
                 const root = if (pkg.m.lib_path) |path|
                     try std.fs.path.join(self.tmp, &.{ pkg.dir, path })
                 else
                     (try implicitSource(self.tmp, self.io, pkg.dir, "src/lib")) orelse return error.FileNotFound;
                 const name = pkg.m.lib_name orelse if (pkg.locked != null) pkg.m.package.name else pkg.alias;
-                const normalized = try normalizeCrateName(self.tmp, name);
-                if (pkg.locked) |locked| {
-                    try cacheDepPack(gpa, self.io, opts, ws, i, locked, normalized, root, pkg.cfg);
-                } else try ws.addDiskCrate(gpa, self.io, normalized, root, pkg.cfg);
-            }
+                break :blk DiskSource{ .name = try normalizeCrateName(self.tmp, name), .path = root };
+            };
+            spec.* = .{ .crate_id = @intCast(idx), .name = source.name, .root_path = source.path, .cfg = pkg.cfg, .locked = pkg.locked };
+        }
+        if (specs.len != 0) try loader.loadCratesParallel(gpa, self.io, ws, opts, specs);
+        for (self.packages.items, 0..) |pkg, idx| {
+            const i: CrateId = @intCast(idx);
             const end = if (idx + 1 < self.packages.items.len) self.packages.items[idx + 1].edge_start else ws.crate_dep_edges.items.len;
             ws.crates.items(.dep_start)[i] = pkg.edge_start;
             ws.crates.items(.dep_len)[i] = @intCast(end - pkg.edge_start);
@@ -972,12 +903,12 @@ const CargoGraph = struct {
         var first: usize = 0;
         while (first < ws.files.len) {
             const end = ws.files.len;
-            try self.expandImports(ws, gpa, first);
+            try self.expandImports(ws, gpa, first, opts.jobs);
             first = end;
         }
     }
 
-    fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator, first: usize) !void {
+    fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator, first: usize, jobs: u32) !void {
         if (ws.crate_dep_edges.items.len == 0) return;
         // Keep engine addresses stable as the temporary arena-backed maps grow.
         const Target = struct {
@@ -1050,15 +981,26 @@ const CargoGraph = struct {
                 target.source.items;
             if (src.len != 0) _ = try target.engine.registerFromSource(src);
         }
-        for (files.items) |i| {
-            const row = ws.files.get(i);
-            const deps = imports.get(row.crate_id).?.items;
-            for (deps) |dep| {
-                if (dep.engine.defs.items.len != 0) break;
-            } else continue;
+        // Workers only read the frozen engines and source tables. Module
+        // discovery can grow both file and symbol tables, so it follows join.
+        const slots = try self.tmp.alloc(ParsedFileSlot, files.items.len);
+        @memset(slots, .{});
+        var tasks = ImportTasks{ .graph = self, .ws = ws, .imports = imports, .files = files.items, .slots = slots };
+        const loader = @import("parallel_loader.zig");
+        if (files.items.len == 1) {
+            try loader.ensureShards(gpa, ws, 1);
+            slots[0].row = try tasks.expand(0, ws.shards[0].allocator());
+        } else {
+            const lease = try pool_api.acquirePool(self.io, jobs);
+            defer lease.release();
+            try loader.ensureShards(gpa, ws, lease.pool.threadCount());
+            lease.pool.parallelFor(files.items.len, &tasks, ImportTasks.work);
+        }
+        for (files.items, slots) |i, slot| {
+            if (slot.failure) |err| return err;
+            const row = slot.row orelse continue;
             const cfg = self.packages.items[row.crate_id].cfg;
-            const src = try macro.MacroEngine.expandLexed(gpa, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps }) orelse continue;
-            try replaceExpanded(ws, gpa, self.tmp, i, src, cfg);
+            try commitExpanded(ws, gpa, self.tmp, i, row);
             if (self.memory_root and row.crate_id == 0) continue;
             const source: ModuleSource = if (row.path.index() < self.batch_paths.len and self.batch_paths[row.path.index()] == i)
                 .{ .batch = self.batch_paths }
@@ -1071,14 +1013,52 @@ const CargoGraph = struct {
     }
 };
 
-fn replaceExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, src: []u8, cfg: macro.CfgEnv) !void {
-    const row = ws.files.get(i);
-    errdefer gpa.free(src);
-    var lexed = try lexer.lex(gpa, src);
-    errdefer lexed.deinit(gpa);
-    var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg);
-    errdefer ast.deinit(gpa);
+const ImportTasks = struct {
+    graph: *const CargoGraph,
+    ws: *Workspace,
+    imports: std.AutoHashMapUnmanaged(CrateId, std.ArrayListUnmanaged(macro.MacroImport)),
+    files: []const usize,
+    slots: []ParsedFileSlot,
 
+    fn work(self: *ImportTasks, job: usize, w: *pool_api.WorkerCtx) void {
+        self.slots[job].row = self.expand(job, self.ws.shards[w.worker_id].allocator()) catch |err| {
+            self.slots[job].failure = err;
+            return;
+        };
+    }
+
+    fn expand(self: *ImportTasks, job: usize, alloc: Allocator) !?SourceFileRow {
+        const row = self.ws.files.get(self.files[job]);
+        const deps = self.imports.get(row.crate_id).?.items;
+        for (deps) |dep| {
+            if (dep.engine.defs.items.len != 0) break;
+        } else return null;
+        const cfg = self.graph.packages.items[row.crate_id].cfg;
+        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps }) orelse return null;
+        return try parseExpanded(alloc, row, src, cfg, self.ws.compute_content_hashes);
+    }
+};
+
+fn parseExpanded(alloc: Allocator, row: SourceFileRow, src: []u8, cfg: macro.CfgEnv, hash: bool) !SourceFileRow {
+    const lexed = try lexer.lex(alloc, src);
+    const ast = try parser.parseWithCfg(alloc, src, &lexed.tokens, &cfg);
+    return .{
+        .path = row.path,
+        .crate_id = row.crate_id,
+        .src = src,
+        .lexed = lexed,
+        .ast = ast,
+        .content_id = if (hash) cas.hashDomain("blaze.src.v1", src) else cas.zero_id,
+        .owns_src = true,
+        .batch_owned = true,
+    };
+}
+
+fn commitExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, next: SourceFileRow) !void {
+    const row = ws.files.get(i);
+    const ast = next.ast;
+    const lexed = next.lexed;
+    const src = next.src;
     // Node indices can shift. Resolve old links by module name before replacing them.
     var children: std.StringHashMapUnmanaged(FileId) = .empty;
     const prefix = @as(u64, i) << 32;
@@ -1099,18 +1079,10 @@ fn replaceExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, src
         ws.files.items(.lexed)[i].deinit(gpa);
         if (row.owns_src) gpa.free(row.src);
     }
-    ws.files.set(i, .{
-        .path = row.path,
-        .crate_id = row.crate_id,
-        .src = src,
-        .lexed = lexed,
-        .ast = ast,
-        .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", src) else cas.zero_id,
-        .owns_src = true,
-    });
+    ws.files.set(i, next);
 }
 
-const ModuleSource = union(enum) {
+pub const ModuleSource = union(enum) {
     disk: std.Io,
     batch: []const FileId,
 
@@ -1122,7 +1094,17 @@ const ModuleSource = union(enum) {
     }
 };
 
-fn expandModuleTree(ws: *Workspace, gpa: Allocator, source: ModuleSource, root: FileId, cfg: macro.CfgEnv) !void {
+pub fn mayExpand(row: SourceFileRow, scope: *macro.MacroEngine) bool {
+    const tags = row.lexed.tokens.items(.tag);
+    for (tags, 0..) |tag, i| {
+        if (tag != .bang or i == 0 or !tags[i - 1].isIdentLike()) continue;
+        if (i + 1 >= tags.len or !macro.isOpenDelim(tags[i + 1])) continue;
+        if (scope.findDefIndex(row.lexed.slice(row.src, i - 1)) != null) return true;
+    }
+    return false;
+}
+
+pub fn expandModuleTree(ws: *Workspace, gpa: Allocator, source: ModuleSource, root: FileId, cfg: macro.CfgEnv) !void {
     var scope = macro.MacroEngine.init(gpa);
     defer scope.deinit();
     var ancestors: [129]FileId = undefined;
@@ -1136,11 +1118,16 @@ fn expandModule(ws: *Workspace, gpa: Allocator, source: ModuleSource, id: FileId
     if (std.mem.indexOfScalar(FileId, ancestors[0..depth], id) != null) return error.ModuleCycle;
     ancestors[depth] = id;
     const original = ws.files.get(id);
-    if (scope.defs.items.len != 0 and std.mem.indexOfScalar(u8, original.src, '!') != null) {
-        if (try macro.MacroEngine.expandLexed(gpa, original.src, &original.lexed.tokens, &cfg, .{ .inherited = scope.defs.items })) |src| {
+    if (scope.defs.items.len != 0 and mayExpand(original, scope)) {
+        const alloc = switch (source) {
+            .batch => ws.shards[0].allocator(),
+            .disk => gpa, // Crate-local workspace backed by the worker arena.
+        };
+        if (try macro.MacroEngine.expandLexed(alloc, original.src, &original.lexed.tokens, &cfg, .{ .inherited = scope.defs.items })) |src| {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
-            try replaceExpanded(ws, gpa, arena.allocator(), id, src, cfg);
+            const next = try parseExpanded(alloc, original, src, cfg, ws.compute_content_hashes);
+            try commitExpanded(ws, gpa, arena.allocator(), id, next);
             try source.discover(ws, gpa, arena.allocator(), id, depth == 0, depth, cfg);
         }
     }
@@ -1164,6 +1151,23 @@ const ParsedFileSlot = struct {
     row: ?SourceFileRow = null,
     failure: ?anyerror = null,
 };
+const limit = 32 * 1024 * 1024;
+
+pub fn readSource(dir: std.Io.Dir, io: std.Io, alloc: Allocator, path: []const u8) ![]u8 {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    const size = (try file.stat(io)).size;
+    if (size < limit) {
+        // A single contiguous read covers the data and the growth probe.
+        const buf = try alloc.alloc(u8, @intCast(size + 1));
+        const n = try file.readPositionalAll(io, buf, 0);
+        if (n == size) return buf[0..n];
+        alloc.free(buf);
+    }
+    // Short reads and concurrent edits require a bounded streaming read.
+    return dir.readFileAlloc(io, path, alloc, .limited(limit));
+}
+
 const Batch = struct {
     dir: std.Io.Dir,
     io: std.Io,
@@ -1171,7 +1175,7 @@ const Batch = struct {
     members: []const Workspace.MemberMeta,
     compute_content_hashes: bool,
     results: []ParsedFileSlot = undefined,
-    shards: []std.heap.ArenaAllocator,
+    shards: []*std.heap.ArenaAllocator,
     files: []Input = undefined,
     tasks: []Task = undefined,
     graph: *CargoGraph,
@@ -1184,23 +1188,6 @@ const Batch = struct {
         inputs: std.ArrayListUnmanaged(Input) = .empty,
         failure: ?anyerror = null,
     };
-    const limit = 32 * 1024 * 1024;
-
-    fn read(self: *Batch, alloc: Allocator, path: []const u8) ![]u8 {
-        const file = try self.dir.openFile(self.io, path, .{});
-        defer file.close(self.io);
-        const size = (try file.stat(self.io)).size;
-        if (size < limit) {
-            // A single contiguous read covers the data and the growth probe.
-            const buf = try alloc.alloc(u8, @intCast(size + 1));
-            const n = try file.readPositionalAll(self.io, buf, 0);
-            if (n == size) return buf[0..n];
-            alloc.free(buf);
-        }
-        // Short reads and concurrent edits require a bounded streaming read.
-        return self.dir.readFileAlloc(self.io, path, alloc, .limited(limit));
-    }
-
     fn parseFile(self: *Batch, alloc: Allocator, idx: usize) !SourceFileRow {
         const path = self.files[idx].path;
         var data = self.files[idx].data;
@@ -1259,7 +1246,7 @@ const Batch = struct {
             if (entry.directory) {
                 try self.list(entry.path, alloc, &pending);
             } else {
-                const data = try self.read(alloc, entry.path);
+                const data = try readSource(self.dir, self.io, alloc, entry.path);
                 try task.inputs.append(alloc, .{ .path = entry.path, .data = data, .expand = macro.MacroEngine.expansion(data) });
             }
             entry = pending.pop() orelse break;
@@ -1346,6 +1333,39 @@ const Batch = struct {
     }
 };
 
+test "single source root with modules and dependency loads identically across job counts" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "mod a; mod b; fn main() { a::run(); b::run(); }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.rs", .data = "pub fn run() { dep::call(); }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.rs", .data = "pub fn run() { let _ = stringify!(b); }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep.rs", .data = "pub fn call() {}" });
+    const root = try tmp.dir.realPathFileAlloc(io, "main.rs", gpa);
+    defer gpa.free(root);
+    const dep = try tmp.dir.realPathFileAlloc(io, "dep.rs", gpa);
+    defer gpa.free(dep);
+    const deps = [_]DepSpec{.{ .name = "dep", .path = dep }};
+    var serial = try Workspace.loadFromPathWithOptions(gpa, io, root, .{ .jobs = 1, .deps = &deps });
+    defer serial.deinit(gpa);
+    var parallel = try Workspace.loadFromPathWithOptions(gpa, io, root, .{ .jobs = 0, .deps = &deps });
+    defer parallel.deinit(gpa);
+
+    try std.testing.expectEqual(4, serial.files.len);
+    try std.testing.expectEqual(serial.files.len, parallel.files.len);
+    for (0..serial.files.len) |i| {
+        const want = serial.files.get(i);
+        const got = parallel.files.get(i);
+        try std.testing.expectEqual(want.crate_id, got.crate_id);
+        try std.testing.expectEqualStrings(serial.interner.get(want.path), parallel.interner.get(got.path));
+        try std.testing.expectEqualStrings(want.src, got.src);
+        try std.testing.expectEqual(want.ast.summary.item_count, got.ast.summary.item_count);
+        try std.testing.expectEqual(want.ast.summary.fn_count, got.ast.summary.fn_count);
+        try std.testing.expectEqual(want.content_id, got.content_id);
+    }
+}
+
 test "workspace preserves front spans and counters" {
     const a = std.testing.allocator;
     for ([_][]const u8{
@@ -1371,7 +1391,7 @@ test "workspace preserves front spans and counters" {
 
 const dep_store = @import("../store/item_store.zig");
 
-fn appendMacroExports(tmp: Allocator, out: *std.ArrayListUnmanaged(u8), row: SourceFileRow, tests: bool) !void {
+pub fn appendMacroExports(tmp: Allocator, out: *std.ArrayListUnmanaged(u8), row: SourceFileRow, tests: bool) !void {
     if (row.ast.summary.macro_def_count == 0) return;
     const starts = row.lexed.tokens.items(.start);
     for (row.ast.nodes.items(.tag), 0..) |kind, index| {
@@ -1405,7 +1425,7 @@ fn hasMacroAttr(row: SourceFileRow, kw: u32, name: []const u8) bool {
     return false;
 }
 
-fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
+pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("blaze.dep.interface.v6");
     hash.update(&cas.hashRaw(pkg.name));
@@ -1433,7 +1453,7 @@ fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro
     return out;
 }
 
-fn appendDepExports(tmp: Allocator, entries: *std.ArrayListUnmanaged(dep_store.ExportEntry), names: *std.StringHashMapUnmanaged(void), ws: *const Workspace, file: usize, ordinal: usize) !void {
+pub fn appendDepExports(tmp: Allocator, entries: *std.ArrayListUnmanaged(dep_store.ExportEntry), names: *std.StringHashMapUnmanaged(void), ws: *const Workspace, file: usize, ordinal: usize) !void {
     const ast = &ws.files.items(.ast)[file];
     const lexed = &ws.files.items(.lexed)[file];
     const src = ws.files.items(.src)[file];
@@ -1481,69 +1501,4 @@ fn appendDepExports(tmp: Allocator, entries: *std.ArrayListUnmanaged(dep_store.E
         };
         try entries.append(tmp, .{ .item_name = key, .sig_hash = cas.hashRaw(decl), .export_slice = signature });
     }
-}
-
-fn cacheDepPack(gpa: Allocator, io: std.Io, opts: LoadOptions, ws: *Workspace, crate_id: CrateId, pkg: *const manifest.LockPackage, name: []const u8, root: []const u8, cfg: macro.CfgEnv) !void {
-    const environ = opts.environ;
-    const home = environ.getPosix("HOME") orelse envVar("HOME") orelse return error.MissingHome;
-    const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
-    if (checksum.len == 0) return error.MissingRegistryChecksum;
-    for (checksum) |c| if (!std.ascii.isHex(c)) return error.InvalidRegistryChecksum;
-    for ([_][]const u8{ pkg.name, pkg.version }) |part| {
-        for (part) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != '+') return error.InvalidPackageName;
-    }
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const tmp = arena.allocator();
-    const dir = try std.fs.path.join(tmp, &.{ home, ".blaze/cache/zig-v1/deps" });
-    const key = depPackKey(pkg, checksum, cfg, ws.include_tests);
-    const path = try std.fmt.allocPrint(tmp, "{s}/{s}-{s}-{s}.zbp", .{ dir, pkg.name, pkg.version, std.fmt.bytesToHex(key, .lower) });
-    const metadata = "@blaze.inputs";
-    if (dep_store.openZbpMmapVerified(path)) |mapped| {
-        var pack = mapped;
-        errdefer pack.deinit();
-        if (pack.lookup(metadata)) |entry| {
-            if (cas.idEql(entry.sig_hash, key) and entry.export_slice.len >= 1 and entry.export_slice[0] <= @backingInt(SysrootTier.std)) {
-                if (opts.dep_interface_only) {
-                    const tier: SysrootTier = @fromBackingInt(@intCast(entry.export_slice[0]));
-                    try ws.crates.append(gpa, .{
-                        .name = try ws.interner.intern(gpa, name),
-                        .edition = try ws.interner.intern(gpa, "2024"),
-                        .sysroot_tier = tier,
-                        .root_file = NONE,
-                        .file_start = @intCast(ws.files.len),
-                        .file_len = 0,
-                        .dep_start = 0,
-                        .dep_len = 0,
-                    });
-                    ws.recordSysrootTier(tier);
-                } else try ws.addDiskCrate(gpa, io, name, root, cfg);
-                try ws.dep_packs.put(gpa, crate_id, pack);
-                ws.dep_pack_hits += 1;
-                return;
-            }
-        }
-        pack.deinit();
-    } else |err| switch (err) {
-        error.NotFound, error.InvalidMagic, error.UnsupportedVersion, error.TruncatedObject, error.CorruptBounds, error.CorruptDigest, error.CorruptHashTable => {},
-        else => return err,
-    }
-    try ws.addDiskCrate(gpa, io, name, root, cfg);
-    const crate = ws.crates.get(crate_id);
-    var entries: std.ArrayListUnmanaged(dep_store.ExportEntry) = .empty;
-    var names: std.StringHashMapUnmanaged(void) = .empty;
-    // Interface-only hits have no source rows. Keep the exported rules after the tier byte.
-    var payload: std.ArrayListUnmanaged(u8) = .empty;
-    try payload.append(tmp, @backingInt(crate.sysroot_tier));
-    for (0..crate.file_len) |i| try appendMacroExports(tmp, &payload, ws.files.get(crate.file_start + i), ws.include_tests);
-    try entries.append(tmp, .{ .item_name = metadata, .sig_hash = key, .export_slice = payload.items });
-    for (0..crate.file_len) |i| try appendDepExports(tmp, &entries, &names, ws, crate.file_start + i, i);
-    try std.Io.Dir.cwd().createDirPath(io, dir);
-    try dep_store.writeZbpAtomic(gpa, path, entries.items);
-    var pack = try dep_store.openZbpMmapVerified(path);
-    errdefer pack.deinit();
-    const entry = pack.lookup(metadata) orelse return error.InvalidDepPack;
-    if (!cas.idEql(entry.sig_hash, key)) return error.DepPackChanged;
-    try ws.dep_packs.put(gpa, crate_id, pack);
-    ws.dep_pack_misses += 1;
 }

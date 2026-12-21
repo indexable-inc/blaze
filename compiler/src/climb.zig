@@ -499,6 +499,7 @@ pub const CrateRunResult = struct {
 };
 
 pub const RunOptions = struct {
+    emit_repros_dir: ?[]const u8 = null,
     blaze_bin: []const u8,
     jobs: usize = 18,
     timeout_ms: u64 = 5_000,
@@ -1019,6 +1020,8 @@ pub fn runCli(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype)
             if (value.len == 0) return error.MissingOptionValue;
             if (eq(u8, key, "--blaze")) {
                 opts.blaze_bin = value;
+            } else if (eq(u8, key, "--emit-repros")) {
+                opts.emit_repros_dir = value;
             } else if (eq(u8, key, "--jobs")) {
                 opts.jobs = try std.fmt.parseInt(usize, value, 10);
             } else if (eq(u8, key, "--timeout-ms")) {
@@ -1035,9 +1038,122 @@ pub fn runCli(gpa: Allocator, io: Io, args: []const []const u8, stdout: anytype)
     defer dag.deinit(gpa);
     const report = try runClimb(gpa, io, &dag, opts);
     defer report.deinit(gpa);
+    if (opts.emit_repros_dir) |dir| _ = try emitRepros(gpa, io, dir, &dag, &report);
     if (json) try writeReportJson(stdout, &dag, &report) else try writeReportTable(stdout, &dag, &report);
     for (report.results) |r| {
         if (r.status != .PASS or (r.diff_status != .skipped and r.diff_status != .match)) return 1;
     }
     return 0;
+}
+
+fn reproStem(buf: *[32]u8, text: []const u8) []const u8 {
+    const stem = buf[0..@min(buf.len, text.len)];
+    for (stem, text[0..stem.len]) |*out, c| out.* = if (std.ascii.isAlphanumeric(c)) c else '_';
+    return stem;
+}
+
+fn reproContext(a: Allocator, io: Io, writer: *Io.Writer, dir: ?[]const u8, file: []const u8, symbol: []const u8) !void {
+    const path = if (std.fs.path.isAbsolute(file) or dir == null) file else try std.fs.path.join(a, &.{ dir.?, file });
+    const source = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => return writer.print("// Source unavailable ({s})\n", .{@errorName(err)}),
+    };
+    const pos = std.mem.find(u8, source, symbol) orelse 0;
+    const start = std.mem.countScalar(u8, source[0..pos], '\n') -| 14;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    for (0..start) |_| _ = lines.next();
+    for (0..30) |_| {
+        const line = lines.next() orelse break;
+        try writer.print("// {s}\n", .{std.mem.trimEnd(u8, line, "\r")});
+    }
+}
+
+pub fn emitRepros(gpa: Allocator, io: Io, dir_path: []const u8, dag: *const CrateDag, report: *const ClimbReport) !usize {
+    try Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var index: Io.Writer.Allocating = .init(gpa);
+    defer index.deinit();
+    try index.writer.writeByte('[');
+    const count = @min(50, report.blockers.len);
+    for (report.blockers[0..count], 1..) |b, rank| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var class: [32]u8 = undefined;
+        var sym: [32]u8 = undefined;
+        const file = try std.fmt.allocPrint(a, "repro_{d:0>3}_{s}_{s}.rs", .{ rank, reproStem(&class, b.error_class), reproStem(&sym, b.symbol_or_construct) });
+        const match = search: for (report.results) |r| {
+            if (r.status == .PASS) continue;
+            for (r.errors) |e| {
+                if (std.mem.eql(u8, e.error_class, b.error_class) and std.mem.eql(u8, e.symbol_or_construct, b.symbol_or_construct)) {
+                    break :search .{ .diag = e, .node = dag.nodes[r.crate_id] };
+                }
+            }
+        } else return error.MissingBlockerDiagnostic;
+        const diag = match.diag;
+        const node = match.node;
+        const source = diag.file orelse node.entry_path;
+        const metadata = try std.json.Stringify.valueAlloc(a, .{
+            .rank = rank,
+            .file = file,
+            .bellman_ev = b.bellman_ev,
+            .error_class = b.error_class,
+            .symbol_or_construct = b.symbol_or_construct,
+            .suggested_lower_module = b.suggested_lower_module,
+            .crates_affected = b.crates_affected,
+            .source_file = source,
+            .message = diag.message,
+            .crate_dir = node.dir_path,
+        }, .{});
+        if (rank > 1) try index.writer.writeByte(',');
+        try index.writer.writeAll(metadata);
+        var out: Io.Writer.Allocating = .init(a);
+        try out.writer.print("// {s}\n// Quick repro (<1s target): blaze test {s}\n// Source context\n", .{ metadata, file });
+        if (source) |path| try reproContext(a, io, &out.writer, node.dir_path, path, b.symbol_or_construct);
+        try out.writer.writeAll("\n#[test]\nfn repro_blocker() {}\n");
+        try dir.writeFile(io, .{ .sub_path = file, .data = out.written() });
+    }
+    try index.writer.writeAll("]\n");
+    try dir.writeFile(io, .{ .sub_path = "index.json", .data = index.written() });
+    return count;
+}
+
+test "emitRepros through --emit-repros=<dir> writes ranked context and index" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data = @as([40]u8, @splat(10)) ++ "fn example() { foo::bar(); }\n" });
+    const package = "name = \"tiny\"\nversion = \"1.0.0\"\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\n" ++ package });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture", .data =
+        \\#!/bin/sh
+        \\echo '{"error_class":"Bad/Call","symbol":"foo::bar","file":"src/lib.rs","message":"missing"}' >&2
+        \\exit 1
+        \\
+    });
+    try tmp.dir.setFilePermissions(io, "fixture", .fromMode(0o755), .{});
+    const fixture = try tmp.dir.realPathFileAlloc(io, "fixture", gpa);
+    defer gpa.free(fixture);
+    const opt = try std.fmt.allocPrint(gpa, "--emit-repros={s}/out", .{root});
+    defer gpa.free(opt);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try t.expectEqual(1, try runCli(gpa, io, &.{ root, "--blaze", fixture, "--jobs=1", opt }, &out.writer));
+    const name = "repro_001_Bad_Call_foo__bar.rs";
+    const index = try tmp.dir.readFileAlloc(io, "out/index.json", gpa, .limited(4096));
+    defer gpa.free(index);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, index, .{});
+    defer parsed.deinit();
+    try t.expectEqual(1, parsed.value.array.items.len);
+    try t.expectEqualStrings(name, parsed.value.array.items[0].object.get("file").?.string);
+    const repro = try tmp.dir.readFileAlloc(io, "out/" ++ name, gpa, .limited(4096));
+    defer gpa.free(repro);
+    try t.expect(std.mem.find(u8, repro, "// fn example() { foo::bar(); }") != null);
+    try t.expect(std.mem.endsWith(u8, repro, "#[test]\nfn repro_blocker() {}\n"));
 }

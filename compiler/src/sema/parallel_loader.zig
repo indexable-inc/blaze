@@ -1,0 +1,476 @@
+//! Priority-scheduled discovery and expansion with ordered DFS publication.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const cas = @import("../cas.zig");
+const pool_api = @import("../fast/work_pool.zig");
+const lexer = @import("../front/lexer.zig");
+const parser = @import("../front/parser.zig");
+const manifest = @import("../front/manifest.zig");
+const macro = @import("../front/macro.zig");
+
+const api = @import("workspace.zig");
+const Workspace = api.Workspace;
+const Worker = pool_api.WorkerCtx;
+const dep_store = @import("../store/item_store.zig");
+const SysrootTier = api.SysrootTier;
+const metadata = "@blaze.inputs";
+pub const CrateLoadSpec = struct {
+    crate_id: u32,
+    name: []const u8,
+    root_path: []const u8,
+    cfg: macro.CfgEnv,
+    locked: ?*const manifest.LockPackage = null,
+};
+
+pub fn ensureShards(gpa: Allocator, ws: *Workspace, count: usize) !void {
+    if (ws.shards.len >= count) return;
+    // Grow the pointer table without moving live allocator headers.
+    const next = try gpa.alloc(*std.heap.ArenaAllocator, count);
+    errdefer gpa.free(next);
+    var initialized = ws.shards.len;
+    @memcpy(next[0..initialized], ws.shards);
+    errdefer for (next[ws.shards.len..initialized]) |shard| gpa.destroy(shard);
+    for (next[initialized..]) |*slot| {
+        slot.* = try gpa.create(std.heap.ArenaAllocator);
+        slot.*.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        initialized += 1;
+    }
+    gpa.free(ws.shards);
+    ws.shards = next;
+}
+
+const Job = struct {
+    spec: CrateLoadSpec,
+    paths: std.StringHashMapUnmanaged(*Node) = .empty,
+    root: ?*Node = null,
+    local: ?Workspace = null,
+    pending: usize = 0,
+    failed: bool = false,
+    defs: bool = false,
+    failure: ?anyerror = null,
+    path: ?[]const u8 = null,
+    key: cas.ContentId = undefined,
+    tier: SysrootTier = undefined,
+    pack: ?dep_store.MappedZbp = null,
+
+    fn probe(self: *Job, tmp: Allocator, opts: api.LoadOptions) !void {
+        const pkg = self.spec.locked orelse return;
+        const environ = opts.environ;
+        const home = environ.getPosix("HOME") orelse api.envVar("HOME") orelse return error.MissingHome;
+        const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
+        if (checksum.len == 0) return error.MissingRegistryChecksum;
+        for (checksum) |c| if (!std.ascii.isHex(c)) return error.InvalidRegistryChecksum;
+        for ([_][]const u8{ pkg.name, pkg.version }) |part| {
+            for (part) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != '+') return error.InvalidPackageName;
+        }
+
+        const dir = try std.fs.path.join(tmp, &.{ home, ".blaze/cache/zig-v1/deps" });
+        const key = api.depPackKey(pkg, checksum, self.spec.cfg, opts.include_tests);
+        const path = try std.fmt.allocPrint(tmp, "{s}/{s}-{s}-{s}.zbp", .{ dir, pkg.name, pkg.version, std.fmt.bytesToHex(key, .lower) });
+        self.path = path;
+        self.key = key;
+        if (dep_store.openZbpMmapVerified(path)) |mapped| {
+            var pack = mapped;
+
+            if (pack.lookup(metadata)) |entry| {
+                if (cas.idEql(entry.sig_hash, key) and entry.export_slice.len >= 1 and entry.export_slice[0] <= @backingInt(SysrootTier.std)) {
+                    self.pack = pack;
+                    self.tier = @fromBackingInt(@intCast(entry.export_slice[0]));
+                    return;
+                }
+            }
+            pack.deinit();
+        } else |err| switch (err) {
+            error.NotFound, error.InvalidMagic, error.UnsupportedVersion, error.TruncatedObject, error.CorruptBounds, error.CorruptDigest, error.CorruptHashTable => {},
+            else => return err,
+        }
+    }
+    fn write(self: *Job, ws: *const Workspace) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        const path = self.path.?;
+        const key = self.key;
+        const crate_id = self.spec.crate_id;
+        const crate = ws.crates.get(crate_id);
+        var entries: std.ArrayListUnmanaged(dep_store.ExportEntry) = .empty;
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        // Interface-only hits have no source rows. Keep the exported rules after the tier byte.
+        var payload: std.ArrayListUnmanaged(u8) = .empty;
+        try payload.append(tmp, @backingInt(crate.sysroot_tier));
+        for (0..crate.file_len) |i| try api.appendMacroExports(tmp, &payload, ws.files.get(crate.file_start + i), ws.include_tests);
+        try entries.append(tmp, .{ .item_name = metadata, .sig_hash = key, .export_slice = payload.items });
+        for (0..crate.file_len) |i| try api.appendDepExports(tmp, &entries, &names, ws, crate.file_start + i, i);
+
+        try dep_store.writeZbpAtomic(tmp, path, entries.items);
+        var pack = try dep_store.openZbpMmapVerified(path);
+        errdefer pack.deinit();
+        const entry = pack.lookup(metadata) orelse return error.InvalidDepPack;
+        if (!cas.idEql(entry.sig_hash, key)) return error.DepPackChanged;
+        self.pack = pack;
+    }
+
+    // Isolate generated modules and all mutable symbol tables until join.
+    fn expand(self: *Job, a: Allocator, io: std.Io, ws: *const Workspace) !void {
+        self.local = try Workspace.initEmpty(a, ws.include_tests);
+        const local = &self.local.?;
+        local.compute_content_hashes = ws.compute_content_hashes;
+        _ = try self.root.?.emit(a, local, 0);
+        try api.expandModuleTree(local, a, .{ .disk = io }, 0, self.spec.cfg);
+    }
+
+    fn publish(self: *Job, gpa: Allocator, ws: *Workspace) !void {
+        std.debug.assert(ws.crates.len == self.spec.crate_id);
+        const name = try ws.interner.intern(gpa, self.spec.name);
+        const edition = try ws.interner.intern(gpa, "2024");
+        const start: u32 = @intCast(ws.files.len);
+        if (self.local) |*local| {
+            for (0..local.files.len) |i| {
+                var row = local.files.get(i);
+                row.path = try ws.interner.intern(gpa, local.interner.get(row.path));
+                row.batch_owned = true;
+                try ws.files.append(gpa, row);
+                for (row.ast.rootItems()) |n| {
+                    if (local.lookupModFile(@intCast(i), n)) |child| try ws.mod_files.put(gpa, (@as(u64, start + i) << 32) | n, start + child);
+                }
+            }
+        } else if (self.root) |root| {
+            _ = try root.emit(gpa, ws, 0);
+        }
+        if (self.root != null) self.tier = api.detectSysrootTier(&ws.files.items(.ast)[start].summary);
+        try ws.crates.append(gpa, .{ .name = name, .edition = edition, .sysroot_tier = self.tier, .root_file = if (self.root == null) api.NONE else start, .file_start = start, .file_len = @intCast(ws.files.len - start), .dep_start = 0, .dep_len = 0 });
+        ws.recordSysrootTier(self.tier);
+        if (self.pack != null) {
+            try self.attach(gpa, ws);
+            ws.dep_pack_hits += 1;
+        }
+    }
+
+    fn attach(self: *Job, gpa: Allocator, ws: *Workspace) !void {
+        try ws.dep_packs.put(gpa, self.spec.crate_id, self.pack.?);
+        self.pack = null;
+    }
+};
+
+/// All retained data belongs to a workspace arena, including generated modules.
+pub fn parseDisk(a: Allocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv) !api.SourceFileRow {
+    var data = try api.readSource(std.Io.Dir.cwd(), io, a, path);
+    var lexed = try lexer.lex(a, data);
+    const dir = std.fs.path.dirname(path) orelse ".";
+    if (macro.MacroEngine.expansion(data) != .none or std.mem.find(u8, data, "macro_use") != null) {
+        if (try macro.MacroEngine.expandLexed(a, data, &lexed.tokens, cfg, .{ .io = io, .base_dir = dir })) |expanded| {
+            lexed.deinit(a);
+            data = expanded;
+            lexed = try lexer.lex(a, data);
+        }
+    }
+    const ast = try parser.parseWithCfg(a, data, &lexed.tokens, cfg);
+    return .{ .path = .empty, .crate_id = id, .src = data, .lexed = lexed, .ast = ast, .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", data) else cas.zero_id, .owns_src = true, .batch_owned = true };
+}
+
+const Child = struct {
+    index: parser.NodeIndex,
+    path: []const u8,
+    size: u64,
+    target: *Node = undefined,
+};
+const Node = struct {
+    job: *Job,
+    path: []const u8,
+    size: u64,
+    depth: u32,
+    row: api.SourceFileRow = undefined,
+    children: std.ArrayListUnmanaged(Child) = .empty,
+    failure: ?anyerror = null,
+    id: ?u32 = null,
+
+    // Only the scheduler touches best_depth and complete. depth stays fixed
+    // during load, even if another branch finds a shorter route.
+    best_depth: u32,
+    parsed: bool = false,
+    complete: bool = false,
+    checked: bool = false,
+
+    fn check(self: *Node, tmp: Allocator) !void {
+        var stack: std.ArrayListUnmanaged(*Node) = .empty;
+        try stack.append(tmp, self);
+        while (stack.pop()) |node| {
+            if (node.checked) continue;
+            node.checked = true;
+            if (node.failure) |err| return err;
+            var i = node.children.items.len;
+            while (i != 0) {
+                i -= 1;
+                try stack.append(tmp, node.children.items[i].target);
+            }
+        }
+    }
+
+    fn load(self: *Node, a: Allocator, io: std.Io, ws: *const Workspace) !void {
+        if (!self.parsed) {
+            self.row = try parseDisk(a, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg);
+            self.parsed = true;
+        }
+        const ast = &self.row.ast;
+        const lexed = &self.row.lexed;
+        const data = self.row.src;
+        const dir = std.fs.path.dirname(self.path) orelse ".";
+        if (self.depth >= 16) return;
+        const base = std.fs.path.basename(self.path);
+        for (ast.rootItems()) |n| {
+            if (ast.cfg_disabled_nodes.contains(n) or (!ws.include_tests and ast.cfg_test_nodes.contains(n))) continue;
+            if (ast.nodes.items(.tag)[n] != .item_mod or ast.nodes.items(.rhs)[n] != parser.null_node) continue;
+            const kw = ast.nodes.items(.main_tok)[n];
+            if (kw + 1 >= lexed.tokens.len) continue;
+            const name = lexed.slice(data, kw + 1);
+            if (name.len == 0) continue;
+            const file = if (ast.module_paths.get(n)) |custom| blk: {
+                const path = try std.fs.path.resolveAlloc(a, &.{ dir, custom });
+                break :blk Located{ .path = path, .size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size };
+            } else try locate(a, io, dir, base, self.depth == 0, name) orelse continue;
+            try self.children.append(a, .{ .index = n, .path = file.path, .size = file.size });
+        }
+    }
+
+    fn emit(self: *Node, a: Allocator, ws: *Workspace, depth: u32) anyerror!u32 {
+        if (self.id) |id| return id;
+        const id: u32 = @intCast(ws.files.len);
+        self.id = id;
+        self.row.path = try ws.interner.intern(a, self.path);
+        try ws.files.append(a, self.row);
+        if (depth < 16) for (self.children.items) |child| {
+            const fid = try child.target.emit(a, ws, depth + 1);
+            try ws.mod_files.put(a, (@as(u64, id) << 32) | child.index, fid);
+        };
+        return id;
+    }
+};
+
+pub const Located = struct { path: []u8, size: u64 };
+pub fn locate(a: Allocator, io: std.Io, dir: []const u8, base: []const u8, root: bool, name: []const u8) !?Located {
+    const rust = [_][]const u8{ ".rs", "/mod.rs", ".bl", "/mod.bl" };
+    const suffixes = if (std.mem.endsWith(u8, base, ".rs")) rust else api.module_suffixes;
+    for (suffixes) |suffix| {
+        for ([_]bool{ true, false }) |nested| {
+            if (nested and (root or api.isDirRoot(base))) continue;
+            const path = if (nested) try std.fmt.allocPrint(a, "{s}/{s}/{s}{s}", .{ dir, api.sourceStem(base), name, suffix }) else try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, name, suffix });
+            const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+                a.free(path);
+                if (err == error.FileNotFound) continue;
+                return err;
+            };
+            return .{ .path = path, .size = stat.size };
+        }
+    }
+    return null;
+}
+
+const Tasks = struct {
+    io: std.Io,
+    ws: *Workspace,
+    opts: api.LoadOptions,
+    jobs: []Job,
+    selected: []*Job = &.{},
+
+    fn probe(self: *Tasks, i: usize, w: *Worker) void {
+        const job = &self.jobs[i];
+        job.probe(self.ws.shards[w.worker_id].allocator(), self.opts) catch |err| {
+            job.failure = err;
+        };
+    }
+    fn write(self: *Tasks, i: usize, _: *Worker) void {
+        const job = self.selected[i];
+        job.write(self.ws) catch |err| {
+            job.failure = err;
+        };
+    }
+};
+
+const WorkItem = struct {
+    priority: u64,
+    payload: union(enum) {
+        parse: *Node,
+        expand: *Job,
+    },
+
+    fn heavier(_: void, a: WorkItem, b: WorkItem) std.math.Order {
+        return std.math.order(b.priority, a.priority);
+    }
+};
+
+const Scheduler = struct {
+    tmp: Allocator,
+    io: std.Io,
+    ws: *const Workspace,
+    queue: std.PriorityQueue(WorkItem, void, WorkItem.heavier) = .empty,
+    // Counts queued plus executing items. Only completion can create work.
+    in_flight: usize = 0,
+    failure: ?anyerror = null,
+    mutex: std.Io.Mutex = .init,
+    wake_epoch: std.atomic.Value(u32) = .init(0),
+    waiters: usize = 0,
+
+    fn push(self: *Scheduler, item: WorkItem) !void {
+        try self.queue.push(self.tmp, item);
+        self.in_flight += 1;
+    }
+
+    fn schedule(self: *Scheduler, node: *Node) !void {
+        try self.push(.{
+            .priority = if (node.depth == 0) std.math.maxInt(u64) - 1 else node.size,
+            .payload = .{ .parse = node },
+        });
+        node.job.pending += 1;
+    }
+
+    fn enqueue(self: *Scheduler, job: *Job, path: []const u8, size: u64, depth: u32) !*Node {
+        const slot = try job.paths.getOrPut(self.tmp, path);
+        if (slot.found_existing) {
+            const node = slot.value_ptr.*;
+            try self.shorten(node, depth);
+            return node;
+        }
+        const node = try self.tmp.create(Node);
+        node.* = .{ .job = job, .path = path, .size = size, .depth = depth, .best_depth = depth };
+        slot.value_ptr.* = node;
+        try self.schedule(node);
+        return node;
+    }
+
+    // Recover breadth-first minimum depths without waiting for siblings.
+    // Each recursive edge increases depth, so cycles stop within 16 steps.
+    fn shorten(self: *Scheduler, node: *Node, depth: u32) Allocator.Error!void {
+        if (depth >= node.best_depth) return;
+        node.best_depth = depth;
+        if (!node.complete or node.failure != null) return;
+        if (node.depth == 16) {
+            try self.resumeDiscovery(node);
+            return;
+        }
+        for (node.children.items) |child| try self.shorten(child.target, depth + 1);
+    }
+
+    // A boundary file already has a row, but skipped child discovery.
+    fn resumeDiscovery(self: *Scheduler, node: *Node) Allocator.Error!void {
+        node.complete = false;
+        node.depth = node.best_depth;
+        try self.schedule(node);
+    }
+
+    fn finishParse(self: *Scheduler, node: *Node) !void {
+        const job = node.job;
+        job.pending -= 1;
+        node.complete = true;
+        if (node.failure != null) {
+            job.failed = true;
+            return;
+        }
+        if (node.row.ast.summary.macro_def_count != 0) job.defs = true;
+        if (node.depth == 16 and node.best_depth < 16) {
+            try self.resumeDiscovery(node);
+            return;
+        }
+        for (node.children.items) |*child| {
+            child.target = try self.enqueue(job, child.path, child.size, node.best_depth + 1);
+        }
+        if (job.pending == 0 and job.defs and !job.failed) {
+            try self.push(.{ .priority = std.math.maxInt(u64), .payload = .{ .expand = job } });
+        }
+    }
+
+    fn take(self: *Scheduler) ?WorkItem {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.in_flight != 0) {
+            if (self.queue.pop()) |item| return item;
+            const epoch = self.wake_epoch.load(.acquire);
+            self.waiters += 1;
+            self.mutex.unlock(self.io);
+            self.io.futexWaitUncancelable(u32, &self.wake_epoch.raw, epoch);
+            self.mutex.lockUncancelable(self.io);
+            self.waiters -= 1;
+        }
+        return null;
+    }
+
+    fn worker(self: *Scheduler, _: usize, w: *Worker) void {
+        const a = self.ws.shards[w.worker_id].allocator();
+        while (self.take()) |item| {
+            switch (item.payload) {
+                .parse => |node| node.load(a, self.io, self.ws) catch |err| {
+                    node.failure = err;
+                },
+                .expand => |job| job.expand(a, self.io, self.ws) catch |err| {
+                    job.failure = err;
+                },
+            }
+
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const before = self.in_flight;
+            // On allocation failure drain already queued work without
+            // touching partially initialized path entries or publishing.
+            if (self.failure == null) switch (item.payload) {
+                .parse => |node| self.finishParse(node) catch |err| {
+                    self.failure = err;
+                },
+                .expand => {},
+            };
+            const added = self.in_flight - before;
+            self.in_flight -= 1;
+            if (self.waiters != 0 and (added != 0 or self.in_flight == 0)) {
+                _ = self.wake_epoch.fetchAdd(1, .seq_cst);
+                const count = if (self.in_flight == 0) self.waiters else @min(added, self.waiters);
+                self.io.futexWake(u32, &self.wake_epoch.raw, @intCast(count));
+            }
+        }
+    }
+};
+
+pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.LoadOptions, specs: []const CrateLoadSpec) !void {
+    const lease = try pool_api.acquirePool(io, opts.jobs);
+    defer lease.release();
+    const pool = lease.pool;
+    try ensureShards(gpa, ws, pool.threadCount());
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const jobs = try tmp.alloc(Job, specs.len);
+    for (jobs, specs) |*job, spec| job.* = .{ .spec = spec };
+    defer for (jobs) |*job| {
+        if (job.pack) |*pack| pack.deinit();
+    };
+    var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
+    pool.parallelFor(jobs.len, &tasks, Tasks.probe);
+    var sched = Scheduler{ .tmp = tmp, .io = io, .ws = ws };
+    var misses: std.ArrayListUnmanaged(*Job) = .empty;
+    for (jobs) |*job| {
+        if (job.failure) |err| return err;
+        if (job.pack != null and opts.dep_interface_only) continue;
+        if (job.path != null and job.pack == null) try misses.append(tmp, job);
+        job.spec.cfg.is_test = ws.include_tests;
+        const path = job.spec.root_path;
+        job.root = try sched.enqueue(job, path, 0, 0);
+    }
+
+    if (sched.in_flight != 0) {
+        const worker_count = pool.threadCount();
+        pool.parallelFor(worker_count, &sched, Scheduler.worker);
+    }
+    if (sched.failure) |err| return err;
+    for (jobs) |*job| {
+        if (job.root) |root| try root.check(tmp);
+        if (job.failure) |err| return err;
+    }
+    for (jobs) |*job| try job.publish(gpa, ws);
+
+    if (misses.items.len == 0) return;
+    tasks.selected = misses.items;
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(tasks.selected[0].path.?).?);
+    pool.parallelFor(tasks.selected.len, &tasks, Tasks.write);
+    for (tasks.selected) |job| {
+        if (job.failure) |err| return err;
+        try job.attach(gpa, ws);
+        ws.dep_pack_misses += 1;
+    }
+}

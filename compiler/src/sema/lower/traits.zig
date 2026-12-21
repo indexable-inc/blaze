@@ -900,9 +900,15 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
     if (self.tctx.structNameSym(ty)) |sym| {
         const name = self.ws.interner.get(sym);
         if (std.mem.eql(u8, name, "$mpsc::Receiver") or std.mem.eql(u8, name, "$mpsc::Sender")) {
-            if (std.mem.eql(u8, name, "$mpsc::Receiver"))
-                try self.b.store64(try self.b.load64(value.val, 0), try self.b.constU64(1), 24);
-            try self.b.store64(value.val, try self.b.constU64(0), 0);
+            const ChannelState = @import("stdlib.zig").ChannelState;
+            const queue = if (value.kind == .scalar) value.val else try b.load64(value.val, 0);
+            const state = try b.load64(queue, ChannelState.offset);
+            const next = if (std.mem.eql(u8, name, "$mpsc::Receiver"))
+                try b.bitOr(state, try b.constU64(ChannelState.receiver_closed))
+            else
+                try b.sub(state, try b.constU64(ChannelState.sender_step));
+            try b.store64(queue, next, ChannelState.offset);
+            if (value.kind != .scalar) try b.store64(value.val, try b.constU64(0), 0);
             return;
         }
     }
@@ -1376,6 +1382,8 @@ pub fn emitDefaultValue(self: *FnLowerer, ty: TypeId) anyerror!Val {
     if (self.tctx.wrappingInner(ty)) |inner|
         return self.wrappingValue(ty, try self.emitDefaultValue(inner));
     const tag = self.tctx.types.items(.tag)[ty];
+    if (tag == .generic_param and std.mem.eql(u8, self.ws.interner.get(@fromBackingInt(@intCast(self.tctx.types.items(.a)[ty]))), "RandomState"))
+        return @import("methods.zig").hashState(self, true, null);
     errdefer {
         const name = if (self.tctx.structNameSym(ty)) |sym| self.ws.interner.get(sym) else @tagName(tag);
         self.noteError("MissingDefault", name, parser.null_node, "cannot construct a default value");
@@ -1434,7 +1442,6 @@ pub fn emitDefaultValue(self: *FnLowerer, ty: TypeId) anyerror!Val {
         },
         .option_ty => return self.emitOptionNone(ty),
         .mutex_ty => {
-            if (self.tctx.types.items(.b)[ty] != 2) return error.UnsupportedConstruct;
             return self.newLock(try self.emitDefaultValue(self.tctx.types.items(.a)[ty]), ty);
         },
         .box_ty => {

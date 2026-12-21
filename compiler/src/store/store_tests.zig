@@ -2,11 +2,15 @@ const std = @import("std");
 const item_slice = @import("item_slice.zig");
 const item_store = @import("item_store.zig");
 const daemon = @import("daemon.zig");
+const history = @import("history.zig");
+const history_tests = @import("history_tests.zig");
 const gpa = std.testing.allocator;
 comptime {
     _ = item_slice;
     _ = item_store;
     _ = daemon;
+    _ = history;
+    _ = history_tests;
 }
 fn now() std.Io.Clock.Timestamp {
     return std.Io.Clock.Timestamp.now(std.testing.io, .boot);

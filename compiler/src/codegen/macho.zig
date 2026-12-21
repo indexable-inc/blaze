@@ -163,7 +163,11 @@ pub fn emitExecutable(
 
     const img = try allocator.alloc(u8, total_file_size);
     errdefer allocator.free(img);
-    @memset(img, 0);
+    // The payload copy and page digests overwrite their entire ranges.
+    @memset(img[0..@intCast(code_off)], 0);
+    @memset(img[@intCast(code_off + payload.len)..sig_off], 0);
+    @memset(img[sig_off .. code_limit + CS_SUPERBLOB_HDR + hash_offset_in_cd], 0);
+    @memset(img[code_limit + superblob_len ..], 0);
 
     var w: Writer = .{ .buf = img };
 
@@ -291,17 +295,12 @@ pub fn emitExecutable(
     w.u32Le(12); // name offset
     w.paddedCString(DYLD_PATH, dylinker_cmd_size - 12);
 
-    // 8. LC_UUID (deterministic SHA-256 of payload + identifier)
-    var uuid_hasher = Sha256.init(.{});
-    uuid_hasher.update(identifier);
-    uuid_hasher.update(payload);
-    const uuid_digest = uuid_hasher.finalResult();
-    var uuid_bytes: [16]u8 = uuid_digest[0..16].*;
-    uuid_bytes[6] = (uuid_bytes[6] & 0x0F) | 0x40; // UUIDv4-formatted deterministic digest
-    uuid_bytes[8] = (uuid_bytes[8] & 0x3F) | 0x80;
+    // 8. LC_UUID (filled deterministically after parallel page hashing so we never
+    // re-hash tens of megabytes of payload serially on 1 core).
     w.u32Le(LC_UUID);
     w.u32Le(uuid_cmd_size);
-    w.bytes(&uuid_bytes);
+    const uuid_pos = w.pos;
+    w.pos += 16;
 
     // 9. LC_BUILD_VERSION (macOS 14.0)
     w.u32Le(LC_BUILD_VERSION);
@@ -450,11 +449,26 @@ pub fn emitExecutable(
 
     // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`
     // Chained fixups can leave a partial final page. Sign exactly its file bytes.
+    // Hash pages 1..N in parallel first (page 0 holds LC_UUID), derive LC_UUID from
+    // identifier + non-header page digests (Merkle commitment), then hash page 0.
     const full_pages = code_limit / CS_PAGE_SIZE;
     const tail = full_pages * CS_PAGE_SIZE;
     const hashes = img[w.pos..][0 .. n_code_slots * CS_HASH_SIZE];
-    parallel_macho.hashCodePages(img[0..tail], hashes[0 .. full_pages * CS_HASH_SIZE]);
+    if (full_pages > 1) {
+        parallel_macho.hashCodePages(img[CS_PAGE_SIZE..tail], hashes[CS_HASH_SIZE .. full_pages * CS_HASH_SIZE]);
+    }
     if (tail < code_limit) Sha256.hash(img[tail..code_limit], hashes[full_pages * CS_HASH_SIZE ..][0..CS_HASH_SIZE], .{});
+
+    var uuid_hasher = Sha256.init(.{});
+    uuid_hasher.update(identifier);
+    if (n_code_slots > 1) uuid_hasher.update(hashes[CS_HASH_SIZE..]);
+    const uuid_digest = uuid_hasher.finalResult();
+    var uuid_bytes: [16]u8 = uuid_digest[0..16].*;
+    uuid_bytes[6] = (uuid_bytes[6] & 0x0F) | 0x40; // UUIDv4-formatted deterministic digest
+    uuid_bytes[8] = (uuid_bytes[8] & 0x3F) | 0x80;
+    @memcpy(img[uuid_pos..][0..16], &uuid_bytes);
+
+    Sha256.hash(img[0..@min(CS_PAGE_SIZE, code_limit)], hashes[0..CS_HASH_SIZE], .{});
 
     return img;
 }

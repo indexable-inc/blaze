@@ -2138,6 +2138,36 @@ const Parser = struct {
         return self.addNode(.expr_closure, start_tok, extra_start, body);
     }
 
+    const ExprElements = struct {
+        buffer: []NodeIndex,
+        inline_len: usize = 0,
+        overflow: std.ArrayListUnmanaged(NodeIndex) = .empty,
+
+        fn reserve(self: *ExprElements, gpa: Allocator, count: usize) Allocator.Error![]NodeIndex {
+            if (self.overflow.items.len == 0) {
+                const start = self.inline_len;
+                if (count <= self.buffer.len - start) {
+                    self.inline_len += count;
+                    return self.buffer[start..self.inline_len];
+                }
+                try self.overflow.ensureUnusedCapacity(gpa, start + count);
+                self.overflow.appendSliceAssumeCapacity(self.buffer[0..start]);
+            }
+            return self.overflow.addManyAsSlice(gpa, count);
+        }
+
+        fn items(self: *const ExprElements) []const NodeIndex {
+            return if (self.overflow.items.len == 0) self.buffer[0..self.inline_len] else self.overflow.items;
+        }
+    };
+
+    inline fn arrayLiteral(tag: TokenTag) bool {
+        return switch (tag) {
+            .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => true,
+            else => false,
+        };
+    }
+
     fn parseParenOrTupleExpr(self: *Parser) Allocator.Error!NodeIndex {
         const tok = self.advance(); // (
         if (self.eat(.r_paren)) {
@@ -2147,17 +2177,18 @@ const Parser = struct {
         if (self.eat(.r_paren)) {
             return self.addNode(.expr_paren, tok, first, null_node);
         }
-        var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
-        defer elems.deinit(self.gpa);
-        try elems.append(self.gpa, first);
+        var inline_elems: [8]NodeIndex = undefined;
+        var elems = ExprElements{ .buffer = &inline_elems };
+        defer elems.overflow.deinit(self.gpa);
+        (try elems.reserve(self.gpa, 1))[0] = first;
         _ = self.eat(.comma);
         while (self.peek() != .r_paren and self.peek() != .eof) {
             const before = self.pos;
-            try elems.append(self.gpa, try self.parseExpr(true));
+            (try elems.reserve(self.gpa, 1))[0] = try self.parseExpr(true);
             if (!self.eat(.comma) and self.pos == before and self.peek() != .r_paren) _ = self.advance();
         }
         _ = self.eat(.r_paren);
-        const span = try self.pushSpan(elems.items);
+        const span = try self.pushSpan(elems.items());
         return self.addNode(.expr_tuple, tok, span.start, span.end);
     }
 
@@ -2166,6 +2197,19 @@ const Parser = struct {
         if (self.eat(.r_bracket)) {
             return self.addNode(.expr_array, tok, 0, 0);
         }
+        if (self.depth < max_depth and arrayLiteral(self.peek())) {
+            const pair = self.peekAt(1) == .comma and arrayLiteral(self.peekAt(2));
+            const after: u32 = if (pair) 3 else 1;
+            const close = after + @as(u32, @intFromBool(self.peekAt(after) == .comma));
+            if (self.peekAt(close) == .r_bracket) {
+                var literals: [2]NodeIndex = undefined;
+                literals[0] = try self.addNode(.expr_literal, self.pos, 0, 0);
+                if (pair) literals[1] = try self.addNode(.expr_literal, self.pos + 2, 0, 0);
+                self.pos += close + 1;
+                const span = try self.pushSpan(literals[0..if (pair) @as(usize, 2) else 1]);
+                return self.addNode(.expr_array, tok, span.start, span.end);
+            }
+        }
         const first = try self.elementExpr(try self.elementEnabled());
         if (self.eat(.semi)) {
             const count_expr = try self.parseExpr(true);
@@ -2173,17 +2217,48 @@ const Parser = struct {
             if (first == null_node) return self.addNode(.expr_array, tok, 0, 0);
             return self.addNode(.expr_array_repeat, tok, first, count_expr);
         }
-        var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
-        defer elems.deinit(self.gpa);
-        if (first != null_node) try elems.append(self.gpa, first);
+        var inline_elems: [16]NodeIndex = undefined;
+        var elems = ExprElements{ .buffer = &inline_elems };
+        defer elems.overflow.deinit(self.gpa);
+        if (first != null_node) (try elems.reserve(self.gpa, 1))[0] = first;
         _ = self.eat(.comma);
         while (self.peek() != .r_bracket and self.peek() != .eof) {
             const before = self.pos;
-            try self.parseListElement(&elems);
+            // Keep parseExprBp's depth recovery. Each complete literal here
+            // occupies two tokens except for a final literal without a comma.
+            while (self.depth < max_depth) {
+                if (!arrayLiteral(self.peek())) break;
+                switch (self.peekAt(1)) {
+                    .comma => self.pos += 2,
+                    .r_bracket => {
+                        self.pos += 1;
+                        break;
+                    },
+                    else => break,
+                }
+            }
+            if (self.pos != before) {
+                const count = (self.pos - before + 1) / 2;
+                const indices = try elems.reserve(self.gpa, count);
+                const nodes = &self.ast.nodes;
+                try nodes.ensureUnusedCapacity(self.gpa, count);
+                const start = nodes.len;
+                nodes.len += count;
+                @memset(nodes.items(.tag)[start..], .expr_literal);
+                @memset(nodes.items(.lhs)[start..], 0);
+                @memset(nodes.items(.rhs)[start..], 0);
+                for (nodes.items(.main_tok)[start..], indices, 0..) |*literal, *index, i| {
+                    literal.* = before + @as(u32, @intCast(i * 2));
+                    index.* = @intCast(start + i);
+                }
+                continue;
+            }
+            const expr = try self.elementExpr(try self.elementEnabled());
+            if (expr != null_node) (try elems.reserve(self.gpa, 1))[0] = expr;
             if (!self.eat(.comma) and self.pos == before and self.peek() != .r_bracket) _ = self.advance();
         }
         _ = self.eat(.r_bracket);
-        const span = try self.pushSpan(elems.items);
+        const span = try self.pushSpan(elems.items());
         return self.addNode(.expr_array, tok, span.start, span.end);
     }
 
