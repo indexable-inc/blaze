@@ -556,3 +556,83 @@ test "bulk workspace token and hash parity across dispatch boundaries" {
         try t.expectEqualSlices(u8, &digest, &try bulk.hash(input[0..len]));
     }
 }
+
+const WorkspaceLexBatch = @import("../front/workspace_lex.zig").WorkspaceLexBatch;
+
+test "WorkspaceLexBatch: 105 unmodified ripgrep sources match on parallel NEON and forced Metal" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var corpus = try Corpus.load();
+    defer corpus.deinit();
+    const pool = try wp.WorkPool.init(smp, t.io, 18);
+    defer pool.deinit();
+    const files = try wp.readFilesParallel(pool, smp, corpus.paths, .mmap);
+    defer release(files);
+    var sources: [n][]const u8 = undefined;
+    var reference = std.crypto.hash.Blake3.init(.{});
+    for (files, &sources) |file, *source| {
+        source.* = file.data;
+        reference.update(file.data);
+    }
+    var digest: [32]u8 = undefined;
+    reference.final(&digest);
+    var cpu = try WorkspaceLexBatch.init(a, &sources);
+    defer cpu.deinit();
+    var gpu = try WorkspaceLexBatch.init(a, &sources);
+    defer gpu.deinit();
+    const neon = try cpu.run(t.io, .cpu);
+    const metal = try gpu.run(t.io, .gpu);
+    try t.expect(neon.backend == .neon_parallel and metal.backend == .metal_gpu);
+    for ([_]@TypeOf(neon){ neon, metal }) |stats| {
+        try t.expectEqual(n, stats.file_count);
+        try t.expectEqual(corpus.bytes, stats.total_bytes);
+        try t.expectEqualSlices(u8, &digest, &stats.workspace_blake3);
+    }
+    try t.expectEqual(lex.maskCount(corpus.bytes), cpu.masks.len);
+    try t.expectEqualSlices(lex.Masks, cpu.masks, gpu.masks);
+    try t.expect(neon.structural_tokens > 0);
+    try t.expectEqual(neon.structural_tokens, metal.structural_tokens);
+    print("[WorkspaceLexBatch ripgrep] NEON {d} us {d:.6} GB/s, Metal {d} us {d:.6} GB/s\n", .{ neon.elapsed_us, neon.throughput_gb_s, metal.elapsed_us, metal.throughput_gb_s });
+}
+
+test "WorkspaceLexBatch: 16 MiB concatenated Rust routes automatically to Metal" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const source = "pub fn add(x: i32) -> i32 { x + 1 } // Rust\n";
+    const bytes = 16 * 1024 * 1024;
+    var page: [16384]u8 = @splat(32);
+    for (0..page.len / source.len) |i| @memcpy(page[i * source.len ..][0..source.len], source);
+    const sources: [bytes / page.len][]const u8 = @splat(&page);
+    var batch = try WorkspaceLexBatch.init(a, &sources);
+    defer batch.deinit();
+    const stats = try batch.run(t.io, .auto);
+    try t.expect(stats.backend == .metal_gpu);
+    try t.expectEqual(bytes, stats.total_bytes);
+    try t.expect(stats.structural_tokens > 0);
+    print("[WorkspaceLexBatch 16 MiB] Metal {d} us {d:.6} GB/s\n", .{ stats.elapsed_us, stats.throughput_gb_s });
+}
+
+test "workspace directory prelex honors GPU override before parsing" {
+    if (!lex.metal_supported) return error.SkipZigTest;
+    const Workspace = @import("../sema/workspace.zig").Workspace;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"example\"\nversion = \"0.1.0\"\n" });
+    try tmp.dir.createDir(io, "src", .default_dir);
+    const src = "pub fn example() {}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data = src });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(src, &digest, .{});
+    for ([_][*:0]const u8{ "BLAZE_GPU_LEX=0", "BLAZE_GPU_LEX=1" }, 0..) |value, i| {
+        const env = [_:null]?[*:0]const u8{value};
+        var ws = try Workspace.loadFromPathWithOptions(a, io, root, .{ .environ = .{ .block = .{ .slice = &env } } });
+        defer ws.deinit(a);
+        const stats = ws.lex_telemetry orelse return error.MissingTelemetry;
+        try std.testing.expectEqual(i == 1, stats.backend == .metal_gpu);
+        try std.testing.expectEqual(1, stats.file_count);
+        try std.testing.expectEqual(3, stats.structural_tokens);
+        try std.testing.expectEqual(digest, stats.workspace_blake3);
+        try std.testing.expectEqual(1, ws.totalFns());
+    }
+}

@@ -81,7 +81,19 @@ pub const LoadOptions = struct {
     include_tests: bool = false,
 };
 
+const LexBatch = @import("../front/workspace_lex.zig").WorkspaceLexBatch;
+
+fn lexMode(opts: LoadOptions) LexBatch.Mode {
+    const value = lookupEnv(opts.environ, "BLAZE_GPU_LEX") orelse return .auto;
+    if (std.mem.eql(u8, value, "1")) return .gpu;
+    if (std.mem.eql(u8, value, "0")) return .cpu;
+    return .auto;
+}
+
 pub const Workspace = struct {
+    /// Directory members before macro expansion, or resolved files for single-root loads.
+    lex_telemetry: ?LexBatch.Telemetry = null,
+
     shards: []*std.heap.ArenaAllocator = &.{},
     compute_content_hashes: bool = true,
     dep_pack_hits: usize = 0,
@@ -97,6 +109,12 @@ pub const Workspace = struct {
     /// Deduplicated transitive sysroot flags: [0] = core, [1] = alloc, [2] = std.
     sysroot_present: [3]bool = .{ false, false, false },
     include_tests: bool = false,
+
+    fn scanResolved(self: *Workspace, gpa: Allocator, io: std.Io, opts: LoadOptions) !void {
+        var batch = try LexBatch.init(gpa, self.files.items(.src));
+        defer batch.deinit();
+        self.lex_telemetry = try batch.run(io, lexMode(opts));
+    }
 
     pub fn initEmpty(gpa: Allocator, include_tests: bool) !Workspace {
         return .{ .interner = try cas.StringInterner.init(gpa), .include_tests = include_tests };
@@ -217,6 +235,7 @@ pub const Workspace = struct {
         graph.memory_root = true;
         try graph.register("", .{});
         try graph.resolve(&ws, gpa, opts, null);
+        try ws.scanResolved(gpa, io, opts);
         return ws;
     }
 
@@ -297,6 +316,7 @@ pub const Workspace = struct {
             try graph.register(base_dir, m orelse .{});
             try graph.prepareRoot(opts);
             try graph.resolve(&ws, gpa, opts, .{ .name = stem, .path = path });
+            try ws.scanResolved(gpa, io, opts);
             return ws;
         }
         return loadWorkspaceDir(gpa, io, path, opts);
@@ -419,6 +439,11 @@ pub const Workspace = struct {
                 try members.append(tmp, .{ .cfg = cfg, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.join(tmp, &.{ prefix, p }) else null });
             }
             batch.members = members.items;
+            const sources = try tmp.alloc([]const u8, batch.files.len);
+            for (batch.files, sources) |file, *src| src.* = file.data;
+            var prelex = try LexBatch.init(tmp, sources);
+            defer prelex.deinit();
+            ws.lex_telemetry = try prelex.runWithPool(io, lexMode(opts), pool);
             try batch.parseAll(tmp, pool);
         }
         const results = batch.results;
