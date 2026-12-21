@@ -139,6 +139,12 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
         }
     }
 
+    // Keep an explicitly loaded core crate authoritative.
+    if (ws.library_file) |file| {
+        const core = try ws.interner.intern(gpa, "core");
+        _ = try out.crate_scopes.getOrPutValue(gpa, core, out.file_scopes.items[file]);
+    }
+
     // Phase 1: Collect all items across all parsed files into flat SoA tables.
     try collectWorkspace(gpa, ws, &out, &dirty_imports, mode);
 

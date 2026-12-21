@@ -273,22 +273,32 @@ const Member = outlines.Member;
 pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
     if (!ws.sysroot_present[0] or ws.library_file != null) return;
     var requested: std.EnumSet(Member) = .empty;
+    var functions = std.StringHashMapUnmanaged(void).empty;
+    defer functions.deinit(gpa);
     for (ws.files.items(.lexed), ws.files.items(.src)) |*lex, src| {
         for (lex.tokens.items(.tag), 0..) |tag, i| {
             if (tag != .ident or i == 0) continue;
             const prev = lex.tokens.items(.tag)[i - 1];
             if (prev != .dot and prev != .colon_colon) continue;
+            if (prev == .colon_colon and i >= 4 and lex.tokens.items(.tag)[i - 3] == .colon_colon and
+                std.mem.eql(u8, lex.slice(src, i - 2), "intrinsics") and std.mem.eql(u8, lex.slice(src, i - 4), "core"))
+            {
+                for (&outlines.declarations) |*decl| {
+                    if (!std.mem.eql(u8, lex.slice(src, i), decl.name)) continue;
+                    try functions.put(gpa, decl.name, {});
+                    break;
+                }
+                continue;
+            }
             const member = std.meta.stringToEnum(Member, lex.slice(src, i)) orelse continue;
             requested.insert(member);
         }
     }
-    if (requested.count() == 0) return;
+    if (requested.count() == 0 and functions.count() == 0) return;
     var source = Io.Writer.Allocating.init(gpa);
     defer source.deinit();
     const w = &source.writer;
     var emitted: std.EnumSet(Member) = .empty;
-    var functions = std.StringHashMapUnmanaged(void).empty;
-    defer functions.deinit(gpa);
     while (requested.count() != emitted.count()) {
         var batch = requested.differenceWith(emitted).iterator();
         emitted = requested;
@@ -353,4 +363,21 @@ test "unsupported intrinsic declarations fail only when called" {
     const run = @import("lower/tests.zig").runLoweredTests;
     try run(&ws, "unrelated", 1);
     try std.testing.expectError(error.UnsupportedIntrinsic, run(&ws, "call_unknown", 1));
+}
+
+test "explicit intrinsic paths resolve the indexed declaration" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "consumer",
+        \\#[test] fn supported() { assert_eq!(core::intrinsics::ctpop(255u128), 8u32); }
+        \\#[test] fn missing_op() { let _ = unsafe { core::intrinsics::exact_div(9u32, 3u32) }; }
+        \\mod local {
+        \\    mod core { pub mod intrinsics { pub fn ctpop(n: u32) -> u32 { n } } }
+        \\    #[test] fn local_owner() { assert_eq!(core::intrinsics::ctpop(7u32), 7u32); }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    const run = @import("lower/tests.zig").runLoweredTests;
+    try run(&ws, "supported", 1);
+    try run(&ws, "local_owner", 1);
+    try std.testing.expectError(error.UnsupportedIntrinsic, run(&ws, "missing_op", 1));
 }
