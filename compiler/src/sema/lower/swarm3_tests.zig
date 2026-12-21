@@ -162,3 +162,47 @@ test "swarm3 reborrow an advancing slice and unary widths" {
         \\}
     );
 }
+
+test "swarm3 opaque closure factory feeds method impl Fn input" {
+    try check(
+        \\fn plus<T>(x: T) -> impl Fn(i32) -> T where T: Copy { move |_| x }
+        \\struct Probe;
+        \\impl Probe { fn run(&self, f: impl Fn(i32) -> i32) -> i32 { f(3) } }
+        \\#[test] fn check() { let p = Probe; assert_eq!(p.run(plus(17)), 17); }
+    );
+}
+
+test "swarm3 map array construction and imported range bounds" {
+    try check(
+        \\use std::ops::Bound::{Included as Start, Excluded};
+        \\use std::collections::BTreeMap;
+        \\fn includes<R: core::ops::RangeBounds<u8>>(r: R, x: u8) -> bool { r.contains(&x) }
+        \\#[test] fn check() {
+        \\    let m = BTreeMap::from([(2, 7), (1, 8), (2, 9)]);
+        \\    assert_eq!(m.len(), 2);
+        \\    assert_eq!(m.get(&2), Some(&9));
+        \\    assert_eq!(m.first_key_value(), Some((&1, &8)));
+        \\    assert_eq!(m.last_key_value(), Some((&2, &9)));
+        \\    assert!(includes((Start(1u8), Excluded(2u8)), 1));
+        \\}
+    );
+}
+
+test "swarm3 octal ascii boundaries" {
+    try check(
+        \\#[test] fn check() {
+        \\    assert!(b'7'.is_ascii_octdigit());
+        \\    assert!(!'8'.is_ascii_octdigit());
+        \\}
+    );
+}
+
+test "swarm3 generic slice width follows previous argument or turbofish" {
+    try check(
+        \\fn take<T: Copy>(first: T, rest: &[T]) -> T { rest[1] }
+        \\#[test] fn check() {
+        \\    assert_eq!(take(1i16, &[5, -17]), -17i16);
+        \\    assert_eq!(take::<u8>(1, &[5, 219]), 219u8);
+        \\}
+    );
+}

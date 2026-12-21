@@ -189,11 +189,24 @@ pub fn emitGenericItemCallWithReceiver(
                 try typeck.extractItemGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[owner_item], self.res.items.items(.ast_node)[owner_item]);
         }
     }
-    if (gparams.len == 0 and owner_params.len == 0) {
+    // An opaque closure has no standalone return ABI. Build its environment
+    // in the caller so impl Trait inputs see the concrete closure identity.
+    const closure_factory = blk: {
+        if (finfo.ret_ty == parser.null_node or target_ast.nodes.items(.tag)[finfo.ret_ty] != .ty_impl_trait or finfo.body == parser.null_node) break :blk false;
+        const tail = FnLowerer.singleTail(target_ast, node) orelse break :blk false;
+        break :blk target_ast.nodes.items(.tag)[tail] == .expr_closure;
+    };
+    if (!closure_factory and gparams.len == 0 and owner_params.len == 0) {
         const callee_id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item_id, owner_ty, @splat(typeck.TY_ERROR));
         try consumeReceiver(self, receiver_node, &self.out.fn_specs.items[callee_id]);
         return self.emitDirectCall(callee_id, effective_recv, effective_args);
     }
+
+    var type_args: [4]TypeId = @splat(typeck.TY_ERROR);
+    var const_args: [4]u64 = @splat(0);
+    var has_const_arg: [4]bool = @splat(false);
+
+    try self.parseFnArgs(declared, turbofish, &type_args, &const_args, &has_const_arg);
 
     var eval_args: [max_params]Val = undefined;
     if (effective_args.len > max_params) return error.TooManyParams;
@@ -209,12 +222,23 @@ pub fn emitGenericItemCallWithReceiver(
             const ty_node = target_ast.nodes.items(.rhs)[finfo.params[pi]];
             if (ty_node != parser.null_node and target_ast.nodes.items(.tag)[ty_node] == .ty_impl_trait)
                 break :blk params[pi].bound_hint;
-            // A sibling parameter can be generic while a slice already
-            // fixes the element type needed to lower an array literal.
+            // Earlier arguments and explicit type arguments fix the element
+            // width before an unsuffixed array literal gets its storage.
+            const formal = params[pi].ty;
+            if (self.tctx.types.items(.tag)[formal] == .generic_param) {
+                const sym: root.SymId = @fromBackingInt(@intCast(self.tctx.types.items(.a)[formal]));
+                if (genericIndex(gparams, sym)) |slot| break :blk type_args[slot];
+            }
             if (self.tctx.sliceElemType(params[pi].ty)) |elem| {
                 if (elem != typeck.TY_ERROR and elem < self.tctx.types.len) {
                     const elem_tag = self.tctx.types.items(.tag)[elem];
-                    if (elem_tag != .generic_param and elem_tag != .type_var)
+                    if (elem_tag == .generic_param) {
+                        const sym: root.SymId = @fromBackingInt(@intCast(self.tctx.types.items(.a)[elem]));
+                        const slot = genericIndex(gparams, sym) orelse break :blk typeck.TY_ERROR;
+                        if (type_args[slot] == typeck.TY_ERROR) break :blk typeck.TY_ERROR;
+                        break :blk try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, type_args[slot]), self.tctx.types.items(.tag)[formal] == .ref_mut);
+                    }
+                    if (elem_tag != .type_var)
                         break :blk params[pi].ty;
                 }
             }
@@ -293,13 +317,9 @@ pub fn emitGenericItemCallWithReceiver(
                 }
             }
         }
+        if (gparams.len != 0 and pi < params.len)
+            try self.inferSourceType(gparams, &type_args, params[pi].ty, eval_args[ai].ty, true);
     }
-
-    var type_args: [4]TypeId = @splat(typeck.TY_ERROR);
-    var const_args: [4]u64 = @splat(0);
-    var has_const_arg: [4]bool = @splat(false);
-
-    try self.parseFnArgs(declared, turbofish, &type_args, &const_args, &has_const_arg);
 
     // A try expression may supply either the wrapper or just its success type.
     if (hint_ty < self.tctx.types.len and finfo.ret_ty != parser.null_node) infer_array: {
@@ -397,9 +417,6 @@ pub fn emitGenericItemCallWithReceiver(
         const actual_ty = eval_args[arg_cursor].ty;
         const param_index = first_arg + arg_cursor;
         arg_cursor += 1;
-        if (gparams.len != 0 and param_index < params.len) {
-            try self.inferSourceType(gparams, &type_args, params[param_index].ty, actual_ty, true);
-        }
 
         if (owner_params.len != 0 and param_index < params.len)
             inferCallType(self.tctx, owner_params, &owner_slots, params[param_index].ty, actual_ty, true);
@@ -452,6 +469,12 @@ pub fn emitGenericItemCallWithReceiver(
     if (owner_ty == self_ty and inferred_owner.len != 0 and owner_node != parser.null_node) {
         const ret = try resolveLowerType(self.gpa, self.ws, self.res, self.tctx, fi, owner_node, &inferred_owner);
         if (receiverItem(self.tctx, ret) == owner_item) owner_ty = self.tctx.derefAll(ret);
+    }
+    if (closure_factory) {
+        var spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item_id, owner_ty, type_args, const_args, true);
+        spec.ret_ty = typeck.TY_ERROR;
+        try consumeReceiver(self, receiver_node, &spec);
+        return self.inlineIteratorCall(&spec, effective_recv, eval_args[0..n_args]);
     }
     for (eval_args[0..n_args]) |arg| {
         if (self.tctx.types.items(.tag)[arg.ty] == .ref_mut and self.iterators.contains(arg.val)) {

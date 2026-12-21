@@ -43,10 +43,15 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (self.subst.lookup(owner) != null or std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self")) break :blk null;
         break :blk try self.associatedOwner(segs, owner);
     } else null;
-    if (declared_owner == null and segs.len >= 2 and args.len == 1) {
-        const owner = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+    const imported_fn: ?resolve.ResolveResult.BuiltinAlias = if (segs.len == 1) blk: {
+        const binding = self.ws.interner.lookup(last_str) orelse break :blk null;
+        if (self.lookupLocal(binding) != null or self.lookupBlockUse(binding) != null) break :blk null;
+        break :blk self.localSubst().lookupBlockBuiltin(binding) orelse self.res.lookupBuiltinAlias(self.scope, binding);
+    } else null;
+    if (declared_owner == null and (segs.len >= 2 or imported_fn != null) and args.len == 1) {
+        const owner = if (imported_fn) |alias| self.ws.interner.get(alias.namespace) else if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
         if (std.mem.eql(u8, owner, "Bound")) {
-            const tag = std.meta.stringToEnum(BoundTag, last_str) orelse return error.UnsupportedConstruct;
+            const tag = std.meta.stringToEnum(BoundTag, if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str) orelse return error.UnsupportedConstruct;
             if (tag == .Unbounded) return error.UnsupportedConstruct;
             const hint = try self.variantHint(segs, path_end, hint_ty, .enum_ty, null);
             const elem = self.tctx.boundElem(hint) orelse typeck.TY_ERROR;
@@ -163,11 +168,6 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             .MAIN_SEPARATOR, .MAIN_SEPARATOR_STR => error.UnsupportedConstruct,
         };
     }
-    const imported_fn: ?resolve.ResolveResult.BuiltinAlias = if (segs.len == 1) blk: {
-        const binding = self.ws.interner.lookup(last_str) orelse break :blk null;
-        if (self.lookupLocal(binding) != null or self.lookupBlockUse(binding) != null) break :blk null;
-        break :blk self.localSubst().lookupBlockBuiltin(binding) orelse self.res.lookupBuiltinAlias(self.scope, binding);
-    } else null;
     const site: CallSite = .{
         .a = a,
         .args = args,

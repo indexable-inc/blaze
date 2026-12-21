@@ -247,11 +247,14 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
             return try self.lowerArrayTransform(null, args[0], hint_ty);
         const map_ctor = std.mem.eql(u8, owner, "BTreeMap") or std.mem.eql(u8, owner, "HashMap");
         const set_ctor = std.mem.eql(u8, owner, "BTreeSet") or std.mem.eql(u8, owner, "HashSet");
-        if (set_ctor and args.len == 1 and std.mem.eql(u8, last_str, "from_iter")) {
+        if ((map_ctor or set_ctor) and args.len == 1 and (std.mem.eql(u8, last_str, "from_iter") or std.mem.eql(u8, last_str, "from"))) {
             const input = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+            if (std.mem.eql(u8, last_str, "from") and self.tctx.types.items(.tag)[input.ty] != .array) return error.UnsupportedConstruct;
             const spec = self.iterators.get(input.val) orelse (try self.iteratorSource(input, false)) orelse return error.UnsupportedConstruct;
-            const target = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .set_ty)
+            const target = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == (if (map_ctor) typeck.TypeTag.map_ty else .set_ty))
                 hint_ty
+            else if (map_ctor)
+                try self.tctx.internMap(self.gpa, typeck.TY_ERROR, typeck.TY_ERROR)
             else
                 try self.tctx.internSet(self.gpa, typeck.TY_ERROR);
             return try self.consumeIterator(spec, .collect, target);
