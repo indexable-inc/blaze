@@ -3,6 +3,7 @@
 //! The caller pins the toolchain (including system headers) via compiler_id.
 const std = @import("std");
 const builtin = @import("builtin");
+const sysroot = @import("c_sysroot.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -156,8 +157,43 @@ fn cleanup(io: Io, path: S) void {
     };
 }
 
-/// Use an arena for argv, file buffers and the returned path.
-pub fn compile(a: A, io: Io, req: Request) !Object {
+pub const Compilation = union(enum) {
+    ssa: @import("../ir/ssa.zig").Module,
+    object: Object,
+};
+
+fn shimTarget(req: Request) ?S {
+    if (req.driver != .zig or !std.mem.endsWith(u8, req.source, ".c")) return null;
+    if (req.target) |target| return target;
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) return "aarch64-macos";
+    if (builtin.cpu.arch == .x86_64 and builtin.abi == .gnu) {
+        if (builtin.os.tag == .linux) return "x86_64-linux-gnu";
+        if (builtin.os.tag == .windows) return "x86_64-windows-gnu";
+    }
+    return null;
+}
+
+/// The request arena owns the source backing SSA symbol names. Flags can
+/// change preprocessing, integer semantics or ABI, so leave them to Zig.
+pub fn compile(a: A, io: Io, req: Request) !Compilation {
+    if (req.flags.len == 0 and req.ordered_flags.len == 0) {
+        if (shimTarget(req)) |target| {
+            if (sysroot.headers(target) != null) {
+                const bytes = try read(a, io, req.source);
+                if (try sysroot.tryCompileCShimToSsa(a, bytes, target)) |module| return .{ .ssa = module };
+                return .{ .object = try cachedObject(a, io, req, bytes) };
+            }
+        }
+    }
+    return .{ .object = try compileObject(a, io, req) };
+}
+
+/// Object-only consumers use an arena for argv, file buffers and the returned path.
+pub fn compileObject(a: A, io: Io, req: Request) !Object {
+    return cachedObject(a, io, req, null);
+}
+
+fn cachedObject(a: A, io: Io, req: Request, source_bytes: ?S) !Object {
     if (req.compiler_id.len == 0) return error.MissingCompilerId;
     const source = req.source;
 
@@ -174,6 +210,23 @@ pub fn compile(a: A, io: Io, req: Request) !Object {
     std.mem.sort(S, flags, {}, less);
     try argv.appendSlice(a, flags);
     try argv.appendSlice(a, req.ordered_flags);
+    // Zig's full libc headers must win for sources needing libc internals.
+    // -MMD omits system headers, so key the complete embedded set via argv.
+    var include_dir: ?S = null;
+    if (shimTarget(req)) |target| {
+        if (sysroot.headers(target)) |headers| {
+            var hash = Blake.init(.{});
+            field(&hash, target);
+            for (headers) |header| {
+                field(&hash, header.name);
+                field(&hash, header.bytes);
+            }
+            var id: Id = undefined;
+            hash.final(&id);
+            include_dir = try fmt(a, "{s}/include/{s}", .{ dir, hex(id, .lower) });
+            try argv.appendSlice(a, &.{ "-idirafter", include_dir.? });
+        }
+    }
     try argv.appendSlice(a, &.{ "-c", source });
     var h = Blake.init(.{});
     const argc = argv.items.len;
@@ -182,7 +235,7 @@ pub fn compile(a: A, io: Io, req: Request) !Object {
         if (try session.reuse(io, argv.items)) |cached| return cached;
         argv.shrinkRetainingCapacity(argc);
     }
-    const src_bytes = try read(a, io, source);
+    const src_bytes = source_bytes orelse try read(a, io, source);
     const expected = digest(src_bytes);
     field(&h, "blaze-cc-v1");
     field(&h, req.compiler_id);
@@ -196,6 +249,11 @@ pub fn compile(a: A, io: Io, req: Request) !Object {
     if (try lookup(a, io, dir, index, base, source)) |cached| return cached;
 
     try cwd().createDirPath(io, dir);
+    if (include_dir) |path| {
+        const root = try cwd().createDirPathOpen(io, path, .{});
+        defer root.close(io);
+        try sysroot.materializeSysroot(io, shimTarget(req).?, root);
+    }
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     const tmp = try fmt(a, "{s}/{s}.tmp.o", .{ dir, hex(nonce, .lower) });
