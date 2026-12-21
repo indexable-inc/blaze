@@ -71,6 +71,7 @@ pub const ClosureCallKey = struct {
 };
 
 pub const MonoParamSpec = struct {
+    generic: SymId = .empty,
     name: SymId,
     ty: TypeId,
     is_self: bool,
@@ -213,6 +214,8 @@ pub const LoweredModule = struct {
     array_methods_start: usize = 0,
     body_scan_cache: std.AutoHashMapUnmanaged(ItemId, BodyScanSlice) = .empty,
     body_scan_syms: std.ArrayListUnmanaged(SymId) = .empty,
+    bound_methods: std.AutoHashMapUnmanaged(@import("../../trait_index.zig").BoundGoal, ItemId) = .empty,
+    selected_methods: std.AutoHashMapUnmanaged(@import("../../trait_index.zig").MethodGoal, ItemId) = .empty,
     fast_mono_cache: std.AutoHashMapUnmanaged(u64, FnId) = .empty,
     diagnostics: std.ArrayListUnmanaged(Diagnostic) = .empty,
     diag_strings: std.ArrayListUnmanaged([]u8) = .empty,
@@ -316,6 +319,8 @@ pub const LoweredModule = struct {
         self.closures.deinit(gpa);
         self.body_scan_cache.deinit(gpa);
         self.body_scan_syms.deinit(gpa);
+        self.bound_methods.deinit(gpa);
+        self.selected_methods.deinit(gpa);
         self.fast_mono_cache.deinit(gpa);
         self.work_queue.deinit(gpa);
     }
@@ -379,6 +384,7 @@ pub fn pairLocal(tc: *const typeck.TypeContext, ty: TypeId, slot: bool) LocalKin
 }
 
 pub const LocalBinding = struct {
+    generic: SymId = .empty,
     immutable_val: ValueId = NONE,
     immutable_len: ValueId = NONE,
     iterator_handle: ?ValueId = null,

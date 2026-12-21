@@ -303,7 +303,10 @@ pub fn defaultBody(self: *FnLowerer, trait: SymId, name: SymId) ?ItemId {
 }
 
 pub fn traitMethodOrDefault(self: *FnLowerer, ty: TypeId, owner: SymId, trait: SymId, name: SymId) ?ItemId {
-    if (self.lookupTraitMethod(ty, owner, trait, name)) |method| return method;
+    return self.lookupTraitMethod(ty, owner, trait, name) orelse traitDefault(self, ty, owner, trait, name);
+}
+
+pub fn traitDefault(self: *FnLowerer, ty: TypeId, owner: SymId, trait: SymId, name: SymId) ?ItemId {
     const item = receiverItem(self.tctx, ty);
     const implemented = if (item != NONE) self.res.hasItemTraitImpl(item, trait) else self.res.hasTraitImpl(owner, trait);
     if (!implemented) return self.blanketMethod(ty, name, trait);

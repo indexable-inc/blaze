@@ -394,3 +394,40 @@ test "VecDeque preserves logical order across wraparound and growth" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 4);
 }
+
+test "slice view consumer constrains vector element stride before allocation" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "slice_stride",
+        \\fn store(view: &mut [u16]) {
+        \\    view[0] = 42;
+        \\    view[1] = 2049;
+        \\}
+        \\#[test] fn check_stride() {
+        \\    let mut data = vec![0; 3];
+        \\    let view = data.as_mut_slice();
+        \\    store(view);
+        \\    assert_eq!(data[0], 42);
+        \\    assert_eq!(data[1], 2049);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "singleton From impl must match its source type" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "from_source",
+        \\use std::path::PathBuf;
+        \\struct Marker(u8);
+        \\impl From<Marker> for PathBuf {
+        \\    fn from(_: Marker) -> Self { PathBuf::new() }
+        \\}
+        \\#[test] fn check_from() {
+        \\    assert!(PathBuf::from(Marker(7)).to_str().unwrap().is_empty());
+        \\    let text = format!("hello{}", 42);
+        \\    assert_eq!(PathBuf::from(text).to_str().unwrap(), "hello42");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

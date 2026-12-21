@@ -244,7 +244,7 @@ pub fn invokeInlineCallableArgs(self: *FnLowerer, fn_node: NodeIndex, values: []
             if (ty < self.tctx.types.len and self.tctx.types.items(.tag)[ty] == .enum_ty) {
                 if (self.tctx.lookupEnumVariant(ty, method)) |variant| return self.emitEnumVariant(ty, variant, values);
             }
-            if (try self.pathMethod(segs, ty, owner_sym, method, .{ .len = values.len, .first = if (values.len == 0) null else arg_val.ty })) |resolved| {
+            if (try self.pathMethod(segs, ty, owner_sym, method, .{ .len = values.len, .first = if (values.len == 0) null else arg_val.ty }, .call)) |resolved| {
                 const item = resolved.item;
                 // A method path names the declaration. Its self argument supplies the instantiation.
                 var owner_ty = resolved.ty;

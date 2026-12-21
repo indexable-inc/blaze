@@ -187,6 +187,11 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
         .expr_method_call => blk: {
             const method = self.tokSlice(a.nodes.items(.main_tok)[node]);
             if (a.method_turbofish.get(node) == null) {
+                // A raw pointer conversion may leave its pointee unconstrained.
+                if (self.lookupLocal(try self.localPathSym(a.nodes.items(.lhs)[node]))) |recv| {
+                    if (@import("../traits/mono.zig").isRawPointer(self.tctx, recv.ty) and
+                        @import("../call/registry.zig").operation(method) == .cast) return true;
+                }
                 if (try self.hintReceiverType(node, &.{}, node)) |ret| {
                     if (ret < self.tctx.types.len and self.tctx.types.items(.tag)[ret] == .result_ty and
                         FnLowerer.typeHasParam(self.tctx, self.tctx.types.items(.a)[ret])) return true;

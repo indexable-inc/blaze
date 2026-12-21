@@ -82,7 +82,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
         const method = try self.ws.interner.intern(self.gpa, meth_name);
         if (self.tctx.types.items(.tag)[deref_ty] == .generic_param) {
             const generic: SymId = @fromBackingInt(@intCast(self.tctx.types.items(.a)[deref_ty]));
-            if (self.boundPathMethod(generic, deref_ty, receiver_owner, method)) |item| {
+            if (try self.boundPathMethod(generic, deref_ty, receiver_owner, method, .call)) |item| {
                 if (self.takesReceiver(item))
                     return emitGenericItemCallWithReceiver(self, item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
             }

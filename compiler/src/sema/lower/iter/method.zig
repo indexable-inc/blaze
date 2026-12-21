@@ -74,7 +74,6 @@ fn returnedIterator(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8) a
         if (std.mem.eql(u8, part, "<")) return null;
         if (std.mem.eql(u8, part, "Iterator") or std.mem.eql(u8, part, "ExactSizeIterator")) break;
     } else return null;
-    if (try self.forwardedIterator(recv, method)) |cursor| return try self.iteratorHandle(cursor);
     var spec = try root.resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, ty, @splat(typeck.TY_ERROR), @splat(0), true);
     var receiver = recv;
     if (spec.params[0].self_is_ref and recv.ty == ty) {

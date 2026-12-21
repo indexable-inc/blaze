@@ -268,8 +268,15 @@ pub fn matchesPathCall(self: *FnLowerer, method: ItemId, ty: TypeId, call: PathC
         (receiverItem(self.tctx, ty) != NONE and receiverItem(self.tctx, first) == receiverItem(self.tctx, ty));
 }
 
-pub fn boundPathMethod(self: *FnLowerer, generic: SymId, ty: TypeId, symbol: SymId, name: SymId) ?ItemId {
+const Resolution = enum { hint, call };
+fn ResolutionError(comptime mode: Resolution) type {
+    return if (mode == .hint) Allocator.Error else anyerror;
+}
+
+pub fn boundPathMethod(self: *FnLowerer, generic: SymId, ty: TypeId, symbol: SymId, name: SymId, comptime mode: Resolution) ResolutionError(mode)!?ItemId {
     if (self.item_id == NONE or self.macro_ast != null or self.res.items.items(.file_id)[self.item_id] != self.file_id) return null;
+    const key = @import("../../../trait_index.zig").BoundGoal{ .declaration = self.item_id, .parameter = generic, .receiver = ty, .method = name };
+    if (self.out.bound_methods.get(key)) |method| return method;
     switch (self.res.items.items(.kind)[self.item_id]) {
         .fn_def, .method_def => {},
         else => return null,
@@ -289,7 +296,13 @@ pub fn boundPathMethod(self: *FnLowerer, generic: SymId, ty: TypeId, symbol: Sym
             var path = bound;
             while (path + 2 < end and std.mem.eql(u8, self.tokSlice(path + 1), "::")) path += 2;
             const trait = self.ws.interner.lookup(self.tokSlice(path)) orelse continue;
-            if (self.traitMethodOrDefault(ty, symbol, trait, name)) |method| return method;
+            if (mode == .call and ty != typeck.TY_ERROR and self.tctx.types.items(.tag)[ty] != .generic_param) {
+                const method = try @import("../../traits/selection.zig").exactMethod(self, ty, trait, name) orelse
+                    lookup.traitDefault(self, ty, symbol, trait, name) orelse continue;
+                try self.out.bound_methods.put(self.gpa, key, method);
+                return method;
+            } else if (self.traitMethodOrDefault(ty, symbol, trait, name)) |method| return method;
+
             if (self.tctx.types.items(.tag)[ty] == .generic_param) {
                 if (lookup.defaultBody(self, trait, name)) |method| return method;
                 const declaration = self.res.scopedType(self.scope, trait) orelse self.res.lookupType(trait) orelse continue;
@@ -303,7 +316,7 @@ pub fn boundPathMethod(self: *FnLowerer, generic: SymId, ty: TypeId, symbol: Sym
     return null;
 }
 
-pub fn pathMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, name: SymId, call: ?PathCall) Allocator.Error!?PathMethod {
+pub fn pathMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, name: SymId, call: ?PathCall, comptime mode: Resolution) ResolutionError(mode)!?PathMethod {
     // Builtins have no nominal item. Keep the impl header alongside the
     // method, since a default's declaring trait cannot supply Self.
     const symbol = self.concreteOwner(ty, if (self.importedOwner(segs)) |alias| alias.name else owner);
@@ -335,7 +348,7 @@ pub fn pathMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, na
     }
     const nominal = receiverItem(self.tctx, ty);
     if (generic) {
-        if (self.boundPathMethod(owner, ty, symbol, name)) |method| return .{ .item = method, .ty = ty };
+        if (try self.boundPathMethod(owner, ty, symbol, name, mode)) |method| return .{ .item = method, .ty = ty };
     }
     if (nominal != NONE and (generic or call != null)) {
         const traits = self.res.item_trait_methods.get(.{ .owner = nominal, .name = name });
@@ -394,7 +407,7 @@ pub fn associatedPathMethod(self: *FnLowerer, segs: PathSegs) Allocator.Error!?P
     if (segs.len < 2) return null;
     const owner = try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[segs.len - 2]));
     const name = try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[segs.len - 1]));
-    return self.pathMethod(segs, try self.associatedOwner(segs, owner), owner, name, null);
+    return self.pathMethod(segs, try self.associatedOwner(segs, owner), owner, name, null, .hint);
 }
 
 // A constructor may initialize a nested node without an explicit type.

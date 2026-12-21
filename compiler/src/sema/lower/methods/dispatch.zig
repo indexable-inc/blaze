@@ -69,6 +69,20 @@ pub fn dispatch(self: *FnLowerer, context: Call) anyerror!Val {
     // (including from Drop). Dispatch on the instantiated Self.
     if (self.subst.len != 0 and @import("../call/inference.zig").typeHasParam(self.tctx, recv.ty))
         recv.ty = try self.tctx.substituteType(self.gpa, recv.ty, &self.subst);
+    // The declared bound wins over inherent methods of the eventual
+    // substitution. Keep the parameter identity even if T and U coincide.
+    if (context.depth == 0 and self.subst.len != 0 and !self.iterators.contains(recv.val)) {
+        if (self.lookupLocal(try self.localPathSym(recv_node))) |binding| {
+            if (binding.generic != .empty) {
+                const ty = self.subst.lookup(binding.generic) orelse return error.UnsupportedConstruct;
+                const name = try self.ws.interner.intern(self.gpa, meth_name);
+                if (try self.boundPathMethod(binding.generic, ty, self.concreteOwner(ty, .empty), name, .call)) |item| {
+                    if (self.takesReceiver(item))
+                        return emitGenericItemCallWithReceiver(self, item, ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+                }
+            }
+        }
+    }
     // A concrete iterator owns its methods. Local SSA cursor handles instead
     // need inline lowering because their state cannot cross the call ABI.
     const base = self.tctx.derefAll(recv.ty);

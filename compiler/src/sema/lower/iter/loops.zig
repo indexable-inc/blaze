@@ -98,23 +98,12 @@ pub fn customIntoIterator(self: *FnLowerer, source: Val) anyerror!?IterSpec {
     const trait = self.ws.interner.lookup("IntoIterator") orelse return null;
     const name = self.ws.interner.lookup("into_iter") orelse return null;
     const selection = @import("../traits/selection.zig");
-    const key = if (owner != NONE) self.res.nominalOwner(owner) else (self.ws.interner.lookup(self.tctx.builtinOwner(base) orelse return null) orelse return null).index();
-    // T, &T and &mut T share an index bucket. Match instantiated Self.
-    for (selection.overloads(self.res, if (owner == NONE) .builtin else .nominal, trait, key, name)) |entry| {
-        const method = entry.item;
-        const file = self.res.items.items(.file_id)[method];
-        const info = self.ws.files.items(.ast)[file].implInfo(self.res.items.items(.impl_node)[method]);
-        const bindings = try selection.implReceiverSubst(self.gpa, self.ws, self.res, self.tctx, method, base);
-        const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, file, info.self_ty, &bindings);
-        if (target != source.ty) continue;
-        return try intoCursor(self, source, method);
-    }
+    if (try selection.exactMethod(self, source.ty, trait, name)) |method| return try intoCursor(self, source, method);
     if (owner == NONE) return null;
     return try intoCursor(self, source, self.blanketMethod(source.ty, name, trait) orelse return null);
 }
 
 fn intoCursor(self: *FnLowerer, source: Val, method: ItemId) anyerror!IterSpec {
-    if (try self.forwardedIterator(source, method)) |spec| return spec;
     // Keep cursor state in the caller when into_iter forwards self.iter().
     var call = try root.resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, source.ty, @splat(typeck.TY_ERROR), @splat(0), true);
     call.ret_ty = typeck.TY_ERROR;
@@ -130,65 +119,6 @@ pub fn singleTail(a: *const parser.Ast, method: NodeIndex) ?NodeIndex {
     const stmts = a.extra_data.items[lhs[body]..a.nodes.items(.rhs)[body]];
     if (stmts.len != 1 or a.nodes.items(.tag)[stmts[0]] != .stmt_expr) return null;
     return lhs[stmts[0]];
-}
-
-// Built-in cursors are local SSA variables. Inline a direct collection
-// projection so its cursor never crosses the function ABI.
-pub fn forwardedIterator(self: *FnLowerer, source: Val, method: ItemId) anyerror!?IterSpec {
-    const fi = self.res.items.items(.file_id)[method];
-    const a = &self.ws.files.items(.ast)[fi];
-    const src_bytes = self.ws.files.items(.src)[fi];
-    const lex = &self.ws.files.items(.lexed)[fi];
-    const tags = a.nodes.items(.tag);
-    const lhs = a.nodes.items(.lhs);
-    const rhs = a.nodes.items(.rhs);
-    const toks = a.nodes.items(.main_tok);
-    const tail = singleTail(a, self.res.items.items(.ast_node)[method]) orelse return null;
-    var call = tail;
-    if (tags[tail] == .expr_struct_lit) {
-        const fields = a.extra_data.items[lhs[tail]..rhs[tail]];
-        if (fields.len != 1 or tags[fields[0]] != .expr_struct_field) return null;
-        call = rhs[fields[0]];
-        if (call == parser.null_node) return null;
-        const wrapper = self.ws.interner.lookup(resolve.tokText(src_bytes, lex, toks[tail])) orelse return null;
-        const item = self.res.scopedType(self.res.items.items(.scope)[method], wrapper) orelse return null;
-        if (self.ws.interner.lookup("next")) |next| {
-            if (self.res.lookupItemMethod(item, next)) |advance| {
-                const file = self.res.items.items(.file_id)[advance];
-                const tree = &self.ws.files.items(.ast)[file];
-                const expr = singleTail(tree, self.res.items.items(.ast_node)[advance]) orelse return null;
-                if (tree.nodes.items(.tag)[expr] != .expr_method_call or tree.methodCallArgs(expr).len != 0) return null;
-                const field = tree.nodes.items(.lhs)[expr];
-                const bytes = self.ws.files.items(.src)[file];
-                const tokens = &self.ws.files.items(.lexed)[file];
-                if (tree.nodes.items(.tag)[field] != .expr_field or
-                    !std.mem.eql(u8, resolve.tokText(bytes, tokens, tree.nodes.items(.main_tok)[expr]), "next") or
-                    !std.mem.eql(u8, resolve.tokText(bytes, tokens, tree.nodes.items(.main_tok)[field]), resolve.tokText(src_bytes, lex, toks[fields[0]]))) return null;
-                const receiver = tree.nodes.items(.lhs)[field];
-                if (tree.nodes.items(.tag)[receiver] != .expr_path or
-                    tree.nodes.items(.rhs)[receiver] != tree.nodes.items(.lhs)[receiver] + 1 or
-                    tokens.tokens.items(.tag)[tree.nodes.items(.lhs)[receiver]] != .kw_self) return null;
-            }
-        }
-    }
-    if (tags[call] != .expr_method_call or a.methodCallArgs(call).len != 0) return null;
-    const projection = lhs[call];
-    if (tags[projection] != .expr_field or tags[lhs[projection]] != .expr_path or
-        rhs[lhs[projection]] != lhs[lhs[projection]] + 1 or lex.tokens.items(.tag)[lhs[lhs[projection]]] != .kw_self) return null;
-    const name = resolve.tokText(src_bytes, lex, toks[call]);
-    const mutable = std.mem.eql(u8, name, "iter_mut");
-    const borrow = mutable or std.mem.eql(u8, name, "iter");
-    if (!borrow and !std.mem.eql(u8, name, "into_iter")) return null;
-    const key = self.ws.interner.lookup(resolve.tokText(src_bytes, lex, toks[projection])) orelse return null;
-    const field = self.tctx.lookupStructField(self.tctx.derefAll(source.ty), key) orelse return null;
-    switch (self.tctx.types.items(.tag)[field.ty]) {
-        .array, .vec_ty, .map_ty, .set_ty => {},
-        else => return null,
-    }
-    const collection = try self.emitLoadTyped(source.val, field.offset, field.ty);
-    var spec = (try self.iteratorSource(collection, borrow)) orelse return error.UnsupportedConstruct;
-    spec.mutable = mutable;
-    return spec;
 }
 
 pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) anyerror!Val {
@@ -294,4 +224,32 @@ pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) a
         return err;
     };
     return self.consumeIterator(iter, .{ .body = .{ .loop_tok = loop_tok, .pat = pat_node, .block = body_node, .first_cursor = first_cursor } }, typeck.TY_VOID);
+}
+
+test "generic IntoIterator preserves borrowed map entries through a forwarding impl" {
+    const gpa = std.testing.allocator;
+    var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "entries",
+        \\use std::collections::HashMap;
+        \\struct Table<K, V> { entries: HashMap<K, V> }
+        \\impl<'a, K, V> IntoIterator for &'a Table<K, V> {
+        \\    type Item = (&'a K, &'a V);
+        \\    type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
+        \\    fn into_iter(self) -> Self::IntoIter { self.entries.iter() }
+        \\}
+        \\fn total<'a, I: IntoIterator<Item = (&'a usize, &'a usize)>>(input: I) -> usize {
+        \\    let mut sum = 0usize;
+        \\    for (k, v) in input { sum += *k * *v; }
+        \\    sum
+        \\}
+        \\#[test] fn check_entries() {
+        \\    let mut entries: HashMap<usize, usize> = HashMap::new();
+        \\    entries.insert(2usize, 3usize);
+        \\    entries.insert(4usize, 5usize);
+        \\    assert_eq!(total(&entries), 26usize);
+        \\    let table: Table<usize, usize> = Table { entries };
+        \\    assert_eq!(total(&table), 26usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("../tests.zig").runLoweredTests(&ws, "check_", 1);
 }

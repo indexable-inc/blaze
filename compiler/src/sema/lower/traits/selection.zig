@@ -24,19 +24,33 @@ pub fn indexed(res: *const resolve.ResolveResult, domain: ti.Domain, trait: SymI
     return id;
 }
 
-fn compare(a: ti.FlatMethodEntry, b: ti.FlatMethodEntry) std.math.Order {
-    if (a.trait != b.trait) return std.math.order(a.trait.index(), b.trait.index());
-    if (a.owner != b.owner) return std.math.order(a.owner, b.owner);
-    return std.math.order(a.method.index(), b.method.index());
+pub fn overloads(res: *const resolve.ResolveResult, domain: ti.Domain, trait: SymId, owner: u32, method: SymId) []const ti.FlatMethodEntry {
+    return res.trait_index.overloads(domain, trait, owner, method);
 }
 
-// A discriminator omits trait arguments and declaration scope. Only consult
-// the equal range when the preferred leaf fails those extra constraints.
-pub fn overloads(res: *const resolve.ResolveResult, domain: ti.Domain, trait: SymId, owner: u32, method: SymId) []const ti.FlatMethodEntry {
-    const rows = res.trait_index.tables.get(domain).items;
-    const key = ti.FlatMethodEntry{ .trait = trait, .owner = owner, .method = method, .item = 0 };
-    const lo, const hi = std.sort.equalRange(ti.FlatMethodEntry, rows, key, compare);
-    return rows[lo..hi];
+/// Type IDs are local to this lowering module. Only cache successful
+/// selections, since recovering from an unresolved type can change a miss.
+pub fn exactMethod(self: *FnLowerer, ty: TypeId, trait: SymId, name: SymId) !?ItemId {
+    const key = ti.MethodGoal{ .receiver = ty, .trait = trait, .method = name };
+    if (self.out.selected_methods.get(key)) |method| return method;
+    const base = self.tctx.derefAll(ty);
+    const owner = FnLowerer.receiverItem(self.tctx, base);
+    const head = if (owner != NONE) self.res.nominalOwner(owner) else (self.ws.interner.lookup(self.tctx.builtinOwner(base) orelse return null) orelse return null).index();
+    var selected: ?ItemId = null;
+    for (overloads(self.res, if (owner == NONE) .builtin else .nominal, trait, head, name)) |entry| {
+        const method = entry.item;
+        const file = self.res.items.items(.file_id)[method];
+        const node = self.res.items.items(.impl_node)[method];
+        if (node == parser.null_node) continue;
+        const info = self.ws.files.items(.ast)[file].implInfo(node);
+        const bindings = try implReceiverSubst(self.gpa, self.ws, self.res, self.tctx, method, base);
+        const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, file, info.self_ty, &bindings);
+        if (target != ty) continue;
+        if (selected != null and selected.? != method) return error.AmbiguousMethod;
+        selected = method;
+    }
+    if (selected) |method| try self.out.selected_methods.put(self.gpa, key, method);
+    return selected;
 }
 
 /// An impl with no override has no method entry of its own. Consult only
@@ -289,7 +303,7 @@ pub fn implReceiverSubst(
             const base = if (isRawPointer(tctx, pattern)) pattern else tctx.derefAll(pattern);
             const generics = try typeck.extractImplGenericParams(gpa, ws, fi, impl_node);
             var slots: [8]TypeId = @splat(typeck.TY_ERROR);
-            inferImplTypes(tctx, generics, &slots, base, concrete_self);
+            inferImplTypes(tctx, generics, &slots, base, if (pattern != base) tctx.derefAll(concrete_self) else concrete_self);
             // Renamed impl parameters can consume all eight bindings. Retire
             // nominal aliases first if they would crowd out the impl's names.
             var needed: usize = subst.len;

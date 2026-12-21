@@ -45,5 +45,4 @@ pub const loopBindingHint = @import("iter/loops.zig").loopBindingHint;
 pub const isSimpleUnrollableSubtree = @import("iter/loops.zig").isSimpleUnrollableSubtree;
 pub const forIterator = @import("iter/loops.zig").forIterator;
 pub const singleTail = @import("iter/loops.zig").singleTail;
-pub const forwardedIterator = @import("iter/loops.zig").forwardedIterator;
 pub const lowerForExpr = @import("iter/loops.zig").lowerForExpr;
