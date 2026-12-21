@@ -1510,6 +1510,40 @@ fn end_within(entered: Result<u32, Errno>) -> Result<(), Answer> {
     }
 }
 
+/// Call availability without installing a private futex hash in the host process.
+#[derive(Clone, Copy, Debug)]
+pub struct BootCalls {
+    pub openat2: Presence,
+    pub clone3: Presence,
+    pub pidfd_open: Presence,
+    pub futex_waitv: Presence,
+    pub copy_file_range: Presence,
+}
+
+const fn call_presence(bit: u16, calls: u16, denied: u16) -> Presence {
+    if calls & bit != 0 {
+        Presence::Present
+    } else if denied & bit != 0 {
+        Presence::Denied
+    } else {
+        Presence::Absent
+    }
+}
+
+impl BootCalls {
+    pub(crate) fn probe() -> Result<Self, ProbeError> {
+        let (calls, denied) = probe_calls()?;
+        let query = |bit| call_presence(bit, calls, denied);
+        Ok(Self {
+            openat2: query(OPENAT2),
+            clone3: query(CLONE3),
+            pidfd_open: query(PIDFD_OPEN),
+            futex_waitv: query(FUTEX_WAITV),
+            copy_file_range: query(COPY_FILE_RANGE),
+        })
+    }
+}
+
 /// Every system call probe: the calls present and the calls denied.
 #[blaze::noalloc]
 #[blaze::nopanic]
@@ -1829,13 +1863,7 @@ impl KernelFacts {
     #[blaze::noalloc]
     #[blaze::nopanic]
     const fn call(bit: u16, facts: &KernelFacts) -> Presence {
-        if facts.calls & bit != 0 {
-            Presence::Present
-        } else if facts.denied & bit != 0 {
-            Presence::Denied
-        } else {
-            Presence::Absent
-        }
+        call_presence(bit, facts.calls, facts.denied)
     }
 
     /// Both pidfd calls.

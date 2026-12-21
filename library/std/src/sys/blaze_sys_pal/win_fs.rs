@@ -55,3 +55,13 @@ pub(crate) use blaze_sys::windows::{
     Handle as NativeHandle,
     fs::{NtReadFile, NtWriteFile},
 };
+
+#[allow(unused_imports)] // Optional operations for Windows PAL consumers.
+pub(crate) use blaze_sys::windows::{
+    fs::{
+        FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInformation, NtQueryDirectoryFileEx,
+        duplicate_extents,
+    },
+    io::{FSCTL_DUPLICATE_EXTENTS_TO_FILE, IORING_CREATE_FLAGS, IoRingApi},
+    threading::{WaitOnAddress, WakeByAddressSingle},
+};

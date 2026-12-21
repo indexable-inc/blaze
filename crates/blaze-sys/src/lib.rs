@@ -383,3 +383,16 @@ pub mod host {
         }
     }
 }
+
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    target_os = "macos",
+    windows
+))]
+mod kernel_caps;
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    target_os = "macos",
+    windows
+))]
+pub use kernel_caps::OsKernelCaps;
