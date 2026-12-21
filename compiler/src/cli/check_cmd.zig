@@ -111,7 +111,13 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .compute_content_hashes = false,
         .dep_interface_only = resolve_cargo_lock,
     };
-    var ws = try loadPatched(input, gpa, io, opts, patches.policy(), null);
+    var ws = loadPatched(input, gpa, io, opts, patches.policy(), null) catch |err| switch (err) {
+        error.MissingCapability, error.DuplicateCapability, error.LinearNotConsumed, error.LinearUsedTwice, error.LinearBranchMismatch, error.MalformedContract, error.RuntimeErasedCall, error.UnionTypeMismatch, error.UnionMatchNotExhaustive, error.InvalidBlazeSyntax => {
+            try emitDiagnostics(io, &.{.{ .kind = @errorName(err), .file = path, .message = @errorName(err) }}, target.json_errors);
+            return 1;
+        },
+        else => return err,
+    };
     defer ws.deinit(gpa);
     const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t_start, t_lex_parse);
@@ -122,7 +128,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
     const unified = common.cfg.unified() and !target.json_errors;
-    if (!options.apply and !options.json and !unified and target.reporting()) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
+    if (!options.apply and !options.json and !unified) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
     const t_sema = Io.Clock.Timestamp.now(io, .boot);
 
     const total_errors = errorCount(&ws, &res, &tctx);

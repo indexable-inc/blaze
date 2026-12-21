@@ -163,7 +163,7 @@ fn detect(s: S) Features {
         if (t.is("->") and follows(s, i, &.{ "", "|" })) flags.blaze = true;
         if (t.is("#") and (follows(s, i, &.{ "[", "blaze", "::", "linear" }) or follows(s, i, &.{ "[", "blaze", "::", "reflect" }) or follows(s, i, &.{ "[", "repr", "(", "soa" }))) flags.blaze = true;
         if (t.is(".") and follows(s, i, &.{"do"})) flags.blaze = true;
-        if (t.is("using") and follows(s, i, &.{ "", ":" })) flags.blaze = true;
+        if (t.is("using") and (follows(s, i, &.{ "", ":" }) or follows(s, i, &.{"("}))) flags.blaze = true;
         if ((t.is("provide") or t.is("region")) and follows(s, i, &.{ "", "=" })) flags.blaze = true;
         if (t.is("inline") and follows(s, i, &.{"for"})) flags.blaze = true;
         if ((t.is("machine") or t.is("comptime")) and follows(s, i, &.{"fn"})) flags.blaze = true;
@@ -193,13 +193,33 @@ pub fn transform(gpa: A, src: S, options: TransformOptions) Error!?[]u8 {
         owned = replacement;
     }
     if (!f.blaze) return owned;
-    inline for (.{ contracts.transform, @import("comptime_reflect.zig").transform, @import("linear_check.zig").checkAndStrip, @import("union_errors.zig").transform, @import("using_caps.zig").transform }) |pass| {
-        if (try pass(gpa, owned orelse src)) |buf| {
-            if (owned) |prev| gpa.free(prev);
-            owned = buf;
+    try applyPasses(gpa, src, &owned, .{ .contract = true, .reflect = true, .linear = true, .unions = true, .caps = true });
+    return owned;
+}
+
+const Passes = struct {
+    contract: bool = false,
+    reflect: bool = false,
+    linear: bool = false,
+    unions: bool = false,
+    caps: bool = false,
+};
+
+fn applyPasses(a: A, src: S, owned: *?[]u8, f: Passes) Error!void {
+    inline for (.{
+        .{ f.contract, contracts.transform },
+        .{ f.reflect, @import("comptime_reflect.zig").transform },
+        .{ f.linear, @import("linear_check.zig").checkAndStrip },
+        .{ f.unions, @import("union_errors.zig").transform },
+        .{ f.caps, usingCaps },
+    }) |pass| {
+        if (pass[0]) {
+            if (try pass[1](a, owned.* orelse src)) |buf| {
+                if (owned.*) |prev| a.free(prev);
+                owned.* = buf;
+            }
         }
     }
-    return owned;
 }
 const Features = struct { embed: bool = false, blaze: bool = false, patches: bool = false };
 const patch_attributes = std.StaticStringMap(void).initComptime(.{ .{"derive"}, .{"instrument"}, .{"tracing"}, .{"tokio"}, .{"pin_project"} });
@@ -242,7 +262,14 @@ pub fn restoreDisabled(mask: u32) void {
 // Disk Rust already has a token stream. Only tokenize again for an actual
 // patch candidate, avoiding whole-file language detection on every dependency.
 pub fn patchRust(gpa: A, src: S, lexed: *const @import("../front/lexer.zig").LexResult, config: PatchConfig) Error!?[]u8 {
-    if (config.disable_all) return null;
+    // Invalid language constructs must reach typeck in their original source
+    // so diagnostics use the correct file and spelling.
+    const lowered = lowerCheckedRust(gpa, src, lexed) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    errdefer if (lowered) |buf| gpa.free(buf);
+    if (config.disable_all) return lowered;
     const tags = lexed.tokens.items(.tag);
     scan: for (tags, 0..) |tag, i| {
         if (tag == .bang and i > 0 and std.mem.eql(u8, lexed.slice(src, i - 1), "paste")) break;
@@ -255,8 +282,10 @@ pub fn patchRust(gpa: A, src: S, lexed: *const @import("../front/lexer.zig").Lex
             const name = registry.crateForDerive(lexed.slice(src, j)) orelse continue;
             if (registry.enabled(config, name)) break :scan;
         }
-    } else return null;
-    return @import("patches/transform.zig").run(gpa, src, .{ .patches = config, .native_markers = true });
+    } else return lowered;
+    const patched = try @import("patches/transform.zig").run(gpa, lowered orelse src, .{ .patches = config, .native_markers = true }) orelse return lowered;
+    if (lowered) |buf| gpa.free(buf);
+    return patched;
 }
 
 // Open one component per descriptor. A lexical check alone would allow
@@ -328,4 +357,97 @@ fn embed(a: A, src: S, root: std.Io.Dir) Error![]u8 {
     }
     try out.appendSlice(a, src[start..]);
     return out.toOwnedSlice(a);
+}
+
+const lexer = @import("../front/lexer.zig");
+
+pub fn checkSource(a: A, src: S) Error!void {
+    var lexed = try lexer.lex(a, src);
+    defer lexed.deinit(a);
+    try checkBlazeLangConstructs(a, src, &lexed);
+}
+
+pub fn checkBlazeLangConstructs(a: A, src: S, lexed: *const lexer.LexResult) Error!void {
+    if (try lowerCheckedRust(a, src, lexed)) |buf| a.free(buf);
+}
+
+/// Reuse workspace tags. Ordinary Rust files allocate nothing, and comments,
+/// strings and unrelated uses of names like "requires" don't trigger lowering.
+fn lowerCheckedRust(a: A, src: S, lexed: *const lexer.LexResult) Error!?[]u8 {
+    const tags = lexed.tokens.items(.tag);
+    var signature = false;
+    var passes = Passes{};
+    for (tags, 0..) |tag, i| switch (tag) {
+        .kw_fn => signature = true,
+        .l_brace, .semi => signature = false,
+        .pound => {
+            if (i + 6 < tags.len and (tags[i + 6] == .kw_struct or tags[i + 6] == .kw_pub) and tags[i + 1] == .l_bracket and tags[i + 3] == .colon_colon and tags[i + 5] == .r_bracket and
+                std.mem.eql(u8, lexed.slice(src, i + 2), "blaze") and std.mem.eql(u8, lexed.slice(src, i + 4), "linear")) passes.linear = true;
+        },
+        .pipe => {
+            if (signature and i >= 2 and tags[i - 2] == .arrow and tags[i - 1] == .ident) passes.unions = true;
+        },
+        .ident => {
+            if (!signature or i == 0 or tags[i - 1] == .kw_fn) continue;
+            const name = lexed.slice(src, i);
+            if (tags[i + 1] == .l_paren and (std.mem.eql(u8, name, "requires") or std.mem.eql(u8, name, "ensures"))) passes.contract = true;
+            if ((tags[i + 1] == .l_paren or (i + 2 < tags.len and tags[i + 2] == .colon)) and std.mem.eql(u8, name, "using")) passes.caps = true;
+        },
+        else => {},
+    };
+    var owned: ?[]u8 = null;
+    errdefer if (owned) |buf| a.free(buf);
+    try applyPasses(a, src, &owned, passes);
+    return owned;
+}
+
+/// Adapt parenthesized signature lists to the existing capability checker.
+/// Keep ordinary calls named using untouched.
+fn usingCaps(a: A, src: S) Error!?[]u8 {
+    const transformCaps = @import("using_caps.zig").transform;
+    if (std.mem.find(u8, src, "using") == null) return transformCaps(a, src);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var pos: usize = 0;
+    var start: usize = 0;
+    var signature = false;
+    while (next(src, &pos)) |t| {
+        if (t.is("fn")) {
+            _ = next(src, &pos);
+            signature = true;
+        } else if (t.is("{") or t.is(";")) {
+            signature = false;
+        } else if (signature and t.is("using") and follows(src, pos, &.{"("})) {
+            const open = next(src, &pos) orelse return error.InvalidBlazeSyntax;
+            const close = findMatchingParen(src, open.start) orelse return error.InvalidBlazeSyntax;
+            try out.appendSlice(a, src[start..t.start]);
+            if (skipWsAndComments(src, pos) < close) {
+                try out.appendSlice(a, "using ");
+                // Omitted types become inferred parameter types.
+                var cursor = pos;
+                var depth: usize = 0;
+                var first = true;
+                while (next(src[0..close], &pos)) |part| {
+                    if (first and isIdentStart(part.text[0])) {
+                        const after = skipWsAndComments(src, pos);
+                        if (after == close or src[after] == ',') {
+                            try out.appendSlice(a, src[cursor..pos]);
+                            try out.appendSlice(a, ": _");
+                            cursor = pos;
+                        }
+                    }
+                    if (part.is("(") or part.is("[") or part.is("<")) depth += 1;
+                    if (part.is(")") or part.is("]") or part.is(">")) depth -|= 1;
+                    if (part.is(">>")) depth -|= 2;
+                    first = depth == 0 and part.is(",");
+                }
+                try out.appendSlice(a, src[cursor..close]);
+            }
+            start = close + 1;
+            pos = start;
+        }
+    }
+    if (start == 0) return transformCaps(a, src);
+    try out.appendSlice(a, src[start..]);
+    return (try transformCaps(a, out.items)) orelse try out.toOwnedSlice(a);
 }
