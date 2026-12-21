@@ -19,16 +19,6 @@ pub fn requireArmJit() error{SkipZigTest}!void {
     if (!jit.arm_host) return error.SkipZigTest;
 }
 
-/// Linux arm64 can execute native arithmetic, but SVC #0x80 in an
-/// emitted image uses Darwin's syscall numbers and register convention.
-pub fn requireArmImage(image: *const aarch64.CompiledModule) error{SkipZigTest}!void {
-    try requireArmJit();
-    if (comptime @import("builtin").os.tag == .linux) {
-        if (std.mem.indexOfScalar(u32, image.words.items[0..image.code_words], aarch64.enc.svc(0x80)) != null)
-            return error.SkipZigTest;
-    }
-}
-
 /// Signed ARM64 Mach-O execution and writable MAP_JIT slabs require Apple silicon.
 pub fn requireAppleSilicon() error{SkipZigTest}!void {
     if (!@import("codegen/executable_memory.zig").live) return error.SkipZigTest;
@@ -78,7 +68,7 @@ pub fn compileRunAndVerifyMachO(
     var compiled_jit = try compileNative(gpa, &lowered_jit.module);
     defer compiled_jit.deinit(gpa);
 
-    try requireArmImage(&compiled_jit);
+    try requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
@@ -127,10 +117,19 @@ pub fn verifyImage(path: []const u8, expected: u8) !void {
 }
 
 pub fn compileNative(gpa: std.mem.Allocator, module: *@import("ir/ssa/mod.zig").Module) !aarch64.CompiledModule {
+    try optimize(gpa, module);
+    return aarch64.compileModule(gpa, module, .native);
+}
+
+fn compileGuest(gpa: std.mem.Allocator, module: *@import("ir/ssa/mod.zig").Module) !aarch64.CompiledModule {
+    try optimize(gpa, module);
+    return aarch64.compileForTest(gpa, module);
+}
+
+fn optimize(gpa: std.mem.Allocator, module: *@import("ir/ssa/mod.zig").Module) !void {
     try opt.validateModule(gpa, module);
     _ = try opt.optimizeModule(gpa, module);
     try opt.validateModule(gpa, module);
-    return aarch64.compileModule(gpa, module, .native);
 }
 
 pub fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct { passed: usize, lines: usize, caught: bool } {
@@ -147,9 +146,9 @@ pub fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct {
         .test_panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
     });
     defer lowered.deinit(gpa);
-    var compiled = try compileNative(gpa, &lowered.module);
+    var compiled = try compileGuest(gpa, &lowered.module);
     defer compiled.deinit(gpa);
-    try requireArmImage(&compiled);
+    try requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
     var passed: usize = 0;
@@ -191,10 +190,10 @@ pub fn checkAndRunWorkspaceWith(ws: *workspace.Workspace, comptime run: anytype)
     });
     defer lowered_jit.deinit(gpa);
 
-    var compiled_jit = try compileNative(gpa, &lowered_jit.module);
+    var compiled_jit = try compileGuest(gpa, &lowered_jit.module);
     defer compiled_jit.deinit(gpa);
 
-    try requireArmImage(&compiled_jit);
+    try requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     return run(&arena, lowered_jit.main_fn orelse return error.MissingMain);

@@ -17,6 +17,7 @@ pub const CodegenMode = enum {
 };
 
 pub const CodegenError = error{
+    UnsupportedDarwinSyscall,
     SyscallForbiddenInSfi,
     UnconfinedMemForbiddenInSfi,
     BranchOutOfRange,

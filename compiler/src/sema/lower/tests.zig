@@ -26,9 +26,9 @@ pub fn runLoweredTests(ws: *workspace.Workspace, filter: []const u8, expected: u
     try std.testing.expectEqual(expected, out.test_fns.items.len);
     _ = try opt.optimizeModule(gpa, &out.module);
     try opt.validateModule(gpa, &out.module);
-    var compiled = try arm.compileModule(gpa, &out.module, .native);
+    var compiled = try arm.compileForTest(gpa, &out.module);
     defer compiled.deinit(gpa);
-    try @import("../../e2e_tests.zig").requireArmImage(&compiled);
+    try @import("../../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
     // Mirror process startup with a deterministic environment, independent of the host.

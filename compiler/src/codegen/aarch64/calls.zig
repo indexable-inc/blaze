@@ -169,7 +169,7 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
             runtime.DARWIN_SYS_MMAP => blk: {
                 // The only mapping primitive in the guest runtime is
                 // anonymous private memory. Linux MAP_ANONYMOUS is 0x20.
-                if (args.len != 6 or self.func.insts.items(.op)[args[3]] != .const_u64 or self.func.constValueAt(args[3]) != runtime.MAP_PRIVATE_ANON) return error.UnsupportedOp;
+                if (args.len != 6 or self.func.insts.items(.op)[args[3]] != .const_u64 or self.func.constValueAt(args[3]) != runtime.MAP_PRIVATE_ANON) return error.UnsupportedDarwinSyscall;
                 try emitImm64(self.allocator, self.code, 3, 0x22, self.mode);
                 break :blk .mmap;
             },
@@ -179,7 +179,7 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
             runtime.DARWIN_SYS_READ => .read,
             runtime.DARWIN_SYS_CLOSE => .close,
             @as(u32, @bitCast(@as(i32, -60))) => .sched_yield,
-            else => return error.UnsupportedOp,
+            else => return error.UnsupportedDarwinSyscall,
         };
         try emitImm64(self.allocator, self.code, 8, @backingInt(linux), self.mode);
         try self.code.append(self.allocator, enc.svc(0));
