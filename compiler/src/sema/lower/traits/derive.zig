@@ -92,11 +92,8 @@ pub fn emitDefaultValue(self: *FnLowerer, ty: TypeId) anyerror!Val {
                 return .{ .kind = .slice, .ty = ty, .val = zero, .len = zero };
             }
             const inner = self.tctx.types.items(.a)[ty];
-            const def_val = try self.emitDefaultValue(inner);
-            const size = @max(self.tctx.layoutOf(inner).size, 8);
-            const ptr = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(size)});
-            try self.emitStoreTyped(ptr, 0, inner, def_val);
-            return .{ .kind = .scalar, .ty = ty, .val = ptr };
+            const owner = if (self.tctx.types.items(.b)[ty] == 0) "Box" else "Arc";
+            return self.boxValue(owner, try self.emitDefaultValue(inner), ty, inner);
         },
         .cell_ty, .atomic_ty => {
             const inner = self.tctx.types.items(.a)[ty];

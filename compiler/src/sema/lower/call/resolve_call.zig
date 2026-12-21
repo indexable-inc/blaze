@@ -281,6 +281,10 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
 
         // Resolve the owner just like a field type, preserving
         // scoped imports and explicit generic arguments.
+        if (alias_ty == typeck.TY_ERROR and scoped_owner == null and segs.toks[segs.len - 2] + 2 == segs.toks[segs.len - 1] and
+            hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .box_ty and
+            std.mem.eql(u8, owner_str, if (self.tctx.types.items(.b)[hint_ty] == 0) "Box" else "Arc"))
+            return self.emitDefaultValue(hint_ty);
         const default_owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (segs.len == 2 and std.mem.eql(u8, owner_str, "Self"))
             self.self_ty
         else
@@ -320,30 +324,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
     if (args.len == 1 and std.mem.eql(u8, last_str, "transmute") and
         (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem")))
     {
-        var src_ty: TypeId = typeck.TY_ERROR;
-        var dst_ty = hint_ty;
-        if (path_turbofish) |tf| {
-            var cursor = tf[0];
-            const first = typeck.nextGenericArg(path_tags, &cursor, tf[1]) orelse return error.UnsupportedConstruct;
-            const target = if (typeck.nextGenericArg(path_tags, &cursor, tf[1])) |second| blk: {
-                if (cursor < tf[1]) return error.UnsupportedConstruct;
-                src_ty = try transmuteType(self, first[0], first[1]);
-                break :blk second;
-            } else first;
-            if (!std.mem.eql(u8, self.tokSlice(target[0]), "_"))
-                dst_ty = try transmuteType(self, target[0], target[1]);
-        }
-        if (dst_ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
-        const val = (try lowerOwnedArgument(self, args[0], src_ty) orelse return self.poisonVal());
-        const src_layout = self.tctx.layoutOf(val.ty);
-        const dst_layout = self.tctx.layoutOf(dst_ty);
-        if (val.ty == typeck.TY_ERROR or src_layout.size != dst_layout.size) return error.UnsupportedConstruct;
-        const slot = try self.emitEntryAlloca(
-            @max(src_layout.size, dst_layout.size, 8),
-            @max(src_layout.@"align", dst_layout.@"align", 8),
-        );
-        try self.emitStoreTyped(slot, 0, val.ty, val);
-        return self.emitLoadTyped(slot, 0, dst_ty);
+        return transmute(self, args[0], path_turbofish, hint_ty);
     }
     const is_swap = std.mem.eql(u8, last_str, "swap");
     if (args.len == 2 and (is_swap or std.mem.eql(u8, last_str, "replace")) and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
@@ -535,6 +516,34 @@ fn mapOwner(self: *FnLowerer, call: root.NodeIndex, trait: SymId, receiver: ?roo
     return selected;
 }
 
+pub fn transmute(self: *FnLowerer, arg: root.NodeIndex, path_turbofish: ?[2]u32, hint_ty: TypeId) anyerror!Val {
+    const path_tags = self.lexed().tokens.items(.tag);
+    var src_ty: TypeId = typeck.TY_ERROR;
+    var dst_ty = hint_ty;
+    if (path_turbofish) |tf| {
+        var cursor = tf[0];
+        const first = typeck.nextGenericArg(path_tags, &cursor, tf[1]) orelse return error.UnsupportedConstruct;
+        const target = if (typeck.nextGenericArg(path_tags, &cursor, tf[1])) |second| blk: {
+            if (cursor < tf[1]) return error.UnsupportedConstruct;
+            src_ty = try transmuteType(self, first[0], first[1]);
+            break :blk second;
+        } else first;
+        if (!std.mem.eql(u8, self.tokSlice(target[0]), "_"))
+            dst_ty = try transmuteType(self, target[0], target[1]);
+    }
+    if (dst_ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
+    const val = (try lowerOwnedArgument(self, arg, src_ty) orelse return self.poisonVal());
+    const src_layout = self.tctx.layoutOf(val.ty);
+    const dst_layout = self.tctx.layoutOf(dst_ty);
+    if (val.ty == typeck.TY_ERROR or src_layout.size != dst_layout.size) return error.UnsupportedConstruct;
+    const slot = try self.emitEntryAlloca(
+        @max(src_layout.size, dst_layout.size, 8),
+        @max(src_layout.@"align", dst_layout.@"align", 8),
+    );
+    try self.emitStoreTyped(slot, 0, val.ty, val);
+    return self.emitLoadTyped(slot, 0, dst_ty);
+}
+
 // Block aliases are absent from the nominal block type table. Resolve their
 // parsed RHS before using a generic placeholder as a transmute layout.
 fn transmuteType(self: *FnLowerer, start: u32, end: u32) !TypeId {
@@ -634,7 +643,7 @@ pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?
                 segs.toks[segs.len - 1] == segs.toks[segs.len - 2] + 2 and
                 self.instantiatedOwner(owner_item, target) == null and
                 (try typeck.extractItemGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[owner_item], self.res.items.items(.ast_node)[owner_item])).len != 0;
-            if (!qualified and !infer_target and candidates.len == 1 and method != null) {
+            if (!qualified and !infer_target and self.tctx.types.items(.tag)[target] != .prim and candidates.len == 1 and method != null) {
                 const id = candidates[0].item;
                 if ((try typeck.extractImplGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[id], self.res.items.items(.impl_node)[id])).len == 0) break :from_call;
             }

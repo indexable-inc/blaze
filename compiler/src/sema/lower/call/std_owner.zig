@@ -439,7 +439,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
         if ((std.mem.eql(u8, owner, "Box") or std.mem.eql(u8, owner, "Arc") or std.mem.eql(u8, owner, "Rc")) and (from_source or std.mem.eql(u8, last_str, "new")) and args.len == 1) {
             const inner_hint: TypeId = if (builtin_alias != null)
                 self.tctx.types.items(.a)[alias_ty]
-            else if (from_source and explicit) try self.resolveTypeSpan(owner_tok + 3, arg_end) else if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .box_ty)
+            else if (explicit) try self.resolveTypeSpan(owner_tok + 3, arg_end) else if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .box_ty)
                 self.tctx.types.items(.a)[hint_ty]
             else
                 typeck.TY_ERROR;

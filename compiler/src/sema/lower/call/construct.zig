@@ -229,6 +229,10 @@ fn vectorField(self: *FnLowerer, ty: TypeId, name: []const u8) !typeck.FieldLoc 
 }
 
 pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv: Val, infer_item: ?ItemId) anyerror!?Val {
+    // A local From impl for a nominal source cannot shadow primitive conversions.
+    if (infer_item == null and (self.tctx.isInt(target_ty) or self.tctx.isFloat(target_ty)) and
+        self.tctx.types.items(.tag)[recv.ty] == .prim)
+        return try self.convertPrimitive(recv, target_ty);
     const recv_is_str = self.tctx.derefAll(recv.ty) == typeck.TY_STR;
     var best: ?PathMethod = null;
     var source_args: [4]TypeId = @splat(typeck.TY_ERROR);
