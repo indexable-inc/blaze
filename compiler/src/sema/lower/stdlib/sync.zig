@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const typeck = root.typeck;
@@ -69,8 +70,7 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     const init = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, try b.load64(cell.val, 0), ready), done, slow);
-    b.switchToBlock(slow);
-    try b.sealBlock(slow);
+    try enter(b, slow);
     const lock = try b.externAddr(try self.out.module.internExternSym(self.gpa, "os_unfair_lock_lock"));
     const unlock = try b.externAddr(try self.out.module.internExternSym(self.gpa, "os_unfair_lock_unlock"));
     const mutex = try b.globalAddr(runtime_helpers.ONCE_LOCK_OFF);
@@ -82,15 +82,12 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     _ = try b.callIndirect(lock, .void, &.{mutex});
     const state = try b.load64(cell.val, 0);
     try b.branch(try b.cmp(.cmp_eq, state, ready), published, check);
-    b.switchToBlock(published);
-    try b.sealBlock(published);
+    try enter(b, published);
     _ = try b.callIndirect(unlock, .void, &.{mutex});
     try b.jump(done);
-    b.switchToBlock(check);
-    try b.sealBlock(check);
+    try enter(b, check);
     try b.branch(try b.cmp(.cmp_eq, state, busy), wait, init);
-    b.switchToBlock(wait);
-    try b.sealBlock(wait);
+    try enter(b, wait);
     const other = try b.bitOr(
         try b.cmp(.cmp_ne, try b.load64(owner, 0), tid),
         try b.cmp(.cmp_ne, try b.load64(owner_cell, 0), cell.val),
@@ -100,8 +97,7 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     _ = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "sched_yield")), .u64, &.{});
     try b.jump(retry);
     try b.sealBlock(retry);
-    b.switchToBlock(init);
-    try b.sealBlock(init);
+    try enter(b, init);
     try b.store64(cell.val, busy, 0);
     try b.store64(owner, tid, 0);
     try b.store64(owner_cell, cell.val, 0);
@@ -240,12 +236,10 @@ fn atomicHalfword(self: *FnLowerer, cell: Val, inner: TypeId, name: []const u8, 
         const update = try b.createBlock();
         const done = try b.createBlock();
         try b.branch(failed, done, update);
-        b.switchToBlock(update);
-        try b.sealBlock(update);
+        try enter(b, update);
         try self.emitStoreTyped(cell.val, 0, inner, replacement);
         try b.jump(done);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
+        try enter(b, done);
         const result = try self.emitResultOk(observed, try self.tctx.internResult(self.gpa, inner, inner));
         try b.store64(result.val, failed, 0);
         return result;

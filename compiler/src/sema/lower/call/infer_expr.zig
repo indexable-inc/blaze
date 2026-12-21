@@ -498,6 +498,8 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
         .expr_index => {
             const base_ty = try self.inferAstExprType(fi, lhs, ctx, bindings);
             const is_range = rhs != parser.null_node and a.nodes.items(.tag)[rhs] == .expr_range;
+            // Range indexing str yields str even though its storage element is u8.
+            if (is_range and self.tctx.derefAll(base_ty) == typeck.TY_STR) return typeck.TY_STR;
             if (self.tctx.sliceElemType(base_ty)) |elem|
                 return if (is_range) try self.tctx.internSlice(self.gpa, elem) else elem;
             const dty = self.tctx.derefAll(base_ty);

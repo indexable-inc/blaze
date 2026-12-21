@@ -1,4 +1,5 @@
 const root = @import("../../lower.zig");
+const sysroot_loader = @import("../../sysroot_loader.zig");
 const std = root.std;
 const typeck = root.typeck;
 const NodeIndex = root.NodeIndex;
@@ -409,6 +410,24 @@ fn emitHeapSort(self: *FnLowerer, seq: Val, elem: TypeId, ref: TypeId, order: Se
 
 // Keep the exported lowering entry point. Heapsort can reorder equal keys.
 pub fn insertionSort(self: *FnLowerer, seq: Val, elem: TypeId, order: SequenceComparison) anyerror!Val {
+    if (order == .natural) {
+        if (sysroot_loader.findSysrootCrate(self.ws)) |sysroot_crate| {
+            // Keep lowering the sysroot itself independent of sort_slice.
+            if (self.ws.files.items(.crate_id)[self.file_id] != sysroot_crate) {
+                const sort_fn = sysroot_loader.findSysrootFn(self.ws, self.res, "collections/sort.bl", "sort_slice") orelse return error.MissingSysrootSortSlice;
+                const mut_slice: Val = .{
+                    .kind = .slice,
+                    .ty = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), true),
+                    .val = seq.val,
+                    .len = seq.len,
+                };
+                const callee = try root.ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, sort_fn, typeck.TY_ERROR, .{ elem, typeck.TY_ERROR, typeck.TY_ERROR, typeck.TY_ERROR });
+                _ = try self.emitPreEvaluatedCall(callee, null, &.{mut_slice});
+                return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+            }
+        }
+    }
+
     const b = &self.b;
     const layout = self.tctx.layoutOf(elem);
     if (layout.size == 0) return .{ .kind = .void_val, .ty = typeck.TY_VOID };

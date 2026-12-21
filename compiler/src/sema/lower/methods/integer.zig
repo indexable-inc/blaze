@@ -67,13 +67,16 @@ pub fn integerLog(self: *FnLowerer, x: Val, method: typeck.IntegerLog, args: []c
     return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = k };
 }
 
-pub const IntEndian = enum { to_le, to_be, swap_bytes };
+pub const IntEndian = enum { to_le, to_be, swap_bytes, reverse_bits };
 
-pub fn swapLimb(self: *FnLowerer, value: ValueId, bits: u8) !ValueId {
+pub fn swapLimb(self: *FnLowerer, value: ValueId, bits: u8, op: IntEndian) !ValueId {
     const b = &self.b;
     var v = value;
-    // Exchange adjacent bytes, then halfwords, then words.
-    for ([_]u64{ 0x00ff00ff00ff00ff, 0x0000ffff0000ffff, 0xffffffff }, [_]u8{ 8, 16, 32 }) |mask, shift| {
+    // Bit reversal also exchanges adjacent bits, pairs and nibbles within each byte.
+    const masks = [_]u64{ 0x5555555555555555, 0x3333333333333333, 0x0f0f0f0f0f0f0f0f, 0x00ff00ff00ff00ff, 0x0000ffff0000ffff, 0xffffffff };
+    const shifts = [_]u8{ 1, 2, 4, 8, 16, 32 };
+    const start: usize = if (op == .reverse_bits) 0 else 3;
+    for (masks[start..], shifts[start..]) |mask, shift| {
         if (shift >= bits) break;
         const m = try b.constU64(mask);
         const n = try b.constU64(shift);
@@ -165,9 +168,9 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
             return .{ .kind = .scalar, .ty = x.ty, .val = try self.maskToWidth(rounded, x.ty) };
         }
         if (std.meta.stringToEnum(IntEndian, name)) |op| {
-            if (op == .to_le or bits == 8) return x;
-            if (x.kind == .int128) return pair128(x.ty, try self.swapLimb(x.len, 64), try self.swapLimb(x.val, 64));
-            const raw = try self.swapLimb(try self.toScalar(x), bits);
+            if (op == .to_le or (bits == 8 and op != .reverse_bits)) return x;
+            if (x.kind == .int128) return pair128(x.ty, try self.swapLimb(x.len, 64, op), try self.swapLimb(x.val, 64, op));
+            const raw = try self.swapLimb(try self.toScalar(x), bits, op);
             const masked = try self.maskToWidth(raw, x.ty);
             return Val{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(masked, x.ty) else masked };
         }

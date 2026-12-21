@@ -35,7 +35,7 @@ pub fn sequenceContains(self: *FnLowerer, seq: Val, elem: TypeId, target: Val) a
     return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.readVar(found, done) };
 }
 
-pub const TrimPattern = union(enum) { substring: Val, chars: Val, predicate: Val };
+pub const TrimPattern = union(enum) { substring: Val, chars: Val, predicate: Val, until_match: Val };
 
 pub fn trimPattern(self: *FnLowerer, view: *Val, pattern: TrimPattern, suffix: bool) anyerror!void {
     const header = try self.b.createBlock();
@@ -72,14 +72,15 @@ pub fn trimPattern(self: *FnLowerer, view: *Val, pattern: TrimPattern, suffix: b
         width = scalar.width;
         if (pattern == .chars)
             break :blk (try self.sequenceContains(pattern.chars, typeck.TY_CHAR, scalar.ch)).val;
-        const env = pattern.predicate;
+        const env = if (pattern == .until_match) pattern.until_match else pattern.predicate;
         const cid = self.tctx.types.items(.a)[self.tctx.derefAll(env.ty)];
         const record = &self.out.closures.items[cid];
         if (record.parse_target != null) return error.UnsupportedConstruct;
         const tree = record.macro_ast orelse &self.ws.files.items(.ast)[record.file_id];
         if (tree.closureInfo(record.node).param_count != 1) return error.UnsupportedConstruct;
         const callee = try ensureClosureFn(self.gpa, self.ws, self.res, self.tctx, self.out, cid, &.{typeck.TY_CHAR}, typeck.TY_BOOL, .environment);
-        break :blk try self.toScalar(try self.emitPreEvaluatedCall(callee, env, &.{scalar.ch}));
+        const hit = try self.toScalar(try self.emitPreEvaluatedCall(callee, env, &.{scalar.ch}));
+        break :blk if (pattern == .until_match) try self.b.cmp(.cmp_eq, hit, zero) else hit;
     };
     try self.b.branch(same, advance, done);
     self.b.switchToBlock(advance);

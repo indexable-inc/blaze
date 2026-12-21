@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const resolve = root.resolve;
@@ -21,12 +22,10 @@ pub fn commandOutput(self: *FnLowerer, cmd: Val) anyerror!Val {
     const capture = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.load64(spawned.val, 0), failed, capture);
-    b.switchToBlock(failed);
-    try b.sealBlock(failed);
+    try enter(b, failed);
     try self.emitCopyBytes(result, spawned.val, 16);
     try b.jump(done);
-    b.switchToBlock(capture);
-    try b.sealBlock(capture);
+    try enter(b, capture);
     const child = try b.gep(spawned.val, try b.constU64(8), 1);
     const output = try b.gep(result, try b.constU64(8), 1);
     inline for (1..7) |i| try b.store64(output, zero, i * 8);
@@ -34,13 +33,11 @@ pub fn commandOutput(self: *FnLowerer, cmd: Val) anyerror!Val {
     const close = try b.createBlock();
     const drain = try b.createBlock();
     try b.branch(try b.load64(child, 8), close, drain);
-    b.switchToBlock(close);
-    try b.sealBlock(close);
+    try enter(b, close);
     _ = try b.syscall(runtime_helpers.DARWIN_SYS_CLOSE, &.{try b.load64(child, 16)});
     try b.store64(child, zero, 8);
     try b.jump(drain);
-    b.switchToBlock(drain);
-    try b.sealBlock(drain);
+    try enter(b, drain);
     const errno = try b.call(try self.helper(.capture), .u64, &.{ child, output });
     const status = try self.waitChild(.{ .kind = .agg_ptr, .ty = try self.tctx.internHost(self.gpa, self.ws, .Child), .val = child });
     const read_failed = try b.cmp(.cmp_ne, errno, zero);
@@ -50,23 +47,19 @@ pub fn commandOutput(self: *FnLowerer, cmd: Val) anyerror!Val {
     // On Err the two Vecs are no longer reachable through the result.
     const discard = try b.createBlock();
     try b.branch(failed_tag, discard, done);
-    b.switchToBlock(discard);
-    try b.sealBlock(discard);
+    try enter(b, discard);
     inline for (.{ 8, 32 }) |off| {
         const cap = try b.load64(output, off + 16);
         const release = try b.createBlock();
         const next = try b.createBlock();
         try b.branch(cap, release, next);
-        b.switchToBlock(release);
-        try b.sealBlock(release);
+        try enter(b, release);
         _ = try b.call(try self.helper(.box_free), .void, &.{try b.load64(output, off)});
         try b.jump(next);
-        b.switchToBlock(next);
-        try b.sealBlock(next);
+        try enter(b, next);
     }
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .ty = result_ty, .val = result };
 }
 
@@ -82,12 +75,10 @@ pub fn envDir(self: *FnLowerer, dir: enum { home, temp }) !Val {
     const fallback = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(nonempty, done, fallback);
-    b.switchToBlock(fallback);
-    try b.sealBlock(fallback);
+    try enter(b, fallback);
     try self.extendBuffer(path, try self.literalBytes("/tmp", typeck.TY_SLICE_U8), .clone);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return path;
 }
 
@@ -108,24 +99,20 @@ pub fn envVar(self: *FnLowerer, key: Val, os: bool) !Val {
     const validate = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(present, validate, done);
-    b.switchToBlock(validate);
-    try b.sealBlock(validate);
+    try enter(b, validate);
     const valid = try b.call(try ensureValidateUtf8Fn(self.gpa, self.out), .u64, &.{ try b.load64(buf.val, 0), try b.load64(buf.val, 8) });
     const ok = try b.createBlock();
     const invalid = try b.createBlock();
     try b.branch(valid, ok, invalid);
-    b.switchToBlock(ok);
-    try b.sealBlock(ok);
+    try enter(b, ok);
     try b.store64(slot, try b.constU64(0), 0);
     try self.emitStoreTyped(slot, 8, os_ty, buf);
     try b.jump(done);
-    b.switchToBlock(invalid);
-    try b.sealBlock(invalid);
+    try enter(b, invalid);
     try b.store64(slot, try b.constU64(1), 8); // NotUnicode(OsString)
     try self.emitStoreTyped(slot, 16, os_ty, buf);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
 }
 
@@ -145,15 +132,13 @@ pub fn dropCommand(self: *FnLowerer, ptr: ValueId) !void {
     b.switchToBlock(head);
     const i = try b.readVar(index, head);
     try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
+    try enter(b, body);
     const arg = try b.gep(argv, try b.mul(i, stride), 1);
     _ = try b.call(try self.helper(.box_free), .void, &.{try b.load64(arg, 0)});
     try b.writeVar(index, body, try b.add(i, try b.constU64(1)));
     try b.jump(head);
     try b.sealBlock(head);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     _ = try b.call(try self.helper(.box_free), .void, &.{argv});
 }
 
@@ -245,25 +230,21 @@ pub fn commandStatus(self: *FnLowerer, cmd: Val) !Val {
     const wait_block = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.load64(spawned.val, 0), done, wait_block);
-    b.switchToBlock(wait_block);
-    try b.sealBlock(wait_block);
+    try enter(b, wait_block);
     const child = try self.emitLoadTyped(spawned.val, 8, self.tctx.types.items(.a)[spawned.ty]);
     const status = try self.waitChild(child);
     inline for (.{ 24, 40 }) |offset| {
         const close = try b.createBlock();
         const next = try b.createBlock();
         try b.branch(try b.load64(child.val, offset), close, next);
-        b.switchToBlock(close);
-        try b.sealBlock(close);
+        try enter(b, close);
         _ = try b.syscall(runtime_helpers.DARWIN_SYS_CLOSE, &.{try b.load64(child.val, offset + 8)});
         try b.jump(next);
-        b.switchToBlock(next);
-        try b.sealBlock(next);
+        try enter(b, next);
     }
     try self.emitCopyBytes(spawned.val, status.val, 16);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .val = spawned.val, .ty = status.ty };
 }
 
@@ -289,25 +270,21 @@ fn tryWaitChild(self: *FnLowerer, child: ValueId) !Val {
     const rc = try b.syscall(7, &.{ try b.load64(child, 0), status, one, zero });
     try b.branch(try b.cmp(.cmp_eq, rc, try b.sub(zero, try b.constU64(4))), poll, check);
     try b.sealBlock(poll);
-    b.switchToBlock(check);
-    try b.sealBlock(check);
+    try enter(b, check);
     // For rc <= 0 the payload is either errno or the zero tag of None.
     try b.store64(slot, try b.cmp(.cmp_lt, rc, zero), 0);
     try b.store64(slot, try b.sub(zero, rc), 8);
     try b.store64(slot, zero, 16);
     try b.branch(try b.cmp(.cmp_lt, zero, rc), cache, done);
-    b.switchToBlock(cache);
-    try b.sealBlock(cache);
+    try enter(b, cache);
     try b.store64(child, try b.load32(status, 0), 64);
     try b.store64(child, one, 56);
     try b.jump(ready);
-    b.switchToBlock(ready);
-    try b.sealBlock(ready);
+    try enter(b, ready);
     try b.store64(slot, one, 8);
     try b.store64(slot, try b.load64(child, 64), 16);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .val = slot, .ty = ty };
 }
 
@@ -320,8 +297,7 @@ fn disposeEnvironment(self: *FnLowerer, end: ValueId) !void {
     const release = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.cmp(.cmp_ne, ops, zero), release, done);
-    b.switchToBlock(release);
-    try b.sealBlock(release);
+    try enter(b, release);
     const data = try b.load64(ops, 8);
     const len = try b.load64(ops, 16);
     const index = self.allocVarId();
@@ -333,22 +309,19 @@ fn disposeEnvironment(self: *FnLowerer, end: ValueId) !void {
     b.switchToBlock(head);
     const i = try b.readVar(index, head);
     try b.branch(try b.cmp(.cmp_ult, i, len), body, finish);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
+    try enter(b, body);
     const op = try b.gep(data, try b.mul(i, try b.constU64(40)), 1);
     const free = try self.helper(.box_free);
     inline for (.{ 8, 24 }) |off| _ = try b.call(free, .void, &.{try b.load64(op, off)});
     try b.writeVar(index, body, try b.add(i, try b.constU64(1)));
     try b.jump(head);
     try b.sealBlock(head);
-    b.switchToBlock(finish);
-    try b.sealBlock(finish);
+    try enter(b, finish);
     _ = try b.call(free, .void, &.{data});
     _ = try b.call(free, .void, &.{ops});
     try b.store64(end, zero, 9);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
 }
 
 fn commandEnvironment(self: *FnLowerer, cmd: Val, clear: bool) !ValueId {
@@ -360,15 +333,13 @@ fn commandEnvironment(self: *FnLowerer, cmd: Val, clear: bool) !ValueId {
     const done = try b.createBlock();
     const zero = try b.constU64(0);
     try b.branch(try b.cmp(.cmp_eq, try b.load64(end, 9), zero), init, done);
-    b.switchToBlock(init);
-    try b.sealBlock(init);
+    try enter(b, init);
     const ops = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(32)});
     try b.store64(ops, try b.constU64(@intFromBool(clear)), 0);
     inline for (.{ 8, 16, 24 }) |off| try b.store64(ops, zero, off);
     try b.store64(end, ops, 9);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return b.load64(end, 9);
 }
 
@@ -410,8 +381,7 @@ fn commandEnvs(self: *FnLowerer, ops: ValueId, input: Val) anyerror!void {
     b.switchToBlock(head);
     const i = try b.readVar(index, head);
     try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
+    try enter(b, body);
     const addr = try b.gep(data, try b.mul(i, try b.constU64(self.tctx.layoutOf(elem).size)), 1);
     const pair = try self.loadThroughRefs(try self.emitLoadTyped(addr, 0, elem));
     const k = self.tupleField(pair.ty, 0) orelse return error.UnsupportedConstruct;
@@ -420,8 +390,7 @@ fn commandEnvs(self: *FnLowerer, ops: ValueId, input: Val) anyerror!void {
     try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
     try b.jump(head);
     try b.sealBlock(head);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     _ = try b.call(try self.helper(.box_free), .void, &.{data});
 }
 
@@ -441,12 +410,10 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
             const rc = self.allocVarId();
             try b.writeVar(rc, b.current_block, try b.constU64(0));
             try b.branch(try b.load64(child.val, 56), done, signal);
-            b.switchToBlock(signal);
-            try b.sealBlock(signal);
+            try enter(b, signal);
             try b.writeVar(rc, signal, try b.syscall(37, &.{ try b.load64(child.val, 0), try b.constU64(9) }));
             try b.jump(done);
-            b.switchToBlock(done);
-            try b.sealBlock(done);
+            try enter(b, done);
             const ty = try self.tctx.internResult(self.gpa, typeck.TY_VOID, try self.tctx.internIoError(self.gpa));
             return try self.fdSyscallResult(ty, try b.readVar(rc, done));
         }

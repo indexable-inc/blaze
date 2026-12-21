@@ -240,6 +240,12 @@ pub fn emitGenericItemCallWithReceiver(
                 // A next-only object cannot implement reverse traversal or exact length.
                 const needs_cursor = blk: {
                     if (cursor) break :blk true;
+                    // Plain chunks are finite and have no adapter side effects.
+                    // Lazy iterator state only supports element traversal.
+                    if (self.iterators.get(eval_args[ai].val)) |spec| {
+                        if (spec.mode == .chunks and spec.last == null and !spec.cycle and spec.flat_map == null)
+                            break :blk true;
+                    }
                     const lex = &self.ws.files.items(.lexed)[fi];
                     const src = self.ws.files.items(.src)[fi];
                     const tags = lex.tokens.items(.tag);
@@ -339,22 +345,9 @@ pub fn emitGenericItemCallWithReceiver(
 
         if (elem) |tok| {
             const sym = try self.ws.interner.intern(self.gpa, resolve.tokText(src, lex, tok));
-            if (genericIndex(declared, sym)) |slot| {
-                if (type_args[slot] == typeck.TY_ERROR) type_args[slot] = self.tctx.types.items(.a)[array];
-            }
+            bindArrayElement(self, declared, sym, array, &type_args);
         }
-        const length_name = resolve.tokText(src, lex, len_tok);
-        var slot: usize = 0;
-        for (0..declared.len) |gi| {
-            if (!declared.is_const[gi]) continue;
-            if (slot >= const_args.len) break;
-            if (!has_const_arg[slot] and std.mem.eql(u8, self.ws.interner.get(declared.syms[gi]), length_name)) {
-                const_args[slot] = self.tctx.types.items(.b)[array];
-                has_const_arg[slot] = true;
-                break;
-            }
-            slot += 1;
-        }
+        bindArrayLength(self, declared, resolve.tokText(src, lex, len_tok), self.tctx.types.items(.b)[array], &const_args, &has_const_arg);
     }
 
     // 3. Bind explicit generic type params & `impl Trait` params from evaluated arguments!
@@ -367,6 +360,40 @@ pub fn emitGenericItemCallWithReceiver(
         const p_rhs = target_ast.nodes.items(.rhs)[pnode];
         if (p_lhs == parser.null_node) continue; // skip `self`
         if (arg_cursor >= n_args) break;
+        // Match &[T; N] against the reborrowed array before inferring T and N.
+        array_ref: {
+            if (p_rhs == parser.null_node) break :array_ref;
+            const param = target_ast.nodes.get(p_rhs);
+            if (param.tag != .ty_ref or param.lhs == parser.null_node) break :array_ref;
+            const pattern = target_ast.nodes.get(param.lhs);
+            if (pattern.tag != .ty_array or pattern.rhs == parser.null_node) break :array_ref;
+            const arg = &eval_args[arg_cursor];
+            const tags = self.tctx.types.items(.tag);
+            const mut = param.rhs == 1;
+            if (tags[arg.ty] != .ref_mut and (mut or tags[arg.ty] != .ref_imm)) break :array_ref;
+            const inner = self.tctx.derefType(arg.ty);
+            const boxed = tags[inner] == .box_ty and self.tctx.types.items(.b)[inner] == 0;
+            const array = if (boxed) self.tctx.derefType(inner) else inner;
+            if (tags[array] != .array) break :array_ref;
+            if (boxed) {
+                const ptr = try self.b.load64(try self.toScalar(arg.*), 0);
+                arg.* = .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, array, mut), .val = ptr };
+            }
+            // Structural inference requires equal lengths, but N is still symbolic.
+            if (pattern.lhs != parser.null_node) {
+                const elem = target_ast.nodes.get(pattern.lhs);
+                if (elem.tag == .ty_path and elem.rhs == elem.lhs + 1) {
+                    const text = resolve.tokText(self.ws.files.items(.src)[fi], &self.ws.files.items(.lexed)[fi], elem.lhs);
+                    if (self.ws.interner.lookup(text)) |sym| bindArrayElement(self, declared, sym, array, &type_args);
+                }
+            }
+            var length = target_ast.nodes.get(pattern.rhs);
+            while (length.tag == .expr_paren and length.lhs != parser.null_node)
+                length = target_ast.nodes.get(length.lhs);
+            if (length.tag != .expr_path or length.rhs != length.lhs + 1) break :array_ref;
+            const name = resolve.tokText(self.ws.files.items(.src)[fi], &self.ws.files.items(.lexed)[fi], length.lhs);
+            bindArrayLength(self, declared, name, self.tctx.types.items(.b)[array], &const_args, &has_const_arg);
+        }
         const actual_ty = eval_args[arg_cursor].ty;
         const param_index = first_arg + arg_cursor;
         arg_cursor += 1;
@@ -401,7 +428,7 @@ pub fn emitGenericItemCallWithReceiver(
         }
     }
 
-    if (declared.len != 0)
+    if (gparams.len != 0)
         try self.inferWhereOutputs(item_id, owner_ty, eval_args[0..n_args], hint_ty, gparams, &type_args);
 
     // A callback's output can be constrained only by the expected result,
@@ -436,4 +463,23 @@ pub fn emitGenericItemCallWithReceiver(
     const callee_id = try ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tctx, self.out, item_id, owner_ty, type_args, const_args);
     try consumeReceiver(self, receiver_node, &self.out.fn_specs.items[callee_id]);
     return self.emitPreEvaluatedCall(callee_id, effective_recv, eval_args[0..n_args]);
+}
+
+fn bindArrayElement(self: *FnLowerer, declared: typeck.GenericParamList, sym: root.SymId, array: TypeId, type_args: *[4]TypeId) void {
+    const slot = genericIndex(declared, sym) orelse return;
+    if (type_args[slot] == typeck.TY_ERROR) type_args[slot] = self.tctx.types.items(.a)[array];
+}
+
+fn bindArrayLength(self: *FnLowerer, declared: typeck.GenericParamList, length_name: []const u8, length: u64, const_args: *[4]u64, has_const_arg: *[4]bool) void {
+    var slot: usize = 0;
+    for (0..declared.len) |gi| {
+        if (!declared.is_const[gi]) continue;
+        if (slot >= const_args.len) break;
+        if (!has_const_arg[slot] and std.mem.eql(u8, self.ws.interner.get(declared.syms[gi]), length_name)) {
+            const_args[slot] = length;
+            has_const_arg[slot] = true;
+            break;
+        }
+        slot += 1;
+    }
 }

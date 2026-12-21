@@ -22,9 +22,22 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     const args = context.args;
 
     const cell_ty = self.tctx.derefAll(recv.ty);
+    if (args.len == 0 and std.mem.eql(u8, meth_name, "get") and
+        (self.tctx.types.items(.tag)[cell_ty] == .generic_param or self.tctx.isInt(cell_ty) or cell_ty == typeck.TY_CHAR or cell_ty == typeck.TY_ERROR))
+    {
+        if (try nonZeroParam(self, recv_node)) |primitive| {
+            const raw = try self.loadThroughRefs(recv);
+            if (raw.kind == .agg_ptr) return self.emitLoadTyped(raw.val, 0, primitive);
+            return self.castValue(raw, primitive);
+        }
+    }
     if (args.len == 0) {
         if (self.tctx.structNameSym(cell_ty)) |sym| {
             const name = self.ws.interner.get(sym);
+            if (std.mem.eql(u8, meth_name, "get")) {
+                if (nonZeroField(self, cell_ty, name)) |field|
+                    return self.emitLoadTyped((try self.loadThroughRefs(recv)).val, field.offset, field.ty);
+            }
             if (std.mem.eql(u8, name, "PoisonError") or std.mem.eql(u8, name, "$sync::PoisonError")) {
                 if (std.mem.eql(u8, meth_name, "to_string"))
                     return self.copyBuffer(try self.tctx.internString(self.gpa), try self.literalBytes("poisoned lock", typeck.TY_SLICE_U8));
@@ -45,10 +58,6 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                 }
             }
         }
-    }
-    if (self.tctx.nonzero_usize) |ty| {
-        if (cell_ty == ty and args.len == 0 and std.mem.eql(u8, meth_name, "get"))
-            return self.emitLoadTyped((try self.loadThroughRefs(recv)).val, 0, typeck.TY_USIZE);
     }
     if (self.tctx.types.items(.tag)[cell_ty] == .weak_ty and args.len == 0) {
         const weak = try self.loadThroughRefs(recv);
@@ -282,12 +291,12 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     }
     if (self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] == .string_ty) {
         if (args.len == 1 and (std.mem.eql(u8, meth_name, "write_str") or std.mem.eql(u8, meth_name, "write_fmt") or std.mem.eql(u8, meth_name, "pad"))) {
-            try self.extendVec(recv, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
+            try self.extendVec(try self.loadThroughRefs(recv), (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
             return self.formatOk();
         }
         if (args.len == 1 and std.mem.eql(u8, meth_name, "write_char")) {
             const ch = (try lowerArgument(self, args[0], typeck.TY_CHAR) orelse return self.poisonVal());
-            try self.pushChar(recv, try self.toScalar(ch));
+            try self.pushChar(try self.loadThroughRefs(recv), try self.toScalar(ch));
             return self.formatOk();
         }
         if (args.len == 1 and std.mem.eql(u8, meth_name, "debug_struct")) {
@@ -437,4 +446,58 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         }
     }
     return @import("io_slice.zig").dispatch(self, context, recv);
+}
+
+fn nonZeroField(self: *FnLowerer, ty: typeck.TypeId, name: []const u8) ?typeck.FieldLoc {
+    const leaf = if (std.mem.lastIndexOfScalar(u8, name, ':')) |i| name[i + 1 ..] else name;
+    if (!std.mem.startsWith(u8, leaf, "NonZero")) return null;
+    const field = self.tctx.lookupStructFieldByIndex(ty, 0) orelse return null;
+    if (self.tctx.lookupStructFieldByIndex(ty, 1) != null) return null;
+
+    // Core stores T::NonZeroInner, a transparent niche wrapper. get returns
+    // T, whereas the synthetic constructor already stores the primitive.
+    const suffix = leaf["NonZero".len..];
+    if (suffix.len == 0) {
+        const subst = self.tctx.nominalSubst(ty) orelse return null;
+        const primitive = if (subst.len == 1) subst.args[0] else field.ty;
+        if (!self.tctx.isInt(primitive) and primitive != typeck.TY_CHAR) return null;
+        if (field.ty != primitive and self.tctx.layoutOf(ty).size != self.tctx.layoutOf(primitive).size) return null;
+        return .{ .index = field.index, .offset = field.offset, .ty = primitive };
+    }
+    if (!self.tctx.isInt(field.ty)) return null;
+    const int_name = self.tctx.builtinOwner(field.ty) orelse return null;
+    if (suffix[0] != std.ascii.toUpper(int_name[0]) or !std.mem.eql(u8, suffix[1..], int_name[1..])) return null;
+    return field;
+}
+
+// An imported NonZero<T> can lose its name during argument substitution.
+// Require a direct, unshadowed NonZero parameter even for a scalar receiver.
+fn nonZeroParam(self: *FnLowerer, node: root.NodeIndex) !?typeck.TypeId {
+    if (self.macro_ast != null or self.item_id == root.NONE or self.res.items.items(.file_id)[self.item_id] != self.file_id) return null;
+    const kind = self.res.items.items(.kind)[self.item_id];
+    if (kind != .fn_def and kind != .method_def) return null;
+    const binding = try self.localPathSym(node);
+    if (binding == .empty) return null;
+    var matches: usize = 0;
+    for (self.locals.items) |local| {
+        if (local.name == binding) matches += 1;
+    }
+    if (matches != 1) return null;
+    const a = self.ast();
+    const tags = a.nodes.items(.tag);
+    const lhs = a.nodes.items(.lhs);
+    const rhs = a.nodes.items(.rhs);
+    for (a.fnInfo(self.res.items.items(.ast_node)[self.item_id]).params) |param| {
+        if (try self.bindingSym(lhs[param]) != binding) continue;
+        var ty = rhs[param];
+        while (ty != root.parser.null_node and tags[ty] == .ty_ref) ty = lhs[ty];
+        if (ty == root.parser.null_node or tags[ty] != .ty_path) return null;
+        const start = lhs[ty];
+        if (rhs[ty] != start + 4 or !std.mem.eql(u8, self.tokSlice(start), "NonZero") or self.lexed().tokens.items(.tag)[start + 1] != .lt) return null;
+        const primitive = try self.resolveTypeSpan(start + 2, start + 3);
+        if (!self.tctx.isInt(primitive) and primitive != typeck.TY_CHAR) return null;
+        if (self.tctx.layoutOf(primitive).size > 8) return null;
+        return primitive;
+    }
+    return null;
 }

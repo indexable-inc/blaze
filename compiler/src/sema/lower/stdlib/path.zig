@@ -1,4 +1,5 @@
 const root = @import("../../lower.zig");
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const std = root.std;
 const typeck = root.typeck;
 const NodeIndex = root.NodeIndex;
@@ -38,22 +39,18 @@ pub fn absolutePath(self: *FnLowerer, input: Val) anyerror!Val {
     const done = try b.createBlock();
     const cursor = self.allocVarId();
     try b.branch(try b.cmp(.cmp_eq, path.len, zero), empty, inspect);
-    b.switchToBlock(empty);
-    try b.sealBlock(empty);
+    try enter(b, empty);
     try b.store64(slot, one, 0);
     try b.store64(slot, try b.constU64(22), 8); // EINVAL
     try b.jump(done);
-    b.switchToBlock(inspect);
-    try b.sealBlock(inspect);
+    try enter(b, inspect);
     try b.branch(try b.cmp(.cmp_eq, try b.load8(path.val, 0), slash), rooted, relative);
-    b.switchToBlock(relative);
-    try b.sealBlock(relative);
+    try enter(b, relative);
     const cwd = try self.literalBytes(".", typeck.TY_SLICE_U8);
     _ = try b.call(try self.helper(.fs_canonicalize), .void, &.{ slot, cwd.val, cwd.len });
     try b.writeVar(cursor, relative, zero);
     try b.branch(try b.cmp(.cmp_eq, try b.load64(slot, 0), zero), scan, done);
-    b.switchToBlock(rooted);
-    try b.sealBlock(rooted);
+    try enter(b, rooted);
     // POSIX preserves exactly two leading slashes. Clamp short reads to byte zero.
     const has_second = try b.cmp(.cmp_ult, one, path.len);
     const has_third = try b.cmp(.cmp_ult, two, path.len);
@@ -69,26 +66,21 @@ pub fn absolutePath(self: *FnLowerer, input: Val) anyerror!Val {
     b.switchToBlock(scan);
     const part = try self.nextPathPart(path, cursor, false);
     try b.branch(try b.cmp(.cmp_eq, part.len, zero), tail, component);
-    b.switchToBlock(component);
-    try b.sealBlock(component);
+    try enter(b, component);
     // Components retains an initial dot. Drop it here but keep every "..".
     const dot = try b.cmp(.cmp_eq, try b.load8(part.val, 0), try b.constU64('.'));
     try b.branch(try b.bitAnd(dot, try b.cmp(.cmp_eq, part.len, one)), scan, append);
-    b.switchToBlock(append);
-    try b.sealBlock(append);
+    try enter(b, append);
     try self.pathPush(buf, part);
     try b.jump(scan);
     try b.sealBlock(scan);
-    b.switchToBlock(tail);
-    try b.sealBlock(tail);
+    try enter(b, tail);
     const last = try b.gep(path.val, try b.sub(path.len, one), 1);
     try b.branch(try b.cmp(.cmp_eq, try b.load8(last, 0), slash), trailing, done);
-    b.switchToBlock(trailing);
-    try b.sealBlock(trailing);
+    try enter(b, trailing);
     try self.pathPush(buf, .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = path.val, .len = zero });
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
 }
 
@@ -104,27 +96,21 @@ pub fn pathPush(self: *FnLowerer, dest: Val, other: Val) !void {
     const add_sep = try self.b.createBlock();
     const append = try self.b.createBlock();
     try self.b.branch(try self.b.cmp(.cmp_eq, part.len, zero), relative, first);
-    self.b.switchToBlock(first);
-    try self.b.sealBlock(first);
+    try enter(&self.b, first);
     try self.b.branch(try self.b.cmp(.cmp_eq, try self.b.load8(part.val, 0), slash), replace, relative);
-    self.b.switchToBlock(replace);
-    try self.b.sealBlock(replace);
+    try enter(&self.b, replace);
     try self.b.store64(dest.val, zero, 8);
     try self.b.jump(append);
-    self.b.switchToBlock(relative);
-    try self.b.sealBlock(relative);
+    try enter(&self.b, relative);
     const len = try self.b.load64(dest.val, 8);
     try self.b.branch(try self.b.cmp(.cmp_eq, len, zero), append, last);
-    self.b.switchToBlock(last);
-    try self.b.sealBlock(last);
+    try enter(&self.b, last);
     const end = try self.b.gep(try self.b.load64(dest.val, 0), try self.b.sub(len, one), 1);
     try self.b.branch(try self.b.cmp(.cmp_eq, try self.b.load8(end, 0), slash), append, add_sep);
-    self.b.switchToBlock(add_sep);
-    try self.b.sealBlock(add_sep);
+    try enter(&self.b, add_sep);
     try self.pushVec(dest, .{ .kind = .scalar, .ty = typeck.TY_U8, .val = slash });
     try self.b.jump(append);
-    self.b.switchToBlock(append);
-    try self.b.sealBlock(append);
+    try enter(&self.b, append);
     try self.extendVec(dest, part);
 }
 
@@ -181,32 +167,27 @@ pub fn replacePathPart(self: *FnLowerer, dest: Val, arg: Val, extension: bool) !
     const change = try self.b.createBlock();
     const done = try self.b.createBlock();
     try self.b.branch(try self.b.load64(part.val, 0), change, done);
-    self.b.switchToBlock(change);
-    try self.b.sealBlock(change);
+    try enter(&self.b, change);
     if (extension) {
         const slash = try self.b.memchr(arg.val, try self.b.constU64('/'), arg.len);
         const invalid = try self.b.createBlock();
         const valid = try self.b.createBlock();
         try self.b.branch(try self.b.cmp(.cmp_ult, slash, arg.len), invalid, valid);
-        self.b.switchToBlock(invalid);
-        try self.b.sealBlock(invalid);
+        try enter(&self.b, invalid);
         try self.emitTrap(101);
-        self.b.switchToBlock(valid);
-        try self.b.sealBlock(valid);
+        try enter(&self.b, valid);
         const offset = try self.b.sub(try self.b.load64(part.val, 8), path.val);
         try self.b.store64(dest.val, try self.b.add(offset, try self.b.load64(part.val, 16)), 8);
         const append = try self.b.createBlock();
         try self.b.branch(try self.b.cmp(.cmp_eq, arg.len, zero), done, append);
-        self.b.switchToBlock(append);
-        try self.b.sealBlock(append);
+        try enter(&self.b, append);
         try self.pushVec(dest, .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try self.b.constU64('.') });
         try self.extendVec(dest, arg);
     } else {
         _ = try self.pathComponent(path, "pop", dest.val);
     }
     try self.b.jump(done);
-    self.b.switchToBlock(done);
-    try self.b.sealBlock(done);
+    try enter(&self.b, done);
     if (!extension) try self.pathPush(dest, arg);
 }
 
@@ -244,8 +225,7 @@ pub fn nextPathPart(self: *FnLowerer, path: Val, cursor: VarId, reverse: bool) !
     try b.writeVar(pos, scan, i);
     try b.writeVar(size, scan, zero);
     try b.branch(try b.cmp(.cmp_eq, i, if (reverse) zero else path.len), done, inspect);
-    b.switchToBlock(inspect);
-    try b.sealBlock(inspect);
+    try enter(b, inspect);
     const edge = if (reverse) try b.sub(i, one) else i;
     const ptr = try b.gep(path.val, edge, 1);
     const byte = try b.load8(ptr, 0);
@@ -269,8 +249,7 @@ pub fn nextPathPart(self: *FnLowerer, path: Val, cursor: VarId, reverse: bool) !
     try b.writeVar(cursor, b.current_block, if (reverse) start else end);
     try b.branch(skip, scan, done);
     try b.sealBlock(scan);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .slice, .ty = path.ty, .val = try b.gep(path.val, try b.readVar(pos, done), 1), .len = try b.readVar(size, done) };
 }
 
@@ -311,8 +290,7 @@ pub fn comparePaths(self: *FnLowerer, x: Val, y: Val, depth: u8) anyerror!KeyOrd
     try b.writeVar(less, b.current_block, try b.cmp(.cmp_ult, a.len, d.len));
     try b.writeVar(equal, b.current_block, try b.cmp(.cmp_eq, a.len, d.len));
     try b.branch(try b.bitOr(try b.cmp(.cmp_eq, a.len, zero), try b.cmp(.cmp_eq, d.len, zero)), done, body);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
+    try enter(b, body);
     const first = try self.pathPartRank(a);
     const second = try self.pathPartRank(d);
     const same = try b.cmp(.cmp_eq, first, second);
@@ -323,8 +301,7 @@ pub fn comparePaths(self: *FnLowerer, x: Val, y: Val, depth: u8) anyerror!KeyOrd
     try b.writeVar(equal, b.current_block, zero);
     try b.branch(try b.bitAnd(same, bytes.equal), scan, done);
     try b.sealBlock(scan);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .less = try b.readVar(less, done), .equal = try b.readVar(equal, done) };
 }
 
@@ -352,8 +329,7 @@ pub fn pathSequence(self: *FnLowerer, recv: Val, name: []const u8, args: []const
         b.switchToBlock(scan);
         const part = try self.nextPathPart(path, cursor, false);
         try b.branch(try b.cmp(.cmp_eq, part.len, zero), done, body);
-        b.switchToBlock(body);
-        try b.sealBlock(body);
+        try enter(b, body);
         const discr = try self.pathPartRank(part);
         const slot = try self.emitEnumSlot(component, 0);
         try b.store64(slot, discr, 0);
@@ -363,8 +339,7 @@ pub fn pathSequence(self: *FnLowerer, recv: Val, name: []const u8, args: []const
         try self.pushVec(parts, .{ .kind = .agg_ptr, .ty = component, .val = slot });
         try b.jump(scan);
         try b.sealBlock(scan);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
+        try enter(b, done);
         return try self.vecIntoIter(parts, component);
     }
     const pattern = try self.borrowedPath(try self.lowerExpr(args[0]));
@@ -375,13 +350,11 @@ pub fn pathSequence(self: *FnLowerer, recv: Val, name: []const u8, args: []const
     const expected = try self.nextPathPart(pattern, other, reverse);
     const matched = try b.cmp(.cmp_eq, expected.len, zero);
     try b.branch(matched, done, body);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
+    try enter(b, body);
     const actual = try self.nextPathPart(path, cursor, reverse);
     try b.branch(try self.sequenceEq(actual, expected), scan, done);
     try b.sealBlock(scan);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     if (!strip) return Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = matched };
     const first = try self.nextPathPart(path, cursor, false);
     const back = self.allocVarId();

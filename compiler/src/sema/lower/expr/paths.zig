@@ -198,6 +198,9 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
         }
         if (std.mem.eql(u8, last_str, "ZERO") and std.mem.eql(u8, owner_name, "Duration") and try self.scopedOwner(segs) == null)
             return .{ .kind = .scalar, .ty = typeck.TY_DURATION, .val = try self.b.constU64(0) };
+        // fmt::Result represents the fieldless fmt::Error payload as i64.
+        if (std.mem.eql(u8, owner_name, "fmt") and std.mem.eql(u8, last_str, "Error") and try self.scopedOwner(segs) == null)
+            return .{ .kind = .scalar, .ty = typeck.TY_I64, .val = try self.b.constU64(0) };
         if (std.mem.eql(u8, owner_name, "ErrorKind") and try self.scopedOwner(segs) == null) {
             const kinds = std.StaticStringMap(u64).initComptime(.{
                 .{ "NotFound", 2 }, // ENOENT
@@ -227,34 +230,6 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
                 .{ "UnexpectedEof", invalid_data_code - 1 },
             });
             if (kinds.get(last_str)) |value| return .{ .kind = .scalar, .ty = typeck.TY_I64, .val = try self.b.constU64(value) };
-        }
-        if (primitiveFromName(self.tokSlice(segs.toks[segs.len - 2]))) |ty| {
-            inline for (.{ f32, f64 }, .{ typeck.TY_F32, typeck.TY_F64 }) |F, float_ty| {
-                if (ty == float_ty) {
-                    const value: ?F = if (std.mem.eql(u8, last_str, "NAN"))
-                        std.math.nan(F)
-                    else if (std.mem.eql(u8, last_str, "MAX"))
-                        std.math.floatMax(F)
-                    else if (std.mem.eql(u8, last_str, "MIN"))
-                        -std.math.floatMax(F)
-                    else if (std.mem.eql(u8, last_str, "INFINITY"))
-                        std.math.inf(F)
-                    else if (std.mem.eql(u8, last_str, "NEG_INFINITY"))
-                        -std.math.inf(F)
-                    else if (std.mem.eql(u8, last_str, "EPSILON"))
-                        std.math.floatEps(F)
-                    else if (std.mem.eql(u8, last_str, "MIN_POSITIVE"))
-                        std.math.floatMin(F)
-                    else
-                        null;
-                    if (value) |v| return .{ .kind = .scalar, .ty = ty, .val = try self.b.constU64(@bitCast(@as(f64, v))) };
-                }
-            }
-            if (self.tctx.isInt128(ty)) {
-                const signed = ty == typeck.TY_I128;
-                if (std.mem.eql(u8, last_str, "MIN")) return self.const128(ty, if (signed) 1 << 127 else 0);
-                if (std.mem.eql(u8, last_str, "MAX")) return self.const128(ty, if (signed) (1 << 127) - 1 else std.math.maxInt(u128));
-            }
         }
         if (segs.len >= 3 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "consts")) {
             if (primitiveFromName(self.tokSlice(segs.toks[segs.len - 3]))) |ty| {
@@ -337,16 +312,42 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
             return self.emitOptionNone(try self.variantHint(segs, end_tok, hint_ty, .option_ty, null));
         }
         const prim_ty_opt: ?TypeId = blk: {
-            if (std.mem.eql(u8, prev_str, "Self") and (self.tctx.isInt(self.self_ty) or self.tctx.isFloat(self.self_ty)))
-                break :blk self.self_ty;
-            if (primitiveFromName(prev_str)) |p| break :blk p;
-            const psym = try self.ws.interner.intern(self.gpa, prev_str);
-            if (self.subst.lookup(psym)) |st| {
-                if (self.tctx.isInt(st) or self.tctx.isFloat(st)) break :blk st;
-            }
-            break :blk null;
+            const ty = owner: {
+                if (std.mem.eql(u8, prev_str, "Self")) break :owner self.self_ty;
+                if (std.mem.eql(u8, prev_str, "char")) break :owner typeck.TY_CHAR;
+                if (primitiveFromName(prev_str)) |p| break :owner p;
+                const psym = try self.ws.interner.intern(self.gpa, prev_str);
+                if (segs.len == 2) {
+                    if (self.localSubst().lookup(psym)) |st| break :owner st;
+                }
+                const item = try self.scopedOwner(segs) orelse break :blk null;
+                if (self.res.items.items(.kind)[item] != .type_alias) break :blk null;
+                break :owner try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1);
+            };
+            break :blk if (ty == typeck.TY_CHAR or self.tctx.isInt(ty) or self.tctx.isFloat(ty)) ty else null;
         };
         if (prim_ty_opt) |pty| {
+            inline for (.{ f32, f64 }, .{ typeck.TY_F32, typeck.TY_F64 }) |F, float_ty| {
+                if (pty == float_ty) {
+                    const value: ?F = if (std.mem.eql(u8, last_str, "NAN"))
+                        std.math.nan(F)
+                    else if (std.mem.eql(u8, last_str, "MAX"))
+                        std.math.floatMax(F)
+                    else if (std.mem.eql(u8, last_str, "MIN"))
+                        -std.math.floatMax(F)
+                    else if (std.mem.eql(u8, last_str, "INFINITY"))
+                        std.math.inf(F)
+                    else if (std.mem.eql(u8, last_str, "NEG_INFINITY"))
+                        -std.math.inf(F)
+                    else if (std.mem.eql(u8, last_str, "EPSILON"))
+                        std.math.floatEps(F)
+                    else if (std.mem.eql(u8, last_str, "MIN_POSITIVE"))
+                        std.math.floatMin(F)
+                    else
+                        null;
+                    if (value) |v| return .{ .kind = .scalar, .ty = pty, .val = try self.b.constU64(@bitCast(@as(f64, v))) };
+                }
+            }
             if (self.tctx.isInt(pty) and std.mem.eql(u8, last_str, "BITS")) {
                 return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = try self.b.constU64(self.tctx.layoutOf(pty).size * 8) };
             }
@@ -367,6 +368,7 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
                     return self.const128(pty, if (signed) (1 << 127) - 1 else std.math.maxInt(u128));
                 }
                 const max_v: u64 = switch (pty) {
+                    typeck.TY_CHAR => 0x10FFFF,
                     typeck.TY_U8 => std.math.maxInt(u8),
                     typeck.TY_U16 => std.math.maxInt(u16),
                     typeck.TY_U32 => std.math.maxInt(u32),
@@ -385,6 +387,7 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
                     return self.const128(pty, if (signed) 1 << 127 else 0);
                 }
                 const min_v: u64 = switch (pty) {
+                    typeck.TY_CHAR => 0,
                     typeck.TY_I8 => @bitCast(@as(i64, std.math.minInt(i8))),
                     typeck.TY_I16 => @bitCast(@as(i64, std.math.minInt(i16))),
                     typeck.TY_I32 => @bitCast(@as(i64, std.math.minInt(i32))),
@@ -401,9 +404,31 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
         else
             try self.ws.interner.intern(self.gpa, prev_str);
         const const_sym = try self.ws.interner.intern(self.gpa, last_str);
+        const is_self = segs.len == 2 and std.mem.eql(u8, prev_str, "Self");
+        const receiver = if (is_self) self.self_ty else if (segs.len == 2) self.localSubst().lookup(owner_sym) orelse typeck.TY_ERROR else typeck.TY_ERROR;
+        // Slice impls are indexed by the resolver's structural owner, not
+        // a nominal item. Keep the concrete type for Self in the initializer.
+        if (receiver != typeck.TY_ERROR and receiver < self.tctx.types.len) {
+            const slice = self.tctx.types.items(.tag)[receiver] == .slice;
+            if (slice or receiver == typeck.TY_SLICE_U8) {
+                const bytes = receiver == typeck.TY_SLICE_U8 or self.tctx.types.items(.a)[receiver] == typeck.TY_U8;
+                if (self.ws.interner.lookup(if (bytes) "[u8]" else "slice")) |symbol| {
+                    if (self.res.lookupAssocConstWithTraits(self.ws, null, symbol, const_sym)) |item|
+                        return self.lowerItemAccess(item, false, receiver);
+                }
+            }
+        }
         if (try self.lowerAssociatedConst(segs, owner_sym, const_sym)) |value| return value;
 
-        if (segs.len == 2 and std.mem.eql(u8, prev_str, "Self")) {
+        if (is_self) {
+            // Default methods carry an implicit Self: DeclaringTrait bound.
+            if (self.item_id != root.NONE and receiver != typeck.TY_ERROR) {
+                const trait_name = self.res.items.items(.trait_name)[self.item_id];
+                if (trait_name != .empty) {
+                    if (self.res.lookupAssocConstWithTraits(self.ws, null, trait_name, const_sym)) |item|
+                        return self.lowerItemAccess(item, false, receiver);
+                }
+            }
             if (self.tctx.lookupEnumVariant(self.self_ty, const_sym)) |variant|
                 return self.emitEnumVariant(self.self_ty, variant, &.{});
         }

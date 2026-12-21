@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const ssa = root.ssa;
@@ -26,8 +27,7 @@ pub const ThreadBlock = struct {
         var b = try ssa.SsaBuilder.init(self.gpa, "__blaze_thread_worker", &.{.ptr}, .ptr);
         defer b.deinit();
         const entry = try b.createBlock();
-        b.switchToBlock(entry);
-        try b.sealBlock(entry);
+        try enter(&b, entry);
         const tb = try b.param(0);
         const env = try b.load64(tb, environment);
         const target = try b.load64(tb, code);
@@ -50,8 +50,7 @@ pub const ThreadBlock = struct {
         const entry = try b.createBlock();
         const failed = try b.createBlock();
         const joined = try b.createBlock();
-        b.switchToBlock(entry);
-        try b.sealBlock(entry);
+        try enter(&b, entry);
         const dst = if (abi.has_sret) try b.param(0) else null;
         const tb = try b.param(@intFromBool(abi.has_sret));
         const target = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_join"));
@@ -69,19 +68,15 @@ pub const ThreadBlock = struct {
         _ = try b.callIndirect(yield_fn, .u64, &.{});
         try b.branch(try b.cmp(.cmp_eq, try b.atomicLoad(.u64, status), try b.constU64(1)), joined, wait);
         try b.sealBlock(wait);
-        b.switchToBlock(owner);
-        try b.sealBlock(owner);
+        try enter(&b, owner);
         const rc = try b.callIndirect(target, .u64, &.{ try b.load64(tb, thread), zero });
         try b.branch(try b.cmp(.cmp_eq, rc, zero), publish, failed);
-        b.switchToBlock(publish);
-        try b.sealBlock(publish);
+        try enter(&b, publish);
         try b.atomicStore(.u64, status, try b.constU64(1));
         try b.jump(joined);
-        b.switchToBlock(failed);
-        try b.sealBlock(failed);
+        try enter(&b, failed);
         try root.emitExit(&b, self.opts, abi.ssa_ret_type, try b.constU64(101));
-        b.switchToBlock(joined);
-        try b.sealBlock(joined);
+        try enter(&b, joined);
         if (abi.has_sret and size != 0) {
             const src = try b.gep(tb, try b.constU64(result), 1);
             const copy = try b.externAddr(try self.out.module.internExternSym(self.gpa, "memcpy"));
@@ -104,8 +99,7 @@ pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
     const init = try b.createBlock();
     const ready = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, try b.load64(get, 0), zero), init, ready);
-    b.switchToBlock(init);
-    try b.sealBlock(init);
+    try enter(b, init);
     const key_create = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_key_create"));
     const key_rc = try b.callIndirect(key_create, .u64, &.{ try b.globalAddr(runtime_helpers.ALLOC_TLS_KEY_OFF), zero });
     try self.emitBoundsCheck(try b.cmp(.cmp_eq, key_rc, zero));
@@ -113,8 +107,7 @@ pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
     try b.store64(set, try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_setspecific")), 0);
     try b.store64(get, try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_getspecific")), 0);
     try b.jump(ready);
-    b.switchToBlock(ready);
-    try b.sealBlock(ready);
+    try enter(b, ready);
 
     const boxed = try self.boxValue("Box", task, typeck.TY_ERROR, task.ty);
     const target = try root.ensureClosureFn(self.gpa, self.ws, self.res, self.tctx, self.out, closure_id, &.{}, ret_ty, .owned_environment);

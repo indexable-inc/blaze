@@ -35,6 +35,10 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     const unwrap_unchecked = args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_unchecked");
     const cloning = args.len == 0 and std.mem.eql(u8, meth_name, "clone");
     var recv = initial;
+    // A generic impl can forward its receiver to another inherent method
+    // (including from Drop). Dispatch on the instantiated Self.
+    if (self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] == .generic_param)
+        recv.ty = try self.tctx.substituteType(self.gpa, recv.ty, &self.subst);
     // Autoderef would discard the owned message representation of Box<dyn Error>.
     if (args.len == 0 and self.isBoxedError(recv.ty) and std.mem.eql(u8, meth_name, "to_string"))
         return displayString(self, recv);
@@ -105,18 +109,76 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     }
     // Inspect the address before receiver autoderef.
     const raw_tag = self.tctx.types.items(.tag)[recv.ty];
-    if (raw_tag == .ptr_const or raw_tag == .ptr_mut) {
-        if (pointerOp(meth_name, args.len, true)) |op| return self.pointerOperation(recv, op, args);
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "cast")) {
+    const raw = raw_tag == .ptr_const or raw_tag == .ptr_mut;
+    if (!raw and args.len == 0 and self.tctx.alloc_layout == manual_ty) {
+        const size = std.mem.eql(u8, meth_name, "size");
+        if (size or std.mem.eql(u8, meth_name, "align"))
+            return self.emitLoadTyped((try self.loadThroughRefs(recv)).val, if (size) 0 else 8, typeck.TY_USIZE);
+    }
+    const non_null = !raw and self.tctx.types.items(.tag)[manual_ty] == .struct_ty and
+        std.mem.eql(u8, self.ws.interner.get(self.tctx.structNameSym(manual_ty) orelse .empty), "NonNull");
+    if (non_null and args.len == 1) {
+        if (std.meta.stringToEnum(PointerMath, meth_name)) |op| {
+            if (op == .add or op == .sub or op == .offset or op == .byte_add or op == .byte_sub) {
+                const field = self.tctx.lookupStructFieldByIndex(manual_ty, 0) orelse return error.UnsupportedConstruct;
+                const tag = self.tctx.types.items(.tag)[field.ty];
+                if (field.offset != 0 or (tag != .ptr_const and tag != .ptr_mut)) return error.UnsupportedConstruct;
+                const wrapper = try self.loadThroughRefs(recv);
+                const ptr = try self.emitLoadTyped(wrapper.val, field.offset, field.ty);
+                const moved = try self.pointerMath(ptr, op, args[0]);
+                // Return a fresh wrapper, preserving wide pointer metadata for byte moves.
+                const layout = self.tctx.layoutOf(manual_ty);
+                const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+                try self.emitStoreTyped(slot, field.offset, field.ty, moved);
+                return .{ .kind = .agg_ptr, .ty = manual_ty, .val = slot };
+            }
+        }
+    }
+    if (args.len == 0 and std.mem.eql(u8, meth_name, "cast")) {
+        if (raw or non_null) {
+            const hint = try self.tctx.substituteType(self.gpa, hint_ty, &self.subst);
             const target = if (self.ast().method_turbofish.get(call_node)) |span|
                 try self.resolveTypeSpan(span[0], span[1] + @as(u32, @intFromBool(self.lexed().tokens.items(.tag)[span[1]] == .shr)))
-            else if (self.tctx.types.items(.tag)[hint_ty] == raw_tag)
-                self.tctx.derefType(hint_ty)
-            else
-                return error.UnsupportedConstruct;
+            else if (raw and hint < self.tctx.types.len and (self.tctx.types.items(.tag)[hint] == .ptr_const or self.tctx.types.items(.tag)[hint] == .ptr_mut))
+                self.tctx.derefType(hint)
+            else if (non_null and self.tctx.structNameSym(hint) == self.tctx.structNameSym(manual_ty)) blk: {
+                // Constructor-created wrappers have a pointer field but no nominal substitution.
+                const hinted = self.tctx.lookupStructFieldByIndex(hint, 0) orelse return error.UnsupportedConstruct;
+                const tag = self.tctx.types.items(.tag)[hinted.ty];
+                if (tag != .ptr_const and tag != .ptr_mut) return error.UnsupportedConstruct;
+                break :blk self.tctx.derefType(hinted.ty);
+            } else return error.UnsupportedConstruct;
+            if (target == typeck.TY_ERROR) return error.UnsupportedConstruct;
             const ty = try self.tctx.internPtr(self.gpa, target, raw_tag == .ptr_mut);
-            if (target == typeck.TY_ERROR or isPairType(self.tctx, ty)) return error.UnsupportedConstruct;
-            return .{ .kind = .scalar, .ty = ty, .val = recv.val };
+            if (isPairType(self.tctx, ty)) return error.UnsupportedConstruct;
+            if (raw) return .{ .kind = .scalar, .ty = ty, .val = recv.val };
+
+            // NonNull is transparent over a pointer. Rebind its nominal argument
+            // and retain only the data address when casting a wide pointer.
+            const field = self.tctx.lookupStructFieldByIndex(manual_ty, 0) orelse return error.UnsupportedConstruct;
+            const field_tag = self.tctx.types.items(.tag)[field.ty];
+            if (field.offset != 0 or (field_tag != .ptr_const and field_tag != .ptr_mut)) return error.UnsupportedConstruct;
+            const index = self.tctx.types.items(.a)[manual_ty];
+            var key = typeck.GenericTypeKey{ .item_id = self.tctx.structs.items(.item_id)[index] };
+            var subst = self.tctx.structs.items(.subst)[index];
+            if (key.item_id == root.NONE) {
+                const result = try @import("deref.zig").nonNullWrapper(self, self.tctx.structs.items(.name)[index], ty);
+                return .{ .kind = .agg_ptr, .ty = result, .val = (try self.loadThroughRefs(recv)).val };
+            }
+            if (key.item_id >= self.res.items.len or subst.len != 1) return error.UnsupportedConstruct;
+            key.setTypeArg(0, target);
+            subst.args[0] = target;
+            const result = try typeck.instantiateGenericType(self.gpa, self.ws, self.res, self.tctx, key, subst);
+            if (result == typeck.TY_ERROR) return error.UnsupportedConstruct;
+            const value = try self.loadThroughRefs(recv);
+            return .{ .kind = .agg_ptr, .ty = result, .val = value.val };
+        }
+    }
+    if (raw) {
+        if (pointerOp(meth_name, args.len, true)) |op| return self.pointerOperation(recv, op, args);
+        if (args.len == 0 and (std.mem.eql(u8, meth_name, "cast_mut") or std.mem.eql(u8, meth_name, "cast_const"))) {
+            recv.ty = try self.tctx.internPtr(self.gpa, self.tctx.derefType(recv.ty), std.mem.eql(u8, meth_name, "cast_mut"));
+            return recv;
         }
         if (args.len == 1) {
             if (std.meta.stringToEnum(PointerMath, meth_name)) |op| return self.pointerMath(recv, op, args[0]);
@@ -146,9 +208,6 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     if ((args.len == 1 and (std.mem.eql(u8, meth_name, "read") or std.mem.eql(u8, meth_name, "write_all"))) or
         (args.len == 0 and std.mem.eql(u8, meth_name, "flush")))
     {
-        // Resolve the parameter before walking nested reader or writer borrows.
-        if (self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] == .generic_param)
-            recv.ty = try self.tctx.substituteType(self.gpa, recv.ty, &self.subst);
         while (recv.kind == .scalar and self.tctx.types.items(.tag)[recv.ty] == .ref_mut) {
             const inner = self.tctx.derefType(recv.ty);
             if (self.tctx.types.items(.tag)[inner] != .ref_mut or self.tctx.isFatSlice(inner)) break;
@@ -305,6 +364,14 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         const method = try self.ws.interner.intern(self.gpa, meth_name);
         if (self.res.lookupMethodOrTraitDefault(owner, method)) |item|
             return emitGenericItemCallWithReceiver(self, item, buffer_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+        if (args.len == 0 and owner_id == 0 and std.mem.eql(u8, meth_name, "alternate"))
+            return @import("../expr/format.zig").formatterAlternate(self, initial);
+        if (args.len == 0 and owner_id == 0 and initial.ty == try self.tctx.internRef(self.gpa, buffer_ty, true)) {
+            if (std.mem.eql(u8, meth_name, "sign_plus"))
+                return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(0) };
+            if (std.mem.eql(u8, meth_name, "width"))
+                return self.emitOptionNone(try self.tctx.internOption(self.gpa, typeck.TY_USIZE));
+        }
         if (args.len == 0 and std.mem.eql(u8, self.ws.interner.get(owner), "OsString")) {
             if (std.mem.eql(u8, meth_name, "as_encoded_bytes")) return self.coerceToByteSlice(try self.loadThroughRefs(recv));
             if (std.mem.eql(u8, meth_name, "into_vec")) return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = recv.val };
@@ -336,6 +403,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                 self.tctx.types.items(.a)[hint_ty]
             else
                 hint_ty;
+            target = try self.tctx.substituteType(self.gpa, target, &self.subst);
             if (target == typeck.TY_ERROR) target = try literalAddressType(self, recv_node);
             if (target != typeck.TY_ERROR and target != typeck.TY_VOID) return self.parseValue(target, recv);
         }

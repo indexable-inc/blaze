@@ -141,26 +141,33 @@ pub fn tryIntoArray(self: *FnLowerer, recv: Val, hint: TypeId) !Val {
     else
         hint;
     if (ok >= self.tctx.types.len) return error.UnsupportedConstruct;
-    const borrowed = switch (self.tctx.types.items(.tag)[ok]) {
-        .ref_imm, .ref_mut => true,
-        .array => false,
+    const target = self.tctx.types.items(.tag)[ok];
+    const ty = switch (target) {
+        .ref_imm, .ref_mut, .box_ty => self.tctx.types.items(.a)[ok],
+        .array => ok,
         else => return error.UnsupportedConstruct,
     };
-    const ty = if (borrowed) self.tctx.types.items(.a)[ok] else ok;
     if (ty >= self.tctx.types.len or self.tctx.types.items(.tag)[ty] != .array) return error.UnsupportedConstruct;
+    const boxed = target == .box_ty;
+    if (boxed and (recv.kind != .slice or self.tctx.types.items(.tag)[recv.ty] != .box_ty or
+        self.tctx.types.items(.b)[recv.ty] != 0 or self.tctx.types.items(.b)[ok] != 0 or
+        self.tctx.types.items(.tag)[self.tctx.derefType(recv.ty)] != .slice))
+        return error.UnsupportedConstruct;
     const seq = try self.coerceToByteSlice(recv);
     const elem = self.tctx.sliceElemType(seq.ty) orelse return error.UnsupportedConstruct;
     if (elem != self.tctx.types.items(.a)[ty]) return error.UnsupportedConstruct;
     const n = self.tctx.types.items(.b)[ty];
     const owned_vec = self.tctx.types.items(.tag)[recv.ty] == .vec_ty;
-    if (owned_vec and borrowed) return error.UnsupportedConstruct;
-    const result_ty = try self.tctx.internResult(self.gpa, ok, if (owned_vec) recv.ty else typeck.TY_I64);
+    if (owned_vec and target != .array) return error.UnsupportedConstruct;
+    const result_ty = try self.tctx.internResult(self.gpa, ok, if (owned_vec or boxed) recv.ty else typeck.TY_I64);
     const layout = self.tctx.layoutOf(result_ty);
     const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
     const failed = try self.b.cmp(.cmp_ne, seq.len, try self.b.constU64(n));
     try self.b.store64(slot, failed, 0);
-    if (owned_vec) {
+    if (owned_vec or boxed) {
         try self.emitStoreTyped(slot, 8, recv.ty, recv);
+        // Both Box variants start with the same pointer. Only Err reads the length.
+        if (boxed) return .{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
     } else {
         try self.b.store64(slot, try self.b.constU64(1), 8);
     }
@@ -171,7 +178,7 @@ pub fn tryIntoArray(self: *FnLowerer, recv: Val, hint: TypeId) !Val {
     try self.b.branch(failed, done, copy);
     self.b.switchToBlock(copy);
     try self.b.sealBlock(copy);
-    if (borrowed) {
+    if (target != .array) {
         try self.b.store64(slot, seq.val, 8);
     } else {
         const payload = try self.b.gep(slot, try self.b.constU64(8), 1);

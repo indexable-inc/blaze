@@ -1,6 +1,7 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
-const ssa = root.ssa;
+const sysroot_loader = @import("../../sysroot_loader.zig");
 const typeck = root.typeck;
 const runtime_helpers = root.runtime_helpers;
 const TypeId = root.TypeId;
@@ -11,9 +12,21 @@ const appendRuntimeHelper = @import("runtime_fns.zig").appendRuntimeHelper;
 
 pub fn keyHash32(self: *FnLowerer, val: Val, ty: TypeId) anyerror!ValueId {
     const b = &self.b;
-    const hash = try emitKeyHash(self, val, ty, 0);
+    const mixer = sysroot_loader.findSysrootFn(self.ws, self.res, "collections/hash_map.bl", "mix");
+    const hash = try emitKeyHash(self, mixer, val, ty, 0);
     const folded = try b.bitXor(hash, try b.lsr(hash, try b.constU64(32)));
     return b.bitAnd(folded, try b.constU64(0xffff_ffff));
+}
+
+fn mixKey(self: *FnLowerer, mixer: ?root.resolve.ItemId, input: ValueId) anyerror!ValueId {
+    const b = &self.b;
+    if (mixer) |item| {
+        const callee = try root.ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, typeck.TY_ERROR, @splat(typeck.TY_ERROR));
+        // mix advances the SplitMix state before finalizing. Hash the original state.
+        const seed = try b.sub(input, try b.constU64(0x9e3779b97f4a7c15));
+        return b.call(callee, .u64, &.{seed});
+    }
+    return runtime_helpers.emitSplitMix64(b, input);
 }
 
 fn combineKeyHash(self: *FnLowerer, seed: ValueId, part: ValueId) !ValueId {
@@ -21,7 +34,7 @@ fn combineKeyHash(self: *FnLowerer, seed: ValueId, part: ValueId) !ValueId {
     return b.bitXor(try b.mul(seed, try b.constU64(0x517cc1b727220a95)), part);
 }
 
-fn emitKeyHash(self: *FnLowerer, val: Val, stored_ty: TypeId, depth: usize) anyerror!ValueId {
+fn emitKeyHash(self: *FnLowerer, mixer: ?root.resolve.ItemId, val: Val, stored_ty: TypeId, depth: usize) anyerror!ValueId {
     const b = &self.b;
     const ctx = self.tctx;
     // Bound code generation for recursive keys such as a tree with Vec<Self>.
@@ -52,19 +65,17 @@ fn emitKeyHash(self: *FnLowerer, val: Val, stored_ty: TypeId, depth: usize) anye
         const i = try b.readVar(index, head);
         const h = try b.readVar(acc, head);
         try b.branch(try b.cmp(.cmp_ult, i, slice.len), body, done);
-        b.switchToBlock(body);
-        try b.sealBlock(body);
+        try enter(b, body);
         const ptr = try b.gep(slice.val, i, @max(1, ctx.layoutOf(elem).size));
-        const part = try emitKeyHash(self, try self.emitLoadTyped(ptr, 0, elem), elem, depth + 1);
+        const part = try emitKeyHash(self, mixer, try self.emitLoadTyped(ptr, 0, elem), elem, depth + 1);
         try b.writeVar(acc, b.current_block, try combineKeyHash(self, h, part));
         try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
         try b.jump(head);
         try b.sealBlock(head);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
+        try enter(b, done);
         return h;
     }
-    if (v.kind == .int128) return combineKeyHash(self, try runtime_helpers.emitSplitMix64(b, v.val), try runtime_helpers.emitSplitMix64(b, v.len));
+    if (v.kind == .int128) return combineKeyHash(self, try mixKey(self, mixer, v.val), try mixKey(self, mixer, v.len));
     if (tag == .struct_ty or tag == .enum_ty) {
         // A user-defined PartialEq can ignore fields or equate distinct variants.
         if (ctx.structNameSym(v.ty)) |owner| {
@@ -89,15 +100,15 @@ fn emitKeyHash(self: *FnLowerer, val: Val, stored_ty: TypeId, depth: usize) anye
                     break :blk .{ .index = @intCast(i), .ty = ctx.fields.items(.ty)[fi], .offset = ctx.fields.items(.offset)[fi] };
                 };
                 const part = try self.emitLoadTyped(v.val, field.offset, field.ty);
-                h = try combineKeyHash(self, h, try emitKeyHash(self, part, field.ty, depth + 1));
+                h = try combineKeyHash(self, h, try emitKeyHash(self, mixer, part, field.ty, depth + 1));
             }
             return h;
         },
         .option_ty, .result_ty, .enum_ty => {
             const disc = if (tag == .enum_ty and !ctx.enumHasPayload(v.ty)) v.val else try b.load64(v.val, 0);
-            return runtime_helpers.emitSplitMix64(b, disc);
+            return mixKey(self, mixer, disc);
         },
-        .ptr_const, .ptr_mut => return runtime_helpers.emitSplitMix64(b, v.val),
+        .ptr_const, .ptr_mut => return mixKey(self, mixer, v.val),
         else => {},
     }
     const width = switch (ctx.derefAll(stored_ty)) {
@@ -108,7 +119,7 @@ fn emitKeyHash(self: *FnLowerer, val: Val, stored_ty: TypeId, depth: usize) anye
         typeck.TY_U64, typeck.TY_I64, typeck.TY_USIZE, typeck.TY_ISIZE => typeck.TY_U64,
         else => return b.constU64(0),
     };
-    return runtime_helpers.emitSplitMix64(b, try self.maskToWidth(v.val, width));
+    return mixKey(self, mixer, try self.maskToWidth(v.val, width));
 }
 
 pub fn hashCall(self: *FnLowerer, comptime name: []const u8, args: []const ValueId) anyerror!ValueId {
@@ -129,11 +140,6 @@ pub fn hashCall(self: *FnLowerer, comptime name: []const u8, args: []const Value
     const id = try appendRuntimeHelper(self.gpa, self.out, func, func.param_count, func.ret_type);
     if (func.ret_type == .u64) self.out.fn_abis.items[id].ret_ty = typeck.TY_U64;
     return self.b.call(id, func.ret_type, args);
-}
-
-pub fn enterHashBlock(self: *FnLowerer, block: ssa.BlockId) !void {
-    self.b.switchToBlock(block);
-    try self.b.sealBlock(block);
 }
 
 const HASH_CAP_TAG: u64 = 1 << 63;
@@ -181,7 +187,7 @@ pub fn prepareIndex(self: *FnLowerer, recv: ValueId, len: ValueId, kt: TypeId, s
     const target_meta = self.allocVarId();
     const target_buckets = self.allocVarId();
     const target_mask = self.allocVarId();
-    try enterHashBlock(self, check);
+    try enter(b, check);
     const current = try hashTable(self, recv, stride);
     try b.writeVar(target_data, b.current_block, current.data);
     try b.writeVar(target_cap, b.current_block, raw);
@@ -190,7 +196,7 @@ pub fn prepareIndex(self: *FnLowerer, recv: ValueId, len: ValueId, kt: TypeId, s
     try b.writeVar(target_mask, b.current_block, current.mask);
     try b.branch(try b.cmp(.cmp_eq, try b.load64(current.meta, 8), len), done, rebuild);
 
-    try enterHashBlock(self, allocate);
+    try enter(b, allocate);
     const needed = try b.add(len, one);
     const limit = try b.select(.u64, try b.cmp(.cmp_ult, cap, needed), needed, cap);
     try self.emitBoundsCheck(try b.cmp(.cmp_ule, limit, try b.constU64(1 << 31)));
@@ -204,11 +210,11 @@ pub fn prepareIndex(self: *FnLowerer, recv: ValueId, len: ValueId, kt: TypeId, s
     const next = try b.readVar(capacity, round);
     const count = try b.add(next, next);
     try b.branch(try b.cmp(.cmp_ult, next, limit), grow, reserve);
-    try enterHashBlock(self, grow);
+    try enter(b, grow);
     try b.writeVar(capacity, grow, count);
     try b.jump(round);
     try b.sealBlock(round);
-    try enterHashBlock(self, reserve);
+    try enter(b, reserve);
     const off = try metaOffset(self, next, stride);
     const bytes = try b.add(off, try b.add(try b.constU64(32), try b.mul(count, try b.constU64(8))));
     const fresh = try b.call(try self.helper(.box_alloc), .ptr, &.{bytes});
@@ -222,7 +228,7 @@ pub fn prepareIndex(self: *FnLowerer, recv: ValueId, len: ValueId, kt: TypeId, s
     try b.writeVar(target_buckets, b.current_block, try b.gep(meta, try b.constU64(32), 1));
     try b.writeVar(target_mask, b.current_block, try b.sub(count, one));
     try b.jump(rebuild);
-    try enterHashBlock(self, rebuild);
+    try enter(b, rebuild);
     const table = HashTable{
         .data = try b.readVar(target_data, rebuild),
         .meta = try b.readVar(target_meta, rebuild),
@@ -241,7 +247,7 @@ pub fn prepareIndex(self: *FnLowerer, recv: ValueId, len: ValueId, kt: TypeId, s
         b.switchToBlock(head);
         const i = try b.readVar(cursor, head);
         try b.branch(try b.cmp(.cmp_ult, i, if (clear) slots else len), body, end);
-        try enterHashBlock(self, body);
+        try enter(b, body);
         const p1 = try b.add(i, one);
         if (clear) {
             try b.store64(try b.gep(table.buckets, i, 8), zero, 0);
@@ -250,27 +256,27 @@ pub fn prepareIndex(self: *FnLowerer, recv: ValueId, len: ValueId, kt: TypeId, s
             const copy = try b.createBlock();
             const index = try b.createBlock();
             try b.branch(relocating, copy, index);
-            try enterHashBlock(self, copy);
+            try enter(b, copy);
             try self.emitCopyBytes(dst, try b.gep(old, i, stride), stride);
             try b.jump(index);
-            try enterHashBlock(self, index);
+            try enter(b, index);
             try indexRecord(self, table, dst, kt, p1);
         }
         try b.writeVar(cursor, b.current_block, p1);
         try b.jump(head);
         try b.sealBlock(head);
-        try enterHashBlock(self, end);
+        try enter(b, end);
     }
     try b.store64(table.meta, len, 8);
     const publish = try b.createBlock();
     const release = try b.createBlock();
     try b.branch(relocating, publish, done);
-    try enterHashBlock(self, publish);
+    try enter(b, publish);
     try b.store64(recv, table.data, 0);
     try b.store64(recv, next_cap, 16);
     try b.branch(try b.cmp(.cmp_ne, old, zero), release, done);
-    try enterHashBlock(self, release);
+    try enter(b, release);
     _ = try b.call(try self.helper(.box_free), .void, &.{old});
     try b.jump(done);
-    try enterHashBlock(self, done);
+    try enter(b, done);
 }

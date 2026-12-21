@@ -166,10 +166,10 @@ pub fn copyBuffer(self: *FnLowerer, ty: TypeId, source: Val) !Val {
     return vec;
 }
 
-pub fn joinStrings(self: *FnLowerer, recv: Val, elem: TypeId, separator: Val) !Val {
+pub fn joinStrings(self: *FnLowerer, recv: Val, elem: TypeId, separator: Val, result_ty: TypeId) !Val {
     const items = try self.coerceToByteSlice(recv);
     const sep = try self.coerceToByteSlice(separator);
-    const result = try self.newBuffer(try self.tctx.internString(self.gpa));
+    const result = try self.newBuffer(result_ty);
     const b = &self.b;
     const check = try b.createBlock();
     const body = try b.createBlock();
@@ -186,9 +186,8 @@ pub fn joinStrings(self: *FnLowerer, recv: Val, elem: TypeId, separator: Val) !V
     var prefix = sep;
     prefix.len = try b.select(.u64, try b.cmp(.cmp_ne, i, zero), sep.len, zero);
     try self.extendVec(result, prefix);
-    // Both String and &str begin with the data pointer and byte length.
     const ptr = try b.gep(items.val, i, self.tctx.layoutOf(elem).size);
-    try self.extendVec(result, .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = try b.load64(ptr, 0), .len = try b.load64(ptr, 8) });
+    try self.extendVec(result, try self.emitLoadTyped(ptr, 0, elem));
     try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
     try b.jump(check);
     try b.sealBlock(check);

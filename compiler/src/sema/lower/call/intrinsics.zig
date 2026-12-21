@@ -29,12 +29,28 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
 
     if (segs.len >= 2) {
         const ns = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+        if (scoped_owner == null and args.len == 2 and std.mem.eql(u8, ns, "char") and std.mem.eql(u8, last_str, "from_digit")) {
+            const num = try self.toScalar(try lowerArgument(self, args[0], typeck.TY_U32) orelse return try self.poisonVal());
+            const radix = try self.toScalar(try lowerArgument(self, args[1], typeck.TY_U32) orelse return try self.poisonVal());
+            try self.emitBoundsCheck(try self.scalarRange(radix, 2, 36));
+            const valid = try self.b.cmp(.cmp_ult, num, radix);
+            const decimal = try self.b.cmp(.cmp_ult, num, try self.b.constU64(10));
+            const offset = try self.b.select(.u64, decimal, try self.b.constU64('0'), try self.b.constU64('a' - 10));
+            return try self.scalarOption(typeck.TY_CHAR, try self.b.add(num, offset), valid);
+        }
         const layout_array = args.len == 1 and std.mem.eql(u8, last_str, "array");
-        if (scoped_owner == null and std.mem.eql(u8, ns, "Layout") and args.len == 2 and std.mem.eql(u8, last_str, "from_size_align")) {
+        const unchecked = std.mem.eql(u8, last_str, "from_size_align_unchecked");
+        if (scoped_owner == null and std.mem.eql(u8, ns, "Layout") and args.len == 2 and (unchecked or std.mem.eql(u8, last_str, "from_size_align"))) {
             const bytes = try self.toScalar(try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal());
             const alignment = try self.toScalar(try lowerArgument(self, args[1], typeck.TY_USIZE) orelse return try self.poisonVal());
-            const ty = try self.tctx.internResult(self.gpa, try self.tctx.internAllocLayout(self.gpa, self.ws), typeck.TY_VOID);
+            const layout_ty = try self.tctx.internAllocLayout(self.gpa, self.ws);
+            const ty = if (unchecked) layout_ty else try self.tctx.internResult(self.gpa, layout_ty, typeck.TY_VOID);
             const slot = try self.emitEntryAlloca(self.tctx.layoutOf(ty).size, 8);
+            if (unchecked) {
+                try self.b.store64(slot, bytes, 0);
+                try self.b.store64(slot, alignment, 8);
+                return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+            }
             // For a nonzero power of two, padded size fits isize iff size <= MAX - (align - 1).
             const mask = try self.b.sub(alignment, try self.b.constU64(1));
             const max = try self.b.constU64(std.math.maxInt(i64));
@@ -400,12 +416,12 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
         }
     }
 
-    // Use the same lowering for u128::checked_mul(a, b) and a.checked_mul(b).
+    // Share method lowering for integer byte conversions and binary i128/u128 calls.
     if (segs.len >= 2 and (args.len == 2 or (args.len == 1 and
         (std.mem.eql(u8, last_str, "to_le_bytes") or std.mem.eql(u8, last_str, "to_be_bytes") or std.mem.eql(u8, last_str, "to_ne_bytes")))))
     {
         if (primitiveFromName(self.tokSlice(segs.toks[segs.len - 2]))) |pty| {
-            if (self.tctx.isInt128(pty)) {
+            if (self.tctx.isInt128(pty) or (args.len == 1 and self.tctx.isInt(pty))) {
                 const lhs = try self.widen((try lowerArgument(self, args[0], pty) orelse return try self.poisonVal()), pty);
                 return (try self.integerMethod(lhs, last_str, args[1..])) orelse error.UnsupportedConstruct;
             }

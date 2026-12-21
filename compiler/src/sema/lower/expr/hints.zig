@@ -16,7 +16,7 @@ const resolveLowerTypeInAst = root.resolveLowerTypeInAst;
 const inferUses = @import("infer_uses.zig").inferUses;
 const wildcardPointerMutability = @import("casts.zig").wildcardPointerMutability;
 
-/// Scans subsequent statements in a block for `var_name = Some(expr)` to infer `Option<T>`
+/// Scans subsequent assignments and unwrap defaults to infer `Option<T>`
 /// when a local binding was declared as `let mut var_name = None;` without a type annotation.
 pub fn inferNoneOptionHint(self: *FnLowerer, var_sym: SymId, stmts: []const NodeIndex) Allocator.Error!?TypeId {
     const a = self.ast();
@@ -88,10 +88,15 @@ pub fn inferNoneOptionHint(self: *FnLowerer, var_sym: SymId, stmts: []const Node
                 }
             }
         }
-        if (tags[n] == .expr_method_call and try self.localPathSym(lhss[n]) == var_sym) {
+        if (tags[n] == .expr_method_call) {
             const mname = self.tokSlice(a.nodes.items(.main_tok)[n]);
             const margs = a.methodCallArgs(n);
-            if (std.mem.eql(u8, mname, "unwrap_or") and margs.len == 1) {
+            // Option::take preserves the payload type of the original local.
+            const recv = lhss[n];
+            const source = if (recv != parser.null_node and tags[recv] == .expr_method_call and
+                std.mem.eql(u8, self.tokSlice(a.nodes.items(.main_tok)[recv]), "take") and
+                a.methodCallArgs(recv).len == 0) lhss[recv] else recv;
+            if (std.mem.eql(u8, mname, "unwrap_or") and margs.len == 1 and try self.localPathSym(source) == var_sym) {
                 const arg = margs[0];
                 if (tags[arg] == .expr_path) {
                     const segs = self.collectPathSegments(lhss[arg], rhss[arg]);
@@ -139,6 +144,10 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
         .expr_unary => return self.isEmptyArrayInit(node),
         .expr_tuple => {
             for (a.extra_data.items[a.nodes.items(.lhs)[node]..a.nodes.items(.rhs)[node]]) |field| {
+                if (tags[field] == .expr_unary and self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[field]] == .amp) {
+                    const inner = a.nodes.items(.lhs)[field];
+                    if (tags[inner] == .expr_array or tags[inner] == .expr_array_repeat) return true;
+                }
                 if (tags[field] == .expr_array_repeat or tags[field] == .expr_array) return true;
             }
             return false;
@@ -151,6 +160,8 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
             if (tags[callee] != .expr_path) return true; // A later field store can constrain a closure call result.
             const path = self.collectPathSegments(a.nodes.items(.lhs)[callee], a.nodes.items(.rhs)[callee]);
             if (path.len == 0) return false;
+            if (path.len == 1 and std.mem.eql(u8, self.tokSlice(path.toks[0]), "Ok") and a.callArgs(node).len == 1)
+                return self.needsLocalHint(a.callArgs(node)[0]);
             if (path.len == 1) {
                 if (try self.resolveFreeFnItem(path)) |item| {
                     if (self.tctx.fn_sigs.get(item)) |sig| {
@@ -207,6 +218,24 @@ pub fn inferLocalInitHint(self: *FnLowerer, var_sym: SymId, init_node: NodeIndex
         defer self.gpa.free(hints);
         @memset(hints, typeck.TY_ERROR);
         _ = try inferUses(self, var_sym, .array, stmts, &.{}, hints);
+        // A destructuring let can pass a borrowed literal array straight
+        // to a typed parameter. Fix its stride before building the tuple.
+        for (stmts, 0..) |stmt, i| {
+            if (tags[stmt] != .stmt_let) continue;
+            const info = a.letInfo(stmt);
+            if (tags[info.pat] == .pat_ident and try typeck.extractPatNameInAst(a, self.gpa, self.ws, self.file_id, info.pat) == var_sym) break;
+            if (tags[info.pat] != .pat_tuple or try self.localPathSym(info.init_expr) != var_sym) continue;
+            const parts = a.extra_data.items[lhss[info.pat]..rhss[info.pat]];
+            if (parts.len != fields.len) continue;
+            for (parts, fields, hints) |part, field, *hint| {
+                if (hint.* != typeck.TY_ERROR or tags[part] != .pat_ident or tags[field] != .expr_unary or
+                    self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[field]] != .amp) continue;
+                const inner = lhss[field];
+                if (tags[inner] != .expr_array and tags[inner] != .expr_array_repeat) continue;
+                const sym = try typeck.extractPatNameInAst(a, self.gpa, self.ws, self.file_id, part);
+                if (sym != .empty) hint.* = try self.inferLocalInitHint(sym, inner, stmts[i + 1 ..]) orelse continue;
+            }
+        }
         for (hints) |hint| if (hint != typeck.TY_ERROR) return try self.tctx.internTuple(self.gpa, hints);
         return null;
     }
@@ -258,6 +287,18 @@ pub fn inferLocalInitHint(self: *FnLowerer, var_sym: SymId, init_node: NodeIndex
         const path = self.collectPathSegments(lhss[callee], rhss[callee]);
         if (path.len >= 2 and typeck.isOnceType(self.tokSlice(path.toks[path.len - 2])))
             return self.inferLocalUses(var_sym, .once, stmts, &.{});
+        if (path.len == 1 and std.mem.eql(u8, self.tokSlice(path.toks[0]), "Ok") and a.callArgs(init_node).len == 1) {
+            const payload = a.callArgs(init_node)[0];
+            if (tags[payload] != .expr_call or tags[lhss[payload]] != .expr_path) return null;
+            const inner = lhss[payload];
+            const ctor = self.collectPathSegments(lhss[inner], rhss[inner]);
+            if (ctor.len < 2 or ctor.toks[ctor.len - 2] + 2 != ctor.toks[ctor.len - 1] or
+                !std.mem.eql(u8, self.tokSlice(ctor.toks[ctor.len - 2]), "Vec")) return null;
+            const method = self.tokSlice(ctor.toks[ctor.len - 1]);
+            if (std.mem.eql(u8, method, "new") or std.mem.eql(u8, method, "with_capacity"))
+                return self.inferLocalUses(var_sym, .result_vec, stmts, &.{});
+            return null;
+        }
         if (path.len < 2) break :blk false;
         const owner = self.tokSlice(path.toks[path.len - 2]);
         if (std.mem.eql(u8, owner, "HashSet") or std.mem.eql(u8, owner, "BTreeSet"))
@@ -287,7 +328,7 @@ pub fn inferLocalInitHint(self: *FnLowerer, var_sym: SymId, init_node: NodeIndex
     return inferred;
 }
 
-pub const LocalHintKind = enum { vector, set, map, integer, array, empty_array, once, push_arg, other };
+pub const LocalHintKind = enum { result_vec, vector, set, map, integer, array, empty_array, once, push_arg, other };
 
 pub fn arrayArgumentHint(self: *FnLowerer, kind: LocalHintKind, item: ?ItemId, name: []const u8, index: usize, first: usize) ?TypeId {
     if (item) |id| {

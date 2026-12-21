@@ -48,9 +48,24 @@ pub fn tryAppendText(self: *FnLowerer, ptr: ValueId, ty: TypeId, rhs: Val) !?Val
     return Val{ .kind = .void_val, .ty = typeck.TY_VOID };
 }
 
-fn lowerStructAddAssign(self: *FnLowerer, ptr: ValueId, ty: TypeId, rhs_val: Val) anyerror!Val {
+fn lowerStructAssign(self: *FnLowerer, op: lexer.TokenTag, ptr: ValueId, ty: TypeId, source: AssignSource) anyerror!Val {
+    // The trait's Rhs can be a scalar even when Self is an aggregate.
+    const rhs_val = try source.resolve(self, typeck.TY_ERROR);
+    if (self.recovering and rhs_val.ty == typeck.TY_ERROR) return self.poisonVal();
     const owner = self.tctx.structNameSym(ty) orelse return error.UnsupportedConstruct;
-    const method = try self.ws.interner.intern(self.gpa, "add_assign");
+    const method = try self.ws.interner.intern(self.gpa, switch (op) {
+        .plus_eq => "add_assign",
+        .minus_eq => "sub_assign",
+        .star_eq => "mul_assign",
+        .slash_eq => "div_assign",
+        .percent_eq => "rem_assign",
+        .amp_eq => "bitand_assign",
+        .pipe_eq => "bitor_assign",
+        .caret_eq => "bitxor_assign",
+        .shl_eq => "shl_assign",
+        .shr_eq => "shr_assign",
+        else => return error.UnsupportedConstruct,
+    });
     const rhs_tag = self.tctx.types.items(.tag)[rhs_val.ty];
     const rhs_is_ref = rhs_tag == .ref_imm or rhs_tag == .ref_mut;
     var selected: ?ItemId = null;
@@ -134,6 +149,8 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                 if (op_tag != .eq) {
                     if (self.tctx.wrappingInner(loc.ty)) |inner|
                         return self.assignWrapping(op_tag, loc.slot_a, inner, try source.resolve(self, wrappingRhsHint(op_tag, loc.ty)));
+                    if (loc.kind == .agg_slot and self.tctx.types.items(.tag)[loc.ty] == .struct_ty)
+                        return lowerStructAssign(self, op_tag, loc.slot_a, loc.ty, source);
                 }
                 const operand = try source.resolve(self, loc.ty);
                 const rhs = if (op_tag != .eq and self.tctx.isInt(loc.ty)) try integerOperand(self, operand) else operand;
@@ -170,8 +187,6 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                 }
                 if (op_tag == .plus_eq and loc.kind == .agg_slot) {
                     if (try self.tryAppendText(loc.slot_a, loc.ty, rhs)) |result| return result;
-                    if (self.tctx.types.items(.tag)[loc.ty] == .struct_ty)
-                        return lowerStructAddAssign(self, loc.slot_a, loc.ty, rhs);
                 }
                 if (op_tag == .eq and loc.kind == .agg_slot and
                     self.tctx.types.items(.tag)[loc.ty] == .vec_ty and self.refinesVecElem(loc.ty, rhs.ty))
@@ -234,11 +249,8 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
         if (op_tag != .eq) {
             if (self.tctx.wrappingInner(lv.ty)) |inner|
                 return self.assignWrapping(op_tag, lv.ptr, inner, try source.resolve(self, wrappingRhsHint(op_tag, lv.ty)));
-        }
-        if (op_tag == .plus_eq and source == .expr and self.tctx.types.items(.tag)[lv.ty] == .struct_ty) {
-            const rhs_val = try self.lowerExpr(source.expr);
-            if (self.recovering and rhs_val.ty == typeck.TY_ERROR) return self.poisonVal();
-            return lowerStructAddAssign(self, lv.ptr, lv.ty, rhs_val);
+            if (self.tctx.types.items(.tag)[lv.ty] == .struct_ty)
+                return lowerStructAssign(self, op_tag, lv.ptr, lv.ty, source);
         }
         const operand = try source.resolve(self, lv.ty);
         const rv = if (op_tag != .eq and self.tctx.isInt(lv.ty)) try integerOperand(self, operand) else operand;

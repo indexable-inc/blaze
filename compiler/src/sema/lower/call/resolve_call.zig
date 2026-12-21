@@ -35,6 +35,10 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
     const alias_ty = site.alias_ty;
     const scoped_owner = site.scoped_owner;
 
+    if (scoped_owner == null and segs.len >= 2) {
+        const owner = site.builtin_alias orelse if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+        if (try @import("../stdlib/collections.zig").hashOwnerCall(self, owner, last_str, args)) |value| return value;
+    }
     // 7. Built-in `usize::from(x)` / `u64::from(x)` / `i64::from(x)` & `from_le_bytes` / `from_be_bytes`!
     if (segs.len >= 2 and args.len == 1) {
         const ty_name = self.tokSlice(segs.toks[segs.len - 2]);
@@ -115,7 +119,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
         }
     }
 
-    if (args.len == 1 and std.mem.eql(u8, last_str, "Wrapping") and
+    if (args.len == 1 and std.mem.eql(u8, if (site.imported_fn) |alias| self.ws.interner.get(alias.name) else last_str, "Wrapping") and
         (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "num")))
     {
         const inner_hint = if (path_turbofish) |span|
@@ -215,6 +219,13 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             if (pos < segs.toks[0]) {
                 qualified_ty = try self.resolveTypeSpan(segs.start + 1, pos);
                 trait_path = self.collectPathSegments(pos + 1, path_end);
+            } else if (segs.toks[0] == segs.start + 6 and std.mem.eql(u8, self.tokSlice(segs.start + 1), "[") and
+                std.mem.eql(u8, self.tokSlice(segs.start + 2), "u8") and std.mem.eql(u8, self.tokSlice(segs.start + 3), "]"))
+            {
+                const slice = try self.tctx.internSlice(self.gpa, typeck.TY_U8);
+                const method = try self.ws.interner.intern(self.gpa, last_str);
+                if (self.lookupReceiverMethod(slice, try associatedSymbol(self, slice), method)) |item|
+                    return self.emitGenericItemCall(item, slice, null, args, path_turbofish, hint_ty);
             }
         }
         if (trait_path.len >= 2) {
@@ -255,14 +266,14 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                 }
             }
             if (is_trait and qualified_ty != typeck.TY_ERROR and decl != null and !self.takesReceiver(decl.?)) {
-                const symbol = self.concreteOwner(qualified_ty, .empty);
+                const symbol = if (self.tctx.types.items(.tag)[qualified_ty] == .map_ty) try mapOwner(self, call_node, trait, null) orelse return unknownFunction(self, call_node, segs) else self.concreteOwner(qualified_ty, .empty);
                 const item = try @import("../traits.zig").arrayMethod(self, qualified_ty, trait, method) orelse self.traitMethodOrDefault(qualified_ty, symbol, trait, method) orelse return unknownFunction(self, call_node, segs);
                 return self.emitGenericItemCall(item, qualified_ty, null, args, path_turbofish, hint_ty);
             }
             if (args.len != 0 and is_trait and (write_all or (decl != null and self.takesReceiver(decl.?)))) {
                 const recv = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
                 const ty = self.tctx.derefAll(recv.ty);
-                const symbol = self.concreteOwner(ty, .empty);
+                const symbol = if (self.tctx.types.items(.tag)[ty] == .map_ty) try mapOwner(self, call_node, trait, args[0]) orelse return unknownFunction(self, call_node, segs) else self.concreteOwner(ty, .empty);
                 if (try @import("../traits.zig").arrayMethod(self, ty, trait, method) orelse self.traitMethodOrDefault(ty, symbol, trait, method)) |item|
                     return @import("generic_call.zig").emitGenericItemCallWithReceiver(self, item, ty, recv, args[0], args[1..], path_turbofish, hint_ty);
                 if (write_all) {
@@ -277,11 +288,11 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
 
     // 10. Associated function call `Type::method(args...)` / `Self::method(args...)`!
     if (segs.len >= 2) {
-        const owner_str = self.tokSlice(segs.toks[segs.len - 2]);
+        const owner_str = site.builtin_alias orelse self.tokSlice(segs.toks[segs.len - 2]);
         const owner_sym = try self.ws.interner.intern(self.gpa, owner_str);
         const meth_sym = try self.ws.interner.intern(self.gpa, last_str);
         if (owner_sym != .empty) {
-            const owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else try self.associatedOwner(segs, owner_sym);
+            const owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (scoped_owner == null and std.mem.eql(u8, owner_str, "str")) typeck.TY_STR else try self.associatedOwner(segs, owner_sym);
             const call = PathCall{ .len = args.len, .first_node = if (args.len == 0) null else args[0] };
             const resolved_method = try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call);
             if (resolved_method orelse try localBuiltinMethod(self, segs, owner_ty, owner_sym, meth_sym)) |method| {
@@ -318,7 +329,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             if (args.len == 0 and std.mem.eql(u8, last_str, "default")) {
                 // Resolve the owner just like a field type, preserving
                 // scoped imports and explicit generic arguments.
-                const default_owner_ty = if (segs.len == 2 and std.mem.eql(u8, owner_str, "Self"))
+                const default_owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (segs.len == 2 and std.mem.eql(u8, owner_str, "Self"))
                     self.self_ty
                 else
                     try self.resolveTypeSpan(segs.toks[0], segs.toks[segs.len - 1] - 1);
@@ -434,26 +445,41 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
     return unknownFunction(self, call_node, segs);
 }
 
+// Match resolve's slice impl keys both at <[u8]>::f and inside its default
+// body, where Self carries only the concrete type and no path spelling.
+fn associatedSymbol(self: *FnLowerer, ty: TypeId) !SymId {
+    if (ty < self.tctx.types.len and self.tctx.types.items(.tag)[ty] == .slice) {
+        const elem = self.tctx.types.items(.a)[ty];
+        return self.ws.interner.intern(self.gpa, if (elem == typeck.TY_U8) "[u8]" else "slice");
+    }
+    return self.concreteOwner(ty, .empty);
+}
+
 // Builtin impls from independent dependencies share a symbol index. When
 // ordinary lookup is ambiguous, prefer the enclosing impl for Self, or a
 // unique impl in this crate for a concrete primitive. Never pick the first
 // global entry: e.g. different crates can both extend i32 with from_bits.
 fn localBuiltinMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, name: SymId) !?PathMethod {
-    if (segs.len != 2 or segs.start != segs.toks[0] or receiverItem(self.tctx, ty) != NONE) return null;
+    if (segs.len != 2 or segs.start != segs.toks[0]) return null;
     const spelling = self.ws.interner.get(owner);
     if (std.mem.eql(u8, spelling, "Self")) {
         if (self.item_id >= self.res.items.len) return null;
         const node = self.res.items.items(.impl_node)[self.item_id];
-        if (node == parser.null_node) return null;
-        const file = self.res.items.items(.file_id)[self.item_id];
-        const tree = &self.ws.files.items(.ast)[file];
-        for (tree.implInfo(node).members) |member| {
-            const id = self.res.item_by_node.get(.{ .file = file, .node = member }) orelse continue;
-            if (self.res.items.items(.name)[id] == name and self.res.items.items(.kind)[id] == .method_def)
-                return .{ .item = id, .ty = ty };
+        if (node != parser.null_node) {
+            const file = self.res.items.items(.file_id)[self.item_id];
+            const tree = &self.ws.files.items(.ast)[file];
+            for (tree.implInfo(node).members) |member| {
+                const id = self.res.item_by_node.get(.{ .file = file, .node = member }) orelse continue;
+                if (self.res.items.items(.name)[id] == name and self.res.items.items(.kind)[id] == .method_def)
+                    return .{ .item = id, .ty = ty };
+            }
         }
-        return null;
+        const trait = self.res.items.items(.trait_name)[self.item_id];
+        if (trait == .empty or ty == typeck.TY_ERROR) return null;
+        const method = self.traitMethodOrDefault(ty, try associatedSymbol(self, ty), trait, name) orelse return null;
+        return .{ .item = method, .ty = ty };
     }
+    if (receiverItem(self.tctx, ty) != NONE) return null;
     if ((primitiveFromName(spelling) orelse return null) != ty) return null;
     const crates = self.ws.files.items(.crate_id);
     var candidate: ?PathMethod = null;
@@ -473,4 +499,90 @@ fn localBuiltinMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId
         }
     }
     return candidate;
+}
+
+// Both map families share a TypeId. Recover the spelling without evaluating
+// the receiver again. A constructor path ends in the method, a type in the owner.
+fn mapOperand(self: *FnLowerer, input: root.NodeIndex) root.NodeIndex {
+    const ast = self.ast();
+    var node = input;
+    while (node != parser.null_node) {
+        const n = ast.nodes.get(node);
+        if (n.tag == .ty_ref or n.tag == .expr_paren or (n.tag == .expr_unary and self.lexed().tokens.items(.tag)[n.main_tok] == .amp)) {
+            node = n.lhs;
+            continue;
+        }
+        break;
+    }
+    return node;
+}
+
+fn mapSpelling(self: *FnLowerer, input: root.NodeIndex) ?SymId {
+    const ast = self.ast();
+    const node = mapOperand(self, input);
+    if (node == parser.null_node) return null;
+    const n = ast.nodes.get(node);
+    const path = if (n.tag == .expr_call) ast.nodes.get(n.lhs) else n;
+    if (path.tag != .ty_path and path.tag != .expr_path) return null;
+    const segs = self.collectPathSegments(path.lhs, path.rhs);
+    const offset: usize = if (n.tag == .expr_call) 2 else 1;
+    if (segs.len < offset) return null;
+    const name = self.tokSlice(segs.toks[segs.len - offset]);
+    if (std.mem.eql(u8, name, "BTreeMap") or std.mem.eql(u8, name, "HashMap")) return self.ws.interner.lookup(name);
+    return null;
+}
+
+fn receiverMapOwner(self: *FnLowerer, input: root.NodeIndex) !?SymId {
+    const ast = self.ast();
+    const node = mapOperand(self, input);
+    const sym = try self.localPathSym(node);
+    if (sym == .empty) return mapSpelling(self, node);
+    if (self.macro_ast != null or self.item_id >= self.res.items.len) return null;
+    const row = self.res.items.get(self.item_id);
+    if (row.file_id != self.file_id or (row.kind != .fn_def and row.kind != .method_def)) return null;
+    const info = ast.fnInfo(row.ast_node);
+    // Blocks follow their children in the AST. Search enclosing blocks
+    // innermost first, ignoring later declarations and closed sibling blocks.
+    if (info.body != parser.null_node) {
+        var i = node + 1;
+        while (i <= info.body) : (i += 1) {
+            const block = ast.nodes.get(i);
+            if (block.tag != .expr_block or block.main_tok > ast.nodes.items(.main_tok)[node]) continue;
+            var end = block.rhs;
+            while (end > block.lhs) {
+                end -= 1;
+                const stmt = ast.extra_data.items[end];
+                if (stmt >= node or ast.nodes.items(.tag)[stmt] != .stmt_let) continue;
+                const binding = ast.letInfo(stmt);
+                if (try self.bindingSym(binding.pat) == sym)
+                    return mapSpelling(self, binding.ty) orelse mapSpelling(self, binding.init_expr);
+            }
+        }
+    }
+    for (info.params) |param| {
+        const p = ast.nodes.get(param);
+        if (try self.bindingSym(p.lhs) == sym) return mapSpelling(self, p.rhs);
+    }
+    return null;
+}
+
+fn mapOwner(self: *FnLowerer, call: root.NodeIndex, trait: SymId, receiver: ?root.NodeIndex) !?SymId {
+    const ast = self.ast();
+    const stmt = call + 1;
+    if (receiver) |arg| {
+        if (try receiverMapOwner(self, arg)) |owner| return owner;
+    } else if (stmt < ast.nodes.len and ast.nodes.items(.tag)[stmt] == .stmt_let) {
+        const info = ast.letInfo(stmt);
+        if (info.init_expr == call) {
+            if (mapSpelling(self, info.ty)) |owner| return owner;
+        }
+    }
+    var selected: ?SymId = null;
+    for ([_][]const u8{ "BTreeMap", "HashMap" }) |name| {
+        const symbol = self.ws.interner.lookup(name) orelse continue;
+        if (!self.res.hasTraitImpl(symbol, trait)) continue;
+        if (selected != null) return null;
+        selected = symbol;
+    }
+    return selected;
 }

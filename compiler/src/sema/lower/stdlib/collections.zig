@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -10,7 +11,6 @@ const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 const keyHash32 = @import("collection_hash.zig").keyHash32;
 const hashCall = @import("collection_hash.zig").hashCall;
-const enterHashBlock = @import("collection_hash.zig").enterHashBlock;
 const hashTable = @import("collection_hash.zig").hashTable;
 const indexRecord = @import("collection_hash.zig").indexRecord;
 const prepareIndex = @import("collection_hash.zig").prepareIndex;
@@ -68,24 +68,21 @@ fn popFirst(self: *FnLowerer, recv: Val) !Val {
     const i = try b.readVar(cursor, head);
     const min_ptr = try b.readVar(best, head);
     try b.branch(try b.cmp(.cmp_ult, i, len), scan, take);
-    b.switchToBlock(scan);
-    try b.sealBlock(scan);
+    try enter(b, scan);
     const candidate = try b.gep(data, i, stride);
     const order = try self.compareKeys(try self.emitLoadTyped(candidate, 0, key), try self.emitLoadTyped(min_ptr, 0, key));
     try b.writeVar(best, b.current_block, try b.select(.u64, order.less, candidate, min_ptr));
     try b.writeVar(cursor, b.current_block, try b.add(i, one));
     try b.jump(head);
     try b.sealBlock(head);
-    b.switchToBlock(take);
-    try b.sealBlock(take);
+    try enter(b, take);
     try b.store64(result.val, one, 0);
     try self.emitStoreTyped(result.val, 8, elem, try self.emitLoadTyped(min_ptr, 0, elem));
     const last = try b.sub(len, one);
     try self.emitCopyBytes(min_ptr, try b.gep(data, last, stride), stride);
     try b.store64(recv.val, last, 8);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return result;
 }
 
@@ -248,10 +245,20 @@ pub fn collectionEntry(self: *FnLowerer, receiver: NodeIndex, name: []const u8, 
         .or_insert_with
     else
         return null;
-    const recv = try self.lowerExpr(a.nodes.items(.lhs)[node]);
+    const base = a.nodes.items(.lhs)[node];
+    // Decide before emitting the receiver so ordinary dispatch evaluates it once.
+    const base_ty = if (self.lookupLocal(try self.localPathSym(base))) |local| local.ty else blk: {
+        const inference = @import("../call/inference.zig");
+        const ctx: inference.InferenceContext = .{ .macro_ast = self.macro_ast, .self_ty = self.self_ty, .subst = self.subst, .use_aliases = self.use_aliases };
+        var bindings: std.ArrayListUnmanaged(inference.InferredBinding) = .empty;
+        defer bindings.deinit(self.gpa);
+        break :blk try self.inferAstExprType(self.file_id, base, &ctx, &bindings);
+    };
+    if (self.tctx.types.items(.tag)[self.tctx.derefAll(base_ty)] != .map_ty) return null;
+    const recv = try self.lowerExpr(base);
     if (self.recovering and recv.ty == typeck.TY_ERROR) return try self.poisonVal();
     const ty = self.tctx.derefAll(recv.ty);
-    if (self.tctx.types.items(.tag)[ty] != .map_ty) return error.UnsupportedConstruct;
+    if (self.tctx.types.items(.tag)[ty] != .map_ty) return null;
     const key = try self.lowerExprWithHint(keys[0], self.tctx.types.items(.a)[ty]);
     try self.consumeLocal(keys[0], .move);
     const eager = if (op == .or_insert and node == receiver) try self.lowerExprWithHint(args[0], self.tctx.types.items(.b)[ty]) else null;
@@ -332,7 +339,7 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
     const result_idx = try self.iteratorCounter();
     const result_slot = try self.iteratorCounter();
     try b.branch(len, lookup, done);
-    try enterHashBlock(self, lookup);
+    try enter(b, lookup);
     try prepareIndex(self, recv.val, len, kt, layout.stride, false);
     const table = try hashTable(self, recv.val, layout.stride);
     const hash = try keyHash32(self, key, kt);
@@ -349,22 +356,22 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
     const packed_entry = try b.load64(try b.gep(table.buckets, pos, 8), 0);
     const p1 = try b.lsr(packed_entry, try b.constU64(32));
     try b.branch(p1, check, done);
-    try enterHashBlock(self, check);
+    try enter(b, check);
     const low = try b.bitAnd(packed_entry, try b.constU64(0xffff_ffff));
     try b.branch(try b.cmp(.cmp_eq, low, hash), compare, advance);
-    try enterHashBlock(self, compare);
+    try enter(b, compare);
     const candidate = try b.gep(table.data, try b.sub(p1, one), layout.stride);
     const equal = try self.emitGenericEq(try self.emitLoadTyped(candidate, 0, kt), key);
     try b.branch(equal, matched, advance);
-    try enterHashBlock(self, matched);
+    try enter(b, matched);
     try b.writeVar(result_idx, matched, p1);
     try b.writeVar(result_slot, matched, pos);
     try b.jump(done);
-    try enterHashBlock(self, advance);
+    try enter(b, advance);
     try b.writeVar(cursor, advance, try b.bitAnd(try b.add(pos, one), table.mask));
     try b.jump(head);
     try b.sealBlock(head);
-    try enterHashBlock(self, done);
+    try enter(b, done);
     const hit_p1 = try b.readVar(result_idx, done);
     const hit_slot = try b.readVar(result_slot, done);
     const found = try b.cmp(.cmp_ne, hit_p1, try b.constU64(0));
@@ -397,12 +404,10 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
         const modify = try b.createBlock();
         const next = try b.createBlock();
         try b.branch(found, modify, next);
-        b.switchToBlock(modify);
-        try b.sealBlock(modify);
+        try enter(b, modify);
         try self.applyEntryModifiers(calls.modifier, .{ .kind = .scalar, .ty = result_ty, .val = slot });
         try b.jump(next);
-        b.switchToBlock(next);
-        try b.sealBlock(next);
+        try enter(b, next);
         if (op == .or_insert) {
             initial = try self.lowerExprWithHint(calls.init, vt);
             try self.consumeLocal(calls.init, .move);
@@ -415,8 +420,7 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
     const miss = try b.createBlock();
     const merge = try b.createBlock();
     try b.branch(found, hit, miss);
-    b.switchToBlock(hit);
-    try b.sealBlock(hit);
+    try enter(b, hit);
     if (result) |out| {
         try b.store64(out.val, one, 0);
         if (borrow) {
@@ -437,18 +441,17 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
         const move = try b.createBlock();
         const removed = try b.createBlock();
         try b.branch(try b.cmp(.cmp_eq, hit_p1, len), removed, move);
-        try enterHashBlock(self, move);
+        try enter(b, move);
         try self.emitCopyBytes(record, try b.gep(data, last, layout.stride), layout.stride);
         const moved = try keyHash32(self, try self.emitLoadTyped(record, 0, kt), kt);
         _ = try hashCall(self, "__blaze_hash_repoint_slot", &.{ current.buckets, current.mask, moved, len, hit_p1 });
         try b.jump(removed);
-        try enterHashBlock(self, removed);
+        try enter(b, removed);
         try b.store64(recv.val, last, 8);
         try b.store64(current.meta, last, 8);
     }
     try b.jump(merge);
-    b.switchToBlock(miss);
-    try b.sealBlock(miss);
+    try enter(b, miss);
     if (entry or op == .insert) {
         // Stage the record before growth can move the backing allocation.
         const temp = try self.emitEntryAlloca(layout.stride, @max(8, self.tctx.layoutOf(kt).@"align", if (map) self.tctx.layoutOf(vt).@"align" else 1));
@@ -473,9 +476,22 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
         if (entry) try b.writeVar(ptr_var, b.current_block, try b.gep(dst, offset, 1));
     }
     try b.jump(merge);
-    b.switchToBlock(merge);
-    try b.sealBlock(merge);
+    try enter(b, merge);
     if (entry) return .{ .kind = .scalar, .ty = result_ty, .val = try b.readVar(ptr_var, merge) };
     if (result) |out| return out;
     return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (op == .insert) try b.cmp(.cmp_eq, found, try b.constU64(0)) else found };
+}
+
+pub fn hashOwnerCall(self: *FnLowerer, owner: []const u8, name: []const u8, args: []const NodeIndex) anyerror!?Val {
+    const hash = @import("../methods/hash_format.zig");
+    if (args.len == 0 and (std.mem.eql(u8, name, "new") or std.mem.eql(u8, name, "default"))) {
+        // Unlike RandomState, DefaultHasher uses the same seed on every construction.
+        if (std.mem.eql(u8, owner, "DefaultHasher")) return try hash.hashState(self, false, try self.b.constU64(0));
+        if (std.mem.eql(u8, owner, "RandomState")) return try hash.hashState(self, true, null);
+    }
+    if (args.len != 1) return null;
+    const finish = std.mem.eql(u8, name, "finish") and (std.mem.eql(u8, owner, "Hasher") or std.mem.eql(u8, owner, "DefaultHasher"));
+    const build = std.mem.eql(u8, name, "build_hasher") and (std.mem.eql(u8, owner, "BuildHasher") or std.mem.eql(u8, owner, "RandomState"));
+    if (!finish and !build) return null;
+    return hash.hashMethod(self, try self.lowerExpr(args[0]), name, args[1..]);
 }

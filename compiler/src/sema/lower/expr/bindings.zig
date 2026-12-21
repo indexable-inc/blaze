@@ -155,6 +155,13 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
                     if (found.enum_ty == sty) return;
                 }
             }
+            // Nested item initializers are outside the enclosing body's mutation
+            // scan. A mutable binding must still read its loop-carried SSA value.
+            const mutable = rhs != parser.null_node and rhs & 1 != 0;
+            const marked = mutable and !(try self.mutated_locals.getOrPut(self.gpa, name)).found_existing;
+            defer if (marked) {
+                _ = self.mutated_locals.remove(name);
+            };
             try self.bindVal(name, val, declared_ty);
             if (lhs != parser.null_node) try self.bindPattern(lhs, val, declared_ty);
         },

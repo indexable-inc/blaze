@@ -69,8 +69,74 @@ pub fn scopedOwner(self: *FnLowerer, segs: PathSegs) !?ItemId {
     return self.res.scopedType(scope, owner);
 }
 
+// Block aliases have AST nodes but no resolver ItemId. Inspect only the
+// enclosing function's blocks, including declarations after the use.
+fn localAlias(self: *FnLowerer, segs: PathSegs, owner: SymId) Allocator.Error!?TypeId {
+    if (self.macro_ast != null or self.item_id == NONE or self.res.items.items(.file_id)[self.item_id] != self.file_id) return null;
+    switch (self.res.items.items(.kind)[self.item_id]) {
+        .fn_def, .method_def => {},
+        else => return null,
+    }
+    const tree = self.ast();
+    const body = tree.fnInfo(self.res.items.items(.ast_node)[self.item_id]).body;
+    const nodes = tree.nodes;
+    const main = nodes.items(.main_tok);
+    if (body == parser.null_node or main[body] >= segs.start) return null;
+    const tags = self.lexed().tokens.items(.tag);
+    var block = body;
+    var best: ?NodeIndex = null;
+    var opening = main[body];
+    while (main[block] >= main[body]) {
+        if (nodes.items(.tag)[block] == .expr_block and main[block] >= opening and main[block] < segs.start) {
+            for (tree.extra_data.items[nodes.items(.lhs)[block]..nodes.items(.rhs)[block]]) |stmt| {
+                if (nodes.items(.tag)[stmt] != .stmt_item) continue;
+                const decl = nodes.items(.lhs)[stmt];
+                if (decl == parser.null_node or nodes.items(.tag)[decl] != .item_type_alias or tree.cfg_disabled_nodes.contains(decl)) continue;
+                if (!std.mem.eql(u8, self.tokSlice(nodes.items(.lhs)[decl]), self.ws.interner.get(owner))) continue;
+                // Exclude completed sibling blocks.
+                var depth: usize = 0;
+                for (tags[main[block]..segs.start]) |tag| {
+                    if (tag == .l_brace) depth += 1;
+                    if (tag == .r_brace) {
+                        depth -|= 1;
+                        if (depth == 0) break;
+                    }
+                }
+                if (depth != 0) {
+                    best = decl;
+                    opening = main[block];
+                }
+            }
+        }
+        if (block == 0) break;
+        block -= 1;
+    }
+    const decl = best orelse return null;
+    const target = nodes.items(.rhs)[decl];
+    if (target == parser.null_node) return typeck.TY_ERROR;
+    var subst = self.localSubst();
+    // An item cannot capture the enclosing function's generic parameters.
+    subst.len = 0;
+    subst.const_len = 0;
+    const params = try typeck.extractItemGenericParams(self.gpa, self.ws, self.file_id, decl);
+    const close = segs.toks[1] - 2;
+    var cursor = segs.start + 1;
+    if (tags[cursor] == .colon_colon) cursor += 1;
+    cursor += 1;
+    for (params.syms[0..params.len], 0..) |sym, i| {
+        if (params.is_const[i]) return typeck.TY_ERROR;
+        const arg = typeck.nextGenericArg(tags, &cursor, close);
+        const ty = if (arg) |span| try self.resolveTypeSpan(span[0], span[1]) else try self.tctx.internGenericParam(self.gpa, sym);
+        subst.add(sym, ty);
+    }
+    return try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, self.file_id, target, &subst);
+}
+
 pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
     if (segs.len == 2 and std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self")) return self.self_ty;
+    if (segs.len == 2 and segs.start == segs.toks[0]) {
+        if (try localAlias(self, segs, owner)) |ty| return ty;
+    }
     const owner_name = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.ws.interner.get(owner);
     if (try self.tctx.neonType(self.gpa, self.ws, owner_name)) |ty| return ty;
     if (segs.len > 2 or segs.start != segs.toks[0] or segs.toks[1] > segs.toks[0] + 2 or self.explicitStdOwner(segs)) {
@@ -159,9 +225,32 @@ pub fn lookupReceiverMethod(self: *FnLowerer, ty: TypeId, owner: SymId, name: Sy
         }
         if (self.res.item_trait_methods.get(.{ .owner = item, .name = name })) |head|
             break :blk self.selectMethod(ty, head, null, null);
+        // An unresolved impl path is indexed by symbol. Only recover it if
+        // type checking independently resolved the same nominal receiver.
+        if (self.res.lookupMethod(symbol, name)) |method| {
+            if (self.tctx.fn_sigs.get(method)) |sig| {
+                if (receiverItem(self.tctx, sig.owner_type_id) == item and
+                    self.res.items.items(.trait_name)[method] == .empty)
+                    break :blk self.selectMethod(ty, method, null, null);
+            }
+        }
         break :blk self.res.lookupItemDefault(item, name);
     } else self.res.lookupMethodOrTraitDefault(symbol, name);
-    return direct orelse self.lookupBlanketDefault(ty, symbol, name, false) orelse self.blanketMethod(ty, name, null);
+    return direct orelse inheritedReceiverMethod(self, ty, item, symbol, name) orelse self.lookupBlanketDefault(ty, symbol, name, false) orelse self.blanketMethod(ty, name, null);
+}
+
+fn inheritedReceiverMethod(self: *FnLowerer, ty: TypeId, item: ItemId, symbol: SymId, name: SymId) ?ItemId {
+    var next = if (item != NONE) self.res.first_impl.get(self.res.nominalOwner(item)) else self.res.first_builtin_impl.get(symbol);
+    while (next) |index| {
+        const row = self.res.trait_impls.items[index];
+        next = row.next_for_owner;
+        const trait = row.trait_item orelse continue;
+        var fuel: usize = 64;
+        const method = inheritedMethod(self, ty, symbol, trait, name, &fuel);
+        if (fuel == 0) return null;
+        if (method != null) return method;
+    }
+    return null;
 }
 
 pub fn lookupRefBlanketMethod(self: *FnLowerer, recv_ty: TypeId, name: SymId) ?ItemId {
@@ -300,14 +389,37 @@ pub fn lookupTraitMethod(self: *FnLowerer, ty: TypeId, owner: SymId, trait_sym: 
     return self.res.impl_methods.get(.{ .owner = owner, .trait_name = trait_sym, .method = name });
 }
 
+fn inheritedMethod(self: *FnLowerer, ty: TypeId, owner: SymId, trait: ItemId, name: SymId, fuel: *usize) ?ItemId {
+    if (fuel.* == 0) return null;
+    fuel.* -= 1;
+    const parents = self.res.trait_supertraits.get(trait) orelse return null;
+    var found: ?ItemId = null;
+    for (parents.items) |parent| {
+        const symbol = self.res.items.items(.name)[parent];
+        const method = self.lookupTraitMethod(ty, owner, symbol, name) orelse
+            defaultBody(self, symbol, name) orelse inheritedMethod(self, ty, owner, parent, name, fuel) orelse continue;
+        if (found != null and found.? != method) return null;
+        found = method;
+    }
+    return found;
+}
+
+fn defaultBody(self: *FnLowerer, trait: SymId, name: SymId) ?ItemId {
+    const method = self.res.trait_methods.get(.{ .owner_type = trait, .method_name = name }) orelse return null;
+    const target_ast = &self.ws.files.items(.ast)[self.res.items.items(.file_id)[method]];
+    return if (target_ast.fnInfo(self.res.items.items(.ast_node)[method]).body != parser.null_node) method else null;
+}
+
 pub fn traitMethodOrDefault(self: *FnLowerer, ty: TypeId, owner: SymId, trait: SymId, name: SymId) ?ItemId {
     if (self.lookupTraitMethod(ty, owner, trait, name)) |method| return method;
-    const method = self.res.trait_methods.get(.{ .owner_type = trait, .method_name = name }) orelse return null;
     const item = receiverItem(self.tctx, ty);
     const implemented = if (item != NONE) self.res.hasItemTraitImpl(item, trait) else self.res.hasTraitImpl(owner, trait);
     if (!implemented) return self.blanketMethod(ty, name, trait);
-    const target_ast = &self.ws.files.items(.ast)[self.res.items.items(.file_id)[method]];
-    return if (target_ast.fnInfo(self.res.items.items(.ast_node)[method]).body != parser.null_node) method else null;
+    if (defaultBody(self, trait, name)) |method| return method;
+    const declaration = self.res.scopedType(self.scope, trait) orelse self.res.lookupType(trait) orelse return null;
+    var fuel: usize = 64;
+    const method = inheritedMethod(self, ty, owner, declaration, name, &fuel);
+    return if (fuel == 0) null else method;
 }
 
 pub fn takesReceiver(self: *FnLowerer, method: ItemId) bool {
@@ -396,8 +508,20 @@ pub fn pathMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, na
     // Builtins have no nominal item. Keep the impl header alongside the
     // method, since a default's declaring trait cannot supply Self.
     const symbol = self.concreteOwner(ty, if (self.importedOwner(segs)) |alias| alias.name else owner);
-    const generic = segs.len == 2 and segs.start == segs.toks[0] and self.subst.lookup(owner) != null and
-        !std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self");
+    const simple = segs.len == 2 and segs.start == segs.toks[0];
+    const is_self = simple and std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self");
+    // A default body has an implicit Self: DeclaringTrait bound, even
+    // when Self is supplied by self_ty rather than the substitution list.
+    const declaring = if (is_self and self.item_id != NONE and
+        self.res.items.items(.impl_node)[self.item_id] == parser.null_node)
+        self.res.items.items(.trait_name)[self.item_id]
+    else
+        .empty;
+    if (declaring != .empty) {
+        if (self.traitMethodOrDefault(ty, symbol, declaring, name)) |method|
+            return .{ .item = method, .ty = ty };
+    }
+    const generic = declaring != .empty or (simple and !is_self and self.subst.lookup(owner) != null);
     const nominal = receiverItem(self.tctx, ty);
     if (generic) {
         if (self.boundPathMethod(owner, ty, symbol, name)) |method| return .{ .item = method, .ty = ty };
@@ -427,7 +551,7 @@ pub fn pathMethod(self: *FnLowerer, segs: PathSegs, ty: TypeId, owner: SymId, na
     }
     if (generic) {
         const direct = if (nominal != NONE) self.res.lookupItemDefault(nominal, name) else self.res.lookupMethodOrTraitDefault(symbol, name);
-        const method = direct orelse self.lookupBlanketDefault(ty, symbol, name, false) orelse self.blanketMethod(ty, name, null) orelse return null;
+        const method = direct orelse inheritedReceiverMethod(self, ty, nominal, symbol, name) orelse self.lookupBlanketDefault(ty, symbol, name, false) orelse self.blanketMethod(ty, name, null) orelse return null;
         if (self.res.items.items(.trait_name)[method] == .empty) return null;
         return .{ .item = method, .ty = ty };
     }

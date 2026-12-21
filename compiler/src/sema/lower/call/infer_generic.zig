@@ -165,7 +165,11 @@ pub fn inferCallableOutput(
         for (inputs[0..count], 0..) |ty, i| {
             if (self.tctx.derefAll(ty) == typeck.TY_ERROR) continue;
             const tag = self.tctx.types.items(.tag)[ty];
-            if (ty != typeck.TY_SLICE_U8 and tag != .ref_imm and tag != .ref_mut) continue;
+            // An Err-only call cannot infer the Ok payload (and vice versa).
+            // Keep the declared Result layout across all closure calls.
+            if (tag == .result_ty) {
+                if (FnLowerer.typeHasParam(self.tctx, ty)) continue;
+            } else if (ty != typeck.TY_SLICE_U8 and tag != .ref_imm and tag != .ref_mut) continue;
             if (record.bound_inputs[i] != typeck.TY_ERROR and record.bound_inputs[i] != ty)
                 return error.UnsupportedConstruct;
             record.bound_inputs[i] = ty;

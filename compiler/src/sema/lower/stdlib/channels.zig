@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -169,13 +170,11 @@ const ChannelCtrl = struct {
         const release = try b.createBlock();
         const ready = try b.createBlock();
         try b.branch(try b.load64(queue, 0), ready, slow);
-        b.switchToBlock(slow);
-        try b.sealBlock(slow);
+        try enter(b, slow);
         const guard = try b.globalAddr(runtime_helpers.MPSC_INIT_LOCK_OFF);
         try invoke(self, "os_unfair_lock_lock", &.{guard});
         try b.branch(try b.load64(queue, 0), release, init);
-        b.switchToBlock(init);
-        try b.sealBlock(init);
+        try enter(b, init);
         const ptr = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(160)});
         const zero = try b.constU64(0);
         try invoke(self, "pthread_mutex_init", &.{ ptr, zero });
@@ -185,12 +184,10 @@ const ChannelCtrl = struct {
         _ = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier")), .void, &.{});
         try b.store64(queue, ptr, 0);
         try b.jump(release);
-        b.switchToBlock(release);
-        try b.sealBlock(release);
+        try enter(b, release);
         try invoke(self, "os_unfair_lock_unlock", &.{guard});
         try b.jump(ready);
-        b.switchToBlock(ready);
-        try b.sealBlock(ready);
+        try enter(b, ready);
         const ctrl = try b.load64(queue, 0);
         try invoke(self, "pthread_mutex_lock", &.{ctrl});
         return ctrl;
@@ -210,8 +207,7 @@ const ChannelCtrl = struct {
             const put = try b.createBlock();
             const capacity = try b.load64(ctrl, cap);
             try b.branch(try b.cmp(.cmp_eq, count, capacity), grow, put);
-            b.switchToBlock(grow);
-            try b.sealBlock(grow);
+            try enter(b, grow);
             const width = try b.constU64(stride);
             try self.emitBoundsCheck(try b.cmp(.cmp_ule, capacity, try b.constU64(@as(u64, std.math.maxInt(i64)) / 2 / stride)));
             const size = try b.select(.u64, capacity, try b.add(capacity, capacity), try b.constU64(16));
@@ -226,8 +222,7 @@ const ChannelCtrl = struct {
             try b.store64(ctrl, try b.constU64(0), head);
             try b.store64(ctrl, size, cap);
             try b.jump(put);
-            b.switchToBlock(put);
-            try b.sealBlock(put);
+            try enter(b, put);
             const mask = try b.sub(try b.load64(ctrl, cap), one);
             const tail = try b.bitAnd(try b.add(try b.load64(ctrl, head), count), mask);
             try self.emitStoreTyped(try b.gep(try b.load64(ctrl, data), tail, stride), 0, value.ty, value);
@@ -271,23 +266,20 @@ const ChannelCtrl = struct {
         b.switchToBlock(check);
         const count = try b.load64(ctrl, len);
         try b.branch(count, take, empty);
-        b.switchToBlock(empty);
-        try b.sealBlock(empty);
+        try enter(b, empty);
         const disconnected = try b.cmp(.cmp_eq, try b.load64(queue, ChannelState.offset), try b.constU64(ChannelState.disconnected));
         if (mode == .poll) {
             try b.jump(failed);
         } else {
             const wait = try b.createBlock();
             try b.branch(disconnected, failed, wait);
-            b.switchToBlock(wait);
-            try b.sealBlock(wait);
+            try enter(b, wait);
             const now = try realtime(self, ts);
             var until = try b.add(now, try b.constU64(2 * std.time.ns_per_ms));
             if (deadline) |limit| {
                 const pending = try b.createBlock();
                 try b.branch(try b.cmp(.cmp_ult, now, limit), pending, failed);
-                b.switchToBlock(pending);
-                try b.sealBlock(pending);
+                try enter(b, pending);
                 until = try b.select(.u64, try b.cmp(.cmp_ult, limit, until), limit, until);
             }
             const second = try b.constU64(std.time.ns_per_s);
@@ -297,13 +289,11 @@ const ChannelCtrl = struct {
             try b.jump(check);
         }
         try b.sealBlock(check);
-        b.switchToBlock(failed);
-        try b.sealBlock(failed);
+        try enter(b, failed);
         try b.store64(slot, if (mode == .iterator) zero else one, 0);
         if (mode == .poll or mode == .timed) try b.store64(slot, disconnected, 8);
         try b.jump(done);
-        b.switchToBlock(take);
-        try b.sealBlock(take);
+        try enter(b, take);
         try b.store64(slot, if (mode == .iterator) one else zero, 0);
         const stride = self.tctx.layoutOf(elem).size;
         if (stride != 0) {
@@ -317,8 +307,7 @@ const ChannelCtrl = struct {
         try b.store64(queue, try b.add(try b.load64(queue, ChannelState.received), one), ChannelState.received);
         try wake(self, ctrl);
         try b.jump(done);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
+        try enter(b, done);
         try unlock(self, ctrl);
     }
 
@@ -420,11 +409,9 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
         b.switchToBlock(check);
         const state = try b.load64(queue, ChannelState.offset);
         try b.branch(try b.bitAnd(state, try b.constU64(ChannelState.receiver_closed)), closed, space);
-        b.switchToBlock(space);
-        try b.sealBlock(space);
+        try enter(b, space);
         try b.branch(try b.cmp(.cmp_ult, try b.load64(ctrl, ChannelCtrl.len), capacity), push, wait);
-        b.switchToBlock(wait);
-        try b.sealBlock(wait);
+        try enter(b, wait);
         try ChannelCtrl.invoke(self, "pthread_cond_wait", &.{ condition, ctrl });
         try b.jump(check);
         try b.sealBlock(check);
@@ -432,8 +419,7 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
         try b.store64(result.val, try b.constU64(1), 0);
         try self.emitStoreTyped(result.val, 8, elem, value);
         try b.jump(done);
-        b.switchToBlock(push);
-        try b.sealBlock(push);
+        try enter(b, push);
         // A zero bound permits one outstanding offer. Its sender waits
         // for a dequeue, even if another sender refills the slot first.
         const before = try b.load64(queue, ChannelState.received);
@@ -441,17 +427,14 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
         try b.branch(rendezvous, ack, done);
         b.switchToBlock(ack);
         try b.branch(try b.cmp(.cmp_eq, before, try b.load64(queue, ChannelState.received)), pending, done);
-        b.switchToBlock(pending);
-        try b.sealBlock(pending);
+        try enter(b, pending);
         try b.branch(try b.bitAnd(try b.load64(queue, ChannelState.offset), try b.constU64(ChannelState.receiver_closed)), closed, wait_ack);
         try b.sealBlock(closed);
-        b.switchToBlock(wait_ack);
-        try b.sealBlock(wait_ack);
+        try enter(b, wait_ack);
         try ChannelCtrl.invoke(self, "pthread_cond_wait", &.{ condition, ctrl });
         try b.jump(ack);
         try b.sealBlock(ack);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
+        try enter(b, done);
         try ChannelCtrl.unlock(self, ctrl);
         return result;
     }

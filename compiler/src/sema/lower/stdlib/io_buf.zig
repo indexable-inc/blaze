@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const typeck = root.typeck;
@@ -50,8 +51,7 @@ pub fn readLimited(self: *FnLowerer, adapter: ValueId, inner: TypeId, ptr: Value
     try self.b.store64(slot, zero, 0);
     try self.b.store64(slot, zero, 8);
     try self.b.branch(try self.b.cmp(.cmp_eq, left, zero), done, read_block);
-    self.b.switchToBlock(read_block);
-    try self.b.sealBlock(read_block);
+    try enter(&self.b, read_block);
     var bounded = buffer;
     bounded.len = try self.b.select(.u64, try self.b.cmp(.cmp_ult, left, buffer.len), left, buffer.len);
     const result = try self.readFromPlace(ptr, inner, bounded);
@@ -64,8 +64,7 @@ pub fn readLimited(self: *FnLowerer, adapter: ValueId, inner: TypeId, ptr: Value
     const consumed = try self.b.select(.u64, try self.b.cmp(.cmp_eq, tag, zero), payload, zero);
     try self.b.store64(adapter, try self.b.sub(left, consumed), 0);
     try self.b.jump(done);
-    self.b.switchToBlock(done);
-    try self.b.sealBlock(done);
+    try enter(&self.b, done);
     return .{ .kind = .agg_ptr, .ty = result.ty, .val = slot };
 }
 
@@ -76,16 +75,13 @@ pub fn fillSlice(self: *FnLowerer, dst: Val, elem: TypeId, value: Val) anyerror!
     const empty = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, dst.len, zero), empty, nonempty);
-    b.switchToBlock(empty);
-    try b.sealBlock(empty);
+    try enter(b, empty);
     try self.dropValue(value);
     try b.jump(done);
-    b.switchToBlock(nonempty);
-    try b.sealBlock(nonempty);
+    try enter(b, nonempty);
     try self.fillRange(dst.val, elem, zero, dst.len, .{ .value = value }, null);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
 }
 
 pub fn ioOk(self: *FnLowerer, value: Val) !Val {
@@ -144,19 +140,16 @@ pub fn bufLinesNext(self: *FnLowerer, source: ValueId, kind: u64) !Val {
     const payload = try b.load64(read.val, 8);
     try b.branch(try b.load64(read.val, 0), failed, success);
 
-    b.switchToBlock(failed);
-    try b.sealBlock(failed);
+    try enter(b, failed);
     try b.store64(opt.val, one, 0);
     try b.store64(opt.val, one, 8);
     try b.store64(opt.val, payload, 16);
     try b.jump(finish);
 
-    b.switchToBlock(success);
-    try b.sealBlock(success);
+    try enter(b, success);
     try b.branch(payload, inspect, finish); // Ok(0) leaves None.
 
-    b.switchToBlock(inspect);
-    try b.sealBlock(inspect);
+    try enter(b, inspect);
     const data = try b.load64(line.val, 0);
     var len = payload; // read_line appended to an empty String.
     inline for ("\n\r") |suffix| {
@@ -164,26 +157,22 @@ pub fn bufLinesNext(self: *FnLowerer, source: ValueId, kind: u64) !Val {
         const byte = try b.load8(try b.gep(data, last, 1), 0);
         const strip = try b.createBlock();
         try b.branch(try b.cmp(.cmp_eq, byte, try b.constU64(suffix)), strip, emit);
-        b.switchToBlock(strip);
-        try b.sealBlock(strip);
+        try enter(b, strip);
         len = last;
         try b.store64(line.val, len, 8);
         if (suffix == '\n') {
             const check_cr = try b.createBlock();
             try b.branch(len, check_cr, emit);
-            b.switchToBlock(check_cr);
-            try b.sealBlock(check_cr);
+            try enter(b, check_cr);
         }
     }
     try b.jump(emit);
-    b.switchToBlock(emit);
-    try b.sealBlock(emit);
+    try enter(b, emit);
     try b.store64(opt.val, one, 0);
     try self.emitStoreTyped(opt.val, 16, line.ty, line);
     try b.jump(finish);
 
-    b.switchToBlock(finish);
-    try b.sealBlock(finish);
+    try enter(b, finish);
     return opt;
 }
 
@@ -215,26 +204,22 @@ pub fn transferBytes(self: *FnLowerer, reader: Val, target: ReadTarget) anyerror
     const n = try b.load64(step.val, 8);
     try b.branch(try b.load64(step.val, 0), failed, inspect);
 
-    b.switchToBlock(failed);
-    try b.sealBlock(failed);
+    try enter(b, failed);
     const report = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, n, try b.constU64(interrupted_code)), head, report);
-    b.switchToBlock(report);
-    try b.sealBlock(report);
+    try enter(b, report);
     try b.store64(result.val, one, 0);
     try b.store64(result.val, n, 8);
     try b.jump(done);
 
-    b.switchToBlock(inspect);
-    try b.sealBlock(inspect);
+    try enter(b, inspect);
     const oversized = try b.cmp(.cmp_ult, chunk.len, n);
     const total = try b.load64(result.val, 8);
     try b.store64(result.val, oversized, 0);
     try b.store64(result.val, try b.select(.u64, oversized, try b.constU64(invalid_data_code), try b.add(total, n)), 8);
     try b.branch(try b.bitOr(oversized, try b.cmp(.cmp_eq, n, zero)), done, consume);
 
-    b.switchToBlock(consume);
-    try b.sealBlock(consume);
+    try enter(b, consume);
     const bytes = Val{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = chunk.val, .len = n };
     switch (target) {
         .append => |dest| {
@@ -245,16 +230,14 @@ pub fn transferBytes(self: *FnLowerer, reader: Val, target: ReadTarget) anyerror
             const written = try self.emitWriterAll(writer, bytes, .bytes);
             const write_err = try b.createBlock();
             try b.branch(try b.load64(written.val, 0), write_err, head);
-            b.switchToBlock(write_err);
-            try b.sealBlock(write_err);
+            try enter(b, write_err);
             try b.store64(result.val, one, 0);
             try b.store64(result.val, try b.load64(written.val, 8), 8);
             try b.jump(done);
         },
     }
     try b.sealBlock(head);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     // A UTF-8 sequence may span reads. Roll back invalid additions even
     // on an I/O error, preserving the original error in that case.
     if (target == .append and self.tctx.types.items(.tag)[target.append.ty] == .string_ty) {
@@ -265,15 +248,13 @@ pub fn transferBytes(self: *FnLowerer, reader: Val, target: ReadTarget) anyerror
         const rollback = try b.createBlock();
         const finish = try b.createBlock();
         try b.branch(valid, finish, rollback);
-        b.switchToBlock(rollback);
-        try b.sealBlock(rollback);
+        try enter(b, rollback);
         try b.store64(dest, start, 8);
         const err = try b.select(.u64, try b.load64(result.val, 0), try b.load64(result.val, 8), try b.constU64(invalid_data_code));
         try b.store64(result.val, one, 0);
         try b.store64(result.val, err, 8);
         try b.jump(finish);
-        b.switchToBlock(finish);
-        try b.sealBlock(finish);
+        try enter(b, finish);
     }
     return result;
 }
@@ -294,18 +275,15 @@ pub fn readString(self: *FnLowerer, reader: Val) anyerror!Val {
     const release = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.load64(read.val, 0), failed, done);
-    b.switchToBlock(failed);
-    try b.sealBlock(failed);
+    try enter(b, failed);
     try b.store64(result.val, try b.constU64(1), 0);
     try b.store64(result.val, try b.load64(read.val, 8), 8);
     const cap = try b.load64(string.val, 16);
     try b.branch(cap, release, done);
-    b.switchToBlock(release);
-    try b.sealBlock(release);
+    try enter(b, release);
     _ = try b.call(try self.helper(.box_free), .void, &.{try b.load64(string.val, 0)});
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return result;
 }
 

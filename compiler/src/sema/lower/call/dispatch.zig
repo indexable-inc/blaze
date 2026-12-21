@@ -38,6 +38,11 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
     const last_str = self.tokSlice(segs.toks[segs.len - 1]);
 
     const declared_owner = try self.scopedOwner(segs);
+    const local_alias: ?TypeId = if (declared_owner == null and segs.len == 2 and segs.start == segs.toks[0] and self.importedOwner(segs) == null) blk: {
+        const owner = self.ws.interner.lookup(self.tokSlice(segs.toks[0])) orelse break :blk null;
+        if (self.subst.lookup(owner) != null or std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self")) break :blk null;
+        break :blk try self.associatedOwner(segs, owner);
+    } else null;
     if (declared_owner == null and segs.len >= 2 and args.len == 1) {
         const owner = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
         if (std.mem.eql(u8, owner, "Bound")) {
@@ -51,7 +56,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
     }
     // Resolve the declaration in its scope and substitute any call-site arguments.
     // Nominal aliases retain their item identity for variant and impl lookup.
-    const alias_ty = if (declared_owner != null and self.res.items.items(.kind)[declared_owner.?] == .type_alias)
+    const alias_ty = local_alias orelse if (declared_owner != null and self.res.items.items(.kind)[declared_owner.?] == .type_alias)
         try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1)
     else
         typeck.TY_ERROR;

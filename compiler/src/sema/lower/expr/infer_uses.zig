@@ -56,6 +56,15 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
             }
             continue;
         }
+        if (kind == .result_vec and tags[n] != .expr_macro_call) {
+            if (tags[n] == .expr_binary) {
+                const op = self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[n]];
+                if (op == .eq_eq or op == .bang_eq)
+                    if (try resultViewHint(self, var_sym, &.{ lhss[n], rhss[n] })) |hint| return hint;
+            }
+            if (tags[n] != .expr_closure) try pushNodeChildren(self.gpa, a, n, lhss[n], rhss[n], &stack);
+            continue;
+        }
         if (kind == .push_arg) {
             if (tags[n] == .expr_method_call and try self.localPathSym(lhss[n]) == var_sym and
                 std.mem.eql(u8, self.tokSlice(a.nodes.items(.main_tok)[n]), "push") and a.methodCallArgs(n).len == 1)
@@ -453,6 +462,12 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                 const outer_ast = self.macro_ast;
                 self.macro_ast = &parsed.ast;
                 defer self.macro_ast = outer_ast;
+                if (kind == .result_vec) {
+                    if (parsed.args.items.len >= 2 and bang > 0 and (std.mem.eql(u8, self.tokSlice(bang - 1), "assert_eq") or
+                        std.mem.eql(u8, self.tokSlice(bang - 1), "assert_ne")))
+                        if (try resultViewHint(self, var_sym, parsed.args.items[0..2])) |hint| return hint;
+                    continue;
+                }
                 if (try self.inferLocalUses(var_sym, kind, parsed.args.items, closure_params)) |ty| return ty;
                 // A fixed-size return can constrain the other operand even
                 // when the method receiver is declared inside the loop.
@@ -494,4 +509,26 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
         return try self.tctx.internSlice(self.gpa, et);
     }
     return view_fallback;
+}
+
+// Comparing a borrowed Result view constrains the owned Vec stride
+// before capture. The view's borrowed error does not fix the owned error.
+fn resultViewHint(self: *FnLowerer, var_sym: SymId, operands: []const NodeIndex) Allocator.Error!?TypeId {
+    const a = self.ast();
+    const tags = a.nodes.items(.tag);
+    const lhss = a.nodes.items(.lhs);
+    for (operands, 0..) |view, i| {
+        const other = operands[1 - i];
+        if (tags[view] != .expr_method_call or try self.localPathSym(lhss[view]) != var_sym or
+            !std.mem.eql(u8, self.tokSlice(a.nodes.items(.main_tok)[view]), "as_deref") or
+            tags[other] != .expr_call or a.callArgs(other).len != 1) continue;
+        const ctor = try self.localPathSym(lhss[other]);
+        if (ctor == .empty or !std.mem.eql(u8, self.ws.interner.get(ctor), "Ok")) continue;
+        const expected = try self.localPathSym(a.callArgs(other)[0]);
+        const binding = self.lookupLocal(expected) orelse continue;
+        const target = self.tctx.derefAll(binding.ty);
+        const elem = if (target == typeck.TY_SLICE_U8) typeck.TY_U8 else if (self.tctx.types.items(.tag)[target] == .slice) self.tctx.types.items(.a)[target] else continue;
+        return try self.tctx.internResult(self.gpa, try self.tctx.internVec(self.gpa, elem), typeck.TY_ERROR);
+    }
+    return null;
 }

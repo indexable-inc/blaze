@@ -562,3 +562,113 @@ test "vendor discovery validates package identity in versioned and bare director
         try t.expect(std.mem.endsWith(u8, dag.nodes[i].entry_path orelse return error.UnresolvedVendor, suffix ++ "/src/lib.rs"));
     }
 }
+
+fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, callee_name: []const u8) !void {
+    const Workspace = @import("sema/workspace.zig").Workspace;
+    const sysroot_loader = @import("sema/sysroot_loader.zig");
+    const resolve = @import("sema/resolve.zig");
+    const typeck = @import("sema/typeck.zig");
+    const lower = @import("sema/lower.zig");
+    const opt = @import("ir/opt.zig");
+    const aarch64 = @import("codegen/aarch64.zig");
+    const jit = @import("codegen/jit.zig");
+
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, io, crate_name, src, .{});
+    defer ws.deinit(gpa);
+    _ = try sysroot_loader.attachSysroot(gpa, io, &ws, ".") orelse return error.MissingSysroot;
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+    var lowered = try lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .native, .emit_macho_entry = false });
+    defer lowered.deinit(gpa);
+
+    // Check the consumer's call before optimization can inline the sysroot body.
+    try opt.validateModule(gpa, &lowered.module);
+    const main = lowered.main_fn orelse return error.MissingMain;
+    const ir_funcs = lowered.module.functions.items;
+    const insts = ir_funcs[main].insts.slice();
+    for (insts.items(.op), insts.items(.aux)) |op, id| {
+        if (op != .call) continue;
+        const callee = &ir_funcs[id];
+        if (callee.insts.len != 0 and std.mem.indexOf(u8, callee.name, callee_name) != null) break;
+    } else return error.MissingCompiledSysrootCall;
+
+    _ = try opt.optimizeModule(gpa, &lowered.module);
+    try opt.validateModule(gpa, &lowered.module);
+    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    defer compiled.deinit(gpa);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
+    defer arena.deinit();
+    try t.expectEqual(@as(u64, 42), try arena.call0(main));
+}
+
+test "compiled sysroot sort_slice executes for consumer Vec and slice sort" {
+    const src =
+        \\fn main() -> i32 {
+        \\    let mut v: Vec<i32> = Vec::new();
+        \\    let mut i = 0usize;
+        \\    while i < 31 {
+        \\        v.push(((i * 13) % 31) as i32);
+        \\        i += 1;
+        \\    }
+        \\    v.sort();
+        \\    if v.len() != 31 { return 1; }
+        \\    i = 0;
+        \\    while i < 31 {
+        \\        if v[i] != (i as i32) { return 2; }
+        \\        i += 1;
+        \\    }
+        \\    let mut a = [3i32, 1, 2, 0];
+        \\    a[..3].sort();
+        \\    if a[0] != 1 || a[1] != 2 || a[2] != 3 || a[3] != 0 { return 3; }
+        \\    42
+        \\}
+    ;
+    try expectSysrootConsumer("sysroot_sort_consumer", src, "sort_slice");
+}
+
+test "compiled sysroot hash_map::mix executes for consumer HashMap" {
+    const src =
+        \\use std::collections::HashMap;
+        \\fn main() -> i32 {
+        \\    let mut m: HashMap<i64, i64> = HashMap::new();
+        \\    let mut i = 0i64;
+        \\    while i < 50 {
+        \\        m.insert(i, i + 100);
+        \\        i += 1;
+        \\    }
+        \\    if m.len() != 50 { return 1; }
+        \\    i = 0;
+        \\    while i < 50 {
+        \\        m.insert(i, i + 200);
+        \\        i += 2;
+        \\    }
+        \\    i = 0;
+        \\    while i < 50 {
+        \\        let expected = if i % 2 == 0 { i + 200 } else { i + 100 };
+        \\        match m.remove(&i) {
+        \\            Some(value) => if value != expected { return 2; },
+        \\            None => return 7,
+        \\        }
+        \\        i += 5;
+        \\    }
+        \\    if m.len() != 40 { return 3; }
+        \\    i = 0;
+        \\    while i < 50 {
+        \\        if i % 5 == 0 {
+        \\            if m.get(&i).is_some() { return 4; }
+        \\        } else {
+        \\            let expected = if i % 2 == 0 { i + 200 } else { i + 100 };
+        \\            match m.get(&i) {
+        \\                Some(value) => if *value != expected { return 5; },
+        \\                None => return 6,
+        \\            }
+        \\        }
+        \\        i += 1;
+        \\    }
+        \\    42
+        \\}
+    ;
+    try expectSysrootConsumer("sysroot_map_consumer", src, "mix");
+}
