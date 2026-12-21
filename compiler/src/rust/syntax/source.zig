@@ -46,6 +46,26 @@ const Columns = struct {
     }
 };
 
+// Repeated identifiers within one buffer need no shard lock. Store offsets
+// into this buffer only, and verify every candidate against the full spelling.
+const Recent = struct {
+    const Entry = struct { start: u32, len: u32, symbol: ids.Symbol };
+    entries: [512]Entry = undefined,
+    occupied: std.StaticBitSet(512) = .empty,
+
+    fn intern(self: *Recent, syms: *symbols.Symbols, bytes: []const u8, start: u32, len: u32) A.Error!ids.Symbol {
+        const spelling = bytes[start..][0..len];
+        if (len == 0 or len > 64) return syms.intern(spelling);
+        const slot = (len * 31 + @as(u32, spelling[0]) * 17 + spelling[len - 1]) & 511;
+        const entry = &self.entries[slot];
+        if (self.occupied.isSet(slot) and entry.len == len and std.mem.eql(u8, spelling, bytes[entry.start..][0..len])) return entry.symbol;
+        const symbol = try syms.intern(spelling);
+        entry.* = .{ .start = start, .len = len, .symbol = symbol };
+        self.occupied.set(slot);
+        return symbol;
+    }
+};
+
 /// All three returned columns live in the caller's arena.
 pub fn lex(a: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition) (A.Error || error{SourceTooLarge})!tokens.Tokens {
     if (bytes.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
@@ -66,6 +86,7 @@ pub fn lex(a: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition
         end += std.mem.findScalar(u8, bytes[end..], '\n') orelse bytes.len - end;
     }
 
+    var recent: Recent = .{};
     for (tags, starts, lens) |tag, start, len| {
         if (start > end + 1) try c.comments(syms, bytes[end..start], end);
         end = start + len;
@@ -81,7 +102,7 @@ pub fn lex(a: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition
         else if (tag == .raw_ident)
             try syms.intern(raw[2..])
         else if (tag != .eof and @backingInt(tag) < @backingInt(lexer.TokenTag.kw_as))
-            try syms.intern(raw)
+            try recent.intern(syms, bytes, start, len)
         else
             .empty;
         c.put(start, @fromBackingInt(@backingInt(tag)), text);
