@@ -137,7 +137,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
                 refresh = true;
                 continue;
             } else if (std.mem.startsWith(u8, arg, "-")) {
-                value = !eq(arg, "--json") and !eq(arg, "--diff-rustc") and std.mem.findScalar(u8, arg, '=') == null;
+                value = !eq(arg, "--json") and !eq(arg, "--diff-rustc") and !eq(arg, "--failed-only") and std.mem.findScalar(u8, arg, '=') == null;
             } else if (root == null) root = count else return error.MultipleRoots;
             filtered[count] = arg;
             count += 1;
@@ -173,7 +173,7 @@ fn printUsage(w: anytype) !void {
         \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
         \\
         \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
-        \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>]
+        \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>] [--failed-only] [--state=<path>] [--top=<N>]
         \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
         \\  Build requires --verify, -o, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 bundles with -o require --sfi.
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).

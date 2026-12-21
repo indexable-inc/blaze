@@ -1,4 +1,5 @@
 //! Cargo lockfile and manifest traversal, test execution and blocker prioritization.
+const state = @import("climb_state.zig");
 const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -506,6 +507,8 @@ pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u
 pub const CrateStatus = enum { PASS, FAIL_EXEC, BLOCKED_LOWER, BLOCKED_TYPECK, BLOCKED_PARSE, TIMEOUT, UNRESOLVED };
 
 pub const CrateError = struct {
+    line: ?u32 = null,
+    fn_name: ?[]const u8 = null,
     error_class: []const u8,
     symbol_or_construct: []const u8,
     file: ?[]const u8 = null,
@@ -515,6 +518,7 @@ pub const CrateError = struct {
 pub const DiffStatus = enum { skipped, match, mismatch, rustc_failed, rustc_timeout };
 
 pub const CrateRunResult = struct {
+    failing_tests: []const []const u8 = &.{},
     crate_id: usize,
     name: []const u8,
     version: []const u8 = "",
@@ -533,6 +537,7 @@ pub const CrateRunResult = struct {
 };
 
 pub const RunOptions = struct {
+    inputs: []const state.Input = &.{},
     emit_repros_dir: ?[]const u8 = null,
     blaze_bin: []const u8,
     jobs: usize = 18,
@@ -563,6 +568,8 @@ fn diagJson(a: Allocator, out: *DiagList, v: std.json.Value) Allocator.Error!voi
         try out.append(a, .{
             .error_class = class,
             .symbol_or_construct = diagField(v, &.{ "symbol_or_construct", "symbol", "construct", "name" }) orelse "",
+            .fn_name = diagField(v, &.{ "fn_name", "function" }),
+            .line = if (v.object.get("line")) |l| if (l == .integer) std.math.cast(u32, l.integer) else null else null,
             .file = diagField(v, &.{"file"}),
             .message = diagField(v, &.{"message"}) orelse "",
         });
@@ -606,6 +613,7 @@ pub fn parseStderrErrors(arena: Allocator, input: []const u8) ![]CrateError {
         .{ .prefix = "-> default for ", .class = "MissingDefault" },
     };
     var out: DiagList = .empty;
+    var row: ?u32 = null;
     var context: ?[]const u8 = null;
     var file: ?[]const u8 = null;
     var fallback: ?CrateError = null;
@@ -619,6 +627,8 @@ pub fn parseStderrErrors(arena: Allocator, input: []const u8) ![]CrateError {
             try out.append(arena, .{
                 .error_class = detail.class,
                 .symbol_or_construct = diagWord(line[detail.prefix.len..]),
+                .line = row,
+                .fn_name = context,
                 .file = loc orelse file,
                 .message = line,
             });
@@ -634,11 +644,14 @@ pub fn parseStderrErrors(arena: Allocator, input: []const u8) ![]CrateError {
             } else try out.append(arena, .{
                 .error_class = diagWord(line[lower.len..]),
                 .symbol_or_construct = context orelse loc orelse "",
+                .line = row,
+                .fn_name = context,
                 .file = file orelse loc,
                 .message = line,
             });
             paired = false;
             context = null;
+            row = null;
             file = null;
         } else if (std.mem.startsWith(u8, line, generic)) {
             fallback = .{
@@ -652,8 +665,9 @@ pub fn parseStderrErrors(arena: Allocator, input: []const u8) ![]CrateError {
             const at = std.mem.find(u8, tail, " at ") orelse continue;
             var parts = std.mem.splitScalar(u8, line[0..i], ':');
             const path = parts.first();
+            const number = std.fmt.parseInt(u32, parts.next() orelse continue, 10) catch continue;
             _ = std.fmt.parseInt(u32, parts.next() orelse continue, 10) catch continue;
-            _ = std.fmt.parseInt(u32, parts.next() orelse continue, 10) catch continue;
+            row = number;
             context = tail[0..at];
             file = path;
         }
@@ -717,6 +731,7 @@ pub fn routeLowerModule(error_class: []const u8, symbol_or_construct: []const u8
 }
 
 pub const BlockerCluster = struct {
+    owner: []const u8 = "",
     error_class: []const u8,
     symbol_or_construct: []const u8,
     total_hits: usize,
@@ -741,6 +756,7 @@ pub fn rankBlockers(gpa: Allocator, results: []const CrateRunResult) ![]BlockerC
     const a = scratch.allocator();
     const Group = struct {
         key: CrateError,
+        owner: []const u8,
         hits: usize = 0,
         names: std.ArrayListUnmanaged([]const u8) = .empty,
         exclusive: usize = 0,
@@ -756,7 +772,7 @@ pub fn rankBlockers(gpa: Allocator, results: []const CrateRunResult) ![]BlockerC
             last_key = try std.fmt.allocPrint(a, "{d}:{s}{s}", .{ e.error_class.len, e.error_class, e.symbol_or_construct });
             const slot = try groups.getOrPut(a, last_key);
             const group = slot.value_ptr;
-            if (!slot.found_existing) group.* = .{ .key = e };
+            if (!slot.found_existing) group.* = .{ .key = e, .owner = state.owner(r.status, e) };
             group.hits += 1;
             if (group.last != i) {
                 group.last = i;
@@ -776,6 +792,7 @@ pub fn rankBlockers(gpa: Allocator, results: []const CrateRunResult) ![]BlockerC
     while (it.next()) |group| {
         const key = group.key;
         out[filled] = .{
+            .owner = group.owner,
             .error_class = key.error_class,
             .symbol_or_construct = key.symbol_or_construct,
             .total_hits = group.hits,
@@ -832,6 +849,8 @@ fn oracleRun(io: Io, opts: RunOptions, entry: []const u8, result: *CrateRunResul
 }
 
 pub const ClimbReport = struct {
+    delta: state.Delta = .{},
+    tracks: []const state.Track = &.{},
     results: []CrateRunResult,
     blockers: []BlockerCluster,
     arena_state: std.heap.ArenaAllocator.State = .init,
@@ -874,6 +893,14 @@ const ClimbPool = struct {
         const opts = pool.opts;
         const a = pool.alloc;
         var r: CrateRunResult = .{ .crate_id = node.id, .name = node.name, .version = node.version, .depth = node.depth, .status = .UNRESOLVED };
+        if (opts.inputs.len != 0 and opts.inputs[node.id].reuse) {
+            const old = opts.inputs[node.id].old.?;
+            r.status = .PASS;
+            r.exit_code = 0;
+            r.elapsed_ms = old.elapsed_ms;
+            r.passed_tests = old.pass_count;
+            return r;
+        }
         const dir = node.dir_path orelse return r;
         const entry = node.entry_path orelse return r;
         const scratch = std.heap.page_allocator;
@@ -927,6 +954,13 @@ const ClimbPool = struct {
                 pool.mutex.lockUncancelable(pool.io);
                 defer pool.mutex.unlock(pool.io);
                 r.raw_stderr_snippet = try a.dupe(u8, proc.stderr[0..@min(2048, proc.stderr.len)]);
+                var names: std.ArrayList([]const u8) = .empty;
+                var lines = std.mem.tokenizeScalar(u8, proc.stdout, '\n');
+                while (lines.next()) |line| {
+                    const suffix = " ... FAILED";
+                    if (std.mem.startsWith(u8, line, "test ") and std.mem.endsWith(u8, line, suffix) and line.len > 5 + suffix.len) try names.append(a, try a.dupe(u8, line[5 .. line.len - suffix.len]));
+                }
+                r.failing_tests = names.items;
                 if (json) {
                     r.errors = try parseJsonErrors(a, proc.stderr);
                     if (r.errors.len == 0) r.errors = try parseJsonErrors(a, proc.stdout);
@@ -976,6 +1010,11 @@ pub fn runClimb(gpa: Allocator, io: Io, dag: *const CrateDag, opts: RunOptions) 
         }
     }
     for (failures) |failure| if (failure) |err| return err;
+    for (pool.results) |*r| {
+        if (r.status == .PASS or r.errors.len != 0) continue;
+        r.errors = try a.alloc(CrateError, @max(1, r.failing_tests.len));
+        for (r.errors, 0..) |*e, i| e.* = .{ .error_class = @tagName(r.status), .symbol_or_construct = if (r.failing_tests.len != 0) r.failing_tests[i] else r.name };
+    }
     const blockers = try rankBlockers(a, pool.results);
     return .{ .results = pool.results, .blockers = blockers, .arena_state = arena.state };
 }
@@ -1012,7 +1051,7 @@ pub fn writeReportTable(writer: anytype, dag: *const CrateDag, report: *const Cl
     );
     for (report.results) |r| try writer.print("{d}  {t}  {d}  {d}/{d}  {t}  {s} {s}\n", .{ r.depth, r.status, r.elapsed_ms, r.passed_tests, r.failed_tests, r.diff_status, r.name, r.version });
     try writer.writeAll("EV  HITS  EXCLUSIVE/TOTAL  MODULE  BLOCKER\n");
-    for (report.blockers) |b| try writer.print("{d}  {d}  {d}/{d}  {s}  {s} {s}\n", .{ b.bellman_ev, b.total_hits, b.crates_exclusively_blocked_count, b.crates_affected.len, b.suggested_lower_module.path(), b.error_class, b.symbol_or_construct });
+    for (report.blockers) |b| try writer.print("{d}  {d}  {d}/{d}  {s}  {s} {s}\n", .{ b.bellman_ev, b.total_hits, b.crates_exclusively_blocked_count, b.crates_affected.len, b.owner, b.error_class, b.symbol_or_construct });
 }
 
 pub fn writeReportJson(writer: anytype, dag: *const CrateDag, report: *const ClimbReport) !void {
@@ -1024,6 +1063,8 @@ pub fn writeReportJson(writer: anytype, dag: *const CrateDag, report: *const Cli
         .summary = s,
         .results = report.results,
         .blockers = report.blockers,
+        .tracks = report.tracks,
+        .delta = .{ .newly_pass = report.delta.newly_pass.items, .regressions = report.delta.regressions, .unchanged = report.delta.unchanged, .blocked = report.delta.blocked, .reused = report.delta.reused },
     }, .{}, writer);
     try writer.writeAll("\n");
 }
@@ -1063,7 +1104,7 @@ pub fn buildUnifiedReport(a: Allocator, subject: []const u8, dag: *const CrateDa
         .hits = std.math.cast(u32, b.total_hits) orelse return error.Overflow,
         .exclusive_crates = std.math.cast(u32, b.crates_exclusively_blocked_count) orelse return error.Overflow,
         .affected_crates = std.math.cast(u32, b.crates_affected.len) orelse return error.Overflow,
-        .module_path = b.suggested_lower_module.path(),
+        .module_path = b.owner,
         .error_class = b.error_class,
         .symbol = b.symbol_or_construct,
     };
@@ -1098,13 +1139,18 @@ pub fn runCliWithOutput(gpa: Allocator, io: Io, args: []const []const u8, stdout
     const tmp = arena.allocator();
     var opts: RunOptions = .{ .blaze_bin = "" };
     var root: ?[]const u8 = null;
+    var state_path: ?[]const u8 = null;
+    var failed_only = false;
+    var top: usize = 8;
     var json = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         const eq = std.mem.eql;
         if (try cfg.consume(args, &i)) continue;
-        if (eq(u8, arg, "--json")) {
+        if (eq(u8, arg, "--failed-only")) {
+            failed_only = true;
+        } else if (eq(u8, arg, "--json")) {
             json = true;
         } else if (eq(u8, arg, "--diff-rustc")) {
             opts.diff_rustc = true;
@@ -1117,7 +1163,11 @@ pub fn runCliWithOutput(gpa: Allocator, io: Io, args: []const []const u8, stdout
                 break :blk args[i];
             };
             if (value.len == 0) return error.MissingOptionValue;
-            if (eq(u8, key, "--blaze")) {
+            if (eq(u8, key, "--state")) {
+                state_path = value;
+            } else if (eq(u8, key, "--top")) {
+                top = try std.fmt.parseInt(usize, value, 10);
+            } else if (eq(u8, key, "--blaze")) {
                 opts.blaze_bin = value;
             } else if (eq(u8, key, "--emit-repros")) {
                 opts.emit_repros_dir = value;
@@ -1136,8 +1186,18 @@ pub fn runCliWithOutput(gpa: Allocator, io: Io, args: []const []const u8, stdout
     var dag = try buildCrateDag(gpa, io, root orelse return error.MissingRoot, .{});
     defer dag.deinit(gpa);
     const start = Io.Clock.Timestamp.now(io, .boot);
-    const report = try runClimb(gpa, io, &dag, opts);
+    const ledger_path = state_path orelse try std.fs.path.join(tmp, &.{ root.?, ".blaze", "climb-state.json" });
+    const prev = try state.Ledger.load(tmp, io, ledger_path);
+    opts.inputs = try state.prepare(tmp, io, &dag, prev, failed_only and !opts.diff_rustc, opts.max_depth);
+    var report = try runClimb(gpa, io, &dag, opts);
     defer report.deinit(gpa);
+    const next = try state.finish(tmp, &dag, opts.inputs, prev.epoch + 1, &report, top);
+    try next.save(tmp, io, ledger_path);
+    try report.delta.print(stderr);
+    if (!json) for (report.tracks) |track| {
+        try stderr.print("Track {s}\n", .{track.file});
+        for (track.blockers) |b| try stderr.print("  EV={d} unlock={d} hits={d} {s} {s}\n", .{ b.bellman_ev, b.crates_unlocked, b.hits, b.kind, b.symbol });
+    };
     const elapsed = watchElapsed(io, start);
     if (opts.emit_repros_dir) |dir| _ = try emitRepros(gpa, io, dir, &dag, &report);
     const is_tty = if (builtin.os.tag == .windows) false else std.c.isatty(1) != 0;
