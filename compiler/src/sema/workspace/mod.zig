@@ -162,6 +162,7 @@ pub const LoadOptions = struct {
         const config = depPackKey(&.{ .name = name, .version = self.target }, mode, cfg, self.include_tests);
         return registry.identity(config, root);
     }
+    expansion_failure: ?struct { arena: Allocator, result: *macro.ExpansionDiagnostic } = null,
     using_capabilities: ?*?UsingCapabilities = null,
     heap_policy: enum { registry_only, all, disabled } = .registry_only,
     target: []const u8 = "aarch64-apple-darwin",

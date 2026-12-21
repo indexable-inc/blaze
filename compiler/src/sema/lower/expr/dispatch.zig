@@ -80,7 +80,7 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
         .expr_block => return self.lowerBlockWithHint(node, hint_ty),
         .expr_unsafe_block, .expr_const_block, .expr_try_block => return self.lowerBlockWithHint(lhs, hint_ty),
         .expr_paren => return self.lowerExprWithHint(lhs, hint_ty),
-        .expr_literal => return self.lowerLiteral(main_tok, hint_ty),
+        .expr_literal => return @import("literals.zig").lower(self, node, main_tok, hint_ty),
         .expr_path => {
             if (self.parsePathTarget(node, hint_ty)) |target| {
                 try self.out.prepareClosure(self.gpa);

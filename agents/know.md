@@ -16,10 +16,11 @@ what reading the code would tell you, or how a task went.
     holds: <file> has `<exact text>`
     <why, and what to do>
 
-## `blaze check` in the native compiler does not type-check function bodies
+## `blaze check` in the native compiler checks only some function bodies
 about: compiler/src/sema
-holds: compiler/README.md has `does not yet type-check function bodies`
-A wrong type or an unknown method inside a body passes. "0 errors" is weaker than rustc's.
+holds: compiler/src/sema/check/run.zig
+It exits 2 and says how many bodies it could not decide, with reasons. On 2026-12-21 that was 9 to 29
+percent decided on ripgrep, nushell, core and blaze-std. Only exit 0 means everything was checked.
 Confirm library changes with a build or a test as well.
 
 ## Zig 0.17.1 on this Mac must use the default backend

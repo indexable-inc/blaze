@@ -479,43 +479,6 @@ pub fn lowerClosureBody(
 // Literal & Primitive Helpers
 // ============================================================================
 
-pub fn intLiteralSuffix(raw: []const u8) ?TypeId {
-    if (raw.len < 2) return null;
-    switch (raw[raw.len - 1]) {
-        '8' => {
-            if (std.mem.endsWith(u8, raw, "u128")) return typeck.TY_U128;
-            if (std.mem.endsWith(u8, raw, "i128")) return typeck.TY_I128;
-            if (std.mem.endsWith(u8, raw, "u8")) return typeck.TY_U8;
-            if (std.mem.endsWith(u8, raw, "i8")) return typeck.TY_I8;
-        },
-        '6' => {
-            if (std.mem.endsWith(u8, raw, "u16")) return typeck.TY_U16;
-            if (std.mem.endsWith(u8, raw, "i16")) return typeck.TY_I16;
-        },
-        '2' => {
-            if (std.mem.endsWith(u8, raw, "u32")) return typeck.TY_U32;
-            if (std.mem.endsWith(u8, raw, "i32")) return typeck.TY_I32;
-        },
-        '4' => {
-            if (std.mem.endsWith(u8, raw, "u64")) return typeck.TY_U64;
-            if (std.mem.endsWith(u8, raw, "i64")) return typeck.TY_I64;
-        },
-        'e' => {
-            if (std.mem.endsWith(u8, raw, "usize")) return typeck.TY_USIZE;
-            if (std.mem.endsWith(u8, raw, "isize")) return typeck.TY_ISIZE;
-        },
-        else => return null,
-    }
-    return null;
-}
-
-pub fn inferIntLitType(raw: []const u8, hint_ty: TypeId) TypeId {
-    if (intLiteralSuffix(raw)) |ty| return ty;
-    if (hint_ty == typeck.TY_U128 or hint_ty == typeck.TY_I128) return hint_ty;
-    if (hint_ty >= typeck.TY_U8 and hint_ty <= typeck.TY_ISIZE) return hint_ty;
-    return typeck.TY_U64;
-}
-
 pub const primitiveFromName = typeck.primitiveFromName;
 
 // Generic arguments live in token spans. Recover tuple boundaries before

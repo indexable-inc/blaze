@@ -7,16 +7,26 @@ const NodeIndex = root.NodeIndex;
 const TypeId = root.TypeId;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
-const inferIntLitType = root.inferIntLitType;
+const literals = @import("../../check/literal.zig");
+
+pub fn lower(self: *FnLowerer, node: NodeIndex, tok: u32, hint: TypeId) !Val {
+    // Macro ASTs number nodes independently of the file.
+    const checked = if (self.macro_ast == null) self.tctx.checked_literals.get(.{ .file = self.file_id, .node = node }) else null;
+    return emit(self, tok, hint, checked);
+}
 
 pub fn lowerLiteral(self: *FnLowerer, tok: u32, hint_ty: TypeId) !Val {
+    return emit(self, tok, hint_ty, null);
+}
+
+fn emit(self: *FnLowerer, tok: u32, hint_ty: TypeId, checked: ?TypeId) !Val {
     const ttag = self.lexed().tokens.items(.tag)[tok];
     const text = self.tokSlice(tok);
     switch (ttag) {
         .kw_true => return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(1) },
         .kw_false => return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(0) },
         .int_lit => {
-            const ty = inferIntLitType(text, hint_ty);
+            const ty = checked orelse literals.inferIntLitType(text, hint_ty);
             if (self.tctx.isInt128(ty)) {
                 const suffix = std.mem.endsWith(u8, text, "u128") or std.mem.endsWith(u8, text, "i128");
                 const digits = std.mem.trimEnd(u8, if (suffix) text[0 .. text.len - 4] else text, "_");
@@ -39,7 +49,12 @@ pub fn lowerLiteral(self: *FnLowerer, tok: u32, hint_ty: TypeId) !Val {
                     clean_len += 1;
                 }
             }
-            if (std.mem.endsWith(u8, text, "f32") or (hint_ty == typeck.TY_F32 and !std.mem.endsWith(u8, text, "f64"))) {
+            const ty = checked orelse switch (literals.classifyToken(ttag, text)) {
+                .concrete => |t| t,
+                .float => if (hint_ty == typeck.TY_F32) typeck.TY_F32 else typeck.TY_F64,
+                .integer, .string, .unknown => return error.InvalidLiteral,
+            };
+            if (ty == typeck.TY_F32) {
                 const small = std.fmt.parseFloat(f32, clean_buf[0..clean_len]) catch return error.InvalidLiteral;
                 return .{ .kind = .scalar, .ty = typeck.TY_F32, .val = try self.b.constU64(@bitCast(@as(f64, small))) };
             }

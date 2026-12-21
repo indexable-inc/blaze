@@ -165,8 +165,8 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
     // from targets after local and imported macros have introduced links.
     const active = try tmp.alloc(bool, ws.files.len);
     @memset(active, true);
-    const failures = try tmp.alloc(bool, ws.files.len);
-    @memset(failures, false);
+    const failures = try tmp.alloc(?*@import("../../front/macro/mod.zig").ExpansionDiagnostic, ws.files.len);
+    @memset(failures, null);
     var work: std.ArrayListUnmanaged(FileId) = .empty;
     for (batch.files, results) |input, slot| {
         const id = by_sym[ws.interner.lookup(input.path).?.index()];
@@ -191,7 +191,14 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
     while (work.pop()) |id| {
         const ast = &ws.files.items(.ast)[id];
         if (ast.cfg_disabled_nodes.contains(0)) continue;
-        if (failures[id]) return error.CompileError;
+        if (failures[id]) |failure| {
+            if (opts.expansion_failure) |sink| {
+                sink.result.* = failure.*;
+                sink.result.file = try sink.arena.dupe(u8, ws.interner.get(ws.files.items(.path)[id]));
+                sink.result.message = try sink.arena.dupe(u8, failure.message);
+            }
+            return error.CompileError;
+        }
         for (ast.rootItems()) |node| {
             if (ast.nodes.items(.tag)[node] != .item_mod) continue;
             const child = ws.lookupModFile(id, node) orelse continue;

@@ -12,6 +12,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 |---|---|
 | Does it typecheck? | `zig build check` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
+| Run the paired body fixtures and snapshot checks | `zig build test -Dfilter=sema.check --summary all` |
 | Before a pull request | `zig build test && zig fmt --check .` |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
 | Try it on a project | `zig build run -- check <path> --stats` |
@@ -25,8 +26,10 @@ says 5 tests, yours did not run.
 2. **Parse and expand.** `front/lexer`, `front/parser`, then `front/macro` for `cfg` and `macro_rules!`.
    Expansion feeds new modules back into loading until nothing changes.
 3. **Resolve names.** `sema/resolve` builds the item table. `sema/trait_index` answers "which impl?".
-4. **Check types.** `sema/typeck`, then `sema/borrowck`. `blaze check` stops here.
-   It does not yet type-check function bodies, so a wrong type or unknown method inside one passes.
+4. **Check types.** `sema/typeck` registers signatures and runs `sema/borrowck`.
+   The CLI then runs `sema/check` on active function and method bodies, including unused ones.
+   `check` exits 0 for full coverage, 1 for errors, or 2 for incomplete coverage.
+   Build, run and test stop on errors and allow incomplete bodies through to lowering.
 5. **Lower.** `sema/lower` starts at the entry points and turns only reachable, monomorphized
    functions into SSA.
 6. **Optimize.** `ir/opt` over the columnar SSA in `ir/ssa`.
@@ -46,7 +49,7 @@ in-memory emitters.
 | A crate, feature or module is not found | `src/sema/workspace`, `src/front/manifest` |
 | A name or import does not resolve | `src/sema/resolve` |
 | The wrong impl or method is chosen | `src/sema/trait_index`, `src/sema/lower/traits/` |
-| A type is inferred wrongly | `src/sema/typeck/` |
+| A type is inferred wrongly | `src/sema/check/` for bodies, `src/sema/typeck/` for declarations |
 | A call lowers wrongly | `src/sema/lower/call/`, then `src/sema/lower/methods/` |
 | A loop or iterator lowers wrongly | `src/sema/lower/iter/` |
 | A std function is missing or wrong | `src/sema/lower/stdlib/`, `sysroot/` |
@@ -55,6 +58,20 @@ in-memory emitters.
 | A flag or its output is wrong | `src/cli/`, `src/report/` |
 
 Prefer making the general path handle a case over adding a special case for one std method.
+
+## Measuring body coverage
+
+Run `blaze check <path> --json` and inspect `.bodies` for checked, total, errors and
+the first unsupported construct per incomplete body, grouped by frequency.
+The parser's function count includes declarations and inactive items. The coverage
+denominator counts active bodies in the resolver. A poisoned expression must record
+its first reason through `Body.unknown` before returning `TY_ERROR`.
+
+`--stats` reports `body_hits` separately from parsed file cache hits. Use `--no-cache`
+to force a walk. The check-only snapshot in `src/sema/check/snapshot.zig` stores
+the ordered results for one expanded workspace. Edits invalidate the full vector.
+Bump the snapshot version when changing checker semantics. Lowering always uses a
+fresh walk to obtain the checked literal types.
 
 ## Trying real projects safely
 

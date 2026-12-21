@@ -424,7 +424,11 @@ pub fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const C
                     pending = i;
                     continue;
                 } else |err| {
-                    if (err == error.ExpansionLimit or err == error.MaxExpansionDepth or err == error.CompileError or err == error.OutOfMemory or (depth != 0 and err != error.UnknownMacro)) return err;
+                    if (err == error.CompileError) {
+                        if (opts.diagnostic) |sink| try sink.record(name, inner);
+                        return err;
+                    }
+                    if (err == error.ExpansionLimit or err == error.MaxExpansionDepth or err == error.OutOfMemory or (depth != 0 and err != error.UnknownMacro)) return err;
                     if (std.mem.eql(u8, name, "include") and err != error.UnknownMacro) return err;
                     i = close + 1;
                     continue;

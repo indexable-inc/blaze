@@ -89,7 +89,11 @@ pub fn emitDiagnostics(io: Io, diags: []const typeck.Diagnostic, json_errors: bo
         if (json_errors) {
             try typeck.writeJsonDiagnostic(w, diag);
         } else {
-            try w.print("{s}:{d}:{d}: {s} {s} (in {s})\n", .{ diag.file, diag.line, diag.col, diag.kind, diag.symbol, diag.fn_name });
+            try w.print("{s}:{d}:{d}: {s}", .{ diag.file, diag.line, diag.col, diag.kind });
+            if (diag.symbol.len != 0) try w.print(" {s}", .{diag.symbol});
+            if (diag.fn_name.len != 0) try w.print(" (in {s})", .{diag.fn_name});
+            if (diag.message.len != 0) try w.print(": {s}", .{diag.message});
+            try w.writeByte('\n');
         }
     }
     try w.flush();

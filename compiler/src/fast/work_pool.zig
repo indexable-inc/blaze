@@ -284,7 +284,7 @@ pub const SharedPoolLease = struct {
     }
 };
 
-/// Acquires the process-wide persistent 18-core `WorkPool` (or creates a temporary pool
+/// Acquires the process-wide persistent six-core `WorkPool` (or creates a temporary pool
 /// when `jobs != 0`). Call `lease.release()` when done.
 pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
@@ -298,7 +298,7 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
         const cpus = std.Thread.getCpuCount() catch 4;
-        shared_pool_instance = try WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(18, cpus), 0);
+        shared_pool_instance = try WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(6, cpus), 0);
     }
     return .{ .pool = shared_pool_instance.?, .owned = false };
 }
