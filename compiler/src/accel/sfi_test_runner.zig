@@ -4,6 +4,7 @@ const std = @import("std");
 const p = std.posix;
 const c = std.c;
 const sfi = @import("in_daemon_sfi.zig");
+const region = @import("guest/region.zig");
 const supported = sfi.supported;
 const now = @import("platform.zig").now;
 
@@ -86,6 +87,7 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32, compiled: bool) !O
     const len = try engine.prepareBatch(words);
     const guest = &engine.guest;
     const heap = guest.heap();
+    if (compiled) @memset((heap.ptr + (region.globals - region.stack))[0..region.stack], 0);
     var frame = Recovery{ .start = @intFromPtr(guest.code.ptr), .len = len };
     const slot: *volatile ?*Recovery = &current;
     slot.* = &frame;
@@ -95,7 +97,7 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32, compiled: bool) !O
     );
     const deadline = ticks() + hz * ms / 1000;
     var result: u64 = undefined;
-    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr) - (if (compiled) @as(usize, 65536) else 0), deadline, &result) != 0) return .trapped;
+    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr) - (if (compiled) @as(usize, region.stack) else 0), deadline, &result) != 0) return .trapped;
     if (guest.ctx.fuel_exhausted != 0 or ticks() >= deadline) return .timeout;
     return if (result == 0) .passed else .failed;
 }
@@ -252,7 +254,10 @@ pub fn runGuestTests(a: std.mem.Allocator, compiled: *const @import("../codegen/
     if (entries.items.len == 0) return report;
     var pool = try SfiTestPool.init(a);
     defer pool.deinit();
-    for (pool.workers) |*w| w.compiled = true;
+    for (pool.workers) |*w| {
+        w.compiled = true;
+        try region.bind(w.engine.guest.heap().ptr - region.stack, compiled);
+    }
     const batch = try pool.runBatch(entries.items, timeout_ms);
     defer batch.deinit();
     var i: usize = 0;

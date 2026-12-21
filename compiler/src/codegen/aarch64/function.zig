@@ -53,7 +53,7 @@ pub fn compileFunction(
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
 ) CodegenError!u32 {
     // Linux and Darwin share the native register and frame conventions.
-    const mode: CodegenMode = if (syscall_target == .linux_jit) .native else syscall_target;
+    const mode: CodegenMode = if (syscall_target == .linux_jit or syscall_target == .guest) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
     var lowered: ?Function = null;
@@ -81,7 +81,7 @@ pub fn compileFunction(
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
 
-    const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
+    const allocation = if (syscall_target == .guest) try regalloc.allocateGuest(scratch, func, callee_clobbers) else try regalloc.allocate(scratch, func, mode, callee_clobbers);
     const locs = allocation.locs;
     const use_count = allocation.use_count;
     try arithmetic.prune(scratch, func, scalars, use_count);

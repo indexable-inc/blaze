@@ -4,6 +4,7 @@ const std = @import("std");
 const Module = @import("../../codegen/aarch64.zig").CompiledModule;
 const enc = @import("../../codegen/aarch64/enc.zig");
 const leave = @import("../inproc_sfi_exec.zig").leave;
+const region = @import("region.zig");
 const scratch = 20;
 const lr = 21;
 const sp = 22;
@@ -23,6 +24,13 @@ const Builder = struct {
     fn branch(b: *Builder, w: u32, target: usize) !void {
         try b.patches.append(b.a, .{ .site = b.words.items.len, .target = target });
         try b.emit(w);
+    }
+    fn pointer(b: *Builder, r: u5, offset: u32) !void {
+        _ = try native(r);
+        if (r == 31) return error.BadPointer;
+        try b.emit(enc.movz(r, @truncate(offset), 0));
+        try b.emit(enc.movk(r, @truncate(offset >> 16), 1));
+        try b.emit(0x8b204340 | (@as(u32, r) << 16) | r); // add xd, x26, wd, uxtw
     }
     fn memory(b: *Builder, d: u5, n: u5, size: u2, load: bool, offset: u32) !void {
         const base = if (n == 31) @as(u5, sp) else try native(n);
@@ -73,13 +81,25 @@ fn block(b: *Builder, m: *const Module, start: usize) !void {
             try b.returns.append(b.a, b.words.items.len);
             return b.emit(enc.b(0));
         }
+        if (w & 0x9f000000 == 0x90000000) {
+            const pages: i21 = @bitCast(@as(u21, @truncate(((w >> 5 & 0x7ffff) << 2) | (w >> 29 & 3))));
+            const page = ((@as(i64, @intCast(pc)) >> 10) + pages) * 4096;
+            if (page < 0 or page >= @as(i64, @intCast(m.words.items.len)) * 4 or page > 0xffffffff - region.image) return error.InvalidRelocation;
+            try b.pointer(d, region.image + @as(u32, @intCast(page)));
+            continue;
+        }
         if (w == enc.NOP) {
             for (m.extern_patches.items) |p| if (p.word_idx == pc) return error.ForeignCall;
             for (m.global_patches.items) |p| {
                 if (p.word_idx != pc) continue;
                 // Without a catch frame the panic path always takes the zero
                 // branch. Reject other accesses to catch state, including installs.
-                if (p.offset != @import("../../sema/runtime_helpers.zig").CATCH_TOP_OFF or code.len - pc < 7) return error.UnsupportedGlobal;
+                if (p.offset != @import("../../sema/runtime_helpers.zig").CATCH_TOP_OFF) {
+                    if (p.offset >= region.stack) return error.UnsupportedGlobal;
+                    try b.pointer(p.rd, region.globals + p.offset);
+                    break;
+                }
+                if (code.len - pc < 7) return error.CatchUnwind;
                 const load = code[pc + 4];
                 const cb = code[pc + 5];
                 if (load & 0xffffffe0 != 0xf9400000 | (@as(u32, p.rd) << 5) or cb & 0xff00001f != 0xb4000000 | (load & 31)) return error.CatchUnwind;

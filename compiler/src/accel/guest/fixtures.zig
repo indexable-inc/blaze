@@ -31,7 +31,7 @@ fn check(a: std.mem.Allocator, ws: *Workspace, label: []const u8, count: usize, 
     try execution.pruneRun(a, &lowered, true);
     const tests = lowered.test_fns.items;
     try testing.expectEqual(count, tests.len);
-    var compiled = try aarch64.compileModule(a, &lowered.module, .native);
+    var compiled = try aarch64.compileModule(a, &lowered.module, .guest);
     defer compiled.deinit(a);
 
     const start = now();

@@ -56,7 +56,7 @@ const Counts = struct {
         try execution.pruneRun(a, &lowered, true);
         _ = try @import("../../ir/opt.zig").optimizeModuleWithOptions(a, &lowered.module, .{ .level = .release, .hot_cold_layout = true });
         try execution.pruneRun(a, &lowered, true);
-        var compiled = try @import("../../codegen/aarch64.zig").compileModule(a, &lowered.module, .native);
+        var compiled = try @import("../../codegen/aarch64.zig").compileModule(a, &lowered.module, .guest);
         defer compiled.deinit(a);
         for (lowered.test_fns.items) |entry| {
             c.compiled += 1;

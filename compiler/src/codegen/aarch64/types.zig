@@ -6,6 +6,8 @@ const common = @import("../common.zig");
 
 pub const CodegenMode = enum {
     native,
+    /// Native ABI with registers reserved for post-link Guest translation.
+    guest,
     sfi_aarch64_v1,
     /// `indexable-inc/standard-compute` `sc-sfi-verify` (`GuardPage4GiB`) wire-compatible ARM64 SFI.
     sc_sfi_guard4g,
