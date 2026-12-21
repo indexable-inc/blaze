@@ -1,32 +1,26 @@
-//! Out-of-Distribution (OOD) compiler, JIT, hardware-floor, and superoptimizer modules.
-//!
-//! Canonical entry point for consuming OOD subsystems from `main.zig`, `ir/opt.zig`,
-//! and `codegen/` in downstream integration waves.
-
-// Existing OOD foundation modules
+//! Compiler, JIT and hardware acceleration.
+pub const sme2_512bit = @import("sme2_512bit.zig");
+pub const metal_zerocopy = @import("metal_zerocopy.zig");
+pub const zero_abi_ipra = @import("zero_abi_ipra.zig");
+pub const nop_patch_guards = @import("nop_patch_guards.zig");
+pub const pmull_lexer = @import("pmull_lexer.zig");
+pub const in_daemon_sfi = @import("in_daemon_sfi.zig");
+pub const incremental_exec = @import("incremental_exec.zig");
 pub const binary_ast = @import("binary_ast.zig");
 pub const inproc_sfi_exec = @import("inproc_sfi_exec.zig");
 pub const lazy_trampoline = @import("lazy_trampoline.zig");
 pub const pgo_devirt = @import("pgo_devirt.zig");
 pub const pgo_tier_up = @import("pgo_tier_up.zig");
 pub const speculative_daemon = @import("speculative_daemon.zig");
-
-// OOD-1: 4-byte stub lazy speculative 17-core ARM64 JIT engine
 pub const lazy_speculative = @import("lazy_speculative.zig");
-
-// OOD-2: 8B/inst compact SSA graph store & Futamura ARM64 regex JIT
 pub const ssa_graph_store = @import("ssa_graph_store.zig");
 pub const futamura_jit = @import("futamura_jit.zig");
-
-// OOD-3: Hardware-floor LDNP Q streaming, CSEL branchless, SME2 probe, Ptr32 PGO SoA
 pub const ldnp_branchless_sme2 = @import("ldnp_branchless_sme2.zig");
 pub const ptr32_soa = @import("ptr32_soa.zig");
-
-// OOD-4: E-graph equality saturation superoptimizer & ValId mmap cache
 pub const egraph_superopt = @import("egraph_superopt.zig");
 pub const val_superopt_cache = @import("val_superopt_cache.zig");
 
-test "ood/mod.zig exports all OOD modules" {
+test "accel exports all acceleration modules" {
     const std = @import("std");
     inline for (.{
         binary_ast,
@@ -42,6 +36,13 @@ test "ood/mod.zig exports all OOD modules" {
         ptr32_soa,
         egraph_superopt,
         val_superopt_cache,
+        sme2_512bit,
+        metal_zerocopy,
+        zero_abi_ipra,
+        nop_patch_guards,
+        pmull_lexer,
+        in_daemon_sfi,
+        incremental_exec,
     }) |m| {
         comptime std.debug.assert(@typeInfo(m) == .@"struct");
     }

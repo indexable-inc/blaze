@@ -2013,7 +2013,7 @@ test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+f
 }
 
 const valid_store = @import("valid_store.zig");
-const ixtv1 = @import("ir/ixtv1.zig");
+const verify_packet = @import("ir/verify_packet.zig");
 
 const Cache = struct {
     const key = "BLAZE_CACHE_DIR";
@@ -2140,7 +2140,7 @@ test "e2e 23: IXTV1 emission from compiled Rust SSA passes strict verifyPacket" 
     try opt.validateModule(gpa, &lowered.module);
     const module = &lowered.module;
     try testing.expectEqual(1, module.functions.items.len);
-    var pre_fn = try ixtv1.cloneFunction(gpa, &module.functions.items[0]);
+    var pre_fn = try verify_packet.cloneFunction(gpa, &module.functions.items[0]);
     defer pre_fn.deinit(gpa);
     _ = try opt.optimizeModule(gpa, module);
     try opt.validateModule(gpa, module);
@@ -2149,9 +2149,9 @@ test "e2e 23: IXTV1 emission from compiled Rust SSA passes strict verifyPacket" 
     const fn_words = compiled.words.items[compiled.fn_byte_offsets.items[0] / 4 .. compiled.code_words];
     const verified = try verifyScSfiGuard4gWords(fn_words);
     try testing.expect(verified.backedges >= 1);
-    const packet = try ixtv1.emitFromSsa(gpa, &pre_fn, &module.functions.items[0], fn_words, 16);
+    const packet = try verify_packet.emitFromSsa(gpa, &pre_fn, &module.functions.items[0], fn_words, 16);
     defer gpa.free(packet);
-    const summary = try ixtv1.verifyPacket(packet);
+    const summary = try verify_packet.verifyPacket(packet);
     try testing.expect(std.mem.eql(u8, packet[0..5], "IXTV1"));
     try testing.expectEqual(1, summary.version);
     try testing.expectEqual(1, summary.isa);
@@ -2315,7 +2315,7 @@ test "e2e 30: --target x86_64-sfi compiles real Rust to SfiX86_64_v1_Strict and 
     defer lowered.deinit(gpa);
     const module = &lowered.module;
     try testing.expectEqual(1, module.functions.items.len);
-    var pre = try ixtv1.cloneFunction(gpa, &module.functions.items[0]);
+    var pre = try verify_packet.cloneFunction(gpa, &module.functions.items[0]);
     defer pre.deinit(gpa);
     _ = try opt.optimizeModule(gpa, module);
     try opt.validateModule(gpa, module);
@@ -3137,9 +3137,9 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !u64 {
     while (std.c.waitpid(pid, &status, 0) < 0) if (std.posix.errno(-1) != .INTR) return error.WaitFailed;
     const ms = elapsedMs(start, Io.Clock.Timestamp.now(testing.io, .boot));
     const trace = buf[0..len];
-    std.debug.print("{s}fork through wait {d:.3} ms\n", .{trace,ms});
+    std.debug.print("{s}fork through wait {d:.3} ms\n", .{ trace, ms });
     const sig = status & 127;
-    try testing.expect(sig == @intFromEnum(std.posix.SIG.SEGV) or sig == @intFromEnum(std.posix.SIG.BUS));
+    try testing.expect(sig == @backingInt(std.posix.SIG.SEGV) or sig == @backingInt(std.posix.SIG.BUS));
     try testing.expect(std.mem.startsWith(u8, trace, "blaze crash: SIG"));
     try testing.expect(std.mem.find(u8, trace, " at 0x") != null);
     try testing.expect(std.mem.find(u8, trace, "\n  #0 0x") != null);

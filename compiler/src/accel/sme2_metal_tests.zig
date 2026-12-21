@@ -5,7 +5,7 @@ const testing = std.testing;
 const print = std.debug.print;
 const mib = 1024 * 1024;
 
-const now = @import("../ood/platform.zig").now;
+const now = @import("platform.zig").now;
 
 test "M5 Max streaming vector length" {
     try testing.expect(sme.hasSme2());

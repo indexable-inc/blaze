@@ -246,7 +246,7 @@ test "daemon: live kqueue + AF_UNIX warm no-op, 1-fn body edit, 1-fn sig edit, a
     const store_dir = try tmp.dir.realPathFileAlloc(io, "store", gpa);
     defer gpa.free(store_dir);
     var buf: [64]u8 = undefined;
-    const sock = try std.fmt.bufPrintSentinel(&buf, "/tmp/bz-d-{s}.sock", .{&tmp.sub_path}, 0);
+    const sock = try std.fmt.bufPrintSentinel(&buf, "/tmp/extents-d-{s}.sock", .{&tmp.sub_path}, 0);
     defer _ = std.c.unlink(sock.ptr);
 
     const lib = "workspace/lib.rs";
@@ -331,27 +331,27 @@ test "item_store: live warm lookup latency benchmark (100 .bzo items + 100 .zbp 
     }
 }
 
-const bz = @import("bzex01.zig");
-const log = @import("blpd.zig");
-const deps = @import("dep_cache.zig");
+const extents = @import("extents.zig");
+const journal = @import("journal.zig");
+const artifact_cache = @import("artifact_cache.zig");
 
-test "store BZEX01 sorted ValId directory, mapped code and compressed metadata" {
+test "store extents sorted ValId directory, mapped code and compressed metadata" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const source = @embedFile("item_slice.zig");
-    var entries: [101]bz.Entry = undefined;
+    var entries: [101]extents.Entry = undefined;
     var ids: [100][32]u8 = undefined;
     for (fixtures, &ids, 0..) |f, *id, i| {
         entries[i] = .{ .bytes = f.export_slice };
-        id.* = bz.hash(f.export_slice);
+        id.* = extents.hash(f.export_slice);
     }
     entries[100] = .{ .bytes = source, .compress = true };
-    try bz.write(gpa, t.io, tmp.dir, "pack", &entries);
-    var pack = try bz.open(gpa, t.io, tmp.dir, "pack");
+    try extents.write(gpa, t.io, tmp.dir, "pack", &entries);
+    var pack = try extents.open(gpa, t.io, tmp.dir, "pack");
     defer pack.deinit();
-    try t.expectEqualStrings(source, pack.lookup(bz.hash(source)) orelse return error.MissingSource);
-    try t.expect(pack.lookup(bz.hash("absent")) == null);
+    try t.expectEqualStrings(source, pack.lookup(extents.hash(source)) orelse return error.MissingSource);
+    try t.expect(pack.lookup(extents.hash("absent")) == null);
     for (fixtures, ids) |f, id| {
         const hit = pack.lookup(id) orelse return error.MissingCode;
         try t.expectEqualStrings(f.export_slice, hit);
@@ -368,11 +368,11 @@ test "store BZEX01 sorted ValId directory, mapped code and compressed metadata" 
         };
         best = @min(best, elapsed(start));
     }
-    std.debug.print("[bench:store] BZEX01 warm lookup {d} ns (100 keys)\n", .{best / 10000});
+    std.debug.print("[bench:store] extents warm lookup {d} ns (100 keys)\n", .{best / 10000});
     try t.expect(best < 10000 * 1000);
 }
 
-test "store BZEX01 block codec ratio, throughput, overlap and invalid offsets" {
+test "store extents block codec ratio, throughput, overlap and invalid offsets" {
     const t = std.testing;
     const line = "%7 = add i32 %6, 23\n%8 = mul i32 %7, %2\nret i32 %8\n";
     var lines: [512][line.len]u8 = @splat(line.*);
@@ -388,84 +388,84 @@ test "store BZEX01 block codec ratio, throughput, overlap and invalid offsets" {
         const start = now();
         var n: usize = 0;
         for (0..32) |_| {
-            n = bz.compress(src, &out) orelse return error.NoSpace;
+            n = extents.compress(src, &out) orelse return error.NoSpace;
             std.mem.doNotOptimizeAway(out[0..n]);
         }
         const ns = elapsed(start);
-        try bz.decompress(out[0..n], &restored);
+        try extents.decompress(out[0..n], &restored);
         try t.expectEqualStrings(src, &restored);
         std.debug.print("[bench:store] {s} {d}->{d} bytes, {d:.2}x, {d} MB/s\n", .{ if (src.len == ir.len) "IR" else "source", src.len, n, @as(f64, @floatFromInt(src.len)) / @as(f64, @floatFromInt(n)), src.len * 32000 / @max(ns, 1) });
         if (src.len == ir.len) try t.expect(src.len * 2 > n * 5);
     }
     var buf: [16]u8 = undefined;
-    try t.expectError(error.Corrupt, bz.decompress(&.{ 0, 0, 0 }, &buf));
-    try t.expectError(error.Corrupt, bz.decompress(&.{ 0, 1, 0 }, &buf));
-    try t.expectError(error.Corrupt, bz.decompress(&.{ 0xf0, 255 }, &buf));
+    try t.expectError(error.Corrupt, extents.decompress(&.{ 0, 0, 0 }, &buf));
+    try t.expectError(error.Corrupt, extents.decompress(&.{ 0, 1, 0 }, &buf));
+    try t.expectError(error.Corrupt, extents.decompress(&.{ 0xf0, 255 }, &buf));
 }
 
-test "store BZEX01 rejects torn tails and flipped header, directory and payload" {
+test "store extents rejects torn tails and flipped header, directory and payload" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const body = "machine code";
-    try bz.write(gpa, t.io, tmp.dir, "good", &.{.{ .bytes = body }});
+    try extents.write(gpa, t.io, tmp.dir, "good", &.{.{ .bytes = body }});
     const data = try tmp.dir.readFileAlloc(t.io, "good", gpa, .limited(1024 * 1024));
     defer gpa.free(data);
     const offset = std.mem.indexOf(u8, data, body) orelse return error.NoPayload;
     for ([_]usize{ 0, 5, offset, offset + body.len - 1, data.len - 1 }) |end| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "bad", .data = data[0..end] });
-        try t.expectError(error.Corrupt, bz.open(gpa, t.io, tmp.dir, "bad"));
+        try t.expectError(error.Corrupt, extents.open(gpa, t.io, tmp.dir, "bad"));
     }
     for ([_]usize{ 0, 64, offset }) |pos| {
         data[pos] ^= 1;
         defer data[pos] ^= 1;
         try tmp.dir.writeFile(t.io, .{ .sub_path = "bad", .data = data });
-        try t.expectError(error.Corrupt, bz.open(gpa, t.io, tmp.dir, "bad"));
+        try t.expectError(error.Corrupt, extents.open(gpa, t.io, tmp.dir, "bad"));
     }
 }
 
-test "store BLPD dirty-only commits, uncommitted tail, corrupt frame and crash recovery" {
+test "store journal dirty-only commits, uncommitted tail, corrupt frame and crash recovery" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var rows: [100]log.Change = undefined;
-    for (&rows, fixtures) |*row, f| row.* = .{ .key = bz.hash(f.item_name), .id = bz.hash(f.export_slice) };
-    try t.expectEqual(100, try log.commit(gpa, t.io, tmp.dir, &rows));
-    const path = "manifest.blpd";
+    var rows: [100]journal.Change = undefined;
+    for (&rows, fixtures) |*row, f| row.* = .{ .key = extents.hash(f.item_name), .id = extents.hash(f.export_slice) };
+    try t.expectEqual(100, try journal.commit(gpa, t.io, tmp.dir, &rows));
+    const path = "manifest.journal";
     const before = (try tmp.dir.statFile(t.io, path, .{})).size;
     const old = rows[9];
-    rows[9].id = bz.hash("new");
-    try t.expectEqual(1, try log.commit(gpa, t.io, tmp.dir, &rows));
-    try t.expectEqual(0, try log.commit(gpa, t.io, tmp.dir, &rows));
+    rows[9].id = extents.hash("new");
+    try t.expectEqual(1, try journal.commit(gpa, t.io, tmp.dir, &rows));
+    try t.expectEqual(0, try journal.commit(gpa, t.io, tmp.dir, &rows));
     const bytes = try tmp.dir.readFileAlloc(t.io, path, gpa, .limited(65536));
     defer gpa.free(bytes);
     try t.expectEqual(before + 80 + 64 + 8 + 72 + 9, bytes.len);
-    try t.expectEqual(rows[9].id, (try log.lookup(gpa, t.io, tmp.dir, old.key)).?);
+    try t.expectEqual(rows[9].id, (try journal.lookup(gpa, t.io, tmp.dir, old.key)).?);
     {
         const file = try tmp.dir.openFile(t.io, path, .{ .mode = .read_write });
         defer file.close(t.io);
-        try file.writePositionalAll(t.io, "BLPD", bytes.len);
-        try t.expectEqual(rows[9].id, (try log.lookup(gpa, t.io, tmp.dir, old.key)).?);
+        try file.writePositionalAll(t.io, bytes[0..4], bytes.len);
+        try t.expectEqual(rows[9].id, (try journal.lookup(gpa, t.io, tmp.dir, old.key)).?);
     }
     bytes[bytes.len - 1] ^= 1;
     try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
-    try t.expectError(error.CorruptLog, log.lookup(gpa, t.io, tmp.dir, old.key));
+    try t.expectError(error.CorruptLog, journal.lookup(gpa, t.io, tmp.dir, old.key));
     for ([_]usize{ 1, 64, 143 }) |cut| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes[0 .. bytes.len - cut] });
-        try t.expectEqual(old.id, (try log.lookup(gpa, t.io, tmp.dir, old.key)).?);
+        try t.expectEqual(old.id, (try journal.lookup(gpa, t.io, tmp.dir, old.key)).?);
     }
-    try t.expectEqual(1, try log.commit(gpa, t.io, tmp.dir, &rows));
-    try t.expectEqual(rows[9].id, (try log.lookup(gpa, t.io, tmp.dir, old.key)).?);
+    try t.expectEqual(1, try journal.commit(gpa, t.io, tmp.dir, &rows));
+    try t.expectEqual(rows[9].id, (try journal.lookup(gpa, t.io, tmp.dir, old.key)).?);
 }
 
-test "store DepCache immutable shard round trip and independent key invalidation" {
+test "store ArtifactCache immutable shard round trip and independent key invalidation" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try deps.DepCache.openDir(t.io, tmp.dir);
+    const dir = try artifact_cache.ArtifactCache.openDir(t.io, tmp.dir);
     defer dir.close(t.io);
-    const cache = deps.DepCache{ .a = gpa, .io = t.io, .dir = dir };
-    const key = deps.Key{ .crate_name = "ab", .ver = "1", .content_blake3 = bz.hash("src"), .features_hash = bz.hash("std") };
+    const cache = artifact_cache.ArtifactCache{ .a = gpa, .io = t.io, .dir = dir };
+    const key = artifact_cache.Key{ .crate_name = "ab", .ver = "1", .content_blake3 = extents.hash("src"), .features_hash = extents.hash("std") };
     try t.expect(try cache.get(key) == null);
     const artifact = @embedFile("item_slice.zig");
     try cache.put(key, artifact, true);
@@ -481,14 +481,14 @@ test "store DepCache immutable shard round trip and independent key invalidation
     other.ver = "b1";
     try t.expect(try cache.get(other) == null);
     other = key;
-    other.content_blake3 = bz.hash("edited");
+    other.content_blake3 = extents.hash("edited");
     try t.expect(try cache.get(other) == null);
     other = key;
-    other.features_hash = bz.hash("alloc");
+    other.features_hash = extents.hash("alloc");
     try t.expect(try cache.get(other) == null);
 }
 
-test "store BZEX01 block boundaries, wrapped offsets and short output" {
+test "store extents block boundaries, wrapped offsets and short output" {
     const t = std.testing;
     var input: [131072]u8 = undefined;
     var out: [input.len + input.len / 255 + 16]u8 = undefined;
@@ -498,20 +498,20 @@ test "store BZEX01 block boundaries, wrapped offsets and short output" {
     @memset(input[64000..66000], 7);
     @memcpy(input[80000..100000], input[20000..40000]);
     for ([_]usize{ 0, 1, 4, 12, 15, 16, 269, 270, 271, 65535, 65536, input.len }) |n| {
-        const written = bz.compress(input[0..n], &out) orelse return error.NoSpace;
-        try bz.decompress(out[0..written], decoded[0..n]);
+        const written = extents.compress(input[0..n], &out) orelse return error.NoSpace;
+        try extents.decompress(out[0..written], decoded[0..n]);
         try t.expectEqualSlices(u8, input[0..n], decoded[0..n]);
-        if (n != 0) try t.expectError(error.Corrupt, bz.decompress(out[0..written], decoded[0 .. n - 1]));
-        try t.expect(bz.compress(input[0..n], out[0 .. written - 1]) == null);
+        if (n != 0) try t.expectError(error.Corrupt, extents.decompress(out[0..written], decoded[0 .. n - 1]));
+        try t.expect(extents.compress(input[0..n], out[0 .. written - 1]) == null);
     }
 }
 
-test "store live build BZEX01 hit, same-mtime edit and corrupt extent repair" {
+test "store live build cache hit, same-mtime edit and corrupt extent repair" {
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try deps.DepCache.openDir(io, tmp.dir);
+    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
     defer dir.close(io);
     const source = try tmp.dir.createFile(io, "main.rs", .{});
     defer source.close(io);
@@ -527,20 +527,20 @@ test "store live build BZEX01 hit, same-mtime edit and corrupt extent repair" {
     const util = try tmp.dir.realPathFileAlloc(io, "util.rs", a);
     const out = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "program" });
     const build = @import("../cli/build_cmd.zig");
-    var stats: deps.Stats = .{};
+    var stats: artifact_cache.Stats = .{};
     const opts: build.BuildOptions = .{ .cache_dir = dir, .cache_stats = &stats, .silent = true, .target = .{ .positional = root }, .out = out, .stats = false, .load = .{ .deps = &.{.{ .name = "util", .path = util }} } };
     var sink = std.Io.Writer.Allocating.init(a);
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
     try t.expect(stats.hit_ns == null and stats.reused == 0);
-    const before = (try dir.statFile(io, "manifest.blpd", .{})).size;
+    const before = (try dir.statFile(io, "manifest.journal", .{})).size;
     const first = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
     try tmp.dir.deleteFile(io, "program");
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
     try t.expect(stats.hit_ns != null and stats.preparse_hits == 1);
-    try t.expectEqual(before, (try dir.statFile(io, "manifest.blpd", .{})).size);
+    try t.expectEqual(before, (try dir.statFile(io, "manifest.journal", .{})).size);
     try t.expectEqualSlices(u8, first, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
     try t.expect(stats.disk < stats.raw);
-    std.debug.print("BZEX01 hit {d} ns, {d}/{d} bytes\n", .{ stats.hit_ns.?, stats.disk, stats.raw });
+    std.debug.print("cache hit {d} ns, {d}/{d} bytes\n", .{ stats.hit_ns.?, stats.disk, stats.raw });
     try source.writePositionalAll(io, "1", "fn main() -> i32 { util::answer() + ".len);
     try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = fixed } });
     const edited = try source.stat(io);
@@ -583,7 +583,7 @@ test "store live run restores a JIT image before parsing and executes edited cod
     const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try deps.DepCache.openDir(io, tmp.dir);
+    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
     defer dir.close(io);
     try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 7 }" });
     var arena = std.heap.ArenaAllocator.init(gpa);

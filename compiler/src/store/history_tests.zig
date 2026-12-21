@@ -173,6 +173,6 @@ test "rollback latency from broken head over 10000 commits" {
         try t.expectEqual(green, record.val_id);
     }
     std.mem.sortUnstable(u64, &samples, {}, std.sort.asc(u64));
-    std.debug.print("[BZH_ROLLBACK] avg={d} ns p99={d} ns\n", .{ total / samples.len, samples[9899] });
+    std.debug.print("[history_rollback] avg={d} ns p99={d} ns\n", .{ total / samples.len, samples[9899] });
     if (@import("builtin").mode == .fast) try t.expect(total < samples.len * 1000);
 }

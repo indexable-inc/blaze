@@ -5,7 +5,7 @@ pub const inproc_sfi_exec = @import("inproc_sfi_exec.zig");
 pub const binary_ast = @import("binary_ast.zig");
 pub const speculative_daemon = @import("speculative_daemon.zig");
 
-test "all OOD module unit tests" {
+test "all acceleration module unit tests" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(lazy_trampoline);
     std.testing.refAllDecls(inproc_sfi_exec);
@@ -13,7 +13,7 @@ test "all OOD module unit tests" {
     std.testing.refAllDecls(speculative_daemon);
 }
 
-test "OOD suite end-to-end summary" {
+test "acceleration suite end-to-end summary" {
     const bench = try lazy_trampoline.runBenchmark(std.testing.allocator, std.testing.io);
     try std.testing.expectEqual(920, bench.result);
     try std.testing.expectEqual(40, bench.compiled_cold);

@@ -1,14 +1,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("ssa.zig");
-const tv = @import("ixtv1.zig");
+const verify_packet = @import("verify_packet.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
 const x86_64 = @import("../codegen/x86_64.zig");
 pub const MAGIC = "IXTB1";
 pub const VERSION: u8 = 1;
-pub const ISA_AARCH64 = tv.ISA_AARCH64;
-pub const ISA_X86_64 = tv.ISA_X86_64;
-pub const FLAGS_STRICT_SFI = tv.FLAGS_STRICT_SFI;
+pub const ISA_AARCH64 = verify_packet.ISA_AARCH64;
+pub const ISA_X86_64 = verify_packet.ISA_X86_64;
+pub const FLAGS_STRICT_SFI = verify_packet.FLAGS_STRICT_SFI;
 pub const HEADER_LEN = 12;
 pub const ENTRY_HEADER_LEN = 7;
 pub const BundleSummary = struct { version: u8, isa: u8, flags: u8, fn_count: u16, total_code_len: u64, call_edges: u32 };
@@ -35,7 +35,7 @@ pub fn encodeBundle(gpa: Allocator, isa: u8, entries: []const EntryInput) ![]u8 
     for (sorted, 0..) |e, i| {
         if (i != 0 and sorted[i - 1].fn_id == e.fn_id) return error.DuplicateFnId;
         if (e.packet.len > 0xffffffff) return error.Overflow;
-        _ = try tv.verifyPacketForIsa(e.packet, isa);
+        _ = try verify_packet.verifyPacketForIsa(e.packet, isa);
         size = try std.math.add(usize, try std.math.add(usize, size, ENTRY_HEADER_LEN), e.packet.len);
     }
     const bytes = try gpa.alloc(u8, size);
@@ -120,7 +120,7 @@ pub fn verifyBundle(gpa: Allocator, bytes: []const u8) !BundleSummary {
     if (rest.len != 0) return error.TrailingData;
     var links = Links{ .entries = entries };
     var total: u64 = 0;
-    for (entries) |e| total += (try tv.verifyPacketWithVisitor(e.packet, isa, &links)).code_len;
+    for (entries) |e| total += (try verify_packet.verifyPacketWithVisitor(e.packet, isa, &links)).code_len;
     return .{ .version = VERSION, .isa = isa, .flags = FLAGS_STRICT_SFI, .fn_count = count, .total_code_len = total, .call_edges = links.edges };
 }
 
@@ -132,7 +132,7 @@ pub fn cloneModuleFunctions(gpa: Allocator, module: *const ssa.Module) ![]ssa.Fu
         gpa.free(fns);
     }
     for (module.functions.items, fns) |*src, *dst| {
-        dst.* = try tv.cloneFunction(gpa, src);
+        dst.* = try verify_packet.cloneFunction(gpa, src);
         done += 1;
     }
     return fns;
@@ -175,16 +175,16 @@ fn emit(gpa: Allocator, pre: []const ssa.Function, module: *const ssa.Module, ar
                 const target = @as(i64, @intCast(pc)) + delta;
                 if (target < 0 or target >= words.len) w.* = 0x9400_0001;
             }
-            break :blk try tv.emitFromSsaForIsa(gpa, isa, before, f, std.mem.sliceAsBytes(words), c.fn_frame_sizes.items[i]);
+            break :blk try verify_packet.emitFromSsaForIsa(gpa, isa, before, f, std.mem.sliceAsBytes(words), c.fn_frame_sizes.items[i]);
         } else blk: {
             var tmp: ssa.Module = .{};
             defer tmp.deinit(gpa);
             try tmp.functions.ensureTotalCapacity(gpa, 1);
-            tmp.functions.appendAssumeCapacity(try tv.cloneFunction(gpa, f));
+            tmp.functions.appendAssumeCapacity(try verify_packet.cloneFunction(gpa, f));
             try expand(gpa, &tmp.functions.items[0]);
             var c = try x86_64.compileModule(gpa, &tmp, .sfi_x86_64_v1_strict);
             defer c.deinit(gpa);
-            break :blk try tv.emitFromSsaForIsa(gpa, isa, before, f, c.functionBytes(0), c.fn_frame_sizes.items[0]);
+            break :blk try verify_packet.emitFromSsaForIsa(gpa, isa, before, f, c.functionBytes(0), c.fn_frame_sizes.items[0]);
         };
         e.* = .{ .fn_id = @intCast(i), .arity = f.param_count, .packet = packet };
         done += 1;
@@ -333,7 +333,7 @@ test "IXTB1 canonical order, framing and linkage" {
     try b.ret(try b.call(7, .u64, &.{}));
     var f = try b.finish();
     defer f.deinit(a);
-    const pkt = try tv.emitFromSsa(a, &f, &f, &.{0xd65f03c0}, 0);
+    const pkt = try verify_packet.emitFromSsa(a, &f, &f, &.{0xd65f03c0}, 0);
     defer a.free(pkt);
     const first = EntryInput{ .fn_id = 3, .arity = 1, .packet = pkt };
     const last = EntryInput{ .fn_id = 7, .arity = 0, .packet = pkt };

@@ -1,4 +1,4 @@
-// Immutable Zig BZEX01 bundle. Publish by replacement only.
+// Immutable Zig extents bundle. Publish by replacement only.
 // Seal covers count, sorted directory, padding and blocks.
 const std = @import("std");
 const store = @import("item_store.zig");

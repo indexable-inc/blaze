@@ -603,7 +603,7 @@ test "mapped ZBA1 projects to Rust" {
     defer b.deinit();
     try compute(&b, try b.internString("compute"));
     var pbuf: [96]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&pbuf, "/tmp/blaze_ood_compute_{d}.zbast", .{std.c.getpid()}, 0);
+    const path = try std.fmt.bufPrintSentinel(&pbuf, "/tmp/blaze_accel_compute_{d}.zbast", .{std.c.getpid()}, 0);
     defer _ = std.c.unlink(path);
     const id = try b.writeToFile(a, path, 1);
     var slab = try MappedAstSlab.openAndVerify(path);
@@ -623,7 +623,7 @@ test "single bit corruption fails closed" {
     var pool = try VerifyPool.init();
     defer pool.deinit();
     var pbuf: [96]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&pbuf, "/tmp/blaze_ood_corrupt_{d}.zbast", .{std.c.getpid()}, 0);
+    const path = try std.fmt.bufPrintSentinel(&pbuf, "/tmp/blaze_accel_corrupt_{d}.zbast", .{std.c.getpid()}, 0);
     defer _ = std.c.unlink(path);
     const bytes = try b.serialize(a, 1);
     defer a.free(bytes);
@@ -647,7 +647,7 @@ test "10k cold mapping verification and root walk" {
         try compute(&b, try b.internString(try std.fmt.bufPrint(&buf, "f{d}", .{i})));
     }
     var pbuf: [96]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&pbuf, "/tmp/blaze_ood_10k_{d}.zbast", .{std.c.getpid()}, 0);
+    const path = try std.fmt.bufPrintSentinel(&pbuf, "/tmp/blaze_accel_10k_{d}.zbast", .{std.c.getpid()}, 0);
     defer _ = std.c.unlink(path);
     _ = try b.writeToFile(a, path, 1000);
     var pool = try VerifyPool.init();

@@ -283,7 +283,7 @@ pub const MappedCache = struct {
         const fd = c.open(path, .{ .ACCMODE = .RDONLY });
         if (fd < 0) return error.OpenFailed;
         defer _ = c.close(fd);
-        const len = @import("../ood/platform.zig").mappingSize(fd) catch return error.StatFailed;
+        const len = @import("platform.zig").mappingSize(fd) catch return error.StatFailed;
         if (len < 64) return bad;
         const buf = try std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         errdefer std.posix.munmap(buf);
@@ -413,7 +413,7 @@ pub const CacheStore = struct {
         if (c.rename(temp, path) != 0) return error.RenameFailed;
     }
 };
-pub const now = @import("../ood/platform.zig").now;
+pub const now = @import("platform.zig").now;
 pub const SuiteReport = struct {
     total_tests: usize,
     executed_tests: usize,

@@ -1,12 +1,12 @@
 //! `blaze` — Sub-20ms Cold Rust-to-Apple-Silicon Native Compiler CLI.
 
-const wire = @import("cli_ood_wire.zig");
+const wire = @import("cli/accel_wire.zig");
 const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 
-pub const ixtb = @import("ir/ixtb.zig");
-pub const ixtv1 = @import("ir/ixtv1.zig");
+pub const verify_bundle = @import("ir/verify_bundle.zig");
+pub const verify_packet = @import("ir/verify_packet.zig");
 pub const valid_store = @import("valid_store.zig");
 pub const store_slice = @import("store/item_slice.zig");
 pub const store_cache = @import("store/item_store.zig");
@@ -15,8 +15,8 @@ pub const tier0_aarch64 = @import("tier0/tier0_aarch64.zig");
 pub const fast_simd_lex = @import("fast/simd_lex.zig");
 pub const fast_work_pool = @import("fast/work_pool.zig");
 pub const fast_parallel_macho = @import("fast/parallel_macho.zig");
-pub const ood_binary_ast = @import("ood/binary_ast.zig");
-pub const ood_pgo_tier_up = @import("ood/pgo_tier_up.zig");
+pub const accel_binary_ast = @import("accel/binary_ast.zig");
+pub const accel_pgo_tier_up = @import("accel/pgo_tier_up.zig");
 pub const cas = @import("cas.zig");
 pub const lexer = @import("front/lexer.zig");
 pub const parser = @import("front/parser.zig");
@@ -114,7 +114,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     const io = init.io;
     if (eq(cmd, "ood-info") or eq(cmd, "bench-ood")) {
         if (args.len != 0) return diagnose("{s} takes no arguments", .{cmd});
-        if (eq(cmd, "ood-info") and common.cfg.unified()) try emitReport(try wire.buildOodInfoReport(init.arena.allocator())) else if (eq(cmd, "ood-info")) try wire.cmdOodInfo(stdout) else try wire.cmdBenchOod(gpa, io, stdout);
+        if (eq(cmd, "ood-info") and common.cfg.unified()) try emitReport(try wire.buildAccelInfoReport(init.arena.allocator())) else if (eq(cmd, "ood-info")) try wire.cmdAccelInfo(stdout) else try wire.cmdBenchAccel(gpa, io, stdout);
         return 0;
     }
     if (eq(cmd, "explain")) return cmdExplain(args, stdout);
@@ -165,7 +165,7 @@ fn printUsage(w: anytype) !void {
         \\Global options: --format=tty|plain|json|agent|html  --report-html <path>
         \\Usage:
         \\  blaze ood-info                    Probe host acceleration and sandbox support
-        \\  blaze bench-ood                   Run synthetic OOD microbenchmarks
+        \\  blaze bench-ood                   Run synthetic acceleration microbenchmarks
         \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
         \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
         \\  blaze patch <b3:val_id> <delta_file> [--stats]
@@ -195,5 +195,5 @@ fn cmdExplain(args: []const Bytes, stdout: *Io.Writer) !u8 {
 }
 
 test {
-    _ = ixtb;
+    _ = verify_bundle;
 }

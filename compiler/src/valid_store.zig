@@ -60,7 +60,7 @@ fn publish(dir: Io.Dir, io: Io, path: Bytes, data: Bytes, make_path: bool) !void
     try f.file.writeStreamingAll(io, data);
     try f.replace(io);
 }
-const binary_ast = @import("ood/binary_ast.zig");
+const binary_ast = @import("accel/binary_ast.zig");
 
 // binary_ast caps SIMD scratch at 256 chunks. For larger slabs use the same
 // chunk counters and tree reduction with dynamically sized scratch.
