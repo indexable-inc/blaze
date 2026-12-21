@@ -23,7 +23,7 @@ const projection_mod = @import("projection.zig");
 const blanketSubst = projection_mod.blanketSubst;
 
 pub fn associatedConstSubst(res: *const resolve.ResolveResult, ctx: *const TypeContext, item: ItemId, ty: TypeId) TypeSubst {
-    if (res.items.items(.is_blanket)[item]) return blanketSubst(res, ctx, item, ty);
+    if (res.items.items(.flags)[item].is_blanket) return blanketSubst(res, ctx, item, ty);
     var bindings = if (ctx.nominalSubst(ty)) |args| args.* else TypeSubst{};
     bindings.self_ty = ty;
     bindings.self_owner_sym = res.items.items(.owner_type)[item];

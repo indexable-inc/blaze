@@ -146,7 +146,7 @@ fn registerBlockMethods(gpa: Allocator, scratch: Allocator, ws: *workspace.Works
                 }
 
                 try res.declaring_block.put(scratch, method, block);
-                try res.items.append(scratch, .{ .kind = .method_def, .name = name, .scope = scope, .owner_type = symbol, .trait_name = trait, .file_id = fi, .ast_node = member, .impl_node = node, .resolved = true });
+                try res.items.append(scratch, .{ .kind = .method_def, .name = name, .scope = scope, .owner_type = symbol, .trait_name = trait, .file_id = fi, .ast_node = member, .impl_node = node, .flags = .{ .resolved = true } });
             }
         }
     }

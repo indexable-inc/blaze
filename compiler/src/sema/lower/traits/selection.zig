@@ -165,9 +165,9 @@ pub fn implReceiverSubst(
     // Match the impl's parameter names, which can differ from the nominal slots.
     const impl_node = res.items.items(.impl_node)[item_id];
     var impl_self = concrete_self;
-    if (res.items.items(.is_blanket)[item_id]) {
+    if (res.items.items(.flags)[item_id].is_blanket) {
         // Only T loses a reference in impl<T> Trait for &T. Self stays &T.
-        const param = if (res.items.items(.is_ref_blanket)[item_id]) tctx.derefType(concrete_self) else concrete_self;
+        const param = if (res.items.items(.flags)[item_id].is_ref_blanket) tctx.derefType(concrete_self) else concrete_self;
         subst = typeck.blanketSubst(res, tctx, item_id, param);
     } else if (impl_node != parser.null_node) {
         if (concrete_self < tctx.types.len and tctx.types.items(.tag)[concrete_self] == .array and ast.nodes.items(.tag)[ast.implInfo(impl_node).self_ty] == .ty_array) {

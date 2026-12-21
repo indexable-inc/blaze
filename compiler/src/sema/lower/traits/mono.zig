@@ -230,7 +230,7 @@ pub fn ensureMonoFnWithConsts(
     const pointer_impl = isRawPointer(tctx, self_ty_in) and
         (res.items.items(.impl_node)[item_id] == parser.null_node or
             (if (tctx.fn_sigs.get(item_id)) |sig| isRawPointer(tctx, sig.owner_type_id) else false));
-    const concrete_self = fixedAliasSelf(tctx, item_id) orelse if (res.items.items(.is_ref_blanket)[item_id] or pointer_impl) self_ty_in else if (self_ty_in != typeck.TY_ERROR) blk: {
+    const concrete_self = fixedAliasSelf(tctx, item_id) orelse if (res.items.items(.flags)[item_id].is_ref_blanket or pointer_impl) self_ty_in else if (self_ty_in != typeck.TY_ERROR) blk: {
         // A default method or a Box/Arc impl borrows the descriptor as Self.
         const tags = tctx.types.items(.tag);
         var base = self_ty_in;
