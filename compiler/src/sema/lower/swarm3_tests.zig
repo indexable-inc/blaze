@@ -5,8 +5,12 @@ const arm = @import("../../codegen/aarch64.zig");
 const opt = @import("../../ir/opt.zig");
 
 fn check(source: []const u8) !void {
+    return checkCrate("swarm3", source);
+}
+
+fn checkCrate(crate_name: []const u8, source: []const u8) !void {
     const gpa = std.testing.allocator;
-    var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "swarm3", source, .{ .include_tests = true });
+    var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, crate_name, source, .{ .include_tests = true });
     defer ws.deinit(gpa);
     var res = try root.resolve.resolveWorkspace(gpa, &ws);
     defer res.deinit(gpa);
@@ -253,6 +257,43 @@ test "swarm3 wide pairs and lone surrogate" {
         \\    assert_eq!(it.next(), Some(0xdc00u16));
         \\    let units = [0xd800u16, 0xdc00u16, 0xd800u16];
         \\    assert_eq!(String::from_utf16_lossy(&units), "𐀀�");
+        \\}
+    );
+}
+
+test "swarm3 generic SIMD splat preserves the vector owner and lane count" {
+    try check(
+        \\use core::arch::x86_64::*;
+        \\trait Vector { fn splat(byte: u8) -> Self; }
+        \\impl Vector for __m128i {
+        \\    fn splat(byte: u8) -> Self { unsafe { _mm_set1_epi8(byte as i8) } }
+        \\}
+        \\impl Vector for __m256i {
+        \\    fn splat(byte: u8) -> Self { unsafe { _mm256_set1_epi8(byte as i8) } }
+        \\}
+        \\fn repeat<V: Vector>(byte: u8) -> V { V::splat(byte) }
+        \\#[test] fn check() {
+        \\    unsafe {
+        \\        let x = repeat::<__m128i>(42);
+        \\        assert_eq!(_mm_cvtsi128_si64(x), 0x2a2a2a2a2a2a2a2ai64);
+        \\        let y = repeat::<__m256i>(255);
+        \\        assert_eq!(_mm256_movemask_epi8(y) as u32, 0xffffffffu32);
+        \\    }
+        \\}
+    );
+}
+
+test "swarm3 Windows console flags respect grouped imports and aliases" {
+    try checkCrate("windows_sys",
+        \\pub mod Win32;
+        \\use crate::Win32::System::Console::{
+        \\    ENABLE_VIRTUAL_TERMINAL_PROCESSING, FOREGROUND_BLUE as BLUE,
+        \\    FOREGROUND_GREEN, FOREGROUND_RED, FOREGROUND_INTENSITY,
+        \\};
+        \\#[test] fn check() {
+        \\    let mode = 3u32 | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        \\    assert_eq!(mode, 7u32);
+        \\    assert_eq!(BLUE | FOREGROUND_GREEN | FOREGROUND_RED | FOREGROUND_INTENSITY, 15u16);
         \\}
     );
 }

@@ -478,3 +478,32 @@ pub fn dequeSlices(self: *FnLowerer, vec: Val) ![2]Val {
         .{ .kind = .slice, .ty = slice, .val = ptr, .len = try b.sub(len, first) },
     };
 }
+
+// An unsuffixed vec![0; n] has identical initialized bytes for any narrower
+// integer element. Its first pointer use can settle the type without moving
+// storage. Keep the conservative element capacity and reject prior uses.
+pub fn refineZeroBuffer(self: *FnLowerer, node: root.NodeIndex, recv: Val, hint: TypeId) !Val {
+    const tc = self.tctx;
+    if (tc.types.items(.tag)[hint] != .ptr_mut or tc.types.items(.tag)[recv.ty] != .vec_ty or self.bufferElem(recv.ty) != typeck.TY_U64) return recv;
+    const elem = tc.types.items(.a)[hint];
+    if (!tc.isInt(elem) or tc.layoutOf(elem).size > 8 or elem == typeck.TY_U64) return recv;
+    const name = try self.localPathSym(node);
+    if (name == .empty or self.macro_ast != null) return recv;
+    const tree = self.ast();
+    const tags = tree.nodes.items(.tag);
+    var prev = node;
+    while (prev > 0) {
+        prev -= 1;
+        if (tags[prev] == .expr_path and try self.localPathSym(prev) == name) return recv;
+        if (tags[prev] != .stmt_let) continue;
+        const info = tree.letInfo(prev);
+        if (info.pat == parser.null_node or try typeck.extractPatNameInAst(tree, self.gpa, self.ws, self.file_id, info.pat) != name) continue;
+        if (info.ty != parser.null_node or info.init_expr == parser.null_node or tags[info.init_expr] != .expr_macro_call) return recv;
+        const start = tree.nodes.items(.main_tok)[info.init_expr];
+        const end = tree.nodes.items(.rhs)[info.init_expr];
+        const tokens = self.lexed().tokens.items(.tag);
+        if (start + 5 >= end or !std.mem.eql(u8, self.tokSlice(start), "vec") or tokens[start + 1] != .bang or !std.mem.eql(u8, self.tokSlice(start + 3), "0") or tokens[start + 4] != .semi) return recv;
+        return self.inferVecReceiver(node, recv, elem);
+    }
+    return recv;
+}

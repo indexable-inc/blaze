@@ -87,6 +87,7 @@ pub const TypeContext = struct {
     io_repeat: ?TypeId = null,
     host_types: [std.enums.values(HostType).len]?TypeId = @splat(null),
     ipv6_addr: ?TypeId = null,
+    x86_vectors: [2]?TypeId = @splat(null),
     neon_types: [std.enums.values(resolve.NeonType).len]?TypeId = @splat(null),
     alloc_layout: ?TypeId = null,
     ffi_void: ?TypeId = null,
@@ -112,6 +113,19 @@ pub const TypeContext = struct {
     signature_names: []SignatureName = &.{},
 
     const HostType = resolve.HostType;
+
+    // Keep intrinsic vector owners distinct from ordinary arrays of equal size.
+    pub fn x86Vector(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, name: []const u8) !?TypeId {
+        const index: usize = if (std.mem.eql(u8, name, "__m128i")) 0 else if (std.mem.eql(u8, name, "__m256i")) 1 else return null;
+        const slot = &self.x86_vectors[index];
+        if (slot.*) |ty| return ty;
+        const bytes: u32 = if (index == 0) 16 else 32;
+        const storage = try self.internArray(gpa, TY_U64, bytes / 8);
+        const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, name), &.{.empty}, &.{storage});
+        self.structs.items(.@"align")[self.types.items(.a)[ty]] = bytes;
+        slot.* = ty;
+        return ty;
+    }
 
     pub fn neonType(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, name: []const u8) !?TypeId {
         return builtins_mod.neonType(self, gpa, ws, name);

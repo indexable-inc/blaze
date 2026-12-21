@@ -298,6 +298,8 @@ pub fn derefAll(self: *const TypeContext, ty_in: TypeId) TypeId {
 pub fn builtinOwner(self: *const TypeContext, deref_ty: TypeId) ?[]const u8 {
     if (deref_ty >= self.types.len) return null;
     if (self.isIoError(deref_ty)) return resolve.io_error_owner;
+    if (self.x86_vectors[0] == deref_ty) return "__m128i";
+    if (self.x86_vectors[1] == deref_ty) return "__m256i";
     return switch (deref_ty) {
         TY_BOOL => "bool",
         TY_CHAR => "char",

@@ -14,6 +14,10 @@ const invokeCombinatorCallable = @import("option_result.zig").invokeCombinatorCa
 
 // Decode WTF-8 directly so lone surrogate code units survive OsStr round trips.
 pub fn encodeWide(self: *FnLowerer, recv: Val) anyerror!Val {
+    return self.vecIntoIter(try wideBuffer(self, recv), typeck.TY_U16);
+}
+
+pub fn wideBuffer(self: *FnLowerer, recv: Val) anyerror!Val {
     const bytes = try self.coerceToByteSlice(recv);
     const units = try self.newVec(typeck.TY_U16);
     const b = &self.b;
@@ -48,7 +52,7 @@ pub fn encodeWide(self: *FnLowerer, recv: Val) anyerror!Val {
     try b.sealBlock(check);
     b.switchToBlock(done);
     try b.sealBlock(done);
-    return self.vecIntoIter(units, typeck.TY_U16);
+    return units;
 }
 
 pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current: Val, pointee: TypeId) anyerror!Val {
