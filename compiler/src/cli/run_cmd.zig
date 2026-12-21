@@ -31,6 +31,42 @@ const frontendFailed = @import("check_cmd.zig").frontendFailed;
 const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
 const TestEnv = @import("test_env.zig").TestEnv;
 
+// The shared driver parallelizes fail-fast waves only. On a body error,
+// replay the selected roots for diagnostics, stopping as soon as the
+// requested budget is full. Never codegen a partially recovered module.
+fn lowerTests(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tc: *typeck.TypeContext, opts: lower.LowerOptions) !lower.LoweredModule {
+    if (opts.collect_errors <= 1) return lower.lowerWorkspace(gpa, ws, res, tc, opts);
+    var fast = opts;
+    fast.collect_errors = 1;
+    fast.json_errors = false;
+    fast.print_error = false;
+    const failure = if (lower.lowerWorkspace(gpa, ws, res, tc, fast)) |module| return module else |err| err;
+    if (failure == error.OutOfMemory) return failure;
+
+    var local = res.*;
+    var out: lower.LoweredModule = .{ .array_methods_start = res.items.len };
+    errdefer out.deinit(gpa);
+    try @import("../sema/lower/traits.zig").registerArrays(gpa, ws, &local);
+    defer if (local.items.len != res.items.len) local.items.deinit(gpa);
+    const files = local.items.items(.file_id);
+    if (ws.interner.lookup("into_iter")) |method| {
+        for (local.items.items(.name), local.items.items(.kind), 0..) |name, kind, i| {
+            if (name == method and kind == .method_def)
+                try out.into_iter_items.put(gpa, .{ .file = files[i], .node = local.items.items(.ast_node)[i] }, @intCast(i));
+        }
+    }
+    for (local.test_items.items) |entry| {
+        if (entry.ignored) continue;
+        _ = try lower.ensureMonoFn(gpa, ws, &local, tc, &out, entry.item_id, typeck.TY_ERROR, @splat(typeck.TY_ERROR));
+    }
+    var next: usize = 0;
+    while (next < out.work_queue.items.len and out.diagnostics.items.len < opts.collect_errors) : (next += 1) {
+        try @import("../sema/lower/core/driver.zig").lowerSingleFunction(gpa, ws, &local, tc, &out, opts, out.work_queue.items[next]);
+    }
+    if (out.diagnostics.items.len == 0) return failure;
+    return out;
+}
+
 fn pruneRun(gpa: Allocator, lowered: *lower.LoweredModule, tests: bool) !void {
     var main_root: [1]ssa.FnId = undefined;
     const roots = if (tests) try gpa.alloc(ssa.FnId, lowered.test_fns.items.len) else main_root[0..];
@@ -122,7 +158,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 continue;
             }
             if (try positiveOption("--timeout-ms", args, &i)) |n| {
-                timeout_ms = n;
+                timeout_ms = @min(n, 5000);
                 continue;
             }
         }
@@ -281,7 +317,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                     std.mem.indexOf(u8, name, pattern) != null;
                 if (hit) break true;
             } else filters.items.len == 0;
-            if ((workspace.isSource(path) and ws.files.items(.crate_id)[file] != 0) or !matched or (selection == .ignored and !entry.ignored)) {
+            const owner = ws.files.items(.crate_id)[file];
+            const root = ws.crates.items(.root_file)[owner];
+            const dependency = owner != 0 and (workspace.isSource(path) or (root != workspace.NONE and std.fs.path.isAbsolute(ws.interner.get(ws.files.items(.path)[root]))));
+            if (dependency or !matched or (selection == .ignored and !entry.ignored)) {
                 gpa.free(entry.qualified_name);
                 continue;
             }
@@ -298,6 +337,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
     }
     const opts: lower.LowerOptions = .{
+        .jobs = jobs,
         .mode = .native,
         .emit_macho_entry = false,
         .test_mode = test_mode,
@@ -310,13 +350,17 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     const demand = probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and !sfi_fast;
     var state: @import("../tier0/demand.zig").Demand = .{ .ws = &ws, .res = res, .tc = &tctx, .opts = opts };
     defer state.deinit(gpa);
-    var lowered = (if (demand) state.start(gpa) else lower.lowerWorkspace(gpa, &ws, &res, &tctx, opts)) catch |err| {
+    var lowered = (if (demand) state.start(gpa) else if (test_mode) lowerTests(gpa, &ws, &res, &tctx, opts) else lower.lowerWorkspace(gpa, &ws, &res, &tctx, opts)) catch |err| {
         if (err == error.NoMain) return diagnose("no `fn main` found in {s}", .{path});
         if (target.json_errors and err != error.OutOfMemory) return 1;
         return err;
     };
     defer lowered.deinit(gpa);
     if (lowered.diagnostics.items.len != 0) {
+        if (test_mode and show_stats and !target.json_errors and !unified) {
+            const end = Io.Clock.Timestamp.now(io, .boot);
+            try stdout.print("blaze test: files={d} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} total_ms={d:.3} errors={d} ran=0\n", .{ ws.files.len, parse_ms, elapsedMs(t1, t2), elapsedMs(t2, end), elapsedMs(t0, end), lowered.diagnostics.items.len });
+        }
         if (unified and !target.json_errors) {
             const diagnostics = try checkDiagnostics(scratch.allocator(), &ws, lowered.diagnostics.items, lowered.diagnostics.items.len);
             try emitReport(report.errorReport(common.command, path, "Lowering failed", diagnostics));
@@ -398,10 +442,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 continue;
             }
             const start = Io.Clock.Timestamp.now(io, .boot);
-            const outcome = try arena.callTestWithTimeout(entry.fn_id, timeout_ms);
-            const ok = if (entry.should_panic) outcome == .panicked else outcome == .passed;
-            if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = if (outcome == .timed_out) .timeout else if (ok) .pass else .fail, .duration_ms = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot)) });
-            if (outcome == .timed_out) {
+            const outcome = try runTest(&arena, entry, timeout_ms);
+            const ok = outcome == .pass;
+            if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = outcome, .duration_ms = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot)) });
+            if (outcome == .timeout) {
                 failed += 1;
                 if (!unified) try stdout.print("test {s} ... TIMEOUT ({d} ms)\n", .{ entry.name, timeout_ms });
                 continue;
@@ -555,4 +599,33 @@ fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image) !u64 {
             return @intFromBool(image.kind == .result and std.mem.readInt(u64, buf[0..8], .little) != 0);
         },
     }
+}
+
+const TestExit = enum(u8) { invocation_failed = 101, timeout, pass, fail };
+
+// A native fault must not take down the harness or count as an expected
+// panic. The child inherits the compiled image, argv and descriptors. Its
+// timer can only interrupt the JIT thread, never a parked compiler worker.
+fn runTest(arena: *const jit.JitArena, entry: lower.LoweredTest, timeout_ms: u32) !report.TestStatus {
+    if (comptime builtin.cpu.arch != .aarch64 or (!builtin.os.tag.isDarwin() and builtin.os.tag != .linux))
+        return error.UnsupportedPlatform;
+    const pid = std.c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        const outcome = arena.callTestWithTimeout(entry.fn_id, timeout_ms) catch std.c._exit(@backingInt(TestExit.invocation_failed));
+        if (outcome == .timed_out) std.c._exit(@backingInt(TestExit.timeout));
+        const ok = if (entry.should_panic) outcome == .panicked else outcome == .passed;
+        std.c._exit(@backingInt(if (ok) TestExit.pass else TestExit.fail));
+    }
+    var status: c_int = 0;
+    while (std.c.waitpid(pid, &status, 0) < 0) {
+        if (std.c.errno(-1) != .INTR) return error.WaitFailed;
+    }
+    if (status & 0x7f != 0) return .fail;
+    return switch (status >> 8) {
+        @backingInt(TestExit.invocation_failed) => error.TestInvocationFailed,
+        @backingInt(TestExit.timeout) => .timeout,
+        @backingInt(TestExit.pass) => .pass,
+        else => .fail,
+    };
 }
