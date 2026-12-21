@@ -352,7 +352,20 @@ pub fn ensureMonoFnWithConsts(
     const pointer_impl = isRawPointer(tctx, self_ty_in) and
         (res.items.items(.impl_node)[item_id] == parser.null_node or
             (if (tctx.fn_sigs.get(item_id)) |sig| isRawPointer(tctx, sig.owner_type_id) else false));
-    const concrete_self = fixedAliasSelf(tctx, item_id) orelse if (res.items.items(.is_ref_blanket)[item_id] or pointer_impl) self_ty_in else if (self_ty_in != typeck.TY_ERROR) tctx.derefAll(self_ty_in) else blk: {
+    const concrete_self = fixedAliasSelf(tctx, item_id) orelse if (res.items.items(.is_ref_blanket)[item_id] or pointer_impl) self_ty_in else if (self_ty_in != typeck.TY_ERROR) blk: {
+        // A default method or a Box/Arc impl borrows the descriptor as Self.
+        const tags = tctx.types.items(.tag);
+        var base = self_ty_in;
+        while (base < tags.len and (tags[base] == .ref_imm or tags[base] == .ref_mut))
+            base = tctx.derefType(base);
+        if (base < tags.len and tags[base] == .box_ty) {
+            if (res.items.items(.impl_node)[item_id] == parser.null_node) break :blk base;
+            if (tctx.fn_sigs.get(item_id)) |sig| {
+                if (sig.owner_type_id < tags.len and tags[sig.owner_type_id] == .box_ty) break :blk base;
+            }
+        }
+        break :blk tctx.derefAll(self_ty_in);
+    } else blk: {
         const owner_sym = res.items.items(.owner_type)[item_id];
         if (owner_sym != .empty) {
             if (res.scopedType(res.items.items(.scope)[item_id], owner_sym) orelse res.lookupType(owner_sym)) |ti| {

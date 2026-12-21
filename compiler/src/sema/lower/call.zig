@@ -1804,8 +1804,23 @@ pub fn convertInto(self: *FnLowerer, recv: Val, hint_ty: TypeId) anyerror!Val {
     {
         return self.copyBuffer(hint_ty, recv);
     }
-    if (self.tctx.structNameSym(hint_ty)) |target_sym| {
+    const target: ?SymId = switch (htag) {
+        .vec_ty => if (self.tctx.types.items(.b)[hint_ty] == 0) self.ws.interner.lookup("Vec") else null,
+        .string_ty => self.ws.interner.lookup("String"),
+        .box_ty => self.ws.interner.lookup(if (self.tctx.types.items(.b)[hint_ty] == 0) "Box" else "Arc"),
+        else => self.tctx.structNameSym(hint_ty),
+    };
+    if (target) |target_sym| {
         if (try self.callFromImpl(target_sym, hint_ty, recv, null)) |converted| return converted;
+    }
+    // A scalar reference must become an aggregate address before the sret copy.
+    if (deref_ty == hint_ty and self.tctx.isAggregate(hint_ty)) {
+        if (recv.kind == .scalar) return self.loadThroughRefs(recv);
+        if (recv.kind == .agg_ptr) {
+            var aggregate = recv;
+            aggregate.ty = hint_ty;
+            return aggregate;
+        }
     }
     return recv;
 }
@@ -3655,7 +3670,14 @@ pub fn emitAbiCall(self: *FnLowerer, spec: MonoFnSpec, callee_abi: FnAbi, indire
                 const target_tag = self.tctx.types.items(.tag)[target];
                 if (receiver.ty == target and !isPairType(self.tctx, p.ty) and
                     (receiver.kind == .dyn_obj or target_tag == .ref_imm or target_tag == .ref_mut or isRawPointer(self.tctx, target)))
+                {
+                    // A returned iterator can retain &self beyond this frame.
+                    if (receiver.kind == .dyn_obj) {
+                        if (@import("expr.zig").takeMethodRecvPlace(self, target)) |ptr|
+                            break :blk Val{ .kind = .scalar, .ty = p.ty, .val = ptr };
+                    }
                     break :blk try self.referenceValue(receiver, self.tctx.types.items(.tag)[p.ty] == .ref_mut);
+                }
                 // Owned primitives and fieldless enum discriminants need storage for &self.
                 if (receiver.ty == target and target != p.ty and
                     (self.tctx.types.items(.tag)[target] == .prim or

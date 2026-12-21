@@ -97,7 +97,7 @@ pub const RangeKind = enum(u32) {
 
     fn named(name: []const u8) ?RangeKind {
         inline for (.{ "Range", "RangeInclusive", "RangeFull", "RangeFrom", "RangeTo", "RangeToInclusive" }, 0..) |spelling, index| {
-            if (std.mem.eql(u8, name, spelling)) return @enumFromInt(index);
+            if (std.mem.eql(u8, name, spelling)) return @fromBackingInt(@intCast(index));
         }
         return null;
     }
@@ -437,7 +437,7 @@ pub const TypeContext = struct {
 
     pub fn neonType(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, name: []const u8) !?TypeId {
         const kind = std.meta.stringToEnum(resolve.NeonType, name) orelse return null;
-        const slot = &self.neon_types[@intFromEnum(kind)];
+        const slot = &self.neon_types[@backingInt(kind)];
         if (slot.*) |ty| return ty;
         _ = ws;
         const elem: TypeId = switch (kind) {
@@ -485,11 +485,18 @@ pub const TypeContext = struct {
     }
 
     pub fn hostType(self: *const TypeContext, kind: HostType) ?TypeId {
-        return self.host_types[@intFromEnum(kind)];
+        return self.host_types[@backingInt(kind)];
     }
 
     pub const OpenField = enum(u32) {
-        read, write, append, truncate, create, create_new, mode, custom_flags,
+        read,
+        write,
+        append,
+        truncate,
+        create,
+        create_new,
+        mode,
+        custom_flags,
 
         const names = blk: {
             var result: [std.enums.values(OpenField).len][]const u8 = undefined;
@@ -498,13 +505,13 @@ pub const TypeContext = struct {
         };
 
         pub fn offset(self: OpenField) u32 {
-            return @intFromEnum(self) * 8;
+            return @backingInt(self) * 8;
         }
     };
 
     pub fn internHost(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, kind: HostType) Allocator.Error!TypeId {
         const name = if (kind == .Scope) "std::thread::Scope" else @tagName(kind);
-        const slot = &self.host_types[@intFromEnum(kind)];
+        const slot = &self.host_types[@backingInt(kind)];
         if (slot.*) |ty| return ty;
         const names: []const []const u8 = switch (kind) {
             .OpenOptions => &OpenField.names,
@@ -561,7 +568,7 @@ pub const TypeContext = struct {
         var key = GenericTypeKey{ .item_id = NONE };
         key.const_args[0] = 6;
         if (self.generic_type_cache.get(key)) |ty| return ty;
-        const names = [_]SymId{ try ws.interner.intern(gpa, "state") };
+        const names = [_]SymId{try ws.interner.intern(gpa, "state")};
         const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::sync::Once"), &names, &.{TY_U64});
         try self.generic_type_cache.put(gpa, key, ty);
         return ty;
@@ -858,11 +865,11 @@ pub const TypeContext = struct {
     }
 
     pub fn internRangeKind(self: *TypeContext, gpa: Allocator, elem: TypeId, kind: RangeKind) !TypeId {
-        return self.internRaw(gpa, .range_ty, if (kind == .full) TY_VOID else elem, @intFromEnum(kind));
+        return self.internRaw(gpa, .range_ty, if (kind == .full) TY_VOID else elem, @backingInt(kind));
     }
 
     pub fn rangeKind(self: *const TypeContext, ty: TypeId) RangeKind {
-        return @enumFromInt(self.types.items(.b)[ty]);
+        return @fromBackingInt(@intCast(self.types.items(.b)[ty]));
     }
 
     pub fn rangeStride(self: *TypeContext, ty: TypeId) u32 {
@@ -1325,6 +1332,11 @@ pub const TypeContext = struct {
                 else => .{ .size = 8, .@"align" = 8 },
             },
             .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .box_ty => {
+                // Until fields are published, the pointee may still have a slice tail.
+                if (a < self.types.len and self.types.items(.tag)[a] == .struct_ty) {
+                    const sid = self.types.items(.a)[a];
+                    if (self.structs.items(.layout_state)[sid] == .unpublished) self.provisional_layout = true;
+                }
                 if (self.isFatSlice(ty) or self.isFatDyn(ty) or self.isDstRef(ty)) return .{ .size = 16, .@"align" = 8 };
                 return .{ .size = 8, .@"align" = 8 };
             },
@@ -1334,7 +1346,7 @@ pub const TypeContext = struct {
                 const payload = self.layoutOfDepth(a, depth + 1);
                 return .{ .size = 8 + alignUp(payload.size, 8), .@"align" = 8 };
             },
-            .metadata_ty => return .{ .size = if (a == 0) @intFromEnum(MetadataField.blocks) + 8 else 8, .@"align" = 8 },
+            .metadata_ty => return .{ .size = if (a == 0) @backingInt(MetadataField.blocks) + 8 else 8, .@"align" = 8 },
             .range_ty => {
                 // Preserve the two word slots used by integer iterators.
                 const elem = self.layoutOfDepth(a, depth + 1);
@@ -1445,6 +1457,10 @@ pub const TypeContext = struct {
                         .size = self.structs.items(.size)[sid],
                         .@"align" = self.structs.items(.@"align")[sid],
                     };
+                }
+                if (state == .unpublished) {
+                    self.provisional_layout = true;
+                    return .{ .size = 8, .@"align" = @max(self.structs.items(.@"align")[sid], 1) };
                 }
                 if (state == .computing) {
                     // Recursive cycle guard (e.g. indirect/cyclic generic struct in real-world crate).
@@ -1634,7 +1650,7 @@ pub const TypeContext = struct {
             .array => self.internArray(gpa, try self.substituteType(gpa, a, subst), b),
             .option_ty => self.internOption(gpa, try self.substituteType(gpa, a, subst)),
             .result_ty => self.internResult(gpa, try self.substituteType(gpa, a, subst), try self.substituteType(gpa, b, subst)),
-            .range_ty => self.internRangeKind(gpa, try self.substituteType(gpa, a, subst), @enumFromInt(b)),
+            .range_ty => self.internRangeKind(gpa, try self.substituteType(gpa, a, subst), @fromBackingInt(@intCast(b))),
             .vec_ty => self.internRaw(gpa, .vec_ty, try self.substituteType(gpa, a, subst), b),
             .once_lock_ty => self.internOnce(gpa, try self.substituteType(gpa, a, subst)),
             .lazy_lock_ty => self.internRaw(gpa, .lazy_lock_ty, try self.substituteType(gpa, a, subst), 0),
@@ -1727,7 +1743,7 @@ pub fn checkWorkspace(
                     .field_len = 0,
                     .size = 0,
                     .@"align" = repr.min_align,
-                    .layout_state = .pending,
+                    .layout_state = .unpublished,
                 });
                 const tid = try ctx.internRaw(gpa, .struct_ty, sid, 0);
                 ctx.item_to_type.putAssumeCapacityNoClobber(item_id, tid);
@@ -1824,6 +1840,7 @@ pub fn checkWorkspace(
         ctx.structs.items(.is_tuple)[sid] = is_tuple;
         ctx.structs.items(.field_start)[sid] = f_start;
         ctx.structs.items(.field_len)[sid] = @intCast(enabled_fields);
+        ctx.structs.items(.layout_state)[sid] = .pending;
     }
 
     // Pass 3b: Resolve enum variant names, discriminants, payload types, and layouts.
@@ -2523,7 +2540,7 @@ fn resolveTypeTokensUncached(
     if (tok_tags[start_tok] == .kw_dyn) {
         const is_io_read = std.mem.eql(u8, name, "Read") and
             ((htok >= start_tok + 3 and tok_tags[htok - 1] == .colon_colon and std.mem.eql(u8, resolve.tokText(src, lexed, htok - 2), "io")) or
-            (htok == start_tok + 1 and res.lookupInScope(type_scope, sym) == null));
+                (htok == start_tok + 1 and res.lookupInScope(type_scope, sym) == null));
         const trait_sym = try ws.interner.intern(gpa, if (is_io_read) "std::io::Read" else name);
         // Keep the associated item across erasure, excluding trailing lifetime bounds.
         if (std.mem.eql(u8, name, "Iterator")) {
@@ -3151,7 +3168,7 @@ pub fn instantiateGenericType(
             .field_len = 0,
             .size = 0,
             .@"align" = repr.min_align,
-            .layout_state = .pending,
+            .layout_state = .unpublished,
             .subst = item_subst,
         });
         const tid = try ctx.internRaw(gpa, .struct_ty, sid, 0);
@@ -3191,6 +3208,7 @@ pub fn instantiateGenericType(
         ctx.structs.items(.is_tuple)[sid] = is_tuple;
         ctx.structs.items(.field_start)[sid] = f_start;
         ctx.structs.items(.field_len)[sid] = @intCast(enabled_fields);
+        ctx.structs.items(.layout_state)[sid] = .pending;
         _ = ctx.layoutOf(tid);
         return tid;
     } else {
@@ -3681,6 +3699,28 @@ pub fn extractPatNameInAst(ast: *const parser.Ast, gpa: Allocator, ws: *workspac
         .pat_ref => return extractPatNameInAst(ast, gpa, ws, file_id, ast.nodes.items(.lhs)[pat_node]),
         else => return .empty,
     }
+}
+
+test "generic field layout waits for a later struct's fields" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\struct Wrapper<T> { value: T }
+        \\struct Container { inner: Wrapper<Payload> }
+        \\struct Payload { bytes: [u8; 256] }
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+
+    const payload = ctx.item_to_type.get(res.lookupType(ws.interner.lookup("Payload").?).?).?;
+    const container = ctx.item_to_type.get(res.lookupType(ws.interner.lookup("Container").?).?).?;
+    const wrapper = ctx.lookupStructFieldByIndex(container, 0).?.ty;
+    try std.testing.expectEqual(payload, ctx.lookupStructFieldByIndex(wrapper, 0).?.ty);
+    try std.testing.expectEqual(256, ctx.layoutOf(payload).size);
+    try std.testing.expectEqual(256, ctx.layoutOf(wrapper).size);
 }
 
 test "generic field layout sees enum payload after publication" {
