@@ -595,6 +595,15 @@ test "library bodies float math module" {
     , "true true true\ntrue true\n");
 }
 
+test "library bodies float neighbors and reciprocal" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {} {}", 0.0f64.next_up().to_bits(), 0.0f32.next_down().to_bits(), 2.0f32.recip() == 0.5);
+        \\    println!("{} {}", 1.0f64.next_up().next_down() == 1.0, f32::INFINITY.next_up().is_infinite());
+        \\}
+    , "1 2147483649 true\ntrue true\n");
+}
+
 test "library bodies float abs exp and copysign" {
     try expectProgramOutput(
         \\fn main() {
