@@ -4,7 +4,6 @@ const manifest = @import("../../front/manifest.zig");
 const macro = @import("../../front/macro/mod.zig");
 const readFileAnyPath = @import("discovery.zig").readFileAnyPath;
 const openDirAnyPath = @import("discovery.zig").openDirAnyPath;
-const excluded = @import("discovery.zig").excluded;
 const CargoGraph = @import("graph.zig").CargoGraph;
 
 pub const DiskSource = struct { name: []const u8, path: []const u8 };
@@ -25,6 +24,40 @@ pub const Package = struct {
             if (std.mem.eql(u8, item, name)) return;
         }
         try self.enabled.append(tmp, name);
+    }
+
+    // Cargo creates an implicit feature for an optional dependency unless
+    // a feature explicitly activates it through dep:name.
+    fn implicitFeature(self: *const Package, dep: manifest.Dependency) bool {
+        if (!dep.optional) return false;
+        for (self.m.feature_names.items) |name| {
+            for (self.m.featureEnables(name)) |value| {
+                if (std.mem.startsWith(u8, value, "dep:") and std.mem.eql(u8, value[4..], dep.name)) return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn configureAll(self: *Package, tmp: Allocator) !void {
+        try self.configure(tmp, false, self.m.feature_names.items);
+        for (self.m.dependencies.items) |dep| {
+            if (self.implicitFeature(dep)) try self.configure(tmp, false, &.{dep.name});
+        }
+    }
+
+    pub fn request(self: *Package, tmp: Allocator, feature: []const u8) !bool {
+        var name = feature;
+        if (forwardedFeature(feature, self.m.package.name)) |local| name = local;
+        const known = for (self.m.feature_names.items) |decl| {
+            if (std.mem.eql(u8, name, decl)) break true;
+        } else if (self.m.findDependency(name)) |dep| self.implicitFeature(dep) else false;
+        if (!known) {
+            const slash = std.mem.findScalar(u8, name, '/') orelse return false;
+            if (slash + 1 == name.len or std.mem.findScalar(u8, name[slash + 1 ..], '/') != null) return false;
+            if (self.m.findDependency(std.mem.trimEnd(u8, name[0..slash], "?")) == null) return false;
+        }
+        try self.configure(tmp, false, &.{name});
+        return true;
     }
 
     pub fn configure(self: *Package, tmp: Allocator, defaults: bool, requested: []const []const u8) !void {
@@ -179,6 +212,7 @@ pub fn readLock(self: *CargoGraph, start: []const u8) !void {
 // An ancestor lock may omit optional dependencies, including ones enabled
 // by a forwarded feature (e.g. rand_core/os_rng). Keep each default atomic.
 fn restrictDefaults(self: *CargoGraph, root: *Package) !void {
+    if (root.enabled.items.len == 0) return;
     var kept: std.ArrayList([]const u8) = .empty;
     for (root.m.default_features.items) |feature| {
         if (try availableDefault(self, root, feature)) try kept.append(self.tmp, feature);
@@ -321,9 +355,7 @@ fn readRaw(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {
 }
 pub fn register(self: *CargoGraph, dir: []const u8, m: manifest.Manifest) !void {
     try self.dirs.put(self.tmp, dir, @intCast(self.packages.items.len));
-    var pkg = Package{ .dir = dir, .m = m };
-    try pkg.configure(self.tmp, true, &.{});
-    try self.packages.append(self.tmp, pkg);
+    try self.packages.append(self.tmp, .{ .dir = dir, .m = m });
 }
 pub fn canonical(self: *CargoGraph, path: []const u8) ![]const u8 {
     if (self.dirs.getKey(path)) |known| return known;
@@ -350,12 +382,10 @@ pub fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency)
                     break;
                 }
                 if (m.has_workspace) {
-                    for (m.workspace_members.items) |member| {
-                        if (excluded(&m, member)) continue;
-                        const sub = try std.fs.path.join(self.tmp, &.{ base, member });
-                        if (try read(self, sub)) |candidate| {
-                            if (std.mem.eql(u8, candidate.package.name, dep.package orelse dep.name)) return try canonical(self, sub);
-                        }
+                    const members = try @import("membership.zig").collect(self, base, m);
+                    for (members.entries.items) |member| {
+                        if (std.mem.eql(u8, member.data.package.name, dep.package orelse dep.name))
+                            return try canonical(self, try std.fs.path.join(self.tmp, &.{ base, member.rel }));
                     }
                     break;
                 }
@@ -418,7 +448,8 @@ test "vendored defaults keep local and locked branches but prune absent forwarde
     var graph = CargoGraph{ .tmp = a, .io = io };
     try register(&graph, try tmp.dir.realPathFileAlloc(io, "vendor/root", a), m);
     const root = &graph.packages.items[0];
-    try t.expect(root.cfg.hasFeature("nested"));
+    // Registration leaves defaults undecided until the command supplies its selection.
+    try t.expectEqual(0, root.enabled.items.len);
     try graph.prepareRoot(.{ .resolve_cargo_lock = true, .include_tests = true });
     try t.expect(root.cfg.hasFeature("plain"));
     try t.expect(root.cfg.hasFeature("local"));

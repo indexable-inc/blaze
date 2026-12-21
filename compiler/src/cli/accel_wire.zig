@@ -364,11 +364,37 @@ const LazySuite = struct {
     }
 };
 
-pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, timeout_ms: u32, panic_addr: u64, ignored: *usize) !IncTestStats {
-    return runIncrementalTestsWithCases(gpa, io, stdout, module, tests, cache_path, timeout_ms, panic_addr, ignored, true, null, 0, 0);
-}
+const default_selection = @import("../sema/workspace/mod.zig").LoadOptions{};
 
-pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, timeout_ms: u32, panic_addr: u64, ignored: *usize, emit_lines: bool, cases_out: ?*std.ArrayList(reports.TestCase), argc: u64, argv_ptr: u64) !IncTestStats {
+pub fn runIncrementalTests(stdout: anytype, options: struct {
+    gpa: Allocator,
+    io: Io,
+    module: *const ssa.Module,
+    tests: []const lower.LoweredTest,
+    cache_path: []const u8,
+    timeout_ms: u32,
+    panic_addr: u64,
+    ignored: *usize,
+    emit_lines: bool = true,
+    cases_out: ?*std.ArrayList(reports.TestCase) = null,
+    argc: u64 = 0,
+    argv_ptr: u64 = 0,
+    feature_key: @import("../cas.zig").ContentId,
+}) !IncTestStats {
+    const gpa = options.gpa;
+    const io = options.io;
+    const module = options.module;
+    const tests = options.tests;
+    const cache_path = options.cache_path;
+    const timeout_ms = options.timeout_ms;
+    const panic_addr = options.panic_addr;
+    const ignored = options.ignored;
+    const emit_lines = options.emit_lines;
+    const cases_out = options.cases_out;
+    const argc = options.argc;
+    const argv_ptr = options.argv_ptr;
+    const feature_key = options.feature_key;
+
     if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -383,6 +409,7 @@ pub fn runIncrementalTestsWithCases(gpa: Allocator, io: Io, stdout: anytype, mod
     const nodes = try a.alloc(inc.FnNode, states.len);
     for (module.functions.items, nodes, states, 0..) |*f, *node, state, id| {
         var h = std.crypto.hash.Blake3.init(.{});
+        h.update(&feature_key);
         h.update(&.{ f.param_count, @backingInt(f.ret_type), if (state.expect_panic) |p| @intFromBool(p) else 2 });
         // Hash per-instruction with ASLR-normalized panic_addr and content-addressed str_ptr.
         inline for (.{ f.param_types[0..f.param_count], f.call_args.items, f.phi_incomings.items, f.blocks.items, f.block_preds.items }) |col| {
@@ -578,12 +605,34 @@ test "incremental .bl cold warm and selective edit" {
     for ([_]usize{ 0, 2, 1 }) |hits| {
         const l = try f.compile(if (hits == 1) "#[test] fn a() -> i32 { 2 } #[test] fn b() {}" else "#[test] fn a() -> i32 { 1 } #[test] fn b() {}", true);
         var ignored: usize = 0;
-        const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&main.jit.blazeTestPanicUnwind), &ignored);
+        const r = try runIncrementalTests(&out.writer, .{
+            .feature_key = default_selection.featureKey(),
+            .gpa = std.testing.allocator,
+            .io = std.testing.io,
+            .module = &l.module,
+            .tests = l.test_fns.items,
+            .cache_path = path,
+            .timeout_ms = 5000,
+            .panic_addr = @intFromPtr(&main.jit.blazeTestPanicUnwind),
+            .ignored = &ignored,
+        });
         try std.testing.expect(r.passed == 2 and r.cache_hits == hits and r.executed_tests == 2 - hits);
         const before = out.written().len;
         var cases: std.ArrayList(reports.TestCase) = .empty;
         defer cases.deinit(std.testing.allocator);
-        _ = try runIncrementalTestsWithCases(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&main.jit.blazeTestPanicUnwind), &ignored, false, &cases, 0, 0);
+        _ = try runIncrementalTests(&out.writer, .{
+            .feature_key = default_selection.featureKey(),
+            .gpa = std.testing.allocator,
+            .io = std.testing.io,
+            .module = &l.module,
+            .tests = l.test_fns.items,
+            .cache_path = path,
+            .timeout_ms = 5000,
+            .panic_addr = @intFromPtr(&main.jit.blazeTestPanicUnwind),
+            .ignored = &ignored,
+            .emit_lines = false,
+            .cases_out = &cases,
+        });
         try std.testing.expectEqual(before, out.written().len);
         try std.testing.expectEqual(2, cases.items.len);
         for (cases.items) |case| {
@@ -771,7 +820,20 @@ test "incremental globals and filesystem always execute with real argv and envp"
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
     var ignored: usize = 0;
     for (0..2) |_| {
-        const r = try runIncrementalTestsWithCases(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, false, null, 2, @intFromPtr(&argv));
+        const r = try runIncrementalTests(&out.writer, .{
+            .feature_key = default_selection.featureKey(),
+            .gpa = std.testing.allocator,
+            .io = std.testing.io,
+            .module = &l.module,
+            .tests = l.test_fns.items,
+            .cache_path = path,
+            .timeout_ms = 5000,
+            .panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
+            .ignored = &ignored,
+            .emit_lines = false,
+            .argc = 2,
+            .argv_ptr = @intFromPtr(&argv),
+        });
         try std.testing.expectEqual(3, r.passed);
         try std.testing.expectEqual(3, r.impure_forced);
         try std.testing.expectEqual(0, r.cache_hits);
@@ -804,7 +866,17 @@ test "Result test entries propagate Err in ordinary and incremental JIT" {
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
     var ignored: usize = 0;
     for (0..2) |_| {
-        const r = try runIncrementalTests(a, std.testing.io, &out.writer, &l.module, l.test_fns.items, path, 5000, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored);
+        const r = try runIncrementalTests(&out.writer, .{
+            .feature_key = default_selection.featureKey(),
+            .gpa = a,
+            .io = std.testing.io,
+            .module = &l.module,
+            .tests = l.test_fns.items,
+            .cache_path = path,
+            .timeout_ms = 5000,
+            .panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
+            .ignored = &ignored,
+        });
         try std.testing.expectEqual(1, r.passed);
         try std.testing.expectEqual(1, r.failed);
     }
@@ -835,7 +907,17 @@ test "incremental direct global_addr and fs syscall require execution without he
     var out: Io.Writer.Allocating = .init(a);
     var ignored: usize = 0;
     for (0..2) |_| {
-        const r = try runIncrementalTests(std.testing.allocator, std.testing.io, &out.writer, &m, &tests, path, 5000, 0, &ignored);
+        const r = try runIncrementalTests(&out.writer, .{
+            .feature_key = default_selection.featureKey(),
+            .gpa = std.testing.allocator,
+            .io = std.testing.io,
+            .module = &m,
+            .tests = &tests,
+            .cache_path = path,
+            .timeout_ms = 5000,
+            .panic_addr = 0,
+            .ignored = &ignored,
+        });
         try std.testing.expectEqual(2, r.passed);
         try std.testing.expectEqual(2, r.impure_forced);
         try std.testing.expectEqual(0, r.cache_hits);

@@ -40,6 +40,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
     const base = try canonical(&graph, dir_path);
     graph.root_dir = base;
     var batch = Batch{ .dir = dir, .io = io, .base_dir = base, .members = undefined, .graph = &graph, .compute_content_hashes = opts.compute_content_hashes, .shards = undefined };
+    var by_sym: []FileId = undefined;
     const mode = lexMode(opts);
     var scope: ?registry.Registry = null;
     if (opts.heap_policy == .all and opts.heapsEnabled() and mode == .auto and !opts.auto_lex_telemetry) {
@@ -57,11 +58,16 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
         const pool = lease.pool;
         try @import("../parallel_loader.zig").ensureShards(gpa, &ws, pool.threadCount());
         batch.shards = ws.shards;
+        batch.use_defaults = opts.workspace_selection == .defaults;
         try batch.collect(tmp, pool);
         try graph.prepareRoot(opts);
-        try members.ensureTotalCapacity(tmp, graph.packages.items.len);
+        // A selected member can also be another root's dependency. Finish
+        // unifying feature requests before parsing or probing any member.
+        const roots_len = graph.packages.items.len;
+        try graph.resolveEdges(&ws, gpa, opts, null);
+        try members.ensureTotalCapacity(tmp, roots_len);
         try ws.crates.ensureTotalCapacity(gpa, graph.packages.items.len);
-        for (graph.packages.items, 0..) |*pkg, i| {
+        for (graph.packages.items[0..roots_len], 0..) |*pkg, i| {
             try graph.configureBuild(pkg, opts, i != 0);
             const m = pkg.m;
             const name = m.lib_name orelse if (m.package.name.len > 0) m.package.name else std.fs.path.basename(pkg.dir);
@@ -81,12 +87,49 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
                 ws.lex_telemetry = try prelex.runWithPool(io, mode, pool);
             }
         }
+        // Choose the root once, before workers expand any module.
+        by_sym = try tmp.alloc(FileId, ws.interner.count() + batch.files.len);
+        @memset(by_sym, NONE);
+        for (batch.files, 0..) |*input, i| {
+            const rel = input.path;
+            const id = @import("discovery.zig").matchOwningCrate(rel, members.items);
+            input.owner = id;
+            by_sym[(try ws.interner.intern(gpa, rel)).index()] = @intCast(i);
+            const is_root = if (members.items[id].lib_path) |lib| std.mem.eql(u8, lib, rel) else isRootName(std.fs.path.basename(rel));
+            if (is_root and ws.crates.items(.root_file)[id] == NONE) ws.crates.items(.root_file)[id] = @intCast(i);
+        }
+        // A nested package's lib can sort before the package's own src/lib.
+        // Prefer conventional targets in the directory index, preserving an
+        // explicit [lib].path and the loose-source fallback.
+        for (members.items, ws.crates.items(.root_file)) |member, *root| {
+            if (member.lib_path == null) {
+                targets: for ([_][]const u8{ "src/lib", "src/main" }) |stem| {
+                    for (source_extensions) |ext| {
+                        const path = try std.mem.concat(tmp, u8, &.{ member.prefix, if (member.prefix.len == 0) "" else "/", stem, ext });
+                        const sym = ws.interner.lookup(path) orelse continue;
+                        const id = by_sym[sym.index()];
+                        if (id == NONE or batch.files[id].owner.? != member.crate_id) continue;
+                        root.* = id;
+                        break :targets;
+                    }
+                }
+            }
+            if (root.* == NONE and member.lib_path == null) {
+                for (graph.packages.items[member.crate_id].m.bins.items) |target| {
+                    const path = target.path orelse continue;
+                    const resolved = try std.fs.path.resolveAlloc(tmp, &.{ member.prefix, path });
+                    const sym = ws.interner.lookup(resolved) orelse continue;
+                    const id = by_sym[sym.index()];
+                    if (id == NONE or batch.files[id].owner.? != member.crate_id) continue;
+                    root.* = id;
+                    break;
+                }
+            }
+        }
         try batch.parseAll(tmp, pool, gpa, &ws, opts);
     }
     const results = batch.results;
     try ws.files.ensureTotalCapacity(gpa, batch.files.len);
-    const by_sym = try tmp.alloc(FileId, ws.interner.count() + batch.files.len);
-    @memset(by_sym, NONE);
     const roots = ws.crates.items(.root_file);
     for (batch.files, results) |input, *slot| {
         const rel = input.path;
@@ -95,45 +138,15 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
         const crate_id = row.crate_id;
         if (row.ast.summary.macro_def_count != 0) members.items[crate_id].has_macros = true;
         const file_id: FileId = @intCast(ws.files.len);
-        row.path = try ws.interner.intern(gpa, rel);
-        by_sym[row.path.index()] = file_id;
-        const is_root_file = if (members.items[crate_id].lib_path) |lib| std.mem.eql(u8, lib, rel) else isRootName(std.fs.path.basename(rel));
-
-        if (is_root_file and roots[crate_id] == NONE) roots[crate_id] = file_id;
+        row.path = ws.interner.lookup(rel).?;
         if (ws.crates.items(.file_len)[crate_id] == 0) ws.crates.items(.file_start)[crate_id] = file_id;
         ws.crates.items(.file_len)[crate_id] += 1;
         ws.files.appendAssumeCapacity(row);
         slot.row = null;
     }
 
-    // A nested package's lib can sort before the package's own src/lib.
-    // Prefer conventional targets in the directory index, preserving an
-    // explicit [lib].path and the loose-source fallback.
-    for (members.items, roots, ws.crates.items(.sysroot_tier)) |member, *root, *tier| {
-        if (member.lib_path == null) {
-            targets: for ([_][]const u8{ "src/lib", "src/main" }) |stem| {
-                for (source_extensions) |ext| {
-                    const path = try std.mem.concat(tmp, u8, &.{ member.prefix, if (member.prefix.len == 0) "" else "/", stem, ext });
-                    const sym = ws.interner.lookup(path) orelse continue;
-                    const id = by_sym[sym.index()];
-                    if (id == NONE or ws.files.items(.crate_id)[id] != member.crate_id) continue;
-                    root.* = id;
-                    break :targets;
-                }
-            }
-        }
-        if (root.* == NONE and member.lib_path == null) {
-            for (graph.packages.items[member.crate_id].m.bins.items) |target| {
-                const path = target.path orelse continue;
-                const resolved = try std.fs.path.resolveAlloc(tmp, &.{ member.prefix, path });
-                const sym = ws.interner.lookup(resolved) orelse continue;
-                const id = by_sym[sym.index()];
-                if (id == NONE or ws.files.items(.crate_id)[id] != member.crate_id) continue;
-                root.* = id;
-                break;
-            }
-        }
-        if (root.* != NONE) tier.* = detectSysrootTier(&ws.files.items(.ast)[root.*].summary);
+    for (roots, ws.crates.items(.sysroot_tier)) |root, *tier| {
+        if (root != NONE) tier.* = detectSysrootTier(&ws.files.items(.ast)[root].summary);
     }
     graph.batch_paths = by_sym;
     try ws.mod_files.ensureTotalCapacity(gpa, @intCast(batch.files.len));
@@ -159,7 +172,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
         }
     }
 
-    try graph.resolve(&ws, gpa, opts, null);
+    try graph.resolveFiles(&ws, gpa, opts);
     // Keep the complete directory index. Only resolve modules reachable
     // from targets after local and imported macros have introduced links.
     const active = try tmp.alloc(bool, ws.files.len);
@@ -375,4 +388,75 @@ test "edition inheritance agrees between workspace and standalone package loader
             } else return error.MissingExpandedFunction;
         }
     }
+}
+
+test "default-members filter sources and exclude removes packages" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const members = "[workspace]\nmembers=['crates/[a-c]', './crates/a']\nexclude=['crates/c']\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = members ++ "default-members=['crates/b']" });
+    inline for (.{ "a", "b", "c" }) |name| {
+        try tmp.dir.createDirPath(t.io, "crates/" ++ name ++ "/src");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/" ++ name ++ "/Cargo.toml", .data = "[package]\nname='" ++ name ++ "'" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/" ++ name ++ "/src/main.rs", .data = "fn main() {}" });
+    }
+    var ws = try Workspace.loadFromPathWithOptions(t.allocator, t.io, root, .{ .workspace_selection = .defaults });
+    defer ws.deinit(t.allocator);
+    try t.expectEqual(1, ws.crates.len);
+    try t.expectEqual(1, ws.files.len);
+    try t.expectEqualStrings("crates/b/src/main.rs", ws.interner.get(ws.files.items(.path)[0]));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = members });
+    var all = try Workspace.loadFromPathWithOptions(t.allocator, t.io, root, .{ .workspace_selection = .defaults });
+    defer all.deinit(t.allocator);
+    try t.expectEqual(2, all.crates.len);
+    try t.expectEqual(2, all.files.len);
+}
+
+test "child modules inherit root budget for builtins and imported rules" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.createDirPath(io, "src");
+    try dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data =
+        \\#![allow(dead_code)]
+        \\#![recursion_limit = "1"]
+        \\macro_rules! emit { () => { line!() } }
+        \\mod child;
+    });
+    for ([_][]const u8{ "fn n() { concat!(file!()); }", "fn n() { emit!(); }" }) |body| {
+        try dir.writeFile(io, .{ .sub_path = "src/child.rs", .data = body });
+        for ([_][]const u8{ ".", "src/lib.rs" }) |target| {
+            const path = try dir.realPathFileAlloc(io, target, t.allocator);
+            defer t.allocator.free(path);
+            try t.expectError(error.MaxExpansionDepth, Workspace.loadFromPathWithOptions(t.allocator, io, path, .{ .jobs = 2 }));
+        }
+    }
+}
+
+test "packaged workspace defaults to root and validates default-members" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const members = "[package]\nname='base'\n[workspace]\nmembers=['nested/*/m?']\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = members });
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "pub fn base() {}" });
+    try tmp.dir.createDirPath(t.io, "nested/one/mä/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "nested/one/mä/Cargo.toml", .data = "[package]\nname='one'" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "nested/one/mä/src/lib.rs", .data = "pub fn one() {}" });
+    const opts = LoadOptions{ .workspace_selection = .defaults };
+    var ws = try Workspace.loadFromPathWithOptions(t.allocator, t.io, root, opts);
+    defer ws.deinit(t.allocator);
+    try t.expectEqual(1, ws.files.len);
+    try t.expectEqualStrings("src/lib.rs", ws.interner.get(ws.files.items(.path)[0]));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = members ++ "default-members=['nonmember']" });
+    try t.expectError(error.DefaultNotWorkspaceMember, Workspace.loadFromPathWithOptions(t.allocator, t.io, root, opts));
 }

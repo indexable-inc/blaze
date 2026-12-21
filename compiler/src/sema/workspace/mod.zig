@@ -159,10 +159,36 @@ pub const LoadOptions = struct {
         return self.heap_policy != .disabled and !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
     }
 
-    pub fn snapshotSlot(self: LoadOptions, mode: []const u8, root: []const u8, name: []const u8, edition: []const u8, cfg: macro.CfgEnv) cas.ContentId {
-        const config = depPackKey(&.{ .name = name, .version = self.target }, mode, edition, cfg, self.include_tests);
-        return registry.identity(config, root);
+    pub fn snapshotSlot(self: LoadOptions, input: struct {
+        mode: []const u8,
+        root: []const u8,
+        name: []const u8,
+        edition: []const u8,
+        cfg: macro.CfgEnv,
+    }) cas.ContentId {
+        const config = depPackKey(&.{ .name = input.name, .version = self.target }, input.mode, input.edition, input.cfg, self);
+        return registry.identity(config, input.root);
     }
+    pub fn hasFeatureSelection(self: LoadOptions) bool {
+        return self.features.len != 0 or self.all_features or self.no_default_features;
+    }
+
+    /// Pre-load keys cannot consult the resolved graph. Frame the request
+    /// separately from the manifest inventory and resolved per-crate cfg.
+    pub fn featureKey(self: LoadOptions) cas.ContentId {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update("blaze.features.v1");
+        h.update(&.{ @intFromBool(self.all_features), @intFromBool(self.no_default_features) });
+        for (self.features) |name| h.update(&cas.hashRaw(name));
+        var id: cas.ContentId = undefined;
+        h.final(&id);
+        return id;
+    }
+
+    /// Indexing tools request every member. Commands at a workspace root
+    /// without a package argument use Cargo's default selection.
+    workspace_selection: enum { all, defaults } = .all,
+
     expansion_failure: ?struct { arena: Allocator, result: *macro.ExpansionDiagnostic } = null,
     using_capabilities: ?*?UsingCapabilities = null,
     heap_policy: enum { registry_only, all, disabled } = .registry_only,
@@ -171,6 +197,9 @@ pub const LoadOptions = struct {
     /// Caller owns the cache arena across workspace loads.
     build_scripts: ?struct { cache: *runner.Cache, allocator: Allocator, files: []const runner.Pair = &.{} } = null,
     features: []const []const u8 = &.{},
+    all_features: bool = false,
+    no_default_features: bool = false,
+
     dep_interface_only: bool = false,
     /// Structural scans and their workspace digest are independent of parsing.
     /// Run them only for telemetry consumers or an explicit BLAZE_GPU_LEX mode.
@@ -180,6 +209,8 @@ pub const LoadOptions = struct {
     environ: std.process.Environ = .empty,
     jobs: u32 = 0,
     deps: []const DepSpec = &.{},
+    /// An explicit example can be anywhere relative to its declaring package.
+    example_dir: ?[]const u8 = null,
     include_tests: bool = false,
 };
 
@@ -473,8 +504,9 @@ pub const Workspace = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
-        var base_dir = try canonical(&graph, std.fs.path.dirname(path) orelse ".");
+        var base_dir = try canonical(&graph, opts.example_dir orelse std.fs.path.dirname(path) orelse ".");
         var m = try read(&graph, base_dir);
+        if (opts.example_dir != null and m == null) return error.MissingDependencyManifest;
         var ancestor = base_dir;
         for (0..4) |_| {
             if (m != null) break;
@@ -556,4 +588,23 @@ test "workspace preserves front spans and counters" {
         try std.testing.expectEqual(want.tokens.len, got.tokens.len);
         for (0..got.tokens.len) |i| try std.testing.expectEqual(want.tokens.get(i), got.tokens.get(i));
     }
+}
+
+test "crate recursion limit governs calls inside function bodies" {
+    const alloc = std.testing.allocator;
+    const ten = "a a a a a a a a a a ";
+    const fifty = ten ++ ten ++ ten ++ ten ++ ten;
+    const args = fifty ++ fifty ++ fifty ++ fifty;
+    const program =
+        \\macro_rules! count {
+        \\    () => { 0usize };
+        \\    ($head:tt $($rest:tt)*) => { 1usize + count!($($rest)*) };
+        \\}
+        \\pub fn n() -> usize {
+        \\    count!(
+    ++ args ++ ") }";
+    var ws = try Workspace.loadFromSource(alloc, "count", "#![recursion_limit = \"512\"]\n" ++ program);
+    defer ws.deinit(alloc);
+    try std.testing.expect(std.mem.count(u8, ws.files.items(.src)[0], "1usize") >= 200);
+    try std.testing.expectError(error.MaxExpansionDepth, Workspace.loadFromSource(alloc, "count", "#![recursion_limit = \"200\"]\n" ++ program));
 }

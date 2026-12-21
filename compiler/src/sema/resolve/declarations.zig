@@ -108,9 +108,16 @@ pub fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *E
             if (tags[stmt] != .stmt_item) continue;
             const node = lhs[stmt];
             if (node == parser.null_node or ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
-            if (tags[node] == .item_foreign_mod) {
+            if (tags[node] == .item_foreign_mod or tags[node] == .item_impl) {
                 const first = out.decls.items.len;
-                try collectItems(gpa, ws, out, fi, body.scope, .empty, .empty, false, null, &.{node});
+                if (tags[node] == .item_impl) {
+                    // Local impl bodies need signatures and borrow checks too.
+                    // Keep their names in this block, out of module trait tables.
+                    const info = ast.implInfo(node);
+                    const owner = try out.record(gpa, extractTypeHead(ws, fi, info.self_ty));
+                    const tr = try out.record(gpa, extractTypeHead(ws, fi, info.trait_ty));
+                    try collectItems(gpa, ws, out, fi, body.scope, owner, tr, false, node, info.members);
+                } else try collectItems(gpa, ws, out, fi, body.scope, .empty, .empty, false, null, &.{node});
                 for (out.decls.items[first..]) |*decl| {
                     decl.block = block;
                     decl.parent_block = ancestors.getLastOrNull() orelse parser.null_node;

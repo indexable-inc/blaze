@@ -168,7 +168,7 @@ pub const DeriveFlags = packed struct(u8) {
     debug: bool = false,
     default: bool = false,
     hash: bool = false,
-    _pad: u1 = 0,
+    unexpanded: bool = false,
 
     pub fn any(self: DeriveFlags) bool {
         return @as(u8, @bitCast(self)) != 0;

@@ -53,6 +53,7 @@ pub const Snapshot = struct {
         lease.pool.parallelForSteal(ids.len, Files{ .ws = ws, .ids = ids }, Files.digest);
         var h = Hash.init(.{});
         frame(&h, opts.target);
+        h.update(&opts.featureKey());
         h.update(&.{@intFromBool(ws.include_tests)});
         for (ws.crates.items(.name), ws.crates.items(.edition)) |name, edition| {
             frame(&h, ws.interner.get(name));

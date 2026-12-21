@@ -11,7 +11,6 @@ const dep_store = @import("../../store/item_store.zig");
 const SourceFileRow = @import("mod.zig").SourceFileRow;
 const LoadOptions = @import("mod.zig").LoadOptions;
 const Workspace = @import("mod.zig").Workspace;
-const matchOwningCrate = @import("discovery.zig").matchOwningCrate;
 const Batch = @import("batch.zig").Batch;
 
 pub const Snapshot = struct {
@@ -66,15 +65,14 @@ pub fn restore(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool, gpa: Allo
         if (snap.pending) |pending| pending.deinit();
     };
 
-    for (self.files, 0..) |*file, i| {
-        const id = matchOwningCrate(file.path, self.members);
-        file.owner = id;
+    for (self.files, 0..) |file, i| {
+        const id = file.owner.?;
         try self.snapshots[id].ids.append(tmp, @intCast(i));
     }
     var blocks: std.ArrayList(Block) = .empty;
     for (self.snapshots, self.members) |*snap, member| {
         if (snap.ids.items.len == 0) continue;
-        snap.slot = opts.snapshotSlot("batch.stat.v1", self.base_dir, member.prefix, member.edition, member.cfg);
+        snap.slot = opts.snapshotSlot(.{ .mode = "batch.stat.v1", .root = self.base_dir, .name = member.prefix, .edition = member.edition, .cfg = member.cfg });
         snap.digests = try tmp.alloc(cas.ContentId, snap.ids.items.len);
         const pending = scope.mapPending(tmp, snap.slot) catch |err| switch (err) {
             error.FileNotFound, error.Corrupt, error.AccessDenied => continue,
@@ -95,6 +93,7 @@ pub fn restore(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool, gpa: Allo
         snap.heap = heap;
         for (heap.files, snap.ids.items) |file, id| self.files[id].expected = file.digest;
     }
+    try self.readLimits(tmp);
     pool.parallelForSteal(self.files.len, self, fingerprint);
     for (self.snapshots) |*snap| {
         const heap = snap.heap orelse continue;
@@ -145,14 +144,15 @@ pub fn hasMacroAttr(row: SourceFileRow, kw: u32, name: []const u8) bool {
     return false;
 }
 
-pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, edition: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
+pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, edition: []const u8, cfg: macro.CfgEnv, opts: LoadOptions) cas.ContentId {
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("blaze.dep.interface.v9");
+    hash.update("blaze.dep.interface.v10");
     hash.update(&cas.hashRaw(edition));
     hash.update(&cas.hashRaw(pkg.name));
     hash.update(&cas.hashRaw(pkg.version));
     hash.update(&cas.hashRaw(checksum));
-    hash.update(&.{@intFromBool(is_test)});
+    hash.update(&.{@intFromBool(opts.include_tests)});
+    hash.update(&opts.featureKey());
     // Conditional module selection can change the entire exported interface.
     inline for (@typeInfo(macro.CfgEnv).@"struct".field_names) |field| {
         const value = @field(cfg, field);
