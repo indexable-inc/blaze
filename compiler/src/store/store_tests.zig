@@ -439,7 +439,7 @@ test "store BLPD dirty-only commits, uncommitted tail, corrupt frame and crash r
     try t.expectEqual(0, try log.commit(gpa, t.io, tmp.dir, &rows));
     const bytes = try tmp.dir.readFileAlloc(t.io, path, gpa, .limited(65536));
     defer gpa.free(bytes);
-    try t.expectEqual(before + 80 + 64, bytes.len);
+    try t.expectEqual(before + 80 + 64 + 8 + 72 + 9, bytes.len);
     try t.expectEqual(rows[9].id, (try log.lookup(gpa, t.io, tmp.dir, old.key)).?);
     {
         const file = try tmp.dir.openFile(t.io, path, .{ .mode = .read_write });
@@ -504,4 +504,50 @@ test "store BZEX01 block boundaries, wrapped offsets and short output" {
         if (n != 0) try t.expectError(error.Corrupt, bz.decompress(out[0..written], decoded[0 .. n - 1]));
         try t.expect(bz.compress(input[0..n], out[0 .. written - 1]) == null);
     }
+}
+
+test "store live build BZEX01 hit, root edit and corrupt extent repair" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try deps.DepCache.openDir(io, tmp.dir);
+    defer dir.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { util::answer() }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "util.rs", .data = "pub fn answer() -> i32 { 7 }" });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
+    const util = try tmp.dir.realPathFileAlloc(io, "util.rs", a);
+    const out = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "program" });
+    const build = @import("../cli/build_cmd.zig");
+    var stats: deps.Stats = .{};
+    const opts: build.BuildOptions = .{ .cache_dir = dir, .cache_stats = &stats, .silent = true, .target = .{ .positional = root }, .out = out, .stats = false, .load = .{ .deps = &.{.{ .name = "util", .path = util }} } };
+    var sink = std.Io.Writer.Allocating.init(a);
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expect(stats.hit_ns == null and stats.reused == 0);
+    const before = (try dir.statFile(io, "manifest.blpd", .{})).size;
+    const first = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
+    try tmp.dir.deleteFile(io, "program");
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expect(stats.hit_ns != null and stats.reused == 1 and stats.mapped == 1);
+    try t.expectEqual(before, (try dir.statFile(io, "manifest.blpd", .{})).size);
+    try t.expectEqualSlices(u8, first, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
+    try t.expect(stats.disk < stats.raw);
+    std.debug.print("BZEX01 hit {d} ns, {d}/{d} bytes\n", .{ stats.hit_ns.?, stats.disk, stats.raw });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { util::answer() + 1 }" });
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expect(stats.hit_ns == null and stats.reused == 1);
+    const changed = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
+    try t.expect(!std.mem.eql(u8, first, changed));
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expect(stats.hit_ns != null);
+    const path = std.fmt.bytesToHex(stats.artifact, .lower);
+    try dir.writeFile(io, .{ .sub_path = &path, .data = "corrupt" });
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expect(stats.hit_ns == null and stats.reused == 1);
+    try t.expectEqualSlices(u8, changed, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expect(stats.hit_ns != null);
 }
