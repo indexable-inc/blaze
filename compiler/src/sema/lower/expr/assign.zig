@@ -15,6 +15,13 @@ const FnLowerer = root.FnLowerer;
 const integerOperand = @import("binary.zig").integerOperand;
 const wrappingRhsHint = @import("binary.zig").wrappingRhsHint;
 
+// coercePair derives metadata for supported conversions, but can also
+// return an unchanged operand. Validate both halves before committing either.
+pub fn requireAssignmentPair(expected: root.ValKind, value: Val) error{UnsupportedConstruct}!void {
+    if (value.kind != expected or value.val == NONE or value.len == NONE)
+        return error.UnsupportedConstruct;
+}
+
 pub fn lowerAssign(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node: NodeIndex) anyerror!Val {
     const op_tag = self.lexed().tokens.items(.tag)[op_tok];
     return self.assignPlace(op_tag, lhs_node, .{ .expr = rhs_node });
@@ -219,11 +226,13 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
                     },
                     .slice_var, .dyn_var, .int128_var => {
+                        try requireAssignmentPair(root.pairKind(self.tctx, loc.ty), rv);
                         try self.b.writeVar(loc.slot_a, self.b.current_block, rv.val);
                         try self.b.writeVar(loc.slot_b, self.b.current_block, rv.len);
                         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
                     },
                     .slice_slot, .dyn_slot, .int128_slot => {
+                        try requireAssignmentPair(root.pairKind(self.tctx, loc.ty), rv);
                         try self.b.store64(loc.slot_a, rv.val, 0);
                         try self.b.store64(loc.slot_a, rv.len, 8);
                         return .{ .kind = .void_val, .ty = typeck.TY_VOID };

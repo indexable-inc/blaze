@@ -519,3 +519,11 @@ test "alloc lowering endpoints" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "bstd slice assignment rejects a missing length before writing SSA" {
+    const check = @import("../expr/assign.zig").requireAssignmentPair;
+    const ty = root.typeck.TY_STR;
+    try std.testing.expectError(error.UnsupportedConstruct, check(.slice, .{ .kind = .scalar, .ty = ty, .val = 1 }));
+    try std.testing.expectError(error.UnsupportedConstruct, check(.slice, .{ .kind = .slice, .ty = ty, .val = 1 }));
+    try check(.slice, .{ .kind = .slice, .ty = ty, .val = 1, .len = 0 });
+}
