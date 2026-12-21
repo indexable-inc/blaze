@@ -164,6 +164,8 @@ pub fn localAlias(self: *FnLowerer, start: u32, close: u32, owner: SymId) Alloca
 
 pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
     if (segs.len == 2 and std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self")) return self.self_ty;
+    if (segs.len == 2 and segs.toks[0] == segs.start + 1 and segs.toks[1] == segs.start + 4 and self.lexed().tokens.items(.tag)[segs.start] == .lt)
+        return self.resolveTypeSpan(segs.start + 1, segs.start + 2);
     if (segs.len == 2 and segs.start == segs.toks[0]) {
         if (try localAlias(self, segs.start, segs.toks[1] - 2, owner)) |ty| return ty;
     }
