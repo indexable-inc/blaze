@@ -158,6 +158,7 @@ const Job = struct {
         const local = &self.local.?;
         local.compute_content_hashes = ws.compute_content_hashes;
         try local.files.ensureTotalCapacity(a, self.paths.count());
+        try local.mod_files.ensureTotalCapacity(a, self.paths.count());
         _ = try self.root.?.emit(a, local, 0);
         try api.expandModuleTree(local, a, .{ .disk = io }, 0, self.spec.cfg);
     }
@@ -174,6 +175,7 @@ const Job = struct {
                 row.batch_owned = true;
                 try ws.files.append(gpa, row);
                 for (row.ast.rootItems()) |n| {
+                    if (row.ast.nodes.items(.tag)[n] != .item_mod) continue;
                     if (local.lookupModFile(@intCast(i), n)) |child| try ws.mod_files.put(gpa, (@as(u64, start + i) << 32) | n, start + child);
                 }
             }
@@ -562,6 +564,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
         if (job.failure) |err| return err;
     }
     try ws.files.ensureUnusedCapacity(gpa, count);
+    try ws.mod_files.ensureUnusedCapacity(gpa, @intCast(count));
     for (jobs) |*job| try job.publish(gpa, ws);
 
     if (misses.items.len == 0) return;

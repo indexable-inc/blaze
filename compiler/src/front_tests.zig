@@ -914,6 +914,49 @@ test "workspace: qualified exported TT muncher resolves hidden helper through $c
     try testing.expect(std.mem.indexOf(u8, expanded, "other_crate::helper") == null);
 }
 
+test "workspace: parallel dependency expansion preserves item IDs through glob reexports" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "macros.rs", .data =
+        \\#[macro_export] macro_rules! define { () => { pub struct Value; } }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
+        \\use exports::*;
+        \\mod exports { pub use crate::a::Value as First; pub use crate::g::Value as Last; }
+        \\mod a; mod b; mod c; mod d; mod e; mod f; mod g;
+    });
+    inline for (.{ "a", "b", "c", "d", "e", "f", "g" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name ++ ".rs", .data = "macros::define!{}" });
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "lib.rs", gpa);
+    defer gpa.free(path);
+    const dep = try tmp.dir.realPathFileAlloc(io, "macros.rs", gpa);
+    defer gpa.free(dep);
+    const deps = [_]@import("sema/workspace.zig").DepSpec{.{ .name = "macros", .path = dep }};
+    var reference = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .jobs = 1, .deps = &deps });
+    defer reference.deinit(gpa);
+    var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .jobs = 4, .deps = &deps });
+    defer ws.deinit(gpa);
+    try testing.expectEqual(9, ws.files.len);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var serial = try resolve.resolveWorkspaceSerial(gpa, &reference);
+    defer serial.deinit(gpa);
+    var parallel = try resolve.resolveWorkspace(gpa, &ws);
+    defer parallel.deinit(gpa);
+    try testing.expectEqual(serial.items.len, parallel.items.len);
+    for (0..serial.items.len) |id| try testing.expectEqualDeep(serial.items.get(id), parallel.items.get(id));
+    const root = parallel.file_scopes.items[ws.crates.items(.root_file)[0]];
+    inline for (.{ "First", "Last" }, .{ "a.rs", "g.rs" }) |alias, expected| {
+        const symbol = ws.interner.lookup(alias) orelse return error.MissingAlias;
+        const id = parallel.lookupInScope(root, symbol) orelse return error.MissingBinding;
+        try testing.expectEqual(id, serial.lookupInScope(root, symbol));
+        const file = parallel.items.items(.file_id)[id];
+        try testing.expectEqualStrings(expected, std.fs.path.basename(ws.interner.get(ws.files.items(.path)[file])));
+    }
+}
+
 test "macro: cfg_if selects the first matching branch and preserves helper calls" {
     const gpa = testing.allocator;
     var engine = macro.MacroEngine.init(gpa);
@@ -2530,4 +2573,17 @@ test "front: cfg_select expands only the first matching arm and diagnoses no mat
     defer gpa.free(fallback);
     try testing.expectEqualStrings("chosen", fallback);
     try testing.expectError(error.CompileError, expand(gpa, "cfg_select! { any() => {} }", &.{}, .{}));
+}
+
+test "macro: empty item expansion consumes only its own outer attributes" {
+    const gpa = testing.allocator;
+    const expanded = try macro.MacroEngine.expandSource(gpa,
+        \\macro_rules! gone { () => { #[cfg(any())] struct Hidden; } }
+        \\#[allow(dead_code)] struct Kept;
+        \\#[cfg(all())] #[allow(unused)] gone! {}
+        \\#[cfg(all())] gone! {}
+    , &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer gpa.free(expanded);
+    try testing.expect(std.mem.endsWith(u8, expanded, "struct Kept;"));
+    try testing.expect(std.mem.indexOf(u8, expanded, "dead_code") != null);
 }
