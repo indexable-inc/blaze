@@ -153,7 +153,7 @@ fn live(src: S, expected: lang.Error!u64) !void {
     if (expected) |value| {
         const stat = try std.fmt.allocPrint(a, "blaze run: result={d} ", .{value});
         defer a.free(stat);
-        try t.expect(std.mem.indexOf(u8, res.stdout, stat) != null);
+        try t.expect(std.mem.indexOf(u8, res.stderr, stat) != null);
         try t.expectEqual(@as(u8, @truncate(value)), res.term.exited);
     } else |err| {
         try t.expectEqual(@as(u8, 1), res.term.exited);

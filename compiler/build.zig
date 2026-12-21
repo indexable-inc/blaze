@@ -297,6 +297,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_win64_pe_coff_tests = b.addRunArtifact(win64_pe_coff_tests);
 
+    const lang_tests = b.addTest(.{
+        .name = "lang_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lang/lang_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_lang_tests = b.addRunArtifact(lang_tests);
+    run_lang_tests.step.dependOn(b.getInstallStep());
+
     const test_step = b.step("test", "Run all blaze unit & live Apple Silicon E2E tests");
     test_step.dependOn(&run_front_tests.step);
     test_step.dependOn(&run_climb_tests.step);
@@ -334,4 +346,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ood2_pmull_sfi_tests.step);
     test_step.dependOn(&run_ood2_incremental_exec_tests.step);
     test_step.dependOn(&run_win64_pe_coff_tests.step);
+    test_step.dependOn(&run_lang_tests.step);
 }
