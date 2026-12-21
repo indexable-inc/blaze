@@ -79,6 +79,7 @@ fn term(f: *const F, b: u32) ssa.Inst {
 /// Structural match only. The caller proves the single entry and any
 /// required invariance of the right hand side.
 pub fn analyze(f: *const F, header: u32) ?Loop {
+    if (f.blocks.items[header].preds_len != 2) return null;
     const branch = term(f, header);
     if (branch.op != .branch or branch.rhs == branch.aux) return null;
     const guard = f.insts.get(branch.lhs);
@@ -87,7 +88,6 @@ pub fn analyze(f: *const F, header: u32) ?Loop {
         else => return null,
     }
     const preds = f.predsOf(header);
-    if (preds.len != 2) return null;
     for (preds) |latch| {
         const r = recurrence(f, guard.lhs, header, latch) orelse continue;
         const back = term(f, latch);
@@ -186,7 +186,7 @@ fn materialize(a: A, f: *F, scratch: A, plan: Scale) !void {
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
-    if (f.blocks.items.len < 4 or std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi) == null) return false;
+    if (f.blocks.items.len < 4 or f.phi_incomings.items.len < 2) return false;
     var folded = false;
     var scale: ?Scale = null;
     for (1..f.blocks.items.len) |idx| {

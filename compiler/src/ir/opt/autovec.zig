@@ -402,6 +402,70 @@ const Packet = struct {
     }
 };
 
+// Separate the low bits of a word expression from its aligned base.
+// For i divisible by width, F(i+j) = high(F(i)) + low(F(j)) for
+// bitwise operations and 0 <= j < width. Expand the product in Z/2^64.
+const Product = struct {
+    const width = 16;
+    const Factor = struct {
+        op: ssa.Op,
+        mask: u64,
+
+        fn match(f: *const F, id: u32, iv: u32) ?Factor {
+            const x = f.insts.get(id);
+            if (x.ty != .u64 or (x.op != .bit_and and x.op != .bit_xor)) return null;
+            const c = if (x.lhs == iv) x.rhs else if (x.rhs == iv) x.lhs else return null;
+            if (f.insts.items(.op)[c] != .const_u64) return null;
+            return .{ .op = x.op, .mask = f.constValueAt(c) };
+        }
+
+        fn low(x: Factor, j: u64) u64 {
+            return (if (x.op == .bit_and) j & x.mask else j ^ x.mask) & (width - 1);
+        }
+
+        fn high(x: Factor, b: *Builder, i: u32) !u32 {
+            return b.binop(x.op, .u64, i, try b.constU64(x.mask & ~@as(u64, width - 1)));
+        }
+    };
+    left: Factor,
+    right: Factor,
+
+    fn emit(p: Product, b: *Builder, i: u32) !u32 {
+        var l: u64 = 0;
+        var r: u64 = 0;
+        var cross: u64 = 0;
+        for (0..width) |j| {
+            const a = p.left.low(j);
+            const c = p.right.low(j);
+            l += a;
+            r += c;
+            cross += a * c;
+        }
+        const x = try p.left.high(b, i);
+        const y = try p.right.high(b, i);
+        const sum_x = try b.add(try b.mul(x, try b.constU64(width)), try b.constU64(l));
+        return b.add(try b.mul(sum_x, y), try b.add(try b.mul(x, try b.constU64(r)), try b.constU64(cross)));
+    }
+};
+
+// Only replace pure reductions. In particular never skip a load, store,
+// or an unrelated potentially trapping division.
+fn summand(f: *const F, k: Kernel) ?ssa.Inst {
+    if (k.kind != .sum or k.result != k.acc) return null;
+    const add = f.insts.get(k.update);
+    const id = if (add.lhs == k.acc) add.rhs else add.lhs;
+    const term = f.insts.get(id);
+    if (term.ty != .u64) return null;
+    for (k.body.inst_start + 1..k.body.inst_end - 1) |v| {
+        if (v == id) continue;
+        switch (f.insts.items(.op)[v]) {
+            .const_u64, .add, .bit_and, .bit_xor => {},
+            else => return null,
+        }
+    }
+    return term;
+}
+
 fn build(a: Allocator, f: *const F, k: Kernel) !F {
     var b = try Builder.init(a, f.name, f.param_types[0..f.param_count], f.ret_type);
     defer b.deinit();
@@ -415,12 +479,32 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
         ids[id] = if (x.op == .param) try b.param(@intCast(x.aux)) else try b.constTyped(x.ty, x.constVal());
     }
     const zero = try b.constU64(0);
-    var packet = Packet.match(f, k);
+    var product: ?Product = null;
+    if (summand(f, k)) |term| {
+        if (term.op == .mul) {
+            if (Product.Factor.match(f, term.lhs, k.iv)) |left| {
+                if (Product.Factor.match(f, term.rhs, k.iv)) |right| product = .{ .left = left, .right = right };
+            }
+        }
+        if (term.op == .udiv and term.lhs == k.iv and f.insts.items(.op)[term.rhs] == .const_u64) {
+            const d = f.constValueAt(term.rhs);
+            if (d != 0 and d % 2 == 0) {
+                // q complete groups plus the remainder give q*(n - (d/2)*(q+1)).
+                const n = ids[k.bound];
+                const q = try b.udiv(n, try b.constU64(d));
+                const offset = try b.mul(try b.constU64(d / 2), try b.add(q, try b.constU64(1)));
+                try b.ret(try b.add(ids[k.init], try b.mul(q, try b.sub(n, offset))));
+                return b.finish();
+            }
+        }
+    }
+    var packet = if (product == null) Packet.match(f, k) else null;
     if (packet) |*p| try p.prepare(&b, f, k, &ids, zero);
     var index = zero;
-    // floor(n / 4) * 4 means i+3 and the next IV cannot overflow.
-    const limit = try b.bitAnd(ids[k.bound], try b.constU64(~@as(u64, 3)));
-    var steps: [5]u32 = undefined;
+    const batch: u64 = if (product != null) Product.width else 4;
+    const limit = try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
+    const step = try b.constU64(batch);
+    var steps: [4]u32 = undefined;
     for (&steps, 0..) |*s, i| s.* = try b.constU64(i);
     var acc: [4]u32 = @splat(zero);
     if (k.acc != none) {
@@ -431,7 +515,7 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
         const head = try b.createBlock();
         const body = try b.createBlock();
         const done = try b.createBlock();
-        const lanes = if (wide and packet != null) 0 else if (wide) k.lanes() else @min(k.lanes(), 1);
+        const lanes = if (wide and packet != null) 0 else if (wide and product == null) k.lanes() else @min(k.lanes(), 1);
         try b.writeVar(0, prev, index);
         for (0..lanes) |j| try b.writeVar(@intCast(j + 1), prev, acc[j]);
         try b.jump(head);
@@ -443,7 +527,9 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
         try b.sealBlock(body);
         var next = acc;
         const width: usize = if (wide) 4 else 1;
-        if (wide and packet != null) {
+        if (wide and product != null) {
+            next[0] = try b.add(acc[0], try product.?.emit(&b, index));
+        } else if (wide and packet != null) {
             const p = &packet.?;
             ids[k.iv] = index;
             try p.emit(&b, f, k, &ids, 0);
@@ -458,7 +544,7 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
             try iteration(&b, f, k, &ids);
             if (k.acc != none) next[lane] = ids[k.update];
         }
-        try b.writeVar(0, body, try b.add(index, steps[width]));
+        try b.writeVar(0, body, try b.add(index, if (wide) step else steps[1]));
         for (0..lanes) |j| try b.writeVar(@intCast(j + 1), body, next[j]);
         try b.jump(head);
         try b.sealBlock(head);
@@ -479,6 +565,8 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
 }
 
 pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
+    // Both matchers require an induction phi with two incoming edges.
+    if (f.phi_incomings.items.len < 2) return false;
     const k = matchLoop(f) orelse return @import("periodic.zig").run(a, f, scratch);
     // Native AArch64 lowers these intact kernels to 128-bit NEON. Shared
     // SSA cannot contain native-only syscalls (also used by SFI and x86).
@@ -557,6 +645,9 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                     return error.BadPred;
                 },
                 .add => vals[x.lhs] +% vals[x.rhs],
+                .sub => vals[x.lhs] -% vals[x.rhs],
+                .udiv => vals[x.lhs] / vals[x.rhs],
+                .shl => vals[x.lhs] << @as(u6, @truncate(vals[x.rhs])),
                 .fmul => @bitCast(@as(f64, @bitCast(vals[x.lhs])) * @as(f64, @bitCast(vals[x.rhs]))),
                 .fadd => @bitCast(@as(f64, @bitCast(vals[x.lhs])) + @as(f64, @bitCast(vals[x.rhs]))),
                 .mul => vals[x.lhs] *% vals[x.rhs],
@@ -595,7 +686,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
 
 test "autovec four-way reductions, ordered overlapping map and every tail" {
     const a = std.testing.allocator;
-    const Case = enum { fp, sum, dot, mac, min, max, map, map32, independent, scan, saxpy, fill };
+    const Case = enum { fp, sum, dot, mac, quotient, min, max, map, map32, independent, scan, saxpy, fill };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("autovec case {s}\n", .{@tagName(case)});
         const independent = case == .independent or case == .map32;
@@ -620,7 +711,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         const acc = if (!writes) try b.readVar(1, head) else none;
         try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
         b.switchToBlock(body);
-        const item = if (case == .fill or case == .mac) none else if (case == .map32) try b.load32(try b.gep(src, i, 4), 0) else try b.load64(try b.gep(src, i, 8), 0);
+        const item = if (case == .fill or case == .mac or case == .quotient) none else if (case == .map32) try b.load32(try b.gep(src, i, 4), 0) else try b.load64(try b.gep(src, i, 8), 0);
         if (case == .map32) {
             try b.store32(try b.gep(dst, i, 4), try b.add(one, try b.mul(item, item)), 0);
         } else if (writes) {
@@ -635,6 +726,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
                 .fp => try b.fadd(acc, item),
                 .sum, .scan => try b.add(acc, item),
                 .mac => try b.add(acc, try b.mul(try b.bitAnd(i, try b.constU64(65535)), try b.bitXor(i, try b.constU64(123)))),
+                .quotient => try b.add(acc, try b.udiv(i, try b.constU64(10))),
                 .dot => try b.add(acc, try b.mul(item, try b.load64(try b.gep(dst, i, 8), 0))),
                 .min => try b.select(.u64, try b.cmp(.cmp_ult, item, acc), item, acc),
                 .max => try b.select(.u64, try b.cmp(.cmp_ult, item, acc), acc, item),
@@ -652,22 +744,30 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         var original = try @import("../verify_packet.zig").cloneFunction(a, &f);
         defer original.deinit(a);
         if (independent) f.param_noalias_mask = 2;
+        if (case == .quotient) {
+            try std.testing.expect(try unroll(a, &f, a));
+            try std.testing.expectEqual(1, f.blocks.items.len);
+            try @import("validate.zig").validateFunc(a, &f, null);
+            var data: [64]u64 = @splat(0);
+            for (0..51) |len| try std.testing.expectEqual(try executeLoop(&original, len, 32, &data), try executeLoop(&f, len, 32, &data));
+            continue;
+        }
         _ = try @import("driver.zig").optimizeFunc(a, &f);
         if (independent) try std.testing.expectEqual(2, f.param_noalias_mask);
         try std.testing.expectEqual(7, f.blocks.items.len);
         try std.testing.expect(!try unroll(a, &f, a));
         try @import("validate.zig").validateFunc(a, &f, null);
         const header = f.blocks.items[1];
-        const vector = independent or case == .sum or case == .dot or case == .mac or case == .fill;
+        const vector = independent or case == .sum or case == .dot or case == .fill;
         try std.testing.expectEqual(vector, std.mem.findScalar(ssa.Op, f.insts.items(.op), .syscall) != null);
         const builtin = @import("builtin");
-        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin() and vector) {
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin() and (vector or case == .mac)) {
             var module = ssa.Module{};
             defer module.deinit(a);
             _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &f));
             var image = try @import("../../codegen/aarch64.zig").compileModule(a, &module, .native);
             defer image.deinit(a);
-            for (0..12) |len| {
+            for (0..32) |len| {
                 var data: [64]u64 = undefined;
                 for (&data, 0..) |*v, j| v.* = 0xfedcba9876543210 *% j;
                 var reference = data;
@@ -677,7 +777,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
                 try std.testing.expectEqualSlices(u64, &reference, &data);
             }
         }
-        const expected: usize = if (writes or vector) 1 else if (case == .scan or case == .fp) 2 else 5;
+        const expected: usize = if (writes or vector) 1 else if (case == .scan or case == .fp or case == .mac) 2 else 5;
         try std.testing.expectEqual(expected, std.mem.countScalar(ssa.Op, f.insts.items(.op)[header.inst_start..header.inst_end], .phi));
         for ([_]usize{ 1, 32 }) |offset| {
             if (independent and offset < 32) continue;
