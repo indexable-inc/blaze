@@ -34,18 +34,19 @@ const Input = @import("target.zig").Input;
 const frontendFailed = @import("check_cmd.zig").frontendFailed;
 const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
 
-fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId, pending: ?[]bool, origins: ?[]u32) !void {
-    var roots: [3]ssa.FnId = undefined;
-    var count: usize = 0;
+fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, exports: *std.ArrayList(ssa.FnId), packet: ?*ssa.FnId, pending: ?[]bool, origins: ?[]u32) !void {
+    const n = exports.items.len;
+    defer exports.shrinkRetainingCapacity(n);
+    try exports.ensureUnusedCapacity(gpa, 3);
     for ([_]?ssa.FnId{ lowered.entry_fn, lowered.main_fn, if (packet) |id| id.* else null }) |root| {
         if (root) |id| {
-            roots[count] = id;
-            count += 1;
+            exports.appendAssumeCapacity(id);
         }
     }
-    if (count == 0) return;
-    const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, roots[0..count]);
+    if (exports.items.len == 0) return;
+    const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, exports.items);
     defer gpa.free(remap);
+    for (exports.items[0..n]) |*id| id.* = remap[id.*];
     // Stable compaction moves IDs only toward the front, including new clones.
     if (origins) |ids| for (remap, 0..) |id, old| {
         if (id != ssa.NONE and id < ids.len) ids[id] = if (old < ids.len) ids[old] else ssa.NONE;
@@ -360,13 +361,18 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, options.silent)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
-    var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+    const lowering = @import("../sema/lower/core/driver.zig");
+    var profile = lowering.Profile{ .io = io };
+    var exports: std.ArrayList(ssa.FnId) = .empty;
+    defer exports.deinit(gpa);
+    var lowered = lowering.lowerWithRoots(gpa, &ws, &res, &tctx, .{
+        .jobs = options.load.jobs,
         .mode = if (sfi_mode) .sfi else .native,
         .emit_macho_entry = options.build_target == .aarch64_macos and !sfi_mode,
         .print_error = !options.silent and !unified and !target.reporting(),
         .collect_errors = target.collect_errors,
         .json_errors = target.json_errors,
-    }) catch |err| {
+    }, &exports, if (show_stats) &profile else null) catch |err| {
         if (target.json_errors and err != error.OutOfMemory) return 1;
         if (unified) return diagnose("cannot lower {s} ({s})", .{ path, @errorName(err) });
         return err;
@@ -382,6 +388,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     }
     if (output == null and packet_path == null and bundle_path == null) return 0;
     const t3 = Io.Clock.Timestamp.now(io, .boot);
+    if (show_stats) try stdout.print("lower_waves={d} serial_bodies={d} retries={d} serial_ns={d} parallel_ns={d} publish_ns={d} retry_ns={d}\n", .{ profile.waves, profile.serial_count, profile.retries, profile.serial_ns, profile.parallel_ns, profile.publish_ns, profile.retry_ns });
 
     var fn_idx = lowered.main_fn orelse lowered.entry_fn orelse 0;
     if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
@@ -391,7 +398,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (origins) |ids| for (ids, 0..) |*id, i| {
         id.* = @intCast(i);
     };
-    try pruneBuild(gpa, &lowered, packet_id, null, origins);
+    try pruneBuild(gpa, &lowered, &exports, packet_id, null, origins);
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const pre_fns = if (bundle_path != null) try verify_bundle.cloneModuleFunctions(gpa, &lowered.module) else null;
     defer if (pre_fns) |fns| verify_bundle.freeClonedFunctions(gpa, fns);
@@ -406,13 +413,13 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         var totals = try driver.rounds(gpa, &lowered.module, .{ .jobs = options.load.jobs }, &dirty);
         defer gpa.free(dirty);
         after_opt = lowered.module.functions.items.len;
-        try pruneBuild(gpa, &lowered, null, dirty, origins);
+        try pruneBuild(gpa, &lowered, &exports, null, dirty, origins);
         const remaining = dirty[0..lowered.module.functions.items.len];
         if (std.mem.findScalar(bool, remaining, true) != null) {
             const final = try driver.runBatch(.release, gpa, &lowered.module, remaining, options.load.jobs, null, null, true);
             inline for (.{ "folded", "cse_hits", "strength_reduced", "dce_removed", "blocks_reordered", "l1_slab_hits", "l1_overflow_allocs" }) |name| @field(totals, name) += @field(final, name);
             // Final cleanup can remove additional indirect references.
-            try pruneBuild(gpa, &lowered, null, null, origins);
+            try pruneBuild(gpa, &lowered, &exports, null, null, origins);
         }
         break :optimized totals;
     } else try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
