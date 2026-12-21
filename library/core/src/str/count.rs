@@ -37,6 +37,36 @@ pub(super) fn count_chars(s: &str) -> usize {
 }
 
 fn do_count_chars(s: &str) -> usize {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if s.len() >= 64 {
+        use crate::arch::aarch64::{
+            vaddq_u16, vaddvq_u16, vcgtq_s8, vdupq_n_s8, vdupq_n_u8, vld1q_s8, vpaddlq_u8,
+            vsubq_u8,
+        };
+
+        let (blocks, tail) = s.as_bytes().as_chunks::<64>();
+        let mut total = 0;
+        // SAFETY: The target enables NEON. Memory bounds are detailed below.
+        unsafe {
+            for batch in blocks.chunks(255) {
+                // Only continuation bytes are below -64 as i8. Subtracting an
+                // all-ones mask increments each lane at most 255 times before
+                // widening. The horizontal sum fits in u16 (64 * 255).
+                let mut counts = [vdupq_n_u8(0); 4];
+                for block in batch {
+                    for i in 0..4 {
+                        // SAFETY: Each unaligned load covers one quarter of the block.
+                        let v = vld1q_s8(block.as_ptr().add(i * 16).cast());
+                        counts[i] = vsubq_u8(counts[i], vcgtq_s8(v, vdupq_n_s8(-65)));
+                    }
+                }
+                let [a, b, c, d] = counts.map(|v| vpaddlq_u8(v));
+                total += vaddvq_u16(vaddq_u16(vaddq_u16(a, b), vaddq_u16(c, d))) as usize;
+            }
+        }
+        // Leading bytes can be counted independently across a split character.
+        return total + char_count_general_case(tail);
+    }
     // For correctness, `CHUNK_SIZE` must be:
     //
     // - Less than or equal to 255, otherwise we'll overflow bytes in `counts`.
