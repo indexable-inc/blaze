@@ -501,7 +501,12 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                 if (!has_accumulator and payload != typeck.TY_VOID) return error.UnsupportedConstruct;
                 if (has_accumulator) step = try self.emitLoadTyped(step.val, 8, payload);
             }
-            if (has_accumulator) try self.emitStoreTyped(state.val, 0, state.ty, step);
+            if (has_accumulator) {
+                // A push inside the closure can determine a Vec element type
+                // left open by the initial accumulator, including tuple fields.
+                try self.refineAggregate(state.val, &state.ty, step.ty);
+                try self.emitStoreTyped(state.val, 0, state.ty, step);
+            }
         },
         .body => |loop| {
             const saved = self.locals.items.len;

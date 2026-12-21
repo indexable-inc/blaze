@@ -186,6 +186,12 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
         .expr_paren => return self.needsLocalHint(a.nodes.items(.lhs)[node]),
         .expr_method_call => blk: {
             const method = self.tokSlice(a.nodes.items(.main_tok)[node]);
+            if (a.method_turbofish.get(node) == null) {
+                if (try self.hintReceiverType(node, &.{}, node)) |ret| {
+                    if (ret < self.tctx.types.len and self.tctx.types.items(.tag)[ret] == .result_ty and
+                        FnLowerer.typeHasParam(self.tctx, self.tctx.types.items(.a)[ret])) return true;
+                }
+            }
             if (std.mem.eql(u8, method, "into_iter") or std.mem.eql(u8, method, "context") or std.mem.eql(u8, method, "with_context") or
                 std.mem.eql(u8, method, "map_err") or std.mem.eql(u8, method, "ok") or std.mem.eql(u8, method, "ok_or") or std.mem.eql(u8, method, "ok_or_else"))
                 return self.needsLocalHint(a.nodes.items(.lhs)[node]);
@@ -380,6 +386,8 @@ pub fn hintReceiverType(self: *FnLowerer, node: NodeIndex, stmts: []const NodeIn
             .byte_lit => typeck.TY_U8,
             .str_lit, .raw_str_lit => try self.tctx.internRef(self.gpa, typeck.TY_STR, false),
             .int_lit => intLiteralSuffix(self.tokSlice(main[node])),
+            .kw_true, .kw_false => typeck.TY_BOOL,
+            .float_lit => if (std.mem.endsWith(u8, self.tokSlice(main[node]), "f32")) typeck.TY_F32 else typeck.TY_F64,
             else => null,
         },
         .expr_cast => {

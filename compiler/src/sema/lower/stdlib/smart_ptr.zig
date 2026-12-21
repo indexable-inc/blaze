@@ -22,6 +22,13 @@ pub fn boxValue(self: *FnLowerer, owner: []const u8, value: Val, hint_ty: TypeId
         iv = try self.iteratorArgument(iv, self.bufferElem(inner_hint));
         if (iv.ty != inner_hint) return error.UnsupportedConstruct;
     }
+    // A function item uses the borrowed callable ABI with no environment.
+    if (self.tctx.types.items(.tag)[inner_hint] == .dyn_callable and
+        self.tctx.types.items(.tag)[iv.ty] == .fn_ptr and std.mem.eql(u8, owner, "Box"))
+    {
+        if (iv.ty != self.tctx.types.items(.a)[inner_hint]) return error.UnsupportedConstruct;
+        return .{ .kind = .dyn_obj, .ty = hint_ty, .val = try self.b.constU64(0), .len = iv.val };
+    }
     // Keep concrete closure identity until a trait-object coercion.
     // A dyn layout cannot hold an arbitrary inline environment.
     if (self.tctx.types.items(.tag)[inner_hint] == .dyn_callable and

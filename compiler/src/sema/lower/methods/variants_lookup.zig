@@ -54,13 +54,16 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
                 return self.lowerOptionBinary(op, opt_ptr, deref_ty, args[0], hint_ty);
             }
         }
-        if (std.mem.eql(u8, meth_name, "is_some")) {
+        const some = std.mem.eql(u8, meth_name, "is_some");
+        if (some or std.mem.eql(u8, meth_name, "is_none")) {
+            // Predicates borrow the option. Keep an owned call result alive
+            // until the end of this statement, including nested arguments.
+            const source = self.ast().nodes.items(.tag)[recv_node];
+            if (depth == 0 and initial.ty == deref_ty and (source == .expr_call or source == .expr_method_call) and
+                @import("../traits.zig").needsScopeDrop(self, deref_ty))
+                try @import("../core/memory_drops.zig").trackDrop(self, opt_ptr, null, deref_ty, 0, true);
             const tag_v = try self.b.load64(opt_ptr, 0);
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_ne, tag_v, try self.b.constU64(0)) };
-        }
-        if (std.mem.eql(u8, meth_name, "is_none")) {
-            const tag_v = try self.b.load64(opt_ptr, 0);
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, tag_v, try self.b.constU64(0)) };
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(if (some) .cmp_ne else .cmp_eq, tag_v, try self.b.constU64(0)) };
         }
         if (unwrap_unchecked) {
             try self.consumeLocal(recv_node, .move);

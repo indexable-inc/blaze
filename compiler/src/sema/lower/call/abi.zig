@@ -126,8 +126,8 @@ pub fn emitFnPointerCall(self: *FnLowerer, callee: Val, args: []const NodeIndex)
         if (movesByValue(self.tctx, ty)) try self.consumeLocal(arg, .move);
     }
     const abi = try computeFnAbiFromSpec(self.tctx, NONE, NONE, &spec);
-    if (erased and self.tctx.types.items(.tag)[ptr.ty] == .ref_imm) {
-        // A borrowed function item carries code but no environment.
+    if (erased) {
+        // A function item carries code but no environment.
         const plain = try self.b.createBlock();
         const captured = try self.b.createBlock();
         try self.b.branch(try self.b.cmp(.cmp_eq, ptr.val, try self.b.constU64(0)), plain, captured);
@@ -202,6 +202,10 @@ pub fn emitAbiCall(self: *FnLowerer, spec: MonoFnSpec, callee_abi: FnAbi, indire
                 const target = self.tctx.derefType(p.ty);
                 // Borrow the descriptor or reference itself, including &self when Self = &T.
                 const target_tag = self.tctx.types.items(.tag)[target];
+                // Autoderef can expose the referent before selecting an impl for &T.
+                // Reborrow it before passing the address of Self to the callee.
+                if (target_tag == .ref_imm and self.tctx.derefType(target) == receiver.ty)
+                    receiver = try self.referenceValue(receiver, false);
                 if (receiver.ty == target and !isPairType(self.tctx, p.ty) and
                     (receiver.kind == .dyn_obj or target_tag == .ref_imm or target_tag == .ref_mut or isRawPointer(self.tctx, target)))
                 {

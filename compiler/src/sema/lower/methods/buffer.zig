@@ -376,6 +376,13 @@ pub fn coerceToByteSlice(self: *FnLowerer, v: Val) !Val {
     if (v.kind == .slice) return v;
     if (self.isDeque(v.ty)) return error.UnsupportedConstruct;
     const dty = self.tctx.derefAll(v.ty);
+    // iter() over borrowed strings yields &&str. Load the descriptor
+    // through the outer reference before using the pointer and length.
+    if (v.kind == .scalar and dty == typeck.TY_STR and self.tctx.derefType(v.ty) != dty) {
+        const view = try self.loadThroughRefs(v);
+        if (view.kind != .slice) return error.UnsupportedConstruct;
+        return view;
+    }
     if (dty < self.tctx.types.len) {
         const tag = self.tctx.types.items(.tag)[dty];
         if (tag == .cow_ty) {

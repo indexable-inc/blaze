@@ -214,9 +214,8 @@ pub fn lowerArrayTransform(self: *FnLowerer, source: ?Val, callable: NodeIndex, 
 
 pub fn lowerArrayRepeat(self: *FnLowerer, val_node: NodeIndex, count_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
     var elem_ty = self.arrayElemHint(hint_ty);
-    const raw_count = typeck.evalConstInAst(self.ast(), self.ws, self.res, self.tctx, self.file_id, count_node, &self.subst, 0) orelse
-        (typeck.parseRustInt(self.tokSlice(self.ast().nodes.items(.main_tok)[count_node])) orelse 0);
-    const count = std.math.cast(u32, raw_count) orelse return error.UnsupportedConstruct;
+    const subst = self.localSubst();
+    const count = try @import("../../typeck/constants.zig").evalConstArrayLen(self.gpa, self.ast(), self.ws, self.res, self.tctx, self.file_id, count_node, &subst);
     const elem_val = try self.lowerExprWithHint(val_node, elem_ty);
     if (elem_ty == typeck.TY_ERROR) {
         elem_ty = if (elem_val.ty != typeck.TY_ERROR) elem_val.ty else typeck.TY_U64;

@@ -45,6 +45,10 @@ pub fn emitGenericEq(self: *FnLowerer, lv_in: Val, rv_in: Val) anyerror!ValueId 
 }
 
 pub fn emitEqBody(self: *FnLowerer, lv: Val, rv: Val) anyerror!ValueId {
+    // A thin raw pointer compares by address. Looking through it here would
+    // recurse forever on a linked node and read potentially invalid memory.
+    if (lv.kind == .scalar and rv.kind == .scalar and root.isRawPointer(self.tctx, lv.ty))
+        return self.b.cmp(.cmp_eq, lv.val, rv.val);
     const net = @import("../stdlib.zig");
     if (lv.kind == .scalar and rv.kind == .scalar and net.netOwner(self, lv.ty) == .SocketAddr and net.netOwner(self, rv.ty) == .SocketAddr)
         return net.socketEqual(self, lv, rv);

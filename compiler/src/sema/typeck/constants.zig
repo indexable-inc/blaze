@@ -159,6 +159,13 @@ fn evalInt(comptime T: type, ast: *const parser.Ast, ws: *const workspace.Worksp
     const lhs = ast.nodes.items(.lhs)[node];
     const rhs = ast.nodes.items(.rhs)[node];
     switch (tag) {
+        .expr_if => {
+            const parts = ast.extra_data.items[lhs..rhs];
+            if (parts.len != 3) return null;
+            const cond = evalInt(T, ast, ws, res, ctx, file_id, parts[0], subst, depth + 1) orelse return null;
+            if (cond != 0 and cond != 1) return null;
+            return evalInt(T, ast, ws, res, ctx, file_id, if (cond == 1) parts[1] else parts[2], subst, depth + 1);
+        },
         .expr_const_block, .expr_unsafe_block => return evalInt(T, ast, ws, res, ctx, file_id, lhs, subst, depth + 1),
         .expr_block => {
             if (rhs != lhs + 1) return null;
@@ -271,7 +278,11 @@ fn evalInt(comptime T: type, ast: *const parser.Ast, ws: *const workspace.Worksp
             }
             return null;
         },
-        .expr_literal => return parseIntLiteral(T, resolve.tokText(src, lexed, main_tok)),
+        .expr_literal => return switch (lexed.tokens.items(.tag)[main_tok]) {
+            .kw_true => 1,
+            .kw_false => 0,
+            else => parseIntLiteral(T, resolve.tokText(src, lexed, main_tok)),
+        },
         .expr_paren => return evalInt(T, ast, ws, res, ctx, file_id, lhs, subst, depth + 1),
         .expr_cast => {
             const value = evalInt(T, ast, ws, res, ctx, file_id, lhs, subst, depth + 1) orelse return null;

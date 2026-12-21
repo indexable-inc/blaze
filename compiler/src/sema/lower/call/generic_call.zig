@@ -219,6 +219,9 @@ pub fn emitGenericItemCallWithReceiver(
     for (0..n_args) |ai| {
         const pi = first_arg + ai;
         const arg_hint = if (pi < params.len and pi < finfo.params.len) blk: {
+            if (first_arg == 0 and self.ast().nodes.items(.tag)[effective_args[ai]] == .expr_macro_call) {
+                if (try @import("infer_generic.zig").vectorArgumentHint(self, item_id, effective_args, ai, params[pi].ty)) |hint| break :blk hint;
+            }
             const ty_node = target_ast.nodes.items(.rhs)[finfo.params[pi]];
             if (ty_node != parser.null_node and target_ast.nodes.items(.tag)[ty_node] == .ty_impl_trait)
                 break :blk params[pi].bound_hint;

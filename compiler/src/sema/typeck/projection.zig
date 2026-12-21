@@ -104,10 +104,10 @@ fn projectConcreteType(gpa: Allocator, ws: *workspace.Workspace, res: *const res
     // A reference impl binds its parameter to the referent, while Self
     // remains the reference. Resolve the actual RHS under both bindings.
     const tag = ctx.types.items(.tag)[concrete];
+    var projected: ?TypeId = null;
     if (tag == .ref_imm or tag == .ref_mut) {
         const inner = ctx.types.items(.a)[concrete];
         var next = res.first_ref_impl[@intFromBool(tag == .ref_mut)];
-        var result: ?TypeId = null;
         while (next) |index| {
             const row = res.trait_impls.items[index];
             next = row.next_for_owner;
@@ -115,38 +115,43 @@ fn projectConcreteType(gpa: Allocator, ws: *workspace.Workspace, res: *const res
             const rhs = associatedTypeRhs(ws, row.file_id, row.impl_node, name) orelse continue;
             const bound = row.blanket_bound orelse continue;
             if (!satisfiesImplBound(ws, res, ctx, inner, bound, ctx.alias_depth)) continue;
-            if (rhs == parser.null_node or result != null) return TY_ERROR;
+            if (rhs == parser.null_node or projected != null) return TY_ERROR;
             var bindings = TypeSubst{ .scope = row.scope, .self_ty = concrete };
             bindings.add(row.self_type, inner);
-            result = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, row.file_id, rhs, &bindings);
+            projected = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, row.file_id, rhs, &bindings);
         }
-        return result;
     }
-    const nominal = if (ctx.builtinOwner(concrete) == null) ctx.nominalSubst(concrete) else null;
-    const owner = if (nominal != null)
-        ctx.structNameSym(concrete) orelse return null
+    // Concrete reference impls are indexed by the referent declaration.
+    const reference = tag == .ref_imm or tag == .ref_mut;
+    const base = if (reference) ctx.derefType(concrete) else concrete;
+    const nominal = ctx.builtinOwner(base) == null and ctx.nominalSubst(base) != null;
+    const owner = if (nominal)
+        ctx.structNameSym(base) orelse return projected
     else
-        ws.interner.lookup(ctx.builtinOwner(concrete) orelse return null) orelse return null;
-    var cursor = if (nominal != null) blk: {
-        const index = ctx.types.items(.a)[concrete];
-        const item = if (ctx.types.items(.tag)[concrete] == .struct_ty)
+        ws.interner.lookup(ctx.builtinOwner(base) orelse return projected) orelse return projected;
+    var cursor = if (nominal) blk: {
+        const index = ctx.types.items(.a)[base];
+        const item = if (ctx.types.items(.tag)[base] == .struct_ty)
             ctx.structs.items(.item_id)[index]
         else
             ctx.enums.items(.item_id)[index];
         break :blk res.first_impl.get(item);
     } else res.first_builtin_impl.get(owner);
-    var projected: ?TypeId = null;
     while (cursor) |i| {
         const row = res.trait_impls.items[i];
         cursor = row.next_for_owner;
         if (trait != .empty and row.trait_name != trait) continue;
         const fi = row.file_id;
         if (associatedTypeRhs(ws, fi, row.impl_node, name)) |rhs| {
-            if (rhs == parser.null_node or projected != null) return TY_ERROR;
-            var bindings = if (nominal) |args| args.* else TypeSubst{};
+            var bindings = if (nominal) ctx.nominalSubst(base).?.* else TypeSubst{};
             bindings.scope = row.scope;
             bindings.self_ty = concrete;
             bindings.self_owner_sym = owner;
+            const ast = &ws.files.items(.ast)[fi];
+            const target = ast.implInfo(row.impl_node).self_ty;
+            if ((ast.nodes.items(.tag)[target] == .ty_ref) != reference) continue;
+            if (reference and try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, target, &bindings) != concrete) continue;
+            if (rhs == parser.null_node or projected != null) return TY_ERROR;
             projected = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, rhs, &bindings);
         }
     }

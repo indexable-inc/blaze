@@ -681,6 +681,8 @@ pub fn parseStderrErrors(arena: Allocator, input: []const u8) ![]CrateError {
 
 fn classifyFailure(input: []const u8) CrateStatus {
     const has = std.ascii.findIgnoreCase;
+    if (std.mem.eql(u8, input, "CompileError")) return .BLOCKED_PARSE;
+    if (std.mem.eql(u8, input, "UnsupportedConstruct")) return .BLOCKED_LOWER;
     if (has(input, "parse error") != null or has(input, "ParseError") != null or has(input, "ParseFailed") != null or has(input, "syntax error") != null) return .BLOCKED_PARSE;
     if (has(input, "typeck") != null or has(input, "type check") != null or has(input, "TypeMismatch") != null or has(input, "type error") != null) return .BLOCKED_TYPECK;
     if (has(input, "lower") != null or has(input, "-> ") != null or has(input, "UnknownFunction") != null or has(input, "UnknownMethod") != null or has(input, "UnresolvedPath") != null or has(input, "UnexpandedMacro") != null or has(input, "MissingDefault") != null) return .BLOCKED_LOWER;
@@ -867,6 +869,27 @@ fn rejectedOptions(s: []const u8) bool {
         (std.mem.find(u8, s, "--collect-errors") != null or std.mem.find(u8, s, "--json-errors") != null or std.mem.find(u8, s, "--timeout-ms") != null);
 }
 
+fn dependencyAliases(tmp: Allocator, package: manifest.Manifest) !std.StringHashMapUnmanaged(std.ArrayList([]const u8)) {
+    const macro = @import("front/macro.zig");
+    const options = @import("sema/workspace.zig").LoadOptions{ .include_tests = true };
+    const cfg = macro.CfgEnv{ .is_test = options.include_tests };
+    var aliases: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
+    for ([_][]const manifest.Dependency{ package.dependencies.items, package.dev_dependencies.items, package.build_dependencies.items }) |group| {
+        for (group) |dep| {
+            const entry = try aliases.getOrPut(tmp, dep.package orelse dep.name);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            // CargoGraph activates optional dependencies from the feature closure.
+            // An unconditional override would load them even when disabled.
+            if (dep.optional) continue;
+            if (dep.target) |target| {
+                if (!std.mem.eql(u8, target, options.target) and !try macro.evalCfg(tmp, &cfg, target)) continue;
+            }
+            try entry.value_ptr.append(tmp, dep.name);
+        }
+    }
+    return aliases;
+}
+
 const ClimbPool = struct {
     io: Io,
     opts: RunOptions,
@@ -911,14 +934,20 @@ const ClimbPool = struct {
         const tmp = arena.allocator();
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(tmp, &.{ opts.blaze_bin, "test", dir });
-        if (!node.is_workspace_member) {
-            // Registry nodes have a resolved directory only for registry+ and sparse+ sources.
-            if (node.source != null) for (node.deps) |id| {
+        if (!node.is_workspace_member and node.source != null) {
+            // Cargo.lock contains edges for every platform. Explicit overrides
+            // bypass CargoGraph's target selection, so apply it before injection.
+            const package = try cargoManifest(tmp, pool.io, dir) orelse return error.MissingDependencyManifest;
+            const aliases = try dependencyAliases(tmp, package);
+            for (node.deps) |id| {
                 const dep = pool.dag.nodes[id];
                 // CargoGraph.resolve loads the root source file directly for overrides.
                 const path = dep.entry_path orelse continue;
-                try args.appendSlice(tmp, &.{ "--dep", try std.fmt.allocPrint(tmp, "{s}={s}", .{ dep.name, path }) });
-            };
+                // An empty list means all declarations were target-disabled.
+                // Keep lock-only edges that have no declaration in this manifest.
+                const names: []const []const u8 = if (aliases.get(dep.name)) |list| list.items else &.{dep.name};
+                for (names) |name| try args.appendSlice(tmp, &.{ "--dep", try std.fmt.allocPrint(tmp, "{s}={s}", .{ name, path }) });
+            }
         }
         const legacy_len = args.items.len;
         try args.appendSlice(tmp, &.{ pool.collect, "--json-errors", pool.timeout });
@@ -1332,4 +1361,24 @@ test "emitRepros through --emit-repros=<dir> writes ranked context and index" {
     defer gpa.free(repro);
     try t.expect(std.mem.find(u8, repro, "// fn example() { foo::bar(); }") != null);
     try t.expect(std.mem.endsWith(u8, repro, "#[test]\nfn repro_blocker() {}\n"));
+}
+
+test "climb registry overrides respect target selection and dependency aliases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const package = try manifest.parse(tmp,
+        \\[package]
+        \\name = "sample"
+        \\version = "0.1.0"
+        \\[dependencies]
+        \\renamed = { package = "actual", version = "1" }
+        \\extra = { version = "1", optional = true }
+        \\[target.'cfg(windows)'.dependencies]
+        \\windows-only = "1"
+    );
+    const aliases = try dependencyAliases(tmp, package);
+    try std.testing.expectEqualStrings("renamed", aliases.get("actual").?.items[0]);
+    try std.testing.expectEqual(0, aliases.get("extra").?.items.len);
+    try std.testing.expectEqual(0, aliases.get("windows-only").?.items.len);
 }

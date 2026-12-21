@@ -423,9 +423,12 @@ fn trackOwned(self: *FnLowerer, index: usize, ty: TypeId, offset: u32, initializ
         }
         return;
     }
+    try trackDrop(self, self.locals.items[index].slot_a, index, ty, offset, initialized);
+}
+
+pub fn trackDrop(self: *FnLowerer, base: ValueId, index: ?usize, ty: TypeId, offset: u32, initialized: bool) !void {
     const alive = try self.emitEntryAlloca(8, 8);
     try self.b.store64(alive, try self.b.constU64(@intFromBool(initialized)), 0);
-    const base = self.locals.items[index].slot_a;
     const slot = if (offset == 0) base else try self.b.gep(base, try self.b.constU64(offset), 1);
     try self.held_locks.append(self.gpa, .{ .slot = slot, .delta = alive, .depth = self.loops.items.len, .binding = index, .drop_ty = ty, .drop_offset = offset });
 }
