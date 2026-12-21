@@ -18,4 +18,5 @@ comptime {
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("lang/lang_tests.zig");
     _ = @import("cli/accel_wire.zig");
+    _ = @import("cli/fix.zig");
 }
