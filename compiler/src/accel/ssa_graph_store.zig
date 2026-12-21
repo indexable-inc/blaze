@@ -329,8 +329,6 @@ fn compile(a: Allocator, e: FnEntry, raw: []const CompactInst, aux: []const u64)
     return c;
 }
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 const Atomic = std.atomic.Value(usize);
 const Stats = struct { result: u64 = 0, opt_insts: usize, code_bytes: usize, edit_to_exec_ns: u64 = 0, jit_swap_ns: u64 = 0 };
 pub const LiveSsaJit = struct {
@@ -357,7 +355,7 @@ pub const LiveSsaJit = struct {
         errdefer a.free(slab);
         const slots = try a.alloc(Atomic, entries.len);
         errdefer a.free(slots);
-        const arena = try std.posix.mmap(null, slots.len * 2 * slot_size, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const arena = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(slots.len * 2 * slot_size);
         errdefer std.posix.munmap(arena);
         var s = LiveSsaJit{ .a = a, .entries = entries, .insts = insts, .aux = aux, .slab = slab, .arena = arena, .slots = slots };
         for (entries, 0..) |e, i| {
@@ -389,10 +387,7 @@ pub const LiveSsaJit = struct {
         const base = s.arena.ptr + i * 2 * slot_size;
         const dest = if (s.slots[i].load(.acquire) == @intFromPtr(base)) base + slot_size else base;
         const data = bytes(c.words[0..c.n]);
-        pthread_jit_write_protect_np(0);
-        @memcpy(dest[0..data.len], data);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(dest, data.len);
+        @import("../tier0/tier0_aarch64.zig").publishJitBytes(dest[0..data.len], data);
         s.slots[i].store(@intFromPtr(dest), .release);
         // Drain prior readers before the next edit can recycle their slot.
         while (s.readers.load(.seq_cst) != 0) std.atomic.spinLoopHint();

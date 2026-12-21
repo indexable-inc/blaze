@@ -1,8 +1,6 @@
 const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
 
@@ -68,11 +66,7 @@ pub const JitCode = struct {
     pub fn init(words: []const u32) !JitCode {
         if (!supported) return error.UnsupportedPlatform;
         const bytes = std.mem.sliceAsBytes(words);
-        const mem = try std.posix.mmap(null, bytes.len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
-        pthread_jit_write_protect_np(0);
-        @memcpy(mem, bytes);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(mem.ptr, mem.len);
+        const mem = try @import("../tier0/tier0_aarch64.zig").loadJitBytes(bytes);
         return .{ .mem = mem };
     }
     pub fn deinit(self: JitCode) void {

@@ -54,13 +54,13 @@ const AsmBuilder = struct {
 
     fn assemble(comptime stream: []const Inst) [count(stream)]u32 {
         @setEvalBranchQuota(5000);
-        const label_count = @as(usize, @intFromEnum(Label.missing)) + 1;
+        const label_count = @as(usize, @backingInt(Label.missing)) + 1;
         var labels: [label_count]?usize = @splat(null);
         var code: [count(stream)]u32 = undefined;
         var pc: usize = 0;
         for (stream) |inst| switch (inst) {
             .label => |name| {
-                const slot = &labels[@intFromEnum(name)];
+                const slot = &labels[@backingInt(name)];
                 if (slot.* != null) @compileError("duplicate label");
                 slot.* = pc;
             },
@@ -72,7 +72,7 @@ const AsmBuilder = struct {
                 .label => continue,
                 .word => |bits| bits,
                 .branch => |b| blk: {
-                    const target = labels[@intFromEnum(b.target)] orelse @compileError("unbound label");
+                    const target = labels[@backingInt(b.target)] orelse @compileError("unbound label");
                     if (target >= code.len) @compileError("branch outside routine");
                     // Offsets count words from the branch instruction itself.
                     const delta = @as(i32, @intCast(target)) - @as(i32, @intCast(pc));
@@ -207,9 +207,6 @@ pub fn emitGenericFindEq(allocator: std.mem.Allocator, out: *Words) !void {
     try out.appendSlice(allocator, &code);
 }
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-
 /// Owns one mapping. Stop all calls before deinit and never free a copy.
 pub const GenericRuntime = struct {
     slab: []align(std.heap.page_size_min) u8,
@@ -232,20 +229,7 @@ pub const GenericRuntime = struct {
         try emitGenericFindEq(allocator, &code);
 
         const bytes = std.mem.sliceAsBytes(code.items);
-        const slab = try std.posix.mmap(
-            null,
-            bytes.len,
-            .{ .READ = true, .WRITE = true, .EXEC = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true },
-            -1,
-            0,
-        );
-        {
-            pthread_jit_write_protect_np(0);
-            defer pthread_jit_write_protect_np(1);
-            @memcpy(slab[0..bytes.len], bytes);
-        }
-        sys_icache_invalidate(slab.ptr, bytes.len);
+        const slab = try @import("tier0_aarch64.zig").loadJitBytes(bytes);
         return .{
             .slab = slab,
             .total_code_bytes = bytes.len,

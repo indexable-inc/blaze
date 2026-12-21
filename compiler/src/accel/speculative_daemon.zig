@@ -6,8 +6,6 @@ const builtin = @import("builtin");
 const c = std.c;
 const Atomic = std.atomic.Value;
 const Allocator = std.mem.Allocator;
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(addr: *anyopaque, len: usize) void;
 
 // Native little endian. Stats returns valid request count including itself.
 // Op 3 returns Output followed by out_len bytes. Ops 1 and 2 always return RpcResponse.
@@ -155,7 +153,7 @@ pub const SpeculativeDaemon = struct {
         const dir = c.open(parent.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true });
         if (dir < 0) return error.OpenDirectory;
         errdefer close(dir);
-        const slab = try std.posix.mmap(null, 65536, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const slab = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(65536);
         errdefer std.posix.munmap(slab);
         const kq = c.kqueue();
         if (kq < 0) return error.Kqueue;
@@ -241,10 +239,7 @@ pub const SpeculativeDaemon = struct {
         const p = try Program.compile(buf[0..n]);
         const bytes = std.mem.sliceAsBytes(p.words[0..p.count]);
         const dst = self.slab.ptr + next * 32768;
-        pthread_jit_write_protect_np(0);
-        @memcpy(dst[0..bytes.len], bytes);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(dst, bytes.len);
+        @import("../tier0/tier0_aarch64.zig").publishJitBytes(dst[0..bytes.len], bytes);
         self.output = p.output;
         self.current = next;
         self.size = n;

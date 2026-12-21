@@ -121,9 +121,6 @@ test "Tier-0 AArch64: live MAP_JIT recursion (fib) with local stack frame" {
         try equal(answer, try run(code.words, n, 0, 0));
 }
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-
 test "Tier-0 AArch64: live MAP_JIT > 2 MiB ADRP+ADD positive and negative offsets" {
     const slab = try tier0_aarch64.mapJitSlab(3 * 1024 * 1024);
     defer std.posix.munmap(slab);
@@ -140,13 +137,10 @@ test "Tier-0 AArch64: live MAP_JIT > 2 MiB ADRP+ADD positive and negative offset
         defer code.deinit(allocator);
         const bytes = std.mem.sliceAsBytes(code.words);
         const dst = slab[start..][0..bytes.len];
-        {
-            pthread_jit_write_protect_np(0);
-            defer pthread_jit_write_protect_np(1);
-            std.mem.writeInt(u64, slab[data..][0..8], value, .little);
-            @memcpy(dst, bytes);
-        }
-        sys_icache_invalidate(dst.ptr, bytes.len);
+        var literal_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &literal_bytes, value, .little);
+        tier0_aarch64.publishJitBytes(slab[data..][0..8], &literal_bytes);
+        tier0_aarch64.publishJitBytes(dst, bytes);
         const entry: *const fn () callconv(.c) u64 = @ptrCast(@alignCast(dst.ptr));
         try equal(@as(u64, value), entry());
     }
@@ -889,7 +883,7 @@ test "neural backend poly dedup pins observable function identities" {
     try equal(@as(u32, 1), addr.insts.items(.aux)[idx]);
 }
 
-const LazyEngine = @import("lazy_stub.zig").LazyJitEngine;
+const LazyEngine = @import("demand.zig").LazyJitEngine;
 const lazy_main = 499;
 const lazy_result = 12_345_678 + 1 + 2 + 3 + 4;
 
@@ -930,18 +924,18 @@ test "lazy slot preserves eight arguments and patches only five callees out of 4
     var engine: LazyEngine = undefined;
     try engine.init(allocator, &module, lazy_main);
     defer engine.deinit();
-    try equal(1, engine.compiled_count);
+    try equal(1, engine.backend.count);
     var addresses: [500]usize = undefined;
     @memcpy(&addresses, engine.table.slots[0..500]);
     try equal(lazy_result, try engine.call(0));
-    try equal(6, engine.compiled_count);
+    try equal(6, engine.backend.count);
     for (addresses, engine.table.slots[0..500], 0..) |before, after, i| {
         try expect(before != 0);
         try equal(i % 100 == 0, before != after);
     }
     @memcpy(&addresses, engine.table.slots[0..500]);
     try equal(lazy_result, try engine.call(0));
-    try equal(6, engine.compiled_count);
+    try equal(6, engine.backend.count);
     try std.testing.expectEqualSlices(usize, &addresses, engine.table.slots[0..500]);
 }
 
@@ -964,7 +958,7 @@ test "lazy slot cold SSA to exit vs eager compile and execute 500 functions" {
     const end = Clock.now(io);
     try equal(lazy_result, reference);
     try equal(reference, result);
-    try equal(6, engine.compiled_count);
+    try equal(6, engine.backend.count);
     const lazy_ns: f64 = @floatFromInt(start.durationTo(middle).nanoseconds);
     const eager_ns: f64 = @floatFromInt(middle.durationTo(end).nanoseconds);
     std.debug.print("\n[lazy slot] mode={s} lazy_compiled=6/500 lazy_ms={d:.3} eager_ms={d:.3} speedup={d:.2}x\n", .{ @tagName(builtin.mode), lazy_ns / 1e6, eager_ns / 1e6, eager_ns / lazy_ns });
@@ -972,4 +966,42 @@ test "lazy slot cold SSA to exit vs eager compile and execute 500 functions" {
         try expect(lazy_ns < 5e6);
         try expect(eager_ns >= lazy_ns * 5);
     }
+}
+
+test "lazy slot reuses 40 of 5000 functions and resolves a sparse chain through slot 4999" {
+    if (!@import("../codegen/jit.zig").Lazy.supported_host) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    var module: ir_ssa.Module = .{};
+    defer module.deinit(a);
+    for (0..5000) |id| {
+        var b = try ir_ssa.SsaBuilder.init(a, "add", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const delta: u64 = switch (id) {
+            100 => 1,
+            4999 => 0x1234_5678_9abc_def0,
+            2500 => 3,
+            else => id + 1,
+        };
+        const sum_arg = try b.add(try b.param(0), try b.constU64(delta));
+        const next: ?ir_ssa.FnId = switch (id) {
+            0...38 => @intCast(id + 1),
+            100 => 4999,
+            4999 => 2500,
+            else => null,
+        };
+        try b.ret(if (next) |callee| try b.call(callee, .u64, &.{sum_arg}) else sum_arg);
+        _ = try module.addFunction(a, try b.finish());
+    }
+    var engine: LazyEngine = undefined;
+    try engine.init(a, &module, 0);
+    defer engine.deinit();
+    try equal(5000, engine.table.slots.len);
+    for (0..2) |_| {
+        try equal(920, try engine.call(100));
+        try equal(40, engine.backend.count);
+    }
+    try equal(0x1234_5678_9abc_def6, try engine.table.call1(100, 2));
+    try equal(43, engine.backend.count);
 }

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const g = @import("ssa_graph_store.zig");
-const r = @import("futamura_jit.zig");
+const r = @import("../codegen/futamura_runtime.zig");
 const io = std.testing.io;
 const alloc = std.testing.allocator;
 const expect = std.testing.expect;
@@ -270,5 +270,19 @@ test "4 MiB Rust source, every offset and ReleaseFast specialization throughput"
                 try expect(compile_ns < 100_000);
             }
         }
+    }
+}
+
+test "NEON nibble positions and every start key" {
+    if (!r.native) return error.SkipZigTest;
+    var jit = try r.FutamuraRegexJit.compile(std.testing.io, "a|b|c|d");
+    defer jit.deinit();
+    var input: [128]u8 = @splat('_');
+    var out: [1]r.Match = undefined;
+    for (0..64) |i| {
+        input[i] = "abcd"[i % 4];
+        try std.testing.expectEqual(1, jit.findAll(&input, &out));
+        try std.testing.expectEqual(i, out[0].start);
+        input[i] = '_';
     }
 }

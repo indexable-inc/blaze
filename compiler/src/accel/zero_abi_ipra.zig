@@ -1,7 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 
 pub const FnDesc = struct {
     calls: []const usize = &.{},
@@ -102,16 +100,13 @@ pub const Jit = struct {
     counts: [4]CodeStats,
     pub fn init() !Jit {
         if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.UnsupportedTarget;
-        const mem = try std.posix.mmap(null, std.heap.pageSize(), .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(std.heap.pageSize());
         errdefer std.posix.munmap(mem);
         var jit: Jit = .{ .mem = mem, .blocks = @ptrCast(mem.ptr), .counts = undefined };
         for (jit.blocks, &jit.counts, 0..) |*block, *count, i| {
             var code = Code{};
             count.* = try code.emit(if (i < 2) 4 else 8, i % 2 == 1);
-            pthread_jit_write_protect_np(0);
-            @memcpy(block[0..code.n], code.words[0..code.n]);
-            pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(block, code.n * 4);
+            @import("../tier0/tier0_aarch64.zig").publishJitBytes(std.mem.sliceAsBytes(block[0..code.n]), std.mem.sliceAsBytes(code.words[0..code.n]));
         }
         return jit;
     }

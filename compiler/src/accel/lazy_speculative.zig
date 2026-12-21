@@ -260,7 +260,7 @@ pub const LazySpeculativeJit = struct {
         const queue = try a.alloc(Atomic(u32), n);
         const executed = try a.alloc(u8, n);
         @memset(executed, 0);
-        const mem = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(size);
         errdefer std.posix.munmap(mem);
         j.* = .{ .arena = arena, .ctx = .{ .thunk = &blaze_spec_resolve_thunk, .callback = compileOnDemand, .stub_base = @intFromPtr(mem.ptr), .executed_ptr = executed.ptr, .owner = j }, .config = config, .mapping = mem, .code_cursor = start, .slots = slots, .slot_table = table, .worklist = queue, .workers = workers };
         const stubs: [*]u32 = @ptrCast(mem.ptr);
@@ -336,10 +336,7 @@ pub const LazySpeculativeJit = struct {
         _ = j.emissions.fetchAdd(1, .monotonic);
         const off = @atomicRmw(usize, &j.code_cursor, .Add, std.mem.alignForward(usize, bytes.len, 128), .monotonic);
         const dst = j.mapping[off..][0..bytes.len];
-        pthread_jit_write_protect_np(0);
-        @memcpy(dst, bytes);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(dst.ptr, dst.len);
+        @import("../tier0/tier0_aarch64.zig").publishJitBytes(dst, bytes);
         const addr = @intFromPtr(dst.ptr);
         if (slot.first.load(.monotonic) == .none) slot.first.store(by, .release);
         j.slot_table[id].store(addr, .release);

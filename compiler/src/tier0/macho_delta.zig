@@ -511,7 +511,6 @@ pub fn emitSignedMachOFile(allocator: Allocator, out_path: []const u8, spec: Emi
         w.bytes(&digest);
     }
 
-
     var tmp = try Temporary.create(out_path, null);
     defer tmp.cleanup();
     try writeAll(tmp.fd, img, 0);

@@ -3,6 +3,7 @@ const t = std.testing;
 const a = t.allocator;
 const print = std.debug.print;
 const l = @import("pmull_lexer.zig");
+const Builder = @import("inproc_sfi_exec.zig").SfiBuilder;
 const s = @import("in_daemon_sfi.zig");
 const now = @import("platform.zig").now;
 
@@ -162,7 +163,7 @@ test "5 MiB Rust single and parallel" {
 }
 
 fn reject(words: []const u32) !void {
-    s.checkSfiGuestCode(words) catch return;
+    s.verify(.capabilities, words) catch return;
     return error.UnexpectedAcceptance;
 }
 test "SFI rejects forbidden instructions and invalid control flow" {
@@ -176,19 +177,20 @@ test "SFI rejects forbidden instructions and invalid control flow" {
         0xffffffff,
     }) |w| try reject(&.{ w, 0xd61f0300 });
     for ([_]u32{ 18, 24, 25, 26, 27, 28, 29, 30, 31 }) |r| try reject(&.{ 0xd2800000 | r, 0xd61f0300 });
-    try s.checkSfiGuestCode(&.{ 0x14000001, 0x34000020, 0x35000020, 0x54000020, 0xd61f0300 });
+    try s.verify(.capabilities, &.{ 0x14000001, 0x34000020, 0x35000020, 0x54000020, 0xd61f0300 });
 }
 test "capture, reset window, clock, exit and denial" {
     if (!s.supported) return error.SkipZigTest;
-    var b = s.SfiAsmBuilder{};
-    b.mov(1, 0);
-    b.mov(2, 1);
-    b.cap(.write_stdout);
-    b.mov(1, 37);
-    b.cap(.exit_code);
-    b.mov(0, 99);
-    b.exit();
-    var h = try s.loadGuest(b.slice());
+    var storage: [16]u32 = undefined;
+    var b = Builder{ .storage = &storage };
+    try b.movz(1, 0);
+    try b.movz(2, 1);
+    try b.cap(.write_stdout);
+    try b.movz(1, 37);
+    try b.cap(.exit_code);
+    try b.movz(0, 99);
+    try b.exit();
+    var h = try s.loadGuest(b.words());
     defer h.deinit();
     h.heap()[0] = 'Z';
     const first = try s.invoke(&h, 5, 0);
@@ -199,10 +201,10 @@ test "capture, reset window, clock, exit and denial" {
     const denied = try s.invoke(&h, 0, 4096);
     try t.expectEqual(0, denied.stdout.len);
     try t.expectEqual(99, denied.exit_code);
-    var clock = s.SfiAsmBuilder{};
-    clock.cap(.clock_ns);
-    clock.exit();
-    var c = try s.loadGuest(clock.slice());
+    var clock = Builder{ .storage = &storage };
+    try clock.cap(.clock_ns);
+    try clock.exit();
+    var c = try s.loadGuest(clock.words());
     defer c.deinit();
     try t.expectEqual(std.math.maxInt(u64), (try s.invoke(&c, 0, 4096)).value);
     const start = (try s.invoke(&c, 2, 4096)).value;
@@ -210,19 +212,20 @@ test "capture, reset window, clock, exit and denial" {
 }
 test "10000 warm isolated invocations versus spawn and wait" {
     if (!s.supported) return error.SkipZigTest;
-    var b = s.SfiAsmBuilder{};
-    b.mov(0, 0);
-    b.exit();
-    try t.expectEqual(0, try s.runOnce(b.slice(), 0));
+    var storage: [16]u32 = undefined;
+    var b = Builder{ .storage = &storage };
+    try b.movz(0, 0);
+    try b.exit();
+    try t.expectEqual(0, try s.runOnce(b.words(), 0));
     const spawn = try s.benchPosixSpawnTrue(50);
-    try benchGuest(b.slice(), 0, "", spawn);
-    var write = s.SfiAsmBuilder{};
-    write.mov(1, 0);
-    write.mov(2, 1);
-    write.cap(.write_stdout);
-    write.mov(0, 0);
-    write.exit();
-    try benchGuest(write.slice(), 1, "\x00", spawn);
+    try benchGuest(b.words(), 0, "", spawn);
+    var write = Builder{ .storage = &storage };
+    try write.movz(1, 0);
+    try write.movz(2, 1);
+    try write.cap(.write_stdout);
+    try write.movz(0, 0);
+    try write.exit();
+    try benchGuest(write.words(), 1, "\x00", spawn);
 }
 fn benchGuest(words: []const u32, caps: u32, expected: []const u8, spawn: u64) !void {
     var h = try s.loadGuest(words);
@@ -247,19 +250,18 @@ fn benchGuest(words: []const u32, caps: u32, expected: []const u8, spawn: u64) !
 
 test "indexed store and load, out-of-range capture" {
     if (!s.supported) return error.SkipZigTest;
-    var b = s.SfiAsmBuilder{};
-    b.mov(3, 42);
-    b.mov(4, 7);
-    b.storeByte(3, 4);
-    b.loadByte(0, 4);
-    b.exit();
-    try t.expectEqual(42, try s.runOnce(b.slice(), 0));
-    var write = s.SfiAsmBuilder{};
-    write.mov(1, 65535);
-    write.mov(2, 2);
-    write.cap(.write_stdout);
-    write.exit();
-    try t.expectEqual(-1, try s.runOnce(write.slice(), 1));
+    var storage: [16]u32 = undefined;
+    var b = Builder{ .storage = &storage };
+    try b.storeByte(7, 42);
+    try b.loadByte(0, 4);
+    try b.exit();
+    try t.expectEqual(42, try s.runOnce(b.words(), 0));
+    var write = Builder{ .storage = &storage };
+    try write.movz(1, 65535);
+    try write.movz(2, 2);
+    try write.cap(.write_stdout);
+    try write.exit();
+    try t.expectEqual(-1, try s.runOnce(write.words(), 1));
 }
 
 test "warm output ranges survive changed token counts and newline positions" {

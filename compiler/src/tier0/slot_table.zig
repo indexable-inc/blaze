@@ -6,8 +6,6 @@ const builtin = @import("builtin");
 const darwin = builtin.os.tag.isDarwin();
 const apple_silicon = darwin and builtin.cpu.arch == .aarch64;
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 extern "c" fn blaze_slot_call3(entry: usize, slot_table: usize, a0: u64, a1: u64, a2: u64) u64;
 
 comptime {
@@ -118,10 +116,7 @@ pub const SlotTableJit = struct {
         const dest = self.slab[off..end];
         const new_addr = @intFromPtr(dest.ptr);
 
-        if (apple_silicon) pthread_jit_write_protect_np(0);
-        @memcpy(dest, bytes);
-        if (apple_silicon) pthread_jit_write_protect_np(1);
-        if (darwin) sys_icache_invalidate(dest.ptr, bytes.len);
+        @import("tier0_aarch64.zig").publishJitBytes(dest, bytes);
 
         @atomicStore(usize, &self.slots[slot], new_addr, .release);
         self.spans[slot] = .{ .byte_offset = off, .byte_len = bytes.len, .version = version };
