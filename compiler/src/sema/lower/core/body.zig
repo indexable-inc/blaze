@@ -49,7 +49,31 @@ pub fn collectSlotLocalsInBody(
 
 const SymSet = std.AutoHashMapUnmanaged(SymId, void);
 
-fn scanFunction(l: *FnLowerer, body: NodeIndex) !void {
+/// Workers retain only immutable source slices. The owner assigns symbol IDs
+/// in traversal order after checking the per-item cache.
+pub const Scan = struct {
+    const Ref = struct { text: []const u8, mutated: bool };
+    const Sink = struct { scan: *Scan, mutated: bool };
+    refs: std.ArrayListUnmanaged(Ref) = .empty,
+
+    pub fn prepare(self: *Scan, gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, spec: *const MonoFnSpec) !void {
+        const ast = &ws.files.items(.ast)[spec.file_id];
+        const node = res.items.items(.ast_node)[spec.item_id];
+        var stack: std.ArrayListUnmanaged(NodeIndex) = .empty;
+        defer stack.deinit(gpa);
+        try walkSlotLocals(gpa, ws, spec.file_id, ast, ast.fnInfo(node).body, Sink{ .scan = self, .mutated = false }, Sink{ .scan = self, .mutated = true }, &stack);
+    }
+};
+
+fn recordRef(gpa: Allocator, ws: *workspace.Workspace, sink: anytype, text: []const u8) Allocator.Error!void {
+    if (@TypeOf(sink) == Scan.Sink) {
+        try sink.scan.refs.append(gpa, .{ .text = text, .mutated = sink.mutated });
+    } else {
+        try sink.put(gpa, try ws.interner.intern(gpa, text), {});
+    }
+}
+
+fn scanFunction(l: *FnLowerer, body: NodeIndex, scan: ?*const Scan) !void {
     const out = l.out;
     const syms = &out.body_scan_syms;
     if (out.body_scan_cache.get(l.item_id)) |span| {
@@ -57,7 +81,9 @@ fn scanFunction(l: *FnLowerer, body: NodeIndex) !void {
         for (syms.items[span.mut_start..][0..span.mut_len]) |sym| try l.mutated_locals.put(l.gpa, sym, {});
         return;
     }
-    try walkSlotLocals(l.gpa, l.ws, l.file_id, l.ast(), body, &l.slot_locals, &l.mutated_locals, &l.node_stack);
+    if (scan) |prepared| {
+        for (prepared.refs.items) |ref| try recordRef(l.gpa, l.ws, if (ref.mutated) &l.mutated_locals else &l.slot_locals, ref.text);
+    } else try walkSlotLocals(l.gpa, l.ws, l.file_id, l.ast(), body, &l.slot_locals, &l.mutated_locals, &l.node_stack);
     const start: u32 = @intCast(syms.items.len);
     inline for (.{ &l.slot_locals, &l.mutated_locals }) |set| {
         var keys = set.keyIterator();
@@ -72,8 +98,8 @@ fn walkSlotLocals(
     file_id: FileId,
     ast: *const parser.Ast,
     body_node: NodeIndex,
-    out: *SymSet,
-    mutated: *SymSet,
+    out: anytype,
+    mutated: anytype,
     stack: *std.ArrayListUnmanaged(NodeIndex),
 ) Allocator.Error!void {
     if (body_node == parser.null_node) return;
@@ -98,9 +124,9 @@ fn walkSlotLocals(
                 const reader = tag == .expr_method_call and (std.meta.stringToEnum(FnLowerer.ReadOp, method) != null or std.mem.eql(u8, method, "by_ref"));
                 const writes = tag == .expr_assign or reader or std.mem.eql(u8, method, "set_ip") or std.mem.eql(u8, method, "set_port");
                 if (writes or tag == .expr_unary) {
-                    const sym = try ws.interner.intern(gpa, resolve.tokText(src_bytes, lexed, lhss[operand]));
-                    if (writes) try mutated.put(gpa, sym, {});
-                    if (reader or tag == .expr_unary) try out.put(gpa, sym, {});
+                    const text = resolve.tokText(src_bytes, lexed, lhss[operand]);
+                    if (writes) try recordRef(gpa, ws, mutated, text);
+                    if (reader or tag == .expr_unary) try recordRef(gpa, ws, out, text);
                 }
             } else if (tag == .expr_assign) try collectIdentRefsInSubtree(gpa, ws, file_id, ast, operand, mutated);
         }
@@ -125,7 +151,7 @@ fn walkSlotLocals(
                 const src = ws.files.items(.src)[file_id];
                 const macro_name = resolve.tokText(src, lexed, bang - 1);
                 if (std.mem.eql(u8, macro_name, "write") or std.mem.eql(u8, macro_name, "writeln"))
-                    try out.put(gpa, try ws.interner.intern(gpa, resolve.tokText(src, lexed, bang + 2)), {});
+                    try recordRef(gpa, ws, out, resolve.tokText(src, lexed, bang + 2));
             }
             if (std.mem.indexOfScalar(@TypeOf(tokens[0]), args, .amp) == null) continue;
             var parsed = try parser.parseExprsFromTokens(gpa, ws.files.items(.src)[file_id], &lexed.tokens, bang + 2, end - 1, &ast.cfg_env);
@@ -153,7 +179,7 @@ pub fn collectIdentRefsInSubtree(
     file_id: FileId,
     ast: *const parser.Ast,
     root_node: NodeIndex,
-    out: *std.AutoHashMapUnmanaged(SymId, void),
+    out: anytype,
 ) Allocator.Error!void {
     if (root_node == parser.null_node) return;
     const lexed = &ws.files.items(.lexed)[file_id];
@@ -172,20 +198,18 @@ pub fn collectIdentRefsInSubtree(
         if (n == parser.null_node or n >= tags.len) continue;
         const tag = tags[n];
         if (tag == .pat_ident or tag == .pat_field or tag == .pat_tuple_struct or tag == .pat_struct) {
-            try out.put(gpa, try ws.interner.intern(gpa, resolve.tokText(src, lexed, ast.nodes.items(.main_tok)[n])), {});
+            try recordRef(gpa, ws, out, resolve.tokText(src, lexed, ast.nodes.items(.main_tok)[n]));
         }
         if (tag == .expr_path) {
             const t = lhss[n];
             const e = rhss[n];
             if (t < e and t < tok_tags.len and tok_tags[t].isAnyKeywordOrIdent()) {
-                const sym = try ws.interner.intern(gpa, resolve.tokText(src, lexed, t));
-                try out.put(gpa, sym, {});
+                try recordRef(gpa, ws, out, resolve.tokText(src, lexed, t));
             }
             continue;
         }
         if (tag == .expr_struct_field and rhss[n] == parser.null_node) {
-            const sym = try ws.interner.intern(gpa, resolve.tokText(src, lexed, ast.nodes.items(.main_tok)[n]));
-            try out.put(gpa, sym, {});
+            try recordRef(gpa, ws, out, resolve.tokText(src, lexed, ast.nodes.items(.main_tok)[n]));
             continue;
         }
         if (tag == .expr_macro_call or tag == .pat_path) {
@@ -193,8 +217,7 @@ pub fn collectIdentRefsInSubtree(
             const e = rhss[n];
             while (t < e and t < tok_tags.len) : (t += 1) {
                 if (tok_tags[t].isIdentLike()) {
-                    const sym = try ws.interner.intern(gpa, resolve.tokText(src, lexed, t));
-                    try out.put(gpa, sym, {});
+                    try recordRef(gpa, ws, out, resolve.tokText(src, lexed, t));
                 }
             }
             continue;
@@ -317,7 +340,7 @@ pub fn lowerFunctionBody(
 
     if (res.declaring_block.get(spec.item_id)) |block| try lowerer.bindEnclosingItems(block);
     const finfo = lowerer.ast().fnInfo(node);
-    try scanFunction(&lowerer, finfo.body);
+    try scanFunction(&lowerer, finfo.body, scratch.scan);
 
     const alloca_blk = try lowerer.b.createBlock();
     const body_entry = try lowerer.b.createBlock();
