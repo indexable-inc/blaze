@@ -145,6 +145,8 @@ const ScopeMap = std.HashMapUnmanaged(u64, u32, ScopeHash, std.hash_map.default_
 pub const Intrinsic = enum {
     bswap,
     bitreverse,
+    unchecked_shl,
+    unchecked_shr,
     unchecked_div,
     unchecked_rem,
     fabs,

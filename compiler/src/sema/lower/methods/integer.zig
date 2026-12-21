@@ -199,56 +199,6 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
     if (eq(u8, name, "min") or eq(u8, name, "max")) {
         return try self.selectExtremum(x, try self.lowerExprWithHint(arg, x.ty), eq(u8, name, "min"));
     }
-    if (x.kind != .int128) {
-        if (eq(u8, name, "wrapping_shl") or eq(u8, name, "wrapping_shr")) {
-            const sv = try self.toScalar(x);
-            const n_raw = try self.toScalar(try self.lowerExprWithHint(arg, typeck.TY_U32));
-            const sh = try b.bitAnd(n_raw, try b.constU64(@as(u64, bits) - 1));
-            const raw_val = if (eq(u8, name, "wrapping_shl"))
-                try self.maskToWidth(try b.shl(sv, sh), x.ty)
-            else if (signed)
-                try b.asr(sv, sh)
-            else
-                try b.lsr(try self.maskToWidth(sv, x.ty), sh);
-            const val = if (signed and eq(u8, name, "wrapping_shl")) try self.signExtendFromType(raw_val, x.ty) else raw_val;
-            return .{ .kind = .scalar, .ty = x.ty, .val = val };
-        }
-        if (eq(u8, name, "overflowing_shl") or eq(u8, name, "overflowing_shr")) {
-            const sv = try self.toScalar(x);
-            const n_raw = try self.toScalar(try self.lowerExprWithHint(arg, typeck.TY_U32));
-            const sh = try b.bitAnd(n_raw, try b.constU64(@as(u64, bits) - 1));
-            const overflow = try b.cmp(.cmp_ule, try b.constU64(bits), n_raw);
-            const raw_val = if (eq(u8, name, "overflowing_shl"))
-                try self.maskToWidth(try b.shl(sv, sh), x.ty)
-            else if (signed)
-                try b.asr(sv, sh)
-            else
-                try b.lsr(try self.maskToWidth(sv, x.ty), sh);
-            const val = if (signed and eq(u8, name, "overflowing_shl")) try self.signExtendFromType(raw_val, x.ty) else raw_val;
-            const tup_ty = try self.tctx.internTuple(self.gpa, &.{ x.ty, typeck.TY_BOOL });
-            const slot = try self.emitEntryAlloca(16, 8);
-            try b.store64(slot, val, 0);
-            try b.store64(slot, overflow, 8);
-            return .{ .kind = .agg_ptr, .ty = tup_ty, .val = slot };
-        }
-        if (eq(u8, name, "checked_shl") or eq(u8, name, "checked_shr")) {
-            const sv = try self.toScalar(x);
-            const n_v = try self.toScalar(try self.lowerExprWithHint(arg, typeck.TY_U32));
-            const ok = try b.cmp(.cmp_ult, n_v, try b.constU64(bits));
-            const raw_val = if (eq(u8, name, "checked_shl"))
-                try self.maskToWidth(try b.shl(sv, n_v), x.ty)
-            else if (signed)
-                try b.asr(sv, n_v)
-            else
-                try b.lsr(try self.maskToWidth(sv, x.ty), n_v);
-            const val = if (signed and eq(u8, name, "checked_shl")) try self.signExtendFromType(raw_val, x.ty) else raw_val;
-            const opt_ty = try self.tctx.internOption(self.gpa, x.ty);
-            const slot = try self.emitEntryAlloca(16, 8);
-            try b.store64(slot, ok, 0);
-            try b.store64(slot, val, 8);
-            return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
-        }
-    }
     if (x.kind == .int128 and eq(u8, name, "pow")) return try self.pow128(x, try self.toScalar(try self.lowerExpr(arg)));
     return null;
 }

@@ -548,7 +548,7 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
         .unsupported => unreachable,
         .cold_path => 0,
         .fabs, .exp, .bswap, .bitreverse => 1,
-        .unchecked_div, .unchecked_rem => 2,
+        .unchecked_shl, .unchecked_shr, .unchecked_div, .unchecked_rem => 2,
         .copysignf32, .copysignf64, .saturating_add, .saturating_sub => 2,
         .rotate_left, .rotate_right, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .wrapping_add, .wrapping_sub, .wrapping_mul, .unchecked_add, .unchecked_sub, .unchecked_mul => 2,
         .transmute, .ctpop, .ctlz, .cttz => 1,
@@ -574,6 +574,7 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
     }
     if (!self.tctx.isInt(input.ty)) return error.UnsupportedConstruct;
     return switch (op) {
+        .unchecked_shl, .unchecked_shr => integer.arithmetic(self, input, try self.lowerExprWithHint(args[1], typeck.TY_U32), if (op == .unchecked_shl) .shl else .shr, false),
         .rotate_left, .rotate_right => integer.rotate(self, input, try self.lowerExprWithHint(args[1], typeck.TY_U32), op == .rotate_left),
         .bswap => integer.permute(self, input, .bswap),
         .bitreverse => integer.permute(self, input, .bitreverse),

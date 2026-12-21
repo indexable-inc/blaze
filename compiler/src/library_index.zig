@@ -54,10 +54,11 @@ pub fn main(init: std.process.Init) !void {
         const start = std.mem.indexOf(u8, definition.bytes, ") => {") orelse return error.InvalidPattern;
         try writer.writeAll(definition.bytes[0 .. start + 6]);
         for (definition.tags(), 0..) |tag, i| {
-            if (tag != .kw_fn or i < 2 or definition.tags()[i - 1] != .kw_const or definition.tags()[i - 2] != .kw_pub) continue;
+            if (tag != .kw_fn or i < 3) continue;
+            const first = publicFunctionStart(definition, i) orelse continue;
             const open = std.mem.indexOfScalarPos(lexer.TokenTag, definition.tags(), i, .l_brace) orelse return error.MissingBody;
             const end = try definition.close(open);
-            const body = definition.span(i - 2, end);
+            const body = definition.span(first, end);
 
             try writer.print("\n{s}\n", .{body});
         }
@@ -116,6 +117,13 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[args.len - 1], .data = out.written() });
 }
 
+fn publicFunctionStart(s: Source, i: usize) ?usize {
+    var first = i;
+    if (first > 0 and s.tags()[first - 1] == .kw_unsafe) first -= 1;
+    if (first > 0 and s.tags()[first - 1] == .kw_const) first -= 1;
+    return if (first > 0 and s.tags()[first - 1] == .kw_pub) first - 1 else null;
+}
+
 fn emitMethods(w: *std.Io.Writer, s: Source) !void {
     var count: usize = 0;
     for (s.tags(), 0..) |tag, i| {
@@ -140,11 +148,10 @@ fn emitMethods(w: *std.Io.Writer, s: Source) !void {
             if (s.tags()[j] != .kw_fn) continue;
             const open = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), j, .l_brace) orelse return error.MissingBody;
             const last = try s.close(open);
-            const first = if (s.tags()[j - 1] == .kw_const) j - 2 else j - 1;
-            if (s.tags()[first] != .kw_pub) {
+            const first = publicFunctionStart(s, j) orelse {
                 j = last;
                 continue;
-            }
+            };
             try w.print(".{{.owner=\"{f}\",.name=\"{s}\",.source=\"{f}\"}},\n", .{ std.zig.fmtString(s.span(i + 1, brace - 1)), s.text(j + 1), std.zig.fmtString(s.span(first, last)) });
             count += 1;
             j = last;

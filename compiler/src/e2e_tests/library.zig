@@ -556,6 +556,16 @@ test "library bodies u128 rotation and checked arithmetic" {
     , "7 125\ntrue 7\n");
 }
 
+test "library bodies checked and wrapping shifts" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {}", 1u128.wrapping_shl(129) as u64, 1u128.checked_shr(128).is_none());
+        \\    let (value, overflow) = (-8i8).overflowing_shr(10);
+        \\    println!("{} {} {}", value, overflow, 1u16.checked_shl(15).unwrap());
+        \\}
+    , "2 true\n-2 true 32768\n");
+}
+
 test "library bodies float abs exp and copysign" {
     try expectProgramOutput(
         \\fn main() {
