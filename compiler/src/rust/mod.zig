@@ -7,6 +7,7 @@ pub const tree = @import("syntax/tree.zig");
 pub const entry = @import("syntax/entry.zig");
 pub const intern = @import("intern.zig");
 pub const ty = @import("types/ty.zig");
+pub const types = @import("types/mod.zig");
 pub const defs = @import("names/defs.zig");
 pub const query = @import("items/query.zig");
 pub const package = @import("package/mod.zig");
@@ -23,6 +24,7 @@ test {
     _ = &entry.Parsed;
     _ = intern;
     _ = ty;
+    _ = types;
     _ = &defs.Row;
     _ = &query.SelfKey.of;
     // Contracts without users yet: resolve every field type.
