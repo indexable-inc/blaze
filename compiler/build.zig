@@ -43,6 +43,16 @@ fn buildBlaze(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run blaze CLI").dependOn(&run.step);
 
+    const ladder = b.addExecutable(.{ .name = "blaze-ladder", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/ladder_main.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+    }) });
+    const climb = b.addRunArtifact(ladder);
+    climb.addPassthruArgs();
+    b.step("ladder", "Score the front end over a directory of crates (optimised)").dependOn(&climb.step);
+
     // A single cached host step supplies both suites, including cross builds.
     const fetch = b.addRunArtifact(b.addExecutable(.{
         .name = "ripgrep-fixture",
