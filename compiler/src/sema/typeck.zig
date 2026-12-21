@@ -412,6 +412,7 @@ pub const TypeContext = struct {
     io_sink: ?TypeId = null,
     io_repeat: ?TypeId = null,
     host_types: [std.enums.values(HostType).len]?TypeId = @splat(null),
+    ipv6_addr: ?TypeId = null,
     neon_types: [std.enums.values(resolve.NeonType).len]?TypeId = @splat(null),
     alloc_layout: ?TypeId = null,
     ffi_void: ?TypeId = null,
@@ -420,6 +421,7 @@ pub const TypeContext = struct {
     item_to_type: std.AutoHashMapUnmanaged(ItemId, TypeId) = .empty,
     alias_depth: u8 = 0,
     wrapping_name: ?SymId = null,
+    channel_names: [2]?SymId = @splat(null),
     generic_type_cache: std.AutoHashMapUnmanaged(GenericTypeKey, TypeId) = .empty,
 
     diagnostics: std.ArrayListUnmanaged(Diagnostic) = .empty,
@@ -1012,6 +1014,43 @@ pub const TypeContext = struct {
         const tid = try self.internRaw(gpa, .struct_ty, sid, 0);
         _ = self.layoutOf(tid);
         return tid;
+    }
+
+    pub fn internIpv6Addr(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
+        if (self.ipv6_addr) |ty| return ty;
+        const sym = try ws.interner.intern(gpa, "$net::Ipv6Addr");
+        const octets = try self.internArray(gpa, TY_U8, 16);
+        const ty = try self.createAnonStruct(gpa, sym, &.{sym}, &.{octets});
+        self.ipv6_addr = ty;
+        return ty;
+    }
+
+    pub fn channelEndpoint(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, name: []const u8, elem: TypeId) !TypeId {
+        const sender = std.mem.eql(u8, name, "Sender");
+        const slot = &self.channel_names[@intFromBool(sender)];
+        const sym = slot.* orelse try ws.interner.intern(gpa, if (sender) "$mpsc::Sender" else "$mpsc::Receiver");
+        slot.* = sym;
+        return self.internChannelEndpoint(gpa, sym, elem);
+    }
+
+    fn internChannelEndpoint(self: *TypeContext, gpa: Allocator, sym: SymId, elem: TypeId) Allocator.Error!TypeId {
+        var key = GenericTypeKey{ .item_id = NONE };
+        key.const_args[0] = if (sym == self.channel_names[1]) 8 else 9;
+        key.type_args[0] = elem;
+        if (self.generic_type_cache.get(key)) |ty| return ty;
+        const ptr = try self.internPtr(gpa, try self.internVec(gpa, elem), true);
+        const ty = try self.createAnonStruct(gpa, sym, &.{sym}, &.{ptr});
+        try self.generic_type_cache.put(gpa, key, ty);
+        return ty;
+    }
+
+    pub fn channelElem(self: *const TypeContext, ty: TypeId) ?TypeId {
+        if (ty >= self.types.len or self.types.items(.tag)[ty] != .struct_ty) return null;
+        const sid = self.types.items(.a)[ty];
+        const sym = self.structs.items(.name)[sid];
+        if (sym != self.channel_names[0] and sym != self.channel_names[1]) return null;
+        const ptr = self.fields.items(.ty)[self.structs.items(.field_start)[sid]];
+        return self.types.items(.a)[self.types.items(.a)[ptr]];
     }
 
     pub fn internTuple(self: *TypeContext, gpa: Allocator, elems: []const TypeId) !TypeId {
@@ -1627,6 +1666,8 @@ pub const TypeContext = struct {
     pub fn substituteType(self: *TypeContext, gpa: Allocator, ty: TypeId, subst: *const TypeSubst) Allocator.Error!TypeId {
         if (ty >= self.types.len) return ty;
         if (self.boundElem(ty)) |inner| return self.boundType(gpa, try self.substituteType(gpa, inner, subst));
+        if (self.channelElem(ty)) |inner|
+            return self.internChannelEndpoint(gpa, self.structs.items(.name)[self.types.items(.a)[ty]], try self.substituteType(gpa, inner, subst));
         if (self.wrappingInner(ty)) |inner|
             return self.internWrappingType(gpa, self.structs.items(.name)[self.types.items(.a)[ty]], try self.substituteType(gpa, inner, subst));
         const tag = self.types.items(.tag)[ty];
@@ -2677,6 +2718,8 @@ fn resolveTypeTokensUncached(
     if (std.mem.eql(u8, name, "Duration")) return TY_DURATION;
     if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "Path") or std.mem.eql(u8, name, "OsStr")) return TY_STR;
     if (std.mem.eql(u8, name, "VarError")) return ctx.internVarError(gpa, ws);
+    if (std.mem.eql(u8, name, "Ipv6Addr") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "net")))
+        return ctx.internIpv6Addr(gpa, ws);
     if (std.mem.eql(u8, name, "PathBuf") or std.mem.eql(u8, name, "OsString")) return ctx.internOwnedBuffer(gpa, try ws.interner.intern(gpa, name));
     if (std.mem.eql(u8, qualifier, "io")) {
         if (std.meta.stringToEnum(TypeContext.IoAdapter, name)) |kind| return ctx.internIoAdapter(gpa, ws, kind);
@@ -2697,6 +2740,11 @@ fn resolveTypeTokensUncached(
         return TY_ERROR;
     }
 
+    if (std.mem.eql(u8, qualifier, "mpsc") and (std.mem.eql(u8, name, "Sender") or std.mem.eql(u8, name, "Receiver"))) {
+        const go = gen_open orelse return TY_ERROR;
+        const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+        return ctx.channelEndpoint(gpa, ws, name, elem);
+    }
     if (std.mem.eql(u8, name, "MaybeUninit")) {
         const go = gen_open orelse return TY_ERROR;
         return ctx.internMaybeUninit(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));

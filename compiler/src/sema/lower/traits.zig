@@ -827,6 +827,19 @@ pub fn emitDeepClone(self: *FnLowerer, value: Val, ty: TypeId) anyerror!Val {
         }
     }
     if (!self.tctx.isAggregate(ty)) return value;
+    if (tag == .map_ty or tag == .set_ty) {
+        // Collections store contiguous keys or (key, value) entries. Clone
+        // those entries before publishing a mutable copy of shared storage.
+        const key = self.tctx.types.items(.a)[ty];
+        const entry = if (tag == .map_ty)
+            try self.tctx.internTuple(self.gpa, &.{ key, self.tctx.types.items(.b)[ty] })
+        else
+            key;
+        const entries = try self.tctx.internVec(self.gpa, entry);
+        var cloned = try self.copyBuffer(entries, .{ .kind = .agg_ptr, .ty = entries, .val = value.val });
+        cloned.ty = ty;
+        return cloned;
+    }
     if (tag == .vec_ty and self.tctx.types.items(.b)[ty] == 1) {
         const elem = self.bufferElem(ty);
         return self.vecIntoIter(try self.copyBuffer(try self.tctx.internVec(self.gpa, elem), value), elem);
