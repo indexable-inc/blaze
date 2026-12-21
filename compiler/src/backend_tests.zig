@@ -2034,3 +2034,51 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
         try testing.expectEqual(n - (n + 2) / 3, equal(p, &other, n));
     }
 }
+
+test "AArch64 fused optimization emits the serial image in FnId order on every run" {
+    const backend = @import("codegen/aarch64/module.zig");
+    const a = testing.allocator;
+    const Leaf = struct {
+        fn append(mod: *Module, i: usize) !void {
+            var b = try SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            b.switchToBlock(entry);
+            try b.sealBlock(entry);
+            const arg = try b.param(0);
+            var value = try b.add(arg, try b.constU64(0));
+            for (0..1 + i % 7) |_| {
+                value = try b.bitXor(try b.mul(value, arg), try b.constU64(i + 1));
+            }
+            try b.ret(value);
+            _ = try mod.addFunction(a, try b.finish());
+        }
+    };
+
+    // Independent leaves have no inter-function relocations. Compiling them
+    // one at a time gives a serial oracle independent of the parallel merge.
+    const count = 37;
+    var serial: aarch64.CompiledModule = .{};
+    defer serial.deinit(a);
+    for (0..count) |i| {
+        var single: Module = .{};
+        defer single.deinit(a);
+        try Leaf.append(&single, i);
+        _ = try opt.optimizeModule(a, &single);
+        var code = try aarch64.compileModule(a, &single, .native);
+        defer code.deinit(a);
+        try serial.fn_byte_offsets.append(a, @intCast(serial.asBytes().len));
+        try serial.fn_frame_sizes.appendSlice(a, code.fn_frame_sizes.items);
+        try serial.words.appendSlice(a, code.words.items);
+    }
+    for (0..3) |_| {
+        var mod: Module = .{};
+        defer mod.deinit(a);
+        for (0..count) |i| try Leaf.append(&mod, i);
+        var fused = try backend.compileOptimizedModuleFused(a, &mod, .native);
+        defer fused.deinit(a);
+        try testing.expectEqualSlices(u32, serial.fn_byte_offsets.items, fused.fn_byte_offsets.items);
+        try testing.expectEqualSlices(u32, serial.fn_frame_sizes.items, fused.fn_frame_sizes.items);
+        try testing.expectEqualSlices(u32, serial.words.items, fused.words.items);
+    }
+}
