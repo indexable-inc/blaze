@@ -288,6 +288,7 @@ fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const reso
 
     // Pass 4 publishes in the same Kahn order as the declaration passes.
     try signatures(gpa, ws, res, &ctx, functions, threshold);
+    try checkBodies(gpa, ws, res, &ctx);
     // SSA functions and static getters borrow interned names through
     // optimization. Reserve body spellings and generated getter names before
     // publishing any of those slices, including in serial workspaces.
@@ -708,4 +709,73 @@ test "parallel signatures preserve serial type and symbol order" {
     try std.testing.expectEqualSlices(u8, left.interner.bytes.items, right.interner.bytes.items);
     try std.testing.expectEqual(serial.types.len, parallel.types.len);
     for (0..serial.types.len) |i| try std.testing.expectEqualDeep(serial.types.get(i), parallel.types.get(i));
+}
+
+const borrowck = @import("../borrowck.zig");
+const lang = @import("../../lang/mod.zig");
+const BodyLane = struct {
+    issues: std.ArrayList(borrowck.Issue) = .empty,
+    failure: ?Allocator.Error = null,
+};
+const Bodies = struct {
+    ws: *const workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    ctx: *const TypeContext,
+    lanes: []BodyLane,
+    language: []?lang.Error,
+
+    fn run(b: *const Bodies, i: usize, _: *pool_api.WorkerCtx) void {
+        b.analyze(i);
+    }
+    fn analyze(b: *const Bodies, i: usize) void {
+        const n = b.lanes.len;
+        const files = b.language.len;
+        for (files * i / n..files * (i + 1) / n) |fi| {
+            const src = b.ws.files.items(.src)[fi];
+            const lex = &b.ws.files.items(.lexed)[fi];
+            b.language[fi] = null;
+            lang.checkBlazeLangConstructs(std.heap.smp_allocator, src, lex) catch |err| {
+                b.language[fi] = err;
+            };
+        }
+        const count = b.ctx.fn_sigs.rows.len;
+        const lane = &b.lanes[i];
+        borrowck.check(b.ws, b.res, b.ctx, count * i / n, count * (i + 1) / n, &lane.issues) catch |err| {
+            lane.failure = err;
+        };
+    }
+};
+
+// Workers only read the published signatures. Publish errors in file / item
+// order so the first diagnostic is independent of worker scheduling.
+pub fn checkBodies(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext) !void {
+    const n = @max(1, (ctx.fn_sigs.rows.len + 511) / 512);
+    const lanes = try gpa.alloc(BodyLane, n);
+    defer gpa.free(lanes);
+    @memset(lanes, .{});
+    defer for (lanes) |*lane| lane.issues.deinit(std.heap.smp_allocator);
+    const language = try gpa.alloc(?lang.Error, ws.files.len);
+    defer gpa.free(language);
+    const batch = Bodies{ .ws = ws, .res = res, .ctx = ctx, .lanes = lanes, .language = language };
+    if (n == 1) batch.analyze(0) else {
+        const lease = try pool_api.acquireSharedPool();
+        defer lease.release();
+        lease.pool.parallelForSteal(n, &batch, Bodies.run);
+    }
+    for (language, 0..) |maybe_err, i| if (maybe_err) |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => try recordError(ctx, gpa, ws, @intCast(i), 0, @errorName(err), switch (err) {
+            error.MissingCapability => "required capability is missing at call",
+            error.LinearNotConsumed => "linear value must be consumed before leaving scope",
+            else => @errorName(err),
+        }),
+    };
+    defer ctx.signature_name = .empty;
+    for (lanes) |lane| {
+        if (lane.failure) |err| return err;
+        for (lane.issues.items) |issue| {
+            ctx.signature_name = res.items.items(.name)[issue.item];
+            try recordError(ctx, gpa, ws, res.items.items(.file_id)[issue.item], issue.token, issue.kind, issue.message);
+        }
+    }
 }

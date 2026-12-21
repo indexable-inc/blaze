@@ -488,3 +488,107 @@ test "parallel resolveWorkspace preserves serial item IDs and scope bindings" {
         try std.testing.expectEqual(entry.item, parallel.lookupInScope(entry.scope, entry.name).?);
     }
 }
+
+fn expectAnalysis(src: []const u8, kind: ?[]const u8) !void {
+    const a = std.testing.allocator;
+    errdefer std.debug.print("while checking {s}\n", .{src});
+    var ws = try workspace.Workspace.loadFromSource(a, "example", src);
+    defer ws.deinit(a);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    var ctx = try checkWorkspace(a, &ws, &res);
+    defer ctx.deinit(a);
+    if (kind) |expected| {
+        try std.testing.expect(ctx.error_count > 0);
+        for (ctx.diagnostics.items) |diag| {
+            if (std.mem.eql(u8, diag.kind, expected)) {
+                try std.testing.expect(diag.message.len != 0);
+                return;
+            }
+        }
+        std.debug.print("expected {s}, got {any}\n", .{ expected, ctx.diagnostics.items });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(0, ctx.error_count);
+}
+
+test "borrowck loans end at last use and overlap only along a place prefix" {
+    const pair = "struct Pair { a: i32, b: i32 } ";
+    try expectAnalysis("fn f(mut x:i32){ let r=&x; drop(r); let w=&mut x; drop(w); }", null);
+    try expectAnalysis("fn f(mut x:i32){ let r=&x; let w=&mut x; drop(r); }", "borrow_conflict");
+    try expectAnalysis("fn f(mut x:i32){ let w=&mut x; let r=&x; drop(w); }", "borrow_conflict");
+    try expectAnalysis(pair ++ "fn f(mut s:Pair){ let l=&mut s.a; let r=&mut s.b; drop(l); drop(r); }", null);
+    try expectAnalysis(pair ++ "fn f(mut s:Pair){ let l=&mut s.a; let r=&mut s.a; drop(l); }", "borrow_conflict");
+    try expectAnalysis(pair ++ "fn f(mut s:Pair){ let l=&mut s; let r=&s.a; drop(l); }", "borrow_conflict");
+    try expectAnalysis("fn f(mut v:Vec<usize>){ v.push(v.len()); }", null);
+}
+
+test "borrowck moves depend on ownership, live loans and control flow" {
+    try expectAnalysis("fn f(x:i32, y:&i32){ let a=x; let b=y; drop(x); drop(y); }", null);
+    try expectAnalysis("struct S { n:i32 } fn f(){ let x=S{n:1}; let y=x; drop(x); }", "use_after_move");
+    try expectAnalysis("fn f(){ let x=String::new(); let y=x; drop(x); }", "use_after_move");
+    try expectAnalysis("fn f(x:String){ let r=&x; drop(x); drop(r); }", "move_while_borrowed");
+    try expectAnalysis("fn f(x:String,b:bool){ if b { drop(x); } drop(x); }", "use_after_move");
+    try expectAnalysis("fn f(x:String,b:bool){ match b { true=>drop(x), false=>() } drop(x); }", "use_after_move");
+    try expectAnalysis("fn f(x:String,b:bool){ if b { drop(x); } else { drop(x); } }", null);
+    try expectAnalysis("fn f(x:String){ loop { drop(x); } }", "move_in_loop");
+    try expectAnalysis("fn f(x:String,b:bool){ while b { drop(x); } }", "move_in_loop");
+    try expectAnalysis("fn f(x:String){ for i in 0..2 { drop(x); } }", "move_in_loop");
+    try expectAnalysis("fn f(b:bool){ let x:i32; if b { x=1; } drop(x); }", "uninitialized");
+    try expectAnalysis("fn f(b:bool){ let x:i32; if b { x=1; } else { x=2; } drop(x); }", null);
+}
+
+test "borrowck distinguishes binding mutability, reference mutability and unsafe scope" {
+    try expectAnalysis("fn f(){ let x=0; x=1; }", "immutable_assignment");
+    try expectAnalysis("fn f(){ let x=0; let r=&mut x; }", "immutable_borrow");
+    try expectAnalysis("fn f(x:&i32){ *x=1; }", "shared_write");
+    try expectAnalysis("fn f(x:&mut i32){ *x=1; }", null);
+    try expectAnalysis("fn f()->&'static i32 { let x=1; &x }", "dangling_reference");
+    try expectAnalysis("fn f()->&'static mut i32 { let mut x=1; return &mut x; }", "dangling_reference");
+    try expectAnalysis("fn f(x:&i32)->&i32 { x }", null);
+    try expectAnalysis("fn f(p:*const i32)->i32 { *p }", "unsafe_deref");
+    try expectAnalysis("fn f(p:*mut i32){ *p=1; }", "unsafe_deref");
+    try expectAnalysis("fn f(p:*const i32)->i32 { unsafe { *p } }", null);
+    try expectAnalysis("unsafe fn f(p:*mut i32){ *p=1; }", null);
+}
+
+test "borrowck workspace surfaces Blaze language errors before syntax is erased" {
+    const a = std.testing.allocator;
+    const load = workspace.Workspace.loadFromSource;
+    const handle = "#[blaze::linear] struct Handle(i64); impl Handle { fn close(self) {} } fn make()->Handle { Handle(1) } ";
+    try std.testing.expectError(error.LinearNotConsumed, load(a, "example", handle ++ "fn main(){ let h=make(); }"));
+    try expectAnalysis(handle ++ "fn main(){ let h=make(); h.close(); }", null);
+    try std.testing.expectError(error.MissingCapability, load(a, "example", "fn need() using (fs: Fs) {} fn main(){ need(); }"));
+    try expectAnalysis("fn get()->i64 using x:i64 { x } fn main()->i64 { provide x=3 { get() } }", null);
+    try std.testing.expectError(error.MalformedContract, load(a, "example", "fn f(x:i64) requires(x >) {}"));
+    try expectAnalysis("fn f(x:i64) requires(x > 0) {}", null);
+    try std.testing.expectError(error.UnionTypeMismatch, load(a, "example", "fn f() -> A | A {}"));
+    try expectAnalysis("fn requires(){} fn f(){ requires(); let s=\"#[blaze::linear]\"; }", null);
+}
+
+test "borrowck nested fields, reference aliases and temporary arguments" {
+    try expectAnalysis("fn f(a:String){let b=a;use(a);}", "use_after_move");
+    try expectAnalysis("fn f(mut a:i32){let r=&a;let w=&mut a;dbg!(r);}", "borrow_conflict");
+    const nested = "struct Pair { a:i32, b:i32 } struct Outer { p:Pair } ";
+    try expectAnalysis(nested ++ "fn f(mut x:Outer){ take(&mut x.p.a,&mut x.p.b); }", null);
+    try expectAnalysis(nested ++ "fn f(mut x:Outer){ take(&mut x.p.a,&x.p); }", "borrow_conflict");
+    try expectAnalysis("fn f(mut x:i32){ let a=&x; let b=a; x=2; drop(b); }", "borrow_conflict");
+    try expectAnalysis("fn f(mut x:i32){ let a=&x; let a=2; x=2; drop(a); }", null);
+    try expectAnalysis("fn f(mut x:String){ loop { drop(x); x=String::new(); } }", null);
+    try expectAnalysis("fn f(x:String){ loop { drop(x); break; } }", null);
+    try expectAnalysis("fn f(x:String){ loop { drop(x); break; } drop(x); }", "use_after_move");
+    try expectAnalysis("fn f(b:bool){ let x:i32; match b { true=>x=1,false=>x=2 } drop(x); }", null);
+    try expectAnalysis("#[derive(Clone,Copy)] struct S { x:i32 } fn f(s:S){ drop(s); drop(s); }", null);
+    try expectAnalysis("fn f()->&'static i32 { let x=1; let r=&x; r }", "dangling_reference");
+}
+
+test "borrowck language entry point checks original Rust tokens" {
+    const check = @import("../../lang/mod.zig").checkSource;
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.MissingCapability, check(a, "fn need() using (fs) {} fn f(){ need(); }"));
+    try std.testing.expectError(error.LinearNotConsumed, check(a, "#[blaze::linear] struct H(i64); fn make()->H { H(1) } fn f(){ let h=make(); }"));
+    try std.testing.expectError(error.MalformedContract, check(a, "fn f(x:i64) requires(x >) {}"));
+    try std.testing.expectError(error.UnionTypeMismatch, check(a, "fn f()->A | A {}"));
+    try check(a, "fn requires() {} fn f(){ requires(); /* using (fs) */ let s=\"#[blaze::linear]\"; }");
+}
