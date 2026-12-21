@@ -51,8 +51,10 @@ fn pruneRun(gpa: Allocator, lowered: *lower.LoweredModule, tests: bool) !void {
 }
 
 pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
-    const gpa = init.gpa;
-    const io = init.io;
+    return execute(init.gpa, init.io, init.minimal.environ, args, stdout, test_mode, null);
+}
+
+pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []const Bytes, stdout: anytype, test_mode: bool, cache_dir: ?Io.Dir) !u8 {
     var filters: std.ArrayList(Bytes) = .empty;
     defer filters.deinit(gpa);
     var exact = false;
@@ -179,24 +181,70 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
             target.positional = arg;
         }
     }
-    const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, !test_mode);
+    const input = try Input.select(target, scratch.allocator(), io, environ, !test_mode);
     const path = input.path;
-    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, path, init.minimal.environ, list) else .{ .environ = init.minimal.environ };
+    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, path, environ, list) else .{ .environ = environ };
     defer test_env.deinit(gpa);
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try input.load(gpa, io, .{
+    // Mirror the Darwin entry point's argc/argv/envp globals for std::env::args and std::env::var_os.
+    const tmp = scratch.allocator();
+    const original_env: []const ?[*:0]const u8 = if (@hasField(@TypeOf(environ.block), "slice"))
+        environ.block.slice
+    else
+        &.{};
+    const env_slice = try test_env.merged(tmp, original_env);
+    const argc = guest.len + 1;
+    // Child exec and std::env::var_os read envp immediately after the argv terminator.
+    const argv = try tmp.alloc(?[*:0]const u8, argc + 1 + env_slice.len + 1);
+    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
+    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
+    argv[argc] = null;
+    @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
+    argv[argc + 1 + env_slice.len] = null;
+
+    const trace_exit = if (@import("builtin").os.tag != .windows and !sfi_fast) if (std.c.getenv("BLAZE_BACKTRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false else false;
+    const unified = common.cfg.unified() and (test_mode or show_stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
+    const load: workspace.LoadOptions = .{
         .deps = deps.items,
         .jobs = jobs,
         .compute_content_hashes = false,
         .include_tests = include_tests,
-        .environ = init.minimal.environ,
+        .environ = environ,
         .resolve_cargo_lock = true,
-    });
+    };
+    const dir = if (!test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
+        if (cache_dir) |d| break :blk d;
+        if (builtin.is_test) break :blk null;
+        const home = workspace.lookupEnv(load.environ, "HOME") orelse break :blk null;
+        const parent = try Io.Dir.openDirAbsolute(io, home, .{});
+        defer parent.close(io);
+        break :blk try bz.DepCache.openDir(io, parent);
+    } else null;
+    defer if (dir) |d| if (cache_dir == null) d.close(io);
+    const probe = if (dir) |d| try bz.Probe.init(.{ .a = gpa, .io = io, .dir = d }, tmp, path, "jit", if (release_mode) "release" else "debug", load) else null;
+    if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| {
+        var hit = found;
+        defer hit.deinit();
+        const image = try images.decode(tmp, hit.bytes);
+        const t5 = Io.Clock.Timestamp.now(io, .boot);
+        var arena = try jit.JitArena.load(gpa, &image.compiled);
+        defer arena.deinit();
+        std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
+        std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
+        const t6 = Io.Clock.Timestamp.now(io, .boot);
+        const result = try invoke(tmp, &arena, image);
+        const end = Io.Clock.Timestamp.now(io, .boot);
+        if (unified) {
+            const report_view = ExecutionReport{ .a = tmp, .subject = path, .files = 0, .parse_ms = 0, .incremental = false, .quiet = input.quiet };
+            try report_view.run(result, image.compiled.code_words, .{ t0, t0, t0, t0, t0, t5, t6, end });
+        } else if (show_stats) try stdout.print("blaze run: result={d} preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ result, elapsedMs(t5, t6), elapsedMs(t6, end), elapsedMs(t0, end), image.compiled.code_words });
+        return @truncate(result);
+    };
+    var ws = try input.load(gpa, io, load);
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
-    const unified = common.cfg.unified() and (test_mode or show_stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
     var view = ExecutionReport{ .a = scratch.allocator(), .subject = path, .files = ws.files.len, .parse_ms = parse_ms, .incremental = incremental and !no_cache, .quiet = input.quiet };
     defer view.cases.deinit(gpa);
     if (!list and !input.quiet and input.id == null and (show_stats or common.cfg.format == .tty or common.cfg.explicit_format != null or (test_mode and unified))) {
@@ -243,7 +291,6 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
         }
         try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
     }
-    const trace_exit = if (@import("builtin").os.tag != .windows and !sfi_fast) if (std.c.getenv("BLAZE_BACKTRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false else false;
     var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = .native,
         .emit_macho_entry = false,
@@ -293,28 +340,12 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
-    // Mirror the Darwin entry point's argc/argv/envp globals for std::env::args and std::env::var_os.
-    const tmp = scratch.allocator();
-    const original_env: []const ?[*:0]const u8 = if (@hasField(@TypeOf(init.minimal.environ.block), "slice"))
-        init.minimal.environ.block.slice
-    else
-        &.{};
-    const env_slice = try test_env.merged(tmp, original_env);
-    const argc = guest.len + 1;
-    // Child exec and std::env::var_os read envp immediately after the argv terminator.
-    const argv = try tmp.alloc(?[*:0]const u8, argc + 1 + env_slice.len + 1);
-    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
-    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
-    argv[argc] = null;
-    @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
-    argv[argc + 1 + env_slice.len] = null;
-
     const previous_module = jit.current_module;
     jit.current_module = &lowered.module;
     defer jit.current_module = previous_module;
     if (incremental and !no_cache) {
         const alloc = scratch.allocator();
-        const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "inc_exec.bxec" });
+        const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, environ), "inc_exec.bxec" });
         const stats = try wire.runIncrementalTestsWithCases(gpa, io, stdout, &lowered.module, lowered.test_fns.items, cache_path, timeout_ms, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, !unified, if (unified) &view.cases else null, argc, @intFromPtr(argv.ptr));
         view.hits = stats.cache_hits;
         view.executed = stats.executed_tests;
@@ -329,7 +360,7 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
         if (unified) try view.run(result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
         return result;
     }
-    const demand = jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and lowered.main_fn != null;
+    const demand = probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and lowered.main_fn != null;
     var lazy: jit.Lazy = undefined;
     var compiled = if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
     defer if (demand) lazy.deinit();
@@ -372,27 +403,16 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
         return diagnose("no `fn main` found in {s}", .{path});
     };
 
-    var crash_guard = arena.installCrashBacktrace();
-    defer crash_guard.deinit();
     const main_abi = original_abi.?;
     const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
     if (main_abi.ssa_param_count != expected_params) {
         return diagnose("`fn main` must take 0 parameters", .{});
     }
-    const result: u64 = if (main_abi.has_sret) blk: {
-        const layout = tctx.layoutOf(main_abi.ret_ty);
-        const sret_buf = try gpa.alloc(u8, @max(layout.size, 8));
-        defer gpa.free(sret_buf);
-        const f = try arena.getFn(*const fn (*anyopaque) callconv(.c) void, main_id);
-        f(sret_buf.ptr);
-        if (tctx.types.items(.tag)[main_abi.ret_ty] == .result_ty)
-            break :blk @intFromBool(std.mem.readInt(u64, sret_buf[0..8], .little) != 0);
-        break :blk 0;
-    } else if (main_abi.ssa_ret_type == .void) blk: {
-        const f = try arena.getFn(*const fn () callconv(.c) void, main_id);
-        f();
-        break :blk 0;
-    } else try arena.call0(main_id);
+    const image = images.Image{ .main = main_id, .compiled = compiled, .size = if (main_abi.has_sret) tctx.layoutOf(main_abi.ret_ty).size else 0, .kind = if (main_abi.has_sret) (if (tctx.types.items(.tag)[main_abi.ret_ty] == .result_ty) .result else .sret) else if (main_abi.ssa_ret_type == .void) .void_ret else .scalar };
+    if (probe) |p| if (try p.record(&ws)) |key| {
+        try p.c.put(key, try images.encode(tmp, image), true);
+    };
+    const result = try invoke(tmp, &arena, image);
     if (demand) compiled.code_words += @intCast((lazy.cursor - compiled.asBytes().len) / 4);
     const t7 = Io.Clock.Timestamp.now(io, .boot);
 
@@ -502,3 +522,24 @@ const ExecutionReport = struct {
         try emitReport(rep);
     }
 };
+
+const bz = @import("../store/dep_cache.zig");
+const images = @import("../store/jit_image.zig");
+fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image) !u64 {
+    var guard = arena.installCrashBacktrace();
+    defer guard.deinit();
+    switch (image.kind) {
+        .scalar => return arena.call0(image.main),
+        .void_ret => {
+            const f = try arena.getFn(*const fn () callconv(.c) void, image.main);
+            f();
+            return 0;
+        },
+        .result, .sret => {
+            const buf = try a.alloc(u8, @max(image.size, 8));
+            const f = try arena.getFn(*const fn (*anyopaque) callconv(.c) void, image.main);
+            f(buf.ptr);
+            return @intFromBool(image.kind == .result and std.mem.readInt(u64, buf[0..8], .little) != 0);
+        },
+    }
+}

@@ -265,18 +265,10 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         }
     }
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    const contracts = @import("../lang/contracts.zig");
-    const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
-    var ws = if (lowered_source) |unit| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(path), unit.source, options.load) else try input.load(gpa, io, options.load);
-    defer ws.deinit(gpa);
-    const t1 = Io.Clock.Timestamp.now(io, .boot);
-    const parse_ms = input.parseMs(t0, t1);
-    const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
-    if (show_stats) if (hint) |h| try legacyHint(h);
     var local_stats: bz_cache.Stats = .{};
     const stats = options.cache_stats orelse &local_stats;
     stats.* = .{};
-    const eligible = output != null and packet_path == null and bundle_path == null and options.super_path == null and !options.function_map and !options.exporting and !target.reporting() and !target.refresh;
+    const eligible = input.id == null and output != null and packet_path == null and bundle_path == null and options.super_path == null and !options.function_map and !options.exporting and !target.reporting() and !target.refresh;
     const dir = if (eligible) blk: {
         if (options.cache_dir) |d| break :blk d;
         if (builtin.is_test) break :blk null;
@@ -288,16 +280,29 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     defer if (dir) |d| if (options.cache_dir == null) d.close(io);
     const cache: ?bz_cache.DepCache = if (dir) |d| .{ .a = gpa, .io = io, .dir = d } else null;
     const executable = !sfi_mode and options.build_target != .x86_64_windows;
-    const artifact = if (cache) |c| blk: {
-        const mode = try std.fmt.allocPrint(tmp, "{s}/{}/{}/{}/{d}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release, options.load.jobs });
-        const key = try bz_cache.buildKey(c, &ws, std.fs.path.basename(output.?), mode, stats);
+    const mode = try std.fmt.allocPrint(tmp, "build/{s}/{}/{}/{}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release });
+    const probe = if (cache) |c| try bz_cache.Probe.init(c, tmp, path, std.fs.path.basename(output.?), mode, options.load) else null;
+    if (probe) |p| if (try p.lookup()) |key| {
+        const c = p.c;
         if (try bz_cache.restore(c, key, output.?, executable, stats)) {
+            stats.preparse_hits += 1;
             const end = Io.Clock.Timestamp.now(io, .boot);
-            if (show_stats) try stdout.print("blaze build: bzex_hit_ns={d} reused={d} raw={d} disk={d} total_ms={d:.3}\n", .{ stats.hit_ns.?, stats.reused, stats.raw, stats.disk, elapsedMs(t0, end) });
+            if (show_stats) try stdout.print("blaze build: preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 bzex_hit_ns={d} reused={d} raw={d} disk={d} total_ms={d:.3}\n", .{ stats.hit_ns.?, stats.reused, stats.raw, stats.disk, elapsedMs(t0, end) });
             if (unified) try emitReport(.{ .header = .{ .command = "build", .subject = std.fs.path.basename(output.?), .summary = "Restored cached binary", .status = .ok, .total_ms = elapsedMs(t0, end) } });
             return 0;
         }
-        break :blk key;
+    };
+    const contracts = @import("../lang/contracts.zig");
+    const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
+    var ws = if (lowered_source) |unit| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(path), unit.source, options.load) else try input.load(gpa, io, options.load);
+    defer ws.deinit(gpa);
+    const t1 = Io.Clock.Timestamp.now(io, .boot);
+    const parse_ms = input.parseMs(t0, t1);
+    const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
+    if (show_stats) if (hint) |h| try legacyHint(h);
+    const artifact = if (probe) |p| blk: {
+        try bz_cache.cacheExports(p.c, &ws, p.index.features_hash, stats);
+        break :blk try p.record(&ws);
     } else null;
 
     var res = try resolve.resolveWorkspace(gpa, &ws);
@@ -383,7 +388,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
             defer file.close(io);
             try file.writeStreamingAll(io, bytes);
-            if (cache) |c| try c.put(artifact.?, bytes, true);
+            if (artifact) |key| try cache.?.put(key, bytes, true);
             if (unified) try build_view.emit(generated);
             if (show_stats) try stdout.print("blaze build: mode=x86_64-windows out={s} bytes={d} total_ms={d:.3}\n", .{ abs_out, bytes.len, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
         }
@@ -417,7 +422,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
                 const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
                 defer file.close(io);
                 try file.writeStreamingAll(io, x86.asBytes());
-                if (cache) |c| try c.put(artifact.?, x86.asBytes(), true);
+                if (artifact) |key| try cache.?.put(key, x86.asBytes(), true);
             } else {
                 const entry_id = lowered.main_fn orelse lowered.entry_fn orelse
                     return diagnose("no `fn main` found in {s}", .{path});
@@ -427,7 +432,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
                 const file = try Io.Dir.createFileAbsolute(io, abs_out, if (builtin.os.tag == .windows) .{} else .{ .permissions = .fromMode(0o755) });
                 defer file.close(io);
                 try file.writeStreamingAll(io, elf_bytes);
-                if (cache) |c| try c.put(artifact.?, elf_bytes, true);
+                if (artifact) |key| try cache.?.put(key, elf_bytes, true);
                 if (builtin.os.tag != .windows) try file.setPermissions(io, .fromMode(0o755));
             }
         }
@@ -485,14 +490,14 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             const f = try Io.Dir.createFileAbsolute(io, abs_out, .{});
             defer f.close(io);
             try f.writeStreamingAll(io, compiled.asBytes());
-            if (cache) |c| try c.put(artifact.?, compiled.asBytes(), true);
+            if (artifact) |key| try cache.?.put(key, compiled.asBytes(), true);
         } else {
             const entry_id = lowered.entry_fn orelse return diagnose("no `fn main` found in {s}", .{path});
             const ident = std.fs.path.basename(abs_out);
             const bytes = try macho.emitExecutable(gpa, &compiled, entry_id, ident);
             defer gpa.free(bytes);
             try bz_cache.emit(io, abs_out, bytes, true);
-            if (cache) |c| try c.put(artifact.?, bytes, true);
+            if (artifact) |key| try cache.?.put(key, bytes, true);
         }
     }
     if (options.exporting and !unified) try stdout.print("exported macho {s} ({d} code words)\n", .{ options.out.?, compiled.code_words });
