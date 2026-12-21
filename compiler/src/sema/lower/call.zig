@@ -798,11 +798,12 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             }
         }
         if (args.len == 0 and std.mem.eql(u8, owner, "thread") and std.mem.eql(u8, last_str, "available_parallelism")) {
-            const selector: ?u64 = switch (@import("builtin").os.tag) {
+            const runtime_caps = @import("../runtime_caps.zig");
+            const selector: ?u64 = if (comptime runtime_caps.CURRENT.parallelEnabled()) switch (@import("builtin").os.tag) {
                 .macos => 58,
                 .linux => 84,
                 else => null,
-            };
+            } else null;
             const one = try self.b.constU64(1);
             const count = if (self.opts.mode == .native and selector != null) blk: {
                 const sym = try self.out.module.internExternSym(self.gpa, "sysconf");

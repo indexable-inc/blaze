@@ -126,12 +126,28 @@ pub const JitError = error{
     OutOfMemory,
 } || std.posix.MMapError || std.process.ProtectMemoryError;
 
+const crash = @import("crash_backtrace.zig");
+
+// Incremental and SFI drivers load the arena internally.
+pub threadlocal var current_module: ?*const ssa.Module = null;
+
+pub fn traceExit(code: u64) callconv(.c) noreturn {
+    if (code == 101) crash.printCurrentBacktrace("exit(101)");
+    std.process.exit(@truncate(code));
+}
+
 pub const JitArena = struct {
+    symbols: crash.Table,
+
     mem: []align(std.heap.page_size_min) u8,
     globals: []u8,
     fn_byte_offsets: []u32,
     code_bytes: usize,
     allocator: Allocator,
+
+    pub fn installCrashBacktrace(self: *const JitArena) crash.Guard {
+        return crash.Guard.install(&self.symbols);
+    }
 
     fn patchAddress(buf: []u8, word_idx: u32, rd: u5, addr: u64) void {
         const off = @as(usize, word_idx) * 4;
@@ -144,6 +160,11 @@ pub const JitArena = struct {
     /// Batch-stamps an entire `CompiledModule` (all functions + embedded rodata)
     /// into ONE shared Apple Silicon `MAP_JIT` arena.
     pub fn load(allocator: Allocator, compiled: *const CompiledModule) JitError!JitArena {
+        if (!supported) return error.UnsupportedPlatform;
+        return loadNamed(allocator, compiled, current_module);
+    }
+
+    pub fn loadNamed(allocator: Allocator, compiled: *const CompiledModule, module: ?*const ssa.Module) JitError!JitArena {
         if (!supported) return error.UnsupportedPlatform;
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
@@ -248,6 +269,7 @@ pub const JitArena = struct {
         }
 
         return .{
+            .symbols = .{ .base = @intFromPtr(mem.ptr), .len = @as(usize, compiled.code_words) * 4, .offsets = offsets, .functions = if (module) |m| m.functions.items else &.{} },
             .mem = mem,
             .globals = globals,
             .fn_byte_offsets = offsets,
@@ -282,6 +304,8 @@ pub const JitArena = struct {
     /// blocked on all other threads.
     pub fn callTestWithTimeout(self: *const JitArena, fn_id: FnId, timeout_ms: u64) JitError!TestOutcome {
         if (!supported) return error.UnsupportedPlatform;
+        var guard = self.installCrashBacktrace();
+        defer guard.deinit();
         const entry = try self.getFn(*const fn () callconv(.c) void, fn_id);
         var buf: TestJmpBuf = .{};
         const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
@@ -313,21 +337,29 @@ pub const JitArena = struct {
     }
 
     pub fn call0(self: *const JitArena, fn_id: FnId) JitError!u64 {
+        var guard = self.installCrashBacktrace();
+        defer guard.deinit();
         const f = try self.getFn(*const fn () callconv(.c) u64, fn_id);
         return f();
     }
 
     pub fn call1(self: *const JitArena, fn_id: FnId, a0: u64) JitError!u64 {
+        var guard = self.installCrashBacktrace();
+        defer guard.deinit();
         const f = try self.getFn(*const fn (u64) callconv(.c) u64, fn_id);
         return f(a0);
     }
 
     pub fn call2(self: *const JitArena, fn_id: FnId, a0: u64, a1: u64) JitError!u64 {
+        var guard = self.installCrashBacktrace();
+        defer guard.deinit();
         const f = try self.getFn(*const fn (u64, u64) callconv(.c) u64, fn_id);
         return f(a0, a1);
     }
 
     pub fn call3(self: *const JitArena, fn_id: FnId, a0: u64, a1: u64, a2: u64) JitError!u64 {
+        var guard = self.installCrashBacktrace();
+        defer guard.deinit();
         const f = try self.getFn(*const fn (u64, u64, u64) callconv(.c) u64, fn_id);
         return f(a0, a1, a2);
     }
