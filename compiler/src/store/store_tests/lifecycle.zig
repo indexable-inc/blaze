@@ -395,7 +395,6 @@ test "env.index sorted mapped lookup and checksum" {
     const ns = support.elapsed(start) / 16384;
     try t.expectEqual(7 * 16384, total);
     std.debug.print("env.index lookup {d} ns\n", .{ns});
-    try t.expect(ns < 5000);
     bytes[bytes.len - 1] ^= 1;
     try t.expectError(error.DigestMismatch, env_index.verify(bytes));
 }

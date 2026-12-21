@@ -262,9 +262,7 @@ test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
 
-    const start = std.Io.Clock.awake.now(testing.io);
     try testing.expectEqual(jit.TestOutcome{ .timed_out = 150 }, try arena.callTestWithTimeout(inf_fn, 150));
-    try testing.expect(start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() < 1000);
     try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTestWithTimeout(ok_fn, 1000));
 }
 

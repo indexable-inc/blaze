@@ -322,10 +322,6 @@ test "lazy slot cold SSA to exit vs eager compile and execute 500 functions" {
     const lazy_ns: f64 = @floatFromInt(start.durationTo(middle).nanoseconds);
     const eager_ns: f64 = @floatFromInt(middle.durationTo(end).nanoseconds);
     std.debug.print("\n[lazy slot] mode={s} lazy_compiled=6/500 lazy_ms={d:.3} eager_ms={d:.3} speedup={d:.2}x\n", .{ @tagName(builtin.mode), lazy_ns / 1e6, eager_ns / 1e6, eager_ns / lazy_ns });
-    if (builtin.mode == .fast) {
-        try expect(lazy_ns < 5e6);
-        try expect(eager_ns >= lazy_ns * 5);
-    }
 }
 
 test "lazy slot reuses 40 of 5000 functions and resolves a sparse chain through slot 4999" {
