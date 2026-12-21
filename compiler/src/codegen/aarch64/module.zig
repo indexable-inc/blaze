@@ -18,22 +18,8 @@ const enc = @import("enc.zig");
 
 const Clobbers = @import("regalloc.zig").Clobbers;
 
-// Integer leaves only. Each accepted instruction writes Rd or has no
-// destination. Reject unknown encodings including pending relocation NOPs.
-fn leafMask(words: []const u32) Clobbers {
-    if (words.len == 0) return .abi;
-    var mask: u32 = 0;
-    for (words) |word| {
-        if (word == enc.RET or word >> 26 == 5 or word >> 24 == 0x54 or
-            word & 0x7e000000 == 0x34000000) continue;
-        switch (word & 0x1f000000) {
-            0x10000000, 0x11000000, 0x12000000, 0x13000000, 0x0a000000, 0x0b000000, 0x1a000000, 0x1b000000 => {},
-            else => return .abi,
-        }
-        mask |= @as(u32, 1) << @truncate(word);
-    }
-    return .{ .gpr = mask & Clobbers.abi.gpr, .fpr = 0 };
-}
+const FULL_CALLER_SAVED: u32 = (1 << 19) - 1;
+const computeArm64ClobberMask = @import("../../store/fn_summary.zig").computeArm64ClobberMask;
 
 const FnCompiled = struct {
     words: std.ArrayListUnmanaged(u32) = .empty,
@@ -44,6 +30,19 @@ const FnCompiled = struct {
     externs: std.ArrayListUnmanaged(ExternPatch) = .empty,
     is_leaf: bool = true,
     frame: CodegenError!u32 = undefined,
+    clobber_mask: u32 = FULL_CALLER_SAVED,
+
+    fn summarize(r: *const FnCompiled, masks: []const u32) u32 {
+        if (r.words.items.len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
+        var mask = computeArm64ClobberMask(r.words.items);
+        // Before relocation direct BLs and address materializations are NOPs.
+        // Real BLR and SVC instructions already saturate the decoder's mask.
+        for (r.calls.items) |call| mask |= masks[call.callee];
+        inline for (.{ r.addresses.items, r.rodata.items, r.globals.items }) |patches| {
+            for (patches) |patch| mask |= @as(u32, 1) << patch.rd;
+        }
+        return mask & FULL_CALLER_SAVED;
+    }
 };
 
 const opt = @import("../../ir/opt/driver.zig");
@@ -51,7 +50,7 @@ const CompileBatch = struct {
     module: *const Module,
     mode: CodegenMode,
 
-    masks: []Clobbers,
+    ipra: Clobbers = .{},
     arenas: []std.heap.ArenaAllocator,
     results: []FnCompiled,
     pending: ?[]bool,
@@ -81,8 +80,64 @@ const CompileBatch = struct {
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
         result.* = .{};
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.masks, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
+        if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
+
+    // Kahn's algorithm on reverse call edges. Leaves already emitted (possibly
+    // fused with optimization) need no edges. Publish only after workers join.
+    fn callers(batch: *CompileBatch, a: Allocator, team: ?*work_pool.WorkPool, order: []usize, masks: []u32) CodegenError!void {
+        const Node = struct {
+            remaining: usize = 0,
+            callers: std.ArrayListUnmanaged(ssa.FnId) = .empty,
+        };
+        const nodes = try a.alloc(Node, order.len);
+        @memset(nodes, .{});
+        var end: usize = 0;
+        for (batch.results, 0..) |*result, i| {
+            if (result.is_leaf) {
+                masks[i] = result.clobber_mask;
+                continue;
+            }
+            const f = &batch.module.functions.items[i];
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, target| {
+                if (op != .call) continue;
+                if (target >= nodes.len) return error.UnsupportedOp;
+                if (batch.results[target].is_leaf) continue;
+                try nodes[target].callers.append(a, @intCast(i));
+                nodes[i].remaining += 1;
+            }
+            if (nodes[i].remaining == 0) {
+                order[end] = i;
+                end += 1;
+            }
+        }
+        var start: usize = 0;
+        while (start < end) {
+            const jobs = order[start..end];
+            try batch.dispatch(if (jobs.len == 1) null else team, jobs);
+            start = end;
+            for (jobs) |i| {
+                masks[i] = batch.results[i].clobber_mask;
+                for (nodes[i].callers.items) |caller| {
+                    nodes[caller].remaining -= 1;
+                    if (nodes[caller].remaining == 0) {
+                        order[end] = caller;
+                        end += 1;
+                    }
+                }
+            }
+        }
+        // Remaining functions are recursive or transitively call a cycle.
+        // Their initial full masks are already the conservative fixed point.
+        for (nodes, 0..) |node, i| {
+            if (node.remaining == 0) continue;
+            order[end] = i;
+            end += 1;
+        }
+        try batch.dispatch(team, order[start..end]);
+    }
+
     fn dispatch(batch: *CompileBatch, team: ?*work_pool.WorkPool, order: []usize) CodegenError!void {
         if (order.len == 0) return;
         if (team) |pool| {
@@ -104,15 +159,20 @@ pub fn compileOptimizedModuleFused(allocator: Allocator, module: *Module, mode: 
     var dirty: []bool = undefined;
     _ = try opt.rounds(allocator, module, .{}, &dirty);
     defer allocator.free(dirty);
-    return emit(true, allocator, module, mode, dirty);
+    return emit(true, true, allocator, module, mode, dirty);
 }
 
 /// Compiles an entire `Module` into a flat, position-independent AArch64 image
 /// usable identically in both `MAP_JIT` and standalone Mach-O executables.
 pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenMode) CodegenError!CompiledModule {
-    return emit(false, allocator, module, mode, null);
+    return emit(false, true, allocator, module, mode, null);
 }
-fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, pending: ?[]bool) (if (fused) anyerror else CodegenError)!CompiledModule {
+
+pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: CodegenMode) CodegenError!CompiledModule {
+    return emit(false, false, allocator, module, mode, null);
+}
+
+fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, pending: ?[]bool) (if (fused) anyerror else CodegenError)!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
 
@@ -132,8 +192,8 @@ fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode:
     if (count != 0) {
         const order = try scratch.alloc(usize, count);
         const results = try scratch.alloc(FnCompiled, count);
-        const masks = try scratch.alloc(Clobbers, count);
-        @memset(masks, .abi);
+        const masks = if (ipra and mode == .native) try scratch.alloc(u32, count) else null;
+        if (masks) |table| @memset(table, FULL_CALLER_SAVED);
         const lease = if (count >= 16) work_pool.acquireSharedPool() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.WorkerPoolUnavailable,
@@ -146,41 +206,27 @@ fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode:
         defer for (workers) |*arena| arena.deinit();
         const failures = try scratch.alloc(?anyerror, lanes);
         @memset(failures, null);
-        var batch = CompileBatch{ .module = module, .mode = mode, .arenas = workers, .results = results, .masks = masks, .pending = pending, .output = .{ .child = allocator }, .failures = failures };
-        // Fused jobs classify after optimization. Otherwise partition the
-        // native work once, writing callers from the opposite end.
-        if (!fused and mode == .native) {
+        var batch = CompileBatch{ .module = module, .mode = mode, .arenas = workers, .results = results, .ipra = .{ .callee_clobbers = masks }, .pending = pending, .output = .{ .child = allocator }, .failures = failures };
+        // Fused jobs classify after optimization. Emit leaves in the first pass.
+        if (!fused and masks != null) {
             if (team) |t| t.parallelForSteal(count, &batch, CompileBatch.classify) else {
                 for (module.functions.items, results) |*f, *r| r.is_leaf = CompileBatch.leaf(f);
             }
         }
         var first: usize = 0;
-        var tail = count;
+
         for (results, 0..) |*r, i| {
-            if (fused or mode != .native or r.is_leaf) {
+            if (fused or masks == null or r.is_leaf) {
                 order[first] = i;
                 first += 1;
-            } else {
-                tail -= 1;
-                order[tail] = i;
             }
         }
         try batch.dispatch(team, order[0..first]);
         if (fused) {
             for (failures) |e| if (e) |err| return err;
         }
-        if (mode == .native) {
-            for (results, 0..) |*r, i| {
-                if (r.is_leaf) {
-                    masks[i] = leafMask(r.words.items);
-                } else if (fused) {
-                    tail -= 1;
-                    order[tail] = i;
-                }
-            }
-            batch.pending = null;
-            try batch.dispatch(team, order[tail..]);
-        }
+        batch.pending = null;
+        if (masks) |table| try batch.callers(scratch, team, order, table);
 
         // Publish all offsets before workers copy. Each relocation only
         // writes its own function, so patch directly in the destination.
