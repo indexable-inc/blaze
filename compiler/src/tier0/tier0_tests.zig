@@ -510,3 +510,50 @@ test "lazy native run CLI executes loop, indirect calls and recursion" {
     try expect(res.term == .exited and res.term.exited == 120);
     try expect(std.mem.indexOf(u8, res.stderr, "result=120 ") != null);
 }
+
+const X86 = @import("../codegen/jit.zig").X86;
+
+test "x86_64 JIT trampoline loads the full target into rax and jumps" {
+    var code: [12]u8 = undefined;
+    try X86.trampoline(&code, 0xfedc_ba98_7654_3210);
+    try std.testing.expectEqualSlices(u8, &.{ 0x48, 0xb8, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0xff, 0xe0 }, &code);
+}
+
+test "x86_64 JIT call and jump use signed rel32 from the next instruction" {
+    const next = 0x1_0000_0000;
+    for ([_]u8{ 0xe8, 0xe9 }) |opcode| {
+        var code = [_]u8{ opcode, 0, 0, 0, 0 };
+        try X86.patchBranch(&code, next - 5, next + 0x7fff_ffff);
+        try std.testing.expectEqualSlices(u8, &.{ opcode, 0xff, 0xff, 0xff, 0x7f }, &code);
+        try X86.patchBranch(&code, next - 5, next - 0x8000_0000);
+        try std.testing.expectEqualSlices(u8, &.{ opcode, 0, 0, 0, 0x80 }, &code);
+        const before = code;
+        try std.testing.expectError(error.OutOfRange, X86.patchBranch(&code, next - 5, next + 0x8000_0000));
+        try std.testing.expectError(error.OutOfRange, X86.patchBranch(&code, next - 5, next - 0x8000_0001));
+        try std.testing.expectEqualSlices(u8, &before, &code);
+    }
+}
+
+test "x86_64 JIT address patches preserve movabs and RIP-relative lea registers" {
+    var absolute = [_]u8{ 0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try X86.patchAddress(&absolute, 0x1000, 0x0123_4567_89ab_cdef);
+    try std.testing.expectEqualSlices(u8, &.{ 0x49, 0xbb, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01 }, &absolute);
+
+    var relative = [_]u8{ 0x4c, 0x8d, 0x15, 0, 0, 0, 0 };
+    try X86.patchAddress(&relative, 0x1000, 0xfff);
+    try std.testing.expectEqualSlices(u8, &.{ 0x4c, 0x8d, 0x15, 0xf8, 0xff, 0xff, 0xff }, &relative);
+    try std.testing.expectError(error.OutOfRange, X86.patchAddress(&relative, 0x1000, 0x8000_1007));
+}
+
+test "x86_64 JIT publishes a relocated entry and calls it" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const jit = @import("../codegen/jit.zig");
+    var image: @import("../codegen/x86_64.zig").CompiledModule = .{ .code_len = 18 };
+    defer image.deinit(allocator);
+    try image.fn_byte_offsets.append(allocator, 0);
+    try image.bytes.appendNTimes(allocator, 0, 12);
+    try image.bytes.appendSlice(allocator, &.{ 0xb8, 42, 0, 0, 0, 0xc3 });
+    var arena = try jit.JitArena.loadX86(allocator, &image, &.{.{ .offset = 0, .kind = .trampoline, .target = .{ .image = 12 } }});
+    defer arena.deinit();
+    try equal(42, try arena.call0(0));
+}
