@@ -2013,3 +2013,122 @@ test "build-script runner supplies cfg and generated items to a loaded dependenc
         if (std.mem.indexOf(u8, src, "FromRam") != null) break;
     } else return error.MissingGeneratedItem;
 }
+
+test "build-script runner computes a lookup table in virtual OUT_DIR" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cache: runner.Cache = .{};
+    const source =
+        \\fn square(i: usize) -> usize { i * i }
+        \\fn main() {
+        \\    let mut table = String::new();
+        \\    table.push_str("pub const SQUARES: [usize; 6] = [");
+        \\    for i in 0..6 {
+        \\        table.push_str(&format!("{},", square(i)));
+        \\    }
+        \\    table.push_str("];");
+        \\    let out = std::env::var("OUT_DIR").unwrap();
+        \\    std::fs::write(std::path::Path::new(&out).join("table.rs"), table).unwrap();
+        \\    println!("cargo:rustc-cfg=generated");
+        \\    println!("cargo:rerun-if-changed=input.txt");
+        \\}
+    ;
+    const first = try cache.run(a, source, .{ .files = &.{.{ .key = "input.txt", .value = "a" }} });
+    try testing.expect(!first.hit);
+    try testing.expectEqualStrings("pub const SQUARES: [usize; 6] = [0,1,4,9,16,25,];", first.env.files.get("table.rs") orelse return error.MissingOutput);
+    try testing.expectEqual(2, first.env.stdout.items.len);
+    try testing.expectEqualStrings("cargo:rustc-cfg=generated", first.env.stdout.items[0]);
+    try testing.expectEqual(1, first.env.cfgs.items.len);
+    try testing.expectEqualStrings("generated", first.env.cfgs.items[0]);
+    const same = try cache.run(a, source, .{ .profile = "release", .files = &.{.{ .key = "input.txt", .value = "a" }} });
+    try testing.expect(same.hit);
+    const changed = try cache.run(a, source, .{ .files = &.{.{ .key = "input.txt", .value = "b" }} });
+    try testing.expect(!changed.hit);
+    try testing.expect(!std.meta.eql(first.env.key, changed.env.key));
+}
+
+test "build-script runner updates a while loop counter and respects arithmetic precedence" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cache: runner.Cache = .{};
+    const source =
+        \\use std::fmt::Write;
+        \\fn main() {
+        \\    let mut table = String::new();
+        \\    let mut i = 0;
+        \\    while i < 4 {
+        \\        write!(table, "{},", i * 2 + 1).unwrap();
+        \\        i += 1;
+        \\    }
+        \\    let out = std::env::var("OUT_DIR").unwrap();
+        \\    std::fs::write(std::path::Path::new(&out).join("odd.txt"), table).unwrap();
+        \\}
+    ;
+    const result = try cache.run(arena.allocator(), source, .{});
+    try testing.expectEqualStrings("1,3,5,7,", result.env.files.get("odd.txt") orelse return error.MissingOutput);
+}
+
+test "cc cache reuses real objects, tracks transitive headers and rejects corruption" {
+    const cc = @import("front/cc_cache.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.h", .data = "#define VALUE 41\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "api.h", .data = "#include \"value.h\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "answer.c", .data = "#include \"api.h\"\nint answer(void) { return VALUE; }\n" });
+    const source = try tmp.dir.realPathFileAlloc(io, "answer.c", a);
+    const store = try std.fs.path.join(a, &.{ std.fs.path.dirname(source).?, ".blaze", "store" });
+    var session: cc.Session = .{};
+    const args: cc.Request = .{ .session = &session, .source = source, .store = store, .compiler_id = "zig-0.17.1" };
+    const t0 = std.Io.Clock.Timestamp.now(io, .boot);
+    const first = try cc.compile(a, io, args);
+    const t1 = std.Io.Clock.Timestamp.now(io, .boot);
+    const same = try cc.compile(a, io, args);
+    const t2 = std.Io.Clock.Timestamp.now(io, .boot);
+    const cold_ns = t0.durationTo(t1).raw.nanoseconds;
+    const warm_ns = t1.durationTo(t2).raw.nanoseconds;
+    std.debug.print("\n[cc] cold {d}us cached {d}us\n", .{ @divTrunc(cold_ns, 1000), @divTrunc(warm_ns, 1000) });
+    try testing.expect(!first.hit and same.hit);
+    try testing.expect(warm_ns < std.time.ns_per_ms and warm_ns < cold_ns);
+    try testing.expectEqualStrings(first.path, same.path);
+    var reopened = args;
+    reopened.session = null;
+    try testing.expect((try cc.compile(a, io, reopened)).hit);
+    const before = try tmp.dir.readFileAlloc(io, same.path, a, .limited(1024 * 1024));
+    try testing.expect(before.len > 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.h", .data = "#define VALUE 42\n" });
+    const changed = try cc.compile(a, io, args);
+    try testing.expect(!changed.hit);
+    try testing.expect(!std.meta.eql(first.key, changed.key));
+    const after = try tmp.dir.readFileAlloc(io, changed.path, a, .limited(1024 * 1024));
+    try testing.expect(!std.mem.eql(u8, before, after));
+    after[after.len / 2] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = changed.path, .data = after });
+    try testing.expectError(error.CorruptObject, cc.compile(a, io, args));
+}
+
+test "cc cache compiles C++ and normalizes independent flags" {
+    const cc = @import("front/cc_cache.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "sum.cpp", .data = "constexpr int sum = A + B; static_assert(sum == 42, \"wrong flags\"); int answer(){return sum;}\n" });
+    const source = try tmp.dir.realPathFileAlloc(io, "sum.cpp", a);
+    var request: cc.Request = .{ .source = source, .store = std.fs.path.dirname(source).?, .compiler_id = "zig-0.17.1", .flags = &.{ "-DB=2", "-DA=40" } };
+    const first = try cc.compile(a, io, request);
+    request.flags = &.{ "-DA=40", "-DB=2" };
+    const same = try cc.compile(a, io, request);
+    try testing.expect(!first.hit and same.hit);
+    try testing.expectEqual(first.key, same.key);
+}
