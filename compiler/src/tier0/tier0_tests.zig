@@ -10,6 +10,8 @@ comptime {
     _ = slot_table;
     _ = macho_delta;
     _ = layout_dict;
+    _ = @import("../accel/mte4_arena.zig");
+    _ = @import("../accel/metal_zerocopy.zig");
 }
 
 const allocator = std.testing.allocator;
