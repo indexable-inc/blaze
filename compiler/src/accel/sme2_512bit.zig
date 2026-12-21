@@ -1,12 +1,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+const cpu_features = @import("../cpu_features.zig");
 
 pub fn hasSme2() bool {
-    if (!supported) return false;
-    var flag: c_int = 0;
-    var len: usize = @sizeOf(c_int);
-    return std.c.sysctlbyname("hw.optional.arm.FEAT_SME2", &flag, &len, null, 0) == 0 and flag == 1;
+    return supported and cpu_features.native().sme2;
+}
+
+/// Hardware support alone cannot establish that this process or a given
+/// allocation has tag checking enabled. Never issue tag stores on this basis.
+pub fn hasMte4TagIsolationHardware() bool {
+    const features = cpu_features.native();
+    return supported and features.mte and features.mte4 and features.mte_canonical_tags;
 }
 
 const JitPage = struct {
@@ -420,4 +425,48 @@ test "structural candidates all tail lengths" {
             try std.testing.expectEqualSlices(Masks, expected[0..blocks], actual[0..blocks]);
         }
     }
+}
+
+test "fast.simd_lex Apple M5 Max SME2p1 MTE4 SHA3 CRC32 and 512-bit SVL" {
+    if (comptime !supported) return error.SkipZigTest;
+    var brand: [128]u8 = undefined;
+    var len: usize = brand.len;
+    if (std.c.sysctlbyname("machdep.cpu.brand_string", &brand, &len, null, 0) != 0)
+        return error.CpuBrandUnavailable;
+    if (!std.mem.eql(u8, std.mem.sliceTo(brand[0..len], 0), "Apple M5 Max")) return error.SkipZigTest;
+
+    const features = cpu_features.native();
+    try std.testing.expect(hasSme2());
+    try std.testing.expect(features.sme2p1);
+    try std.testing.expect(hasMte4TagIsolationHardware());
+    try std.testing.expect(features.sha3);
+    try std.testing.expect(features.crc32);
+    try std.testing.expect(features.cssc and features.hbc);
+    try std.testing.expectEqual(@as(u24, 65536), features.l1d_bytes);
+    try std.testing.expectEqual(@as(u8, 6), features.perflevel0_cpus);
+    try std.testing.expectEqual(@as(usize, 64), try streamingLength());
+}
+
+test "fast.simd_lex SME2p1 512-bit streaming SVE ASCII byte scan benchmark" {
+    if (!hasSme2() or !cpu_features.native().sme2p1) return error.SkipZigTest;
+    if (try streamingLength() != 64) return error.SkipZigTest;
+    const now = @import("platform.zig").now;
+    const kernel = try emitSme2Memchr256();
+    defer kernel.deinit();
+
+    // Exercise the bulk loop and a predicated tail, keeping the input hot.
+    var input: [32 * 1024 + 37]u8 align(128) = @splat('a');
+    input[input.len - 1] = '\n';
+    const expected = scalarMemchr(&input, input.len, '\n');
+    try std.testing.expectEqual(expected, kernel.run(&input, input.len, '\n'));
+    const iterations = 1024;
+    var sum: usize = 0;
+    const start = now();
+    for (0..iterations) |_| sum += kernel.run(&input, input.len, '\n');
+    const ns = now() - start;
+    try std.testing.expectEqual(expected * iterations, sum);
+    try std.testing.expect(ns > 0);
+    std.debug.print("\nSME2p1 512-bit ASCII scan {d:.2} GB/s\n", .{
+        @as(f64, input.len * iterations) / @as(f64, @floatFromInt(ns)),
+    });
 }

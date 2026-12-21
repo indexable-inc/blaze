@@ -3,7 +3,8 @@ const ssa = @import("ir/ssa.zig");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 
-pub const L1D_BYTES: usize = 128 * 1024;
+/// Budget each worker for the smaller 64 KiB L1D on M5 Max.
+pub const L1D_BYTES: usize = 64 * 1024;
 pub const CACHE_LINE_BYTES: usize = 64;
 pub const SLAB_ALIGN: usize = 16 * 1024;
 pub const PREFETCH_DISTANCE: usize = 4;
