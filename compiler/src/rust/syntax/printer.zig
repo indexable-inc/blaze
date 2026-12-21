@@ -31,9 +31,9 @@ const Printer = struct {
             inline .item_fn, .item_static => |kind| {
                 const item = self.tree.as(kind, n);
                 self.emit(first);
-                if (item.flags.is_safe or (kind == .item_fn and item.flags.is_final)) {
+                if (item.flags.is_safe) {
                     for (first..@backingInt(item.name)) |i| {
-                        if (self.source.text[i] == known("safe") or self.source.text[i] == known("final")) self.emit(i);
+                        if (self.source.text[i] == known("safe")) self.emit(i);
                     }
                 }
             },
@@ -43,15 +43,6 @@ const Printer = struct {
                 else
                     self.tree.token(self.tree.as(.item_reuse, n).path);
                 self.emit(@backingInt(end) - 1);
-            },
-            .ty_pattern => {
-                self.emit(first);
-                const pat = self.tree.as(.ty_pattern, n).pat;
-                self.emit(@backingInt(self.tree.token(pat)) - 1);
-            },
-            .pat_deref => {
-                self.emit(first);
-                self.emit(first + 2);
             },
             .expr_yeet => {
                 self.emit(first);
@@ -128,7 +119,6 @@ test "rust.syntax print includes opaque tokens and rejects a missing item" {
     defer symbols.deinit();
     try roundTrip(a, symbols,
         \\//! doc
-        \\pub impl(crate) trait Q { final fn f(&self) {} }
         \\#[a(b = 0)] fn f<'a>(x: &'a T) { m!(r#let, [1]); x.0.1; }
     , .rust2021);
     const input = try @import("source.zig").lex(a, symbols, "fn f() {}", .rust2021);
