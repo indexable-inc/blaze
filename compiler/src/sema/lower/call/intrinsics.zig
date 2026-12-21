@@ -541,6 +541,7 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
     const integer = @import("../methods/integer.zig");
     if (op == .unsupported) {
         const name = self.ws.interner.get(self.res.items.items(.name)[item]);
+        if (self.opts.print_error) std.debug.print("  -> unsupported intrinsic: {s}\n", .{name});
         self.noteError("UnsupportedIntrinsic", name, if (args.len != 0) args[0] else root.parser.null_node, "unsupported intrinsic");
         return error.UnsupportedIntrinsic;
     }

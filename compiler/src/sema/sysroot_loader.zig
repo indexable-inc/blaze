@@ -429,3 +429,16 @@ fn collectCalls(gpa: Allocator, src: []const u8, methods: *std.EnumSet(Member), 
         }
     }
 }
+
+test "unsupported intrinsic declarations fail only when called" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "core",
+        \\mod intrinsics { #[rustc_intrinsic] pub fn unknown_operation(input: u32) -> u32; }
+        \\#[test] fn unrelated() { assert_eq!(1, 1); }
+        \\#[test] fn call_unknown() { let _ = intrinsics::unknown_operation(42); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    const run = @import("lower/tests.zig").runLoweredTests;
+    try run(&ws, "unrelated", 1);
+    try std.testing.expectError(error.UnsupportedIntrinsic, run(&ws, "call_unknown", 1));
+}
