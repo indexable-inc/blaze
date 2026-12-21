@@ -21,23 +21,54 @@ pub fn cloneCounter(self: *FnLowerer, original: VarId) !VarId {
     return copy;
 }
 
+// A moved iterator's environment field holds an opaque marker. Its type
+// identifies the SSA cursor, so copying the field bytes alone aliases it.
+fn cloneGenerator(self: *FnLowerer, source: Val) anyerror!Val {
+    const record = self.out.closures.items[self.tctx.types.items(.a)[source.ty]];
+    var env = try self.emitDeepClone(.{ .kind = .agg_ptr, .ty = record.env_struct_ty, .val = source.val }, record.env_struct_ty);
+    env.ty = source.ty;
+    var copy = record;
+    copy.captures = .empty;
+    errdefer copy.captures.deinit(self.gpa);
+    for (record.captures.items, 0..) |field, i| {
+        if (field.by_slot_ptr) continue;
+        const cursor = @import("method.zig").recoverIterator(self, field.ty) orelse continue;
+        if (copy.captures.items.len == 0) copy.captures = try record.captures.clone(self.gpa);
+        const handle = try self.iteratorHandle(try self.cloneIterator(cursor));
+        copy.captures.items[i].ty = handle.ty;
+    }
+    if (copy.captures.items.len == 0) return env;
+    copy.use_aliases = try record.use_aliases.clone(self.gpa);
+    errdefer copy.use_aliases.deinit(self.gpa);
+    copy.local_glob_enums = try record.local_glob_enums.clone(self.gpa);
+    errdefer copy.local_glob_enums.deinit(self.gpa);
+    copy.closure_ty = try self.tctx.internClosure(self.gpa, @intCast(self.out.closures.items.len), record.env_struct_ty);
+    try self.out.closures.append(self.gpa, copy);
+    env.ty = copy.closure_ty;
+    return env;
+}
+
 // Share immutable inputs, but snapshot every cursor at the clone expression.
 pub fn cloneIterator(self: *FnLowerer, original: IterSpec) anyerror!IterSpec {
-    // These cursors live in the underlying resource, outside the descriptor.
-    switch (original.builtin) {
-        .dyn_iter, .directory, .argv, .buf_lines => return error.UnsupportedConstruct,
-        .none, .chars, .char_indices, .peekable, .local_peek, .chain, .repeat, .repeat_with, .from_fn, .causes, .path_ancestors => {},
-    }
     var spec = original;
     if (original.full_span) |id| spec.full_span = try self.cloneCounter(id);
     spec.index = try self.cloneCounter(original.index);
-    if (original.next_fn != null or original.builtin == .chars or original.builtin == .char_indices or original.builtin == .peekable) {
+    const stored = switch (original.builtin) {
+        .dyn_iter, .directory, .argv, .buf_lines => return error.UnsupportedConstruct,
+        .chars, .char_indices, .peekable => true,
+        .none => original.next_fn != null,
+        .local_peek, .chain, .repeat, .repeat_with, .from_fn, .causes, .path_ancestors => false,
+    };
+    if (stored) {
         spec.source = try self.emitDeepClone(original.source, original.source.ty);
     } else {
         spec.end = try self.cloneCounter(original.end);
+        if (original.builtin == .from_fn and original.source.kind != .void_val)
+            spec.source = try cloneGenerator(self, original.source);
     }
     if (spec.mode == .split) {
         spec.mode.split.done = try self.cloneCounter(spec.mode.split.done);
+        if (spec.mode.split.remaining) |remaining| spec.mode.split.remaining = try self.cloneCounter(remaining);
         if (spec.mode.split.started) |started| spec.mode.split.started = try self.cloneCounter(started);
     }
     if (spec.flat_map) |*flat| flat.data = try self.cloneCounter(flat.data);

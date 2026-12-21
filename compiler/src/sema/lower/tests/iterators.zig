@@ -167,6 +167,55 @@ test "any on split clones leaves the original iterator intact" {
     try runLoweredTests(&ws, "check_", 1);
 }
 
+test "iterator clones advance independently from a partially consumed cursor" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "iterator_clone",
+        \\#[derive(Clone)]
+        \\struct Cursor<'a> { chars: std::str::Chars<'a> }
+        \\impl<'a> Iterator for Cursor<'a> {
+        \\    type Item = char;
+        \\    fn next(&mut self) -> Option<char> { self.chars.next() }
+        \\}
+        \\#[test] fn check_nested_chars() {
+        \\    let mut source = Cursor { chars: "aéb".chars() };
+        \\    assert_eq!(source.next(), Some('a'));
+        \\    let mut copy = source.clone();
+        \\    assert_eq!(copy.next(), Some('é'));
+        \\    assert_eq!(source.next(), Some('é'));
+        \\    assert_eq!(source.next(), Some('b'));
+        \\    assert_eq!(copy.next(), Some('b'));
+        \\}
+        \\#[test] fn check_slice() {
+        \\    let values = [2u32, 3u32, 5u32];
+        \\    let mut source = values.iter();
+        \\    assert_eq!(source.next().copied(), Some(2u32));
+        \\    let mut copy = source.clone();
+        \\    assert_eq!(copy.next().copied(), Some(3u32));
+        \\    assert_eq!(copy.next().copied(), Some(5u32));
+        \\    assert_eq!(source.next().copied(), Some(3u32));
+        \\}
+        \\#[test] fn check_generator() {
+        \\    let values = [1u32, 2, 3];
+        \\    let mut input = values.iter().copied().map(|x| x + 1);
+        \\    let mut source = core::iter::from_fn(move || input.next());
+        \\    assert_eq!(source.next(), Some(2u32));
+        \\    let mut copy = source.clone();
+        \\    assert_eq!(copy.next(), Some(3u32));
+        \\    assert_eq!(source.next(), Some(3u32));
+        \\}
+        \\#[test] fn check_split_limit() {
+        \\    let mut source = "a,b,c,d".splitn(3, ',');
+        \\    assert_eq!(source.next(), Some("a"));
+        \\    let mut copy = source.clone();
+        \\    assert_eq!(copy.next(), Some("b"));
+        \\    assert_eq!(source.next(), Some("b"));
+        \\    assert_eq!(copy.next(), Some("c,d"));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 4);
+}
+
 test "stored Peekable<Chars> restores the cached character and cursor" {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "peekable_chars",
