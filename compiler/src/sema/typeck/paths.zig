@@ -37,7 +37,7 @@ const Layout = types_mod.Layout;
 const TypeSubst = types_mod.TypeSubst;
 const builtins_mod = @import("builtins.zig");
 const atomicScalarType = builtins_mod.atomicScalarType;
-const isOnceType = builtins_mod.isOnceType;
+
 const intern_mod = @import("intern.zig");
 const recordError = intern_mod.recordError;
 const internRaw = intern_mod.internRaw;
@@ -187,9 +187,15 @@ pub fn resolveTypeTokensUncached(
         if (base) |initial| {
             var ty = initial;
             while (sep < end_tok) : (sep += 2) {
-                if (sep + 1 >= end_tok or tok_tags[sep] != .colon_colon) return TY_ERROR;
+                if (sep + 1 >= end_tok or tok_tags[sep] != .colon_colon) {
+                    @branchHint(.unlikely);
+                    return TY_ERROR;
+                }
                 ty = try projectAssociatedType(gpa, ws, res, ctx, ty, trait, resolve.tokText(src, lexed, sep + 1));
-                if (ty == TY_ERROR) return TY_ERROR;
+                if (ty == TY_ERROR) {
+                    @branchHint(.unlikely);
+                    return TY_ERROR;
+                }
                 trait = .empty;
             }
             return ty;
@@ -200,14 +206,20 @@ pub fn resolveTypeTokensUncached(
     // reference receivers. Expand the active impl's alias with its own bindings.
     if (tok_tags[start_tok] == .kw_Self and start_tok + 2 < end_tok and tok_tags[start_tok + 1] == .colon_colon) {
         const assoc_name = resolve.tokText(src, lexed, start_tok + 2);
-        if (ctx.alias_depth >= 64) return TY_ERROR;
+        if (ctx.alias_depth >= 64) {
+            @branchHint(.unlikely);
+            return TY_ERROR;
+        }
         ctx.alias_depth += 1;
         defer ctx.alias_depth -= 1;
         if (subst.impl_item) |item| {
             const fi = res.items.items(.file_id)[item];
             const impl_node = res.items.items(.impl_node)[item];
             if (associatedTypeRhs(ws, fi, impl_node, assoc_name)) |rhs| {
-                if (rhs == parser.null_node) return TY_ERROR;
+                if (rhs == parser.null_node) {
+                    @branchHint(.unlikely);
+                    return TY_ERROR;
+                }
                 var bindings = subst.*;
                 bindings.setItemScope(res, item);
                 return try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, rhs, &bindings);
@@ -247,7 +259,10 @@ pub fn resolveTypeTokensUncached(
                     if (nesting == 0 and (token == .comma or token == .r_paren)) {
                         if (begin < cursor) {
                             const input = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, cursor, subst);
-                            if (input == TY_ERROR) return TY_ERROR;
+                            if (input == TY_ERROR) {
+                                @branchHint(.unlikely);
+                                return TY_ERROR;
+                            }
                             try inputs.append(gpa, input);
                         }
                         if (token == .r_paren) break;
@@ -260,7 +275,10 @@ pub fn resolveTypeTokensUncached(
                         else => {},
                     }
                 }
-                if (cursor == end_tok) return TY_ERROR;
+                if (cursor == end_tok) {
+                    @branchHint(.unlikely);
+                    return TY_ERROR;
+                }
                 var output: TypeId = TY_VOID;
                 if (cursor + 1 < end_tok and tok_tags[cursor + 1] == .arrow) {
                     begin = cursor + 2;
@@ -275,7 +293,10 @@ pub fn resolveTypeTokensUncached(
                         }
                     }
                     output = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, cursor, subst);
-                    if (output == TY_ERROR) return TY_ERROR;
+                    if (output == TY_ERROR) {
+                        @branchHint(.unlikely);
+                        return TY_ERROR;
+                    }
                 }
                 const signature = try ctx.internFnPtr(gpa, output, inputs.items);
                 if (bare_fn) return signature;
@@ -314,10 +335,16 @@ pub fn resolveTypeTokensUncached(
     // consumed both closing angles in one >> token. Keep the last argument
     // intact when this span ends inside the generic list.
     const args_end = if (angle == 0) end_tok - 1 else end_tok;
-    const htok = head_tok orelse return TY_ERROR;
+    const htok = head_tok orelse {
+        @branchHint(.unlikely);
+        return TY_ERROR;
+    };
     const spelling = resolve.tokText(src, lexed, htok);
     // Keep the enclosing constructor while leaving the placeholder inferred.
-    if (std.mem.eql(u8, spelling, "_")) return TY_ERROR;
+    if (std.mem.eql(u8, spelling, "_")) {
+        @branchHint(.unlikely);
+        return TY_ERROR;
+    }
     const name_sym = try ws.interner.intern(gpa, spelling);
     const type_scope = subst.scope orelse res.file_scopes.items[file_id];
     const local: ?ItemId = if (htok != start_tok) null else blk: {
@@ -340,15 +367,31 @@ pub fn resolveTypeTokensUncached(
         // Opaque iterator results cross the function boundary as owned cursors.
         // Input impl Trait parameters are specialized to the caller's type.
         if (std.mem.eql(u8, name, "Iterator")) {
-            const go = gen_open orelse return TY_ERROR;
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
             if (go + 3 >= args_end or tok_tags[go + 2] != .eq or
-                !std.mem.eql(u8, resolve.tokText(src, lexed, go + 1), "Item")) return TY_ERROR;
+                !std.mem.eql(u8, resolve.tokText(src, lexed, go + 1), "Item"))
+            {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            }
             const item = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 3, args_end, subst);
-            if (item == TY_ERROR) return TY_ERROR;
+            if (item == TY_ERROR) {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            }
             return ctx.internVecIter(gpa, item);
         }
-        if (!std.mem.eql(u8, name, "Borrow")) return TY_ERROR;
-        const go = gen_open orelse return TY_ERROR;
+        if (!std.mem.eql(u8, name, "Borrow")) {
+            @branchHint(.unlikely);
+            return TY_ERROR;
+        }
+        const go = gen_open orelse {
+            @branchHint(.unlikely);
+            return TY_ERROR;
+        };
         return resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
     }
     if (tok_tags[start_tok] == .kw_dyn) {
@@ -362,7 +405,10 @@ pub fn resolveTypeTokensUncached(
                 const item_end = if (angle == 0) t - 1 else t;
                 if (go + 3 < item_end and std.mem.eql(u8, resolve.tokText(src, lexed, go + 1), "Item") and tok_tags[go + 2] == .eq) {
                     const item = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 3, item_end, subst);
-                    if (item == TY_ERROR) return TY_ERROR;
+                    if (item == TY_ERROR) {
+                        @branchHint(.unlikely);
+                        return TY_ERROR;
+                    }
                     ctx.iterator_sym = trait_sym;
                     return internRaw(ctx, gpa, .dyn_trait, trait_sym.index(), item + 1);
                 }
@@ -406,9 +452,14 @@ pub fn resolveTypeTokensUncached(
         const root_sym = ws.interner.lookup(root) orelse break :blk null;
         break :blk subst.lookupBlockUse(root_sym);
     };
+    const roots = std.StaticStringMap(enum { standard, other }).initComptime(.{
+        .{ "std", .standard }, .{ "core", .standard }, .{ "fs", .standard }, .{ "io", .standard },
+    });
     const standard = imported != null or (block_root == null and htok > first and
-        (std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "core") or
-            std.mem.eql(u8, root, "fs") or std.mem.eql(u8, root, "io")));
+        switch (roots.get(root) orelse .other) {
+            .standard => true,
+            .other => false,
+        });
     // Resolve the declaration before interpreting its spelling as a builtin.
     const scoped: ?ItemId = local orelse if (standard) null else res.pathType(ws, file_id, type_scope, first, htok, sym, block_root);
     if (scoped) |decl| {
@@ -447,280 +498,289 @@ pub fn resolveTypeTokensUncached(
         });
         if (c_prims.get(name)) |ty| return ty;
     }
-    // PhantomData carries no runtime payload, even for unsized parameters.
-    if (std.mem.eql(u8, name, "PhantomData") and
-        (qualifier.len == 0 or std.mem.eql(u8, qualifier, "marker"))) return TY_VOID;
-    if (std.mem.eql(u8, name, "u128")) return TY_U128;
-    if (std.mem.eql(u8, name, "i128")) return TY_I128;
-    if (std.mem.eql(u8, name, "Error")) {
-        if (std.mem.eql(u8, qualifier, "io")) return ctx.internIoError(gpa);
-    }
-    if (std.mem.eql(u8, name, "Bound") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "ops"))) {
-        const go = gen_open orelse return TY_ERROR;
-        return ctx.internBound(gpa, ws, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
-    }
-    if (std.mem.eql(u8, name, "ErrorKind") and std.mem.eql(u8, qualifier, "io")) return TY_I64;
-    // format_args! materializes its output in the same buffer as format!.
-    if (std.mem.eql(u8, name, "Arguments") and std.mem.eql(u8, qualifier, "fmt")) return ctx.internString(gpa);
-    // Formatter borrows the destination String header directly.
-    if (std.mem.eql(u8, name, "String") or std.mem.eql(u8, name, "Formatter")) return ctx.internString(gpa);
-    if (gen_open == null and htok >= start_tok + 2 and std.mem.eql(u8, name, "Result") and
-        std.mem.eql(u8, resolve.tokText(src, lexed, htok - 2), "fmt"))
-        return ctx.internResult(gpa, TY_VOID, TY_I64);
     if (namedRangeKind(name)) |kind| {
         if (kind == .full) return ctx.internRangeKind(gpa, TY_VOID, kind);
-        const go = gen_open orelse return TY_ERROR;
+        const go = gen_open orelse {
+            @branchHint(.unlikely);
+            return TY_ERROR;
+        };
         const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
         return ctx.internRangeKind(gpa, elem, kind);
     }
-    if (htok == start_tok and std.mem.eql(u8, name, "Self")) return subst.self_ty;
-    if (std.mem.eql(u8, name, "RawFd") and
-        (qualifier.len == 0 or std.mem.eql(u8, qualifier, "io") or std.mem.eql(u8, qualifier, "fd"))) return TY_I32;
-    if (std.mem.eql(u8, name, "bool")) return TY_BOOL;
-    if (std.mem.eql(u8, name, "u8")) return TY_U8;
-    if (std.mem.eql(u8, name, "u16")) return TY_U16;
-    if (std.mem.eql(u8, name, "u32")) return TY_U32;
-    if (std.mem.eql(u8, name, "u64")) return TY_U64;
-    if (std.mem.eql(u8, name, "usize")) return TY_USIZE;
-    if (std.mem.eql(u8, name, "NonZeroUsize") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")))
-        return ctx.internNonZeroUsize(gpa, ws);
-    if ((std.mem.eql(u8, name, "ParseIntError") or std.mem.eql(u8, name, "ParseFloatError")) and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")))
-        return ctx.internGenericParam(gpa, try ws.interner.intern(gpa, name));
-    if (std.mem.eql(u8, name, "i8")) return TY_I8;
-    if (std.mem.eql(u8, name, "i16")) return TY_I16;
-    if (std.mem.eql(u8, name, "i32")) return TY_I32;
-    if (std.mem.eql(u8, name, "i64")) return TY_I64;
-    if (std.mem.eql(u8, name, "isize")) return TY_ISIZE;
-    if (std.mem.eql(u8, name, "f32")) return TY_F32;
-    if (std.mem.eql(u8, name, "f64")) return TY_F64;
-    if (std.mem.eql(u8, name, "char")) return TY_CHAR;
-    if (std.mem.eql(u8, name, "Instant")) return TY_INSTANT;
-    if (std.mem.eql(u8, name, "Ordering")) return if (std.mem.eql(u8, qualifier, "atomic")) TY_ATOMIC_ORDERING else TY_ORDERING;
-    if (std.mem.eql(u8, name, "FpCategory")) return TY_FP_CATEGORY;
-    if (std.mem.eql(u8, name, "Duration")) return TY_DURATION;
-    if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "Path") or std.mem.eql(u8, name, "OsStr")) return TY_STR;
-    if (std.mem.eql(u8, name, "VarError")) return ctx.internVarError(gpa, ws);
-    if (std.mem.eql(u8, name, "Ipv6Addr") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "net")))
-        return ctx.internIpv6Addr(gpa, ws);
-    if (std.mem.eql(u8, name, "PathBuf") or std.mem.eql(u8, name, "OsString")) return ctx.internOwnedBuffer(gpa, try ws.interner.intern(gpa, name));
     if (std.mem.eql(u8, qualifier, "io")) {
         if (std.meta.stringToEnum(TypeContext.IoAdapter, name)) |kind| return ctx.internIoAdapter(gpa, ws, kind);
     }
     if (std.meta.stringToEnum(resolve.HostType, name)) |kind| {
         if (qualifier.len == 0 or resolve.HostType.matches(qualifier, name)) return ctx.internHost(gpa, ws, kind);
     }
-    if (std.mem.eql(u8, name, "ReadDir")) return ctx.internReadDir(gpa);
-    if (std.mem.eql(u8, name, "DirEntry")) return ctx.internDirEntry(gpa);
-    if (std.mem.eql(u8, name, "Metadata")) return ctx.internMetadata(gpa);
-    if (std.mem.eql(u8, name, "FileType")) return ctx.internFileType(gpa);
-    if (std.mem.eql(u8, name, "SystemTime")) return ctx.internSystemTime(gpa);
-
-    if (std.mem.eql(u8, name, "Borrow") or std.mem.eql(u8, name, "AsRef") or std.mem.eql(u8, name, "AsMut")) {
-        if (gen_open) |go| {
-            return resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
-        }
-        return TY_ERROR;
-    }
-
-    if (std.mem.eql(u8, qualifier, "mpsc") and (std.mem.eql(u8, name, "Sender") or std.mem.eql(u8, name, "Receiver"))) {
-        const go = gen_open orelse return TY_ERROR;
-        const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
-        return ctx.channelEndpoint(gpa, ws, name, elem);
-    }
-    if (std.mem.eql(u8, name, "MaybeUninit")) {
-        const go = gen_open orelse return TY_ERROR;
-        return ctx.internMaybeUninit(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
-    }
-    if (std.mem.eql(u8, name, "ManuallyDrop")) {
-        const go = gen_open orelse return TY_ERROR;
-        return ctx.internManuallyDrop(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
-    }
     if (atomicScalarType(name)) |inner| return ctx.internAtomic(gpa, inner);
-    if (std.mem.eql(u8, name, "AtomicPtr") or std.mem.eql(u8, name, "Cell") or std.mem.eql(u8, name, "UnsafeCell") or std.mem.eql(u8, name, "RefCell") or isOnceType(name) or std.mem.eql(u8, name, "RwLock") or std.mem.eql(u8, name, "Weak") or std.mem.eql(u8, name, "LazyLock") or std.mem.eql(u8, name, "Mutex")) {
-        const go = gen_open orelse return TY_ERROR;
-        const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
-        if (std.mem.eql(u8, name, "AtomicPtr")) return ctx.internAtomic(gpa, try ctx.internPtr(gpa, inner, true));
-        if (isOnceType(name)) return ctx.internOnce(gpa, inner);
-        if (std.mem.eql(u8, name, "LazyLock")) return internRaw(ctx, gpa, .lazy_lock_ty, inner, 0);
-        if (std.mem.eql(u8, name, "Mutex")) return ctx.internLock(gpa, inner, false);
-        if (std.mem.eql(u8, name, "RwLock")) return ctx.internLock(gpa, inner, true);
-        if (std.mem.eql(u8, name, "RefCell")) return ctx.internRefCell(gpa, inner);
-        if (std.mem.eql(u8, name, "Weak")) return ctx.internWeak(gpa, inner);
-        return ctx.internCell(gpa, inner, std.mem.eql(u8, name, "UnsafeCell"));
-    }
-
-    if (std.mem.eql(u8, name, "ExitCode")) return TY_U8;
-    if (std.mem.eql(u8, name, "IntoIter") and htok >= start_tok + 2 and
-        std.mem.eql(u8, resolve.tokText(src, lexed, htok - 2), "vec"))
-    {
-        const go = gen_open orelse return TY_ERROR;
-        return ctx.internVecIter(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
-    }
-    if ((std.mem.eql(u8, name, "Iter") or std.mem.eql(u8, name, "IterMut")) and
-        (std.mem.eql(u8, qualifier, "slice") or std.mem.eql(u8, qualifier, "vec")))
-    {
-        const go = gen_open orelse return TY_ERROR;
-        var begin = go + 1;
-        if (begin + 1 < args_end and tok_tags[begin] == .lifetime and tok_tags[begin + 1] == .comma) begin += 2;
-        if (begin >= args_end) return TY_ERROR;
-        const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, args_end, subst);
-        return ctx.internVecIter(gpa, try ctx.internRef(gpa, inner, std.mem.eql(u8, name, "IterMut")));
-    }
-    if (std.mem.eql(u8, name, "Drain") and std.mem.eql(u8, qualifier, "vec")) {
-        const go = gen_open orelse return TY_ERROR;
-        var begin = go + 1;
-        if (begin + 1 < args_end and tok_tags[begin] == .lifetime and tok_tags[begin + 1] == .comma) begin += 2;
-        if (begin >= args_end) return TY_ERROR;
-        return ctx.internVecIter(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, args_end, subst));
-    }
-    if (std.mem.eql(u8, qualifier, "iter") or qualifier.len == 0) {
-        const is_enum = std.mem.eql(u8, name, "Enumerate");
-        const is_deref = std.mem.eql(u8, name, "Copied") or std.mem.eql(u8, name, "Cloned");
-        const is_pass = std.mem.eql(u8, name, "Rev") or
-            (std.mem.eql(u8, qualifier, "iter") and std.mem.eql(u8, name, "Take")) or
-            std.mem.eql(u8, name, "Skip") or std.mem.eql(u8, name, "Fuse");
-        const is_direct = std.mem.eql(u8, name, "Once") or std.mem.eql(u8, name, "Empty") or std.mem.eql(u8, name, "Repeat");
-        if ((is_enum or is_deref or is_pass or is_direct) and gen_open != null) {
-            const go = gen_open.?;
-            const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
-            if (is_direct) return ctx.internVecIter(gpa, inner);
-            const inner_elem: TypeId = if (inner < ctx.types.len and (ctx.types.items(.tag)[inner] == .vec_ty or ctx.types.items(.tag)[inner] == .range_ty))
-                ctx.types.items(.a)[inner]
-            else
-                inner;
-            const elem: TypeId = if (is_enum)
-                try ctx.internTuple(gpa, &.{ TY_USIZE, inner_elem })
-            else if (is_deref)
-                ctx.derefType(inner_elem)
-            else
-                inner_elem;
-            return ctx.internVecIter(gpa, elem);
-        }
-    }
-    const is_deque = std.mem.eql(u8, name, "VecDeque");
-    if (is_deque or std.mem.eql(u8, name, "Vec")) {
-        const elem = if (gen_open) |go|
-            try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
-        else
-            TY_U8;
-        return if (is_deque) ctx.internDeque(gpa, elem) else ctx.internVec(gpa, elem);
-    }
-
-    if ((qualifier.len == 0 or std.mem.eql(u8, qualifier, "thread")) and
-        (std.mem.eql(u8, name, "JoinHandle") or std.mem.eql(u8, name, "ScopedJoinHandle")))
-    {
-        const go = gen_open orelse return TY_ERROR;
-        var begin = go + 1;
-        if (begin + 1 < args_end and tok_tags[begin] == .lifetime and tok_tags[begin + 1] == .comma) begin += 2;
-        if (begin >= args_end) return TY_ERROR;
-        return ctx.internJoinHandle(gpa, ws, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, args_end, subst));
-    }
-
-    if ((qualifier.len == 0 or std.mem.eql(u8, qualifier, "alloc")) and std.mem.eql(u8, name, "Layout"))
-        return ctx.internAllocLayout(gpa, ws);
-
-    if (std.mem.eql(u8, name, "Box") or std.mem.eql(u8, name, "Arc") or std.mem.eql(u8, name, "Rc")) {
-        const inner = if (gen_open) |go|
-            try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
-        else
-            TY_U64;
-        return if (!std.mem.eql(u8, name, "Box")) ctx.internArc(gpa, inner) else ctx.internBox(gpa, inner);
-    }
-
-    const is_map = std.mem.eql(u8, name, "BTreeMap") or std.mem.eql(u8, name, "HashMap");
-    const is_set = std.mem.eql(u8, name, "BTreeSet") or std.mem.eql(u8, name, "HashSet");
-    if (is_map or is_set or std.mem.eql(u8, name, "Result")) {
-        if (gen_open) |go| {
-            // The collection layout stores only K and V. Keep the optional
-            // hasher out of the type path passed to substitution.
-            var second_end = args_end;
-            var split: ?u32 = null;
-            var depth: u32 = 0;
-            var k = go + 1;
-            while (k < args_end and k < tok_tags.len) : (k += 1) {
-                switch (tok_tags[k]) {
-                    .lt, .l_paren, .l_bracket => depth += 1,
-                    .gt, .r_paren, .r_bracket => depth -|= 1,
-                    .shr => depth -|= 2,
-                    .comma => if (depth == 0) {
-                        if (split == null) {
-                            split = k;
-                            if (!is_map) break;
-                            continue;
-                        }
-                        second_end = k;
-                        break;
-                    },
-                    else => {},
+    if (builtin_types.get(name)) |builtin| switch (builtin) {
+        .PhantomData => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "marker")) return TY_VOID,
+        .Error => if (std.mem.eql(u8, qualifier, "io")) return ctx.internIoError(gpa),
+        .Bound => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "ops")) {
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
+            return ctx.internBound(gpa, ws, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
+        },
+        .ErrorKind => if (std.mem.eql(u8, qualifier, "io")) return TY_I64,
+        .Arguments => if (std.mem.eql(u8, qualifier, "fmt")) return ctx.internString(gpa),
+        .String => return ctx.internString(gpa),
+        .Self => if (htok == start_tok) return subst.self_ty,
+        .RawFd => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "io") or std.mem.eql(u8, qualifier, "fd")) return TY_I32,
+        .u128 => return TY_U128,
+        .i128 => return TY_I128,
+        .bool => return TY_BOOL,
+        .u8 => return TY_U8,
+        .u16 => return TY_U16,
+        .u32 => return TY_U32,
+        .u64 => return TY_U64,
+        .usize => return TY_USIZE,
+        .i8 => return TY_I8,
+        .i16 => return TY_I16,
+        .i32 => return TY_I32,
+        .i64 => return TY_I64,
+        .isize => return TY_ISIZE,
+        .f32 => return TY_F32,
+        .f64 => return TY_F64,
+        .char => return TY_CHAR,
+        .Instant => return TY_INSTANT,
+        .Ordering => return if (std.mem.eql(u8, qualifier, "atomic")) TY_ATOMIC_ORDERING else TY_ORDERING,
+        .FpCategory => return TY_FP_CATEGORY,
+        .Duration => return TY_DURATION,
+        .str => return TY_STR,
+        .VarError => return ctx.internVarError(gpa, ws),
+        .ReadDir => return ctx.internReadDir(gpa),
+        .DirEntry => return ctx.internDirEntry(gpa),
+        .Metadata => return ctx.internMetadata(gpa),
+        .FileType => return ctx.internFileType(gpa),
+        .SystemTime => return ctx.internSystemTime(gpa),
+        .NonZeroUsize => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")) return ctx.internNonZeroUsize(gpa, ws),
+        .ParseIntError => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")) return ctx.internGenericParam(gpa, try ws.interner.intern(gpa, name)),
+        .Ipv6Addr => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "net")) return ctx.internIpv6Addr(gpa, ws),
+        .Layout => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "alloc")) return ctx.internAllocLayout(gpa, ws),
+        .Chars => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "str")) return ctx.internChars(gpa, ws),
+        .CharIndices => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "str")) return ctx.internCharIndices(gpa, ws),
+        .PathBuf => return ctx.internOwnedBuffer(gpa, try ws.interner.intern(gpa, name)),
+        .Borrow => {
+            if (gen_open) |go| {
+                return resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+            }
+            return TY_ERROR;
+        },
+        .Sender => if (std.mem.eql(u8, qualifier, "mpsc")) {
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
+            const elem = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+            return ctx.channelEndpoint(gpa, ws, name, elem);
+        },
+        .IntoIter => if (htok >= start_tok + 2 and std.mem.eql(u8, resolve.tokText(src, lexed, htok - 2), "vec")) {
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
+            return ctx.internVecIter(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst));
+        },
+        .Iter, .IterMut => if (std.mem.eql(u8, qualifier, "slice") or std.mem.eql(u8, qualifier, "vec")) {
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
+            var begin = go + 1;
+            if (begin + 1 < args_end and tok_tags[begin] == .lifetime and tok_tags[begin + 1] == .comma) begin += 2;
+            if (begin >= args_end) {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            }
+            const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, args_end, subst);
+            return ctx.internVecIter(gpa, try ctx.internRef(gpa, inner, builtin == .IterMut));
+        },
+        .Drain => if (std.mem.eql(u8, qualifier, "vec")) {
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
+            var begin = go + 1;
+            if (begin + 1 < args_end and tok_tags[begin] == .lifetime and tok_tags[begin + 1] == .comma) begin += 2;
+            if (begin >= args_end) {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            }
+            return ctx.internVecIter(gpa, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, args_end, subst));
+        },
+        .Enumerate, .Copied, .Rev, .Take, .Once, .Empty => {
+            if ((std.mem.eql(u8, qualifier, "iter") or (qualifier.len == 0 and builtin != .Take)) and gen_open != null) {
+                const go = gen_open.?;
+                const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+                if (builtin == .Once or builtin == .Empty) return ctx.internVecIter(gpa, inner);
+                const inner_elem: TypeId = if (inner < ctx.types.len and (ctx.types.items(.tag)[inner] == .vec_ty or ctx.types.items(.tag)[inner] == .range_ty))
+                    ctx.types.items(.a)[inner]
+                else
+                    inner;
+                const elem: TypeId = if (builtin == .Enumerate)
+                    try ctx.internTuple(gpa, &.{ TY_USIZE, inner_elem })
+                else if (builtin == .Copied)
+                    ctx.derefType(inner_elem)
+                else
+                    inner_elem;
+                return ctx.internVecIter(gpa, elem);
+            }
+            if (builtin == .Once and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "sync"))) return ctx.internSyncOnce(gpa, ws);
+            if (builtin == .Take and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "io"))) {
+                if (gen_open) |go| {
+                    const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+                    return ctx.internTake(gpa, ws, inner);
                 }
             }
-            const first_ty = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, split orelse args_end, subst);
-            if (is_set) return ctx.internSet(gpa, first_ty);
-            const second_ty = if (split) |sp|
-                try resolveTypePathTokens(gpa, ws, res, ctx, file_id, sp + 1, second_end, subst)
-            else if (!is_map and std.mem.eql(u8, qualifier, "anyhow"))
-                try ctx.internAnyhowError(gpa, ws)
-            else if (!is_map and std.mem.eql(u8, qualifier, "io"))
-                try ctx.internIoError(gpa)
+        },
+        .Vec, .VecDeque => {
+            const elem = if (gen_open) |go|
+                try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
+            else
+                TY_U8;
+            return if (builtin == .VecDeque) ctx.internDeque(gpa, elem) else ctx.internVec(gpa, elem);
+        },
+        .JoinHandle => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "thread")) {
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
+            var begin = go + 1;
+            if (begin + 1 < args_end and tok_tags[begin] == .lifetime and tok_tags[begin + 1] == .comma) begin += 2;
+            if (begin >= args_end) {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            }
+            return ctx.internJoinHandle(gpa, ws, try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, args_end, subst));
+        },
+        .Box, .Arc => {
+            const inner = if (gen_open) |go|
+                try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
             else
                 TY_U64;
-            return if (is_map) ctx.internMap(gpa, first_ty, second_ty) else ctx.internResult(gpa, first_ty, second_ty);
-        }
-        if (is_set) return ctx.internSet(gpa, TY_U64);
-        return if (is_map) ctx.internMap(gpa, TY_U64, TY_U64) else ctx.internResult(gpa, TY_U64, TY_U64);
-    }
-
-    if (std.mem.eql(u8, name, "Chars") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "str")))
-        return ctx.internChars(gpa, ws);
-    if (std.mem.eql(u8, name, "CharIndices") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "str")))
-        return ctx.internCharIndices(gpa, ws);
-    if (std.mem.eql(u8, name, "Once") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "sync")))
-        return ctx.internSyncOnce(gpa, ws);
-    if (std.mem.eql(u8, name, "Wrapping") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")) and gen_open != null) {
-        const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, gen_open.? + 1, args_end, subst);
-        return ctx.internWrapping(gpa, ws, inner);
-    }
-    if (std.mem.eql(u8, name, "Peekable") and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "iter"))) {
-        const go = gen_open orelse return TY_ERROR;
-        const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
-        if (inner == TY_ERROR) return TY_ERROR;
-        const item = try iteratorItem(gpa, ws, res, ctx, inner);
-        if (item == TY_ERROR) return TY_ERROR;
-        return ctx.internPeekable(gpa, ws, inner, item);
-    }
-
-    if ((std.mem.eql(u8, name, "BufReader") or std.mem.eql(u8, name, "BufWriter") or std.mem.eql(u8, name, "Take")) and (qualifier.len == 0 or std.mem.eql(u8, qualifier, "io"))) {
-        if (gen_open) |go| {
+            return if (builtin != .Box) ctx.internArc(gpa, inner) else ctx.internBox(gpa, inner);
+        },
+        .BTreeMap, .BTreeSet, .Result => {
+            if (gen_open == null and htok >= start_tok + 2 and builtin == .Result and
+                std.mem.eql(u8, resolve.tokText(src, lexed, htok - 2), "fmt"))
+                return ctx.internResult(gpa, TY_VOID, TY_I64);
+            const is_map = builtin == .BTreeMap;
+            const is_set = builtin == .BTreeSet;
+            if (gen_open) |go| {
+                // The collection layout stores only K and V. Keep the optional
+                // hasher out of the type path passed to substitution.
+                var second_end = args_end;
+                var split: ?u32 = null;
+                var depth: u32 = 0;
+                var k = go + 1;
+                while (k < args_end and k < tok_tags.len) : (k += 1) {
+                    switch (tok_tags[k]) {
+                        .lt, .l_paren, .l_bracket => depth += 1,
+                        .gt, .r_paren, .r_bracket => depth -|= 1,
+                        .shr => depth -|= 2,
+                        .comma => if (depth == 0) {
+                            if (split == null) {
+                                split = k;
+                                if (!is_map) break;
+                                continue;
+                            }
+                            second_end = k;
+                            break;
+                        },
+                        else => {},
+                    }
+                }
+                const first_ty = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, split orelse args_end, subst);
+                if (is_set) return ctx.internSet(gpa, first_ty);
+                const second_ty = if (split) |sp|
+                    try resolveTypePathTokens(gpa, ws, res, ctx, file_id, sp + 1, second_end, subst)
+                else if (!is_map and std.mem.eql(u8, qualifier, "anyhow"))
+                    try ctx.internAnyhowError(gpa, ws)
+                else if (!is_map and std.mem.eql(u8, qualifier, "io"))
+                    try ctx.internIoError(gpa)
+                else
+                    TY_U64;
+                return if (is_map) ctx.internMap(gpa, first_ty, second_ty) else ctx.internResult(gpa, first_ty, second_ty);
+            }
+            if (is_set) return ctx.internSet(gpa, TY_U64);
+            return if (is_map) ctx.internMap(gpa, TY_U64, TY_U64) else ctx.internResult(gpa, TY_U64, TY_U64);
+        },
+        .Wrapping => if ((qualifier.len == 0 or std.mem.eql(u8, qualifier, "num")) and gen_open != null) {
+            const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, gen_open.? + 1, args_end, subst);
+            return ctx.internWrapping(gpa, ws, inner);
+        },
+        .Peekable => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "iter")) {
+            const go = gen_open orelse {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            };
             const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
-            if (std.mem.eql(u8, name, "Take")) return ctx.internTake(gpa, ws, inner);
-            if (std.mem.eql(u8, name, "BufWriter")) return ctx.internBufWriter(gpa, ws, inner);
-            return ctx.internBufReader(gpa, ws, inner);
-        }
+            if (inner == TY_ERROR) {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            }
+            const item = try iteratorItem(gpa, ws, res, ctx, inner);
+            if (item == TY_ERROR) {
+                @branchHint(.unlikely);
+                return TY_ERROR;
+            }
+            return ctx.internPeekable(gpa, ws, inner, item);
+        },
+        .BufReader, .BufWriter => if (qualifier.len == 0 or std.mem.eql(u8, qualifier, "io")) {
+            if (gen_open) |go| {
+                const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+                if (builtin == .BufWriter) return ctx.internBufWriter(gpa, ws, inner);
+                return ctx.internBufReader(gpa, ws, inner);
+            }
+        },
+        .Cow => {
+            if (gen_open) |go| {
+                var k = go + 1;
+                const limit = args_end;
+                while (k < limit and k < tok_tags.len and (tok_tags[k] == .lifetime or tok_tags[k] == .comma)) : (k += 1) {}
+                const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, k, limit, subst);
+                if (inner == TY_STR) return ctx.internCow(gpa, TY_STR);
+                if (ctx.sliceElemType(inner)) |elem| return ctx.internCow(gpa, elem);
+                return ctx.internCowScalar(gpa, inner);
+            }
+            return ctx.internCow(gpa, TY_U8);
+        },
+        .Option => {
+            const inner = if (gen_open) |go|
+                try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
+            else
+                TY_U64;
+            return ctx.internOption(gpa, inner);
+        },
+    };
+    if (wrapper_types.get(name)) |wrapper| {
+        const go = gen_open orelse {
+            @branchHint(.unlikely);
+            return TY_ERROR;
+        };
+        const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst);
+        return switch (wrapper) {
+            .MaybeUninit => ctx.internMaybeUninit(gpa, inner),
+            .ManuallyDrop => ctx.internManuallyDrop(gpa, inner),
+            .AtomicPtr => ctx.internAtomic(gpa, try ctx.internPtr(gpa, inner, true)),
+            .OnceLock => ctx.internOnce(gpa, inner),
+            .LazyLock => internRaw(ctx, gpa, .lazy_lock_ty, inner, 0),
+            .Mutex => ctx.internLock(gpa, inner, false),
+            .RwLock => ctx.internLock(gpa, inner, true),
+            .RefCell => ctx.internRefCell(gpa, inner),
+            .Weak => ctx.internWeak(gpa, inner),
+            .Cell => ctx.internCell(gpa, inner, false),
+            .UnsafeCell => ctx.internCell(gpa, inner, true),
+        };
     }
-
-    if (std.mem.eql(u8, name, "Cow")) {
-        if (gen_open) |go| {
-            var k = go + 1;
-            const limit = args_end;
-            while (k < limit and k < tok_tags.len and (tok_tags[k] == .lifetime or tok_tags[k] == .comma)) : (k += 1) {}
-            const inner = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, k, limit, subst);
-            if (inner == TY_STR) return ctx.internCow(gpa, TY_STR);
-            if (ctx.sliceElemType(inner)) |elem| return ctx.internCow(gpa, elem);
-            return ctx.internCowScalar(gpa, inner);
-        }
-        return ctx.internCow(gpa, TY_U8);
-    }
-
-    if (std.mem.eql(u8, name, "Option")) {
-        const inner = if (gen_open) |go|
-            try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
-        else
-            TY_U64;
-        return ctx.internOption(gpa, inner);
-    }
-
     // A missing qualified declaration cannot be a global alias or a type parameter.
-    if (htok != start_tok) return TY_ERROR;
+    if (htok != start_tok) {
+        @branchHint(.unlikely);
+        return TY_ERROR;
+    }
     if (!standard) {
         if (res.lookupType(sym)) |item_id| {
             const begin = if (gen_open) |go| go + 1 else args_end;
@@ -735,9 +795,183 @@ pub fn resolveTypeTokensUncached(
     return TY_ERROR;
 }
 
+const BuiltinType = enum {
+    PhantomData,
+    Error,
+    Bound,
+    ErrorKind,
+    Arguments,
+    String,
+    Self,
+    RawFd,
+    u128,
+    i128,
+    bool,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    f32,
+    f64,
+    char,
+    Instant,
+    Ordering,
+    FpCategory,
+    Duration,
+    str,
+    VarError,
+    ReadDir,
+    DirEntry,
+    Metadata,
+    FileType,
+    SystemTime,
+    NonZeroUsize,
+    ParseIntError,
+    Ipv6Addr,
+    Layout,
+    Chars,
+    CharIndices,
+    PathBuf,
+    Borrow,
+    Sender,
+    IntoIter,
+    Iter,
+    IterMut,
+    Drain,
+    Enumerate,
+    Copied,
+    Rev,
+    Take,
+    Once,
+    Empty,
+    Vec,
+    VecDeque,
+    JoinHandle,
+    Box,
+    Arc,
+    BTreeMap,
+    BTreeSet,
+    Result,
+    Wrapping,
+    Peekable,
+    BufReader,
+    BufWriter,
+    Cow,
+    Option,
+};
+const builtin_types = std.StaticStringMap(BuiltinType).initComptime(.{
+    .{ "PhantomData", .PhantomData },
+    .{ "Error", .Error },
+    .{ "Bound", .Bound },
+    .{ "ErrorKind", .ErrorKind },
+    .{ "Arguments", .Arguments },
+    .{ "String", .String },
+    .{ "Formatter", .String },
+    .{ "Self", .Self },
+    .{ "RawFd", .RawFd },
+    .{ "u128", .u128 },
+    .{ "i128", .i128 },
+    .{ "bool", .bool },
+    .{ "u8", .u8 },
+    .{ "ExitCode", .u8 },
+    .{ "u16", .u16 },
+    .{ "u32", .u32 },
+    .{ "u64", .u64 },
+    .{ "usize", .usize },
+    .{ "i8", .i8 },
+    .{ "i16", .i16 },
+    .{ "i32", .i32 },
+    .{ "i64", .i64 },
+    .{ "isize", .isize },
+    .{ "f32", .f32 },
+    .{ "f64", .f64 },
+    .{ "char", .char },
+    .{ "Instant", .Instant },
+    .{ "Ordering", .Ordering },
+    .{ "FpCategory", .FpCategory },
+    .{ "Duration", .Duration },
+    .{ "str", .str },
+    .{ "Path", .str },
+    .{ "OsStr", .str },
+    .{ "VarError", .VarError },
+    .{ "ReadDir", .ReadDir },
+    .{ "DirEntry", .DirEntry },
+    .{ "Metadata", .Metadata },
+    .{ "FileType", .FileType },
+    .{ "SystemTime", .SystemTime },
+    .{ "NonZeroUsize", .NonZeroUsize },
+    .{ "ParseIntError", .ParseIntError },
+    .{ "ParseFloatError", .ParseIntError },
+    .{ "Ipv6Addr", .Ipv6Addr },
+    .{ "Layout", .Layout },
+    .{ "Chars", .Chars },
+    .{ "CharIndices", .CharIndices },
+    .{ "PathBuf", .PathBuf },
+    .{ "OsString", .PathBuf },
+    .{ "Borrow", .Borrow },
+    .{ "AsRef", .Borrow },
+    .{ "AsMut", .Borrow },
+    .{ "Sender", .Sender },
+    .{ "Receiver", .Sender },
+    .{ "IntoIter", .IntoIter },
+    .{ "Iter", .Iter },
+    .{ "IterMut", .IterMut },
+    .{ "Drain", .Drain },
+    .{ "Enumerate", .Enumerate },
+    .{ "Copied", .Copied },
+    .{ "Cloned", .Copied },
+    .{ "Rev", .Rev },
+    .{ "Skip", .Rev },
+    .{ "Fuse", .Rev },
+    .{ "Take", .Take },
+    .{ "Once", .Once },
+    .{ "Empty", .Empty },
+    .{ "Repeat", .Empty },
+    .{ "Vec", .Vec },
+    .{ "VecDeque", .VecDeque },
+    .{ "JoinHandle", .JoinHandle },
+    .{ "ScopedJoinHandle", .JoinHandle },
+    .{ "Box", .Box },
+    .{ "Arc", .Arc },
+    .{ "Rc", .Arc },
+    .{ "BTreeMap", .BTreeMap },
+    .{ "HashMap", .BTreeMap },
+    .{ "BTreeSet", .BTreeSet },
+    .{ "HashSet", .BTreeSet },
+    .{ "Result", .Result },
+    .{ "Wrapping", .Wrapping },
+    .{ "Peekable", .Peekable },
+    .{ "BufReader", .BufReader },
+    .{ "BufWriter", .BufWriter },
+    .{ "Cow", .Cow },
+    .{ "Option", .Option },
+});
+
+const WrapperType = enum { MaybeUninit, ManuallyDrop, AtomicPtr, OnceLock, LazyLock, Mutex, RwLock, RefCell, Weak, Cell, UnsafeCell };
+const wrapper_types = std.StaticStringMap(WrapperType).initComptime(.{
+    .{ "MaybeUninit", .MaybeUninit },
+    .{ "ManuallyDrop", .ManuallyDrop },
+    .{ "AtomicPtr", .AtomicPtr },
+    .{ "OnceLock", .OnceLock },
+    .{ "OnceCell", .OnceLock },
+    .{ "LazyLock", .LazyLock },
+    .{ "Mutex", .Mutex },
+    .{ "RwLock", .RwLock },
+    .{ "RefCell", .RefCell },
+    .{ "Weak", .Weak },
+    .{ "Cell", .Cell },
+    .{ "UnsafeCell", .UnsafeCell },
+});
+
 fn namedRangeKind(name: []const u8) ?RangeKind {
-    inline for (.{ "Range", "RangeInclusive", "RangeFull", "RangeFrom", "RangeTo", "RangeToInclusive" }, 0..) |spelling, index| {
-        if (std.mem.eql(u8, name, spelling)) return @fromBackingInt(@intCast(index));
-    }
-    return null;
+    const ranges = std.StaticStringMap(RangeKind).initComptime(.{
+        .{ "Range", .exclusive }, .{ "RangeInclusive", .inclusive }, .{ "RangeFull", .full }, .{ "RangeFrom", .from }, .{ "RangeTo", .to }, .{ "RangeToInclusive", .to_inclusive },
+    });
+    return ranges.get(name);
 }
