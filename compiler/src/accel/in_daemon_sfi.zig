@@ -24,12 +24,12 @@ fn source(r: u5) bool {
 // The capability ABI allows x23 as scratch. Fuel and batch reserve it
 // for the timeout gate. Only generated batch thunks may access that gate.
 pub fn verify(comptime policy: Policy, words: []const u32) SfiVerifyError!void {
+    if (policy == .batch) return @import("guest/verify.zig").verify(words, words.len, false);
     if (words.len == 0) return error.EmptyCode;
     const caps = policy == .capabilities;
     for (words, 0..) |w, pc| {
-        if (w == leave or (policy == .batch and w == trap) or (policy == .fuel and w == exhausted)) continue;
+        if (w == leave or (policy == .fuel and w == exhausted)) continue;
         const debit = w & 0xffc003ff == 0xf100037b;
-        if (policy == .batch and (w == gate or w == exhausted or debit)) return error.ReservedGate;
         const jump = w & 0xfc000000 == 0x14000000;
         const rd: u5 = @truncate(w);
         const rn: u5 = @truncate(w >> 5);
@@ -380,6 +380,7 @@ pub const SfiEngine = struct {
             };
             end += 7;
         }
+        try @import("guest/verify.zig").verify(buf[0..end], words.len, true);
         const bytes = std.mem.sliceAsBytes(buf[0..end]);
         jit.publishJitBytes(self.guest.code, bytes);
         self.guest.reset(active);
