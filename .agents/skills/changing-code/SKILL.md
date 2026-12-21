@@ -5,6 +5,20 @@ description: "Use before designing, changing or refactoring Blaze code, moving A
 
 # Changing code across blaze
 
+## Idiomatic Zig 0.17.1
+
+- For more than four fixed string cases, replace linear `std.mem.eql(u8, ...)` chains with `std.StaticStringMap(Enum).initComptime(...)` and an exhaustive `switch`. Handle misses explicitly.
+- Give each ID its own zero-cost `enum(u32) { none = std.math.maxInt(u32), _ }` handle instead of a raw `u32` alias.
+- Model bitfields and ISA encodings with `packed struct(u32)` or `packed struct(u64)` to keep bit positions in the layout.
+- Mark cold errors and slow paths with `@branchHint(.unlikely)` to keep hot code together in L1I.
+- Use `std.MultiArrayList(T)` for SoA and `std.EnumArray` or `std.EnumSet` for enum keys.
+- Generate dispatch tables at comptime with `inline for` or specialize switch arms with `inline else`. Use `@Vector(N, T)` and `std.simd` for portable NEON/AVX2 kernels.
+- Stream through `std.Io.Writer` and `std.Io.Reader`. Use `ArenaAllocator` for shared lifetimes, `FixedBufferAllocator` for bounded scratch and `errdefer` for failure cleanup.
+
+In `compiler/`, run `zig build check` (~0.1–6 s, no LLVM codegen or linking), then `zig build test -Dfilter=<topic>` in Debug.
+On Zig 0.17.1 aarch64-macos, never use `-fno-llvm` (runaway OOM leak) or `-fincremental` (panic at `TODO(MachO2): load archive`).
+Use `zig build test` for the fast correctness gate. Run `zig build test-bench` only for changes to `ood/`, `ood2/` or `codegen/`, or for releases.
+
 ## sans-io-cores (rule 14)
 
 Every core is a synchronous state machine. Mark core modules `#![blaze::sans_io]` and
@@ -544,6 +558,6 @@ as a crutch for first-party code.
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
 2. **Bottom-up DAG hill climbing (`blaze climb` + `--collect-errors=200`):** start from leaf crates (`depth 0` in `Cargo.lock` topological order) up to the root binary. Run `blaze climb <workspace> --json` (or `--collect-errors=200` with poison recovery) to get ALL deduplicated blocker clusters in ONE `< 2 s` pass ranked by Bellman EV (`crates_unlocked`, `hits`) — NEVER top-down 1-error serial loops.
-3. Never use subagents for coding or orchestration. Launch global `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` directly in parallel background shell jobs. Use `model_reasoning_effort=medium` for hard bugs.
+3. Launch `codex exec --subagents --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for parallel workers. Use `model_reasoning_effort=medium` for hard bugs.
 4. Assign each file-disjoint worker one idle, clean slot in `/tmp/blaze-slot-1` through `/tmp/blaze-slot-4`. Run `git fetch origin main && git checkout -B <branch> origin/main` there with a fresh branch name. Keep each slot and its own `compiler/.zig-cache` warm between jobs. Never share caches or create throwaway worktrees.
-5. Batch filtered Debug tests and smoke checks. The coordinator integrates ready tracks immediately. Normal PRs run warm Debug `(cd compiler && zig build test && zig fmt --check .)` (~5–15 s). Run ReleaseFast and the three-OS check once, only after the final rebase and only when installing `blaze-zig` or changing OS, codegen or release paths.
+5. Run the [Debug and release gates](../build-and-test/SKILL.md#zig-0171-development) as applicable.

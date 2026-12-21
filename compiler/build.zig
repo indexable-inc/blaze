@@ -7,7 +7,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug information") orelse
         (optimize == .fast or optimize == .small);
-    const llvm = b.option(bool, "use-llvm", "Override Zig's backend selection");
+    // Zig 0.17.1 aarch64-macos: -fno-llvm leaks until OOM.
+    // -fincremental panics with TODO(MachO2): load archive.
     const filters = b.option([]const []const u8, "filter", "Test name substring (repeatable)") orelse &.{};
 
     const main = b.createModule(.{
@@ -17,35 +18,44 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .link_libc = true,
     });
-    const tests = b.createModule(.{
-        .root_source_file = b.path("src/all_tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = true,
-    });
-
-    const exe = b.addExecutable(.{ .name = "blaze", .root_module = main, .use_llvm = llvm });
+    const exe = b.addExecutable(.{ .name = "blaze", .root_module = main });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
     b.step("run", "Run blaze CLI").dependOn(&run.step);
 
-    const all_tests = b.addTest(.{
-        .name = "all_tests",
-        .root_module = tests,
-        .filters = filters,
-        .use_llvm = llvm,
-    });
-    const run_all_tests = b.addRunArtifact(all_tests);
-    if (needsCli(b, filters)) run_all_tests.step.dependOn(b.getInstallStep());
-    b.step("test", "Run blaze tests").dependOn(&run_all_tests.step);
-
-    // Separate compile steps with no output consumers produce -fno-emit-bin.
-    const check = b.step("check", "Typecheck blaze and all tests without linking");
-    check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main, .use_llvm = llvm }).step);
-    check.dependOn(&b.addTest(.{ .name = "all_tests", .root_module = tests, .use_llvm = llvm }).step);
+    // Compile steps without output consumers use -fno-emit-bin.
+    const check = b.step("check", "Typecheck blaze and both test suites without linking");
+    check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
+    inline for (.{
+        .{ "test", "all_tests", "Run compiler correctness tests" },
+        .{ "test-bench", "bench_tests", "Run hardware and performance tests" },
+    }) |suite| {
+        const step, const name, const description = suite;
+        const tests = b.createModule(.{
+            .root_source_file = b.path("src/" ++ name ++ ".zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = true,
+        });
+        check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
+        // Zig discovers tests in transitive imports too. Scope full runs by
+        // namespace so shared code does not run hardware tests in the PR gate.
+        const correctness = comptime std.mem.eql(u8, step, "test");
+        const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) &.{
+            "front.",                 "front_tests.",  "climb.",          "climb_tests.",         "report.",      "backend_tests.",
+            "e2e_tests.",             "store.daemon.", "store.gh_fetch.", "store.history_tests.", "store.item_",  "store.store_tests.",
+            "tier0.",                 "fast.",         "x86_64_tests.",   "ir.",                  "main.",        "codegen.aarch64.",
+            "codegen.pe_coff_tests.", "lang.",         "cli_ood_wire.",   "sema.",                "l1_frontier.",
+        } else &.{ "ood.", "ood2.", "codegen.neon_kernels", "valid_store." };
+        const runner = b.addRunArtifact(b.addTest(.{ .name = name, .root_module = tests, .filters = selected }));
+        if (correctness) {
+            if (needsCli(b, filters)) runner.step.dependOn(b.getInstallStep());
+        }
+        b.step(step, description).dependOn(&runner.step);
+    }
 }
 
 fn needsCli(b: *std.Build, filters: []const []const u8) bool {
