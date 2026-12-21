@@ -7,9 +7,11 @@ pub const intern = @import("intern.zig");
 pub const ty = @import("types/ty.zig");
 pub const defs = @import("names/defs.zig");
 pub const query = @import("items/query.zig");
+pub const package = @import("package/mod.zig");
 
 test {
     _ = ids;
+    _ = package;
     _ = tokens;
     _ = tree;
     _ = &entry.Parsed;
