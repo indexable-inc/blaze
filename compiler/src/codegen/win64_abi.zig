@@ -97,6 +97,13 @@ fn relative(b: Buf, a: Allocator, prefix: []const u8, text_rva: u32, target: u32
     try word(b, a, @bitCast(disp));
 }
 
+/// Append an indirect call and return its entry for LinkInput.extern_patches.
+pub fn emitImportCall(b: Buf, a: Allocator, symbol_index: u32) !pe.Patch {
+    const next = std.math.cast(u32, b.items.len + 6) orelse return error.DisplacementOutOfRange;
+    try emitCallIat(b, a, 0, next);
+    return .{ .offset = next - 4, .target = symbol_index };
+}
+
 pub fn emitCallIat(b: Buf, a: Allocator, text_rva: u32, target_iat_rva: u32) !void {
     try relative(b, a, &.{ 0xff, 0x15 }, text_rva, target_iat_rva);
 }

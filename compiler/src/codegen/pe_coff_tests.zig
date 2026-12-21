@@ -205,3 +205,106 @@ test "text virtual size bit flips across a raw alignment boundary" {
         }
     }
 }
+
+test "linked PE32+ maps interleaved symbols to DLL-specific IAT slots and writable globals" {
+    const code = "\xc3\x48\x83\xec\x28" ++
+        "\x48\x8d\x0d\x00\x00\x00\x00" ++
+        "\xff\x15\x00\x00\x00\x00" ++
+        "\x31\xc9\xff\x15\x00\x00\x00\x00";
+    const globals = "_hello\x00";
+    const exe = try pe.emitLinkedPe(alloc, .{
+        .code = code,
+        .entry_offset = 1,
+        .rodata = message,
+        .globals = globals,
+        .global_patches = &.{.{ .offset = 8, .target = 1 }},
+        .extern_syms = &.{ "malloc", "ExitProcess", "puts" },
+        .extern_patches = &.{ .{ .offset = 14, .target = 2 }, .{ .offset = 22, .target = 1 } },
+    });
+    defer alloc.free(exe);
+    const info = try pe.verifyPe32Plus(exe);
+    try equal(3, read(u16, exe, 134));
+    try equal(info.text_rva + 1, info.entry_rva);
+    try equal(3, info.import_count);
+    try equal(40, info.iat_size);
+    inline for (.{ ".text", ".rdata", ".data" }, .{ 0x60000020, 0x40000040, 0xc0000040 }, 0..) |name, flags, i| {
+        const at = sections + i * 40;
+        try testing.expectEqualStrings(name, exe[at..][0..name.len]);
+        try equal(flags, read(u32, exe, at + 36));
+    }
+    const text = read(u32, exe, sections + 20);
+    const rdata = read(u32, exe, sections + 60);
+    const data = read(u32, exe, sections + 100);
+    try testing.expectEqualStrings(message, exe[rdata..][0..message.len]);
+    try testing.expectEqualStrings(globals, exe[data..][0..globals.len]);
+    const rd = exe[rdata..][0..info.rdata_vsize];
+    const directory = read(u32, exe, opt + 120) - info.rdata_rva;
+    const names = [_][]const u8{ "ExitProcess", "malloc", "puts" };
+    var slot = info.iat_rva;
+    for ([_][]const u8{ "kernel32.dll", "ucrtbase.dll" }, 0..) |dll, i| {
+        const desc = directory + i * 20;
+        const ilt = read(u32, rd, desc) - info.rdata_rva;
+        const name = read(u32, rd, desc + 12) - info.rdata_rva;
+        try testing.expectEqualStrings(dll, std.mem.sliceTo(rd[name..], 0));
+        try equal(slot, read(u32, rd, desc + 16));
+        for (names[i..][0 .. i + 1], 0..) |sym, j| {
+            const thunk = read(u64, rd, ilt + j * 8);
+            try equal(thunk, read(u64, rd, slot - info.rdata_rva));
+            const hint = thunk - info.rdata_rva;
+            try equal(0, hint % 2);
+            try equal(0, read(u16, rd, hint));
+            try testing.expectEqualStrings(sym, std.mem.sliceTo(rd[hint + 2 ..], 0));
+            slot += 8;
+        }
+        try equal(0, read(u64, rd, slot - info.rdata_rva));
+        try equal(0, read(u64, rd, ilt + (i + 1) * 8));
+        slot += 8;
+    }
+    try bytesEqual(u8, &(@as([20]u8, @splat(0))), rd[directory + 40 ..][0..20]);
+    var d: Decoder = .{ .code = exe[text..][0..code.len], .base = info.text_rva, .pc = 5 };
+    try d.relative(&.{ 0x48, 0x8d, 0x0d }, read(u32, exe, sections + 92) + 1);
+    try d.relative(&.{ 0xff, 0x15 }, info.iat_rva + 24);
+    try d.take(&.{ 0x31, 0xc9 });
+    try d.relative(&.{ 0xff, 0x15 }, info.iat_rva);
+    for (0..exe.len) |end| try reject(exe[0..end]);
+    for ([_]usize{ opt + 120, sections + 116, rdata + directory + 36, rdata + directory + 40, rdata + (info.iat_rva - info.rdata_rva) + 24 }) |at| {
+        for (0..8) |bit| {
+            const mask = @as(u8, 1) << @intCast(bit);
+            exe[at] ^= mask;
+            defer exe[at] ^= mask;
+            try reject(exe);
+        }
+    }
+}
+
+test "linked PE32+ omits unused imports and rejects invalid patches" {
+    const exe = try pe.emitLinkedPe(alloc, .{ .code = "\xc3", .entry_offset = 0, .rodata = message });
+    defer alloc.free(exe);
+    const info = try pe.verifyPe32Plus(exe);
+    try equal(2, read(u16, exe, 134));
+    try equal(0, info.import_count);
+    try equal(0, read(u64, exe, opt + 120));
+    try equal(0, read(u64, exe, opt + 208));
+    try testing.expectError(error.InvalidPatch, pe.emitLinkedPe(alloc, .{
+        .code = "\xc3",
+        .entry_offset = 0,
+        .globals = "x",
+        .global_patches = &.{.{ .offset = 0, .target = 0 }},
+    }));
+    try testing.expectError(error.InvalidPatch, pe.emitLinkedPe(alloc, .{
+        .code = "\xff\x15\x00\x00\x00\x00",
+        .entry_offset = 0,
+        .extern_syms = &.{"puts"},
+        .extern_patches = &.{.{ .offset = 2, .target = 1 }},
+    }));
+}
+
+test "linked PE32+ deferred Win64 import call" {
+    var code: std.ArrayListUnmanaged(u8) = .empty;
+    defer code.deinit(alloc);
+    const patch = try abi.emitImportCall(&code, alloc, 0);
+    const b = try pe.emitLinkedPe(alloc, .{ .code = code.items, .extern_patches = &.{patch}, .extern_syms = &.{"kernel32.dll!lstrlenA"} });
+    defer alloc.free(b);
+    const info = try pe.verifyPe32Plus(b);
+    try equal(info.iat_rva, info.text_rva + 6 + read(u32, b, read(u32, b, sections + 20) + 2));
+}

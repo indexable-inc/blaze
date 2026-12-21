@@ -1,5 +1,3 @@
-//! Static Linux x86-64 images. Only the headers, text and literal bytes
-//! belong to the RX mapping. Section metadata follows the mapped file range.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const x86_64 = @import("x86_64.zig");
@@ -113,9 +111,8 @@ pub fn emitWriteAndExitExecutable(allocator: Allocator, msg: []const u8, exit_co
     return image(allocator, &code, msg, 0);
 }
 
-/// Validate the single-segment layout emitted above. Reject extra program
-/// headers so a second load cannot alias the executable mapping as writable.
 pub fn validateElf64(bytes: []const u8) !Elf64Info {
+    if (bytes.len >= start and get(u16, bytes, 60) >= 5) return validateLinked(bytes);
     if (bytes.len < start or !std.mem.eql(u8, bytes[0..16], ident) or
         get(u16, bytes, 16) != ET_EXEC or get(u16, bytes, 18) != EM_X86_64 or
         get(u32, bytes, 20) != 1 or get(u64, bytes, 24) != ENTRY_VADDR or
@@ -145,4 +142,292 @@ pub fn validateElf64(bytes: []const u8) !Elf64Info {
     sections(expected[0..table.len], text_end, @intCast(end));
     if (!std.mem.eql(u8, table, expected[0..table.len])) return error.InvalidSections;
     return .{ .entry = ENTRY_VADDR, .phnum = 1, .shnum = count, .text_offset = start, .text_size = size, .wx_clean = true };
+}
+
+/// Offset is the start of a trailing disp32. Target is a global byte
+/// offset or symbol index. Calls through imports use FF 15, not E8.
+pub const Patch = struct { offset: u32, target: u32 };
+/// Code includes process startup and resolved internal references.
+/// Literal bytes immediately follow the code.
+pub const LinkInput = struct {
+    code: []const u8,
+    rodata: []const u8 = "",
+    globals: []const u8 = "",
+    entry_offset: u32 = 0,
+    global_patches: []const Patch = &.{},
+    extern_patches: []const Patch = &.{},
+    extern_syms: []const []const u8 = &.{},
+};
+const interp = "/lib64/ld-linux-x86-64.so.2\x00";
+const libs = "\x00libc.so.6\x00libpthread.so.0\x00libm.so.6\x00";
+const strings = names ++ ".data\x00.interp\x00.dynstr\x00.dynsym\x00.hash\x00.rela.dyn\x00.got\x00.dynamic\x00";
+const limit = std.math.maxInt(i32);
+fn aligned(n: usize) usize {
+    return std.mem.alignForward(usize, n, 8);
+}
+fn program(b: []u8, t: u32, f: u32, o: usize, n: usize, a: usize) void {
+    put(u32, b, 0, t);
+    put(u32, b, 4, f);
+    put(u64, b, 8, o);
+    put(u64, b, 16, BASE_VADDR + o);
+    put(u64, b, 24, BASE_VADDR + o);
+    put(u64, b, 32, n);
+    put(u64, b, 40, n);
+    put(u64, b, 48, a);
+}
+fn shdr(b: []u8, comptime name: []const u8, t: u32, f: u64, o: usize, n: usize, a: usize, e: usize, link: u32, info: u32) void {
+    section(b, comptime std.mem.find(u8, strings, name).?, f, o, n);
+    put(u32, b, 4, t);
+    put(u32, b, 40, link);
+    put(u32, b, 44, info);
+    put(u64, b, 48, a);
+    put(u64, b, 56, e);
+}
+fn record(b: anytype, o: usize, v: []const u8) !void {
+    if (@TypeOf(b) == []u8) @memcpy(b[o..][0..v.len], v) else if (!std.mem.eql(u8, b[o..][0..v.len], v)) return error.InvalidMetadata;
+}
+const Layout = struct {
+    ph: u16,
+    text: usize,
+    ro: usize,
+    ip: usize,
+    str: usize,
+    sz: usize,
+    sym: usize,
+    hash: usize,
+    rela: usize,
+    rx: usize,
+    data: usize,
+    ds: usize,
+    got: usize,
+    dyn: usize,
+    end: usize,
+    sh: usize,
+    count: u16,
+    n: usize,
+    len: usize,
+    fn init(code: usize, r: usize, ds: usize, n: usize, sz: usize) !Layout {
+        if (code == 0) return error.EmptyImage;
+        if (@max(code, r, ds, n, sz) > limit) return error.ImageTooLarge;
+        const d = n != 0;
+        const ph: u16 = if (d) 4 else if (ds != 0) 2 else 1;
+        const text: usize = std.mem.alignForward(usize, 64 + 56 * ph, 16);
+        const ro = text + code;
+        const ip = ro + r;
+        const str = ip + interp.len;
+        const sym = aligned(str + sz);
+        const hash = sym + 24 * (n + 1);
+        const rela = aligned(hash + 4 * (n + 4));
+        const rx = if (d) rela + 24 * n else ip;
+        const data = if (ph > 1) std.mem.alignForward(usize, rx, 4096) else rx;
+        const got = aligned(data + ds);
+        const dyn = got + 8 * n;
+        const end = if (d) dyn + 192 else data + ds;
+        const sh = aligned(end + strings.len);
+        const count: u16 = if (d) 12 else 5;
+        const len = sh + 64 * count + 4;
+        if (len > limit) return error.ImageTooLarge;
+        return .{ .ph = ph, .text = text, .ro = ro, .ip = ip, .str = str, .sz = sz, .sym = sym, .hash = hash, .rela = rela, .rx = rx, .data = data, .ds = ds, .got = got, .dyn = dyn, .end = end, .sh = sh, .count = count, .n = n, .len = len };
+    }
+};
+// Generate or compare the same canonical headers and loader records.
+fn metadata(b: anytype, l: Layout, entry: usize) !void {
+    var h = std.mem.zeroes([288]u8);
+    @memcpy(h[0..16], ident);
+    put(u16, &h, 16, ET_EXEC);
+    put(u16, &h, 18, EM_X86_64);
+    put(u32, &h, 20, 1);
+    put(u64, &h, 24, BASE_VADDR + l.text + entry);
+    put(u64, &h, 32, 64);
+    put(u64, &h, 40, l.sh);
+    put(u16, &h, 52, 64);
+    put(u16, &h, 54, 56);
+    put(u16, &h, 56, l.ph);
+    put(u16, &h, 58, 64);
+    put(u16, &h, 60, l.count);
+    put(u16, &h, 62, l.count - 1);
+    const load: usize = if (l.n != 0) 120 else 64;
+    if (l.n != 0) program(h[64..], 3, PF_R, l.ip, interp.len, 1);
+    program(h[load..], PT_LOAD, 5, 0, l.rx, 4096);
+    if (l.ph > 1) program(h[load + 56 ..], PT_LOAD, 6, l.data, l.end - l.data, 4096);
+    if (l.n != 0) program(h[232..], 2, 6, l.dyn, 192, 8);
+    try record(b, 0, h[0..l.text]);
+    var s = std.mem.zeroes([768]u8);
+    shdr(s[64..], ".text", 1, 6, l.text, l.ro - l.text, 16, 0, 0, 0);
+    shdr(s[128..], ".rodata", 1, 2, l.ro, l.ip - l.ro, 1, 0, 0, 0);
+    shdr(s[192..], ".data", 1, 3, l.data, l.ds, 1, 0, 0, 0);
+    shdr(s[64 * (l.count - 1) ..], ".shstrtab", 3, 0, l.end, strings.len, 1, 0, 0, 0);
+    if (l.n != 0) {
+        shdr(s[256..], ".interp", 1, 2, l.ip, interp.len, 1, 0, 0, 0);
+        shdr(s[320..], ".dynstr", 3, 2, l.str, l.sz, 1, 0, 0, 0);
+        shdr(s[384..], ".dynsym", 11, 2, l.sym, l.hash - l.sym, 8, 24, 5, 1);
+        shdr(s[448..], ".hash", 5, 2, l.hash, 4 * (l.n + 4), 4, 4, 6, 0);
+        shdr(s[512..], ".rela.dyn", 4, 2, l.rela, 24 * l.n, 8, 24, 6, 9);
+        shdr(s[576..], ".got", 1, 3, l.got, 8 * l.n, 8, 8, 0, 0);
+        shdr(s[640..], ".dynamic", 6, 3, l.dyn, 192, 8, 16, 5, 0);
+        try dynamic(b, l);
+    }
+    try record(b, l.end, strings);
+    try record(b, l.sh, s[0 .. 64 * l.count]);
+}
+fn isMath(name: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, "sin cos tan asin acos atan atan2 sinh cosh tanh acosh asinh atanh exp exp2 expm1 log log2 log10 log1p pow sqrt cbrt hypot fabs ceil floor round trunc fmod remainder fma copysign frexp ldexp modf scalbn erf erfc tgamma lgamma rint nearbyint lround llround fmin fmax nextafter sincos", ' ');
+    while (it.next()) |base| {
+        if (std.mem.eql(u8, name, base) or (name.len == base.len + 1 and (name[base.len] == 'f' or name[base.len] == 'l') and std.mem.startsWith(u8, name, base))) return true;
+    }
+    return false;
+}
+fn dynamic(b: anytype, l: Layout) !void {
+    try record(b, l.ip, interp);
+    if (l.sz < libs.len) return error.InvalidStrings;
+    try record(b, l.str, libs);
+    try record(b, l.sym, &@as([24]u8, @splat(0)));
+    // SysV hash with one bucket chaining all undefined symbols.
+    var hash = std.mem.zeroes([16]u8);
+    put(u32, &hash, 0, 1);
+    put(u32, &hash, 4, @intCast(l.n + 1));
+    put(u32, &hash, 8, 1);
+    try record(b, l.hash, &hash);
+    var pos: usize = libs.len;
+    var pthread = false;
+    var math = false;
+    for (0..l.n) |i| {
+        const tail = b[l.str + pos .. l.str + l.sz];
+        const len = std.mem.findScalar(u8, tail, 0) orelse return error.InvalidStrings;
+        if (len == 0) return error.InvalidStrings;
+        const name = tail[0..len];
+        pthread = pthread or std.mem.startsWith(u8, name, "pthread_") or std.mem.startsWith(u8, name, "sem_");
+        math = math or isMath(name);
+        var sym = std.mem.zeroes([24]u8);
+        put(u32, &sym, 0, @intCast(pos));
+        sym[4] = 0x10;
+        try record(b, l.sym + 24 * (i + 1), &sym);
+        pos += len + 1;
+        var chain: [4]u8 = undefined;
+        put(u32, &chain, 0, if (i + 1 == l.n) 0 else @intCast(i + 2));
+        try record(b, l.hash + 16 + 4 * i, &chain);
+        var rel = std.mem.zeroes([24]u8);
+        put(u64, &rel, 0, BASE_VADDR + l.got + 8 * i);
+        put(u64, &rel, 8, ((i + 1) << 32) | 6); // R_X86_64_GLOB_DAT
+        try record(b, l.rela + 24 * i, &rel);
+        try record(b, l.got + 8 * i, &@as([8]u8, @splat(0)));
+    }
+    if (pos != l.sz) return error.InvalidStrings;
+    var tags = std.mem.zeroes([192]u8);
+    const pairs = [_][2]usize{ .{ 1, 1 }, .{ 4, BASE_VADDR + l.hash }, .{ 5, BASE_VADDR + l.str }, .{ 6, BASE_VADDR + l.sym }, .{ 10, l.sz }, .{ 11, 24 }, .{ 7, BASE_VADDR + l.rela }, .{ 8, 24 * l.n }, .{ 9, 24 }, .{ 1, 11 }, .{ 1, 27 } };
+    var at: usize = 0;
+    for (pairs, 0..) |pair, i| {
+        if ((i == 9 and !pthread) or (i == 10 and !math)) continue;
+        put(u64, &tags, at, pair[0]);
+        put(u64, &tags, at + 8, pair[1]);
+        at += 16;
+    }
+    try record(b, l.dyn, &tags);
+}
+pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
+    if (input.entry_offset >= input.code.len) return error.InvalidEntryFn;
+    var sz: usize = libs.len;
+    for (input.extern_syms) |name| {
+        if (name.len >= limit - sz) return error.ImageTooLarge;
+        if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.InvalidSymbol;
+        sz += name.len + 1;
+    }
+    const l = try Layout.init(input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, sz);
+    const b = try a.alloc(u8, l.len);
+    errdefer a.free(b);
+    @memset(b, 0);
+    @memcpy(b[l.text..l.ro], input.code);
+    @memcpy(b[l.ro..l.ip], input.rodata);
+    @memcpy(b[l.data..][0..l.ds], input.globals);
+    var pos = l.str + libs.len;
+    for (input.extern_syms) |name| {
+        @memcpy(b[pos..][0..name.len], name);
+        pos += name.len + 1;
+    }
+    inline for (.{ false, true }) |ext| {
+        for (if (ext) input.extern_patches else input.global_patches) |p| {
+            const o = l.text + p.offset;
+            if (o + 4 > l.ro or p.target >= (if (ext) l.n else l.ds)) return error.InvalidPatch;
+            const target = if (ext) l.got + 8 * @as(usize, p.target) else l.data + p.target;
+            put(i32, b, o, @intCast(target - (o + 4)));
+        }
+    }
+    try metadata(b, l, input.entry_offset);
+    // Unmapped trailer covers opaque payload and variable fields too.
+    put(u32, b, l.len - 4, std.hash.Crc32.hash(b[0 .. l.len - 4]));
+    return b;
+}
+fn validateLinked(b: []const u8) !Elf64Info {
+    const count = get(u16, b, 60);
+    const sh = get(u64, b, 40);
+    if ((count != 5 and count != 12) or sh > b.len or b.len - sh != 64 * count + 4) return error.InvalidSections;
+    const s = b[sh..];
+    const code = get(u64, s, 96);
+    const n = if (count == 12) get(u64, s, 544) / 24 else 0;
+    const l = try Layout.init(code, get(u64, s, 160), get(u64, s, 224), n, if (count == 12) get(u64, s, 352) else 0);
+    const entry = get(u64, b, 24);
+    if (l.len != b.len or entry < BASE_VADDR + l.text or entry >= BASE_VADDR + l.ro) return error.InvalidHeader;
+    try metadata(b, l, entry - BASE_VADDR - l.text);
+    if (get(u32, b, b.len - 4) != std.hash.Crc32.hash(b[0 .. b.len - 4])) return error.InvalidChecksum;
+    return .{ .entry = entry, .phnum = l.ph, .shnum = count, .text_offset = l.text, .text_size = code, .wx_clean = true };
+}
+
+test "fast.linked ELF64 static and writable globals" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", "abcd" }, 1..) |data, num| {
+        const b = try emitLinkedExecutable(a, .{ .code = "\xc3\x48\x8d\x05\x00\x00\x00\x00\xc3", .entry_offset = 1, .rodata = "lit", .globals = data, .global_patches = if (num == 2) &.{.{ .offset = 4, .target = 1 }} else &.{} });
+        defer a.free(b);
+        const info = try validateElf64(b);
+        try std.testing.expectEqual(num, info.phnum);
+        try std.testing.expectEqual(BASE_VADDR + info.text_offset + 1, info.entry);
+        try std.testing.expectEqualStrings("lit", b[info.text_offset + 9 ..][0..3]);
+        if (num == 2) {
+            try std.testing.expectEqual(4097, info.text_offset + 8 + get(u32, b, info.text_offset + 4));
+            try std.testing.expectEqualStrings(data, b[4096..4100]);
+        }
+    }
+}
+
+test "fast.linked ELF64 dynamic GOT and loader metadata" {
+    const a = std.testing.allocator;
+    const b = try emitLinkedExecutable(a, .{ .code = "\xc3\x31\xff\xff\x15\x00\x00\x00\x00", .entry_offset = 1, .globals = "abc", .extern_syms = &.{ "sin", "exit", "pthread_self" }, .extern_patches = &.{.{ .offset = 5, .target = 1 }} });
+    defer a.free(b);
+    const info = try validateElf64(b);
+    try std.testing.expectEqual(4, info.phnum);
+    const rela = get(u64, b, get(u64, b, 40) + 512 + 24);
+    const dyn = get(u64, b, 240);
+    try std.testing.expectEqual(BASE_VADDR + info.text_offset + 9 + get(u32, b, info.text_offset + 5), get(u64, b, rela + 24));
+    try std.testing.expectEqual(0x200000006, get(u64, b, rela + 32));
+    for ([_]usize{ 0, 9, 10 }, [_][]const u8{ "libc.so.6", "libpthread.so.0", "libm.so.6" }) |i, name| {
+        try std.testing.expectEqual(1, get(u64, b, dyn + 16 * i));
+        const off = get(u64, b, dyn + 40) - BASE_VADDR + get(u64, b, dyn + 16 * i + 8);
+        try std.testing.expectEqualStrings(name, std.mem.sliceTo(b[off..], 0));
+    }
+    for ([_]usize{ 24, 64, 224, 232, info.text_offset + 9, dyn, dyn + 24, rela, rela + 8, 4096, b.len - 1 }) |off| {
+        b[off] ^= 1;
+        defer b[off] ^= 1;
+        if (validateElf64(b)) |_| return error.AcceptedCorruption else |_| {}
+    }
+    try std.testing.expectError(error.InvalidPatch, emitLinkedExecutable(a, .{ .code = "abcd", .extern_patches = &.{.{ .offset = 0, .target = 0 }} }));
+}
+
+test "fast.linked ELF64 libc only with internal call and no globals" {
+    const a = std.testing.allocator;
+    // helper returns 42, startup calls helper then exit(42).
+    const code = "\xb8\x2a\x00\x00\x00\xc3\xe8\xf5\xff\xff\xff\x89\xc7\xff\x15\x00\x00\x00\x00";
+    const b = try emitLinkedExecutable(a, .{
+        .code = code,
+        .entry_offset = 6,
+        .extern_syms = &.{"exit"},
+        .extern_patches = &.{.{ .offset = 15, .target = 0 }},
+    });
+    defer a.free(b);
+    const info = try validateElf64(b);
+    const dyn = get(u64, b, 240);
+    try std.testing.expectEqual(1, get(u64, b, dyn));
+    try std.testing.expectEqual(0, get(u64, b, dyn + 9 * 16));
+    try std.testing.expectEqual(4096, info.text_offset + code.len + get(u32, b, info.text_offset + 15));
+    for (0..b.len) |end| {
+        if (validateElf64(b[0..end])) |_| return error.AcceptedTruncation else |_| {}
+    }
 }
