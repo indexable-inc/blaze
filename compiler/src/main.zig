@@ -109,9 +109,40 @@ fn dispatch(init: std.process.Init) !u8 {
     return rc;
 }
 
-fn verifyShallow(a: std.mem.Allocator, io: Io, args: []const Bytes, stdout: *Io.Writer) !u8 {
-    if (args.len != 2 or !eq(args[0], "--shallow")) return diagnose("usage: blaze verify --shallow <file.rs>", .{});
+const bridge = @import("ir/shallow_bridge.zig");
+const cert = @import("store/cert_store.zig");
+const verify_usage = "usage: blaze verify --shallow <file.rs> [--emit-cert=<dir> [--target=<target>] [--store-cert]]";
+
+fn verifyShallow(init: std.process.Init, args: []const Bytes, stdout: *Io.Writer) !u8 {
+    if (args.len < 2 or !eq(args[0], "--shallow")) return diagnose(verify_usage, .{});
+    const a = init.arena.allocator();
+    const io = init.io;
+    var output: ?Bytes = null;
+    var target: ?Bytes = null;
+    var store = false;
+    for (args[2..]) |arg| {
+        if (std.mem.startsWith(u8, arg, "--emit-cert=") and output == null) {
+            output = arg["--emit-cert=".len..];
+            if (output.?.len == 0) return diagnose(verify_usage, .{});
+        } else if (std.mem.startsWith(u8, arg, "--target=") and target == null) {
+            target = arg["--target=".len..];
+        } else if (eq(arg, "--store-cert") and !store) {
+            store = true;
+        } else return diagnose(verify_usage, .{});
+    }
+    if (output == null and (store or target != null)) return diagnose(verify_usage, .{});
     const source = try workspace.readSource(.cwd(), io, a, args[1]);
+    if (output) |path| {
+        const model = try bridge.translate(a, source);
+        const dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
+        defer dir.close(io);
+        const bundle = try std.fs.path.join(a, &.{ path, "bundle.ixtb1" });
+        const guest = if (model.has_main) try std.fs.path.join(a, &.{ path, "guest_bin" }) else null;
+        const rc = try @import("cli/build_cmd.zig").emitCertificate(init, stdout, args[1], source, model.fn_name, target, bundle, guest);
+        if (rc != 0) return rc;
+        try publishCertificate(init, dir, args[1], model, store);
+        return 0;
+    }
     var ws = try workspace.Workspace.loadFromSource(a, "shallow", source);
     defer ws.deinit(a);
     var res = try resolve.resolveWorkspace(a, &ws);
@@ -119,9 +150,59 @@ fn verifyShallow(a: std.mem.Allocator, io: Io, args: []const Bytes, stdout: *Io.
     var ctx = try typeck.checkWorkspace(a, &ws, &res);
     defer ctx.deinit(a);
     if (try @import("cli/check_cmd.zig").frontendFailed(a, io, args[1], &ws, &res, &ctx, false, false, false)) return 1;
-    const model = try @import("ir/shallow_bridge.zig").translate(a, source);
+    const model = try bridge.translate(a, source);
     try stdout.print("{s}\n", .{model.text});
     return 0;
+}
+
+fn publishCertificate(init: std.process.Init, dir: Io.Dir, source: Bytes, model: bridge.Model, store: bool) !void {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const bytes = try dir.readFileAlloc(io, "bundle.ixtb1", a, .unlimited);
+    const summary = try verify_bundle.verifyBundle(a, bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    const rec = cert.CertRecord{
+        .spec_valid = bridge.specValId(model),
+        .model_valid = bridge.modelValId(model),
+        .bundle_valid = digest,
+        // A structurally valid translation packet is not a proof of the contract.
+        .proof_valid = @splat(0),
+        .isa = summary.isa,
+        .code_bytes = std.math.cast(u32, summary.total_code_len) orelse return error.Overflow,
+        .fn_count = summary.fn_count,
+    };
+    const spec_hex = std.fmt.bytesToHex(rec.spec_valid, .lower);
+    const model_hex = std.fmt.bytesToHex(rec.model_valid, .lower);
+    const bundle_hex = std.fmt.bytesToHex(digest, .lower);
+    const shallow = try model.toCertJson(a, model.fn_name, &spec_hex, &model_hex);
+    const metadata = try std.json.Stringify.valueAlloc(a, .{
+        .format = "BZVC1",
+        .version = 1,
+        .source = source,
+        .isa = @as(Bytes, if (summary.isa == verify_bundle.ISA_AARCH64) "aarch64" else "x86_64"),
+        .isa_id = summary.isa,
+        .fn_name = model.fn_name,
+        .spec_valid = @as(Bytes, &spec_hex),
+        .model_valid = @as(Bytes, &model_hex),
+        .bundle_valid = @as(Bytes, &bundle_hex),
+        .fn_count = rec.fn_count,
+        .total_code_len = rec.code_bytes,
+        .shallow_file = "shallow.json",
+        .bundle_file = "bundle.ixtb1",
+    }, .{});
+    try dir.writeFile(io, .{ .sub_path = "shallow.json", .data = shallow });
+    if (store) {
+        const env = init.minimal.environ;
+        const root = workspace.lookupEnv(env, "BLAZE_STORE_DIR") orelse try std.fs.path.join(a, &.{
+            workspace.lookupEnv(env, "HOME") orelse return error.MissingHome, ".blaze", "store",
+        });
+        if (root.len == 0) return error.EmptyStorePath;
+        const certs = try Io.Dir.cwd().createDirPathOpen(io, try std.fs.path.join(a, &.{ root, "certs" }), .{});
+        defer certs.close(io);
+        try cert.put(.{ .io = io, .dir = certs }, rec);
+    }
+    try dir.writeFile(io, .{ .sub_path = "manifest.json", .data = metadata });
 }
 
 fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anytype, stderr: *Io.Writer) !u8 {
@@ -164,7 +245,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return climb.runCliWithOutput(gpa, io, filtered[0..count], stdout, stderr, common.cfg.explicit_format, common.cfg.report_html);
     }
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(gpa, io, args, stdout);
-    if (eq(cmd, "verify")) return verifyShallow(init.arena.allocator(), io, args, stdout);
+    if (eq(cmd, "verify")) return verifyShallow(init, args, stdout);
     if (eq(cmd, "check")) return cmdCheck(init, args, stdout);
     if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
     if (eq(cmd, "debug-info")) return @import("cli/build_cmd.zig").cmdDebugInfo(init, args, stdout);
@@ -196,16 +277,16 @@ fn printUsage(w: anytype) !void {
         \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
         \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>] [--failed-only] [--state=<path>] [--top=<N>]
         \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
-        \\  Build requires --verify, -o, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 bundles with -o require --sfi.
+        \\  Build requires --verify, -o, --emit-bundle, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 --emit-ixtb with -o requires --sfi.
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).
-        \\  blaze verify --shallow <file.rs>
+        \\  blaze verify --shallow <file.rs> [--emit-cert=<dir> [--target=<target>] [--store-cert]]
         \\  blaze check [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
         \\  blaze gpu emit --target=metal|ptx|spirv|wgsl FILE
         \\  blaze gpu run FILE | blaze run --gpu=metal FILE
         \\    Map fn kernel(tid: u32) -> u32 over 1048576 lanes (straight-line +, -, *, &, |, ^).
         \\  blaze run [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
-        \\  blaze build [--no-patches] [--disable-patch=<crate>]... [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows|x86_64-linux-gnu|x86_64-windows-gnu] [--dsym | --debug-info] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
+        \\  blaze build [--no-patches] [--disable-patch=<crate>]... [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows|x86_64-linux-gnu|x86_64-windows-gnu] [--dsym | --debug-info] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1> | --emit-bundle=<path>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
         \\  blaze debug-info <bin> (--pc <hex> | --emit-dsym)
         \\
     , .{});

@@ -124,6 +124,32 @@ pub fn verifyBundle(gpa: Allocator, bytes: []const u8) !BundleSummary {
     return .{ .version = VERSION, .isa = isa, .flags = FLAGS_STRICT_SFI, .fn_count = count, .total_code_len = total, .call_edges = links.edges };
 }
 
+/// IXTB1 has no stack allocation opcode. Omit only compiler temporaries
+/// whose addresses never escape and whose contents are never read.
+/// Preserve instruction numbering and every other pre-optimization operation.
+fn eraseWriteOnlySlots(a: Allocator, f: *ssa.Function) !void {
+    const ops = f.insts.items(.op);
+    if (std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null) return;
+    const Bits = @import("../l1_frontier.zig").DenseBitset;
+    var slots = try Bits.init(a, ops.len);
+    defer slots.deinit(a);
+    var candidates = try Bits.init(a, ops.len);
+    defer candidates.deinit(a);
+    for (ops, 0..) |op, i| if (op == .stack_alloc) {
+        slots.set(i);
+    };
+    const lhs = f.insts.items(.lhs);
+    const scan = @import("opt/store_forward.zig").EscapeScan{ .f = f, .slots = slots, .candidate = candidates, .base = lhs, .canon = null };
+    scan.scan(false);
+    for (ops, lhs) |op, addr| if (op == .load8 or op == .load32 or op == .load64) {
+        slots.clear(addr);
+    };
+    for (ops, lhs, 0..) |op, addr, i| {
+        if (slots.get(i) or ((op == .store8 or op == .store32 or op == .store64) and slots.get(addr)))
+            f.insts.set(i, .{ .op = .nop, .ty = .void });
+    }
+}
+
 pub fn cloneModuleFunctions(gpa: Allocator, module: *const ssa.Module) ![]ssa.Function {
     const fns = try gpa.alloc(ssa.Function, module.functions.items.len);
     var done: usize = 0;
@@ -134,6 +160,11 @@ pub fn cloneModuleFunctions(gpa: Allocator, module: *const ssa.Module) ![]ssa.Fu
     for (module.functions.items, fns) |*src, *dst| {
         dst.* = try verify_packet.cloneFunction(gpa, src);
         done += 1;
+        try eraseWriteOnlySlots(gpa, dst);
+        // Lower non-escaping aggregate fields to packet-representable SSA.
+        if (std.mem.findScalar(ssa.Op, dst.insts.items(.op), .stack_alloc) != null) {
+            _ = try @import("opt/driver.zig").optimizeFuncDev(gpa, dst);
+        }
     }
     return fns;
 }
@@ -143,14 +174,47 @@ pub fn freeClonedFunctions(gpa: Allocator, fns: []ssa.Function) void {
 }
 
 pub fn emitAarch64Bundle(gpa: Allocator, pre_fns: []const ssa.Function, post_module: *const ssa.Module, compiled: *const aarch64.CompiledModule) ![]u8 {
-    return emit(gpa, pre_fns, post_module, compiled);
+    return emit(ISA_AARCH64, gpa, pre_fns, post_module, compiled);
 }
 pub fn emitX86_64Bundle(gpa: Allocator, pre_fns: []const ssa.Function, post_module: *const ssa.Module) ![]u8 {
-    return emit(gpa, pre_fns, post_module, null);
+    // Strict x86 packets cannot call out of a function. Inline on the
+    // codegen copy only, keeping both SSA graphs and their call edges intact.
+    const copies = try cloneModuleFunctions(gpa, post_module);
+    defer freeClonedFunctions(gpa, copies);
+    var confined = ssa.Module{};
+    confined.functions.items = copies;
+    for (0..8) |_| {
+        if (try @import("opt/inliner.zig").inlineSmallFunctions(gpa, &confined, 256) == 0) break;
+    }
+    for (copies) |*f| {
+        if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) return error.DirectCallForbiddenInSfi;
+        try expand(gpa, f, true);
+    }
+    var compiled = try x86_64.compileModule(gpa, &confined, .sfi_x86_64_v1_strict);
+    defer compiled.deinit(gpa);
+    return emit(ISA_X86_64, gpa, pre_fns, post_module, &compiled);
 }
 
-fn emit(gpa: Allocator, pre: []const ssa.Function, module: *const ssa.Module, arm: ?*const aarch64.CompiledModule) ![]u8 {
-    const isa = if (arm != null) ISA_AARCH64 else ISA_X86_64;
+/// IXTB1 requires confined machine code. Keep the platform startup shim
+/// (global initializers and exit syscall) outside the user SSA graphs.
+pub fn emitArmForNative(a: Allocator, pre: []const ssa.Function, post: *const ssa.Module, entry: ?ssa.FnId) ![]u8 {
+    var user = post.*;
+    if (pre.len != user.functions.items.len) return error.FunctionCountMismatch;
+    if (entry) |id| {
+        if (id >= user.functions.items.len or id + 1 != user.functions.items.len or !std.mem.eql(u8, user.functions.items[id].name, "_blaze_entry")) return error.BadLayout;
+        user.functions.items = user.functions.items[0..id];
+    }
+    const copies = try cloneModuleFunctions(a, &user);
+    defer freeClonedFunctions(a, copies);
+    var confined = user;
+    confined.functions.items = copies;
+    for (copies) |*f| try expand(a, f, false);
+    var compiled = try aarch64.compileModule(a, &confined, .sc_sfi_guard4g);
+    defer compiled.deinit(a);
+    return emitAarch64Bundle(a, pre[0..copies.len], &user, &compiled);
+}
+
+fn emit(comptime isa: u8, gpa: Allocator, pre: []const ssa.Function, module: *const ssa.Module, c: *const (if (isa == ISA_AARCH64) aarch64.CompiledModule else x86_64.CompiledModule)) ![]u8 {
     const post = module.functions.items;
     try check(isa, post.len);
     if (pre.len != post.len) return error.FunctionCountMismatch;
@@ -161,7 +225,7 @@ fn emit(gpa: Allocator, pre: []const ssa.Function, module: *const ssa.Module, ar
         gpa.free(entries);
     }
     for (post, pre, entries, 0..) |*f, *before, *e, i| {
-        const packet = if (arm) |c| blk: {
+        const packet = if (isa == ISA_AARCH64) blk: {
             const offsets = c.fn_byte_offsets.items;
             if (offsets.len != post.len or c.fn_frame_sizes.items.len != post.len) return error.FunctionCountMismatch;
             const start = offsets[i] / 4;
@@ -177,14 +241,7 @@ fn emit(gpa: Allocator, pre: []const ssa.Function, module: *const ssa.Module, ar
             }
             break :blk try verify_packet.emitFromSsaForIsa(gpa, isa, before, f, std.mem.sliceAsBytes(words), c.fn_frame_sizes.items[i]);
         } else blk: {
-            var tmp: ssa.Module = .{};
-            defer tmp.deinit(gpa);
-            try tmp.functions.ensureTotalCapacity(gpa, 1);
-            tmp.functions.appendAssumeCapacity(try verify_packet.cloneFunction(gpa, f));
-            try expand(gpa, &tmp.functions.items[0]);
-            var c = try x86_64.compileModule(gpa, &tmp, .sfi_x86_64_v1_strict);
-            defer c.deinit(gpa);
-            break :blk try verify_packet.emitFromSsaForIsa(gpa, isa, before, f, c.functionBytes(0), c.fn_frame_sizes.items[0]);
+            break :blk try verify_packet.emitFromSsaForIsa(gpa, isa, before, f, c.functionBytes(@intCast(i)), c.fn_frame_sizes.items[i]);
         };
         e.* = .{ .fn_id = @intCast(i), .arity = f.param_count, .packet = packet };
         done += 1;
@@ -221,51 +278,64 @@ const Builder = struct {
     }
 };
 
-fn expand(a: Allocator, f: *ssa.Function) !void {
+fn expand(a: Allocator, f: *ssa.Function, x86: bool) !void {
     const ops = f.insts.items(.op);
     for (ops) |op| {
-        if (op == .call or op == .umulh or op == .adds_c) break;
+        if (x86 and (op == .umulh or op == .adds_c)) break;
+        if (op == .load8 or op == .load32 or op == .load64 or op == .store8 or op == .store32 or op == .store64) break;
     } else return;
     const map = try a.alloc(u32, ops.len);
     defer a.free(map);
     // Resolve forward references even when block order differs from dominance order.
     var count: u32 = 0;
-    for (ops, f.insts.items(.rhs), map) |op, rhs, *id| {
+    for (ops, map) |op, *id| {
         const width: u32 = switch (op) {
-            .call => if (rhs <= 2) 1 + rhs else return error.UnsupportedCallArity,
-            .adds_c => 2,
-            .umulh => 18,
+            .adds_c => if (x86) 2 else 1,
+            .umulh => if (x86) 18 else 1,
+            .load8, .store8, .load64, .store64 => 3,
+            .load32 => 21,
+            .store32 => 18,
             else => 1,
         };
         count = try std.math.add(u32, count, width);
         id.* = count - 1;
     }
+    @import("opt/remap.zig").values(f, map);
     var b = Builder{ .a = a };
     errdefer b.out.deinit(a);
     for (ops, 0..) |op, i| {
-        var x = f.insts.get(i);
-        if (op.isBinary() or op == .gep or op == .store8 or op == .store32 or op == .store64 or op == .sfi_store8 or op == .sfi_store64) {
-            x.lhs = map[x.lhs];
-            x.rhs = map[x.rhs];
-        } else switch (op) {
-            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .copy, .branch, .ret => if (x.lhs != ssa.NONE) {
-                x.lhs = map[x.lhs];
-            },
-            else => {},
-        }
+        const x = f.insts.get(i);
         switch (op) {
-            .call => {
-                if (x.rhs > 2 or @as(u64, x.lhs) + x.rhs > f.call_args.items.len) return error.BadCall;
-                var v = try b.push(ssa.Inst.makeConst(.u64, @as(u64, x.aux) * 131));
-                for (f.callArgsOf(i)) |arg| v = try b.bin(.add, v, map[arg]);
+            .load8, .load32, .load64, .store8, .store32, .store64 => {
+                const load = op == .load8 or op == .load32 or op == .load64;
+                const wide = op == .load64 or op == .store64;
+                const offset = if (load) x.rhs else x.aux;
+                // Confined SSA has byte and word operations only. Split u32
+                // into four little-endian accesses, never overread a tail.
+                var value: u32 = undefined;
+                for (0..@as(usize, if (op == .load32 or op == .store32) 4 else 1)) |j| {
+                    const addr = try b.bin(.add, x.lhs, try b.push(ssa.Inst.makeConst(.u64, @as(u64, offset) + j)));
+                    if (load) {
+                        const part = try b.push(.{ .op = if (wide) .sfi_load64 else .sfi_load8, .ty = .u64, .lhs = addr });
+                        value = if (j == 0) part else try b.bin(.bit_or, value, try b.bin(.shl, part, try b.push(ssa.Inst.makeConst(.u64, j * 8))));
+                    } else {
+                        const part = if (j == 0) x.rhs else try b.bin(.lsr, x.rhs, try b.push(ssa.Inst.makeConst(.u64, j * 8)));
+                        _ = try b.push(.{ .op = if (wide) .sfi_store64 else .sfi_store8, .ty = .void, .lhs = addr, .rhs = part });
+                    }
+                }
             },
-            .umulh => try b.high(x.lhs, x.rhs),
-            .adds_c => _ = try b.bin(.cmp_ult, try b.bin(.add, x.lhs, x.rhs), x.lhs),
+            .umulh => if (x86) try b.high(x.lhs, x.rhs) else {
+                _ = try b.push(x);
+            },
+            .adds_c => if (x86) {
+                _ = try b.bin(.cmp_ult, try b.bin(.add, x.lhs, x.rhs), x.lhs);
+            } else {
+                _ = try b.push(x);
+            },
             else => _ = try b.push(x),
         }
         if (map[i] != b.out.len - 1) return error.BadLayout;
     }
-    for (f.phi_incomings.items) |*inc| inc.value = map[inc.value];
     for (f.blocks.items) |*blk| {
         blk.inst_start = if (blk.inst_start == 0) 0 else map[blk.inst_start - 1] + 1;
         blk.inst_end = map[blk.inst_end - 1] + 1;
@@ -405,4 +475,69 @@ pub fn emitContractSpecJson(a: Allocator, bundle: []const u8, specs: []const Con
     std.crypto.hash.Blake3.hash(bundle, &hash, .{});
     const hex = std.fmt.bytesToHex(hash, .lower);
     return std.json.Stringify.valueAlloc(a, .{ .format = "IXCS1", .ixtb_blake3 = @as([]const u8, &hex), .contracts = specs }, .{});
+}
+
+test "IXTB1 confines u32 loads and stores on a separate codegen copy" {
+    const a = std.testing.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "update", &.{.ptr}, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const ptr = try b.param(0);
+    try b.store32(ptr, try b.load32(ptr, 4), 8);
+    try b.ret(null);
+    _ = try m.addFunction(a, try b.finish());
+    const pre = try cloneModuleFunctions(a, &m);
+    defer freeClonedFunctions(a, pre);
+    for ([_]u8{ ISA_AARCH64, ISA_X86_64 }) |isa| {
+        const bytes = if (isa == ISA_AARCH64) try emitArmForNative(a, pre, &m, null) else try emitX86_64Bundle(a, pre, &m);
+        defer a.free(bytes);
+        const summary = try verifyBundle(a, bytes);
+        try std.testing.expectEqual(isa, summary.isa);
+        try std.testing.expect(summary.total_code_len > 0);
+        try std.testing.expectEqualSlices(ssa.Op, pre[0].insts.items(.op), m.functions.items[0].insts.items(.op));
+    }
+}
+
+test "IXTB1 removes only unread private stack slots from the packet graph" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "slots", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const arg = try b.param(0);
+    const dead = try b.stackAlloc(8, 8);
+    const live = try b.stackAlloc(8, 8);
+    try b.store64(dead, arg, 0);
+    try b.store64(live, arg, 0);
+    try b.ret(try b.load64(live, 0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try eraseWriteOnlySlots(a, &f);
+    const ops = f.insts.items(.op);
+    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .stack_alloc));
+    const load = std.mem.findScalar(ssa.Op, ops, .load64) orelse return error.MissingLoad;
+    try std.testing.expectEqual(ssa.Op.stack_alloc, ops[f.insts.items(.lhs)[load]]);
+    try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, f.insts.items(.op), .store64));
+}
+
+test "IXTB1 aggregate projection" {
+    const a = std.testing.allocator;
+    var ws = try @import("../sema/workspace.zig").Workspace.loadFromSource(a, "shallow", "struct Point { x:i64, y:i64 } pub extern \"C\" fn sum(p:Point) -> i64 { p.x + p.y }");
+    defer ws.deinit(a);
+    var res = try @import("../sema/resolve.zig").resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    var ctx = try @import("../sema/typeck.zig").checkWorkspace(a, &ws, &res);
+    defer ctx.deinit(a);
+    var lowered = try @import("../sema/lower.zig").lowerWorkspace(a, &ws, &res, &ctx, .{ .print_error = true });
+    defer lowered.deinit(a);
+    const pre = try cloneModuleFunctions(a, &lowered.module);
+    defer freeClonedFunctions(a, pre);
+    for (lowered.module.functions.items) |*post| _ = try @import("opt/driver.zig").optimizeFuncDev(a, post);
+    const bytes = try emitArmForNative(a, pre, &lowered.module, null);
+    defer a.free(bytes);
 }
