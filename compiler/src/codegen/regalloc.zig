@@ -10,6 +10,94 @@ const common = @import("common.zig");
 const Loc = common.Loc;
 const alignUp = common.alignUp;
 
+const Bits = @Vector(2, u64);
+const Row = struct {
+    use: Bits = @splat(0),
+    def: Bits = @splat(0),
+    live_in: Bits = @splat(0),
+    live_out: Bits = @splat(0),
+};
+
+fn bit(index: usize) Bits {
+    return @bitCast(@as(u128, 1) << @intCast(index));
+}
+
+// Forward edges prove block order is topological. For shuffled layouts
+// peel sinks using predecessor lists. Only a cyclic residue needs CHK.
+fn acyclic(func: *const Function, work: []BlockId, remaining: []u32) bool {
+    for (0..work.len) |b| {
+        for (func.predsOf(@intCast(b))) |p| {
+            if (p == b) return false;
+            if (p > b) break;
+        } else continue;
+        break;
+    } else return true;
+
+    @memset(remaining, 0);
+    for (0..work.len) |b| {
+        for (func.predsOf(@intCast(b))) |p| remaining[p] += 1;
+    }
+    var len: usize = 0;
+    for (remaining, 0..) |count, b| {
+        if (count != 0) continue;
+        work[len] = @intCast(b);
+        len += 1;
+    }
+    var cursor: usize = 0;
+    while (cursor < len) : (cursor += 1) {
+        for (func.predsOf(work[cursor])) |p| {
+            remaining[p] -= 1;
+            if (remaining[p] == 0) {
+                work[len] = p;
+                len += 1;
+            }
+        }
+    }
+    return len == work.len;
+}
+
+// Seed the stack in ascending order so forward layouts converge in one
+// reverse traversal. Monotone inputs let us accumulate outputs by OR.
+fn propagate(func: *const Function, rows: []Row, work: []BlockId, queued: []bool, ids: []const ValueId, starts: []u32, ends: []u32) bool {
+    for (work, 0..) |*b, i| b.* = @intCast(i);
+    @memset(queued, true);
+    var len = rows.len;
+    while (len != 0) {
+        len -= 1;
+        const b = work[len];
+        queued[b] = false;
+        const row = &rows[b];
+        const input = row.use | (row.live_out & ~row.def);
+        if (@reduce(.And, input == row.live_in)) continue;
+        row.live_in = input;
+        for (func.predsOf(b)) |p| {
+            rows[p].live_out |= input;
+            if (!queued[p]) {
+                work[len] = p;
+                len += 1;
+                queued[p] = true;
+            }
+        }
+    }
+    var unordered = false;
+    for (func.blocks.items, rows) |blk, row| {
+        var input: u128 = @bitCast(row.live_in);
+        while (input != 0) : (input &= input - 1) {
+            const i = @ctz(input);
+            const v = if (ids.len == 0) i else ids[i];
+            starts[v] = @min(starts[v], blk.inst_start);
+            unordered = unordered or starts[v] < v;
+        }
+        var output: u128 = @bitCast(row.live_out);
+        while (output != 0) : (output &= output - 1) {
+            const i = @ctz(output);
+            const v = if (ids.len == 0) i else ids[i];
+            ends[v] = @max(ends[v], blk.inst_end - 1);
+        }
+    }
+    return unordered;
+}
+
 /// Caller registers and argument registers fit the IPRA low-half mask.
 /// Callee registers need only fit the full 32-bit save mask.
 pub fn For(comptime Config: type) type {
@@ -79,11 +167,13 @@ pub fn For(comptime Config: type) type {
             @memset(hints, .{});
             const headers = try scratch.alloc(bool, n_blocks);
             @memset(headers, false);
-            if (mode == .native and n_blocks > 1) {
+            var local_work: [128]BlockId = undefined;
+            const work = if (n_blocks <= local_work.len) local_work[0..n_blocks] else try scratch.alloc(BlockId, n_blocks);
+            if (mode == .native and n_blocks > 1 and !acyclic(func, work, loop_depth)) {
+                @memset(loop_depth, 0);
                 var dom = try @import("../ir/opt/dom.zig").computeDominators(scratch, func);
                 defer dom.deinit(scratch);
                 const seen = try @import("../l1_frontier.zig").DenseBitset.init(scratch, n_blocks);
-                const work = try scratch.alloc(BlockId, n_blocks);
                 for (dom.rpo_order) |header| {
                     for (func.predsOf(header)) |tail| {
                         if (!dom.dominates(header, tail)) continue;
@@ -121,6 +211,27 @@ pub fn For(comptime Config: type) type {
 
             var any_out_of_order = false;
             const entry_has_preds = func.predsOf(0).len != 0;
+            // ValueIds index instructions. Compact only when non-value
+            // instructions would otherwise push a small function over 128.
+            const multi = n_blocks > 1 or entry_has_preds;
+            var local_heads: [128]u32 = undefined;
+            const heads = if (!multi) local_heads[0..0] else if (n_insts <= 128) local_heads[0..n_insts] else try scratch.alloc(u32, n_insts);
+            var ids: [128]ValueId = undefined;
+            var count: usize = 0;
+            const use_matrix = multi and fits: {
+                if (n_insts <= 128) break :fits true;
+                for (ops, 0..) |op, v| {
+                    if (!op.producesValue()) continue;
+                    if (count == ids.len) break :fits false;
+                    ids[count] = @intCast(v);
+                    heads[v] = @intCast(count);
+                    count += 1;
+                }
+                break :fits true;
+            };
+            var local_rows: [128]Row = undefined;
+            const rows = if (!use_matrix) local_rows[0..0] else if (n_blocks <= 128) local_rows[0..n_blocks] else try scratch.alloc(Row, n_blocks);
+            @memset(rows, .{});
             const CrossUse = struct { block: BlockId, next: u32 };
             const Uses = struct {
                 alloc: Allocator,
@@ -128,6 +239,8 @@ pub fn For(comptime Config: type) type {
                 ops: []const Op,
                 entry_has_preds: bool,
                 heads: []u32,
+                rows: []Row,
+
                 list: std.ArrayListUnmanaged(CrossUse) = .empty,
                 counts: []u32,
                 users: []u32,
@@ -141,8 +254,12 @@ pub fn For(comptime Config: type) type {
                     if (v >= self.ends.len) return;
                     const blk = self.function.blocks.items[block];
                     if (self.heads.len != 0 and (v < blk.inst_start or v >= blk.inst_end or (self.entry_has_preds and self.ops[v] == .param))) {
-                        try self.list.append(self.alloc, .{ .block = @intCast(block), .next = self.heads[v] });
-                        self.heads[v] = @intCast(self.list.items.len - 1);
+                        if (self.rows.len != 0) {
+                            self.rows[block].use |= bit(if (self.ops.len <= 128) v else self.heads[v]);
+                        } else {
+                            try self.list.append(self.alloc, .{ .block = @intCast(block), .next = self.heads[v] });
+                            self.heads[v] = @intCast(self.list.items.len - 1);
+                        }
                     }
                     if (self.users.len != 0) self.users[v] = pos;
                     self.counts[v] +|= 1;
@@ -157,7 +274,8 @@ pub fn For(comptime Config: type) type {
                 .function = func,
                 .ops = ops,
                 .entry_has_preds = entry_has_preds,
-                .heads = try scratch.alloc(u32, if (n_blocks > 1 or entry_has_preds) n_insts else 0),
+                .heads = heads,
+                .rows = rows,
                 .counts = use_count,
                 .users = single_user,
                 .weights = use_weight,
@@ -166,12 +284,15 @@ pub fn For(comptime Config: type) type {
                 .ends = iv_end,
                 .unordered = &any_out_of_order,
             };
-            @memset(uses.heads, NONE);
+            if (!use_matrix) @memset(heads, NONE);
 
             for (func.blocks.items, 0..) |blk, b_idx| {
                 var i: u32 = blk.inst_start;
                 while (i < blk.inst_end) : (i += 1) {
                     const op = ops[i];
+                    // Parameters originate in the prologue, outside every loop.
+                    if (use_matrix and op != .param and op.producesValue())
+                        rows[b_idx].def |= bit(if (n_insts <= 128) i else heads[i]);
                     if (op.producesValue() and op != .stack_alloc) {
                         if (iv_start[i] == NONE or i < iv_start[i]) {
                             iv_start[i] = i;
@@ -281,12 +402,16 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
+            if (use_matrix) {
+                // Header flags are dead after weighting phi uses.
+                if (propagate(func, rows, work, headers, ids[0..count], iv_start, iv_end)) any_out_of_order = true;
+            }
             // Transpose live-in sets: propagate one SSA value at a time, stopping
             // at its unique definition. Phi inputs were seeded at predecessor exits.
             // Reuse the block bitset, clearing only reached blocks between values.
             if (uses.list.items.len != 0) {
                 const live_in = try @import("../l1_frontier.zig").DenseBitset.init(scratch, n_blocks);
-                const queue = try scratch.alloc(BlockId, n_blocks);
+                const queue = work;
                 for (uses.heads, 0..) |head, v| {
                     if (head == NONE) continue;
                     var len: usize = 0;
@@ -443,19 +568,28 @@ pub fn For(comptime Config: type) type {
 
             const alloc_order = if (any_out_of_order) blk: {
                 const ord = try scratch.alloc(u32, n_insts);
-                for (ord, 0..) |*slot, idx| slot.* = @intCast(idx);
-                const Ctx = struct {
-                    starts: []const u32,
-                    fn lessThan(ctx: @This(), a: u32, b: u32) bool {
-                        if (ctx.starts[a] != ctx.starts[b]) return ctx.starts[a] < ctx.starts[b];
-                        return a < b;
-                    }
-                };
-                std.mem.sort(u32, ord, Ctx{ .starts = iv_start }, Ctx.lessThan);
-                break :blk ord;
+                // Stable scatter by start retains ValueId order for ties.
+                // Cross-use heads are dead. NONE intervals never enter the scan.
+                const buckets = if (heads.len == n_insts) heads else try scratch.alloc(u32, n_insts);
+                @memset(buckets, 0);
+                for (iv_start) |start| {
+                    if (start != NONE) buckets[start] += 1;
+                }
+                var total: u32 = 0;
+                for (buckets) |*bucket| {
+                    const size = bucket.*;
+                    bucket.* = total;
+                    total += size;
+                }
+                for (iv_start, 0..) |start, v| {
+                    if (start == NONE) continue;
+                    ord[buckets[start]] = @intCast(v);
+                    buckets[start] += 1;
+                }
+                break :blk ord[0..total];
             } else null;
 
-            for (0..n_insts) |ord_idx| {
+            for (0..(if (alloc_order) |ord| ord.len else n_insts)) |ord_idx| {
                 const i: u32 = if (alloc_order) |ord| ord[ord_idx] else @intCast(ord_idx);
                 if (ops[i] == .param or iv_start[i] == NONE) continue;
                 if (Config.REMAT_CONSTANTS and mode == .native and ops[i] == .const_u64) {
@@ -536,7 +670,7 @@ pub fn For(comptime Config: type) type {
                 const spill_free_at = try scratch.alloc(u32, n_insts);
                 spill_count = 0;
                 for ([_]bool{ true, false }) |params| {
-                    for (0..n_insts) |ord_idx| {
+                    for (0..(if (alloc_order) |ord| ord.len else n_insts)) |ord_idx| {
                         const i: u32 = if (alloc_order) |ord| ord[ord_idx] else @intCast(ord_idx);
                         if ((ops[i] == .param) != params or locs[i].tag != .spill) continue;
                         const start = if (params) 0 else iv_start[i];

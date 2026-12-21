@@ -383,3 +383,33 @@ test "native regalloc rejects a self edge even for a small function" {
     const func = try b.finish();
     _ = try expectNativeAllocation(a, &func, false);
 }
+
+test "native regalloc orders equal starts by value id in a shuffled DAG" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "shuffled", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const exit = try b.createBlock();
+    const body = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(body);
+    b.switchToBlock(body);
+    const first = try b.add(x, x);
+    const second = try b.sub(first, x);
+    try b.jump(exit);
+    b.switchToBlock(exit);
+    try b.ret(try b.add(second, first));
+    const func = try b.finish();
+    const alloc = try regalloc.referenceAllocate(a, &func, .native, &.{});
+    const sum = func.blocks.items[exit].inst_end - 2;
+    const lhs = func.insts.items(.lhs)[sum];
+    const rhs = func.insts.items(.rhs)[sum];
+    try std.testing.expect(sum < rhs and rhs < lhs);
+    try std.testing.expectEqual(func.blocks.items[body].inst_end - 1, alloc.iv_end[rhs]);
+    try std.testing.expectEqual(alloc.iv_end[rhs], alloc.iv_end[lhs]);
+    try std.testing.expect(alloc.locs[rhs].tag == .reg and alloc.locs[lhs].tag == .reg);
+    try std.testing.expect(alloc.locs[rhs].val < alloc.locs[lhs].val);
+}
