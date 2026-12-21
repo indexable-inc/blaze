@@ -1,0 +1,315 @@
+//! Types, regions, constants, lists, signatures and predicates share one
+//! interned id space. Equal ids mean equal terms.
+//!
+//! A term that mentions an inference variable lives in the interner of the
+//! body that made it and has the `local` bit. Every other term is global.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const Interner = @import("../intern.zig").Interner;
+const A = std.mem.Allocator;
+const Def = ids.Def;
+
+const local_bit: u32 = 1 << 29;
+
+pub const Prim = enum(u32) { bool, char, str, never, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f16, f32, f64, f128 };
+
+/// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
+pub const Term = enum(u32) {
+    _,
+    pub fn isLocal(self: Term) bool {
+        return @backingInt(self) & local_bit != 0;
+    }
+    /// The known term of a primitive type.
+    pub fn prim(p: Prim) Term {
+        return @fromBackingInt(@backingInt(p));
+    }
+    pub const unit: Term = @fromBackingInt(first_other);
+    pub const err: Term = @fromBackingInt(first_other + 1);
+    pub const no_args: Term = @fromBackingInt(first_other + 2);
+    pub const re_static: Term = @fromBackingInt(first_other + 3);
+    pub const re_erased: Term = @fromBackingInt(first_other + 4);
+    pub const @"i32": Term = prim(.i32);
+    pub const @"usize": Term = prim(.usize);
+    pub const @"bool": Term = prim(.bool);
+    pub const never: Term = prim(.never);
+};
+pub const Ty = Term;
+pub const Region = Term;
+pub const Const = Term;
+pub const List = Term;
+pub const Sig = Term;
+pub const Pred = Term;
+
+pub const Sort = enum(u2) { ty, region, const_ };
+
+/// One generic argument.
+pub const Arg = packed struct(u32) {
+    id: u30,
+    sort: Sort,
+    pub fn of(sort: Sort, value: Term) Arg {
+        return .{ .id = @intCast(@backingInt(value)), .sort = sort };
+    }
+    pub fn term(self: Arg) Term {
+        return @fromBackingInt(@as(u32, self.id));
+    }
+};
+
+pub const Mutability = enum(u32) { not, mut };
+pub const InferKind = enum(u32) { general, int, float };
+pub const AliasKind = enum(u32) { projection, inherent, opaque_, free };
+pub const ClosureKind = enum(u32) { fn_, fn_mut, fn_once };
+pub const Polarity = enum(u32) { positive, negative };
+pub const Constness = enum(u32) { not, const_, maybe };
+
+pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, _: u30 = 0 };
+
+/// Binders bind regions only, counted by `regions`. `bound_region.depth` 0 is the
+/// innermost binder. Named generics are parameters, never bound variables.
+pub const Kind = union(enum(u8)) {
+    prim: Prim,
+    /// Struct, enum or union.
+    adt: struct { def: Def, args: List },
+    foreign: struct { def: Def },
+    ref: struct { region: Region, ty: Ty, mutability: Mutability },
+    ptr: struct { ty: Ty, mutability: Mutability },
+    slice: struct { elem: Ty },
+    array: struct { elem: Ty, len: Const },
+    tuple: struct { elems: List },
+    /// The zero-sized type of a function, tuple constructor or method.
+    fn_def: struct { def: Def, args: List },
+    fn_ptr: struct { regions: u32, sig: Sig },
+    /// `args` are the generics of the enclosing item. Kind, signature and captures
+    /// belong to the closure's own record, found by `def`.
+    closure: struct { def: Def, args: List },
+    coroutine: struct { def: Def, args: List },
+    coroutine_closure: struct { def: Def, args: List },
+    /// `preds` lists `exists_*` terms: the principal first, then autos by def.
+    dynamic: struct { regions: u32, preds: List, region: Region },
+    /// A generic parameter: `Self` is 0, then the parents' parameters, then own ones.
+    param: struct { index: u32, name: ids.Symbol },
+    /// `args` cover the parent and the item's own generics.
+    alias: struct { kind: AliasKind, def: Def, args: List },
+    pattern: struct { ty: Ty, start: Const, end: Const },
+    infer: struct { kind: InferKind, id: u32 },
+    /// Stands for any type while a binder is entered.
+    placeholder: struct { universe: u32, id: u32 },
+    /// Reported already; equal to everything.
+    err: struct {},
+
+    re_static: struct {},
+    /// Bodies use this for every region. `flow/` gives them identities again.
+    re_erased: struct {},
+    re_param: struct { index: u32, name: ids.Symbol },
+    re_bound: struct { depth: u32, index: u32 },
+    re_placeholder: struct { universe: u32, index: u32 },
+
+    ct_param: struct { index: u32, name: ids.Symbol },
+    /// An evaluated integer, bool or char, two's complement in 128 bits.
+    ct_int: struct { ty: Ty, w0: u32, w1: u32, w2: u32, w3: u32 },
+    /// Evaluated aggregates, for `adt_const_params`.
+    ct_tree: struct { ty: Ty, fields: List },
+    ct_str: struct { text: ids.Symbol },
+    ct_unevaluated: struct { def: Def, args: List },
+    ct_infer: struct { id: u32 },
+
+    /// Items are `Arg` words.
+    list: []const Arg,
+    /// The last type is the output.
+    sig: struct { tys: List, flags: SigFlags, abi: ids.Symbol },
+
+    /// `args` start with `Self`.
+    is_trait: struct { regions: u32, trait: Def, args: List, polarity: Polarity, constness: Constness },
+    is_projection: struct { regions: u32, def: Def, args: List, term: Arg },
+    outlives_region: struct { regions: u32, a: Region, b: Region },
+    outlives_ty: struct { regions: u32, ty: Ty, region: Region },
+    const_has_type: struct { value: Const, ty: Ty },
+    /// `Self` is left out of `args`.
+    exists_trait: struct { trait: Def, args: List },
+    exists_projection: struct { def: Def, args: List, term: Arg },
+    exists_auto: struct { trait: Def },
+};
+
+pub const Tag = std.meta.Tag(Kind);
+
+/// Facts of the whole term, stored in its first word.
+pub const Flags = packed struct(u32) {
+    tag: u8 = 0,
+    has_infer: bool = false,
+    has_param: bool = false,
+    has_alias: bool = false,
+    has_region: bool = false, // anything but `re_erased`
+    has_placeholder: bool = false,
+    has_err: bool = false,
+    has_unevaluated: bool = false,
+    _: u1 = 0,
+    /// One more than the largest depth that escapes the term.
+    outer: u16 = 0,
+
+    fn join(a: Flags, b: Flags) Flags {
+        const facts = 0xff00;
+        var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
+        out.outer = @max(a.outer, b.outer);
+        return out;
+    }
+};
+
+const first_other = std.meta.fieldNames(Prim).len;
+const known: []const []const u32 = blk: {
+    var out: [first_other + 5][]const u32 = undefined;
+    for (0..first_other) |i| out[i] = &.{ head(.prim, .{}), i };
+    out[first_other] = &.{ head(.tuple, .{}), first_other + 2 };
+    out[first_other + 1] = &.{head(.err, .{ .has_err = true })};
+    out[first_other + 2] = &.{head(.list, .{})};
+    out[first_other + 3] = &.{head(.re_static, .{ .has_region = true })};
+    out[first_other + 4] = &.{head(.re_erased, .{})};
+    const final = out;
+    break :blk &final;
+};
+
+fn head(tag: Tag, flags: Flags) u32 {
+    var f = flags;
+    f.tag = @backingInt(tag);
+    return @bitCast(f);
+}
+
+pub const Global = Interner(u32, known);
+const Words = Interner(u32, &.{});
+
+/// The view a pass holds. Copy it freely; it is two pointers.
+pub const Types = struct {
+    global: *Global,
+    /// Present while a body is inferred. One thread owns it.
+    local: ?*Words = null,
+
+    pub const Local = Words;
+
+    fn words(self: Types, t: Term) []const u32 {
+        const id = @backingInt(t);
+        return if (id & local_bit != 0) self.local.?.get(id & ~local_bit) else self.global.get(id);
+    }
+
+    pub fn flags(self: Types, t: Term) Flags {
+        return @bitCast(self.words(t)[0]);
+    }
+
+    pub fn tag(self: Types, t: Term) Tag {
+        return @fromBackingInt(self.flags(t).tag);
+    }
+
+    pub fn get(self: Types, t: Term) Kind {
+        const w = self.words(t);
+        switch (@as(Tag, @fromBackingInt(@as(Flags, @bitCast(w[0])).tag))) {
+            .list => return .{ .list = @ptrCast(w[1..]) },
+            inline else => |k| {
+                const P = @FieldType(Kind, @tagName(k));
+                if (P == Prim) return @unionInit(Kind, @tagName(k), @fromBackingInt(w[1]));
+                var out: P = undefined;
+                inline for (comptime std.meta.fieldNames(P), 1..) |name, i| @field(out, name) = @bitCast(@as([1]u32, .{w[i]}));
+                return @unionInit(Kind, @tagName(k), out);
+            },
+        }
+    }
+
+    pub fn items(self: Types, l: List) []const Arg {
+        const w = self.words(l);
+        std.debug.assert(@as(Flags, @bitCast(w[0])).tag == @backingInt(Tag.list));
+        return @ptrCast(w[1..]);
+    }
+
+    pub fn list(self: Types, args: []const Arg) A.Error!List {
+        var f: Flags = .{};
+        for (args) |arg| f = f.join(self.flags(arg.term()));
+        var buf: [33]u32 = undefined;
+        if (args.len < buf.len) {
+            buf[0] = head(.list, f);
+            @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
+            return self.store(f, buf[0 .. args.len + 1]);
+        }
+        const long = try std.heap.smp_allocator.alloc(u32, args.len + 1);
+        defer std.heap.smp_allocator.free(long);
+        long[0] = head(.list, f);
+        @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
+        return self.store(f, long);
+    }
+
+    pub fn make(self: Types, kind: Kind) A.Error!Term {
+        switch (kind) {
+            .list => |args| return self.list(args),
+            .prim => |p| return .prim(p),
+            inline else => |payload, k| {
+                const P = @TypeOf(payload);
+                const names = comptime std.meta.fieldNames(P);
+                var w: [names.len + 1]u32 = undefined;
+                var f: Flags = own(kind);
+                inline for (names, 1..) |name, i| {
+                    const v = @field(payload, name);
+                    w[i] = @as([1]u32, @bitCast(v))[0];
+                    if (@TypeOf(v) == Term) f = f.join(self.flags(v));
+                    if (@TypeOf(v) == Arg) f = f.join(self.flags(v.term()));
+                }
+                // Every binder kind counts its regions in a field of this name.
+                if (@hasField(P, "regions")) f.outer -|= 1;
+                w[0] = head(k, f);
+                return self.store(f, &w);
+            },
+        }
+    }
+
+    fn store(self: Types, f: Flags, w: []const u32) A.Error!Term {
+        const id = if (f.has_infer) try self.local.?.intern(w) else try self.global.intern(w);
+        if (id >= local_bit) return error.OutOfMemory;
+        return @fromBackingInt(if (f.has_infer) id | local_bit else id);
+    }
+
+    fn own(kind: Kind) Flags {
+        return switch (kind) {
+            .infer, .ct_infer => .{ .has_infer = true },
+            .param, .ct_param => .{ .has_param = true },
+            .re_param => .{ .has_param = true, .has_region = true },
+            .alias => .{ .has_alias = true },
+            .placeholder => .{ .has_placeholder = true },
+            .re_placeholder => .{ .has_placeholder = true, .has_region = true },
+            .re_static => .{ .has_region = true },
+            .re_bound => |b| .{ .has_region = true, .outer = @intCast(b.depth + 1) },
+            .ct_unevaluated => .{ .has_unevaluated = true, .has_alias = true },
+            .err => .{ .has_err = true },
+            else => .{},
+        };
+    }
+};
+
+test "rust.types terms are unique, carry their facts and stay local with inference" {
+    const t = std.testing;
+    const global = try t.allocator.create(Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const words = try t.allocator.create(Words);
+    defer t.allocator.destroy(words);
+    try words.init(t.allocator);
+    defer words.deinit();
+    const ts: Types = .{ .global = global, .local = words };
+
+    try t.expectEqual(Prim.u8, ts.get(.prim(.u8)).prim);
+    try t.expectEqual(Term.no_args, try ts.list(&.{}));
+    try t.expectEqual(Term.unit, try ts.make(.{ .tuple = .{ .elems = .no_args } }));
+    try t.expectEqual(Term.err, try ts.make(.{ .err = .{} }));
+    try t.expectEqual(Term.re_static, try ts.make(.{ .re_static = .{} }));
+    try t.expectEqual(Term.re_erased, try ts.make(.{ .re_erased = .{} }));
+
+    const def: Def = try .init(@fromBackingInt(1), 5);
+    const v = try ts.make(.{ .infer = .{ .kind = .int, .id = 4 } });
+    const adt = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{.of(.ty, v)}) } });
+    try t.expect(adt.isLocal() and ts.flags(adt).has_infer);
+    try t.expectEqual(v, ts.items(ts.get(adt).adt.args)[0].term());
+
+    const bound = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
+    const ref = try ts.make(.{ .ref = .{ .region = bound, .ty = .prim(.str), .mutability = .not } });
+    try t.expectEqual(1, ts.flags(ref).outer);
+    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, ref), .of(.ty, .unit) }), .flags = .{}, .abi = .empty } });
+    const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 1, .sig = sig } });
+    try t.expectEqual(0, ts.flags(ptr).outer);
+    try t.expect(!ptr.isLocal());
+    var long: [100]Arg = @splat(.of(.ty, ptr));
+    try t.expectEqualSlices(Arg, &long, ts.items(try ts.list(&long)));
+}

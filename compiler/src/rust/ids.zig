@@ -1,0 +1,59 @@
+//! Dense ids shared by every stage. Zero is a real id unless the type has `none`.
+const std = @import("std");
+
+/// Interned text. The interner is append-only and shared by the session.
+pub const Symbol = enum(u32) { empty = 0, _ };
+
+pub const Crate = enum(u32) { _ };
+
+/// A definition anywhere in the session. The crate part gives each crate its
+/// own dense range, so crates number their definitions independently.
+pub const Def = packed struct(u32) {
+    index: u21,
+    crate: u11,
+
+    pub const none: Def = @bitCast(@as(u32, std.math.maxInt(u32)));
+
+    pub fn init(crate: Crate, index: u32) error{TooManyDefinitions}!Def {
+        // The last value is `none`.
+        const c = std.math.cast(u11, @backingInt(crate)) orelse return error.TooManyDefinitions;
+        const i = std.math.cast(u21, index) orelse return error.TooManyDefinitions;
+        const def: Def = .{ .index = i, .crate = c };
+        return if (def == none) error.TooManyDefinitions else def;
+    }
+
+    pub fn owner(self: Def) Crate {
+        return @fromBackingInt(@as(u32, self.crate));
+    }
+
+    pub fn raw(self: Def) u32 {
+        return @bitCast(self);
+    }
+
+    pub fn fromRaw(word: u32) Def {
+        return @bitCast(word);
+    }
+};
+
+/// A token buffer in one crate: a source file or one macro expansion.
+pub const Buffer = enum(u32) { _ };
+
+/// Hygiene context of a token. Root tokens carry `root`. Each expansion adds
+/// one context whose parent is the context of the call.
+pub const Context = enum(u32) { root = 0, _ };
+
+/// Where a token came from. Expanded tokens keep the span they had in the
+/// macro definition or the call.
+pub const Span = struct { buffer: Buffer, token: u32 };
+
+pub const Edition = @import("../front/edition.zig").Edition;
+
+test "rust.ids definitions keep their crate and refuse overflow" {
+    const t = std.testing;
+    const def = try Def.init(@fromBackingInt(3), 77);
+    try t.expectEqual(3, @backingInt(def.owner()));
+    try t.expectEqual(def, Def.fromRaw(def.raw()));
+    try t.expectError(error.TooManyDefinitions, Def.init(@fromBackingInt(1 << 11), 0));
+    try t.expectError(error.TooManyDefinitions, Def.init(@fromBackingInt(0), 1 << 21));
+    try t.expectError(error.TooManyDefinitions, Def.init(@fromBackingInt((1 << 11) - 1), (1 << 21) - 1));
+}

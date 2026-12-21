@@ -1,0 +1,237 @@
+//! Scores the front end, one rung at a time, over a directory of crates.
+//! Every file is measured alone, so one missing feature never hides another.
+//! Clusters are ranked by the crates that only they block.
+const std = @import("std");
+const lexer = @import("../front/lexer.zig");
+const parser = @import("../front/parser/mod.zig");
+const pool = @import("../fast/work_pool.zig");
+const now = @import("../accel/platform.zig").now;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const Rung = enum { lex, parse };
+
+const File = struct { crate: u32, path: []const u8 };
+
+const Result = struct {
+    bytes: u32 = 0,
+    lines: u32 = 0,
+    lex_ns: u64 = 0,
+    parse_ns: u64 = 0,
+    /// Null when every rung up to the requested one passed.
+    fault: ?Fault = null,
+};
+
+const Fault = struct {
+    kind: []const u8,
+    line: u32 = 0,
+    excerpt: []const u8 = "",
+};
+
+const Lane = struct { scratch: std.heap.ArenaAllocator, keep: std.heap.ArenaAllocator };
+
+const Batch = struct {
+    rung: Rung,
+    files: []const File,
+    results: []Result,
+    lanes: []Lane,
+
+    fn work(self: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
+        const lane = &self.lanes[worker.worker_id];
+        _ = lane.scratch.reset(.retain_capacity);
+        self.results[i] = measure(self.rung, self.files[i].path, lane) catch |err| .{ .fault = .{ .kind = @errorName(err) } };
+    }
+};
+
+fn measure(rung: Rung, path: []const u8, lane: *Lane) !Result {
+    const a = lane.scratch.allocator();
+    var file = try pool.readFileMmap(path);
+    defer file.deinit(a);
+    const src = file.data;
+    var out: Result = .{ .bytes = @intCast(src.len), .lines = @intCast(1 + std.mem.countScalar(u8, src, '\n')) };
+    const start = now();
+    var lexed = try lexer.lex(a, src);
+    const lexed_at = now();
+    out.lex_ns = lexed_at - start;
+    const tags = lexed.tokens.items(.tag);
+    if (lexed.invalid_count != 0) {
+        const at = std.mem.indexOfScalar(lexer.TokenTag, tags, .invalid) orelse 0;
+        out.fault = try faultAt(lane.keep.allocator(), "invalid token", src, lexed.tokens.items(.start)[at]);
+        return out;
+    }
+    if (rung == .lex) return out;
+    const ast = try parser.parse(a, src, &lexed.tokens);
+    out.parse_ns = now() - lexed_at;
+    if (ast.summary.error_count == 0) return out;
+    const node = std.mem.indexOfScalar(parser.NodeTag, ast.nodes.items(.tag), .error_node) orelse return error.MissingErrorNode;
+    const at = ast.nodes.items(.main_tok)[node];
+    const keep = lane.keep.allocator();
+    const before: lexer.TokenTag = if (at == 0) .eof else tags[at - 1];
+    const kind = try std.fmt.allocPrint(keep, "{s} after {s}", .{ @tagName(tags[at]), @tagName(before) });
+    out.fault = try faultAt(keep, kind, src, lexed.tokens.items(.start)[at]);
+    return out;
+}
+
+fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault {
+    const at = @min(offset, src.len);
+    const begin = if (std.mem.lastIndexOfScalar(u8, src[0..at], '\n')) |n| n + 1 else 0;
+    const end = std.mem.indexOfScalarPos(u8, src, at, '\n') orelse src.len;
+    const text = std.mem.trim(u8, src[begin..end], " \t\r");
+    return .{
+        .kind = kind,
+        .line = @intCast(1 + std.mem.countScalar(u8, src[0..at], '\n')),
+        .excerpt = try a.dupe(u8, text[0..@min(text.len, 110)]),
+    };
+}
+
+const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
+
+pub const Options = struct { rung: Rung = .parse, top: usize = 25 };
+
+pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
+    var opts: Options = .{};
+    var roots: std.ArrayList([]const u8) = .empty;
+    for (args) |arg| {
+        if (std.mem.startsWith(u8, arg, "--rung=")) {
+            opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
+        } else if (std.mem.startsWith(u8, arg, "--top=")) {
+            opts.top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.UnknownFlag;
+        } else try roots.append(a, arg);
+    }
+    if (roots.items.len == 0) return error.MissingCorpus;
+    return run(a, io, roots.items, opts, w);
+}
+
+pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    var crates: std.ArrayList([]const u8) = .empty;
+    var files: std.ArrayList(File) = .empty;
+    for (roots) |root| try collect(a, io, root, &crates, &files);
+    if (files.items.len == 0) return error.EmptyCorpus;
+
+    const lease = try pool.acquireSharedPool();
+    defer lease.release();
+    const lanes = try a.alloc(Lane, lease.pool.threadCount());
+    for (lanes) |*lane| lane.* = .{ .scratch = .init(std.heap.smp_allocator), .keep = .init(std.heap.smp_allocator) };
+    defer for (lanes) |*lane| {
+        lane.scratch.deinit();
+        lane.keep.deinit();
+    };
+    const results = try a.alloc(Result, files.items.len);
+    const batch: Batch = .{ .rung = opts.rung, .files = files.items, .results = results, .lanes = lanes };
+    const start = now();
+    lease.pool.parallelForSteal(files.items.len, &batch, Batch.work);
+    const wall = now() - start;
+
+    var sum: Result = .{};
+    var bytes: u64 = 0;
+    var lines: u64 = 0;
+    var passed: usize = 0;
+    // The one kind of fault each crate has, or `mixed`.
+    const mixed = "\x00";
+    const blockers = try a.alloc(?[]const u8, crates.items.len);
+    @memset(blockers, null);
+    var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
+    for (files.items, results) |file, r| {
+        bytes += r.bytes;
+        lines += r.lines;
+        sum.lex_ns += r.lex_ns;
+        sum.parse_ns += r.parse_ns;
+        const fault = r.fault orelse {
+            passed += 1;
+            continue;
+        };
+        const entry = try clusters.getOrPut(a, fault.kind);
+        if (!entry.found_existing) entry.value_ptr.* = .{ .kind = fault.kind, .path = file.path, .fault = fault };
+        entry.value_ptr.files += 1;
+        if (entry.value_ptr.last != file.crate) {
+            entry.value_ptr.last = file.crate;
+            entry.value_ptr.crates += 1;
+        }
+        const seen = &blockers[file.crate];
+        if (seen.*) |kind| {
+            if (!std.mem.eql(u8, kind, fault.kind)) seen.* = mixed;
+        } else seen.* = fault.kind;
+    }
+    var clean: usize = 0;
+    for (blockers) |b| if (b) |kind| {
+        if (clusters.getPtr(kind)) |c| c.sole += 1;
+    } else {
+        clean += 1;
+    };
+    std.mem.sortUnstable(Cluster, clusters.values(), {}, struct {
+        fn before(_: void, x: Cluster, y: Cluster) bool {
+            if (x.sole != y.sole) return x.sole > y.sole;
+            return if (x.crates != y.crates) x.crates > y.crates else x.files > y.files;
+        }
+    }.before);
+
+    try w.print("{t}: {d}/{d} crates, {d}/{d} files, {d} lines\n", .{ opts.rung, clean, crates.items.len, passed, files.items.len, lines });
+    try w.print("wall {d:.0} ms on {d} threads; per core: lex {d:.0} MB/s", .{ @as(f64, @floatFromInt(wall)) / 1e6, lanes.len, rate(bytes, sum.lex_ns) });
+    if (opts.rung != .lex) try w.print(", parse {d:.0} MB/s", .{rate(bytes, sum.parse_ns)});
+    try w.print(", {d:.2} M lines/s in all\n", .{rate(lines, sum.lex_ns + sum.parse_ns)});
+    for (clusters.values()[0..@min(opts.top, clusters.count())]) |c| {
+        try w.print("{d} sole, {d} crates, {d} files: {s}\n    {s}:{d}: {s}\n", .{ c.sole, c.crates, c.files, c.kind, c.path, c.fault.line, c.fault.excerpt });
+    }
+    return @intFromBool(clean != crates.items.len);
+}
+
+/// Units per microsecond: MB/s for bytes, millions per second for lines.
+fn rate(units: u64, ns: u64) f64 {
+    return @as(f64, @floatFromInt(units)) * 1000 / @as(f64, @floatFromInt(@max(ns, 1)));
+}
+
+/// A root is one package or a directory of packages. Only `src` counts: it is
+/// what a dependent compiles.
+fn collect(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
+    var dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    if (dir.access(io, "Cargo.toml", .{})) |_| {
+        if (dir.access(io, "src", .{})) |_| return package(a, io, root, crates, files) else |_| {}
+    } else |_| {}
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (entry.kind == .directory) try names.append(a, try a.dupe(u8, entry.name));
+    std.mem.sortUnstable([]const u8, names.items, {}, struct {
+        fn before(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.before);
+    for (names.items) |name| {
+        const path = try std.fs.path.join(a, &.{ root, name });
+        const src = try std.fs.path.join(a, &.{ path, "src" });
+        Io.Dir.cwd().access(io, src, .{}) catch continue;
+        try package(a, io, path, crates, files);
+    }
+}
+
+fn package(a: Allocator, io: Io, path: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
+    const id: u32 = @intCast(crates.items.len);
+    try crates.append(a, path);
+    const found = try pool.collectRsFiles(a, io, try std.fs.path.join(a, &.{ path, "src" }));
+    for (found) |file| try files.append(a, .{ .crate = id, .path = file });
+}
+
+test "main.ladder scores each crate and names the construct that blocks it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{ .{ "good", "pub fn f() -> u8 { 1 }" }, .{ "bad", "fn f() {\n  let = 1; }" } }) |crate| {
+        var dir = try tmp.dir.createDirPathOpen(t.io, crate[0], .{});
+        defer dir.close(t.io);
+        try dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\n" });
+        try dir.createDirPath(t.io, "src");
+        try dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = crate[1] });
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{}, &out.writer));
+    const text = out.written();
+    try t.expect(std.mem.startsWith(u8, text, "parse: 1/2 crates, 1/2 files"));
+    try t.expect(std.mem.indexOf(u8, text, "1 sole, 1 crates, 1 files: eq after kw_let") != null);
+    try t.expect(std.mem.indexOf(u8, text, "lib.rs:2: let = 1; }") != null);
+}

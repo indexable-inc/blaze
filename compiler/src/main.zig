@@ -250,6 +250,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return cmdExport(gpa, io, cache_root, args, stdout);
     }
     if (eq(cmd, "daemon")) return cmdDaemon(init, args, stdout);
+    if (eq(cmd, "ladder")) return @import("ladder/mod.zig").command(init.arena.allocator(), io, args, stdout);
     if (eq(cmd, "climb")) {
         if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
         const tmp = init.arena.allocator();
@@ -331,6 +332,7 @@ const usage =
     \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
     \\
     \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
+    \\  blaze ladder <crates dir>... [--rung=lex|parse] [--top=<N>]
     \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>] [--failed-only] [--state=<path>] [--top=<N>]
     \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
     \\  Build requires --verify, -o, --emit-bundle, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 --emit-ixtb with -o requires --sfi.

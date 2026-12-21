@@ -1,6 +1,8 @@
 //! Each suite shares one module so Zig discovers transitive tests once.
 comptime {
     _ = @import("sema/lower.zig");
+    _ = @import("rust/mod.zig");
+    _ = @import("ladder/mod.zig");
     _ = @import("sema/check/run.zig");
     _ = @import("front_tests.zig");
     _ = @import("climb/tests.zig");

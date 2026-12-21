@@ -1,0 +1,396 @@
+//! Full-fidelity syntax. A node is a tag, its first token and a typed payload.
+//! `Tree.get(node)` returns the payload as a `Node` union, so users switch over
+//! named fields and the compiler checks they handle every kind.
+const std = @import("std");
+const tokens = @import("tokens.zig");
+const A = std.mem.Allocator;
+
+pub const Index = enum(u32) {
+    /// Node 0 is the root, which nothing refers to. An absent child is 0.
+    none = 0,
+    _,
+
+    pub fn unwrap(self: Index) ?Index {
+        return if (self == .none) null else self;
+    }
+};
+
+/// Token index. Token 0 is a legal token, so optional tokens use `OptToken`.
+pub const Token = enum(u32) { _ };
+pub const OptToken = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn unwrap(self: OptToken) ?Token {
+        return if (self == .none) null else @fromBackingInt(@backingInt(self));
+    }
+};
+
+/// Children in `extra`: nodes unless the field says otherwise.
+pub const List = struct { start: u32 = 0, len: u32 = 0 };
+
+/// Tokens from `start` up to `end`.
+pub const Range = struct { start: Token, end: Token };
+
+pub const Mutability = enum(u32) { not, mut };
+pub const RawBorrow = enum(u32) { not, raw_const, raw_mut };
+
+pub const FnFlags = packed struct(u32) {
+    is_const: bool = false,
+    is_async: bool = false,
+    is_gen: bool = false,
+    is_unsafe: bool = false,
+    is_safe: bool = false,
+    is_extern: bool = false,
+    is_default: bool = false,
+    variadic: bool = false,
+    _: u24 = 0,
+};
+pub const ItemFlags = packed struct(u32) {
+    is_unsafe: bool = false,
+    is_auto: bool = false,
+    is_const: bool = false,
+    is_default: bool = false,
+    is_negative: bool = false,
+    is_mut: bool = false,
+    is_safe: bool = false,
+    _: u25 = 0,
+};
+pub const BoundFlags = packed struct(u32) {
+    maybe: bool = false, // ?Trait
+    is_const: bool = false, // const Trait
+    maybe_const: bool = false, // [const] Trait or ~const Trait
+    is_async: bool = false,
+    negative: bool = false, // !Trait
+    _: u27 = 0,
+};
+pub const BindingFlags = packed struct(u32) { by_ref: bool = false, is_mut: bool = false, ref_mut: bool = false, _: u29 = 0 };
+pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, gen, gen_move, async_gen, async_gen_move, try_ };
+pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, _: u27 = 0 };
+pub const UseKind = enum(u32) { simple, glob, nested };
+pub const VisKind = enum(u32) { public, crate, self, super, in_path };
+pub const RangeKind = enum(u32) { half_open, closed };
+pub const Unary = enum(u32) { neg, not, deref };
+pub const Binary = enum(u32) { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge, and_, or_ };
+
+/// Attributes, visibility and name live in the item's payload, never in a side table.
+/// `attrs` lists `attr` nodes, inner ones last. Doc comments are `attr` nodes too.
+pub const Node = union(enum(u8)) {
+    root: struct { attrs: List, items: List },
+
+    /// `#[path args]`. `path` is a `path`. `args` holds the tokens after the path:
+    /// `(..)`, `[..]`, `{..}` or `= expr`. Empty when there are none.
+    attr: struct { path: Index, args: Range, inner: enum(u32) { outer, inner }, is_unsafe: enum(u32) { no, yes } },
+    /// The comment's text token.
+    doc: struct { inner: enum(u32) { outer, inner } },
+    visibility: struct { kind: VisKind, path: Index },
+
+    // Items. `vis` is none when nothing was written.
+    item_use: struct { attrs: List, vis: Index, tree: Index },
+    item_mod: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, inline_: enum(u32) { file, inline_ }, items: List },
+    item_extern_crate: struct { attrs: List, vis: Index, name: Token, rename: OptToken },
+    /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
+    item_foreign_mod: struct { attrs: List, flags: ItemFlags, abi: OptToken, items: List },
+    /// `body` is a `block`, a `lazy_body`, or none for a declaration.
+    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, body: Index },
+    item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
+    item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
+    item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
+    item_trait: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
+    item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },
+    item_impl: struct { attrs: List, vis: Index, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
+    /// Also associated types: `bounds` and an absent `ty` occur there.
+    item_type: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, ty: Index },
+    /// Also associated constants. The name may be `_`.
+    item_const: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, ty: Index, value: Index },
+    item_static: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, ty: Index, value: Index },
+    /// `macro_rules! name {..}`. `body` is inside the delimiters.
+    item_macro_rules: struct { attrs: List, name: Token, body: Range },
+    /// `macro name {..}` or `macro name(..) {..}`. `body` starts at the first delimiter.
+    item_macro: struct { attrs: List, vis: Index, name: Token, body: Range },
+    /// `path!{..}`. `args` is inside the delimiters; `open` is the opener.
+    item_macro_call: struct { attrs: List, path: Index, open: Token, args: Range },
+    /// `reuse path as name { body }`
+    item_reuse: struct { attrs: List, vis: Index, path: Index, rename: OptToken, body: Index },
+    item_global_asm: struct { attrs: List, args: Range },
+
+    /// `prefix` is a `path` or none. Nested children are `use_tree` nodes. The
+    /// rename may be `_`.
+    use_tree: struct { prefix: Index, kind: UseKind, rename: OptToken, children: List },
+
+    /// `where_` holds `where_bound` and `where_outlives` nodes.
+    generics: struct { params: List, where_: List },
+    param_lifetime: struct { attrs: List, name: Token, bounds: List },
+    param_type: struct { attrs: List, name: Token, bounds: List, default: Index },
+    param_const: struct { attrs: List, name: Token, ty: Index, default: Index },
+    /// `for<..> ty: bounds`. `binder` lists `param_lifetime` nodes.
+    where_bound: struct { binder: List, ty: Index, bounds: List },
+    where_outlives: struct { lifetime: Token, bounds: List },
+    /// `for<..> ?Trait<..>` with its binder.
+    bound_trait: struct { binder: List, flags: BoundFlags, path: Index },
+    bound_outlives: struct { lifetime: Token },
+    /// `use<'a, T>`; each child is a one-token `path` or a `lifetime`.
+    bound_use: struct { args: List },
+    lifetime: struct {},
+
+    data_unit: struct {},
+    /// Children are `field` nodes. A tuple field has no name.
+    data_tuple: struct { fields: List },
+    data_record: struct { fields: List },
+    field: struct { attrs: List, vis: Index, name: OptToken, flags: ItemFlags, ty: Index, default: Index },
+    variant: struct { attrs: List, vis: Index, name: Token, data: Index, discriminant: Index },
+    /// `ty` is absent for untyped closure parameters. A function declared without
+    /// parameter names in edition 2015 has no pattern.
+    param: struct { attrs: List, pat: Index, ty: Index },
+    /// `self`, `mut self`, `&'a mut self` or `self: ty`.
+    param_self: struct { attrs: List, by_ref: enum(u32) { no, yes }, lifetime: OptToken, mutability: Mutability, ty: Index },
+
+    /// Segments are `segment` nodes. `global` means a leading `::`.
+    /// With `qself`, `<qself as a::b>::c` has the segments a, b, c and `trait_len` 2;
+    /// `<qself>::c` has `trait_len` 0.
+    path: struct { global: enum(u32) { no, yes }, qself: Index, trait_len: u32, segments: List },
+    /// The name is the node's token: an identifier, `self`, `Self`, `super`, `crate`,
+    /// or `$crate` as the one token `kw_crate` with the macro's context.
+    segment: struct { args: Index },
+    /// Children are types, `lifetime`, `arg_const` and `assoc_*` nodes in source order.
+    angle_args: struct { args: List },
+    /// `(A, B) -> C`
+    paren_args: struct { inputs: List, output: Index },
+    /// `(..)` return type notation.
+    rtn_args: struct {},
+    /// A constant argument that cannot be a type: a literal, `-literal` or a block.
+    /// A lone path parses as a type; name resolution decides.
+    arg_const: struct { value: Index },
+    /// `Name<args> = value`; `value` is a type or an `arg_const`.
+    assoc_eq: struct { name: Token, args: Index, value: Index },
+    assoc_bound: struct { name: Token, args: Index, bounds: List },
+
+    // Types
+    ty_path: struct { path: Index },
+    ty_ref: struct { lifetime: OptToken, mutability: Mutability, ty: Index },
+    ty_ptr: struct { mutability: Mutability, ty: Index },
+    ty_slice: struct { elem: Index },
+    ty_array: struct { elem: Index, len: Index },
+    ty_tuple: struct { elems: List },
+    ty_paren: struct { ty: Index },
+    ty_never: struct {},
+    ty_infer: struct {},
+    ty_impl: struct { bounds: List },
+    /// `dyn A + B`, or the bare 2015 form.
+    ty_dyn: struct { bounds: List, bare: enum(u32) { no, yes } },
+    /// Parameters are `param` nodes; a name, when written, is a binding pattern.
+    ty_fn: struct { binder: List, flags: FnFlags, abi: OptToken, params: List, ret: Index },
+    ty_macro: struct { path: Index, open: Token, args: Range },
+    ty_typeof: struct { value: Index },
+    /// `for<'a> Trait<'a>` without `dyn`, unsafe binders and pattern types.
+    ty_unsafe_binder: struct { binder: List, ty: Index },
+    ty_pattern: struct { ty: Index, pat: Index },
+    ty_self_implicit: struct {},
+
+    // Patterns
+    pat_wild: struct {},
+    pat_rest: struct {},
+    pat_never: struct {},
+    /// A lone identifier: a binding, or a constant or unit struct; names decide.
+    pat_bind: struct { flags: BindingFlags, name: Token, sub: Index },
+    pat_path: struct { path: Index },
+    /// `value` is a literal, a negated literal or a const block.
+    pat_lit: struct { value: Index },
+    /// Either end may be absent.
+    pat_range: struct { start: Index, end: Index, kind: RangeKind },
+    pat_ref: struct { mutability: Mutability, pat: Index },
+    pat_deref: struct { pat: Index },
+    pat_box: struct { pat: Index },
+    pat_tuple: struct { elems: List },
+    pat_slice: struct { elems: List },
+    pat_tuple_struct: struct { path: Index, elems: List },
+    pat_struct: struct { path: Index, fields: List, rest: enum(u32) { no, yes } },
+    /// Shorthand `x` sets `shorthand`; `pat` is then a `pat_bind`. The name may be an integer.
+    pat_field: struct { attrs: List, name: Token, pat: Index, shorthand: enum(u32) { no, yes } },
+    pat_or: struct { alts: List },
+    pat_paren: struct { pat: Index },
+    pat_guard: struct { pat: Index, cond: Index },
+    pat_macro: struct { path: Index, open: Token, args: Range },
+
+    // Statements. An item, or a macro call in statement position, is its own node.
+    stmt_let: struct { attrs: List, pat: Index, ty: Index, init: Index, else_: Index },
+    /// `semi` tells `e;` from `e`.
+    stmt_expr: struct { attrs: List, value: Index, semi: enum(u32) { no, yes } },
+    /// `braces` or `semi` decide whether its value can be the block's tail.
+    stmt_macro: struct { attrs: List, path: Index, open: Token, args: Range, semi: enum(u32) { no, yes } },
+    stmt_empty: struct {},
+
+    // Expressions
+    /// The last `stmt_expr` without a semicolon is the tail.
+    block: struct { kind: BlockKind, label: OptToken, attrs: List, stmts: List },
+    /// A function body not parsed yet. `body` includes the braces.
+    lazy_body: struct { body: Range },
+    lit: struct {},
+    expr_path: struct { path: Index },
+    expr_unary: struct { op: Unary, value: Index },
+    expr_binary: struct { op: Binary, op_token: Token, lhs: Index, rhs: Index },
+    expr_assign: struct { lhs: Index, rhs: Index },
+    expr_assign_op: struct { op: Binary, op_token: Token, lhs: Index, rhs: Index },
+    expr_borrow: struct { raw: RawBorrow, mutability: Mutability, value: Index },
+    expr_cast: struct { value: Index, ty: Index },
+    expr_range: struct { start: Index, end: Index, kind: RangeKind },
+    expr_call: struct { callee: Index, args: List },
+    expr_method: struct { receiver: Index, name: Token, generics: Index, args: List },
+    /// The name is an identifier or an unsuffixed integer. `x.0.1` is two nodes: the
+    /// second half of the float token `0.1` is named by `part`.
+    expr_field: struct { value: Index, name: Token, part: enum(u32) { whole, first, second } },
+    expr_index: struct { value: Index, index: Index },
+    expr_try: struct { value: Index },
+    expr_await: struct { value: Index },
+    /// `cond` may contain `expr_let` joined by `and_`.
+    expr_if: struct { cond: Index, then: Index, else_: Index },
+    expr_let: struct { pat: Index, value: Index },
+    expr_match: struct { value: Index, arms: List },
+    arm: struct { attrs: List, pat: Index, guard: Index, body: Index },
+    expr_while: struct { label: OptToken, cond: Index, body: Index },
+    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, is_await: enum(u32) { no, yes } },
+    expr_loop: struct { label: OptToken, body: Index },
+    expr_break: struct { label: OptToken, value: Index },
+    expr_continue: struct { label: OptToken },
+    expr_return: struct { value: Index },
+    expr_yield: struct { value: Index },
+    expr_become: struct { value: Index },
+    expr_yeet: struct { value: Index },
+    expr_closure: struct { binder: List, flags: ClosureFlags, params: List, ret: Index, body: Index },
+    expr_tuple: struct { elems: List },
+    expr_array: struct { elems: List },
+    expr_repeat: struct { value: Index, len: Index },
+    /// `base` is `..base`; `rest` marks a lone `..`.
+    expr_struct: struct { path: Index, fields: List, base: Index, rest: enum(u32) { no, yes } },
+    /// Shorthand `x` has the value `expr_path` x. The name may be an integer.
+    expr_struct_field: struct { attrs: List, name: Token, value: Index, shorthand: enum(u32) { no, yes } },
+    expr_paren: struct { value: Index },
+    /// `_` on the left of an assignment.
+    expr_infer: struct {},
+    expr_macro: struct { path: Index, open: Token, args: Range },
+    /// Attributes on an expression that has no attribute list of its own.
+    expr_attrs: struct { attrs: List, value: Index },
+
+    /// Where parsing failed. The tree also has the message in `errors`.
+    invalid: struct {},
+};
+
+pub const Tag = std.meta.Tag(Node);
+
+pub const Error = struct { token: Token, message: []const u8 };
+
+/// Payloads of up to two words sit in the node; longer ones in `extra`.
+pub const Row = struct { tag: Tag, token: Token, a: u32, b: u32 };
+
+pub const Tree = struct {
+    rows: std.MultiArrayList(Row) = .empty,
+    extra: std.ArrayList(u32) = .empty,
+    /// Messages are static text.
+    errors: std.ArrayList(Error) = .empty,
+
+    pub fn deinit(self: *Tree, a: A) void {
+        self.rows.deinit(a);
+        self.extra.deinit(a);
+        self.errors.deinit(a);
+        self.* = undefined;
+    }
+
+    pub fn tag(self: *const Tree, n: Index) Tag {
+        return self.rows.items(.tag)[@backingInt(n)];
+    }
+
+    pub fn token(self: *const Tree, n: Index) Token {
+        return self.rows.items(.token)[@backingInt(n)];
+    }
+
+    pub fn list(self: *const Tree, l: List) []const Index {
+        return @ptrCast(self.extra.items[l.start..][0..l.len]);
+    }
+
+    pub fn get(self: *const Tree, n: Index) Node {
+        switch (self.tag(n)) {
+            inline else => |t| return @unionInit(Node, @tagName(t), self.as(t, n)),
+        }
+    }
+
+    /// The payload of a node whose tag is known.
+    pub fn as(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
+        const i = @backingInt(n);
+        std.debug.assert(self.rows.items(.tag)[i] == t);
+        const P = @FieldType(Node, @tagName(t));
+        const n_words = comptime words(P);
+        const a = self.rows.items(.a)[i];
+        if (n_words > 2) return decode(P, self.extra.items[a..][0..n_words]);
+        return decode(P, ([2]u32{ a, self.rows.items(.b)[i] })[0..n_words]);
+    }
+
+    pub fn add(self: *Tree, a: A, at: Token, node: Node) A.Error!Index {
+        const id: Index = @fromBackingInt(@as(u32, @intCast(self.rows.len)));
+        switch (node) {
+            inline else => |payload, t| {
+                const encoded = encode(@TypeOf(payload), payload);
+                var row: Row = .{ .tag = t, .token = at, .a = 0, .b = 0 };
+                if (encoded.len > 2) {
+                    row.a = @intCast(self.extra.items.len);
+                    try self.extra.appendSlice(a, &encoded);
+                } else {
+                    if (encoded.len > 0) row.a = encoded[0];
+                    if (encoded.len > 1) row.b = encoded[1];
+                }
+                try self.rows.append(a, row);
+            },
+        }
+        return id;
+    }
+
+    pub fn addList(self: *Tree, a: A, nodes: []const Index) A.Error!List {
+        const start: u32 = @intCast(self.extra.items.len);
+        try self.extra.appendSlice(a, @ptrCast(nodes));
+        return .{ .start = start, .len = @intCast(nodes.len) };
+    }
+};
+
+fn words(comptime T: type) usize {
+    return @sizeOf(T) / 4;
+}
+
+fn encode(comptime T: type, value: T) [words(T)]u32 {
+    var out: [words(T)]u32 = undefined;
+    comptime var at: usize = 0;
+    inline for (comptime std.meta.fieldNames(T)) |name| {
+        const F = @FieldType(T, name);
+        const n = comptime words(F);
+        const part: [n]u32 = if (F == List or F == Range) encode(F, @field(value, name)) else @bitCast(@field(value, name));
+        out[at..][0..n].* = part;
+        at += n;
+    }
+    return out;
+}
+
+fn decode(comptime T: type, from: []const u32) T {
+    var out: T = undefined;
+    comptime var at: usize = 0;
+    inline for (comptime std.meta.fieldNames(T)) |name| {
+        const F = @FieldType(T, name);
+        const n = comptime words(F);
+        const part = from[at..][0..n];
+        @field(out, name) = if (F == List or F == Range) decode(F, part) else @bitCast(part.*);
+        at += n;
+    }
+    return out;
+}
+
+test "rust.syntax every node kind survives a round trip through its words" {
+    const t = std.testing;
+    var tree: Tree = .{};
+    defer tree.deinit(t.allocator);
+    inline for (comptime std.meta.fieldNames(Node), 0..) |name, i| {
+        const P = @FieldType(Node, name);
+        var raw: [words(P)]u32 = undefined;
+        // One is a legal value of every enum field that has two or more.
+        for (&raw, 0..) |*w, k| w.* = if (P == @FieldType(Node, "root")) @intCast(k + i) else 1;
+        const payload = decode(P, &raw);
+        const id = try tree.add(t.allocator, @fromBackingInt(@as(u32, i)), @unionInit(Node, name, payload));
+        try t.expectEqual(payload, tree.as(@field(Tag, name), id));
+        try t.expectEqual(@field(Tag, name), std.meta.activeTag(tree.get(id)));
+    }
+}
