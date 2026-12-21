@@ -266,3 +266,11 @@ pub fn sfiHostcall(b: Buf, a: Allocator, slot: u8) !void {
     std.debug.assert(slot == 0 or slot == 8 or slot == 16);
     try b.appendSlice(a, &.{ 0x41, 0xff, 0x55, slot });
 }
+pub fn forward(c: anytype, cc: Cond) !usize {
+    try jccRel8(c.b, c.a, cc, 0);
+    return c.b.items.len;
+}
+pub fn bind(c: anytype, end: usize) void {
+    std.debug.assert(c.b.items.len - end <= 127);
+    c.b.items[end - 1] = @intCast(c.b.items.len - end);
+}

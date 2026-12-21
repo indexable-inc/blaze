@@ -433,3 +433,171 @@ test "parallel moves preserve register and spill aliases across cycles and fanou
     try std.testing.expectEqualSlices(u8, &.{ 44, 11, 11 }, model.regs[0..3]);
     try std.testing.expectEqual(@as(u8, 22), model.spill);
 }
+
+test "x86 native module covers every SSA opcode and rebases address patches" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const callee = try m.addFunction(a, try sumTo());
+    var b = try builder("all_ops");
+    defer b.deinit();
+    const n = try b.param(0);
+    const d = try b.constU64(3);
+    const ptr = try b.stackAlloc(32, 16);
+    _ = try b.strPtr(try m.addRodata(a, "x"), 1);
+    _ = try b.globalAddr(24);
+    const sym = try m.internExternSym(a, "symbol");
+    _ = try b.externAddr(sym);
+    _ = try b.gep(ptr, d, 2);
+    try b.store8(ptr, n, 0);
+    try b.store32(ptr, n, 4);
+    try b.store64(ptr, n, 8);
+    _ = try b.load8(ptr, 0);
+    _ = try b.load32(ptr, 4);
+    _ = try b.load64(ptr, 8);
+    try b.sfiStore8(n, d);
+    try b.sfiStore64(n, d);
+    _ = try b.sfiLoad8(n);
+    _ = try b.sfiLoad64(n);
+    _ = try b.call(callee, .u64, &.{n});
+    _ = try b.callIndirect(try b.fnPtr(callee), .u64, &.{n});
+    _ = try b.syscall(39, &.{});
+    for (std.enums.values(ssa.Op)) |op| {
+        if (op.isCompare()) {
+            _ = try b.select(.u64, try b.cmp(op, n, d), d, n);
+        } else switch (op) {
+            .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .fadd, .fsub, .fmul, .fdiv => _ = try b.binop(op, .u64, n, d),
+            else => {},
+        }
+    }
+    _ = try b.fneg(n);
+    _ = try b.fsqrt(n);
+    _ = try b.i64ToF64(n);
+    _ = try b.u64ToF64(n);
+    _ = try b.f64ToI64(n);
+    _ = try b.f64ToU64(n);
+    _ = try b.memchr(ptr, n, d);
+    _ = try b.atomicLoad(.u64, ptr);
+    try b.atomicStore(.u64, ptr, n);
+    _ = try b.atomicRmwAdd(.u64, ptr, n);
+    _ = try b.atomicRmwSub(.u64, ptr, n);
+    _ = try b.atomicRmwXchg(.u64, ptr, n);
+    _ = try b.atomicRmwAnd(.u64, ptr, n);
+    _ = try b.atomicRmwOr(.u64, ptr, n);
+    _ = try b.atomicRmwXor(.u64, ptr, n);
+    _ = try b.atomicCas(.u64, ptr, d, n);
+    try b.atomicFence();
+    // finish strips nop and copy. Install them after linearization.
+    _ = try b.add(n, d);
+    try b.ret(try b.add(n, d));
+    const id = try m.addFunction(a, try b.finish());
+    const insts = &m.functions.items[id].insts;
+    insts.set(insts.len - 3, .{ .op = .nop, .ty = .void });
+    insts.items(.op)[insts.len - 2] = .copy;
+    var covered: std.EnumSet(ssa.Op) = .{};
+    for (m.functions.items) |f| for (f.insts.items(.op)) |op| covered.insert(op);
+    try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());
+    var c = try x.compileModule(a, &m, .native);
+    defer c.deinit(a);
+    const code = c.functionBytes(id);
+    for ([_]u8{ 0x58, 0x5c, 0x59, 0x5e, 0x51 }) |opcode| try expect(has(code, &.{ 0xf2, 0x0f, opcode }));
+    try expect(std.mem.count(u8, code, "\x0f\x2e") >= 4);
+    try expect(std.mem.count(u8, code, "\x0f\x2a") >= 2);
+    try expect(std.mem.count(u8, code, "\x0f\x2c") >= 2);
+    for ([_][]const u8{ "\x66\x0f\x74", "\x66\x0f\xd7", "\x0f\xbc", "\x49\xf7\xe2", "\x0f\xae\xf0" }) |bytes| try expect(has(code, bytes));
+    try expect(std.mem.count(u8, code, "\xf0\x49\x0f\xc1") == 2);
+    try expect(std.mem.count(u8, code, "\xf0\x49\x0f\xb1") == 4);
+    try expect(std.mem.count(u8, code, "\x0f\x92\xc0\x0f\xb6\xc0") == 2);
+    for ([_][]const u8{
+        "\x0f\x94\xc0\x0f\x9b\xc4\x20\xe0", // ordered equality
+        "\x0f\x95\xc0\x0f\x9a\xc4\x08\xe0", // unordered or unequal
+        "\x0f\x97\xc0", "\x0f\x93\xc0", // reversed < and <=
+        "\x4c\x31\xd0", // negate by toggling the sign bit
+        "\x44\x38\x14\x01", // scalar memchr tail
+        "\x49\x8b\x02",
+        "\x49\x89\x02",
+        "\x49\x87\x02",
+        "\x48\xf7\xd8\xf0\x49\x0f\xc1", // neg then lock xadd
+        "\x4c\x21\xd9", "\x4c\x09\xd9", "\x4c\x31\xd9", // CAS loop updates
+    }) |pattern| try expect(has(code, pattern));
+    for ([_][]const u8{
+        "\x49\x8b\x02",                     "\x49\x89\x02",         "\x49\x87\x02",
+        "\x48\xf7\xd8\xf0\x49\x0f\xc1\x02", "\x4c\x01\xd0\x0f\x92", "\x4c\x29\xd0\x0f\x92",
+        "\x0f\x94\xc0\x0f\x9b",             "\x0f\x95\xc0\x0f\x9a", "\x2e\xc8\x0f\x97",
+        "\x2e\xc8\x0f\x93",                 "\x48\x0f\xba\xe8\x3f", "\xf2\x0f\x58\xc0",
+    }) |seq| try expect(has(code, seq));
+    for ([_]u8{ 0x21, 0x09, 0x31 }) |opcode| try expect(has(code, &.{ 0x4c, opcode, 0xd9, 0xf0, 0x49, 0x0f, 0xb1, 0x0a, 0x75 }));
+    try expect(c.global_patches.items.len == 1 and c.extern_patches.items.len == 1);
+    const global = c.global_patches.items[0];
+    const ext = c.extern_patches.items[0];
+    try expect(global.offset == 24 and ext.sym_id == sym);
+    for ([_]u32{ global.word_idx, ext.word_idx }) |at| {
+        try expect(at >= c.fn_byte_offsets.items[id] + 3);
+        try std.testing.expectEqualSlices(u8, "\x48\x8d\x05\x00\x00\x00\x00", c.asBytes()[at - 3 ..][0..7]);
+    }
+}
+
+test "x86 strict rejects native addresses and unconfined memory operations" {
+    for ([_]ssa.Op{ .global_addr, .extern_addr, .atomic_load, .memchr }) |op| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try builder("forbidden");
+        defer b.deinit();
+        const n = try b.param(0);
+        try b.ret(switch (op) {
+            .global_addr => try b.globalAddr(0),
+            .extern_addr => try b.externAddr(try m.internExternSym(a, "sym")),
+            .atomic_load => try b.atomicLoad(.u64, n),
+            .memchr => try b.memchr(n, n, n),
+            else => unreachable,
+        });
+        _ = try m.addFunction(a, try b.finish());
+        try std.testing.expectError(error.UnconfinedMemForbiddenInSfi, x.compileModule(a, &m, strict));
+    }
+}
+
+test "x86 eight arguments use aligned SysV and Win64 frames and home space" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var leaf = try Builder.init(a, "last", &@as([8]ssa.IrType, @splat(.u64)), .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.sealBlock(0);
+    try leaf.ret(try leaf.param(7));
+    const target = try m.addFunction(a, try leaf.finish());
+    var b = try builder("caller");
+    defer b.deinit();
+    const v = try b.param(0);
+    try b.ret(try b.call(target, .u64, &@as([8]ssa.ValueId, @splat(v))));
+    const caller = try m.addFunction(a, try b.finish());
+    for ([_]x.CodegenMode{ .native, .native_win64 }, [_]u8{ 8, 56 }) |mode, last| {
+        var c = try x.compileModule(a, &m, mode);
+        defer c.deinit(a);
+        const frame = c.fn_frame_sizes.items[caller];
+        try expect(frame >= last + 8 and frame % 16 == 0);
+        const code = c.functionBytes(caller);
+        try expect(std.mem.startsWith(u8, code, "\x55\x48\x89\xe5"));
+        try expect(has(code, &.{ 0x24, last }));
+        try expect(has(c.functionBytes(target), &.{ 0x24, @intCast(c.fn_frame_sizes.items[target] + 16 + last) }));
+    }
+}
+
+test "x86 parallel layout preserves function order and fuses single-use comparisons" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    for (0..18) |i| {
+        var b = try builder("patch");
+        defer b.deinit();
+        try b.ret(try b.globalAddr(@intCast(i * 8)));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    const loop = try m.addFunction(a, try sumTo());
+    var c = try x.compileModule(a, &m, .native);
+    defer c.deinit(a);
+    try expect(c.global_patches.items.len == 18);
+    for (c.global_patches.items, 0..) |p, i| {
+        try expect(p.offset == i * 8);
+        try expect(p.word_idx >= c.fn_byte_offsets.items[i]);
+        try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
+    }
+    try expect(has(c.functionBytes(loop), "\x4c\x39\xd0\x0f\x84"));
+}

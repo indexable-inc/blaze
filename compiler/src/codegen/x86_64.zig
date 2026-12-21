@@ -15,33 +15,18 @@ const ssa = @import("../ir/ssa.zig");
 
 pub const CodegenMode = enum {
     native,
+    native_win64,
     sfi_x86_64_v1_strict,
     pub inline fn isSfi(self: CodegenMode) bool {
         return self == .sfi_x86_64_v1_strict;
     }
 };
-pub const CodegenError = error{ SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, OutOfMemory };
+pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, OutOfMemory };
 
-pub const CompiledModule = struct {
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
-    code_len: u32 = 0,
-    fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
-    fn_byte_lens: std.ArrayListUnmanaged(u32) = .empty,
-    fn_frame_sizes: std.ArrayListUnmanaged(u16) = .empty,
-    pub fn deinit(self: *CompiledModule, a: Allocator) void {
-        self.bytes.deinit(a);
-        self.fn_byte_offsets.deinit(a);
-        self.fn_byte_lens.deinit(a);
-        self.fn_frame_sizes.deinit(a);
-        self.* = .{};
-    }
-    pub fn asBytes(self: *const CompiledModule) []const u8 {
-        return self.bytes.items;
-    }
-    pub fn functionBytes(self: *const CompiledModule, id: ssa.FnId) []const u8 {
-        return self.bytes.items[self.fn_byte_offsets.items[id]..][0..self.fn_byte_lens.items[id]];
-    }
-};
+const image = @import("x86_64/module.zig");
+pub const CompiledModule = image.CompiledModule;
+pub const GlobalPatch = common.GlobalPatch;
+pub const ExternPatch = common.ExternPatch;
 
 fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
     const b = c.b;
@@ -100,6 +85,21 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
         .store64 => try enc.storeBase64(b, a, .rax, base, disp),
         else => return error.UnsupportedOp,
     }
+}
+
+const floats = @import("x86_64/enc_sse.zig");
+const ops = @import("x86_64/ops.zig");
+
+fn condition(op: ssa.Op) ?Cond {
+    return switch (op) {
+        .cmp_eq => .e,
+        .cmp_ne => .ne,
+        .cmp_lt => .l,
+        .cmp_le => .le,
+        .cmp_ult => .b,
+        .cmp_ule => .be,
+        else => null,
+    };
 }
 
 // Stage operands outside the allocator's register set. This also handles
@@ -176,25 +176,30 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
             if (x.op == .urem) try enc.movReg64(b, a, .rax, .rdx);
         },
         .sdiv => {
+            // Arm SDIV wraps MIN / -1. IDIV would fault on that pair.
+            try enc.movImmAuto(b, a, .r11, std.math.maxInt(u64));
+            try enc.cmpReg64(b, a, .r10, .r11);
+            try enc.jccRel32(b, a, .ne, 0);
+            const divide = b.items.len;
+            try enc.xorReg32(b, a, .r11, .r11);
+            try enc.subReg64(b, a, .r11, .rax);
+            try enc.movReg64(b, a, .rax, .r11);
+            try enc.jmpRel32(b, a, 0);
+            const done = b.items.len;
+            try patch(b, divide, done);
             try enc.cqo(b, a);
             try enc.idivReg64(b, a, .r10);
+            try patch(b, done, b.items.len);
         },
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
-            const cc: Cond = switch (x.op) {
-                .cmp_eq => .e,
-                .cmp_ne => .ne,
-                .cmp_lt => .l,
-                .cmp_le => .le,
-                .cmp_ult => .b,
-                .cmp_ule => .be,
-                else => unreachable,
-            };
+            const cc = condition(x.op).?;
             try enc.cmpReg64(b, a, .rax, .r10);
             try enc.movImm32(b, a, .rax, 1);
             try enc.jccRel8(b, a, cc, 5);
             try enc.movImm32(b, a, .rax, 0);
         },
         .select => {
+            try c.read(x.aux, .r11);
             try enc.testReg64(b, a, .rax, .rax);
             try enc.jccRel8(b, a, .ne, 5);
             try enc.movReg64(b, a, .rax, .r11);
@@ -206,114 +211,69 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
 }
 
 const Bytes = std.ArrayListUnmanaged(u8);
-// The patch index counts output elements (bytes here, u32 words on Arm).
-// For rel32 it names the first byte of the displacement.
-const Relocation = union(enum) { call: common.CallPatch, function: common.FnAddrPatch, data: common.RodataPatch };
+const Relocation = image.Relocation;
+const patch = image.patch;
 
-// x86 measures rel32 from the end of the instruction, including its displacement.
-fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
-    if (end < 4 or end > b.items.len) return error.BranchOutOfRange;
-    const delta = @as(i128, target) - @as(i128, end);
-    const rel = std.math.cast(i32, delta) orelse return error.BranchOutOfRange;
-    std.mem.writeInt(i32, b.items[end - 4 ..][0..4], rel, .little);
+fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode) CodegenError!u16 {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var c = Lower{
+        .a = a,
+        .tmp = scratch.allocator(),
+        .b = &result.bytes,
+        .f = f,
+        .mode = mode,
+        .strict = mode.isSfi(),
+        .refs = &result.refs,
+    };
+    try c.run();
+    return std.math.cast(u16, c.frame) orelse return error.FrameTooLarge;
 }
 
 pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) CodegenError!CompiledModule {
-    var out: CompiledModule = .{};
-    errdefer out.deinit(a);
-    var refs: std.ArrayListUnmanaged(Relocation) = .empty;
-    defer refs.deinit(a);
-    const count = m.functions.items.len;
-    try out.fn_byte_offsets.ensureTotalCapacity(a, count);
-    try out.fn_byte_lens.ensureTotalCapacity(a, count);
-    try out.fn_frame_sizes.ensureTotalCapacity(a, count);
-
-    for (m.functions.items) |*f| {
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        const tmp = arena.allocator();
-        var c = Lower{
-            .a = a,
-            .tmp = tmp,
-            .b = &out.bytes,
-            .f = f,
-            .strict = mode.isSfi(),
-            .refs = &refs,
-        };
-        const start = out.code_len;
-        try c.run();
-        out.code_len = std.math.cast(u32, out.bytes.items.len) orelse return error.BranchOutOfRange;
-        out.fn_byte_offsets.appendAssumeCapacity(start);
-        out.fn_byte_lens.appendAssumeCapacity(out.code_len - start);
-        out.fn_frame_sizes.appendAssumeCapacity(std.math.cast(u16, c.frame) orelse return error.FrameTooLarge);
-    }
-
-    const data_start = std.mem.alignForward(usize, out.bytes.items.len, m.rodata_alignment);
-    while (out.bytes.items.len < data_start) try out.bytes.append(a, 0x90); // NOP
-    out.code_len = std.math.cast(u32, data_start) orelse return error.BranchOutOfRange;
-    if (m.rodata.items.len > std.math.maxInt(usize) - out.bytes.items.len) return error.RipOutOfRange;
-    try out.bytes.appendSlice(a, m.rodata.items);
-    for (refs.items) |ref| switch (ref) {
-        .call => |p| {
-            if (p.callee >= count) return error.UnsupportedOp;
-            try patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[p.callee]);
-        },
-        .function => |p| {
-            if (p.target_fn >= count) return error.UnsupportedOp;
-            patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[p.target_fn]) catch return error.RipOutOfRange;
-        },
-        .data => |p| {
-            if (p.rodata_offset > m.rodata.items.len) return error.RipOutOfRange;
-            patch(&out.bytes, p.word_idx + 4, @as(usize, out.code_len) + p.rodata_offset) catch return error.RipOutOfRange;
-        },
-    };
-
-    // Vtable entries hold signed offsets relative to the slot itself.
-    const rodata = out.bytes.items[out.code_len..];
-    for (m.vtable_entries.items) |slot| {
-        if (slot.callee >= count or slot.rodata_offset > rodata.len or rodata.len - slot.rodata_offset < 4) return error.UnsupportedOp;
-        const delta = @as(i64, out.fn_byte_offsets.items[slot.callee]) - out.code_len - slot.rodata_offset;
-        std.mem.writeInt(i32, rodata[slot.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.RipOutOfRange, .little);
-    }
-    return out;
+    return image.compile(a, m, mode, compileFunction);
 }
 
 const common = @import("common.zig");
 const Loc = common.Loc;
-const Config = struct {
-    pub const CodegenMode = @import("x86_64.zig").CodegenMode;
-    pub const CodegenError = @import("x86_64.zig").CodegenError;
-    pub const MAX_PARAMS = ARG_REGS.len;
-    pub const ABI_GPR = 0xfc7;
-    pub const ABI_FPR = 0xffff;
-    pub const LINK_REGISTER = false;
-    pub const REMAT_CONSTANTS = false;
-    pub const NATIVE_CALLER_REGS = CALLER_REGS;
-    pub const MAX_FRAME = std.math.maxInt(u16);
-    pub fn guardedFrame(_: @This().CodegenMode) bool {
-        return false;
-    }
-    pub fn validAlignment(al: u32) bool {
-        return al <= 16 and std.math.isPowerOfTwo(al);
-    }
+fn ArchConfig(comptime win: bool) type {
+    return struct {
+        pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+        pub const CodegenError = @import("x86_64.zig").CodegenError;
+        pub const MAX_PARAMS = std.math.maxInt(u8);
+        pub const ABI_GPR = if (win) 0xf07 else 0xfc7;
+        pub const ABI_FPR = 0xffff;
+        pub const LINK_REGISTER = false;
+        pub const REMAT_CONSTANTS = false;
+        pub const NATIVE_CALLER_REGS = CALLER_REGS;
+        pub const MAX_FRAME = std.math.maxInt(u16);
+        pub fn guardedFrame(_: @This().CodegenMode) bool {
+            return false;
+        }
+        pub fn validAlignment(al: u32) bool {
+            return al <= 16 and std.math.isPowerOfTwo(al);
+        }
 
-    pub const MAX_REGS = 16;
-    pub const ARG_REGS: []const u5 = &.{ 7, 6, 2, 1, 8, 9 };
-    // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
-    pub const CALLER_REGS: []const u5 = &.{ 7, 6, 8, 9 };
-    // Indexed sandbox accesses use r15 even in native mode.
-    pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
-    pub const CALLEE_REGS_SFI: []const u5 = &.{};
-};
-const ra = @import("regalloc.zig").For(Config);
+        pub const MAX_REGS = 16;
+        pub const ARG_REGS: []const u5 = if (win) &.{ 1, 2, 8, 9 } else &.{ 7, 6, 2, 1, 8, 9 };
+        // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
+        pub const CALLER_REGS: []const u5 = if (win) &.{ 8, 9 } else &.{ 7, 6, 8, 9 };
+        // Indexed sandbox accesses use r15 even in native mode.
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+        pub const CALLEE_REGS_SFI: []const u5 = &.{};
+    };
+}
+const Config = ArchConfig(false);
+const Win = ArchConfig(true);
 fn register(r: Reg) Loc {
     return .{ .tag = .reg, .val = @backingInt(r) };
 }
 fn reg(loc: Loc) Reg {
     return @fromBackingInt(@intCast(loc.val));
 }
-fn argument(index: usize) Loc {
-    return .{ .tag = .reg, .val = Config.ARG_REGS[index] };
+fn argument(regs: []const u5, index: usize, stack: u32) Loc {
+    if (index < regs.len) return .{ .tag = .reg, .val = regs[index] };
+    return .{ .tag = .spill, .val = stack + @as(u32, @intCast(index - regs.len)) * 8 };
 }
 const Edge = struct { end: usize, block: ?u32 };
 const Lower = struct {
@@ -322,27 +282,59 @@ const Lower = struct {
     b: *Bytes,
     f: *const ssa.Function,
     strict: bool,
+    mode: CodegenMode,
+    use_count: []const u32 = &.{},
+    save_offset: u32 = 0,
+    has_syscall: bool = false,
     refs: *std.ArrayListUnmanaged(Relocation),
     loc: []const Loc = &.{},
     edges: std.ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
     saves: []const u5 = &.{},
     fuel: bool = false,
+    fn argRegs(c: *Lower) []const u5 {
+        return if (c.mode == .native_win64) Win.ARG_REGS else Config.ARG_REGS;
+    }
+    fn shadow(c: *Lower) u32 {
+        return if (c.mode == .native_win64) 32 else 0;
+    }
     fn plan(c: *Lower) !void {
         for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
-            .param => if (c.f.insts.items(.aux)[i] >= Config.ARG_REGS.len) return error.TooManyCallArgs,
+            .param => if (c.f.insts.items(.aux)[i] >= (if (c.strict) @as(u32, Config.ARG_REGS.len) else Config.MAX_PARAMS)) return error.TooManyCallArgs,
             .call, .call_indirect => if (c.strict) return error.DirectCallForbiddenInSfi,
-            .syscall => if (c.strict) return error.SyscallForbiddenInSfi,
-            .global_addr, .extern_addr => return if (c.strict) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
+            .syscall => {
+                if (c.strict) return error.SyscallForbiddenInSfi;
+                c.has_syscall = true;
+            },
+            .global_addr, .extern_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             else => {},
         };
+        return if (c.mode == .native_win64) c.allocate(Win) else c.allocate(Config);
+    }
+    fn allocate(c: *Lower, comptime Arch: type) !void {
+        const ra = @import("regalloc.zig").For(Arch);
         const allocation = try c.tmp.create(ra.Allocation);
         allocation.* = try ra.allocate(c.tmp, c.f, if (c.strict) .sfi_x86_64_v1_strict else .native, &.{});
+        // Home space precedes outgoing stack arguments. Syscalls also
+        // borrow the two nonvolatile Win64 registers used as SysV inputs.
+        const home = if (allocation.has_calls) c.shadow() else 0;
+        const syscall = c.mode == .native_win64 and c.has_syscall;
+        if (syscall) {
+            allocation.saved_callee[allocation.saved_callee_len..][0..2].* = .{ 7, 6 };
+            allocation.saved_callee_len += 2;
+        }
+        const extra = home + @as(u32, if (syscall) 16 else 0);
+        if (allocation.frame_size + extra > Config.MAX_FRAME) return error.FrameTooLarge;
+        if (extra != 0) for (allocation.locs) |*loc| {
+            if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
+        };
+        c.save_offset = home + allocation.outgoing_bytes;
+        c.use_count = allocation.use_count;
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
-        c.frame = @intCast(allocation.frame_size);
+        c.frame = @intCast(allocation.frame_size + extra);
     }
-    fn read(c: *Lower, v: u32, r: Reg) !void {
+    pub fn read(c: *Lower, v: u32, r: Reg) !void {
         try c.emitMove(register(r), c.loc[v]);
     }
     pub fn emitMove(c: *Lower, dst: Loc, src: Loc) CodegenError!void {
@@ -364,7 +356,7 @@ const Lower = struct {
         try common.emitParallelMoves(c.tmp, moves, @backingInt(Reg.rax), c);
     }
     fn finish(c: *Lower) !void {
-        for (c.saves, 0..) |r, j| try enc.loadRsp64(c.b, c.a, @fromBackingInt(@intCast(r)), @intCast(j * 8));
+        for (c.saves, 0..) |r, j| try enc.loadRsp64(c.b, c.a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
         if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
         try enc.ret(c.b, c.a);
@@ -392,27 +384,56 @@ const Lower = struct {
             try enc.movReg64(b, a, .rbp, .rsp);
         }
         if (c.frame != 0) try enc.subImm64(b, a, .rsp, c.frame);
-        for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(j * 8));
+        for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
         var params: std.ArrayListUnmanaged(common.Move) = .empty;
         for (c.f.insts.items(.op), 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {
-            try params.append(c.tmp, .{ .dst = c.loc[i], .src = argument(c.f.insts.items(.aux)[i]) });
+            try params.append(c.tmp, .{ .dst = c.loc[i], .src = argument(c.argRegs(), c.f.insts.items(.aux)[i], @as(u32, @intCast(c.frame)) + 16 + c.shadow()) });
         };
         try c.parallel(params.items);
         const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);
         for (c.f.blocks.items, 0..) |blk, id| {
             starts[id] = b.items.len;
+            var fused: ?Cond = null;
             for (blk.inst_start..blk.inst_end) |i| {
                 const x = c.f.insts.get(i);
+                if (!c.strict and c.use_count[i] == 1 and i + 1 < blk.inst_end and c.f.insts.items(.op)[i + 1] == .branch and c.f.insts.items(.lhs)[i + 1] == i) {
+                    fused = condition(x.op);
+                    if (fused != null) {
+                        try c.read(x.lhs, .rax);
+                        try c.read(x.rhs, .r10);
+                        try enc.cmpReg64(b, a, .rax, .r10);
+                        continue;
+                    }
+                    fused = try floats.compare(c, x);
+                    if (fused != null) continue;
+                }
                 switch (x.op) {
                     .block, .param, .nop, .stack_alloc, .phi => continue,
                     .jump => try c.edge(id, x.aux),
                     .branch => {
-                        try c.read(x.lhs, .rax);
-                        try enc.testReg64(b, a, .rax, .rax);
-                        try enc.jccRel32(b, a, .e, 0);
+                        var unordered_false: ?usize = null;
+                        if (fused) |cc| {
+                            // UCOMISD sets parity on unordered. NaN != x
+                            // skips JE, while NaN == x takes the false edge.
+                            switch (c.f.insts.items(.op)[x.lhs]) {
+                                .fcmp_eq => {
+                                    try enc.jccRel32(b, a, .p, 0);
+                                    unordered_false = b.items.len;
+                                },
+                                .fcmp_ne => try enc.jccRel8(b, a, .p, 6),
+                                else => {},
+                            }
+                            try enc.jccRel32(b, a, @fromBackingInt(@backingInt(cc) ^ 1), 0);
+                            fused = null;
+                        } else {
+                            try c.read(x.lhs, .rax);
+                            try enc.testReg64(b, a, .rax, .rax);
+                            try enc.jccRel32(b, a, .e, 0);
+                        }
                         const end = b.items.len;
                         try c.edge(id, x.rhs);
                         try patch(b, end, b.items.len);
+                        if (unordered_false) |site| try patch(b, site, b.items.len);
                         try c.edge(id, x.aux);
                     },
                     .ret => {
@@ -420,24 +441,39 @@ const Lower = struct {
                         try c.finish();
                     },
                     .load8, .load32, .load64, .store8, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => try memoryOp(c, x),
-                    .fn_ptr, .str_ptr => {
+                    .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
+                    .adds_c, .subs_b, .atomic_fence => if (c.strict) return error.UnsupportedOp else try ops.emit(c, x),
+                    .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .memchr => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
+                    .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
                         if (c.strict) return error.UnsupportedOp;
                         try enc.leaRipRel32(b, a, .rax, 0);
                         const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
-                        try c.refs.append(a, if (x.op == .str_ptr) .{ .data = .{ .word_idx = at - 4, .rodata_offset = x.lhs, .rd = @backingInt(Reg.rax) } } else .{ .function = .{ .word_idx = at - 4, .target_fn = x.aux, .rd = @backingInt(Reg.rax) } });
+                        try c.refs.append(a, switch (x.op) {
+                            .global_addr => .{ .global = .{ .word_idx = at - 4, .offset = x.lhs, .rd = 0 } },
+                            .extern_addr => .{ .external = .{ .word_idx = at - 4, .sym_id = x.lhs, .rd = 0 } },
+                            .str_ptr => .{ .data = .{ .word_idx = at - 4, .rodata_offset = x.lhs, .rd = 0 } },
+                            .fn_ptr => .{ .function = .{ .word_idx = at - 4, .target_fn = x.aux, .rd = 0 } },
+                            else => unreachable,
+                        });
                     },
                     .call, .call_indirect, .syscall => {
                         const args = c.f.callArgsOf(i);
-                        if (args.len > 6) return error.TooManyCallArgs;
+                        const regs = if (x.op == .syscall) Config.ARG_REGS else c.argRegs();
+                        if (x.op == .syscall and args.len > regs.len) return error.TooManyCallArgs;
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
+                        // Store outgoing arguments before shuffling their sources.
                         var moves: [Config.ARG_REGS.len]common.Move = undefined;
-                        for (args, 0..) |v, j| moves[j] = .{ .dst = if (x.op == .syscall and j == 3) register(.r10) else argument(j), .src = c.loc[v] };
-                        try c.parallel(moves[0..args.len]);
+                        for (args, 0..) |v, j| {
+                            const dst = if (x.op == .syscall and j == 3) register(.r10) else argument(regs, j, c.shadow());
+                            if (j >= regs.len) {
+                                try c.emitMove(dst, c.loc[v]);
+                            } else moves[j] = .{ .dst = dst, .src = c.loc[v] };
+                        }
+                        try c.parallel(moves[0..@min(regs.len, args.len)]);
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);
                         } else if (x.op == .call_indirect) {
-                            try c.read(x.aux, .r11);
                             try enc.callReg64(b, a, .r11);
                         } else {
                             try enc.callRel32(b, a, 0);
