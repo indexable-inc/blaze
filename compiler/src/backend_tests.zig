@@ -323,6 +323,44 @@ test "pruning follows str_ptr left overlap, out-of-range load and scaled gep" {
     try testing.expectEqualSlices(ssa.FnId, &.{ 0, 1, 2, 3, 4, ssa.NONE }, map);
 }
 
+test "native IPRA drops a save only across a direct internal leaf call" {
+    const a = testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var leaf = try SsaBuilder.init(a, "increment", &.{.u64}, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(1)));
+    const id = try m.addFunction(a, try leaf.finish());
+
+    const Kind = enum { direct, indirect, external };
+    for ([_]Kind{ .direct, .indirect, .external }) |kind| {
+        var b = try SsaBuilder.init(a, @tagName(kind), &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const live = try b.param(0);
+        // A distinct argument catches accidental reuse of the leaf's parameter register.
+        const arg = try b.constU64(3);
+        const value = switch (kind) {
+            .direct => try b.call(id, .u64, &.{arg}),
+            .indirect => try b.callIndirect(try b.fnPtr(id), .u64, &.{arg}),
+            .external => try b.callIndirect(try b.externAddr(try m.internExternSym(a, "labs")), .u64, &.{arg}),
+        };
+        try b.ret(try b.add(live, value));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    try opt.validateModule(a, &m);
+    var code = try aarch64.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    // FP/LR alone vs FP/LR plus an aligned callee-save slot.
+    try testing.expectEqualSlices(u32, &.{ 16, 32, 32 }, code.fn_frame_sizes.items[1..]);
+    var arena = try jit.JitArena.load(a, &code);
+    defer arena.deinit();
+    try testing.expectEqual(45, try arena.call1(1, 41));
+    try testing.expectEqual(45, try arena.call1(2, 41));
+    try testing.expectEqual(44, try arena.call1(3, 41));
+}
+
 test "native ten argument call preserves register and stack argument order" {
     const a = testing.allocator;
     var m: Module = .{};

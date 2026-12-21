@@ -545,6 +545,15 @@ pub const SsaBuilder = struct {
         var_id: VarId,
     };
 
+    const DefContext = struct {
+        pub fn hash(_: DefContext, k: VarKey) u64 {
+            return (@as(u64, k.block) *% 0x9e3779b97f4a7c15) ^ (@as(u64, k.var_id) *% 0xd6e8feb86659fd93);
+        }
+        pub fn eql(_: DefContext, a: VarKey, b: VarKey) bool {
+            return a.block == b.block and a.var_id == b.var_id;
+        }
+    };
+
     const IncompletePhi = struct {
         var_id: VarId,
         phi: ValueId,
@@ -566,16 +575,17 @@ pub const SsaBuilder = struct {
         }
     };
 
+    // During construction rhs indexes this table even after forwarding.
     const PhiNode = struct {
-        block: BlockId,
-        ty: IrType,
-        incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty,
-        removed: bool = false,
+        start: u32 = 0,
+        count: u32 = 0,
+        first_user: u32 = NONE,
 
-        fn deinit(self: *PhiNode, allocator: Allocator) void {
-            self.incomings.deinit(allocator);
+        fn inputs(node: PhiNode, builder: *const SsaBuilder) []const PhiIncoming {
+            return builder.inputs.items[node.start..][0..node.count];
         }
     };
+    const PhiUse = struct { user: ValueId, next: u32 };
 
     const PendingStore8 = struct { ptr: ValueId = NONE, base_off: u32 = 0, len: u8 = 0, bytes: [8]u8 = undefined };
     allocator: Allocator,
@@ -592,9 +602,11 @@ pub const SsaBuilder = struct {
     pending_store: PendingStore8 = .{},
 
     // Braun SSA state
-    current_def: std.AutoHashMapUnmanaged(VarKey, ValueId) = .empty,
+    current_def: std.HashMapUnmanaged(VarKey, ValueId, DefContext, 80) = .empty,
     var_types: std.AutoHashMapUnmanaged(VarId, IrType) = .empty,
-    phi_nodes: std.AutoHashMapUnmanaged(ValueId, PhiNode) = .empty,
+    phi_nodes: std.ArrayListUnmanaged(PhiNode) = .empty,
+    inputs: std.ArrayListUnmanaged(PhiIncoming) = .empty,
+    uses: std.ArrayListUnmanaged(PhiUse) = .empty,
     redirect: std.ArrayListUnmanaged(ValueId) = .empty,
     has_redirects: bool = false,
 
@@ -619,8 +631,8 @@ pub const SsaBuilder = struct {
         self.blocks.deinit(self.allocator);
         self.current_def.deinit(self.allocator);
         self.var_types.deinit(self.allocator);
-        var pit = self.phi_nodes.valueIterator();
-        while (pit.next()) |pn| pn.deinit(self.allocator);
+        self.inputs.deinit(self.allocator);
+        self.uses.deinit(self.allocator);
         self.phi_nodes.deinit(self.allocator);
         self.redirect.deinit(self.allocator);
     }
@@ -690,24 +702,25 @@ pub const SsaBuilder = struct {
     }
 
     pub fn readVar(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {
-        if (self.current_def.get(.{ .block = blk, .var_id = var_id })) |v| {
-            const r = self.resolve(v);
-            if (r != v) {
-                try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, r);
-            }
-            return r;
+        if (self.current_def.getPtr(.{ .block = blk, .var_id = var_id })) |v| {
+            if (self.has_redirects) v.* = self.resolve(v.*);
+            return v.*;
         }
         return self.readVarRecursive(var_id, blk);
     }
 
     fn readVarRecursive(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {
+        const block = &self.blocks.items[blk];
+        if (block.sealed and block.preds.items.len == 1) {
+            const v = try self.readVar(var_id, block.preds.items[0]);
+            try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, v);
+            return v;
+        }
         const ty = self.var_types.get(var_id) orelse .u64;
         var val: ValueId = undefined;
         if (!self.blocks.items[blk].sealed) {
             val = try self.createPhiNode(blk, ty);
             try self.blocks.items[blk].incomplete_phis.append(self.allocator, .{ .var_id = var_id, .phi = val });
-        } else if (self.blocks.items[blk].preds.items.len == 1) {
-            val = try self.readVar(var_id, self.blocks.items[blk].preds.items[0]);
         } else {
             val = try self.createPhiNode(blk, ty);
             // Write phi before recursing to break cyclic dependencies in loops.
@@ -723,36 +736,47 @@ pub const SsaBuilder = struct {
             .op = .phi,
             .ty = ty,
             .lhs = 0,
-            .rhs = 0,
+            .rhs = @intCast(self.phi_nodes.items.len),
             .aux = blk,
         });
         try self.blocks.items[blk].phis.append(self.allocator, id);
-        try self.phi_nodes.put(self.allocator, id, .{ .block = blk, .ty = ty });
+        try self.phi_nodes.append(self.allocator, .{});
         return id;
     }
 
-    fn addPhiOperands(self: *SsaBuilder, var_id: VarId, phi: ValueId) Allocator.Error!ValueId {
-        const blk = self.phi_nodes.get(phi).?.block;
-        const pred_count = self.blocks.items[blk].preds.items.len;
-        // Copy predecessor ids locally in case recursion grows blocks array.
-        const preds_copy = try self.allocator.alloc(BlockId, pred_count);
-        defer self.allocator.free(preds_copy);
-        @memcpy(preds_copy, self.blocks.items[blk].preds.items);
+    fn phiNode(self: *const SsaBuilder, phi: ValueId) *PhiNode {
+        return &self.phi_nodes.items[self.insts.items(.rhs)[phi]];
+    }
 
-        for (preds_copy) |pred| {
+    fn addPhiOperands(self: *SsaBuilder, var_id: VarId, phi: ValueId) Allocator.Error!ValueId {
+        // Recursive reads grow both flat pools but never change CFG edges.
+        const preds = self.blocks.items[self.insts.items(.aux)[phi]].preds.items;
+        const start = self.inputs.items.len;
+        try self.inputs.resize(self.allocator, start + preds.len);
+        for (preds, start..) |pred, i| {
             const v = try self.readVar(var_id, pred);
-            const node = self.phi_nodes.getPtr(phi).?;
-            try node.incomings.append(self.allocator, .{ .block = pred, .value = v });
+            self.inputs.items[i] = .{ .block = pred, .value = v };
+        }
+        // Publish uses only after all inputs are known, so recursive
+        // elimination cannot collapse a partially filled phi.
+        const node = self.phiNode(phi);
+        node.start = @intCast(start);
+        node.count = @intCast(preds.len);
+        for (node.inputs(self)) |inc| {
+            const v = self.resolve(inc.value);
+            if (v == phi or self.insts.items(.op)[v] != .phi) continue;
+            const source = self.phiNode(v);
+            try self.uses.append(self.allocator, .{ .user = phi, .next = source.first_user });
+            source.first_user = @intCast(self.uses.items.len - 1);
         }
         return self.tryRemoveTrivialPhi(phi);
     }
 
     fn tryRemoveTrivialPhi(self: *SsaBuilder, phi: ValueId) Allocator.Error!ValueId {
-        const node = self.phi_nodes.getPtr(phi) orelse return self.resolve(phi);
-        if (node.removed) return self.resolve(phi);
-
+        if (self.insts.items(.op)[phi] != .phi) return self.resolve(phi);
+        const node = self.phiNode(phi);
         var same: ValueId = NONE;
-        for (node.incomings.items) |inc| {
+        for (node.inputs(self)) |inc| {
             const v = self.resolve(inc.value);
             if (v == same or v == phi) continue;
             if (same != NONE) return phi; // Non-trivial: at least two distinct operands
@@ -769,36 +793,25 @@ pub const SsaBuilder = struct {
             @memset(self.redirect.items[old_len..], NONE);
         }
         self.has_redirects = true;
-        node.removed = true;
         self.redirect.items[phi] = same;
         self.insts.items(.op)[phi] = .copy;
         self.insts.items(.lhs)[phi] = same;
 
-        // Collect other phis that referenced `phi` and recursively check them.
-        var affected: std.ArrayListUnmanaged(ValueId) = .empty;
-        defer affected.deinit(self.allocator);
-
-        var it = self.phi_nodes.iterator();
-        while (it.next()) |entry| {
-            const other_id = entry.key_ptr.*;
-            const other = entry.value_ptr;
-            if (other.removed or other_id == phi) continue;
-            var changed = false;
-            for (other.incomings.items) |*inc| {
-                if (self.resolve(inc.value) == phi or inc.value == phi) {
-                    inc.value = same;
-                    changed = true;
-                }
+        // Recheck direct users and transfer surviving edges to the new root.
+        var edge = node.first_user;
+        while (edge != NONE) {
+            const use = &self.uses.items[edge];
+            const next = use.next;
+            const user = use.user;
+            _ = try self.tryRemoveTrivialPhi(user);
+            const target = self.resolve(same);
+            if (target != user and self.insts.items(.op)[user] == .phi and self.insts.items(.op)[target] == .phi) {
+                const source = self.phiNode(target);
+                use.next = source.first_user;
+                source.first_user = edge;
             }
-            if (changed) {
-                try affected.append(self.allocator, other_id);
-            }
+            edge = next;
         }
-
-        for (affected.items) |other_phi| {
-            _ = try self.tryRemoveTrivialPhi(other_phi);
-        }
-
         return self.resolve(same);
     }
 
@@ -1318,9 +1331,9 @@ pub const SsaBuilder = struct {
             }.f;
             for (self.blocks.items) |*b| {
                 for (b.phis.items) |phi_id| {
-                    const node = self.phi_nodes.get(phi_id).?;
-                    if (node.removed) continue;
-                    for (node.incomings.items) |inc| mark(self, used, inc.value);
+                    if (old_ops[phi_id] != .phi) continue;
+                    const node = self.phiNode(phi_id);
+                    for (node.inputs(self)) |inc| mark(self, used, inc.value);
                 }
                 for (b.body.items) |old_id| {
                     switch (old_ops[old_id]) {
@@ -1421,14 +1434,14 @@ pub const SsaBuilder = struct {
             });
 
             for (blk.phis.items) |phi_id| {
-                const node = self.phi_nodes.get(phi_id).?;
-                if (node.removed) continue;
+                if (old_ops[phi_id] != .phi) continue;
+                const node = self.phiNode(phi_id);
                 const new_id: ValueId = @intCast(out.insts.len);
-                incoming_count += node.incomings.items.len;
+                incoming_count += node.inputs(self).len;
                 remap[phi_id] = new_id;
                 out.insts.appendAssumeCapacity(.{
                     .op = .phi,
-                    .ty = node.ty,
+                    .ty = old_tys[phi_id],
                     .lhs = 0,
                     .rhs = 0,
                     .aux = @intCast(b_idx),
@@ -1465,12 +1478,13 @@ pub const SsaBuilder = struct {
         const rhss = out.insts.items(.rhs);
         const auxs = out.insts.items(.aux);
 
+        // Resolve redirects once per forwarded definition, not per operand.
+        for (self.redirect.items, 0..) |to, i| {
+            if (to != NONE) remap[i] = remap[self.resolve(to)];
+        }
         const mapVal = struct {
-            inline fn f(builder: *const SsaBuilder, map: []const ValueId, v: ValueId) ValueId {
-                if (v == NONE) return NONE;
-                if (!builder.has_redirects) return map[v];
-                const r = builder.resolve(v);
-                return map[r];
+            inline fn f(map: []const ValueId, v: ValueId) ValueId {
+                return if (v == NONE) NONE else map[v];
             }
         }.f;
 
@@ -1478,18 +1492,18 @@ pub const SsaBuilder = struct {
         try out.phi_incomings.ensureTotalCapacity(self.allocator, incoming_count);
         for (self.blocks.items) |*blk| {
             for (blk.phis.items) |old_phi_id| {
-                const node = self.phi_nodes.get(old_phi_id).?;
-                if (node.removed) continue;
+                if (old_ops[old_phi_id] != .phi) continue;
+                const node = self.phiNode(old_phi_id);
                 const new_phi_id = remap[old_phi_id];
                 const start: u32 = @intCast(out.phi_incomings.items.len);
-                for (node.incomings.items) |inc| {
+                for (node.inputs(self)) |inc| {
                     out.phi_incomings.appendAssumeCapacity(.{
                         .block = inc.block,
-                        .value = mapVal(self, remap, inc.value),
+                        .value = mapVal(remap, inc.value),
                     });
                 }
                 lhss[new_phi_id] = start;
-                rhss[new_phi_id] = @intCast(node.incomings.items.len);
+                rhss[new_phi_id] = @intCast(node.inputs(self).len);
             }
         }
 
@@ -1536,28 +1550,28 @@ pub const SsaBuilder = struct {
                 .sfi_store8,
                 .sfi_store64,
                 => {
-                    lhss[i] = mapVal(self, remap, lhss[i]);
-                    rhss[i] = mapVal(self, remap, rhss[i]);
+                    lhss[i] = mapVal(remap, lhss[i]);
+                    rhss[i] = mapVal(remap, rhss[i]);
                 },
                 .select, .memchr, .atomic_cas => {
-                    lhss[i] = mapVal(self, remap, lhss[i]);
-                    rhss[i] = mapVal(self, remap, rhss[i]);
-                    auxs[i] = mapVal(self, remap, auxs[i]);
+                    lhss[i] = mapVal(remap, lhss[i]);
+                    rhss[i] = mapVal(remap, rhss[i]);
+                    auxs[i] = mapVal(remap, auxs[i]);
                 },
                 .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
-                    lhss[i] = mapVal(self, remap, lhss[i]);
+                    lhss[i] = mapVal(remap, lhss[i]);
                 },
                 .store8, .store32, .store64, .gep => {
-                    lhss[i] = mapVal(self, remap, lhss[i]);
-                    rhss[i] = mapVal(self, remap, rhss[i]);
+                    lhss[i] = mapVal(remap, lhss[i]);
+                    rhss[i] = mapVal(remap, rhss[i]);
                 },
                 .call, .call_indirect, .syscall => {
-                    if (ops[i] == .call_indirect) auxs[i] = mapVal(self, remap, auxs[i]);
+                    if (ops[i] == .call_indirect) auxs[i] = mapVal(remap, auxs[i]);
                     const old_start = lhss[i];
                     const argc = rhss[i];
                     const new_start: u32 = @intCast(out.call_args.items.len);
                     for (self.call_args.items[old_start .. old_start + argc]) |a| {
-                        out.call_args.appendAssumeCapacity(mapVal(self, remap, a));
+                        out.call_args.appendAssumeCapacity(mapVal(remap, a));
                     }
                     lhss[i] = new_start;
                 },
