@@ -21,6 +21,7 @@ const lookup = @import("lookup.zig");
 pub const blanketMethod = lookup.blanketMethod;
 pub const selectMethod = lookup.selectMethod;
 pub const lookupReceiverMethod = lookup.lookupReceiverMethod;
+pub const libraryMethod = lookup.libraryMethod;
 pub const lookupRefBlanketMethod = lookup.lookupRefBlanketMethod;
 pub const matchesBlanketBound = lookup.matchesBlanketBound;
 pub const lookupBlanketDefault = lookup.lookupBlanketDefault;
@@ -86,10 +87,16 @@ pub fn explicitStdOwner(self: *FnLowerer, segs: PathSegs) bool {
 }
 
 pub fn scopedOwner(self: *FnLowerer, segs: PathSegs) !?ItemId {
-    if (segs.len < 2 or self.explicitStdOwner(segs)) return null;
+    if (segs.len < 2) return null;
+    if (self.importedOwner(segs)) |binding|
+        return self.res.libraryType(self.ws, self.file_id, binding.namespace, binding.name);
     const owner = self.ws.interner.lookup(self.tokSlice(segs.toks[segs.len - 2])) orelse return null;
     if (segs.len == 2) return self.lookupBlockUse(owner) orelse self.res.scopedType(self.scope, owner);
-    const scope = try self.moduleScope(segs.toks[0 .. segs.len - 2]) orelse return null;
+    const scope = try self.moduleScope(segs.toks[0 .. segs.len - 2]) orelse {
+        if (segs.len != 4 or !self.explicitStdOwner(segs)) return null;
+        const namespace = self.ws.interner.lookup(self.tokSlice(segs.toks[1])) orelse return null;
+        return self.res.libraryType(self.ws, self.file_id, namespace, owner);
+    };
     return self.res.scopedType(scope, owner);
 }
 
@@ -157,6 +164,8 @@ pub fn localAlias(self: *FnLowerer, start: u32, close: u32, owner: SymId) Alloca
 
 pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
     if (segs.len == 2 and std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self")) return self.self_ty;
+    if (segs.len == 2 and segs.toks[0] == segs.start + 1 and segs.toks[1] == segs.start + 4 and self.lexed().tokens.items(.tag)[segs.start] == .lt)
+        return self.resolveTypeSpan(segs.start + 1, segs.start + 2);
     if (segs.len == 2 and segs.start == segs.toks[0]) {
         if (try localAlias(self, segs.start, segs.toks[1] - 2, owner)) |ty| return ty;
     }
@@ -164,6 +173,11 @@ pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
     if (try @import("../../call/simd.zig").vectorType(self, owner_name)) |ty| return ty;
     if (try self.tctx.neonType(self.gpa, self.ws, owner_name)) |ty| return ty;
     if (segs.len > 2 or segs.start != segs.toks[0] or segs.toks[1] > segs.toks[0] + 2 or self.explicitStdOwner(segs)) {
+        if (self.explicitStdOwner(segs)) {
+            if (try self.scopedOwner(segs)) |item| {
+                if (self.tctx.item_to_type.get(item)) |ty| return ty;
+            }
+        }
         const ty = try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1);
         if (self.explicitStdOwner(segs) and !self.tctx.isIoError(ty)) return typeck.TY_ERROR;
         return ty;

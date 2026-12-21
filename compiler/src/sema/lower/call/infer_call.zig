@@ -8,7 +8,6 @@ const TypeId = root.TypeId;
 const substWithUses = root.substWithUses;
 const resolveFnSpec = root.resolveFnSpec;
 const FnLowerer = root.FnLowerer;
-const floatQueryType = FnLowerer.floatQueryType;
 const pathSegments = FnLowerer.pathSegments;
 const primitiveFromName = root.primitiveFromName;
 const reverseType = @import("construct.zig").reverseType;
@@ -87,7 +86,12 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                     return self.tctx.internResult(self.gpa, try self.tctx.internMetadata(self.gpa), try self.tctx.internIoError(self.gpa));
                 if (std.mem.eql(u8, owner_nm, "String") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "from")))
                     return self.tctx.internString(self.gpa);
-                if (primitiveFromName(owner_nm)) |pty| return floatQueryType(pty, last_nm) orelse pty;
+                if (primitiveFromName(owner_nm)) |pty| {
+                    if (self.libraryMethod(pty, last_nm)) |item| {
+                        if (self.tctx.fn_sigs.get(item)) |sig| return sig.ret_ty;
+                    }
+                    return pty;
+                }
                 const owner = try self.ws.interner.intern(self.gpa, owner_nm);
                 const shadowed = scope.lookupBlockUse(owner) != null or self.res.scopedType(module, owner) != null;
                 const local_alias: ?TypeId = if (!shadowed and fi == self.file_id and segments.len == 2 and ctx.macro_ast == null and self.importedOwner(segments) == null) blk: {

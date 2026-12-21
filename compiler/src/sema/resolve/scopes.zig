@@ -142,9 +142,50 @@ pub const ScopeHash = struct {
 };
 const ScopeMap = std.HashMapUnmanaged(u64, u32, ScopeHash, std.hash_map.default_max_load_percentage);
 
+pub const Intrinsic = enum {
+    bswap,
+    bitreverse,
+    unchecked_shl,
+    unchecked_shr,
+    unchecked_div,
+    unchecked_rem,
+    sqrt,
+    ceil,
+    floor,
+    round,
+    trunc,
+    fabs,
+    exp,
+    minimum_number_nsz_f32,
+    minimum_number_nsz_f64,
+    maximum_number_nsz_f32,
+    maximum_number_nsz_f64,
+    copysignf32,
+    copysignf64,
+    saturating_add,
+    saturating_sub,
+    unsupported,
+    transmute,
+    rotate_left,
+    rotate_right,
+    ctpop,
+    ctlz,
+    cttz,
+    cold_path,
+    add_with_overflow,
+    sub_with_overflow,
+    mul_with_overflow,
+    wrapping_add,
+    wrapping_sub,
+    wrapping_mul,
+    unchecked_add,
+    unchecked_sub,
+    unchecked_mul,
+};
 pub const ResolveResult = struct {
     pub const BuiltinAlias = struct { name: SymId, namespace: SymId };
 
+    intrinsics: std.AutoHashMapUnmanaged(ItemId, Intrinsic) = .empty,
     item_by_node: std.AutoHashMapUnmanaged(BlockNode, ItemId) = .empty,
     declaring_block: std.AutoHashMapUnmanaged(ItemId, NodeIndex) = .empty,
     block_parents: std.AutoHashMapUnmanaged(BlockNode, NodeIndex) = .empty,
@@ -241,6 +282,7 @@ pub const ResolveResult = struct {
     }
 
     pub fn deinit(self: *ResolveResult, gpa: Allocator) void {
+        self.intrinsics.deinit(gpa);
         var names = self.link_names.valueIterator();
         while (names.next()) |name| gpa.free(name.*);
         self.link_names.deinit(gpa);
@@ -465,12 +507,30 @@ pub const ResolveResult = struct {
         return self.crate_scopes.get(name);
     }
 
+    // Builtin imports retain their namespace even when the facade crate
+    // is absent. Recover the nominal item before looking up impls.
+    pub fn libraryType(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, namespace: SymId, owner: SymId) ?ItemId {
+        for ([_][]const u8{ "std", "alloc", "core" }) |crate| {
+            const symbol = ws.interner.lookup(crate) orelse continue;
+            const root = self.externalScope(ws, file, symbol) orelse continue;
+            const scope = self.moduleSegment(ws, file, root, namespace, false, null) orelse continue;
+            if (self.scopedType(scope, owner)) |item| return item;
+        }
+        return null;
+    }
+
     pub fn moduleSegment(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, scope: ScopeId, name: SymId, first: bool, block_root: ?ItemId) ?ScopeId {
         if (first) {
             if (block_root) |item| return self.mod_scopes.get(item);
         }
         if (self.lookupInScope(scope, name)) |item| return self.mod_scopes.get(item);
-        return if (first) self.externalScope(ws, file, name) else null;
+        if (!first) return null;
+        if (self.externalScope(ws, file, name)) |actual| return actual;
+        // Indexed modules cover only part of core. Exposing them as a
+        // complete crate would hide imports from the rest of the sysroot.
+        const library = ws.library_file orelse return null;
+        if (!std.mem.eql(u8, ws.interner.get(name), "core")) return null;
+        return self.file_scopes.items[library];
     }
 
     pub fn pathType(res: *const ResolveResult, ws: *const workspace.Workspace, file_id: FileId, type_scope: ScopeId, first: u32, htok: u32, sym: SymId, block_root: ?ItemId) ?ItemId {

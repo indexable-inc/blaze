@@ -16,8 +16,6 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
     const call_node = method_call.call_node;
     const recv_node = method_call.recv_node;
     const hint_ty = method_call.hint_ty;
-    const initial = method_call.initial;
-    const depth = method_call.depth;
     const args = method_call.args;
     const unwrap_unchecked = args.len == 0 and method_call.op == .unwrap_unchecked;
 
@@ -33,7 +31,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
         }
     }
 
-    // 5. Built-in `Option<T>` methods & combinators: `.is_some()`, `.is_none()`, `.unwrap()`, `.expect()`, `.unwrap_or()`, `.map()`, `.map_or()`, `.and_then()`.
+    // 5. Built-in `Option<T>` methods & combinators: `.unwrap()`, `.expect()`, `.map()`, `.map_or()`, `.and_then()`.
     if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .option_ty) {
         const inner_ty = self.tctx.types.items(.a)[deref_ty];
         const opt_ptr = (try self.loadThroughRefs(recv)).val;
@@ -46,17 +44,6 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
                 try self.consumeLocal(recv_node, .move);
                 return self.lowerOptionBinary(op, opt_ptr, deref_ty, args[0], hint_ty);
             }
-        }
-        const some = method_call.op == .is_some;
-        if (some or method_call.op == .is_none) {
-            // Predicates borrow the option. Keep an owned call result alive
-            // until the end of this statement, including nested arguments.
-            const source = self.ast().nodes.items(.tag)[recv_node];
-            if (depth == 0 and initial.ty == deref_ty and (source == .expr_call or source == .expr_method_call) and
-                @import("../../traits.zig").needsScopeDrop(self, deref_ty))
-                try @import("../../core/memory_drops.zig").trackDrop(self, opt_ptr, null, deref_ty, 0, true);
-            const tag_v = try self.b.load64(opt_ptr, 0);
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(if (some) .cmp_ne else .cmp_eq, tag_v, try self.b.constU64(0)) };
         }
         if (unwrap_unchecked) {
             try self.consumeLocal(recv_node, .move);
@@ -252,7 +239,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
         }
     }
 
-    // 6. Built-in `Result<T, E>` methods & combinators: `.is_ok()`, `.is_err()`, `.unwrap()`, `.expect()`, `.ok()`, `.map()`.
+    // 6. Built-in `Result<T, E>` methods & combinators: `.unwrap()`, `.expect()`, `.map()`.
     if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .result_ty) {
         const ok_ty = self.tctx.types.items(.a)[deref_ty];
         const err_ty = self.tctx.types.items(.b)[deref_ty];
@@ -287,11 +274,6 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
             try self.b.sealBlock(done);
             return .{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
         }
-        if (method_call.op == .is_ok or method_call.op == .is_err) {
-            const tag_v = try self.b.load64(res_ptr, 0);
-            const test_op: root.Op = if (method_call.op == .is_ok) .cmp_eq else .cmp_ne;
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(test_op, tag_v, try self.b.constU64(0)) };
-        }
         if (unwrap_unchecked or (args.len == 0 and method_call.op == .unwrap_err_unchecked)) {
             try self.consumeLocal(recv_node, .move);
             const payload_ty = if (unwrap_unchecked) ok_ty else err_ty;
@@ -300,24 +282,6 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
         }
         if (method_call.op == .unwrap or method_call.op == .expect)
             return checkedUnwrap(self, method_call, .ok, res_ptr, ok_ty);
-        if (args.len == 0 and (method_call.op == .ok or method_call.op == .err)) {
-            try self.consumeLocal(recv_node, .move);
-            const want_err = method_call.op == .err;
-            const payload_ty = if (want_err) err_ty else ok_ty;
-            const tag_v = try self.b.load64(res_ptr, 0);
-            const present = try self.b.cmp(if (want_err) .cmp_ne else .cmp_eq, tag_v, try self.b.constU64(0));
-            const discarded = if (want_err) ok_ty else err_ty;
-            if (self.mayNeedDrop(discarded)) try @import("../option_result.zig").dropPayloadIf(self, res_ptr, discarded, try self.b.cmp(.cmp_eq, present, try self.b.constU64(0)));
-            const opt_ty = try self.tctx.internOption(self.gpa, payload_ty);
-            const layout = self.tctx.layoutOf(opt_ty);
-            const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
-            try self.b.store64(slot, present, 0);
-            if (payload_ty != typeck.TY_VOID) {
-                const ok_v = try self.emitLoadTyped(res_ptr, 8, payload_ty);
-                try self.emitStoreTyped(slot, 8, payload_ty, ok_v);
-            }
-            return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
-        }
         if (method_call.op == .unwrap_err or method_call.op == .expect_err)
             return checkedUnwrap(self, method_call, .err, res_ptr, err_ty);
         if (args.len == 1) {

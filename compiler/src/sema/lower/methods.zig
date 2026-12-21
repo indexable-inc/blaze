@@ -11,6 +11,7 @@ pub const concreteOwner = @import("methods/resolve_method/mod.zig").concreteOwne
 pub const blanketMethod = @import("methods/resolve_method/mod.zig").blanketMethod;
 pub const selectMethod = @import("methods/resolve_method/mod.zig").selectMethod;
 pub const lookupReceiverMethod = @import("methods/resolve_method/mod.zig").lookupReceiverMethod;
+pub const libraryMethod = @import("methods/resolve_method/mod.zig").libraryMethod;
 pub const lookupRefBlanketMethod = @import("methods/resolve_method/mod.zig").lookupRefBlanketMethod;
 pub const matchesBlanketBound = @import("methods/resolve_method/mod.zig").matchesBlanketBound;
 pub const lookupBlanketDefault = @import("methods/resolve_method/mod.zig").lookupBlanketDefault;
@@ -28,7 +29,6 @@ pub const associatedPathMethod = @import("methods/resolve_method/mod.zig").assoc
 
 pub const spreadHighBit = @import("methods/integer.zig").spreadHighBit;
 pub const integerLog = @import("methods/integer.zig").integerLog;
-pub const IntEndian = @import("methods/integer.zig").IntEndian;
 pub const swapLimb = @import("methods/integer.zig").swapLimb;
 pub const integerMethod = @import("methods/integer.zig").integerMethod;
 
@@ -105,7 +105,6 @@ pub const packF32 = @import("methods/num_char.zig").packF32;
 pub const floatExtrema = @import("methods/num_char.zig").floatExtrema;
 pub const FpCategory = @import("methods/num_char.zig").FpCategory;
 pub const floatBitsType = @import("methods/num_char.zig").floatBitsType;
-pub const floatQueryType = @import("methods/num_char.zig").floatQueryType;
 pub const FloatMethod = @import("methods/num_char.zig").FloatMethod;
 pub const floatMethod = @import("methods/num_char.zig").floatMethod;
 pub const tryIntoArray = @import("methods/num_char.zig").tryIntoArray;

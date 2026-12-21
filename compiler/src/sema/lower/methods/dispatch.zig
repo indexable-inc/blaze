@@ -83,9 +83,36 @@ pub fn dispatch(self: *FnLowerer, context: Call) anyerror!Val {
             }
         }
     }
+    // Unsuffixed range bindings initially carry u64. Only a method whose
+    // declared result is Self can inherit its receiver width from context.
+    if (recv.ty == typeck.TY_U64 and self.loops.items.len != 0 and hint_ty != recv.ty and
+        self.tctx.isInt(hint_ty) and self.ast().nodes.items(.tag)[recv_node] == .expr_path)
+    {
+        const owner = self.concreteOwner(hint_ty, .empty);
+        if (self.ws.interner.lookup(meth_name)) |name| {
+            if (self.res.lookupMethod(owner, name)) |item| {
+                const file = self.res.items.items(.file_id)[item];
+                const tree = &self.ws.files.items(.ast)[file];
+                const ret = tree.fnInfo(self.res.items.items(.ast_node)[item]).ret_ty;
+                if (ret != root.parser.null_node and tree.nodes.items(.tag)[ret] == .ty_path and
+                    tree.nodes.items(.rhs)[ret] == tree.nodes.items(.lhs)[ret] + 1 and
+                    std.mem.eql(u8, self.ws.files.items(.lexed)[file].slice(self.ws.files.items(.src)[file], tree.nodes.items(.lhs)[ret]), "Self"))
+                    recv = try self.convertPrimitive(recv, hint_ty);
+            }
+        }
+    }
+    const base = self.tctx.derefAll(recv.ty);
+    if (self.libraryMethod(base, meth_name)) |method| {
+        const sig = self.tctx.fn_sigs.get(method) orelse return error.UnknownFunction;
+        const params = self.tctx.fnSigParams(sig);
+        const source = self.ast().nodes.items(.tag)[recv_node];
+        if (params.len != 0 and params[0].self_is_ref and context.depth == 0 and initial.ty == base and
+            (source == .expr_call or source == .expr_method_call) and @import("../traits.zig").needsScopeDrop(self, base))
+            try @import("../core/memory_drops.zig").trackDrop(self, recv.val, null, base, 0, true);
+        return emitGenericItemCallWithReceiver(self, method, base, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+    }
     // A concrete iterator owns its methods. Local SSA cursor handles instead
     // need inline lowering because their state cannot cross the call ABI.
-    const base = self.tctx.derefAll(recv.ty);
     if (FnLowerer.receiverItem(self.tctx, base) != root.NONE and !self.iterators.contains(recv.val) and
         operation != .into_iter and self.iteratorNextMethod(base) != null)
     {

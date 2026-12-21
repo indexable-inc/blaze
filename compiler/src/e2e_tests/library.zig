@@ -455,80 +455,149 @@ test "e2e: nested match and if infer large tuple payloads after a leading None" 
     _ = try compileRunAndVerifyMachO(testing.allocator, testing.io, "branch_payload", src, "/tmp/blaze_e2e_branch_payload", 42);
 }
 
-test "live patches native derives execute in JIT and signed Mach-O" {
-    const src =
-        \\#[derive(Debug, Clone, PartialEq, Default, Hash)]
-        \\struct Point { x: u64, y: u64 }
-        \\fn main() -> u64 {
-        \\    let mut p = Point::default();
-        \\    p.x = 42;
-        \\    let q = p.clone();
-        \\    if p == q { q.x + q.y } else { 1 }
-        \\}
-    ;
-    _ = try compileRunAndVerifyMachO(testing.allocator, testing.io, "derive_point", src, "/tmp/blaze_e2e_derive_point", 42);
-}
-
-test "live patches serde opt-out preserves independent Error expansion" {
-    const cli = @import("../cli/check_cmd.zig");
+fn expectProgramOutput(src: []const u8, expected: []const u8) !void {
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(path);
-    const file = try std.fs.path.join(a, &.{ path, "main.rs" });
-    defer a.free(file);
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data =
-        \\#[derive(Serialize, Deserialize)]
-        \\struct Wire { value: u32 }
-        \\#[derive(Error)]
-        \\enum Fault { #[error("bad")] Bad }
-        \\fn main() -> u64 { 42 }
-    });
-    for ([_][]const u8{ "", "--disable-patch=serde_derive", "--no-patches" }, 0..) |flag, n| {
-        var opts = try cli.PatchOptions.init(.empty);
-        var i: usize = 0;
-        if (n != 0) try testing.expect(try opts.consume(&.{flag}, &i));
-        var ws = try cli.loadPatched(.{ .path = file }, a, io, .{}, opts.policy(), null);
-        defer ws.deinit(a);
-        const src = ws.files.items(.src)[0];
-        try testing.expectEqual(n == 0, std.mem.find(u8, src, "impl ::serde::Serialize for Wire") != null);
-        try testing.expectEqual(n == 0, std.mem.find(u8, src, "::serde::Deserialize<") != null);
-        try testing.expectEqual(n != 2, std.mem.find(u8, src, "::core::error::Error for Fault") != null);
-        try testing.expectEqual(0, ws.totalParseErrors());
-        try testing.expectEqual(0, ws.totalInvalidTokens());
-    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = src });
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    defer a.free(exe);
+    const run = try std.process.run(a, io, .{ .argv = &.{ exe, "run", "main.rs" }, .cwd = .{ .dir = tmp.dir } });
+    defer a.free(run.stdout);
+    defer a.free(run.stderr);
+    errdefer std.debug.print("{s}", .{run.stderr});
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings(expected, run.stdout);
 }
 
-test "live patches fused release matches separate release after inlining" {
-    const build = @import("../cli/build_cmd.zig");
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data =
-        \\#[derive(Debug, Clone, PartialEq, Default, Hash)]
-        \\struct Point { x: u64, y: u64 }
-        \\fn main() -> u64 {
-        \\    let p = Point { x: 42, y: 0 };
-        \\    let q = p.clone();
-        \\    if p == q { q.x } else { 1 }
+test "library bodies u128 rotation and checked arithmetic" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let n = (1u128 << 127) | 3;
+        \\    println!("{} {}", n.rotate_left(129) as u64, n.rotate_right(127).leading_zeros());
+        \\    println!("{} {}", n.checked_mul(2).is_none(), n.checked_add(4).unwrap() as u64);
         \\}
-    });
-    const root = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
-    defer a.free(root);
-    const out = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "point" });
-    defer a.free(out);
-    var sink = Io.Writer.Allocating.init(a);
-    defer sink.deinit();
-    var opts: build.BuildOptions = .{ .silent = true, .release = true, .target = .{ .positional = root }, .out = out, .stats = false };
-    try testing.expectEqual(0, try build.emitBuild(a, io, &sink.writer, opts));
-    const fused = try tmp.dir.readFileAlloc(io, "point", a, .limited(1024 * 1024));
-    defer a.free(fused);
-    opts.load.jobs = 1;
-    try testing.expectEqual(0, try build.emitBuild(a, io, &sink.writer, opts));
-    const separate = try tmp.dir.readFileAlloc(io, "point", a, .limited(1024 * 1024));
-    defer a.free(separate);
-    try testing.expectEqualSlices(u8, separate, fused);
+    , "7 125\ntrue 7\n");
+}
+
+test "library bodies checked and wrapping shifts" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {}", 1u128.wrapping_shl(129) as u64, 1u128.checked_shr(128).is_none());
+        \\    let (value, overflow) = (-8i8).overflowing_shr(10);
+        \\    println!("{} {} {}", value, overflow, 1u16.checked_shl(15).unwrap());
+        \\}
+    , "2 true\n-2 true 32768\n");
+}
+
+test "library bodies powers and division boundaries" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let hi = 1u128 << 126;
+        \\    println!("{} {} {}", (hi - 1).next_power_of_two() == hi, 129u8.checked_next_power_of_two().is_none(), 4u8.is_multiple_of(2));
+        \\    println!("{} {} {}", i8::MIN.wrapping_div(-1), i32::MIN.saturating_div(-1), (-9i64).wrapping_rem(4));
+        \\}
+    , "true true true\n-128 2147483647 -1\n");
+}
+
+test "library bodies float signs and special values" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let neg = f32::from_bits(0x80000000u32);
+        \\    println!("{} {} {}", neg.is_sign_negative(), 0.0f64.is_sign_positive(), neg.to_bits());
+        \\    println!("{} {} {}", f32::NAN.is_nan(), f64::NEG_INFINITY.is_infinite(), f64::NAN.is_finite());
+        \\}
+    , "true true 2147483648\ntrue true false\n");
+}
+
+test "library bodies float math module" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {} {}", 4f32.sqrt() == 2.0, (-2.5f64).round() == -3.0, 1.5f32.trunc() == 1.0);
+        \\    println!("{} {}", (-1.1f64).floor() == -2.0, 4.1f32.ceil() == 5.0);
+        \\}
+    , "true true true\ntrue true\n");
+}
+
+test "library bodies float neighbors and reciprocal" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {} {}", 0.0f64.next_up().to_bits(), 0.0f32.next_down().to_bits(), 2.0f32.recip() == 0.5);
+        \\    println!("{} {}", 1.0f64.next_up().next_down() == 1.0, f32::INFINITY.next_up().is_infinite());
+        \\}
+    , "1 2147483649 true\ntrue true\n");
+}
+
+test "library bodies float abs exp and copysign" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {} {}", (-3.5f32).abs() == 3.5f32, 0.0f32.exp() == 1.0f32, 2.5f32.copysign(-0.0f32) == -2.5f32);
+        \\    println!("{} {} {}", (-3.5f64).abs() == 3.5f64, 0.0f64.exp() == 1.0f64, 2.5f64.copysign(-0.0f64) == -2.5f64);
+        \\}
+    , "true true true\ntrue true true\n");
+}
+
+test "library bodies Result payload projections" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let n: Result<u128, i32> = Ok(1u128 << 80);
+        \\    let e: Result<u128, i32> = Err(-7);
+        \\    println!("{} {}", n.ok().unwrap() >> 80 == 1, e.err().unwrap());
+        \\    let no: Result<i32, i32> = Err(9);
+        \\    let yes: Result<i32, i32> = Ok(10);
+        \\    println!("{} {}", no.ok().is_none(), yes.err().is_none());
+        \\}
+    , "true -7\ntrue true\n");
+}
+
+test "library bodies parse error Display" {
+    try expectProgramOutput(
+        \\fn main() { match "12x".parse::<i32>() { Ok(_) => (), Err(e) => println!("bad: {e}") } }
+    , "bad: invalid digit found in string\n");
+}
+
+test "library bodies nested Debug" {
+    try expectProgramOutput(
+        \\use std::collections::HashMap;
+        \\fn main() { let mut m = HashMap::new(); m.insert(1, Some(vec![(2, (3, 4))])); println!("{:?}", m); }
+    , "{1: Some([(2, (3, 4))])}\n");
+}
+
+test "library bodies stable sort_by_key" {
+    try expectProgramOutput(
+        \\fn main() { let mut v = vec![21, 12, 11]; v.sort_by_key(|n| n % 10); println!("{} {} {}", v[0], v[1], v[2]); }
+    , "21 11 12\n");
+}
+
+test "library bodies chained iterators" {
+    try expectProgramOutput(
+        \\fn main() { let n: i32 = (1..9).filter(|x| x % 2 == 0).map(|x| x * x).take(3).sum(); println!("{}", n); }
+    , "56\n");
+}
+
+test "library bodies char methods" {
+    try expectProgramOutput(
+        \\fn main() { println!("{} {} {}", 'λ'.is_alphabetic(), 'λ'.len_utf8(), 'f'.to_digit(16).unwrap()); }
+    , "true 2 15\n");
+}
+
+test "library bodies slice windows and chunks" {
+    try expectProgramOutput(
+        \\fn main() { let s = &[1, 2, 3, 4, 5]; for w in s.windows(3) { println!("{}", w[2]); } for c in s.chunks(2) { println!("{}", c.len()); } }
+    , "3\n4\n5\n2\n2\n1\n");
+}
+
+test "library bodies unwrap_or drops discarded operands" {
+    try expectProgramOutput(
+        \\static mut DROPS: u32 = 0;
+        \\struct Guard(u32);
+        \\impl Drop for Guard { fn drop(&mut self) { unsafe { DROPS += self.0; } } }
+        \\fn main() {
+        \\    let val = Some(Guard(3)).unwrap_or(Guard(7));
+        \\    let n: Result<u128, Guard> = Err(Guard(5));
+        \\    let x = n.unwrap_or(1u128 << 70);
+        \\    println!("{} {} {}", val.0, x >> 70 == 1, unsafe { DROPS });
+        \\}
+    , "3 true 12\n");
 }

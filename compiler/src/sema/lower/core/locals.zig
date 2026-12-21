@@ -566,6 +566,16 @@ pub fn pathSegments(l: *const lexer.LexResult, start_tok: u32, end_tok: u32) Pat
     const tok_tags = l.tokens.items(.tag);
     var out: PathSegs = .{ .start = start_tok };
     var t = start_tok;
+    // A qualified single type <T>::item names the same owner as T::item.
+    // Keep <T as Trait>::item and generic arguments on their qualified path.
+    if (end_tok - start_tok >= 5 and tok_tags[t] == .lt and
+        tok_tags[t + 1].isAnyKeywordOrIdent() and tok_tags[t + 2] == .gt and
+        tok_tags[t + 3] == .colon_colon)
+    {
+        out.toks[0] = t + 1;
+        out.len = 1;
+        t += 4;
+    }
     var angle: u32 = 0;
     while (t < end_tok and t < tok_tags.len) : (t += 1) {
         switch (tok_tags[t]) {

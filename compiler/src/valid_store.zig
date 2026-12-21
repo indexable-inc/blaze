@@ -179,13 +179,19 @@ fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: 
     var w = try Writer.init(a);
     try w.num(0);
     try w.num(0);
+    // Rebuild generated declarations with the loading compiler. They have
+    // no input path, and their deferred syntax trees are not source files.
+    const file_count = ws.sourceFileCount();
+    const generated = @intFromBool(ws.library_file != null);
+    const crate_count = ws.crates.len - generated;
+    const order = ws.crate_dag_order.items[generated..];
     var manifests: u32 = 0;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     // Archive paths always use '/', even when the caller passes a native
     // Windows directory. Only disk operations use the original spelling.
     const prefix = if (single) try discovery.sourcePath(a, base.?) else null;
     if (base) |dir| {
-        for (0..ws.files.len + 1) |i| {
+        for (0..file_count + 1) |i| {
             var parent: ?Bytes = if (i == 0) "" else std.fs.path.dirname(try relative(ws.interner.get(ws.files.items(.path)[i - 1]), prefix));
             while (parent) |p| : (parent = std.fs.path.dirname(p)) {
                 const rel = discovery.logicalPath(try join(a, &.{ p, "Cargo.toml" }));
@@ -201,7 +207,7 @@ fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: 
         }
     }
     std.mem.writeInt(u32, w.buf.items[68..72], manifests, .little);
-    for (0..ws.crates.len) |i| {
+    for (0..crate_count) |i| {
         const c = ws.crates.get(i);
         try w.str(ws.interner.get(c.name));
         try w.str(ws.interner.get(c.edition));
@@ -214,8 +220,8 @@ fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: 
         try w.num(dep.to);
         try w.str(ws.interner.get(dep.alias));
     }
-    try w.num(ws.crate_dag_order.items.len);
-    try w.words(ws.crate_dag_order.items);
+    try w.num(order.len);
+    try w.words(order);
     for (ws.sysroot_present) |v| try w.byte(@intFromBool(v));
     std.mem.writeInt(u32, w.buf.items[64..68], try narrow(w.buf.items.len - 68), .little);
     const edges = try a.alloc(Edge, ws.mod_files.count());
@@ -229,7 +235,7 @@ fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: 
     }
     try codec.writeEdges(&w, edges);
     var total: u32 = 0;
-    for (0..ws.files.len) |i| {
+    for (0..file_count) |i| {
         const f = ws.files.get(i);
         const path = ws.interner.get(f.path);
         const rel = try relative(path, prefix);
@@ -247,7 +253,7 @@ fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: 
         }
         total = try std.math.add(u32, total, try w.file(rel, f.crate_id, original, f.src, f.content_id, &f.lexed, &f.ast));
     }
-    return finish(&w, gpa, io, cache_root, try narrow(ws.files.len), try narrow(ws.crates.len), total, tests, start);
+    return finish(&w, gpa, io, cache_root, try narrow(file_count), try narrow(crate_count), total, tests, start);
 }
 
 pub fn exportRs(gpa: Allocator, io: Io, cache_root: Bytes, id: ValId, out_dir: Bytes) !ExportResult {

@@ -82,14 +82,10 @@ pub fn mapInputHint(self: *FnLowerer, callback: NodeIndex) !TypeId {
     return typeck.TY_ERROR;
 }
 
-pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union(enum) { default, eager: NodeIndex, lazy: NodeIndex, or_else: NodeIndex }) anyerror!Val {
+pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union(enum) { default, lazy: NodeIndex, or_else: NodeIndex }) anyerror!Val {
     // Option::or_else forwards the whole Some and expects an Option from the closure.
     const keep_option = fallback == .or_else;
     const inner_ty = if (keep_option) ty else self.tctx.types.items(.a)[ty];
-    // Explicit defaults are eager. Default::default() runs only on None or Err.
-    const eager: ?Val = if (fallback == .eager) try self.lowerExprWithHint(fallback.eager, inner_ty) else null;
-    if (fallback == .eager) try self.consumeLocal(fallback.eager, .move);
-    if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
     if (inner_ty == typeck.TY_VOID and fallback != .lazy) return .{ .kind = .void_val, .ty = inner_ty };
     const tag_v = try self.b.load64(ptr, 0);
     const success = try self.b.cmp(if (self.tctx.types.items(.tag)[ty] == .option_ty) .cmp_ne else .cmp_eq, tag_v, try self.b.constU64(0));
@@ -107,7 +103,6 @@ pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union
 
     self.b.switchToBlock(success_blk);
     try self.b.sealBlock(success_blk);
-    if (eager) |unused| try self.dropValue(unused);
     if (inner_ty != typeck.TY_VOID) {
         const payload = try self.emitLoadTyped(ptr, if (keep_option) 0 else 8, inner_ty);
         if (agg_slot != NONE) {
@@ -127,7 +122,6 @@ pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union
         try self.visitField(null, ptr, 8, self.tctx.types.items(.b)[ty]);
     const def_val = switch (fallback) {
         .default => try self.emitDefaultValue(inner_ty),
-        .eager => eager.?,
         .or_else => |node| try self.invokeInlineCallableZero(node, ty),
         .lazy => |node| if (self.tctx.types.items(.tag)[ty] == .option_ty)
             try self.invokeInlineCallableZero(node, inner_ty)

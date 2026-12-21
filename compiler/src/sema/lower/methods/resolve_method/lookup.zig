@@ -113,6 +113,19 @@ pub fn selectMethod(self: *FnLowerer, ty: TypeId, head: ItemId, trait: ?SymId, c
     return fallback;
 }
 
+// Library impls for built-in types share the user method index. Restrict
+// the early dispatch to those impls so a same-spelled nominal type never
+// acquires a method just because its name occurs in core.
+pub fn libraryMethod(self: *FnLowerer, ty: TypeId, spelling: []const u8) ?ItemId {
+    const file = self.ws.library_file orelse return null;
+    const name = self.ws.interner.lookup(spelling) orelse return null;
+    const builtin = self.tctx.builtinOwner(ty) orelse return null;
+    const owner = self.ws.interner.lookup(builtin) orelse return null;
+    const method = self.lookupReceiverMethod(ty, owner, name) orelse return null;
+    if (self.res.items.items(.file_id)[method] != file or !self.takesReceiver(method)) return null;
+    return method;
+}
+
 pub fn lookupReceiverMethod(self: *FnLowerer, ty: TypeId, owner: SymId, name: SymId) ?ItemId {
     const item = receiverItem(self.tctx, ty);
     const symbol = self.concreteOwner(ty, owner);

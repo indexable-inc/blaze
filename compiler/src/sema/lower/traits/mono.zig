@@ -46,7 +46,7 @@ pub fn resolveFnSpec(
     const lexed = &ws.files.items(.lexed)[fi];
     const tok_tags = lexed.tokens.items(.tag);
     const finfo = ast.fnInfo(node);
-    if (require_body and finfo.body == parser.null_node) return error.UnknownFunction;
+    if (require_body and finfo.body == parser.null_node and (ws.library_file != fi or !ws.deferred_bodies.contains(node))) return error.UnknownFunction;
 
     // Build substitution environment for `Self`, `Self::Assoc`, generic types `<A, N>`, and const generics `<const N: usize>`.
     var subst = try implReceiverSubst(gpa, ws, res, tctx, item_id, concrete_self);

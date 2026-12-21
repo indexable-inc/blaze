@@ -63,12 +63,24 @@ in-memory emitters.
 | A type is inferred wrongly | `src/sema/check/` for bodies, `src/sema/typeck/` for declarations |
 | A call lowers wrongly | `src/sema/lower/call/`, then `src/sema/lower/methods/` |
 | A loop or iterator lowers wrongly | `src/sema/lower/iter/` |
-| A std function is missing or wrong | `src/sema/lower/stdlib/`, `sysroot/` |
+| A std function is missing or wrong | `src/library_index.zig`, `src/sema/sysroot_loader.zig`, then `src/sema/lower/stdlib/` |
 | It compiles, but the program misbehaves | `src/ir/opt`, then `src/codegen/` |
 | A cached result is stale | `src/store/artifact_cache`, `src/store/dep_fn_cache` |
 | A flag or its output is wrong | `src/cli/`, `src/report/` |
 
 Prefer making the general path handle a case over adding a special case for one std method.
+
+## Tracing a library method
+
+The build runs `src/library_index.zig` on the vendored files listed in `build.zig`.
+It expands integer impl macros and records source and dependencies by method name.
+The temporary `Member` list tracks methods that use these bodies. An entry without
+a matching declaration fails the build. The index includes all receiver widths for
+each selected name, so check the resolved owner when debugging overloads.
+
+At runtime `attachLibrary` adds candidate impls to the workspace. The parser records
+body locations and `src/sema/lower/core/body.zig` parses the body on demand.
+Run `zig build test -j6 -Dfilter='library bodies'` to exercise the installed CLI.
 
 ## Measuring body coverage
 

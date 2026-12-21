@@ -295,7 +295,6 @@ pub const Owner = enum {
     BufReader,
     BufWriter,
     ByteVec,
-    CStr,
     CString,
     Cell,
     Clone,
