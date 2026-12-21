@@ -92,6 +92,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_store_tests = b.addRunArtifact(store_tests);
 
+    const gh_fetch_tests = b.addTest(.{
+        .name = "gh_fetch_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/store/gh_fetch.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_gh_fetch_tests = b.addRunArtifact(gh_fetch_tests);
+
     const tier0_tests = b.addTest(.{
         .name = "tier0_tests",
         .root_module = b.createModule(.{
@@ -316,6 +327,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_backend_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
     test_step.dependOn(&run_store_tests.step);
+    test_step.dependOn(&run_gh_fetch_tests.step);
     test_step.dependOn(&run_tier0_tests.step);
     test_step.dependOn(&run_fast_tests.step);
     test_step.dependOn(&run_ood_tests.step);
