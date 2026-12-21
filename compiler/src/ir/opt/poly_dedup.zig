@@ -68,7 +68,7 @@ pub fn valId(f: *const ssa.Function) ValId {
     return id;
 }
 
-// BLAKE3 selects a candidate. Only byte equality authorizes a rewrite.
+// Only byte equality authorizes a rewrite.
 fn equal(a: *const ssa.Function, b: *const ssa.Function) bool {
     for (columns(a), columns(b)) |x, y| {
         if (!std.mem.eql(u8, x, y)) return false;
@@ -96,9 +96,7 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
         if (entry.callee >= funcs.len) return error.InvalidFunctionReference;
         pinned[entry.callee] = true;
     }
-    for (funcs, pinned) |*f, *keep| {
-        if (f.param_count > ssa.MAX_PARAMS) return error.InvalidSignature;
-        if (f.insts.len == 0 or std.mem.eql(u8, f.name, "main") or std.mem.eql(u8, f.name, "_start")) keep.* = true;
+    for (funcs) |*f| {
         var edges = Edges{ .ops = f.insts.items(.op) };
         while (edges.next(true)) |index| {
             const id = f.insts.items(.aux)[index];
@@ -107,22 +105,57 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
         }
     }
 
+    const result = try fold(a, module, pinned, options.code_sizes, null, null, null);
+    for (module.vtable_entries.items) |*entry| entry.callee = result.aliases[entry.callee];
+    return result;
+}
+
+const pool = @import("../../fast/work_pool.zig");
+const Bodies = struct {
+    funcs: []const ssa.Function,
+    keys: ?[]const u64,
+    pub fn hash(self: Bodies, i: ssa.FnId) u64 {
+        if (self.keys) |keys| return keys[i];
+        const digest = valId(&self.funcs[i]);
+        return std.mem.readInt(u64, digest[0..8], .little);
+    }
+    pub fn eql(self: Bodies, i: ssa.FnId, j: ssa.FnId) bool {
+        if (self.keys) |keys| if (keys[i] != keys[j]) return false;
+        return equal(&self.funcs[i], &self.funcs[j]);
+    }
+};
+
+/// The graph walk validated every live edge and pinned all address-taken
+/// targets. Keep original indices until the workers finish rewriting calls.
+pub fn foldReachable(a: Allocator, module: *ssa.Module, pinned: []bool, keys: []const u64, owners: []ssa.FnId, team: ?*pool.WorkPool) ![]ssa.FnId {
+    return (try fold(a, module, pinned, null, keys, owners, team)).aliases;
+}
+
+fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const usize, keys: ?[]const u64, owners: ?[]ssa.FnId, team: ?*pool.WorkPool) !Result {
+    const funcs = module.functions.items;
+    if (funcs.len > ssa.NONE) return error.TooManyFunctions;
     const aliases = try a.alloc(ssa.FnId, funcs.len);
     errdefer a.free(aliases);
-    var result = Result{ .aliases = aliases, .code_bytes_saved = if (options.code_sizes != null) 0 else null };
-    var table: std.AutoHashMapUnmanaged(ValId, ssa.FnId) = .empty;
+    var result = Result{ .aliases = aliases, .code_bytes_saved = if (sizes_opt != null) 0 else null };
+    const ctx = Bodies{ .funcs = funcs, .keys = keys };
+    var table: std.HashMapUnmanaged(ssa.FnId, void, Bodies, 80) = .empty;
     defer table.deinit(a);
+    try table.ensureTotalCapacityContext(a, @intCast(funcs.len), ctx);
     var next: ssa.FnId = 0;
     for (funcs, pinned, 0..) |*f, keep, i| {
-        if (!keep) {
-            const entry = try table.getOrPut(a, valId(f));
-            if (!entry.found_existing) {
-                entry.value_ptr.* = @intCast(i);
-            } else if (equal(f, &funcs[entry.value_ptr.*])) {
-                aliases[i] = aliases[entry.value_ptr.*];
+        if (owners) |map| if (map[i] == ssa.NONE) {
+            aliases[i] = ssa.NONE;
+            continue;
+        };
+        if (f.param_count > ssa.MAX_PARAMS) return error.InvalidSignature;
+        if (!keep and f.insts.len != 0 and !std.mem.eql(u8, f.name, "main") and !std.mem.eql(u8, f.name, "_start")) {
+            const entry = table.getOrPutAssumeCapacityContext(@intCast(i), ctx);
+            if (entry.found_existing) {
+                aliases[i] = aliases[entry.key_ptr.*];
                 result.folded += 1;
+
                 for (columns(f)[2..]) |data| result.ir_bytes_saved += data.len;
-                if (options.code_sizes) |sizes| {
+                if (sizes_opt) |sizes| {
                     result.code_bytes_saved = try std.math.add(usize, result.code_bytes_saved.?, sizes[i]);
                 }
                 continue;
@@ -132,23 +165,41 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
         next += 1;
     }
 
-    // First occurrence order makes every alias point strictly behind the
-    // write cursor. Move retained owners once, never duplicate allocations.
+    const Rewrite = struct {
+        funcs: []ssa.Function,
+        ids: []const ssa.FnId,
+        fn one(self: *@This(), i: usize) void {
+            if (self.ids[i] == ssa.NONE) return;
+            const insts = self.funcs[i].insts.slice();
+            var edges = Edges{ .ops = insts.items(.op) };
+            const targets = insts.items(.aux);
+            while (edges.next(true)) |index| targets[index] = self.ids[targets[index]];
+        }
+        fn run(self: *@This(), i: usize, _: *pool.WorkerCtx) void {
+            self.one(i);
+        }
+    };
+    if (next == funcs.len) {
+        if (owners) |map| @memcpy(map, aliases);
+        return result;
+    }
+    var rewrite = Rewrite{ .funcs = funcs, .ids = aliases };
+    if (team) |t| t.parallelForSteal(funcs.len, &rewrite, Rewrite.run) else {
+        for (0..funcs.len) |i| rewrite.one(i);
+    }
+    // Aliases address retained code, but only the first owner contributes
+    // debug origins and dirty bits to the compacted module.
     var write: usize = 0;
-    for (funcs, aliases) |*f, dest| {
-        if (dest < write) {
+    for (funcs, aliases, 0..) |*f, dest, i| {
+        if (dest != write) {
+            if (owners) |map| map[i] = ssa.NONE;
             f.deinit(a);
             continue;
         }
-        var edges = Edges{ .ops = f.insts.items(.op) };
-        const targets = f.insts.items(.aux);
-        while (edges.next(true)) |index| {
-            targets[index] = aliases[targets[index]];
-        }
-        funcs[write] = f.*;
+        if (owners) |map| map[i] = dest;
+        if (write != i) funcs[write] = f.*;
         write += 1;
     }
     module.functions.items.len = write;
-    for (module.vtable_entries.items) |*entry| entry.callee = aliases[entry.callee];
     return result;
 }

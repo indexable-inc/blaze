@@ -42,6 +42,7 @@ const FnCompiled = struct {
     rodata: std.ArrayListUnmanaged(RodataPatch) = .empty,
     globals: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     externs: std.ArrayListUnmanaged(ExternPatch) = .empty,
+    is_leaf: bool = true,
     frame: CodegenError!u32 = undefined,
 };
 
@@ -57,8 +58,8 @@ const CompileBatch = struct {
     output: opt.OutputAllocator,
     failures: []?anyerror,
 
-    fn lighter(module: *const Module, a: usize, b: usize) bool {
-        return module.functions.items[a].insts.len < module.functions.items[b].insts.len;
+    fn classify(batch: *CompileBatch, i: usize, _: *work_pool.WorkerCtx) void {
+        batch.results[i].is_leaf = leaf(&batch.module.functions.items[i]);
     }
     fn leaf(f: *const ssa.Function) bool {
         for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
@@ -72,7 +73,10 @@ const CompileBatch = struct {
                 batch.failures[id] = err;
                 return;
             };
-            if (batch.mode == .native and !leaf(f)) return;
+            if (batch.mode == .native and !leaf(f)) {
+                batch.results[idx].is_leaf = false;
+                return;
+            }
         }
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
@@ -82,7 +86,6 @@ const CompileBatch = struct {
     fn dispatch(batch: *CompileBatch, team: ?*work_pool.WorkPool, order: []usize) CodegenError!void {
         if (order.len == 0) return;
         if (team) |pool| {
-            std.mem.sortUnstable(usize, order, batch.module, lighter);
             opt.dispatch(pool, batch.module, order, batch, compile) catch return error.OutOfMemory;
         } else {
             var core: opt.chase.CoreScratch = undefined;
@@ -124,10 +127,6 @@ fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode:
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
-    var call_patches: std.ArrayListUnmanaged(CallPatch) = .empty;
-    var fn_addr_patches: std.ArrayListUnmanaged(FnAddrPatch) = .empty;
-    var rodata_patches: std.ArrayListUnmanaged(RodataPatch) = .empty;
-
     const count = module.functions.items.len;
 
     if (count != 0) {
@@ -148,11 +147,22 @@ fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode:
         const failures = try scratch.alloc(?anyerror, lanes);
         @memset(failures, null);
         var batch = CompileBatch{ .module = module, .mode = mode, .arenas = workers, .results = results, .masks = masks, .pending = pending, .output = .{ .child = allocator }, .failures = failures };
+        // Fused jobs classify after optimization. Otherwise partition the
+        // native work once, writing callers from the opposite end.
+        if (!fused and mode == .native) {
+            if (team) |t| t.parallelForSteal(count, &batch, CompileBatch.classify) else {
+                for (module.functions.items, results) |*f, *r| r.is_leaf = CompileBatch.leaf(f);
+            }
+        }
         var first: usize = 0;
-        for (module.functions.items, 0..) |*f, i| {
-            if (pending != null or mode != .native or CompileBatch.leaf(f)) {
+        var tail = count;
+        for (results, 0..) |*r, i| {
+            if (fused or mode != .native or r.is_leaf) {
                 order[first] = i;
                 first += 1;
+            } else {
+                tail -= 1;
+                order[tail] = i;
             }
         }
         try batch.dispatch(team, order[0..first]);
@@ -160,62 +170,66 @@ fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode:
             for (failures) |e| if (e) |err| return err;
         }
         if (mode == .native) {
-            var callers: usize = 0;
-            for (module.functions.items, 0..) |*f, i| {
-                if (CompileBatch.leaf(f)) {
-                    masks[i] = leafMask(results[i].words.items);
-                } else {
-                    order[callers] = i;
-                    callers += 1;
+            for (results, 0..) |*r, i| {
+                if (r.is_leaf) {
+                    masks[i] = leafMask(r.words.items);
+                } else if (fused) {
+                    tail -= 1;
+                    order[tail] = i;
                 }
             }
             batch.pending = null;
-            try batch.dispatch(team, order[0..callers]);
+            try batch.dispatch(team, order[tail..]);
         }
 
-        // Each lane owns a contiguous FnId interval. Scan lane sizes once,
-        // then compute offsets and rebase into disjoint output slices.
+        // Publish all offsets before workers copy. Each relocation only
+        // writes its own function, so patch directly in the destination.
+        var total: usize = 0;
+        for (results) |*result| {
+            out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+            out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
+            total += result.words.items.len;
+            if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
+        }
+        const padded = std.mem.alignForward(usize, total, @max(1, module.rodata_alignment / 4));
+        if (padded > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
+        try out.words.ensureTotalCapacity(allocator, padded + (module.rodata.items.len + 3) / 4);
+        out.words.items.len = total;
+
         const Merge = struct {
-            results: []FnCompiled,
-            offsets: []u32,
+            results: []const FnCompiled,
+            offsets: []const u32,
             words: []u32,
-            starts: [18]usize = @splat(0),
-            parts: usize,
-            fn copy(m: *@This(), lane: usize) void {
-                var start = m.starts[lane];
-                for (m.results.len * lane / m.parts..m.results.len * (lane + 1) / m.parts) |i| {
+            rodata: i64,
+            failures: []?anyerror,
+            fn copy(m: *@This(), lane: usize) CodegenError!void {
+                const n = m.failures.len;
+                for (m.results.len * lane / n..m.results.len * (lane + 1) / n) |i| {
                     const result = &m.results[i];
-                    const base: u32 = @intCast(start);
-                    m.offsets[i] = base * 4;
-                    @memcpy(m.words[start..][0..result.words.items.len], result.words.items);
-                    start += result.words.items.len;
-                    inline for (.{ result.calls.items, result.addresses.items, result.rodata.items, result.globals.items, result.externs.items }) |patches| {
+                    const base = m.offsets[i] / 4;
+                    @memcpy(m.words[base..][0..result.words.items.len], result.words.items);
+                    for (result.calls.items) |cp| {
+                        const at = base + cp.word_idx;
+                        const delta = @as(i64, m.offsets[cp.callee] / 4) - at;
+                        m.words[at] = enc.bl(std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
+                    }
+                    for (result.addresses.items) |fp| try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]);
+                    for (result.rodata.items) |rp| try patchAddress(m.words, base + rp.word_idx, rp.rd, m.rodata + rp.rodata_offset);
+                    inline for (.{ result.globals.items, result.externs.items }) |patches| {
                         for (patches) |*patch| patch.word_idx += base;
                     }
                 }
             }
             fn run(m: *@This(), lane: usize, _: *work_pool.WorkerCtx) void {
-                m.copy(lane);
+                m.copy(lane) catch |err| {
+                    m.failures[lane] = err;
+                };
             }
         };
-        out.fn_byte_offsets.items.len = count;
-        var merge = Merge{ .results = results, .offsets = out.fn_byte_offsets.items, .words = undefined, .parts = @min(18, lanes) };
-        var total: usize = 0;
-        for (0..merge.parts) |lane| {
-            merge.starts[lane] = total;
-            for (results[count * lane / merge.parts .. count * (lane + 1) / merge.parts]) |*result| {
-                out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
-                total += result.words.items.len;
-                if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
-            }
-        }
-        try out.words.resize(allocator, total);
-        merge.words = out.words.items;
-        if (team) |pool| pool.parallelFor(merge.parts, &merge, Merge.run) else merge.copy(0);
+        var merge = Merge{ .results = results, .offsets = out.fn_byte_offsets.items, .words = out.words.items, .rodata = @intCast(padded * 4), .failures = failures };
+        if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
+        for (failures) |failure| if (failure) |err| return @errorCast(err);
         for (results) |*result| {
-            try call_patches.appendSlice(scratch, result.calls.items);
-            try fn_addr_patches.appendSlice(scratch, result.addresses.items);
-            try rodata_patches.appendSlice(scratch, result.rodata.items);
             try out.global_patches.appendSlice(allocator, result.globals.items);
             try out.extern_patches.appendSlice(allocator, result.externs.items);
         }
@@ -226,20 +240,6 @@ fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode:
     const data_word = std.mem.alignForward(usize, out.words.items.len, @max(1, module.rodata_alignment / 4));
     while (out.words.items.len < data_word) try out.words.append(allocator, 0xd503201f); // NOP
     out.code_words = @intCast(out.words.items.len);
-
-    // Patch all direct inter-function `BL` instructions.
-    for (call_patches.items) |cp| {
-        const target_word: i64 = @divExact(@as(i64, out.fn_byte_offsets.items[cp.callee]), 4);
-        const delta: i64 = target_word - @as(i64, cp.word_idx);
-        if (delta < std.math.minInt(i26) or delta > std.math.maxInt(i26)) {
-            return error.BranchOutOfRange;
-        }
-        out.words.items[cp.word_idx] = enc.bl(@intCast(delta));
-    }
-
-    for (fn_addr_patches.items) |fp| {
-        try patchAddress(out.words.items, fp.word_idx, fp.rd, out.fn_byte_offsets.items[fp.target_fn]);
-    }
 
     // All relocations use the padded code length.
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
@@ -255,10 +255,6 @@ fn emit(comptime fused: bool, allocator: Allocator, module: *const Module, mode:
             const delta = target - (rodata_base_byte + ve.rodata_offset);
             std.mem.writeInt(i32, dst_bytes[ve.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.AdrOutOfRange, .little);
         }
-    }
-
-    for (rodata_patches.items) |rp| {
-        try patchAddress(out.words.items, rp.word_idx, rp.rd, rodata_base_byte + rp.rodata_offset);
     }
 
     return out;

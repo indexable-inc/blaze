@@ -133,49 +133,60 @@ pub const OptimizeOptions = struct {
 };
 
 pub const chase = @import("../../fast/chase_lev.zig");
-// Closed frontier: all jobs are published before dispatch, so no pending
-// counter or idle spin is needed. A thief takes the opposite end. Reserve
-// lookahead by popping it before reading mutable instruction storage.
-pub fn dispatch(team: *work_pool.WorkPool, mod: *const Module, order: []usize, ctx: anytype, comptime run: anytype) !void {
-    const Queue = chase.Deque(usize, 1024);
+// Count common body sizes in one linear pass. Only outliers need a
+// comparison sort. Claim large jobs singly, then amortize the shared
+// cursor over groups of small bodies. Every claimed range is exclusive,
+// including the lookahead used to prefetch mutable SSA.
+pub fn dispatch(team: *work_pool.WorkPool, mod: *const Module, order: []const usize, ctx: anytype, comptime run: anytype) !void {
     const Batch = struct {
-        queues: []Queue,
+        cursor: std.atomic.Value(usize) align(128) = .init(0),
         jobs: []const usize,
-        width: usize,
+        small: usize,
         module: *const Module,
         context: @TypeOf(ctx),
-        fn take(self: *@This(), id: usize) ?usize {
-            if (self.queues[id].pop()) |i| return i;
-            for (1..self.queues.len) |d| if (self.queues[(id + d) % self.queues.len].steal()) |i| return i;
-            return null;
+
+        fn larger(m: *const Module, x: usize, y: usize) bool {
+            return m.functions.items[x].insts.len > m.functions.items[y].insts.len;
         }
+
         fn drive(self: *@This(), id: usize, _: *work_pool.WorkerCtx) void {
             var core: chase.CoreScratch = undefined;
             core.init(std.heap.smp_allocator);
             defer core.deinit();
-            var next = self.take(id);
-            while (next) |start| {
-                const stop = @min(start + self.width, self.jobs.len);
-                next = self.take(id);
+            var width: usize = 1;
+            while (true) {
+                const start = self.cursor.fetchAdd(width, .monotonic);
+                if (start >= self.jobs.len) break;
+                const stop = @min(start + width, self.jobs.len);
                 for (start..stop) |k| {
-                    const ahead = if (k + 1 < stop) k + 1 else next;
-                    if (ahead) |j| prefetch(&self.module.functions.items[self.jobs[j]]);
+                    if (k + 1 < stop) prefetch(&self.module.functions.items[self.jobs[k + 1]]);
                     run(self.context, self.jobs[k], id, &core);
                     core.reset();
                 }
+                if (stop >= self.small) width = 8;
             }
         }
     };
-    const n = team.threadCount();
+    const limit = 2048;
+    var ends: [limit + 1]usize = @splat(0);
+    for (order) |i| ends[@min(limit, mod.functions.items[i].insts.len)] += 1;
+    const large = ends[limit];
+    var k: usize = limit;
+    while (k > 0) {
+        k -= 1;
+        ends[k] += ends[k + 1];
+    }
     const a = std.heap.smp_allocator;
-    const queues = try a.alloc(Queue, n);
-    defer a.free(queues);
-    for (queues) |*q| q.reset();
-    const width = 1 + (order.len - 1) / (n * 1024);
-    var batch = Batch{ .queues = queues, .jobs = order, .module = mod, .width = width, .context = ctx };
-    var start: usize = 0;
-    while (start < order.len) : (start += width) try queues[(start / width) % n].push(start);
-    team.parallelFor(n, &batch, Batch.drive);
+    const jobs = try a.alloc(usize, order.len);
+    defer a.free(jobs);
+    var batch = Batch{ .jobs = jobs, .module = mod, .context = ctx, .small = ends[256] };
+    for (order) |i| {
+        const end = &ends[@min(limit, mod.functions.items[i].insts.len)];
+        end.* -= 1;
+        jobs[end.*] = i;
+    }
+    std.mem.sortUnstable(usize, jobs[0..large], mod, Batch.larger);
+    team.parallelFor(team.threadCount(), &batch, Batch.drive);
 }
 
 // Keep the existing per-allocation stats when borrowing a scheduler lane.
@@ -226,9 +237,6 @@ pub fn runBatch(
         errors: []?Failure,
 
         layout_enabled: bool,
-        fn lighter(mod: *const Module, a: usize, b: usize) bool {
-            return mod.functions.items[a].insts.len < mod.functions.items[b].insts.len;
-        }
         fn one(self: *@This(), i: usize, id: usize, core: *chase.CoreScratch) void {
             if (self.errors[id] != null) return;
             const f = &self.mod.functions.items[i];
@@ -278,7 +286,6 @@ pub fn runBatch(
             core.reset();
         }
     } else {
-        std.mem.sortUnstable(usize, order, module, Batch.lighter);
         dispatch(team.?, module, order, &batch, Batch.one) catch |err| {
             if (level != null) return err;
             return error.OutOfMemory;

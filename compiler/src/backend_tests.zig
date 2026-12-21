@@ -2083,6 +2083,65 @@ test "AArch64 fused optimization emits the serial image in FnId order on every r
     }
 }
 
+test "AArch64 worker scratch reuse preserves serial call displacements and bytes" {
+    const a = testing.allocator;
+    const Pair = struct {
+        fn append(mod: *Module, i: usize) !void {
+            var leaf = try SsaBuilder.init(a, "mix", &.{.u64}, .u64);
+            defer leaf.deinit();
+            const entry = try leaf.createBlock();
+            leaf.switchToBlock(entry);
+            try leaf.sealBlock(entry);
+            const arg = try leaf.param(0);
+            var value = arg;
+            // Stay above the inliner budget so both dispatches reuse scratch.
+            for (0..80 + i % 13) |j| {
+                value = try leaf.bitXor(try leaf.mul(value, arg), try leaf.constU64(i + j + 1));
+            }
+            try leaf.ret(value);
+            const id = try mod.addFunction(a, try leaf.finish());
+
+            var caller = try SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+            defer caller.deinit();
+            const start = try caller.createBlock();
+            caller.switchToBlock(start);
+            try caller.sealBlock(start);
+            const x = try caller.param(0);
+            const result = try caller.call(id, .u64, &.{x});
+            try caller.ret(try caller.add(x, result));
+            _ = try mod.addFunction(a, try caller.finish());
+        }
+    };
+
+    const count = 41;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    for (0..count) |i| try Pair.append(&mod, i);
+    const backend = @import("codegen/aarch64/module.zig");
+    var parallel = try backend.compileOptimizedModuleFused(a, &mod, .native);
+    defer parallel.deinit(a);
+
+    // Relative branches inside each pair are independent of the pair's base.
+    var offset: usize = 0;
+    for (0..count) |i| {
+        var pair: Module = .{};
+        defer pair.deinit(a);
+        try Pair.append(&pair, i);
+        _ = try opt.optimizeModule(a, &pair);
+        var serial = try aarch64.compileModule(a, &pair, .native);
+        defer serial.deinit(a);
+        try testing.expectEqual(2, serial.fn_byte_offsets.items.len);
+        for (serial.fn_byte_offsets.items, 0..) |relative, j| {
+            try testing.expectEqual(offset + relative, parallel.fn_byte_offsets.items[2 * i + j]);
+        }
+        const end = offset + serial.asBytes().len;
+        try testing.expect(end <= parallel.asBytes().len);
+        try testing.expectEqualSlices(u8, serial.asBytes(), parallel.asBytes()[offset..end]);
+        offset = end;
+    }
+    try testing.expectEqual(offset, parallel.asBytes().len);
+}
+
 const gpu = @import("codegen/gpu/mod.zig");
 fn gpuKernel(loop: bool) !ssa.Function {
     var b = try SsaBuilder.init(testing.allocator, if (loop) "repeatAdd" else "scaledAdd", &.{ .ptr, .ptr, .ptr, .u32 }, .void);
@@ -2519,4 +2578,43 @@ test "shallow bridge shares records and variants across pure definitions" {
     try testing.expectEqualStrings("Data", packet[0].nominal.fields[1].value.nominal.variant.?);
     const result = try decode.eval(a, packet);
     try testing.expectEqual(-7, result[0].int);
+}
+
+test "parallel reachability pins only live pointers and preserves distinct signatures" {
+    const a = testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    // Cross the parallel scan threshold. Dead pointer references must
+    // neither pin function 2 nor make the unreferenced table slot live.
+    const table = try m.addVtable(a, &.{ 3, 4 });
+    for (0..513) |i| {
+        var b = try SsaBuilder.init(a, "node", if (i == 5) &.{.u64} else &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        if (i == 512) {
+            for ([_]ssa.FnId{ 1, 2, 3 }) |target| _ = try b.call(target, .u64, &.{});
+            _ = try b.strPtr(table + 3, 1);
+            _ = try b.call(5, .u64, &.{try b.constU64(7)});
+        } else if (i == 0) {
+            _ = try b.fnPtr(2);
+            _ = try b.strPtr(table + 4, 4);
+        }
+        try b.ret(try b.constU64(21));
+        var f = try b.finish();
+        errdefer f.deinit(a);
+        _ = try m.addFunction(a, f);
+    }
+    const map = try opt.pruneUnreachableFunctions(a, &m, &.{512});
+    defer a.free(map);
+    try testing.expectEqualSlices(ssa.FnId, &.{ ssa.NONE, 0, ssa.NONE, 1, ssa.NONE, 2 }, map[0..6]);
+    try testing.expectEqual(3, map[512]);
+    try testing.expectEqual(1, m.vtable_entries.items.len);
+    try testing.expectEqual(1, m.vtable_entries.items[0].callee);
+    const root = &m.functions.items[3];
+    var calls: std.ArrayList(ssa.FnId) = .empty;
+    defer calls.deinit(a);
+    for (root.insts.items(.op), root.insts.items(.aux)) |op, target| {
+        if (op == .call) try calls.append(a, target);
+    }
+    try testing.expectEqualSlices(ssa.FnId, &.{ 0, 0, 1, 2 }, calls.items);
 }
