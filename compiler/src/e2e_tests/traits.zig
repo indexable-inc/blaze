@@ -1,5 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
+const Io = std.Io;
+const build = @import("../cli/build_cmd.zig");
 const compileRunAndVerifyMachO = @import("../e2e_tests.zig").compileRunAndVerifyMachO;
 
 test "e2e: blanket Sub inherits Base slots through Arc<dyn Sub>" {
@@ -362,4 +364,81 @@ test "e2e: dispatch pointer trait methods with distinct const and mut owners" {
         \\}
     ;
     _ = try compileRunAndVerifyMachO(testing.allocator, testing.io, "ptr_ext", src, "/tmp/blaze_e2e_ptr_ext", 42);
+}
+
+test "live patches native derives execute in JIT and signed Mach-O" {
+    const src =
+        \\#[derive(Debug, Clone, PartialEq, Default, Hash)]
+        \\struct Point { x: u64, y: u64 }
+        \\fn main() -> u64 {
+        \\    let mut p = Point::default();
+        \\    p.x = 42;
+        \\    let q = p.clone();
+        \\    if p == q { q.x + q.y } else { 1 }
+        \\}
+    ;
+    _ = try compileRunAndVerifyMachO(testing.allocator, testing.io, "derive_point", src, "/tmp/blaze_e2e_derive_point", 42);
+}
+
+test "live patches serde opt-out preserves independent Error expansion" {
+    const cli = @import("../cli/check_cmd.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const file = try std.fs.path.join(a, &.{ path, "main.rs" });
+    defer a.free(file);
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data =
+        \\#[derive(Serialize, Deserialize)]
+        \\struct Wire { value: u32 }
+        \\#[derive(Error)]
+        \\enum Fault { #[error("bad")] Bad }
+        \\fn main() -> u64 { 42 }
+    });
+    for ([_][]const u8{ "", "--disable-patch=serde_derive", "--no-patches" }, 0..) |flag, n| {
+        var opts = try cli.PatchOptions.init(.empty);
+        var i: usize = 0;
+        if (n != 0) try testing.expect(try opts.consume(&.{flag}, &i));
+        var ws = try cli.loadPatched(.{ .path = file }, a, io, .{}, opts.policy(), null);
+        defer ws.deinit(a);
+        const src = ws.files.items(.src)[0];
+        try testing.expectEqual(n == 0, std.mem.find(u8, src, "impl ::serde::Serialize for Wire") != null);
+        try testing.expectEqual(n == 0, std.mem.find(u8, src, "::serde::Deserialize<") != null);
+        try testing.expectEqual(n != 2, std.mem.find(u8, src, "::core::error::Error for Fault") != null);
+        try testing.expectEqual(0, ws.totalParseErrors());
+        try testing.expectEqual(0, ws.totalInvalidTokens());
+    }
+}
+
+test "live patches fused release matches separate release after inlining" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data =
+        \\#[derive(Debug, Clone, PartialEq, Default, Hash)]
+        \\struct Point { x: u64, y: u64 }
+        \\fn main() -> u64 {
+        \\    let p = Point { x: 42, y: 0 };
+        \\    let q = p.clone();
+        \\    if p == q { q.x } else { 1 }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
+    defer a.free(root);
+    const out = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "point" });
+    defer a.free(out);
+    var sink = Io.Writer.Allocating.init(a);
+    defer sink.deinit();
+    var opts: build.BuildOptions = .{ .silent = true, .release = true, .target = .{ .positional = root }, .out = out, .stats = false };
+    try testing.expectEqual(0, try build.emitBuild(a, io, &sink.writer, opts));
+    const fused = try tmp.dir.readFileAlloc(io, "point", a, .limited(1024 * 1024));
+    defer a.free(fused);
+    opts.load.jobs = 1;
+    try testing.expectEqual(0, try build.emitBuild(a, io, &sink.writer, opts));
+    const separate = try tmp.dir.readFileAlloc(io, "point", a, .limited(1024 * 1024));
+    defer a.free(separate);
+    try testing.expectEqualSlices(u8, separate, fused);
 }
