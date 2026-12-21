@@ -33,6 +33,7 @@ pub fn render(r: m.Report, o: m.RenderOptions, writer: *Writer) Error!void {
         try p.badge(metric.tone, metric.label);
         try w.writeByte(' ');
         try p.bold();
+        try p.fg(a.Palette.ink);
         try w.writeAll(metric.value);
         try p.reset();
         if (metric.unit) |u| try w.writeAll(u);
@@ -86,7 +87,7 @@ fn prose(p: Pen, text: []const u8) Error!void {
 }
 
 fn muted(p: Pen, text: []const u8) Error!void {
-    try p.dim();
+    try p.fg(a.Palette.slate);
     try p.writer.writeAll("  ");
     try p.inlineRich(text);
     try p.reset();
@@ -97,12 +98,14 @@ fn header(p: Pen, h: m.Header) Error!void {
     const mark = if (!p.caps.unicode) m.severityLabel(h.status) else switch (h.status) {
         .ok => "✓",
         .err => "✗",
-        .warn, .hint => "⚡",
+        .warn => "◇",
+        .hint => "◆",
         .info => "▸",
     };
     try p.badge(h.status, mark);
     try w.writeByte(' ');
     try p.bold();
+    try p.fg(a.Palette.ink);
     try w.print("{s} {s}", .{ h.command, h.subject });
     try p.reset();
     if (h.total_ms) |ms| {
@@ -152,6 +155,7 @@ fn diagnostic(p: Pen, d: m.Diagnostic) Error!void {
     if (d.code) |code| try w.print(" [{s}]", .{code});
     try w.writeByte(' ');
     try p.bold();
+    try p.fg(a.Palette.ink);
     try p.inlineRich(d.title);
     try p.reset();
     if (d.subject) |subject| try muted(p, subject);
@@ -172,7 +176,7 @@ fn diagnostic(p: Pen, d: m.Diagnostic) Error!void {
         try rail(p);
         const offset = @min(s.col -| 1, s.source_line.len);
         try p.padSpaces(offset);
-        try p.fg(if (s.is_primary) a.Palette.coral else a.Palette.cyan);
+        try p.fg(if (s.is_primary) a.Palette.crimson else a.Palette.ice_cyan);
         try w.splatByteAll('^', @max(1, @min(s.span_len, s.source_line.len -| offset)));
         if (s.label) |label| {
             try w.writeByte(' ');
@@ -185,7 +189,7 @@ fn diagnostic(p: Pen, d: m.Diagnostic) Error!void {
     if (d.folded_summary) |text| {
         try prose(p, text);
     } else if (d.folded_count > 0) {
-        try p.dim();
+        try p.fg(a.Palette.slate);
         try w.print("+ {d} related errors folded\n", .{d.folded_count});
         try p.reset();
     }
@@ -193,7 +197,7 @@ fn diagnostic(p: Pen, d: m.Diagnostic) Error!void {
 }
 
 fn rail(p: Pen) Error!void {
-    try p.dim();
+    try p.fg(a.Palette.dim_rail);
     try p.writer.writeAll(if (p.caps.unicode) " │ " else " | ");
     try p.reset();
 }
@@ -210,7 +214,7 @@ fn card(p: Pen, fix: m.FixBox) Error!void {
     const w = p.writer;
     const framed = p.caps.unicode and p.caps.width >= 5;
     try w.writeByte('\n');
-    const f = Frame{ .p = p, .tone = fix.tone, .framed = framed };
+    const f = Frame{ .p = p, .framed = framed };
     try f.row(.title, fix.title);
     if (fix.summary) |s| try f.row(.text, s);
     for (fix.options) |opt| {
@@ -219,7 +223,7 @@ fn card(p: Pen, fix: m.FixBox) Error!void {
         if (opt.explanation) |s| try f.row(.text, s);
     }
     if (framed) {
-        try p.fg(a.severityColor(fix.tone));
+        try p.fg(a.Palette.box_border);
         try w.writeAll("╰");
         for (0..p.caps.width - 2) |_| try w.writeAll("─");
         try w.writeAll("╯");
@@ -230,7 +234,6 @@ fn card(p: Pen, fix: m.FixBox) Error!void {
 
 const Frame = struct {
     p: Pen,
-    tone: m.Severity,
     framed: bool,
     const Kind = enum { title, text, command };
 
@@ -253,13 +256,33 @@ const Frame = struct {
         var first = true;
         while (true) {
             const top = kind == .title and first;
-            const prefix: []const u8 = if (top)
-                (if (p.caps.width >= 11) "╭─ fix: " else "╭─")
-            else if (kind == .command and first and p.caps.width >= 8) "│  $ " else if (p.caps.width >= 6) "│  " else "│ ";
-            try p.fg(a.severityColor(self.tone));
-            try w.writeAll(prefix);
+            const show_title_tag = top and p.caps.width >= 13;
+            const show_cmd_prompt = kind == .command and p.caps.width >= 8;
+            const border_prefix: []const u8 = if (top)
+                (if (show_title_tag) "╭─ " else "╭─")
+            else if (show_cmd_prompt and !first)
+                "│    "
+            else if (p.caps.width >= 6)
+                "│  "
+            else
+                "│ ";
+            try p.fg(a.Palette.box_border);
+            try w.writeAll(border_prefix);
             try p.reset();
-            const room = p.caps.width - width(prefix) - 1;
+            var prefix_width = width(border_prefix);
+            if (show_title_tag) {
+                try p.bold();
+                try p.fg(a.Palette.indigo);
+                try w.writeAll("◆ fix: ");
+                try p.reset();
+                prefix_width += width("◆ fix: ");
+            } else if (show_cmd_prompt and first) {
+                try p.fg(a.Palette.slate);
+                try w.writeAll("$ ");
+                try p.reset();
+                prefix_width += 2;
+            }
+            const room = p.caps.width - prefix_width - 1;
             var used: usize = 0;
             var end: usize = 0;
             var space: usize = 0;
@@ -276,15 +299,16 @@ const Frame = struct {
             const part = rest[0..end];
             if (kind == .command) {
                 try p.bold();
-                try p.fg(a.Palette.ink);
+                try p.fg(a.Palette.ice_cyan);
             } else if (kind == .title) {
                 try p.bold();
+                try p.fg(a.Palette.periwinkle);
             }
             try p.inlineRich(part);
             try p.reset();
             const pad = room -| a.visibleInlineRichLen(part, p.caps.color != .none);
             if (top) {
-                try p.fg(a.severityColor(self.tone));
+                try p.fg(a.Palette.box_border);
                 if (pad > 0) {
                     try w.writeByte(' ');
                     for (1..pad) |_| try w.writeAll("─");
@@ -293,7 +317,7 @@ const Frame = struct {
                 try p.reset();
             } else {
                 try p.padSpaces(pad);
-                try p.fg(a.severityColor(self.tone));
+                try p.fg(a.Palette.box_border);
                 try w.writeAll("│");
                 try p.reset();
             }
@@ -355,7 +379,7 @@ fn blockers(p: Pen, rows: []const m.BlockerRow) Error!void {
     try p.badge(.warn, "    EV");
     try w.writeAll("   HITS  EXCL  AFFECTED  MODULE / CLASS / SYMBOL\n");
     for (rows) |r| {
-        try p.fg(a.Palette.amber);
+        try p.fg(a.Palette.pale_violet);
         try w.print("{d:>6}", .{r.bellman_ev});
         try p.reset();
         try w.print("  {d:>5}  {d:>4}  {d:>8}  {s}  {s}  ", .{
@@ -396,8 +420,17 @@ pub fn renderHint(h: m.Hint, format: m.Format, writer: *Writer) Error!void {
 
 fn hintLine(p: Pen, h: m.Hint) Error!void {
     const w = p.writer;
-    if (p.caps.unicode) try w.writeAll("⚡ ");
-    try p.badge(.hint, h.label);
+    if (p.caps.unicode) {
+        try p.bold();
+        try p.fg(a.Palette.indigo);
+        try p.bg(a.Palette.indigo_pill);
+        if (p.caps.color != .none) try w.writeByte(' ');
+        try w.print("◆ {s}", .{h.label});
+        if (p.caps.color != .none) try w.writeByte(' ');
+        try p.reset();
+    } else {
+        try p.badge(.hint, h.label);
+    }
     try w.writeByte(' ');
     try p.inlineRich(h.text);
     if (h.command) |cmd| {

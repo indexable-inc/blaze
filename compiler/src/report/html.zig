@@ -11,34 +11,45 @@ const head =
     \\<meta name="viewport" content="width=device-width,initial-scale=1">
     \\<title>Blaze report</title>
     \\<style>
-    \\:root{color-scheme:dark;--ink:#f3f5f9;--muted:#acb7c9;--line:#ffffff21;--panel:#1e2430cb;
-    \\ --green:#34d399;--gold:#fbbf24;--red:#f87171;--blue:#38bdf8;--mono:"JetBrains Mono",monospace}
+    \\:root{color-scheme:dark;--void:#07090f;--panel:#0d111a;--surface:#0f172a;--ink:#eef2ff;
+    \\ --muted:#94a3b8;--slate:#64748b;--line:rgba(148,163,184,.14);--line-hi:rgba(125,211,252,.35);
+    \\ --glacier:#2dd4bf;--mint:#5eead4;--cyan:#7dd3fc;--sky:#38bdf8;--indigo:#818cf8;
+    \\ --periwinkle:#a5b4fc;--violet:#c084fc;--rose:#fb7185;
+    \\ --mono:"JetBrains Mono","SF Mono",ui-monospace,monospace}
     \\*{box-sizing:border-box}
     \\body{margin:auto;padding:clamp(14px,4vw,60px);max-width:1140px;color:var(--ink);
-    \\ background:radial-gradient(ellipse at top left,#17283a,transparent 60rem),#0d1119;
-    \\ font:15px/1.55 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+    \\ background:radial-gradient(ellipse 80% 50% at 15% -10%,rgba(56,189,248,.09),transparent 60%),
+    \\  radial-gradient(ellipse 60% 45% at 85% 0%,rgba(129,140,248,.08),transparent 55%),var(--void);
+    \\ font:15px/1.55 Inter,system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
     \\header,article,details,section,aside{background:var(--panel);backdrop-filter:blur(16px);
-    \\ border:1px solid var(--line);border-radius:16px;padding:20px;margin-bottom:16px}
+    \\ border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px}
     \\header,.strip,.cmd,.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
     \\header{justify-content:space-between;padding:26px}
-    \\h1,h2,p{margin:0 0 8px}h1{font-size:clamp(22px,4vw,36px);letter-spacing:-.04em}
-    \\h2{font-size:17px}small,footer,th{color:var(--muted)}
-    \\.duration{font:700 30px var(--mono);background:#34d39912;color:var(--green);padding:12px;border-radius:14px}
-    \\.strip{align-items:stretch}.strip article{flex:1 1 140px}.strip strong{display:block;font-size:24px}
-    \\.ok,.pass,.low{color:var(--green)}.err,.fail,.timeout,.high{color:var(--red)}
-    \\.warn,.ignored,.lex,.parse,.sema{color:var(--gold)}.info,.hint,.codegen,.exec,code{color:var(--blue)}
-    \\.lower,.opt{color:#a78bfa}.skipped{color:var(--muted)}
-    \\.pill,button,input,code{border-radius:7px;padding:3px 8px;background:#101621}
-    \\.pill{font:600 13px var(--mono)}button,input{border:1px solid var(--line);color:inherit;padding:7px 12px;max-width:100%}
-    \\button,summary{cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--blue);color:var(--blue)}
-    \\code,pre,td{font-family:var(--mono)}pre{background:#0d1119;border-radius:9px;padding:14px;overflow:auto}
-    \\pre b{color:var(--gold)}summary{font-size:18px;font-weight:600}details[open] summary{margin-bottom:14px}
-    \\aside{border-left:3px solid var(--green);background:#34d39909;margin:12px 0}
-    \\.cmd{background:#101621;border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:6px 0}
-    \\.cmd:hover{border-color:#34d39955}
-    \\.cmd code{flex:1;white-space:pre-wrap;color:var(--ink);background:transparent;padding:0}
-    \\.rail{display:flex;height:20px;border-radius:7px;overflow:hidden;margin:16px 0;background:#101621}
-    \\.rail span:hover{filter:brightness(1.4)}.legend{font:13px var(--mono)}
+    \\h1,h2,p{margin:0 0 8px}h1{font-size:clamp(22px,4vw,36px);letter-spacing:-.04em;color:var(--ink)}
+    \\h2{font-size:16px;letter-spacing:-.01em}small,footer,th{color:var(--muted)}
+    \\.duration{font:700 28px var(--mono);background:rgba(45,212,191,.09);color:var(--mint);
+    \\ border:1px solid rgba(45,212,191,.24);padding:10px 16px;border-radius:12px}
+    \\.strip{align-items:stretch}.strip article{flex:1 1 140px}.strip strong{display:block;font-size:24px;margin-top:4px}
+    \\.ok,.pass,.low{color:var(--glacier)}.err,.fail,.timeout,.high{color:var(--rose)}
+    \\.warn,.ignored,.lower,.opt{color:var(--violet)}.hint,.lex,.parse,.sema{color:var(--indigo)}
+    \\.info,.codegen,.exec,code{color:var(--cyan)}.skipped{color:var(--slate)}
+    \\.pill,button,input,code{border-radius:7px;padding:3px 8px;background:var(--surface);border:1px solid var(--line)}
+    \\.pill{font:600 12px var(--mono);letter-spacing:.02em}
+    \\.pill.ok{background:rgba(45,212,191,.1);border-color:rgba(45,212,191,.28);color:var(--mint)}
+    \\.pill.err,.pill.high{background:rgba(251,113,133,.1);border-color:rgba(251,113,133,.28);color:var(--rose)}
+    \\.pill.warn{background:rgba(192,132,252,.1);border-color:rgba(192,132,252,.28);color:var(--violet)}
+    \\.pill.hint{background:#1e1b4b;border-color:rgba(129,140,248,.36);color:var(--periwinkle)}
+    \\.pill.info{background:rgba(125,211,252,.1);border-color:rgba(125,211,252,.28);color:var(--cyan)}
+    \\button,input{color:var(--ink);padding:6px 12px;max-width:100%}
+    \\button,summary{cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--indigo);color:var(--periwinkle);background:rgba(129,140,248,.12)}
+    \\code,pre,td{font-family:var(--mono)}pre{background:#090d16;border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto;color:var(--ink)}
+    \\pre b{color:var(--rose)}pre b.sec{color:var(--cyan)}summary{font-size:17px;font-weight:600}details[open] summary{margin-bottom:14px}
+    \\aside{border-left:2px solid var(--indigo);background:rgba(129,140,248,.05);margin:12px 0}
+    \\.cmd{background:#090d16;border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:8px 0}
+    \\.cmd:hover{border-color:var(--line-hi)}
+    \\.cmd code{flex:1;white-space:pre-wrap;color:var(--cyan);background:transparent;border:0;padding:0}
+    \\.rail{display:flex;height:14px;border-radius:7px;overflow:hidden;margin:14px 0;background:#090d16;border:1px solid var(--line)}
+    \\.rail span:hover{filter:brightness(1.3)}.legend{font:13px var(--mono);color:var(--muted)}
     \\.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px}
     \\.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap}
     \\td,th{border-bottom:1px solid var(--line);padding:10px;text-align:left}
@@ -132,7 +143,7 @@ fn command(w: *Writer, cmd: Text) !void {
 }
 
 fn fix(w: *Writer, box: model.FixBox) !void {
-    try w.print("<aside><h2 class=\"{s}\">Fix · ", .{@tagName(box.tone)});
+    try w.writeAll("<aside><h2 class=\"hint\">◆ Fix · ");
     try rich(w, box.title);
     try w.writeAll("</h2>");
     try note(w, box.summary);
@@ -148,13 +159,25 @@ fn fix(w: *Writer, box: model.FixBox) !void {
     try w.writeAll("</aside>");
 }
 
+fn phaseColorHex(kind: model.PhaseKind) Text {
+    return switch (kind) {
+        .lex, .exec => "#38bdf8",
+        .sema, .jit => "#818cf8",
+        .lower => "#a78bfa",
+        .opt, .cache => "#2dd4bf",
+        .codegen, .io => "#94a3b8",
+        .parse, .link => "#cbd5e1",
+        .other => "#64748b",
+    };
+}
+
 fn timeline(w: *Writer, phases: []const model.PhaseBar) !void {
-    const colors = [_]Text{ "#38bdf8", "#34d399", "#a78bfa", "#fbbf24", "#2dd4bf", "#818cf8", "#f87171" };
     const total = model.totalPhaseMs(phases);
     try w.writeAll("<section><h2>Phase breakdown</h2><div class=\"rail\">");
-    for (phases, 0..) |p, i| {
+    for (phases) |p| {
+        const color = phaseColorHex(p.kind);
         const percent = if (total > 0 and p.duration_ms > 0 and std.math.isFinite(p.duration_ms)) p.duration_ms / total * 100 else 0;
-        try w.print("<span style=\"width:{d:.5}%;background:{s}\" title=\"", .{ percent, colors[i % colors.len] });
+        try w.print("<span style=\"width:{d:.5}%;background:{s}\" title=\"", .{ percent, color });
         try escape(w, p.name);
         try w.print(" · {d:.1}% · {d:.2} ms", .{ percent, p.duration_ms });
         if (p.items) |n| try w.print(" · {d} items", .{n});
@@ -162,8 +185,8 @@ fn timeline(w: *Writer, phases: []const model.PhaseBar) !void {
         try w.writeAll("\"></span>");
     }
     try w.writeAll("</div><div class=\"legend\">");
-    for (phases, 0..) |p, i| {
-        try w.print("<span><i style=\"background:{s}\"></i>", .{colors[i % colors.len]});
+    for (phases) |p| {
+        try w.print("<span><i style=\"background:{s}\"></i>", .{phaseColorHex(p.kind)});
         try escape(w, p.name);
         try w.writeByte(' ');
         try duration(w, p.duration_ms);
@@ -205,7 +228,7 @@ fn diagnostic(w: *Writer, d: model.Diagnostic) !void {
         if (s.context_before) |t| try source(w, gutter, s.line -| 1, t);
         try source(w, gutter, s.line, s.source_line);
         try w.splatByteAll(' ', gutter);
-        try w.writeAll(" │ <b>");
+        try w.writeAll(if (s.is_primary) " │ <b>" else " │ <b class=\"sec\">");
         const offset = @min(s.col -| 1, s.source_line.len);
         try w.splatByteAll(' ', offset);
         try w.splatByteAll('^', @max(1, @min(s.span_len, s.source_line.len - offset)));
@@ -332,7 +355,7 @@ pub fn renderHtml(report: model.Report, writer: *Writer) !void {
     for (report.diagnostics) |d| try diagnostic(w, d);
     for (report.fixes) |f| try fix(w, f);
     for (report.hints) |hint| {
-        try w.writeAll("<aside><span class=\"pill hint\">");
+        try w.writeAll("<aside><span class=\"pill hint\">◆ ");
         try escape(w, hint.label);
         try w.writeAll("</span> ");
         try rich(w, hint.text);
