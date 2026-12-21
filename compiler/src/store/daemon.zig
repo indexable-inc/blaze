@@ -1,4 +1,5 @@
 const std = @import("std");
+const os = @import("builtin").os.tag;
 const item_slice = @import("item_slice.zig");
 const item_store = @import("item_store.zig");
 const c = std.c;
@@ -54,13 +55,14 @@ fn socket() !i32 {
     return fd;
 }
 fn protect(fd: i32) !void {
+    if (os == .linux) return;
     const one: i32 = 1;
     if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, 4) != 0) return error.SocketOptionFailed;
 }
 fn send(fd: i32, bytes: []const u8) !void {
     var rest = bytes;
     while (rest.len != 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
+        const n = if (os == .linux) c.send(fd, rest.ptr, rest.len, std.os.linux.MSG.NOSIGNAL) else c.write(fd, rest.ptr, rest.len);
         if (n < 0 and std.posix.errno(n) == .INTR) continue;
         if (n <= 0) return error.WriteFailed;
         rest = rest[@intCast(n)..];
@@ -99,12 +101,13 @@ fn reply(fd: i32, r: Response) !void {
 }
 pub const Client = struct {
     pub fn request(socket_path: []const u8, op: Op, payload: []const u8) !Response {
+        if (os != .macos and os != .linux) return error.UnsupportedPlatform;
         if (payload.len >= limit) return error.RequestTooLarge;
         const addr = try address(socket_path);
         const fd = try socket();
         defer _ = c.close(fd);
         try protect(fd);
-        if (c.connect(fd, @ptrCast(&addr), addr.len) != 0) return error.ConnectFailed;
+        if (c.connect(fd, @ptrCast(&addr), if (os == .linux) @sizeOf(c.sockaddr.un) else addr.len) != 0) return error.ConnectFailed;
         var b: [25]u8 = undefined;
         std.mem.writeInt(u32, b[0..4], @intCast(1 + payload.len), .little);
         b[4] = @backingInt(op);
@@ -159,6 +162,7 @@ pub const Daemon = struct {
     }
 
     pub fn start(gpa: Alloc, cfg: DaemonConfig) !*Daemon {
+        if (os != .macos) return error.UnsupportedPlatform;
         const addr = try address(cfg.socket_path);
         const d = try gpa.create(Daemon);
         errdefer gpa.destroy(d);
@@ -222,6 +226,7 @@ pub const Daemon = struct {
     }
 
     pub fn stop(self: *Daemon) void {
+        if (os != .macos) unreachable;
         lock();
         var link = &live;
         while (link.*) |d| {

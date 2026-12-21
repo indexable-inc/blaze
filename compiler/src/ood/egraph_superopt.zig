@@ -1,8 +1,10 @@
+const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 pub const JitFn = struct {
     mem: []align(std.heap.page_size_min) u8,
     pub fn load(bytes: []const u8) !JitFn {
+        if (!supported) return error.UnsupportedPlatform;
         const m = try std.posix.mmap(null, bytes.len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
         pthread_jit_write_protect_np(0);
         @memcpy(m, bytes);
@@ -11,6 +13,7 @@ pub const JitFn = struct {
         return .{ .mem = m };
     }
     pub fn deinit(j: JitFn) void {
+        if (!supported) return;
         std.posix.munmap(j.mem);
     }
     pub fn call(j: JitFn, a: u64, b: u64, c: u64, d: u64) u64 {

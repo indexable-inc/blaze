@@ -1,3 +1,4 @@
+const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
@@ -65,6 +66,7 @@ const E = Enc;
 pub const JitCode = struct {
     mem: []align(std.heap.page_size_min) u8,
     pub fn init(words: []const u32) !JitCode {
+        if (!supported) return error.UnsupportedPlatform;
         const bytes = std.mem.sliceAsBytes(words);
         const mem = try std.posix.mmap(null, bytes.len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
         pthread_jit_write_protect_np(0);
@@ -74,6 +76,7 @@ pub const JitCode = struct {
         return .{ .mem = mem };
     }
     pub fn deinit(self: JitCode) void {
+        if (!supported) return;
         std.posix.munmap(self.mem);
     }
     pub fn fnPtr(self: JitCode, comptime F: type) F {
@@ -92,6 +95,7 @@ pub const HwFeatures = struct {
     sme_svl_bytes: u64,
 };
 fn query(name: [*:0]const u8) u64 {
+    if (!supported) return 0;
     var value: u64 = 0;
     var len: usize = 8;
     return if (sysctlbyname(name, &value, &len, null, 0) == 0) value else 0;
@@ -207,6 +211,7 @@ pub const KernelSuite = struct {
     dotProdWide4Acc: *const fn ([*]const u8, [*]const u8, usize) callconv(.c) u64,
     has_dotprod: bool,
     pub fn init() !KernelSuite {
+        if (!supported) return error.UnsupportedPlatform;
         const a = scan(false);
         const b = a ++ scan(true);
         const c = b ++ search;
@@ -344,6 +349,7 @@ fn measureScan(f: Scan, data: []const u8, table: []const u64) !StreamSample {
     return .{ .rate = float(data.len) / float(best_ns), .reprobe = best_reprobe };
 }
 pub fn benchmarkStreamingAndL1D(allocator: Allocator, suite: KernelSuite) !StreamBenchResult {
+    if (!supported) return error.UnsupportedPlatform;
     const data = try allocator.alloc(u8, 32 * mib);
     defer allocator.free(data);
     @memset(data, 17);
@@ -389,6 +395,7 @@ fn lookups(f: @TypeOf(&bsearchBranchy), data: []const u64, keys: []const u64) Sa
 }
 /// Times are ns per lookup, with equal hit and miss probability.
 pub fn benchmarkBranchlessBsearch(allocator: Allocator, suite: KernelSuite) !BsearchBenchResult {
+    if (!supported) return error.UnsupportedPlatform;
     const data = try allocator.alloc(u64, 1_000_000);
     defer allocator.free(data);
     const keys = try allocator.alloc(u64, data.len);
@@ -412,6 +419,7 @@ pub const DotProdBenchResult = struct {
 };
 /// Total ns per dot product. Bandwidth counts both input streams.
 pub fn benchmarkWideDotProd(allocator: Allocator, suite: KernelSuite) !DotProdBenchResult {
+    if (!supported) return error.UnsupportedPlatform;
     if (!suite.has_dotprod) return error.DotProdUnavailable;
     const a = try allocator.alloc(u8, 16 * mib);
     defer allocator.free(a);

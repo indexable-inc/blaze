@@ -14,10 +14,10 @@ extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 extern "c" fn blaze_spec_enter(slots: usize, ctx: *Context, id: usize, x: u64, d: u64) u64;
 extern "c" fn blaze_spec_resolve_thunk() void;
 const Context = extern struct {
-    thunk: *const fn () callconv(.c) void = &blaze_spec_resolve_thunk,
+    thunk: *const fn () callconv(.c) void,
     stub_base: usize,
     executed_ptr: [*]u8,
-    callback: *const fn (*Context, usize) callconv(.c) usize = compileOnDemand,
+    callback: *const fn (*Context, usize) callconv(.c) usize,
     owner: *LazySpeculativeJit,
 };
 comptime {
@@ -243,7 +243,7 @@ pub const LazySpeculativeJit = struct {
     initialized: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, specs: []const FnSpec, config: Config) !*LazySpeculativeJit {
-        if (!supported) return error.UnsupportedTarget;
+        if (!supported) return error.UnsupportedPlatform;
         const n = specs.len;
         if (n == 0 or n >= 1 << 25) return error.InvalidSlotCount;
         const start = std.mem.alignForward(usize, n * 4 + 8, 16384);
@@ -262,7 +262,7 @@ pub const LazySpeculativeJit = struct {
         @memset(executed, 0);
         const mem = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
         errdefer std.posix.munmap(mem);
-        j.* = .{ .arena = arena, .ctx = .{ .stub_base = @intFromPtr(mem.ptr), .executed_ptr = executed.ptr, .owner = j }, .config = config, .mapping = mem, .code_cursor = start, .slots = slots, .slot_table = table, .worklist = queue, .workers = workers };
+        j.* = .{ .arena = arena, .ctx = .{ .thunk = &blaze_spec_resolve_thunk, .callback = compileOnDemand, .stub_base = @intFromPtr(mem.ptr), .executed_ptr = executed.ptr, .owner = j }, .config = config, .mapping = mem, .code_cursor = start, .slots = slots, .slot_table = table, .worklist = queue, .workers = workers };
         const stubs: [*]u32 = @ptrCast(mem.ptr);
         pthread_jit_write_protect_np(0);
         for (specs, 0..) |s, i| {
@@ -288,6 +288,7 @@ pub const LazySpeculativeJit = struct {
         }
     }
     pub fn stopSpeculation(j: *LazySpeculativeJit) void {
+        if (!supported) return;
         j.stop.store(true, .release);
         j.wake();
         for (j.workers[0..j.started]) |t| t.join();
@@ -297,6 +298,7 @@ pub const LazySpeculativeJit = struct {
         j.stopSpeculation();
     }
     pub fn deinit(j: *LazySpeculativeJit) void {
+        if (!supported) return;
         j.shutdown();
         std.posix.munmap(j.mapping);
         const arena = j.arena;
@@ -353,6 +355,7 @@ pub const LazySpeculativeJit = struct {
         return j.slot_table[id].load(.acquire);
     }
     pub fn hotSwap(j: *LazySpeculativeJit, id: u32, s: FnSpec) !void {
+        if (!supported) return error.UnsupportedPlatform;
         if (id >= j.slots.len) return error.InvalidTarget;
         const need = try s.capacity(j.slots.len);
         var left = j.swap_left.load(.monotonic);
@@ -375,6 +378,7 @@ pub const LazySpeculativeJit = struct {
         _ = j.swaps.fetchAdd(1, .release);
     }
     pub fn runEntry(j: *LazySpeculativeJit, id: u32, x: u64, d: u64) !RunResult {
+        if (!supported) return error.UnsupportedPlatform;
         if (id >= j.slots.len) return error.InvalidTarget;
         const start = now();
         if (!j.initialized) {

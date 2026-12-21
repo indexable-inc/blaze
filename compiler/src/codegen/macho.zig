@@ -496,12 +496,12 @@ pub fn writeExecutableFile(
     {
         const file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
             .exclusive = true,
-            .permissions = .fromMode(0o755),
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o755),
         });
         errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
         defer file.close(io);
         try file.writeStreamingAll(io, bytes);
-        try file.setPermissions(io, .fromMode(0o755));
+        if (@import("builtin").os.tag != .windows) try file.setPermissions(io, .fromMode(0o755));
     }
     errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
     try std.Io.Dir.renameAbsolute(tmp_path, path, io);

@@ -56,7 +56,7 @@ const Job = struct {
     fn probe(self: *Job, tmp: Allocator, opts: api.LoadOptions) !void {
         const pkg = self.spec.locked orelse return;
         const environ = opts.environ;
-        const home = environ.getPosix("HOME") orelse api.envVar("HOME") orelse return error.MissingHome;
+        const home = api.lookupEnv(environ, "HOME") orelse return error.MissingHome;
         const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
         if (checksum.len == 0) return error.MissingRegistryChecksum;
         for (checksum) |c| if (!std.ascii.isHex(c)) return error.InvalidRegistryChecksum;

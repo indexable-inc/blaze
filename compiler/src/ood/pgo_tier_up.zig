@@ -209,7 +209,7 @@ pub const AdaptiveJitEngine = struct {
     promoted: AtomicCount = .init(0),
 
     pub fn init(allocator: std.mem.Allocator, specs: []const FnSpec, config: Config) !*AdaptiveJitEngine {
-        if (!supported) return error.UnsupportedTarget;
+        if (!supported) return error.UnsupportedPlatform;
         if (specs.len == 0 or specs.len > 65536) return error.InvalidSlotCount;
         const queue = try allocator.alloc(SlotId, specs.len);
         errdefer allocator.free(queue);
@@ -275,6 +275,7 @@ pub const AdaptiveJitEngine = struct {
 
     /// All external callers must have returned before destruction.
     pub fn deinit(self: *AdaptiveJitEngine) void {
+        if (!supported) return;
         if (self.worker) |worker| {
             pthreadCheck(std.c.pthread_mutex_lock(&self.queue_mutex));
             self.stopping = true;
@@ -298,6 +299,7 @@ pub const AdaptiveJitEngine = struct {
     }
 
     pub fn call(self: *AdaptiveJitEngine, id: SlotId, a: u64, b: u64) !u64 {
+        if (!supported) return error.UnsupportedPlatform;
         if (id >= self.slots.len) return error.InvalidSlot;
         return blaze_pgo_enter(self.entry(id), &self.ctx, a, b);
     }

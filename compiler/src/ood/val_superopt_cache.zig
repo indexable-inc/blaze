@@ -1,5 +1,6 @@
 //! Single-writer append log. Views borrow the mapping until put or deinit.
 //! Checksums detect damage. The owner must trust the file's producer.
+const supported = @import("builtin").os.tag == .macos;
 const std = @import("std");
 const opt = @import("egraph_superopt.zig");
 const Allocator = std.mem.Allocator;
@@ -70,6 +71,7 @@ pub const Cache = struct {
     state: enum { ready, needs_reopen } = .ready,
 
     pub fn open(allocator: Allocator, path: [*:0]const u8) !Cache {
+        if (!supported) return error.UnsupportedPlatform;
         const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .CLOEXEC = true, .CREAT = true, .APPEND = true, .EXLOCK = true, .NONBLOCK = true }, @as(c_uint, 0o600));
         if (fd < 0) return error.CacheOpenFailed;
         errdefer _ = std.c.close(fd);
@@ -92,6 +94,7 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache) void {
+        if (!supported) return;
         self.index.deinit(self.allocator);
         std.posix.munmap(self.mapping);
         _ = std.c.close(self.fd);
@@ -111,6 +114,7 @@ pub const Cache = struct {
     }
 
     pub fn put(self: *Cache, entry: EntryView) !EntryView {
+        if (!supported) return error.UnsupportedPlatform;
         if (self.state != .ready) return error.CacheNeedsReopen;
         const offset = self.mapping.len;
         const len = entry.arm64_bytes.len;
@@ -157,6 +161,7 @@ pub const Cached = struct {
 };
 
 pub fn superoptCached(cache: *Cache, allocator: Allocator, dag: *const opt.ExprDag, budget: opt.Budget) !Cached {
+    if (!supported) return error.UnsupportedPlatform;
     const start = clock_gettime_nsec_np(.UPTIME_RAW);
     const id = dag.valId();
     if (cache.lookup(id)) |entry| {

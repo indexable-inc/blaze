@@ -41,15 +41,13 @@ fn cacheDir(a: Allocator, override: ?Bytes, home: ?Bytes) ![]u8 {
     return a.dupe(u8, "/tmp/blaze-cache-zig-v1");
 }
 pub fn resolveCacheDir(gpa: Allocator, environ: std.process.Environ) ![]u8 {
+    if (@import("builtin").os.tag == .windows) return cacheDir(gpa, workspace.envVar("BLAZE_CACHE_DIR"), workspace.lookupEnv(environ, "HOME"));
     return cacheDir(gpa, environ.getPosix("BLAZE_CACHE_DIR"), environ.getPosix("HOME"));
-}
-fn env(key: [*:0]const u8) ?Bytes {
-    return std.mem.span(std.c.getenv(key) orelse return null);
 }
 threadlocal var test_cache: ?Bytes = null;
 fn cachePath(a: Allocator, id: ValId) ![]u8 {
     if (@import("builtin").is_test) if (test_cache) |dir| return join(a, &.{ dir, "zbast", &(cas.formatHex(id) ++ ".zbast".*) });
-    const dir = try cacheDir(a, env("BLAZE_CACHE_DIR"), env("HOME"));
+    const dir = try cacheDir(a, workspace.envVar("BLAZE_CACHE_DIR"), workspace.lookupEnv(.empty, "HOME"));
     defer a.free(dir);
     return join(a, &.{ dir, "zbast", &(cas.formatHex(id) ++ ".zbast".*) });
 }
@@ -480,6 +478,7 @@ fn writeEdges(w: *Writer, edges: []Edge) !void {
         try w.str(e.name);
     }
 }
+const item_store = @import("store/item_store.zig");
 const Blob = struct {
     mapping: []align(std.heap.page_size_min) const u8,
     tests: bool,
@@ -488,15 +487,15 @@ const Blob = struct {
     edges: []Edge,
     files: []Record,
     fn deinit(self: Blob) void {
-        std.posix.munmap(self.mapping);
+        item_store.releaseMapping(self.mapping);
     }
     fn read(a: Allocator, io: Io, id: ValId) !Blob {
         const file = try cwd().openFile(io, try cachePath(a, id), .{});
         defer file.close(io);
         const len = std.math.cast(usize, try file.length(io)) orelse return bad;
         if (len < 64) return bad;
-        const data = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
-        errdefer std.posix.munmap(data);
+        const data = try item_store.mapReadOnly(file, io, len);
+        errdefer item_store.releaseMapping(data);
         if (!std.mem.eql(u8, data[0..4], "ZBA2")) return bad;
         var r = Reader{ .b = data[4..] };
         if (try r.num() != schema_version) return error.UnsupportedZbastVersion;
