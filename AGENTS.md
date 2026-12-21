@@ -15,6 +15,21 @@ find, change and verify. Human readability is not a goal. That means:
   Merge or delete before adding. Checkable claim → `agents/know.md`, not prose.
 - For people, plain full sentences: README, `docs/` user pages, diagnostics, issues, PRs, replies.
 
+## Evolve
+
+Future agents inherit your tools, not your effort. Spend now so that they do not pay again.
+- Same lookup, workaround or hand-written command twice → build the tool, fix the output or add the
+  check, in the same task. Finish it: tested, listed below, old way deleted.
+- After each task ask what cost the most time, retries or context, and remove that cause.
+- Surprised by the repo → fix what misled you; else record it in `agents/know.md` with a check.
+- Tool nobody uses, rule nobody needs → delete.
+
+| tool | does |
+|---|---|
+| `blaze know <path\|words>` | facts about an area |
+| `tools/land.sh "Title" body.md` | rebase, gate, PR, merge |
+| `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
+
 ## Map
 
 | path | is |

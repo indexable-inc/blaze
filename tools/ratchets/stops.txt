@@ -179,7 +179,6 @@ harness/harness-mach	2
 harness/harness-native	354
 harness/harness-native-api	1
 harness/harness-native-blaze	78
-harness/harness-native-ecs	6
 harness/harness-native-flecs	22
 harness/harness-native-flecs-derive	3
 harness/harness-native-kip	50

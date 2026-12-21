@@ -153,7 +153,6 @@ harness/harness-chat-library	27
 harness/harness-ghostty-config	8
 harness/harness-learn	1
 harness/harness-native	140
-harness/harness-native-ecs	1
 harness/harness-native-flecs	17
 harness/harness-native-flecs-derive	4
 harness/harness-native-kip	2

@@ -11,7 +11,6 @@ crates/blaze-bench	benchmark library with no production caller
 crates/blaze-cad-poly	library product (CAD Surpass): direct polyhedral B-Rep kernel (`PolyMesh`, semantic selectors, Catmull-Clark/extrude/bevel/FFD, BVH CSG booleans), pending `blaze-cad` wiring
 crates/blaze-db	library product, no in-tree user yet: sans-IO embedded SQL engine over 4 KiB BlockDriver pages, with a copy-on-write pager, BLAKE3-verified B+Trees, persistent catalog, cost-aware planner, and typed executor
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze_ecs_explorer::ui, loaded as /explorer.wasm by blaze-ecs-explorer/src/explorer.rs in the browser
-crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
 crates/blaze-frost	library product, no in-tree user yet: sans-IO RFC 9591 FROST Ed25519/SHA-512 threshold signing and Pedersen distributed key generation, producing standard RFC 8032 signatures with single-use signing nonces
 crates/blaze-js	library product (Batch 14B): `#![no_std]` `#![forbid(unsafe_code)]` sans-IO idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with Cloudflare Edge Worker lowering, pending CLI target wiring
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it

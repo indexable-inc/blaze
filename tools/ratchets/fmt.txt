@@ -191,7 +191,6 @@ harness/harness-mach	3	3	0	0	24
 harness/harness-native	5	0	135	910	20
 harness/harness-native-api	0	0	1	0	0
 harness/harness-native-blaze	0	0	2	0	0
-harness/harness-native-ecs	0	0	0	2	0
 harness/harness-native-flecs	5	6	1	9	46
 harness/harness-native-flecs-derive	1	0	0	17	3
 harness/harness-native-kip	0	0	4	1	0

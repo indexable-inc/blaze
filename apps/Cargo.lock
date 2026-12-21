@@ -2185,10 +2185,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-native-ecs"
-version = "0.0.0"
-
-[[package]]
 name = "harness-native-flecs"
 version = "0.0.0"
 dependencies = [
