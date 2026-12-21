@@ -109,6 +109,21 @@ fn dispatch(init: std.process.Init) !u8 {
     return rc;
 }
 
+fn verifyShallow(a: std.mem.Allocator, io: Io, args: []const Bytes, stdout: *Io.Writer) !u8 {
+    if (args.len != 2 or !eq(args[0], "--shallow")) return diagnose("usage: blaze verify --shallow <file.rs>", .{});
+    const source = try workspace.readSource(.cwd(), io, a, args[1]);
+    var ws = try workspace.Workspace.loadFromSource(a, "shallow", source);
+    defer ws.deinit(a);
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    var ctx = try typeck.checkWorkspace(a, &ws, &res);
+    defer ctx.deinit(a);
+    if (try @import("cli/check_cmd.zig").frontendFailed(a, io, args[1], &ws, &res, &ctx, false, false, false)) return 1;
+    const model = try @import("ir/shallow_bridge.zig").translate(a, source);
+    try stdout.print("{s}\n", .{model.text});
+    return 0;
+}
+
 fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anytype, stderr: *Io.Writer) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -149,6 +164,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return climb.runCliWithOutput(gpa, io, filtered[0..count], stdout, stderr, common.cfg.explicit_format, common.cfg.report_html);
     }
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(gpa, io, args, stdout);
+    if (eq(cmd, "verify")) return verifyShallow(init.arena.allocator(), io, args, stdout);
     if (eq(cmd, "check")) return cmdCheck(init, args, stdout);
     if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
     if (eq(cmd, "debug-info")) return @import("cli/build_cmd.zig").cmdDebugInfo(init, args, stdout);
@@ -182,6 +198,7 @@ fn printUsage(w: anytype) !void {
         \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
         \\  Build requires --verify, -o, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 bundles with -o require --sfi.
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).
+        \\  blaze verify --shallow <file.rs>
         \\  blaze check [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
         \\  blaze gpu emit --target=metal|ptx|spirv|wgsl FILE

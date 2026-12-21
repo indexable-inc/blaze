@@ -3569,3 +3569,34 @@ test "test watchdog reports timeout even for should_panic and continues" {
     const timeout = std.mem.find(u8, sink.written(), "a_spin ... TIMEOUT (25 ms)") orelse return error.MissingTimeout;
     try testing.expect(std.mem.find(u8, sink.written()[timeout..], "b_after ... ok") != null);
 }
+
+test "e2e 16: verify --shallow returns updated values and rejects deep operations" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const model =
+        \\(def set (sig ((x i64)(v i64)) (tuple (x' i64)))
+        \\ (spec)
+        \\ (body (let* ( ($2 v)) (tuple $2))))
+        \\(thm set.correct (satisfies set (spec set)))
+        \\
+    ;
+    for ([_]struct { source: []const u8, exit: u8 }{
+        .{ .source = "fn set(x: &mut i64, v: i64) { *x = v; }", .exit = 0 },
+        .{ .source = "fn set(x: &mut i64, v: i64) { unsafe { *x = v; } }", .exit = 1 },
+        .{ .source = "fn set(x: *mut i64, v: i64) { *x = v; }", .exit = 1 },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "set.rs", .data = case.source });
+        const run = try std.process.run(a, io, .{
+            .argv = &.{ exe, "verify", "--shallow", "set.rs" },
+            .cwd = .{ .dir = tmp.dir },
+        });
+        try testing.expectEqual(std.process.Child.Term{ .exited = case.exit }, run.term);
+        try testing.expectEqualStrings(if (case.exit == 0) model else "", run.stdout);
+        if (case.exit != 0) try testing.expect(run.stderr.len > 0);
+    }
+}

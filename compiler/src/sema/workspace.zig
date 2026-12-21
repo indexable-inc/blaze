@@ -514,17 +514,31 @@ pub const Workspace = struct {
             by_sym[row.path.index()] = file_id;
             const is_root_file = if (members.items[crate_id].lib_path) |lib| std.mem.eql(u8, lib, rel) else isRootName(std.fs.path.basename(rel));
 
-            if (is_root_file and roots[crate_id] == NONE) {
-                roots[crate_id] = file_id;
-                const tier = detectSysrootTier(&row.ast.summary);
-                ws.crates.items(.sysroot_tier)[crate_id] = tier;
-            }
+            if (is_root_file and roots[crate_id] == NONE) roots[crate_id] = file_id;
             if (ws.crates.items(.file_len)[crate_id] == 0) ws.crates.items(.file_start)[crate_id] = file_id;
             ws.crates.items(.file_len)[crate_id] += 1;
             ws.files.appendAssumeCapacity(row);
             slot.row = null;
         }
 
+        // A nested package's lib can sort before the package's own src/lib.
+        // Prefer conventional targets in the directory index, preserving an
+        // explicit [lib].path and the loose-source fallback.
+        for (members.items, roots, ws.crates.items(.sysroot_tier)) |member, *root, *tier| {
+            if (member.lib_path == null) {
+                targets: for ([_][]const u8{ "src/lib", "src/main" }) |stem| {
+                    for (source_extensions) |ext| {
+                        const path = try std.mem.concat(tmp, u8, &.{ member.prefix, if (member.prefix.len == 0) "" else "/", stem, ext });
+                        const sym = ws.interner.lookup(path) orelse continue;
+                        const id = by_sym[sym.index()];
+                        if (id == NONE or ws.files.items(.crate_id)[id] != member.crate_id) continue;
+                        root.* = id;
+                        break :targets;
+                    }
+                }
+            }
+            if (root.* != NONE) tier.* = detectSysrootTier(&ws.files.items(.ast)[root.*].summary);
+        }
         graph.batch_paths = by_sym;
         try ws.mod_files.ensureTotalCapacity(gpa, @intCast(batch.files.len));
         for (0..batch.files.len) |i| try ws.linkBatchChildren(gpa, tmp, @intCast(i), by_sym);
@@ -2007,5 +2021,35 @@ pub fn appendDepExports(tmp: Allocator, entries: *std.ArrayListUnmanaged(dep_sto
             else => decl,
         };
         try entries.append(tmp, .{ .item_name = key, .sig_hash = cas.hashRaw(decl), .export_slice = signature });
+    }
+}
+
+test "manifest library root controls reachability of nested test modules" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.createDirPath(io, "bl");
+    try dir.createDirPath(io, "src/block");
+    try dir.writeFile(io, .{ .sub_path = "bl/lib.bl", .data = "pub fn other() {}" });
+    try dir.writeFile(io, .{ .sub_path = "src/lib.rs", .data = "mod block;" });
+    try dir.writeFile(io, .{ .sub_path = "src/block.rs", .data = "#[cfg(test)] mod storage_tests;" });
+    try dir.writeFile(io, .{ .sub_path = "src/block/storage_tests.rs", .data = "#[test] fn storage() {}" });
+    const root = try dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    inline for (.{ "", "path = \"bl/lib.bl\"" }) |override| {
+        try dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[lib]\nname = \"demo\"\n" ++ override });
+        var ws = try Workspace.loadFromPathWithOptions(a, io, root, .{ .include_tests = true });
+        defer ws.deinit(a);
+        const lib = ws.crates.items(.root_file)[0];
+        try std.testing.expectEqualStrings(if (override.len == 0) "src/lib.rs" else "bl/lib.bl", ws.interner.get(ws.files.items(.path)[lib]));
+        var count: usize = 0;
+        for (ws.files.items(.path), ws.files.items(.ast)) |path, ast| {
+            if (!std.mem.startsWith(u8, ws.interner.get(path), "src/block")) continue;
+            try std.testing.expectEqual(override.len != 0, ast.cfg_disabled_nodes.contains(0));
+            count += 1;
+        }
+        try std.testing.expectEqual(2, count);
     }
 }
