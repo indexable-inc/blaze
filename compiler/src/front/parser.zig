@@ -1055,7 +1055,10 @@ const Parser = struct {
         if (self.peek() != .kw_where) return null_node;
         const start_tok = self.advance(); // where
         while (self.peek() != .eof and self.peek() != .l_brace and self.peek() != .semi and self.peek() != .eq) {
-            if (self.peek() == .l_paren or self.peek() == .l_bracket) {
+            if (self.peek() == .kw_const and self.peekAt(1) == .l_brace) {
+                _ = self.advance();
+                _ = try self.parseBlock();
+            } else if (self.peek() == .l_paren or self.peek() == .l_bracket) {
                 _ = self.skipBalancedAny();
             } else if (self.peek() == .lt) {
                 _ = try self.parseGenerics();
@@ -1196,6 +1199,7 @@ const Parser = struct {
                     var ty: NodeIndex = null_node;
                     if (self.eat(.colon)) {
                         ty = try self.parseType();
+                        if (self.eat(.eq)) _ = try self.parseExpr(true);
                     }
                     const field = try self.addNode(.field_decl, ftok, ftok, ty);
                     try self.recordAttrs(fmeta, field);

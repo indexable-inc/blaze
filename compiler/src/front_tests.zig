@@ -2252,3 +2252,39 @@ test "C shim cc cache selects SSA and executes on Apple Silicon" {
         }
     }
 }
+
+test "parser: const predicates preserve where clause and item boundaries" {
+    const src =
+        \\unsafe impl<T: ?Sized> Flat for T where const { is_flat::<T>() } {}
+        \\fn split<T, const N: usize>() where T: Copy, const { N >= 1 }, const { N < 8 }, {}
+        \\struct S<T> where const { check::<T>() }, T: Copy { value: T }
+        \\enum E<T> where T: Copy, const { check::<T>() } { Value(T) }
+        \\trait A<T> where const { { true } }, T: Copy { fn f(); }
+        \\type Alias<T> where T: Copy, const { check::<T>() } = S<T>;
+    ;
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(6, ast.rootItems().len);
+    try testing.expectEqual(2, ast.summary.fn_count);
+}
+
+test "parser: struct field defaults with nested literals" {
+    const src =
+        \\struct Options {
+        \\    size: Size = Size { x: 1, y: 2 },
+        \\    weights: Weights = Weights { .. },
+        \\    enabled: bool = true,
+        \\}
+    ;
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(1, ast.rootItems().len);
+}
