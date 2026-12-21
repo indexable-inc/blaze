@@ -391,12 +391,17 @@ pub fn ioErrorMethod(self: *FnLowerer, source: Val, name: []const u8, node: Node
     return opt;
 }
 
-// std is outside the parsed trait graph. Share Write's default between
-// method calls and formatted output, honoring concrete overrides first.
-// Match the same ABI used by emitAbiCall: sret, &mut Self, str pointer, str length.
-fn textMethod(self: *FnLowerer, ty: TypeId, owner: SymId) !?root.FnId {
-    const name = self.ws.interner.lookup("write_str") orelse return null;
-    const item = self.lookupReceiverMethod(ty, owner, name) orelse return null;
+// Formatting invokes the trait contract. Inherent methods with the same
+// spelling are not callbacks, even if their signatures happen to match.
+fn writerMethod(self: *FnLowerer, ty: TypeId, comptime method: []const u8) !?root.ItemId {
+    const trait = self.ws.interner.lookup("Write") orelse return null;
+    const name = self.ws.interner.lookup(method) orelse return null;
+    return @import("../traits/selection.zig").exactMethod(self, ty, trait, name);
+}
+
+// The streaming callback ABI is sret, &mut Self, str pointer, str length.
+fn textMethod(self: *FnLowerer, ty: TypeId) !?root.FnId {
+    const item = try writerMethod(self, ty, "write_str") orelse return null;
     const method = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
     const spec = self.out.fn_specs.items[method];
     const abi = self.out.fn_abis.items[method];
@@ -411,11 +416,8 @@ fn textMethod(self: *FnLowerer, ty: TypeId, owner: SymId) !?root.FnId {
 pub fn textWriter(self: *FnLowerer, writer: Val) anyerror!?Val {
     const ty = self.tctx.derefAll(writer.ty);
     if (self.bufWriterInner(ty) != null or self.tctx.io_sink == ty or self.fdWriter(ty)) return null;
-    const owner = self.tctx.structNameSym(ty) orelse return null;
-    if (self.ws.interner.lookup("write_all")) |all| {
-        if (self.lookupReceiverMethod(ty, owner, all) != null) return null;
-    }
-    const method = try textMethod(self, ty, owner) orelse return null;
+    if (try writerMethod(self, ty, "write_all") != null) return null;
+    const method = try textMethod(self, ty) orelse return null;
     var recv = if (writer.ty == ty) try self.referenceValue(writer, true) else writer;
     while (self.tctx.derefType(recv.ty) != ty) {
         const inner = self.tctx.derefType(recv.ty);
@@ -442,25 +444,22 @@ pub fn emitWriterAll(self: *FnLowerer, target: Val, data: Val, source: enum { by
         try self.extendVec(try self.loadThroughRefs(writer), data);
         return self.emitResultOk(.{ .kind = .void_val, .ty = typeck.TY_VOID }, try self.tctx.internResult(self.gpa, typeck.TY_VOID, try self.tctx.internIoError(self.gpa)));
     }
-    const owner = self.tctx.structNameSym(ty) orelse return error.UnknownFunction;
     const recv = if (writer.ty == ty) try self.referenceValue(writer, true) else writer;
     if (self.tctx.sliceElemType(data.ty) != typeck.TY_U8) return error.UnsupportedConstruct;
-    const all = try self.ws.interner.intern(self.gpa, "write_all");
-    if (self.lookupReceiverMethod(ty, owner, all)) |item| {
+    if (try writerMethod(self, ty, "write_all")) |item| {
         const override = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
         return self.emitPreEvaluatedCall(override, recv, &.{data});
     }
     // Only formatted output guarantees UTF-8. A raw write_all call must
     // never dispatch to fmt::Write, even for a byte string literal.
     if (source == .formatted) {
-        if (try textMethod(self, ty, owner)) |method| {
+        if (try textMethod(self, ty)) |method| {
             var view = data;
             view.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
             return self.emitPreEvaluatedCall(method, recv, &.{view});
         }
     }
-    const write = try self.ws.interner.intern(self.gpa, "write");
-    const item = self.lookupReceiverMethod(ty, owner, write) orelse return error.UnknownFunction;
+    const item = try writerMethod(self, ty, "write") orelse return error.UnknownFunction;
     const method = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
     const io_err = try self.tctx.internIoError(self.gpa);
     const expected = try self.tctx.internResult(self.gpa, typeck.TY_USIZE, io_err);
@@ -499,4 +498,38 @@ pub fn emitWriterAll(self: *FnLowerer, target: Val, data: Val, source: enum { by
     try b.jump(done);
     try enter(b, done);
     return result;
+}
+
+test "fmt writer uses the trait callback on a generic adapter and propagates failure" {
+    const gpa = std.testing.allocator;
+    var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "writer_adapter",
+        \\use std::fmt::{self, Write};
+        \\struct Adapter<W> { inner: W, calls: usize }
+        \\impl<W> Adapter<W> {
+        \\    fn write_str(&mut self, _: &str) -> fmt::Result { Ok(()) }
+        \\}
+        \\impl<W: Write> Write for Adapter<W> {
+        \\    fn write_str(&mut self, text: &str) -> fmt::Result {
+        \\        self.calls += 1;
+        \\        self.inner.write_str(text)?;
+        \\        self.calls += 1;
+        \\        Ok(())
+        \\    }
+        \\}
+        \\struct Reject { bytes: usize }
+        \\impl Write for Reject {
+        \\    fn write_str(&mut self, text: &str) -> fmt::Result {
+        \\        self.bytes += text.len();
+        \\        Err(fmt::Error)
+        \\    }
+        \\}
+        \\#[test] fn check_writer() {
+        \\    let mut out = Adapter { inner: Reject { bytes: 0 }, calls: 0 };
+        \\    assert!(write!(out, "{}tail", "abc").is_err());
+        \\    assert_eq!(out.calls, 1);
+        \\    assert_eq!(out.inner.bytes, 3);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("../tests.zig").runLoweredTests(&ws, "check_", 1);
 }

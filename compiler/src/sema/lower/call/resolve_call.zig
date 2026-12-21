@@ -624,18 +624,18 @@ pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?
     if (owner_sym != .empty) {
         const owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (scoped_owner == null and std.mem.eql(u8, owner_str, "str")) typeck.TY_STR else try @import("../traits/mono.zig").projectedOwner(self, segs, owner_sym);
         const call = PathCall{ .len = args.len, .first_node = if (args.len == 0) null else args[0] };
-        const resolved_method = try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call);
+        const resolved_method = try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call, .call);
         const method = resolved_method orelse try localBuiltinMethod(self, segs, owner_ty, owner_sym, meth_sym) orelse
             try @import("../traits/selection.zig").associatedFunction(self, owner_ty, meth_sym, call);
         if (args.len == 1 and site.op == .from) from_call: {
             const trait = self.ws.interner.lookup("From") orelse break :from_call;
             const qualified = owner_sym == trait and (scoped_owner == null or self.res.items.items(.kind)[scoped_owner.?] == .trait_def);
             if (!qualified and method != null and self.res.items.items(.trait_name)[method.?.item] != trait) break :from_call;
-            const target = if (qualified) hint_ty else owner_ty;
+            const target = if (qualified) hint_ty else if (owner_ty == typeck.TY_ERROR and method != null) method.?.ty else owner_ty;
             if (inferredBoxOwner(self, site, owner_str)) return null;
             if (target == typeck.TY_ERROR) break :from_call;
             const owner_item = receiverItem(self.tctx, target);
-            const symbol = self.concreteOwner(target, owner_sym);
+            const symbol = if (owner_ty == typeck.TY_ERROR and !qualified) owner_sym else self.concreteOwner(target, owner_sym);
             const candidates = @import("construct.zig").fromCandidates(self, target, symbol, trait, meth_sym);
             if (candidates.len == 0) break :from_call;
             const infer_target = !qualified and owner_item != NONE and
@@ -644,7 +644,20 @@ pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?
                 (try typeck.extractItemGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[owner_item], self.res.items.items(.ast_node)[owner_item])).len != 0;
             if (!qualified and !infer_target and self.tctx.types.items(.tag)[target] != .prim and candidates.len == 1 and method != null) {
                 const id = candidates[0].item;
-                if ((try typeck.extractImplGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[id], self.res.items.items(.impl_node)[id])).len == 0) break :from_call;
+                if ((try typeck.extractImplGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[id], self.res.items.items(.impl_node)[id])).len == 0) {
+                    // A singleton From<S> still constrains S. Check without emitting
+                    // the operand so another constructor can consume it exactly once.
+                    const sig = self.tctx.fn_sigs.get(id) orelse return null;
+                    if (sig.param_len != 1) return null;
+                    const expected = self.tctx.fnSigParams(sig)[0].ty;
+                    const ctx: FnLowerer.InferenceContext = .{ .macro_ast = self.macro_ast, .self_ty = self.self_ty, .subst = self.subst, .use_aliases = self.use_aliases };
+                    var bindings: std.ArrayListUnmanaged(FnLowerer.InferredBinding) = .empty;
+                    defer bindings.deinit(self.gpa);
+                    const actual = try self.inferAstExprType(self.file_id, args[0], &ctx, &bindings);
+                    if (!FnLowerer.typeHasUnknown(self.tctx, actual) and !FnLowerer.typeHasParam(self.tctx, actual) and
+                        !@import("construct.zig").acceptsFrom(self.tctx, expected, actual, false)) return null;
+                    break :from_call;
+                }
             }
             const hinted = if (infer_target) self.instantiatedOwner(owner_item, hint_ty) else null;
             const source = try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal();

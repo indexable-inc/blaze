@@ -354,6 +354,8 @@ pub fn lowerFunctionBody(
             ssa_p += if (pair) @as(u8, 2) else 1;
             const first = lowerer.locals.items.len;
             try lowerer.bindPattern(p.pat_node, param_val, p.ty);
+            if (lowerer.locals.items.len == first + 1 and lowerer.locals.items[first].name == p.name)
+                lowerer.locals.items[first].generic = p.generic;
             if (!p.self_is_ref) try lowerer.trackBindings(first, true, .parameter);
             continue;
         }
@@ -396,6 +398,7 @@ pub fn lowerFunctionBody(
                 rememberBinding(&lowerer, p_val, NONE);
             }
         }
+        lowerer.locals.items[first_param].generic = p.generic;
         if (!p.self_is_ref) try lowerer.trackBindings(first_param, true, .parameter);
     }
 

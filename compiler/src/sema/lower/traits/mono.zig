@@ -142,6 +142,15 @@ pub fn resolveFnSpec(
             if (spec.param_len >= spec.params.len) return error.TooManyParams;
             spec.params[spec.param_len] = .{
                 .name = pname,
+                .generic = generic: {
+                    var type_node = p_rhs;
+                    while (type_node != parser.null_node and ast.nodes.items(.tag)[type_node] == .ty_ref) type_node = ast.nodes.items(.lhs)[type_node];
+                    if (type_node == parser.null_node or ast.nodes.items(.tag)[type_node] != .ty_path) break :generic .empty;
+                    const start = ast.nodes.items(.lhs)[type_node];
+                    if (ast.nodes.items(.rhs)[type_node] != start + 1) break :generic .empty;
+                    const sym = ws.interner.lookup(resolve.tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], start)) orelse break :generic .empty;
+                    break :generic if (subst.lookup(sym) != null) sym else .empty;
+                },
                 .ty = p_ty,
                 .is_self = false,
                 .self_is_ref = false,
@@ -151,25 +160,16 @@ pub fn resolveFnSpec(
         }
     }
 
-    // Self::IntoIter belongs to this impl, even when the nominal owner has
-    // multiple associated types with that name.
+    // Resolve Self::Assoc in the selected impl, including local impls
+    // and traits which use the same associated name for different types.
     var ret = finfo.ret_ty;
-    if (ret != parser.null_node and ast.nodes.items(.tag)[ret] == .ty_path and
-        res.items.items(.trait_name)[item_id] != .empty and
-        std.mem.eql(u8, ws.interner.get(res.items.items(.trait_name)[item_id]), "IntoIterator"))
-    {
+    if (implementation != parser.null_node and ret != parser.null_node and ast.nodes.items(.tag)[ret] == .ty_path) {
         const start = ast.nodes.items(.lhs)[ret];
-        if (ast.nodes.items(.rhs)[ret] == start + 3 and tok_tags[start] == .kw_Self and
-            std.mem.eql(u8, resolve.tokText(ws.files.items(.src)[fi], lexed, start + 2), "IntoIter"))
-        {
-            // The method records its declaring impl, including local impls.
-            const impl_node = res.items.items(.impl_node)[item_id];
-            if (impl_node != parser.null_node) {
-                for (ast.implInfo(impl_node).members) |member| {
-                    if (ast.nodes.items(.tag)[member] == .item_type_alias and
-                        std.mem.eql(u8, resolve.tokText(ws.files.items(.src)[fi], lexed, ast.nodes.items(.lhs)[member]), "IntoIter"))
-                        ret = ast.nodes.items(.rhs)[member];
-                }
+        if (ast.nodes.items(.rhs)[ret] == start + 3 and tok_tags[start] == .kw_Self and tok_tags[start + 1] == .colon_colon) {
+            const name = resolve.tokText(ws.files.items(.src)[fi], lexed, start + 2);
+            if (@import("../../typeck/projection.zig").associatedTypeRhs(ws, fi, implementation, name)) |rhs| {
+                if (rhs == parser.null_node) return error.UnsupportedConstruct;
+                ret = rhs;
             }
         }
     }

@@ -44,7 +44,7 @@ pub const FlatMethodEntry = extern struct {
     }
 };
 
-const Slot = extern struct { key: u64 = 0, item: u32 = 0, leaf: u32 = none };
+const Slot = extern struct { key: u64 = 0, end: u32 = 0, leaf: u32 = none };
 comptime {
     if (@sizeOf(Slot) != 16 or @sizeOf(FlatMethodEntry) != 16) @compileError("eight entries per line");
 }
@@ -72,6 +72,10 @@ pub const BuiltinMethods = struct {
     }
 };
 
+pub const MethodGoal = struct { receiver: u32, trait: SymId, method: SymId };
+/// Distinct parameters may instantiate to the same TypeId but have
+/// different bounds. A declaration identifies the parameter's binder.
+pub const BoundGoal = struct { declaration: ItemId, parameter: SymId, receiver: u32, method: SymId };
 pub const TraitIndex = struct {
     tables: std.EnumArray(Domain, std.ArrayList(FlatMethodEntry)) = .initFill(.empty),
     slots: []align(128) Slot = &.{},
@@ -110,16 +114,14 @@ pub const TraitIndex = struct {
             std.mem.sort(FlatMethodEntry, rows, {}, FlatMethodEntry.less);
             const domain: Domain = @fromBackingInt(@as(u3, @intCast(d)));
             for (rows, 0..) |row, leaf| {
-                // Qualified builtin dispatch historically replaced earlier
-                // definitions. All other lookups prefer the first declaration.
-                if (domain == .builtin and row.trait != .empty and row.method != .empty) {
-                    if (leaf + 1 < rows.len and row.same(rows[leaf + 1])) continue;
-                } else if (leaf > 0 and row.same(rows[leaf - 1])) continue;
+                if (leaf > 0 and row.same(rows[leaf - 1])) continue;
+                var end = leaf + 1;
+                while (end < rows.len and row.same(rows[end])) end += 1;
                 const key = row.key(domain);
                 const home = mix(key) & (len - 1);
                 var offset: usize = 0;
                 while (self.slots[home ^ offset].leaf != none) offset += 1;
-                self.slots[home ^ offset] = .{ .key = key, .item = row.item, .leaf = @intCast(leaf) };
+                self.slots[home ^ offset] = .{ .key = key, .end = @intCast(end), .leaf = @intCast(leaf) };
             }
         }
     }
@@ -136,18 +138,28 @@ pub const TraitIndex = struct {
         if (slots.len == 0) return null;
         const row = FlatMethodEntry{ .trait = trait, .owner = owner, .method = method, .item = 0 };
         const key = row.key(domain);
-        return probeAt(slots, rows, row, key, mix(key) & (slots.len - 1));
+        const matches = probeAt(slots, rows, row, key, mix(key) & (slots.len - 1));
+        if (matches.len == 0) return null;
+        // Qualified builtin dispatch prefers the last declaration.
+        return matches[if (domain == .builtin and trait != .empty and method != .empty) matches.len - 1 else 0].item;
     }
 
-    inline fn probeAt(slots: []const Slot, rows: []const FlatMethodEntry, row: FlatMethodEntry, key: ConcreteKey, home: usize) ?ItemId {
+    pub fn overloads(self: *const TraitIndex, domain: Domain, trait: SymId, owner: u32, method: SymId) []const FlatMethodEntry {
+        if (self.slots.len == 0) return &.{};
+        const row = FlatMethodEntry{ .trait = trait, .owner = owner, .method = method, .item = 0 };
+        const key = row.key(domain);
+        return probeAt(self.slots, self.tables.get(domain).items, row, key, mix(key) & (self.slots.len - 1));
+    }
+
+    inline fn probeAt(slots: []const Slot, rows: []const FlatMethodEntry, row: FlatMethodEntry, key: ConcreteKey, home: usize) []const FlatMethodEntry {
         // XOR enumerates all eight lanes of the home line before spilling.
         var offset: usize = 0;
         while (true) : (offset += 1) {
             const s = slots[home ^ offset];
             if (s.leaf == none) break;
-            if (s.key == key and (key & wide == 0 or rows[s.leaf].same(row))) return s.item;
+            if (s.key == key and (key & wide == 0 or rows[s.leaf].same(row))) return rows[s.leaf..s.end];
         }
-        return null;
+        return &.{};
     }
 
     pub fn lookup(self: *const TraitIndex, trait: SymId, head: SymId, method: SymId) ?ItemId {
@@ -178,7 +190,10 @@ pub const TraitIndex = struct {
         }
         const rows = self.tables.get(.symbol).items;
         var results: [8]?ItemId = undefined;
-        inline for (0..8) |i| results[i] = probeAt(slots, rows, queries[i].row(), keys[i], homes[i]);
+        inline for (0..8) |i| {
+            const matches = probeAt(slots, rows, queries[i].row(), keys[i], homes[i]);
+            results[i] = if (matches.len == 0) null else matches[0].item;
+        }
         return results;
     }
 
@@ -373,6 +388,12 @@ test "trait_index wide keys, precedence, SIMD tail and dense closure" {
     try t.expectEqual(1, idx.lookup(sym(1), sym(7), sym(3)).?);
     try t.expectEqual(null, idx.lookup(sym(1), sym(8), sym(3)));
     for (queries, idx.lookupBatch8(&queries)) |q, result| try t.expectEqual(idx.lookup(q.trait, q.head, q.method), result);
+    const wide_rows = idx.overloads(.symbol, sym(1), none, sym(3));
+    try t.expectEqual(2, wide_rows.len);
+    try t.expectEqual(0, wide_rows[0].item);
+    try t.expectEqual(2, wide_rows[1].item);
+    try t.expectEqual(0, idx.overloads(.builtin, sym(1), none, sym(3)).len);
+    try t.expectEqual(2, idx.overloads(.builtin, sym(1), 7, sym(3)).len);
     try t.expectEqual(42, idx.builtinMethods().get(.{ .owner = sym(7), .trait_name = sym(1), .method = sym(3) }).?);
     var out: [19]u32 = undefined;
     try t.expectEqualSlices(u32, &.{ 0, 3, 6, 9, 12, 15, 18 }, idx.filterBlankets(2, &out));

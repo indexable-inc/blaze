@@ -239,12 +239,19 @@ fn vectorField(self: *FnLowerer, ty: TypeId, name: []const u8) !typeck.FieldLoc 
     return self.tctx.lookupStructField(ty, sym) orelse error.UnsupportedConstruct;
 }
 
+pub fn acceptsFrom(tc: *const typeck.TypeContext, expected: TypeId, actual: TypeId, has_candidate: bool) bool {
+    if (expected == actual) return true;
+    if (tc.types.items(.tag)[expected] == .ref_imm and tc.types.items(.tag)[actual] == .ref_mut and tc.derefType(expected) == tc.derefType(actual)) return true;
+    if (has_candidate) return false;
+    return (tc.derefAll(expected) == typeck.TY_STR and tc.derefAll(actual) == typeck.TY_STR) or
+        (tc.isInt(expected) and tc.isInt(actual));
+}
+
 pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv: Val, infer_item: ?ItemId) anyerror!?Val {
     // A local From impl for a nominal source cannot shadow primitive conversions.
     if (infer_item == null and (self.tctx.isInt(target_ty) or self.tctx.isFloat(target_ty)) and
         self.tctx.types.items(.tag)[recv.ty] == .prim)
         return try self.convertPrimitive(recv, target_ty);
-    const recv_is_str = self.tctx.derefAll(recv.ty) == typeck.TY_STR;
     var best: ?PathMethod = null;
     var source_args: [4]TypeId = @splat(typeck.TY_ERROR);
     var exact = false;
@@ -337,11 +344,7 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
         const same = pty == source_ty;
         if (exact and same) return error.UnknownFunction;
         if (exact) continue;
-        const reborrow = self.tctx.types.items(.tag)[pty] == .ref_imm and
-            self.tctx.types.items(.tag)[recv.ty] == .ref_mut and self.tctx.derefType(pty) == self.tctx.derefType(recv.ty);
-        const compatible = (self.tctx.derefAll(pty) == typeck.TY_STR and recv_is_str) or
-            (self.tctx.isInt(pty) and self.tctx.isInt(recv.ty));
-        if (!same and !reborrow and (best != null or !compatible)) continue;
+        if (!same and !acceptsFrom(self.tctx, pty, recv.ty, best != null)) continue;
         source_args = inferred;
         source_consts = constants;
         best = .{ .item = from_item, .ty = declared };

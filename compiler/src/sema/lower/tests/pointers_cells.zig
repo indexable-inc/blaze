@@ -724,3 +724,45 @@ test "bounded blanket override and generic default method dispatch" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "bound dispatch preserves two bounds instantiated with the same receiver" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "generic_dispatch",
+        \\trait Left { type Output; fn value(&self) -> Self::Output; }
+        \\trait Right { fn value(&self) -> u32; }
+        \\struct Both(u32);
+        \\impl Both { fn value(&self) -> u32 { 99 } }
+        \\impl Left for Both { type Output = u32; fn value(&self) -> Self::Output { self.0 } }
+        \\impl Right for Both { fn value(&self) -> u32 { self.0 + 1 } }
+        \\fn read<T: Left<Output=u32>, U>(a: &T, b: &U) -> u32 where U: Right {
+        \\    a.value() + b.value() + T::value(a)
+        \\}
+        \\#[test] fn check_dispatch() {
+        \\    let x = Both(4);
+        \\    assert_eq!(read(&x, &x), 13);
+        \\    assert_eq!(x.value(), 99);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "pointer equality constrains a shadowing cast inside a loop" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "pointer_eq",
+        \\fn same(ptr: *mut u8, other: *mut u32) -> bool {
+        \\    let ptr = ptr.cast();
+        \\    loop {
+        \\        if other == ptr { return true; }
+        \\        return false;
+        \\    }
+        \\}
+        \\#[test] fn check_pointer() {
+        \\    let mut x = 7u32;
+        \\    let p = &mut x as *mut u32;
+        \\    assert!(same(p.cast::<u8>(), p));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

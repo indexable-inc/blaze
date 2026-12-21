@@ -28,10 +28,30 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
 
     var stack: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer stack.deinit(self.gpa);
-    for (stmts) |stmt| {
+    for (stmts, 0..) |stmt, i| {
         if (tags[stmt] == .stmt_let) {
-            const pat = a.letInfo(stmt).pat;
+            const info = a.letInfo(stmt);
+            const pat = info.pat;
             const binding = try typeck.extractPatNameInAst(self.ast(), self.gpa, self.ws, self.file_id, pat);
+            // A slice view shares its backing allocation's element type. Trace
+            // the view's uses before choosing a stride for the initializer.
+            const init = info.init_expr;
+            if (kind == .vector and binding != .empty and init != parser.null_node and
+                tags[init] == .expr_method_call and a.methodCallArgs(init).len == 0 and
+                try self.localPathSym(lhss[init]) == var_sym)
+            {
+                const op = @import("../call/registry.zig").operation(self.tokSlice(a.nodes.items(.main_tok)[init]));
+                if (op == .as_slice or op == .as_mut_slice) {
+                    const view = if (info.ty != parser.null_node)
+                        try resolveLowerTypeInAst(a, self.gpa, self.ws, self.res, self.tctx, self.file_id, info.ty, &self.localSubst())
+                    else
+                        try self.inferLocalUses(binding, .other, stmts[i + 1 ..], closure_params) orelse typeck.TY_ERROR;
+                    if (self.tctx.sliceElemType(view)) |elem| {
+                        if (elem != typeck.TY_ERROR and !FnLowerer.typeHasParam(self.tctx, elem))
+                            return try self.tctx.internVec(self.gpa, elem);
+                    }
+                }
+            }
             if (binding == var_sym) {
                 try pushNodeChildren(self.gpa, a, stmt, lhss[stmt], rhss[stmt], &stack);
                 break;
@@ -55,6 +75,22 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                 hints[index] = self.tctx.derefAll(ty);
             }
             continue;
+        }
+        // Equality constrains the pointee on either side. Only propagate
+        // concrete pointer types, never a nominal PartialEq implementation.
+        if (kind == .other and tags[n] == .expr_binary) {
+            const op = self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[n]];
+            if (op == .eq_eq or op == .bang_eq) {
+                const sides = [2]NodeIndex{ lhss[n], rhss[n] };
+                for (sides, 0..) |side, i| {
+                    if (try self.localPathSym(side) != var_sym) continue;
+                    const peer = try self.localPathSym(sides[1 - i]);
+                    if (peer == .empty or peer == var_sym) continue;
+                    const binding = self.lookupLocal(peer) orelse continue;
+                    if (@import("../traits/mono.zig").isRawPointer(self.tctx, binding.ty) and
+                        !FnLowerer.typeHasUnknown(self.tctx, binding.ty)) return binding.ty;
+                }
+            }
         }
         if (kind == .result_vec and tags[n] != .expr_macro_call) {
             if (tags[n] == .expr_binary) {

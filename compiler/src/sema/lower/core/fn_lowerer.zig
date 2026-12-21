@@ -658,6 +658,5 @@ pub const FnLowerer = struct {
     pub const isSimpleUnrollableSubtree = lower_iter.isSimpleUnrollableSubtree;
     pub const forIterator = lower_iter.forIterator;
     pub const singleTail = lower_iter.singleTail;
-    pub const forwardedIterator = lower_iter.forwardedIterator;
     pub const lowerForExpr = lower_iter.lowerForExpr;
 };
