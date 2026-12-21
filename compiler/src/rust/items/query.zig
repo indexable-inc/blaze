@@ -1,0 +1,287 @@
+//! What the solver and bodies ask about definitions of any crate. Answers are
+//! computed on demand, once, and never change. Regions in answers are real;
+//! bodies erase them.
+//!
+//! Users take the implementation as a type parameter with these functions, so
+//! tests can pass a table and there is no indirect call:
+//!
+//!   kind(def) defs.Kind
+//!   parent(def) ?Def
+//!   name(def) Symbol
+//!   children(def) []const Def
+//!   lang(comptime LangItem) ?Def
+//!   langOf(def) ?LangItem
+//!   generics(def) Error!*const Generics
+//!   predicates(def) Error![]const ty.Pred      own ones, with implied `Sized`; not the parent's
+//!   superPredicates(trait) Error![]const ty.Pred   where `Self: ..`, elaborated by the solver
+//!   itemBounds(alias) Error![]const ty.Pred    bounds of an associated or opaque type
+//!   typeOf(def) Error!ty.Ty                    alias, field, const, static, self type of an impl
+//!   signature(def) Error!Signature
+//!   adt(def) Error!*const Adt
+//!   trait(def) Error!*const Trait
+//!   impl(def) Error!*const Impl
+//!   implsOf(trait, SelfKey) ImplIterator       every impl that may match, blanket ones included
+//!   inherentImpls(SelfKey) []const Def
+//!   traitsWithMember(Symbol) []const Def       to rule out a method name early
+//!   traitsInScope(names.Place) []const Def
+const std = @import("std");
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
+const Def = ids.Def;
+
+pub const Error = std.mem.Allocator.Error || error{
+    /// A definition needs its own answer. The implementation recorded where.
+    Cycle,
+    /// The definition is wrong or uses a construct without support. Recorded.
+    Reported,
+};
+
+/// Parameter indices run over the whole chain: `Self`, the parent's, then own.
+pub const Generics = struct {
+    parent: ?*const Generics,
+    /// Index of the first own parameter.
+    start: u32,
+    own: []const Param,
+    has_self: bool,
+    /// Regions that callers cannot name; they are bound by the signature.
+    late_regions: u32,
+
+    pub const Param = struct { name: ids.Symbol, def: Def, sort: ty.Sort, synthetic: bool = false, default: ?ty.Arg = null };
+
+    pub fn count(self: *const Generics) u32 {
+        return self.start + @as(u32, @intCast(self.own.len));
+    }
+
+    pub fn at(self: *const Generics, index: u32) Param {
+        var g = self;
+        while (index < g.start) g = g.parent.?;
+        return g.own[index - g.start];
+    }
+};
+
+/// `sig` is a `ty.sig` under a binder of `regions`.
+pub const Signature = struct { regions: u32, sig: ty.Sig, constness: ty.Constness, has_self: bool, is_async: bool = false };
+
+pub const Adt = struct {
+    kind: enum { struct_, union_, enum_ },
+    /// A struct or union has exactly one.
+    variants: []const Variant,
+    repr: Repr,
+    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, non_exhaustive: bool = false, _: u2 = 0 } = .{},
+
+    pub const Variant = struct {
+        def: Def,
+        /// Null for the record form.
+        constructor: ?Def,
+        shape: enum { unit, tuple, record },
+        fields: []const Def,
+        discriminant: union(enum) { previous_plus_one, explicit: Def },
+    };
+    pub const Repr = struct { int: ?ty.Prim = null, c: bool = false, transparent: bool = false, simd: bool = false, scalable: bool = false, pack: ?u32 = null, alignment: ?u32 = null };
+};
+
+pub const Trait = struct {
+    items: []const Def,
+    flags: packed struct(u16) {
+        auto: bool = false,
+        marker: bool = false,
+        unsafe_: bool = false,
+        fundamental: bool = false,
+        coinductive: bool = false,
+        paren_sugar: bool = false,
+        const_: bool = false,
+        /// Its impls may specialize.
+        specialization: bool = false,
+        deny_explicit_impl: bool = false,
+        skip_array_method: bool = false,
+        skip_boxed_slice_method: bool = false,
+        _: u5 = 0,
+    },
+};
+
+pub const Impl = struct {
+    /// Null for an inherent impl. `args` start with the self type.
+    trait: ?struct { def: Def, args: ty.List, polarity: ty.Polarity, constness: ty.Constness },
+    self: ty.Ty,
+    items: []const Def,
+    /// `default impl`, or an impl with `default` items.
+    has_defaults: bool,
+
+    /// The impl item that provides a trait item. Null means the trait's default.
+    pub fn provides(self: *const Impl, q: anytype, trait_item: Def) ?Def {
+        for (self.items) |item| {
+            if (q.name(item) == q.name(trait_item) and q.kind(item) == q.kind(trait_item)) return item;
+        }
+        return null;
+    }
+};
+
+/// The outermost constructor of a self type. Two types with different keys never unify.
+/// `any` is for parameters, aliases and inference variables.
+pub const SelfKey = union(enum) {
+    any,
+    prim: ty.Prim,
+    def: Def,
+    ref: ty.Mutability,
+    ptr: ty.Mutability,
+    slice,
+    array,
+    tuple: u32,
+    fn_ptr: u32,
+    /// Closures and function items, by definition.
+    dynamic: ?Def,
+
+    pub fn of(types: ty.Types, t: ty.Ty) SelfKey {
+        return switch (types.get(t)) {
+            .prim => |p| .{ .prim = p },
+            .adt => |x| .{ .def = x.def },
+            .foreign => |x| .{ .def = x.def },
+            inline .fn_def, .closure, .coroutine, .coroutine_closure => |x| .{ .def = x.def },
+            .ref => |x| .{ .ref = x.mutability },
+            .ptr => |x| .{ .ptr = x.mutability },
+            .slice => .slice,
+            .array => .array,
+            .tuple => |x| .{ .tuple = @intCast(types.items(x.elems).len) },
+            .fn_ptr => |x| .{ .fn_ptr = @intCast(types.items(types.get(x.sig).sig.tys).len) },
+            .dynamic => |x| .{ .dynamic = for (types.items(x.preds)) |p| {
+                switch (types.get(p.term())) {
+                    .exists_trait => |e| break e.trait,
+                    else => {},
+                }
+            } else null },
+            .pattern => |x| of(types, x.ty),
+            .infer => .any,
+            else => .any,
+        };
+    }
+};
+
+/// Definitions the language itself refers to, spelled as in `#[lang = ".."]`.
+/// Add a name when a rule of the language needs it, never for a library's sake.
+pub const LangItem = enum {
+    sized,
+    meta_sized,
+    pointee_sized,
+    unsize,
+    copy,
+    clone,
+    sync,
+    freeze,
+    unpin,
+    destruct,
+    tuple_trait,
+    discriminant_kind,
+    pointee_trait,
+    drop,
+    drop_glue,
+    manually_drop,
+    phantom_data,
+    owned_box,
+    unsafe_cell,
+    maybe_uninit,
+    coerce_unsized,
+    dispatch_from_dyn,
+    structural_peq,
+    fn_ptr_trait,
+    transmute_trait,
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    neg,
+    not,
+    bitxor,
+    bitand,
+    bitor,
+    shl,
+    shr,
+    add_assign,
+    sub_assign,
+    mul_assign,
+    div_assign,
+    rem_assign,
+    bitxor_assign,
+    bitand_assign,
+    bitor_assign,
+    shl_assign,
+    shr_assign,
+    eq,
+    partial_ord,
+    index,
+    index_mut,
+    deref,
+    deref_mut,
+    deref_target,
+    receiver,
+    receiver_target,
+    deref_pure,
+    legacy_receiver,
+    @"fn",
+    fn_mut,
+    fn_once,
+    fn_once_output,
+    async_fn,
+    async_fn_mut,
+    async_fn_once,
+    async_fn_once_output,
+    async_fn_kind_helper,
+    async_fn_kind_upvars,
+    iterator,
+    future_trait,
+    future_output,
+    coroutine,
+    coroutine_state,
+    async_iterator,
+    Option,
+    Some,
+    None,
+    Ok,
+    Err,
+    Poll,
+    Ready,
+    Pending,
+    Context,
+    ResumeTy,
+    Range,
+    RangeFrom,
+    RangeFull,
+    RangeInclusive,
+    RangeTo,
+    RangeToInclusive,
+    range_inclusive_new,
+    into_iter,
+    next,
+    into_future,
+    poll,
+    branch,
+    from_output,
+    from_residual,
+    Try,
+    Continue,
+    Break,
+    String,
+    CStr,
+    format_arguments,
+    format_argument,
+    panic,
+    panic_fmt,
+    panic_nounwind,
+    panic_bounds_check,
+    panic_misaligned_pointer_dereference,
+    panic_cannot_unwind,
+    panic_in_cleanup,
+    panic_location,
+    panic_impl,
+    eh_personality,
+    start,
+
+    global_alloc_ty,
+    non_null,
+    slice_len_fn,
+    const_param_ty,
+    pin,
+    va_list,
+    type_id,
+    dyn_metadata,
+};

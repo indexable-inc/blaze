@@ -1,0 +1,45 @@
+//! The parser's one interface, fixed so expansion and parsing can grow apart.
+//!
+//!   parse.zig: pub fn parse(a: Allocator, tokens: *const Tokens, entry: Entry, start: u32) Allocator.Error!Parsed
+//!
+//! Faults are in `tree.errors`; the parser always ends and never skips silently.
+const tree = @import("tree.zig");
+
+/// The first group reads all tokens. The second stops after one fragment, for
+/// macro matching and builtin macros, and leaves the rest to the caller.
+pub const Entry = enum {
+    /// The root is `root`. The others return their node in `Parsed.node`.
+    file,
+    items,
+    trait_items,
+    impl_items,
+    foreign_items,
+    /// A `block` holding the statements a macro produced.
+    stmts,
+    whole_expr,
+    whole_ty,
+    whole_pat,
+
+    item,
+    expr,
+    /// Before edition 2024, `$e:expr` refuses `_` and const blocks.
+    expr_2021,
+    ty,
+    pat,
+    pat_no_top_alt,
+    stmt,
+    block,
+    /// A path in a type position.
+    path,
+    /// An attribute's path and arguments.
+    meta,
+    vis,
+    literal,
+};
+
+pub const Parsed = struct {
+    tree: tree.Tree,
+    node: tree.Index,
+    /// The first token not used.
+    end: u32,
+};
