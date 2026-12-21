@@ -1,0 +1,313 @@
+//! `blaze know`: facts about this repository that check themselves.
+//!
+//! Facts live in `agents/know.md`. Each names the text that must still be in the
+//! tree for it to be true. A lookup tests that first, so a fact the code has
+//! outgrown is reported as broken and its advice is never shown.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+
+pub const path = "agents/know.md";
+const max_file = 64 * 1024 * 1024;
+
+/// One condition on the tree, written `holds: <file> has|lacks `text``.
+pub const Check = struct {
+    file: Bytes,
+    want: union(enum) { exists, has: Bytes, lacks: Bytes },
+
+    fn parse(line: Bytes) !Check {
+        const open = std.mem.findScalar(u8, line, '`') orelse {
+            if (line.len == 0 or std.mem.findScalar(u8, line, ' ') != null) return error.BadCheck;
+            return .{ .file = line, .want = .exists };
+        };
+        if (line.len < open + 3 or line[line.len - 1] != '`') return error.BadCheck;
+        const text = line[open + 1 .. line.len - 1];
+        const head = std.mem.trimEnd(u8, line[0..open], " ");
+        const space = std.mem.findScalar(u8, head, ' ') orelse return error.BadCheck;
+        const verb = std.mem.trim(u8, head[space..], " ");
+        const file = head[0..space];
+        if (std.mem.eql(u8, verb, "has")) return .{ .file = file, .want = .{ .has = text } };
+        if (std.mem.eql(u8, verb, "lacks")) return .{ .file = file, .want = .{ .lacks = text } };
+        return error.BadCheck;
+    }
+};
+
+pub const Fact = struct {
+    line: u32,
+    claim: Bytes,
+    /// Paths this fact is about, besides the ones it checks.
+    about: []const Bytes,
+    checks: []const Check,
+    /// Date of an observation about the machine, which no file can confirm.
+    seen: Bytes,
+    body: Bytes,
+
+    /// Every word must match. A path matches facts about it, its parents or its children.
+    fn matches(fact: Fact, words: []const Bytes) bool {
+        for (words) |word| {
+            if (std.ascii.findIgnoreCase(fact.claim, word) != null) continue;
+            if (std.ascii.findIgnoreCase(fact.body, word) != null) continue;
+            for (fact.about) |p| {
+                if (related(p, word)) break;
+            } else for (fact.checks) |c| {
+                if (related(c.file, word)) break;
+            } else return false;
+        }
+        return true;
+    }
+};
+
+/// A lone `Cargo.toml` is about every directory below it, which says nothing, so
+/// parents count only from a real directory.
+fn related(raw_known: Bytes, raw_asked: Bytes) bool {
+    const known = std.mem.trimEnd(u8, raw_known, "/");
+    const asked = std.mem.trimEnd(u8, if (std.mem.startsWith(u8, raw_asked, "./")) raw_asked[2..] else raw_asked, "/");
+    return within(known, asked) or within(asked, known) or
+        (std.mem.findScalar(u8, asked, '/') == null and std.ascii.findIgnoreCase(known, asked) != null);
+}
+
+fn within(child: Bytes, parent: Bytes) bool {
+    return parent.len != 0 and std.mem.startsWith(u8, child, parent) and
+        (child.len == parent.len or child[parent.len] == '/');
+}
+
+pub const Problem = struct { line: u32, what: Bytes };
+
+pub const Facts = struct { list: []const Fact, problem: ?Problem = null };
+
+/// Text before the first `## ` heading is for readers and is skipped.
+pub fn parse(a: Allocator, text: Bytes) !Facts {
+    var list: std.ArrayList(Fact) = .empty;
+    var about: std.ArrayList(Bytes) = .empty;
+    var checks: std.ArrayList(Check) = .empty;
+    var fact: ?Fact = null;
+    var body_start: ?usize = null;
+    var at: usize = 0;
+    var number: u32 = 0;
+    while (at <= text.len) {
+        const end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
+        const line = std.mem.trimEnd(u8, text[at..end], " \r");
+        number += 1;
+        const heading = std.mem.startsWith(u8, line, "## ");
+        if (heading) if (fact) |done| {
+            if (try finish(a, done, &about, &checks, text[body_start orelse at .. at], &list)) |p| return .{ .list = &.{}, .problem = p };
+            body_start = null;
+        };
+        if (heading) {
+            fact = .{ .line = number, .claim = line[3..], .about = &.{}, .checks = &.{}, .seen = "", .body = "" };
+        } else if (fact) |*open| if (body_start == null and line.len != 0) {
+            if (field(line, "holds:")) |v| {
+                try checks.append(a, Check.parse(v) catch
+                    return .{ .list = &.{}, .problem = .{ .line = number, .what = "write `holds: <file>`, `holds: <file> has `text`` or `holds: <file> lacks `text``" } });
+            } else if (field(line, "about:")) |v| {
+                var it = std.mem.tokenizeAny(u8, v, ", ");
+                while (it.next()) |p| try about.append(a, p);
+            } else if (field(line, "seen:")) |v| {
+                open.seen = v;
+            } else body_start = at;
+        };
+        at = end + 1;
+    }
+    if (fact) |done| if (try finish(a, done, &about, &checks, text[body_start orelse text.len ..], &list)) |p| return .{ .list = &.{}, .problem = p };
+    return .{ .list = try list.toOwnedSlice(a) };
+}
+
+fn finish(a: Allocator, open: Fact, about: *std.ArrayList(Bytes), checks: *std.ArrayList(Check), body: Bytes, list: *std.ArrayList(Fact)) !?Problem {
+    if (checks.items.len == 0 and open.seen.len == 0)
+        return .{ .line = open.line, .what = "needs a `holds:` check, or `seen: <date>` if no file can confirm it" };
+    var fact = open;
+    fact.about = try about.toOwnedSlice(a);
+    fact.checks = try checks.toOwnedSlice(a);
+    fact.body = std.mem.trim(u8, body, " \r\n");
+    try list.append(a, fact);
+    return null;
+}
+
+fn field(line: Bytes, name: Bytes) ?Bytes {
+    return if (std.mem.startsWith(u8, line, name)) std.mem.trim(u8, line[name.len..], " ") else null;
+}
+
+/// Reads each named file once however many facts mention it.
+pub const Tree = struct {
+    a: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    files: std.StringHashMapUnmanaged(?Bytes) = .empty,
+
+    fn read(tree: *Tree, file: Bytes) !?Bytes {
+        const slot = try tree.files.getOrPut(tree.a, file);
+        if (!slot.found_existing) slot.value_ptr.* = tree.dir.readFileAlloc(tree.io, file, tree.a, .limited(max_file)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            error.IsDir => "",
+            else => {
+                _ = tree.files.remove(file);
+                return err;
+            },
+        };
+        return slot.value_ptr.*;
+    }
+
+    /// The first check that fails, or null when the fact holds.
+    pub fn broken(tree: *Tree, fact: Fact) !?Check {
+        for (fact.checks) |c| {
+            const text = try tree.read(c.file) orelse return c;
+            const ok = switch (c.want) {
+                .exists => true,
+                .has => |want| std.mem.find(u8, text, want) != null,
+                .lacks => |want| std.mem.find(u8, text, want) == null,
+            };
+            if (!ok) return c;
+        }
+        return null;
+    }
+};
+
+const usage =
+    \\usage: blaze know [--check] [path or word]...
+    \\
+    \\  blaze know                      List every fact
+    \\  blaze know crates/blaze-cas     Facts about a path
+    \\  blaze know jit atomic           Facts that mention every word
+    \\  blaze know --check              Exit 1 if any fact no longer holds
+    \\
+    \\Facts live in agents/know.md. Add one by editing it.
+    \\
+;
+
+pub fn command(a: Allocator, io: Io, start: Io.Dir, args: []const Bytes, out: *Io.Writer) !u8 {
+    var words: std.ArrayList(Bytes) = .empty;
+    var only_check = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--check")) only_check = true else if (std.mem.eql(u8, arg, "--help") or std.mem.startsWith(u8, arg, "-")) {
+            try out.writeAll(usage);
+            return if (std.mem.eql(u8, arg, "--help")) 0 else 2;
+        } else try words.append(a, arg);
+    }
+
+    // The nearest parent with a fact file is the repository root.
+    var dir = start;
+    var prefix: Bytes = "";
+    const text = for (0..64) |_| {
+        if (dir.readFileAlloc(io, path, a, .limited(max_file))) |found| break found else |err| if (err != error.FileNotFound) return err;
+        prefix = try std.fmt.allocPrint(a, "{s}../", .{prefix});
+        dir = start.openDir(io, prefix, .{}) catch break null;
+    } else null;
+    const source = text orelse {
+        try out.print("no {s} here or in any parent directory\n", .{path});
+        return 1;
+    };
+
+    const facts = try parse(a, source);
+    if (facts.problem) |p| {
+        try out.print("{s}:{d}: {s}\n", .{ path, p.line, p.what });
+        return 1;
+    }
+    var tree: Tree = .{ .a = a, .io = io, .dir = dir };
+    var shown: usize = 0;
+    var bad: std.ArrayList(struct { fact: Fact, check: Check }) = .empty;
+    for (facts.list) |fact| {
+        if (!fact.matches(words.items)) continue;
+        if (try tree.broken(fact)) |c| {
+            try bad.append(a, .{ .fact = fact, .check = c });
+            continue;
+        }
+        shown += 1;
+        if (only_check) continue;
+        if (words.items.len == 0) {
+            try out.print("{s}\n", .{fact.claim});
+            continue;
+        }
+        try out.print("{s}", .{fact.claim});
+        if (fact.seen.len != 0) try out.print("  (seen {s})", .{fact.seen});
+        try out.print("\n{s}\n\n", .{fact.body});
+    }
+    for (bad.items) |b| {
+        try out.print("{s}:{d}: no longer holds: {s}\n  {s} ", .{ path, b.fact.line, b.fact.claim, b.check.file });
+        switch (b.check.want) {
+            .exists => try out.writeAll("is gone"),
+            .has => |t| if (try tree.read(b.check.file) == null) try out.writeAll("is gone") else try out.print("no longer has `{s}`", .{t}),
+            .lacks => |t| if (try tree.read(b.check.file) == null) try out.writeAll("is gone") else try out.print("now has `{s}`", .{t}),
+        }
+        try out.writeAll(". Correct the fact or delete it.\n");
+    }
+    if (only_check) {
+        try out.print("{d} facts hold, {d} do not\n", .{ shown, bad.items.len });
+        return @intFromBool(bad.items.len != 0);
+    }
+    if (shown + bad.items.len == 0) {
+        try out.writeAll("No fact matches. Run `blaze know` to list them all.\n");
+        return 1;
+    }
+    return 0;
+}
+
+test "a fact shows only while the tree agrees with it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "agents");
+    try tmp.dir.createDirPath(io, "src/deep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "fn keep() void {}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data =
+        \\Notes for readers.
+        \\## Keep stays
+        \\holds: src/a.zig has `fn keep`
+        \\holds: src/a.zig lacks `unsafe`
+        \\Because callers patch it.
+        \\
+        \\Second paragraph.
+        \\## Drop was removed
+        \\about: src/deep
+        \\holds: src/a.zig has `fn drop`
+        \\Secret advice.
+        \\## Laptops sleep
+        \\seen: 2026-12-21
+        \\Plug it in.
+    });
+
+    const run = struct {
+        fn f(arena_: Allocator, dir: Io.Dir, args: []const Bytes, code: u8) ![]const u8 {
+            var w: Io.Writer.Allocating = .init(arena_);
+            try std.testing.expectEqual(code, try command(arena_, std.testing.io, dir, args, &w.writer));
+            return w.written();
+        }
+    }.f;
+    const has = struct {
+        fn f(text: []const u8, want: []const u8) !void {
+            if (std.mem.find(u8, text, want) == null) {
+                std.debug.print("missing '{s}' in:\n{s}\n", .{ want, text });
+                return error.Missing;
+            }
+        }
+    }.f;
+
+    const all = try run(a, tmp.dir, &.{}, 0);
+    try has(all, "Keep stays\n");
+    try has(all, "src/a.zig no longer has `fn drop`");
+    const by_path = try run(a, tmp.dir, &.{"src/a.zig"}, 0);
+    try has(by_path, "Second paragraph.");
+    try std.testing.expect(std.mem.find(u8, by_path, "Secret advice") == null);
+    try has(try run(a, tmp.dir, &.{ "laptops", "plug" }, 0), "(seen 2026-12-21)");
+    try has(try run(a, tmp.dir, &.{"nothing-here"}, 1), "No fact matches");
+    try has(try run(a, tmp.dir, &.{"--check"}, 1), "2 facts hold, 1 do not");
+    // It works from any directory below the root.
+    var deep = try tmp.dir.openDir(io, "src/deep", .{});
+    defer deep.close(io);
+    try has(try run(a, deep, &.{"keep"}, 0), "Because callers patch it.");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "## No proof\nTrust me.\n" });
+    try has(try run(a, tmp.dir, &.{}, 1), "know.md:1: needs a `holds:` check");
+}
+
+test "every fact about this repository holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out: Io.Writer.Allocating = .init(arena.allocator());
+    const code = try command(arena.allocator(), std.testing.io, .cwd(), &.{"--check"}, &out.writer);
+    if (code != 0) std.debug.print("{s}", .{out.written()});
+    try std.testing.expectEqual(@as(u8, 0), code);
+}

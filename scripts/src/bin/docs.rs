@@ -1279,8 +1279,8 @@ fn undocumented(read: &BTreeMap<String, String>, documented: &BTreeSet<&str>) ->
 
 fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
     let (docs, mut errors) = load(root, p);
-    // A check of no doc holds nothing (vacuous success, agents/kb/facts.jsonl vac-2): the wrong
-    // root, or a tree without docs/, is a failure and never an empty list of problems.
+    // Fail if the root is wrong or docs/ is empty. Otherwise the check could pass
+    // without examining a single document.
     if docs.is_empty() {
         errors.push(format!("{}: no doc was found under docs/: nothing was checked", root.display()));
     }

@@ -213,6 +213,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return 0;
     }
     if (eq(cmd, "explain")) return cmdExplain(io, args, stdout);
+    if (eq(cmd, "know")) return @import("know/mod.zig").command(init.arena.allocator(), io, .cwd(), args, stdout);
     if (eq(cmd, "repl") or eq(cmd, "eval") or eq(cmd, "mcp")) return @import("cli/repl_cmd.zig").run(init, cmd, args, stdout);
     if (eq(cmd, "toolchain") or eq(cmd, "self")) return @import("cli/toolchain_cmd.zig").command(init, cmd, args, stdout);
     if (eq(cmd, "check") or eq(cmd, "build") or eq(cmd, "run")) {
@@ -283,6 +284,7 @@ fn printUsage(w: anytype) !void {
         \\  blaze ood-info                    Probe host acceleration and sandbox support
         \\  blaze bench-ood                   Run synthetic acceleration microbenchmarks
         \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
+        \\  blaze know [--check] [path or word]...         Facts about this repository, checked against the tree
         \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
         \\  blaze patches [--no-patches] [--disable-patch <crate>]...  List recipes and versions
         \\  BLAZE_DISABLE_PATCHES=serde_json,libc disables named recipes for build and patches.

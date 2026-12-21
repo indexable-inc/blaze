@@ -112,6 +112,10 @@ In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine
 
 </details>
 
+## What we believe
+
+Agents now write most code, so the whole stack should be built for them. Rust you already have must keep working. Where Rust itself should change, the opt-in blaze edition changes it. Everything else follows from [the philosophy](docs/philosophy.md).
+
 ## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Platform support
 
 | Platform | Status | Target |

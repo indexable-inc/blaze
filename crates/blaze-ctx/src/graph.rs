@@ -23,7 +23,7 @@ pub enum EdgeKind {
     ImplementedIn,
     /// Crate depends on another workspace crate (`crate -> crate`).
     DependsOn,
-    /// Fresh KB note applies to a crate or doc (`note -> crate | doc`).
+    /// KB note applies to a crate or doc (`note -> crate | doc`).
     AppliesTo,
     /// Document links to another document (`doc -> doc`).
     ReferencesDoc,
@@ -154,12 +154,8 @@ pub(crate) fn build_edges<'a, 'nodes>(
         }
     }
 
-    // 3. Fresh KB note -> Crate | Doc (`applies_to`).
-    //    Stale notes are excluded so they never pollute 1-hop graph expansion.
+    // 3. KB note -> Crate | Doc (`applies_to`).
     for n in notes {
-        if !n.fresh {
-            continue;
-        }
         for tag in n.tags.as_slice() {
             let t = tag.as_str();
             if let Some(&crate_id) = crate_ids.get(t) {

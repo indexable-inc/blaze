@@ -18,6 +18,11 @@ edition = "blaze-2026.11"
 See [edition selection](std.md#the-blaze-edition-opting-in) for the manifest and standard
 library. Edition selection is per package, including dependencies.
 
+## What belongs in an edition
+
+New features work in every edition. Only a change that alters or rejects valid Rust belongs
+here. See [what an edition may change](contextual-traits.md#what-an-edition-may-change).
+
 ## Safe by default
 
 [`BlazeEdition`](../../../crates/edition/src/lib.rs) defines the policy for `blaze-2026.11`.
@@ -228,8 +233,11 @@ The table includes both edition defaults and proposed removals.
 | the spelling `&mut` | `&uniq` |
 | `macro_rules!` and procedural macros | typed reflection and compile-time type functions |
 
-Not touched: ownership and borrowing, traits and coherence, monomorphization, enums and `match`,
-`Result` and `?`, `unsafe` as a marked boundary, and the syntax everything else already reads.
+Traits gain context-dependent impls ([contextual-traits](contextual-traits.md)). Coherence itself is
+unchanged.
+
+Not touched: ownership and borrowing, monomorphization, enums and `match`, `Result` and `?`,
+`unsafe` as a marked boundary, and the syntax everything else already reads.
 
 ## The lints
 

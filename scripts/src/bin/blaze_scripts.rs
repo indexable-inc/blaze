@@ -7,7 +7,7 @@
 //! - Directly as `blaze-scripts <script> [args...]` or `blaze_scripts <script> [args...]`.
 //! - Batch modes (called by `tools/gate.txt`):
 //!   - `blaze_scripts selftests [--shard <i/N>]` — runs active gate script selftests (full or LPT shard).
-//!   - `blaze_scripts ledgers [--shard <i/N>]` — runs reality, kb, docs, invariants, lean
+//!   - `blaze_scripts ledgers [--shard <i/N>]` — runs reality, docs, invariants, lean
 //!     sources, lint table, and hash domains (full or weighted-LPT shard).
 //!   - `blaze_scripts structure '<json>'` — checks the toolchain pin and runs homes (`all`), thirdparty (`all`), and layouts
 //!     (`check`), forwarding optional `base` and `root`.
@@ -43,8 +43,6 @@ mod gate;
 mod homes;
 #[path = "invariants.rs"]
 mod invariants;
-#[path = "kb.rs"]
-mod kb;
 #[path = "layouts.rs"]
 mod layouts;
 #[path = "lean_gate.rs"]
@@ -62,7 +60,7 @@ mod untyped;
 
 type Entry = fn(&[String]);
 
-/// All 16 active gate scripts in sorted order (read by `.github/actions/script/bins.sh scripts`).
+/// All 15 active gate scripts in sorted order (read by `.github/actions/script/bins.sh scripts`).
 const SCRIPTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),
@@ -72,7 +70,6 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("gate", gate::run_cli),
     ("homes", homes::run_cli),
     ("invariants", invariants::run_cli),
-    ("kb", kb::run_cli),
     ("layouts", layouts::run_cli),
     ("lean_gate", lean_gate::run_cli),
     ("lint_ratchet", lint_ratchet::run_cli),
@@ -158,7 +155,6 @@ const SELFTESTS: &[&str] = &[
     "untyped",
     "thirdparty",
     "allocs",
-    "kb",
     "homes",
     "dups",
     "gate",
@@ -190,7 +186,6 @@ fn run_selftests(args: &[String]) {
 /// Relative costs for the gate's four ledger shards. The heaviest runs alone on shard 0.
 const LEDGERS: &[(&str, &str, u32)] = &[
     ("invariants", r#"{"command": "check"}"#, 55),
-    ("kb", r#"{"command": "check", "max_stale": 0, "max_facts_bytes": 65536, "strict_crates": true}"#, 20),
     ("domains", r#"{"root": "."}"#, 16),
     ("reality", r#"{"command": "check"}"#, 12),
     ("docs", "check", 10),
@@ -597,7 +592,7 @@ mod tests {
 
     #[test]
     fn ledger_shard_covers_all_entries_once_and_balances_two_way() {
-        assert_eq!(LEDGERS.len(), 7);
+        assert_eq!(LEDGERS.len(), 6);
         let mut names = BTreeSet::new();
         for &(name, _, weight) in LEDGERS {
             assert!(lookup(name).is_some(), "ledger entry {name} missing from SCRIPTS");
@@ -616,8 +611,8 @@ mod tests {
         }
         let s0: Vec<&str> = ledger_shard(0, 2).into_iter().map(|i| LEDGERS[i].0).collect();
         let s1: Vec<&str> = ledger_shard(1, 2).into_iter().map(|i| LEDGERS[i].0).collect();
-        assert_eq!(s0, vec!["invariants", "lint_table", "lean_gate"]);
-        assert_eq!(s1, vec!["kb", "domains", "reality", "docs"]);
+        assert_eq!(s0, vec!["invariants"]);
+        assert_eq!(s1, vec!["domains", "reality", "docs", "lint_table", "lean_gate"]);
         assert_eq!(parse_shard("0/2"), Some((0, 2)));
         assert_eq!(parse_shard("1/2"), Some((1, 2)));
         assert_eq!(parse_shard("2/2"), None);

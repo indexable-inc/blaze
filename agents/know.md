@@ -1,0 +1,151 @@
+# What we know about this repository
+
+Look facts up with `blaze know <path or words>`. Do it before working in an unfamiliar area.
+
+Each fact is a claim, the check that proves it, and what to do about it. `blaze know`
+runs the check first and hides facts that no longer hold, so nothing here can quietly go
+stale. `zig build test` fails until a broken fact is corrected or deleted.
+
+Add a fact when something cost you time and the code does not say it. Pick a check that
+breaks exactly when the claim stops being true: a symbol name, a config line. Use
+`seen: <date>` only for behaviour of the machine that no file can confirm. Do not record
+what reading the code would tell you, or how a task went.
+
+    ## <the claim, as one sentence>
+    about: <paths this matters for>
+    holds: <file> has `<exact text>`
+    <why, and what to do>
+
+## `blaze check` in the native compiler does not type-check function bodies
+about: compiler/src/sema
+holds: compiler/README.md has `does not yet type-check function bodies`
+A wrong type or an unknown method inside a body passes. "0 errors" is weaker than rustc's.
+Confirm library changes with a build or a test as well.
+
+## Zig 0.17.1 on this Mac must use the default backend
+about: compiler
+holds: compiler/build.zig
+`-fno-llvm` leaks memory until the machine dies. `-fincremental` panics in the linker.
+Zig is at `~/.local/zig`. Run `zig build` from `compiler/`.
+
+## A "failed command" line from `zig build test` can be a pass
+about: compiler
+seen: 2026-12-21
+Zig prints it for any step that wrote to stderr. Trust the exit code and the "Build Summary" line.
+
+## Macro expansion has one budget for the whole program
+about: compiler/src/front/macro
+holds: compiler/src/front/macro/mod.zig has `max_tokens: usize = 2_000_000`
+Without it a folder of macro-heavy files passed 9 GB in two seconds. Restore only the call
+site and output allocator when an expansion returns, never the counters.
+
+## All Rust backends compile from LIR through one interface
+about: crates/blaze-emit, crates/blaze-tier
+holds: crates/blaze-tier/src/seam.rs has `Reference`
+Reference is the oracle, Fast is the baseline, Optimizer is the default on AArch64 and x86-64.
+A selector that refuses a function returns an error. It never falls back silently.
+
+## The store core does no I/O, so simulation runs the real code
+about: crates/blaze-cas
+holds: crates/blaze-cas/src/plain/core.rs has `merge_holds_most`
+It emits effects and accepts completions. Compaction keeps eight bytes per surviving record in memory.
+
+## blaze-cli has a binary target and no library
+about: crates/blaze-cli
+holds: crates/blaze-cli/Cargo.toml has `[[bin]]`
+holds: crates/blaze-cli/Cargo.toml lacks `[lib]`
+Test it with `--bin blaze`, never `--lib`.
+
+## Effects are five words computed bottom-up
+about: crates/blaze-effects
+holds: crates/blaze-effects/src/lib.rs has `check_declared`
+panic, alloc, block, diverge, state. `state` comes from primitives such as a shared-to-mut cast, not from type names.
+
+## Linear values must be handed over on every normal path
+about: crates/blaze-flow, crates/blaze-ladder
+holds: docs/plan/design/linear.md has `#[blaze::consumes]`
+Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
+
+## The status line is drawn from pure data
+about: crates/blaze-screen
+holds: crates/blaze-screen/src/lib.rs has `no_std`
+Drivers pass in the clock and write the bytes. Change this crate instead of printing from an engine stage.
+
+## New internal crates may not use Rust's std
+holds: Cargo.toml has `std = "bstd"`
+Exempt crates are listed under `std-allow-rust`, which only shrinks.
+
+## Editing library/ means regenerating its digest
+about: library
+holds: library/DIGEST
+holds: scripts-release/src/bin/library_archive.rs has `digest`
+Run `blaze run -q -p scripts-release --bin library_archive -- '{"command":"digest"}'`.
+A stale digest makes every fresh home fail at startup.
+
+## Lean proofs are checked by lean_gate
+about: lean, docs/plan/proofs.md
+holds: scripts/src/bin/lean_gate.rs has `sorry`
+`{"command":"sources"}` needs no Lean. `check` builds the proofs. `write` regenerates docs/plan/proofs.md.
+
+## LIR passes that emit blocks out of order must patch forward operands
+about: crates/blaze-lir/src/simplify
+holds: crates/blaze-lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
+`val_map[old]` can still be empty. Use that function; never leave a zero operand.
+
+## Export-only LIR is stored under its own key
+about: crates/blaze-cli/src/build
+holds: crates/blaze-cli/src/build/walk_cache.rs has `lir_stub_ptr_key`
+So `run` and `test` never load a stub. A missing payload at link time is an error, not a re-lower.
+
+## macOS binaries need chained fixups
+about: crates/blaze-launcher
+holds: .cargo/config.toml has `fixup_chains`
+The older format rebases about 50,000 pointers before `main`.
+
+## Replace a macOS binary by deleting it first
+seen: 2026-11-30
+Overwriting in place gets every running copy killed for a bad signature. `rm`, then `cp`.
+
+## /tmp is a symlink on macOS
+seen: 2026-11-30
+Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
+
+## Fetching published records is off unless asked for
+about: crates/blaze-remote
+holds: crates/blaze-cli/src/store/take.rs has `FRESH_NS`
+`--origin` with `--origin-key` turns it on. Signatures are checked once before workers start.
+
+## HTTP/3 serves anonymous public reads only
+about: crates/blaze-http/src/h3
+holds: crates/blaze-remote/src/http3.rs has `Routed`
+Signed requests stay on HTTP/1.1. A failed QUIC handshake is an error naming the host.
+
+## rustc_lexer is overwritten on every toolchain bump
+about: crates/rustc_lexer
+holds: Cargo.toml has `std-vendored-upstream`
+Edits there are lost unless the bump script changes too.
+
+## tools/gate.txt is the only list of checks
+about: scripts
+holds: scripts/src/bin/gate.rs has `CI_ONLY_SCRIPTS`
+A check that is not listed there fails the gate itself.
+
+## Status regions leak into scrollback, not the visible screen
+about: crates/blaze-screen
+seen: 2026-11-30
+Test in a detached tmux and read `tmux capture-pane -p -S -300`.
+
+## Process start time is wrong for the last command of a zsh script
+about: crates/blaze-cli/src/engine_check.rs
+seen: 2026-11-26
+zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms check printed 4.3 s. Use a monotonic clock from `main`.
+
+## A fresh Maker per export wave is slower and wrong
+about: crates/blaze-cli/src/engine_export.rs
+seen: 2026-11-26
+Tried and reverted: 18.4 s became 22.1 s and a cross-crate `#[track_caller]` closure became a stub. Keep one per worker.
+
+## Removing Wasmtime does not speed up a warm check
+about: crates/blaze-cli
+seen: 2026-11-26
+Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.

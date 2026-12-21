@@ -15,8 +15,8 @@
 use core::fmt;
 
 use blaze_ctx::{
-    AreaOpts, CacheError, CrateSnapshot, CtxIndex, DEFAULT_BUDGET_TOKENS, FileSnapshot, FormatError, OutputFormat,
-    QueryOpts, RepoSnapshot, SearchError, Text, area_report, area_to_value, collect_kb_anchor_paths, doc_outline,
+    CacheError, CrateSnapshot, CtxIndex, DEFAULT_BUDGET_TOKENS, FileSnapshot, FormatError, OutputFormat,
+    QueryOpts, RepoSnapshot, SearchError, Text, area_report, area_to_value, doc_outline,
     domain_map_to_value, index_stats_to_value, outline_to_value, render_value, search, search_result_to_value,
 };
 use blaze_own::Alloc;
@@ -35,9 +35,7 @@ use bstd::{
 const INDEX_PATH: RelPath<'static> = RelPath::new(".blaze/ctx-index.cbor");
 const INDEX_REL_PATH: &str = INDEX_PATH.as_str();
 const DOCS_DIR: RelPath<'static> = RelPath::new("docs");
-const KB_FACTS: RelPath<'static> = RelPath::new("agents/kb/facts.jsonl");
-const KB_DEAD_ENDS: RelPath<'static> = RelPath::new("agents/kb/dead_ends.jsonl");
-const KB_BASELINES: RelPath<'static> = RelPath::new("agents/kb/baselines.jsonl");
+const KNOW: RelPath<'static> = RelPath::new("agents/know.md");
 const CRATES_DIR: RelPath<'static> = RelPath::new("crates");
 const CARGO_TOML: RelPath<'static> = RelPath::new("Cargo.toml");
 const LIB_RS: RelPath<'static> = RelPath::new("src/lib.rs");
@@ -98,7 +96,6 @@ enum CtxError<'r> {
     Walk(WalkError<PathError>),
     /// A crate's folder under `crates/` has a name no path holds.
     CrateName(PathError),
-    AnchorPath(PathError),
     NotUtf8(Path, core::str::Utf8Error),
     Workspace(blaze_toml::Error),
     Cache { path: &'static str, error: CacheError<'static> },
@@ -137,7 +134,6 @@ impl fmt::Display for CtxError<'_> {
             CtxError::Fs(error) => write!(f, "{error}"),
             CtxError::Walk(error) => write!(f, "{error}"),
             CtxError::CrateName(error) => write!(f, "a folder under crates/ has a name no path holds: {error}"),
-            CtxError::AnchorPath(error) => write!(f, "invalid KB anchor path: {error}"),
             CtxError::NotUtf8(path, error) => write!(f, "{:?} is not UTF-8: {error}", path.as_str()),
             CtxError::Workspace(error) => write!(f, "Cargo.toml: {error}"),
             CtxError::Cache { path, error } => {
@@ -171,7 +167,6 @@ struct Flags<'r> {
     format: OutputFormat,
     budget: usize,
     expand_hops: bool,
-    include_stale: bool,
 }
 
 /// The repository's files one `index` reads, held in `'f`'s arena.
@@ -190,10 +185,7 @@ struct OwnedRepo<'f> {
     excluded: Scratch<'static, Text<'static>>,
     crates: Scratch<'static, OwnedCrate<'f>>,
     docs: Scratch<'static, OwnedFile<'f>>,
-    kb_facts: Option<OwnedFile<'f>>,
-    kb_dead_ends: Option<OwnedFile<'f>>,
-    kb_baselines: Option<OwnedFile<'f>>,
-    anchor_sha256: Scratch<'static, (Text<'static>, [u8; 32])>,
+    know: Option<OwnedFile<'f>>,
 }
 
 impl Run<'_> {
@@ -225,9 +217,9 @@ impl Run<'_> {
                 "blaze-ctx — hierarchical repo context & hybrid search (blaze-tab)\n\n\
                  USAGE:\n\
                  \x20 blaze-ctx [--grant root=<dir>] index [--format tab|json]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand] [--include-stale]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand]\n\
                  \x20 blaze-ctx [--grant root=<dir>] outline <doc-or-entry-path> [--format tab|json]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json] [--include-stale]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json]\n\
                  \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]\n\n\
                  Use -- before positional arguments that start with --.",
             )
@@ -235,7 +227,7 @@ impl Run<'_> {
     }
 
     /// The flags and positional arguments after the subcommand.
-    fn parse_flags<'r>(&self, args: &'r Args, allow_budget: bool, allow_stale: bool) -> Result<Flags<'r>, CtxError<'r>>
+    fn parse_flags<'r>(&self, args: &'r Args, allow_budget: bool) -> Result<Flags<'r>, CtxError<'r>>
         using alloc: Alloc<'static>
     {
         let mut flags = Flags {
@@ -243,7 +235,6 @@ impl Run<'_> {
             format: OutputFormat::Tab,
             budget: DEFAULT_BUDGET_TOKENS,
             expand_hops: true,
-            include_stale: false,
         };
         let mut i = Self::command_index(args) + 1;
         while let Some(arg) = args.get(i) {
@@ -278,10 +269,6 @@ impl Run<'_> {
                     flags.expand_hops = false;
                     i += 1;
                 }
-                "--include-stale" if allow_stale => {
-                    flags.include_stale = true;
-                    i += 1;
-                }
                 flag if flag.starts_with("--") => return Err(CtxError::UnknownFlag(flag)),
                 pos => {
                     flags.positional.push(pos);
@@ -305,7 +292,7 @@ impl Run<'_> {
     // -----------------------------------------------------------------------------------------
 
     fn cmd_index<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> using alloc: Alloc<'static> {
-        let flags = self.parse_flags(args, false, false)?;
+        let flags = self.parse_flags(args, false)?;
         if let Some(&first) = flags.positional.first() {
             return Err(CtxError::ExtraArgument { command: "index", first });
         }
@@ -354,31 +341,16 @@ impl Run<'_> {
             });
         }
         let doc_snaps = self.file_snaps(owned.docs.as_slice());
-        let kb_facts = owned
-            .kb_facts
+        let know = owned
+            .know
             .as_ref()
             .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
-        let kb_dead_ends = owned
-            .kb_dead_ends
-            .as_ref()
-            .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
-        let kb_baselines = owned
-            .kb_baselines
-            .as_ref()
-            .map(|f| FileSnapshot { path: f.path.as_str(), bytes: f.bytes.as_slice() });
-        let mut anchor_refs: Scratch<'static, (&str, [u8; 32])> = Scratch::new();
-        for (path, digest) in owned.anchor_sha256.iter() {
-            anchor_refs.push((path.as_str(), *digest));
-        }
 
         let snapshot = RepoSnapshot {
             excluded_paths: excluded_refs.as_slice(),
             crates: crate_snaps.as_slice(),
             docs: doc_snaps.as_slice(),
-            kb_facts,
-            kb_dead_ends,
-            kb_baselines,
-            anchor_sha256: anchor_refs.as_slice(),
+            know,
         };
 
         let (index, stats) = CtxIndex::build_incremental(existing.as_ref().map(|(idx, _)| idx), &snapshot, alloc);
@@ -423,7 +395,7 @@ impl Run<'_> {
     }
 
     fn cmd_query<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> using alloc: Alloc<'static> {
-        let flags = self.parse_flags(args, true, true)?;
+        let flags = self.parse_flags(args, true)?;
         if flags.positional.is_empty() {
             return Err(CtxError::MissingArgument {
                 command: "query",
@@ -441,7 +413,6 @@ impl Run<'_> {
         let index = self.load_index(arena.alloc())?;
         let mut opts = QueryOpts::new(query_text.as_str(), flags.budget);
         opts.expand_hops = flags.expand_hops;
-        opts.include_stale = flags.include_stale;
         let res = search(&index, &opts, alloc).map_err(CtxError::Search)?;
         let val = search_result_to_value(&res, alloc);
         let rendered = render_value(&val, flags.format, alloc).map_err(CtxError::Format)?;
@@ -449,7 +420,7 @@ impl Run<'_> {
     }
 
     fn cmd_outline<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> using alloc: Alloc<'static> {
-        let flags = self.parse_flags(args, false, false)?;
+        let flags = self.parse_flags(args, false)?;
         let Some(&doc_path) = flags.positional.first() else {
             return Err(CtxError::MissingArgument {
                 command: "outline",
@@ -469,7 +440,7 @@ impl Run<'_> {
     }
 
     fn cmd_area<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> using alloc: Alloc<'static> {
-        let flags = self.parse_flags(args, false, true)?;
+        let flags = self.parse_flags(args, false)?;
         let Some(&target) = flags.positional.first() else {
             return Err(CtxError::MissingArgument {
                 command: "area",
@@ -481,7 +452,7 @@ impl Run<'_> {
         }
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
-        let report = area_report(&index, target, AreaOpts { include_stale: flags.include_stale }, alloc)
+        let report = area_report(&index, target, alloc)
             .map_err(CtxError::Search)?;
         let val = area_to_value(&report, alloc);
         let rendered = render_value(&val, flags.format, alloc).map_err(CtxError::Format)?;
@@ -489,7 +460,7 @@ impl Run<'_> {
     }
 
     fn cmd_map<'r>(&self, args: &'r Args) -> Result<(), CtxError<'r>> using alloc: Alloc<'static> {
-        let flags = self.parse_flags(args, false, false)?;
+        let flags = self.parse_flags(args, false)?;
         if let Some(&first) = flags.positional.first() {
             return Err(CtxError::ExtraArgument { command: "map", first });
         }
@@ -519,8 +490,7 @@ impl Run<'_> {
         Ok(bytes)
     }
 
-    /// Reject malformed source text before incremental reuse or anchor extraction.
-    /// The CBOR index and arbitrary files hashed for anchors stay byte-oriented.
+    /// Reject malformed source text before incremental reuse.
     fn read_source<'f>(&self, frame: &'f Frame, path: Path) -> Result<OwnedFile<'f>, CtxError<'static>> {
         let bytes = self.read(frame, &path)?;
         if let Err(error) = core::str::from_utf8(bytes.as_slice()) {
@@ -551,34 +521,8 @@ impl Run<'_> {
         // edges).
         let docs = self.collect_files(frame, &Path::from_rel(DOCS_DIR), "md", &["upstream"], &["docs/README.md"])?;
 
-        // Read native KB JSONL stores if present (replacing legacy `agents/howto/` & `agents/annoyances/`).
-        let kb_facts = self.read_optional_file(frame, Path::from_rel(KB_FACTS))?;
-        let kb_dead_ends = self.read_optional_file(frame, Path::from_rel(KB_DEAD_ENDS))?;
-        let kb_baselines = self.read_optional_file(frame, Path::from_rel(KB_BASELINES))?;
-
-        // Scan anchored paths from `path_hashes` in `facts.jsonl` and `dead_ends.jsonl`, hashing
-        // each unique existing file with SHA-256 for anchor freshness verification.
-        let anchor_paths = {
-            let mut kb_slices: Scratch<'static, &[u8]> = Scratch::with_capacity(2);
-            if let Some(f) = &kb_facts {
-                kb_slices.push(f.bytes.as_slice());
-            }
-            if let Some(f) = &kb_dead_ends {
-                kb_slices.push(f.bytes.as_slice());
-            }
-            collect_kb_anchor_paths(kb_slices.as_slice(), alloc)
-        };
-        let mut anchor_sha256: Scratch<'static, (Text<'static>, [u8; 32])> = Scratch::new();
-        for raw_path in anchor_paths {
-            let rel = Path::new(raw_path.as_str()).map_err(CtxError::AnchorPath)?;
-            if self.is_file(&rel)? {
-                let bytes = self.read(frame, &rel)?;
-                let digest = blaze_sha256::digest(bytes.as_slice());
-                anchor_sha256.push((raw_path, digest));
-            }
-        }
-
-        Ok(OwnedRepo { excluded, crates, docs, kb_facts, kb_dead_ends, kb_baselines, anchor_sha256 })
+        let know = self.read_optional_file(frame, Path::from_rel(KNOW))?;
+        Ok(OwnedRepo { excluded, crates, docs, know })
     }
 
     /// `[workspace].exclude` of the root `Cargo.toml`; nothing when the root has no manifest.

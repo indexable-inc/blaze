@@ -18,8 +18,8 @@ use crate::format::DataFields;
 use crate::graph::{EdgeKind, GraphEdge, build_edges};
 
 /// On-disk cache schema version. Incompatible versions are refused and rebuilt cleanly (Rule 26).
-// V3 lacks entry signatures, private functions and expression terms.
-pub const SCHEMA_VERSION: u32 = 4;
+// V5 stores Markdown fact ranges.
+pub const SCHEMA_VERSION: u32 = 5;
 
 // As in blaze-cbor, cap reservations until elements are validated. A list of nulls
 // costs one encoded byte per item but would reserve a full node for each.
@@ -29,8 +29,6 @@ pub(crate) const MAX_CACHE_RESERVE: usize = 4096;
 const MAX_HEADING_EXCERPT_BYTES: usize = 240;
 /// Maximum cleaned prose bytes stored in `DocNode::body_terms` for BM25 indexing.
 const MAX_DOC_BODY_BYTES: usize = 2400;
-/// Maximum detail bytes stored in `AgentNoteNode::detail`.
-const MAX_NOTE_DETAIL_BYTES: usize = 1000;
 
 /// Lifecycle status of a workspace crate.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -88,51 +86,6 @@ impl DocStatus {
             "superseded" => Some(DocStatus::Superseded),
             "unmarked" => Some(DocStatus::Unmarked),
             _ => None,
-        }
-    }
-}
-
-/// Category of a knowledge-base entry under `agents/kb/`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum NoteKind {
-    Invariant,
-    Gotcha,
-    Howto,
-    DeadEnd,
-    Baseline,
-}
-
-impl NoteKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            NoteKind::Invariant => "invariant",
-            NoteKind::Gotcha => "gotcha",
-            NoteKind::Howto => "howto",
-            NoteKind::DeadEnd => "dead_end",
-            NoteKind::Baseline => "baseline",
-        }
-    }
-
-    pub fn from_label(s: &str) -> Option<Self> {
-        match s {
-            "invariant" | "fact" => Some(NoteKind::Invariant),
-            "gotcha" => Some(NoteKind::Gotcha),
-            "howto" => Some(NoteKind::Howto),
-            "dead_end" | "dead-end" => Some(NoteKind::DeadEnd),
-            "baseline" => Some(NoteKind::Baseline),
-            _ => None,
-        }
-    }
-
-    /// Priority rank for budgeted KB surfacing (`DeadEnd > Gotcha > Invariant > Howto > Baseline`;
-    /// smaller number = higher priority).
-    pub const fn kb_priority(self) -> u8 {
-        match self {
-            NoteKind::DeadEnd => 0,
-            NoteKind::Gotcha => 1,
-            NoteKind::Invariant => 2,
-            NoteKind::Howto => 3,
-            NoteKind::Baseline => 4,
         }
     }
 }
@@ -325,30 +278,25 @@ impl<'a> DocNode<'a> {
     }
 }
 
-/// Level-1 concept node for an `agents/kb/*.jsonl` knowledge-base entry.
+/// One fact from `agents/know.md`.
 pub struct AgentNoteNode<'a> {
     pub id: Text<'a>,
     pub path: Text<'a>,
-    pub kind: NoteKind,
     pub note_id: Text<'a>,
-    pub date: Option<Text<'a>>,
-    pub state: Option<Text<'a>>,
     pub area: Text<'a>,
     pub domain: Text<'a>,
     pub summary: Text<'a>,
     pub detail: Text<'a>,
     pub tags: Scratch<'a, Text<'a>>,
-    pub fresh: bool,
     pub paths: Scratch<'a, Text<'a>>,
-    pub symbols: Scratch<'a, Text<'a>>,
     pub line: u32,
+    pub end_line: u32,
     pub hash: [u8; 32],
 }
 
 impl<'a> AgentNoteNode<'a> {
-    /// Formats the Level-2 slice pointer `agents/kb/<file>.jsonl#L<line>-L<line>`.
     pub fn ptr<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
-        format_slice_ptr(self.path.as_str(), self.line, self.line, alloc)
+        format_slice_ptr(self.path.as_str(), self.line, self.end_line, alloc)
     }
 
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> AgentNoteNode<'b> {
@@ -356,32 +304,25 @@ impl<'a> AgentNoteNode<'a> {
             AgentNoteNode {
                 id: Text::from_str(self.id.as_str()),
                 path: Text::from_str(self.path.as_str()),
-                kind: self.kind,
                 note_id: Text::from_str(self.note_id.as_str()),
-                date: self.date.as_ref().map(|s| Text::from_str(s.as_str())),
-                state: self.state.as_ref().map(|s| Text::from_str(s.as_str())),
                 area: Text::from_str(self.area.as_str()),
                 domain: Text::from_str(self.domain.as_str()),
                 summary: Text::from_str(self.summary.as_str()),
                 detail: Text::from_str(self.detail.as_str()),
                 tags: clone_str_vec(&self.tags),
-                fresh: self.fresh,
                 paths: clone_str_vec(&self.paths),
-                symbols: clone_str_vec(&self.symbols),
                 line: self.line,
+                end_line: self.end_line,
                 hash: self.hash,
             }
         }
     }
 }
 
-/// Top-level KB freshness summary surfaced in `blaze-ctx map`.
+/// Top-level KB summary surfaced in `blaze-ctx map`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct KbSummary {
-    pub fresh: u32,
-    pub stale: u32,
-    pub dead_ends: u32,
-    pub baselines: u32,
+    pub facts: u32,
 }
 
 /// Level-0 architectural domain roll-up.
@@ -393,7 +334,6 @@ pub struct DomainSummary<'a> {
     pub experimental_crates: u32,
     pub doc_count: u32,
     pub note_count: u32,
-    pub kb_fresh: u32,
     pub key_crates: Scratch<'a, Text<'a>>,
     pub key_docs: Scratch<'a, Text<'a>>,
 }
@@ -410,7 +350,7 @@ pub struct CrateSnapshot<'s> {
     pub entry_bytes: Option<&'s [u8]>,
 }
 
-/// Sans-IO input for one raw file (doc or KB JSONL).
+/// Sans-IO input for one raw file (doc or know.md).
 pub struct FileSnapshot<'s> {
     /// Repo-relative POSIX path, e.g. `"docs/plan/design/ctx.md"`.
         pub path: &'s str,
@@ -423,11 +363,7 @@ pub struct RepoSnapshot<'s> {
     pub excluded_paths: &'s [&'s str],
     pub crates: &'s [CrateSnapshot<'s>],
     pub docs: &'s [FileSnapshot<'s>],
-    pub kb_facts: Option<FileSnapshot<'s>>,
-    pub kb_dead_ends: Option<FileSnapshot<'s>>,
-    pub kb_baselines: Option<FileSnapshot<'s>>,
-    /// SHA-256 digests of anchored workspace files referenced by `path_hashes` in KB entries.
-    pub anchor_sha256: &'s [(&'s str, [u8; 32])],
+    pub know: Option<FileSnapshot<'s>>,
 }
 
 /// Counters reported by an incremental index build.
@@ -484,8 +420,8 @@ pub struct CtxIndex<'a> {
     alloc: Alloc<'a>,
 }
 
-// A file hash covers a whole JSONL file, but each note has its own vector.
-// Compare the fields used by search, independently of line moves and anchor refreshes.
+// A file hash covers all of know.md, but each note has its own vector.
+// Compare the fields used by search, independently of line moves.
 enum EmbeddingInput<'n, 's> {
     File(&'n str, &'n [u8; 32]),
     Note(&'n AgentNoteNode<'s>),
@@ -503,14 +439,12 @@ impl EmbeddingInput<'_, '_> {
         let same_list = |a: &[Text<'_>], b: &[Text<'_>]| {
             a.iter().map(Text::as_str).eq(b.iter().map(Text::as_str))
         };
-        n.kind == prev.kind
-            && n.note_id.as_str() == prev.note_id.as_str()
+        n.note_id.as_str() == prev.note_id.as_str()
             && n.area.as_str() == prev.area.as_str()
             && n.summary.as_str() == prev.summary.as_str()
             && n.detail.as_str() == prev.detail.as_str()
             && same_list(n.tags.as_slice(), prev.tags.as_slice())
             && same_list(n.paths.as_slice(), prev.paths.as_slice())
-            && same_list(n.symbols.as_slice(), prev.symbols.as_slice())
     }
 }
 
@@ -559,22 +493,8 @@ impl<'a> CtxIndex<'a> {
         self.alloc
     }
 
-    /// Computes the top-level KB freshness summary across all indexed notes.
     pub fn kb_summary(&self) -> KbSummary {
-        let mut out = KbSummary::default();
-        for n in self.notes.as_slice() {
-            if n.fresh {
-                out.fresh = out.fresh.saturating_add(1);
-            } else {
-                out.stale = out.stale.saturating_add(1);
-            }
-            match n.kind {
-                NoteKind::DeadEnd => out.dead_ends = out.dead_ends.saturating_add(1),
-                NoteKind::Baseline => out.baselines = out.baselines.saturating_add(1),
-                NoteKind::Invariant | NoteKind::Gotcha | NoteKind::Howto => {}
-            }
-        }
-        out
+        KbSummary { facts: u32::try_from(self.notes.len()).unwrap_or(u32::MAX) }
     }
 
     /// Incrementally builds a fresh [`CtxIndex`] from `snapshot`, reusing unchanged nodes from `existing`
@@ -641,62 +561,21 @@ impl<'a> CtxIndex<'a> {
             prev_docs.drop_with(alloc);
             docs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
-            // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
-            let mut anchors = BTreeMap::<&str, [u8; 32]>::new();
-            for &(path, digest) in snapshot.anchor_sha256 {
-                // Direct snapshots can bypass the CLI's anchor scan.
-                if let Ok(rel) = bstd::safety::RelPath::parse(path) {
-                    anchors.insert(rel.as_str(), digest);
-                }
-            }
-
             let mut notes = Scratch::new();
-
-            for &(source, maybe_snap) in &[
-                (KbSource::Facts, snapshot.kb_facts.as_ref()),
-                (KbSource::DeadEnds, snapshot.kb_dead_ends.as_ref()),
-                (KbSource::Baselines, snapshot.kb_baselines.as_ref()),
-            ] {
-                let Some(snap) = maybe_snap else {
-                    continue;
-                };
-                let file_hash = hash_kb_snapshot(snap, source, &anchors);
-                let mut reused_from_file = false;
-                if let Some(old) = existing {
-                    let mut matched = 0usize;
-                    let mut all_match = true;
-                    for n in old.notes.as_slice() {
-                        if n.path.as_str() == snap.path {
-                            if n.hash == file_hash {
-                                matched += 1;
-                            } else {
-                                all_match = false;
-                                break;
-                            }
-                        }
+            if let Some(snap) = &snapshot.know {
+                let hash = blaze_blake3::hash(snap.bytes);
+                if let Some(old) = existing.filter(|old| !old.notes.is_empty()
+                    && old.notes.as_slice().iter().all(|n| n.path.as_str() == snap.path && n.hash == hash))
+                {
+                    for note in old.notes.as_slice() {
+                        notes.push(note.clone_in(alloc));
+                        reused = reused.saturating_add(1);
                     }
-                    if all_match && matched > 0 {
-                        for n in old.notes.as_slice() {
-                            if n.path.as_str() == snap.path {
-                                notes.push(n.clone_in(alloc));
-                                reused = reused.saturating_add(1);
-                            }
-                        }
-                        reused_from_file = true;
-                    }
-                }
-                if !reused_from_file {
-                    let parsed = parse_kb_jsonl(snap, source, &anchors, file_hash);
-                    for n in parsed {
-                        notes.push(n);
-                        reindexed = reindexed.saturating_add(1);
-                    }
+                } else {
+                    notes = parse_know(snap, hash);
+                    reindexed = reindexed.saturating_add(u32::try_from(notes.len()).unwrap_or(u32::MAX));
                 }
             }
-            anchors.drop_with(alloc);
-            notes.sort_unstable_by(|a, b| {
-                (&a.path, a.line, &a.id).cmp(&(&b.path, b.line, &b.id))
-            });
 
             // Wait for the entire snapshot: a later duplicate invalidates an earlier match.
             let dim = existing.map_or(0, |old| old.embeddings.dim());
@@ -796,8 +675,7 @@ impl<'a> CtxIndex<'a> {
                 || docs.iter().any(|d| d.path.as_str().trim().is_empty()
                     || d.id.as_str().strip_prefix("doc:") != Some(d.path.as_str()))
                 || notes.iter().any(|n| n.note_id.as_str().trim().is_empty() || n.line == 0
-                    || n.id.as_str().strip_prefix("note:").and_then(|s| s.split_once(':'))
-                        != Some((n.kind.as_str(), n.note_id.as_str())))
+                    || n.end_line < n.line || n.id.as_str().strip_prefix("note:") != Some(n.note_id.as_str()))
             {
                 return Err(CacheError::Malformed(Text::from_str("invalid canonical node identity or note line")));
             }
@@ -819,7 +697,7 @@ impl<'a> CtxIndex<'a> {
                     EdgeKind::DesignedBy => from.starts_with("crate:") && to.starts_with("doc:"),
                     EdgeKind::ImplementedIn => from.starts_with("doc:") && to.starts_with("crate:"),
                     EdgeKind::DependsOn => from.starts_with("crate:") && to.starts_with("crate:"),
-                    EdgeKind::AppliesTo => matches!(ids.0.get(from), Some(EmbeddingInput::Note(n)) if n.fresh)
+                    EdgeKind::AppliesTo => matches!(ids.0.get(from), Some(EmbeddingInput::Note(_)))
                         && (to.starts_with("crate:") || to.starts_with("doc:")),
                     EdgeKind::ReferencesDoc => from.starts_with("doc:") && to.starts_with("doc:"),
                 };
@@ -1618,344 +1496,85 @@ fn parse_md_heading(trimmed: &str) -> Option<(u8, &str)> {
     Some((level, text))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum KbSource {
-    Facts,
-    DeadEnds,
-    Baselines,
-}
-
-/// Computes a deterministic BLAKE3 digest covering a KB JSONL file and, for anchor-verified files
-/// (`facts.jsonl`, `dead_ends.jsonl`), every `(path, sha256)` anchor digest (Rule 21).
-fn hash_kb_snapshot(
-    snap: &FileSnapshot<'_>,
-    source: KbSource,
-    anchors: &BTreeMap<&str, [u8; 32]>,
-) -> [u8; 32] {
-    let mut hasher = blaze_blake3::Hasher::new();
-    // The source selects the note kind, freshness rules, and searchable fields.
-    hasher.update(&[match source {
-        KbSource::Facts => 0,
-        KbSource::DeadEnds => 1,
-        KbSource::Baselines => 2,
-    }]);
-    hasher.update(snap.path.as_bytes());
-    hasher.update(&[0u8]);
-    hasher.update(snap.bytes);
-    if matches!(source, KbSource::Facts | KbSource::DeadEnds) {
-        hasher.update(&[0u8]);
-        for (path, digest) in anchors.iter() {
-            hasher.update(path.as_bytes());
-            hasher.update(&[0u8]);
-            hasher.update(digest);
-        }
-    }
-    hasher.finalize()
-}
-
-/// Scans one or more KB JSONL byte slices (`facts.jsonl`, `dead_ends.jsonl`) and returns the
-/// sorted, deduplicated set of portable repo-relative paths referenced by `"path_hashes"`.
-/// Invalid anchors stay unresolved, so the corresponding notes cannot be marked fresh.
-pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
-    with alloc = alloc {
-        let mut unique = BTreeSet::<Text<'a>>::new();
-        for &bytes in jsonl_files {
-            let Ok(text) = core::str::from_utf8(bytes) else {
-                continue;
-            };
-            for raw_line in text.lines() {
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
+/// Match compiler/src/know's field prefix. Once prose starts, field-like lines are prose.
+fn parse_know<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> Scratch<'a, AgentNoteNode<'a>> using alloc: Alloc<'a> {
+    let text = core::str::from_utf8(snap.bytes).unwrap_or("");
+    let mut lines = text.lines().enumerate().peekable();
+    let mut notes = Scratch::new();
+    let mut ids = BTreeSet::new();
+    while let Some((index, heading)) = lines.next() {
+        let Some(claim) = heading.strip_prefix("## ") else { continue };
+        let claim = claim.trim();
+        let line = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let mut end_line = line;
+        let mut paths = BTreeSet::new();
+        let mut detail = Text::from_str("");
+        while let Some((i, raw)) = lines.next_if(|(_, s)| !s.starts_with("## ")) {
+            let s = raw.trim_end();
+            if !s.is_empty() {
+                end_line = u32::try_from(i + 1).unwrap_or(u32::MAX);
+            }
+            if detail.as_str().is_empty() {
+                if s.is_empty() || s.starts_with("seen:") {
                     continue;
                 }
-                let parsed = blaze_json::read_in(trimmed.as_bytes(), blaze_json::Limits::SHIPPED, alloc);
-                if let Ok(Value::Map(ref map)) = parsed {
-                    if let Some(Value::Map(ph)) = map.get("path_hashes") {
-                        for (path, _) in ph.iter() {
-                            if let Ok(rel) = bstd::safety::RelPath::parse(path) {
-                                unique.insert(Text::from_str(rel.as_str()));
-                            }
-                        }
+                if let Some(value) = s.strip_prefix("about:") {
+                    for path in value.split([',', ' ']).filter(|p| !p.is_empty()) {
+                        paths.insert(Text::from_str(path));
                     }
+                    continue;
                 }
-            }
-        }
-        drain_sorted_text(unique)
-    }
-}
-
-/// Parses a KB JSONL file (`facts.jsonl`, `dead_ends.jsonl`, or `baselines.jsonl`) into
-/// [`AgentNoteNode`]s with Level-2 line pointers (`agents/kb/<file>.jsonl#L<line>-L<line>`) and
-/// SHA-256 anchor freshness verification.
-fn parse_kb_jsonl<'a>(
-    snap: &FileSnapshot<'_>,
-    source: KbSource,
-    anchors: &BTreeMap<&str, [u8; 32]>,
-    file_hash: [u8; 32],
-) -> Scratch<'a, AgentNoteNode<'a>> using alloc: Alloc<'a> {
-    let mut out = Scratch::new();
-    let Ok(text) = core::str::from_utf8(snap.bytes) else {
-        return out;
-    };
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx.saturating_add(1);
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed = blaze_json::read_in(trimmed.as_bytes(), blaze_json::Limits::SHIPPED, alloc);
-        let Ok(Value::Map(ref map)) = parsed else {
-            continue;
-        };
-
-        let kind = match source {
-            KbSource::Facts => json_str(map, "kind")
-                .and_then(NoteKind::from_label)
-                .unwrap_or(NoteKind::Invariant),
-            KbSource::DeadEnds => NoteKind::DeadEnd,
-            KbSource::Baselines => NoteKind::Baseline,
-        };
-
-        let note_id = match json_str(map, "id") {
-            Some(id) => Text::from_str(id),
-            None => Text::formatted(format_args!("{}-L{line_no}", kind.as_str())),
-        };
-
-        let date = json_str(map, "verified_date")
-            .or_else(|| json_str(map, "date"))
-            .map(|s| Text::from_str(s));
-
-        // Freshness check against `anchor_sha256`.
-        let fresh = match source {
-            KbSource::Facts | KbSource::DeadEnds => match map.get("path_hashes") {
-                Some(Value::Map(ph)) if !ph.is_empty() => path_hashes_all_match(ph, anchors),
-                Some(Value::Map(_)) | None => {
-                    matches!(source, KbSource::DeadEnds) || json_str(map, "scope") == Some("host")
-                }
-                Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                    | Value::Text(_) | Value::Bytes(_) | Value::List(_)) => false,
-            },
-            KbSource::Baselines => true,
-        };
-
-        let state = Some(Text::from_str(if fresh { "fresh" } else { "stale" }));
-
-        // Crates -> tags, symbols, paths (+ path_hashes keys).
-        let mut tags_set = BTreeSet::<Text<'a>>::new();
-        let mut area = Text::new();
-        if let Some(Value::List(crates_list)) = map.get("crates") {
-            for item in crates_list.as_slice() {
-                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                    tags_set.insert(Text::from_str(s));
-                    let sep = if area.is_empty() { "" } else { ", " };
-                    if area.len() + sep.len() + s.len() <= 160 {
-                        area.push_str(sep);
-                        area.push_str(s);
+                if let Some(value) = s.strip_prefix("holds:") {
+                    if let Some(path) = value.split_whitespace().next() {
+                        paths.insert(Text::from_str(path));
                     }
+                    continue;
                 }
+            } else {
+                detail.push_str("\n");
             }
+            detail.push_str(s);
         }
 
-        let mut paths_set = BTreeSet::<Text<'a>>::new();
-        if let Some(Value::List(plist)) = map.get("paths") {
-            for item in plist.as_slice() {
-                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                    paths_set.insert(Text::from_str(s));
-                }
+        let mut tags = BTreeSet::new();
+        let mut area = Text::from_str("");
+        let mut domain = "other";
+        for path in paths.iter() {
+            let p = path.as_str();
+            if !area.as_str().is_empty() {
+                area.push_str(", ");
+            }
+            area.push_str(p);
+            let name = p.strip_prefix("crates/").and_then(|rest| rest.split('/').next());
+            if let Some(tag) = name {
+                tags.insert(Text::from_str(tag));
+            }
+            if domain == "other" {
+                domain = classify_domain(name.unwrap_or(p));
             }
         }
-        if let Some(Value::Map(ph)) = map.get("path_hashes") {
-            for (path, _) in ph.iter() {
-                if !path.is_empty() {
-                    paths_set.insert(Text::from_str(path));
-                }
-            }
+        // Preserve IDs across moves, disambiguating only repeated claims.
+        let mut note_id = Text::from_str(claim);
+        while !ids.insert(Text::from_str(note_id.as_str())) {
+            note_id.push_str(Text::formatted(format_args!(" #L{line}")).as_str());
         }
-
-        let mut symbols_set = BTreeSet::<Text<'a>>::new();
-        if let Some(Value::List(slist)) = map.get("symbols") {
-            for item in slist.as_slice() {
-                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                    symbols_set.insert(Text::from_str(s));
-                }
-            }
-        }
-
-        // Summary and detail extraction per KB file shape.
-        let mut summary = Text::new();
-        let mut detail = Text::new();
-        match source {
-            KbSource::Facts => {
-                if let Some(s) = json_str(map, "summary") {
-                    summary = clean_single_line(s, 220);
-                }
-                for field in ["detail", "summary"] {
-                    if let Some(val) = json_str(map, field).filter(|_| detail.len() < MAX_NOTE_DETAIL_BYTES) {
-                        append_cleaned_fragment(&mut detail, val, MAX_NOTE_DETAIL_BYTES);
-                    }
-                }
-            }
-            KbSource::DeadEnds => {
-                let primary = json_str(map, "summary")
-                    .or_else(|| json_str(map, "what"))
-                    .or_else(|| json_str(map, "tried"));
-                if let Some(s) = primary {
-                    summary = clean_single_line(s, 220);
-                }
-                for field in ["why", "root_cause", "measured_effect", "tried", "class", "detail"] {
-                    if let Some(val) = json_str(map, field).filter(|_| detail.len() < MAX_NOTE_DETAIL_BYTES) {
-                        append_cleaned_fragment(&mut detail, val, MAX_NOTE_DETAIL_BYTES);
-                    }
-                }
-            }
-            KbSource::Baselines => {
-                if let Some(s) = json_str(map, "summary") {
-                    summary = clean_single_line(s, 220);
-                } else {
-                    let workload = json_str(map, "workload").unwrap_or(note_id.as_str());
-                    let wall = json_num_string(map, "wall_ms");
-                    let rss = json_num_string(map, "rss_mb");
-                    let note = json_str(map, "floor_note");
-                    let raw_sum = match (wall.as_ref(), rss.as_ref(), note) {
-                        (Some(w), Some(r), Some(n)) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB — {n}")),
-                        (Some(w), Some(r), None) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB")),
-                        (Some(w), None, Some(n)) => Text::formatted(format_args!("{workload}: {w} ms — {n}")),
-                        (None, Some(_) | None, Some(n)) => Text::formatted(format_args!("{workload}: {n}")),
-                        (None, Some(_) | None, None) | (Some(_), None, None) => Text::from_str(workload),
-                    };
-                    summary = clean_single_line(raw_sum.as_str(), 220);
-                }
-                for field in ["detail", "floor_note", "workload", "machine", "commit"] {
-                    if let Some(val) = json_str(map, field).filter(|_| detail.len() < MAX_NOTE_DETAIL_BYTES) {
-                        append_cleaned_fragment(&mut detail, val, MAX_NOTE_DETAIL_BYTES);
-                    }
-                }
-            }
-        }
-
-        if summary.is_empty() {
-            summary = Text::from_str(note_id.as_str());
-        }
-        if area.is_empty() {
-            if let Some(first_path) = paths_set.iter().next() {
-                area = clean_single_line(first_path.as_str(), 160);
-            } else if let Some(hint) = json_str(map, "class").or_else(|| json_str(map, "workload")) {
-                area = clean_single_line(hint, 160);
-            }
-        }
-
-        // Infer architectural domain from crates, paths, area, then summary.
-        let mut dom = "other";
-        for t in tags_set.iter() {
-            let d = classify_domain(t.as_str());
-            if d != "other" {
-                dom = d;
-                break;
-            }
-        }
-        if dom == "other" {
-            for p in paths_set.iter() {
-                let ps = p.as_str();
-                let hint = ps
-                    .strip_prefix("crates/")
-                    .map(|r| r.split('/').next().unwrap_or(r))
-                    .unwrap_or(ps);
-                let d = classify_domain(hint);
-                if d != "other" {
-                    dom = d;
-                    break;
-                }
-            }
-        }
-        if dom == "other" {
-            dom = classify_domain(area.as_str());
-        }
-        if dom == "other" {
-            dom = classify_domain(summary.as_str());
-        }
-
-        out.push(AgentNoteNode {
-            id: Text::formatted(format_args!("note:{}:{}", kind.as_str(), note_id.as_str())),
-            path: Text::from_str(snap.path),
-            kind,
+        notes.push(AgentNoteNode {
+            id: Text::formatted(format_args!("note:{}", note_id.as_str())),
             note_id,
-            date,
-            state,
+            path: Text::from_str(snap.path),
             area,
-            domain: Text::from_str(dom),
-            summary,
-            detail,
-            tags: drain_sorted_text(tags_set),
-            fresh,
-            paths: drain_sorted_text(paths_set),
-            symbols: drain_sorted_text(symbols_set),
-            line: u32::try_from(line_no).unwrap_or(u32::MAX),
-            hash: file_hash,
+            domain: Text::from_str(if domain == "other" { classify_domain(claim) } else { domain }),
+            summary: Text::from_str(claim),
+            detail: Text::from_str(detail.as_str().trim()),
+            tags: drain_sorted_text(tags),
+            paths: drain_sorted_text(paths),
+            line,
+            end_line,
+            hash,
         });
     }
-
-    out
-}
-
-fn path_hashes_all_match<A: core::alloc::Allocator>(
-    ph: &Map<A>,
-    anchors: &BTreeMap<&str, [u8; 32]>,
-) -> bool {
-    for (path, val) in ph.iter() {
-        let Value::Text(hex) = val else {
-            return false;
-        };
-        let Some(expected) = parse_sha256_hex(hex.as_str()) else {
-            return false;
-        };
-        let Some(actual) = anchors.get(path) else {
-            return false;
-        };
-        if *actual != expected {
-            return false;
-        }
-    }
-    true
-}
-
-fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let mut digits = bytes.iter();
-    for byte in &mut out {
-        let hi = hex_nibble(*digits.next()?)?;
-        let lo = hex_nibble(*digits.next()?)?;
-        *byte = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn json_str<'m, A: core::alloc::Allocator>(map: &'m Map<A>, key: &str) -> Option<&'m str> {
-    map.get(key)?.as_str().filter(|s| !s.is_empty())
-}
-
-fn json_num_string<'a, A: core::alloc::Allocator>(
-    map: &Map<A>,
-    key: &str,
-) -> Option<Text<'a>> using alloc: Alloc<'a> {
-    match map.get(key)? {
-        Value::Float(f) => Some(Text::formatted(format_args!("{f}"))),
-        Value::Int(n) => n.as_u64().map(|u| Text::formatted(format_args!("{u}"))),
-        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
-    }
+    ids.drop_with(alloc);
+    notes
 }
 
 // ---------------------------------------------------------------------------
@@ -1987,7 +1606,6 @@ fn build_domains<'a>(
         experimental: u32,
         docs: Scratch<'b, (u8, Text<'b>)>,
         note_count: u32,
-        kb_fresh: u32,
     }
 
     let mut by_domain = BTreeMap::<Text<'a>, Acc<'a>>::new();
@@ -2002,7 +1620,6 @@ fn build_domains<'a>(
                     experimental: 0,
                     docs: Scratch::new(),
                     note_count: 0,
-                    kb_fresh: 0,
                 },
             );
         }
@@ -2038,9 +1655,6 @@ fn build_domains<'a>(
         ensure(&mut by_domain, n.domain.as_str());
         if let Some(acc) = by_domain.get_mut(n.domain.as_str()) {
             acc.note_count = acc.note_count.saturating_add(1);
-            if n.fresh {
-                acc.kb_fresh = acc.kb_fresh.saturating_add(1);
-            }
         }
     }
 
@@ -2068,7 +1682,6 @@ fn build_domains<'a>(
             experimental_crates: acc.experimental,
             doc_count: u32::try_from(acc.docs.len()).unwrap_or(u32::MAX),
             note_count: acc.note_count,
-            kb_fresh: acc.kb_fresh,
             key_crates,
             key_docs,
         });
@@ -2385,34 +1998,21 @@ impl<'a> ToValue<Alloc<'a>> for DocNode<'_> {
 
 impl<'a> ToValue<Alloc<'a>> for AgentNoteNode<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        let mut m = Map::with_capacity_in(16, alloc);
+        let mut m = Map::with_capacity_in(12, alloc);
         m.field("id", self.id.as_str().to_value(alloc), alloc);
         m.field("path", self.path.as_str().to_value(alloc), alloc);
-        m.field("kind", self.kind.as_str().to_value(alloc), alloc);
         m.field("note_id", self.note_id.as_str().to_value(alloc), alloc);
-        if let Some(date) = &self.date {
-            m.field("date", date.as_str().to_value(alloc), alloc);
-        }
-        if let Some(st) = &self.state {
-            m.field("state", st.as_str().to_value(alloc), alloc);
-        }
         m.field("area", self.area.as_str().to_value(alloc), alloc);
         m.field("domain", self.domain.as_str().to_value(alloc), alloc);
         m.field("summary", self.summary.as_str().to_value(alloc), alloc);
         m.field("detail", self.detail.as_str().to_value(alloc), alloc);
         m.field("tags", self.tags.as_slice().to_value(alloc), alloc);
-        m.field("fresh", Value::Bool(self.fresh), alloc);
         m.field("paths", self.paths.as_slice().to_value(alloc), alloc);
-        m.field("symbols", self.symbols.as_slice().to_value(alloc), alloc);
         m.field("line", self.line.to_value(alloc), alloc);
+        m.field("end_line", self.end_line.to_value(alloc), alloc);
         m.field("hash", hash_to_value(&self.hash, alloc), alloc);
         Value::Map(m)
     }
-}
-
-fn req_bool<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<bool, CacheError<'a>> using alloc: Alloc<'a> {
-    map.get(key).and_then(Value::as_bool)
-        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("missing bool field '{key}'"))))
 }
 
 fn req_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Text<'a>, CacheError<'a>> using alloc: Alloc<'a> {
@@ -2585,34 +2185,27 @@ fn note_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<AgentNoteNode<'a>, CacheE
     let Value::Map(m) = v else {
         return Err(CacheError::Malformed(Text::from_str("note entry is not a map")));
     };
-    let kind_s = req_text(m, "kind")?;
-    let kind = NoteKind::from_label(kind_s.as_str())
-        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad note kind '{}'", kind_s.as_str()))))?;
     let id = req_text(m, "id")?;
     let note_id = req_text(m, "note_id")?;
     Ok(AgentNoteNode {
         id,
         path: req_text(m, "path")?,
-        kind,
         note_id,
-        date: opt_text(m, "date")?,
-        state: opt_text(m, "state")?,
         area: req_text(m, "area")?,
         domain: req_text(m, "domain")?,
         summary: req_text(m, "summary")?,
         detail: req_text(m, "detail")?,
         tags: req_str_list(m, "tags")?,
-        fresh: req_bool(m, "fresh")?,
         paths: req_str_list(m, "paths")?,
-        symbols: req_str_list(m, "symbols")?,
         line: req_u32(m, "line")?,
+        end_line: req_u32(m, "end_line")?,
         hash: req_hash(m, "hash")?,
     })
 }
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{CacheError, CrateSnapshot, CtxIndex, FileSnapshot, NoteKind, RepoSnapshot};
+    use super::{CacheError, CrateSnapshot, CtxIndex, FileSnapshot, RepoSnapshot};
     use crate::tests::ok;
     use crate::{QueryOpts, SearchError, search};
 
@@ -2635,10 +2228,7 @@ mod cache_tests {
             excluded_paths: &[],
             crates: &[],
             docs: &before,
-            kb_facts: None,
-            kb_dead_ends: None,
-            kb_baselines: None,
-            anchor_sha256: &[],
+            know: None,
         };
         let (mut old, _) = CtxIndex::build_incremental(None, &snapshot, a);
         for id in ["doc:keep.md", "doc:edit.md", "doc:gone.md"] {
@@ -2669,10 +2259,7 @@ mod cache_tests {
             excluded_paths: &[],
             crates: &[],
             docs: &docs[1..],
-            kb_facts: None,
-            kb_dead_ends: None,
-            kb_baselines: None,
-            anchor_sha256: &[],
+            know: None,
         };
         let (mut unique, _) = CtxIndex::build_incremental(None, &snapshot, a);
         ok(unique.embeddings.insert("doc:same.md", &[1.0]));
@@ -2688,38 +2275,54 @@ mod cache_tests {
     }
 
     #[test]
+    fn repeated_claims_keep_distinct_ranges_in_cache() {
+        let a = blaze_own::testing::heap().alloc();
+        let snapshot = RepoSnapshot {
+            excluded_paths: &[],
+            crates: &[],
+            docs: &[],
+            know: Some(FileSnapshot {
+                path: "agents/know.md",
+                bytes: b"## Same\nabout: a, b c\nholds: d lacks `old`\nBody\nabout: prose\n\n## Same\nholds: e",
+            }),
+        };
+        let (index, _) = CtxIndex::build_incremental(None, &snapshot, a);
+        let loaded = ok(CtxIndex::from_cbor(index.to_cbor().as_slice(), a));
+        let [first, second] = loaded.notes.as_slice() else { panic!("expected two facts") };
+        assert_eq!(first.paths.len(), 4);
+        assert_eq!(first.detail.as_str(), "Body\nabout: prose");
+        assert_eq!((first.line, first.end_line), (1, 5));
+        assert_eq!((second.line, second.end_line), (7, 8));
+    }
+
+    #[test]
     fn reparsing_kb_preserves_only_unchanged_note_inputs_after_reordering() {
         let a = blaze_own::testing::heap().alloc();
         let mut snapshot = RepoSnapshot {
             excluded_paths: &[],
             crates: &[],
             docs: &[],
-            kb_facts: Some(FileSnapshot {
-                path: "facts.jsonl",
-                bytes: br#"{"id":"keep","summary":"Keep"}
-{"id":"edit","summary":"Same","detail":"Old"}"#,
+            know: Some(FileSnapshot {
+                path: "agents/know.md",
+                bytes: b"## keep\nseen: 2026-12-21\n## edit\nholds: demo\nOld",
             }),
-            kb_dead_ends: None,
-            kb_baselines: None,
-            anchor_sha256: &[],
         };
         let (mut old, _) = CtxIndex::build_incremental(None, &snapshot, a);
-        ok(old.embeddings.insert("note:invariant:keep", &[1.0]));
-        ok(old.embeddings.insert("note:invariant:edit", &[2.0]));
-        snapshot.kb_facts = Some(FileSnapshot {
-            path: "facts.jsonl",
-            bytes: br#"{"id":"edit","summary":"Same","detail":"New"}
-{"id":"keep","summary":"Keep"}"#,
+        ok(old.embeddings.insert("note:keep", &[1.0]));
+        ok(old.embeddings.insert("note:edit", &[2.0]));
+        snapshot.know = Some(FileSnapshot {
+            path: "agents/know.md",
+            bytes: b"## edit\nholds: demo\nNew\n## keep\nseen: 2026-12-21",
         });
         let (next, stats) = CtxIndex::build_incremental(Some(&old), &snapshot, a);
         assert_eq!(stats.reindexed, 2);
-        assert_eq!(next.notes[1].line, 2);
-        assert_eq!(next.embeddings.get("note:invariant:keep"), Some(&[1.0f32][..]));
-        assert_eq!(next.embeddings.get("note:invariant:edit"), None);
+        assert_eq!(next.notes[1].line, 4);
+        assert_eq!(next.embeddings.get("note:keep"), Some(&[1.0f32][..]));
+        assert_eq!(next.embeddings.get("note:edit"), None);
     }
 
     #[test]
-    fn identical_bytes_with_changed_entry_path_or_kb_role_are_reindexed() {
+    fn identical_bytes_with_changed_entry_path_are_reindexed() {
         let a = blaze_own::testing::heap().alloc();
         let entry = |path: &'static str| CrateSnapshot {
             dir: "crates/demo",
@@ -2733,19 +2336,13 @@ mod cache_tests {
             excluded_paths: &[],
             crates: &before,
             docs: &[],
-            kb_facts: Some(FileSnapshot { path: "notes.jsonl", bytes: br#"{"id":"sample","summary":"Demo"}"# }),
-            kb_dead_ends: None,
-            kb_baselines: None,
-            anchor_sha256: &[],
+            know: None,
         };
         let (old, _) = CtxIndex::build_incremental(None, &snapshot, a);
-        assert_eq!(old.notes[0].kind, NoteKind::Invariant);
-        snapshot.kb_dead_ends = snapshot.kb_facts.take();
         snapshot.crates = &after;
         let (new, stats) = CtxIndex::build_incremental(Some(&old), &snapshot, a);
-        assert_eq!(stats.reindexed, 2);
+        assert_eq!(stats.reindexed, 1);
         assert_eq!(new.crates[0].entry_file.as_str(), "crates/demo/src/main.rs");
-        assert_eq!(new.notes[0].kind, NoteKind::DeadEnd);
         let (fresh, _) = CtxIndex::build_incremental(None, &snapshot, a);
         assert_eq!(new.to_cbor().as_slice(), fresh.to_cbor().as_slice());
     }
