@@ -40,6 +40,20 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     // (including from Drop). Dispatch on the instantiated Self.
     if (self.subst.len != 0 and @import("../call/inference.zig").typeHasParam(self.tctx, recv.ty))
         recv.ty = try self.tctx.substituteType(self.gpa, recv.ty, &self.subst);
+    // A concrete iterator owns its methods. Local SSA cursor handles instead
+    // need inline lowering because their state cannot cross the call ABI.
+    const base = self.tctx.derefAll(recv.ty);
+    if (FnLowerer.receiverItem(self.tctx, base) != root.NONE and !self.iterators.contains(recv.val) and
+        !std.mem.eql(u8, meth_name, "into_iter") and self.iteratorNextMethod(base) != null)
+    {
+        const owner = self.tctx.structNameSym(base) orelse return error.UnsupportedConstruct;
+        const name = try self.ws.interner.intern(self.gpa, meth_name);
+        const trait = self.ws.interner.lookup("Iterator") orelse return error.UnsupportedConstruct;
+        if (try self.lookupDotMethod(base, owner, name) orelse self.traitMethodOrDefault(base, owner, trait, name)) |item| {
+            if (self.takesReceiver(item))
+                return emitGenericItemCallWithReceiver(self, item, base, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+        }
+    }
     // Autoderef would discard the owned message representation of Box<dyn Error>.
     if (args.len == 0 and self.isBoxedError(recv.ty) and std.mem.eql(u8, meth_name, "to_string"))
         return displayString(self, recv);

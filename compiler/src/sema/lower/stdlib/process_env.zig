@@ -368,30 +368,19 @@ fn appendEnvironment(self: *FnLowerer, ops: ValueId, key: Val, value: ?Val) !voi
 
 fn commandEnvs(self: *FnLowerer, ops: ValueId, input: Val) anyerror!void {
     const b = &self.b;
-    const pairs = try self.consumeIterator(try self.forIterator(input), .collect, typeck.TY_ERROR);
-    const elem = self.bufferElem(pairs.ty);
-    const data = try b.load64(pairs.val, 0);
-    const len = try b.load64(pairs.val, 8);
-    const index = self.allocVarId();
-    try b.writeVar(index, b.current_block, try b.constU64(0));
+    const spec = try self.forIterator(input);
     const head = try b.createBlock();
-    const body = try b.createBlock();
     const done = try b.createBlock();
-    try b.jump(head);
-    b.switchToBlock(head);
-    const i = try b.readVar(index, head);
-    try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
-    try enter(b, body);
-    const addr = try b.gep(data, try b.mul(i, try b.constU64(self.tctx.layoutOf(elem).size)), 1);
-    const pair = try self.loadThroughRefs(try self.emitLoadTyped(addr, 0, elem));
+    const item = try nextItem(self, spec, head, done);
+    const pair = try self.loadThroughRefs(item);
     const k = self.tupleField(pair.ty, 0) orelse return error.UnsupportedConstruct;
     const v = self.tupleField(pair.ty, 1) orelse return error.UnsupportedConstruct;
     try appendEnvironment(self, ops, try self.emitLoadTyped(pair.val, k.offset, k.ty), try self.emitLoadTyped(pair.val, v.offset, v.ty));
-    try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
+    try self.dropValue(item);
     try b.jump(head);
     try b.sealBlock(head);
     try enter(b, done);
-    _ = try b.call(try self.helper(.box_free), .void, &.{data});
+    if (self.ownsDeque(spec)) try self.dropDequeIterator(spec);
 }
 
 pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
@@ -461,6 +450,7 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
         try appendEnvironment(self, try commandEnvironment(self, recv, false), key, null);
     } else if (eql(u8, name, "envs")) {
         const input = try self.lowerExpr(args[0]);
+        try self.consumeLocal(args[0], .move);
         try commandEnvs(self, try commandEnvironment(self, recv, false), input);
     } else if (eql(u8, name, "current_dir")) {
         const path = try self.coerceToByteSlice(try self.loadThroughRefs(try self.lowerExpr(args[0])));
@@ -475,7 +465,7 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
         try self.commandArg(recv, try self.lowerExpr(args[0]));
     } else if (eql(u8, name, "args")) {
         const input = try self.lowerExpr(args[0]);
-        const spec = self.iterators.get(input.val) orelse (try self.iteratorSource(input, false)) orelse return error.UnsupportedConstruct;
+        const spec = try self.forIterator(input);
         _ = try self.consumeIterator(spec, .{ .command_args = recv }, typeck.TY_ERROR);
     } else {
         const off: u32 = if (eql(u8, name, "stdin")) 24 else if (eql(u8, name, "stdout")) 32 else if (eql(u8, name, "stderr")) 40 else return null;
@@ -498,19 +488,13 @@ pub fn joinPaths(self: *FnLowerer, input: Val) anyerror!Val {
     const buf = try self.newBuffer(os);
     const seen = try self.iteratorCounter();
     const head = try b.createBlock();
-    const check = try b.createBlock();
     const valid = try b.createBlock();
     const separator = try b.createBlock();
     const append = try b.createBlock();
     const failed = try b.createBlock();
     const success = try b.createBlock();
     const done = try b.createBlock();
-    try b.jump(head);
-    b.switchToBlock(head);
-    const next = try self.consumeIterator(spec, .next, typeck.TY_ERROR);
-    try b.branch(try b.load64(next.val, 0), check, success);
-    try enter(b, check);
-    const item = try self.emitLoadTyped(next.val, 8, self.tctx.types.items(.a)[next.ty]);
+    const item = try nextItem(self, spec, head, success);
     const bytes = try self.coerceToByteSlice(try self.loadThroughRefs(item));
     const colon = try b.memchr(bytes.val, try b.constU64(':'), bytes.len);
     try b.branch(try b.cmp(.cmp_ult, colon, bytes.len), failed, valid);
@@ -535,4 +519,15 @@ pub fn joinPaths(self: *FnLowerer, input: Val) anyerror!Val {
     try b.jump(done);
     try enter(b, done);
     return .{ .kind = .agg_ptr, .ty = ty, .val = result };
+}
+
+fn nextItem(self: *FnLowerer, spec: FnLowerer.IterSpec, head: root.BlockId, done: root.BlockId) anyerror!Val {
+    const b = &self.b;
+    const body = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const next = try self.consumeIterator(spec, .next, typeck.TY_ERROR);
+    try b.branch(try b.load64(next.val, 0), body, done);
+    try enter(b, body);
+    return self.emitLoadTyped(next.val, 8, self.tctx.types.items(.a)[next.ty]);
 }

@@ -578,3 +578,70 @@ test "borrowed IntoIterator and lazy FromIterator share the caller cursor" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "indexed IntoIterator distinguishes owned shared and mutable receivers" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "indexed",
+        \\struct Batch { data: [usize; 2] }
+        \\impl<'a> IntoIterator for &'a Batch {
+        \\    type Item = &'a usize;
+        \\    type IntoIter = std::slice::Iter<'a, usize>;
+        \\    fn into_iter(self) -> Self::IntoIter { self.data.iter() }
+        \\}
+        \\impl<'a> IntoIterator for &'a mut Batch {
+        \\    type Item = &'a mut usize;
+        \\    type IntoIter = std::slice::IterMut<'a, usize>;
+        \\    fn into_iter(self) -> Self::IntoIter { self.data.iter_mut() }
+        \\}
+        \\impl IntoIterator for Batch {
+        \\    type Item = usize;
+        \\    type IntoIter = std::array::IntoIter<usize, 2>;
+        \\    fn into_iter(self) -> Self::IntoIter { self.data.into_iter() }
+        \\}
+        \\fn total<I: IntoIterator<Item = usize>>(items: I) -> usize {
+        \\    let mut n = 0usize;
+        \\    for item in items { n += item; }
+        \\    n
+        \\}
+        \\#[test] fn check_index() {
+        \\    let mut b = Batch { data: [2usize, 4usize] };
+        \\    for x in &mut b { *x += 1; }
+        \\    for x in &b { assert!(*x > 2); }
+        \\    assert_eq!(total(b), 8usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "Iterator overrides precede builtins and blanket IntoIterator drives for" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "override",
+        \\trait Iterator {
+        \\    type Item;
+        \\    fn next(&mut self) -> Option<Self::Item>;
+        \\    fn count(self) -> usize { 9usize }
+        \\}
+        \\trait IntoIterator { type IntoIter; fn into_iter(self) -> Self::IntoIter; }
+        \\impl<I: Iterator> IntoIterator for I {
+        \\    type IntoIter = I;
+        \\    fn into_iter(self) -> I { self }
+        \\}
+        \\struct Once { value: Option<usize> }
+        \\impl Iterator for Once {
+        \\    type Item = usize;
+        \\    fn next(&mut self) -> Option<usize> { self.value.take() }
+        \\    fn count(self) -> usize { 17usize }
+        \\}
+        \\#[test] fn check_override() {
+        \\    let it = Once { value: Some(6usize) };
+        \\    assert_eq!(it.count(), 17usize);
+        \\    let mut n = 0usize;
+        \\    let other = Once { value: Some(7usize) };
+        \\    for x in other { n += x; }
+        \\    assert_eq!(n, 7usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

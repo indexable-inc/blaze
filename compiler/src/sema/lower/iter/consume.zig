@@ -545,7 +545,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         .body => |loop| {
             const saved = self.locals.items.len;
             defer self.locals.shrinkRetainingCapacity(saved);
-            try self.loops.append(self.gpa, .{ .continue_blk = header, .break_blk = loop.exit orelse done, .break_var = null, .break_ty = typeck.TY_VOID, .has_break_val = false });
+            try self.loops.append(self.gpa, .{ .label = self.loopLabel(loop.loop_tok), .continue_blk = header, .break_blk = loop.exit orelse done, .break_var = null, .break_ty = typeck.TY_VOID, .has_break_val = false });
             defer _ = self.loops.pop();
             const cleanup = self.held_locks.items.len;
             defer self.held_locks.shrinkRetainingCapacity(cleanup);
@@ -591,12 +591,13 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
             if (tag == .vec_ty or tag == .set_ty) {
                 const elem = self.tctx.types.items(.a)[dest.ty];
                 if (elem != typeck.TY_ERROR and elem != item.ty) {
-                    value = if (self.tctx.derefType(item.ty) == elem)
-                        try self.emitLoadTyped(item.val, 0, elem)
-                    else if (self.tctx.isInt(item.ty) and self.tctx.isInt(elem))
-                        try self.castValue(item, elem)
+                    const inner = self.tctx.derefType(item.ty);
+                    if (inner != item.ty and (inner == elem or (self.tctx.isInt(inner) and self.tctx.isInt(elem))))
+                        value = try self.emitLoadTyped(item.val, 0, inner);
+                    if (value.ty != elem) value = if (self.tctx.isInt(value.ty) and self.tctx.isInt(elem))
+                        try self.castValue(value, elem)
                     else
-                        try self.coercePair(item, elem);
+                        try self.coercePair(value, elem);
                     if (value.ty != elem) return error.UnsupportedConstruct;
                 }
             } else if (tag == .string_ty and self.tctx.derefType(item.ty) == typeck.TY_CHAR) {

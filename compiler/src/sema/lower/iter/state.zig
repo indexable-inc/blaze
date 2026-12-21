@@ -226,5 +226,5 @@ pub const Consumer = union(enum) {
     position: NodeIndex,
     rposition: NodeIndex,
     collect,
-    body: struct { pat: NodeIndex, block: NodeIndex, first_cursor: VarId, exit: ?root.BlockId = null },
+    body: struct { loop_tok: u32, pat: NodeIndex, block: NodeIndex, first_cursor: VarId, exit: ?root.BlockId = null },
 };

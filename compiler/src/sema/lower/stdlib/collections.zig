@@ -41,15 +41,18 @@ pub fn collectionInsert(self: *FnLowerer, recv: Val, key: Val, value: ?Val) anye
     return self.collectionAccess(recv, key, .insert, value, .{});
 }
 
-// Tree and hash collections share dense, unsorted storage. Select the
-// minimum by key before moving the last record into the vacated slot.
-fn popFirst(self: *FnLowerer, recv: Val) !Val {
+// Scan dense, unsorted storage once. Only pop moves the selected record.
+fn endpoint(self: *FnLowerer, recv: Val, op: enum { pop, first, last }) !Val {
     const key = self.tctx.types.items(.a)[recv.ty];
-    const elem = if (self.tctx.types.items(.tag)[recv.ty] == .map_ty)
-        try self.tctx.internTuple(self.gpa, &.{ key, self.tctx.types.items(.b)[recv.ty] })
+    const value = self.tctx.types.items(.b)[recv.ty];
+    const elem = if (op != .pop)
+        try self.tctx.internTuple(self.gpa, &.{ try self.tctx.internRef(self.gpa, key, false), try self.tctx.internRef(self.gpa, value, false) })
+    else if (self.tctx.types.items(.tag)[recv.ty] == .map_ty)
+        try self.tctx.internTuple(self.gpa, &.{ key, value })
     else
         key;
-    const stride = (try self.collectionLayout(recv.ty)).stride;
+    const layout = try self.collectionLayout(recv.ty);
+    const stride = layout.stride;
     const result = try self.emitOptionNone(try self.tctx.internOption(self.gpa, elem));
     const b = &self.b;
     const data = try b.load64(recv.val, 0);
@@ -66,21 +69,28 @@ fn popFirst(self: *FnLowerer, recv: Val) !Val {
     try b.branch(try b.cmp(.cmp_eq, len, try b.constU64(0)), done, head);
     b.switchToBlock(head);
     const i = try b.readVar(cursor, head);
-    const min_ptr = try b.readVar(best, head);
+    const selected = try b.readVar(best, head);
     try b.branch(try b.cmp(.cmp_ult, i, len), scan, take);
     try enter(b, scan);
     const candidate = try b.gep(data, i, stride);
-    const order = try self.compareKeys(try self.emitLoadTyped(candidate, 0, key), try self.emitLoadTyped(min_ptr, 0, key));
-    try b.writeVar(best, b.current_block, try b.select(.u64, order.less, candidate, min_ptr));
+    const candidate_key = try self.emitLoadTyped(candidate, 0, key);
+    const selected_key = try self.emitLoadTyped(selected, 0, key);
+    const order = if (op == .last) try self.compareKeys(selected_key, candidate_key) else try self.compareKeys(candidate_key, selected_key);
+    try b.writeVar(best, b.current_block, try b.select(.u64, order.less, candidate, selected));
     try b.writeVar(cursor, b.current_block, try b.add(i, one));
     try b.jump(head);
     try b.sealBlock(head);
     try enter(b, take);
     try b.store64(result.val, one, 0);
-    try self.emitStoreTyped(result.val, 8, elem, try self.emitLoadTyped(min_ptr, 0, elem));
-    const last = try b.sub(len, one);
-    try self.emitCopyBytes(min_ptr, try b.gep(data, last, stride), stride);
-    try b.store64(recv.val, last, 8);
+    if (op == .pop) {
+        try self.emitStoreTyped(result.val, 8, elem, try self.emitLoadTyped(selected, 0, elem));
+        const last = try b.sub(len, one);
+        try self.emitCopyBytes(selected, try b.gep(data, last, stride), stride);
+        try b.store64(recv.val, last, 8);
+    } else {
+        try b.store64(result.val, selected, 8);
+        try b.store64(result.val, try b.gep(selected, try b.constU64(layout.value_offset), 1), 16);
+    }
     try b.jump(done);
     try enter(b, done);
     return result;
@@ -186,7 +196,11 @@ pub fn collectionMethod(self: *FnLowerer, recv_node: NodeIndex, recv: Val, name:
     }
     const map = tag == .map_ty;
     if (!map and tag != .set_ty) return null;
-    if (args.len == 0 and std.mem.eql(u8, name, "pop_first")) return try popFirst(self, try self.loadThroughRefs(recv));
+    if (args.len == 0 and std.mem.eql(u8, name, "pop_first")) return try endpoint(self, try self.loadThroughRefs(recv), .pop);
+    if (map and args.len == 0) {
+        const first = std.mem.eql(u8, name, "first_key_value");
+        if (first or std.mem.eql(u8, name, "last_key_value")) return try endpoint(self, try self.loadThroughRefs(recv), if (first) .first else .last);
+    }
     if (!map and args.len == 1 and (std.mem.eql(u8, name, "intersection") or std.mem.eql(u8, name, "union"))) {
         const other = try self.loadThroughRefs(try self.lowerExpr(args[0]));
         if (other.ty != ty) return error.UnsupportedConstruct;

@@ -9,63 +9,31 @@ const NONE = root.NONE;
 const LoweredModule = root.LoweredModule;
 
 pub fn ensureBoxAllocFn(gpa: Allocator, out: *LoweredModule) !FnId {
-    if (out.helpers.get(.box_alloc)) |id| return id;
-    const func = try runtime_helpers.emitBoxAlloc(gpa);
-    const id = try appendRuntimeHelper(gpa, out, func, func.param_count, func.ret_type);
-    out.helpers.set(.box_alloc, id);
-    return id;
+    return ensure(gpa, out, out.helpers.getPtr(.box_alloc), runtime_helpers.emitBoxAlloc, .{});
 }
 
 pub fn ensureBoxFreeFn(gpa: Allocator, out: *LoweredModule) !FnId {
-    if (out.helpers.get(.box_free)) |id| return id;
-    const func = try runtime_helpers.emitBoxFree(gpa);
-    const id = try appendRuntimeHelper(gpa, out, func, func.param_count, func.ret_type);
-    out.helpers.set(.box_free, id);
-    return id;
+    return ensure(gpa, out, out.helpers.getPtr(.box_free), runtime_helpers.emitBoxFree, .{});
 }
 
 pub fn ensureVecReserveFn(gpa: Allocator, out: *LoweredModule) !FnId {
-    if (out.vec_reserve_fn) |id| return id;
-    const alloc_id = try ensureBoxAllocFn(gpa, out);
-    const free_id = try ensureBoxFreeFn(gpa, out);
-    const func = try runtime_helpers.emitVecReserve(gpa, alloc_id, free_id);
-    const id = try appendRuntimeHelper(gpa, out, func, 2, .void);
-    out.vec_reserve_fn = id;
-    return id;
+    return ensure(gpa, out, &out.vec_reserve_fn, runtime_helpers.emitVecReserve, .{ ensureBoxAllocFn, ensureBoxFreeFn });
 }
 
 pub fn ensureVecPushFn(gpa: Allocator, out: *LoweredModule) !FnId {
-    if (out.vec_push_fn) |id| return id;
-    const res_id = try ensureVecReserveFn(gpa, out);
-    const func = try runtime_helpers.emitVecPush(gpa, res_id);
-    const id = try appendRuntimeHelper(gpa, out, func, 2, .void);
-    out.vec_push_fn = id;
-    return id;
+    return ensure(gpa, out, &out.vec_push_fn, runtime_helpers.emitVecPush, .{ensureVecReserveFn});
 }
 
 pub fn ensureVecExtendFn(gpa: Allocator, out: *LoweredModule) !FnId {
-    if (out.vec_extend_fn) |id| return id;
-    const res_id = try ensureVecReserveFn(gpa, out);
-    const func = try runtime_helpers.emitVecExtend(gpa, res_id);
-    const id = try appendRuntimeHelper(gpa, out, func, 3, .void);
-    out.vec_extend_fn = id;
-    return id;
+    return ensure(gpa, out, &out.vec_extend_fn, runtime_helpers.emitVecExtend, .{ensureVecReserveFn});
 }
 
 pub fn ensureBytesEqFn(gpa: Allocator, out: *LoweredModule) !FnId {
-    if (out.bytes_eq_fn) |id| return id;
-    const func = try runtime_helpers.emitBytesEq(gpa);
-    const id = try appendRuntimeHelper(gpa, out, func, 4, .u64);
-    out.bytes_eq_fn = id;
-    return id;
+    return ensure(gpa, out, &out.bytes_eq_fn, runtime_helpers.emitBytesEq, .{});
 }
 
 pub fn ensureValidateUtf8Fn(gpa: Allocator, out: *LoweredModule) !FnId {
-    if (out.validate_utf8_fn) |id| return id;
-    const func = try runtime_helpers.emitValidateUtf8(gpa);
-    const id = try appendRuntimeHelper(gpa, out, func, 2, .u64);
-    out.validate_utf8_fn = id;
-    return id;
+    return ensure(gpa, out, &out.validate_utf8_fn, runtime_helpers.emitValidateUtf8, .{});
 }
 
 pub fn appendRuntimeHelper(gpa: Allocator, out: *LoweredModule, func: ssa.Function, param_count: u8, ret_ir: IrType) !FnId {
@@ -86,4 +54,17 @@ pub fn appendRuntimeHelper(gpa: Allocator, out: *LoweredModule, func: ssa.Functi
         .self_ty = typeck.TY_ERROR,
     });
     return fn_id;
+}
+
+// Resolve dependencies only on a cache miss. The SSA definition owns its ABI.
+fn ensure(gpa: Allocator, out: *LoweredModule, slot: *?FnId, comptime emit: anytype, comptime deps: anytype) !FnId {
+    if (slot.*) |id| return id;
+    var args: root.std.meta.ArgsTuple(@TypeOf(emit)) = undefined;
+    comptime root.std.debug.assert(deps.len + 1 == @typeInfo(@TypeOf(emit)).@"fn".param_types.len);
+    args[0] = gpa;
+    inline for (deps, 1..) |dep, i| args[i] = try dep(gpa, out);
+    const func = try @call(.auto, emit, args);
+    const id = try appendRuntimeHelper(gpa, out, func, func.param_count, func.ret_type);
+    slot.* = id;
+    return id;
 }
