@@ -328,12 +328,19 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             return self.formatOk();
         }
     }
-    if (self.tctx.isInt(recv.ty)) {
-        if (try self.integerMethod(recv, meth_name, args)) |result| return result;
+
+    if (self.tctx.isInt(cell_ty)) {
+        var input = try self.loadThroughRefs(recv);
+        // Unsuffixed range bindings start as u64. Only Self -> Self
+        // operations can inherit the expected result width (never counts).
+        if (recv.ty == typeck.TY_U64 and self.loops.items.len != 0 and self.tctx.isInt(hint_ty) and hint_ty != recv.ty and
+            self.ast().nodes.items(.tag)[recv_node] == .expr_path and
+            (std.meta.stringToEnum(FnLowerer.IntEndian, meth_name) != null or
+                std.mem.eql(u8, meth_name, "rotate_left") or std.mem.eql(u8, meth_name, "rotate_right")))
+            input = try self.convertPrimitive(input, hint_ty);
+        if (try self.integerMethod(input, meth_name, args)) |result| return result;
     }
-    // Auto-deref `&int` receiver for methods like `w.to_le_bytes()` inside `.iter().flat_map(|w| w.to_le_bytes())`!
-    const deref_int_ty = self.tctx.derefAll(recv.ty);
-    if (deref_int_ty == typeck.TY_BOOL and args.len == 1 and
+    if (cell_ty == typeck.TY_BOOL and args.len == 1 and
         (std.mem.eql(u8, meth_name, "then") or std.mem.eql(u8, meth_name, "then_some")))
     {
         const flag = try self.toScalar(try self.loadThroughRefs(recv));
@@ -341,40 +348,36 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             return self.lowerConditionalOption(flag, .{ .lazy = args[0] }, hint_ty);
         return self.lowerConditionalOption(flag, .{ .eager = args[0] }, hint_ty);
     }
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "try_into") and deref_int_ty < self.tctx.types.len) {
+    if (args.len == 0 and std.mem.eql(u8, meth_name, "try_into") and cell_ty < self.tctx.types.len) {
         if (self.tctx.isInt(recv.ty)) {
             const inferred = try conversionHint(self, call_node, hint_ty, recv.ty);
             const target = if (self.tctx.types.items(.tag)[inferred] == .result_ty) self.tctx.types.items(.a)[inferred] else inferred;
             if (self.tctx.isInt(target)) return self.tryFromInteger(recv, target);
         }
-        const tag = self.tctx.types.items(.tag)[deref_int_ty];
+        const tag = self.tctx.types.items(.tag)[cell_ty];
         if (recv.kind == .slice or tag == .array or tag == .vec_ty)
             return self.tryIntoArray(recv, try conversionHint(self, call_node, hint_ty, recv.ty));
     }
-    if (self.tctx.isFloat(deref_int_ty)) {
-        if (try self.floatMethod(recv, deref_int_ty, meth_name, args)) |result| return result;
-    }
-    if (deref_int_ty != recv.ty and self.tctx.isInt(deref_int_ty)) {
-        const loaded_int = try self.emitLoadTyped(try self.toScalar(recv), 0, deref_int_ty);
-        if (try self.integerMethod(loaded_int, meth_name, args)) |result| return result;
+    if (self.tctx.isFloat(cell_ty)) {
+        if (try self.floatMethod(recv, cell_ty, meth_name, args)) |result| return result;
     }
 
     if (args.len == 1 and std.mem.eql(u8, meth_name, "map") and
-        deref_int_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_int_ty] == .array and
+        cell_ty < self.tctx.types.len and self.tctx.types.items(.tag)[cell_ty] == .array and
         !self.iterators.contains(recv.val))
         return self.lowerArrayTransform(recv, args[0], hint_ty);
     const retain_mut = std.mem.eql(u8, meth_name, "retain_mut");
-    if (args.len == 1 and (retain_mut or std.mem.eql(u8, meth_name, "retain")) and deref_int_ty < self.tctx.types.len) {
-        const tag = self.tctx.types.items(.tag)[deref_int_ty];
+    if (args.len == 1 and (retain_mut or std.mem.eql(u8, meth_name, "retain")) and cell_ty < self.tctx.types.len) {
+        const tag = self.tctx.types.items(.tag)[cell_ty];
         if (tag == .vec_ty or (!retain_mut and (tag == .map_ty or tag == .set_ty))) {
             const base = try self.loadThroughRefs(recv);
-            const key = self.tctx.types.items(.a)[deref_int_ty];
-            const elem = if (tag == .map_ty) try self.tctx.internTuple(self.gpa, &.{ key, self.tctx.types.items(.b)[deref_int_ty] }) else key;
+            const key = self.tctx.types.items(.a)[cell_ty];
+            const elem = if (tag == .map_ty) try self.tctx.internTuple(self.gpa, &.{ key, self.tctx.types.items(.b)[cell_ty] }) else key;
             // A deque retains its head and addresses both cursors in logical order.
             const seq = Val{
                 .kind = .slice,
-                .ty = deref_int_ty,
-                .val = if (self.isDeque(deref_int_ty)) base.val else try self.b.load64(base.val, 0),
+                .ty = cell_ty,
+                .val = if (self.isDeque(cell_ty)) base.val else try self.b.load64(base.val, 0),
                 .len = try self.b.load64(base.val, 8),
             };
             return self.compactSequence(seq, elem, base.val, .{ .retain = .{ .predicate = args[0], .mutable = retain_mut } });

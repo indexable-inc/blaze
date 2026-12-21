@@ -158,9 +158,13 @@ pub fn collectionMethod(self: *FnLowerer, recv_node: NodeIndex, recv: Val, name:
     if (self.tctx.structNameSym(ty)) |sym| {
         if (std.mem.eql(u8, self.ws.interner.get(sym), entry_slot_name)) return entrySlotMethod(self, try self.loadThroughRefs(recv), name, args);
     }
-    if (args.len == 1 and std.mem.eql(u8, name, "extend") and
-        (tag == .vec_ty or tag == .string_ty or tag == .map_ty or tag == .set_ty))
-    {
+    if (tag != .vec_ty and tag != .string_ty and tag != .map_ty and tag != .set_ty) return null;
+    if (args.len == 0 and (std.mem.eql(u8, name, "len") or std.mem.eql(u8, name, "is_empty"))) {
+        const len = try self.b.load64((try self.loadThroughRefs(recv)).val, 8);
+        if (std.mem.eql(u8, name, "len")) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = len };
+        return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, len, try self.b.constU64(0)) };
+    }
+    if (args.len == 1 and std.mem.eql(u8, name, "extend")) {
         const input = try self.lowerExpr(args[0]);
         if (self.recovering and input.ty == typeck.TY_ERROR) return try self.poisonVal();
         try self.consumeLocal(args[0], .move);
@@ -195,7 +199,7 @@ pub fn collectionMethod(self: *FnLowerer, recv_node: NodeIndex, recv: Val, name:
         return try self.emitResultOk(ok, try self.tctx.internResult(self.gpa, ok.ty, typeck.TY_U64));
     }
     const map = tag == .map_ty;
-    if (!map and tag != .set_ty) return null;
+    if (tag == .string_ty) return null;
     if (args.len == 0 and std.mem.eql(u8, name, "pop_first")) return try endpoint(self, try self.loadThroughRefs(recv), .pop);
     if (map and args.len == 0) {
         const first = std.mem.eql(u8, name, "first_key_value");
@@ -209,8 +213,6 @@ pub fn collectionMethod(self: *FnLowerer, recv_node: NodeIndex, recv: Val, name:
         return try self.iteratorHandle(spec);
     }
     if (args.len == 0) {
-        if (std.mem.eql(u8, name, "len")) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 8) };
-        if (std.mem.eql(u8, name, "is_empty")) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(recv.val, 8), try self.b.constU64(0)) };
         if (std.mem.eql(u8, name, "clear")) {
             try self.b.store64(recv.val, try self.b.constU64(0), 8);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };

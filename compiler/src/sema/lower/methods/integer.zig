@@ -179,23 +179,13 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
         if (is_le or is_be) {
             const n_bytes = self.tctx.layoutOf(x.ty).size;
             const slot = try self.emitEntryAlloca(@max(n_bytes, 8), 8);
-            if (x.kind == .int128) {
-                var bi: u32 = 0;
-                while (bi < 16) : (bi += 1) {
-                    const logical = if (is_le) bi else 15 - bi;
-                    const limb = if (logical < 8) x.val else x.len;
-                    const shift_amt: u64 = @as(u64, logical & 7) * 8;
-                    const shifted = if (shift_amt == 0) limb else try b.lsr(limb, try b.constU64(shift_amt));
-                    try b.store8(slot, shifted, bi);
-                }
-            } else {
-                const sv = try self.toScalar(x);
-                var bi: u32 = 0;
-                while (bi < n_bytes) : (bi += 1) {
-                    const shift_amt: u64 = if (is_le) @as(u64, bi) * 8 else @as(u64, n_bytes - 1 - bi) * 8;
-                    const shifted = if (shift_amt == 0) sv else try b.lsr(sv, try b.constU64(shift_amt));
-                    try b.store8(slot, shifted, bi);
-                }
+            const low = if (x.kind == .int128) x.val else try self.toScalar(x);
+            var bi: u32 = 0;
+            while (bi < n_bytes) : (bi += 1) {
+                const logical = if (is_le) bi else n_bytes - 1 - bi;
+                const limb = if (logical < 8) low else x.len;
+                const shift = (logical & 7) * 8;
+                try b.store8(slot, if (shift == 0) limb else try b.lsr(limb, try b.constU64(shift)), bi);
             }
             const arr_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, n_bytes);
             return .{ .kind = .agg_ptr, .ty = arr_ty, .val = slot };

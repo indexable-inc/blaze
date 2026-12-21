@@ -81,34 +81,6 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         if (as_bytes) {
             return .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = recv.val, .len = recv.len };
         }
-        if (std.mem.eql(u8, meth_name, "last") and args.len == 0) {
-            const elem_ty = self.tctx.sliceElemType(recv.ty) orelse typeck.TY_U8;
-            const elem_sz = @max(@as(u32, 1), self.tctx.layoutOf(elem_ty).size);
-            const ref_elem_ty = try self.tctx.internRef(self.gpa, elem_ty, false);
-            const opt_ty = try self.tctx.internOption(self.gpa, ref_elem_ty);
-            const z = try self.b.constU64(0);
-            const one = try self.b.constU64(1);
-            const has_any = try self.b.cmp(.cmp_ne, recv.len, z);
-            const last_idx = try self.b.sub(recv.len, one);
-            const elem_ptr = try self.b.gep(recv.val, last_idx, elem_sz);
-            const slot = try self.emitEntryAlloca(16, 8);
-            try self.b.store64(slot, has_any, 0);
-            try self.b.store64(slot, elem_ptr, 8);
-            return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
-        }
-    }
-
-    // 2. Integer methods: `.checked_add(rhs)` -> `Option<T>`!
-    if (self.tctx.isInt(recv.ty) and std.mem.eql(u8, meth_name, "checked_add") and args.len == 1) {
-        const a_v = try self.toScalar(recv);
-        const b_v = try self.toScalar((try lowerArgument(self, args[0], recv.ty) orelse return self.poisonVal()));
-        const sum = try self.b.add(a_v, b_v);
-        const no_wrap = try self.b.cmp(.cmp_ule, a_v, sum);
-        const opt_ty = try self.tctx.internOption(self.gpa, recv.ty);
-        const slot = try self.emitEntryAlloca(16, 8);
-        try self.b.store64(slot, no_wrap, 0);
-        try self.b.store64(slot, sum, 8);
-        return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
     }
 
     const deref_ty = self.tctx.derefAll(recv.ty);
@@ -374,22 +346,20 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
         if ((std.mem.eql(u8, meth_name, "extend_from_slice") or std.mem.eql(u8, meth_name, "push_str")) and args.len == 1) {
-            const source = if (elem == typeck.TY_ERROR)
-                (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal())
+            const hint = if (elem == typeck.TY_ERROR) typeck.TY_ERROR else try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false);
+            const slice = try self.coerceToByteSlice(try lowerArgument(self, args[0], hint) orelse return self.poisonVal());
+            const item = self.tctx.sliceElemType(slice.ty) orelse typeck.TY_U8;
+            const dest = if (self.refinesVecElem(elem, item))
+                try self.inferVecReceiver(recv_node, recv, item)
+            else if (elem == typeck.TY_U64 and elem != item)
+                try @import("vec.zig").refineIntegerBuffer(self, recv_node, recv, item, .slice)
             else
-                (try lowerArgument(self, args[0], try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false)) orelse return self.poisonVal());
-            if (elem == typeck.TY_ERROR) {
-                const slice = try self.coerceToByteSlice(source);
-                const inferred = self.tctx.sliceElemType(slice.ty) orelse return error.UnsupportedConstruct;
-                try self.extendVec(try self.inferVecReceiver(recv_node, recv, inferred), slice);
-            } else {
-                try self.extendVec(recv, source);
-            }
+                recv;
+            if (self.tctx.layoutOf(self.bufferElem(dest.ty)).size != self.tctx.layoutOf(item).size) return error.UnsupportedConstruct;
+            try self.extendVec(dest, slice);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (std.mem.eql(u8, meth_name, "len")) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 8) };
         if (args.len == 0 and std.mem.eql(u8, meth_name, "capacity")) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 16) };
-        if (std.mem.eql(u8, meth_name, "is_empty")) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(recv.val, 8), try self.b.constU64(0)) };
         if (std.mem.eql(u8, meth_name, "as_bytes")) return self.coerceToByteSlice(recv);
         if (std.mem.eql(u8, meth_name, "pop") and args.len == 0) {
             const len = try self.b.load64(recv.val, 8);

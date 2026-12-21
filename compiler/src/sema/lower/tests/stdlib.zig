@@ -841,3 +841,29 @@ test "option predicate keeps a temporary guard through the statement" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "Vec extend_from_slice uses the source element stride" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "extend_stride",
+        \\#[test] fn check_bytes() {
+        \\    let text = b"abc";
+        \\    let mut encoded = vec![1, text.len() as u8];
+        \\    encoded.extend_from_slice(&text[..]);
+        \\    assert_eq!(encoded.len(), 5);
+        \\    assert_eq!(encoded[1], 3u8);
+        \\    assert_eq!(encoded[2], 97u8);
+        \\    assert_eq!(encoded[4], 99u8);
+        \\}
+        \\#[test] fn check_words() {
+        \\    let text = [0x1234u16, 0xabcd, 0xff01];
+        \\    let mut words = Vec::new();
+        \\    words.extend_from_slice(&text[..]);
+        \\    assert_eq!(words.len(), 3);
+        \\    assert_eq!(words[0], 0x1234u16);
+        \\    assert_eq!(words[1], 0xabcdu16);
+        \\    assert_eq!(words[2], 0xff01u16);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 2);
+}

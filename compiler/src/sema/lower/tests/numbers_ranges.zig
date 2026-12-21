@@ -328,3 +328,42 @@ test "indexed constant table reads stay independent of mutable copies" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "integer bit methods respect receiver width and signedness" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "bit_width",
+        \\fn reverse(n: u16) -> u16 { n.reverse_bits() }
+        \\#[test] fn check_unsigned() {
+        \\    assert_eq!(3u8.reverse_bits(), 0xc0u8);
+        \\    assert_eq!(reverse(3), 0xc000u16);
+        \\    assert_eq!(3u32.reverse_bits(), 0xc0000000u32);
+        \\    assert_eq!(3u64.reverse_bits(), 0xc000000000000000u64);
+        \\    assert_eq!(3u8.swap_bytes(), 3u8);
+        \\    assert_eq!(3u16.swap_bytes(), 0x300u16);
+        \\    assert_eq!(3u32.swap_bytes(), 0x3000000u32);
+        \\    assert_eq!(3u64.swap_bytes(), 0x300000000000000u64);
+        \\    assert_eq!(0x81u8.rotate_left(9), 3u8);
+        \\    assert_eq!(0x8001u16.rotate_left(17), 3u16);
+        \\    assert_eq!(0x80000001u32.rotate_left(33), 3u32);
+        \\    assert_eq!(0x8000000000000001u64.rotate_left(65), 3u64);
+        \\    assert_eq!(3u8.leading_zeros(), 6);
+        \\    assert_eq!(3u16.leading_zeros(), 14);
+        \\    assert_eq!(3u32.leading_zeros(), 30);
+        \\    assert_eq!(3u64.leading_zeros(), 62);
+        \\}
+        \\#[test] fn check_signed() {
+        \\    assert_eq!(1i8.reverse_bits(), i8::MIN);
+        \\    assert_eq!(1i16.reverse_bits(), i16::MIN);
+        \\    assert_eq!(1i32.reverse_bits(), i32::MIN);
+        \\    assert_eq!(1i64.reverse_bits(), i64::MIN);
+        \\    assert_eq!((-2i8).count_ones(), 7);
+        \\    assert_eq!(0i16.trailing_zeros(), 16);
+        \\    assert_eq!(1i32.rotate_right(1), i32::MIN);
+        \\}
+        \\#[test] fn check_range() {
+        \\    for i in 0..512 { assert_eq!(reverse(i), i.reverse_bits()); }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 3);
+}

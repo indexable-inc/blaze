@@ -208,7 +208,7 @@ pub fn moveBuffer(self: *FnLowerer, ty: TypeId, source: Val) !Val {
     return result;
 }
 
-pub const ElementTransfer = enum { clone, move };
+pub const ElementTransfer = enum { clone, move, narrow };
 
 pub fn extendBuffer(self: *FnLowerer, vec: Val, source: Val, mode: ElementTransfer) !void {
     const sl = try self.coerceToByteSlice(source);
@@ -238,11 +238,12 @@ pub fn transferElements(self: *FnLowerer, dest: ValueId, sl: Val, elem: TypeId, 
     try self.b.branch(try self.b.cmp(.cmp_ult, i, sl.len), body, done);
     self.b.switchToBlock(body);
     try self.b.sealBlock(body);
-    const src_elem = try self.b.gep(sl.val, i, stride);
+    const source_stride = if (mode == .narrow) self.tctx.layoutOf(self.tctx.sliceElemType(sl.ty) orelse return error.UnsupportedConstruct).size else stride;
+    const src_elem = try self.b.gep(sl.val, i, source_stride);
     const dst_elem = try self.b.gep(dest, i, stride);
     switch (mode) {
         .clone => try self.visitField(dst_elem, src_elem, 0, elem),
-        .move => try self.emitCopyBytes(dst_elem, src_elem, stride),
+        .move, .narrow => try self.emitCopyBytes(dst_elem, src_elem, stride),
     }
     try self.b.writeVar(index, self.b.current_block, try self.b.add(i, try self.b.constU64(1)));
     try self.b.jump(check);
