@@ -21,7 +21,7 @@ pub const Index = struct {
         if (supported and self.shared != null) self.shared.?.deinit() else self.allocator.free(self.depths);
     }
 };
-const Mask = extern struct { left: u64, right: u64 };
+const wp = @import("../fast/work_pool.zig");
 fn blocks(n: usize) usize {
     return (n + 63) / 64;
 }
@@ -39,60 +39,89 @@ pub fn index(a: A, files: []const []const u8, backend: Backend) !Index {
     errdefer if (supported and shared != null) shared.?.deinit();
     const depths: []i32 = if (supported and shared != null) @ptrCast(shared.?.contents()) else try a.alloc(i32, n);
     errdefer if (shared == null) a.free(depths);
-    const input: ?metal.Buffer = if (supported and gpu != null) try gpu.?.ctx.buffer(4 * n) else null;
-    defer if (supported and input != null) input.?.deinit();
-    const masks: []Mask = if (supported and input != null) @alignCast(std.mem.bytesAsSlice(Mask, std.mem.sliceAsBytes(input.?.contents()))) else &.{};
-    @memset(masks, .{ .left = 0, .right = 0 });
-    const streams = try a.alloc(lex.TokenStream, files.len);
-    defer a.free(streams);
-    var done: usize = 0;
-    defer for (streams[0..done]) |*ts| ts.deinit(a);
-    var base: usize = 0;
-    for (files, streams) |src, *ts| {
-        ts.* = if (gpu != null) try lex.lex(a, src) else try lex.lexScalar(a, src);
-        done += 1;
-        var depth: i32 = 0;
-        var cursor = base;
-        for (0..ts.len) |i| {
-            const tag = ts.tagAt(i);
-            if (tag != .l_brace and tag != .r_brace) continue;
-            const p = ts.startAt(i);
-            const k = base + p / 64;
-            if (gpu != null) {
-                const bit = @as(u64, 1) << @truncate(p);
-                if (tag == .l_brace) masks[k].left |= bit else masks[k].right |= bit;
-            } else {
-                @memset(depths[cursor..k], depth);
-                cursor = k;
-                depth += if (tag == .l_brace) @as(i32, 1) else -1;
+    if (supported and gpu != null) {
+        const lease = try wp.acquireSharedPool();
+        defer lease.release();
+        const jobs = try a.alloc(Job, files.len);
+        defer a.free(jobs);
+        var offset: usize = 0;
+        for (files, jobs) |src, *job| {
+            const end = offset + blocks(src.len);
+            job.* = .{ .src = src, .deltas = depths[offset..end] };
+            offset = end;
+        }
+        defer for (jobs) |*job| job.items.deinit(std.heap.smp_allocator);
+        const scratch = try a.alloc(Scratch, lease.pool.threadCount());
+        defer a.free(scratch);
+        @memset(scratch, .{});
+        defer for (scratch) |*slot| slot.buf.deinit(std.heap.smp_allocator);
+        lease.pool.parallelForLpt(files.len, Batch{ .jobs = jobs, .scratch = scratch }, Batch.run);
+        var count: usize = 0;
+        var carry: i32 = 0;
+        for (jobs) |job| {
+            const net = try job.net;
+            count += job.items.items.len;
+            // Cancel the preceding file's final depth in the global scan.
+            if (job.deltas.len != 0) {
+                job.deltas[0] -= carry;
+                carry = net;
             }
         }
-        base += blocks(src.len);
-        if (gpu == null) @memset(depths[cursor..base], depth);
+        try gpu.?.scan(shared.?);
+        const items = try a.alloc(ItemSpan, count);
+        var dest = items;
+        for (jobs) |job| {
+            const spans = job.items.items;
+            @memcpy(dest[0..spans.len], spans);
+            dest = dest[spans.len..];
+        }
+        return .{ .allocator = a, .items = items, .depths = depths, .shared = shared };
     }
-    if (supported and gpu != null) try gpu.?.scan(input.?, shared.?);
     var items: std.ArrayList(ItemSpan) = .empty;
     defer items.deinit(a);
-    base = 0;
-    var carry: i32 = 0;
-    for (files, streams, 0..) |src, ts, f| {
-        const limit = base + blocks(src.len);
-        if (gpu != null and limit > base) {
-            const next = depths[limit - 1];
-            if (carry != 0) for (depths[base..limit]) |*d| {
-                d.* -= carry;
-            };
-            carry = next;
-        }
-        try extract(a, &items, @intCast(f), ts, if (gpu == null) &.{} else masks[base..limit], depths[base..limit]);
-        base = limit;
+    var base: usize = 0;
+    for (files, 0..) |src, f| {
+        var ts = try lex.lexScalar(a, src);
+        defer ts.deinit(a);
+        const end = base + blocks(src.len);
+        _ = try extract(false, a, &items, @intCast(f), ts, depths[base..end]);
+        base = end;
     }
     return .{ .allocator = a, .items = try items.toOwnedSlice(a), .depths = depths, .shared = shared };
 }
 
-// Recover the depth immediately before a delimiter from its block prefix.
+// Keep token storage local to each worker and reuse it across files.
+const Scratch = struct { buf: std.ArrayList(u32) align(128) = .empty };
+const Batch = struct {
+    jobs: []Job,
+    scratch: []Scratch,
+
+    fn run(batch: Batch, i: usize, worker: *wp.WorkerCtx) void {
+        const job = &batch.jobs[i];
+        job.net = job.process(@intCast(i), &batch.scratch[worker.worker_id].buf);
+    }
+};
+
+const Job = struct {
+    src: []const u8,
+    deltas: []i32,
+    items: std.ArrayList(ItemSpan) = .empty,
+    net: A.Error!i32 = undefined,
+
+    fn process(job: *Job, file: u32, scratch: *std.ArrayList(u32)) A.Error!i32 {
+        const temp = std.heap.smp_allocator;
+        const size = job.src.len + 1;
+        try scratch.resize(temp, size + (size + 3) / 4);
+        const buf = scratch.items;
+        const ts = lex.lexIntoBuffers(job.src, std.mem.sliceAsBytes(buf[size..])[0..size], buf[0..size]);
+        return extract(true, temp, &job.items, file, ts, job.deltas);
+    }
+};
+
 // Ignore braces in attributes, macro arguments and const generic arguments.
-fn extract(a: A, out: *std.ArrayList(ItemSpan), file: u32, ts: lex.TokenStream, masks: []const Mask, depths: []const i32) !void {
+fn extract(comptime deltas: bool, a: A, out: *std.ArrayList(ItemSpan), file: u32, ts: lex.TokenStream, depths: []i32) !i32 {
+    var cursor: usize = 0;
+    if (deltas) @memset(depths, 0);
     var start: ?u32 = null;
     var body: ?u32 = null;
     var group: usize = 0;
@@ -105,13 +134,14 @@ fn extract(a: A, out: *std.ArrayList(ItemSpan), file: u32, ts: lex.TokenStream, 
         if (tag == .eof) break;
         const p = ts.startAt(i);
         if (tag == .l_brace or tag == .r_brace) {
-            const d = if (masks.len == 0) scalar else blk: {
-                const k = p / 64;
-                const m = masks[k];
-                const before = (@as(u64, 1) << @truncate(p)) - 1;
-                break :blk (if (k == 0) 0 else depths[k - 1]) + @as(i32, @popCount(m.left & before)) - @as(i32, @popCount(m.right & before));
-            };
-            if (masks.len == 0) scalar += if (tag == .l_brace) @as(i32, 1) else -1;
+            const d = scalar;
+            const change: i32 = if (tag == .l_brace) 1 else -1;
+            const k = p / 64;
+            if (deltas) depths[k] += change else {
+                @memset(depths[cursor..k], d);
+                cursor = k;
+            }
+            scalar += change;
             inside = if (tag == .l_brace) true else d != 1;
             if (!inside and body != null) {
                 try out.append(a, .{ .file_idx = file, .start_byte = start.?, .end_byte = p + 1, .body_start = body.?, .body_end = p + 1 });
@@ -151,6 +181,8 @@ fn extract(a: A, out: *std.ArrayList(ItemSpan), file: u32, ts: lex.TokenStream, 
             else => {},
         }
     }
+    if (!deltas) @memset(depths[cursor..], scalar);
+    return scalar;
 }
 
 // Each of 256 groups scans its contiguous range in tiles. In pass two
@@ -174,7 +206,7 @@ const Pipeline = struct {
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    return a + (t < 32 ? 0 : s[(t >> 5)-1]);
         \\}
-        \\kernel void blocks(device const uint4 *m [[buffer(0)]], device int *d [[buffer(1)]],
+        \\kernel void blocks(device int *d [[buffer(1)]],
         \\                   device int *tot [[buffer(2)]], constant uint &n [[buffer(3)]],
         \\                   uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
         \\    threadgroup int s[8];
@@ -182,8 +214,7 @@ const Pipeline = struct {
         \\    int carry = 0;
         \\    for (uint base=g*width; base<(g+1)*width; base+=256) {
         \\        uint i=base+t;
-        \\        uint4 b=i<n ? popcount(m[i]) : uint4(0);
-        \\        int delta=int(b.x+b.y)-int(b.z+b.w);
+        \\        int delta=i<n ? d[i] : 0;
         \\        int p=prefix256(delta,t,s);
         \\        if (i<n) d[i]=carry+p;
         \\        carry+=s[7];
@@ -239,7 +270,7 @@ const Pipeline = struct {
         return obj;
     }
 
-    fn scan(p: *Pipeline, input: metal.Buffer, output: metal.Buffer) !void {
+    fn scan(p: *Pipeline, output: metal.Buffer) !void {
         const pool = p.ctx.rt.push();
         defer p.ctx.rt.pop(pool);
         const totals = try p.ctx.buffer(256);
@@ -249,7 +280,7 @@ const Pipeline = struct {
         for ([_]Obj{ p.local, p.carry }) |state| {
             const enc = p.send(?Obj, cmd, "computeCommandEncoder", .{}) orelse return error.NoEncoder;
             p.send(void, enc, "setComputePipelineState:", .{state});
-            for ([_]Obj{ input.obj, output.obj, totals.obj }, 0..) |buf, i| {
+            for ([_]Obj{ output.obj, totals.obj }, 1..) |buf, i| {
                 p.send(void, enc, "setBuffer:offset:atIndex:", .{ buf, @as(usize, 0), i });
             }
             p.send(void, enc, "setBytes:length:atIndex:", .{ &count, @as(usize, 4), @as(usize, 3) });
