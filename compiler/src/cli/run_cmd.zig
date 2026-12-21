@@ -329,12 +329,16 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
         if (unified) try view.run(result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
         return result;
     }
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    const demand = jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and lowered.main_fn != null;
+    var lazy: jit.Lazy = undefined;
+    var compiled = if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
+    defer if (demand) lazy.deinit();
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
-    var arena = try jit.JitArena.load(gpa, &compiled);
+    var arena = if (demand) try lazy.load(gpa, &compiled) else try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
+    if (demand) try lazy.promote(lowered.main_fn.?);
     const t6 = Io.Clock.Timestamp.now(io, .boot);
 
     std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
@@ -389,6 +393,7 @@ pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype,
         f();
         break :blk 0;
     } else try arena.call0(main_id);
+    if (demand) compiled.code_words += @intCast((lazy.cursor - compiled.asBytes().len) / 4);
     const t7 = Io.Clock.Timestamp.now(io, .boot);
 
     if (unified) {

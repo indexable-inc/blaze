@@ -165,12 +165,16 @@ pub const JitArena = struct {
     }
 
     pub fn loadNamed(allocator: Allocator, compiled: *const CompiledModule, module: ?*const ssa.Module) JitError!JitArena {
+        return loadReserved(allocator, compiled, module, null);
+    }
+
+    fn loadReserved(allocator: Allocator, compiled: *const CompiledModule, module: ?*const ssa.Module, lazy: ?*Lazy) JitError!JitArena {
         if (!supported) return error.UnsupportedPlatform;
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
 
         const page_size: usize = std.heap.pageSize();
-        const mapped_len = (raw_bytes.len + page_size - 1) & ~(page_size - 1);
+        const mapped_len = std.mem.alignForward(usize, if (lazy != null) Lazy.capacity else raw_bytes.len, page_size);
 
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const mem = try std.posix.mmap(
@@ -192,7 +196,7 @@ pub const JitArena = struct {
         const offsets = try allocator.dupe(u32, compiled.fn_byte_offsets.items);
         errdefer allocator.free(offsets);
 
-        var size: usize = 256;
+        var size: usize = if (lazy) |l| l.global_size else 256;
         if (@hasField(CompiledModule, "globals_size")) {
             size = @max(size, @as(usize, compiled.globals_size));
         }
@@ -209,7 +213,8 @@ pub const JitArena = struct {
         // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
         const addresses = try allocator.alloc(usize, compiled.extern_syms.items.len);
-        defer allocator.free(addresses);
+        defer if (lazy == null) allocator.free(addresses);
+        errdefer if (lazy != null) allocator.free(addresses);
         for (compiled.extern_syms.items, addresses) |sym, *address| {
             var name: []const u8 = sym;
             if (name.len != 0 and name[0] == 1) {
@@ -252,8 +257,7 @@ pub const JitArena = struct {
                     asm volatile ("dc cvau, %[p]"
                         :
                         : [p] "r" (addr),
-                        : .{ .memory = true }
-                    );
+                        : .{ .memory = true });
                 }
                 asm volatile ("dsb ish" ::: .{ .memory = true });
                 addr = start_addr & ~(iline_bytes - 1);
@@ -261,13 +265,17 @@ pub const JitArena = struct {
                     asm volatile ("ic ivau, %[p]"
                         :
                         : [p] "r" (addr),
-                        : .{ .memory = true }
-                    );
+                        : .{ .memory = true });
                 }
                 asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
             }
         }
 
+        if (lazy) |l| {
+            l.mem = mem;
+            l.globals = globals;
+            l.externs = addresses;
+        }
         return .{
             .symbols = .{ .base = @intFromPtr(mem.ptr), .len = @as(usize, compiled.code_words) * 4, .offsets = offsets, .functions = if (module) |m| m.functions.items else &.{} },
             .mem = mem,
@@ -362,5 +370,161 @@ pub const JitArena = struct {
         defer guard.deinit();
         const f = try self.getFn(*const fn (u64, u64, u64) callconv(.c) u64, fn_id);
         return f(a0, a1, a2);
+    }
+};
+
+// All calls, including vtable and function pointer calls, use the same stable
+// entry. Only the first call crosses into Zig. Keep SP and stack arguments
+// intact and forward the indirect result register as well as scalar/SIMD args.
+extern fn blaze_lazy_enter() callconv(.c) void;
+comptime {
+    if (Lazy.supported_host) {
+        @export(&Lazy.resolve, .{ .name = "blaze_lazy_resolve" });
+        asm (
+            \\.text
+            \\.p2align 2
+            \\.globl _blaze_lazy_enter
+            \\_blaze_lazy_enter:
+            \\ stp x29, x30, [sp, #-224]!
+            \\ mov x29, sp
+            \\ stp x0, x1, [sp, #16]
+            \\ stp x2, x3, [sp, #32]
+            \\ stp x4, x5, [sp, #48]
+            \\ stp x6, x7, [sp, #64]
+            \\ str x8, [sp, #80]
+            \\ stp q0, q1, [sp, #96]
+            \\ stp q2, q3, [sp, #128]
+            \\ stp q4, q5, [sp, #160]
+            \\ stp q6, q7, [sp, #192]
+            \\ mov x0, x16
+            \\ bl _blaze_lazy_resolve
+            \\ mov x17, x0
+            \\ ldp q6, q7, [sp, #192]
+            \\ ldp q4, q5, [sp, #160]
+            \\ ldp q2, q3, [sp, #128]
+            \\ ldp q0, q1, [sp, #96]
+            \\ ldr x8, [sp, #80]
+            \\ ldp x6, x7, [sp, #64]
+            \\ ldp x4, x5, [sp, #48]
+            \\ ldp x2, x3, [sp, #32]
+            \\ ldp x0, x1, [sp, #16]
+            \\ ldp x29, x30, [sp], #224
+            \\ br x17
+        );
+    }
+}
+
+/// Pinned until the last guest call returns. One append-only MAP_JIT image
+/// keeps BL within signed 26-bit word range and shares globals and constants.
+pub const Lazy = struct {
+    pub const supported_host = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+    const capacity = 128 << 20;
+    const enc = aarch64.enc;
+    const types = @import("aarch64/types.zig");
+    const Slot = extern struct { target: usize, owner: *Lazy, id: FnId };
+    const stride = 24;
+    allocator: Allocator,
+    module: *const ssa.Module,
+    slots: []Slot,
+    global_size: usize = 256,
+    mem: []u8 = &.{},
+    globals: []u8 = &.{},
+    externs: []usize = &.{},
+    data: usize,
+    cursor: usize,
+    count: usize = 0,
+    lock: std.atomic.Mutex = .unlocked,
+
+    pub fn deinit(self: *Lazy) void {
+        self.allocator.free(self.slots);
+        self.allocator.free(self.externs);
+    }
+
+    pub fn prepare(self: *Lazy, a: Allocator, m: *const ssa.Module) !CompiledModule {
+        if (!supported_host) return error.UnsupportedPlatform;
+        const n = m.functions.items.len;
+        const data = std.mem.alignForward(usize, n * stride, @max(4, m.rodata_alignment));
+        const end = data + std.mem.alignForward(usize, m.rodata.items.len, 4);
+        if (end >= capacity) return error.BranchOutOfRange;
+        self.* = .{ .allocator = a, .module = m, .slots = try a.alloc(Slot, n), .data = data, .cursor = end };
+        errdefer self.deinit();
+        var out: CompiledModule = .{ .code_words = @intCast(data / 4) };
+        errdefer out.deinit(a);
+        try out.words.resize(a, end / 4);
+        @memset(out.words.items, 0);
+        try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
+        for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
+        for (m.functions.items, self.slots, 0..) |*f, *slot, i| {
+            slot.* = .{ .owner = self, .id = @intCast(i), .target = @intFromPtr(&blaze_lazy_enter) };
+            try out.fn_byte_offsets.append(a, @intCast(i * stride));
+            const idx = i * stride / 4;
+            JitArena.patchAddress(std.mem.sliceAsBytes(out.words.items), @intCast(idx), 16, @intFromPtr(slot));
+            out.words.items[idx + 4] = enc.ldar64(17, 16);
+            out.words.items[idx + 5] = 0xd61f0220; // br x17
+            for (f.insts.items(.op), f.insts.items(.lhs)) |op, lhs| {
+                if (op == .global_addr) self.global_size = @max(self.global_size, @as(usize, lhs) + 64);
+            }
+        }
+        const bytes = std.mem.sliceAsBytes(out.words.items)[data..];
+        @memcpy(bytes[0..m.rodata.items.len], m.rodata.items);
+        for (m.vtable_entries.items) |v| {
+            const delta = @as(i64, v.callee) * stride - @as(i64, @intCast(data + v.rodata_offset));
+            std.mem.writeInt(i32, bytes[v.rodata_offset..][0..4], @intCast(delta), .little);
+        }
+        return out;
+    }
+
+    pub fn load(self: *Lazy, a: Allocator, image: *const CompiledModule) !JitArena {
+        return JitArena.loadReserved(a, image, self.module, self);
+    }
+
+    fn resolve(slot: *Slot) callconv(.c) usize {
+        slot.owner.promote(slot.id) catch |err| {
+            std.debug.print("blaze run: codegen failed for {s}: {s}\n", .{ slot.owner.module.functions.items[slot.id].name, @errorName(err) });
+            std.process.exit(1);
+        };
+        return @atomicLoad(usize, &slot.target, .acquire);
+    }
+
+    fn address(words: []u32, base: usize, idx: u32, rd: u5, target: usize) void {
+        const pages = @as(i64, @intCast(target >> 12)) - @as(i64, @intCast((base + @as(usize, idx) * 4) >> 12));
+        words[idx] = enc.adrp(rd, @intCast(pages));
+        words[idx + 1] = enc.addImm(rd, rd, @truncate(target), false);
+    }
+
+    pub fn promote(self: *Lazy, id: FnId) !void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        const slot = &self.slots[id];
+        if (@atomicLoad(usize, &slot.target, .acquire) != @intFromPtr(&blaze_lazy_enter)) return;
+        var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var words: std.ArrayList(u32) = .empty;
+        var calls: std.ArrayList(types.CallPatch) = .empty;
+        var pointers: std.ArrayList(types.FnAddrPatch) = .empty;
+        var constants: std.ArrayList(types.RodataPatch) = .empty;
+        var globals: std.ArrayList(types.GlobalPatch) = .empty;
+        var externs: std.ArrayList(types.ExternPatch) = .empty;
+        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, &words, &calls, &pointers, &constants, &globals, &externs);
+        const base = self.cursor;
+        const bytes = std.mem.sliceAsBytes(words.items);
+        if (bytes.len > capacity - base) return error.BranchOutOfRange;
+        for (calls.items) |p| {
+            const delta = @as(i64, p.callee) * (stride / 4) - @as(i64, @intCast(base / 4)) - p.word_idx;
+            words.items[p.word_idx] = enc.bl(@intCast(delta));
+        }
+        for (pointers.items) |p| address(words.items, base, p.word_idx, p.rd, @as(usize, p.target_fn) * stride);
+        for (constants.items) |p| address(words.items, base, p.word_idx, p.rd, self.data + p.rodata_offset);
+        for (globals.items) |p| JitArena.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + p.offset);
+        for (externs.items) |p| JitArena.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
+        const dest = self.mem[base..][0..bytes.len];
+        pthread_jit_write_protect_np(0);
+        @memcpy(dest, bytes);
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(dest.ptr, dest.len);
+        self.cursor += dest.len;
+        self.count += 1;
+        @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);
     }
 };
