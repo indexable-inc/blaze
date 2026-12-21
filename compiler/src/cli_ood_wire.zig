@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -12,8 +13,8 @@ const eg = @import("ood/egraph_superopt.zig");
 const vc = @import("ood/val_superopt_cache.zig");
 const lazy = @import("ood/lazy_speculative.zig");
 const sfi = @import("ood2/in_daemon_sfi.zig");
-
-
+const is_darwin_arm64 = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+const is_posix = builtin.os.tag == .macos or builtin.os.tag == .linux;
 fn winStrings(a: Allocator, m: *const ssa.Module, id: ssa.FnId, out: *std.ArrayList(u8), depth: usize) !void {
     if (depth >= @min(512, m.functions.items.len)) return error.UnsupportedWin64Feature;
     const f = &m.functions.items[id];
@@ -91,6 +92,7 @@ fn ensureParentDir(io: Io, path: []const u8) !void {
 
 pub const SuperStats = struct { eligible_fns: u64 = 0, cache_hits: u64 = 0, cache_misses: u64 = 0, saved_cycles: u64 = 0, superopt_ms: f64 = 0 };
 pub fn runSuperoptPass(gpa: Allocator, io: Io, module: *const ssa.Module, cache_path: []const u8) !SuperStats {
+    if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     const start = Io.Clock.Timestamp.now(io, .boot);
     try ensureParentDir(io, cache_path);
     const path = try gpa.dupeSentinel(u8, cache_path, 0); defer gpa.free(path);
@@ -110,9 +112,7 @@ pub fn runSuperoptPass(gpa: Allocator, io: Io, module: *const ssa.Module, cache_
             }
             if (fallthroughJump(f, i) or ins.op == .block or ins.op == .nop) continue;
             if (!ins.ty.isInt()) continue :functions;
-            const ok = struct {
-                fn get(arr: []const u32, lim: usize, v: u32) ?u32 { return if (v < lim and arr[v] != ssa.NONE) arr[v] else null; }
-            }.get;
+            const ok = struct { fn get(arr: []const u32, lim: usize, v: u32) ?u32 { return if (v < lim and arr[v] != ssa.NONE) arr[v] else null; } }.get;
             id.* = switch (ins.op) {
                 .param => try dag.param(ins.aux),
                 .const_u64 => try dag.konst(f.constValueAt(i)),
@@ -141,6 +141,7 @@ pub fn runSuperoptPass(gpa: Allocator, io: Io, module: *const ssa.Module, cache_
 }
 const sme = @import("ood2/sme2_512bit.zig");
 pub fn cmdOodInfo(stdout: anytype) !void {
+    if (comptime !is_darwin_arm64) return stdout.print("blaze ood-info: cpus={d} os={s} arch={s} feat_sme=false feat_sme2=false sme_svl_bytes=0 sfi_supported=false metal=unavailable\n", .{ try std.Thread.getCpuCount(), @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) });
     const hw = @import("ood/ldnp_branchless_sme2.zig").probeHwFeatures();
     try stdout.print("blaze ood-info: cpus={d} l1d_bytes={d} l1i_bytes={d} cacheline_bytes={d} feat_sme={} feat_sme2={} feat_dotprod={} feat_i8mm={} sme_svl_bytes={d} sfi_supported={}\n", .{ try std.Thread.getCpuCount(), hw.l1d_bytes, hw.l1i_bytes, hw.cacheline_bytes, hw.feat_sme, hw.feat_sme2 and sme.hasSme2(), hw.feat_dotprod, hw.feat_i8mm, @max(hw.sme_svl_bytes, sme.probeSvlBytes()), sfi.supported });
     const gpu = @import("ood2/metal_zerocopy.zig").MetalContext.init() catch |err| return if (err == error.MetalUnavailable) stdout.print("blaze ood-info: metal=unavailable\n", .{}) else err;
@@ -148,6 +149,7 @@ pub fn cmdOodInfo(stdout: anytype) !void {
     try stdout.print("blaze ood-info: metal_device=\"{s}\" unified_memory=true metal_compile_ms={d:.3}\n", .{ gpu.device_name, gpu.compile_ms });
 }
 pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
+    if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     const specs = [_]lazy.FnSpec{.{.callees=&.{1}}, .{}};
     const j = try lazy.LazySpeculativeJit.init(a, &specs, .{.max_workers=1}); defer j.deinit();
     const r = try j.runEntry(0, 40, 0);
@@ -210,6 +212,7 @@ const LazySuite = struct {
 };
 
 pub fn runIncrementalTests(gpa: Allocator, io: Io, stdout: anytype, module: *const ssa.Module, tests: []const lower.LoweredTest, cache_path: []const u8, timeout_ms: u32, panic_addr: u64, ignored: *usize) !IncTestStats {
+    if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -370,6 +373,7 @@ test "OOD discovery and speculation" {
 }
 
 pub fn runSfiFast(a: Allocator, _: Io, stdout: anytype, m: *const ssa.Module, id: ssa.FnId, stats: bool) !u8 {
+    if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     const f = &m.functions.items[id];
     if (f.param_count != 0) return error.UnsupportedSfiFunction;
     var words: std.ArrayList(u32) = .empty; defer words.deinit(a);
@@ -413,6 +417,7 @@ pub fn runSfiFast(a: Allocator, _: Io, stdout: anytype, m: *const ssa.Module, id
 }
 // Traverse each reachable body once without replaying recursion.
 pub fn runSpeculativePass(gpa: Allocator, module: *const ssa.Module, entry: ssa.FnId) !lazy.Stats {
+    if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
     var arena = std.heap.ArenaAllocator.init(gpa); defer arena.deinit();
     const a = arena.allocator(); const n = module.functions.items.len;
     const specs = try a.alloc(lazy.FnSpec, n); @memset(specs, .{});
