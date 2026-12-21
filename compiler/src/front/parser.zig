@@ -489,7 +489,7 @@ pub const ParsedMatchesMacro = struct {
 };
 
 /// Parse `matches!(expr, pat [if guard] [,])` from a half-open token range.
-pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32, cfg_env: *const macro.CfgEnv) Allocator.Error!ParsedMatchesMacro {
+pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32, cfg_env: *const macro.CfgEnv, assertion: bool) Allocator.Error!ParsedMatchesMacro {
     var out = ParsedMatchesMacro{ .ast = .{} };
     errdefer out.deinit(gpa);
     var p = Parser{
@@ -514,8 +514,65 @@ pub fn parseMatchesFromTokens(gpa: Allocator, src: []const u8, tokens: *const To
     if (p.eat(.kw_if)) {
         out.guard = try p.parseExpr(true);
     }
-    _ = p.eat(.comma);
+    if (p.eat(.comma) and assertion) {
+        // assert_matches accepts the same optional formatting arguments as assert.
+        while (p.peek() != .eof) {
+            _ = try p.parseExpr(true);
+            if (!p.eat(.comma)) break;
+        }
+    }
     if (p.peek() != .eof) _ = try p.recordError();
+    return out;
+}
+
+pub const ParsedPrecondition = struct {
+    const Binding = struct { name_tok: u32, ty: NodeIndex, arg: NodeIndex };
+    ast: Ast = .{},
+    bindings: std.ArrayListUnmanaged(Binding) = .empty,
+    condition: NodeIndex = null_node,
+
+    pub fn deinit(self: *ParsedPrecondition, gpa: Allocator) void {
+        self.bindings.deinit(gpa);
+        self.ast.deinit(gpa);
+    }
+};
+
+/// Parse the typed arguments of core's assert_unsafe_precondition. Each
+/// initializer is a caller expression, before any of the bindings are visible.
+pub fn parsePrecondition(gpa: Allocator, src: []const u8, tokens: *const TokenList, start_tok: u32, end_tok: u32, cfg_env: *const macro.CfgEnv) Allocator.Error!ParsedPrecondition {
+    var out: ParsedPrecondition = .{};
+    errdefer out.deinit(gpa);
+    var p = Parser{
+        .gpa = gpa,
+        .src = src,
+        .tags = tokens.items(.tag)[0..end_tok],
+        .starts = tokens.items(.start),
+        .lens = tokens.items(.len),
+        .pos = start_tok,
+        .ast = &out.ast,
+        .cfg_env = cfg_env,
+    };
+    defer p.scratch.deinit(gpa);
+    out.ast.cfg_env = cfg_env.*;
+    _ = try p.addNode(.root, start_tok, 0, 0);
+    parse: {
+        if (!p.eat(.ident) or !p.eat(.comma)) break :parse;
+        _ = try p.parseExpr(true);
+        if (!p.eat(.comma) or !p.eat(.l_paren)) break :parse;
+        while (p.peek() != .r_paren) {
+            const name_tok = p.pos;
+            if (!(p.eat(.ident) or p.eat(.raw_ident)) or !p.eat(.colon)) break :parse;
+            const ty = try p.parseType();
+            if (!p.eat(.eq)) break :parse;
+            try out.bindings.append(gpa, .{ .name_tok = name_tok, .ty = ty, .arg = try p.parseExpr(true) });
+            if (!p.eat(.comma)) break;
+        }
+        if (!p.eat(.r_paren) or !p.eat(.fat_arrow)) break :parse;
+        out.condition = try p.parseExpr(true);
+        _ = p.eat(.comma);
+        if (p.peek() == .eof) return out;
+    }
+    _ = try p.recordError();
     return out;
 }
 

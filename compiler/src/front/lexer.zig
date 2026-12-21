@@ -1041,21 +1041,21 @@ test "all token columns and counts match scalar scans through four vectors" {
 }
 
 pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 {
-    if (ttag == .raw_str_lit or ttag == .raw_byte_str_lit) {
-        const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
-        const last_q = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
-        if (last_q <= first_q) return gpa.dupe(u8, "");
-        return gpa.dupe(u8, raw[first_q + 1 .. last_q]);
-    }
-    const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
-    const last_q = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return gpa.dupe(u8, "");
-    if (last_q <= first_q) return gpa.dupe(u8, "");
+    const c_string = ttag == .c_str_lit or ttag == .raw_c_str_lit;
+    const first_q = std.mem.indexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
+    const last_q = std.mem.lastIndexOfScalar(u8, raw, '"') orelse return error.InvalidLiteral;
+    if (last_q <= first_q) return error.InvalidLiteral;
     const inner = raw[first_q + 1 .. last_q];
+    if (ttag == .raw_str_lit or ttag == .raw_byte_str_lit) return gpa.dupe(u8, inner);
+    if (ttag == .raw_c_str_lit and (first_q < 2 or raw.len - last_q - 1 != first_q - 2)) return error.InvalidLiteral;
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(gpa);
-    try buf.ensureTotalCapacity(gpa, inner.len);
+    try buf.ensureTotalCapacity(gpa, inner.len + @as(usize, @intFromBool(c_string)));
     var i: usize = 0;
-    while (i < inner.len) : (i += 1) {
+    if (ttag == .raw_c_str_lit) {
+        try buf.appendSlice(gpa, inner);
+    } else while (i < inner.len) : (i += 1) {
+        if (c_string and inner[i] == '\\' and i + 1 == inner.len) return error.InvalidLiteral;
         if (inner[i] == '\\' and i + 1 < inner.len) {
             i += 1;
             switch (inner[i]) {
@@ -1088,11 +1088,32 @@ pub fn unescapeStringLit(gpa: Allocator, raw: []const u8, ttag: TokenTag) ![]u8 
                     try buf.append(gpa, byte);
                     i += 2;
                 },
-                else => try buf.append(gpa, inner[i]),
+                else => if (c_string) return error.InvalidLiteral else try buf.append(gpa, inner[i]),
             }
         } else {
             try buf.append(gpa, inner[i]);
         }
     }
+    if (c_string) {
+        if (std.mem.indexOfScalar(u8, buf.items, 0) != null) return error.InvalidLiteral;
+        try buf.append(gpa, 0);
+    }
     return buf.toOwnedSlice(gpa);
+}
+
+test "C strings preserve raw bytes, decode escapes and forbid embedded NUL" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\c"a\xFF" cr"\0" cr#"a"b"# c"\0" c"\x00" c"\u{0}"
+    ;
+    var result = try lex(gpa, src);
+    defer result.deinit(gpa);
+    const tags = result.tokens.items(.tag);
+    try std.testing.expectEqualSlices(TokenTag, &.{ .c_str_lit, .raw_c_str_lit, .raw_c_str_lit, .c_str_lit, .c_str_lit, .c_str_lit, .eof }, tags);
+    for ([_][]const u8{ "a\xff\x00", "\\0\x00", "a\"b\x00" }, 0..) |expected, i| {
+        const bytes = try unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]);
+        defer gpa.free(bytes);
+        try std.testing.expectEqualStrings(expected, bytes);
+    }
+    for (3..6) |i| try std.testing.expectError(error.InvalidLiteral, unescapeStringLit(gpa, result.slice(src, @intCast(i)), tags[i]));
 }

@@ -10,6 +10,22 @@ const BlockId = root.BlockId;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 
+/// Closures may be lowered after this invocation has returned.
+fn retainMacroAst(self: *FnLowerer, ast: *parser.Ast) !*parser.Ast {
+    try self.out.macro_asts.ensureUnusedCapacity(self.gpa, 1);
+    const tree = try self.gpa.create(parser.Ast);
+    tree.* = ast.*;
+    ast.* = .{};
+    self.out.macro_asts.appendAssumeCapacity(tree);
+    return tree;
+}
+
+fn matchResult(self: *FnLowerer, cond: root.ValueId, assertion: bool) !Val {
+    if (!assertion) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = cond };
+    try self.emitBoundsCheck(cond);
+    return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+}
+
 pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: u32, hint_ty: TypeId) anyerror!Val {
     var bang = start;
     while (bang < end and self.lexed().tokens.items(.tag)[bang] != .bang) bang += 1;
@@ -71,15 +87,40 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
         const enabled = macro.evalCfgTokens(&.{ .is_test = self.ws.include_tests }, self.src(), tokens.items(.tag), tokens.items(.start), tokens.items(.len), first, limit);
         return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(@intFromBool(enabled)) };
     }
-    if (eql(u8, name, "matches")) {
-        var mp = try parser.parseMatchesFromTokens(self.gpa, self.src(), &self.lexed().tokens, first, limit, &self.ast().cfg_env);
+    if (eql(u8, name, "assert_unsafe_precondition")) {
+        var check = try parser.parsePrecondition(self.gpa, self.src(), &self.lexed().tokens, first, limit, &self.ast().cfg_env);
+        defer check.deinit(self.gpa);
+        if (check.ast.summary.error_count != 0 or check.condition == parser.null_node) return error.UnsupportedConstruct;
+        if (!eql(u8, self.tokSlice(first), "check_library_ub") and !eql(u8, self.tokSlice(first), "check_language_ub")) return error.UnsupportedConstruct;
+        // The compiler's optional UB checks follow debug_assertions.
+        if (!self.ast().cfg_env.debug_assertions) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+        const saved = self.macro_ast;
+        self.macro_ast = try retainMacroAst(self, &check.ast);
+        defer self.macro_ast = saved;
+
+        const inputs = try self.gpa.alloc(struct { ty: TypeId, value: Val }, check.bindings.items.len);
+        defer self.gpa.free(inputs);
+        for (check.bindings.items, inputs) |binding, *input| {
+            input.ty = try root.resolveLowerTypeInAst(self.ast(), self.gpa, self.ws, self.res, self.tctx, self.file_id, binding.ty, &self.localSubst());
+            input.value = try self.lowerExprWithHint(binding.arg, input.ty);
+        }
+        const saved_loc = self.locals.items.len;
+        defer self.locals.shrinkRetainingCapacity(saved_loc);
+        for (check.bindings.items, inputs) |binding, input| {
+            try self.bindVal(try self.ws.interner.intern(self.gpa, self.tokSlice(binding.name_tok)), input.value, input.ty);
+        }
+        const condition = try self.toScalar(try self.lowerExprWithHint(check.condition, typeck.TY_BOOL));
+        try self.emitBoundsCheck(condition);
+        return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+    }
+    const assert_matches = eql(u8, name, "assert_matches") or eql(u8, name, "debug_assert_matches");
+    if (assert_matches or eql(u8, name, "matches")) {
+        var mp = try parser.parseMatchesFromTokens(self.gpa, self.src(), &self.lexed().tokens, first, limit, &self.ast().cfg_env, assert_matches);
         defer mp.deinit(self.gpa);
         if (mp.ast.summary.error_count != 0) return error.UnsupportedConstruct;
-        try self.out.macro_asts.ensureUnusedCapacity(self.gpa, 1);
-        const tree = try self.gpa.create(parser.Ast);
-        tree.* = mp.ast;
-        mp.ast = .{};
-        self.out.macro_asts.appendAssumeCapacity(tree);
+        if (eql(u8, name, "debug_assert_matches") and !self.ast().cfg_env.debug_assertions)
+            return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+        const tree = try retainMacroAst(self, &mp.ast);
         const saved = self.macro_ast;
         self.macro_ast = tree;
         defer self.macro_ast = saved;
@@ -87,7 +128,7 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
         const scrut = try self.lowerExpr(mp.expr);
         const pcond = try self.emitPatCondition(mp.pat, scrut);
         if (mp.guard == parser.null_node) {
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = pcond orelse try self.b.constU64(1) };
+            return matchResult(self, pcond orelse try self.b.constU64(1), assert_matches);
         }
         const g_blk = try self.b.createBlock();
         const d_blk = try self.b.createBlock();
@@ -101,25 +142,21 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
         self.b.switchToBlock(g_blk);
         try self.b.sealBlock(g_blk);
         const saved_loc = self.locals.items.len;
+        defer self.locals.shrinkRetainingCapacity(saved_loc);
         try self.bindPattern(mp.pat, scrut, scrut.ty);
         const gv = try self.toScalar(try self.lowerExprWithHint(mp.guard, typeck.TY_BOOL));
-        self.locals.shrinkRetainingCapacity(saved_loc);
         try self.b.writeVar(res_v, self.b.current_block, gv);
         try self.b.jump(d_blk);
         self.b.switchToBlock(d_blk);
         try self.b.sealBlock(d_blk);
-        return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.readVar(res_v, d_blk) };
+        return matchResult(self, try self.b.readVar(res_v, d_blk), assert_matches);
     }
     if (eql(u8, name, "addr_of") or eql(u8, name, "addr_of_mut")) {
         const is_mut = eql(u8, name, "addr_of_mut");
         var parsed = try parser.parseExprsFromTokens(self.gpa, self.src(), &self.lexed().tokens, first, limit, &self.ast().cfg_env);
         defer parsed.deinit(self.gpa);
         if (parsed.ast.summary.error_count != 0 or parsed.args.items.len != 1) return error.UnsupportedConstruct;
-        try self.out.macro_asts.ensureUnusedCapacity(self.gpa, 1);
-        const tree = try self.gpa.create(parser.Ast);
-        tree.* = parsed.ast;
-        parsed.ast = .{};
-        self.out.macro_asts.appendAssumeCapacity(tree);
+        const tree = try retainMacroAst(self, &parsed.ast);
         const saved = self.macro_ast;
         self.macro_ast = tree;
         defer self.macro_ast = saved;
@@ -184,12 +221,7 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
     defer parsed.deinit(self.gpa);
     const args = parsed.args.items;
     if (parsed.ast.summary.error_count != 0 or (parsed.is_repeat and (!vector or args.len != 2))) return error.UnsupportedConstruct;
-    // A closure's body may be lowered later, after the macro call has returned.
-    try self.out.macro_asts.ensureUnusedCapacity(self.gpa, 1);
-    const tree = try self.gpa.create(parser.Ast);
-    tree.* = parsed.ast;
-    parsed.ast = .{};
-    self.out.macro_asts.appendAssumeCapacity(tree);
+    const tree = try retainMacroAst(self, &parsed.ast);
     const saved = self.macro_ast;
     self.macro_ast = tree;
     defer self.macro_ast = saved;
@@ -308,6 +340,7 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
     if (args.len == 0 or (!plain and args.len < 2)) return error.UnsupportedConstruct;
     const left = try self.lowerExpr(args[0]);
     const right = if (plain) left else try self.lowerExprWithHint(args[1], left.ty);
+    if (self.recovering and (left.ty == typeck.TY_ERROR or right.ty == typeck.TY_ERROR)) return self.poisonVal();
     const cond = if (plain) try self.toScalar(left) else try @import("binary.zig").equalityValue(self, left, right);
     try self.emitBoundsCheck(try self.b.cmp(if (ne) .cmp_eq else .cmp_ne, cond, try self.b.constU64(0)));
     return .{ .kind = .void_val, .ty = typeck.TY_VOID };

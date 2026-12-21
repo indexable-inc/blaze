@@ -546,6 +546,18 @@ pub fn resolveLowerTypeInAst(ast: *const parser.Ast, gpa: Allocator, ws: *worksp
     const ty = try typeck.resolveTypeInAst(ast, gpa, ws, res, tc, fi, node, subst);
     if (node == parser.null_node) return ty;
     const nodes = &ast.nodes;
+    // The external core::ffi::CStr declaration is opaque to typeck. Preserve
+    // resolved user types of the same name and refine only unknown pointees.
+    if (nodes.items(.tag)[node] == .ty_ref and nodes.items(.rhs)[node] == 0) {
+        const inner = tc.derefType(ty);
+        if (inner != typeck.TY_ERROR and tc.types.items(.tag)[inner] != .generic_param) return ty;
+        const child = nodes.items(.lhs)[node];
+        if (child != parser.null_node and nodes.items(.tag)[child] == .ty_path) {
+            const end = nodes.items(.rhs)[child];
+            if (end > nodes.items(.lhs)[child] and std.mem.eql(u8, resolve.tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], end - 1), "CStr"))
+                return @import("../expr/literals.zig").cStrRef(tc, gpa);
+        }
+    }
     if (nodes.items(.tag)[node] != .ty_path) return ty;
     const tag = tc.types.items(.tag)[ty];
     if (tag != .option_ty and tag != .vec_ty) return ty;

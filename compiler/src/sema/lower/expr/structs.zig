@@ -95,6 +95,7 @@ pub fn borrowTailLiteral(self: *FnLowerer, ref_ty: TypeId, nodes: []const NodeIn
             const tok = a.nodes.items(.main_tok)[node];
             break :blk try self.lowerPathExpr(node, tok, tok + 1, field.ty);
         };
+        if (self.recovering and value.ty == typeck.TY_ERROR) return self.poisonVal();
         if (field.index == tail.index) {
             if (self.tctx.types.items(.tag)[value.ty] != .array or self.tctx.types.items(.a)[value.ty] != elem) return error.UnsupportedConstruct;
             count = self.tctx.types.items(.b)[value.ty];
@@ -188,7 +189,10 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
                         try self.lowerPathExpr(field, tok, tok + 1, field_ty)
                     else
                         try self.lowerExprWithHint(init, field_ty);
-                    if (values[idx].ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
+                    if (values[idx].ty == typeck.TY_ERROR) {
+                        if (self.recovering) return self.poisonVal();
+                        return error.UnsupportedConstruct;
+                    }
                     if (params.len != 0) inferCallType(self.tctx, params, &key.type_args, formal, values[idx].ty, false);
                 }
                 if (params.len != 0) {
@@ -211,7 +215,12 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
     const struct_ty: TypeId = if (std.mem.eql(u8, name_str, "Self"))
         self.self_ty
     else blk: {
-        const item_id = try self.structLiteralItem(segs) orelse return error.UnsupportedConstruct;
+        const item_id = try self.structLiteralItem(segs) orelse {
+            const starts = self.lexed().tokens.items(.start);
+            const full = self.src()[starts[path_tok] .. starts[seg_toks[seg_len - 1]] + name_str.len];
+            self.noteError("UnresolvedPath", full, parser.null_node, "unresolved struct literal");
+            return error.UnsupportedConstruct;
+        };
         if (self.tctx.isDstRef(hint_ty)) {
             if (receiverItem(self.tctx, self.tctx.derefType(hint_ty)) != item_id) return error.UnsupportedConstruct;
             return self.borrowTailLiteral(hint_ty, field_nodes);
@@ -267,6 +276,7 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
     for (field_nodes) |fnode| {
         if (a.nodes.items(.tag)[fnode] != .expr_struct_field) {
             const base_val = try self.lowerExprWithHint(fnode, struct_ty);
+            if (self.recovering and base_val.ty == typeck.TY_ERROR) return self.poisonVal();
             try self.emitStoreTyped(slot, 0, struct_ty, base_val);
         }
     }
@@ -282,6 +292,7 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
             try self.lowerExprWithHint(val_expr, floc.ty)
         else
             try self.lowerPathExpr(fnode, ftok, ftok + 1, floc.ty);
+        if (self.recovering and fval.ty == typeck.TY_ERROR) return self.poisonVal();
         try self.emitStoreTyped(slot, floc.offset, floc.ty, fval);
         try consumeField(self, fnode);
     }
