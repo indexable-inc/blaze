@@ -731,3 +731,82 @@ test "store live build reuses one Cargo.lock dependency across a root edit" {
     try t.expectEqual(0, stats.preparse_hits);
     try t.expectEqual(1, stats.dep_reused);
 }
+
+const splice = @import("ast_splice.zig");
+
+test "ast_splice: 100 functions, canonical identity and single-item edit timings" {
+    const t = std.testing;
+    var cache = splice.WorkspaceAstCache.init(gpa);
+    defer cache.deinit();
+    const head = "fn f50(x:i32)->i32 { ";
+    const cases = [_]struct { label: []const u8, src: []const u8, expected: @FieldType(splice.EditDelta, "kind") = .unchanged_valid }{
+        .{ .label = "seed", .expected = .signature_or_structural, .src = head ++ "let y = x + 1; y }" },
+        .{ .label = "comment", .src = head ++ "let y = x + 1; // note\n y }" },
+        .{ .label = "original", .src = head ++ "let y = x + 1; y }" },
+        .{ .label = "spacing", .src = head ++ "let y=x+1;\ny }" },
+        .{ .label = "local", .src = head ++ "let value=x+1;\nvalue }" },
+        .{ .label = "param", .src = "fn f50(arg:i32)->i32 { let value=arg+1;\nvalue }" },
+        .{ .label = "body", .expected = .body_only_changed, .src = "fn f50(arg:i32)->i32 { let value=arg+2;\nvalue }" },
+        .{ .label = "signature", .expected = .signature_or_structural, .src = "fn f50(arg:i64)->i64 { let value=arg+2;\nvalue }" },
+        .{ .label = "split", .expected = .signature_or_structural, .src = "fn f50() {} fn added() {}" },
+    };
+    var canonical: ?splice.FnValId = null;
+    for (cases) |case| {
+        var buf: [4096]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        for (0..100) |n| {
+            if (n == 50) try w.print("{s}\n", .{case.src}) else try w.print("fn f{d}() {{}}\n", .{n});
+        }
+        const start = now();
+        const delta = try cache.applyEdit("example.rs", w.buffered());
+        const ns = elapsed(start);
+        std.debug.print("[bench:ast_splice] {s} {d}.{d:0>3}us\n", .{ case.label, ns / 1000, ns % 1000 });
+        if (case.expected == .signature_or_structural) {
+            try t.expectEqual(.signature_or_structural, delta.kind);
+        } else {
+            try t.expectEqual(1, delta.reparsed_items);
+            try t.expectEqual(99, delta.skipped_items);
+            const id = delta.fn_id orelse return error.MissingFnValId;
+            if (case.expected == .body_only_changed) {
+                try t.expectEqual(.body_only_changed, delta.kind);
+                try t.expect(!std.meta.eql(canonical.?, id));
+            } else {
+                try t.expectEqual(.unchanged_valid, delta.kind);
+                if (canonical) |expected| try t.expectEqual(expected, id);
+                canonical = id;
+            }
+        }
+    }
+}
+
+test "ast_splice: alpha-equivalent extent hit, callee, argument and context misses" {
+    const t = std.testing;
+    var cache = splice.WorkspaceAstCache.init(gpa);
+    defer cache.deinit();
+    const path = "bindings.rs";
+    _ = try cache.applyEdit(path, "fn f(a:i32,b:i32)->i32{left(a,b)}");
+    const original = try cache.applyEdit(path, "fn f(a:i32,b:i32)->i32{ left(a,b)}");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try artifact_cache.ArtifactCache.openDir(t.io, tmp.dir);
+    defer dir.close(t.io);
+    const blobs = artifact_cache.ArtifactCache{ .a = gpa, .io = t.io, .dir = dir };
+    const context = extents.hash("target and dependencies");
+    const code = "\x00\x01\x02\xff";
+    try blobs.put(splice.blobKey(original.fn_id.?, context), code, false);
+    const renamed = try cache.applyEdit(path, "fn f(x:i32,b:i32)->i32{ left(x,b)}");
+    const index_key = try cache.persistIndex(path, blobs);
+    var index = (try blobs.get(index_key)) orelse return error.MissingIndex;
+    defer index.deinit();
+    try t.expectEqualSlices(u8, &original.fn_id.?, index.bytes);
+    try t.expectEqual(.unchanged_valid, renamed.kind);
+    var hit = (try blobs.get(splice.blobKey(renamed.fn_id.?, context))) orelse return error.MissingBlob;
+    defer hit.deinit();
+    try t.expectEqualStrings(code, hit.bytes);
+    try t.expect(try blobs.get(splice.blobKey(renamed.fn_id.?, extents.hash("other target"))) == null);
+    const callee = try cache.applyEdit(path, "fn f(x:i32,b:i32)->i32{ right(x,b)}");
+    try t.expectEqual(.body_only_changed, callee.kind);
+    try t.expect(try blobs.get(splice.blobKey(callee.fn_id.?, context)) == null);
+    const order = try cache.applyEdit(path, "fn f(x:i32,b:i32)->i32{ right(b,x)}");
+    try t.expectEqual(.body_only_changed, order.kind);
+}
