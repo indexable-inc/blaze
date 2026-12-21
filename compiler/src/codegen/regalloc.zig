@@ -231,18 +231,15 @@ pub fn For(comptime Config: type) type {
             frame_size: u32,
             lr_save_bytes: u32,
         };
-        // SIMD slots are leaf-only. The GPR allocator consumes the low 16 bits.
         pub const Clobbers = struct {
-            gpr: u32,
-            fpr: u32,
-            pub const abi: Clobbers = .{ .gpr = Config.ABI_GPR, .fpr = Config.ABI_FPR };
+            callee_clobbers: ?[]const u32 = null,
         };
 
-        pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode, masks: []const Clobbers) CodegenError!Allocation {
+        pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
             if (mode == .native) {
-                if (try tryForward(scratch, func, masks)) |result| return result;
+                if (try tryForward(scratch, func, callee_clobbers)) |result| return result;
             }
-            return referenceAllocate(scratch, func, mode, masks);
+            return referenceAllocate(scratch, func, mode, callee_clobbers);
         }
 
         // Bit positions encode allocation preference, independent of ISA numbering.
@@ -253,9 +250,10 @@ pub fn For(comptime Config: type) type {
             break :blk bits;
         };
 
-        fn callMask(op: Op, target: u32, argc: usize, masks: []const Clobbers) u16 {
+        fn callMask(op: Op, target: u32, argc: usize, callee_clobbers: ?[]const u32) u16 {
+            const masks = callee_clobbers orelse return 0xffff;
             if (op != .call or target >= masks.len) return 0xffff;
-            return @as(u16, @truncate(masks[target].gpr)) | argument_masks[@min(arg_regs.len, argc)];
+            return @as(u16, @truncate(masks[target])) | argument_masks[@min(arg_regs.len, argc)];
         }
 
         fn stackObject(bytes: *u32, size: u32, alignment: u32) CodegenError!Loc {
@@ -286,7 +284,7 @@ pub fn For(comptime Config: type) type {
         /// In forward block order, every intervening predecessor exit lies
         /// between definition and use. No live-in propagation can extend an
         /// interval. Phi inputs are consumed at predecessor exits.
-        pub fn tryForward(scratch: Allocator, func: *const Function, masks: []const Clobbers) !?Allocation {
+        pub fn tryForward(scratch: Allocator, func: *const Function, callee_clobbers: ?[]const u32) !?Allocation {
             const n = func.insts.len;
             if (n == 0 or n > 256 or func.param_count > max_params) return null;
             var next: usize = 0;
@@ -327,7 +325,7 @@ pub fn For(comptime Config: type) type {
                         if (count == calls.len or args.len > arg_regs.len) return null;
                         if (op == .call_indirect and !uses.record(aux[i], i)) return null;
                         for (args) |arg| if (!uses.record(arg, i)) return null;
-                        const mask = callMask(op, aux[i], args.len, masks);
+                        const mask = callMask(op, aux[i], args.len, callee_clobbers);
                         var killed: u32 = 0;
                         inline for (Config.NATIVE_CALLER_REGS) |r| {
                             if (mask & (@as(u16, 1) << @intCast(r)) != 0) killed |= preference[r];
@@ -403,7 +401,7 @@ pub fn For(comptime Config: type) type {
             return try finish(.native, Config.CALLEE_REGS_NATIVE, saved, count != 0, 0, local_bytes, 0, locs, uses.counts, uses.users, uses.ends);
         }
 
-        pub fn referenceAllocate(scratch: Allocator, func: *const Function, mode: CodegenMode, masks: []const Clobbers) CodegenError!Allocation {
+        pub fn referenceAllocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
             const n_insts = func.insts.len;
             const n_blocks = func.blocks.items.len;
             const ops = func.insts.items(.op);
@@ -649,7 +647,7 @@ pub fn For(comptime Config: type) type {
                 const n = call_positions.items.len;
                 const tree = try scratch.alloc(u16, 2 * n);
                 for (call_positions.items, tree[n..]) |pos, *mask| {
-                    mask.* = callMask(ops[pos], auxs[pos], if (ops[pos] == .call) func.callArgsOf(pos).len else 0, masks);
+                    mask.* = callMask(ops[pos], auxs[pos], if (ops[pos] == .call) func.callArgsOf(pos).len else 0, callee_clobbers);
                 }
                 var k = n;
                 while (k > 1) {
