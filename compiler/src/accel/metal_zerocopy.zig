@@ -13,6 +13,24 @@ fn elapsed(t: u64) f64 {
 const source =
     \\#include <metal_stdlib>
     \\using namespace metal;
+    \\// uint2 holds 64 cubes, one bit per assignment. For unknown variables
+    \\// neither polarity contributes a true bit, even if its value bit is set.
+    \\struct CubeColumn { uint2 value, known; };
+    \\struct Classification { uint2 satisfied, conflict; };
+    \\kernel void sat_filter_batch(device const uint *clauses [[buffer(0)]],
+    \\ device Classification *out [[buffer(1)]], device const CubeColumn *vars [[buffer(2)]],
+    \\ uint i [[thread_position_in_grid]]) {
+    \\    uint2 sat = 0, known = ~0u;
+    \\    #pragma unroll
+    \\    for (uint j = 0; j < 3; j++) {
+    \\        uint lit = clauses[3*i+j];
+    \\        CubeColumn v = vars[lit & 1023u];
+    \\        sat |= (v.value ^ uint2(0u - ((lit >> 10) & 1u))) & v.known;
+    \\        known &= v.known;
+    \\    }
+    \\    out[i].satisfied = sat;
+    \\    out[i].conflict = known & ~sat;
+    \\}
     \\kernel void byte_scan_64(device const uint *src [[buffer(0)]],
     \\ device uint *dst [[buffer(1)]], constant uint &n [[buffer(2)]],
     \\ uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
@@ -196,6 +214,7 @@ pub const MetalContext = struct {
     newline: Obj,
     structural: Obj,
     cv: Obj,
+    sat: Obj,
     hash: Obj,
     device_name: []const u8,
     compile_ms: f64,
@@ -225,6 +244,8 @@ pub const MetalContext = struct {
         const structural = try r.pipeline(dev, lib, "structural");
         errdefer r.release(structural);
         const cv = try r.pipeline(dev, lib, "chunk_cv");
+        errdefer r.release(cv);
+        const sat = try r.pipeline(dev, lib, "sat_filter_batch");
         return .{
             .rt = r,
             .device = dev,
@@ -232,6 +253,7 @@ pub const MetalContext = struct {
             .newline = newline,
             .structural = structural,
             .cv = cv,
+            .sat = sat,
             .hash = hash,
             .device_name = name,
             .compile_ms = elapsed(start),
@@ -247,6 +269,7 @@ pub const MetalContext = struct {
         r.release(c.newline);
         r.release(c.structural);
         r.release(c.cv);
+        r.release(c.sat);
         r.release(c.queue);
         r.release(c.device);
         std.heap.page_allocator.free(c.device_name);
@@ -268,6 +291,32 @@ pub const MetalContext = struct {
         if (!supported) return error.UnsupportedPlatform;
         if (src.len % 64 != 0 or out.len != src.len / 64) return error.InvalidLength;
         try c.bulk(c.structural, src, std.mem.sliceAsBytes(out), src.len / 32);
+    }
+
+    /// One dispatch over disjoint whole pages. The CPU relinquishes access
+    /// to all three ranges until waitUntilCompleted returns.
+    pub fn satFilterBatch(c: MetalContext, clauses: []const Clause, columns: *const Columns, output: []Classification) !SatMetrics {
+        if (!supported) return error.UnsupportedPlatform;
+        if (clauses.len == 0 or clauses.len > std.math.maxInt(u32) / 3 or output.len != clauses.len) return error.InvalidLength;
+        const src = std.mem.sliceAsBytes(clauses);
+        const vars = std.mem.asBytes(columns);
+        const dst = std.mem.sliceAsBytes(output);
+        if (overlap(src, dst) or overlap(vars, dst) or overlap(vars, src)) return error.OverlappingBuffers;
+        const pool = c.rt.push();
+        defer c.rt.pop(pool);
+        const input = try c.borrow(src);
+        defer input.deinit();
+        const table = try c.borrow(vars);
+        defer table.deinit();
+        const result = try c.borrow(dst);
+        defer result.deinit();
+        const timing = try c.submit(c.sat, input, result, clauses.len, .sat, table);
+        return .{
+            .submit_us = timing.dispatch * 1000,
+            .gpu_us = timing.gpu * 1000,
+            .total_us = timing.total * 1000,
+            .billion_evals_per_second = @as(f64, @floatFromInt(clauses.len)) * 64 / timing.gpu / 1e6,
+        };
     }
 
     pub fn chunks(c: MetalContext, src: []const u8, out: [][8]u32) !void {
@@ -296,6 +345,7 @@ pub const MetalContext = struct {
         return @bitCast(cvs[0]);
     }
 
+    // MTLResourceStorageModeShared is encoded as zero. Metal aliases these CPU pages.
     fn borrow(c: MetalContext, bytes: []const u8) !Buffer {
         const page = std.heap.pageSize();
         if (@intFromPtr(bytes.ptr) % page != 0 or bytes.len % page != 0) return error.UnalignedBuffer;
@@ -305,14 +355,14 @@ pub const MetalContext = struct {
 
     fn bulk(c: MetalContext, pipeline: Obj, src: []const u8, dst: []u8, threads: usize) !void {
         if (src.len == 0 or src.len / 4 > std.math.maxInt(u32)) return error.InvalidLength;
-        if (@intFromPtr(src.ptr) < @intFromPtr(dst.ptr) + dst.len and @intFromPtr(dst.ptr) < @intFromPtr(src.ptr) + src.len) return error.OverlappingBuffers;
+        if (overlap(src, dst)) return error.OverlappingBuffers;
         const pool = c.rt.push();
         defer c.rt.pop(pool);
         const input = try c.borrow(src);
         defer input.deinit();
         const output = try c.borrow(dst);
         defer output.deinit();
-        try c.submit(pipeline, input, output, threads, true);
+        try c.submit(pipeline, input, output, threads, .bulk, {});
     }
 
     pub fn benchmark(c: MetalContext, alloc: std.mem.Allocator, bytes: usize) !Results {
@@ -330,9 +380,11 @@ pub const MetalContext = struct {
     }
     const Timing = struct { dispatch: f64, total: f64, gpu: f64 };
     fn dispatch(c: MetalContext, comptime kind: Kernel, input: Buffer, output: Buffer) !Timing {
-        return c.submit(if (kind == .scan) c.newline else c.hash, input, output, if (kind == .scan) output.len else (input.len + 255) / 256, false);
+        return c.submit(if (kind == .scan) c.newline else c.hash, input, output, if (kind == .scan) output.len else (input.len + 255) / 256, .groups, {});
     }
-    fn submit(c: MetalContext, pipeline: Obj, input: Buffer, output: Buffer, count: usize, comptime exact: bool) !(if (exact) void else Timing) {
+    const Grid = enum { bulk, groups, sat };
+    fn submit(c: MetalContext, pipeline: Obj, input: Buffer, output: Buffer, count: usize, comptime grid_kind: Grid, columns: if (grid_kind == .sat) Buffer else void) !(if (grid_kind == .bulk) void else Timing) {
+        const exact = grid_kind != .groups;
         const r = c.rt;
         const n: u32 = @intCast(input.len);
         const start = now();
@@ -341,6 +393,7 @@ pub const MetalContext = struct {
         r.send(void, encoder, "setComputePipelineState:", .{pipeline});
         r.send(void, encoder, "setBuffer:offset:atIndex:", .{ input.obj, @as(usize, 0), @as(usize, 0) });
         r.send(void, encoder, "setBuffer:offset:atIndex:", .{ output.obj, @as(usize, 0), @as(usize, 1) });
+        if (grid_kind == .sat) r.send(void, encoder, "setBuffer:offset:atIndex:", .{ columns.obj, @as(usize, 0), @as(usize, 2) });
         if (!exact) r.send(void, encoder, "setBytes:length:atIndex:", .{ &n, @as(usize, 4), @as(usize, 2) });
         const grid = Size{ .x = count };
         r.send(void, encoder, if (exact) "dispatchThreads:threadsPerThreadgroup:" else "dispatchThreadgroups:threadsPerThreadgroup:", .{ grid, Size{ .x = 256 } });
@@ -350,7 +403,7 @@ pub const MetalContext = struct {
         r.send(void, cmd, "waitUntilCompleted", .{});
         const total = elapsed(start);
         if (r.send(usize, cmd, "status", .{}) != 4) return r.failure(r.send(?Obj, cmd, "error", .{}));
-        if (exact) return;
+        if (grid_kind == .bulk) return;
         const gpu = (r.send(f64, cmd, "GPUEndTime", .{}) - r.send(f64, cmd, "GPUStartTime", .{})) * 1000;
         if (!(gpu > 0)) return error.InvalidGpuTime;
 
@@ -498,4 +551,63 @@ test "Metal BLAKE3 carries an odd subtree into the root" {
     var expected: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(src, &expected, .{});
     try std.testing.expectEqual(expected, try c.blake3(src));
+}
+
+fn overlap(a: []const u8, b: []const u8) bool {
+    return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len;
+}
+
+pub const Literal = packed struct(u32) { variable: u10, negated: bool, reserved: u21 = 0 };
+pub const Clause = [3]Literal;
+pub const Columns = [1024]extern struct { value: u64, known: u64 };
+/// Bits in neither mask remain undecided. AND the complements of conflict
+/// across clauses to keep every cube that can still satisfy the formula.
+pub const Classification = extern struct { satisfied: u64, conflict: u64 };
+pub const SatMetrics = struct { submit_us: f64, gpu_us: f64, total_us: f64, billion_evals_per_second: f64 };
+
+fn scalarClause(clause: Clause, columns: *const Columns) Classification {
+    var result = Classification{ .satisfied = 0, .conflict = 0 };
+    for (0..64) |i| {
+        const bit = @as(u64, 1) << @intCast(i);
+        var unknown = false;
+        for (clause) |lit| {
+            const col = columns[lit.variable];
+            if (col.known & bit == 0) {
+                unknown = true;
+            } else if ((col.value & bit != 0) != lit.negated) {
+                result.satisfied |= bit;
+                break;
+            }
+        } else {
+            if (!unknown) result.conflict |= bit;
+        }
+    }
+    return result;
+}
+
+test "tier0. Metal sat_filter_batch classifies 65536 clauses across 64 cubes" {
+    if (!supported) return error.SkipZigTest;
+    const c = try MetalContext.init();
+    defer c.deinit();
+    const a = std.heap.page_allocator;
+    const columns = try a.create(Columns);
+    defer a.destroy(columns);
+    const clauses = try a.alloc(Clause, 65536);
+    defer a.free(clauses);
+    const output = try a.alloc(Classification, clauses.len);
+    defer a.free(output);
+    var rng = std.Random.DefaultPrng.init(774);
+    const random = rng.random();
+    for (columns) |*col| col.* = .{ .value = random.int(u64), .known = ~@as(u64, 0) };
+    for (clauses) |*clause| {
+        for (clause) |*lit| lit.* = .{ .variable = random.int(u10), .negated = random.boolean() };
+    }
+    for ([_]bool{ false, true }) |partial| {
+        if (partial) {
+            for (columns) |*col| col.known = random.int(u64);
+        }
+        const metrics = try c.satFilterBatch(clauses, columns, output);
+        for (clauses, output) |clause, actual| try std.testing.expectEqual(scalarClause(clause, columns), actual);
+        std.debug.print("{s} sat_filter_batch 65536 x 64 partial={} submit={d:.3} us GPU={d:.3} us total={d:.3} us {d:.3} billion clause-evals/s\n", .{ c.device_name, partial, metrics.submit_us, metrics.gpu_us, metrics.total_us, metrics.billion_evals_per_second });
+    }
 }
