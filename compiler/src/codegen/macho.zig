@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const parallel_macho = @import("../fast/parallel_macho.zig");
+const work_pool = @import("../fast/work_pool.zig");
 const aarch64 = @import("aarch64.zig");
 const ssa = @import("../ir/ssa.zig");
 
@@ -72,11 +73,42 @@ const DYLD_PATH = "/usr/lib/dyld";
 const LIBSYSTEM_PATH = "/usr/lib/libSystem.B.dylib";
 
 pub const MachOError = error{
+    WorkerPoolUnavailable,
     EmptyImage,
     InvalidEntryFn,
     ImageTooLarge,
     AdrpOutOfRange,
     OutOfMemory,
+};
+
+/// Non-header signing slots. The first byte of the payload is page aligned.
+/// Workers own disjoint pages and digest slots, including any short last page.
+const SigningPages = struct {
+    image: []u8,
+    payload: []const u8,
+    hashes: []u8,
+
+    fn copy(self: SigningPages, index: usize, _: *work_pool.WorkerCtx) void {
+        const start = index * CS_PAGE_SIZE;
+        const bytes = self.payload[start..@min(start + CS_PAGE_SIZE, self.payload.len)];
+        @memcpy(self.image[start..][0..bytes.len], bytes);
+    }
+
+    fn sign(self: SigningPages, index: usize, worker: *work_pool.WorkerCtx) void {
+        if (index * CS_PAGE_SIZE < self.payload.len) self.copy(index, worker);
+        self.hash(index);
+    }
+
+    fn hash(self: SigningPages, index: usize) void {
+        const start = index * CS_PAGE_SIZE;
+        const bytes = self.image[start..@min(start + CS_PAGE_SIZE, self.image.len)];
+        const digest = self.hashes[index * CS_HASH_SIZE ..][0..CS_HASH_SIZE];
+        if (bytes.len == CS_PAGE_SIZE) {
+            parallel_macho.sha256HashPage(bytes[0..CS_PAGE_SIZE], digest);
+        } else {
+            Sha256.hash(bytes, digest, .{});
+        }
+    }
 };
 
 /// Emits a complete, ad-hoc SHA-256 signed Apple Silicon Mach-O executable image in memory.
@@ -353,8 +385,33 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
 
     std.debug.assert(w.pos == mach_hdr_size + sizeofcmds);
 
-    // Copy compiled code + embedded rodata into __TEXT.
-    @memcpy(img[@intCast(code_off)..@intCast(code_off + payload.len)], payload);
+    // Reuse the compiler's team (up to 18 cores). Unpatched images can copy
+    // and hash each page together. A relocation can straddle pages, so finish
+    // all copies before patching when either relocation list is populated.
+    std.debug.assert(code_off == CS_PAGE_SIZE);
+    const lease = if (!@import("builtin").single_threaded and n_code_slots >= 16)
+        work_pool.acquireSharedPool() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.WorkerPoolUnavailable,
+        }
+    else
+        null;
+    defer if (lease) |held| held.release();
+    const hash_start = code_limit + CS_SUPERBLOB_HDR + hash_offset_in_cd;
+    const hashes = img[hash_start..][0 .. n_code_slots * CS_HASH_SIZE];
+    var pages: SigningPages = .{
+        .image = img[CS_PAGE_SIZE..code_limit],
+        .payload = payload,
+        .hashes = hashes[CS_HASH_SIZE..],
+    };
+    if (lease) |held| {
+        if (compiled.global_patches.items.len != 0 or compiled.extern_patches.items.len != 0) {
+            held.pool.parallelForSteal(1 + (payload.len - 1) / CS_PAGE_SIZE, pages, SigningPages.copy);
+            pages.payload = &.{};
+        }
+    } else {
+        @memcpy(pages.image[0..payload.len], payload);
+    }
 
     // Patch `.global_addr` sites to PIE-safe PC-relative `ADRP + ADD` targeting `__DATA,__bss`
     // BEFORE SHA-256 CodeDirectory signing!
@@ -469,13 +526,12 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     // Chained fixups can leave a partial final page. Sign exactly its file bytes.
     // Hash pages 1..N in parallel first (page 0 holds LC_UUID), derive LC_UUID from
     // identifier + non-header page digests (Merkle commitment), then hash page 0.
-    const full_pages = code_limit / CS_PAGE_SIZE;
-    const tail = full_pages * CS_PAGE_SIZE;
-    const hashes = img[w.pos..][0 .. n_code_slots * CS_HASH_SIZE];
-    if (full_pages > 1) {
-        parallel_macho.hashCodePages(img[CS_PAGE_SIZE..tail], hashes[CS_HASH_SIZE .. full_pages * CS_HASH_SIZE]);
+    std.debug.assert(w.pos == hash_start);
+    if (lease) |held| {
+        held.pool.parallelForSteal(n_code_slots - 1, pages, SigningPages.sign);
+    } else {
+        for (0..n_code_slots - 1) |i| pages.hash(i);
     }
-    if (tail < code_limit) Sha256.hash(img[tail..code_limit], hashes[full_pages * CS_HASH_SIZE ..][0..CS_HASH_SIZE], .{});
 
     var uuid_hasher = Sha256.init(.{});
     uuid_hasher.update(identifier);
