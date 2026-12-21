@@ -1,3 +1,4 @@
+const os_fast = @import("os_fast.zig");
 const pool = @import("../fast/work_pool.zig");
 const daemon = @import("daemon.zig");
 const images = @import("exec.zig");
@@ -257,7 +258,8 @@ pub fn restore(cache: ArtifactCache, key: Key, path: Bytes, exec: bool, stats: *
     const id = try journal.lookup(cache.a, cache.io, cache.dir, key.valId()) orelse return false;
     if (exec) {
         const before = Io.Clock.Timestamp.now(cache.io, .boot);
-        const size = cloneOrCopyFile(cache.io, CachedImage{ .dir = cache.dir, .id = id }, path) catch |err| switch (err) {
+        // Keep cached images pinned to the verified descriptor through rename.
+        const size = images.restore(cache.io, cache.dir, id, path) catch |err| switch (err) {
             error.FileNotFound, error.Corrupt => return false,
             else => return err,
         };
@@ -420,7 +422,10 @@ pub const Probe = struct {
         } else for (jobs.items) |*job| job.result = job.collect(watcher);
         for (jobs.items) |job| {
             try job.result;
-            for (job.links.items) |link| addField(&h, link);
+            for (job.links.items) |link| {
+                addField(&h, link.path);
+                addField(&h, link.resolved);
+            }
             for (job.files.items) |file| try paths.put(a, file, {});
         }
         const names = try a.alloc(Bytes, paths.count());
@@ -464,39 +469,70 @@ pub const Probe = struct {
         root: Bytes,
         arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
         files: std.ArrayList(Bytes) = .empty,
-        links: std.ArrayList(Bytes) = .empty,
+        links: std.ArrayList(Link) = .empty,
         result: anyerror!void = undefined,
+
+        const Link = struct {
+            path: Bytes,
+            resolved: Bytes,
+            fn byPath(_: void, x: Link, y: Link) bool {
+                return less({}, x.path, y.path);
+            }
+        };
         fn run(jobs: []Tree, i: usize, _: *pool.WorkerCtx) void {
             jobs[i].result = jobs[i].collect(null);
         }
         fn collect(job: *Tree, watcher: ?*daemon.Watcher) !void {
             const io = job.io;
             const root = job.root;
-            const a = job.arena.allocator();
             const dir = try Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
             defer dir.close(io);
-            var walk = try dir.walkSelectively(a);
-            defer walk.deinit();
-            while (try walk.next(io)) |e| {
-                if (e.kind == .directory) {
-                    if (!std.mem.eql(u8, e.basename, ".git") and !std.mem.eql(u8, e.basename, ".blaze") and !std.mem.eql(u8, e.basename, "target") and !std.mem.eql(u8, e.basename, ".zig-cache")) {
-                        if (watcher) |w| try w.watch(try std.fs.path.join(a, &.{ root, e.path }));
-                        try walk.enter(io, e);
-                    }
-                    continue;
-                }
-                if (e.kind == .sym_link) {
-                    if (watcher != null and ws_api.isSource(e.basename)) return error.UnstableInput;
-                    const resolved = try dir.realPathFileAlloc(io, e.path, a);
-                    if (!std.mem.startsWith(u8, resolved, root) or resolved.len <= root.len or resolved[root.len] != std.fs.path.sep) return error.UnstableInput;
-                    try job.links.append(a, try a.dupe(u8, e.path));
-                    try job.links.append(a, resolved);
-                    if (!ws_api.isSource(e.basename)) continue;
-                }
-                if (!ws_api.isSource(e.basename) and !std.mem.eql(u8, e.basename, "Cargo.toml") and !std.mem.eql(u8, e.basename, "Cargo.lock")) continue;
-                try job.files.append(a, try std.fs.path.join(a, &.{ root, e.path }));
+            var walk = Scan{ .job = job, .watcher = watcher, .dir = dir };
+            _ = try os_fast.bulkScanDir(io, dir, &walk, Scan.visit);
+            // Drain each directory before opening children so the bulk buffer
+            // and descriptor count stay independent of tree depth.
+            while (walk.pending.pop()) |path| {
+                walk.prefix = path;
+                const child = try dir.openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+                defer child.close(io);
+                _ = try os_fast.bulkScanDir(io, child, &walk, Scan.visit);
             }
+            // Bind links to their targets independently of kernel enumeration order.
+            std.mem.sortUnstable(Link, job.links.items, {}, Link.byPath);
         }
+        const Scan = struct {
+            job: *Tree,
+            watcher: ?*daemon.Watcher,
+            dir: Io.Dir,
+            prefix: Bytes = "",
+            pending: std.ArrayList(Bytes) = .empty,
+
+            fn visit(walk: *Scan, e: os_fast.Entry) anyerror!void {
+                const job = walk.job;
+                const a = job.arena.allocator();
+                if (e.kind == .directory) {
+                    for ([_]Bytes{ ".git", ".blaze", "target", ".zig-cache" }) |skip| {
+                        if (std.mem.eql(u8, e.name, skip)) return;
+                    }
+                    const path = try std.fs.path.join(a, &.{ walk.prefix, e.name });
+                    if (walk.watcher) |w| try w.watch(try std.fs.path.join(a, &.{ job.root, path }));
+                    try walk.pending.append(a, path);
+                    return;
+                }
+                const source = ws_api.isSource(e.name);
+                if (e.kind == .sym_link) {
+                    if (walk.watcher != null and source) return error.UnstableInput;
+                    const path = try std.fs.path.join(a, &.{ walk.prefix, e.name });
+                    const resolved = try walk.dir.realPathFileAlloc(job.io, path, a);
+                    const root = job.root;
+                    if (!std.mem.startsWith(u8, resolved, root) or resolved.len <= root.len or resolved[root.len] != std.fs.path.sep) return error.UnstableInput;
+                    try job.links.append(a, .{ .path = path, .resolved = resolved });
+                    if (!source) return;
+                }
+                if (!source and !std.mem.eql(u8, e.name, "Cargo.toml") and !std.mem.eql(u8, e.name, "Cargo.lock")) return;
+                try job.files.append(a, try std.fs.path.join(a, &.{ job.root, walk.prefix, e.name }));
+            }
+        };
     };
     fn less(_: void, x: Bytes, y: Bytes) bool {
         return std.mem.lessThan(u8, x, y);
@@ -527,23 +563,5 @@ pub const Probe = struct {
     }
 };
 
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
-const CachedImage = struct { dir: Io.Dir, id: ValId };
-
-/// Cached images stay pinned to the verified descriptor through rename.
 /// Delta writers own a unique sibling and publish it only after re-signing.
-pub fn cloneOrCopyFile(io: Io, src: anytype, dst: anytype) !if (@TypeOf(src) == CachedImage) usize else void {
-    if (@TypeOf(src) == CachedImage) return images.restore(io, src.dir, src.id, dst);
-    if (builtin.os.tag == .macos) {
-        if (std.mem.indexOfScalar(u8, src, 0) != null or std.mem.indexOfScalar(u8, dst, 0) != null) return error.InvalidPath;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{src}, 0);
-        switch (std.posix.errno(clonefile(path, dst, 0))) {
-            .SUCCESS => return,
-            .XDEV, .OPNOTSUPP => {},
-            else => return error.CloneFailed,
-        }
-    }
-    const dir = Io.Dir.cwd();
-    try dir.copyFile(src, dir, dst, io, .{ .replace = false });
-}
+pub const cloneOrCopyFile = os_fast.cloneOrCopyFile;
