@@ -21,6 +21,13 @@ fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool
     var p: Parser = .{ .a = a, .tokens = tokens, .pos = start, .full = full };
     defer p.scratch.deinit(a);
     errdefer p.tree.deinit(a);
+    if (full) {
+        // The tree and payload columns grow independently. Reserve once for
+        // ordinary files, cap speculative space for opaque macro inputs.
+        const size = @min(tokens.tags.len, 1 << 20);
+        try p.tree.rows.ensureTotalCapacity(a, size);
+        try p.tree.extra.ensureTotalCapacity(a, 2 * size);
+    }
     _ = try p.tree.add(a, p.at(), .{ .invalid = .{} });
     const node = p.read(entry) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -40,11 +47,12 @@ pub const Parser = struct {
     tree: t.Tree = .{},
     scratch: std.ArrayList(t.Index) = .empty,
     message: []const u8 = undefined,
-    rest: ?Tag = null,
+    current: Tag = .eof,
     depth: u32 = 0,
 
     fn read(p: *Parser, entry: en.Entry) Error!t.Index {
-        if (p.pos >= p.tokens.tags.len or p.tokens.tags.len > std.math.maxInt(u32)) return p.fail("invalid token range");
+        if (p.pos >= p.tokens.tags.len or p.tokens.tags.len > std.math.maxInt(u32) or p.tokens.tags[p.tokens.tags.len - 1] != .eof or p.tokens.tags.len != p.tokens.text.len) return p.fail("invalid token range");
+        p.current = p.classify(p.pos);
         const n = switch (entry) {
             .file, .items, .trait_items, .impl_items, .foreign_items => blk: {
                 const start = p.at();
@@ -95,12 +103,15 @@ pub const Parser = struct {
         return @fromBackingInt(@backingInt(tok));
     }
     pub fn tag(p: *const Parser) Tag {
-        return p.peek(0);
+        return p.current;
     }
     pub fn peek(p: *const Parser, offset: u32) Tag {
-        if (offset == 0) if (p.rest) |r| return r;
+        if (offset == 0) return p.current;
         const i = p.pos +| offset;
         if (i >= p.tokens.tags.len) return .eof;
+        return p.classify(i);
+    }
+    fn classify(p: *const Parser, i: u32) Tag {
         const k = p.tokens.tags[i];
         return switch (k) {
             .kw_async, .kw_await, .kw_try, .kw_dyn => if (p.tokens.editionAt(i) == .rust2015) .ident else k,
@@ -110,17 +121,19 @@ pub const Parser = struct {
     }
     pub fn bump(p: *Parser) t.Token {
         const tok = p.at();
-        if (p.tokens.tags[p.pos] != .eof) p.pos += 1;
-        p.rest = null;
+        if (p.current != .eof) {
+            p.pos += 1;
+            p.current = p.classify(p.pos);
+        }
         return tok;
     }
-    pub fn eat(p: *Parser, k: Tag) bool {
+    pub inline fn eat(p: *Parser, k: Tag) bool {
         const got = p.tag();
         if (got == k) {
             _ = p.bump();
             return true;
         }
-        p.rest = switch (k) {
+        p.current = switch (k) {
             .lt => switch (got) {
                 .shl => .lt,
                 .lt_eq => .eq,
@@ -198,7 +211,7 @@ pub const Parser = struct {
         var len: usize = 0;
         const start = p.pos + 1;
         while (true) {
-            const k = p.tokens.tags[p.pos];
+            const k = p.current;
             switch (k) {
                 .l_brace, .l_paren, .l_bracket, .open_none => {
                     if (len == stack.len) return p.fail("delimiter nesting limit");
@@ -221,4 +234,64 @@ pub const Parser = struct {
 
 test {
     _ = @import("printer.zig");
+}
+
+test "rust.syntax lazy ranges reparse independently and enforce statement boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(symbols.Symbols);
+    try s.init(a);
+    defer s.deinit();
+    const lex = @import("source.zig").lex;
+    const input = try lex(a, s, "fn f(){match x {}.m(); if a {} else {}?; {x} - 1;} fn g(){let =;}", .rust2024);
+    const outline = try parse(a, &input, .file, 0);
+    const tree = &outline.tree;
+    const expect = std.testing.expectEqual;
+    try expect(0, tree.errors.items.len);
+    const list = tree.list(tree.as(.root, .none).items);
+    try expect(2, list.len);
+    const range = tree.as(.lazy_body, tree.as(.item_fn, list[0]).body).body;
+    const body = try parse(a, &input, .block, @backingInt(range.start));
+    try expect(0, body.tree.errors.items.len);
+    try expect(@backingInt(range.end), body.end);
+    const statements = body.tree.list(body.tree.as(.block, body.node).stmts);
+    try expect(4, statements.len);
+    for (statements, [_]t.Tag{ .expr_method, .expr_try, .block, .expr_unary }) |statement, kind| {
+        try expect(kind, body.tree.tag(body.tree.as(.stmt_expr, statement).value));
+    }
+    try expect(1, (try parseFull(a, &input)).tree.errors.items.len);
+    for ([_][]const u8{ "fn f(){ [ }", "fn f(){ (" }) |src| {
+        const broken = try lex(a, s, src, .rust2021);
+        try expect(1, (try parse(a, &broken, .file, 0)).tree.errors.items.len);
+    }
+}
+
+test "rust.syntax editions and unstable item and expression forms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(symbols.Symbols);
+    try s.init(a);
+    defer s.deinit();
+    const samples = [_]struct { @import("../ids.zig").Edition, []const u8 }{
+        .{ .rust2015, "fn async(dyn: T) { try!(dyn); } fn await() {}" },
+        .{ .rust2021, "fn gen(){ let _ = async move { f().await }; }" },
+        .{ .rust2024, "unsafe auto trait T {} impl !T for Q {} trait A = T + Z; extern \"C\" { type X; }" },
+        .{ .rust2024, "const trait A {} impl const A for T {} struct S { a: T = f() }" },
+        .{ .rust2024, "type X = unsafe<'a> &'a T; type R = i32 is 0..; macro m($x:expr) { $x }" },
+        .{ .rust2024, "fn f(){ super let x = const {1}; let f = const move |x| x; let _ = gen { yield x; }; do yeet x; }" },
+        .{ .rust2024, "fn f(){ if let A(x) | B(x) = y && let C(z) = x { g(z) } 'a: loop { break 'a; } }" },
+        .{ .rust2024, "fn f(){ let x: X<Y<T>>=z; let _ = &&x; let _ = |x||y| x+y; let _ = builtin # a(x); }" },
+    };
+    for (samples) |sample| {
+        const tokens = try @import("source.zig").lex(a, s, sample[1], sample[0]);
+        const result = try parseFull(a, &tokens);
+        if (result.tree.errors.items.len != 0) {
+            std.debug.print("{s} at {d} in {s}\n", .{ result.tree.errors.items[0].message, result.end, sample[1] });
+            return error.UnexpectedFault;
+        }
+        errdefer std.debug.print("printing {s}\n", .{sample[1]});
+        _ = try @import("printer.zig").print(a, &result.tree, &tokens);
+    }
 }
