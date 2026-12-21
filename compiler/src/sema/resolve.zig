@@ -90,7 +90,7 @@ pub const ScopeEntry = struct {
     scope: ScopeId,
     name: SymId,
     item: ItemId,
-    previous: ?u32,
+    previous: u32,
 };
 
 pub const MethodKey = struct {
@@ -146,7 +146,8 @@ pub const ResolveResult = struct {
     block_types: std.AutoHashMapUnmanaged(BlockName, ItemId) = .empty,
     test_items: std.ArrayListUnmanaged(TestEntry) = .empty,
     scope_parent: std.AutoHashMapUnmanaged(ScopeId, ScopeId) = .empty,
-    scope_tail: std.ArrayListUnmanaged(?u32) = .empty,
+    /// Entry indices use NONE for the end of a scope's binding chain.
+    scope_tail: std.ArrayListUnmanaged(u32) = .empty,
     builtin_names: std.AutoHashMapUnmanaged(ScopeId, std.ArrayListUnmanaged(SymId)) = .empty,
     builtin_aliases: std.AutoHashMapUnmanaged(u64, BuiltinAlias) = .empty,
     trait_method_order: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(SymId)) = .empty,
@@ -539,7 +540,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
         try out.first_impl.ensureTotalCapacity(gpa, types);
     }
     try out.scope_tail.resize(gpa, ws.files.len + 1);
-    @memset(out.scope_tail.items, null);
+    @memset(out.scope_tail.items, NONE);
 
     try out.crate_scopes.ensureTotalCapacity(gpa, @intCast(ws.crates.len));
     try out.items.ensureTotalCapacity(gpa, ws.crates.len);
@@ -656,6 +657,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
     @memset(tokens, .empty);
     var import_names: ImportNames = .{ .tokens = tokens };
     defer import_names.glob_heads.deinit(gpa);
+    try import_names.glob_heads.ensureTotalCapacity(gpa, @intCast(dirty_imports.items.len / 4));
     var iter: u32 = 0;
     const max_iters: u32 = 8;
     while (dirty_imports.items.len > 0 and iter < max_iters) : (iter += 1) {
@@ -939,7 +941,7 @@ const Extraction = struct {
             .file_id = fi,
             .impl_node = imp.node,
         });
-        try out.scope_tail.appendNTimes(gpa, null, self.scopes);
+        try out.scope_tail.appendNTimes(gpa, NONE, self.scopes);
         // collectItems emits each trait immediately followed by its members.
         var current_trait: ItemId = NONE;
         for (self.decls.items) |d| {
@@ -1139,6 +1141,11 @@ fn collectWorkspace(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResul
     const bindings = declarations + (if (has_glob) declarations + declarations / 2 else 0);
     try out.scope_entries.setCapacity(gpa, bindings);
     try out.scope_map.ensureTotalCapacity(gpa, @intCast(bindings));
+    // Builtin receivers and repeated trait implementations are indexed
+    // after imports settle. Reserve from the parallel extraction counts.
+    try out.impl_methods.ensureTotalCapacity(gpa, method_nodes);
+    try out.method_map.ensureTotalCapacity(gpa, method_nodes / 2);
+    try out.next_method.ensureTotalCapacity(gpa, method_nodes / 2);
     try out.item_by_node.ensureTotalCapacity(gpa, method_nodes);
     try out.trait_methods.ensureTotalCapacity(gpa, trait_methods);
     for (files, 0..) |*file, i| try file.merge(gpa, ws, out, dirty, @intCast(i), &symbols);
@@ -1509,10 +1516,10 @@ pub const UseAliases = std.ArrayListUnmanaged(struct { name: SymId, target: UseT
 const ImportNames = struct {
     tokens: []SymId,
     current: Import = undefined,
-    glob_heads: std.AutoHashMapUnmanaged(struct { source: ScopeId, dest: ScopeId }, GlobCursor) = .empty,
+    glob_heads: std.HashMapUnmanaged(u64, GlobCursor, ScopeHash, std.hash_map.default_max_load_percentage) = .empty,
 
     const GlobCursor = struct {
-        head: ?u32 = null,
+        head: u32 = NONE,
         builtins: usize = 0,
         enums: usize = 0,
     };
@@ -1740,7 +1747,7 @@ fn resolveUseTree(
             // This builtin namespace is fixed. A glob never overwrites
             // existing names, so expanding it once per destination suffices.
             if (dest == .module) {
-                const seen = try dest.module.names.glob_heads.getOrPutValue(gpa, .{ .source = NONE, .dest = dest_scope }, .{});
+                const seen = try dest.module.names.glob_heads.getOrPutValue(gpa, (@as(u64, NONE) << 32) | dest_scope, .{});
                 if (seen.value_ptr.builtins != 0) return status;
                 seen.value_ptr.builtins = 1;
             }
@@ -1784,7 +1791,7 @@ fn resolveUseTree(
         // are resolved once and always see the entire source.
         var local: ImportNames.GlobCursor = .{};
         const cursor = switch (dest) {
-            .module => |m| (try m.names.glob_heads.getOrPutValue(gpa, .{ .source = source, .dest = dest_scope }, .{})).value_ptr,
+            .module => |m| (try m.names.glob_heads.getOrPutValue(gpa, (@as(u64, source) << 32) | dest_scope, .{})).value_ptr,
             .block => &local,
         };
         if (out.builtin_names.get(source)) |names| {
@@ -1805,8 +1812,7 @@ fn resolveUseTree(
         var idx = out.scope_tail.items[source];
         cursor.head = idx;
         while (idx != stop) {
-            const i = idx.?;
-            const entry = out.scope_entries.get(i);
+            const entry = out.scope_entries.get(idx);
             if (try bindScope(gpa, module.out, dest_scope, entry.name, entry.item)) status.added_any = true;
             idx = entry.previous;
         }

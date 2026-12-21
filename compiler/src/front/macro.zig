@@ -1251,12 +1251,7 @@ pub const MacroEngine = struct {
                 const attr_close = findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule;
                 const pred_close = findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule;
                 const active = evalCfgMTokens(cfg_env, toks[i + 4 .. pred_close]);
-                var start = i;
-                if (!active) while (start > pending) {
-                    const prev = outerAttributeStart(toks, start);
-                    if (prev == start or prev < pending) break;
-                    start = prev;
-                };
+                const start = if (active) i else beforeOuterAttributes(toks, pending, i);
                 try out.appendSlice(a, toks[pending..start]);
                 i = if (active) attr_close + 1 else skipFollowingItem(toks, attr_close + 1);
                 pending = i;
@@ -1520,7 +1515,10 @@ pub const MacroEngine = struct {
                     const inner = toks[id + 3 .. close];
                     if (engine.expandCallTokens(name, toks[id].location, inner, cfg_env, opts, depth)) |repl| {
                         const filtered = try engine.filterCfgItems(repl, cfg_env);
-                        try out.append(a, toks[pending..i]);
+                        // A call with no surviving items must not leave its
+                        // attributes on the next declaration or at EOF.
+                        const start = if (filtered.len == 0) beforeOuterAttributes(toks, pending, i) else i;
+                        try out.append(a, toks[pending..start]);
                         try out.append(a, filtered);
                         i = close + 1;
                         // Consume trailing `;` after an item-producing macro call `foo!(...);`.
@@ -1563,6 +1561,16 @@ test "macro_use sibling exposes generated modules before parsing" {
     }) orelse return error.ExpectedExpansion;
     defer gpa.free(expanded);
     try std.testing.expect(std.mem.indexOf(u8, expanded, "pub mod generated;") != null);
+}
+
+fn beforeOuterAttributes(toks: []const MToken, pending: usize, end: usize) usize {
+    var start = end;
+    while (start > pending) {
+        const prev = outerAttributeStart(toks, start);
+        if (prev == start or prev < pending) break;
+        start = prev;
+    }
+    return start;
 }
 
 fn outerAttributeStart(toks: []const MToken, end: usize) usize {

@@ -73,8 +73,9 @@ pub const LoadOptions = struct {
     build_scripts: ?struct { cache: *runner.Cache, allocator: Allocator, files: []const runner.Pair = &.{} } = null,
     features: []const []const u8 = &.{},
     dep_interface_only: bool = false,
-    /// Automatic structural telemetry is optional for consumers of parsed ASTs.
-    auto_lex_telemetry: bool = true,
+    /// Structural scans and their workspace digest are independent of parsing.
+    /// Run them only for telemetry consumers or an explicit BLAZE_GPU_LEX mode.
+    auto_lex_telemetry: bool = false,
     compute_content_hashes: bool = true,
     resolve_cargo_lock: bool = false,
     environ: std.process.Environ = .empty,
@@ -589,6 +590,7 @@ pub const Workspace = struct {
             if (ast.cfg_disabled_nodes.contains(0)) continue;
             if (failures[id]) return error.CompileError;
             for (ast.rootItems()) |node| {
+                if (ast.nodes.items(.tag)[node] != .item_mod) continue;
                 const child = ws.lookupModFile(id, node) orelse continue;
                 if (active[child]) continue;
                 active[child] = true;
@@ -1387,8 +1389,10 @@ const CargoGraph = struct {
             const tags = lexed.tokens.items(.tag);
             const src = ws.files.items(.src)[i];
             var needed = false;
-            for (tags, 0..) |tag, j| {
-                if (tag != .bang or j < 3 or j + 1 >= tags.len or tags[j - 2] != .colon_colon or
+            var pos: usize = 3;
+            while (std.mem.findScalarPos(u8, std.mem.sliceAsBytes(tags), pos, @backingInt(lexer.TokenTag.bang))) |j| {
+                pos = j + 1;
+                if (pos >= tags.len or tags[j - 2] != .colon_colon or
                     !tags[j - 3].isIdentLike() or !tags[j - 1].isIdentLike() or !macro.isOpenDelim(tags[j + 1])) continue;
                 // Accept ::alias::name! but exclude suffixes of longer paths.
                 if (j >= 5 and tags[j - 4] == .colon_colon) {
@@ -1638,6 +1642,7 @@ const ExpansionTree = struct {
         for (nodes) |node| {
             if (row.ast.cfg_disabled_nodes.contains(node) or (!self.ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
             if (row.ast.nodes.items(.tag)[node] == .item_macro_rules) break;
+            if (row.ast.nodes.items(.tag)[node] != .item_mod) continue;
             const id = self.ws.lookupModFile(row_id, node) orelse continue;
             const child = self.ws.files.get(id);
             if (child.crate_id != row.crate_id) continue;
@@ -1656,12 +1661,17 @@ const ExpansionTree = struct {
             if (mayExpand(self.ws.files.get(child.id), &self.scope)) try jobs.append(tmp, child);
         }
         if (jobs.items.len == 0) return;
-        if (jobs.items.len == 1) {
-            const child = jobs.items[0];
-            child.result.row = self.expand(child.id, 0) catch |err| {
-                child.result.failure = err;
-                return;
-            };
+        // Small disk waves already overlap other crates in the loader.
+        // Run them on the caller to avoid starting a nested pool.
+        var bytes: usize = 0;
+        for (jobs.items) |child| bytes += child.input.len;
+        if (jobs.items.len == 1 or (self.source == .disk and bytes < 32 * 1024)) {
+            for (jobs.items) |child| {
+                child.result.row = self.expand(child.id, 0) catch |err| {
+                    child.result.failure = err;
+                    continue;
+                };
+            }
             return;
         }
         // Disk expansion runs inside the loader pool. Reacquiring its shared
@@ -1704,9 +1714,11 @@ const ExpansionTree = struct {
         const nodes = row.ast.rootItems();
         var local: Plan = .empty;
         for (nodes, 0..) |node, i| {
+            const tag = row.ast.nodes.items(.tag)[node];
+            if (tag != .item_mod and tag != .item_macro_rules) continue;
             if (row.ast.cfg_disabled_nodes.contains(node) or (!self.ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
             const kw = row.ast.nodes.items(.main_tok)[node];
-            if (row.ast.nodes.items(.tag)[node] == .item_macro_rules) {
+            if (tag == .item_macro_rules) {
                 try self.scope.registerDeclaration(row.src, &row.lexed.tokens, kw, row.ast.nodes.items(.rhs)[node]);
                 plan = null;
             } else if (self.ws.lookupModFile(id, node)) |child| {
@@ -1798,6 +1810,7 @@ const Batch = struct {
     const Entry = struct { path: []u8, directory: bool };
     const Task = struct {
         entry: Entry,
+        children: std.ArrayListUnmanaged(Entry) = .empty,
         inputs: std.ArrayListUnmanaged(Input) = .empty,
         failure: ?anyerror = null,
     };
@@ -1881,6 +1894,14 @@ const Batch = struct {
             return;
         }
         const task = &self.tasks[i - 1];
+        if (!task.entry.directory) return;
+        self.list(task.entry.path, self.shards[w.worker_id].allocator(), &task.children) catch |err| {
+            task.failure = err;
+        };
+    }
+
+    fn readSubtree(self: *Batch, i: usize, w: *pool_api.WorkerCtx) void {
+        const task = &self.tasks[i];
         self.walk(task, self.shards[w.worker_id].allocator()) catch |err| {
             task.failure = err;
         };
@@ -1915,6 +1936,19 @@ const Batch = struct {
         for (self.tasks, entries.items) |*task, entry| task.* = .{ .entry = entry };
         pool.parallelForLpt(self.tasks.len + 1, self, discover);
         if (self.manifest_error) |err| return err;
+        // Split large module trees across workers. Paths and bytes stay in
+        // their originating shards until teardown. Only the final sort assigns IDs.
+        const parents = self.tasks;
+        entries.clearRetainingCapacity();
+        for (parents) |parent| {
+            if (parent.failure) |err| return err;
+            if (parent.entry.directory) {
+                try entries.appendSlice(tmp, parent.children.items);
+            } else try entries.append(tmp, parent.entry);
+        }
+        self.tasks = try tmp.alloc(Task, entries.items.len);
+        for (self.tasks, entries.items) |*task, entry| task.* = .{ .entry = entry };
+        pool.parallelForLpt(self.tasks.len, self, readSubtree);
         var count: usize = 0;
         for (self.tasks) |task| {
             if (task.failure) |err| return err;

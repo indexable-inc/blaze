@@ -615,7 +615,11 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
             lens_ptr[count] = 1;
             count += 1;
             i += 1;
-            if (i < n and src[i] == ' ') i = scanRun(fast, .space, src, i + 1);
+            // A single space is the common separator in generated tables.
+            if (i < n and src[i] == ' ') {
+                i += 1;
+                if (i < n and src[i] <= ' ') i = scanRun(fast, .space, src, i + 1);
+            }
         }
     }
     tokens.len = count;
