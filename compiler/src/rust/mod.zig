@@ -1,6 +1,7 @@
 //! See README.md.
 const std = @import("std");
 pub const ids = @import("ids.zig");
+pub const syntax = @import("syntax/parse.zig");
 pub const tokens = @import("syntax/tokens.zig");
 pub const tree = @import("syntax/tree.zig");
 pub const entry = @import("syntax/entry.zig");
@@ -21,6 +22,7 @@ test {
     _ = code;
     _ = @import("code/native_test.zig");
     _ = @import("code/bench.zig");
+    _ = syntax;
     _ = tokens;
     _ = tree;
     _ = &entry.Parsed;

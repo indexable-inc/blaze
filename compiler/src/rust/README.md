@@ -15,7 +15,7 @@ Law
 - Work is per item. Outlines are parsed for every crate; a body only when something needs it.
 - One pass owns each fact. Later stages read the fact, never the tokens.
 
-Stages, each one a rung of `blaze ladder`
+Stages, each one a rung of `zig build ladder`
 
 | rung | input to output | home |
 |---|---|---|
