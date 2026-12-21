@@ -25,7 +25,7 @@ const pairKind = lower.pairKind;
 const pairLocal = lower.pairLocal;
 const isPtrType = lower.isPtrType;
 const FnLowerer = lower.FnLowerer;
-const FnScratch = @import("driver.zig").FnScratch;
+const FnScratch = @import("driver/mod.zig").FnScratch;
 const rememberBinding = @import("locals.zig").rememberBinding;
 
 // ============================================================================

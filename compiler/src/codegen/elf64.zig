@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const x86_64 = @import("x86_64.zig");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 
 pub const BASE_VADDR: u64 = 0x400000;
 pub const ENTRY_VADDR: u64 = BASE_VADDR + start;

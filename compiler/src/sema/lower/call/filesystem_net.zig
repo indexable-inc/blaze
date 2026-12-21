@@ -1,3 +1,4 @@
+const emitCall = @import("abi.zig").emitCall;
 const root = @import("../../lower.zig");
 const std = root.std;
 const typeck = root.typeck;
@@ -30,7 +31,7 @@ pub fn removeDirAll(self: *FnLowerer, path: Val) !Val {
     b.switchToBlock(inspect);
     try b.sealBlock(inspect);
     const copy = try self.out.module.internExternSym(self.gpa, "memcpy");
-    _ = try b.callIndirect(try b.externAddr(copy), .ptr, &.{ buf, path.val, path.len });
+    _ = try emitCall(b, .{ .indirect = try b.externAddr(copy) }, .ptr, &.{ buf, path.val, path.len });
     try b.store8(try b.gep(buf, path.len, 1), zero, 0);
     const status = try b.syscall(340, &.{ buf, stat }); // Darwin lstat64
     try b.writeVar(rc, inspect, status);
@@ -49,13 +50,13 @@ pub fn removeDirAll(self: *FnLowerer, path: Val) !Val {
     try b.sealBlock(remove);
     const flags = try b.select(.u64, directory, try b.constU64(1), zero); // REMOVEFILE_RECURSIVE
     const sym = try self.out.module.internExternSym(self.gpa, "removefile");
-    const result = try b.callIndirect(try b.externAddr(sym), .u64, &.{ buf, zero, flags });
+    const result = try emitCall(b, .{ .indirect = try b.externAddr(sym) }, .u64, &.{ buf, zero, flags });
     try b.writeVar(rc, remove, zero);
     try b.branch(try b.cmp(.cmp_ne, try self.maskToWidth(result, typeck.TY_I32), zero), failed, done);
     b.switchToBlock(failed);
     try b.sealBlock(failed);
     const errno = try self.out.module.internExternSym(self.gpa, "__error");
-    const ptr = try b.callIndirect(try b.externAddr(errno), .ptr, &.{});
+    const ptr = try emitCall(b, .{ .indirect = try b.externAddr(errno) }, .ptr, &.{});
     try b.writeVar(rc, failed, try b.sub(zero, try b.load32(ptr, 0)));
     try b.jump(done);
     b.switchToBlock(done);

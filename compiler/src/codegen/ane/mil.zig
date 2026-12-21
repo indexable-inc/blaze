@@ -139,7 +139,7 @@ pub fn encode(a: std.mem.Allocator, nodes: []const Node) ![]u8 {
     return model.data.toOwnedSlice(a);
 }
 
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 pub const Dtype = @FieldType(Node, "dtype");
 pub const Tensor = struct { shape: [2]u32, dtype: Dtype = .fp32 };
 /// The scalar SSA has no matrix opcodes. Only explicitly bound call IDs

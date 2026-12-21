@@ -1,5 +1,5 @@
 const std = @import("std");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 
 fn bits(t: ssa.IrType) u8 {
     return if (t == .ptr or t == .u64) 64 else 32;

@@ -1,6 +1,6 @@
 //! Compute ABI: numbered storage buffers followed by the global X invocation ID.
 const std = @import("std");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const validateFunc = @import("../../ir/opt/validate.zig").validateFunc;
 pub const msl = @import("msl.zig");
 const ptx = @import("ptx.zig");

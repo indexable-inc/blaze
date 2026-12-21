@@ -4,7 +4,7 @@
 //! Rules consume only child classes: RPO reaches closure in one bottom-up
 //! sweep without enumerating associative permutations.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const dom = @import("dom.zig");
 const limit = 64;
 

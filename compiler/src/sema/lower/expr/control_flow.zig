@@ -357,43 +357,28 @@ pub fn loopLabel(self: *FnLowerer, tok: u32) []const u8 {
 }
 
 pub fn lowerWhileExpr(self: *FnLowerer, loop_tok: u32, cond_node: NodeIndex, body_node: NodeIndex) anyerror!Val {
-    const hdr_blk = try self.b.createBlock();
-    const exit_blk = try self.b.createBlock();
-
-    try self.b.jump(hdr_blk);
-    self.b.switchToBlock(hdr_blk);
-    const saved = self.locals.items.len;
-    defer self.locals.shrinkRetainingCapacity(saved);
-    if (!try self.lowerCondition(cond_node, exit_blk)) return self.poisonVal();
-    try self.loops.append(self.gpa, .{
-        .label = self.loopLabel(loop_tok),
-        .continue_blk = hdr_blk,
-        .break_blk = exit_blk,
-        .break_var = null,
-        .break_ty = typeck.TY_VOID,
-        .has_break_val = false,
-    });
-    _ = try self.lowerBlock(body_node);
-    _ = self.loops.pop();
-    if (!self.isTerminated()) {
-        try self.b.jump(hdr_blk);
-    }
-
-    try self.b.sealBlock(hdr_blk);
-    self.b.switchToBlock(exit_blk);
-    try self.b.sealBlock(exit_blk);
-    return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+    return lowerLoop(self, loop_tok, body_node, cond_node);
 }
 
 pub fn lowerLoopExpr(self: *FnLowerer, loop_tok: u32, body_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
     _ = hint_ty;
+    return lowerLoop(self, loop_tok, body_node, null);
+}
+
+// Only unconditional loops admit a value on the break edge.
+fn lowerLoop(self: *FnLowerer, loop_tok: u32, body_node: NodeIndex, condition: ?NodeIndex) anyerror!Val {
     const hdr_blk = try self.b.createBlock();
     const exit_blk = try self.b.createBlock();
-    const bvar = self.allocVarId();
-
+    const bvar = if (condition == null) self.allocVarId() else null;
     try self.b.jump(hdr_blk);
-
     self.b.switchToBlock(hdr_blk);
+    const saved = self.locals.items.len;
+    defer if (condition != null) self.locals.shrinkRetainingCapacity(saved);
+    if (condition) |cond| {
+        if (!try self.lowerCondition(cond, exit_blk)) return self.poisonVal();
+    }
+    const depth = self.loops.items.len;
+    errdefer self.loops.shrinkRetainingCapacity(depth);
     try self.loops.append(self.gpa, .{
         .label = self.loopLabel(loop_tok),
         .continue_blk = hdr_blk,
@@ -411,11 +396,11 @@ pub fn lowerLoopExpr(self: *FnLowerer, loop_tok: u32, body_node: NodeIndex, hint
     try self.b.sealBlock(hdr_blk);
     self.b.switchToBlock(exit_blk);
     try self.b.sealBlock(exit_blk);
-    if (lctx.has_break_val and lctx.break_kind != .void_val) {
+    if (bvar != null and lctx.has_break_val and lctx.break_kind != .void_val) {
         return .{
             .kind = lctx.break_kind,
             .ty = lctx.break_ty,
-            .val = try self.b.readVar(bvar, exit_blk),
+            .val = try self.b.readVar(bvar.?, exit_blk),
             .len = if (lctx.break_len_var) |len| try self.b.readVar(len, exit_blk) else NONE,
         };
     }

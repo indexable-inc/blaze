@@ -1,5 +1,5 @@
 const std = @import("std");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const Module = ssa.Module;
 const aarch64 = @import("../aarch64.zig");
 const compileModule = aarch64.compileModule;

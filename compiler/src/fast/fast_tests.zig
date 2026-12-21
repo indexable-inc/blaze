@@ -622,7 +622,7 @@ test "WorkspaceLexBatch: 16 MiB concatenated Rust routes automatically to Metal"
 
 test "workspace directory prelex honors GPU override before parsing" {
     if (!lex.metal_supported) return error.SkipZigTest;
-    const Workspace = @import("../sema/workspace.zig").Workspace;
+    const Workspace = @import("../sema/workspace/mod.zig").Workspace;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

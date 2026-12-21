@@ -1,6 +1,6 @@
 //! Byte-precise stack forwarding for little-endian targets.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const Bits = @import("../../l1_frontier.zig").DenseBitset;
 const dom = @import("dom.zig");
 const Allocator = std.mem.Allocator;

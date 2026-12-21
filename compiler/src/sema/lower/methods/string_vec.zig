@@ -58,23 +58,22 @@ pub fn wideBuffer(self: *FnLowerer, recv: Val) anyerror!Val {
 pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current: Val, pointee: TypeId) anyerror!Val {
     var recv = current;
     const recv_node = context.recv_node;
-    const meth_name = context.meth_name;
     const hint_ty = context.hint_ty;
     const recv_lv = context.recv_lv;
     const args = context.args;
 
     // 1. Built-in slice / `&str` methods: `.len()`, `.is_empty()`, `.as_bytes()`, `.get(i)`, `.last()`, `.parse::<u32>()`.
     // Borrowed OsStr uses the str view and exposes its Unix bytes unchanged.
-    const as_bytes = args.len == 0 and (std.mem.eql(u8, meth_name, "as_bytes") or
-        (self.tctx.derefAll(recv.ty) == typeck.TY_STR and std.mem.eql(u8, meth_name, "as_encoded_bytes")));
+    const as_bytes = args.len == 0 and (context.op == .as_bytes or
+        (self.tctx.derefAll(recv.ty) == typeck.TY_STR and context.op == .as_encoded_bytes));
     if (recv.kind == .scalar and self.tctx.isFatSlice(pointee) and args.len == 0 and
-        (std.mem.eql(u8, meth_name, "len") or as_bytes))
+        (context.op == .len or as_bytes))
         recv = try self.emitLoadTyped(recv.val, 0, pointee);
     if (recv.kind == .slice) {
-        if (std.mem.eql(u8, meth_name, "len")) {
+        if (context.op == .len) {
             return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = recv.len };
         }
-        if (std.mem.eql(u8, meth_name, "is_empty")) {
+        if (context.op == .is_empty) {
             const z = try self.b.constU64(0);
             return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, recv.len, z) };
         }
@@ -86,20 +85,20 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
     const deref_ty = self.tctx.derefAll(recv.ty);
     const string = deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .string_ty;
     const text = string or deref_ty == typeck.TY_STR;
-    if (args.len == 0 and text and (std.mem.eql(u8, meth_name, "encode_wide") or std.mem.eql(u8, meth_name, "encode_utf16")))
+    if (args.len == 0 and text and (context.op == .encode_wide or context.op == .encode_utf16))
         return encodeWide(self, recv);
-    const lower_ascii = std.mem.eql(u8, meth_name, "to_ascii_lowercase");
-    if (args.len == 0 and (lower_ascii or std.mem.eql(u8, meth_name, "to_ascii_uppercase") or
-        (text and std.mem.eql(u8, meth_name, "to_uppercase"))) and asciiBuffer(self, recv.ty))
+    const lower_ascii = context.op == .to_ascii_lowercase;
+    if (args.len == 0 and (lower_ascii or context.op == .to_ascii_uppercase or
+        (text and context.op == .to_uppercase)) and asciiBuffer(self, recv.ty))
         return asciiBytes(self, recv, lower_ascii, null, text);
-    if (args.len == 1 and std.mem.eql(u8, meth_name, "eq_ignore_ascii_case") and asciiBuffer(self, recv.ty)) {
+    if (args.len == 1 and context.op == .eq_ignore_ascii_case and asciiBuffer(self, recv.ty)) {
         const rhs = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
         if (!asciiBuffer(self, rhs.ty)) return error.UnsupportedConstruct;
         return asciiBytes(self, recv, true, try self.coerceToByteSlice(rhs), text);
     }
-    if (deref_ty == typeck.TY_STR and args.len == 0 and std.mem.eql(u8, meth_name, "as_ref") and (hint_ty == typeck.TY_ERROR or self.tctx.derefAll(hint_ty) == typeck.TY_STR)) return self.loadThroughRefs(recv);
+    if (deref_ty == typeck.TY_STR and args.len == 0 and context.op == .as_ref and (hint_ty == typeck.TY_ERROR or self.tctx.derefAll(hint_ty) == typeck.TY_STR)) return self.loadThroughRefs(recv);
     if (deref_ty == typeck.TY_CHAR and args.len == 1 and
-        (std.mem.eql(u8, meth_name, "is_digit") or std.mem.eql(u8, meth_name, "to_digit")))
+        (context.op == .is_digit or context.op == .to_digit))
     {
         const ch = try self.loadThroughRefs(recv);
         const radix = (try lowerArgument(self, args[0], typeck.TY_U32) orelse return self.poisonVal());
@@ -107,28 +106,28 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         try self.emitBoundsCheck(try self.scalarRange(radix.val, 2, 36));
         const digit = try self.radixDigit(ch.val, radix.val);
         const valid = try self.b.cmp(.cmp_ult, digit, radix.val);
-        if (std.mem.eql(u8, meth_name, "to_digit"))
+        if (context.op == .to_digit)
             return self.scalarOption(typeck.TY_U32, digit, valid);
         return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = valid };
     }
-    const escape_debug = deref_ty == typeck.TY_CHAR and std.mem.eql(u8, meth_name, "escape_debug");
+    const escape_debug = deref_ty == typeck.TY_CHAR and context.op == .escape_debug;
     if (string or deref_ty == typeck.TY_STR or escape_debug) {
-        if (args.len == 0 and (escape_debug or std.mem.eql(u8, meth_name, "chars") or std.mem.eql(u8, meth_name, "char_indices"))) {
+        if (args.len == 0 and (escape_debug or context.op == .chars or context.op == .char_indices)) {
             const sl = if (escape_debug) try debugScalarBytes(self, (try self.loadThroughRefs(recv)).val) else try self.coerceToByteSlice(recv);
             const out = try self.emitEntryAlloca(24, 8);
             try self.b.store64(out, sl.val, 0);
             try self.b.store64(out, sl.len, 8);
             try self.b.store64(out, try self.b.constU64(0), 16);
-            const cursor_ty = if (std.mem.eql(u8, meth_name, "char_indices"))
+            const cursor_ty = if (context.op == .char_indices)
                 try self.tctx.internCharIndices(self.gpa, self.ws)
             else
                 try self.tctx.internChars(self.gpa, self.ws);
             return .{ .kind = .agg_ptr, .ty = cursor_ty, .val = out };
         }
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "to_lowercase"))
+        if (args.len == 0 and context.op == .to_lowercase)
             return self.transformBytes(.lowercase, recv);
     }
-    if (args.len == 1 and std.mem.eql(u8, meth_name, "repeat") and
+    if (args.len == 1 and context.op == .repeat and
         (text or recv.kind == .slice or (deref_ty < self.tctx.types.len and
             (self.tctx.types.items(.tag)[deref_ty] == .array or self.tctx.types.items(.tag)[deref_ty] == .vec_ty))))
     {
@@ -147,13 +146,13 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         const ty = if (text) try self.tctx.internString(self.gpa) else try self.tctx.internVec(self.gpa, elem);
         return .{ .kind = .agg_ptr, .ty = ty, .val = out };
     }
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "borrow")) {
+    if (args.len == 0 and context.op == .borrow) {
         if (recv.kind == .slice or deref_ty != recv.ty) return recv;
         if (recv_lv) |lv| return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, lv.ty, false), .val = lv.ptr };
         return self.referenceValue(recv, false);
     }
-    const mutable_slice = std.mem.eql(u8, meth_name, "as_mut_slice");
-    if (args.len == 0 and (mutable_slice or std.mem.eql(u8, meth_name, "as_slice")) and
+    const mutable_slice = context.op == .as_mut_slice;
+    if (args.len == 0 and (mutable_slice or context.op == .as_slice) and
         (recv.kind == .slice or string or (deref_ty < self.tctx.types.len and
             (self.tctx.types.items(.tag)[deref_ty] == .array or self.tctx.types.items(.tag)[deref_ty] == .vec_ty))))
     {
@@ -164,9 +163,9 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
     }
     if (string or deref_ty == typeck.TY_STR) {
         const whitespace = args.len == 0;
-        const both = std.mem.eql(u8, meth_name, if (whitespace) "trim" else "trim_matches");
-        const left = both or std.mem.eql(u8, meth_name, if (whitespace) "trim_start" else "trim_start_matches");
-        const right = both or std.mem.eql(u8, meth_name, if (whitespace) "trim_end" else "trim_end_matches");
+        const both = (if (whitespace) context.op == .trim else context.op == .trim_matches);
+        const left = both or (if (whitespace) context.op == .trim_start else context.op == .trim_start_matches);
+        const right = both or (if (whitespace) context.op == .trim_end else context.op == .trim_end_matches);
         if (args.len <= 1 and (left or right)) {
             var view = try self.coerceToByteSlice(recv);
             view.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
@@ -199,7 +198,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             if (right) view.len = try self.b.call(boundary, .u64, &.{ view.val, view.len, try self.b.constU64(if (whitespace) 2 else 4), ch });
             return view;
         }
-        if (args.len == 2 and std.mem.eql(u8, meth_name, "replace")) {
+        if (args.len == 2 and context.op == .replace) {
             const source = try self.coerceToByteSlice(recv);
             const pattern = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
             const pat = if (pattern.ty == typeck.TY_CHAR)
@@ -212,7 +211,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             return .{ .kind = .agg_ptr, .ty = try self.tctx.internString(self.gpa), .val = out };
         }
     }
-    if (args.len == 1 and std.mem.eql(u8, meth_name, "join") and deref_ty < self.tctx.types.len) {
+    if (args.len == 1 and context.op == .join and deref_ty < self.tctx.types.len) {
         const tag = self.tctx.types.items(.tag)[deref_ty];
         const elem = if (tag == .vec_ty or tag == .array) self.bufferElem(deref_ty) else self.tctx.sliceElemType(recv.ty) orelse typeck.TY_ERROR;
         if (elem == try self.tctx.internString(self.gpa) or elem == try self.tctx.internRef(self.gpa, typeck.TY_STR, false))
@@ -239,10 +238,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             return self.joinStrings(recv, elem, sep, try self.tctx.internVec(self.gpa, typeck.TY_U8));
         }
     }
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "escape_bytes")) return self.transformBytes(.bstr_escape, recv);
+    if (args.len == 0 and context.op == .escape_bytes) return self.transformBytes(.bstr_escape, recv);
     if (args.len == 0 and (string or recv.kind == .slice)) {
-        const owned = std.mem.eql(u8, meth_name, "to_owned");
-        if ((string or deref_ty == typeck.TY_STR) and (owned or std.mem.eql(u8, meth_name, "to_string")))
+        const owned = context.op == .to_owned;
+        if ((string or deref_ty == typeck.TY_STR) and (owned or context.op == .to_string))
             return self.copyBuffer(try self.tctx.internString(self.gpa), recv);
         if (owned) {
             const elem = self.tctx.sliceElemType(recv.ty) orelse return error.UnsupportedConstruct;
@@ -251,11 +250,11 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
     }
     if (string or (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .vec_ty and !self.isDeque(deref_ty))) {
         const elem = self.bufferElem(deref_ty);
-        if (args.len == 0 and std.mem.eql(u8, meth_name, if (string) "into_boxed_str" else "into_boxed_slice")) {
+        if (args.len == 0 and (if (string) context.op == .into_boxed_str else context.op == .into_boxed_slice)) {
             try self.consumeLocal(recv_node, .move);
             return self.boxSlice(recv, "Box", typeck.TY_ERROR);
         }
-        if (!string and args.len == 0 and std.mem.eql(u8, meth_name, "spare_capacity_mut")) {
+        if (!string and args.len == 0 and context.op == .spare_capacity_mut) {
             const len = try self.b.load64(recv.val, 8);
             const spare = try self.tctx.internSlice(self.gpa, try self.tctx.internMaybeUninit(self.gpa, elem));
             return .{
@@ -266,10 +265,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             };
         }
         if (!string and args.len == 2 and self.tctx.types.items(.b)[deref_ty] == 0 and
-            (std.mem.eql(u8, meth_name, "resize") or std.mem.eql(u8, meth_name, "resize_with")))
+            (context.op == .resize or context.op == .resize_with))
         {
             const n = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
-            const seed: ?Val = if (std.mem.eql(u8, meth_name, "resize")) (try lowerOwnedArgument(self, args[1], elem) orelse return self.poisonVal()) else null;
+            const seed: ?Val = if (context.op == .resize) (try lowerOwnedArgument(self, args[1], elem) orelse return self.poisonVal()) else null;
             const inferred = if (seed) |value| value.ty else elem;
             const dest = if (self.refinesVecElem(elem, inferred)) try self.inferVecReceiver(recv_node, recv, inferred) else recv;
             const item_ty = self.bufferElem(self.tctx.derefAll(dest.ty));
@@ -277,7 +276,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.resizeVec(dest, item_ty, n, args[1], seed);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (!string and args.len == 2 and std.mem.eql(u8, meth_name, "insert")) {
+        if (!string and args.len == 2 and context.op == .insert) {
             const idx = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
             const input = (try lowerOwnedArgument(self, args[1], elem) orelse return self.poisonVal());
             const vec = if (self.refinesVecElem(elem, input.ty)) try self.inferVecReceiver(recv_node, recv, input.ty) else recv;
@@ -296,7 +295,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.b.store64(vec.val, try self.b.add(len, one), 8);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (std.mem.eql(u8, meth_name, "push") and args.len == 1) {
+        if (context.op == .push and args.len == 1) {
             const value = (try lowerArgument(self, args[0], elem) orelse return self.poisonVal());
             if (!string) try self.consumeLocal(args[0], .move);
             if (!string and self.refinesVecElem(elem, value.ty)) {
@@ -308,7 +307,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             } else try self.pushVec(recv, value);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (!string and args.len == 1 and std.mem.eql(u8, meth_name, "append")) {
+        if (!string and args.len == 1 and context.op == .append) {
             const other = (try lowerArgument(self, args[0], try self.tctx.internRef(self.gpa, deref_ty, true)) orelse return self.poisonVal());
             const other_ty = self.tctx.derefAll(other.ty);
             if (self.tctx.types.items(.tag)[other_ty] != .vec_ty) return error.UnsupportedConstruct;
@@ -319,12 +318,12 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.b.store64(other.val, try self.b.constU64(0), 8);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        const try_exact = std.mem.eql(u8, meth_name, "try_reserve_exact");
-        const try_reserve = std.mem.eql(u8, meth_name, "try_reserve");
-        const exact = try_exact or std.mem.eql(u8, meth_name, "reserve_exact");
-        const reserve = try_reserve or std.mem.eql(u8, meth_name, "reserve");
-        if ((args.len == 1 and (exact or reserve or std.mem.eql(u8, meth_name, "shrink_to"))) or
-            (args.len == 0 and std.mem.eql(u8, meth_name, "shrink_to_fit")))
+        const try_exact = context.op == .try_reserve_exact;
+        const try_reserve = context.op == .try_reserve;
+        const exact = try_exact or context.op == .reserve_exact;
+        const reserve = try_reserve or context.op == .reserve;
+        if ((args.len == 1 and (exact or reserve or context.op == .shrink_to)) or
+            (args.len == 0 and context.op == .shrink_to_fit))
         {
             const amount = if (args.len == 0) try self.b.constU64(0) else try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
             if (FnLowerer.typeHasUnknown(self.tctx, elem)) {
@@ -345,7 +344,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             }
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if ((std.mem.eql(u8, meth_name, "extend_from_slice") or std.mem.eql(u8, meth_name, "push_str")) and args.len == 1) {
+        if ((context.op == .extend_from_slice or context.op == .push_str) and args.len == 1) {
             const hint = if (elem == typeck.TY_ERROR) typeck.TY_ERROR else try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false);
             const slice = try self.coerceToByteSlice(try lowerArgument(self, args[0], hint) orelse return self.poisonVal());
             const item = self.tctx.sliceElemType(slice.ty) orelse typeck.TY_U8;
@@ -359,9 +358,9 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.extendVec(dest, slice);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "capacity")) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 16) };
-        if (std.mem.eql(u8, meth_name, "as_bytes")) return self.coerceToByteSlice(recv);
-        if (std.mem.eql(u8, meth_name, "pop") and args.len == 0) {
+        if (args.len == 0 and context.op == .capacity) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 16) };
+        if (context.op == .as_bytes) return self.coerceToByteSlice(recv);
+        if (context.op == .pop and args.len == 0) {
             const len = try self.b.load64(recv.val, 8);
             const opt_ty = try self.tctx.internOption(self.gpa, elem);
             const layout = self.tctx.layoutOf(opt_ty);
@@ -383,8 +382,8 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.b.sealBlock(done_blk);
             return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
         }
-        if (!string and args.len == 1 and (std.mem.eql(u8, meth_name, "remove") or std.mem.eql(u8, meth_name, "swap_remove"))) {
-            const is_swap_rm = std.mem.eql(u8, meth_name, "swap_remove");
+        if (!string and args.len == 1 and (context.op == .remove or context.op == .swap_remove)) {
+            const is_swap_rm = context.op == .swap_remove;
             const idx = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
             const len = try self.b.load64(recv.val, 8);
             try self.emitBoundsCheck(try self.b.cmp(.cmp_ult, idx, len));
@@ -425,7 +424,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.b.store64(recv.val, new_len, 8);
             return removed;
         }
-        if (args.len == 1 and std.mem.eql(u8, meth_name, "split_off")) {
+        if (args.len == 1 and context.op == .split_off) {
             const at = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
             const len = try self.b.load64(recv.val, 8);
             const tail = try self.sliceAccess(recv, parser.null_node, .{ .pair = .{ at, len } }, .checked);
@@ -433,27 +432,27 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.b.store64(recv.val, at, 8);
             return result;
         }
-        if (args.len == 1 and std.mem.eql(u8, meth_name, "truncate")) {
+        if (args.len == 1 and context.op == .truncate) {
             const new_len = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
             const len = try self.b.load64(recv.val, 8);
             const clamped = try self.b.select(.u64, try self.b.cmp(.cmp_ult, new_len, len), new_len, len);
             try self.truncateVec(recv, elem, len, clamped);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (string and std.mem.eql(u8, meth_name, "as_str")) {
+        if (string and context.op == .as_str) {
             var bytes = try self.coerceToByteSlice(recv);
             bytes.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
             return bytes;
         }
-        if (string and args.len == 0 and std.mem.eql(u8, meth_name, "into_bytes")) {
+        if (string and args.len == 0 and context.op == .into_bytes) {
             try self.consumeLocal(recv_node, .move);
             return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = recv.val };
         }
-        if (string and args.len == 0 and std.mem.eql(u8, meth_name, "as_mut_vec")) {
+        if (string and args.len == 0 and context.op == .as_mut_vec) {
             const vec_u8 = try self.tctx.internVec(self.gpa, typeck.TY_U8);
             return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, vec_u8, true), .val = recv.val };
         }
-        if (std.mem.eql(u8, meth_name, "clear")) {
+        if (context.op == .clear) {
             try self.truncateVec(recv, elem, try self.b.load64(recv.val, 8), try self.b.constU64(0));
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
@@ -462,21 +461,21 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
     // 4. Built-in array `.len()` / `.is_empty()`.
     if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .array) {
         const arr_len = self.tctx.types.items(.b)[deref_ty];
-        if (std.mem.eql(u8, meth_name, "len")) {
+        if (context.op == .len) {
             return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(arr_len) };
         }
-        if (std.mem.eql(u8, meth_name, "is_empty")) {
+        if (context.op == .is_empty) {
             return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(if (arr_len == 0) 1 else 0) };
         }
     }
 
     // Option and Result share a tag followed by a single payload slot.
     if (args.len == 0 and deref_ty < self.tctx.types.len) {
-        const project_mut = std.mem.eql(u8, meth_name, "as_deref_mut");
-        const project = project_mut or std.mem.eql(u8, meth_name, "as_deref");
-        const is_mut = project_mut or std.mem.eql(u8, meth_name, "as_mut");
+        const project_mut = context.op == .as_deref_mut;
+        const project = project_mut or context.op == .as_deref;
+        const is_mut = project_mut or context.op == .as_mut;
         const variant = self.tctx.types.items(.tag)[deref_ty];
-        if ((project or is_mut or std.mem.eql(u8, meth_name, "as_ref")) and (variant == .option_ty or variant == .result_ty)) {
+        if ((project or is_mut or context.op == .as_ref) and (variant == .option_ty or variant == .result_ty)) {
             const option = variant == .option_ty;
             const src_ptr = (try self.loadThroughRefs(recv)).val;
             const tag = try self.b.load64(src_ptr, 0);
@@ -516,8 +515,8 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
     if (deref_ty < self.tctx.types.len) {
         const tag = self.tctx.types.items(.tag)[deref_ty];
         if (tag == .option_ty or tag == .result_ty) {
-            const inspect_err = tag == .result_ty and std.mem.eql(u8, meth_name, "inspect_err");
-            if (args.len == 1 and (inspect_err or std.mem.eql(u8, meth_name, "inspect"))) {
+            const inspect_err = tag == .result_ty and context.op == .inspect_err;
+            if (args.len == 1 and (inspect_err or context.op == .inspect)) {
                 try self.consumeLocal(recv_node, .move);
                 const value = try self.emitSnapshot((try self.loadThroughRefs(recv)).val, deref_ty);
                 const payload = if (inspect_err) self.tctx.types.items(.b)[deref_ty] else self.tctx.types.items(.a)[deref_ty];
@@ -537,21 +536,21 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
                 try self.b.sealBlock(done);
                 return value;
             }
-            if (args.len == 1 and std.mem.eql(u8, meth_name, "unwrap_or")) {
+            if (args.len == 1 and context.op == .unwrap_or) {
                 try self.consumeLocal(recv_node, .move);
                 return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .{ .eager = args[0] });
             }
-            if (args.len == 1 and std.mem.eql(u8, meth_name, "unwrap_or_else")) {
+            if (args.len == 1 and context.op == .unwrap_or_else) {
                 try self.consumeLocal(recv_node, .move);
                 return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .{ .lazy = args[0] });
             }
-            if (args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_or_default")) {
+            if (args.len == 0 and context.op == .unwrap_or_default) {
                 try self.consumeLocal(recv_node, .move);
                 return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .default);
             }
         }
     }
-    return @import("variants_lookup.zig").dispatch(self, context, recv, deref_ty, string);
+    return @import("variants_lookup/mod.zig").dispatch(self, context, recv, deref_ty, string);
 }
 
 // Store short escapes inline in fixed-width records, with the length first.

@@ -554,7 +554,7 @@ test "sibling imports through a parent glob preserve type and constant bindings"
 }
 
 test "lower wavefront publishes shared statics once" {
-    const driver = @import("../core/driver.zig");
+    const driver = @import("../core/driver/mod.zig");
     const gpa = std.heap.smp_allocator;
     const source = comptime blk: {
         var text: []const u8 =
@@ -601,7 +601,7 @@ test "lower wavefront publishes shared statics once" {
 }
 
 test "lower wavefront relocates iterator item types and generated next functions" {
-    const driver = @import("../core/driver.zig");
+    const driver = @import("../core/driver/mod.zig");
     const gpa = std.heap.smp_allocator;
     const source = comptime blk: {
         var text: []const u8 =

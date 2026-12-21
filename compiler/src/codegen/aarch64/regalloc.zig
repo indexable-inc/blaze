@@ -1,5 +1,5 @@
 const std = @import("std");
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const types = @import("types.zig");
 
 const Arm = @import("../regalloc.zig").For(struct {

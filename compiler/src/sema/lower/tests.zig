@@ -88,7 +88,7 @@ test "lower wavefront and on-demand bodies preserve serial SSA and discovery ord
     _ = try root.ensureMonoFn(gpa, &ws, &res, &tc, &lazy, serial.fn_specs.items[serial.main_fn.?].item_id, typeck.TY_ERROR, @splat(typeck.TY_ERROR));
     var next: usize = 0;
     while (next < lazy.work_queue.items.len) : (next += 1)
-        try @import("core/driver.zig").lowerSingleFunction(gpa, &ws, &res, &tc, &lazy, .{}, lazy.work_queue.items[next]);
+        try @import("core/driver/mod.zig").lowerSingleFunction(gpa, &ws, &res, &tc, &lazy, .{}, lazy.work_queue.items[next]);
     try std.testing.expect(serial.work_queue.items.len >= 18);
     for ([_]*root.LoweredModule{ &parallel, &lazy }) |out| {
         try std.testing.expectEqualSlices(u8, serial.module.rodata.items, out.module.rodata.items);

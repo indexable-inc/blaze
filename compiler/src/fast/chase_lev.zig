@@ -232,6 +232,9 @@ pub fn WorkStealingScheduler(comptime Job: type) type {
                 while (s.wait.loadAcquireWeak(&s.failure) == 0) {
                     const job = self.next() orelse {
                         if (s.active.load(.acquire) == 0) return;
+                        // A miss probes only one victim. Parking on completion
+                        // here could strand work on a different deque because
+                        // child publication does not signal the pool epoch.
                         s.wait.spinWaitTimed();
                         continue;
                     };

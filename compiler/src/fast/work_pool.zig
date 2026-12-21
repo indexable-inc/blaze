@@ -38,6 +38,7 @@ pub const BumpArena = struct {
     }
 };
 
+const sync = @import("sync.zig");
 const chase = @import("chase_lev.zig");
 pub const ChaseLevDeque = chase.ChaseLevDeque;
 pub const Deque = chase.Deque;
@@ -89,7 +90,7 @@ pub const WorkPool = struct {
     threads: [63]std.Thread = undefined,
     epoch: Atomic(u32) align(64) = .init(0),
     sleeping_workers: Atomic(u32) align(64) = .init(0),
-    done_workers: Atomic(u32) align(64) = .init(0),
+    completion: sync.Completion align(64) = .{},
     next_idx: Atomic(usize) align(64) = .init(0),
     job: ?Job align(64) = null,
     const Job = struct {
@@ -165,7 +166,7 @@ pub const WorkPool = struct {
             }
             seen = self.epoch.load(.acquire);
             self.execute(self.job orelse return, id);
-            _ = self.done_workers.fetchAdd(1, .release);
+            self.completion.finish(self.io);
         }
     }
     fn execute(self: *WorkPool, job: Job, id: usize) void {
@@ -251,13 +252,10 @@ pub const WorkPool = struct {
         const expected_done = self.slots.len - 1;
         if (expected_done == 0) return self.execute(job, 0);
         self.job = job;
-        self.done_workers.store(0, .monotonic);
+        self.completion.reset(@intCast(expected_done));
         self.publish();
         self.execute(job, 0);
-        var spins: usize = 0;
-        while (self.done_workers.load(.acquire) != expected_done) : (spins += 1) {
-            if (spins < 400) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
-        }
+        self.completion.wait(self.io);
     }
 
     // Avoid wrapping the cursor on the final unsuccessful claims.
@@ -270,7 +268,7 @@ pub const WorkPool = struct {
     }
 };
 
-var shared_pool_mutex: std.Io.Mutex = .init;
+var shared_pool_mutex: sync.Lock = .{};
 var shared_pool_instance: ?*WorkPool = null;
 
 pub const SharedPoolLease = struct {
@@ -281,7 +279,7 @@ pub const SharedPoolLease = struct {
         if (self.owned) {
             self.pool.deinit();
         } else {
-            shared_pool_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+            shared_pool_mutex.unlock();
         }
     }
 };
@@ -296,8 +294,8 @@ pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
         };
     }
     const parking = std.Io.Threaded.global_single_threaded.io();
-    shared_pool_mutex.lockUncancelable(parking);
-    errdefer shared_pool_mutex.unlock(parking);
+    shared_pool_mutex.lock();
+    errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
         const cpus = std.Thread.getCpuCount() catch 4;
         shared_pool_instance = try WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(18, cpus), 0);

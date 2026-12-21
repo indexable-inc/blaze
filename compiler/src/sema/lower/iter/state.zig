@@ -94,7 +94,7 @@ const LazyState = struct {
     fn translate(s: *LazyState, spec: *IterSpec) anyerror!void {
         const tc = s.parent.tctx;
         const ty = tc.derefAll(spec.source.ty);
-        if (spec.builtin == .none and spec.next_fn == null) {
+        if (spec.builtin == .none) {
             // Collection sources have already been projected to (base, length).
             const tag = tc.types.items(.tag)[ty];
             if (tag == .array and !spec.borrow or s.parent.isDeque(ty) or (tag == .range_ty and tc.isInt128(tc.types.items(.a)[ty]))) {
@@ -105,7 +105,7 @@ const LazyState = struct {
         if (spec.builtin == .repeat_with) try s.capture(&spec.builtin.repeat_with);
         if (spec.full_span) |id| spec.full_span = try s.counter(id);
         spec.index = try s.counter(spec.index);
-        spec.end = if (spec.next_fn == null) try s.counter(spec.end) else try s.child.iteratorCounter();
+        spec.end = if (spec.builtin != .custom) try s.counter(spec.end) else try s.child.iteratorCounter();
         if (spec.cycle) spec.cycle_start = try s.word(spec.cycle_start);
         spec.last = try s.adapters(spec.last);
     }
@@ -115,7 +115,7 @@ fn canReify(self: *FnLowerer, spec: IterSpec) bool {
     if (spec.flat_map != null or spec.set_op != null or spec.mode != .elements) return false;
     switch (spec.builtin) {
         .chain, .local_peek, .buf_lines, .path_ancestors => return false,
-        else => {},
+        .none, .custom, .chars, .char_indices, .peekable, .directory, .dyn_iter, .argv, .causes, .repeat, .repeat_with, .from_fn => {},
     }
     var cursor = spec.last;
     while (cursor) |index| {
@@ -169,7 +169,6 @@ pub const IterSpec = struct {
     set_op: ?struct { other: Val, combine: bool } = null,
     item_hint: TypeId = typeck.TY_ERROR,
     source: Val,
-    next_fn: ?ItemId = null,
     index: VarId,
     end: VarId,
     cycle: bool = false,
@@ -180,6 +179,7 @@ pub const IterSpec = struct {
     projection: enum { pairs, keys, values } = .pairs,
     builtin: union(enum) {
         none,
+        custom: ItemId,
         chars,
         char_indices,
         peekable,
@@ -197,7 +197,37 @@ pub const IterSpec = struct {
     } = .none,
     last: ?usize = null,
     mode: IterMode = .elements,
-    flat_map: ?struct { mapper: ?IterCallable, data: VarId } = null,
+    flat_map: ?FlatMap = null,
+
+    const FlatMap = struct { mapper: ?IterCallable, data: VarId };
+
+    /// Select one polling strategy before lowering the adapter chain.
+    /// Keep this derived: cloning and reification replace cursor operands.
+    pub const Source = union(enum) {
+        flat: FlatMap,
+        indexed: IterMode,
+        ancestors,
+        repeat,
+        repeat_with: IterCallable,
+        from_fn,
+        poll,
+    };
+
+    pub fn producer(spec: *const IterSpec) Source {
+        if (spec.flat_map) |flat| return .{ .flat = flat };
+        return switch (spec.builtin) {
+            .none => .{ .indexed = spec.mode },
+            .path_ancestors => .ancestors,
+            .repeat => .repeat,
+            .repeat_with => |callable| .{ .repeat_with = callable },
+            .from_fn => .from_fn,
+            .custom, .chars, .char_indices, .peekable, .local_peek, .directory, .dyn_iter, .argv, .causes, .chain, .buf_lines => .poll,
+        };
+    }
+
+    pub fn indexedElements(spec: *const IterSpec) bool {
+        return spec.producer() == .indexed and spec.mode == .elements;
+    }
 };
 
 pub const Adapter = struct {

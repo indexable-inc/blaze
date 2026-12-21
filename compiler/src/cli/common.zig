@@ -7,24 +7,23 @@ const report = @import("../report/mod.zig");
 
 pub const OutputConfig = report.OutputConfig;
 pub var cfg: OutputConfig = .{};
-pub var cli_io: Io = undefined;
 pub var command: Bytes = "blaze";
 
-pub fn emitReport(rep: report.Report) !void {
-    if (cfg.report_html) |path| try report.writeHtmlReport(cli_io, path, rep);
+pub fn emitReport(io: Io, rep: report.Report) !void {
+    if (cfg.report_html) |path| try report.writeHtmlReport(io, path, rep);
     const machine = switch (cfg.format) {
         .json, .agent, .html => true,
         .tty, .plain => false,
     };
     var buf: [4096]u8 = undefined;
-    var file: Io.File.Writer = .init(if (machine and !eq(command, "run")) .stdout() else .stderr(), cli_io, &buf);
+    var file: Io.File.Writer = .init(if (machine and !eq(command, "run")) .stdout() else .stderr(), io, &buf);
     try report.render(rep, cfg.format, &file.interface);
     try file.interface.flush();
 }
 
-pub fn legacyHint(h: report.Hint) !void {
+pub fn legacyHint(io: Io, h: report.Hint) !void {
     var buf: [1024]u8 = undefined;
-    var file: Io.File.Writer = .init(.stderr(), cli_io, &buf);
+    var file: Io.File.Writer = .init(.stderr(), io, &buf);
     try report.renderHint(h, cfg.format, &file.interface);
     try file.interface.flush();
 }
@@ -52,7 +51,7 @@ pub fn printError(message: Bytes) void {
         else
             &.{fix};
         rep.fixes = &.{.{ .title = "Next step", .options = options }};
-        emitReport(rep) catch |err| {
+        emitReport(std.Options.debug_io, rep) catch |err| {
             std.debug.print("blaze: error: {s} (report: {s})\n", .{ message, @errorName(err) });
         };
         return;

@@ -455,3 +455,30 @@ test "slice views preserve byte width through conversions and closure capture" {
         \\}
     );
 }
+
+test "fmt writer failure stops a nested Display before the next write" {
+    try runCheck("fmt_stop",
+        \\use std::fmt::{self, Write};
+        \\struct Reject { calls: usize }
+        \\impl Write for Reject {
+        \\    fn write_str(&mut self, s: &str) -> fmt::Result {
+        \\        self.calls += 1;
+        \\        assert_eq!(s, "first");
+        \\        Err(fmt::Error)
+        \\    }
+        \\}
+        \\struct Stream { n: usize }
+        \\impl fmt::Display for Stream {
+        \\    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        \\        f.write_str("first")?;
+        \\        assert_eq!(self.n, 0);
+        \\        f.write_char('x')
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    let mut out = Reject { calls: 0 };
+        \\    assert!(write!(out, "{}tail", Stream { n: 1 }).is_err());
+        \\    assert_eq!(out.calls, 1);
+        \\}
+    );
+}

@@ -11,7 +11,7 @@ pub const emitIxtv1Packet = sfi.emitIxtv1Packet;
 pub const verifyIxtv1Packet = sfi.verifyIxtv1Packet;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 
 pub const CodegenMode = enum {
     native,

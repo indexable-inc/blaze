@@ -12,7 +12,8 @@ const FormatLoop = @import("format.zig").FormatLoop;
 
 pub fn formatOk(self: *FnLowerer) !Val {
     const result_ty = try self.tctx.internResult(self.gpa, typeck.TY_VOID, typeck.TY_I64);
-    return self.emitResultOk(.{ .kind = .void_val, .ty = typeck.TY_VOID }, result_ty);
+    // A later failed write sets the tag. fmt::Error has a zero i64 payload.
+    return .{ .kind = .agg_ptr, .ty = result_ty, .val = try self.zeroedSlot(result_ty) };
 }
 
 pub fn literalBytes(self: *FnLowerer, bytes: []const u8, ty: TypeId) !Val {

@@ -7,8 +7,8 @@ pub const sfi_test_runner = @import("../accel/mod.zig").sfi_test_runner;
 
 const Io = std.Io;
 const valid_store = @import("../valid_store.zig");
-const workspace = @import("../sema/workspace.zig");
-const resolve = @import("../sema/resolve.zig");
+const workspace = @import("../sema/workspace/mod.zig");
+const resolve = @import("../sema/resolve/mod.zig");
 const common = @import("common.zig");
 const diagnose = @import("common.zig").diagnose;
 const readManifest = @import("common.zig").readManifest;
@@ -35,6 +35,7 @@ pub const TestEnv = struct {
     pending: ?Target.Package = null,
     has_integration_tests: bool = false,
     environ: std.process.Environ = .empty,
+    io: Io,
 
     fn change(key: [:0]const u8, value: ?[:0]const u8) !void {
         const rc = if (windows)
@@ -58,10 +59,10 @@ pub const TestEnv = struct {
     pub fn deinit(self: *TestEnv, gpa: Allocator) void {
         while (self.variables.pop()) |v| change(v.key, v.old) catch |err|
             std.log.err("cannot restore {s}: {s}", .{ v.key, @errorName(err) });
-        for (self.outputs.items) |output| Io.Dir.deleteFileAbsolute(common.cli_io, output) catch |err| {
+        for (self.outputs.items) |output| Io.Dir.deleteFileAbsolute(self.io, output) catch |err| {
             if (err != error.FileNotFound) std.log.err("cannot remove {s}: {s}", .{ output, @errorName(err) });
         };
-        if (self.temp_dir) |dir| Io.Dir.deleteDirAbsolute(common.cli_io, dir) catch |err|
+        if (self.temp_dir) |dir| Io.Dir.deleteDirAbsolute(self.io, dir) catch |err|
             std.log.err("cannot remove {s}: {s}", .{ dir, @errorName(err) });
         self.storage.promote(gpa).deinit();
     }
@@ -74,22 +75,22 @@ pub const TestEnv = struct {
         return (try env.createPosixBlock(tmp, .{})).slice;
     }
 
-    pub fn init(gpa: Allocator, path: Bytes, environ: std.process.Environ, list: bool) !TestEnv {
-        var self: TestEnv = .{ .environ = environ };
-        if (valid_store.parseValId(path) != null or !try workspace.pathExists(common.cli_io, path)) return self;
+    pub fn init(gpa: Allocator, io: Io, path: Bytes, environ: std.process.Environ, list: bool) !TestEnv {
+        var self: TestEnv = .{ .environ = environ, .io = io };
+        if (valid_store.parseValId(path) != null or !try workspace.pathExists(io, path)) return self;
         errdefer self.deinit(gpa);
         {
             var arena = self.storage.promote(gpa);
             defer self.storage = arena.state;
             const tmp = arena.allocator();
-            const full = try Io.Dir.cwd().realPathFileAlloc(common.cli_io, path, tmp);
-            const directory = (try Io.Dir.cwd().statFile(common.cli_io, full, .{})).kind == .directory;
+            const full = try Io.Dir.cwd().realPathFileAlloc(io, path, tmp);
+            const directory = (try Io.Dir.cwd().statFile(io, full, .{})).kind == .directory;
             var parent: ?Bytes = if (directory) full else std.fs.path.dirname(full);
             var under_tests = false;
             while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
                 under_tests = under_tests or eq(std.fs.path.basename(dir), "tests");
-                if (!try workspace.pathExists(common.cli_io, try std.fs.path.join(tmp, &.{ dir, "Cargo.toml" }))) continue;
-                const data = try readManifest(tmp, common.cli_io, dir);
+                if (!try workspace.pathExists(io, try std.fs.path.join(tmp, &.{ dir, "Cargo.toml" }))) continue;
+                const data = try readManifest(tmp, io, dir);
                 try self.put(tmp, "CARGO_MANIFEST_DIR", dir);
                 try self.put(tmp, "CARGO_PKG_NAME", data.package.name);
                 try self.put(tmp, "CARGO_PKG_VERSION", data.package.version);
@@ -98,7 +99,7 @@ pub const TestEnv = struct {
                 const tests = try std.fs.path.join(tmp, &.{ dir, "tests" });
                 self.pending = pkg;
                 self.has_integration_tests = under_tests or data.tests.items.len != 0 or
-                    (try workspace.pathExists(common.cli_io, tests) and (try Io.Dir.cwd().statFile(common.cli_io, tests, .{})).kind == .directory);
+                    (try workspace.pathExists(io, tests) and (try Io.Dir.cwd().statFile(io, tests, .{})).kind == .directory);
                 break;
             }
         }
@@ -137,9 +138,9 @@ pub const TestEnv = struct {
         const lib_src: ?Bytes = if (pkg.data.lib_path) |rel|
             try std.fs.path.join(tmp, &.{ pkg.dir, rel })
         else
-            try workspace.implicitSource(tmp, common.cli_io, pkg.dir, "src/lib");
+            try workspace.implicitSource(tmp, self.io, pkg.dir, "src/lib");
         if (lib_src) |lib_path| {
-            if (try workspace.pathExists(common.cli_io, lib_path)) {
+            if (try workspace.pathExists(self.io, lib_path)) {
                 const raw_name = pkg.data.lib_name orelse pkg.data.package.name;
                 if (raw_name.len != 0) {
                     const lib_name = try tmp.dupe(u8, raw_name);
@@ -152,22 +153,22 @@ pub const TestEnv = struct {
             }
         }
         for (pkg.data.bins.items) |entry| {
-            const src = try pkg.binary(tmp, common.cli_io, entry);
+            const src = try pkg.binary(tmp, self.io, entry);
             const name = if (entry.name.len != 0) entry.name else std.fs.path.stem(src);
             try self.buildBin(gpa, tmp, name, src, bin_deps.items, release);
         }
         if (pkg.data.bins.items.len == 0 and pkg.data.package.name.len != 0) {
-            if (try workspace.implicitSource(tmp, common.cli_io, pkg.dir, "src/main")) |src|
+            if (try workspace.implicitSource(tmp, self.io, pkg.dir, "src/main")) |src|
                 try self.buildBin(gpa, tmp, pkg.data.package.name, src, bin_deps.items, release);
         }
         const base = try std.fs.path.join(tmp, &.{ pkg.dir, "src", "bin" });
-        var dir = Io.Dir.openDirAbsolute(common.cli_io, base, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = Io.Dir.openDirAbsolute(self.io, base, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
-        defer dir.close(common.cli_io);
+        defer dir.close(self.io);
         var it = dir.iterate();
-        while (try it.next(common.cli_io)) |entry| {
+        while (try it.next(self.io)) |entry| {
             if (entry.kind == .directory or !workspace.isSource(entry.name)) continue;
             const src = try std.fs.path.join(tmp, &.{ base, entry.name });
             try self.buildBin(gpa, tmp, std.fs.path.stem(src), src, bin_deps.items, release);
@@ -180,10 +181,10 @@ pub const TestEnv = struct {
         if (self.temp_dir == null) {
             const root = if (windows) workspace.lookupEnv(self.environ, "TEMP") orelse return error.NoTempDirectory else workspace.lookupEnv(self.environ, "TMPDIR") orelse "/tmp";
             var nonce: u128 = undefined;
-            common.cli_io.random(std.mem.asBytes(&nonce));
+            self.io.random(std.mem.asBytes(&nonce));
             const leaf = try std.fmt.allocPrint(tmp, "blaze-test-{x}", .{nonce});
-            const dir = try std.fs.path.join(tmp, &.{ try absolute(tmp, common.cli_io, root), leaf });
-            try Io.Dir.createDirAbsolute(common.cli_io, dir, if (windows) .default_dir else .fromMode(0o700));
+            const dir = try std.fs.path.join(tmp, &.{ try absolute(tmp, self.io, root), leaf });
+            try Io.Dir.createDirAbsolute(self.io, dir, if (windows) .default_dir else .fromMode(0o700));
             self.temp_dir = dir;
         }
         const leaf = try std.fmt.allocPrint(tmp, "{d}{s}", .{ self.outputs.items.len, if (windows) ".exe" else "" });
@@ -191,7 +192,7 @@ pub const TestEnv = struct {
         try self.outputs.append(tmp, output);
         var buf: [512]u8 = undefined;
         var sink = Io.Writer.Discarding.init(&buf);
-        const status = try emitBuild(gpa, common.cli_io, &sink.writer, .{
+        const status = try emitBuild(gpa, self.io, &sink.writer, .{
             .silent = true,
             .target = .{ .positional = src, .quiet = true },
             .build_target = switch (builtin.os.tag) {

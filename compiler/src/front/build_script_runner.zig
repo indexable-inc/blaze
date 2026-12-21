@@ -7,7 +7,7 @@ const A = std.mem.Allocator;
 const List = std.ArrayList(Str);
 const bad = error.UnsupportedBuildScript;
 const EvalError = error{ UnsupportedBuildScript, BuildScriptDepth, MissingBuildVariable, InvalidOutputPath, InvalidLiteral, OutOfMemory };
-pub const out_dir = @import("macro.zig").virtual_out_dir;
+pub const out_dir = @import("macro/mod.zig").virtual_out_dir;
 pub const Pair = struct { key: Str, value: Str };
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);

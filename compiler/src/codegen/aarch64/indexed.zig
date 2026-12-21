@@ -1,5 +1,5 @@
 const std = @import("std");
-const Function = @import("../../ir/ssa.zig").Function;
+const Function = @import("../../ir/ssa/mod.zig").Function;
 const types = @import("types.zig");
 const emit = @import("emit.zig");
 const enc = @import("enc.zig");

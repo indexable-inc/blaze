@@ -1,7 +1,7 @@
 //! Resolve function addresses in SSA. Never infer a closed world from the
 //! module's address-taken set: arguments and loads can supply foreign targets.
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const inliner = @import("inliner.zig");
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;

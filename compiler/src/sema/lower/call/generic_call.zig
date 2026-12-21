@@ -168,8 +168,7 @@ pub fn emitGenericItemCallWithReceiver(
     if (effective_recv == null and finfo.params.len != 0 and
         target_ast.nodes.items(.lhs)[finfo.params[0]] == parser.null_node and effective_args.len != 0)
     {
-        const recv_val = try self.lowerExpr(effective_args[0]);
-        if (self.recovering and recv_val.ty == typeck.TY_ERROR) return self.poisonVal();
+        const recv_val = try @import("construct.zig").lowerArgument(self, effective_args[0], typeck.TY_ERROR) orelse return self.poisonVal();
         effective_recv = recv_val;
         receiver_node = effective_args[0];
         effective_args = effective_args[1..];
@@ -253,9 +252,7 @@ pub fn emitGenericItemCallWithReceiver(
             }
             break :blk typeck.TY_ERROR;
         } else typeck.TY_ERROR;
-        eval_args[ai] = try self.lowerExprWithHint(effective_args[ai], arg_hint);
-        if (movesByValue(self.tctx, arg_hint)) try self.consumeLocal(effective_args[ai], .move);
-        if (self.recovering and eval_args[ai].ty == typeck.TY_ERROR) return self.poisonVal();
+        eval_args[ai] = try @import("construct.zig").lowerOperand(self, effective_args[ai], arg_hint, .inferred) orelse return self.poisonVal();
         if (pi < finfo.params.len and self.iterators.contains(eval_args[ai].val)) {
             const param = target_ast.nodes.items(.rhs)[finfo.params[pi]];
             if (param == parser.null_node) continue;

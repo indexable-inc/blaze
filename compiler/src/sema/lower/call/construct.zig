@@ -61,19 +61,30 @@ pub fn constructTupleStruct(self: *FnLowerer, declared: TypeId, args: anytype) a
     return .{ .kind = .agg_ptr, .ty = sty, .val = slot };
 }
 
-/// By-value builtin arguments transfer the binding to the destination.
 pub fn lowerOwnedArgument(self: *FnLowerer, node: NodeIndex, hint: TypeId) anyerror!?Val {
-    const value = try lowerArgument(self, node, hint) orelse return null;
-    try self.consumeLocal(node, .move);
-    return value;
+    return lowerOperand(self, node, hint, .owned);
 }
 
-/// Stop before a builtin consumes a poisoned operand, including inline
-/// conversions that would otherwise erase its type.
 pub fn lowerArgument(self: *FnLowerer, node: NodeIndex, hint: TypeId) anyerror!?Val {
+    return lowerOperand(self, node, hint, .borrowed);
+}
+
+const Operand = enum { borrowed, owned, parameter, inferred, virtual };
+
+/// Generic inference records a move even during error recovery. Virtual calls
+/// evaluate the entire argument list before emitAbiCall checks for poison.
+pub fn lowerOperand(self: *FnLowerer, node: NodeIndex, hint: TypeId, comptime mode: Operand) anyerror!(if (mode == .virtual) Val else ?Val) {
     const value = try self.lowerExprWithHint(node, hint);
-    if (self.recovering and value.ty == typeck.TY_ERROR) return null;
-    return value;
+    if (mode == .virtual) return value;
+    const poisoned = self.recovering and value.ty == typeck.TY_ERROR;
+    if (poisoned and mode != .inferred) return null;
+    const transfer = switch (mode) {
+        .owned => true,
+        .borrowed, .virtual => false,
+        .parameter, .inferred => @import("../traits/ownership.zig").movesByValue(self.tctx, hint),
+    };
+    if (transfer) try self.consumeLocal(node, .move);
+    return if (poisoned and mode == .inferred) null else value;
 }
 
 pub fn unknownFunction(self: *FnLowerer, node: NodeIndex, segs: PathSegs) error{UnknownFunction} {

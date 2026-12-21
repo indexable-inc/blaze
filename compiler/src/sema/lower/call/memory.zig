@@ -22,28 +22,29 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
     const last_str = site.last_str;
     const scoped_owner = site.scoped_owner;
     const imported_fn = site.imported_fn;
-    if (args.len == 0 and scoped_owner == null and segs.len >= 2 and std.mem.eql(u8, last_str, "of") and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "TypeId")) {
+    if (args.len == 0 and scoped_owner == null and segs.len >= 2 and site.op == .of and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "TypeId")) {
         const span = path_turbofish orelse return error.UnsupportedConstruct;
         var ty = try self.resolveTypeSpan(span[0], span[1]);
         if (span[1] == span[0] + 1 and FnLowerer.typeHasParam(self.tctx, ty)) {
             const name = try self.ws.interner.intern(self.gpa, self.tokSlice(span[0]));
-            ty = try @import("../methods/resolve_method.zig").localAlias(self, span[0], span[1], name) orelse ty;
+            ty = try @import("../methods/resolve_method/mod.zig").localAlias(self, span[0], span[1], name) orelse ty;
         }
         if (FnLowerer.typeHasParam(self.tctx, ty)) return error.UnsupportedConstruct;
         return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.constU64(try self.tctx.runtimeType(ty)) };
     }
-    if (args.len == 0 and std.mem.eql(u8, last_str, "zeroed") and segs.len >= 2 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem") and scoped_owner == null) {
+    if (args.len == 0 and site.op == .zeroed and segs.len >= 2 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem") and scoped_owner == null) {
         const ty = if (path_turbofish) |span| try self.resolveTypeSpan(span[0], span[1]) else if (hint_ty != typeck.TY_ERROR) hint_ty else try inferZeroed(self, call_node);
         if (typeHasUnknown(self.tctx, ty)) return error.UnsupportedConstruct;
         return try self.emitLoadTyped(try self.zeroedSlot(ty), 0, ty);
     }
 
-    if (site.member(self, "iter")) |name| {
+    if (site.function != null and site.function.? == .iter) {
+        const function = site.function.?.iter;
         const item_hint = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .vec_ty)
             self.bufferElem(hint_ty)
         else
             typeck.TY_ERROR;
-        if (args.len == 0 and std.mem.eql(u8, name, "empty")) {
+        if (args.len == 0 and function == .empty) {
             const elem = if (path_turbofish) |span|
                 try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1])
             else
@@ -51,11 +52,11 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
             const none = try self.emitOptionNone(try self.tctx.internOption(self.gpa, elem));
             return try self.iteratorHandle(try self.iteratorSource(none, false) orelse return error.UnsupportedConstruct);
         }
-        if (args.len == 1 and std.mem.eql(u8, name, "once")) {
+        if (args.len == 1 and function == .once) {
             const single = try self.emitOptionSome((try lowerOwnedArgument(self, args[0], item_hint) orelse return try self.poisonVal()), typeck.TY_ERROR);
             return try self.iteratorHandle(try self.iteratorSource(single, false) orelse return error.UnsupportedConstruct);
         }
-        if (args.len == 1 and std.mem.eql(u8, name, "repeat")) {
+        if (args.len == 1 and function == .repeat) {
             const value = (try lowerOwnedArgument(self, args[0], item_hint) orelse return try self.poisonVal());
             return try self.iteratorHandle(.{
                 .source = value,
@@ -64,8 +65,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
                 .end = try self.iteratorCounter(),
             });
         }
-        const from_fn = std.mem.eql(u8, name, "from_fn");
-        if (args.len == 1 and (from_fn or std.mem.eql(u8, name, "repeat_with"))) {
+        const from_fn = function == .from_fn;
+        if (args.len == 1 and (from_fn or function == .repeat_with)) {
             const call = try self.iterCallable(args[0]);
             // Materialize captures while the mapper's locals are still in scope.
             const source: Val = if (from_fn and a.nodes.items(.tag)[args[0]] == .expr_closure)
@@ -80,8 +81,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
             });
         }
     }
-    const ptr_fn = site.member(self, "ptr") orelse "";
-    if (args.len == 3 and std.mem.eql(u8, ptr_fn, "swap_nonoverlapping")) {
+    const ptr_fn = site.member(.ptr) orelse "";
+    if (args.len == 3 and site.function != null and site.function.? == .ptr) {
         const explicit = if (path_turbofish) |span|
             try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1])
         else
@@ -147,7 +148,7 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
         if (pointerOp(ptr_fn, args.len - 1, false)) |op|
             return try self.pointerOperation((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), op, args[1..]);
     }
-    if (args.len == 1 and segs.len >= 2 and std.mem.eql(u8, last_str, "parse") and
+    if (args.len == 1 and segs.len >= 2 and site.op == .parse and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "str"))
     {
         if (path_turbofish) |span| {
@@ -155,8 +156,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
             return try self.parseValue(target, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         }
     }
-    const bounded = args.len == 1 and std.mem.eql(u8, last_str, "sync_channel");
-    if ((bounded or (args.len == 0 and std.mem.eql(u8, last_str, "channel"))) and segs.len >= 2 and
+    const bounded = args.len == 1 and site.op == .sync_channel;
+    if ((bounded or (args.len == 0 and site.op == .channel)) and segs.len >= 2 and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mpsc"))
     {
         const elem = if (path_turbofish) |span|
@@ -190,7 +191,7 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
         }
         return try self.tuplePair(ends[0], ends[1]);
     }
-    if (args.len == 1 and std.mem.eql(u8, last_str, "drop") and try self.isMemDrop(segs)) {
+    if (args.len == 1 and site.op == .drop and try self.isMemDrop(segs)) {
         var arg = args[0];
         while (a.nodes.items(.tag)[arg] == .expr_paren) arg = a.nodes.items(.lhs)[arg];
         const value = (try lowerArgument(self, arg, typeck.TY_ERROR) orelse return try self.poisonVal());
@@ -219,8 +220,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
         }
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    const mem = site.member(self, "mem") orelse if (segs.len == 1 and imported_fn == null) last_str else "";
-    if (args.len == 1 and std.mem.eql(u8, mem, "size_of_val")) {
+    const mem = if (site.function != null and site.function.? == .mem) site.function.?.mem else null;
+    if (args.len == 1 and mem == .size_of_val) {
         const tc = self.tctx;
         const expected = if (path_turbofish) |span| try tc.internRef(self.gpa, try self.resolveTypeSpan(span[0], span[1]), false) else typeck.TY_ERROR;
         // Evaluate even sized operands exactly once, and peel just the outer borrow.
@@ -237,9 +238,9 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
             try self.b.constU64(tc.layoutOf(target).size);
         return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = bytes };
     }
-    const size_of = std.mem.eql(u8, mem, "size_of");
-    const needs_drop = std.mem.eql(u8, mem, "needs_drop");
-    if (args.len == 0 and (size_of or std.mem.eql(u8, mem, "align_of") or needs_drop)) {
+    const size_of = mem == .size_of;
+    const needs_drop = mem == .needs_drop;
+    if (args.len == 0 and (size_of or mem == .align_of or needs_drop)) {
         if (path_turbofish) |span| {
             if (span[1] == span[0] + 1) {
                 if (try @import("simd.zig").vectorType(self, self.tokSlice(span[0]))) |vector| {
@@ -258,8 +259,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
         }
     }
 
-    const SliceCtor = enum { from_raw_parts, from_raw_parts_mut, from_ref, from_mut };
-    if (std.meta.stringToEnum(SliceCtor, site.member(self, "slice") orelse "")) |ctor| {
+    if (site.function != null and site.function.? == .slice) {
+        const ctor = site.function.?.slice;
         const raw = ctor == .from_raw_parts or ctor == .from_raw_parts_mut;
         const mut = ctor == .from_mut or ctor == .from_raw_parts_mut;
         if (args.len != @as(usize, if (raw) 2 else 1)) return error.UnsupportedConstruct;
@@ -290,9 +291,9 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
         return .{ .kind = .slice, .ty = ty, .val = try self.toScalar(data), .len = len };
     }
 
-    const utf8_mut = std.mem.eql(u8, last_str, "from_utf8_unchecked_mut");
+    const utf8_mut = site.op == .from_utf8_unchecked_mut;
     if (args.len == 1 and segs.len >= 2 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "str") and
-        (utf8_mut or std.mem.eql(u8, last_str, "from_utf8_unchecked")))
+        (utf8_mut or site.op == .from_utf8_unchecked))
     {
         var bytes = try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         if (self.tctx.sliceElemType(bytes.ty) != typeck.TY_U8) return error.UnsupportedConstruct;
@@ -300,7 +301,7 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []
         return bytes;
     }
 
-    if (std.mem.eql(u8, last_str, "from_utf8") and args.len == 1) {
+    if (site.op == .from_utf8 and args.len == 1) {
         const bv = try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         const detail = try self.b.call(try self.helper(.utf8_error), .u64, &.{ bv.val, bv.len });
         const is_valid = try self.b.cmp(.cmp_eq, detail, try self.b.constU64(std.math.maxInt(u64)));

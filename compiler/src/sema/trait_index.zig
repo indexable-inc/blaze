@@ -389,7 +389,7 @@ fn per(start: std.Io.Timestamp, n: usize) f64 {
 test "trait_index silicon lookup and closure" {
     var idx: TraitIndex = .{};
     defer idx.deinit(t.allocator);
-    const Row = @import("resolve.zig").TraitImplRow;
+    const Row = @import("resolve/mod.zig").TraitImplRow;
     const rows = try t.allocator.alloc(Row, 1000);
     defer t.allocator.free(rows);
     for (rows, 0..) |*row, i| {

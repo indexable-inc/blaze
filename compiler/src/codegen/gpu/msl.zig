@@ -1,4 +1,4 @@
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
 
 fn spelling(t: ssa.IrType) []const u8 {

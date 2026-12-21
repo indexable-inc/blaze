@@ -32,7 +32,7 @@ pub const OsCaps = struct {
     nt_query: ?*anyopaque = null,
     copy_file2: ?*anyopaque = null,
 
-    fn probe() OsCaps {
+    fn probe() error{}!OsCaps {
         var c: OsCaps = .{};
         if (os == .windows) {
             c.create_io_ring = symbol("kernelbase.dll", "CreateIoRing") != null;
@@ -44,16 +44,9 @@ pub const OsCaps = struct {
     }
 };
 
-var boot = std.atomic.Value(u8).init(0);
-var features: OsCaps = undefined;
+var features: @import("../fast/sync.zig").Once(OsCaps) = .{};
 pub fn caps() *const OsCaps {
-    if (boot.load(.acquire) != 2) {
-        if (boot.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-            features = .probe();
-            boot.store(2, .release);
-        } else while (boot.load(.acquire) != 2) std.atomic.spinLoopHint();
-    }
-    return &features;
+    return features.get(OsCaps.probe) catch unreachable;
 }
 
 fn metadata(io: Io, dir: Io.Dir, name: Bytes) !Entry {

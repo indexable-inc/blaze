@@ -290,7 +290,7 @@ pub fn emit(io: Io, path: Bytes, bytes: Bytes, exec: bool) !void {
     try file.replace(io);
 }
 
-const ws_api = @import("../sema/workspace.zig");
+const ws_api = @import("../sema/workspace/mod.zig");
 const Paths = std.StringHashMapUnmanaged(void);
 
 /// The mutable index only tells us where to scan. Binary keys always

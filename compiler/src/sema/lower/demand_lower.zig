@@ -394,10 +394,7 @@ const RodataData = struct {
             if (access == .read_index and tc.types.items(.tag)[data.ty] == .array and tc.isInt(tc.types.items(.a)[data.ty]))
                 return .{ .kind = .agg_ptr, .ty = data.ty, .val = ptr };
             // Each use of a by-value constant can be mutated independently.
-            const layout = self.tctx.layoutOf(data.ty);
-            const slot = try self.emitEntryAlloca(@max(8, layout.size), @max(8, layout.@"align"));
-            try self.emitCopyBytes(slot, ptr, data.bytes);
-            return .{ .kind = .agg_ptr, .ty = data.ty, .val = slot };
+            return self.emitSnapshot(ptr, data.ty);
         }
         if (data.count) |n| return .{ .kind = .slice, .ty = data.ty, .val = ptr, .len = try self.b.constU64(n) };
         if (data.mode == .reference) return .{ .kind = .scalar, .ty = data.ty, .val = ptr };
@@ -648,9 +645,7 @@ pub fn lowerArrayLit(self: *FnLowerer, start: u32, end: u32, hint: TypeId) anyer
                 const layout = self.tctx.layoutOf(ty);
                 if (layout.size != 0 and layout.size == image.items.len) {
                     const off = try self.out.module.addAlignedRodata(self.gpa, image.items, layout.@"align");
-                    const slot = try self.emitEntryAlloca(@max(8, layout.size), @max(8, layout.@"align"));
-                    try self.emitCopyBytes(slot, try self.b.strPtr(off, layout.size), layout.size);
-                    return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+                    return self.emitSnapshot(try self.b.strPtr(off, layout.size), ty);
                 }
             }
         }

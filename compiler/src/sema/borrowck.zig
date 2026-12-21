@@ -1,10 +1,10 @@
 //! Resolve scoped names to dense local IDs, compute last uses backwards,
 //! then interpret place accesses in evaluation order.
 const std = @import("std");
-const parser = @import("../front/parser.zig");
+const parser = @import("../front/parser/mod.zig");
 const lexer = @import("../front/lexer.zig");
-const resolve = @import("resolve.zig");
-const Workspace = @import("workspace.zig").Workspace;
+const resolve = @import("resolve/mod.zig");
+const Workspace = @import("workspace/mod.zig").Workspace;
 const Context = @import("typeck/context.zig").TypeContext;
 pub const Issue = struct {
     file: u32,

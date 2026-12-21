@@ -393,6 +393,45 @@ pub fn ioErrorMethod(self: *FnLowerer, source: Val, name: []const u8, node: Node
 
 // std is outside the parsed trait graph. Share Write's default between
 // method calls and formatted output, honoring concrete overrides first.
+// Match the same ABI used by emitAbiCall: sret, &mut Self, str pointer, str length.
+fn textMethod(self: *FnLowerer, ty: TypeId, owner: SymId) !?root.FnId {
+    const name = self.ws.interner.lookup("write_str") orelse return null;
+    const item = self.lookupReceiverMethod(ty, owner, name) orelse return null;
+    const method = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
+    const spec = self.out.fn_specs.items[method];
+    const abi = self.out.fn_abis.items[method];
+    const str_ref = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
+    const result = try self.tctx.internResult(self.gpa, typeck.TY_VOID, typeck.TY_I64);
+    if (spec.param_len != 2 or !spec.params[0].is_self or !spec.params[0].self_is_ref or spec.params[1].ty != str_ref or
+        !abi.has_sret or abi.ret_ty != result or abi.ssa_param_count != 4 or abi.ssa_ret_type != .void)
+        return error.UnsupportedConstruct;
+    return method;
+}
+
+pub fn textWriter(self: *FnLowerer, writer: Val) anyerror!?Val {
+    const ty = self.tctx.derefAll(writer.ty);
+    if (self.bufWriterInner(ty) != null or self.tctx.io_sink == ty or self.fdWriter(ty)) return null;
+    const owner = self.tctx.structNameSym(ty) orelse return null;
+    if (self.ws.interner.lookup("write_all")) |all| {
+        if (self.lookupReceiverMethod(ty, owner, all) != null) return null;
+    }
+    const method = try textMethod(self, ty, owner) orelse return null;
+    var recv = if (writer.ty == ty) try self.referenceValue(writer, true) else writer;
+    while (self.tctx.derefType(recv.ty) != ty) {
+        const inner = self.tctx.derefType(recv.ty);
+        if (inner == recv.ty) return error.UnsupportedConstruct;
+        recv = try self.emitLoadTyped(recv.val, 0, inner);
+    }
+    const Frame = @import("../../runtime_helpers/vector.zig").TextWriter;
+    const frame = try self.emitEntryAlloca(Frame.size, 8);
+    try self.b.store64(frame, recv.val, Frame.receiver);
+    try self.b.store64(frame, try self.b.fnPtr(method), Frame.method);
+    const dest = try self.newBuffer(try self.tctx.internString(self.gpa));
+    try self.b.store64(dest.val, frame, 0);
+    try self.b.store64(dest.val, try self.b.constU64(Frame.marker), 16);
+    return dest;
+}
+
 pub fn emitWriterAll(self: *FnLowerer, target: Val, data: Val, source: enum { bytes, formatted }) anyerror!Val {
     const writer = target;
     if (self.bufWriterInner(self.tctx.derefAll(target.ty))) |inner| return self.bufferedWrite(try self.loadThroughRefs(target), inner, data);
@@ -414,15 +453,9 @@ pub fn emitWriterAll(self: *FnLowerer, target: Val, data: Val, source: enum { by
     // Only formatted output guarantees UTF-8. A raw write_all call must
     // never dispatch to fmt::Write, even for a byte string literal.
     if (source == .formatted) {
-        const write_str = try self.ws.interner.intern(self.gpa, "write_str");
-        if (self.lookupReceiverMethod(ty, owner, write_str)) |item| {
-            const method = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
-            const spec = self.out.fn_specs.items[method];
-            const str_ref = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
-            if (spec.param_len != 2 or !spec.params[0].is_self or spec.params[1].ty != str_ref)
-                return error.UnsupportedConstruct;
+        if (try textMethod(self, ty, owner)) |method| {
             var view = data;
-            view.ty = str_ref;
+            view.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
             return self.emitPreEvaluatedCall(method, recv, &.{view});
         }
     }

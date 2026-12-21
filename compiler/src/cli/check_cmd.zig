@@ -1,8 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const workspace = @import("../sema/workspace.zig");
-const resolve = @import("../sema/resolve.zig");
+const workspace = @import("../sema/workspace/mod.zig");
+const resolve = @import("../sema/resolve/mod.zig");
 const typeck = @import("../sema/typeck.zig");
 const report = @import("../report/mod.zig");
 const common = @import("common.zig");
@@ -144,7 +144,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(a, ws.files.len, parse_ms) else null;
     if (unified) {
         const diagnostics = try checkDiagnostics(a, &ws, tctx.diagnostics.items, total_errors);
-        try emitReport(.{
+        try emitReport(io, .{
             .header = .{
                 .command = "check",
                 .subject = path,
@@ -168,7 +168,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         });
         return @intFromBool(total_errors != 0);
     }
-    if (hint) |h| try legacyHint(h);
+    if (hint) |h| try legacyHint(io, h);
     if (show_stats) {
         try stdout.print(
             "blaze check: lex_parse_ms={d:.3} sema_ms={d:.3} total_ms={d:.3} crates={d} files={d} items={d} fns={d} sysroot_crates={d} errors={d}\n",
@@ -238,7 +238,7 @@ pub fn frontendFailed(a: Allocator, io: Io, path: Bytes, ws: *const workspace.Wo
     const errors = typeck_diags.items;
     if (unified and !json_errors) {
         const diagnostics = try checkDiagnostics(a, ws, errors, total_errors);
-        try emitReport(report.errorReport(common.command, path, summary, diagnostics));
+        try emitReport(io, report.errorReport(common.command, path, summary, diagnostics));
     } else {
         var first = firstSourceError(ws, path);
         if (errors.len != 0) {

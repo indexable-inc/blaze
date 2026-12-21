@@ -55,9 +55,8 @@ pub fn cloneIterator(self: *FnLowerer, original: IterSpec) anyerror!IterSpec {
     spec.index = try self.cloneCounter(original.index);
     const stored = switch (original.builtin) {
         .dyn_iter, .directory, .argv, .buf_lines => return error.UnsupportedConstruct,
-        .chars, .char_indices, .peekable => true,
-        .none => original.next_fn != null,
-        .local_peek, .chain, .repeat, .repeat_with, .from_fn, .causes, .path_ancestors => false,
+        .custom, .chars, .char_indices, .peekable => true,
+        .none, .local_peek, .chain, .repeat, .repeat_with, .from_fn, .causes, .path_ancestors => false,
     };
     if (stored) {
         spec.source = try self.emitDeepClone(original.source, original.source.ty);
@@ -152,7 +151,7 @@ pub fn filterItem(self: *FnLowerer, node: IterCallable, item: Val, header: Block
 // Only advertise exact bounds when all sources and adapters have known
 // cardinality. Inspect the whole chain before emitting any cursor reads.
 fn hasExactLength(self: *FnLowerer, spec: IterSpec) bool {
-    if (spec.builtin != .none or spec.next_fn != null or spec.cycle or spec.flat_map != null or
+    if (spec.producer() != .indexed or spec.cycle or
         spec.set_op != null or spec.unbounded or spec.full_span != null or
         (spec.mode != .elements and spec.mode != .chunks and spec.mode != .windows)) return false;
     var current = spec.last;
@@ -194,7 +193,7 @@ fn remainingAt(self: *FnLowerer, spec: IterSpec, last: ?usize) anyerror!ValueId 
 }
 
 pub fn remainingItems(self: *FnLowerer, spec: IterSpec) !ValueId {
-    if (spec.builtin != .none or spec.next_fn != null) return error.UnsupportedConstruct;
+    if (spec.builtin != .none) return error.UnsupportedConstruct;
     const b = &self.b;
     const n = try b.sub(try b.readVar(spec.end, b.current_block), try b.readVar(spec.index, b.current_block));
     if (spec.mode != .chunks) return n;

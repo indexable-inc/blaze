@@ -104,87 +104,118 @@ pub fn loadThroughRefs(self: *FnLowerer, arg: Val) !Val {
     return v;
 }
 
+const registry = @import("../call/registry.zig");
+const Op = registry.Op;
+
+// These hints precede resolution: only the operation and argument count
+// are known until we have evaluated the receiver.
+const Hint = enum {
+    bytes,
+    unwrap,
+    unwrap_with,
+    try_into,
+    boxed_slice,
+    option,
+    flatten,
+    map,
+    map_err,
+    or_else,
+    context,
+    ok_or,
+    into_iter,
+    ok,
+    concat,
+};
+
+const receiver_hints = blk: {
+    var table: std.EnumArray(Op, ?Hint) = .initFill(null);
+    table.set(.as_bstr, .bytes);
+    for ([_]Op{ .unwrap, .unwrap_unchecked }) |op| table.set(op, .unwrap);
+    for ([_]Op{ .expect, .unwrap_or, .unwrap_or_else }) |op| table.set(op, .unwrap_with);
+    table.set(.try_into, .try_into);
+    table.set(.into_boxed_slice, .boxed_slice);
+    for ([_]Op{ .@"or", .xor, .filter, .inspect }) |op| table.set(op, .option);
+    table.set(.flatten, .flatten);
+    table.set(.map, .map);
+    table.set(.map_err, .map_err);
+    table.set(.or_else, .or_else);
+    for ([_]Op{ .context, .with_context }) |op| table.set(op, .context);
+    for ([_]Op{ .ok_or, .ok_or_else }) |op| table.set(op, .ok_or);
+    table.set(.into_iter, .into_iter);
+    table.set(.ok, .ok);
+    table.set(.concat, .concat);
+    break :blk table;
+};
+
+fn receiverHint(self: *FnLowerer, op: ?Op, node: NodeIndex, args: []const NodeIndex, hint: TypeId) anyerror!TypeId {
+    const rule = receiver_hints.get(op orelse return typeck.TY_ERROR) orelse return typeck.TY_ERROR;
+    const tc = self.tctx;
+    const tag: ?typeck.TypeTag = if (hint < tc.types.len) tc.types.items(.tag)[hint] else null;
+    const ok = if (tag == .result_ty) tc.types.items(.a)[hint] else hint;
+    switch (rule) {
+        .bytes => if (args.len == 0 and self.ast().nodes.items(.tag)[node] == .expr_array) return typeck.TY_SLICE_U8,
+        .unwrap, .unwrap_with => if (args.len == @as(usize, @intFromBool(rule == .unwrap_with)) and hint != typeck.TY_ERROR)
+            return tc.internResult(self.gpa, hint, typeck.TY_I64),
+        .try_into => {
+            // Box<[T; N]> fixes the element width before vec![0; n] allocates.
+            if (args.len != 0 or tag == null or ok >= tc.types.len or tc.types.items(.tag)[ok] != .box_ty or tc.types.items(.b)[ok] != 0) return typeck.TY_ERROR;
+            const array = tc.derefType(ok);
+            if (tc.types.items(.tag)[array] == .array)
+                return tc.internBox(self.gpa, try tc.internSlice(self.gpa, tc.types.items(.a)[array]));
+        },
+        .boxed_slice => if (args.len == 0) {
+            const elem = tc.sliceElemType(hint) orelse return typeck.TY_ERROR;
+            return tc.internVec(self.gpa, elem);
+        },
+        .option => if (tag == .option_ty) return hint,
+        .flatten => if (args.len == 0 and tag == .option_ty) return tc.internOption(self.gpa, hint),
+        .map => if (args.len == 1) {
+            // Only the callback input constrains the receiver.
+            const input = try self.mapInputHint(args[0]);
+            if (input == typeck.TY_ERROR) return typeck.TY_ERROR;
+            if (tag == .option_ty) return tc.internOption(self.gpa, input);
+            return tc.internResult(self.gpa, input, typeck.TY_ERROR);
+        },
+        .map_err, .or_else => if (args.len == 1 and hint != typeck.TY_ERROR) {
+            if (rule == .or_else and tag == .option_ty) return hint;
+            return tc.internResult(self.gpa, ok, typeck.TY_ERROR);
+        },
+        .context => if (args.len == 1 and tag == .result_ty) return tc.internResult(self.gpa, ok, typeck.TY_ERROR),
+        .ok_or => if (args.len == 1 and tag == .result_ty) return tc.internOption(self.gpa, ok),
+        .into_iter => if (args.len == 0 and tag == .vec_ty and tc.types.items(.b)[hint] == 1)
+            return tc.internVec(self.gpa, tc.types.items(.a)[hint]),
+        .ok => if (args.len == 0 and tag == .option_ty)
+            return tc.internResult(self.gpa, tc.types.items(.a)[hint], typeck.TY_I64),
+        .concat => if (args.len == 0) {
+            const elem = tc.sliceElemType(hint) orelse return typeck.TY_ERROR;
+            const inner = try tc.internRef(self.gpa, try tc.internSlice(self.gpa, elem), false);
+            return tc.internSlice(self.gpa, inner);
+        },
+    }
+    return typeck.TY_ERROR;
+}
+
 pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, recv_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
     const meth_name = self.tokSlice(name_tok);
+    const op = registry.operation(meth_name);
     const args = self.ast().methodCallArgs(call_node);
     if (try self.collectionEntry(recv_node, meth_name, args)) |result| return result;
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "build_hasher") and randomConstructor(self, recv_node))
+    if (args.len == 0 and op == .build_hasher and randomConstructor(self, recv_node))
         return hashState(self, false, null);
 
-    // Evaluate receiver carefully: if it's an lvalue aggregate, preserve its address so `&mut self` mutates in place!
-    const unwrap_result = (args.len == 0 and (std.mem.eql(u8, meth_name, "unwrap") or std.mem.eql(u8, meth_name, "unwrap_unchecked"))) or
-        (args.len == 1 and (std.mem.eql(u8, meth_name, "expect") or
-            std.mem.eql(u8, meth_name, "unwrap_or") or std.mem.eql(u8, meth_name, "unwrap_or_else")));
-    const as_bstr = args.len == 0 and std.mem.eql(u8, meth_name, "as_bstr");
-    const recv_hint: TypeId = if (as_bstr and self.ast().nodes.items(.tag)[recv_node] == .expr_array)
-        typeck.TY_SLICE_U8
-    else if (unwrap_result and hint_ty != typeck.TY_ERROR)
-        try self.tctx.internResult(self.gpa, hint_ty, typeck.TY_I64)
-    else if (args.len == 0 and hint_ty < self.tctx.types.len and std.mem.eql(u8, meth_name, "try_into")) blk: {
-        // Box<[T; N]> fixes the element width before vec![0; n] allocates.
-        const tc = self.tctx;
-        const ok = if (tc.types.items(.tag)[hint_ty] == .result_ty) tc.types.items(.a)[hint_ty] else hint_ty;
-        if (ok >= tc.types.len or tc.types.items(.tag)[ok] != .box_ty or tc.types.items(.b)[ok] != 0) break :blk typeck.TY_ERROR;
-        const array = tc.derefType(ok);
-        if (tc.types.items(.tag)[array] != .array) break :blk typeck.TY_ERROR;
-        break :blk try tc.internBox(self.gpa, try tc.internSlice(self.gpa, tc.types.items(.a)[array]));
-    } else if (args.len == 0 and std.mem.eql(u8, meth_name, "into_boxed_slice")) blk: {
-        const elem = self.tctx.sliceElemType(hint_ty) orelse break :blk typeck.TY_ERROR;
-        break :blk try self.tctx.internVec(self.gpa, elem);
-    } else if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty and
-        (std.mem.eql(u8, meth_name, "or") or std.mem.eql(u8, meth_name, "xor") or std.mem.eql(u8, meth_name, "filter") or std.mem.eql(u8, meth_name, "inspect")))
-        hint_ty
-    else if (args.len == 0 and std.mem.eql(u8, meth_name, "flatten") and hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty)
-        try self.tctx.internOption(self.gpa, hint_ty)
-    else if (args.len == 1 and std.mem.eql(u8, meth_name, "map")) blk: {
-        // map can change the success type. Only its input constrains the receiver.
-        const input = try self.mapInputHint(args[0]);
-        if (input == typeck.TY_ERROR) break :blk typeck.TY_ERROR;
-        if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty)
-            break :blk try self.tctx.internOption(self.gpa, input);
-        break :blk try self.tctx.internResult(self.gpa, input, typeck.TY_ERROR);
-    } else if (args.len == 1 and hint_ty != typeck.TY_ERROR and
-        (std.mem.eql(u8, meth_name, "map_err") or std.mem.eql(u8, meth_name, "or_else")))
-    blk: {
-        if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty and
-            std.mem.eql(u8, meth_name, "or_else")) break :blk hint_ty;
-        const ok_ty = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
-            self.tctx.types.items(.a)[hint_ty]
-        else
-            hint_ty;
-        break :blk try self.tctx.internResult(self.gpa, ok_ty, typeck.TY_ERROR);
-    } else if (args.len == 1 and (std.mem.eql(u8, meth_name, "context") or std.mem.eql(u8, meth_name, "with_context")) and
-        hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
-        // Context preserves the success type. The receiver determines its own error type.
-        try self.tctx.internResult(self.gpa, self.tctx.types.items(.a)[hint_ty], typeck.TY_ERROR)
-    else if (args.len == 1 and (std.mem.eql(u8, meth_name, "ok_or") or std.mem.eql(u8, meth_name, "ok_or_else")) and
-        hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
-        try self.tctx.internOption(self.gpa, self.tctx.types.items(.a)[hint_ty])
-    else if (args.len == 0 and std.mem.eql(u8, meth_name, "into_iter") and
-        hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .vec_ty and self.tctx.types.items(.b)[hint_ty] == 1)
-        try self.tctx.internVec(self.gpa, self.tctx.types.items(.a)[hint_ty])
-    else if (args.len == 0 and std.mem.eql(u8, meth_name, "ok") and
-        hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty)
-        try self.tctx.internResult(self.gpa, self.tctx.types.items(.a)[hint_ty], typeck.TY_I64)
-    else if (std.mem.eql(u8, meth_name, "concat") and args.len == 0) blk: {
-        if (self.tctx.sliceElemType(hint_ty)) |elem| {
-            const inner = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false);
-            break :blk try self.tctx.internSlice(self.gpa, inner);
-        }
-        break :blk typeck.TY_ERROR;
-    } else typeck.TY_ERROR;
+    const recv_hint = try receiverHint(self, op, recv_node, args, hint_ty);
     // A clone borrows its receiver. Lvalue lookup can already dereference
     // a boxed local, losing the distinction between Box<T>, Arc<T> and T.
-    const cloning = args.len == 0 and std.mem.eql(u8, meth_name, "clone");
+    const cloning = args.len == 0 and op == .clone;
     // A status-only temporary is dropped immediately after the probe.
     const saved_probe = self.lock_probe;
     defer self.lock_probe = saved_probe;
-    if (args.len == 0 and (std.mem.eql(u8, meth_name, "is_ok") or std.mem.eql(u8, meth_name, "is_err")))
+    if (args.len == 0 and (op == .is_ok or op == .is_err))
         self.lock_probe = recv_node;
     // Into consumes the original value. Projecting a local &[T; N] to
     // its array place would discard the reference needed by From<&H>.
-    const into = args.len == 0 and std.mem.eql(u8, meth_name, "into");
-    const as_mut = args.len == 0 and std.mem.eql(u8, meth_name, "as_mut");
+    const into = args.len == 0 and op == .into;
+    const as_mut = args.len == 0 and op == .as_mut;
     var recv_lv = if (cloning or ((into or as_mut) and try self.localPathSym(recv_node) != .empty))
         null
     else
@@ -206,18 +237,28 @@ pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, re
         break :blk try self.lowerExprWithHint(recv_node, recv_hint);
     } else try self.lowerExprWithHint(recv_node, recv_hint);
     if (self.recovering and recv.ty == typeck.TY_ERROR) return self.poisonVal();
-    if (std.mem.startsWith(u8, meth_name, "write") or std.mem.eql(u8, meth_name, "finish") or std.mem.eql(u8, meth_name, "build_hasher"))
+    if (std.mem.startsWith(u8, meth_name, "write") or op == .finish or op == .build_hasher)
         if (try hashMethod(self, recv, meth_name, args)) |value| return value;
-    const target = if (hint_ty == typeck.TY_ERROR and (as_mut or (args.len == 0 and std.mem.eql(u8, meth_name, "as_ref"))))
+    const target = if (hint_ty == typeck.TY_ERROR and (as_mut or (args.len == 0 and op == .as_ref)))
         try self.traitBoundTarget(recv_node, recv.ty, if (as_mut) .AsMut else .AsRef)
     else
         hint_ty;
-    const result = try self.dispatchMethod(call_node, recv_node, meth_name, target, recv, recv_lv, 0);
+    const result = try @import("dispatch.zig").dispatch(self, .{
+        .call_node = call_node,
+        .recv_node = recv_node,
+        .meth_name = meth_name,
+        .hint_ty = target,
+        .initial = recv,
+        .recv_lv = recv_lv,
+        .depth = 0,
+        .args = args,
+        .op = op,
+    });
     if (into) try self.consumeLocal(recv_node, .move);
     // A borrowed write on an owned temporary must release the pipe before
     // the next statement can wait for the child to read EOF.
     if (recv_lv == null and self.tctx.hostType(.ChildStdin) == recv.ty and
-        (std.mem.eql(u8, meth_name, "write_all") or std.mem.eql(u8, meth_name, "write") or std.mem.eql(u8, meth_name, "flush")))
+        (op == .write_all or op == .write or op == .flush))
         try self.dropValue(recv);
     return result;
 }
@@ -242,7 +283,7 @@ pub fn projectDeref(self: *FnLowerer, method: ItemId, ty: TypeId, recv: Val, mut
 // end of a chain needs a mutable borrow at every preceding projection.
 pub fn needsMutableTarget(self: *FnLowerer, first: TypeId, name: SymId) !bool {
     var ty = first;
-    for (0..8) |_| {
+    for (0..max_projections) |_| {
         const method = try self.derefMethod(ty, false) orelse break;
         const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, ty, @splat(typeck.TY_ERROR), @splat(0), false);
         ty = self.tctx.derefAll(spec.ret_ty);
@@ -252,21 +293,113 @@ pub fn needsMutableTarget(self: *FnLowerer, first: TypeId, name: SymId) !bool {
             return target.param_len != 0 and target.params[0].is_self and self.tctx.types.items(.tag)[target.params[0].ty] == .ref_mut;
         }
     }
-    const spelling = self.ws.interner.get(name);
-    for ([_][]const u8{
-        "push",        "push_str",        "pop",           "clear",              "truncate",              "extend",        "extend_from_slice",
-        "insert",      "replace",         "get_or_insert", "get_or_insert_with", "get_or_insert_default", "remove",        "swap_remove",
-        "sort",        "sort_by",         "sort_by_key",   "sort_unstable",      "split_off",             "splice",        "retain_mut",
-        "dedup",       "dedup_by",        "dedup_by_key",  "reverse",            "swap",                  "drain",         "retain",
-        "resize",      "resize_with",     "append",        "reserve",            "reserve_exact",         "shrink_to_fit", "shrink_to",
-        "copy_within", "copy_from_slice", "fill",          "fill_with",          "write",                 "write_all",     "write_fmt",
-        "flush",       "read",            "read_exact",    "read_to_end",        "read_to_string",        "next",          "next_back",
-        "iter_mut",    "as_mut",          "as_mut_slice",  "as_mut_ptr",         "spare_capacity_mut",    "get_mut",       "first_mut",
-        "last_mut",    "entry",           "try_reserve",   "try_reserve_exact",  "pop_first",             "replace_range", "each_mut",
-    }) |builtin_name| {
-        if (std.mem.eql(u8, spelling, builtin_name)) return true;
-    }
-    return false;
+    const op = registry.operation(self.ws.interner.get(name)) orelse return false;
+    return mutable_methods.contains(op);
+}
+
+// Builtins without a resolvable method signature.
+const mutable_methods = std.EnumSet(Op).initMany(&.{
+    .push,
+    .push_str,
+    .pop,
+    .clear,
+    .truncate,
+    .extend,
+    .extend_from_slice,
+    .insert,
+    .replace,
+    .get_or_insert,
+    .get_or_insert_with,
+    .get_or_insert_default,
+    .remove,
+    .swap_remove,
+    .sort,
+    .sort_by,
+    .sort_by_key,
+    .sort_unstable,
+    .split_off,
+    .splice,
+    .retain_mut,
+    .dedup,
+    .dedup_by,
+    .dedup_by_key,
+    .reverse,
+    .swap,
+    .drain,
+    .retain,
+    .resize,
+    .resize_with,
+    .append,
+    .reserve,
+    .reserve_exact,
+    .shrink_to_fit,
+    .shrink_to,
+    .copy_within,
+    .copy_from_slice,
+    .fill,
+    .fill_with,
+    .write,
+    .write_all,
+    .write_fmt,
+    .flush,
+    .read,
+    .read_exact,
+    .read_to_end,
+    .read_to_string,
+    .next,
+    .next_back,
+    .iter_mut,
+    .as_mut,
+    .as_mut_slice,
+    .as_mut_ptr,
+    .spare_capacity_mut,
+    .get_mut,
+    .first_mut,
+    .last_mut,
+    .entry,
+    .try_reserve,
+    .try_reserve_exact,
+    .pop_first,
+    .replace_range,
+    .each_mut,
+});
+
+const Receiver = struct {
+    value: Val,
+    place: ?LvalueAddr,
+};
+
+const max_projections = 8;
+
+pub fn projectReceiver(self: *FnLowerer, ty: TypeId, name: SymId, node: NodeIndex, initial: Val, recv: Val, depth: usize) anyerror!?Receiver {
+    const shared = try self.derefMethod(ty, false) orelse return null;
+    if (depth == max_projections) return error.UnsupportedConstruct;
+    // The first projection determines the borrow for the whole chain.
+    const mutable = if (depth == 0)
+        try self.needsMutableTarget(ty, name)
+    else
+        self.tctx.types.items(.tag)[initial.ty] == .ref_mut;
+    const method = if (mutable) blk: {
+        // Place lowering already strips one reference from locals.
+        var source = initial.ty;
+        if (depth == 0) {
+            const sym = try self.localPathSym(node);
+            if (sym != .empty) {
+                if (self.lookupLocal(sym)) |local| source = local.ty;
+            }
+        }
+        try self.requireMutablePath(source, ty);
+        break :blk try self.derefMethod(ty, true) orelse return error.UnsupportedConstruct;
+    } else shared;
+    const value = try self.projectDeref(method, ty, recv, mutable);
+    const inner = self.tctx.derefType(value.ty);
+    return .{
+        .value = value,
+        .place = if (value.kind == .scalar and inner != value.ty)
+            .{ .ptr = value.val, .ty = inner }
+        else
+            null,
+    };
 }
 
 pub fn callRefBlanket(self: *FnLowerer, item: ItemId, recv: Val, call_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
@@ -285,7 +418,7 @@ fn qualifiedFieldType(self: *FnLowerer, node: NodeIndex, original: TypeId) !?Typ
     const base = try self.localPathSym(self.ast().nodes.items(.lhs)[node]);
     if (base == .empty) return null;
     const local = self.lookupLocal(base) orelse return null;
-    const owner = @import("resolve_method.zig").receiverItem(self.tctx, local.ty);
+    const owner = @import("resolve_method/mod.zig").receiverItem(self.tctx, local.ty);
     if (owner == root.NONE or self.res.items.items(.kind)[owner] != .struct_def) return null;
     const file = self.res.items.items(.file_id)[owner];
     const decl = self.res.items.items(.ast_node)[owner];

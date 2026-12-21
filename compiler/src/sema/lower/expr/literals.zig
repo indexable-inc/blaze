@@ -5,7 +5,6 @@ const parser = root.parser;
 const typeck = root.typeck;
 const NodeIndex = root.NodeIndex;
 const TypeId = root.TypeId;
-const ValueId = root.ValueId;
 const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 const inferIntLitType = root.inferIntLitType;
@@ -93,13 +92,6 @@ pub fn byteArrayLiteral(self: *FnLowerer, node: NodeIndex) !?[]u8 {
 pub fn byteStringType(self: *FnLowerer, len: usize) !TypeId {
     const array_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, @intCast(len));
     return self.tctx.internRef(self.gpa, array_ty, false);
-}
-
-pub fn copyArray(self: *FnLowerer, src_ptr: ValueId, array_ty: TypeId) !Val {
-    const layout = self.tctx.layoutOf(array_ty);
-    const slot = try self.emitEntryAlloca(@max(layout.size, 1), layout.@"align");
-    try self.emitCopyBytes(slot, src_ptr, layout.size);
-    return .{ .kind = .agg_ptr, .ty = array_ty, .val = slot };
 }
 
 // Like &Path, &CStr has a distinct reference identity but shares a

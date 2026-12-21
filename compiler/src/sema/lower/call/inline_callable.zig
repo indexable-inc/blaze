@@ -197,7 +197,7 @@ pub fn invokeInlineCallableArgs(self: *FnLowerer, fn_node: NodeIndex, values: []
             }
             if (values.len == 1 and std.mem.eql(u8, owner, "Result") and std.mem.eql(u8, name, "unwrap") and
                 self.tctx.types.items(.tag)[arg_val.ty] == .result_ty)
-                return @import("../methods/variants_lookup.zig").unwrapResult(self, arg_val.val, self.tctx.types.items(.a)[arg_val.ty]);
+                return @import("../methods/variants_lookup/mod.zig").unwrapResult(self, arg_val.val, self.tctx.types.items(.a)[arg_val.ty]);
             if (values.len == 1 and (std.mem.eql(u8, owner, "Mutex") or std.mem.eql(u8, owner, "RwLock")) and std.mem.eql(u8, name, "new"))
                 return self.newLock(arg_val, try self.tctx.internLock(self.gpa, arg_val.ty, std.mem.eql(u8, owner, "RwLock")));
             if (values.len == 1 and std.mem.eql(u8, owner, "RefCell") and std.mem.eql(u8, name, "new"))

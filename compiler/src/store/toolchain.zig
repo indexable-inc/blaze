@@ -7,7 +7,7 @@ const cwd = Io.Dir.cwd;
 const S = []const u8;
 const A = std.mem.Allocator;
 const Env = std.process.Environ;
-const lookup = @import("../sema/workspace.zig").lookupEnv;
+const lookup = @import("../sema/workspace/mod.zig").lookupEnv;
 const fmt = std.fmt.allocPrint;
 const path = std.fs.path;
 const windows = builtin.os.tag == .windows;

@@ -13,7 +13,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const parallel_macho = @import("../fast/parallel_macho.zig");
 const work_pool = @import("../fast/work_pool.zig");
 const aarch64 = @import("aarch64.zig");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 
 const CompiledModule = aarch64.CompiledModule;
 const FnId = ssa.FnId;

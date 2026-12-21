@@ -4,11 +4,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const valid_store = @import("../valid_store.zig");
-const workspace = @import("../sema/workspace.zig");
-const resolve = @import("../sema/resolve.zig");
+const workspace = @import("../sema/workspace/mod.zig");
+const resolve = @import("../sema/resolve/mod.zig");
 const typeck = @import("../sema/typeck.zig");
 const lower = @import("../sema/lower.zig");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
 const demand_jit = @import("../tier0/demand.zig");
@@ -240,7 +240,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     const path = input.path;
     // Listing and running must select the same package features. Binary
     // discovery stays deferred until after listing and filtering.
-    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, path, environ, false) else .{ .environ = environ };
+    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, io, path, environ, false) else .{ .environ = environ, .io = io };
     defer test_env.deinit(gpa);
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
@@ -315,7 +315,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         const counts = if (lazy_slots and show_stats) try std.fmt.allocPrint(tmp, "lazy_compiled=0/{d} tier1_hits={d} promotions=0", .{ warm.table.slots.len, warm.cache_hits }) else null;
         if (unified) {
             const report_view = ExecutionReport{ .lazy_stats = counts, .a = tmp, .subject = path, .files = 0, .parse_ms = 0, .incremental = false, .quiet = input.quiet };
-            try report_view.run(result, image.compiled.code_words, .{ t0, t0, t0, t0, t0, t5, t6, end });
+            try report_view.run(io, result, image.compiled.code_words, .{ t0, t0, t0, t0, t0, t5, t6, end });
         } else if (show_stats) try stdout.print("blaze run: result={d} preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ result, elapsedMs(t5, t6), elapsedMs(t6, end), elapsedMs(t0, end), image.compiled.code_words });
         if (!unified) if (counts) |line| try stdout.print("blaze run: {s}\n", .{line});
         return @truncate(result);
@@ -341,7 +341,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     defer view.cases.deinit(gpa);
     if (!list and !input.quiet and input.id == null and (show_stats or common.cfg.format == .tty or common.cfg.explicit_format != null or (test_mode and unified))) {
         const h = try input.hint(view.a, ws.files.len, parse_ms);
-        if (unified) view.hint = h else try legacyHint(h);
+        if (unified) view.hint = h else try legacyHint(io, h);
     }
 
     var res = try resolve.resolveWorkspace(gpa, &ws);
@@ -386,7 +386,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         }
         if (kept == 0) {
             const end = Io.Clock.Timestamp.now(io, .boot);
-            return testReport(&view, stdout, show_stats, parse_ms, 0, 0, 0, 0, .{ t0, t1, t2, end, end, end, end, end });
+            return testReport(io, &view, stdout, show_stats, parse_ms, 0, 0, 0, 0, .{ t0, t1, t2, end, end, end, end, end });
         }
         try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
     }
@@ -417,7 +417,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         }
         if (unified and !target.json_errors) {
             const diagnostics = try checkDiagnostics(scratch.allocator(), &ws, lowered.diagnostics.items, lowered.diagnostics.items.len);
-            try emitReport(report.errorReport(common.command, path, "Lowering failed", diagnostics));
+            try emitReport(io, report.errorReport(common.command, path, "Lowering failed", diagnostics));
         } else try emitDiagnostics(io, lowered.diagnostics.items, target.json_errors);
         return 1;
     }
@@ -433,7 +433,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         }
         if (lowered.test_fns.items.len == 0) {
             const end = Io.Clock.Timestamp.now(io, .boot);
-            return testReport(&view, stdout, show_stats, parse_ms, 0, 0, ignored, 0, .{ t0, t1, t2, t3, t3, t3, t3, end });
+            return testReport(io, &view, stdout, show_stats, parse_ms, 0, 0, ignored, 0, .{ t0, t1, t2, t3, t3, t3, t3, end });
         }
     }
     // The ABI table is keyed by the original function IDs.
@@ -463,12 +463,12 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         const end = Io.Clock.Timestamp.now(io, .boot);
         if (!unified) try stdout.print("blaze test: cache_hits={d} ran={d}\n", .{ stats.cache_hits, stats.executed_tests });
         if (show_stats and !unified) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} incremental_ms={d:.3} total_ms={d:.3} code_words={d} impure_forced={d} suite_ns={d}\n", .{ parse_ms, elapsedMs(t1, t2), elapsedMs(t2, t3), elapsedMs(t3, t4), elapsedMs(t4, end), elapsedMs(t0, end), stats.code_words, stats.impure_forced, stats.elapsed_ns });
-        return testReport(&view, stdout, false, parse_ms, stats.passed, stats.failed, ignored, stats.code_words, .{ t0, t1, t2, t3, t4, t4, t4, end });
+        return testReport(io, &view, stdout, false, parse_ms, stats.passed, stats.failed, ignored, stats.code_words, .{ t0, t1, t2, t3, t4, t4, t4, end });
     }
     if (sfi_fast) {
         const id = lowered.main_fn orelse return diagnose("no `fn main` found in {s}", .{path});
         const result = try wire.runSfiFast(gpa, io, stdout, &lowered.module, id, show_stats and !unified);
-        if (unified) try view.run(result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
+        if (unified) try view.run(io, result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
         return result;
     }
     var lazy: jit.Lazy = undefined;
@@ -505,7 +505,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.name});
                 continue;
             }
-            if (climb_progress) try Io.File.stderr().writeStreamingAll(io, @import("../climb.zig").test_start);
+            if (climb_progress) try Io.File.stderr().writeStreamingAll(io, @import("../climb/mod.zig").test_start);
             const start = Io.Clock.Timestamp.now(io, .boot);
             const outcome = try runTest(arena, entry, timeout_ms);
             const ok = outcome == .pass;
@@ -533,7 +533,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             if (ok) passed += 1 else failed += 1;
             if (!unified) try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
         }
-        return testReport(&view, stdout, show_stats, parse_ms, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
+        return testReport(io, &view, stdout, show_stats, parse_ms, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
     }
 
     const main_id = lowered.main_fn orelse {
@@ -571,7 +571,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     const t7 = Io.Clock.Timestamp.now(io, .boot);
 
     if (unified) {
-        try view.run(result, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, t7 });
+        try view.run(io, result, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, t7 });
     } else if (show_stats) {
         try stdout.print(
             "blaze run: result={d} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d}\n",
@@ -594,7 +594,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     return @truncate(result);
 }
 
-fn testReport(view: *ExecutionReport, stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
+fn testReport(io: Io, view: *ExecutionReport, stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
     const total = elapsedMs(t[0], t[7]);
     if (!view.incremental and !view.quiet and total > 50.0) {
         view.extra_hint = .{
@@ -607,10 +607,10 @@ fn testReport(view: *ExecutionReport, stdout: anytype, show_stats: bool, parse_m
         for (view.cases.items) |case| {
             if (case.status == .timeout) timeouts += 1;
         }
-        try view.emit(report.testReport(view.subject, .{ .passed = @intCast(passed), .failed = @intCast(failed - timeouts), .ignored = @intCast(ignored), .timed_out = timeouts, .total_ms = total, .cases = view.cases.items }), code_words, t);
+        try view.emit(io, report.testReport(view.subject, .{ .passed = @intCast(passed), .failed = @intCast(failed - timeouts), .ignored = @intCast(ignored), .timed_out = timeouts, .total_ms = total, .cases = view.cases.items }), code_words, t);
         return if (failed == 0) 0 else 1;
     }
-    if (show_stats) if (view.extra_hint) |h| try legacyHint(h);
+    if (show_stats) if (view.extra_hint) |h| try legacyHint(io, h);
     try stdout.print("test result: {s}. {d} passed; {d} failed", .{ if (failed == 0) "ok" else "FAILED", passed, failed });
     if (ignored != 0) try stdout.print("; {d} ignored", .{ignored});
     try stdout.print(" ({d:.2} ms)\n", .{total});
@@ -632,11 +632,11 @@ const ExecutionReport = struct {
     hint: ?report.Hint = null,
     extra_hint: ?report.Hint = null,
 
-    fn run(self: *const ExecutionReport, result: u64, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
-        try self.emit(.{ .header = .{ .command = "run", .subject = self.subject, .summary = if (self.lazy_stats) |stats| try std.fmt.allocPrint(self.a, "Program returned {d} {s}", .{ result, stats }) else try std.fmt.allocPrint(self.a, "Program returned {d}", .{result}), .status = if (@as(u8, @truncate(result)) == 0) .ok else .err, .total_ms = elapsedMs(t[0], t[7]) } }, words, t);
+    fn run(self: *const ExecutionReport, io: Io, result: u64, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
+        try self.emit(io, .{ .header = .{ .command = "run", .subject = self.subject, .summary = if (self.lazy_stats) |stats| try std.fmt.allocPrint(self.a, "Program returned {d} {s}", .{ result, stats }) else try std.fmt.allocPrint(self.a, "Program returned {d}", .{result}), .status = if (@as(u8, @truncate(result)) == 0) .ok else .err, .total_ms = elapsedMs(t[0], t[7]) } }, words, t);
     }
 
-    fn emit(self: *const ExecutionReport, base: report.Report, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
+    fn emit(self: *const ExecutionReport, io: Io, base: report.Report, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
         var rep = base;
         const phases = [_]report.PhaseBar{
             .{ .name = "lex", .kind = .lex, .duration_ms = self.parse_ms },
@@ -674,7 +674,7 @@ const ExecutionReport = struct {
             hint_count += 1;
         }
         rep.hints = hints[0..hint_count];
-        try emitReport(rep);
+        try emitReport(io, rep);
     }
 };
 

@@ -95,7 +95,7 @@ pub fn materializeSysroot(io: std.Io, target: S, dir: std.Io.Dir) !void {
     }
 }
 
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const A = std.mem.Allocator;
 const E = error{ Unsupported, OutOfMemory };
 const bad = error.Unsupported;

@@ -35,26 +35,26 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
     const scoped_owner = site.scoped_owner;
 
     if (scoped_owner == null and segs.len >= 2) {
-        const owner = site.builtin_alias orelse if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+        const owner = site.owner_name;
         if (try @import("../stdlib/collections.zig").hashOwnerCall(self, owner, last_str, args)) |value| return value;
     }
     // 7. Built-in `usize::from(x)` / `u64::from(x)` / `i64::from(x)` & `from_le_bytes` / `from_be_bytes`!
     const angled_type = segs.len == 1 and path_tags[segs.start] == .lt and segs.toks[0] == segs.start + 4 and path_tags[segs.start + 2] == .gt;
     if ((segs.len >= 2 or angled_type) and args.len == 1) {
         const ty_name = self.tokSlice(if (angled_type) segs.start + 1 else segs.toks[segs.len - 2]);
-        if (std.mem.eql(u8, ty_name, "char") and std.mem.eql(u8, last_str, "decode_utf16")) {
+        if (std.mem.eql(u8, ty_name, "char") and site.op == .decode_utf16) {
             const units = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
             return decodeUtf16(self, units);
         }
-        if (std.mem.eql(u8, ty_name, "ExitCode") and std.mem.eql(u8, last_str, "from"))
+        if (std.mem.eql(u8, ty_name, "ExitCode") and site.op == .from)
             return self.convertPrimitive((try lowerArgument(self, args[0], typeck.TY_U8) orelse return self.poisonVal()), typeck.TY_U8);
-        const unchecked_char = std.mem.eql(u8, last_str, "from_u32_unchecked");
-        const try_char = std.mem.eql(u8, last_str, "try_from");
-        if (std.mem.eql(u8, ty_name, "char") and (unchecked_char or try_char or std.mem.eql(u8, last_str, "from_u32"))) {
+        const unchecked_char = site.op == .from_u32_unchecked;
+        const try_char = site.op == .try_from;
+        if (std.mem.eql(u8, ty_name, "char") and (unchecked_char or try_char or site.op == .from_u32)) {
             const cp = (try lowerArgument(self, args[0], typeck.TY_U32) orelse return self.poisonVal());
             return self.charFromCodePoint(cp, unchecked_char, try_char);
         }
-        if (std.mem.eql(u8, ty_name, "char") and std.mem.eql(u8, last_str, "from")) {
+        if (std.mem.eql(u8, ty_name, "char") and site.op == .from) {
             const source = (try lowerArgument(self, args[0], typeck.TY_U8) orelse return self.poisonVal());
             if (source.ty != typeck.TY_U8 and source.ty != typeck.TY_CHAR) return error.UnsupportedConstruct;
             return self.convertPrimitive(source, typeck.TY_CHAR);
@@ -66,7 +66,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
         };
         if (prim_ty) |pty| {
             if (self.tctx.isInt(pty)) {
-                const method = if (std.mem.eql(u8, last_str, "from_le")) "to_le" else if (std.mem.eql(u8, last_str, "from_be")) "to_be" else last_str;
+                const method = if (site.op == .from_le) "to_le" else if (site.op == .from_be) "to_be" else last_str;
                 if (std.meta.stringToEnum(IntEndian, method) != null) {
                     const value = (try lowerArgument(self, args[0], pty) orelse return self.poisonVal());
                     if (value.ty != pty) return error.UnsupportedConstruct;
@@ -74,7 +74,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                 }
             }
             if (self.tctx.isFloat(pty)) {
-                if (std.mem.eql(u8, last_str, "from_bits")) {
+                if (site.op == .from_bits) {
                     const bits_ty = floatBitsType(pty);
                     const bits = (try lowerArgument(self, args[0], bits_ty) orelse return self.poisonVal());
                     if (bits.ty != bits_ty) return error.UnsupportedConstruct;
@@ -86,11 +86,11 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                     return (try self.floatMethod(value, pty, last_str, &.{})) orelse return error.UnsupportedConstruct;
                 }
             }
-            if (std.mem.eql(u8, last_str, "from")) return self.convertPrimitive((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), pty);
-            if (self.tctx.isInt(pty) and std.mem.eql(u8, last_str, "try_from"))
+            if (site.op == .from) return self.convertPrimitive((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), pty);
+            if (self.tctx.isInt(pty) and site.op == .try_from)
                 return self.tryFromInteger((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), pty);
-            const is_le = std.mem.eql(u8, last_str, "from_le_bytes") or std.mem.eql(u8, last_str, "from_ne_bytes");
-            const is_be = std.mem.eql(u8, last_str, "from_be_bytes");
+            const is_le = site.op == .from_le_bytes or site.op == .from_ne_bytes;
+            const is_be = site.op == .from_be_bytes;
             if (is_le or is_be) {
                 const n_bytes = self.tctx.layoutOf(pty).size;
                 const arr_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, n_bytes);
@@ -145,8 +145,8 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
     }
 
     if (args.len == 1) {
-        const from = std.mem.eql(u8, last_str, "try_from");
-        const into = std.mem.eql(u8, last_str, "try_into");
+        const from = site.op == .try_from;
+        const into = site.op == .try_into;
         const owner_name = if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
         const angled = from and segs.len == 1 and path_tags[segs.start] == .lt;
         const inferred = (from and std.mem.eql(u8, owner_name, "TryFrom")) or
@@ -219,15 +219,15 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             const name = self.tokSlice(trait_path.toks[trait_path.len - 2]);
             const trait = if (owner) |id| self.res.items.items(.name)[id] else try self.ws.interner.intern(self.gpa, name);
             const method = try self.ws.interner.intern(self.gpa, last_str);
-            if (qualified and owner == null and qualified_ty != typeck.TY_ERROR and args.len == 0 and std.mem.eql(u8, name, "Default") and std.mem.eql(u8, last_str, "default")) return self.emitDefaultValue(qualified_ty);
+            if (qualified and owner == null and qualified_ty != typeck.TY_ERROR and args.len == 0 and std.mem.eql(u8, name, "Default") and site.op == .default) return self.emitDefaultValue(qualified_ty);
             const decl = self.res.trait_methods.get(.{ .owner_type = trait, .method_name = method });
-            if (owner == null and !qualified and args.len == 2 and std.mem.eql(u8, name, "PartialEq") and std.mem.eql(u8, last_str, "eq")) {
+            if (owner == null and !qualified and args.len == 2 and std.mem.eql(u8, name, "PartialEq") and site.op == .eq) {
                 const left = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
                 const right = try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return self.poisonVal();
                 return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.emitGenericEq(left, right) };
             }
             const write_all = args.len == 2 and self.explicitStdOwner(trait_path) and
-                std.mem.eql(u8, name, "Write") and std.mem.eql(u8, last_str, "write_all");
+                std.mem.eql(u8, name, "Write") and site.op == .write_all;
             if (!qualified and is_trait and decl != null and !self.takesReceiver(decl.?) and hint_ty != typeck.TY_ERROR and hint_ty < self.tctx.types.len) infer_self: {
                 const row = self.res.items.get(decl.?);
                 const ast = &self.ws.files.items(.ast)[row.file_id];
@@ -253,7 +253,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             }
             if (is_trait and qualified_ty != typeck.TY_ERROR and decl != null and !self.takesReceiver(decl.?)) {
                 const symbol = if (self.tctx.types.items(.tag)[qualified_ty] == .map_ty) try mapOwner(self, call_node, trait, null) orelse return unknownFunction(self, call_node, segs) else self.concreteOwner(qualified_ty, .empty);
-                if (args.len == 1 and std.mem.eql(u8, name, "From") and std.mem.eql(u8, last_str, "from")) {
+                if (args.len == 1 and std.mem.eql(u8, name, "From") and site.op == .from) {
                     const source = try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
                     return try self.callFromImpl(symbol, qualified_ty, source, null) orelse unknownFunction(self, call_node, segs);
                 }
@@ -276,8 +276,8 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
         }
     }
 
-    if (segs.len >= 2 and args.len == 0 and std.mem.eql(u8, last_str, "default")) {
-        const owner_str = site.builtin_alias orelse self.tokSlice(segs.toks[segs.len - 2]);
+    if (segs.len >= 2 and args.len == 0 and site.op == .default) {
+        const owner_str = if (site.builtin_alias) |b| @tagName(b) else self.tokSlice(segs.toks[segs.len - 2]);
 
         // Resolve the owner just like a field type, preserving
         // scoped imports and explicit generic arguments.
@@ -305,7 +305,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
 
     // A local callable, tuple constructor or variant named B takes
     // precedence over the unqualified bstr helper.
-    if (args.len == 1 and std.mem.eql(u8, last_str, "B")) {
+    if (args.len == 1 and site.op == .B) {
         const namespace = if (self.importedOwner(segs)) |alias|
             self.ws.interner.get(alias.name)
         else if (segs.len >= 2)
@@ -319,13 +319,13 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
     }
 
     // Resolve user functions before the mem intrinsics.
-    if (args.len == 1 and std.mem.eql(u8, last_str, "transmute") and
+    if (args.len == 1 and site.op == .transmute and
         (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem")))
     {
         return transmute(self, args[0], path_turbofish, hint_ty);
     }
-    const is_swap = std.mem.eql(u8, last_str, "swap");
-    if (args.len == 2 and (is_swap or std.mem.eql(u8, last_str, "replace")) and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
+    const is_swap = site.op == .swap;
+    if (args.len == 2 and (is_swap or site.op == .replace) and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
         const dst_hint = if (!is_swap and hint_ty != typeck.TY_ERROR and hint_ty != typeck.TY_VOID)
             try self.tctx.internRef(self.gpa, hint_ty, true)
         else
@@ -342,7 +342,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
         }
         return self.pointerOperation(dst, if (is_swap) .swap else .replace, args[1..]);
     }
-    if (args.len == 1 and std.mem.eql(u8, last_str, "take") and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
+    if (args.len == 1 and site.op == .take and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
         const dst = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
         if (self.tctx.types.items(.tag)[dst.ty] != .ref_mut or dst.kind != .scalar) return error.UnsupportedConstruct;
         const inner = self.tctx.types.items(.a)[dst.ty];
@@ -351,7 +351,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
         try self.emitStoreTyped(dst.val, 0, inner, def);
         return old;
     }
-    if (args.len == 1 and std.mem.eql(u8, last_str, "forget") and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
+    if (args.len == 1 and site.op == .forget and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
         const forgotten = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
         try self.consumeLocal(args[0], .forget);
         // A projected File aliases its parent slot. Invalidate just that field.
@@ -359,12 +359,12 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             try self.b.store64(forgotten.val, try self.b.constU64(std.math.maxInt(u64)), 0);
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    if (args.len == 2 and (std.mem.eql(u8, last_str, "min") or std.mem.eql(u8, last_str, "max")) and
+    if (args.len == 2 and (site.op == .min or site.op == .max) and
         (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "cmp")))
     {
         const lhs = (try lowerArgument(self, args[0], hint_ty) orelse return self.poisonVal());
         const rhs = (try lowerArgument(self, args[1], if (hint_ty != typeck.TY_ERROR) hint_ty else lhs.ty) orelse return self.poisonVal());
-        return self.selectExtremum(lhs, rhs, std.mem.eql(u8, last_str, "min"));
+        return self.selectExtremum(lhs, rhs, site.op == .min);
     }
     if (self.opts.print_error) {
         std.debug.print("  -> unknown call: {s} (segs={d}) in {s}\n", .{ last_str, segs.len, self.ws.interner.get(self.ws.files.items(.path)[self.file_id]) });
@@ -618,7 +618,7 @@ pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?
     const hint_ty = site.hint_ty;
     const last_str = site.last_str;
     const call_node = site.call_node;
-    const owner_str = site.builtin_alias orelse self.tokSlice(segs.toks[segs.len - 2]);
+    const owner_str = if (site.builtin_alias) |b| @tagName(b) else self.tokSlice(segs.toks[segs.len - 2]);
     const owner_sym = try self.ws.interner.intern(self.gpa, owner_str);
     const meth_sym = try self.ws.interner.intern(self.gpa, last_str);
     if (owner_sym != .empty) {
@@ -627,7 +627,7 @@ pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?
         const resolved_method = try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call);
         const method = resolved_method orelse try localBuiltinMethod(self, segs, owner_ty, owner_sym, meth_sym) orelse
             try @import("../traits/selection.zig").associatedFunction(self, owner_ty, meth_sym, call);
-        if (args.len == 1 and std.mem.eql(u8, last_str, "from")) from_call: {
+        if (args.len == 1 and site.op == .from) from_call: {
             const trait = self.ws.interner.lookup("From") orelse break :from_call;
             const qualified = owner_sym == trait and (scoped_owner == null or self.res.items.items(.kind)[scoped_owner.?] == .trait_def);
             if (!qualified and method != null and self.res.items.items(.trait_name)[method.?.item] != trait) break :from_call;

@@ -158,7 +158,7 @@ fn cleanup(io: Io, path: S) void {
 }
 
 pub const Compilation = union(enum) {
-    ssa: @import("../ir/ssa.zig").Module,
+    ssa: @import("../ir/ssa/mod.zig").Module,
     object: Object,
 };
 

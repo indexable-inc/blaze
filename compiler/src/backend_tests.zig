@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("ir/ssa.zig");
+const ssa = @import("ir/ssa/mod.zig");
 const opt = @import("ir/opt.zig");
 const aarch64 = @import("codegen/aarch64.zig");
 const jit = @import("codegen/jit.zig");
@@ -2470,11 +2470,11 @@ const ShallowNative = struct {
     // Give the source definition a reachable entry without duplicating its body in SSA.
     fn compile(src: []const u8) !ShallowNative {
         const a = testing.allocator;
-        var ws = try @import("sema/workspace.zig").Workspace.loadFromSource(a, "shallow", src);
+        var ws = try @import("sema/workspace/mod.zig").Workspace.loadFromSource(a, "shallow", src);
         defer ws.deinit(a);
         try testing.expectEqual(0, ws.totalParseErrors());
         try testing.expectEqual(0, ws.totalInvalidTokens());
-        var res = try @import("sema/resolve.zig").resolveWorkspace(a, &ws);
+        var res = try @import("sema/resolve/mod.zig").resolveWorkspace(a, &ws);
         defer res.deinit(a);
         try testing.expectEqual(0, res.error_count);
         var ctx = try @import("sema/typeck.zig").checkWorkspace(a, &ws, &res);

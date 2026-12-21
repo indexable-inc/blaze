@@ -1,0 +1,244 @@
+//! Flat-SoA `std.MultiArrayList(Inst)` Columnar SSA LIR & Braun Single-Pass SSA Builder.
+//!
+//! Every instruction occupies 14 bytes split across 5 contiguous SoA columns
+//! (`op: u8`, `ty: u8`, `lhs: u32`, `rhs: u32`, `aux: u32`), keeping 10,000 SSA
+//! instructions under 140 KB (L1d/L2-resident) with zero heap allocations per instruction.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const ValueId = u32;
+pub const BlockId = u32;
+pub const FnId = u32;
+pub const VarId = u32;
+
+pub const NONE: u32 = std.math.maxInt(u32);
+
+const opcodes = @import("ops.zig");
+pub const IrType = opcodes.IrType;
+pub const Op = opcodes.Op;
+pub const Neon = opcodes.Neon;
+pub const VectorOp = opcodes.VectorOp;
+pub const SMULH = opcodes.SMULH;
+pub const SsaBuilder = @import("builder.zig").SsaBuilder;
+
+/// Flat columnar SSA instruction.
+///
+/// Operand conventions:
+/// - `const_u64`: `lhs` = low 32 bits, `rhs` = high 32 bits (inline, zero pool indirection)
+/// - `param`: `aux` = parameter index (`0..MAX_PARAMS - 1`)
+/// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
+/// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
+/// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
+/// - `stack_alloc`: `lhs` = byte size, `rhs` = alignment (default 8)
+/// - `load8/32/64`: `lhs` = ptr ValueId, `rhs` = immediate byte offset
+/// - `store8/32/64`: `lhs` = ptr ValueId, `rhs` = val ValueId, `aux` = immediate byte offset
+/// - `gep`: `lhs` = base ptr ValueId, `rhs` = index ValueId, `aux` = element scale (1,2,4,8...)
+/// - `block`: `aux` = BlockId
+/// - `jump`: `aux` = target BlockId
+/// - `branch`: `lhs` = cond ValueId, `rhs` = true BlockId, `aux` = false BlockId
+/// - `phi`: `lhs` = start in `phi_incomings`, `rhs` = incoming count, `aux` = owning BlockId
+/// - `fn_ptr`: `aux` = target FnId
+/// - `call_indirect`: same argument slice as `call`, `aux` = callee pointer ValueId
+/// - `call`: `lhs` = start in `call_args`, `rhs` = arg count (`0..MAX_PARAMS`), `aux` = callee FnId
+/// - `ret`: `lhs` = return ValueId (or `NONE` for void)
+/// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number or reserved SMULH / VectorOp code
+/// - Pointer atomics use lhs for the address, rhs for the input (CAS expected),
+///   aux for CAS desired and ty for the access width. RMW and CAS return the old value.
+/// - `memchr`: `lhs` = ptr ValueId, `rhs` = needle byte ValueId, `aux` = length ValueId
+/// - `sfi_load8/64`: `lhs` = 32-bit offset ValueId into 4 GiB `x26` slice
+/// - `sfi_store8/64`: `lhs` = 32-bit offset ValueId, `rhs` = value ValueId
+/// - `copy`: `lhs` = forwarded ValueId
+pub const Inst = struct {
+    op: Op,
+    ty: IrType,
+    lhs: u32 = NONE,
+    rhs: u32 = NONE,
+    aux: u32 = NONE,
+
+    pub inline fn constVal(self: Inst) u64 {
+        return (@as(u64, self.rhs) << 32) | @as(u64, self.lhs);
+    }
+
+    pub inline fn makeConst(ty: IrType, value: u64) Inst {
+        return .{
+            .op = .const_u64,
+            .ty = ty,
+            .lhs = @truncate(value),
+            .rhs = @truncate(value >> 32),
+            .aux = NONE,
+        };
+    }
+};
+
+pub const PhiIncoming = struct {
+    block: BlockId,
+    value: ValueId,
+};
+
+pub const BlockInfo = struct {
+    inst_start: u32 = 0,
+    inst_end: u32 = 0,
+    preds_start: u32 = 0,
+    preds_len: u32 = 0,
+};
+
+pub fn isColdFunctionName(name: []const u8) bool {
+    for ([_][]const u8{
+        "panic",        "abort",               "unreachable",     "unwrap_failed",     "expect_failed",
+        "bounds_check", "index_out_of_bounds", "slice_end_index", "slice_start_index",
+    }) |needle| {
+        if (std.mem.find(u8, name, needle) != null) return true;
+    }
+    return false;
+}
+
+pub const MAX_PARAMS: usize = 32;
+
+pub const Function = struct {
+    // Bit i certifies that pointer parameter i is exclusive for the call.
+    param_noalias_mask: u32 = 0,
+    name: []const u8,
+    param_types: [MAX_PARAMS]IrType = @splat(.void),
+    param_count: u8 = 0,
+    ret_type: IrType = .u64,
+
+    insts: std.MultiArrayList(Inst) = .{},
+    blocks: std.ArrayListUnmanaged(BlockInfo) = .empty,
+    block_preds: std.ArrayListUnmanaged(BlockId) = .empty,
+    phi_incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty,
+    call_args: std.ArrayListUnmanaged(ValueId) = .empty,
+
+    pub fn deinit(self: *Function, allocator: Allocator) void {
+        self.insts.deinit(allocator);
+        self.blocks.deinit(allocator);
+        self.block_preds.deinit(allocator);
+        self.phi_incomings.deinit(allocator);
+        self.call_args.deinit(allocator);
+    }
+
+    pub fn isColdBlock(self: *const Function, blk_id: BlockId, module_opt: ?*const Module) bool {
+        const blk = self.blocks.items[blk_id];
+        const ops = self.insts.items(.op);
+        const auxs = self.insts.items(.aux);
+        for (blk.inst_start..blk.inst_end) |i| {
+            if (ops[i] == .syscall and auxs[i] == 1) return true;
+            if (ops[i] == .call) {
+                const module = module_opt orelse continue;
+                const funcs = module.functions.items;
+                if (auxs[i] < funcs.len and isColdFunctionName(funcs[auxs[i]].name)) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn instCount(self: *const Function) usize {
+        return self.insts.len;
+    }
+
+    pub fn predsOf(self: *const Function, blk: BlockId) []const BlockId {
+        const info = self.blocks.items[blk];
+        return self.block_preds.items[info.preds_start .. info.preds_start + info.preds_len];
+    }
+
+    pub fn phiArgsOf(self: *const Function, inst_idx: usize) []const PhiIncoming {
+        const lhss = self.insts.items(.lhs);
+        const rhss = self.insts.items(.rhs);
+        const start = lhss[inst_idx];
+        const count = rhss[inst_idx];
+        return self.phi_incomings.items[start .. start + count];
+    }
+
+    pub fn callArgsOf(self: *const Function, inst_idx: usize) []const ValueId {
+        const lhss = self.insts.items(.lhs);
+        const rhss = self.insts.items(.rhs);
+        const start = lhss[inst_idx];
+        const count = rhss[inst_idx];
+        return self.call_args.items[start .. start + count];
+    }
+
+    pub inline fn constValueAt(self: *const Function, inst_idx: usize) u64 {
+        const lhss = self.insts.items(.lhs);
+        const rhss = self.insts.items(.rhs);
+        return (@as(u64, rhss[inst_idx]) << 32) | @as(u64, lhss[inst_idx]);
+    }
+};
+
+pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
+
+pub const Module = struct {
+    functions: std.ArrayListUnmanaged(Function) = .empty,
+    vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
+    rodata: std.ArrayListUnmanaged(u8) = .empty,
+    rodata_alignment: u32 = 1,
+    extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
+    extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub fn deinit(self: *Module, allocator: Allocator) void {
+        for (self.functions.items) |*f| {
+            f.deinit(allocator);
+        }
+        self.functions.deinit(allocator);
+        self.rodata.deinit(allocator);
+        self.vtable_entries.deinit(allocator);
+        self.extern_sym_map.deinit(allocator);
+        for (self.extern_syms.items) |name| allocator.free(name);
+        self.extern_syms.deinit(allocator);
+    }
+
+    pub fn internExternSym(self: *Module, allocator: Allocator, name: []const u8) !u32 {
+        if (self.extern_sym_map.get(name)) |id| return id;
+        const id: u32 = @intCast(self.extern_syms.items.len);
+        try self.extern_syms.ensureUnusedCapacity(allocator, 1);
+        const owned = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned);
+        try self.extern_sym_map.put(allocator, owned, id);
+        self.extern_syms.appendAssumeCapacity(owned);
+        return id;
+    }
+
+    pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {
+        return self.addAlignedRodata(allocator, bytes, if (bytes.len >= 4) 8 else 1);
+    }
+
+    pub fn addAlignedRodata(self: *Module, allocator: Allocator, bytes: []const u8, alignment: u32) !u32 {
+        self.rodata_alignment = @max(self.rodata_alignment, alignment);
+        if (alignment > 1) {
+            const aligned = std.mem.alignForward(usize, self.rodata.items.len, alignment);
+            const old_len = self.rodata.items.len;
+            if (aligned > old_len) {
+                try self.rodata.resize(allocator, aligned);
+                @memset(self.rodata.items[old_len..], 0);
+            }
+        }
+        const offset: u32 = @intCast(self.rodata.items.len);
+        try self.rodata.appendSlice(allocator, bytes);
+        return offset;
+    }
+
+    pub fn addVtable(self: *Module, allocator: Allocator, callees: []const FnId) !u32 {
+        const start = std.mem.alignForward(usize, self.rodata.items.len, 4);
+        if (start > NONE or callees.len > (NONE - start) / 4) return error.RodataTooLarge;
+        const end = start + callees.len * 4;
+        try self.vtable_entries.ensureUnusedCapacity(allocator, callees.len);
+        const old_len = self.rodata.items.len;
+        try self.rodata.resize(allocator, end);
+        @memset(self.rodata.items[old_len..], 0);
+        for (callees, 0..) |callee, i| {
+            self.vtable_entries.appendAssumeCapacity(.{
+                .rodata_offset = @intCast(start + i * 4),
+                .callee = callee,
+            });
+        }
+        return @intCast(start);
+    }
+
+    pub fn addFunction(self: *Module, allocator: Allocator, func: Function) !FnId {
+        const id: FnId = @intCast(self.functions.items.len);
+        try self.functions.append(allocator, func);
+        return id;
+    }
+};
+
+/// GPU archive profiles depend on the entire SSA implementation.
+pub const source_bytes = @embedFile("mod.zig") ++ @embedFile("ops.zig") ++ @embedFile("builder.zig") ++ @embedFile("graph.zig");

@@ -5,44 +5,59 @@ const Val = root.Val;
 const CallSite = @import("dispatch.zig").CallSite;
 
 const Op = enum { alignr_epi8, shuffle_epi8, extract_epi64, broadcastsi128_si256, permute2x128_si256, permute4x64_epi64, unpacklo_epi8, unpackhi_epi8, set1_epi8, cmpeq_epi8, and_si128, loadu_si128, load_si128, setzero_si128, set_epi64x, cvtsi128_si64, movemask_epi8, cmpgt_epi8, add_epi64, or_si128, mul_epu32, mullo_epi16, mulhi_epu16, sub_epi16, srli_epi64, srli_epi16, slli_epi16, slli_epi32, shuffle_epi32, shuffle };
-const names = std.StaticStringMap(Op).initComptime(blk: {
-    var pairs: [std.meta.fieldNames(Op).len]struct { []const u8, Op } = undefined;
-    for (std.meta.fieldNames(Op), 0..) |field, i| {
-        const op: Op = @fromBackingInt(@intCast(i));
-        const prefix = switch (op) {
-            .broadcastsi128_si256, .permute2x128_si256, .permute4x64_epi64, .unpacklo_epi8, .unpackhi_epi8 => "_mm256_",
-            else => "_mm_",
-        };
-        pairs[i] = .{ if (op == .shuffle) "_MM_SHUFFLE" else prefix ++ field, op };
-    }
-    break :blk pairs;
-});
-
-const wide_names = std.StaticStringMap(Op).initComptime(.{
-    .{ "_mm256_alignr_epi8", .alignr_epi8 },
-    .{ "_mm256_shuffle_epi8", .shuffle_epi8 },
-    .{ "_mm256_extract_epi64", .extract_epi64 },
-    .{ "_mm256_broadcastsi128_si256", .broadcastsi128_si256 },
-    .{ "_mm256_permute2x128_si256", .permute2x128_si256 },
-    .{ "_mm256_permute4x64_epi64", .permute4x64_epi64 },
-    .{ "_mm256_unpacklo_epi8", .unpacklo_epi8 },
-    .{ "_mm256_unpackhi_epi8", .unpackhi_epi8 },
-    .{ "_mm256_set1_epi8", .set1_epi8 },
-    .{ "_mm256_cmpeq_epi8", .cmpeq_epi8 },
-    .{ "_mm256_and_si256", .and_si128 },
-    .{ "_mm256_or_si256", .or_si128 },
-    .{ "_mm256_movemask_epi8", .movemask_epi8 },
-    .{ "_mm256_load_si256", .load_si128 },
-    .{ "_mm256_loadu_si256", .loadu_si128 },
-    .{ "_mm256_srli_epi16", .srli_epi16 },
-});
+const registry = @import("registry.zig");
+const VectorCall = struct { op: Op, bytes: u32 };
+const vectors = blk: {
+    var table: std.EnumArray(registry.Op, ?VectorCall) = .initFill(null);
+    table.set(._mm_alignr_epi8, .{ .op = .alignr_epi8, .bytes = 16 });
+    table.set(._mm_shuffle_epi8, .{ .op = .shuffle_epi8, .bytes = 16 });
+    table.set(._mm_extract_epi64, .{ .op = .extract_epi64, .bytes = 16 });
+    table.set(._mm256_broadcastsi128_si256, .{ .op = .broadcastsi128_si256, .bytes = 32 });
+    table.set(._mm256_permute2x128_si256, .{ .op = .permute2x128_si256, .bytes = 32 });
+    table.set(._mm256_permute4x64_epi64, .{ .op = .permute4x64_epi64, .bytes = 32 });
+    table.set(._mm256_unpacklo_epi8, .{ .op = .unpacklo_epi8, .bytes = 32 });
+    table.set(._mm256_unpackhi_epi8, .{ .op = .unpackhi_epi8, .bytes = 32 });
+    table.set(._mm_set1_epi8, .{ .op = .set1_epi8, .bytes = 16 });
+    table.set(._mm_cmpeq_epi8, .{ .op = .cmpeq_epi8, .bytes = 16 });
+    table.set(._mm_and_si128, .{ .op = .and_si128, .bytes = 16 });
+    table.set(._mm_loadu_si128, .{ .op = .loadu_si128, .bytes = 16 });
+    table.set(._mm_load_si128, .{ .op = .load_si128, .bytes = 16 });
+    table.set(._mm_setzero_si128, .{ .op = .setzero_si128, .bytes = 16 });
+    table.set(._mm_set_epi64x, .{ .op = .set_epi64x, .bytes = 16 });
+    table.set(._mm_cvtsi128_si64, .{ .op = .cvtsi128_si64, .bytes = 16 });
+    table.set(._mm_movemask_epi8, .{ .op = .movemask_epi8, .bytes = 16 });
+    table.set(._mm_cmpgt_epi8, .{ .op = .cmpgt_epi8, .bytes = 16 });
+    table.set(._mm_add_epi64, .{ .op = .add_epi64, .bytes = 16 });
+    table.set(._mm_or_si128, .{ .op = .or_si128, .bytes = 16 });
+    table.set(._mm_mul_epu32, .{ .op = .mul_epu32, .bytes = 16 });
+    table.set(._mm_mullo_epi16, .{ .op = .mullo_epi16, .bytes = 16 });
+    table.set(._mm_mulhi_epu16, .{ .op = .mulhi_epu16, .bytes = 16 });
+    table.set(._mm_sub_epi16, .{ .op = .sub_epi16, .bytes = 16 });
+    table.set(._mm_srli_epi64, .{ .op = .srli_epi64, .bytes = 16 });
+    table.set(._mm_srli_epi16, .{ .op = .srli_epi16, .bytes = 16 });
+    table.set(._mm_slli_epi16, .{ .op = .slli_epi16, .bytes = 16 });
+    table.set(._mm_slli_epi32, .{ .op = .slli_epi32, .bytes = 16 });
+    table.set(._mm_shuffle_epi32, .{ .op = .shuffle_epi32, .bytes = 16 });
+    table.set(._MM_SHUFFLE, .{ .op = .shuffle, .bytes = 16 });
+    table.set(._mm256_alignr_epi8, .{ .op = .alignr_epi8, .bytes = 32 });
+    table.set(._mm256_shuffle_epi8, .{ .op = .shuffle_epi8, .bytes = 32 });
+    table.set(._mm256_extract_epi64, .{ .op = .extract_epi64, .bytes = 32 });
+    table.set(._mm256_set1_epi8, .{ .op = .set1_epi8, .bytes = 32 });
+    table.set(._mm256_cmpeq_epi8, .{ .op = .cmpeq_epi8, .bytes = 32 });
+    table.set(._mm256_and_si256, .{ .op = .and_si128, .bytes = 32 });
+    table.set(._mm256_or_si256, .{ .op = .or_si128, .bytes = 32 });
+    table.set(._mm256_movemask_epi8, .{ .op = .movemask_epi8, .bytes = 32 });
+    table.set(._mm256_load_si256, .{ .op = .load_si128, .bytes = 32 });
+    table.set(._mm256_loadu_si256, .{ .op = .loadu_si128, .bytes = 32 });
+    table.set(._mm256_srli_epi16, .{ .op = .srli_epi16, .bytes = 32 });
+    break :blk table;
+};
 
 pub fn lower(self: *root.FnLowerer, site: *const CallSite) anyerror!?Val {
-    const name = if (site.imported_fn) |alias| self.ws.interner.get(alias.name) else site.last_str;
-    const wide = std.mem.startsWith(u8, name, "_mm256_");
-    const op = names.get(name) orelse wide_names.get(name) orelse return null;
-    const bytes: u32 = if (wide) 32 else 16;
     if (site.scoped_owner != null) return null;
+    const vector = vectors.get(site.member_op orelse return null) orelse return null;
+    const op = vector.op;
+    const bytes = vector.bytes;
     const args = site.args;
     const count: usize = switch (op) {
         .broadcastsi128_si256 => 1,
@@ -58,7 +73,7 @@ pub fn lower(self: *root.FnLowerer, site: *const CallSite) anyerror!?Val {
         else => 0,
     };
     const b = &self.b;
-    const ty = (try vectorType(self, if (wide) "__m256i" else "__m128i")).?;
+    const ty = (try vectorType(self, if (bytes == 32) "__m256i" else "__m128i")).?;
     var values: [4]root.ValueId = undefined;
     for (args, 0..) |arg, i| {
         const hint = switch (op) {

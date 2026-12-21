@@ -166,6 +166,17 @@ pub fn emitVecPush(gpa: Allocator, reserve_fn_id: FnId) !ssa.Function {
     return b.finish();
 }
 
+// Formatter is erased to String. A byte allocation cannot have this capacity.
+// The descriptor then holds a borrowed callback frame and the last error tag
+// instead of a data pointer and length. Copies share only the callback frame.
+pub const TextWriter = struct {
+    pub const marker = std.math.maxInt(u64);
+    pub const receiver = 0;
+    pub const method = 8;
+    pub const result = 16;
+    pub const size = 32;
+};
+
 /// `fn __blaze_vec_extend(vec_ptr: *mut Vec<u8>, src_ptr: *const u8, src_len: usize)`
 pub fn emitVecExtend(gpa: Allocator, reserve_fn_id: FnId) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_vec_extend", &.{ .ptr, .ptr, .u64 }, .void);
@@ -182,7 +193,24 @@ pub fn emitVecExtend(gpa: Allocator, reserve_fn_id: FnId) !ssa.Function {
     const src_len = try b.param(2);
     const z = try b.constU64(0);
     const is_empty = try b.cmp(.cmp_eq, src_len, z);
-    try b.branch(is_empty, done_blk, copy_init);
+    const dispatch = try b.createBlock();
+    const stream = try b.createBlock();
+    try b.branch(is_empty, done_blk, dispatch);
+    try enter(&b, dispatch);
+    const capacity = try b.load64(vec_ptr, 16);
+    try b.branch(try b.cmp(.cmp_eq, capacity, try b.constU64(TextWriter.marker)), stream, copy_init);
+
+    try enter(&b, stream);
+    const write = try b.createBlock();
+    try b.branch(try b.load64(vec_ptr, 8), done_blk, write);
+    try enter(&b, write);
+    const frame = try b.load64(vec_ptr, 0);
+    const result = try b.gep(frame, try b.constU64(TextWriter.result), 1);
+    const callback = try b.load64(frame, TextWriter.method);
+    const receiver = try b.load64(frame, TextWriter.receiver);
+    _ = try b.callIndirect(callback, .void, &.{ result, receiver, src_ptr, src_len });
+    try b.store64(vec_ptr, try b.load64(result, 0), 8);
+    try b.jump(done_blk);
 
     b.switchToBlock(copy_init);
     try b.sealBlock(copy_init);

@@ -388,7 +388,7 @@ test "LayoutDict: O(1) polymorphic MAP_JIT generic_swap, generic_slice_copy, gen
 
 test "lazy native run promotes indirect recursive calls once and leaves untaken branch cold" {
     if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
-    const ssa = @import("../ir/ssa.zig");
+    const ssa = @import("../ir/ssa/mod.zig");
     const jit = @import("../codegen/jit.zig");
     const aarch64 = @import("../codegen/aarch64.zig");
     var module: ssa.Module = .{};
@@ -713,7 +713,7 @@ test "futamura live literal and affine throughput" {
 }
 
 const ane = @import("../codegen/ane/mod.zig");
-const ir_ssa = @import("../ir/ssa.zig");
+const ir_ssa = @import("../ir/ssa/mod.zig");
 
 test "neural backend Rust CLI elementwise package" {
     var tmp = std.testing.tmpDir(.{});

@@ -34,7 +34,7 @@ pub fn index(a: A, files: []const []const u8, backend: Backend) !Index {
         n += blocks(src.len);
         if (n > std.math.maxInt(i32) / 64) return error.TooLarge;
     }
-    const gpu: ?*Pipeline = if (supported and backend == .metal and n != 0) try Pipeline.get() else null;
+    const gpu: ?*const Pipeline = if (supported and backend == .metal and n != 0) try Pipeline.instance.get(Pipeline.init) else null;
     const shared: ?metal.Buffer = if (supported and gpu != null) try gpu.?.ctx.buffer(n) else null;
     errdefer if (supported and shared != null) shared.?.deinit();
     const depths: []i32 = if (supported and shared != null) @ptrCast(shared.?.contents()) else try a.alloc(i32, n);
@@ -235,16 +235,7 @@ const Pipeline = struct {
         \\}
     ;
     const Str = [*:0]const u8;
-    var lock: std.atomic.Mutex = .unlocked;
-    var instance: ?Pipeline = null;
-
-    fn get() !*Pipeline {
-        if (!supported) return error.UnsupportedPlatform;
-        while (!lock.tryLock()) std.atomic.spinLoopHint();
-        defer lock.unlock();
-        if (instance == null) instance = try init();
-        return &instance.?;
-    }
+    var instance: @import("../fast/sync.zig").Once(Pipeline) = .{};
 
     fn init() !Pipeline {
         var p = Pipeline{ .ctx = try metal.MetalContext.init(), .local = undefined, .carry = undefined };
@@ -260,7 +251,7 @@ const Pipeline = struct {
         return p;
     }
 
-    fn compile(p: *Pipeline, lib: Obj, name: Str) !Obj {
+    fn compile(p: *const Pipeline, lib: Obj, name: Str) !Obj {
         const f = p.send(?Obj, lib, "newFunctionWithName:", .{try p.string(name)}) orelse return error.MissingFunction;
         defer p.send(void, f, "release", .{});
         var err: ?Obj = null;
@@ -270,7 +261,7 @@ const Pipeline = struct {
         return obj;
     }
 
-    fn scan(p: *Pipeline, output: metal.Buffer) !void {
+    fn scan(p: *const Pipeline, output: metal.Buffer) !void {
         const pool = p.ctx.rt.push();
         defer p.ctx.rt.pop(pool);
         const totals = try p.ctx.buffer(256);
@@ -292,17 +283,17 @@ const Pipeline = struct {
         if (p.send(usize, cmd, "status", .{}) != 4) return p.failure(p.send(?Obj, cmd, "error", .{}));
     }
 
-    fn failure(p: *Pipeline, err: ?Obj) error{MetalFailure} {
+    fn failure(p: *const Pipeline, err: ?Obj) error{MetalFailure} {
         if (err) |e| std.log.err("Metal prefix scan: {s}", .{std.mem.span(p.send(Str, p.send(Obj, e, "localizedDescription", .{}), "UTF8String", .{}))});
         return error.MetalFailure;
     }
 
-    fn string(p: *Pipeline, value: Str) !Obj {
+    fn string(p: *const Pipeline, value: Str) !Obj {
         const cls = p.ctx.rt.class("NSString") orelse return error.NoNSString;
         return p.send(?Obj, cls, "stringWithUTF8String:", .{value}) orelse error.StringCreationFailed;
     }
 
-    fn send(p: *Pipeline, comptime R: type, obj: Obj, selector: Str, args: anytype) R {
+    fn send(p: *const Pipeline, comptime R: type, obj: Obj, selector: Str, args: anytype) R {
         const Fn = switch (args.len) {
             0 => fn (Obj, Obj) callconv(.c) R,
             1 => fn (Obj, Obj, @TypeOf(args[0])) callconv(.c) R,

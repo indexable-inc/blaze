@@ -300,18 +300,17 @@ pub fn lowerIndexAddrWithVal(self: *FnLowerer, initial: Val, idx: Val, mutable: 
         indexed = try self.derefIndexBase(indexed, ty, mutable);
     }
     if (idx.kind == .agg_ptr) return error.UnsupportedConstruct;
-    if (self.isDeque(indexed.ty)) {
-        const i = try self.toScalar(idx);
-        try self.emitBoundsCheck(try self.b.cmp(.cmp_ult, i, try self.b.load64(indexed.val, 8)));
-        const ref = try self.tctx.internRef(self.gpa, self.bufferElem(indexed.ty), mutable);
-        return .{ .kind = .scalar, .val = try self.dequePtr(indexed, i), .ty = ref };
-    }
+    const slices = @import("slices.zig");
+    const mode: slices.AccessMode = if (mutable) .checked_mut else .checked;
+    if (self.isDeque(indexed.ty))
+        return slices.elementAccess(self, .{ .deque = indexed }, try self.toScalar(idx), mode);
     const base = try self.coerceToByteSlice(indexed);
-    const idx_v = try self.toScalar(idx);
-    try self.emitBoundsCheck(try self.b.cmp(.cmp_ult, idx_v, base.len));
-    const elem = self.tctx.sliceElemType(base.ty) orelse return error.UnsupportedConstruct;
-    const stride = @max(@as(u32, 1), self.tctx.layoutOf(elem).size);
-    return .{ .kind = .scalar, .val = try self.b.gep(base.val, idx_v, stride), .ty = try self.tctx.internRef(self.gpa, elem, mutable) };
+    const i = try self.toScalar(idx);
+    return slices.elementAccess(self, .{ .slice = .{
+        .ptr = base.val,
+        .len = base.len,
+        .elem = self.tctx.sliceElemType(base.ty) orelse return error.UnsupportedConstruct,
+    } }, i, mode);
 }
 
 pub fn tupleField(self: *FnLowerer, ty: TypeId, idx: u32) ?typeck.FieldLoc {

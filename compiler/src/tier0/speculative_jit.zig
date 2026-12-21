@@ -3,7 +3,7 @@
 //! in-flight duplicates cost no additional slot or compiler work.
 const std = @import("std");
 const builtin = @import("builtin");
-const ssa = @import("../ir/ssa.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 const Engine = @import("demand.zig").LazyJitEngine;
 const Atomic = std.atomic.Value;
 const FnId = ssa.FnId;
@@ -140,7 +140,7 @@ test "speculative_jit publishes and persists a direct callee before first ARM64 
         try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
     } else return error.SpeculationTimedOut;
     {
-        while (!engine.lock.tryLock()) std.atomic.spinLoopHint();
+        engine.lock.lock();
         defer engine.lock.unlock();
         try t.expectEqual(3, engine.table.spans[1].version);
         try t.expectEqual(1, engine.promotions);

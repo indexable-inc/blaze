@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("../../ir/ssa.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 /// IXTV1 structural checks do not establish translation equivalence.
 const verify_packet = @import("../../ir/verify_packet.zig");
 pub const IXTV1_MAGIC = verify_packet.MAGIC;

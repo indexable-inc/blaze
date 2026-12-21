@@ -1,5 +1,5 @@
 const std = @import("std");
-const ssa = @import("../ssa.zig");
+const ssa = @import("../ssa/mod.zig");
 const opt = @import("../opt.zig");
 const Module = ssa.Module;
 const Op = ssa.Op;
