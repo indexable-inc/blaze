@@ -104,3 +104,8 @@ pub fn emitKernel(a: std.mem.Allocator, func: *const ssa.Function, target: GpuTa
         .spirv => web.spirv(a, func),
     };
 }
+
+pub const ring_pool = @import("ring_pool.zig");
+pub const archive_cache = @import("archive_cache.zig");
+pub const tiles = @import("tiles.zig");
+pub const fuse = @import("fuse.zig");

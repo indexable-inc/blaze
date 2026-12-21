@@ -51,6 +51,10 @@ fn pruneRun(gpa: Allocator, lowered: *lower.LoweredModule, tests: bool) !void {
 }
 
 pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
+    if (!test_mode and args.len != 0 and eq(args[0], "--gpu=metal")) {
+        if (args.len != 2) return diagnose("usage: blaze run --gpu=metal FILE", .{});
+        return @import("gpu_cmd.zig").execute(init.gpa, init.io, args[1], null, stdout);
+    }
     return execute(init.gpa, init.io, init.minimal.environ, args, stdout, test_mode, null);
 }
 

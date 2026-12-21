@@ -60,8 +60,10 @@ const Writer = struct {
             .const_u64 => try w.line(" mov.b{d} %v{d}, {d};", .{ n, id, if (n == 64) i.constVal() else x }),
             .copy => try w.line(" mov.b{d} %v{d}, %v{d};", .{ n, id, x }),
             .gep => {
-                try w.operand(y, 64, 0);
-                try w.line(" mad.lo.u64 %v{d}, %r64_0, {d}, %v{d};", .{ id, z, x });
+                // Keep a 32-bit lane index in its original register. The wide
+                // product preserves byte offsets beyond the first 4 GiB.
+                const op = if (w.size(y) == 32) "mad.wide.u32" else "mad.lo.u64";
+                try w.line(" {s} %v{d}, %v{d}, {d}, %v{d};", .{ op, id, y, z, x });
             },
             .load8, .load32, .load64 => try w.line(" ld.global.u{d} %v{d}, [%v{d}+{d}];", .{ @as(u8, if (i.op == .load8) 8 else if (i.op == .load32) 32 else 64), id, x, y }),
             .store8, .store32, .store64 => try w.line(" st.global.u{d} [%v{d}+{d}], %v{d};", .{ @as(u8, if (i.op == .store8) 8 else if (i.op == .store32) 32 else 64), x, z, y }),
