@@ -99,6 +99,12 @@ fn lowerWorkspaceImpl(
     if (opts.test_mode) {
         for (res.test_items.items) |entry| {
             if (entry.ignored) continue;
+            // Directory members have workspace-relative roots. Cargo loads external
+            // dependency roots by absolute path. Their functions remain reachable
+            // through calls, but their private tests belong to separate invocations.
+            const owner = ws.files.items(.crate_id)[file_ids[entry.item_id]];
+            const root_file = ws.crates.items(.root_file)[owner];
+            if (owner != 0 and root_file != NONE and std.fs.path.isAbsolute(ws.interner.get(ws.files.items(.path)[root_file]))) continue;
             if (opts.test_filter) |filter| {
                 if (std.mem.endsWith(u8, filter, "$")) {
                     if (!std.mem.endsWith(u8, entry.qualified_name, filter[0 .. filter.len - 1])) continue;

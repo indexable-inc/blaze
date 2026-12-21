@@ -153,6 +153,8 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                         return lowerStructAssign(self, op_tag, loc.slot_a, loc.ty, source);
                 }
                 const operand = try source.resolve(self, loc.ty);
+                // A diverging RHS has no value to commit to the local.
+                if (self.isTerminated()) return operand;
                 const rhs = if (op_tag != .eq and self.tctx.isInt(loc.ty)) try integerOperand(self, operand) else operand;
                 if (self.recovering and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
                 if (op_tag == .eq and loc.ty == typeck.TY_ERROR and rhs.ty != typeck.TY_ERROR and rhs.kind != .void_val) {
