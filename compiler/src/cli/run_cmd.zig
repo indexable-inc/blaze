@@ -703,10 +703,12 @@ test "main.run workspace examples with dev dependencies and arguments" {
     });
     const root = try dir.dir.realPathFileAlloc(io, ".", a);
     var out = Io.Writer.Allocating.init(a);
-    for ([_]Bytes{ "demo", "nested", "custom" }) |name|
-        try t.expectEqual(42, try execute(t.allocator, io, .empty, &.{ root, "-p", "app", "--example", name, "--", "hello" }, &out.writer, false, null));
     for ([_][]const Bytes{ &.{ root, "--example", "demo" }, &.{ root, "--example", "missing" }, &.{ root, "--example", "nested", "--bin", "app" }, &.{ root, "--bin", "app", "--example", "nested" } }) |args|
         try t.expectError(error.Diagnosed, execute(t.allocator, io, .empty, args, &out.writer, false, null));
+    // args.next() builds an owned String through Darwin's mmap ABI.
+    try @import("../e2e_tests.zig").requireAppleSilicon();
+    for ([_]Bytes{ "demo", "nested", "custom" }) |name|
+        try t.expectEqual(42, try execute(t.allocator, io, .empty, &.{ root, "-p", "app", "--example", name, "--", "hello" }, &out.writer, false, null));
 }
 
 test "main.run feature flags separate warm run images and reach build and test" {
@@ -744,6 +746,7 @@ test "main.run feature flags separate warm run images and reach build and test" 
     const build = @import("build_cmd.zig").cmdBuild;
     try t.expectEqual(1, try build(init, &.{ root, "--json-errors", "--features=base,extra" }, &out.writer));
     try t.expectEqual(1, try execute(t.allocator, t.io, .empty, &.{ root, "--features", "pg", "--list" }, &out.writer, true, null));
+    try @import("../e2e_tests.zig").requireArmJit();
     for (0..2) |_| {
         try t.expectEqual(7, try execute(t.allocator, t.io, .empty, &.{root}, &out.writer, false, dir.dir));
         try t.expectEqual(8, try execute(t.allocator, t.io, .empty, &.{ root, "--no-default-features" }, &out.writer, false, dir.dir));

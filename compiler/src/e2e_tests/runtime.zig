@@ -293,7 +293,8 @@ test "demand lowering skips dead dependencies and retains indirect and dyn targe
     try opt.validateModule(gpa, &out.module);
     var compiled = try aarch64.compileModule(gpa, &out.module, .native);
     defer compiled.deinit(gpa);
-    try @import("../e2e_tests.zig").requireArmJit();
+    // Materializing TABLE can emit a Darwin mmap in the constant initializer.
+    try @import("../e2e_tests.zig").requireArmImage(&compiled);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &out.module);
     defer arena.deinit();
     try testing.expectEqual(@as(u64, 46), try arena.call0(out.main_fn.?));
