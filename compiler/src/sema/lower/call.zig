@@ -355,11 +355,50 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             return self.coerceToByteSlice(input);
         }
         if (std.mem.eql(u8, namespace, "panic") and std.mem.eql(u8, last_str, "catch_unwind")) {
-            // Abort-only execution has no unwind edge.
             const hinted = self.tctx.types.items(.tag)[hint_ty] == .result_ty;
-            const value = try self.invokeInlineCallableZero(args[0], if (hinted) self.tctx.types.items(.a)[hint_ty] else typeck.TY_ERROR);
-            if (self.isTerminated()) return value;
-            return self.emitResultOk(value, if (hinted) hint_ty else try self.tctx.internResult(self.gpa, value.ty, typeck.TY_USIZE));
+            const ok_hint = if (hinted) self.tctx.types.items(.a)[hint_ty] else typeck.TY_ERROR;
+            if (self.opts.mode == .sfi) {
+                const value = try self.invokeInlineCallableZero(args[0], ok_hint);
+                if (self.isTerminated()) return value;
+                return self.emitResultOk(value, if (hinted) hint_ty else try self.tctx.internResult(self.gpa, value.ty, typeck.TY_USIZE));
+            }
+
+            // Link the previous catcher and panic code before the aligned jmp_buf.
+            const b = &self.b;
+            const frame = try self.emitEntryAlloca(272, 16);
+            const top = try b.globalAddr(48);
+            try b.store64(frame, try b.load64(top, 0), 0);
+            try b.store64(top, frame, 0);
+            const sym = try self.out.module.internExternSym(self.gpa, "_setjmp");
+            const resumed = try b.callIndirect(try b.externAddr(sym), .u64, &.{try b.add(frame, try b.constU64(16))});
+            const normal = try b.createBlock();
+            const caught = try b.createBlock();
+            const done = try b.createBlock();
+            try b.branch(try b.cmp(.cmp_eq, resumed, try b.constU64(0)), normal, caught);
+            b.switchToBlock(normal);
+            try b.sealBlock(normal);
+            const value = try self.invokeInlineCallableZero(args[0], ok_hint);
+            const ok_ty = if (self.isTerminated() and ok_hint == typeck.TY_ERROR) typeck.TY_VOID else value.ty;
+            const ty = if (hinted) hint_ty else try self.tctx.internResult(self.gpa, ok_ty, typeck.TY_USIZE);
+            const layout = self.tctx.layoutOf(ty);
+            const result = try self.emitEntryAlloca(@max(layout.size, 16), layout.@"align");
+            if (!self.isTerminated()) {
+                try b.store64(top, try b.load64(frame, 0), 0);
+                try b.store64(result, try b.constU64(0), 0);
+                const payload = self.tctx.types.items(.a)[ty];
+                if (payload != typeck.TY_VOID) try self.emitStoreTyped(result, 8, payload, value);
+                try b.jump(done);
+            }
+            b.switchToBlock(caught);
+            try b.sealBlock(caught);
+            try b.store64(try b.globalAddr(48), try b.load64(frame, 0), 0);
+            try b.store64(try b.globalAddr(56), try b.constU64(0), 0);
+            try b.store64(result, try b.constU64(1), 0);
+            try b.store64(result, try b.load64(frame, 8), 8);
+            try b.jump(done);
+            b.switchToBlock(done);
+            try b.sealBlock(done);
+            return .{ .kind = .agg_ptr, .ty = ty, .val = result };
         }
         if ((segs.len == 1 or std.mem.eql(u8, namespace, "cmp")) and std.mem.eql(u8, last_str, "Reverse")) {
             const key = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
@@ -426,9 +465,8 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             _ = try self.b.call(try self.helper(.thread_yield), .void, &.{});
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        // Panics abort, so no Rust code executes during unwinding.
         if (args.len == 0 and std.mem.eql(u8, name, "panicking"))
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(0) };
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (self.opts.mode == .native) try self.b.load64(try self.b.globalAddr(56), 0) else try self.b.constU64(0) };
     }
     if (args.len == 1 and segs.len >= 2 and std.mem.eql(u8, last_str, "force") and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "LazyLock") and scoped_owner == null)
@@ -756,20 +794,25 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             if (std.mem.eql(u8, last_str, "spawn")) return self.spawnThread(args[0]);
             if (std.mem.eql(u8, last_str, "scope")) {
                 const scope_ty = try self.tctx.internHost(self.gpa, self.ws, .Scope);
-                // Give the zero-sized marker a valid address for the callback.
-                return self.invokeInlineCallable(args[0], .{
-                    .kind = .scalar,
-                    .ty = try self.tctx.internRef(self.gpa, scope_ty, false),
-                    .val = try self.emitEntryAlloca(1, 1),
-                }, hint_ty);
+                return lowerThreadScope(self, args[0], scope_ty, hint_ty);
             }
         }
         if (args.len == 0 and std.mem.eql(u8, owner, "thread") and std.mem.eql(u8, last_str, "available_parallelism")) {
-            // Cooperative tasks share one execution thread.
+            const selector: ?u64 = switch (@import("builtin").os.tag) {
+                .macos => 58,
+                .linux => 84,
+                else => null,
+            };
+            const one = try self.b.constU64(1);
+            const count = if (self.opts.mode == .native and selector != null) blk: {
+                const sym = try self.out.module.internExternSym(self.gpa, "sysconf");
+                const n = try self.b.callIndirect(try self.b.externAddr(sym), .u64, &.{try self.b.constU64(selector.?)});
+                break :blk try self.b.select(.u64, try self.b.cmp(.cmp_lt, n, one), one, n);
+            } else one;
             const ty = try self.tctx.internNonZeroUsize(self.gpa, self.ws);
             const layout = self.tctx.layoutOf(ty);
             const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
-            try self.b.store64(slot, try self.b.constU64(1), 0);
+            try self.b.store64(slot, count, 0);
             const result_ty = try self.tctx.internResult(self.gpa, ty, try self.tctx.internIoError(self.gpa));
             return self.emitResultOk(.{ .kind = .agg_ptr, .ty = ty, .val = slot }, result_ty);
         }
@@ -1603,9 +1646,23 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
                 if (segs.len > 1 and !std.mem.eql(u8, ns, "ascii") and !std.mem.eql(u8, ns, "utf_8")) break :scan;
                 const input = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
                 if (op == .fast_utf8_valid_up_to) {
-                    // encoding_rs performs full validation when its SIMD accelerator returns None.
+                    const bytes = try self.coerceToByteSlice(input);
                     const slot = try self.emitEntryAlloca(16, 8);
+                    const validate = try self.b.createBlock();
+                    const done = try self.b.createBlock();
+                    const short = try self.b.cmp(.cmp_ult, bytes.len, try self.b.constU64(64));
                     try self.b.store64(slot, try self.b.constU64(0), 0);
+                    try self.b.branch(short, done, validate);
+                    self.b.switchToBlock(validate);
+                    try self.b.sealBlock(validate);
+                    const detail = try self.b.call(try self.helper(.utf8_error), .u64, &.{ bytes.val, bytes.len });
+                    const valid = try self.b.cmp(.cmp_eq, detail, try self.b.constU64(std.math.maxInt(u64)));
+                    const prefix = try self.b.lsr(detail, try self.b.constU64(2));
+                    try self.b.store64(slot, try self.b.constU64(1), 0);
+                    try self.b.store64(slot, try self.b.select(.u64, valid, bytes.len, prefix), 8);
+                    try self.b.jump(done);
+                    self.b.switchToBlock(done);
+                    try self.b.sealBlock(done);
                     return .{ .kind = .agg_ptr, .ty = try self.tctx.internOption(self.gpa, typeck.TY_USIZE), .val = slot };
                 }
                 const src = try self.coerceToByteSlice(input);
@@ -2058,7 +2115,11 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         return old;
     }
     if (args.len == 1 and std.mem.eql(u8, last_str, "forget") and (segs.len == 1 or std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem"))) {
-        _ = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
+        const forgotten = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+        try self.consumeLocal(args[0], .forget);
+        // A projected File aliases its parent slot. Invalidate just that field.
+        if (forgotten.kind == .agg_ptr and self.tctx.hostType(.File) == forgotten.ty)
+            try self.b.store64(forgotten.val, try self.b.constU64(std.math.maxInt(u64)), 0);
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
     if (args.len == 2 and (std.mem.eql(u8, last_str, "min") or std.mem.eql(u8, last_str, "max")) and
@@ -2371,6 +2432,7 @@ pub fn emitClosureCall(self: *FnLowerer, closure_ty: TypeId, env_val: Val, arg_n
     for (arg_nodes, 0..) |node, i| {
         const expected = arg_tys[i];
         const value = try lowerArgument(self, node, expected) orelse return self.poisonVal();
+        if (!isPtrType(self.tctx, expected)) try self.consumeLocal(node, .move);
         if (expected == typeck.TY_ERROR) {
             eval_args[i] = value;
             arg_tys[i] = value.ty;
@@ -3248,6 +3310,7 @@ pub fn lowerInlineBody(self: *FnLowerer, body: NodeIndex, hint: TypeId) anyerror
     self.inline_exit = &exit;
     defer self.inline_exit = outer;
     const tail = try self.lowerExprWithHint(body, hint);
+    try self.consumeLocal(body, .move);
     const join = exit.join orelse return tail;
     if (!self.isTerminated()) try self.finishInlineReturn(&exit, tail);
     self.b.switchToBlock(join);
@@ -3314,7 +3377,9 @@ pub fn bindClosureArgument(self: *FnLowerer, pat: NodeIndex, arg: Val, declared_
             return self.bindPayloadPattern(pat, slot, 0, arg.ty);
         }
     }
-    return self.bindPattern(pat, arg, declared_ty);
+    const first = self.locals.items.len;
+    try self.bindPattern(pat, arg, declared_ty);
+    try self.trackBindings(first, true, .parameter);
 }
 
 pub fn invokeInlineCallableArgs(self: *FnLowerer, fn_node: NodeIndex, values: []const Val, hint_ty: TypeId) anyerror!Val {
@@ -3325,6 +3390,8 @@ pub fn invokeInlineCallableArgs(self: *FnLowerer, fn_node: NodeIndex, values: []
         const cinfo = a.closureInfo(fn_node);
         const saved_locals = self.locals.items.len;
         defer self.locals.shrinkRetainingCapacity(saved_locals);
+        const cleanup = self.held_locks.items.len;
+        defer self.held_locks.shrinkRetainingCapacity(cleanup);
         if (cinfo.param_count != values.len) return error.UnsupportedConstruct;
         for (values, 0..) |arg_val, i| {
             const pat = cinfo.param_pairs[2 * i];
@@ -3335,7 +3402,9 @@ pub fn invokeInlineCallableArgs(self: *FnLowerer, fn_node: NodeIndex, values: []
                 arg_val.ty;
             try self.bindClosureArgument(pat, arg_val, decl_ty);
         }
-        return self.lowerInlineBody(cinfo.body, hint_ty);
+        const result = try self.lowerInlineBody(cinfo.body, hint_ty);
+        if (!self.isTerminated()) try self.releaseLocks(cleanup, 0);
+        return result;
     }
     const arg_val = values[0];
     if (tag == .expr_path) {
@@ -3945,7 +4014,7 @@ pub fn emitExternCall(self: *FnLowerer, row: resolve.ItemRow, args: []const Node
     const result = if (runtime_helpers.NestedJit.supported and self.opts.test_panic_addr != 0 and args.len == 1 and std.mem.eql(u8, name, "pthread_jit_write_protect_np")) blk: {
         const target = try self.b.constTyped(.ptr, @intFromPtr(&runtime_helpers.NestedJit.protect));
         break :blk try self.b.callIndirect(target, ir, values[0..1]);
-    } else if (std.options.enable_segfault_handler and self.opts.test_panic_addr != 0 and args.len == 0 and ret == typeck.TY_I32 and std.mem.eql(u8, name, "fork")) blk: {
+    } else if (@import("builtin").os.tag != .windows and std.options.enable_segfault_handler and self.opts.test_panic_addr != 0 and args.len == 0 and ret == typeck.TY_I32 and std.mem.eql(u8, name, "fork")) blk: {
         var action: std.posix.Sigaction = undefined;
         std.posix.sigaction(.SEGV, null, &action);
         const reporter = try self.b.constU64(@intFromPtr(action.handler.sigaction));
@@ -4137,6 +4206,7 @@ pub fn emitGenericItemCall(
             break :blk typeck.TY_ERROR;
         } else typeck.TY_ERROR;
         eval_args[ai] = try self.lowerExprWithHint(effective_args[ai], arg_hint);
+        if (!isPtrType(self.tctx, arg_hint)) try self.consumeLocal(effective_args[ai], .move);
         if (self.recovering and eval_args[ai].ty == typeck.TY_ERROR) return self.poisonVal();
         if (pi < finfo.params.len and self.iterators.contains(eval_args[ai].val)) {
             const param = target_ast.nodes.items(.rhs)[finfo.params[pi]];
@@ -4376,6 +4446,7 @@ pub fn emitFnPointerCall(self: *FnLowerer, callee: Val, args: []const NodeIndex)
         const ty = self.tctx.extra_types.items[start + 1 + i];
         spec.params[i + skip] = .{ .name = .empty, .ty = ty, .is_self = false, .self_is_ref = false };
         values[i] = try lowerArgument(self, arg, ty) orelse return self.poisonVal();
+        if (!isPtrType(self.tctx, ty)) try self.consumeLocal(arg, .move);
     }
     const abi = try computeFnAbiFromSpec(self.tctx, NONE, NONE, &spec);
     if (erased and self.tctx.types.items(.tag)[ptr.ty] == .ref_imm) {
@@ -4411,6 +4482,7 @@ pub fn emitDirectCall(self: *FnLowerer, callee_id: FnId, self_recv: ?Val, arg_no
         if (p.is_self) continue;
         if (arg_idx >= arg_nodes.len) break;
         eval_args[n_eval] = try lowerArgument(self, arg_nodes[arg_idx], p.ty) orelse return self.poisonVal();
+        if (!isPtrType(self.tctx, p.ty)) try self.consumeLocal(arg_nodes[arg_idx], .move);
         if (p.ty < self.tctx.types.len and self.tctx.types.items(.tag)[p.ty] == .vec_ty and self.tctx.types.items(.b)[p.ty] == 1)
             eval_args[n_eval] = try self.iteratorArgument(eval_args[n_eval], self.bufferElem(p.ty));
         n_eval += 1;
@@ -4680,4 +4752,62 @@ fn tcpCall(self: *FnLowerer, args: []const NodeIndex, listen: bool) anyerror!Val
     const socket = try netSingleField(self, if (listen) "$net::TcpListener" else "$net::TcpStream", "fd", typeck.TY_I32);
     const result_ty = try self.tctx.internResult(self.gpa, socket, try self.tctx.internIoError(self.gpa));
     return self.fdSyscallResult(result_ty, try b.select(.u64, failed, rc, fd));
+}
+
+fn lowerThreadScope(self: *FnLowerer, callback: NodeIndex, scope_ty: TypeId, hint_ty: TypeId) anyerror!Val {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const queue = try self.emitEntryAlloca(16, 8);
+    try b.store64(queue, zero, 0);
+    try b.store64(queue, queue, 8);
+    var scope = FnLowerer.ThreadScope{ .queue = queue };
+    defer scope.signatures.deinit(self.gpa);
+    const previous = self.thread_scope;
+    self.thread_scope = &scope;
+    defer self.thread_scope = previous;
+    const result = try self.invokeInlineCallable(callback, .{
+        .kind = .scalar,
+        .ty = try self.tctx.internRef(self.gpa, scope_ty, false),
+        .val = queue,
+    }, hint_ty);
+    if (scope.signatures.items.len == 0 or self.isTerminated()) return result;
+
+    const head = try b.createBlock();
+    const inspect = try b.createBlock();
+    const dispatch = try b.createBlock();
+    const advance = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const entry = try b.load64(queue, 0);
+    try b.branch(try b.cmp(.cmp_eq, entry, zero), done, inspect);
+    b.switchToBlock(inspect);
+    try b.sealBlock(inspect);
+    const state = try b.load64(entry, 8);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(state, 8), zero), dispatch, advance);
+    b.switchToBlock(dispatch);
+    try b.sealBlock(dispatch);
+    const site = try b.load64(entry, 24);
+    for (scope.signatures.items, 0..) |ty, i| {
+        const run = try b.createBlock();
+        const next = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, site, try b.constU64(i)), run, next);
+        b.switchToBlock(run);
+        try b.sealBlock(run);
+        _ = try self.emitFnPointerCall(.{ .kind = .dyn_obj, .ty = ty, .val = try b.load64(state, 0), .len = try b.load64(entry, 16) }, &.{});
+        try b.store64(state, try b.constU64(1), 8);
+        try b.jump(advance);
+        b.switchToBlock(next);
+        try b.sealBlock(next);
+    }
+    try b.jump(advance);
+    b.switchToBlock(advance);
+    try b.sealBlock(advance);
+    try b.store64(queue, try b.load64(entry, 0), 0);
+    _ = try b.call(try self.helper(.box_free), .void, &.{entry});
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return result;
 }

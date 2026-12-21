@@ -443,6 +443,8 @@ pub const LoopCtx = struct {
     continue_blk: BlockId,
     break_blk: BlockId,
     break_var: ?VarId,
+    break_len_var: ?VarId = null,
+    break_kind: ValKind = .void_val,
     break_ty: TypeId,
     has_break_val: bool,
 };
@@ -692,6 +694,21 @@ pub fn emitTestEntry(gpa: Allocator, tctx: *typeck.TypeContext, abi: FnAbi, opts
 }
 
 pub fn emitExit(b: *ssa.SsaBuilder, opts: LowerOptions, ret: IrType, exit_code: ValueId) !void {
+    if (opts.mode == .sfi) {
+        // Loads are not side-effect roots in SSA. Keep the guard read live
+        // through a terminator, including in functions with no return value.
+        const status = if (ret == .void) null else try b.bitOr(exit_code, try b.constU64(0xDEAD_0000_0000_0000));
+        const guard = try b.sfiLoad64(try b.constU64(0xFFFF_FFF8));
+        const zero = try b.createBlock();
+        const nonzero = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, guard, try b.constU64(0)), zero, nonzero);
+        b.switchToBlock(zero);
+        try b.sealBlock(zero);
+        try b.ret(status);
+        b.switchToBlock(nonzero);
+        try b.sealBlock(nonzero);
+        return b.ret(status);
+    }
     if (opts.test_panic_addr != 0) {
         const target = try b.constTyped(.ptr, opts.test_panic_addr);
         _ = try b.callIndirect(target, .void, &.{exit_code});
@@ -722,6 +739,11 @@ pub fn emitMachoEntryWrapper(gpa: Allocator, tctx: *typeck.TypeContext, main_id:
         const layout = tctx.layoutOf(main_abi.ret_ty);
         const sret_slot = try b.stackAlloc(@max(layout.size, 8), @max(layout.@"align", 8));
         _ = try b.call(main_id, .void, &.{sret_slot});
+        if (tctx.types.items(.tag)[main_abi.ret_ty] == .result_ty) {
+            const zero = try b.constU64(0);
+            const failed = try b.cmp(.cmp_ne, try b.load64(sret_slot, 0), zero);
+            break :blk try b.select(.u64, failed, try b.constU64(1), zero);
+        }
         break :blk try b.constU64(0);
     } else if (main_abi.ssa_ret_type == .void) blk: {
         _ = try b.call(main_id, .void, &.{});
@@ -850,6 +872,7 @@ pub const FnLowerer = struct {
         previous: ?*const ConstFrame,
     };
 
+    thread_scope: ?*ThreadScope = null,
     active_const: ?*const ConstFrame = null,
     table_arena: ?ValueId = null,
     // Only accept locks whose lexical release point is known.
@@ -1648,7 +1671,26 @@ pub const FnLowerer = struct {
 
     pub fn emitTrap(self: *FnLowerer, exit_code: u64) !void {
         if (self.isTerminated()) return;
-        try emitExit(&self.b, self.opts, self.abi.ssa_ret_type, try self.b.constU64(exit_code));
+        const b = &self.b;
+        const code = try b.constU64(exit_code);
+        if (self.opts.mode == .native) {
+            const top = try b.globalAddr(48);
+            const frame = try b.load64(top, 0);
+            const caught = try b.createBlock();
+            const abort = try b.createBlock();
+            try b.branch(try b.cmp(.cmp_ne, frame, try b.constU64(0)), caught, abort);
+            b.switchToBlock(caught);
+            try b.sealBlock(caught);
+            try b.store64(frame, code, 8);
+            try b.store64(top, try b.load64(frame, 0), 0);
+            try b.store64(try b.globalAddr(56), try b.constU64(1), 0);
+            const sym = try self.out.module.internExternSym(self.gpa, "_longjmp");
+            _ = try b.callIndirect(try b.externAddr(sym), .void, &.{ try b.add(frame, try b.constU64(16)), try b.constU64(1) });
+            try b.jump(abort);
+            b.switchToBlock(abort);
+            try b.sealBlock(abort);
+        }
+        try emitExit(b, self.opts, self.abi.ssa_ret_type, code);
     }
 
     pub fn emitBoundsCheck(self: *FnLowerer, cond_ok: ValueId) !void {
@@ -1688,8 +1730,28 @@ pub const FnLowerer = struct {
         try self.b.sealBlock(ok_blk);
     }
 
-    pub fn trackFiles(self: *FnLowerer, first: usize, initialized: bool) !void {
-        const file = self.tctx.hostType(.File);
+    // Cleanup flags live in memory so a conditional move affects only the
+    // executed edge. Forget also relinquishes descriptor and lock ownership.
+    pub fn consumeLocal(self: *FnLowerer, node: NodeIndex, action: enum { move, forget }) !void {
+        if (self.held_locks.items.len == 0 or node == parser.null_node or self.isTerminated()) return;
+        const a = self.ast();
+        var place = node;
+        while (a.nodes.items(.tag)[place] == .expr_paren) place = a.nodes.items(.lhs)[place];
+        const sym = try self.localPathSym(place);
+        if (sym == .empty) return;
+        const index = self.localIndex(sym) orelse return;
+        for (self.held_locks.items) |held| {
+            if (held.binding != index or (action == .move and held.drop_item == null)) continue;
+            if (held.file_offset) |off| {
+                try self.b.store64(held.slot, try self.b.constU64(std.math.maxInt(u64)), off);
+            } else {
+                try self.b.store64(held.delta, try self.b.constU64(0), 0);
+            }
+        }
+    }
+
+    pub fn trackBindings(self: *FnLowerer, first: usize, initialized: bool, source: enum { local, parameter }) !void {
+        const file = if (source == .local) self.tctx.hostType(.File) else null;
         const drop_trait = self.ws.interner.lookup("Drop");
         const drop_method = if (drop_trait != null) self.ws.interner.lookup("drop") else null;
         for (self.locals.items[first..], first..) |loc, index| {
@@ -2070,7 +2132,29 @@ pub const FnLowerer = struct {
     pub const lowerNeonFamily = lower_stdlib.lowerNeonFamily;
     pub const lowerNeon = lower_stdlib.lowerNeon;
     pub const charFromCodePoint = lower_stdlib.charFromCodePoint;
-    pub const spawnThread = lower_stdlib.spawnThread;
+    // Each inlined scope owns a runtime FIFO. A spawn site can execute
+    // zero or many times, with a different environment on every visit.
+    pub const ThreadScope = struct {
+        queue: ValueId,
+        signatures: std.ArrayListUnmanaged(TypeId) = .empty,
+    };
+
+    pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
+        const handle = try lower_stdlib.spawnThread(self, node);
+        const scope = self.thread_scope orelse return handle;
+        const site = std.mem.indexOfScalar(TypeId, scope.signatures.items, handle.ty) orelse blk: {
+            try scope.signatures.append(self.gpa, handle.ty);
+            break :blk scope.signatures.items.len - 1;
+        };
+        const entry = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(32)});
+        try self.b.store64(entry, try self.b.constU64(0), 0);
+        try self.b.store64(entry, handle.val, 8);
+        try self.b.store64(entry, handle.len, 16);
+        try self.b.store64(entry, try self.b.constU64(site), 24);
+        try self.b.store64(try self.b.load64(scope.queue, 8), entry, 0);
+        try self.b.store64(scope.queue, entry, 8);
+        return handle;
+    }
     pub const isAnyhowError = lower_stdlib.isAnyhowError;
     pub const eraseError = lower_stdlib.eraseError;
     pub const errorWithCause = lower_stdlib.errorWithCause;
@@ -2805,12 +2889,15 @@ pub fn lowerFunctionBody(
                 .len = if (pair) incoming[ssa_p + 1] else NONE,
             };
             ssa_p += if (pair) @as(u8, 2) else 1;
+            const first = lowerer.locals.items.len;
             try lowerer.bindPattern(p.pat_node, param_val, p.ty);
+            if (!p.self_is_ref) try lowerer.trackBindings(first, true, .parameter);
             continue;
         }
         const flags = if (p.pat_node != parser.null_node) lowerer.ast().nodes.items(.rhs)[p.pat_node] else parser.null_node;
         const needs_slot = lowerer.slot_locals.contains(p.name) or tctx.types.items(.tag)[p.ty] == .box_ty or
             (flags != parser.null_node and flags & 1 != 0);
+        const first_param = lowerer.locals.items.len;
         if (isPairType(tctx, p.ty)) {
             const p_val = incoming[ssa_p];
             const l_val = incoming[ssa_p + 1];
@@ -2846,6 +2933,7 @@ pub fn lowerFunctionBody(
                 lowerer.rememberBinding(p_val, NONE);
             }
         }
+        if (!p.self_is_ref) try lowerer.trackBindings(first_param, true, .parameter);
     }
 
     const body_val = try lowerer.lowerBlockWithHint(finfo.body, abi.ret_ty);
@@ -2955,6 +3043,7 @@ pub fn lowerClosureBody(
     }
 
     const body_val = try lowerer.lowerExprWithHint(cinfo.body, abi.ret_ty);
+    try lowerer.consumeLocal(cinfo.body, .move);
     if (!lowerer.isTerminated()) {
         try lowerer.emitReturnVal(try lowerer.coercePair(body_val, abi.ret_ty));
     }
