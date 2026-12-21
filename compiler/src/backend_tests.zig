@@ -2082,3 +2082,147 @@ test "AArch64 fused optimization emits the serial image in FnId order on every r
         try testing.expectEqualSlices(u32, serial.words.items, fused.words.items);
     }
 }
+
+const gpu = @import("codegen/gpu/mod.zig");
+fn gpuKernel(loop: bool) !ssa.Function {
+    var b = try SsaBuilder.init(testing.allocator, if (loop) "repeatAdd" else "scaledAdd", &.{ .ptr, .ptr, .ptr, .u32 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const tid = try b.param(3);
+    const x = try b.load32(try b.gep(try b.param(0), tid, 4), 0);
+    const y = try b.load32(try b.gep(try b.param(1), tid, 4), 0);
+    const out = try b.gep(try b.param(2), tid, 4);
+    const three = try b.constTyped(.u32, 3);
+    if (loop) {
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        const zero = try b.constTyped(.u32, 0);
+        const one = try b.constTyped(.u32, 1);
+        try b.writeVar(0, entry, zero);
+        try b.writeVar(1, entry, try b.binop(.add, .u32, y, zero));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const sum = try b.readVar(1, header);
+        try b.branch(try b.cmp(.cmp_ult, i, three), body, done);
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        try b.writeVar(0, body, try b.binop(.add, .u32, i, one));
+        try b.writeVar(1, body, try b.binop(.add, .u32, sum, x));
+        try b.jump(header);
+        try b.sealBlock(header);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        try b.store32(out, sum, 0);
+    } else {
+        const product = try b.binop(.mul, .u32, x, three);
+        try b.store32(out, try b.binop(.add, .u32, product, y), 0);
+    }
+    try b.ret(null);
+    return b.finish();
+}
+test "GPU SSA scaled add and loop emit on all targets" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |loop| {
+        var f = try gpuKernel(loop);
+        defer f.deinit(a);
+        if (loop) try testing.expectEqual(4, f.phi_incomings.items.len);
+        inline for (comptime std.meta.tags(gpu.GpuTarget)) |target| {
+            const bytes = try gpu.emitKernel(a, &f, target);
+            defer a.free(bytes);
+            switch (target) {
+                .spirv => {
+                    try gpu.validateSpirv(bytes);
+                    try testing.expectEqual(0x07230203, std.mem.readInt(u32, bytes[0..4], .little));
+                    try testing.expectEqual(0x00010600, std.mem.readInt(u32, bytes[4..8], .little));
+                    const words = std.mem.bytesAsSlice(u32, bytes);
+                    var cursor: usize = 5;
+                    while (cursor < words.len and words[cursor] & 65535 != 251) cursor += words[cursor] >> 16;
+                    try testing.expect(cursor + 2 < words.len);
+                    const default_label = words[cursor + 2];
+                    words[cursor + 2] = 18; // Loop merge cannot double as a switch case.
+                    try testing.expectError(error.InvalidSpirv, gpu.validateSpirv(bytes));
+                    words[cursor + 2] = default_label;
+                    @memset(bytes[20..24], 0);
+                    try testing.expectError(error.InvalidSpirv, gpu.validateSpirv(bytes));
+                },
+                .metal_msl, .wgsl, .nvidia_ptx => {
+                    const marker = switch (target) {
+                        .metal_msl => "kernel void ",
+                        .wgsl => "@compute @workgroup_size(64)",
+                        .nvidia_ptx => ".version 8.4",
+                        .spirv => unreachable,
+                    };
+                    try testing.expect(std.mem.find(u8, bytes, marker) != null);
+                    try testing.expect(std.mem.find(u8, bytes, f.name) != null);
+                },
+            }
+        }
+    }
+}
+
+test "GPU SSA refuses host operations before target selection" {
+    var f = try gpuKernel(false);
+    defer f.deinit(testing.allocator);
+    for ([_]ssa.Op{ .syscall, .extern_addr }) |op| {
+        f.insts.items(.op)[1] = op;
+        for (std.meta.tags(gpu.GpuTarget)) |t| try testing.expectError(error.UnsupportedGpuOp, gpu.emitKernel(testing.allocator, &f, t));
+    }
+}
+
+test "GPU SSA live Metal zero-copy parity" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const n = 1 << 20;
+    const pages = std.heap.page_allocator;
+    const x = try pages.alloc(u32, n);
+    defer pages.free(x);
+    const y = try pages.alloc(u32, n);
+    defer pages.free(y);
+    const out = try pages.alloc(u32, n);
+    defer pages.free(out);
+    for (x, y, 0..) |*p, *q, i| {
+        p.* = @as(u32, @intCast(i)) *% 0x9e3779b9;
+        q.* = @as(u32, @intCast(i)) ^ 0xcafebabe;
+    }
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |loop| {
+        var f = try gpuKernel(loop);
+        defer f.deinit(a);
+        const source = try gpu.emitKernel(a, &f, .metal_msl);
+        defer a.free(source);
+        @memset(out, 0);
+        const us = try gpu.msl.run(a, source, f.name, &.{ std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(y), std.mem.sliceAsBytes(out) }, n);
+        for (x, y, out) |p, q, r| try testing.expectEqual(p *% 3 +% q, r);
+        std.debug.print("Metal {s} {d}/{d} elements, {d:.2} us, {d:.2} GB/s\n", .{ f.name, n, n, us, n * 12 / (us * 1000) });
+    }
+}
+
+test "GPU SSA contended atomic increment" {
+    const a = testing.allocator;
+    var b = try SsaBuilder.init(a, "countThreads", &.{ .ptr, .u32 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    _ = try b.atomicRmwAdd(.u32, try b.param(0), try b.constTyped(.u32, 1));
+    try b.ret(null);
+    var f = try b.finish();
+    defer f.deinit(a);
+    const ptx = try gpu.emitKernel(a, &f, .nvidia_ptx);
+    defer a.free(ptx);
+    try testing.expect(std.mem.find(u8, ptx, "atom.acq_rel.gpu.global.add.u32") != null);
+    const source = try gpu.emitKernel(a, &f, .metal_msl);
+    defer a.free(source);
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
+        const page = try std.heap.page_allocator.alloc(u32, std.heap.pageSize() / 4);
+        defer std.heap.page_allocator.free(page);
+        page[0] = 0;
+        _ = try gpu.msl.run(a, source, f.name, &.{std.mem.sliceAsBytes(page)}, 4096);
+        try testing.expectEqual(4096, page[0]);
+    }
+}
