@@ -4,6 +4,7 @@ const manifest = @import("../../front/manifest.zig");
 const macro = @import("../../front/macro/mod.zig");
 const readFileAnyPath = @import("discovery.zig").readFileAnyPath;
 const openDirAnyPath = @import("discovery.zig").openDirAnyPath;
+const LoadOptions = @import("mod.zig").LoadOptions;
 const CargoGraph = @import("graph.zig").CargoGraph;
 
 pub const DiskSource = struct { name: []const u8, path: []const u8 };
@@ -200,6 +201,7 @@ pub fn readLock(self: *CargoGraph, start: []const u8) !void {
             else => return err,
         };
         self.lock = try manifest.parseCargoLock(self.tmp, data);
+        self.lock_bytes = data;
         const root = &self.packages.items[0];
         if (!std.mem.eql(u8, base, self.root_dir orelse root.dir)) {
             if (self.lock.?.findPackage(root.m.package.name, root.m.package.version) != null)
@@ -294,9 +296,24 @@ pub fn lockedDep(self: *CargoGraph, pkg: *const Package, dep: manifest.Dependenc
     return found;
 }
 
-pub fn registryDir(self: *CargoGraph, paths: @import("mod.zig").LoadOptions.CargoPaths, pkg: *const manifest.LockPackage) ![]const u8 {
+pub fn registryDir(self: *CargoGraph, paths: LoadOptions.CargoPaths, pkg: *const manifest.LockPackage, fetch_locked: ?LoadOptions.FetchLocked) ![]const u8 {
+    return findRegistryDir(self, paths, pkg) catch |err| {
+        if (err != error.MissingRegistrySource and err != error.FileNotFound) return err;
+        const fetch = fetch_locked orelse return err;
+        const bytes = self.lock_bytes orelse return err;
+        try fetch(self.tmp, self.io, try paths.cargoHome(self.tmp), bytes, pkg);
+        // Fetching publishes a new registry directory. Discard negative
+        // manifest probes and enumerate it once for the entire lock.
+        self.lock_bytes = null;
+        self.registry_dirs.clearRetainingCapacity();
+        self.manifests.clearRetainingCapacity();
+        return findRegistryDir(self, paths, pkg);
+    };
+}
+
+fn findRegistryDir(self: *CargoGraph, paths: LoadOptions.CargoPaths, pkg: *const manifest.LockPackage) ![]const u8 {
     if (self.registry_dirs.items.len == 0) {
-        const home = paths.cargo_home orelse try std.fs.path.join(self.tmp, &.{ paths.home orelse return error.MissingCargoHome, ".cargo" });
+        const home = try paths.cargoHome(self.tmp);
         const src = try std.fs.path.join(self.tmp, &.{ home, "registry", "src" });
         var dir = try openDirAnyPath(self.io, src, .{ .iterate = true });
         defer dir.close(self.io);
@@ -362,7 +379,7 @@ pub fn canonical(self: *CargoGraph, path: []const u8) ![]const u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp);
 }
 
-pub fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency) !?[]const u8 {
+pub fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency, opts: LoadOptions) !?[]const u8 {
     // A published path refers to the author's checkout, never to our filesystem.
     if (pkg.published) return null;
     var base = pkg.dir;
@@ -394,7 +411,11 @@ pub fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency)
         }
     }
     const rel = path orelse return null;
-    return try canonical(self, if (std.fs.path.isAbsolute(rel)) rel else try std.fs.path.join(self.tmp, &.{ base, rel }));
+    const dir = if (std.fs.path.isAbsolute(rel)) rel else try std.fs.path.join(self.tmp, &.{ base, rel });
+    return canonical(self, dir) catch |err| {
+        if (err == error.FileNotFound) return opts.missing(dir);
+        return err;
+    };
 }
 
 test "vendored defaults keep local and locked branches but prune absent forwarded dependencies" {
@@ -457,4 +478,30 @@ test "vendored defaults keep local and locked branches but prune absent forwarde
     try t.expect(!root.cfg.hasFeature("direct"));
     try t.expect(!root.cfg.hasFeature("nested"));
     try t.expect(!root.optionalEnabled("absent"));
+}
+
+test "a cold registry fetches the lock once and discovers the published manifest" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cargo = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const paths: LoadOptions.CargoPaths = .{ .cargo_home = cargo, .home = null };
+    const pkg = manifest.LockPackage{ .name = "demo", .version = "1.0.0" };
+    var graph = CargoGraph{ .tmp = a, .io = t.io, .lock_bytes = "lock contents" };
+    const fetch = struct {
+        fn run(alloc: Allocator, io: std.Io, home: []const u8, bytes: []const u8, selected: *const manifest.LockPackage) !void {
+            try t.expectEqualStrings("demo", selected.name);
+            try t.expectEqualStrings("lock contents", bytes);
+            const dir = try std.fs.path.join(alloc, &.{ home, "registry", "src", "test", "demo-1.0.0" });
+            try std.Io.Dir.cwd().createDirPath(io, dir);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(alloc, &.{ dir, "Cargo.toml" }), .data = "[package]\nname='demo'\nversion='1.0.0'\n" });
+        }
+    }.run;
+    try t.expectError(error.FileNotFound, registryDir(&graph, paths, &pkg, null));
+    const dir = try registryDir(&graph, paths, &pkg, fetch);
+    try t.expectEqualStrings("demo-1.0.0", std.fs.path.basename(dir));
+    try t.expectEqualStrings(dir, try registryDir(&graph, paths, &pkg, null));
 }

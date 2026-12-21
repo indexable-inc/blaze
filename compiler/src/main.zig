@@ -63,7 +63,10 @@ pub fn main(init: std.process.Init) u8 {
     return dispatch(init) catch |err| {
         if (err != error.Diagnosed) {
             const message = switch (err) {
-                error.FileNotFound => "source file or manifest not found",
+                error.FileNotFound => blk: {
+                    const path = std.process.currentPathAlloc(init.io, init.arena.allocator()) catch break :blk "missing file in current working directory (path unavailable)";
+                    break :blk std.fmt.allocPrint(init.arena.allocator(), "file not found while running {s} in '{s}'", .{ common.command, path }) catch "out of memory";
+                },
                 error.AccessDenied => "permission denied while accessing project files",
                 error.OutOfMemory => "out of memory",
                 else => @errorName(err),

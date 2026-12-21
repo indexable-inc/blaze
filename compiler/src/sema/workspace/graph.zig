@@ -35,6 +35,7 @@ pub const CargoGraph = struct {
     batch_paths: []FileId = &.{},
     memory_root: bool = false,
     lock: ?manifest.CargoLock = null,
+    lock_bytes: ?[]const u8 = null,
     root_dir: ?[]const u8 = null,
     patches: std.StringHashMapUnmanaged([]const u8) = .empty,
     vendor: ?[]const u8 = null,
@@ -94,7 +95,7 @@ pub const CargoGraph = struct {
         if (pkg.dir.len == 0 or info.name.len == 0) return;
         const path = if (info.build) |explicit| try std.fs.path.join(self.tmp, &.{ pkg.dir, explicit }) else (try implicitSource(self.tmp, self.io, pkg.dir, "build")) orelse return;
         const source = readFileAnyPath(self.tmp, self.io, path) catch |err| switch (err) {
-            error.FileNotFound => if (info.build == null) return else return err,
+            error.FileNotFound => if (info.build == null) return else return opts.missing(path),
             else => return err,
         };
         var vars: std.ArrayList(runner.Pair) = .empty;
@@ -209,10 +210,10 @@ pub const CargoGraph = struct {
                         const id = overrides.get(sym) orelse blk: {
                             var locked: ?*const manifest.LockPackage = null;
                             var published = false;
-                            const dir = try depDir(self, pkg, &dep) orelse registry: {
+                            const dir = try depDir(self, pkg, &dep, opts) orelse registry: {
                                 const name = dep.package orelse dep.name;
                                 if (self.patches.get(name)) |path| {
-                                    const m = try read(self, path) orelse return error.MissingDependencyManifest;
+                                    const m = try read(self, path) orelse return opts.missingManifest(self.tmp, path);
                                     if (!std.mem.eql(u8, m.package.name, name)) return error.PatchPackageMismatch;
                                     break :registry try canonical(self, path);
                                 }
@@ -232,14 +233,14 @@ pub const CargoGraph = struct {
                                 if (try vendorDir(self, dep, selected)) |path| break :registry path;
                                 // Only registry sources may reuse packs keyed by a registry checksum.
                                 locked = selected;
-                                break :registry registryDir(self, paths, selected) catch |err| {
+                                break :registry registryDir(self, paths, selected, opts.fetch_locked) catch |err| {
                                     if (allow_missing_dev and (err == error.MissingRegistrySource or err == error.FileNotFound)) continue;
                                     return err;
                                 };
                             };
                             const entry = try self.dirs.getOrPut(self.tmp, dir);
                             if (!entry.found_existing) {
-                                const m = try read(self, dir) orelse return error.MissingDependencyManifest;
+                                const m = try read(self, dir) orelse return opts.missingManifest(self.tmp, dir);
                                 entry.value_ptr.* = @intCast(self.packages.items.len);
                                 try self.packages.append(self.tmp, .{ .dir = dir, .m = m, .locked = locked, .published = published, .alias = dep.name });
                             }
@@ -270,7 +271,7 @@ pub const CargoGraph = struct {
                 const root = if (pkg.m.lib_path) |path|
                     try std.fs.path.join(self.tmp, &.{ pkg.dir, path })
                 else
-                    (try implicitSource(self.tmp, self.io, pkg.dir, "src/lib")) orelse return error.FileNotFound;
+                    (try implicitSource(self.tmp, self.io, pkg.dir, "src/lib")) orelse return opts.missing(try std.fs.path.join(self.tmp, &.{ pkg.dir, "src/lib.rs" }));
                 const name = pkg.m.lib_name orelse if (pkg.locked != null) pkg.m.package.name else pkg.alias;
                 break :blk DiskSource{ .name = try normalizeCrateName(self.tmp, name), .path = root };
             };

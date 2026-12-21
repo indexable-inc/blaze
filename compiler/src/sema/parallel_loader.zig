@@ -634,7 +634,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
 
     var misses: std.ArrayListUnmanaged(*Job) = .empty;
     for (jobs) |*job| {
-        if (job.failure) |err| return err;
+        if (job.failure) |err| return if (err == error.FileNotFound) opts.missing(job.spec.root_path) else err;
         if (job.pack != null and opts.dep_interface_only) continue;
         if (job.key != null and job.pack == null) try misses.append(tmp, job);
         if (job.mapped) |mapped| {

@@ -256,6 +256,15 @@ pub fn parseDepSpec(arg: []const u8) ?workspace.DepSpec {
     };
 }
 
+fn missingSource(path: Bytes) anyerror {
+    return diagnose("source file or manifest not found: '{s}'", .{path});
+}
+
+fn fetchLocked(tmp: Allocator, io: Io, cargo: Bytes, bytes: Bytes, pkg: *const manifest.LockPackage) !void {
+    _ = gh_fetch.fetchLocked(tmp, io, cargo, bytes) catch |err|
+        return diagnose("missing {s} {s} in '{s}/registry/src', fetch failed ({t}). Run `cargo fetch --locked` in the project", .{ pkg.name, pkg.version, cargo, err });
+}
+
 pub const Input = struct {
     has_cargo_lock: bool = false,
     example_dir: ?Bytes = null,
@@ -289,14 +298,16 @@ pub const Input = struct {
         if (self.id != null and options.hasFeatureSelection()) return diagnose("feature selection requires a source manifest", .{});
         var load_options = options;
         load_options.workspace_selection = .defaults;
+        if (options.resolve_cargo_lock) load_options.fetch_locked = fetchLocked;
+        if (!self.json_errors) load_options.missing_path = missingSource;
         const result = if (self.id) |id| blk: {
             const cache_root = try valid_store.resolveCacheDir(gpa, options.environ);
             defer gpa.free(cache_root);
             break :blk valid_store.loadWorkspace(gpa, io, cache_root, id, options.include_tests);
-        } else
-            workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, load_options);
+        } else workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, load_options);
         return result catch |err| {
-            if (!self.json_errors) return err;
+            if (err == error.Diagnosed) return err;
+            if (!self.json_errors) return if (err == error.FileNotFound) missingSource(self.path) else err;
             try emitDiagnostics(io, &.{.{ .kind = @errorName(err), .file = self.path }}, true);
             return error.Diagnosed;
         };
