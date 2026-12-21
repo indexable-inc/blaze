@@ -121,6 +121,50 @@ pub fn build(b: *std.Build) void {
     });
     const run_pgo_tier_up_tests = b.addRunArtifact(pgo_tier_up_tests);
 
+    const ood_lazy_speculative_tests = b.addTest(.{
+        .name = "ood_lazy_speculative_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood/lazy_speculative.zig"),
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ood_lazy_speculative_tests = b.addRunArtifact(ood_lazy_speculative_tests);
+
+    const ood_ssa_futamura_tests = b.addTest(.{
+        .name = "ood_ssa_futamura_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood/ssa_futamura_tests.zig"),
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ood_ssa_futamura_tests = b.addRunArtifact(ood_ssa_futamura_tests);
+
+    const ood_hw_floor_tests = b.addTest(.{
+        .name = "ood_hw_floor_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood/hw_floor_tests.zig"),
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ood_hw_floor_tests = b.addRunArtifact(ood_hw_floor_tests);
+
+    const ood_egraph_superopt_tests = b.addTest(.{
+        .name = "ood_egraph_superopt_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood/egraph_superopt_tests.zig"),
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ood_egraph_superopt_tests = b.addRunArtifact(ood_egraph_superopt_tests);
+
     const x86_64_tests = b.addTest(.{
         .name = "x86_64_tests",
         .root_module = b.createModule(.{
@@ -173,6 +217,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_fast_tests.step);
     test_step.dependOn(&run_ood_tests.step);
     test_step.dependOn(&run_pgo_tier_up_tests.step);
+    test_step.dependOn(&run_ood_lazy_speculative_tests.step);
+    test_step.dependOn(&run_ood_ssa_futamura_tests.step);
+    test_step.dependOn(&run_ood_hw_floor_tests.step);
+    test_step.dependOn(&run_ood_egraph_superopt_tests.step);
     test_step.dependOn(&run_x86_64_tests.step);
     test_step.dependOn(&run_ixtv1_tests.step);
     test_step.dependOn(&run_valid_store_tests.step);
