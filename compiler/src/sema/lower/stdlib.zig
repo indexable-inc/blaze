@@ -1,3 +1,6 @@
+//! Host lowering counterparts to compiler/sysroot modules: borrowed views
+//! (borrow), maps and sets (collections), buffered streams (io), sequence
+//! traversal (iter), and channels, locks and atomics (sync).
 const root = @import("../lower.zig");
 const std = root.std;
 const Allocator = root.Allocator;
@@ -4017,14 +4020,12 @@ pub const AtomicOrdering = enum(u8) { Relaxed, Release, Acquire, AcqRel, SeqCst 
 pub fn checkAtomicOrder(self: *FnLowerer, node: NodeIndex, op: enum { load, store, update, fence }) !void {
     const order = try self.lowerExpr(node);
     if (order.ty != typeck.TY_ATOMIC_ORDERING) return error.UnsupportedConstruct;
-    if (op == .update) return;
-
     const b = &self.b;
     const forbidden: AtomicOrdering = switch (op) {
         .load => .Release,
         .store => .Acquire,
         .fence => .Relaxed,
-        .update => unreachable,
+        .update => return,
     };
     const value = try self.toScalar(order);
     // Diagnose literal misuse, but a local that happens to fold to a

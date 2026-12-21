@@ -14,6 +14,7 @@ const cas = @import("../cas.zig");
 const pool_api = @import("../fast/work_pool.zig");
 const lexer = @import("../front/lexer.zig");
 const parser = @import("../front/parser.zig");
+pub const sysroot_loader = @import("sysroot_loader.zig");
 const manifest = @import("../front/manifest.zig");
 const macro = @import("../front/macro.zig");
 const lang = @import("../lang/mod.zig");
@@ -65,6 +66,7 @@ pub const DepSpec = struct {
 };
 
 pub const LoadOptions = struct {
+    features: []const []const u8 = &.{},
     dep_interface_only: bool = false,
     compute_content_hashes: bool = true,
     resolve_cargo_lock: bool = false,
@@ -288,6 +290,7 @@ pub const Workspace = struct {
                 if (m != null) base_dir = ancestor;
             }
             try graph.register(base_dir, m orelse .{});
+            try graph.prepareRoot(opts);
             try graph.resolve(&ws, gpa, opts, .{ .name = stem, .path = path });
             return ws;
         }
@@ -387,6 +390,7 @@ pub const Workspace = struct {
         var graph = CargoGraph{ .tmp = tmp, .io = io };
         var members: std.ArrayListUnmanaged(MemberMeta) = .empty;
         const base = try graph.canonical(dir_path);
+        graph.root_dir = base;
         var batch = Batch{ .dir = dir, .io = io, .base_dir = base, .members = undefined, .graph = &graph, .compute_content_hashes = opts.compute_content_hashes, .shards = undefined };
         {
             const lease = try pool_api.acquirePool(io, opts.jobs);
@@ -395,6 +399,7 @@ pub const Workspace = struct {
             try @import("parallel_loader.zig").ensureShards(gpa, &ws, pool.threadCount());
             batch.shards = ws.shards;
             try batch.collect(tmp, pool);
+            try graph.prepareRoot(opts);
             const root = batch.root;
             try members.ensureTotalCapacity(tmp, graph.packages.items.len);
             try ws.crates.ensureTotalCapacity(gpa, graph.packages.items.len);
@@ -618,6 +623,10 @@ const CargoGraph = struct {
     batch_paths: []FileId = &.{},
     memory_root: bool = false,
     lock: ?manifest.CargoLock = null,
+    root_dir: ?[]const u8 = null,
+    patches: std.StringHashMapUnmanaged([]const u8) = .empty,
+    vendor: ?[]const u8 = null,
+    vendor_index: ?std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = null,
     registry_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
     tmp: Allocator,
     io: std.Io,
@@ -671,6 +680,93 @@ const CargoGraph = struct {
         }
     };
 
+    fn addPatches(self: *CargoGraph, base: []const u8, patches: []const manifest.PatchSpec) !void {
+        for (patches) |patch| {
+            const path = patch.path orelse continue;
+            try self.patches.put(self.tmp, patch.package orelse patch.name, try std.fs.path.resolveAlloc(self.tmp, &.{ base, path }));
+        }
+    }
+
+    fn discoverSources(self: *CargoGraph, start: []const u8) ![]const u8 {
+        const config = try manifest.loadCargoConfigUpwards(self.tmp, self.io, start);
+        var origin = start;
+        if (config) |loaded| {
+            if (loaded.config.vendoredDirectory()) |path| {
+                const vendor = try std.fs.path.resolveAlloc(self.tmp, &.{ loaded.config_root, path });
+                self.vendor = vendor;
+                // Packaged crates can ship a standalone lockfile and workspace.
+                // Resolve them in the consuming project's source context.
+                var ancestor = std.fs.path.dirname(start);
+                while (ancestor) |dir| : (ancestor = std.fs.path.dirname(dir)) {
+                    if (std.mem.eql(u8, dir, vendor)) {
+                        origin = loaded.config_root;
+                        break;
+                    }
+                }
+            }
+        }
+        var base = origin;
+        while (true) {
+            if (try self.readRaw(base)) |m| {
+                if (m.has_workspace or std.mem.eql(u8, base, origin)) try self.addPatches(base, m.patches.items);
+                if (m.has_workspace) break;
+            }
+            base = std.fs.path.dirname(base) orelse break;
+        }
+        if (config) |loaded| try self.addPatches(loaded.config_root, loaded.config.patches.items);
+        return origin;
+    }
+
+    fn vendorMatches(self: *CargoGraph, dir: []const u8, name: []const u8, locked: ?*const manifest.LockPackage, req: ?[]const u8) !bool {
+        const m = try self.read(dir) orelse return false;
+        if (!std.mem.eql(u8, m.package.name, name)) return false;
+        if (locked) |pkg| return std.mem.eql(u8, m.package.version, pkg.version);
+        return req == null or manifest.matchesVersionPrefix(m.package.version, req.?);
+    }
+
+    fn vendorDir(self: *CargoGraph, dep: manifest.Dependency, locked: ?*const manifest.LockPackage) !?[]const u8 {
+        const base = self.vendor orelse return null;
+        const name = dep.package orelse dep.name;
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.findAny(u8, name, "/\\") != null)
+            return error.InvalidVendorPackage;
+        const version = if (locked) |pkg| pkg.version else dep.version;
+        if (version) |ver| {
+            if (std.mem.findAny(u8, ver, "/\\") != null) return error.InvalidVendorPackage;
+            const leaf = try std.fmt.allocPrint(self.tmp, "{s}-{s}", .{ name, ver });
+            const path = try std.fs.path.join(self.tmp, &.{ base, leaf });
+            if (try self.vendorMatches(path, name, locked, dep.version)) return try self.canonical(path);
+        }
+        const plain = try std.fs.path.join(self.tmp, &.{ base, name });
+        if (try self.vendorMatches(plain, name, locked, dep.version)) return try self.canonical(plain);
+
+        // Nonstandard directory names require manifest inspection. Index once per graph.
+        if (self.vendor_index == null) {
+            var dir = openDirAnyPath(self.io, base, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer dir.close(self.io);
+            self.vendor_index = .empty;
+            var iter = dir.iterate();
+            while (try iter.next(self.io)) |entry| {
+                if (entry.kind != .directory) continue;
+                const path = try std.fs.path.join(self.tmp, &.{ base, entry.name });
+                const m = try self.readRaw(path) orelse continue;
+                const slot = try self.vendor_index.?.getOrPut(self.tmp, m.package.name);
+                if (!slot.found_existing) slot.value_ptr.* = .empty;
+                try slot.value_ptr.append(self.tmp, path);
+            }
+        }
+        const candidates = self.vendor_index.?.get(name) orelse return null;
+        var found: ?[]const u8 = null;
+        for (candidates.items) |path| {
+            if (!try self.vendorMatches(path, name, locked, dep.version)) continue;
+            if (found != null) return error.AmbiguousVendorPackage;
+            found = path;
+        }
+        return if (found) |path| try self.canonical(path) else null;
+    }
+
     fn readLock(self: *CargoGraph, start: []const u8) !void {
         var base = start;
         for (0..6) |_| {
@@ -683,8 +779,42 @@ const CargoGraph = struct {
                 else => return err,
             };
             self.lock = try manifest.parseCargoLock(self.tmp, data);
+            const root = &self.packages.items[0];
+            if (!std.mem.eql(u8, base, self.root_dir orelse root.dir)) {
+                if (self.lock.?.findPackage(root.m.package.name, root.m.package.version)) |parent|
+                    try self.restrictDefaults(root, parent);
+            }
             break;
         }
+    }
+
+    // An ancestor lock describes the consumer's feature selection. Keep whole
+    // default branches so cfg and dependency activation use the same closure.
+    fn restrictDefaults(self: *CargoGraph, root: *Package, parent: *const manifest.LockPackage) !void {
+        var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+        deps: for (root.m.dependencies.items) |dep| {
+            if (!dep.optional or !root.optionalEnabled(dep.name) or dep.workspace or dep.path != null) continue;
+            const name = dep.package orelse dep.name;
+            if (self.patches.contains(name)) continue;
+            for (parent.dependencies.items) |ref| {
+                var parts = std.mem.tokenizeScalar(u8, ref, ' ');
+                if (std.mem.eql(u8, parts.next() orelse continue, name)) continue :deps;
+            }
+            try missing.append(self.tmp, dep.name);
+        }
+        if (missing.items.len == 0) return;
+
+        root.enabled.clearRetainingCapacity();
+        var branch = Package{ .dir = root.dir, .m = root.m };
+        defaults: for (root.m.default_features.items) |feature| {
+            branch.enabled.clearRetainingCapacity();
+            try branch.configure(self.tmp, false, &.{feature});
+            for (missing.items) |alias| {
+                if (branch.optionalEnabled(alias)) continue :defaults;
+            }
+            try root.configure(self.tmp, false, &.{feature});
+        }
+        root.cfg.features = root.enabled.items;
     }
 
     fn lockedDep(self: *CargoGraph, pkg: *const Package, dep: manifest.Dependency) !?*const manifest.LockPackage {
@@ -816,9 +946,18 @@ const CargoGraph = struct {
         return try self.canonical(if (std.fs.path.isAbsolute(rel)) rel else try std.fs.path.join(self.tmp, &.{ base, rel }));
     }
 
+    fn prepareRoot(self: *CargoGraph, opts: LoadOptions) !void {
+        if (self.packages.items.len != 0 and self.packages.items[0].dir.len != 0) {
+            const start = self.root_dir orelse self.packages.items[0].dir;
+            const origin = try self.discoverSources(start);
+            if (opts.resolve_cargo_lock) try self.readLock(origin);
+            // Apply explicit requests after pruning implicit defaults.
+            try self.packages.items[0].configure(self.tmp, false, opts.features);
+        }
+    }
+
     fn resolve(self: *CargoGraph, ws: *Workspace, gpa: Allocator, opts: LoadOptions, root_source: ?DiskSource) !void {
         if (root_source) |source| self.packages.items[0].source = source;
-        if (opts.resolve_cargo_lock and self.packages.items.len != 0 and self.packages.items[0].dir.len != 0) try self.readLock(self.packages.items[0].dir);
         var overrides: std.AutoHashMapUnmanaged(SymId, CrateId) = .empty;
         for (opts.deps) |dep| {
             const name = try normalizeCrateName(self.tmp, dep.name);
@@ -853,8 +992,8 @@ const CargoGraph = struct {
                     for (deps) |raw_dep| {
                         const pkg = &self.packages.items[i];
                         var dep = raw_dep;
+                        if (dep.optional and !pkg.optionalEnabled(dep.name)) continue;
                         if (opts.resolve_cargo_lock) {
-                            if (dep.optional and !pkg.optionalEnabled(dep.name)) continue;
                             if (dep.target) |target| {
                                 if (!std.mem.eql(u8, target, "aarch64-apple-darwin") and !try macro.evalCfg(self.tmp, &pkg.cfg, target)) continue;
                             }
@@ -864,12 +1003,21 @@ const CargoGraph = struct {
                         const id = overrides.get(sym) orelse blk: {
                             var locked: ?*const manifest.LockPackage = null;
                             const dir = try self.depDir(pkg, &dep) orelse registry: {
-                                if (!opts.resolve_cargo_lock or self.lock == null) continue;
-                                locked = try self.lockedDep(pkg, dep) orelse {
+                                const name = dep.package orelse dep.name;
+                                if (self.patches.get(name)) |path| {
+                                    const m = try self.read(path) orelse return error.MissingDependencyManifest;
+                                    if (!std.mem.eql(u8, m.package.name, name)) return error.PatchPackageMismatch;
+                                    break :registry try self.canonical(path);
+                                }
+                                if (self.lock == null) break :registry try self.vendorDir(dep, null) orelse continue;
+                                const selected = try self.lockedDep(pkg, dep) orelse {
                                     if (is_dev) continue;
                                     return error.MissingLockedPackage;
                                 };
-                                break :registry self.registryDir(opts.environ, locked.?) catch |err| {
+                                if (try self.vendorDir(dep, selected)) |path| break :registry path;
+                                // Only registry sources may reuse packs keyed by a registry checksum.
+                                locked = selected;
+                                break :registry self.registryDir(opts.environ, selected) catch |err| {
                                     if (is_dev and (err == error.MissingRegistrySource or err == error.FileNotFound)) continue;
                                     return err;
                                 };
@@ -889,7 +1037,7 @@ const CargoGraph = struct {
                                     try child.configure(self.tmp, false, &.{feature[slash + 1 ..]});
                             }
                             const child_id = entry.value_ptr.*;
-                            if (opts.resolve_cargo_lock and child_id <= i and before != child.enabled.items.len)
+                            if (child_id <= i and before != child.enabled.items.len)
                                 restart = @min(restart orelse child_id, child_id);
                             break :blk child_id;
                         };

@@ -204,8 +204,10 @@ pub const ClosureRecord = struct {
     }
 };
 
-pub const max_params = 16;
-pub const max_ssa_params = 24;
+// Logical words include pair halves and hidden return storage. Only the
+// physical prefix and overflow pointer reach SSA and the SFI call ABI.
+pub const max_params = 64;
+pub const max_ssa_params = 64;
 pub const pack_index = 7;
 
 pub const FnAbi = struct {
@@ -3204,4 +3206,36 @@ test "repeated nested const slice accesses share one static getter" {
         if (std.mem.startsWith(u8, func.name, "__blaze_const_")) getters += 1;
     }
     try testing.expectEqual(1, getters);
+}
+
+test "wide calls pack 28 logical parameters into eight physical arguments" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "wide",
+        \\#![no_core]
+        \\fn wide(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64,
+        \\        h: u64, i: u64, j: u64, k: u64, l: u64, m: u64, n: u64,
+        \\        o: u64, p: u64, q: u64, r: u64, s: u64, t: u64, u: u64,
+        \\        v: u64, w: u64, x: u64, y: u64, z: u64, aa: u64, ab: u64) -> u64 { ab }
+        \\pub fn run() -> u64 {
+        \\    wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        \\         15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
+        \\}
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(0, res.error_count);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+    try std.testing.expectEqual(0, tctx.error_count);
+    var lowered = try lowerWorkspace(gpa, &ws, &res, &tctx, .{ .mode = .sfi, .emit_macho_entry = false });
+    defer lowered.deinit(gpa);
+    try @import("../ir/opt.zig").validateModule(gpa, &lowered.module);
+    for (lowered.module.functions.items) |func| {
+        if (func.param_count != 8) continue;
+        try std.testing.expectEqual(.ptr, func.param_types[pack_index]);
+        return;
+    }
+    return error.MissingPackedFunction;
 }

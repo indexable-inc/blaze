@@ -474,3 +474,91 @@ test "CLI forwards timeout with both option spellings and retries older binaries
     try t.expectEqual(0, try c.runCli(gpa, io, &.{ root, opt, "--jobs=1", "--max-depth=0", "--timeout-ms=2345", "--json" }, &out.writer));
     try t.expectEqual(0, try c.runCli(gpa, io, &.{ root, "--blaze", fixture, "--jobs", "1", "--max-depth", "0", "--timeout-ms", "2345" }, &out.writer));
 }
+
+test "lockfile resolves renamed workspace and config patches before vendor without Cargo cache" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, ".cargo");
+    try write(tmp.dir, "Cargo.toml",
+        \\[workspace]
+        \\members = []
+        \\[patch.crates-io]
+        \\alias = { package = 'shim', path = 'local' }
+        \\platform = { path = 'platform-fix' }
+    );
+    try write(tmp.dir, ".cargo/config.toml",
+        \\[patch.crates-io]
+        \\other = { package = 'extra', path = 'configured' }
+        \\[source.crates-io]
+        \\replace-with = "vendored-sources"
+        \\[source.vendored-sources]
+        \\directory = "third-party"
+    );
+    try write(tmp.dir, "Cargo.lock",
+        \\version = 4
+        \\[[package]]
+        \\name = "shim"
+        \\version = "1.0.0"
+        \\[[package]]
+        \\name = "platform"
+        \\version = "1.0.0"
+        \\source = "registry+https://github.com/rust-lang/crates.io-index"
+        \\[[package]]
+        \\name = "extra"
+        \\version = "1.0.0"
+        \\source = "sparse+https://index.crates.io/"
+    );
+    inline for (.{ "local", "platform-fix", "configured", "third-party/platform" }, .{ "shim", "platform", "extra", "platform" }) |dir, name| {
+        try tmp.dir.createDirPath(io, dir ++ "/src");
+        try write(tmp.dir, dir ++ "/src/lib.rs", "");
+        try write(tmp.dir, dir ++ "/Cargo.toml", "[package]\nname = \"" ++ name ++ "\"\nversion = \"1.0.0\"\n");
+    }
+    var dag = try c.buildCrateDag(gpa, io, root, .{ .cargo_home = root });
+    defer dag.deinit(gpa);
+    try t.expectEqual(3, dag.nodes.len);
+    inline for (.{ "/local", "/platform-fix", "/configured" }, 0..) |suffix, i| {
+        try t.expect(std.mem.endsWith(u8, dag.nodes[i].entry_path orelse return error.UnresolvedPatch, suffix ++ "/src/lib.rs"));
+    }
+}
+
+test "vendor discovery validates package identity in versioned and bare directories without Cargo cache" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, ".cargo");
+    try write(tmp.dir, "Cargo.toml", "[workspace]\nmembers = []\n");
+    try write(tmp.dir, ".cargo/config.toml",
+        \\[source.crates-io]
+        \\replace-with = "vendored-sources"
+        \\[source.vendored-sources]
+        \\directory = "deps"
+    );
+    try write(tmp.dir, "Cargo.lock",
+        \\version = 4
+        \\[[package]]
+        \\name = "one"
+        \\version = "1.0.0"
+        \\source = "registry+https://github.com/rust-lang/crates.io-index"
+        \\[[package]]
+        \\name = "two"
+        \\version = "1.0.0"
+        \\source = "sparse+https://index.crates.io/"
+    );
+    inline for (.{ "one-1.0.0", "two-1.0.0", "two" }, .{ "one", "two", "two" }, .{ "1.0.0", "2.0.0", "1.0.0" }) |dir, name, version| {
+        const prefix = "deps/" ++ dir ++ "/";
+        try tmp.dir.createDirPath(io, prefix ++ "src");
+        try write(tmp.dir, prefix ++ "src/lib.rs", "");
+        try write(tmp.dir, prefix ++ "Cargo.toml", "[package]\nname = \"" ++ name ++ "\"\nversion = \"" ++ version ++ "\"\n");
+    }
+    try t.expectError(error.RegistryPackageMismatch, c.buildCrateDag(gpa, io, root, .{ .cargo_home = root }));
+    try tmp.dir.deleteTree(io, "deps/two-1.0.0");
+    var dag = try c.buildCrateDag(gpa, io, root, .{ .cargo_home = root });
+    defer dag.deinit(gpa);
+    try t.expectEqual(2, dag.nodes.len);
+    inline for (.{ "/deps/one-1.0.0", "/deps/two" }, 0..) |suffix, i| {
+        try t.expect(std.mem.endsWith(u8, dag.nodes[i].entry_path orelse return error.UnresolvedVendor, suffix ++ "/src/lib.rs"));
+    }
+}
