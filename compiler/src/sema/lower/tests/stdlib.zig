@@ -527,3 +527,28 @@ test "bstd slice assignment rejects a missing length before writing SSA" {
     try std.testing.expectError(error.UnsupportedConstruct, check(.slice, .{ .kind = .slice, .ty = ty, .val = 1 }));
     try check(.slice, .{ .kind = .slice, .ty = ty, .val = 1, .len = 0 });
 }
+
+test "sibling imports through a parent glob preserve type and constant bindings" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "sibling_imports",
+        \\mod api {
+        \\    pub mod data {
+        \\        pub const VALUE: u32 = 7;
+        \\        pub struct Entry { pub value: u32 }
+        \\        impl Entry { pub fn new(value: u32) -> Self { Self { value } } }
+        \\    }
+        \\}
+        \\mod harness {
+        \\    pub use crate::api::*;
+        \\    mod tests {
+        \\        use super::data::{Entry, VALUE};
+        \\        #[test] fn check_sibling() {
+        \\            let a = Entry { value: VALUE };
+        \\            assert_eq!(Entry::new(a.value).value, 7);
+        \\        }
+        \\    }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
