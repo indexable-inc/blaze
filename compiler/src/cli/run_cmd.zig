@@ -246,32 +246,50 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .environ = environ,
         .resolve_cargo_lock = true,
     };
-    const dir = if (!lazy_slots and !patches.all and patches.len == 0 and !test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
+    const dir = if (!patches.all and patches.len == 0 and !test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
         if (cache_dir) |d| break :blk d;
+        if (workspace.lookupEnv(load.environ, "BLAZE_STORE_DIR")) |root| break :blk try images.openStoreDir(io, root);
         if (builtin.is_test) break :blk null;
         const home = workspace.lookupEnv(load.environ, "HOME") orelse break :blk null;
-        const parent = try Io.Dir.openDirAbsolute(io, home, .{});
-        defer parent.close(io);
-        break :blk try artifact_cache.ArtifactCache.openDir(io, parent);
+        break :blk try images.openDir(io, home);
     } else null;
     defer if (dir) |d| if (cache_dir == null) d.close(io);
-    const probe = if (dir) |d| try artifact_cache.Probe.init(.{ .a = gpa, .io = io, .dir = d }, tmp, path, "jit", if (release_mode) "release/patches-v1" else "debug/patches-v1", load) else null;
-    if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| {
+    // Probe binds the source inventory and compiler identity. A lazy snapshot
+    // is valid only for the release tier and has a separate compilation policy.
+    const tier: u8 = @intFromBool(release_mode or lazy_slots);
+    const probe = if (dir) |d| try artifact_cache.Probe.init(
+        .{ .a = gpa, .io = io, .dir = d },
+        tmp,
+        path,
+        "jit",
+        try std.fmt.allocPrint(tmp, "BZJIT02/{s}/{d}/{s}", .{ images.target_tag, tier, if (lazy_slots) "lazy" else "module" }),
+        load,
+    ) else null;
+    if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| hit_block: {
         var hit = found;
         defer hit.deinit();
-        const image = try images.decode(tmp, hit.bytes);
         const t5 = Io.Clock.Timestamp.now(io, .boot);
-        var arena = try jit.JitArena.load(gpa, &image.compiled);
-        defer arena.deinit();
+        var warm: demand_jit.LazyJitEngine = undefined;
+        const image = if (lazy_slots) try LazyIndex.load(tmp, .{ .dir = p.c.dir, .io = io }, hit.bytes, &warm) orelse break :hit_block else try images.decode(tmp, hit.bytes);
+        defer if (lazy_slots) warm.deinit();
+        if (image.opt_tier != tier or !eq(image.target_tag, images.target_tag)) return error.WrongJitImage;
+        var loaded_hit: jit.JitArena = undefined;
+        const arena = if (lazy_slots) &warm.arena else blk: {
+            loaded_hit = try jit.JitArena.load(gpa, &image.compiled);
+            break :blk &loaded_hit;
+        };
+        defer if (!lazy_slots) arena.deinit();
         std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
         std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
         const t6 = Io.Clock.Timestamp.now(io, .boot);
-        const result = try invoke(tmp, &arena, image, null);
+        const result = try invoke(tmp, arena, image, if (lazy_slots) &warm else null);
         const end = Io.Clock.Timestamp.now(io, .boot);
+        const counts = if (lazy_slots and show_stats) try std.fmt.allocPrint(tmp, "lazy_compiled=0/{d} tier1_hits={d} promotions=0", .{ warm.table.slots.len, warm.cache_hits }) else null;
         if (unified) {
-            const report_view = ExecutionReport{ .a = tmp, .subject = path, .files = 0, .parse_ms = 0, .incremental = false, .quiet = input.quiet };
+            const report_view = ExecutionReport{ .lazy_stats = counts, .a = tmp, .subject = path, .files = 0, .parse_ms = 0, .incremental = false, .quiet = input.quiet };
             try report_view.run(result, image.compiled.code_words, .{ t0, t0, t0, t0, t0, t5, t6, end });
         } else if (show_stats) try stdout.print("blaze run: result={d} preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ result, elapsedMs(t5, t6), elapsedMs(t6, end), elapsedMs(t0, end), image.compiled.code_words });
+        if (!unified) if (counts) |line| try stdout.print("blaze run: {s}\n", .{line});
         return @truncate(result);
     };
     var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, load, patches.policy(), null);
@@ -419,7 +437,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     var loaded: jit.JitArena = undefined;
     const arena = if (lazy_slots) blk: {
         const entry = lowered.main_fn orelse return diagnose("no `fn main` found in {s}", .{path});
-        try engine.init(gpa, &lowered.module, entry);
+        try engine.initCached(gpa, &lowered.module, entry, if (dir) |d| .{ .io = io, .dir = d } else null);
         jit.current_module = &engine.module;
         break :blk &engine.arena;
     } else blk: {
@@ -481,15 +499,25 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     if (main_abi.ssa_param_count != expected_params) {
         return diagnose("`fn main` must take 0 parameters", .{});
     }
-    const image = images.Image{ .main = main_id, .compiled = compiled, .size = if (main_abi.has_sret) tctx.layoutOf(main_abi.ret_ty).size else 0, .kind = if (main_abi.has_sret) (if (tctx.types.items(.tag)[main_abi.ret_ty] == .result_ty) .result else .sret) else if (main_abi.ssa_ret_type == .void) .void_ret else .scalar };
-    if (probe) |p| if (try p.record(&ws)) |key| {
-        try p.c.put(key, try images.encode(tmp, image), true);
+    var image = images.Image{ .opt_tier = tier, .main = main_id, .compiled = compiled, .size = if (main_abi.has_sret) tctx.layoutOf(main_abi.ret_ty).size else 0, .kind = if (main_abi.has_sret) (if (tctx.types.items(.tag)[main_abi.ret_ty] == .result_ty) .result else .sret) else if (main_abi.ssa_ret_type == .void) .void_ret else .scalar };
+    const record = if (probe) |p| try p.record(&ws) else null;
+    if (!lazy_slots) if (record) |key| {
+        image.summaries = try summarizeImage(tmp, &lowered.module, &compiled);
+        try probe.?.c.put(key, try images.encode(tmp, image), true);
     };
     const result = try invoke(tmp, arena, image, if (lazy_slots) &engine else null);
     if (lazy_slots) {
+        if (probe) |p| {
+            // Once-only calls count as hot across persistent invocations.
+            // Leave untaken functions at their resolver stubs.
+            for (engine.table.spans, 0..) |span, id| {
+                if (span.version == 2) try engine.promoteTier1(@intCast(id));
+            }
+            if (record) |key| try p.c.put(key, try LazyIndex.save(tmp, &engine, image), true);
+        }
         compiled.code_words = @intCast(engine.table.cursor / 4);
         if (show_stats) {
-            const counts = try std.fmt.allocPrint(tmp, "lazy_compiled={d}/{d}", .{ engine.backend.count, engine.table.slots.len });
+            const counts = try std.fmt.allocPrint(tmp, "lazy_compiled={d}/{d} tier1_hits={d} promotions={d}", .{ engine.backend.count, engine.table.slots.len, engine.cache_hits, engine.promotions });
             if (unified) view.lazy_stats = counts else try stdout.print("blaze run: {s}\n", .{counts});
         }
     }
@@ -606,6 +634,71 @@ const ExecutionReport = struct {
 
 const artifact_cache = @import("../store/artifact_cache.zig");
 const images = @import("../store/jit_image.zig");
+const summary = @import("../store/fn_summary.zig");
+
+/// The source inventory points to function keys and immutable data only.
+/// Never persist process-local stubs, a patched BL, or an arena address.
+const LazyIndex = struct {
+    main: u32,
+    kind: @FieldType(images.Image, "kind"),
+    size: usize,
+    keys: []const ?[32]u8,
+    vtables: []const ssa.VtableEntry,
+    symbols: []const Bytes,
+
+    fn save(a: Allocator, engine: *demand_jit.LazyJitEngine, image: images.Image) !Bytes {
+        const keys = try a.alloc(?[32]u8, engine.table.spans.len);
+        for (engine.table.spans, keys, 0..) |span, *key, id| key.* = if (span.version == 3) try engine.compiledKey(a, @intCast(id)) else null;
+        const m = &engine.module;
+        const index = LazyIndex{ .main = image.main, .kind = image.kind, .size = image.size, .keys = keys, .vtables = m.vtable_entries.items, .symbols = m.extern_syms.items };
+        const metadata = try std.json.Stringify.valueAlloc(a, index, .{ .emit_strings_as_arrays = true });
+        return std.mem.concat(a, u8, &.{ metadata, "\n", m.rodata.items });
+    }
+
+    fn load(a: Allocator, store: images.Store, bytes: Bytes, engine: *demand_jit.LazyJitEngine) !?images.Image {
+        const split = std.mem.indexOfScalar(u8, bytes, '\n') orelse return error.Corrupt;
+        const index = try std.json.parseFromSliceLeaky(LazyIndex, a, bytes[0..split], .{});
+        if (index.main >= index.keys.len or index.keys.len > 65536) return error.Corrupt;
+        if (index.keys[index.main] == null) return null;
+        // An unseen branch can run with new arguments. Require the whole
+        // possible call graph before skipping the frontend.
+        const entries = try a.alloc(?images.FnEntry, index.keys.len);
+        var words: u32 = 0;
+        for (index.keys, entries) |key, *entry| {
+            entry.* = null;
+            const id = key orelse continue;
+            const fn_entry = try store.loadFn(a, id) orelse return null;
+            for (fn_entry.calls) |c| if (c.callee >= index.keys.len or index.keys[c.callee] == null) return null;
+            for (fn_entry.pointers) |p| if (p.target_fn >= index.keys.len or index.keys[p.target_fn] == null) return null;
+            for (fn_entry.constants) |p| if (p.rodata_offset > bytes.len - split - 1) return error.Corrupt;
+            words = try std.math.add(u32, words, @intCast(fn_entry.words.len));
+            entry.* = fn_entry;
+        }
+        var module: ssa.Module = .{};
+        try module.functions.resize(a, entries.len);
+        @memset(module.functions.items, .{ .name = "cached" });
+        try module.rodata.appendSlice(a, bytes[split + 1 ..]);
+        for (index.vtables) |v| {
+            if (v.callee >= entries.len or entries[v.callee] == null) return null;
+            if (@as(usize, v.rodata_offset) + 4 > module.rodata.items.len) return error.Corrupt;
+            try module.vtable_entries.append(a, v);
+        }
+        for (index.symbols) |sym| _ = try module.internExternSym(a, sym);
+        try engine.initWarm(a, &module, index.main, store, entries);
+        return .{ .main = index.main, .size = index.size, .kind = index.kind, .compiled = .{ .code_words = words }, .opt_tier = 1 };
+    }
+};
+
+fn summarizeImage(a: Allocator, module: *const ssa.Module, compiled: *const aarch64.CompiledModule) ![]const summary.FnSummary {
+    const offsets = compiled.fn_byte_offsets.items;
+    const summaries = try a.alloc(summary.FnSummary, offsets.len);
+    for (module.functions.items, offsets, summaries, 0..) |*f, offset, *record, i| {
+        const end = if (i + 1 < offsets.len) offsets[i + 1] / 4 else compiled.code_words;
+        record.* = summary.summarize(module, f, compiled.words.items[offset / 4 .. end]);
+    }
+    return summaries;
+}
+
 fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image, engine: ?*const demand_jit.LazyJitEngine) !u64 {
     var guard = arena.installCrashBacktrace();
     defer guard.deinit();
@@ -652,4 +745,25 @@ fn runTest(arena: *const jit.JitArena, entry: lower.LoweredTest, timeout_ms: u32
         @backingInt(TestExit.pass) => .pass,
         else => .fail,
     };
+}
+
+test "tier0.run lazy restores Tier-1 closure before parsing without sharing the eager key" {
+    if (!jit.Lazy.supported_host) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "main.rs", .data = "fn add(x: i32) -> i32 { x + 5 } fn main() -> i32 { add(2) }" });
+    const path = try dir.dir.realPathFileAlloc(t.io, "main.rs", a);
+    var out = Io.Writer.Allocating.init(a);
+    try t.expectEqual(7, try execute(t.allocator, t.io, .empty, &.{ path, "--release" }, &out.writer, false, dir.dir));
+    for (0..2) |i| {
+        const before = out.written().len;
+        try t.expectEqual(7, try execute(t.allocator, t.io, .empty, &.{ path, "--stats", "--lazy" }, &out.writer, false, dir.dir));
+        const stats = out.written()[before..];
+        try t.expectEqual(i == 1, std.mem.find(u8, stats, "preparse_hits=1") != null);
+        if (i == 1) try t.expect(std.mem.find(u8, stats, "lazy_compiled=0/") != null);
+    }
 }
