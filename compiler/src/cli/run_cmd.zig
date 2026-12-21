@@ -222,13 +222,14 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     // is valid only for the release tier and has a separate compilation policy.
     // Optimize native test bodies before starting their execution timers.
     // Keep test cfg, assertions and panic handling independent of optimization.
+    const linux_jit = builtin.os.tag == .linux and builtin.cpu.arch == .aarch64;
     const tier: u8 = @intFromBool(test_mode or shared.release or lazy_slots);
     const probe = if (dir) |d| try artifact_cache.Probe.init(
         .{ .a = gpa, .io = io, .dir = d },
         tmp,
         path,
         "jit",
-        try std.fmt.allocPrint(tmp, "BZJIT02/{s}/{d}/{s}/{x}/{s}", .{ images.target_tag, tier, if (lazy_slots) "lazy" else "module", load.featureKey(), input.example_dir orelse "" }),
+        try std.fmt.allocPrint(tmp, "BZJIT02/{s}/{d}/{s}/{x}/{s}", .{ images.target_tag, tier, if (lazy_slots) "lazy" else if (linux_jit) "linux-svc-v1" else "module", load.featureKey(), input.example_dir orelse "" }),
         load,
     ) else null;
     if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| hit_block: {
@@ -444,7 +445,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     }
     var lazy: jit.Lazy = undefined;
     var engine: demand_jit.LazyJitEngine = undefined;
-    var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
+    var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, if (linux_jit) .linux_jit else .native);
     defer if (demand) lazy.deinit();
     if (demand) state.attach(&lazy, &lowered);
     defer compiled.deinit(gpa);
@@ -705,8 +706,7 @@ test "main.run workspace examples with dev dependencies and arguments" {
     var out = Io.Writer.Allocating.init(a);
     for ([_][]const Bytes{ &.{ root, "--example", "demo" }, &.{ root, "--example", "missing" }, &.{ root, "--example", "nested", "--bin", "app" }, &.{ root, "--bin", "app", "--example", "nested" } }) |args|
         try t.expectError(error.Diagnosed, execute(t.allocator, io, .empty, args, &out.writer, false, null));
-    // args.next() builds an owned String through Darwin's mmap ABI.
-    try @import("../e2e_tests.zig").requireAppleSilicon();
+    try @import("../e2e_tests.zig").requireArmJit();
     for ([_]Bytes{ "demo", "nested", "custom" }) |name|
         try t.expectEqual(42, try execute(t.allocator, io, .empty, &.{ root, "-p", "app", "--example", name, "--", "hello" }, &out.writer, false, null));
 }

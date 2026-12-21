@@ -43,7 +43,7 @@ pub fn compileFunction(
     scratch: Allocator,
     patch_allocator: Allocator,
     original: *const Function,
-    mode: CodegenMode,
+    syscall_target: CodegenMode,
     callee_clobbers: ?[]const u32,
     code: *std.ArrayListUnmanaged(u32),
     call_patches: *std.ArrayListUnmanaged(CallPatch),
@@ -52,6 +52,8 @@ pub fn compileFunction(
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
 ) CodegenError!u32 {
+    // Linux and Darwin share the native register and frame conventions.
+    const mode: CodegenMode = if (syscall_target == .linux_jit) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
     var lowered: ?Function = null;
@@ -390,7 +392,7 @@ pub fn compileFunction(
                 },
 
                 .call, .call_indirect => try calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, frame_size, scratch, &fuel_trap_patches, patch_allocator, call_patches),
-                .syscall => try calls.syscall(i, vectors, sum),
+                .syscall => try calls.syscall(i, vectors, sum, syscall_target),
                 .memchr => try calls.memchr(i, page_safe),
                 .jump => {
                     const target = auxs[i];

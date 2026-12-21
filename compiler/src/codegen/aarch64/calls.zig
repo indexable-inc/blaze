@@ -138,7 +138,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     try self.result(i, 3);
 }
 
-pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum) CodegenError!void {
+pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_target: CodegenMode) CodegenError!void {
     const number = self.func.insts.items(.aux)[i];
     const dst = self.locs[i];
     if (number == ssa.SMULH) {
@@ -161,6 +161,30 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum) CodegenEr
     if (args.len > 6) return error.TooManyCallArgs;
 
     try self.arguments(args, null);
+    if (syscall_target == .linux_jit) {
+        // The runtime helpers express traps in Darwin's numbering. Linux
+        // takes the number in x8 and returns negative errors directly in x0.
+        const runtime = @import("../../sema/runtime_helpers/common.zig");
+        const linux: std.os.linux.syscalls.Arm64 = switch (number) {
+            runtime.DARWIN_SYS_MMAP => blk: {
+                // The only mapping primitive in the guest runtime is
+                // anonymous private memory. Linux MAP_ANONYMOUS is 0x20.
+                if (args.len != 6 or self.func.insts.items(.op)[args[3]] != .const_u64 or self.func.constValueAt(args[3]) != runtime.MAP_PRIVATE_ANON) return error.UnsupportedOp;
+                try emitImm64(self.allocator, self.code, 3, 0x22, self.mode);
+                break :blk .mmap;
+            },
+            runtime.DARWIN_SYS_MUNMAP => .munmap,
+            runtime.DARWIN_SYS_EXIT => .exit_group,
+            runtime.DARWIN_SYS_WRITE => .write,
+            runtime.DARWIN_SYS_READ => .read,
+            runtime.DARWIN_SYS_CLOSE => .close,
+            @as(u32, @bitCast(@as(i32, -60))) => .sched_yield,
+            else => return error.UnsupportedOp,
+        };
+        try emitImm64(self.allocator, self.code, 8, @backingInt(linux), self.mode);
+        try self.code.append(self.allocator, enc.svc(0));
+        return self.result(i, 0);
+    }
     // Darwin uses negative trap numbers for Mach and positive
     // syscall numbers for BSD. SSA stores the low 32 bits.
     const trap: i32 = @bitCast(number);
