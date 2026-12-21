@@ -608,6 +608,9 @@ fn expectSysrootConsumer(crate_name: []const u8, src: []const u8, comptime consu
     defer arena.deinit();
     try t.expectEqual(@as(u64, 42), try arena.call0(main));
     if (consumer == .allocate) {
+        // Warm repeated Pool creation and destruction too. MallocScribble touches
+        // new host allocator pages across the first few pool lifetimes.
+        for (0..16) |_| try t.expectEqual(@as(u64, 42), try arena.call0(main));
         const before = try residentBytes();
         const start = std.Io.Clock.Timestamp.now(io, .boot);
         for (0..4) |_| try t.expectEqual(@as(u64, 42), try arena.call0(main));
@@ -746,4 +749,25 @@ test "static table borrows survive a second getter" {
     , .{ .include_tests = true });
     defer ws.deinit(gpa);
     try @import("sema/lower/tests.zig").runLoweredTests(&ws, "check_tables", 1);
+}
+
+test "integration target expands exported library macros with the caller cfg" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "tests");
+    try write(tmp.dir, "Cargo.toml", "[package]\nname = \"branch-lib\"\nversion = \"0.1.0\"\n");
+    try write(tmp.dir, "src/lib.rs",
+        \\#[macro_export]
+        \\macro_rules! choose { () => { #[cfg(test)] fn selected() -> bool { true } } }
+    );
+    try write(tmp.dir, "tests/client.rs",
+        \\branch_lib::choose! {}
+        \\#[test] fn integration_choice() { assert!(selected()); }
+    );
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var ws = try @import("sema/workspace.zig").Workspace.loadFromPathWithOptions(gpa, io, root, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "integration_choice", 1);
 }

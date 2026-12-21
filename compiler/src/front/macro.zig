@@ -416,6 +416,9 @@ pub const MacroEngine = struct {
         var pos: usize = 0;
         while (std.mem.indexOfScalarPos(u8, data, pos, '!')) |bang| {
             const prefix = std.mem.trimEnd(u8, data[0..bang], " \t\r\n");
+            var start_name = prefix.len;
+            while (start_name > 0 and (std.ascii.isAlphanumeric(prefix[start_name - 1]) or prefix[start_name - 1] == '_')) start_name -= 1;
+            if (std.mem.endsWith(u8, std.mem.trimEnd(u8, prefix[0..start_name], " \t\r\n"), "::")) result = .local;
             inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include", "include_str", "include_bytes", "option_env", "cfg", "file", "line", "column", "module_path", "compile_error" }) |name| {
                 if (std.mem.endsWith(u8, prefix, name)) {
                     if (comptime std.mem.startsWith(u8, name, "include")) {
@@ -966,6 +969,51 @@ pub const MacroEngine = struct {
     }
 
     const Qualified = struct { def: MacroDef, qualifier: []const u8, open: usize };
+    // Integration targets see their package library through the extern prelude.
+    // The directory loader groups them with the library, so there is no dep edge.
+    fn integrationLibrary(lib: *MacroEngine, toks: []const MToken, cfg: *const CfgEnv, opts: ExpandOptions) ExpandError!?MacroImport {
+        const base = opts.base_dir orelse return null;
+        if (opts.io == null) return null;
+        if (!cfg.is_test or !std.mem.eql(u8, std.fs.path.basename(base), "tests")) return null;
+        for (toks, 0..) |tok, i| {
+            if (tok.tag == .bang and i >= 3 and toks[i - 2].tag == .colon_colon) break;
+        } else return null;
+        const root = std.fs.path.dirname(base) orelse return null;
+        const a = lib.alloc();
+        var files = opts;
+        files.base_dir = root;
+        const data = readIncludedFile(a, files, "Cargo.toml") orelse return null;
+        const m = @import("manifest.zig").parse(a, data) catch |err| switch (err) {
+            error.InvalidEscape => return error.InvalidLiteral,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const alias = try a.dupe(u8, m.lib_name orelse m.package.name);
+        std.mem.replaceScalar(u8, alias, '-', '_');
+        for (toks, 0..) |tok, i| {
+            if (i + 3 < toks.len and toks[i + 1].tag == .colon_colon and toks[i + 3].tag == .bang and std.mem.eql(u8, tok.text, alias)) break;
+        } else return null;
+        const src = readIncludedFile(a, files, m.lib_path orelse "src/lib.rs") orelse return null;
+        const lexed = try lexer.lex(a, src);
+        var env = cfg.*;
+        env.is_test = false;
+        const ast = try @import("parser.zig").parseWithCfg(a, src, &lexed.tokens, &env);
+        const tokens = try toMTokens(a, src, &lexed.tokens, 0);
+        for (ast.rootItems()) |node| {
+            if (ast.nodes.items(.tag)[node] != .item_macro_rules or ast.cfg_disabled_nodes.contains(node) or ast.cfg_test_nodes.contains(node)) continue;
+            const kw = ast.nodes.items(.main_tok)[node];
+            var end: usize = kw;
+            while (end > 0) {
+                const start = outerAttributeStart(tokens, end);
+                if (start == end) break;
+                if (start + 2 < end and std.mem.eql(u8, tokens[start + 2].text, "macro_export")) {
+                    try lib.registerDeclaration(src, &lexed.tokens, kw, ast.nodes.items(.rhs)[node]);
+                    break;
+                }
+                end = start;
+            }
+        }
+        return .{ .alias = alias, .package_name = m.package.name, .engine = lib };
+    }
 
     fn qualified(self: *const MacroEngine, toks: []const MToken, i: usize, opts: ExpandOptions) ?Qualified {
         if (i > 0 and toks[i - 1].tag == .colon_colon) return null;
@@ -1191,7 +1239,15 @@ pub const MacroEngine = struct {
             return try bytes.toOwnedSlice(gpa);
         }
         for (opts.inherited) |def| try engine.pushDef(def);
-        const expanded = try engine.expandItems(toks, cfg_env, opts, 0) orelse return null;
+        var lib = MacroEngine.init(gpa);
+        defer lib.deinit();
+        var local = opts;
+        var imports: [1]MacroImport = undefined;
+        if (try lib.integrationLibrary(toks, cfg_env, opts)) |imp| {
+            imports[0] = imp;
+            local.imports = &imports;
+        }
+        const expanded = try engine.expandItems(toks, cfg_env, local, 0) orelse return null;
         return try renderTokens(gpa, expanded);
     }
 
@@ -1299,6 +1355,16 @@ pub const MacroEngine = struct {
                 continue;
             }
 
+            if (opts.imports.len != 0) if (engine.qualified(toks, i, opts)) |call| {
+                const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
+                if (toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
+                const repl = try engine.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, depth);
+                try out.appendSlice(a, toks[pending..i]);
+                try out.appendSlice(a, repl);
+                i = close + 1;
+                pending = i;
+                continue;
+            };
             if (localCall(toks, i)) |id| {
                 const name = toks[id].text;
                 if (engine.isExpandable(name)) {
