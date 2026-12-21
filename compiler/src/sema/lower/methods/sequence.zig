@@ -191,7 +191,7 @@ pub fn scanBytes(self: *FnLowerer, view: Val, chars: ?Val) anyerror!Val {
 
 // In a fallible initializer the next call can constrain the array through
 // a local callable's bound inputs, which free-function lookup cannot see.
-pub fn arrayConversionHint(self: *FnLowerer, call: NodeIndex, hint: TypeId, source: TypeId) !TypeId {
+pub fn conversionHint(self: *FnLowerer, call: NodeIndex, hint: TypeId, source: TypeId) !TypeId {
     const tc = self.tctx;
     const ok = if (tc.types.items(.tag)[hint] == .result_ty) tc.types.items(.a)[hint] else hint;
     if (ok != typeck.TY_ERROR) return hint;
@@ -218,7 +218,32 @@ pub fn arrayConversionHint(self: *FnLowerer, call: NodeIndex, hint: TypeId, sour
                     const index = std.mem.indexOfScalar(NodeIndex, stmts, node) orelse continue;
                     const rest = stmts[index + 1 ..];
                     if (try self.inferLocalUses(sym, .other, rest, &.{})) |ty| {
-                        if (tc.types.items(.tag)[ty] == .array) return ty;
+                        if (if (tc.isInt(source)) tc.isInt(ty) else tc.types.items(.tag)[ty] == .array) return ty;
+                    }
+                    if (tc.isInt(source)) {
+                        // A default method may pass the converted value to
+                        // another method on Self (including primitive Self).
+                        if (self.item_id >= self.res.items.len or self.macro_ast != null) return hint;
+                        const trait = self.res.items.items(.trait_name)[self.item_id];
+                        if (trait == .empty) return hint;
+                        for (rest) |stmt| {
+                            if (tags[stmt] != .stmt_let) break;
+                            const next = a.letInfo(stmt);
+                            var use = next.init_expr;
+                            if (use >= tags.len) break;
+                            if (tags[use] == .expr_try) use = lhs[use];
+                            if (tags[use] != .expr_method_call) break;
+                            const receiver = try self.localPathSym(lhs[use]);
+                            if (receiver == .empty or !std.mem.eql(u8, self.ws.interner.get(receiver), "self")) break;
+                            const method = self.ws.interner.lookup(self.tokSlice(a.nodes.items(.main_tok)[use])) orelse break;
+                            const item = self.res.trait_methods.get(.{ .owner_type = trait, .method_name = method }) orelse break;
+                            const params = tc.fnSigParams(tc.fn_sigs.get(item) orelse break);
+                            for (a.methodCallArgs(use), 1..) |arg, k| {
+                                if (k < params.len and try self.localPathSym(arg) == sym and tc.isInt(params[k].ty)) return params[k].ty;
+                            }
+                            if (try self.bindingSym(next.pat) == sym) break;
+                        }
+                        return hint;
                     }
                     for (rest) |stmt| {
                         if (tags[stmt] == .stmt_let and try self.bindingSym(a.letInfo(stmt).pat) == sym) break;

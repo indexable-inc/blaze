@@ -38,7 +38,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     var recv = initial;
     // A generic impl can forward its receiver to another inherent method
     // (including from Drop). Dispatch on the instantiated Self.
-    if (self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] == .generic_param)
+    if (self.subst.len != 0 and @import("../call/inference.zig").typeHasParam(self.tctx, recv.ty))
         recv.ty = try self.tctx.substituteType(self.gpa, recv.ty, &self.subst);
     // Autoderef would discard the owned message representation of Box<dyn Error>.
     if (args.len == 0 and self.isBoxedError(recv.ty) and std.mem.eql(u8, meth_name, "to_string"))
@@ -110,6 +110,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         return .{ .kind = .agg_ptr, .ty = res_ty, .val = slot };
     }
     // Inspect the address before receiver autoderef.
+    recv = try @import("../stdlib/pointer.zig").rawReceiver(self, recv, meth_name);
     const raw_tag = self.tctx.types.items(.tag)[recv.ty];
     const raw = raw_tag == .ptr_const or raw_tag == .ptr_mut;
     if (!raw and args.len == 0 and self.tctx.alloc_layout == manual_ty) {
@@ -131,6 +132,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     const non_null = !raw and self.tctx.types.items(.tag)[manual_ty] == .struct_ty and
         std.mem.eql(u8, self.ws.interner.get(self.tctx.structNameSym(manual_ty) orelse .empty), "NonNull");
     if (non_null and args.len == 1) {
+        if (std.mem.eql(u8, meth_name, "eq")) return @import("../stdlib/pointer.zig").nonNullEqual(self, recv, args[0]);
         if (std.meta.stringToEnum(PointerMath, meth_name)) |op| {
             if (op == .add or op == .sub or op == .offset or op == .byte_add or op == .byte_sub) {
                 const field = self.tctx.lookupStructFieldByIndex(manual_ty, 0) orelse return error.UnsupportedConstruct;

@@ -151,3 +151,21 @@ pub fn formatBuilderField(self: *FnLowerer, dest: Val, arg: Val) anyerror!void {
     }
     try self.formatLiteral(dest, " }");
 }
+
+// Standalone packages can import BuildHasher without loading core's
+// default bodies. Compose its three operations on the actual impl.
+pub fn hashOne(self: *FnLowerer, receiver: Val, arg: NodeIndex) anyerror!?Val {
+    const ty = self.tctx.derefAll(receiver.ty);
+    const owner = self.tctx.structNameSym(ty) orelse return null;
+    const trait = self.ws.interner.lookup("BuildHasher") orelse return null;
+    const build = self.ws.interner.lookup("build_hasher") orelse return null;
+    const method = self.lookupTraitMethod(ty, owner, trait, build) orelse return null;
+    const hasher = try self.emitGenericItemCall(method, ty, receiver, &.{}, null, typeck.TY_ERROR);
+    const key = try self.lowerExpr(arg);
+    try @import("../traits.zig").emitDerivedHash(self, key, hasher, key.ty);
+    if (try hashMethod(self, hasher, "finish", &.{})) |value| return value;
+    const finish = self.ws.interner.lookup("finish") orelse return error.UnsupportedConstruct;
+    const target = self.tctx.structNameSym(hasher.ty) orelse return error.UnsupportedConstruct;
+    const item = self.lookupReceiverMethod(hasher.ty, target, finish) orelse return error.UnsupportedConstruct;
+    return try self.emitGenericItemCall(item, hasher.ty, hasher, &.{}, null, typeck.TY_U64);
+}

@@ -116,12 +116,16 @@ pub fn isSimpleUnrollableSubtree(self: *const FnLowerer, root_node: NodeIndex) b
 
 pub fn forIterator(self: *FnLowerer, source: Val) anyerror!IterSpec {
     if (self.iterators.get(source.val)) |spec| return spec;
-    if (try self.iteratorSource(source, false)) |spec| return spec;
+    if (try customIntoIterator(self, source)) |spec| return spec;
+    return (try self.iteratorSource(source, false)) orelse error.UnsupportedConstruct;
+}
+
+pub fn customIntoIterator(self: *FnLowerer, source: Val) anyerror!?IterSpec {
     const base = self.tctx.derefAll(source.ty);
     const owner = receiverItem(self.tctx, base);
-    if (owner == NONE) return error.UnsupportedConstruct;
-    const trait = self.ws.interner.lookup("IntoIterator") orelse return error.UnsupportedConstruct;
-    var cursor = self.res.first_impl.get(owner);
+    if (owner == NONE) return null;
+    const trait = self.ws.interner.lookup("IntoIterator") orelse return null;
+    var cursor = self.res.first_impl.get(self.res.nominalOwner(owner));
     while (cursor) |index| {
         const row = self.res.trait_impls.items[index];
         cursor = row.next_for_owner;
@@ -130,17 +134,19 @@ pub fn forIterator(self: *FnLowerer, source: Val) anyerror!IterSpec {
         const info = a.implInfo(row.impl_node);
         for (info.members) |member| {
             const method = self.out.into_iter_items.get(.{ .file = row.file_id, .node = member }) orelse continue;
-            var bindings = (self.tctx.nominalSubst(base) orelse return error.UnsupportedConstruct).*;
-            bindings.setItemScope(self.res, method);
+            const bindings = try @import("../traits/selection.zig").implReceiverSubst(self.gpa, self.ws, self.res, self.tctx, method, base);
             const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, row.file_id, info.self_ty, &bindings);
             if (target != source.ty) continue;
             if (try self.forwardedIterator(source, method)) |spec| return spec;
-            const result = try self.emitGenericItemCall(method, target, source, &.{}, null, typeck.TY_ERROR);
+            // Keep cursor state in the caller when into_iter forwards self.iter().
+            var call = try root.resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, base, @splat(typeck.TY_ERROR), @splat(0), true);
+            call.ret_ty = typeck.TY_ERROR;
+            const result = try self.inlineIteratorCall(&call, source, &.{});
             return self.iterators.get(result.val) orelse
                 (try self.iteratorSource(result, false)) orelse return error.UnsupportedConstruct;
         }
     }
-    return error.UnsupportedConstruct;
+    return null;
 }
 
 pub fn singleTail(a: *const parser.Ast, method: NodeIndex) ?NodeIndex {

@@ -352,24 +352,45 @@ pub fn nonNullWrapper(self: *FnLowerer, name: SymId, ptr: TypeId) !TypeId {
     return self.tctx.createAnonStruct(self.gpa, name, &.{field}, &.{ptr});
 }
 
-// A let-bound raw cast can acquire its pointee from an explicit tuple
+// A let-bound raw cast can acquire its pointee from a tuple or Result tuple
 // return. Follow the actual binding and tuple position, never a matching
 // pointer somewhere else in the signature.
 pub fn returnedCastTarget(self: *FnLowerer, call: NodeIndex) !TypeId {
     const a = self.ast();
     const init = self.lock_binding;
-    const ret = self.abi.ret_ty;
-    if (init >= a.nodes.len or self.tctx.types.items(.tag)[ret] != .tuple) return typeck.TY_ERROR;
+    var ret = self.abi.ret_ty;
+    if (init >= a.nodes.len or ret >= self.tctx.types.len) return typeck.TY_ERROR;
+    const result = self.tctx.types.items(.tag)[ret] == .result_ty;
+    if (result) ret = self.tctx.types.items(.a)[ret];
+    if (self.tctx.types.items(.tag)[ret] != .tuple) return typeck.TY_ERROR;
     const tags = a.nodes.items(.tag);
     const lhs = a.nodes.items(.lhs);
     const rhs = a.nodes.items(.rhs);
-    if (init != call) {
-        if (tags[init] != .expr_unsafe_block) return typeck.TY_ERROR;
+    var value = init;
+    if (tags[init] == .expr_unsafe_block) {
         const body = lhs[init];
         if (rhs[body] != lhs[body] + 1) return typeck.TY_ERROR;
         const stmt = a.extra_data.items[lhs[body]];
-        if (tags[stmt] != .stmt_expr or lhs[stmt] != call) return typeck.TY_ERROR;
+        if (tags[stmt] != .stmt_expr) return typeck.TY_ERROR;
+        value = lhs[stmt];
     }
+    // Unlike slice constructors, a reborrow lowers the star's operand
+    // without passing the expected type of the enclosing reference.
+    const reborrow = value != call;
+    if (reborrow) {
+        if (tags[value] != .expr_unary) return typeck.TY_ERROR;
+        const tokens = self.lexed().tokens.items(.tag);
+        const main = a.nodes.items(.main_tok);
+        const star = lhs[value];
+        if (tokens[main[value]] != .amp or tags[star] != .expr_unary or tokens[main[star]] != .star or lhs[star] != call) return typeck.TY_ERROR;
+    }
+    if (self.macro_ast != null or self.item_id >= self.res.items.len or self.res.items.items(.file_id)[self.item_id] != self.file_id) return typeck.TY_ERROR;
+    const kind = self.res.items.items(.kind)[self.item_id];
+    if (kind != .fn_def and kind != .method_def) return typeck.TY_ERROR;
+    const function_body = a.fnInfo(self.res.items.items(.ast_node)[self.item_id]).body;
+    if (function_body >= tags.len or tags[function_body] != .expr_block) return typeck.TY_ERROR;
+    if (self.closure_body != root.parser.null_node) return typeck.TY_ERROR;
+
     const binding = init + 1;
     if (binding >= tags.len or tags[binding] != .stmt_let) return typeck.TY_ERROR;
     const info = a.letInfo(binding);
@@ -391,13 +412,23 @@ pub fn returnedCastTarget(self: *FnLowerer, call: NodeIndex) !TypeId {
         }
         if (tags[stmt] != .stmt_expr_semi and tags[stmt] != .stmt_expr) break;
         const expr = lhs[stmt];
-        if (tags[expr] != .expr_return) break;
-        const tuple = lhs[expr];
+        var tuple = if (tags[expr] == .expr_return) lhs[expr] else if (block == function_body and tags[stmt] == .stmt_expr and stmt == stmts[stmts.len - 1]) expr else break;
+        if (result) {
+            if (tuple >= tags.len or tags[tuple] != .expr_call or tags[lhs[tuple]] != .expr_path) break;
+            const path = self.collectPathSegments(lhs[lhs[tuple]], rhs[lhs[tuple]]);
+            const args = a.callArgs(tuple);
+            if (path.len == 0 or !std.mem.eql(u8, self.tokSlice(path.toks[path.len - 1]), "Ok") or args.len != 1) break;
+            tuple = args[0];
+        }
         if (tuple >= tags.len or tags[tuple] != .expr_tuple) break;
         for (a.extra_data.items[lhs[tuple]..rhs[tuple]], 0..) |field, i| {
             if (try self.localPathSym(field) != sym) continue;
             const expected = self.tupleField(ret, @intCast(i)) orelse break;
-            if (root.isRawPointer(self.tctx, expected.ty)) return self.tctx.derefType(expected.ty);
+            if (reborrow) {
+                const tag = self.tctx.types.items(.tag)[expected.ty];
+                if (tag != .ref_imm and tag != .ref_mut) break;
+            } else if (!root.isRawPointer(self.tctx, expected.ty)) break;
+            return self.tctx.derefType(expected.ty);
         }
         break;
     }

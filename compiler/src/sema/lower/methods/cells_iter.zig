@@ -7,7 +7,7 @@ const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 const ReaderAdapterOp = FnLowerer.ReaderAdapterOp;
 const poisonErrorType = @import("resolve_method.zig").poisonErrorType;
-const arrayConversionHint = @import("sequence.zig").arrayConversionHint;
+const conversionHint = @import("sequence.zig").conversionHint;
 const SequenceComparison = @import("ordering.zig").SequenceComparison;
 const Search = @import("ordering.zig").Search;
 const formatBuilderField = @import("hash_format.zig").formatBuilderField;
@@ -234,6 +234,13 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         return self.onceLockMethod(try self.loadThroughRefs(recv), meth_name, args);
     if (self.tctx.types.items(.tag)[cell_ty] == .atomic_ty)
         return self.atomicMethod(try self.loadThroughRefs(recv), meth_name, args);
+    if (args.len == 2 and (std.mem.eql(u8, meth_name, "fetch_add") or std.mem.eql(u8, meth_name, "fetch_sub"))) {
+        if (try nominalAtomic(self, cell_ty)) |atomic_ty| {
+            var cell = try self.loadThroughRefs(recv);
+            cell.ty = atomic_ty;
+            return self.atomicMethod(cell, meth_name, args);
+        }
+    }
     if (self.tctx.types.items(.tag)[cell_ty] == .cell_ty) {
         const cell = try self.loadThroughRefs(recv);
         if (args.len == 0 and std.mem.eql(u8, meth_name, "into_inner")) try self.consumeLocal(recv_node, .move);
@@ -335,13 +342,14 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         return self.lowerConditionalOption(flag, .{ .eager = args[0] }, hint_ty);
     }
     if (args.len == 0 and std.mem.eql(u8, meth_name, "try_into") and deref_int_ty < self.tctx.types.len) {
-        if (self.tctx.isInt(recv.ty) and hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty) {
-            const target = self.tctx.types.items(.a)[hint_ty];
+        if (self.tctx.isInt(recv.ty)) {
+            const inferred = try conversionHint(self, call_node, hint_ty, recv.ty);
+            const target = if (self.tctx.types.items(.tag)[inferred] == .result_ty) self.tctx.types.items(.a)[inferred] else inferred;
             if (self.tctx.isInt(target)) return self.tryFromInteger(recv, target);
         }
         const tag = self.tctx.types.items(.tag)[deref_int_ty];
         if (recv.kind == .slice or tag == .array or tag == .vec_ty)
-            return self.tryIntoArray(recv, try arrayConversionHint(self, call_node, hint_ty, recv.ty));
+            return self.tryIntoArray(recv, try conversionHint(self, call_node, hint_ty, recv.ty));
     }
     if (self.tctx.isFloat(deref_int_ty)) {
         if (try self.floatMethod(recv, deref_int_ty, meth_name, args)) |result| return result;
@@ -579,4 +587,27 @@ fn mapEndpoint(self: *FnLowerer, map: Val, first: bool) !Val {
     b.switchToBlock(done);
     try b.sealBlock(done);
     return result;
+}
+
+// When compiling core itself, AtomicUsize and its siblings are aliases for
+// Atomic<T>. Only use the builtin RMW for core's transparent integer storage.
+fn nominalAtomic(self: *FnLowerer, ty: root.TypeId) !?root.TypeId {
+    const tc = self.tctx;
+    if (tc.types.items(.tag)[ty] != .struct_ty) return null;
+    const index = tc.types.items(.a)[ty];
+    const name = self.ws.interner.get(tc.structs.items(.name)[index]);
+    if (!std.mem.eql(u8, name, "Atomic")) return null;
+    const item = tc.structs.items(.item_id)[index];
+    if (item >= self.res.items.len) return null;
+    const file = self.res.items.items(.file_id)[item];
+    const owner = self.ws.files.items(.crate_id)[file];
+    if (owner >= self.ws.crates.len or !std.mem.eql(u8, self.ws.interner.get(self.ws.crates.items(.name)[owner]), "core")) return null;
+    const subst = tc.structs.items(.subst)[index];
+    if (subst.len != 1) return null;
+    const inner = try tc.substituteType(self.gpa, subst.args[0], &self.subst);
+    if (!tc.isInt(inner)) return null;
+    const layout = tc.layoutOf(ty);
+    const size = tc.layoutOf(inner).size;
+    if (layout.size != size or layout.@"align" < size) return null;
+    return try tc.internAtomic(self.gpa, inner);
 }

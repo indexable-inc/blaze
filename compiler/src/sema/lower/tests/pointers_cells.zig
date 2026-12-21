@@ -3,6 +3,28 @@ const std = root.std;
 const workspace = root.workspace;
 const runLoweredTests = @import("../tests.zig").runLoweredTests;
 
+test "pod slice checked tail and inferred cast through Ok tuple" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "pod_cast",
+        \\fn split(data: &[u8]) -> Result<(&[u8; 2], &[u8]), ()> {
+        \\    let size = 2usize;
+        \\    let tail = data.get(size..).ok_or(())?;
+        \\    let ptr = data.as_ptr();
+        \\    let head = unsafe { &*ptr.cast() };
+        \\    Ok((head, tail))
+        \\}
+        \\#[test] fn check_split() {
+        \\    assert!(split(b"x").is_err());
+        \\    let (head, tail) = split(b"abc").unwrap();
+        \\    assert_eq!(head[1], 98u8);
+        \\    assert_eq!(tail.len(), 1usize);
+        \\    assert_eq!(tail[0], 99u8);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
 test "slab rollover preserves live allocations and page layouts" {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
@@ -650,4 +672,55 @@ test "wildcard raw pointer casts infer the pointee for generic From" {
     , .{ .include_tests = true });
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 2);
+}
+
+test "borrowed raw pointer methods preserve addresses and compute alignment in elements" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "ptr_align",
+        \\use std::ptr::NonNull;
+        \\#[test] fn check_pointer() {
+        \\    struct Address { ptr: *const u8 }
+        \\    let zero = Address { ptr: 0usize as *const u8 };
+        \\    let borrowed = &zero.ptr;
+        \\    assert!(borrowed.is_null());
+        \\    let bytes = 9usize as *const u8;
+        \\    assert_eq!(bytes.align_offset(8), 7usize);
+        \\    assert_eq!(bytes.cast::<u32>().align_offset(8), !0usize);
+        \\    let words = 12usize as *const u32;
+        \\    assert_eq!(words.align_offset(16), 1usize);
+        \\    let triples = 1usize as *const [u8; 3];
+        \\    assert_eq!(triples.align_offset(8), 5usize);
+        \\    let mut value = 3u32;
+        \\    let p = NonNull::from(&mut value);
+        \\    assert!(p.eq(&p));
+        \\    assert_eq!(p.cast::<u8>().as_ptr() as usize, p.as_ptr() as usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "bounded blanket override and generic default method dispatch" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "bound_dispatch",
+        \\trait BuildHasher { fn seed(&self) -> u32; fn hash_one(&self, n: u32) -> u32 { self.seed() + n } }
+        \\struct State(u32);
+        \\impl BuildHasher for State { fn seed(&self) -> u32 { self.0 } }
+        \\trait Borrowed { fn borrowed(self) -> u32; }
+        \\impl<T: BuildHasher> Borrowed for &T { fn borrowed(self) -> u32 { self.seed() } }
+        \\trait Extra { fn extra(&self) -> u32 { 37 } }
+        \\impl<I> Extra for I where I: BuildHasher + Sized {}
+        \\trait TryInto { fn try_into(self) -> Result<u32, ()>; }
+        \\impl<T: BuildHasher> TryInto for T { fn try_into(self) -> Result<u32, ()> { Ok(self.hash_one(3)) } }
+        \\fn hash<S: BuildHasher>(s: &S) -> u32 { s.hash_one(5) }
+        \\#[test] fn check_bound() {
+        \\    let state = State(11);
+        \\    assert_eq!(hash(&state), 16);
+        \\    assert_eq!(state.extra(), 37);
+        \\    assert_eq!(state.borrowed(), 11);
+        \\    assert_eq!(state.try_into().unwrap(), 14);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
 }
