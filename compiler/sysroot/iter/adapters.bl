@@ -1,0 +1,424 @@
+use crate::traits::{BlazeIterator, BlazeDoubleEndedIterator, BlazeExactSizeIterator};
+
+pub struct MapIter<I, F> {
+    inner: I,
+    map: F,
+}
+
+impl<I, F> MapIter<I, F> {
+    pub fn new(inner: I, map: F) -> Self {
+        Self { inner, map }
+    }
+}
+
+impl<I: BlazeIterator, F: FnMut(I::Item) -> B, B> BlazeIterator for MapIter<I, F> {
+    type Item = B;
+    fn next(&mut self) -> Option<Self::Item> {
+        let x = self.inner.next()?;
+        Some((self.map)(x))
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator, F: FnMut(I::Item) -> B, B> BlazeDoubleEndedIterator for MapIter<I, F> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let x = self.inner.next_back()?;
+        Some((self.map)(x))
+    }
+}
+
+impl<I: BlazeExactSizeIterator, F: FnMut(I::Item) -> B, B> BlazeExactSizeIterator for MapIter<I, F> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+pub struct FilterIter<I, P> {
+    inner: I,
+    predicate: P,
+}
+
+impl<I, P> FilterIter<I, P> {
+    pub fn new(inner: I, predicate: P) -> Self {
+        Self { inner, predicate }
+    }
+}
+
+impl<I: BlazeIterator, P: FnMut(&I::Item) -> bool> BlazeIterator for FilterIter<I, P> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let x = self.inner.next()?;
+            if (self.predicate)(&x) { return Some(x); }
+        }
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator, P: FnMut(&I::Item) -> bool> BlazeDoubleEndedIterator for FilterIter<I, P> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            let x = self.inner.next_back()?;
+            if (self.predicate)(&x) { return Some(x); }
+        }
+    }
+}
+
+pub struct FilterMapIter<I, F> {
+    inner: I,
+    map: F,
+}
+
+impl<I, F> FilterMapIter<I, F> {
+    pub fn new(inner: I, map: F) -> Self {
+        Self { inner, map }
+    }
+}
+
+impl<I: BlazeIterator, F: FnMut(I::Item) -> Option<B>, B> BlazeIterator for FilterMapIter<I, F> {
+    type Item = B;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let x = self.inner.next()?;
+            if let Some(y) = (self.map)(x) { return Some(y); }
+        }
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator, F: FnMut(I::Item) -> Option<B>, B> BlazeDoubleEndedIterator for FilterMapIter<I, F> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        loop {
+            let x = self.inner.next_back()?;
+            if let Some(y) = (self.map)(x) { return Some(y); }
+        }
+    }
+}
+
+pub struct EnumerateIter<I> {
+    inner: I,
+    index: usize,
+}
+
+impl<I> EnumerateIter<I> {
+    pub fn new(inner: I) -> Self {
+        Self { inner, index: 0 }
+    }
+}
+
+impl<I: BlazeIterator> BlazeIterator for EnumerateIter<I> {
+    type Item = (usize, I::Item);
+    fn next(&mut self) -> Option<Self::Item> {
+        let x = self.inner.next()?;
+        let index = self.index;
+        self.index += 1;
+        Some((index, x))
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator + BlazeExactSizeIterator> BlazeDoubleEndedIterator for EnumerateIter<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let x = self.inner.next_back()?;
+        Some((self.index + self.inner.len(), x))
+    }
+}
+
+impl<I: BlazeExactSizeIterator> BlazeExactSizeIterator for EnumerateIter<I> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+pub struct TakeIter<I> {
+    inner: I,
+    remaining: usize,
+}
+
+impl<I> TakeIter<I> {
+    pub fn new(inner: I, remaining: usize) -> Self {
+        Self { inner, remaining }
+    }
+}
+
+impl<I: BlazeIterator> BlazeIterator for TakeIter<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        self.remaining -= 1;
+        self.inner.next()
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator + BlazeExactSizeIterator> BlazeDoubleEndedIterator for TakeIter<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        while self.inner.len() > self.remaining { self.inner.next_back()?; }
+        self.remaining -= 1;
+        self.inner.next_back()
+    }
+}
+
+impl<I: BlazeExactSizeIterator> BlazeExactSizeIterator for TakeIter<I> {
+    fn len(&self) -> usize {
+        if self.remaining < self.inner.len() { self.remaining } else { self.inner.len() }
+    }
+}
+
+pub struct SkipIter<I> {
+    inner: I,
+    skip: usize,
+}
+
+impl<I> SkipIter<I> {
+    pub fn new(inner: I, skip: usize) -> Self {
+        Self { inner, skip }
+    }
+}
+
+impl<I: BlazeIterator> BlazeIterator for SkipIter<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut n = self.skip;
+        self.skip = 0;
+        while n > 0 {
+            self.inner.next()?;
+            n -= 1;
+        }
+        self.inner.next()
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator + BlazeExactSizeIterator> BlazeDoubleEndedIterator for SkipIter<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.inner.len() > self.skip { self.inner.next_back() } else { None }
+    }
+}
+
+impl<I: BlazeExactSizeIterator> BlazeExactSizeIterator for SkipIter<I> {
+    fn len(&self) -> usize {
+        if self.inner.len() > self.skip { self.inner.len() - self.skip } else { 0 }
+    }
+}
+
+pub struct StepByIter<I> {
+    inner: I,
+    step: usize,
+    skip: usize,
+}
+
+impl<I> StepByIter<I> {
+    pub fn new(inner: I, step: usize) -> Self {
+        assert!(step > 0);
+        Self { inner, step, skip: 0 }
+    }
+}
+
+impl<I: BlazeIterator> BlazeIterator for StepByIter<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut n = self.skip;
+        self.skip = self.step - 1;
+        while n > 0 {
+            self.inner.next()?;
+            n -= 1;
+        }
+        self.inner.next()
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator + BlazeExactSizeIterator> BlazeDoubleEndedIterator for StepByIter<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let size = self.inner.len();
+        if size <= self.skip { return None; }
+        let mut n = (size - self.skip - 1) % self.step;
+        while n > 0 {
+            self.inner.next_back()?;
+            n -= 1;
+        }
+        self.inner.next_back()
+    }
+}
+
+impl<I: BlazeExactSizeIterator> BlazeExactSizeIterator for StepByIter<I> {
+    fn len(&self) -> usize {
+        let size = self.inner.len();
+        if size <= self.skip { 0 } else { 1 + (size - self.skip - 1) / self.step }
+    }
+}
+
+pub struct ChainIter<A, B> {
+    a: A,
+    b: B,
+    front_done: bool,
+    back_done: bool,
+}
+
+impl<A, B> ChainIter<A, B> {
+    pub fn new(a: A, b: B) -> Self {
+        Self { a, b, front_done: false, back_done: false }
+    }
+}
+
+impl<A: BlazeIterator, B: BlazeIterator<Item = A::Item>> BlazeIterator for ChainIter<A, B> {
+    type Item = A::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        if !self.front_done {
+            if let Some(x) = self.a.next() { return Some(x); }
+            self.front_done = true;
+        }
+        if self.back_done { None } else { self.b.next() }
+    }
+}
+
+impl<A: BlazeDoubleEndedIterator, B: BlazeDoubleEndedIterator<Item = A::Item>> BlazeDoubleEndedIterator for ChainIter<A, B> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if !self.back_done {
+            if let Some(x) = self.b.next_back() { return Some(x); }
+            self.back_done = true;
+        }
+        if self.front_done { None } else { self.a.next_back() }
+    }
+}
+
+pub struct ZipIter<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A, B> ZipIter<A, B> {
+    pub fn new(a: A, b: B) -> Self {
+        Self { a, b }
+    }
+}
+
+impl<A: BlazeIterator, B: BlazeIterator> BlazeIterator for ZipIter<A, B> {
+    type Item = (A::Item, B::Item);
+    fn next(&mut self) -> Option<Self::Item> {
+        let x = self.a.next()?;
+        Some((x, self.b.next()?))
+    }
+}
+
+impl<A: BlazeDoubleEndedIterator + BlazeExactSizeIterator, B: BlazeDoubleEndedIterator + BlazeExactSizeIterator> BlazeDoubleEndedIterator for ZipIter<A, B> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        while self.a.len() > self.b.len() { self.a.next_back()?; }
+        while self.b.len() > self.a.len() { self.b.next_back()?; }
+        Some((self.a.next_back()?, self.b.next_back()?))
+    }
+}
+
+impl<A: BlazeExactSizeIterator, B: BlazeExactSizeIterator> BlazeExactSizeIterator for ZipIter<A, B> {
+    fn len(&self) -> usize {
+        if self.a.len() < self.b.len() { self.a.len() } else { self.b.len() }
+    }
+}
+
+pub struct PeekableIter<I: BlazeIterator> {
+    inner: I,
+    cached: Option<Option<I::Item>>,
+}
+
+impl<I: BlazeIterator> PeekableIter<I> {
+    pub fn new(inner: I) -> Self {
+        Self { inner, cached: None }
+    }
+    pub fn peek(&mut self) -> Option<&I::Item> {
+        if self.cached.is_none() { self.cached = Some(self.inner.next()); }
+        self.cached.as_ref()?.as_ref()
+    }
+}
+
+impl<I: BlazeIterator> BlazeIterator for PeekableIter<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.cached.take() {
+            Some(x) => x,
+            None => self.inner.next(),
+        }
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator> BlazeDoubleEndedIterator for PeekableIter<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self.cached.as_ref() {
+            Some(None) => { self.cached = None; None }
+            Some(Some(_)) => {
+                if let Some(x) = self.inner.next_back() { return Some(x); }
+                self.next()
+            }
+            None => self.inner.next_back(),
+        }
+    }
+}
+
+impl<I: BlazeExactSizeIterator> BlazeExactSizeIterator for PeekableIter<I> {
+    fn len(&self) -> usize {
+        match self.cached.as_ref() {
+            Some(None) => 0,
+            Some(Some(_)) => self.inner.len() + 1,
+            None => self.inner.len(),
+        }
+    }
+}
+
+pub struct RevIter<I> {
+    inner: I,
+}
+
+impl<I> RevIter<I> {
+    pub fn new(inner: I) -> Self {
+        Self { inner }
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator> BlazeIterator for RevIter<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator> BlazeDoubleEndedIterator for RevIter<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator + BlazeExactSizeIterator> BlazeExactSizeIterator for RevIter<I> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+pub struct FuseIter<I> {
+    inner: I,
+    done: bool,
+}
+
+impl<I> FuseIter<I> {
+    pub fn new(inner: I) -> Self {
+        Self { inner, done: false }
+    }
+}
+
+impl<I: BlazeIterator> BlazeIterator for FuseIter<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done { return None; }
+        let x = self.inner.next();
+        if x.is_none() { self.done = true; }
+        x
+    }
+}
+
+impl<I: BlazeDoubleEndedIterator> BlazeDoubleEndedIterator for FuseIter<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.done { return None; }
+        let x = self.inner.next_back();
+        if x.is_none() { self.done = true; }
+        x
+    }
+}
+
+impl<I: BlazeExactSizeIterator> BlazeExactSizeIterator for FuseIter<I> {
+    fn len(&self) -> usize {
+        if self.done { 0 } else { self.inner.len() }
+    }
+}
