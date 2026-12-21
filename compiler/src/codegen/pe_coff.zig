@@ -1,4 +1,4 @@
-//! Canonical PE32+ image with a single fixed import library.
+//! Canonical PE32+ image with fixed or grouped imports.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const IMAGE_DOS_SIGNATURE = 0x5a4d;
@@ -46,6 +46,7 @@ const import_bytes = blk: {
 
 pub const PeError = error{ InvalidEntry, ImageTooLarge, OutOfMemory };
 pub const Layout = struct {
+    linked: bool = false,
     headers_size: u32 = FILE_ALIGNMENT,
     text_offset: u32 = FILE_ALIGNMENT,
     text_raw_size: u32,
@@ -116,7 +117,7 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     @memcpy(b[PE_HEADER_OFFSET..][0..4], PE_SIGNATURE);
     const c = b[PE_HEADER_OFFSET + 4 ..];
     put(u16, c, 0, IMAGE_FILE_MACHINE_AMD64);
-    put(u16, c, 2, 3);
+    put(u16, c, 2, if (l.idata_vsize == 0) 2 else 3);
     put(u16, c, 16, 240);
     put(u16, c, 18, IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE);
     const o = b[optional..];
@@ -145,7 +146,7 @@ fn headers(b: []u8, l: Layout, entry: u32) void {
     put(u32, o, 212, l.iat_size);
     section(b[sections..], ".text", l.text_vsize, l.text_rva, l.text_raw_size, l.text_offset, CNT_CODE | MEM_READ | MEM_EXECUTE);
     section(b[sections + 40 ..], ".rdata", l.rdata_vsize, l.rdata_rva, l.rdata_raw_size, l.rdata_offset, CNT_INITIALIZED_DATA | MEM_READ);
-    section(b[sections + 80 ..], ".idata", l.idata_vsize, l.idata_rva, l.idata_raw_size, l.idata_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE);
+    if (l.idata_vsize != 0) section(b[sections + 80 ..], if (l.linked) ".data" else ".idata", l.idata_vsize, l.idata_rva, l.idata_raw_size, l.idata_offset, CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE);
 }
 
 fn imports(b: []u8, l: Layout) void {
@@ -176,6 +177,8 @@ pub fn emitPe32Plus(allocator: Allocator, text: []const u8, rdata: []const u8, e
     return b;
 }
 pub const VerifiedPeInfo = struct {
+    data_rva: u32 = 0,
+    data_vsize: u32 = 0,
     image_base: u64,
     entry_rva: u32,
     text_rva: u32,
@@ -196,6 +199,7 @@ pub const PeVerifyError = error{ InvalidLayout, InvalidEntry, InvalidHeaders, In
 /// dereferencing an untrusted section offset, directory RVA or thunk.
 pub fn verifyPe32Plus(bytes: []const u8) PeVerifyError!VerifiedPeInfo {
     if (bytes.len < FILE_ALIGNMENT) return error.InvalidLayout;
+    if (!std.mem.eql(u8, bytes[sections + 80 ..][0..6], ".idata")) return verifyLinked(bytes);
     const l = Layout.init(get(bytes, sections + 8), get(bytes, sections + 48)) catch return error.InvalidLayout;
     if (bytes.len != l.total_file_size) return error.InvalidLayout;
     const entry = get(bytes, optional + 16);
@@ -207,4 +211,176 @@ pub fn verifyPe32Plus(bytes: []const u8) PeVerifyError!VerifiedPeInfo {
     imports(&expected, l);
     if (!std.mem.eql(u8, &expected, bytes[l.idata_offset..])) return error.InvalidImports;
     return .{ .image_base = DEFAULT_IMAGE_BASE, .entry_rva = entry, .text_rva = l.text_rva, .text_vsize = l.text_vsize, .rdata_rva = l.rdata_rva, .rdata_vsize = l.rdata_vsize, .idata_rva = l.idata_rva, .idata_vsize = l.idata_vsize, .import_dir_rva = l.import_dir_rva, .iat_rva = l.iat_rva, .iat_size = l.iat_size, .import_count = symbols.len, .wx_clean = true };
+}
+
+pub const Patch = @import("elf64.zig").Patch;
+pub const LinkInput = @import("elf64.zig").LinkInput;
+const libraries = [_][]const u8{ dll, "ucrtbase.dll" };
+
+const Import = struct {
+    group: usize,
+    name: []const u8,
+    fn parse(s: []const u8) !Import {
+        if (s.len == 0 or std.mem.findScalar(u8, s, 0) != null) return error.InvalidSymbol;
+        if (std.mem.findScalar(u8, s, '!')) |i| {
+            if (i + 1 < s.len) for (libraries, 0..) |lib, g| {
+                if (std.ascii.eqlIgnoreCase(lib, s[0..i])) return .{ .group = g, .name = s[i + 1 ..] };
+            };
+            return error.InvalidSymbol;
+        }
+        return .{ .group = if (std.ascii.isUpper(s[0])) 0 else 1, .name = s };
+    }
+};
+
+// In linked images the third section holds globals. Imports live in .rdata.
+fn linkedLayout(text: usize, rdata: usize, data: usize, directory: usize, groups: usize, thunks: usize) PeError!Layout {
+    var l = try Layout.init(text, rdata);
+    if (data > 0x80000000 - l.idata_rva) return error.ImageTooLarge;
+    l.linked = true;
+    l.idata_vsize = @intCast(data);
+    l.idata_raw_size = std.mem.alignForward(u32, l.idata_vsize, FILE_ALIGNMENT);
+    l.size_of_image = l.idata_rva + std.mem.alignForward(u32, l.idata_vsize, SECTION_ALIGNMENT);
+    l.total_file_size = l.idata_offset + l.idata_raw_size;
+    l.import_dir_rva = if (groups == 0) 0 else l.rdata_rva + @as(u32, @intCast(directory));
+    l.import_dir_size = if (groups == 0) 0 else @intCast(20 * (groups + 1));
+    l.ilt_rva = std.mem.alignForward(u32, l.import_dir_rva + l.import_dir_size, 8);
+    l.iat_size = @intCast(thunks * 8);
+    l.iat_rva = l.ilt_rva + l.iat_size;
+    return l;
+}
+
+// Standard PE checksum over headers, payload and padding.
+fn checksum(bytes: []const u8) u32 {
+    var sum: u32 = 0;
+    var at: usize = 0;
+    while (at < bytes.len) : (at += 2) {
+        if (at == optional + 64 or at == optional + 66) continue;
+        sum += std.mem.readInt(u16, bytes[at..][0..2], .little);
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    return sum + @as(u32, @intCast(bytes.len));
+}
+
+/// Use DLL!symbol to override the default (uppercase Win32, otherwise CRT).
+pub fn emitLinkedPe(allocator: Allocator, input: LinkInput) ![]u8 {
+    if (input.entry_offset >= input.code.len) return error.InvalidEntry;
+    if (input.rodata.len > 0x7fffffff or input.extern_syms.len > 0x7fffffff / 16) return error.ImageTooLarge;
+    var counts = [_]usize{ 0, 0 };
+    var names: usize = 0;
+    for (input.extern_syms) |s| {
+        if (s.len > 0x7fffffff) return error.ImageTooLarge;
+        const sym = try Import.parse(s);
+        counts[sym.group] += 1;
+        names += std.mem.alignForward(usize, sym.name.len + 3, 2);
+        if (names > 0x7fffffff) return error.ImageTooLarge;
+    }
+    var groups: usize = 0;
+    for (counts, libraries) |n, lib| if (n != 0) {
+        groups += 1;
+        names += std.mem.alignForward(usize, lib.len + 1, 2);
+    };
+    const directory = std.mem.alignForward(usize, input.rodata.len, 8);
+    const thunks = input.extern_syms.len + groups;
+    const size = if (groups == 0) input.rodata.len else directory + std.mem.alignForward(usize, 20 * (groups + 1), 8) + 16 * thunks + names;
+    const l = try linkedLayout(input.code.len, size, input.globals.len, directory, groups, thunks);
+    const slots = try allocator.alloc(u32, input.extern_syms.len);
+    defer allocator.free(slots);
+    const b = try allocator.alloc(u8, l.total_file_size);
+    errdefer allocator.free(b);
+    @memset(b, 0);
+    headers(b, l, l.textRva(input.entry_offset));
+    const text = b[l.text_offset..][0..input.code.len];
+    @memcpy(text, input.code);
+    @memcpy(b[l.idata_offset..][0..input.globals.len], input.globals);
+    const r = b[l.rdata_offset..][0..l.rdata_vsize];
+    @memcpy(r[0..input.rodata.len], input.rodata);
+    var cursor = size - names;
+    var desc = directory;
+    var slot: u32 = 0;
+    for (counts, libraries, 0..) |n, lib, group| {
+        if (n == 0) continue;
+        put(u32, r, desc, l.ilt_rva + slot);
+        put(u32, r, desc + 12, l.rdataRva(@intCast(cursor)));
+        put(u32, r, desc + 16, l.iat_rva + slot);
+        desc += 20;
+        @memcpy(r[cursor..][0..lib.len], lib);
+        cursor += std.mem.alignForward(usize, lib.len + 1, 2);
+        for (input.extern_syms, 0..) |s, i| {
+            const sym = try Import.parse(s);
+            if (sym.group != group) continue;
+            slots[i] = l.iat_rva + slot;
+            const hint = l.rdataRva(@intCast(cursor));
+            put(u64, r, l.ilt_rva - l.rdata_rva + slot, hint);
+            put(u64, r, slots[i] - l.rdata_rva, hint);
+            @memcpy(r[cursor + 2 ..][0..sym.name.len], sym.name);
+            cursor += std.mem.alignForward(usize, 3 + sym.name.len, 2);
+            slot += 8;
+        }
+        slot += 8;
+    }
+    inline for (.{ input.global_patches, input.extern_patches }, 0..) |patches, kind| {
+        for (patches) |p| {
+            if (p.offset > text.len or text.len - p.offset < 4 or p.target >= (if (kind == 0) input.globals.len else slots.len)) return error.InvalidPatch;
+            const target = if (kind == 0) l.idata_rva + p.target else slots[p.target];
+            put(u32, text, p.offset, target - l.textRva(p.offset + 4));
+        }
+    }
+    put(u32, b, optional + 64, checksum(b));
+    return b;
+}
+
+fn verifyLinked(b: []const u8) PeVerifyError!VerifiedPeInfo {
+    const rsize = get(b, sections + 48);
+    const dir = get(b, optional + 120) -% get(b, sections + 52);
+    const groups: usize = switch (get(b, optional + 124)) {
+        0 => 0,
+        40 => 1,
+        60 => 2,
+        else => return error.InvalidImports,
+    };
+    const table = get(b, optional + 212);
+    if (table % 8 != 0 or table > rsize or (groups == 0 and table != 0) or (groups != 0 and (dir % 8 != 0 or dir > rsize))) return error.InvalidImports;
+    const l = linkedLayout(get(b, sections + 8), rsize, get(b, sections + 88), dir, groups, table / 8) catch return error.InvalidLayout;
+    if (b.len != l.total_file_size) return error.InvalidLayout;
+    const entry = get(b, optional + 16);
+    if (entry < l.text_rva or entry >= l.text_rva + l.text_vsize) return error.InvalidEntry;
+    var expected: [FILE_ALIGNMENT]u8 = @splat(0);
+    headers(&expected, l, entry);
+    put(u32, &expected, optional + 64, checksum(b));
+    if (!std.mem.eql(u8, &expected, b[0..FILE_ALIGNMENT])) return error.InvalidHeaders;
+    if (groups != 0) try verifyTables(b[l.rdata_offset..][0..rsize], l, dir, groups);
+    return .{ .image_base = DEFAULT_IMAGE_BASE, .entry_rva = entry, .text_rva = l.text_rva, .text_vsize = l.text_vsize, .rdata_rva = l.rdata_rva, .rdata_vsize = rsize, .idata_rva = l.import_dir_rva, .idata_vsize = if (groups == 0) 0 else rsize - dir, .data_rva = if (l.idata_vsize == 0) 0 else l.idata_rva, .data_vsize = l.idata_vsize, .import_dir_rva = l.import_dir_rva, .iat_rva = l.iat_rva, .iat_size = table, .import_count = table / 8 - @as(u32, @intCast(groups)), .wx_clean = true };
+}
+
+fn verifyTables(r: []const u8, l: Layout, dir: usize, groups: usize) PeVerifyError!void {
+    const ilt: usize = l.ilt_rva - l.rdata_rva;
+    const iat: usize = l.iat_rva - l.rdata_rva;
+    var pos = iat + l.iat_size;
+    if (pos > r.len or !std.mem.eql(u8, r[ilt..iat], r[iat..pos])) return error.InvalidImports;
+    for (r[dir + groups * 20 .. ilt]) |v| if (v != 0) return error.InvalidImports;
+    var slot: usize = 0;
+    for (0..groups) |g| {
+        const d = dir + g * 20;
+        if (get(r, d) != l.ilt_rva + slot or get(r, d + 4) != 0 or get(r, d + 8) != 0 or get(r, d + 12) != l.rdata_rva + pos or get(r, d + 16) != l.iat_rva + slot) return error.InvalidImports;
+        const end = std.mem.findScalar(u8, r[pos..], 0) orelse return error.InvalidImports;
+        const lib = r[pos..][0..end];
+        if (groups == 2) {
+            if (!std.mem.eql(u8, lib, libraries[g])) return error.InvalidImports;
+        } else if (!std.mem.eql(u8, lib, libraries[0]) and !std.mem.eql(u8, lib, libraries[1])) return error.InvalidImports;
+        pos = std.mem.alignForward(usize, pos + end + 1, 2);
+        const first = slot;
+        while (true) {
+            if (slot >= l.iat_size) return error.InvalidImports;
+            const hint = std.mem.readInt(u64, r[ilt + slot ..][0..8], .little);
+            slot += 8;
+            if (hint == 0) break;
+            if (hint != l.rdata_rva + pos or pos + 2 >= r.len or r[pos] != 0 or r[pos + 1] != 0) return error.InvalidImports;
+            const n = std.mem.findScalar(u8, r[pos + 2 ..], 0) orelse return error.InvalidImports;
+            if (n == 0) return error.InvalidImports;
+            pos = std.mem.alignForward(usize, pos + n + 3, 2);
+            if (pos > r.len) return error.InvalidImports;
+        }
+        if (slot == first + 8) return error.InvalidImports;
+    }
+    if (slot != l.iat_size or pos != r.len) return error.InvalidImports;
 }
