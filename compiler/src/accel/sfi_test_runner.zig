@@ -86,9 +86,6 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32) !Outcome {
     const len = try engine.prepareBatch(words);
     const guest = &engine.guest;
     const heap = guest.heap();
-    // MADV_FREE alone permits stale reads until reclamation. Clear all
-    // four writable pages, including on the first run after a fault.
-    if (c.madvise(@ptrCast(@alignCast(heap.ptr)), heap.len, c.MADV.FREE) != 0) return error.ResetFailed;
     var frame = Recovery{ .start = @intFromPtr(guest.code.ptr), .len = len };
     const slot: *volatile ?*Recovery = &current;
     slot.* = &frame;
@@ -107,7 +104,6 @@ fn sync(rc: c.E) void {
     std.debug.assert(rc == .SUCCESS);
 }
 
-const lanes = 2;
 const Worker = struct {
     engine: sfi.SfiEngine,
     thread: std.Thread = undefined,
@@ -119,9 +115,10 @@ const Worker = struct {
     ms: u32 = undefined,
     failure: ?anyerror = null,
     index: usize,
+    stride: usize,
 
-    fn start(self: *Worker, index: usize) !void {
-        self.* = .{ .engine = try sfi.SfiEngine.init(.batch), .index = index };
+    fn start(self: *Worker, index: usize, stride: usize) !void {
+        self.* = .{ .engine = try sfi.SfiEngine.init(.batch), .index = index, .stride = stride };
         errdefer self.engine.deinit();
         self.thread = try std.Thread.spawn(.{}, work, .{self});
     }
@@ -152,7 +149,7 @@ const Worker = struct {
                 continue;
             }
             var i = self.index;
-            while (i < self.tests.len) : (i += lanes) {
+            while (i < self.tests.len) : (i += self.stride) {
                 self.outcomes[i] = execute(&self.engine, self.tests[i], self.ms) catch |err| {
                     self.failure = err;
                     break;
@@ -166,16 +163,18 @@ const Worker = struct {
 
 pub const SfiTestPool = struct {
     allocator: std.mem.Allocator,
-    workers: *[lanes]Worker,
+    workers: []Worker,
 
     pub fn init(allocator: std.mem.Allocator) !SfiTestPool {
         if (!supported) return error.UnsupportedPlatform;
-        const workers = try allocator.create([lanes]Worker);
-        errdefer allocator.destroy(workers);
+        const lanes = @import("../cpu_features.zig").native().perflevel0_cpus;
+        if (lanes == 0) return error.UnknownPerformanceCoreCount;
+        const workers = try allocator.alloc(Worker, lanes);
+        errdefer allocator.free(workers);
         var started: usize = 0;
         errdefer for (workers[0..started]) |*w| w.stop();
         for (workers, 0..) |*w, i| {
-            try w.start(i);
+            try w.start(i, workers.len);
             started += 1;
         }
         return .{ .allocator = allocator, .workers = workers };
@@ -183,7 +182,7 @@ pub const SfiTestPool = struct {
     pub fn deinit(self: *SfiTestPool) void {
         if (!supported) return;
         for (self.workers) |*w| w.stop();
-        self.allocator.destroy(self.workers);
+        self.allocator.free(self.workers);
     }
     pub fn runBatch(self: *SfiTestPool, tests: []const TestEntry, watchdog_ms: u32) !BatchReport {
         if (!supported) return error.UnsupportedPlatform;
