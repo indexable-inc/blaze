@@ -260,6 +260,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(gpa, io, args, stdout);
     if (eq(cmd, "verify")) return verifyShallow(init, args, stdout);
     if (eq(cmd, "check")) return cmdCheck(init, args, stdout);
+    if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
     if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
     if (eq(cmd, "debug-info")) return @import("cli/build_cmd.zig").cmdDebugInfo(init, args, stdout);
     if (eq(cmd, "run") or eq(cmd, "test")) return cmdRun(init, args, if (eq(cmd, "run")) stderr else stdout, eq(cmd, "test"));
@@ -302,6 +303,7 @@ fn printUsage(w: anytype) !void {
         \\  blaze gpu run FILE | blaze run --gpu=metal FILE
         \\    Map fn kernel(tid: u32) -> u32 over 1048576 lanes (straight-line +, -, *, &, |, ^).
         \\  blaze run [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
+        \\  blaze deploy [PATH] [--app NAME] [--endpoint HOST:PORT|URL] [--transport ixtp01|http] [--protocols ixtp01,http,ws,webtransport] [--fuel N] [--memory-mb N] [--cap-net PEER_HEX] [--irreversible] [--key SEED] [--out PATH] [--dry-run] [--json]
         \\  blaze build [--no-patches] [--disable-patch=<crate>]... [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows|x86_64-linux-gnu|x86_64-windows-gnu] [--dsym | --debug-info] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1> | --emit-bundle=<path>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
         \\  blaze debug-info <bin> (--pc <hex> | --emit-dsym)
         \\

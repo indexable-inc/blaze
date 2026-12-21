@@ -6,7 +6,7 @@
 //!     * `#![no_core]` -> 0 sysroot crates
 //!     * `#![no_std]`  -> 1 sysroot crate (`core` only; zero `std`/`alloc` tax)
 //!     * normal        -> minimal (`core`, `alloc`, `std` — zero 22-crate tax!)
-//! - Single-file `.rs` mode AND multi-crate Cargo workspace directory mode.
+//! - Single-file `.bl` or `.rs` mode AND multi-crate Cargo workspace directory mode.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -68,6 +68,62 @@ pub const DepSpec = struct {
     path: []const u8,
 };
 
+pub const UsingCapabilities = struct {
+    net: bool = false,
+    rpc: bool = false,
+    cas: bool = false,
+
+    // using_caps lowers a declaration into a parameter and a matching
+    // let at function entry. Inspect only active functions of the root crate.
+    fn collect(w: *const Workspace, gpa: Allocator, io: std.Io) !UsingCapabilities {
+        var result: UsingCapabilities = .{};
+        for (0..w.files.len) |i| {
+            const row = w.files.get(i);
+            if (row.crate_id != 0 or row.ast.cfg_disabled_nodes.contains(0)) continue;
+            var checked_source = false;
+            for (row.ast.nodes.items(.tag), 0..) |tag, n| {
+                if (tag != .item_fn or row.ast.cfg_disabled_nodes.contains(@intCast(n)) or row.ast.cfg_test_nodes.contains(@intCast(n))) continue;
+                const info = row.ast.fnInfo(@intCast(n));
+                if (info.body == parser.null_node) continue;
+                const body = row.ast.nodes.get(info.body);
+                const stmts = row.ast.extra_data.items[body.lhs..body.rhs];
+                for (info.params) |p| {
+                    const param = row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[p]);
+                    if (!std.mem.startsWith(u8, param, "__cap_")) continue;
+                    // Only .bl files go through using_caps before this scan.
+                    // Reject a user-written copy of the lowering's private names.
+                    const path = w.interner.get(row.path);
+                    if (!std.mem.endsWith(u8, path, ".bl")) continue;
+                    if (!checked_source) {
+                        const raw = try readFileAnyPath(gpa, io, path);
+                        defer gpa.free(raw);
+                        const tokens = try lang.codeTokens(gpa, raw);
+                        defer gpa.free(tokens);
+                        var declared = false;
+                        for (tokens) |token| {
+                            if (std.mem.startsWith(u8, token.text, "__cap_")) return error.UndeclaredCapability;
+                            if (token.is("using")) declared = true;
+                        }
+                        if (!declared) return error.UndeclaredCapability;
+                        checked_source = true;
+                    }
+                    for (stmts) |s| {
+                        const stmt = row.ast.nodes.get(s);
+                        if (stmt.tag != .stmt_let or stmt.rhs == parser.null_node) break;
+                        const binding = row.lexed.slice(row.src, stmt.main_tok + 1);
+                        const init = row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[stmt.rhs]);
+                        if (!std.mem.eql(u8, init, param)) continue;
+                        inline for (.{ "net", "rpc", "cas" }) |name| {
+                            if (std.mem.eql(u8, param, "__cap_" ++ name) and std.mem.eql(u8, binding, name)) @field(result, name) = true;
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+};
+
 pub const LoadOptions = struct {
     pub fn heapsEnabled(self: LoadOptions) bool {
         return self.heap_policy != .disabled and !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
@@ -77,6 +133,7 @@ pub const LoadOptions = struct {
         const config = depPackKey(&.{ .name = name, .version = self.target }, mode, cfg, self.include_tests);
         return registry.identity(config, root);
     }
+    using_capabilities: ?*?UsingCapabilities = null,
     heap_policy: enum { registry_only, all, disabled } = .registry_only,
     target: []const u8 = "aarch64-apple-darwin",
     patch_policy: manifest.patches.PatchPolicy = .{},
@@ -379,9 +436,13 @@ pub const Workspace = struct {
             try graph.prepareRoot(opts);
             try graph.resolve(&ws, gpa, opts, .{ .name = stem, .path = path });
             try ws.scanResolved(gpa, io, opts);
+            if (opts.using_capabilities) |caps| caps.* = try UsingCapabilities.collect(&ws, gpa, io);
             return ws;
         }
-        return loadWorkspaceDir(gpa, io, path, opts);
+        var ws = try loadWorkspaceDir(gpa, io, path, opts);
+        errdefer ws.deinit(gpa);
+        if (opts.using_capabilities) |caps| caps.* = try UsingCapabilities.collect(&ws, gpa, io);
+        return ws;
     }
     fn loadDiskFileAndMods(
         self: *Workspace,
@@ -508,7 +569,7 @@ pub const Workspace = struct {
                 const prefix = if (pkg.dir.len > base.len) pkg.dir[base.len + 1 ..] else "";
                 try ws.crates.append(gpa, .{ .name = try ws.interner.intern(gpa, try normalizeCrateName(tmp, name)), .edition = try ws.interner.intern(gpa, edition), .sysroot_tier = .std, .root_file = NONE, .file_start = 0, .file_len = 0, .dep_start = 0, .dep_len = 0 });
                 const cfg = pkg.cfg;
-                try members.append(tmp, .{ .cfg = cfg, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.join(tmp, &.{ prefix, p }) else null });
+                try members.append(tmp, .{ .cfg = cfg, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.resolveAlloc(tmp, &.{ prefix, p }) else null });
             }
             batch.members = members.items;
             const mode = lexMode(opts);
@@ -562,6 +623,17 @@ pub const Workspace = struct {
                     }
                 }
             }
+            if (root.* == NONE and member.lib_path == null) {
+                for (graph.packages.items[member.crate_id].m.bins.items) |target| {
+                    const path = target.path orelse continue;
+                    const resolved = try std.fs.path.resolveAlloc(tmp, &.{ member.prefix, path });
+                    const sym = ws.interner.lookup(resolved) orelse continue;
+                    const id = by_sym[sym.index()];
+                    if (id == NONE or ws.files.items(.crate_id)[id] != member.crate_id) continue;
+                    root.* = id;
+                    break;
+                }
+            }
             if (root.* != NONE) tier.* = detectSysrootTier(&ws.files.items(.ast)[root.*].summary);
         }
         graph.batch_paths = by_sym;
@@ -606,8 +678,8 @@ pub const Workspace = struct {
             const managed = std.mem.startsWith(u8, local, "src/") or std.mem.startsWith(u8, local, "tests/");
             const root = ws.crates.items(.root_file)[cid];
             active[id] = root == NONE or root == id or pkg.package.name.len == 0 or !managed or
-                std.mem.eql(u8, parent_dir, "tests") or std.mem.eql(u8, parent_dir, "src/bin") or std.mem.eql(u8, local, "src/main.rs") or
-                ((std.mem.startsWith(u8, parent_dir, "tests/") or std.mem.startsWith(u8, parent_dir, "src/bin/")) and std.mem.eql(u8, std.fs.path.basename(local), "main.rs"));
+                std.mem.eql(u8, parent_dir, "tests") or std.mem.eql(u8, parent_dir, "src/bin") or std.mem.eql(u8, sourceStem(local), "src/main") or
+                ((std.mem.startsWith(u8, parent_dir, "tests/") or std.mem.startsWith(u8, parent_dir, "src/bin/")) and std.mem.eql(u8, sourceStem(std.fs.path.basename(local)), "main"));
             for ([_][]const manifest.TargetEntry{ pkg.bins.items, pkg.tests.items }) |targets| {
                 for (targets) |target| if (target.path) |path| {
                     if (std.mem.eql(u8, path, local)) active[id] = true;
@@ -1173,7 +1245,7 @@ const CargoGraph = struct {
         }
         const scripts = opts.build_scripts orelse return;
         if (pkg.dir.len == 0 or info.name.len == 0) return;
-        const path = try std.fs.path.join(self.tmp, &.{ pkg.dir, info.build orelse "build.rs" });
+        const path = if (info.build) |explicit| try std.fs.path.join(self.tmp, &.{ pkg.dir, explicit }) else (try implicitSource(self.tmp, self.io, pkg.dir, "build")) orelse return;
         const source = readFileAnyPath(self.tmp, self.io, path) catch |err| switch (err) {
             error.FileNotFound => if (info.build == null) return else return err,
             else => return err,
@@ -1631,7 +1703,10 @@ pub fn mayExpand(row: SourceFileRow, scope: *macro.MacroEngine) bool {
 pub fn expandModuleTree(ws: *Workspace, gpa: Allocator, source: ModuleSource, root: FileId, cfg: macro.CfgEnv) !void {
     var tree = ExpansionTree{ .ws = ws, .gpa = gpa, .source = source, .cfg = cfg, .scope = macro.MacroEngine.init(gpa) };
     defer tree.scope.deinit();
+    tree.exports = macro.MacroEngine.init(gpa);
+    defer tree.exports.deinit();
     defer if (tree.pool) |lease| lease.release();
+    try tree.indexImports(root);
     try tree.visit(root, 0, null);
 }
 
@@ -1641,8 +1716,125 @@ const ExpansionTree = struct {
     source: ModuleSource,
     cfg: macro.CfgEnv,
     scope: macro.MacroEngine,
+    exports: macro.MacroEngine = undefined,
+    imports: std.AutoHashMapUnmanaged(FileId, std.ArrayList(macro.MacroDef)) = .empty,
     ancestors: [129]FileId = undefined,
     pool: ?pool_api.SharedPoolLease = null,
+
+    const Module = struct {
+        parent: FileId,
+        children: std.StringHashMapUnmanaged(FileId) = .empty,
+        declarations: std.StringHashMapUnmanaged(parser.NodeIndex) = .empty,
+    };
+    const Modules = std.AutoHashMapUnmanaged(FileId, Module);
+
+    // Textual scope is ordered. Path imports can refer to a later sibling, so
+    // resolve them over the linked, cfg-filtered tree before scheduling workers.
+    fn indexImports(self: *ExpansionTree, root: FileId) !void {
+        const a = self.scope.arena.allocator();
+        var modules: Modules = .empty;
+        var files: std.ArrayList(FileId) = .empty;
+        try files.append(a, root);
+        try modules.put(a, root, .{ .parent = NONE });
+        var i: usize = 0;
+        while (i < files.items.len) : (i += 1) {
+            const id = files.items[i];
+            const row = self.ws.files.get(id);
+            if (row.ast.cfg_disabled_nodes.contains(0)) continue;
+            for (row.ast.rootItems()) |node| {
+                if (row.ast.cfg_disabled_nodes.contains(node) or (!self.ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
+                const kw = row.ast.nodes.items(.main_tok)[node];
+                switch (row.ast.nodes.items(.tag)[node]) {
+                    .item_mod => {
+                        const child = self.ws.lookupModFile(id, node) orelse continue;
+                        if (self.ws.files.items(.crate_id)[child] != row.crate_id) continue;
+                        try modules.getPtr(id).?.children.put(a, row.lexed.slice(row.src, kw + 1), child);
+                        if (!modules.contains(child)) {
+                            try modules.put(a, child, .{ .parent = id });
+                            try files.append(a, child);
+                        }
+                    },
+                    .item_macro_rules => {
+                        const name = kw + @as(u32, if (row.lexed.tokens.items(.tag)[kw] == .kw_macro_rules) 2 else 1);
+                        if (name >= row.lexed.tokens.len) continue;
+                        try modules.getPtr(id).?.declarations.put(a, row.lexed.slice(row.src, name), node);
+                        if (hasMacroAttr(row, kw, "macro_export"))
+                            try self.exports.registerDeclaration(row.src, &row.lexed.tokens, kw, row.ast.nodes.items(.rhs)[node]);
+                    },
+                    else => {},
+                }
+            }
+        }
+        for (files.items) |id| {
+            const row = self.ws.files.get(id);
+            if (row.ast.cfg_disabled_nodes.contains(0)) continue;
+            for (row.ast.rootItems()) |node| {
+                if (row.ast.nodes.items(.tag)[node] != .item_use) continue;
+                if (row.ast.cfg_disabled_nodes.contains(node) or (!self.ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
+                const start = row.ast.nodes.items(.lhs)[node];
+                const end = row.ast.nodes.items(.rhs)[node];
+                if (start + 1 >= end) continue;
+                const tags = row.lexed.tokens.items(.tag);
+                const base = if (tags[start] == .kw_super or tags[start] == .kw_self) id else root;
+                try self.bindUse(&modules, id, base, start, end, 0);
+            }
+        }
+    }
+
+    fn bindUse(self: *ExpansionTree, modules: *const Modules, id: FileId, base: FileId, start: u32, end: u32, depth: u32) !void {
+        if (depth >= self.ancestors.len) return error.ModuleDepthExceeded;
+        const row = self.ws.files.get(id);
+        const tags = row.lexed.tokens.items(.tag);
+        var owner = base;
+        var i = start;
+        while (i < end) : (i += 1) {
+            if (tags[i] == .l_brace) {
+                var level: usize = 0;
+                var first = i + 1;
+                for (first..end) |j| {
+                    if (level == 0 and (tags[j] == .comma or tags[j] == .r_brace)) {
+                        try self.bindUse(modules, id, owner, first, @intCast(j), depth + 1);
+                        if (tags[j] == .r_brace) break;
+                        first = @intCast(j + 1);
+                    } else if (tags[j] == .l_brace) level += 1 else if (tags[j] == .r_brace) level -= 1;
+                }
+                return;
+            }
+            const module = modules.getPtr(owner) orelse return;
+            const name = row.lexed.slice(row.src, i);
+            if (i + 1 < end and tags[i + 1] == .colon_colon) {
+                owner = switch (tags[i]) {
+                    .kw_crate, .kw_self => owner,
+                    .kw_super => module.parent,
+                    else => module.children.get(name) orelse return,
+                };
+                i += 1;
+                continue;
+            }
+            const alias = if (i + 2 < end and tags[i + 1] == .kw_as) row.lexed.slice(row.src, i + 2) else name;
+            var def = if (module.parent == NONE and self.exports.findDefIndex(name) != null)
+                self.exports.defs.items[self.exports.findDefIndex(name).?]
+            else blk: {
+                const node = module.declarations.get(name) orelse return;
+                if (owner == id and std.mem.eql(u8, alias, name)) return;
+                const decl = self.ws.files.get(owner);
+                const mark = self.scope.defs.items.len;
+                try self.scope.registerDeclaration(decl.src, &decl.lexed.tokens, decl.ast.nodes.items(.main_tok)[node], decl.ast.nodes.items(.rhs)[node]);
+                if (self.scope.defs.items.len == mark) return;
+                break :blk self.scope.defs.pop().?;
+            };
+            def.name = alias;
+            const a = self.scope.arena.allocator();
+            const entry = try self.imports.getOrPut(a, id);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(a, def);
+            return;
+        }
+    }
+
+    fn needsExpansion(self: *ExpansionTree, id: FileId) bool {
+        return self.imports.contains(id) or mayExpand(self.ws.files.get(id), &self.exports) or mayExpand(self.ws.files.get(id), &self.scope);
+    }
 
     const Child = struct {
         id: FileId,
@@ -1670,7 +1862,23 @@ const ExpansionTree = struct {
         };
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
-        const src = try macro.MacroEngine.expandLexed(scratch.allocator(), row.src, &row.lexed.tokens, &self.cfg, .{ .inherited = self.scope.defs.items, .file_path = self.ws.interner.get(row.path) }) orelse return null;
+        const inherited = if (self.imports.get(id)) |defs| try std.mem.concat(scratch.allocator(), macro.MacroDef, &.{ self.scope.defs.items, defs.items }) else self.scope.defs.items;
+        const a = scratch.allocator();
+        // The qualified expansion pass resolves identifiers through imports and
+        // treats kw_crate as the engine's local scope. Present our crate as an
+        // import on a temporary token view, keeping source locations intact.
+        var qualified: ?[]u8 = null;
+        if (self.exports.defs.items.len != 0 and mayExpand(row, &self.exports)) {
+            var tokens = try row.lexed.tokens.clone(a);
+            const tags = tokens.items(.tag);
+            for (tags, 0..) |tag, i| {
+                if (tag == .kw_crate and i + 3 < tags.len and tags[i + 1] == .colon_colon and tags[i + 3] == .bang) tags[i] = .ident;
+            }
+            qualified = try macro.MacroEngine.expandLexed(a, row.src, &tokens, &self.cfg, .{ .imports = &.{.{ .alias = "crate", .package_name = "crate", .engine = &self.exports }} });
+        }
+        const text = qualified orelse row.src;
+        const lexed = if (qualified != null) try lexer.lex(a, text) else row.lexed;
+        const src = try macro.MacroEngine.expandLexed(a, text, &lexed.tokens, &self.cfg, .{ .inherited = inherited, .file_path = self.ws.interner.get(row.path) }) orelse qualified orelse return null;
         return try parseExpanded(alloc, row, try alloc.dupe(u8, src), self.cfg, self.ws.compute_content_hashes);
     }
 
@@ -1699,7 +1907,7 @@ const ExpansionTree = struct {
     fn run(self: *ExpansionTree, plan: *Plan, tmp: Allocator) !void {
         var jobs: std.ArrayListUnmanaged(*Child) = .empty;
         for (plan.values()) |*child| {
-            if (mayExpand(self.ws.files.get(child.id), &self.scope)) try jobs.append(tmp, child);
+            if (self.needsExpansion(child.id)) try jobs.append(tmp, child);
         }
         if (jobs.items.len == 0) return;
         // Small disk waves already overlap other crates in the loader.
@@ -1739,13 +1947,13 @@ const ExpansionTree = struct {
         defer arena.deinit();
         const tmp = arena.allocator();
         var plan = inherited;
-        if (self.scope.defs.items.len != 0) {
+        if (self.exports.defs.items.len != 0 or self.scope.defs.items.len != 0 or self.imports.contains(id)) {
             const slot = if (plan) |p| p.getPtr(id) else null;
             // Generated modules and aliases can change the input after planning.
             const next = if (slot != null and slot.?.input.ptr == self.ws.files.items(.src)[id].ptr) blk: {
                 if (slot.?.result.failure) |err| return err;
                 break :blk slot.?.result.row;
-            } else if (mayExpand(self.ws.files.get(id), &self.scope)) try self.expand(id, 0) else null;
+            } else if (self.needsExpansion(id)) try self.expand(id, 0) else null;
             if (next) |expanded| {
                 try commitExpanded(self.ws, self.gpa, tmp, id, expanded);
                 try self.source.discover(self.ws, self.gpa, tmp, id, false, depth, self.cfg);
@@ -2287,7 +2495,7 @@ fn hasMacroAttr(row: SourceFileRow, kw: u32, name: []const u8) bool {
 
 pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("blaze.dep.interface.v7");
+    hash.update("blaze.dep.interface.v8");
     hash.update(&cas.hashRaw(pkg.name));
     hash.update(&cas.hashRaw(pkg.version));
     hash.update(&cas.hashRaw(checksum));
@@ -2417,6 +2625,36 @@ test "BZDH workspace and module snapshots invalidate on a same-size syntax edit"
             defer ws.deinit(a);
             try t.expectEqual(i % 2, ws.dep_heaps.items.len);
             try t.expectEqual(i >= 2, ws.totalParseErrors() != 0);
+        }
+    }
+}
+
+test "workspace resolves .bl modules and later sibling macro imports without leaking aliases" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.createDirPath(io, "src/helpers");
+    try dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/main.bl", .data = "mod consumer; mod unrelated; mod helpers; fn main() {}" });
+    try dir.writeFile(io, .{ .sub_path = "src/consumer.rs", .data = "use crate::helpers::macros::{make as local}; local!(); crate::shared!();" });
+    try dir.writeFile(io, .{ .sub_path = "src/unrelated.bl", .data = "local!();" });
+    try dir.writeFile(io, .{ .sub_path = "src/helpers/mod.bl", .data = "#[path = \"defs.bl\"] mod macros;" });
+    try dir.writeFile(io, .{ .sub_path = "src/helpers/defs.bl", .data = "macro_rules! make { () => { fn imported() {} } } pub(crate) use make; #[macro_export] macro_rules! shared { () => { fn exported() {} } }" });
+    for ([_][]const u8{ ".", "src/main.bl" }) |target| {
+        const path = try dir.realPathFileAlloc(io, target, a);
+        defer a.free(path);
+        var ws = try Workspace.loadFromPathWithOptions(a, io, path, .{ .jobs = 2 });
+        defer ws.deinit(a);
+        try std.testing.expectEqual(5, ws.files.len);
+        for (ws.files.items(.path), ws.files.items(.src)) |sym, src| {
+            const name = std.fs.path.basename(ws.interner.get(sym));
+            if (std.mem.eql(u8, name, "consumer.rs")) {
+                try std.testing.expect(std.mem.find(u8, src, "imported") != null);
+                try std.testing.expect(std.mem.find(u8, src, "exported") != null);
+            }
+            if (std.mem.eql(u8, name, "unrelated.bl")) try std.testing.expectEqualStrings("local!();", src);
         }
     }
 }
