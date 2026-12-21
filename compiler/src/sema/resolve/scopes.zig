@@ -143,6 +143,10 @@ pub const ScopeHash = struct {
 const ScopeMap = std.HashMapUnmanaged(u64, u32, ScopeHash, std.hash_map.default_max_load_percentage);
 
 pub const Intrinsic = enum {
+    bswap,
+    bitreverse,
+    unchecked_div,
+    unchecked_rem,
     fabs,
     exp,
     copysignf32,

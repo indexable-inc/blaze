@@ -460,7 +460,6 @@ pub const FnLowerer = struct {
     pub const associatedPathMethod = lower_methods.associatedPathMethod;
     pub const spreadHighBit = lower_methods.spreadHighBit;
     pub const integerLog = lower_methods.integerLog;
-    pub const IntEndian = lower_methods.IntEndian;
     pub const swapLimb = lower_methods.swapLimb;
     pub const integerMethod = lower_methods.integerMethod;
     pub const sequenceContains = lower_methods.sequenceContains;

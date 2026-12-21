@@ -331,13 +331,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     }
 
     if (self.tctx.isInt(cell_ty)) {
-        var input = try self.loadThroughRefs(recv);
-        // Unsuffixed range bindings start as u64. Only Self -> Self
-        // operations can inherit the expected result width (never counts).
-        if (recv.ty == typeck.TY_U64 and self.loops.items.len != 0 and self.tctx.isInt(hint_ty) and hint_ty != recv.ty and
-            self.ast().nodes.items(.tag)[recv_node] == .expr_path and
-            registry.narrow(FnLowerer.IntEndian, context.op) != null)
-            input = try self.convertPrimitive(input, hint_ty);
+        const input = try self.loadThroughRefs(recv);
         if (try self.integerMethod(input, meth_name, args)) |result| return result;
     }
     if (cell_ty == typeck.TY_BOOL and args.len == 1 and

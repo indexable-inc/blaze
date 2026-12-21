@@ -28,7 +28,6 @@ pub const associatedPathMethod = @import("methods/resolve_method/mod.zig").assoc
 
 pub const spreadHighBit = @import("methods/integer.zig").spreadHighBit;
 pub const integerLog = @import("methods/integer.zig").integerLog;
-pub const IntEndian = @import("methods/integer.zig").IntEndian;
 pub const swapLimb = @import("methods/integer.zig").swapLimb;
 pub const integerMethod = @import("methods/integer.zig").integerMethod;
 

@@ -15,7 +15,6 @@ const substWithUses = root.substWithUses;
 const max_params = root.max_params;
 const resolveFnSpec = root.resolveFnSpec;
 const FnLowerer = root.FnLowerer;
-const IntEndian = FnLowerer.IntEndian;
 const wildcardPointerMutability = FnLowerer.wildcardPointerMutability;
 const FileTypeExt = FnLowerer.FileTypeExt;
 const FdMethod = FnLowerer.FdMethod;
@@ -303,7 +302,6 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
             if (args.len == 0 and self.tctx.types.items(.tag)[base_recv] == .vec_ty and
                 (if (self.isDeque(base_recv)) std.mem.eql(u8, method, "pop_front") or std.mem.eql(u8, method, "pop_back") else std.mem.eql(u8, method, "pop")))
                 return self.tctx.internOption(self.gpa, self.tctx.types.items(.a)[base_recv]);
-            if (args.len == 0 and self.tctx.isInt(base_recv) and std.meta.stringToEnum(IntEndian, method) != null) return base_recv;
             if (args.len == 0 and self.tctx.isFloat(base_recv)) {
                 if (floatQueryType(base_recv, method)) |ty| return ty;
             }

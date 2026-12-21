@@ -12,7 +12,6 @@ const FnLowerer = root.FnLowerer;
 const receiverItem = FnLowerer.receiverItem;
 const PathMethod = FnLowerer.PathMethod;
 const PathCall = FnLowerer.PathCall;
-const IntEndian = FnLowerer.IntEndian;
 const floatBitsType = FnLowerer.floatBitsType;
 const floatQueryType = FnLowerer.floatQueryType;
 const PathSegs = FnLowerer.PathSegs;
@@ -65,14 +64,6 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             break :blk if (resolved < self.tctx.types.len and (self.tctx.isInt(resolved) or self.tctx.isFloat(resolved) or resolved == typeck.TY_BOOL)) resolved else null;
         };
         if (prim_ty) |pty| {
-            if (self.tctx.isInt(pty)) {
-                const method = if (site.op == .from_le) "to_le" else if (site.op == .from_be) "to_be" else last_str;
-                if (std.meta.stringToEnum(IntEndian, method) != null) {
-                    const value = (try lowerArgument(self, args[0], pty) orelse return self.poisonVal());
-                    if (value.ty != pty) return error.UnsupportedConstruct;
-                    return (try self.integerMethod(value, method, &.{})) orelse error.UnsupportedConstruct;
-                }
-            }
             if (self.tctx.isFloat(pty)) {
                 if (site.op == .from_bits) {
                     const bits_ty = floatBitsType(pty);
