@@ -37,6 +37,10 @@ implement public escape analysis, full impl conformance, blanket re-solving, der
 supertraits, opt-in struct conversions or the library spelling. The sections below
 describe the intended behavior.
 
+Editions: `compiler/src/front/edition.zig`. Fragments: `compiler/src/front/macro/source.zig`.
+Syntax: `compiler/src/front/parser/types.zig`. Checking: `compiler/src/sema/typeck/contextual.zig`.
+Fixtures: `compiler/src/sema/check/tests.zig`.
+
 ### Checking these claims
 
 From `compiler/`, run the matcher, loader and checker regressions together.

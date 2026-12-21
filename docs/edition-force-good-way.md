@@ -3,8 +3,8 @@ status: plan
 summary: "Force the good way in blaze-2026.11+ by construction across 8 tracks: automatic DropWith, one Vec prelude, comptime fn -> type, native main/test and macro burn, blaze-cli split, sysroot dedup, explicit effects, and first-principles LLM edition rules & reversals."
 date: 2026-12-17
 phase: partial
-built: [crates/edition/src/lib.rs]
-unbuilt: [crates/blaze-cli-core, crates/blaze-cli-store, crates/blaze-cli-source, crates/blaze-cli-plan, crates/blaze-cli-engine, crates/blaze-cli-exec, crates/blaze-cli-test, crates/blaze-cli-cmd]
+built: [crates/edition/src/lib.rs, crates/blaze-cli-core, crates/blaze-cli-source, crates/blaze-cli-cmd]
+unbuilt: [crates/blaze-cli-store, crates/blaze-cli-plan, crates/blaze-cli-engine, crates/blaze-cli-exec, crates/blaze-cli-test]
 ---
 
 # Force the good way in `blaze-2026.11`+
@@ -22,7 +22,7 @@ The working tree adds 11 `const fn` capability predicates in `crates/edition/src
 - `forces_checked_arith` and `forces_named_ambiguous_args` require overflow safety and names for ambiguous arguments.
 - `denies_glob_imports` reserves globs for the edition prelude. `forces_witness_diagnostics` pairs typed witnesses with machine-applicable fixes.
 
-These predicates establish policy. The audit measures HEAD `13fd9e2e54`, before the local edition additions. Stage-1 is the `blaze-bootstrap` closure in `tools/mblaze/tests/stage1_graph.txt` (63 packages, 269 edges). Unless specified, inventories cover Rust files under `crates/`, including tests.
+These predicates establish policy. The audit measures HEAD `13fd9e2e54`, before the local edition additions. Stage-1 is the `blaze-bootstrap` closure at that commit (63 packages, 269 edges). Unless specified, inventories cover Rust files under `crates/`, including tests.
 
 | Track | HEAD baseline | Stage-1 impact |
 |---|---|---|
@@ -57,7 +57,7 @@ The combined inventory rises from 14,106 to 14,433 repo-wide. `crates/blaze-borr
 3. Handle partial contextual drops in `crates/blaze-build/src/drop_lower.rs` (L529). Pass real linear locals at `crates/blaze-build/src/body_layout.rs` (L790) in place of `&[]`. Drop only initialized, unmoved fields.
 4. Tear down the old assignment target before overwriting it in `crates/blaze-build/src/body_lower/expr.rs` (L2153–2179).
 
-**1B.** After Track 2, remove both guard inventories, the seven crate wrappers and the tool wrapper. Require exactly one teardown per live value on fallthrough, early return, `?` and unwind. Preserve protection for the second tuple element if the first panics (`crates/blaze-own/src/brand.rs`, L211–213). Check Stage-0 C parity in `tools/mblaze/src/resolve.c`, `tools/mblaze/src/emit_c99.c` and `tools/mblaze/src/drop_match.c`.
+**1B.** After Track 2, remove both guard inventories, the seven crate wrappers and the tool wrapper. Require exactly one teardown per live value on fallthrough, early return, `?` and unwind. Preserve protection for the second tuple element if the first panics (`crates/blaze-own/src/brand.rs`, L211–213).
 
 ### Track 2 — Make `Vec<T>` use `using alloc`
 
@@ -169,7 +169,7 @@ Prepare independent modules in parallel and integrate each layer after its depen
 
 `crates/blaze-ladder/src/front2/index.rs` defines `LangTwice` (L35) and raises it in `collect_source_langs` (L76–93) and `Index::new` (L361, L385–386). It surfaces in `crates/blaze-cli/src/engine_head_consts.rs` (L154–155), `crates/blaze-cli/src/engine_heads.rs` (L6191) and `crates/blaze-cli/src/engine_bodies.rs` (L11383).
 
-The sysroot loads `blaze-own` transitively through `Role::Bstd` in `crates/blaze-cli/src/toolchain/cut.rs` (L1004–1187) → `crates/blaze-std/Cargo.toml` (L58) → `crates/blaze-scope/src/units.rs` (L409–627). An external workspace depending on a public `blaze-*` package can also bring the same provider into scope as a non-member.
+The sysroot loads `blaze-own` transitively through `Role::Bstd` in `crates/blaze-cli-source/src/toolchain/cut.rs` (L1004–1187) → `crates/blaze-std/Cargo.toml` (L58) → `crates/blaze-scope/src/units.rs` (L409–627). An external workspace depending on a public `blaze-*` package can also bring the same provider into scope as a non-member.
 
 `lang_places_of` in `crates/blaze-cli/src/front_load.rs` (L274–315) shadows pinned `blaze-own`, `blaze-machine` and `blaze-std` only when `list.member_package(at) == Some(*package)`. The lookup in `crates/blaze-world/src/crate_list.rs` (L1108–1109) returns `None` for non-member `Place::Path` and `Place::Pack` entries (`crates/blaze-world/src/list.rs`, L765–767). When both reach the index, a single declaration appears twice.
 

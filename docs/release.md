@@ -111,8 +111,8 @@ December 2026 were published without this step, and could not run on the Macs pe
 ## Hermetic CI
 
 Every external GitHub Action under `.github/` (workflows and composite actions) is pinned to an immutable 40-character
-commit SHA (zero floating major tags). The legacy C99 Stage-0 bootstrap (`tools/mblaze`) has been
-removed in favor of the native Zig `0.17.1` `blaze` compiler under `compiler/`.
+commit SHA (zero floating major tags). The compiler under
+`compiler/` builds with Zig `0.17.1`; there is no C bootstrap.
 
 ## Installing a channel
 
