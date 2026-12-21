@@ -96,7 +96,7 @@ pub fn reverseType(self: *FnLowerer, inner: TypeId) !TypeId {
     var key = typeck.GenericTypeKey{ .item_id = NONE };
     key.const_args[0] = 10;
     key.type_args[0] = inner;
-    if (self.tctx.generic_type_cache.get(key)) |ty| return ty;
+    if (self.tctx.lookupGeneric(key)) |ty| return ty;
     var buf: [48]u8 = undefined;
     const name = try self.ws.interner.intern(self.gpa, try std.fmt.bufPrint(&buf, "$cmp::Reverse${d}", .{inner}));
     const field = try self.ws.interner.intern(self.gpa, "0");

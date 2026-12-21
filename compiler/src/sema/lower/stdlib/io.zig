@@ -366,7 +366,7 @@ pub fn ioErrorMethod(self: *FnLowerer, source: Val, name: []const u8, node: Node
         try b.branch(custom, check, done);
         try enter(b, check);
         const payload = try b.load64(ptr, 16);
-        try b.branch(try b.cmp(.cmp_eq, try b.load64(payload, 0), try b.constU64(target)), success, done);
+        try b.branch(try b.cmp(.cmp_eq, try b.load64(payload, 0), try b.constU64(try self.tctx.runtimeType(target))), success, done);
         try enter(b, success);
         try b.store64(result.val, try b.constU64(0), 0);
         try self.emitStoreTyped(result.val, 8, target, try self.emitLoadTyped(payload, 16, target));

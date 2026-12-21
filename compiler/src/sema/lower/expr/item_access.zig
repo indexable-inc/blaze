@@ -111,6 +111,7 @@ pub fn lowerItemAccess(self: *FnLowerer, item_id: ItemId, address: bool, receive
             // The guard follows the entire value, including fat-pointer metadata.
             const payload = std.mem.alignForward(u32, @max(layout.size, 1), 8);
             const slot = self.out.static_offsets.get(item_id) orelse blk: {
+                if (self.out.wave_parent) |parent| break :blk parent.static_offsets.get(item_id) orelse return error.RequiresOwner;
                 const start = std.mem.alignForward(u32, self.out.static_end, @max(layout.@"align", 8));
                 const size: u32 = if (initialize) payload + 8 else payload;
                 if (start > LoweredModule.static_capacity or size > LoweredModule.static_capacity - start) return error.UnsupportedConstruct;
@@ -153,7 +154,7 @@ pub fn lowerItemAccess(self: *FnLowerer, item_id: ItemId, address: bool, receive
                     Val{ .kind = .agg_ptr, .ty = ty, .val = try self.emitEntryAlloca(8, 8) }
                 else
                     try self.lowerExpr(ast_c.callArgs(init_expr)[0]);
-                if (ast_c.nodes.items(.tag)[ast_c.callArgs(init_expr)[0]] == .expr_closure) {
+                if (slot.initializer == null and ast_c.nodes.items(.tag)[ast_c.callArgs(init_expr)[0]] == .expr_closure) {
                     const cached = self.out.static_offsets.getPtr(item_id) orelse return error.UnsupportedConstruct;
                     cached.initializer = callable.ty;
                 }

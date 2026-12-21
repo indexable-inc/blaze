@@ -118,7 +118,7 @@ pub fn internIoAdapter(self: *TypeContext, gpa: Allocator, ws: *workspace.Worksp
 pub fn internChars(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
     var key = GenericTypeKey{ .item_id = NONE };
     key.const_args[0] = 3; // Host types 0..2 are IO adapters.
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const names = [_]SymId{ try ws.interner.intern(gpa, "ptr"), try ws.interner.intern(gpa, "len"), try ws.interner.intern(gpa, "pos") };
     const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::str::Chars"), &names, &.{ TY_U64, TY_USIZE, TY_USIZE });
     try self.generic_type_cache.put(gpa, key, ty);
@@ -128,7 +128,7 @@ pub fn internChars(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace)
 pub fn internCharIndices(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
     var key = GenericTypeKey{ .item_id = NONE };
     key.const_args[0] = 5;
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const names = [_]SymId{ try ws.interner.intern(gpa, "ptr"), try ws.interner.intern(gpa, "len"), try ws.interner.intern(gpa, "pos") };
     const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::str::CharIndices"), &names, &.{ TY_U64, TY_USIZE, TY_USIZE });
     try self.generic_type_cache.put(gpa, key, ty);
@@ -138,7 +138,7 @@ pub fn internCharIndices(self: *TypeContext, gpa: Allocator, ws: *workspace.Work
 pub fn internSyncOnce(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace) !TypeId {
     var key = GenericTypeKey{ .item_id = NONE };
     key.const_args[0] = 6;
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const names = [_]SymId{try ws.interner.intern(gpa, "state")};
     const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::sync::Once"), &names, &.{TY_U64});
     try self.generic_type_cache.put(gpa, key, ty);
@@ -163,7 +163,7 @@ pub fn internWrappingType(self: *TypeContext, gpa: Allocator, name: SymId, inner
     var key = GenericTypeKey{ .item_id = NONE };
     key.const_args[0] = 7;
     key.setTypeArg(0, inner);
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const ty = try self.createAnonStruct(gpa, name, &.{.empty}, &.{inner});
     self.structs.items(.is_tuple)[self.types.items(.a)[ty]] = true;
     try self.generic_type_cache.put(gpa, key, ty);
@@ -175,7 +175,7 @@ pub fn internPeekable(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspa
     key.const_args[0] = 4;
     key.setTypeArg(0, inner);
     key.setTypeArg(1, item);
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const names = [_]SymId{ try ws.interner.intern(gpa, "inner"), try ws.interner.intern(gpa, "has_peeked"), try ws.interner.intern(gpa, "peeked") };
     const cached = try self.internOption(gpa, item);
     const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::iter::Peekable"), &names, &.{ inner, TY_U64, cached });
@@ -187,7 +187,7 @@ pub fn internTake(self: *TypeContext, gpa: Allocator, ws: *workspace.Workspace, 
     var key = GenericTypeKey{ .item_id = NONE };
     key.setTypeArg(0, inner);
     key.const_args[0] = 1; // Distinguish Take<R> from BufReader<R>.
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const names = [_]SymId{ try ws.interner.intern(gpa, "limit"), try ws.interner.intern(gpa, "inner") };
     const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::Take"), &names, &.{ TY_U64, inner });
     try self.generic_type_cache.put(gpa, key, ty);
@@ -198,7 +198,7 @@ pub fn internBufWriter(self: *TypeContext, gpa: Allocator, ws: *workspace.Worksp
     var key = GenericTypeKey{ .item_id = NONE };
     key.setTypeArg(0, inner);
     key.const_args[0] = 2; // BufReader and Take use 0 and 1.
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::BufWriter"), &.{ try ws.interner.intern(gpa, "buf_ptr"), try ws.interner.intern(gpa, "len"), try ws.interner.intern(gpa, "cap"), try ws.interner.intern(gpa, "inner") }, &.{ TY_U64, TY_USIZE, TY_USIZE, inner });
     try self.generic_type_cache.put(gpa, key, ty);
     return ty;
@@ -208,7 +208,7 @@ pub fn internBufReader(self: *TypeContext, gpa: Allocator, ws: *workspace.Worksp
     // Host generic types have no source item.
     var key = GenericTypeKey{ .item_id = NONE };
     key.setTypeArg(0, inner);
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     var names: [5]SymId = undefined;
     for ([_][]const u8{ "buf", "pos", "end", "cap", "inner" }, 0..) |field, i|
         names[i] = try ws.interner.intern(gpa, field);

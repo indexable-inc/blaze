@@ -557,6 +557,17 @@ pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, recei
     // Associated constants can depend on the entire impl substitution.
     if (receiver != typeck.TY_ERROR or self.res.items.items(.owner_type)[item] != .empty)
         return expr.lowerItemAccess(self, item, address, receiver);
+    if (self.out.wave_parent) |parent| {
+        if (parent.const_rodata_cache.get(item)) |data| {
+            var inherited = data;
+            switch (inherited) {
+                .none => {},
+                .rodata => |*d| d.off |= root.LoweredModule.published,
+                .slice_getter => |*getter| getter.fn_id |= root.LoweredModule.published,
+            }
+            return inherited.emit(self, item, address);
+        }
+    }
     if (self.out.const_rodata_cache.get(item)) |data| return data.emit(self, item, address);
     var cursor = self.active_const;
     while (cursor) |active| : (cursor = active.previous) {
@@ -596,9 +607,15 @@ pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, recei
         _ = try literalImage(&ctx, init, ty, buffer(&ctx));
     }
     if (static and tag == .lazy_lock_ty) return expr.lowerItemAccess(self, item, address, receiver);
-    const existing = self.out.static_getter_fns.get(item);
+    const existing = self.out.static_getter_fns.get(item) orelse blk: {
+        const parent = self.out.wave_parent orelse break :blk null;
+        const id = parent.static_getter_fns.get(item) orelse break :blk null;
+        break :blk id | root.LoweredModule.published;
+    };
     if (existing == null and (!static or ctx.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[node] + 1] != .kw_mut)) {
         if (try promote(&ctx, ty, init, static)) |data| {
+            // Each static must have one address across every body.
+            if (static and self.out.wave_parent != null) return error.RequiresOwner;
             try self.out.const_rodata_cache.put(self.gpa, item, .{ .rodata = data });
             return data.emit(self, address);
         }

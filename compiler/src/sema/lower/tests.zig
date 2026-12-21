@@ -65,7 +65,9 @@ comptime {
 test "lower wavefront and on-demand bodies preserve serial SSA and discovery order" {
     const gpa = std.heap.smp_allocator;
     const source =
-        \\fn main() -> i32 { a()+b()+c()+d()+e()+f()+g()+h() }
+        \\fn main() -> i32 { a()+b()+c()+d()+e()+f()+g()+h()+i()+j()+k()+l()+m()+n()+o()+p() }
+        \\fn i() -> i32 { shared() } fn j() -> i32 { let n = 10; let add = |x: i32| x+n; add(2) } fn k() -> i32 { let dec = |x: i32| x-1; dec(12) } fn l() -> i32 { 12 }
+        \\fn m() -> i32 { "alpha".len() as i32 } fn n() -> i32 { "beta".len() as i32 } fn o() -> i32 { 15 } fn p() -> i32 { 16 }
         \\fn a() -> i32 { let mut x = 1; x = x + 2; x }
         \\fn b() -> i32 { shared() } fn c() -> i32 { shared() }
         \\fn d() -> i32 { 4 } fn e() -> i32 { 5 } fn f() -> i32 { 6 }
@@ -87,8 +89,10 @@ test "lower wavefront and on-demand bodies preserve serial SSA and discovery ord
     var next: usize = 0;
     while (next < lazy.work_queue.items.len) : (next += 1)
         try @import("core/driver.zig").lowerSingleFunction(gpa, &ws, &res, &tc, &lazy, .{}, lazy.work_queue.items[next]);
-    try std.testing.expectEqual(10, serial.work_queue.items.len);
+    try std.testing.expect(serial.work_queue.items.len >= 18);
     for ([_]*root.LoweredModule{ &parallel, &lazy }) |out| {
+        try std.testing.expectEqualSlices(u8, serial.module.rodata.items, out.module.rodata.items);
+        try std.testing.expectEqual(serial.closures.items.len, out.closures.items.len);
         try std.testing.expectEqualSlices(root.FnId, serial.work_queue.items, out.work_queue.items);
         for (serial.module.functions.items, out.module.functions.items) |a, b| {
             try std.testing.expectEqualStrings(a.name, b.name);

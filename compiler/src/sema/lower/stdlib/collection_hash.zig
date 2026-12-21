@@ -123,6 +123,11 @@ fn emitKeyHash(self: *FnLowerer, mixer: ?root.resolve.ItemId, val: Val, stored_t
 }
 
 pub fn hashCall(self: *FnLowerer, comptime name: []const u8, args: []const ValueId) anyerror!ValueId {
+    if (self.out.wave_parent) |parent| {
+        for (parent.module.functions.items, 0..) |*func, i| {
+            if (std.mem.eql(u8, func.name, name)) return self.b.call(@as(u32, @intCast(i)) | root.LoweredModule.published, func.ret_type, args);
+        }
+    }
     for (self.out.module.functions.items, 0..) |*func, i| {
         if (std.mem.eql(u8, func.name, name)) return self.b.call(@intCast(i), func.ret_type, args);
     }

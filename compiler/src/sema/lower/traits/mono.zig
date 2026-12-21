@@ -261,7 +261,8 @@ pub fn ensureMonoFnWithConsts(
     };
     if (out.mono_map.get(key)) |existing| return existing;
 
-    const spec = try resolveFnSpec(gpa, ws, res, tctx, item_id, concrete_self, type_args_in, const_args_in, true);
+    const known = if (out.wave_parent) |parent| parent.mono_map.get(key) else null;
+    const spec = if (known) |id| out.wave_parent.?.fn_specs.items[id] else try resolveFnSpec(gpa, ws, res, tctx, item_id, concrete_self, type_args_in, const_args_in, true);
     const fn_id: FnId = @intCast(out.fn_abis.items.len);
     const abi = try computeFnAbiFromSpec(tctx, item_id, fn_id, &spec);
 
@@ -270,6 +271,7 @@ pub fn ensureMonoFnWithConsts(
     try out.fn_abis.append(gpa, abi);
     try out.fn_specs.append(gpa, spec);
     try out.mono_map.put(gpa, key, fn_id);
+    if (out.wave_parent != null) return fn_id;
     if (!out.fn_by_item.contains(item_id)) {
         try out.fn_by_item.put(gpa, item_id, fn_id);
     }
@@ -294,6 +296,7 @@ pub fn ensureClosureFn(
     ret_ty: TypeId,
     convention: ClosureAbi,
 ) !FnId {
+    if (out.wave_parent != null and arg_tys.len > 4) return error.RequiresOwner;
     var key = ClosureCallKey{
         .abi = convention,
         .closure_id = closure_id,

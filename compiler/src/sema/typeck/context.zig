@@ -78,6 +78,7 @@ pub const TypeContext = struct {
     alias_depth: u8 = 0,
     wrapping_name: ?SymId = null,
     channel_names: [2]?SymId = @splat(null),
+    frozen: ?*const TypeContext = null,
     generic_type_cache: std.AutoHashMapUnmanaged(GenericTypeKey, TypeId) = .empty,
 
     diagnostics: std.ArrayListUnmanaged(Diagnostic) = .empty,
@@ -216,6 +217,66 @@ pub const TypeContext = struct {
             std.debug.assert(id == i);
         }
         return self;
+    }
+
+    pub fn lookupGeneric(self: *const TypeContext, key: GenericTypeKey) ?TypeId {
+        if (self.frozen) |base| if (base.generic_type_cache.get(key)) |ty| return ty;
+        return self.generic_type_cache.get(key);
+    }
+
+    /// Only IDs in the frozen prefix may escape as runtime type tags.
+    pub fn runtimeType(self: *const TypeContext, ty: TypeId) !TypeId {
+        if (self.frozen) |base| if (ty >= base.types.len) return error.RequiresOwner;
+        return ty;
+    }
+
+    /// Re-intern structural types referenced by a callee. Nominal definitions
+    /// and inference variables require the owner's full registration path.
+    pub fn importLowerType(self: *TypeContext, gpa: Allocator, source: *const TypeContext, prefix: usize, ty: TypeId) Allocator.Error!?TypeId {
+        if (ty < prefix) return ty;
+        const row = source.types.get(ty);
+        var a = row.a;
+        var b = row.b;
+        switch (row.tag) {
+            .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty => a = try self.importLowerType(gpa, source, prefix, a) orelse return null,
+            .result_ty, .map_ty => {
+                a = try self.importLowerType(gpa, source, prefix, a) orelse return null;
+                b = try self.importLowerType(gpa, source, prefix, b) orelse return null;
+            },
+            .tuple, .fn_ptr => {
+                var ids: [65]TypeId = undefined;
+                const n = b + @as(u32, @intFromBool(row.tag == .fn_ptr));
+                if (n > ids.len) return null;
+                for (source.extra_types.items[a..][0..n], 0..) |child, i| ids[i] = try self.importLowerType(gpa, source, prefix, child) orelse return null;
+                return if (row.tag == .tuple) try self.internTuple(gpa, ids[0..n]) else try self.internFnPtr(gpa, ids[0], ids[1..n]);
+            },
+            .prim, .read_dir_ty, .dir_entry_ty, .metadata_ty => {},
+            .string_ty, .generic_param, .dyn_trait, .dyn_callable, .struct_ty, .enum_ty, .type_var, .closure_ty => return null,
+        }
+        return try internRaw(self, gpa, row.tag, a, b);
+    }
+
+    /// One worker's view of a frozen wave. Signatures, parameters, their
+    /// generic names and the item index are immutable after type checking.
+    /// Allocate in the worker arena and reset it instead of calling deinit,
+    /// which would free those borrowed tables. New IDs are local to this view.
+    pub fn lowerSnapshot(self: *const TypeContext, gpa: Allocator) Allocator.Error!TypeContext {
+        std.debug.assert(self.collecting_inputs == null and self.signature_names.len == 0);
+        var local = self.*;
+        local.frozen = self;
+        local.generic_type_cache = .empty;
+        local.slots = try gpa.dupe(u32, self.slots);
+        inline for (.{
+            "types",            "extra_types",              "uf_parent", "uf_bound",
+            "structs",          "fields",                   "enums",     "enum_variants",
+            "enum_payload_tys", "enum_payload_field_names", "bounds",
+        }) |field| {
+            @field(local, field) = try @field(self, field).clone(gpa);
+        }
+        local.diagnostics = .empty;
+        local.diag_strings = .{};
+        local.owned_input_generics = .empty;
+        return local;
     }
 
     pub fn saveInputGenerics(self: *TypeContext, gpa: Allocator, syms: []const SymId) Allocator.Error![]const SymId {

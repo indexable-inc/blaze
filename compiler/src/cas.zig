@@ -79,7 +79,7 @@ pub const SymId = enum(u32) {
     _,
 
     pub inline fn index(self: SymId) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -92,12 +92,20 @@ pub const SymSpan = struct {
 /// Single-arena, zero-per-string-alloc interner backed by `std.MultiArrayList(SymSpan)`
 /// and a flat open-addressed power-of-2 index table.
 pub const StringInterner = struct {
+    parent: ?*const StringInterner = null,
+    first_local: u32 = 0,
     bytes: std.ArrayListUnmanaged(u8) = .empty,
     spans: std.MultiArrayList(SymSpan) = .{},
     /// Open-addressed hash table storing `sym_index + 1` (0 = empty slot).
     slots: []u32 = &.{},
 
     const empty_slot: u32 = 0;
+
+    /// Borrow the frozen workspace for one wave. Only misses allocate in the
+    /// worker arena. IDs at or above first_local are private to this overlay.
+    pub fn overlay(self: *const StringInterner) StringInterner {
+        return .{ .parent = self, .first_local = @intCast(@max(1, self.count())) };
+    }
 
     pub fn init(gpa: Allocator) Allocator.Error!StringInterner {
         var self = StringInterner{};
@@ -127,11 +135,13 @@ pub const StringInterner = struct {
     }
 
     pub fn count(self: *const StringInterner) usize {
-        return self.spans.len;
+        return self.first_local + self.spans.len;
     }
 
     pub fn get(self: *const StringInterner, id: SymId) []const u8 {
-        const idx = id.index();
+        if (id == .empty) return "";
+        if (id.index() < self.first_local) return self.parent.?.get(id);
+        const idx = id.index() - self.first_local;
         const offs = self.spans.items(.off);
         const lens = self.spans.items(.len);
         const off: usize = offs[idx];
@@ -141,8 +151,12 @@ pub const StringInterner = struct {
 
     pub fn lookup(self: *const StringInterner, text: []const u8) ?SymId {
         if (text.len == 0) return .empty;
+        return self.lookupHashed(text, hashBytes(text));
+    }
+
+    fn lookupHashed(self: *const StringInterner, text: []const u8, h: u64) ?SymId {
+        if (self.parent) |parent| if (parent.lookupHashed(text, h)) |existing| return existing;
         if (self.slots.len == 0) return null;
-        const h = hashBytes(text);
         const mask = self.slots.len - 1;
         var pos: usize = @truncate(h & mask);
         const offs = self.spans.items(.off);
@@ -155,7 +169,7 @@ pub const StringInterner = struct {
             if (hashes[sym_idx] == h and lens[sym_idx] == text.len) {
                 const off = offs[sym_idx];
                 if (std.mem.eql(u8, self.bytes.items[off .. off + lens[sym_idx]], text)) {
-                    return @enumFromInt(sym_idx);
+                    return @fromBackingInt(@intCast(self.first_local + sym_idx));
                 }
             }
             pos = (pos + 1) & mask;
@@ -164,8 +178,10 @@ pub const StringInterner = struct {
 
     pub fn intern(self: *StringInterner, gpa: Allocator, text: []const u8) Allocator.Error!SymId {
         if (text.len == 0) return .empty;
+        const h = hashBytes(text);
+        if (self.parent) |parent| if (parent.lookupHashed(text, h)) |existing| return existing;
         if (self.slots.len == 0) {
-            if (self.spans.len == 0) {
+            if (self.count() == 0) {
                 try self.spans.append(gpa, .{ .off = 0, .len = 0, .hash = hashBytes("") });
             }
             try self.rehash(gpa, 64);
@@ -175,7 +191,6 @@ pub const StringInterner = struct {
             try self.rehash(gpa, self.slots.len * 2);
         }
 
-        const h = hashBytes(text);
         const mask = self.slots.len - 1;
         var pos: usize = @truncate(h & mask);
         const offs = self.spans.items(.off);
@@ -188,7 +203,7 @@ pub const StringInterner = struct {
             if (hashes[sym_idx] == h and lens[sym_idx] == text.len) {
                 const off = offs[sym_idx];
                 if (std.mem.eql(u8, self.bytes.items[off .. off + lens[sym_idx]], text)) {
-                    return @enumFromInt(sym_idx);
+                    return @fromBackingInt(@intCast(self.first_local + sym_idx));
                 }
             }
             pos = (pos + 1) & mask;
@@ -197,7 +212,7 @@ pub const StringInterner = struct {
         if (self.bytes.items.len > std.math.maxInt(u32) or text.len > std.math.maxInt(u32) - self.bytes.items.len) {
             return error.OutOfMemory;
         }
-        if (self.spans.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+        if (self.count() >= std.math.maxInt(u32)) return error.OutOfMemory;
 
         // Guard against aliased subslices pointing inside `self.bytes` before reallocation.
         var aliased_copy: ?[]u8 = null;
@@ -214,7 +229,7 @@ pub const StringInterner = struct {
         const sym_idx: u32 = @intCast(self.spans.len);
         try self.spans.append(gpa, .{ .off = off, .len = len, .hash = h });
         self.slots[pos] = sym_idx + 1;
-        return @enumFromInt(sym_idx);
+        return @fromBackingInt(@intCast(self.first_local + sym_idx));
     }
 
     fn rehash(self: *StringInterner, gpa: Allocator, new_cap: usize) Allocator.Error!void {
@@ -223,8 +238,9 @@ pub const StringInterner = struct {
         @memset(new_slots, empty_slot);
         const mask = cap - 1;
         const hashes = self.spans.items(.hash);
-        // Index 0 is empty string (fast-pathed in lookup/intern), insert 1..len.
-        for (1..self.spans.len) |i| {
+        // Only the root stores the empty string.
+        const start: usize = if (self.parent == null) 1 else 0;
+        for (start..self.spans.len) |i| {
             var pos: usize = @truncate(hashes[i] & mask);
             while (new_slots[pos] != empty_slot) {
                 pos = (pos + 1) & mask;
@@ -244,6 +260,28 @@ pub const StringInterner = struct {
         return std.math.ceilPowerOfTwo(usize, n) catch std.math.maxInt(usize);
     }
 };
+
+test "worker symbol overlays share existing IDs and isolate misses across rehash" {
+    const gpa = std.testing.allocator;
+    var root = try StringInterner.init(gpa);
+    defer root.deinit(gpa);
+    const shared = try root.intern(gpa, "shared");
+    var local = root.overlay();
+    defer local.deinit(gpa);
+    try std.testing.expectEqual(shared, try local.intern(gpa, "shared"));
+    try std.testing.expectEqual(@as(usize, 0), local.slots.len);
+    try std.testing.expectEqualStrings("shared", local.get(shared));
+    const first = try local.intern(gpa, "private");
+    try std.testing.expectEqual(root.count(), @as(usize, first.index()));
+    for (0..80) |i| {
+        var buf: [8]u8 = undefined;
+        _ = try local.intern(gpa, try std.fmt.bufPrint(&buf, "{d}", .{i}));
+    }
+    try std.testing.expectEqual(first, local.lookup("private").?);
+    try std.testing.expectEqualStrings("private", local.get(first));
+    try std.testing.expectEqual(root.count() + 81, local.count());
+    try std.testing.expect(root.lookup("private") == null);
+}
 
 pub const EntryKind = enum(u8) {
     source = 0,
@@ -314,7 +352,7 @@ pub const PackSlab = struct {
     pub fn contentIdFor(kind: EntryKind, data: []const u8) ContentId {
         var hasher = Blake3.init(.{});
         hasher.update("blaze.pack.entry.v1:");
-        const k: [1]u8 = .{@intFromEnum(kind)};
+        const k: [1]u8 = .{@backingInt(kind)};
         hasher.update(&k);
         hasher.update(data);
         var out: ContentId = undefined;
@@ -399,7 +437,7 @@ pub const PackSlab = struct {
             @memcpy(out[cursor .. cursor + 32], &ids[i]);
             std.mem.writeInt(u32, out[cursor + 32 ..][0..4], offs[i], .little);
             std.mem.writeInt(u32, out[cursor + 36 ..][0..4], lens[i], .little);
-            out[cursor + 40] = @intFromEnum(kinds[i]);
+            out[cursor + 40] = @backingInt(kinds[i]);
             out[cursor + 41] = 0;
             out[cursor + 42] = 0;
             out[cursor + 43] = 0;

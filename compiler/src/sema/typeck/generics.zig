@@ -269,7 +269,7 @@ pub fn instantiateGenericType(
     key: GenericTypeKey,
     subst: TypeSubst,
 ) Allocator.Error!TypeId {
-    if (ctx.generic_type_cache.get(key)) |cached| return cached;
+    if (ctx.lookupGeneric(key)) |cached| return cached;
     const item_id = key.item_id;
     const kind = res.items.items(.kind)[item_id];
     if (kind != .struct_def and kind != .union_def and kind != .enum_def) return TY_ERROR;

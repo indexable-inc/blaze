@@ -196,7 +196,7 @@ pub fn internChannelEndpoint(self: *TypeContext, gpa: Allocator, sym: SymId, ele
     var key = GenericTypeKey{ .item_id = NONE };
     key.const_args[0] = if (sym == self.channel_names[1]) 8 else 9;
     key.setTypeArg(0, elem);
-    if (self.generic_type_cache.get(key)) |ty| return ty;
+    if (self.lookupGeneric(key)) |ty| return ty;
     const ptr = try self.internPtr(gpa, try self.internVec(gpa, elem), true);
     const ty = try self.createAnonStruct(gpa, sym, &.{sym}, &.{ptr});
     try self.generic_type_cache.put(gpa, key, ty);
