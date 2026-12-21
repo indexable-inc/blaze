@@ -1014,50 +1014,38 @@ test "debug sidecar rejects invalid ranges, stale handles and truncated records"
 }
 
 test "registry dep pack survives workspace GC and serves a cold second workspace" {
-    const registry = @import("registry_store.zig");
-    const deps = @import("dep_pack.zig");
     const t = std.testing;
     var home = t.tmpDir(.{});
     defer home.cleanup();
-    var first = t.tmpDir(.{});
-    defer first.cleanup();
-    var second = t.tmpDir(.{});
-    defer second.cleanup();
-    const path = ".zig-cache/tmp/" ++ first.sub_path ++ "/pack.zbp";
-    const other = ".zig-cache/tmp/" ++ second.sub_path ++ "/pack.zbp";
     const key = registry.Key{ .crate_name = "serde", .version = "1.0.0", .source_blake3 = extents.hash("source"), .features_hash = extents.hash("std"), .target_triple = "aarch64-apple-darwin" };
     var digest: item_store.Hash = undefined;
     {
         var scope = try registry.Registry.open(gpa, t.io, home.dir);
         defer scope.close();
-        try t.expect(try deps.lookup(&scope, key, path) == null);
+        try t.expect(try scope.get(key) == null);
         var entries = fixtures;
         entries[0] = .{ .item_name = "@blaze.inputs", .sig_hash = key.valId(), .export_slice = "\x00" };
-        try item_store.writeZbpAtomic(gpa, path, entries[0..64]);
         var wrong = key;
         wrong.features_hash = extents.hash("alloc");
-        try t.expectError(error.DepPackChanged, deps.lookup(&scope, wrong, path));
-        var pack = try deps.lookup(&scope, key, path) orelse return error.MissingPack;
+        try t.expectError(error.DepPackChanged, scope.publish(gpa, wrong, entries[0..64]));
+        var pack = try scope.publish(gpa, key, entries[0..64]);
         defer pack.deinit();
-        digest = extents.hash(pack.bytes());
-        try t.expectEqual(0, scope.global_registry_hits);
+        digest = extents.hash(pack.owner.bytes);
         var local = artifact_cache.ArtifactCache{ .a = gpa, .io = t.io, .dir = try artifact_cache.ArtifactCache.openDir(t.io, home.dir) };
         defer local.dir.close(t.io);
-        try local.put(.{ .crate_name = key.crate_name, .ver = key.version, .content_blake3 = key.source_blake3, .features_hash = key.features_hash }, pack.bytes(), false);
+        try local.put(.{ .crate_name = key.crate_name, .ver = key.version, .content_blake3 = key.source_blake3, .features_hash = key.features_hash }, pack.owner.bytes, false);
     }
-    try first.dir.deleteFile(t.io, "pack.zbp");
     try home.dir.deleteTree(t.io, ".blaze/store/extents");
     var scope = try registry.Registry.open(gpa, t.io, home.dir);
     defer scope.close();
     const start = now();
-    var hit = try deps.lookup(&scope, key, other) orelse return error.MissingPack;
+    var hit = try scope.get(key) orelse return error.MissingPack;
     defer hit.deinit();
     std.debug.print("[bench:store] cold registry lookup {d} us\n", .{elapsed(start) / 1000});
-    try t.expect(scope.global_registry_hits > 0);
-    try t.expectEqual(digest, extents.hash(hit.bytes()));
+    try t.expectEqual(digest, extents.hash(hit.owner.bytes));
     var changed = key;
     changed.target_triple = "x86_64-unknown-linux-gnu";
-    try t.expect(try deps.lookup(&scope, changed, other) == null);
+    try t.expect(try scope.get(changed) == null);
 }
 
 fn median(samples: []u64) u64 {
@@ -1664,10 +1652,10 @@ test "env.index project pin and shell delta" {
     }
 }
 
-const dh = @import("dep_universe.zig");
+const registry = @import("registry_store.zig");
 const Workspace = @import("../sema/workspace.zig").Workspace;
 
-test "dep_universe BZDH maps expanded source, token and AST columns across atomic replacement" {
+test "registry BZDH maps expanded source, token and AST columns across atomic replacement" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1675,7 +1663,8 @@ test "dep_universe BZDH maps expanded source, token and AST columns across atomi
     defer arena.deinit();
     const a = arena.allocator();
     const key: [32]u8 = @splat(12);
-    const path = "test.heap";
+    var scope = try registry.Registry.open(gpa, t.io, tmp.dir);
+    defer scope.close();
     const src =
         \\macro_rules! make { () => { pub fn generated() -> u32 { 42 } } }
         \\make!();
@@ -1688,16 +1677,15 @@ test "dep_universe BZDH maps expanded source, token and AST columns across atomi
     try t.expectEqual(0, fresh.ast.summary.error_count);
     try t.expect(std.mem.find(u8, fresh.src, "make!()") == null);
     try t.expect(fresh.ast.derive_flags.count() != 0);
-    try dh.write(a, t.io, tmp.dir, path, key, &ws, 0);
-    var heap = try dh.open(a, t.io, tmp.dir, path, key, 27, .{}, true);
+    try scope.writeHeap(a, key, &ws, 0);
+    var heap = try scope.openHeap(a, key, 27, .{}, true);
     defer heap.deinit();
 
     // A reader keeps its original inode even after another writer publishes.
     var next = try Workspace.loadFromSource(gpa, "dep", "fn replacement() {}");
     defer next.deinit(gpa);
-    const next_key: [32]u8 = @splat(13);
-    try dh.write(a, t.io, tmp.dir, path, next_key, &next, 0);
-    var replacement = try dh.open(a, t.io, tmp.dir, path, next_key, 1, .{}, false);
+    try scope.writeHeap(a, key, &next, 0);
+    var replacement = try scope.openHeap(a, key, 1, .{}, false);
     defer replacement.deinit();
     try t.expectEqualStrings(next.files.get(0).src, replacement.files[0].row.src);
     try t.expectEqual(@import("../cas.zig").zero_id, replacement.files[0].row.content_id);
@@ -1724,7 +1712,7 @@ test "dep_universe BZDH maps expanded source, token and AST columns across atomi
     }
 }
 
-test "dep_universe BZDH rejects wrong identity, damaged magic, changed payload and truncation" {
+test "registry BZDH rejects wrong identity, damaged magic, changed payload and truncation" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1732,24 +1720,26 @@ test "dep_universe BZDH rejects wrong identity, damaged magic, changed payload a
     defer arena.deinit();
     const a = arena.allocator();
     const key: [32]u8 = @splat(5);
-    const path = "test.heap";
+    var scope = try registry.Registry.open(gpa, t.io, tmp.dir);
+    defer scope.close();
     var ws = try Workspace.loadFromSource(gpa, "dep", "pub struct A;");
     defer ws.deinit(gpa);
-    try dh.write(a, t.io, tmp.dir, path, key, &ws, 0);
-    try t.expectError(error.Corrupt, dh.open(a, t.io, tmp.dir, path, @splat(6), 0, .{}, true));
-    const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .limited(1024 * 1024));
+    try scope.writeHeap(a, key, &ws, 0);
+    const path = registry.heapPath(key);
+    const dir = scope.storage.dir;
+    const bytes = try dir.readFileAlloc(t.io, &path, a, .limited(1024 * 1024));
     try t.expectEqualStrings("BZDH", bytes[0..4]);
-    for ([_]usize{ 0, bytes.len / 2, bytes.len - 1 }) |pos| {
+    for ([_]usize{ 0, 40, bytes.len / 2, bytes.len - 1 }) |pos| {
         bytes[pos] ^= 1;
-        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
-        try t.expectError(error.Corrupt, dh.open(a, t.io, tmp.dir, path, key, 0, .{}, true));
+        try dir.writeFile(t.io, .{ .sub_path = &path, .data = bytes });
+        try t.expectError(error.Corrupt, scope.openHeap(a, key, 0, .{}, true));
         bytes[pos] ^= 1;
     }
-    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes[0..4] });
-    try t.expectError(error.Corrupt, dh.open(a, t.io, tmp.dir, path, key, 0, .{}, true));
+    try dir.writeFile(t.io, .{ .sub_path = &path, .data = bytes[0..4] });
+    try t.expectError(error.Corrupt, scope.openHeap(a, key, 0, .{}, true));
 }
 
-test "dep_universe parallel loader shares a multi-block module tree and honors opt-out" {
+test "registry parallel loader shares a multi-block module tree and honors opt-out" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // HOME injection needs PosixBlock.
     const t = std.testing;
     const loader = @import("../sema/parallel_loader.zig");
@@ -1762,7 +1752,7 @@ test "dep_universe parallel loader shares a multi-block module tree and honors o
     const home_env = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{home}, 0);
     const root = try std.fs.path.join(a, &.{ home, "lib.rs" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "pub mod child;" });
-    const child = try a.alloc(u8, dh.block_size * 2);
+    const child = try a.alloc(u8, registry.block_size * 2);
     @memset(child, ' ');
     const body = "pub fn answer() -> u32 {42}";
     @memcpy(child[0..body.len], body);
@@ -1786,6 +1776,9 @@ test "dep_universe parallel loader shares a multi-block module tree and honors o
         }
         try loader.loadCratesParallel(gpa, t.io, &ws, opts, &.{input});
         try t.expectEqual(i, ws.dep_heaps.items.len);
+        try t.expectEqual(i, ws.global_registry_hits);
+        try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".blaze/cache/zig-v1/deps", .{}));
+        try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, ".blaze/store/dep-heaps", .{}));
         try t.expectEqual(2, ws.files.len);
         const node = ws.files.get(0).ast.rootItems()[0];
         try t.expectEqual(@as(?u32, 1), ws.lookupModFile(0, node));
