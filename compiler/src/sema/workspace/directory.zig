@@ -34,7 +34,7 @@ pub fn loadWorkspaceDir(gpa: Allocator, io: std.Io, dir_path: []const u8, opts: 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const tmp = arena.allocator();
-    var graph = CargoGraph{ .tmp = tmp, .io = io };
+    var graph = CargoGraph{ .tmp = tmp, .io = io, .report = opts.report };
     var members: std.ArrayListUnmanaged(MemberMeta) = .empty;
     const base = try canonical(&graph, dir_path);
     graph.root_dir = base;

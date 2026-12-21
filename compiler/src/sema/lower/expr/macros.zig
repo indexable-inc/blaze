@@ -73,10 +73,16 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
         const key = try lexer.unescapeStringLit(self.gpa, self.tokSlice(first), tags[first]);
         defer self.gpa.free(key);
         if (std.mem.indexOfScalar(u8, key, 0) != null) return error.UnsupportedConstruct;
-        if (self.opts.guest_env) |env| return self.literalBytes(env.get(key) orelse "", try self.tctx.internRef(self.gpa, typeck.TY_STR, false));
-        const terminated = try self.gpa.dupeSentinel(u8, key, 0);
-        defer self.gpa.free(terminated);
-        return self.literalBytes(root.workspace.envVar(terminated.ptr) orelse "", try self.tctx.internRef(self.gpa, typeck.TY_STR, false));
+        const value = if (self.opts.guest_env) |env| env.get(key) else blk: {
+            const terminated = try self.gpa.dupeSentinel(u8, key, 0);
+            defer self.gpa.free(terminated);
+            break :blk root.workspace.envVar(terminated.ptr);
+        };
+        return self.literalBytes(value orelse {
+            self.noteError("UnsetVariable", self.tokSlice(first), macro_node, "environment variable is not set at compile time");
+            if (!self.opts.json_errors and self.opts.collect_errors <= 1) std.debug.print("  -> env!({s}): not set at compile time, in {s}\n", .{ self.tokSlice(first), self.ws.interner.get(self.ws.files.items(.path)[self.file_id]) });
+            return error.UnsupportedConstruct;
+        }, try self.tctx.internRef(self.gpa, typeck.TY_STR, false));
     }
     if (eql(u8, name, "panic") or eql(u8, name, "unreachable") or eql(u8, name, "todo")) {
         try self.emitTrap(101);

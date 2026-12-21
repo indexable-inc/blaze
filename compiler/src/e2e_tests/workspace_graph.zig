@@ -288,3 +288,41 @@ test "e2e 32: blaze test executes upstream lexopt 0.3.2 ValueExt and Error tests
         try expectLockedTests("lexopt", "0.3.2", case.filter, case.passed);
     }
 }
+
+test "e2e 11: package facts reach dependencies, and missing ones are errors" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, if (@import("builtin").os.tag == .windows) "zig-out/bin/blaze.exe" else "zig-out/bin/blaze", a);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dep_manifest = "[package]\nname = 'dep'\nversion.workspace = true\nauthors = { workspace = true }\n";
+    for ([_][]const u8{ "app/src", "dep/src" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][2][]const u8{
+        .{ "Cargo.toml", "[workspace]\nmembers = ['app', 'dep']\n[workspace.package]\nversion = '3.4.5-rc.1'\nauthors = ['Ada', 'Bob']\n" },
+        .{ "app/Cargo.toml", "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\ndep = { path = '../dep' }\n" },
+        .{ "app/src/main.rs", "fn main() { println!(\"{} {}\", dep::facts(), env!(\"CARGO_PKG_NAME\")); }\n" },
+        .{ "dep/Cargo.toml", dep_manifest },
+        .{ "dep/src/lib.rs", "pub fn facts() -> &'static str { concat!(env!(\"CARGO_PKG_NAME\"), \" \", env!(\"CARGO_PKG_VERSION_PRE\"), \" \", env!(\"CARGO_PKG_AUTHORS\")) }\n" },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    const run = struct {
+        fn run(gpa: std.mem.Allocator, bin: []const u8, dir: Io.Dir) !std.process.RunResult {
+            return std.process.run(gpa, testing.io, .{ .argv = &.{ bin, "run", "app" }, .cwd = .{ .dir = dir } });
+        }
+    }.run;
+    if (@import("builtin").cpu.arch == .aarch64) try testing.expectEqualStrings("dep rc.1 Ada:Bob app\n", (try run(a, exe, tmp.dir)).stdout);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/Cargo.toml", .data = dep_manifest ++ "homepage.workspace = true\n" });
+    const field = try run(a, exe, tmp.dir);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, field.term);
+    try testing.expect(std.mem.find(u8, field.stderr, "`homepage.workspace = true`") != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/Cargo.toml", .data = dep_manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/src/lib.rs", .data = "pub fn facts() -> &'static str { env!(\"BLAZE_TEST_NEVER_SET\") }\n" });
+    const unset = try run(a, exe, tmp.dir);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, unset.term);
+    try testing.expect(std.mem.find(u8, unset.stderr, "env!(\"BLAZE_TEST_NEVER_SET\"): not set") != null);
+    try testing.expect(std.mem.find(u8, unset.stderr, "build scripts are not run yet") != null);
+}

@@ -130,10 +130,11 @@ pub const Options = struct {
                     return null;
                 }
                 if (o.edition) |target| {
-                    if (m.package.edition_workspace) {
+                    if (m.package.inherits.contains(.edition)) {
                         if (!(try seen.getOrPut(a, "[workspace.package]")).found_existing) {
                             const top = try p.read(dir, "Cargo.toml");
-                            const inherited = (try manifest.parse(a, top)).workspace_edition orelse return error.MissingWorkspaceEdition;
+                            const inherited = (try manifest.parse(a, top)).workspace_package.edition;
+                            if (inherited.len == 0) return error.MissingWorkspaceField;
                             try p.upgrade("Cargo.toml", top, inherited, target);
                         }
                     } else if (m.package.edition.len != 0) try p.upgrade(cargo, src, m.package.edition, target);

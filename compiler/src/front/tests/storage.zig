@@ -268,8 +268,8 @@ pub fn upstreamManifest() !void {
 
     try testing.expectEqualStrings("ripgrep", root_m.package.name);
     try testing.expectEqualStrings("16.0.0", root_m.package.version);
-    try testing.expect(root_m.package.edition_workspace);
-    try testing.expect(root_m.package.rust_version_workspace);
+    try testing.expect(root_m.package.inherits.contains(.edition));
+    try testing.expect(root_m.package.inherits.contains(.rust_version));
     try testing.expectEqualStrings("build.rs", root_m.package.build.?);
     try testing.expectEqual(@as(usize, 9), root_m.workspace_members.items.len);
     try testing.expectEqual(@as(usize, 1), root_m.bins.items.len);

@@ -43,8 +43,8 @@ pub fn lockVersions() !void {
         \\default-features = false
     );
     defer m.deinit(gpa);
-    try testing.expect(m.package.version_workspace);
-    try testing.expectEqualStrings("a\nb\"c\\d", m.package.description.?);
+    try testing.expect(m.package.inherits.contains(.version));
+    try testing.expectEqualStrings("a\nb\"c\\d", m.package.description);
     try testing.expectEqual(2, m.workspace_exclude.items.len);
     try testing.expectEqualStrings("vendor", m.workspace_exclude.items[0]);
     try testing.expectEqualStrings("tools", m.workspace_exclude.items[1]);
