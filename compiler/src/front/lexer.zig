@@ -204,7 +204,8 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
     var tokens: TokenList = .{};
     errdefer tokens.deinit(gpa);
 
-    try tokens.ensureTotalCapacity(gpa, src.len / 4 + 32);
+    // Reserve three tokens per eight bytes, including dense numeric tables.
+    try tokens.setCapacity(gpa, src.len / 8 * 3 + 48);
     var cap = tokens.capacity;
     var tags_ptr = tokens.items(.tag).ptr;
     var starts_ptr = tokens.items(.start).ptr;
@@ -595,7 +596,7 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
         if (count == cap) {
             // MultiArrayList copies only the published prefix when growing.
             tokens.len = count;
-            try tokens.ensureTotalCapacity(gpa, cap * 2);
+            try tokens.ensureTotalCapacity(gpa, count + 1);
             cap = tokens.capacity;
             tags_ptr = tokens.items(.tag).ptr;
             starts_ptr = tokens.items(.start).ptr;
@@ -606,6 +607,16 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
         lens_ptr[count] = @intCast(i - start);
         count += 1;
         if (token_tag == .eof) break;
+
+        // Consume the separator of a literal list without another dispatch.
+        if (fast and token_tag == .int_lit and i < n and src[i] == ',' and count < cap) {
+            tags_ptr[count] = .comma;
+            starts_ptr[count] = @intCast(i);
+            lens_ptr[count] = 1;
+            count += 1;
+            i += 1;
+            if (i < n and src[i] == ' ') i = scanRun(fast, .space, src, i + 1);
+        }
     }
     tokens.len = count;
     return .{
@@ -720,7 +731,7 @@ inline fn scanRun(comptime fast: bool, comptime run: Run, src: []const u8, start
 fn scanIdentTail(comptime fast: bool, src: []const u8, start: usize) usize {
     var i = start;
     while (i < src.len) {
-        if (isIdentContAscii(src[i])) i = scanRun(fast, .ident, src, i + 1);
+        i = scanRun(fast, .ident, src, i);
         if (i == src.len or src[i] < 0x80 or isUnicodeWhitespace(src, i) != null) break;
         i = @min(src.len, i + utf8SeqLen(src[i]));
     }
@@ -817,18 +828,7 @@ fn scanNumber(comptime fast: bool, src: []const u8, start: usize) ScanOutcome {
         const prefix = src[i + 1];
         if (prefix == 'x' or prefix == 'X') {
             i += 2;
-            // Short byte and word literals rarely need a vector load.
-            if (fast) {
-                const digits_start = i;
-                while (i < n and (isHexDigit(src[i]) or src[i] == '_')) : (i += 1) {
-                    if (i - digits_start == 8) {
-                        i = scanRun(fast, .hex, src, i);
-                        break;
-                    }
-                }
-            } else {
-                i = scanRun(fast, .hex, src, i);
-            }
+            i = scanRun(fast, .hex, src, i);
             i = scanLiteralSuffix(fast, src, i);
             return .{ .tag = .int_lit, .end = i };
         } else if (prefix == 'o' or prefix == 'O') {
@@ -1020,7 +1020,7 @@ test "all token columns and counts match scalar scans through four vectors" {
     for (0..65) |n| {
         var buf: [2048]u8 = undefined;
         const src = try std.fmt.bufPrint(&buf, "\xef\xbb\xbf#!{0s}\n#![attr]\n///{0s}\n//! doc\n/**{0s}/*nested*/ */ /*!doc*/" ++
-            " {1s}abc{0s}π\u{a0}0x{2s}_1u32 0o75 0b11 1{0s}.5e-2f32 4f64 " ++
+            " {1s}abc{0s}π\u{a0}0x{2s}_1u32 0o75 0b11 0x0b, 0xff,  0x20, 0x10u8, 1{0s}.5e-2f32 4f64 " ++
             "\"{0s}\\\"\" r##\"{0s}\"#\"## b\"a\" c\"a\" br#\"b\"# cr#\"c\"# " ++
             "r#type 'x' 'static b'x' \x01" ++ "{3s}", .{ digits[0..n], spaces[0..n], hex[0..n], &@as([512]u8, @splat(';')) });
         var expected = try lexImpl(false, gpa, src);
