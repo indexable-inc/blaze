@@ -120,7 +120,15 @@ pub const Cache = struct {
         const env = try a.create(BuildScriptEnv);
         env.* = .{ .key = undefined };
         var e: Eval = .{ .a = a, .tokens = lexed.tokens, .src = source, .inputs = inputs, .env = env };
-        try e.main();
+        e.main() catch |err| {
+            if (err != bad) return err;
+            env.* = .{ .key = undefined };
+            var native: Native = .{};
+            defer if (native.jit) |*j| j.deinit();
+            e.i = 0;
+            e.native = &native;
+            try native.run(&e);
+        };
         env.key = env.digest(id, inputs);
         try c.entries.put(a, id, env);
         return .{ .env = env, .hit = false };
@@ -133,6 +141,7 @@ const Eval = struct {
     inputs: Inputs,
     env: *BuildScriptEnv,
     i: usize = 0,
+    native: ?*Native = null,
     locals: std.ArrayList(Pair) = .empty,
 
     fn peek(e: *Eval) Str {
@@ -194,6 +203,9 @@ const Eval = struct {
                 }
                 continue;
             }
+            if (e.native) |n| {
+                if (try n.statement(e, d)) continue;
+            }
             if (e.eat("if")) {
                 const lhs = try e.expr(0);
                 const cond = if (e.eat("==")) eq(lhs, try e.expr(0)) else if (e.eat("!=")) !eq(lhs, try e.expr(0)) else if (eq(lhs, "true")) true else if (eq(lhs, "false")) false else return bad;
@@ -202,6 +214,7 @@ const Eval = struct {
                 continue;
             }
             if (e.eat("let")) {
+                if (e.native != null) _ = e.eat("mut");
                 const name = try e.pop();
                 try e.need("=");
                 const value = try e.expr(0);
@@ -284,6 +297,13 @@ const Eval = struct {
     fn expr(e: *Eval, d: usize) EvalError!Str {
         if (d > 64) return error.BuildScriptDepth;
         _ = e.eat("&");
+        if (e.native) |n| {
+            const start = e.i;
+            const t = try e.pop();
+            const numeric = e.tokens.get(start).tag == .int_lit or eq(t, "(") or n.functions.contains(t) or operators.has(e.peek());
+            e.i = start;
+            if (numeric) return std.fmt.allocPrint(e.a, "{d}", .{try n.number(e)});
+        }
         var value = try e.atom(d);
         while (e.eat(".")) {
             if (e.eat("stdout")) continue;
@@ -318,6 +338,10 @@ const Eval = struct {
         if (!e.eat("::")) return e.local(name);
         const func = try e.pop();
         try e.need("(");
+        if (e.native != null and eq(name, "String") and eq(func, "new")) {
+            try e.need(")");
+            return "";
+        }
         const arg = try e.expr(d + 1);
         try e.need(")");
         if (eq(name, "env") and eq(func, "var")) {
@@ -334,6 +358,7 @@ const Eval = struct {
             try e.unwrap();
             return v orelse error.MissingBuildVariable;
         }
+        if (e.native != null and eq(name, "String") and eq(func, "from")) return arg;
         if (eq(name, "String") and eq(func, "from_utf8")) {
             try e.unwrap();
             return arg;
@@ -355,5 +380,217 @@ const Eval = struct {
             return e.inputs.rustc_version;
         }
         return bad;
+    }
+};
+
+const tier = @import("../tier0/tier0_aarch64.zig");
+const Slots = @import("../tier0/slot_table.zig").SlotTableJit;
+const Operator = struct { op: tier.Op, precedence: u8 };
+const operators = std.StaticStringMap(Operator).initComptime(.{
+    .{ "<", Operator{ .op = .cmp_ult, .precedence = 1 } }, .{ "<=", Operator{ .op = .cmp_ule, .precedence = 1 } },
+    .{ ">", Operator{ .op = .cmp_ugt, .precedence = 1 } }, .{ ">=", Operator{ .op = .cmp_uge, .precedence = 1 } },
+    .{ "^", Operator{ .op = .bit_xor, .precedence = 2 } }, .{ "&", Operator{ .op = .bit_and, .precedence = 3 } },
+    .{ "+", Operator{ .op = .add, .precedence = 4 } },     .{ "-", Operator{ .op = .sub, .precedence = 4 } },
+    .{ "*", Operator{ .op = .mul, .precedence = 5 } },
+});
+
+// Only register arithmetic reaches executable memory. Control flow stays
+// fuel-metered in the host, with all effects routed through Eval.
+const Native = struct {
+    const Function = struct { arg: Str, body: usize };
+    const Kernel = struct { slot: u32, end: usize, args: [3]Str };
+    functions: std.StringHashMapUnmanaged(Function) = .empty,
+    kernels: std.AutoHashMapUnmanaged(usize, Kernel) = .empty,
+    jit: ?Slots = null,
+    fuel: usize = 100000,
+    buffers: std.AutoHashMapUnmanaged(usize, std.ArrayList(u8)) = .empty,
+
+    fn run(n: *Native, e: *Eval) !void {
+        while (e.eat("use")) while (!e.eat(";")) {
+            if (e.eat("as")) return bad;
+            _ = try e.pop();
+        };
+        var main: ?usize = null;
+        while (e.eat("fn")) {
+            const name = try e.pop();
+            try e.need("(");
+            if (eq(name, "main")) {
+                if (main != null) return bad;
+                try e.need(")");
+                main = e.i;
+            } else {
+                const arg = try e.pop();
+                try e.need(":");
+                try e.need("usize");
+                try e.need(")");
+                try e.need("->");
+                try e.need("usize");
+                if (n.functions.contains(name)) return bad;
+                try n.functions.put(e.a, name, .{ .arg = arg, .body = e.i });
+            }
+            try e.block(0, false);
+        }
+        if (e.peek().len != 0) return bad;
+        e.i = main orelse return bad;
+        try e.block(0, true);
+    }
+
+    fn step(n: *Native) EvalError!void {
+        if (n.fuel == 0) return error.BuildScriptDepth;
+        n.fuel -= 1;
+    }
+
+    fn statement(n: *Native, e: *Eval, d: usize) EvalError!bool {
+        if (e.eat("for")) {
+            const name = try e.pop();
+            try e.need("in");
+            var i = try n.number(e);
+            const inclusive = e.eat("..=");
+            if (!inclusive) try e.need("..");
+            const end = try n.number(e);
+            const body = e.i;
+            if (i > end or (!inclusive and i == end)) try e.block(d + 1, false);
+            while (i < end or (inclusive and i == end)) {
+                try n.step();
+                e.i = body;
+                try e.locals.append(e.a, .{ .key = name, .value = try std.fmt.allocPrint(e.a, "{d}", .{i}) });
+                defer _ = e.locals.pop();
+                try e.block(d + 1, true);
+                if (i == end) break;
+                i += 1;
+            }
+            return true;
+        }
+        if (e.eat("while")) {
+            const start = e.i;
+            while (true) {
+                try n.step();
+                e.i = start;
+                const active = try n.number(e) != 0;
+                try e.block(d + 1, active);
+                if (!active) break;
+            }
+            return true;
+        }
+        const newline = e.eat("writeln");
+        const writing = newline or e.eat("write");
+        if (writing) {
+            try e.need("!");
+            try e.need("(");
+        }
+        var idx = e.locals.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (!e.eat(e.locals.items[idx].key)) continue;
+            const old = e.locals.items[idx].value;
+            if (writing or e.eat(".")) {
+                const suffix = if (writing) blk: {
+                    try e.need(",");
+                    const text = try e.format(0);
+                    try e.unwrap();
+                    break :blk text;
+                } else blk: {
+                    try e.need("push_str");
+                    try e.need("(");
+                    const text = try e.expr(0);
+                    try e.need(")");
+                    break :blk text;
+                };
+                const entry = try n.buffers.getOrPut(e.a, idx);
+                if (!entry.found_existing or entry.value_ptr.items.ptr != old.ptr or entry.value_ptr.items.len != old.len) {
+                    entry.value_ptr.* = .empty;
+                    try entry.value_ptr.appendSlice(e.a, old);
+                }
+                if (suffix.len > 16 * 1024 * 1024 -| old.len) return error.BuildScriptDepth;
+                try entry.value_ptr.appendSlice(e.a, suffix);
+                if (newline) try entry.value_ptr.append(e.a, 10);
+                e.locals.items[idx].value = entry.value_ptr.items;
+            } else if (e.eat("+=")) {
+                const lhs = std.fmt.parseInt(u64, old, 10) catch return bad;
+                const val = std.math.add(u64, lhs, try n.number(e)) catch return bad;
+                e.locals.items[idx].value = try std.fmt.allocPrint(e.a, "{d}", .{val});
+            } else {
+                try e.need("=");
+                const value = try e.expr(0);
+                e.locals.items[idx].value = value;
+            }
+            try e.need(";");
+            return true;
+        }
+        return false;
+    }
+    fn number(n: *Native, e: *Eval) EvalError!u64 {
+        if (@import("builtin").cpu.arch != .aarch64 or @import("builtin").os.tag != .macos) return bad;
+        const start = e.i;
+        const k = n.kernels.get(start) orelse blk: {
+            var b: Builder = .{ .e = e, .native = n };
+            try b.parse(0, 3, 0, null);
+            try b.emit(.{ .op = .ret, .lhs = 3 });
+            const compiled = tier.Tier0Emitter.compileFunction(e.a, .{ .insts = b.code.items, .param_count = 3 }, .{}) catch return bad;
+            if (n.jit == null) n.jit = Slots.init(e.a, 256, 65536) catch return bad;
+            const kernel = Kernel{ .slot = n.kernels.count(), .end = e.i, .args = b.args };
+            _ = n.jit.?.publishSlot(kernel.slot, compiled.words) catch return bad;
+            try n.kernels.put(e.a, start, kernel);
+            break :blk kernel;
+        };
+        e.i = k.end;
+        var values: [3]u64 = @splat(0);
+        for (k.args, 0..) |arg, j| if (arg.len != 0) {
+            values[j] = std.fmt.parseInt(u64, try e.local(arg), 10) catch return bad;
+        };
+        return n.jit.?.call3(k.slot, values[0], values[1], values[2]) catch return bad;
+    }
+};
+
+const Builder = struct {
+    e: *Eval,
+    native: *Native,
+    args: [3]Str = @splat(""),
+    code: std.ArrayList(tier.BcInst) = .empty,
+    const Binding = struct { name: Str, reg: u8 };
+    fn emit(b: *Builder, inst: tier.BcInst) EvalError!void {
+        if (b.code.items.len >= 512) return error.BuildScriptDepth;
+        try b.code.append(b.e.a, inst);
+    }
+    fn parse(b: *Builder, min: u8, r: u8, depth: usize, param: ?Binding) EvalError!void {
+        if (r >= 15 or depth > 64) return error.BuildScriptDepth;
+        const e = b.e;
+        const tag = e.tokens.get(e.i).tag;
+        const t = try e.pop();
+        if (eq(t, "(")) {
+            try b.parse(0, r, depth + 1, param);
+            try e.need(")");
+        } else if (tag == .int_lit) {
+            const v = std.fmt.parseInt(u64, t, 0) catch return bad;
+            try b.emit(.{ .op = .const_i64, .dst = r, .imm = @bitCast(v) });
+        } else if (b.native.functions.get(t)) |f| {
+            try e.need("(");
+            try b.parse(0, r, depth + 1, param);
+            try e.need(")");
+            const saved = e.i;
+            e.i = f.body;
+            try e.need("{");
+            try b.parse(0, r + 1, depth + 1, .{ .name = f.arg, .reg = r });
+            try e.need("}");
+            e.i = saved;
+            try b.emit(.{ .op = .mov, .dst = r, .lhs = r + 1 });
+        } else if (param) |p| {
+            if (!eq(t, p.name)) return bad;
+            try b.emit(.{ .op = .mov, .dst = r, .lhs = p.reg });
+        } else {
+            for (&b.args, 0..) |*arg, i| {
+                if (arg.len == 0 or eq(arg.*, t)) {
+                    arg.* = t;
+                    try b.emit(.{ .op = .mov, .dst = r, .lhs = @intCast(i) });
+                    break;
+                }
+            } else return bad;
+        }
+        while (operators.get(e.peek())) |op| {
+            if (op.precedence < min) break;
+            e.i += 1;
+            try b.parse(op.precedence + 1, r + 1, depth + 1, param);
+            try b.emit(.{ .op = op.op, .dst = r, .lhs = r, .rhs = r + 1 });
+        }
     }
 };
