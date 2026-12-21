@@ -171,7 +171,17 @@ pub const JitArena = struct {
         const offsets = try allocator.dupe(u32, compiled.fn_byte_offsets.items);
         errdefer allocator.free(offsets);
 
-        const globals = try allocator.alloc(u8, 256);
+        var size: usize = 256;
+        if (@hasField(CompiledModule, "globals_size")) {
+            size = @max(size, @as(usize, compiled.globals_size));
+        }
+        for (compiled.global_patches.items) |gp| {
+            if ((@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
+            const needed = std.math.add(usize, gp.offset, 64) catch return error.OutOfMemory;
+            size = @max(size, needed);
+        }
+        size = (std.math.add(usize, size, 15) catch return error.OutOfMemory) & ~@as(usize, 15);
+        const globals = try allocator.alloc(u8, size);
         errdefer allocator.free(globals);
         @memset(globals, 0);
 
@@ -221,17 +231,19 @@ pub const JitArena = struct {
                     asm volatile ("dc cvau, %[p]"
                         :
                         : [p] "r" (addr),
+                        : .{ .memory = true }
                     );
                 }
-                asm volatile ("dsb ish");
+                asm volatile ("dsb ish" ::: .{ .memory = true });
                 addr = start_addr & ~(iline_bytes - 1);
                 while (addr < end_addr) : (addr += iline_bytes) {
                     asm volatile ("ic ivau, %[p]"
                         :
                         : [p] "r" (addr),
+                        : .{ .memory = true }
                     );
                 }
-                asm volatile ("dsb ish\nisb");
+                asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
             }
         }
 

@@ -75,6 +75,7 @@ pub const MachOError = error{
     EmptyImage,
     InvalidEntryFn,
     ImageTooLarge,
+    AdrpOutOfRange,
     OutOfMemory,
 };
 
@@ -133,6 +134,14 @@ pub fn emitExecutable(
     // Chained binds have 24-bit ordinals and DYLD_CHAINED_IMPORT has 23-bit name offsets.
     if (syms.len > 1 << 24) return error.ImageTooLarge;
     const got_file_size = alignUp64(syms.len * 8, PAGE_SIZE);
+    var raw_bss: u64 = PAGE_SIZE;
+    if (@hasField(CompiledModule, "bss_size")) raw_bss = @max(raw_bss, @as(u64, compiled.bss_size));
+    if (@hasField(CompiledModule, "globals_size")) raw_bss = @max(raw_bss, @as(u64, compiled.globals_size));
+    for (compiled.global_patches.items) |gp| {
+        const needed = std.math.add(u64, gp.offset, 64) catch return error.ImageTooLarge;
+        raw_bss = @max(raw_bss, needed);
+    }
+    const bss_size = alignUp64Checked(raw_bss, PAGE_SIZE) orelse return error.ImageTooLarge;
     const got_pages: u16 = @intCast(got_file_size / PAGE_SIZE);
     const fixups_off = text_seg_size + got_file_size;
     const starts_offset = 28;
@@ -228,7 +237,7 @@ pub fn emitExecutable(
     w.u32Le(seg_cmd_size + data_sections * sect_size);
     w.fixedName("__DATA");
     w.u64Le(data_vmaddr); // vmaddr
-    w.u64Le(got_file_size + PAGE_SIZE);
+    w.u64Le(std.math.add(u64, got_file_size, bss_size) catch return error.ImageTooLarge);
     w.u64Le(if (has_got) text_seg_size else 0);
     w.u64Le(got_file_size);
     w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
@@ -253,7 +262,7 @@ pub fn emitExecutable(
     w.fixedName("__bss");
     w.fixedName("__DATA");
     w.u64Le(bss_vmaddr); // addr
-    w.u64Le(PAGE_SIZE); // size
+    w.u64Le(bss_size); // size
     w.u32Le(0); // offset
     w.u32Le(4); // align = 2^4 = 16 bytes
     w.u32Le(0); // reloff
@@ -267,7 +276,7 @@ pub fn emitExecutable(
     w.u32Le(LC_SEGMENT_64);
     w.u32Le(seg_cmd_size);
     w.fixedName("__LINKEDIT");
-    w.u64Le(bss_vmaddr + PAGE_SIZE); // vmaddr
+    w.u64Le(std.math.add(u64, bss_vmaddr, bss_size) catch return error.ImageTooLarge); // vmaddr
     w.u64Le(linkedit_vmsize); // vmsize
     w.u64Le(fixups_off); // fileoff
     w.u64Le(linkedit_size); // filesize
@@ -346,11 +355,12 @@ pub fn emitExecutable(
     // Patch `.global_addr` sites to PIE-safe PC-relative `ADRP + ADD` targeting `__DATA,__bss`
     // BEFORE SHA-256 CodeDirectory signing!
     for (compiled.global_patches.items) |gp| {
+        if (@as(u64, gp.word_idx) * 4 + 16 > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
-        const target_vm: u64 = bss_vmaddr + gp.offset;
+        const target_vm = std.math.add(u64, bss_vmaddr, gp.offset) catch return error.ImageTooLarge;
         const pc_page: i64 = @intCast(pc_vm >> 12);
         const target_page: i64 = @intCast(target_vm >> 12);
-        const page_delta: i21 = @intCast(target_page - pc_page);
+        const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
         std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
@@ -401,11 +411,15 @@ pub fn emitExecutable(
     }
 
     for (compiled.extern_patches.items) |ep| {
+        if (@as(u64, ep.word_idx) * 4 + 16 > payload.len or ep.sym_id >= syms.len) return error.ImageTooLarge;
         w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
-        const got_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
-        const delta: i21 = @intCast((got_vm >> 12) - ((PAGEZERO_SIZE + w.pos) >> 12));
-        w.u32Le(aarch64.enc.adrp(ep.rd, delta));
-        w.u32Le(aarch64.enc.ldr64Imm(ep.rd, ep.rd, @intCast((got_vm & 0xFFF) >> 3)));
+        const pc_vm: u64 = PAGEZERO_SIZE + w.pos;
+        const target_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
+        const pc_page: i64 = @intCast(pc_vm >> 12);
+        const target_page: i64 = @intCast(target_vm >> 12);
+        const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
+        w.u32Le(aarch64.enc.adrp(ep.rd, page_delta));
+        w.u32Le(aarch64.enc.ldr64Imm(ep.rd, ep.rd, @intCast((target_vm & 0xFFF) >> 3)));
         w.u32Le(aarch64.enc.NOP);
         w.u32Le(aarch64.enc.NOP);
     }
@@ -561,6 +575,11 @@ const Writer = struct {
 
 inline fn alignUp32(v: u32, a: u32) u32 {
     return (v + a - 1) & ~(a - 1);
+}
+
+inline fn alignUp64Checked(v: u64, a: u64) ?u64 {
+    const padded = std.math.add(u64, v, a - 1) catch return null;
+    return padded & ~(a - 1);
 }
 
 inline fn alignUp64(v: u64, a: u64) u64 {

@@ -63,6 +63,9 @@ fn legacyHint(h: report.Hint) !void {
     try file.interface.flush();
 }
 
+// The POSIX fork reporter reads sigaction, which Windows does not provide.
+pub const std_options: std.Options = if (builtin.os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
+
 pub fn main(init: std.process.Init) u8 {
     cli_io = init.io;
     cfg = OutputConfig.init(null, null);
@@ -170,7 +173,7 @@ fn printUsage(w: anytype) !void {
         \\Global options: --format=tty|plain|json|agent|html  --report-html <path>
         \\Usage:
         \\  blaze ood-info                    Probe host acceleration and sandbox support
-        \\  blaze bench-ood                   Run verified OOD microbenchmarks
+        \\  blaze bench-ood                   Run synthetic OOD microbenchmarks
         \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
         \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
         \\  blaze patch <b3:val_id> <delta_file> [--stats]
@@ -183,9 +186,9 @@ fn printUsage(w: anytype) !void {
         \\  Build requires -o, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 bundles with -o require --sfi.
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--release] [--stats]
-        \\  blaze run [--speculative] [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
-        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--speculative] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze run [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
+        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
         \\
     , .{});
 }
@@ -600,6 +603,70 @@ fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     return 0;
 }
 
+fn isExternalRegistryFile(path: Bytes, crate_id: u32) bool {
+    return crate_id != 0 and (std.mem.indexOf(u8, path, "/registry/src/") != null or std.mem.indexOf(u8, path, "\\registry\\src\\") != null);
+}
+
+fn isExternalRegistryPath(path: Bytes) bool {
+    return std.mem.indexOf(u8, path, "/registry/src/") != null or std.mem.indexOf(u8, path, "\\registry\\src\\") != null;
+}
+
+fn frontendFailed(a: Allocator, io: Io, path: Bytes, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, tctx: *const typeck.TypeContext, unified: bool, json_errors: bool, silent: bool) !bool {
+    var parse_errors: u32 = 0;
+    var lex_errors: u32 = 0;
+    for (ws.files.items(.path), ws.files.items(.crate_id), ws.files.items(.ast), ws.files.items(.lexed)) |id, crate_id, ast, lexed| {
+        if (isExternalRegistryFile(ws.interner.get(id), crate_id)) continue;
+        parse_errors += ast.summary.error_count;
+        lex_errors += lexed.invalid_count;
+    }
+    const resolve_errors = res.error_count;
+    var typeck_diags: std.ArrayList(typeck.Diagnostic) = .empty;
+    var typeck_errors: u32 = 0;
+    if (tctx.diagnostics.items.len != 0) {
+        for (tctx.diagnostics.items) |diag| {
+            if (isExternalRegistryPath(diag.file)) continue;
+            try typeck_diags.append(a, diag);
+            typeck_errors += 1;
+        }
+    } else {
+        typeck_errors = tctx.error_count;
+    }
+    const total_errors = @as(usize, parse_errors) + lex_errors + resolve_errors + typeck_errors;
+    if (total_errors == 0) return false;
+    if (silent) return true;
+
+    const summary = try std.fmt.allocPrint(a, "parse errors: {d}, lex errors: {d}, resolve errors: {d}, type errors: {d}", .{ parse_errors, lex_errors, resolve_errors, typeck_errors });
+    const errors = typeck_diags.items;
+    if (unified and !json_errors) {
+        const diagnostics = try checkDiagnostics(a, ws, errors, total_errors);
+        try emitReport(report.errorReport(command, path, summary, diagnostics));
+    } else {
+        var first = firstSourceError(ws, path);
+        if (errors.len != 0) {
+            try emitDiagnostics(io, errors, json_errors);
+            if (parse_errors == 0 and lex_errors == 0 and errors[0].file.len != 0) first.file = errors[0].file;
+        } else if (json_errors) {
+            if (parse_errors == 0 and lex_errors == 0 and resolve_errors == 0) first.kind = "type_error";
+            first.message = summary;
+            try emitDiagnostics(io, &.{first}, true);
+        }
+        if (!json_errors) std.debug.print("blaze: error: {s}: {s}\n", .{ first.file, summary });
+    }
+    return true;
+}
+
+fn firstSourceError(ws: *const workspace.Workspace, path: Bytes) typeck.Diagnostic {
+    const paths = ws.files.items(.path);
+    for (paths, ws.files.items(.crate_id), ws.files.items(.ast), ws.files.items(.lexed)) |id, crate_id, ast, lexed| {
+        const file_path = ws.interner.get(id);
+        if (isExternalRegistryFile(file_path, crate_id)) continue;
+        if (lexed.invalid_count != 0 or ast.summary.error_count != 0)
+            return .{ .file = file_path, .kind = if (lexed.invalid_count != 0) "lex_error" else "parse_error" };
+    }
+    // Resolution currently records an aggregate count without a source span.
+    return .{ .file = if (paths.len != 0) ws.interner.get(paths[0]) else path, .kind = "resolve_error" };
+}
+
 fn checkDiagnostics(a: Allocator, ws: *const workspace.Workspace, errors: []const typeck.Diagnostic, count: usize) ![]const report.Diagnostic {
     if (errors.len == 0 and count == 0) return &.{};
     const fix: report.FixBox = .{
@@ -609,7 +676,14 @@ fn checkDiagnostics(a: Allocator, ws: *const workspace.Workspace, errors: []cons
     };
     const diagnostics = try a.alloc(report.Diagnostic, @max(1, errors.len));
     if (errors.len == 0) {
-        diagnostics[0] = .{ .severity = .err, .title = "Check source syntax and unresolved names", .fix = fix };
+        const first = firstSourceError(ws, "");
+        diagnostics[0] = .{
+            .severity = .err,
+            .code = first.kind,
+            .subject = first.file,
+            .title = try std.fmt.allocPrint(a, "{d} errors including {d} parse errors and {d} invalid tokens", .{ count, ws.totalParseErrors(), ws.totalInvalidTokens() }),
+            .fix = fix,
+        };
         return diagnostics;
     }
     // Use the exact source snapshot seen by type checking, including imported inputs.
@@ -683,7 +757,12 @@ fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId)
 fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
     const gpa = init.gpa;
     const io = init.io;
-    var filter: ?[]const u8 = null;
+    var filters: std.ArrayList(Bytes) = .empty;
+    defer filters.deinit(gpa);
+    var exact = false;
+    var list = false;
+    var harness = false;
+    var selection: enum { normal, ignored, all } = .normal;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var guest: []const []const u8 = &.{};
@@ -694,7 +773,6 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     var incremental = false;
     var no_cache = false;
     var inc_path: ?Bytes = null;
-    var speculative = false;
     var sfi_fast = false;
     var timeout_ms: u32 = 5000;
     var include_tests = test_mode;
@@ -705,6 +783,40 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (test_mode) {
+            if (eq(arg, "--")) {
+                harness = true;
+                guest = args[i + 1 ..];
+                continue;
+            }
+            // JIT tests write directly to the caller's descriptors.
+            if (eq(arg, "--nocapture") or eq(arg, "--show-output")) continue;
+            if (eq(arg, "--exact")) {
+                exact = true;
+                continue;
+            }
+            if (eq(arg, "--list")) {
+                list = true;
+                continue;
+            }
+            if (eq(arg, "--ignored") or eq(arg, "--include-ignored")) {
+                const only = eq(arg, "--ignored");
+                if (selection != .normal and only != (selection == .ignored))
+                    return diagnose("--ignored and --include-ignored conflict", .{});
+                selection = if (only) .ignored else .all;
+                continue;
+            }
+            if (harness) {
+                if (eq(arg, "--format") or std.mem.startsWith(u8, arg, "--format=")) {
+                    const format = if (eq(arg, "--format")) try nextValue(args, &i) else arg[9..];
+                    if (!eq(format, "terse") and !eq(format, "pretty")) return diagnose("expected terse or pretty", .{});
+                    target.quiet = eq(format, "terse");
+                } else if (eq(arg, "--quiet") or eq(arg, "-q")) {
+                    target.quiet = true;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    return diagnose("unknown test option '{s}'", .{arg});
+                } else try filters.append(gpa, arg);
+                continue;
+            }
             if (try positiveOption("--timeout-ms", args, &i)) |n| {
                 timeout_ms = n;
                 continue;
@@ -726,8 +838,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
             continue;
         }
         if (!test_mode and eq(arg, "--speculative")) {
-            speculative = true;
-            continue;
+            return diagnose("'--speculative' is a synthetic microbenchmark only; run 'blaze bench-ood' instead", .{});
         }
         if (!test_mode and eq(arg, "--sfi-fast")) {
             sfi_fast = true;
@@ -759,13 +870,13 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
             try deps.append(gpa, dep);
         } else if (test_mode and std.mem.eql(u8, arg, "--filter") and i + 1 < args.len) {
             i += 1;
-            filter = args[i];
+            try filters.append(gpa, args[i]);
         } else if (test_mode and std.mem.startsWith(u8, arg, "--filter=")) {
-            filter = arg[9..];
+            try filters.append(gpa, arg[9..]);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return diagnose("unexpected or incomplete option '{s}'", .{arg});
-        } else if (target.positional != null and test_mode and filter == null) {
-            filter = arg;
+        } else if (target.positional != null and test_mode) {
+            try filters.append(gpa, arg);
         } else if (target.positional != null) {
             return diagnose("unexpected argument '{s}'", .{arg});
         } else {
@@ -774,6 +885,8 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     }
     const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, !test_mode);
     const path = input.path;
+    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, path, init.minimal.environ, list) else .{ .environ = init.minimal.environ };
+    defer test_env.deinit(gpa);
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
     var ws = try input.load(gpa, io, .{
@@ -790,7 +903,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     const unified = cfg.unified() and (test_mode or show_stats or cfg.explicit_format != null or cfg.report_html != null);
     var view = ExecutionReport{ .a = scratch.allocator(), .subject = path, .files = ws.files.len, .parse_ms = parse_ms, .incremental = incremental and !no_cache, .quiet = input.quiet };
     defer view.cases.deinit(gpa);
-    if (!input.quiet and input.id == null and (show_stats or cfg.format == .tty or cfg.explicit_format != null or (test_mode and unified))) {
+    if (!list and !input.quiet and input.id == null and (show_stats or cfg.format == .tty or cfg.explicit_format != null or (test_mode and unified))) {
         const h = try input.hint(view.a, ws.files.len, parse_ms);
         if (unified) view.hint = h else try legacyHint(h);
     }
@@ -799,29 +912,46 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     defer res.deinit(gpa);
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
-    if (target.reporting() and (!unified or target.json_errors)) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
+    if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, false)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
     // A file target owns crate zero. Its Cargo dependencies provide symbols,
     // but their private test suites are not part of this invocation.
-    if (test_mode and workspace.isSource(path)) {
+    if (test_mode) {
         var kept: usize = 0;
         for (res.test_items.items) |entry| {
             const file = res.items.items(.file_id)[entry.item_id];
-            if (ws.files.items(.crate_id)[file] != 0) {
+            const name = entry.qualified_name;
+            const matched = for (filters.items) |pattern| {
+                const hit = if (exact)
+                    eq(name, pattern)
+                else if (std.mem.endsWith(u8, pattern, "$"))
+                    std.mem.endsWith(u8, name, pattern[0 .. pattern.len - 1])
+                else
+                    std.mem.indexOf(u8, name, pattern) != null;
+                if (hit) break true;
+            } else filters.items.len == 0;
+            if ((workspace.isSource(path) and ws.files.items(.crate_id)[file] != 0) or !matched or (selection == .ignored and !entry.ignored)) {
                 gpa.free(entry.qualified_name);
                 continue;
             }
             res.test_items.items[kept] = entry;
+            if (selection != .normal) res.test_items.items[kept].ignored = false;
             kept += 1;
         }
         res.test_items.items.len = kept;
+        if (list) {
+            for (res.test_items.items) |entry| try stdout.print("{s}: test\n", .{entry.qualified_name});
+            if (!input.quiet) try stdout.print("{d} tests, 0 benchmarks\n", .{kept});
+            return 0;
+        }
+        try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
     }
     var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = .native,
         .emit_macho_entry = false,
         .test_mode = test_mode,
-        .test_filter = filter,
+        .test_filter = null,
         .test_panic_addr = if (test_mode) @intFromPtr(&jit.blazeTestPanicUnwind) else 0,
         .print_error = !target.reporting() and !unified,
         .collect_errors = target.collect_errors,
@@ -842,10 +972,9 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
 
     var ignored: usize = 0;
     if (test_mode) {
-        // Ignored tests have no lowered body.
+        try wire.useProcessTestArgs(gpa, &lowered, &tctx);
         for (res.test_items.items) |entry| {
             if (!entry.ignored) continue;
-            if (filter) |pat| if (std.mem.indexOf(u8, entry.qualified_name, pat) == null) continue;
             if (unified) try view.cases.append(gpa, .{ .name = entry.qualified_name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.qualified_name});
             ignored += 1;
         }
@@ -867,10 +996,26 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
+    // Mirror the Darwin entry point's argc/argv/envp globals for std::env::args and std::env::var_os.
+    const tmp = scratch.allocator();
+    const original_env: []const ?[*:0]const u8 = if (@hasField(@TypeOf(init.minimal.environ.block), "slice"))
+        init.minimal.environ.block.slice
+    else
+        &.{};
+    const env_slice = try test_env.merged(tmp, original_env);
+    const argc = guest.len + 1;
+    // Child exec and std::env::var_os read envp immediately after the argv terminator.
+    const argv = try tmp.alloc(?[*:0]const u8, argc + 1 + env_slice.len + 1);
+    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
+    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
+    argv[argc] = null;
+    @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
+    argv[argc + 1 + env_slice.len] = null;
+
     if (incremental and !no_cache) {
         const alloc = scratch.allocator();
         const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "inc_exec.bxec" });
-        const stats = try wire.runIncrementalTestsWithCases(gpa, io, stdout, &lowered.module, lowered.test_fns.items, cache_path, timeout_ms, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, !unified, if (unified) &view.cases else null);
+        const stats = try wire.runIncrementalTestsWithCases(gpa, io, stdout, &lowered.module, lowered.test_fns.items, cache_path, timeout_ms, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, !unified, if (unified) &view.cases else null, argc, @intFromPtr(argv.ptr));
         view.hits = stats.cache_hits;
         view.executed = stats.executed_tests;
         const end = Io.Clock.Timestamp.now(io, .boot);
@@ -878,14 +1023,11 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
         if (show_stats and !unified) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} incremental_ms={d:.3} total_ms={d:.3} code_words={d} impure_forced={d} suite_ns={d}\n", .{ parse_ms, elapsedMs(t1, t2), elapsedMs(t2, t3), elapsedMs(t3, t4), elapsedMs(t4, end), elapsedMs(t0, end), stats.code_words, stats.impure_forced, stats.elapsed_ns });
         return testReport(&view, stdout, false, parse_ms, stats.passed, stats.failed, ignored, stats.code_words, .{ t0, t1, t2, t3, t4, t4, t4, end });
     }
-    if (speculative or sfi_fast) {
+    if (sfi_fast) {
         const id = lowered.main_fn orelse return diagnose("no `fn main` found in {s}", .{path});
-        if (speculative) try speculate(gpa, stdout, &lowered.module, id, show_stats and !unified);
-        if (sfi_fast) {
-            const result = try wire.runSfiFast(gpa, io, stdout, &lowered.module, id, show_stats and !unified);
-            if (unified) try view.run(result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
-            return result;
-        }
+        const result = try wire.runSfiFast(gpa, io, stdout, &lowered.module, id, show_stats and !unified);
+        if (unified) try view.run(result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
+        return result;
     }
     var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
@@ -895,20 +1037,6 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     defer arena.deinit();
     const t6 = Io.Clock.Timestamp.now(io, .boot);
 
-    // Mirror the Darwin entry point's argc/argv/envp globals for std::env::args and std::env::var_os.
-    const tmp = scratch.allocator();
-    const env_slice: []const ?[*:0]const u8 = if (@hasField(@TypeOf(init.minimal.environ.block), "slice"))
-        init.minimal.environ.block.slice
-    else
-        &.{};
-    const argc = guest.len + 1;
-    // Child exec and std::env::var_os read envp immediately after the argv terminator.
-    const argv = try tmp.alloc(?[*:0]const u8, argc + 1 + env_slice.len + 1);
-    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
-    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
-    argv[argc] = null;
-    @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
-    argv[argc + 1 + env_slice.len] = null;
     std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
     std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
 
@@ -951,6 +1079,8 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
         defer gpa.free(sret_buf);
         const f = try arena.getFn(*const fn (*anyopaque) callconv(.c) void, main_id);
         f(sret_buf.ptr);
+        if (tctx.types.items(.tag)[main_abi.ret_ty] == .result_ty)
+            break :blk @intFromBool(std.mem.readInt(u64, sret_buf[0..8], .little) != 0);
         break :blk 0;
     } else if (main_abi.ssa_ret_type == .void) blk: {
         const f = try arena.getFn(*const fn () callconv(.c) void, main_id);
@@ -1066,11 +1196,6 @@ const ExecutionReport = struct {
     }
 };
 
-fn speculate(gpa: Allocator, stdout: anytype, module: *ssa.Module, id: ssa.FnId, stats: bool) !void {
-    const s = try wire.runSpeculativePass(gpa, module, id);
-    if (stats) try stdout.print("speculative: compiled_total={d} compiled_background={d} compiled_demand={d} hit_rate_pct={d}\n", .{ s.compiled_total, s.compiled_background, s.compiled_demand, s.speculative_hit_rate_pct });
-}
-
 const BuildTarget = enum { aarch64_macos, x86_64_sfi, x86_64_linux, x86_64_windows };
 
 fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
@@ -1079,7 +1204,6 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     var target: Target = .{};
     var superopt = false;
     var super_path: ?Bytes = null;
-    var speculative = false;
     var build_target: BuildTarget = .aarch64_macos;
     var emit_ixtb_opt: ?Bytes = null;
     var emit_ixtv_opt: ?[]const u8 = null;
@@ -1114,7 +1238,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
         } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
             continue; // Build already resolves Cargo.lock.
         } else if (eq(arg, "--speculative")) {
-            speculative = true;
+            return diagnose("'--speculative' is a synthetic microbenchmark only; run 'blaze bench-ood' instead", .{});
         } else if (eq(arg, "--superopt")) {
             superopt = true;
         } else if (eq(arg, "--superopt-cache") or std.mem.startsWith(u8, arg, "--superopt-cache=")) {
@@ -1169,7 +1293,6 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     }
     return emitBuild(gpa, io, stdout, .{
         .super_path = super_path,
-        .speculative = speculative,
         .target = target,
         .build_target = build_target,
         .out = out_path_opt,
@@ -1192,7 +1315,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
 
 const BuildOptions = struct {
     super_path: ?Bytes = null,
-    speculative: bool = false,
+    silent: bool = false,
     release: bool = false,
     build_target: BuildTarget = .aarch64_macos,
     target: Target,
@@ -1238,8 +1361,8 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     if (options.build_target == .x86_64_linux and options.packet != null)
         return diagnose("--emit-ixtv requires --target x86_64-sfi or aarch64", .{});
     const sfi_bti = options.bti;
-    const unified = cfg.unified() and !target.json_errors;
-    const show_stats = options.stats and !unified;
+    const unified = !options.silent and cfg.unified() and !target.json_errors;
+    const show_stats = !options.silent and options.stats and !unified;
     const input = try Input.select(target, scratch.allocator(), io, options.load.environ, true);
     const path = input.path;
     const output = if (options.out) |out| try absolute(scratch.allocator(), io, out) else null;
@@ -1269,13 +1392,13 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     defer res.deinit(gpa);
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
-    if (target.reporting() and (!unified or target.json_errors)) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
+    if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, options.silent)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
     var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
         .mode = if (sfi_mode) .sfi else .native,
         .emit_macho_entry = options.build_target == .aarch64_macos and !sfi_mode,
-        .print_error = !unified and !target.reporting(),
+        .print_error = !options.silent and !unified and !target.reporting(),
         .collect_errors = target.collect_errors,
         .json_errors = target.json_errors,
     }) catch |err| {
@@ -1285,6 +1408,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     };
     defer lowered.deinit(gpa);
     if (lowered.diagnostics.items.len != 0) {
+        if (options.silent) return 1;
         if (unified and !target.json_errors) {
             const diagnostics = try checkDiagnostics(scratch.allocator(), &ws, lowered.diagnostics.items, lowered.diagnostics.items.len);
             try emitReport(report.errorReport(command, path, "Lowering failed", diagnostics));
@@ -1304,7 +1428,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     var pre = if (packet_path != null) try ixtv1.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
     defer if (pre) |*f| f.deinit(gpa);
     const opt_stats = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
-        .level = if (options.release and bundle_path == null) .release else .dev,
+        .level = if (options.release) .release else .dev,
         .hot_cold_layout = packet_path == null and bundle_path == null,
         .jobs = options.load.jobs,
     });
@@ -1336,24 +1460,21 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
 
     if (options.super_path) |cache_path| {
         const s = try wire.runSuperoptPass(gpa, io, &lowered.module, cache_path);
-        if (!unified) try stdout.print("superopt: eligible_fns={d} cache_hits={d} cache_misses={d} saved_cycles={d} superopt_ms={d:.3}\n", .{ s.eligible_fns, s.cache_hits, s.cache_misses, s.saved_cycles, s.superopt_ms });
+        if (!unified) try stdout.print("superopt: eligible_fns={d} rewritten_fns={d} cache_hits={d} cache_misses={d} saved_cycles={d} superopt_ms={d:.3}\n", .{ s.eligible_fns, s.rewritten_fns, s.cache_hits, s.cache_misses, s.saved_cycles, s.superopt_ms });
     }
-    if (options.speculative or options.build_target == .x86_64_windows) {
+    if (options.build_target == .x86_64_windows) {
         const id = lowered.main_fn orelse lowered.entry_fn orelse return diagnose("no `fn main` found in {s}", .{path});
-        if (options.speculative) try speculate(gpa, stdout, &lowered.module, id, show_stats);
-        if (options.build_target == .x86_64_windows) {
-            if (output) |abs_out| {
-                const bytes = try wire.emitWin64Pe(gpa, &lowered.module, id, lowered.module.functions.items[id].ret_type == .void);
-                defer gpa.free(bytes);
-                const generated = Io.Clock.Timestamp.now(io, .boot);
-                const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
-                defer file.close(io);
-                try file.writeStreamingAll(io, bytes);
-                if (unified) try build_view.emit(generated);
-                if (show_stats) try stdout.print("blaze build: mode=x86_64-windows out={s} bytes={d} total_ms={d:.3}\n", .{ abs_out, bytes.len, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
-            }
-            return 0;
+        if (output) |abs_out| {
+            const bytes = try wire.emitWin64Pe(gpa, &lowered.module, id, lowered.module.functions.items[id].ret_type == .void);
+            defer gpa.free(bytes);
+            const generated = Io.Clock.Timestamp.now(io, .boot);
+            const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
+            defer file.close(io);
+            try file.writeStreamingAll(io, bytes);
+            if (unified) try build_view.emit(generated);
+            if (show_stats) try stdout.print("blaze build: mode=x86_64-windows out={s} bytes={d} total_ms={d:.3}\n", .{ abs_out, bytes.len, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
         }
+        return 0;
     }
     if (options.build_target != .aarch64_macos) {
         if (bundle_path) |dest| {
@@ -1737,3 +1858,195 @@ fn cmdDaemon(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
 test {
     _ = ixtb;
 }
+
+// Cargo metadata must agree between compile-time env! and the guest's envp.
+// Keep copies of the old values since setenv can invalidate getenv pointers.
+const TestEnv = struct {
+    const Variable = struct { key: [:0]const u8, value: [:0]const u8, old: ?[:0]const u8 };
+    const EnvPtr = ?[*:0]const u8;
+    const windows = builtin.os.tag == .windows;
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
+
+    storage: std.heap.ArenaAllocator.State = .init,
+    variables: std.ArrayList(Variable) = .empty,
+    outputs: std.ArrayList(Bytes) = .empty,
+    temp_dir: ?Bytes = null,
+    pending: ?Target.Package = null,
+    has_integration_tests: bool = false,
+    environ: std.process.Environ = .empty,
+
+    fn change(key: [:0]const u8, value: ?[:0]const u8) !void {
+        const rc = if (windows)
+            _putenv_s(key.ptr, if (value) |v| v.ptr else "")
+        else if (value) |v| setenv(key.ptr, v.ptr, 1) else unsetenv(key.ptr);
+        if (rc != 0) return error.CargoEnvironmentFailed;
+    }
+
+    fn put(self: *TestEnv, tmp: Allocator, name: Bytes, value: Bytes) !void {
+        if (value.len == 0) return;
+        if (std.mem.findAny(u8, name, "=\x00") != null or std.mem.findScalar(u8, value, 0) != null)
+            return error.InvalidCargoEnvironment;
+        const key = try tmp.dupeSentinel(u8, name, 0);
+        const v = try tmp.dupeSentinel(u8, value, 0);
+        const old = if (std.c.getenv(key.ptr)) |p| try tmp.dupeSentinel(u8, std.mem.span(p), 0) else null;
+        try self.variables.ensureUnusedCapacity(tmp, 1);
+        try change(key, v);
+        self.variables.appendAssumeCapacity(.{ .key = key, .value = v, .old = old });
+    }
+
+    fn deinit(self: *TestEnv, gpa: Allocator) void {
+        while (self.variables.pop()) |v| change(v.key, v.old) catch |err|
+            std.log.err("cannot restore {s}: {s}", .{ v.key, @errorName(err) });
+        for (self.outputs.items) |output| Io.Dir.deleteFileAbsolute(cli_io, output) catch |err| {
+            if (err != error.FileNotFound) std.log.err("cannot remove {s}: {s}", .{ output, @errorName(err) });
+        };
+        if (self.temp_dir) |dir| Io.Dir.deleteDirAbsolute(cli_io, dir) catch |err|
+            std.log.err("cannot remove {s}: {s}", .{ dir, @errorName(err) });
+        self.storage.promote(gpa).deinit();
+    }
+
+    fn merged(self: TestEnv, tmp: Allocator, original: []const EnvPtr) ![]const EnvPtr {
+        if (!windows and self.variables.items.len == 0) return original;
+        var env = try self.environ.createMap(tmp);
+        defer env.deinit();
+        for (self.variables.items) |v| try env.put(v.key, v.value);
+        return (try env.createPosixBlock(tmp, .{})).slice;
+    }
+
+    fn init(gpa: Allocator, path: Bytes, environ: std.process.Environ, list: bool) !TestEnv {
+        var self: TestEnv = .{ .environ = environ };
+        if (valid_store.parseValId(path) != null or !try workspace.pathExists(cli_io, path)) return self;
+        errdefer self.deinit(gpa);
+        {
+            var arena = self.storage.promote(gpa);
+            defer self.storage = arena.state;
+            const tmp = arena.allocator();
+            const full = try Io.Dir.cwd().realPathFileAlloc(cli_io, path, tmp);
+            const directory = (try Io.Dir.cwd().statFile(cli_io, full, .{})).kind == .directory;
+            var parent: ?Bytes = if (directory) full else std.fs.path.dirname(full);
+            var under_tests = false;
+            while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+                under_tests = under_tests or eq(std.fs.path.basename(dir), "tests");
+                if (!try workspace.pathExists(cli_io, try std.fs.path.join(tmp, &.{ dir, "Cargo.toml" }))) continue;
+                const data = try readManifest(tmp, cli_io, dir);
+                try self.put(tmp, "CARGO_MANIFEST_DIR", dir);
+                try self.put(tmp, "CARGO_PKG_NAME", data.package.name);
+                try self.put(tmp, "CARGO_PKG_VERSION", data.package.version);
+                if (list) break;
+                const pkg: Target.Package = .{ .dir = dir, .data = data };
+                const tests = try std.fs.path.join(tmp, &.{ dir, "tests" });
+                self.pending = pkg;
+                self.has_integration_tests = under_tests or data.tests.items.len != 0 or
+                    (try workspace.pathExists(cli_io, tests) and (try Io.Dir.cwd().statFile(cli_io, tests, .{})).kind == .directory);
+                break;
+            }
+        }
+        return self;
+    }
+
+    fn discover(self: *TestEnv, gpa: Allocator, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, extra_deps: []const workspace.DepSpec, release: bool) !void {
+        const pkg = self.pending orelse return;
+        const item_files = res.items.items(.file_id);
+        const file_paths = ws.files.items(.path);
+        const file_srcs = ws.files.items(.src);
+        var need_bins = false;
+        for (res.test_items.items) |entry| {
+            if (entry.ignored) continue;
+            const fi = item_files[entry.item_id];
+            const fpath = ws.interner.get(file_paths[fi]);
+            if (std.mem.find(u8, file_srcs[fi], "CARGO_BIN_EXE_") != null) {
+                need_bins = true;
+                break;
+            }
+            if (self.has_integration_tests and (std.mem.indexOf(u8, fpath, "/tests/") != null or std.mem.indexOf(u8, fpath, "\\tests\\") != null)) {
+                need_bins = true;
+                break;
+            }
+        }
+        if (!need_bins) return;
+        var arena = self.storage.promote(gpa);
+        defer self.storage = arena.state;
+        try self.binaries(gpa, arena.allocator(), pkg, extra_deps, release);
+        self.pending = null;
+    }
+
+    fn binaries(self: *TestEnv, gpa: Allocator, tmp: Allocator, pkg: Target.Package, extra_deps: []const workspace.DepSpec, release: bool) !void {
+        var bin_deps: std.ArrayList(workspace.DepSpec) = .empty;
+        try bin_deps.appendSlice(tmp, extra_deps);
+        const lib_src: ?Bytes = if (pkg.data.lib_path) |rel|
+            try std.fs.path.join(tmp, &.{ pkg.dir, rel })
+        else
+            try workspace.implicitSource(tmp, cli_io, pkg.dir, "src/lib");
+        if (lib_src) |lib_path| {
+            if (try workspace.pathExists(cli_io, lib_path)) {
+                const raw_name = pkg.data.lib_name orelse pkg.data.package.name;
+                if (raw_name.len != 0) {
+                    const lib_name = try tmp.dupe(u8, raw_name);
+                    std.mem.replaceScalar(u8, lib_name, '-', '_');
+                    const exists = for (bin_deps.items) |d| {
+                        if (eq(d.name, lib_name)) break true;
+                    } else false;
+                    if (!exists) try bin_deps.append(tmp, .{ .name = lib_name, .path = lib_path });
+                }
+            }
+        }
+        for (pkg.data.bins.items) |entry| {
+            const src = try pkg.binary(tmp, cli_io, entry);
+            const name = if (entry.name.len != 0) entry.name else std.fs.path.stem(src);
+            try self.buildBin(gpa, tmp, name, src, bin_deps.items, release);
+        }
+        if (pkg.data.bins.items.len == 0 and pkg.data.package.name.len != 0) {
+            if (try workspace.implicitSource(tmp, cli_io, pkg.dir, "src/main")) |src|
+                try self.buildBin(gpa, tmp, pkg.data.package.name, src, bin_deps.items, release);
+        }
+        const base = try std.fs.path.join(tmp, &.{ pkg.dir, "src", "bin" });
+        var dir = Io.Dir.openDirAbsolute(cli_io, base, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer dir.close(cli_io);
+        var it = dir.iterate();
+        while (try it.next(cli_io)) |entry| {
+            if (entry.kind == .directory or !workspace.isSource(entry.name)) continue;
+            const src = try std.fs.path.join(tmp, &.{ base, entry.name });
+            try self.buildBin(gpa, tmp, std.fs.path.stem(src), src, bin_deps.items, release);
+        }
+    }
+
+    fn buildBin(self: *TestEnv, gpa: Allocator, tmp: Allocator, name: Bytes, src: Bytes, bin_deps: []const workspace.DepSpec, release: bool) !void {
+        const key = try std.fmt.allocPrint(tmp, "CARGO_BIN_EXE_{s}", .{name});
+        for (self.variables.items) |v| if (eq(v.key, key)) return;
+        if (self.temp_dir == null) {
+            const root = if (windows) workspace.lookupEnv(self.environ, "TEMP") orelse return error.NoTempDirectory else workspace.lookupEnv(self.environ, "TMPDIR") orelse "/tmp";
+            var nonce: u128 = undefined;
+            cli_io.random(std.mem.asBytes(&nonce));
+            const leaf = try std.fmt.allocPrint(tmp, "blaze-test-{x}", .{nonce});
+            const dir = try std.fs.path.join(tmp, &.{ try absolute(tmp, cli_io, root), leaf });
+            try Io.Dir.createDirAbsolute(cli_io, dir, if (windows) .default_dir else .fromMode(0o700));
+            self.temp_dir = dir;
+        }
+        const leaf = try std.fmt.allocPrint(tmp, "{d}{s}", .{ self.outputs.items.len, if (windows) ".exe" else "" });
+        const output = try std.fs.path.join(tmp, &.{ self.temp_dir.?, leaf });
+        try self.outputs.append(tmp, output);
+        var buf: [512]u8 = undefined;
+        var sink = Io.Writer.Discarding.init(&buf);
+        const status = try emitBuild(gpa, cli_io, &sink.writer, .{
+            .silent = true,
+            .target = .{ .positional = src, .quiet = true },
+            .build_target = switch (builtin.os.tag) {
+                .macos => .aarch64_macos,
+                .windows => .x86_64_windows,
+                .linux => .x86_64_linux,
+                else => return error.UnsupportedHost,
+            },
+            .out = output,
+            .release = release,
+            .stats = false,
+            .load = .{ .deps = bin_deps, .resolve_cargo_lock = true, .compute_content_hashes = false, .environ = self.environ },
+        });
+        if (status != 0) return diagnose("could not build test binary '{s}' from '{s}'", .{ name, src });
+        try self.put(tmp, key, output);
+    }
+};
