@@ -214,6 +214,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return 0;
     }
     if (eq(cmd, "explain")) return cmdExplain(args, stdout);
+    if (eq(cmd, "repl") or eq(cmd, "eval") or eq(cmd, "mcp")) return @import("cli/repl_cmd.zig").run(init, cmd, args, stdout);
     if (eq(cmd, "toolchain") or eq(cmd, "self")) return @import("cli/toolchain_cmd.zig").command(init, cmd, args, stdout);
     if (eq(cmd, "check") or eq(cmd, "build") or eq(cmd, "run")) {
         const t = @import("store/toolchain.zig");
@@ -276,6 +277,9 @@ fn printUsage(w: anytype) !void {
         \\Remote paths: gh:owner/repo[@ref][/sub]  --refresh (fetch again)
         \\Global options: --format=tty|plain|json|agent|html  --report-html <path>
         \\Usage:
+        \\  blaze repl [--session=<id>] [--json]             Evaluate one line at a time
+        \\  blaze eval [--session=<id>] [--reset] [--json] <code>
+        \\  blaze mcp                                       Serve blaze_eval and blaze_rpc over stdio
         \\  blaze ood-info                    Probe host acceleration and sandbox support
         \\  blaze bench-ood                   Run synthetic acceleration microbenchmarks
         \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
