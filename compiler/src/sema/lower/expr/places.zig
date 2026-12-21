@@ -246,7 +246,7 @@ pub fn lowerIndexAddrWithVal(self: *FnLowerer, initial: Val, idx: Val, mutable: 
     while (true) : (depth += 1) {
         const ty = self.tctx.derefAll(indexed.ty);
         const tag = self.tctx.types.items(.tag)[ty];
-        if (ty == typeck.TY_STR or tag == .slice or tag == .array) {
+        if (ty == typeck.TY_SLICE_U8 or ty == typeck.TY_STR or tag == .slice or tag == .array) {
             if (mutable) try self.requireMutablePath(indexed.ty, ty);
             indexed = try self.loadThroughRefs(indexed);
         }
