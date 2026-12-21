@@ -260,7 +260,7 @@ test "malformed clauses and runtime proof references fail closed" {
     }
 }
 
-test "check and build verify emit linked artifacts and honor verifier failure" {
+test "verify writes its artifacts but fails when nothing proved the contracts" {
     const exe = try binary();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -272,13 +272,16 @@ test "check and build verify emit linked artifacts and honor verifier failure" {
         const path = try tmp.dir.realPathFileAlloc(t.io, name, alloc);
         const res = try std.process.run(alloc, t.io, .{ .argv = &.{ exe, cmd, "--verify", path } });
         errdefer std.debug.print("{s}{s}", .{ res.stdout, res.stderr });
-        try t.expect(res.term == .exited and res.term.exited == 0);
+        try t.expect(res.term == .exited and res.term.exited != 0);
+        try t.expect(std.mem.indexOf(u8, res.stderr, "contracts are not proved") != null);
         const bytes = try tmp.dir.readFileAlloc(t.io, name ++ ".ixtb", alloc, .limited(1024 * 1024));
         try t.expect(std.mem.startsWith(u8, bytes, "IXTB1"));
         const data = try tmp.dir.readFileAlloc(t.io, name ++ ".ixcs.json", alloc, .limited(1024 * 1024));
         const obj = try std.json.parseFromSliceLeaky(std.json.Value, alloc, data, .{});
         try t.expectEqual(3, obj.object.get("contracts").?.array.items.len);
         if (@import("builtin").os.tag != .windows) {
+            const pass = try std.process.run(alloc, t.io, .{ .argv = &.{ exe, cmd, "--verify", path, "--ix-bin", "/usr/bin/true" } });
+            try t.expect(pass.term == .exited and pass.term.exited == 0);
             const fail = try std.process.run(alloc, t.io, .{ .argv = &.{ exe, cmd, "--verify", path, "--ix-bin", "/usr/bin/false" } });
             try t.expect(fail.term == .exited and fail.term.exited != 0);
             try t.expect(std.mem.indexOf(u8, fail.stderr, "external verification failed") != null);

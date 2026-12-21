@@ -1,0 +1,389 @@
+const std = @import("std");
+const ssa = @import("../../ssa/mod.zig");
+const opt = @import("../../opt.zig");
+const Module = ssa.Module;
+const Op = ssa.Op;
+const NONE = ssa.NONE;
+
+test "parallel optimization eliminates forwarded slots but respects overlap and truncation" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    for (0..12) |i| {
+        var b = try ssa.SsaBuilder.init(a, "slot", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(16, 8);
+        try b.store64(slot, input, 0);
+        // A byte at offset 8 is disjoint. At offset 7 it kills the wide store.
+        try b.store8(slot, input, if (i % 3 == 1) 7 else 8);
+        try b.ret(if (i % 3 == 2) try b.load8(slot, 8) else try b.load64(slot, 0));
+        _ = try module.addFunction(a, try b.finish());
+    }
+    try opt.validateModule(a, &module);
+    _ = try opt.optimizeModule(a, &module);
+    try opt.validateModule(a, &module);
+    for (module.functions.items, 0..) |*func, i| {
+        const ops = func.insts.items(.op);
+        const result = func.insts.items(.lhs)[ops.len - 1];
+        if (i % 3 == 0) {
+            try std.testing.expectEqual(Op.param, ops[result]);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+        } else if (i % 3 == 1) {
+            try std.testing.expectEqual(Op.load64, ops[result]);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .store64) != null);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .store8) != null);
+        } else {
+            try std.testing.expect(ops[result] != .param);
+        }
+    }
+}
+
+test "packed local stores forward little-endian values until an overlapping write" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |overlap| {
+        var b = try ssa.SsaBuilder.init(a, "pack", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(16, 8);
+        for (0..8) |k| try b.store8(slot, try b.constU64(k + 1), @intCast(k));
+        try b.store8(slot, input, if (overlap) 7 else 8);
+        try b.ret(try b.load64(slot, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFunc(a, &f);
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        const result = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
+        if (overlap) {
+            try std.testing.expectEqual(Op.load64, result.op);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .store64) != null);
+        } else {
+            try std.testing.expectEqual(Op.const_u64, result.op);
+            try std.testing.expectEqual(@as(u64, 0x0807060504030201), result.constVal());
+        }
+    }
+}
+
+test "large release prepass forwards packed four-byte prefix beyond 128 stores" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "large", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const slot = try b.stackAlloc(8 * 16385, 8);
+    for (0..7) |k| try b.store8(slot, try b.constU64(k + 1), @intCast(k));
+    for (1..16385) |k| try b.store64(slot, try b.constU64(k), @intCast(k * 8));
+    try b.ret(try b.load32(slot, 0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    const stats = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    try std.testing.expect(stats.dce_removed > 32768);
+    try std.testing.expectEqualSlices(Op, &.{ .block, .const_u64, .ret }, f.insts.items(.op));
+    try std.testing.expectEqual(0x04030201, f.insts.get(1).constVal());
+}
+
+test "one dev pass removes a folded stack copy but preserves a gep passed to a call" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "stack_copy", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const input = try b.param(0);
+    const index = try b.constU64(1);
+    const local_ptr = try b.gep(try b.stackAlloc(16, 8), index, 8);
+    try b.store64(local_ptr, input, 0);
+    const escaped = try b.gep(try b.stackAlloc(16, 8), index, 8);
+    try b.store64(escaped, try b.load64(local_ptr, 0), 0);
+    try b.ret(try b.call(0, .u64, &.{escaped}));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try opt.optimizeFuncDev(a, &f);
+    try opt.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try std.testing.expectEqualSlices(Op, &.{ .block, .param, .const_u64, .stack_alloc, .gep, .store64, .call, .ret }, ops);
+    const store = f.insts.get(5);
+    try std.testing.expectEqual(3, store.lhs);
+    try std.testing.expectEqual(1, store.rhs);
+    try std.testing.expectEqual(8, store.aux);
+    try std.testing.expectEqual(4, f.call_args.items[0]);
+}
+
+test "SROA extracts a high byte and packs dynamic byte stores without stack traffic" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |pack| {
+        var b = try ssa.SsaBuilder.init(a, "subword", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const slot = try b.stackAlloc(8, 8);
+        if (pack) {
+            for (0..8) |k| try b.store8(slot, x, @intCast(k));
+            try b.ret(try b.load64(slot, 0));
+        } else {
+            try b.store64(slot, x, 0);
+            try b.ret(try b.load8(slot, 5));
+        }
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFunc(a, &f);
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+        try std.testing.expect(std.mem.findScalar(Op, ops, .bit_and) != null);
+        if (pack) {
+            try std.testing.expect(std.mem.findScalar(Op, ops, .bit_or) != null);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .shl) != null);
+        } else {
+            const shift = std.mem.findScalar(Op, ops, .lsr) orelse return error.MissingShift;
+            try std.testing.expectEqual(40, f.insts.get(f.insts.items(.rhs)[shift]).constVal());
+        }
+    }
+}
+
+test "mem2reg merges entry and backedge stores in a loop phi" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "counter", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const limit = try b.param(0);
+    const slot = try b.stackAlloc(8, 8);
+    try b.store64(slot, try b.constU64(0), 0);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const count = try b.load64(slot, 0);
+    try b.branch(try b.cmp(.cmp_ult, count, limit), body, exit);
+    b.switchToBlock(body);
+    try b.store64(slot, try b.add(count, try b.constU64(1)), 0);
+    try b.jump(header);
+    b.switchToBlock(exit);
+    try b.ret(count);
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+    const phi = std.mem.findScalar(Op, ops, .phi) orelse return error.MissingPhi;
+    try std.testing.expectEqual(2, f.phiArgsOf(phi).len);
+    try std.testing.expectEqual(phi, f.insts.items(.lhs)[std.mem.findScalar(Op, ops, .ret).?]);
+}
+
+test "single dominating narrow store forwards only the truncated bits across a block" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "narrow", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const slot = try b.stackAlloc(8, 8);
+    try b.store8(slot, x, 3);
+    try b.jump(exit);
+    b.switchToBlock(exit);
+    try b.ret(try b.load8(slot, 3));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .stack_alloc) == null);
+    const mask = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+    try std.testing.expectEqual(Op.bit_and, mask.op);
+    try std.testing.expectEqual(255, f.insts.get(mask.rhs).constVal());
+}
+
+test "SROA packs byte equality masks across source slot reuse" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "byte_eq", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const src = try b.stackAlloc(16, 8);
+    const dst = try b.stackAlloc(8, 8);
+    const yes = try b.constU64(255);
+    const no = try b.constU64(0);
+    try b.store64(src, x, 3);
+    var bytes: [8]ssa.ValueId = undefined;
+    for (&bytes, 0..) |*v, k| v.* = try b.load8(src, @intCast(k + 3));
+    try b.store64(src, y, 3);
+    for (bytes, 0..) |v, k| {
+        const other = try b.load8(src, @intCast(k + 3));
+        const eq = if (k % 2 == 0) try b.cmp(.cmp_eq, v, other) else try b.cmp(.cmp_eq, other, v);
+        try b.store8(dst, try b.select(.u64, eq, yes, no), @intCast(k));
+    }
+    try b.ret(try b.load64(dst, 0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    for ([_]Op{ .select, .cmp_eq, .stack_alloc }) |op| try std.testing.expect(std.mem.findScalar(Op, ops, op) == null);
+    try std.testing.expect(std.mem.findScalar(Op, ops, .sub) != null);
+}
+
+fn appendPackByte(b: *ssa.SsaBuilder, prev: ssa.ValueId, byte: ssa.ValueId, k: usize) !ssa.ValueId {
+    if (k == 0) return byte;
+    const shifted = try b.shl(byte, try b.constU64(k * 8));
+    return if (k % 2 == 0) b.bitOr(prev, shifted) else b.bitOr(shifted, prev);
+}
+
+test "SROA reduces a pure SSA byteEqMask64 pack" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "ssa_byte_eq", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const mask = try b.constU64(255);
+    const zero = try b.constU64(0);
+    var result = zero;
+    for (0..8) |k| {
+        const shift = try b.constU64(k * 8);
+        const lhs = try b.bitAnd(if (k == 0) x else try b.lsr(x, shift), mask);
+        const rhs = try b.bitAnd(if (k == 0) y else try b.lsr(y, shift), mask);
+        const byte = try b.select(.u64, try b.cmp(.cmp_eq, lhs, rhs), mask, zero);
+        result = try appendPackByte(&b, result, if (k % 2 == 0) byte else try b.bitAnd(mask, byte), k);
+    }
+    try b.ret(result);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
+    try opt.validateFunc(a, &f, null);
+    const root = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+    try std.testing.expectEqual(Op.bit_or, root.op);
+    try std.testing.expectEqual(Op.sub, f.insts.get(root.lhs).op);
+}
+
+test "SROA narrows shifted halfwords with one final left shift" {
+    try checkShrn4Pack(.stack);
+}
+
+test "SROA reduces a pure SSA shrn4 pack with masked lanes" {
+    try checkShrn4Pack(.ssa);
+}
+
+fn checkShrn4Pack(comptime form: enum { stack, ssa }) !void {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "shrn4", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const words = [_]ssa.ValueId{ try b.param(0), try b.param(1) };
+    const dst: ?ssa.ValueId = if (form == .stack) try b.stackAlloc(8, 8) else null;
+    const mask = try b.constU64(255);
+    const eight = try b.constU64(8);
+    const four = try b.constU64(4);
+    var result = mask;
+    for (0..8) |k| {
+        const word = words[k / 4];
+        const shift = (k % 4) * 16;
+        const lo = try b.bitAnd(mask, if (shift == 0) word else try b.lsr(word, try b.constU64(shift)));
+        const high = try b.lsr(word, try b.constU64(shift + 8));
+        const hi = try b.shl(if (shift == 48) high else try b.bitAnd(high, mask), eight);
+        const pair = if (k % 2 == 0) try b.bitOr(lo, hi) else try b.bitOr(hi, lo);
+        const shifted = try b.lsr(pair, four);
+        if (dst) |slot| {
+            try b.store8(slot, shifted, @intCast(k));
+        } else {
+            const byte = if (k % 2 == 0) try b.bitAnd(mask, shifted) else try b.bitAnd(shifted, mask);
+            result = try appendPackByte(&b, result, byte, k);
+        }
+    }
+    try b.ret(if (dst) |slot| try b.load64(slot, 0) else result);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
+    try opt.validateFunc(a, &f, null);
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+    try std.testing.expectEqual(1, std.mem.countScalar(Op, ops, .shl));
+    const shift = std.mem.findScalar(Op, ops, .shl) orelse return error.MissingShift;
+    try std.testing.expectEqual(32, f.constValueAt(f.insts.items(.rhs)[shift]));
+}
+
+test "byte search and sum reject loop-carried stores" {
+    const a = std.testing.allocator;
+    const Scan = enum { sum, search, bounded_search };
+    for (std.enums.values(Scan)) |scan| {
+        const bounded = scan == .bounded_search;
+        const search = scan != .sum;
+        for ([_]bool{ false, true }) |write| {
+            errdefer std.debug.print("scan: {s}, write: {}\n", .{ @tagName(scan), write });
+            var b = try ssa.SsaBuilder.init(a, "scan", &.{ .ptr, .u64 }, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const header = try b.createBlock();
+            const body = try b.createBlock();
+            const exit = try b.createBlock();
+            b.switchToBlock(entry);
+            const ptr = if (bounded) try b.stackAlloc(32, 16) else try b.param(0);
+            const len = if (bounded) try b.constU64(32) else try b.param(1);
+            const zero = try b.constU64(0);
+            const one = try b.constU64(1);
+            const needle = if (search) try b.constU64('z') else NONE;
+            try b.writeVar(0, entry, zero);
+            if (!search) try b.writeVar(1, entry, zero);
+            try b.jump(header);
+            b.switchToBlock(header);
+            const index = try b.readVar(0, header);
+            const sum = if (search) NONE else try b.readVar(1, header);
+            try b.branch(try b.cmp(.cmp_ult, index, len), body, exit);
+            b.switchToBlock(body);
+            const addr = try b.gep(ptr, index, 1);
+            const byte = try b.load8(addr, 0);
+            if (write) try b.store8(addr, byte, 1);
+            const step = if (search) try b.createBlock() else body;
+            if (search) {
+                const hit = try b.createBlock();
+                try b.branch(try b.cmp(.cmp_eq, byte, needle), hit, step);
+                b.switchToBlock(hit);
+                try b.ret(index);
+                b.switchToBlock(step);
+            } else try b.writeVar(1, body, try b.add(sum, byte));
+            try b.writeVar(0, step, try b.add(index, one));
+            try b.jump(header);
+            b.switchToBlock(exit);
+            try b.ret(if (search) len else sum);
+            var f = try b.finish();
+            defer f.deinit(a);
+            try opt.validateFunc(a, &f, null);
+            if (bounded) {
+                _ = try opt.optimizeFunc(a, &f);
+                try opt.validateFunc(a, &f, null);
+                try std.testing.expectEqual(!write, std.mem.findScalar(Op, f.insts.items(.op), .memchr) != null);
+                continue;
+            }
+            const reductions = @import("../reductions.zig");
+            var sum_mode: reductions.Sum = .wrapping;
+            const changed = if (search) blk: {
+                try std.testing.expect(!@import("../autovec.zig").run(&f));
+                break :blk @import("../autovec.zig").runPageSafe(&f);
+            } else if (try reductions.lower(a, &f, &sum_mode)) |result| blk: {
+                f.deinit(a);
+                f = result;
+                try std.testing.expectEqual(reductions.Sum.bytes, sum_mode);
+                break :blk true;
+            } else false;
+            try std.testing.expectEqual(!write, changed);
+            try opt.validateFunc(a, &f, null);
+            const ops = f.insts.items(.op);
+            try std.testing.expectEqual(write, std.mem.findScalar(Op, ops, .store8) != null);
+            if (!write) {
+                if (search) {
+                    try std.testing.expect(std.mem.findScalar(Op, ops, .memchr) != null);
+                } else {
+                    const site = std.mem.findScalar(Op, ops, .syscall) orelse return error.MissingReduction;
+                    try std.testing.expect(ssa.Neon.decode(f.insts.items(.aux)[site]) == .sum);
+                }
+            }
+        }
+    }
+}

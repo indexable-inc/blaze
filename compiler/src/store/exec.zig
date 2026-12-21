@@ -7,15 +7,6 @@ const hash = @import("extents.zig").hash;
 const Io = std.Io;
 const Id = store.Hash;
 
-fn publish(io: Io, dir: Io.Dir, path: []const u8, bytes: []const u8, executable: bool) !void {
-    var tmp = try dir.createFileAtomic(io, path, .{ .replace = true });
-    defer tmp.deinit(io);
-    try tmp.file.writeStreamingAll(io, bytes);
-    if (os != .windows and executable) try tmp.file.setPermissions(io, .fromMode(0o755));
-    try tmp.file.sync(io);
-    try tmp.replace(io);
-}
-
 // Local immutable APFS store only. The receipt detects accidental changes,
 // including replacement and writes with restored mtime. It does not protect
 // against a malicious store owner able to forge both files.
@@ -29,7 +20,7 @@ pub fn stage(io: Io, dir: Io.Dir, bytes: []const u8) !Id {
     const root = try dir.createDirPathOpen(io, "exec", .{});
     defer root.close(io);
     const name = std.fmt.bytesToHex(id, .lower);
-    try publish(io, root, &name, bytes, true);
+    try @import("publication.zig").write(io, root, &name, &.{bytes}, .{ .kind = .executable, .sync = .file });
     if (os == .macos) {
         const file = try root.openFile(io, &name, .{ .follow_symlinks = false });
         defer file.close(io);
@@ -38,7 +29,7 @@ pub fn stage(io: Io, dir: Io.Dir, bytes: []const u8) !Id {
         const mapping = try store.mapReadOnly(file, io, bytes.len);
         defer store.releaseMapping(mapping);
         if (!std.mem.eql(u8, bytes, mapping)) return error.Corrupt;
-        try publish(io, root, name ++ ".seal", &receipt(id, stat), false);
+        try @import("publication.zig").write(io, root, name ++ ".seal", &.{&receipt(id, stat)}, .{ .sync = .file });
     }
     return id;
 }
@@ -80,7 +71,7 @@ pub fn restore(io: Io, dir: Io.Dir, id: Id, path: []const u8) !usize {
     const mapping = try store.mapReadOnly(file, io, stat.size);
     defer store.releaseMapping(mapping);
     if (!std.mem.eql(u8, &id, &hash(mapping))) return error.Corrupt;
-    try publish(io, .cwd(), path, mapping, true);
+    try @import("publication.zig").write(io, .cwd(), path, &.{mapping}, .{ .kind = .executable, .sync = .file });
     return stat.size;
 }
 
@@ -260,11 +251,11 @@ pub fn buildMachO(a: A, io: Io, dir: Io.Dir, project: Id, key: Id, out: Bytes, m
     try std.crypto.hash.Blake3.hashParallel(mapping, &header.image, .{}, a, io);
     const dest = std.fmt.bytesToHex(header.image, .lower);
     try root.rename(leaf, root, &dest, io);
-    try publish(io, root, dest ++ ".seal", &receipt(header.image, try file.stat(io)), false);
+    try @import("publication.zig").write(io, root, dest ++ ".seal", &.{&receipt(header.image, try file.stat(io))}, .{ .sync = .file });
     try @import("journal.zig").insert(a, io, dir, .{ .key = key, .id = header.image });
     @memcpy(data[32..][0..@sizeOf(Header)], std.mem.asBytes(&header));
     @memcpy(data[0..32], &hash(data[32..]));
-    try publish(io, root, name, data, false);
+    try @import("publication.zig").write(io, root, name, &.{data}, .{ .sync = .file });
     _ = try restore(io, dir, header.image, out);
     return dirty;
 }
@@ -486,7 +477,7 @@ pub fn localRoot(socket_path: Bytes, index: Id, data: Bytes) !?Id {
         record[64..96].* = result.content_blake3;
         @memcpy(record[96..], stamps);
         record[0..32].* = inventoryChecksum(record[32..]);
-        try publish(io, dir, name, record, false);
+        try @import("publication.zig").write(io, dir, name, &.{record}, .{ .sync = .file });
     }
     return result.content_blake3;
 }

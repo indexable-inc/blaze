@@ -21,13 +21,33 @@ const Row = extern struct {
         return std.mem.lessThan(u8, &l.id, &r.id);
     }
 };
-pub const Entry = struct { bytes: B, compress: bool = false };
-pub fn hash(bytes: B) Id {
-    var id: Id = undefined;
-    std.crypto.hash.Blake3.hash(bytes, &id, .{});
-    return id;
-}
+pub const Entry = struct {
+    bytes: B,
+    compress: bool = false,
+
+    pub fn identify(entry: Entry) Identified {
+        return .{ .entry = entry, .id = hash(entry.bytes) };
+    }
+};
+
+/// The same identity selects the shard name and seals its directory row.
+pub const Identified = struct {
+    entry: Entry,
+    id: Id,
+
+    pub fn publish(self: Identified, a: A, io: Io, dir: Io.Dir) !void {
+        const name = std.fmt.bytesToHex(self.id, .lower);
+        try writeEntries(a, io, dir, &name, .{ .single = self });
+    }
+};
+pub const hash = @import("../cas.zig").hashRaw;
 pub fn write(a: A, io: Io, dir: Io.Dir, path: B, entries: []const Entry) !void {
+    try writeEntries(a, io, dir, path, .{ .batch = entries });
+}
+
+const Entries = union(enum) { single: Identified, batch: []const Entry };
+
+fn writeEntries(a: A, io: Io, dir: Io.Dir, path: B, entries: Entries) !void {
     var tmp = try dir.createFileAtomic(io, path, .{ .replace = true });
     defer tmp.deinit(io);
     // Probe the actual destination inode so a mount change cannot suppress sync.
@@ -35,17 +55,26 @@ pub fn write(a: A, io: Io, dir: Io.Dir, path: B, entries: []const Entry) !void {
     try writeWithStrategy(a, io, &tmp, entries, strategy);
 }
 
-fn writeWithStrategy(a: A, io: Io, tmp: *Io.File.Atomic, entries: []const Entry, strategy: fs_caps.FsStrategy) !void {
+fn writeWithStrategy(a: A, io: Io, tmp: *Io.File.Atomic, input: Entries, strategy: fs_caps.FsStrategy) !void {
+    const count = switch (input) {
+        .single => @as(usize, 1),
+        .batch => |batch| batch.len,
+    };
     const page: usize = strategy.preferred_io_align;
-    const rows = try a.alloc(Row, entries.len);
+    const rows = try a.alloc(Row, count);
     defer a.free(rows);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
     const index = std.mem.sliceAsBytes(rows);
     try buf.resize(a, 48 + index.len);
     @memcpy(buf.items[0..8], magic);
-    std.mem.writeInt(u64, buf.items[40..48], entries.len, .little);
-    for (entries, rows) |e, *row| {
+    std.mem.writeInt(u64, buf.items[40..48], count, .little);
+    for (rows, 0..) |*row, i| {
+        const item = switch (input) {
+            .single => |one| one,
+            .batch => |batch| batch[i].identify(),
+        };
+        const e = item.entry;
         const size = e.bytes.len;
         const start = buf.items.len;
         var stored: usize = 0;
@@ -59,15 +88,14 @@ fn writeWithStrategy(a: A, io: Io, tmp: *Io.File.Atomic, entries: []const Entry,
             try buf.appendSlice(a, e.bytes);
             stored = size;
         }
-        row.* = .{ .id = hash(e.bytes), .offset = buf.items.len - stored, .stored = stored, .size = size, .flags = @bitCast(Flags{ .compressed = compressed }) };
+        row.* = .{ .id = item.id, .offset = buf.items.len - stored, .stored = stored, .size = size, .flags = @bitCast(Flags{ .compressed = compressed }) };
     }
     std.mem.sortUnstable(Row, rows, {}, Row.less);
     for (rows, 0..) |row, i| if (i != 0 and !Row.less({}, rows[i - 1], row)) return error.DuplicateId;
     @memcpy(buf.items[48..][0..index.len], index);
     buf.items[8..40].* = hash(buf.items[40..]);
     try tmp.file.writeStreamingAll(io, buf.items);
-    if (!strategy.skip_fsync) try tmp.file.sync(io);
-    try tmp.replace(io);
+    try @import("publication.zig").replace(io, tmp, !strategy.skip_fsync);
 }
 pub const Extent = struct {
     mapping: []align(std.heap.page_size_min) const u8,
@@ -139,7 +167,7 @@ test "store extents retain mount alignment and tmpfs bypasses compression" {
         const strategy = fs_caps.strategyFor(kind);
         var file = try tmp.dir.createFileAtomic(t.io, "pack", .{ .replace = true });
         defer file.deinit(t.io);
-        try writeWithStrategy(t.allocator, t.io, &file, &.{.{ .bytes = &body, .compress = kind == .tmpfs }}, strategy);
+        try writeWithStrategy(t.allocator, t.io, &file, .{ .batch = &.{.{ .bytes = &body, .compress = kind == .tmpfs }} }, strategy);
         var pack = try open(t.allocator, t.io, tmp.dir, "pack");
         defer pack.deinit();
         try t.expectEqual(@as(u64, strategy.preferred_io_align), pack.rows[0].offset);

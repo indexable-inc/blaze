@@ -150,18 +150,10 @@ fn publish(a: A, io: Io, dir: Io.Dir, changes: []const Change, immutable: bool) 
 fn writeHead(io: Io, dir: Io.Dir, end: u64, chain: Id) !void {
     var f: [80]u8 = undefined;
     f[0..8].* = magic.*;
-    var temp = try dir.createFileAtomic(io, head, .{ .replace = true });
-    defer temp.deinit(io);
     std.mem.writeInt(u64, f[8..16], end, .little);
     f[16..48].* = chain;
     f[48..80].* = digest(f[0..48], "");
-    try temp.file.writePositionalAll(io, &f, 0);
-    try temp.file.sync(io);
-    try temp.replace(io);
-    if (@import("builtin").os.tag != .windows) {
-        const parent: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-        try parent.sync(io);
-    }
+    try @import("publication.zig").write(io, dir, head, &.{&f}, .{ .sync = .directory });
 }
 
 const compact = @import("compact_index.zig");

@@ -246,12 +246,7 @@ pub const Store = struct {
     }
 
     pub fn save(self: Store, path: []const u8, key: [32]u8, bytes: []const u8) !void {
-        var tmp = try self.dir.createFileAtomic(self.io, path, .{ .replace = true });
-        defer tmp.deinit(self.io);
-        try tmp.file.writeStreamingAll(self.io, bytes);
-        try tmp.file.writeStreamingAll(self.io, &key);
-        try tmp.file.writeStreamingAll(self.io, &digest(key, bytes));
-        try tmp.replace(self.io);
+        try @import("publication.zig").write(self.io, self.dir, path, &.{ bytes, &key, &digest(key, bytes) }, .{});
     }
 
     fn load(self: Store, a: Allocator, path: []const u8, key: [32]u8) !?[]const u8 {
@@ -259,14 +254,19 @@ pub const Store = struct {
             error.FileNotFound => return null,
             else => return err,
         };
-        return verify(raw, key);
+        return verify(raw, key) catch |err| switch (err) {
+            error.KeyMismatch => return null,
+            error.Corrupt => return error.Corrupt,
+        };
     }
 
-    pub fn verify(raw: []const u8, key: [32]u8) !?[]const u8 {
+    /// A short function filename can collide. A dependency pack uses
+    /// the entire key, so its caller treats a mismatch as corruption.
+    pub fn verify(raw: []const u8, key: [32]u8) error{ Corrupt, KeyMismatch }![]const u8 {
         if (raw.len < 64) return error.Corrupt;
         const bytes = raw[0 .. raw.len - 64];
         const trailer = raw[bytes.len..];
-        if (!std.mem.eql(u8, trailer[0..32], &key)) return null;
+        if (!std.mem.eql(u8, trailer[0..32], &key)) return error.KeyMismatch;
         if (!std.mem.eql(u8, trailer[32..], &digest(key, bytes))) return error.Corrupt;
         return bytes;
     }

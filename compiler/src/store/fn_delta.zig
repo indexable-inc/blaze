@@ -21,11 +21,7 @@ pub const Delta = struct {
     }
 };
 
-fn digest(data: Bytes) Hash {
-    var result: Hash = undefined;
-    std.crypto.hash.Blake3.hash(data, &result, .{});
-    return result;
-}
+const digest = @import("../cas.zig").hashRaw;
 
 // copy(start, count), literal(size, bytes), repeat(output_offset, size).
 const Op = enum(u8) { copy, literal, repeat };

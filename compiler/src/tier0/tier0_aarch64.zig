@@ -7,220 +7,10 @@ pub const EmitOptions = struct {
     slot_table_reg: u5 = 28,
 };
 
-/// A64 words. Branch displacements count words from the branch itself.
-/// Memory offsets count accesses of the encoded element width.
-pub const enc = struct {
-    pub const NOP: u32 = 0xd503201f;
-    pub const RET: u32 = retReg(30);
-    pub const BTI_C: u32 = 0xd503245f;
-
-    pub const Cond = enum(u4) {
-        eq,
-        ne,
-        cs,
-        cc,
-        mi,
-        pl,
-        vs,
-        vc,
-        hi,
-        ls,
-        ge,
-        lt,
-        gt,
-        le,
-        al,
-
-        pub const hs: Cond = .cs;
-        pub const lo: Cond = .cc;
-    };
-
-    inline fn regs(rd: u5, rn: u5, rm: u5) u32 {
-        return (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-    }
-
-    inline fn bits(comptime U: type, value: anytype) u32 {
-        return @as(U, @bitCast(value));
-    }
-
-    pub inline fn retReg(rn: u5) u32 {
-        return 0xd65f0000 | (@as(u32, rn) << 5);
-    }
-
-    pub inline fn br(rn: u5) u32 {
-        return 0xd61f0000 | (@as(u32, rn) << 5);
-    }
-
-    pub inline fn blr(rn: u5) u32 {
-        return 0xd63f0000 | (@as(u32, rn) << 5);
-    }
-
-    pub inline fn movz(rd: u5, imm16: u16, hw: u2) u32 {
-        return 0xd2800000 | (@as(u32, hw) << 21) | (@as(u32, imm16) << 5) | rd;
-    }
-
-    pub inline fn movn(rd: u5, imm16: u16, hw: u2) u32 {
-        return 0x92800000 | (@as(u32, hw) << 21) | (@as(u32, imm16) << 5) | rd;
-    }
-
-    pub inline fn movk(rd: u5, imm16: u16, hw: u2) u32 {
-        return 0xf2800000 | (@as(u32, hw) << 21) | (@as(u32, imm16) << 5) | rd;
-    }
-
-    pub inline fn addReg(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x8b000000 | regs(rd, rn, rm);
-    }
-
-    pub inline fn subReg(rd: u5, rn: u5, rm: u5) u32 {
-        return 0xcb000000 | regs(rd, rn, rm);
-    }
-
-    pub inline fn mul(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x9b007c00 | regs(rd, rn, rm);
-    }
-
-    pub inline fn sdiv(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x9ac00c00 | regs(rd, rn, rm);
-    }
-
-    pub inline fn udiv(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x9ac00800 | regs(rd, rn, rm);
-    }
-
-    pub inline fn andReg(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x8a000000 | regs(rd, rn, rm);
-    }
-
-    pub inline fn orrReg(rd: u5, rn: u5, rm: u5) u32 {
-        return 0xaa000000 | regs(rd, rn, rm);
-    }
-
-    pub inline fn eorReg(rd: u5, rn: u5, rm: u5) u32 {
-        return 0xca000000 | regs(rd, rn, rm);
-    }
-
-    pub inline fn lslv(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x9ac02000 | regs(rd, rn, rm);
-    }
-
-    pub inline fn lsrv(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x9ac02400 | regs(rd, rn, rm);
-    }
-
-    pub inline fn asrv(rd: u5, rn: u5, rm: u5) u32 {
-        return 0x9ac02800 | regs(rd, rn, rm);
-    }
-
-    pub inline fn msub(rd: u5, rn: u5, rm: u5, ra: u5) u32 {
-        return 0x9b008000 | regs(rd, rn, rm) | (@as(u32, ra) << 10);
-    }
-
-    pub inline fn neg(rd: u5, rn: u5) u32 {
-        return subReg(rd, 31, rn);
-    }
-
-    pub inline fn movReg(rd: u5, rn: u5) u32 {
-        return orrReg(rd, 31, rn);
-    }
-
-    pub inline fn cmpReg(rn: u5, rm: u5) u32 {
-        return 0xeb000000 | regs(31, rn, rm);
-    }
-
-    pub inline fn cset(rd: u5, cond: Cond) u32 {
-        return if (cond == .al) movz(rd, 1, 0) else 0x9a9f07e0 | ((@as(u32, @backingInt(cond)) ^ 1) << 12) | rd;
-    }
-
-    pub inline fn addImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
-        return 0x91000000 | (@as(u32, @intFromBool(shift12)) << 22) |
-            (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
-    }
-
-    pub inline fn subImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
-        return 0xd1000000 | (@as(u32, @intFromBool(shift12)) << 22) |
-            (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
-    }
-
-    pub inline fn b(imm26: i26) u32 {
-        return 0x14000000 | bits(u26, imm26);
-    }
-
-    pub inline fn bl(imm26: i26) u32 {
-        return 0x94000000 | bits(u26, imm26);
-    }
-
-    pub inline fn bCond(cond: Cond, imm19: i19) u32 {
-        return 0x54000000 | (bits(u19, imm19) << 5) | @backingInt(cond);
-    }
-
-    pub inline fn cbz(rt: u5, imm19: i19) u32 {
-        return 0xb4000000 | (bits(u19, imm19) << 5) | rt;
-    }
-
-    pub inline fn cbnz(rt: u5, imm19: i19) u32 {
-        return 0xb5000000 | (bits(u19, imm19) << 5) | rt;
-    }
-
-    pub inline fn ldrUoff(rt: u5, rn: u5, imm12_scaled: u12) u32 {
-        return 0xf9400000 | (@as(u32, imm12_scaled) << 10) | (@as(u32, rn) << 5) | rt;
-    }
-
-    pub inline fn strUoff(rt: u5, rn: u5, imm12_scaled: u12) u32 {
-        return 0xf9000000 | (@as(u32, imm12_scaled) << 10) | (@as(u32, rn) << 5) | rt;
-    }
-
-    pub inline fn ldrbUoff(rt: u5, rn: u5, imm12_scaled: u12) u32 {
-        return 0x39400000 | (@as(u32, imm12_scaled) << 10) | (@as(u32, rn) << 5) | rt;
-    }
-
-    pub inline fn strbUoff(rt: u5, rn: u5, imm12_scaled: u12) u32 {
-        return 0x39000000 | (@as(u32, imm12_scaled) << 10) | (@as(u32, rn) << 5) | rt;
-    }
-
-    pub inline fn ldrwUoff(rt: u5, rn: u5, imm12_scaled: u12) u32 {
-        return 0xb9400000 | (@as(u32, imm12_scaled) << 10) | (@as(u32, rn) << 5) | rt;
-    }
-
-    pub inline fn strwUoff(rt: u5, rn: u5, imm12_scaled: u12) u32 {
-        return 0xb9000000 | (@as(u32, imm12_scaled) << 10) | (@as(u32, rn) << 5) | rt;
-    }
-
-    pub inline fn stpPre(rt1: u5, rt2: u5, rn: u5, imm7_scaled: i7) u32 {
-        return 0xa9800000 | (bits(u7, imm7_scaled) << 15) | (@as(u32, rt2) << 10) |
-            (@as(u32, rn) << 5) | rt1;
-    }
-
-    pub inline fn ldpPost(rt1: u5, rt2: u5, rn: u5, imm7_scaled: i7) u32 {
-        return 0xa8c00000 | (bits(u7, imm7_scaled) << 15) | (@as(u32, rt2) << 10) |
-            (@as(u32, rn) << 5) | rt1;
-    }
-
-    pub inline fn stpSigned(rt1: u5, rt2: u5, rn: u5, imm7_scaled: i7) u32 {
-        return 0xa9000000 | (bits(u7, imm7_scaled) << 15) | (@as(u32, rt2) << 10) |
-            (@as(u32, rn) << 5) | rt1;
-    }
-
-    pub inline fn ldpSigned(rt1: u5, rt2: u5, rn: u5, imm7_scaled: i7) u32 {
-        return 0xa9400000 | (bits(u7, imm7_scaled) << 15) | (@as(u32, rt2) << 10) |
-            (@as(u32, rn) << 5) | rt1;
-    }
-
-    pub inline fn svc(imm16: u16) u32 {
-        return 0xd4000001 | (@as(u32, imm16) << 5);
-    }
-
-    pub inline fn adrp(rd: u5, page_delta: i21) u32 {
-        const imm = bits(u21, page_delta);
-        return 0x90000000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd;
-    }
-
-    pub const emitAdrpAddWords = encodeAddress;
-};
-
-pub const emitAdrpAddWords = encodeAddress;
+pub const enc = @import("../codegen/aarch64/enc.zig");
 
 /// Both offsets must use the same 4 KiB-aligned origin.
-fn encodeAddress(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 {
+pub fn emitAdrpAddWords(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 {
     const pages = @divFloor(target_byte_off, 4096) - @divFloor(pc_byte_off, 4096);
     const delta = std.math.cast(i21, pages) orelse return error.AdrpOutOfRange;
     return .{
@@ -229,35 +19,22 @@ fn encodeAddress(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 {
     };
 }
 
-const jit_supported = @import("builtin").os.tag.isDarwin() and @import("builtin").cpu.arch == .aarch64;
-
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+const executable = @import("../codegen/executable_memory.zig");
 
 /// The caller owns the whole page-rounded mapping and releases it with std.posix.munmap.
 pub fn mapJitSlab(size: usize) ![]align(std.heap.page_size_min) u8 {
-    if (!jit_supported) return error.UnsupportedPlatform;
+    if (!executable.live) return error.UnsupportedPlatform;
     if (size == 0) return error.EmptyImage;
     const page = std.heap.pageSize();
     if (size > std.math.maxInt(usize) - (page - 1)) return error.Overflow;
     const padded = size + (page - 1);
-    return std.posix.mmap(
-        null,
-        padded & ~(page - 1),
-        .{ .READ = true, .WRITE = true, .EXEC = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true },
-        -1,
-        0,
-    );
+    return executable.map(padded & ~(page - 1), .slots);
 }
 
 /// Caller owns dst and enters with JIT writes disabled. Publish the
 /// copied range before making its entry pointer visible.
 pub fn publishJitBytes(dst: []u8, bytes: []const u8) void {
-    if (jit_supported) pthread_jit_write_protect_np(0);
-    @memcpy(dst[0..bytes.len], bytes);
-    if (jit_supported) pthread_jit_write_protect_np(1);
-    if (@import("builtin").os.tag.isDarwin()) sys_icache_invalidate(dst.ptr, bytes.len);
+    executable.publish(dst[0..bytes.len], bytes);
 }
 
 /// Return the populated range. munmap rounds up to the whole mapping.
@@ -270,7 +47,7 @@ pub fn loadJitBytes(bytes: []const u8) ![]align(std.heap.page_size_min) u8 {
 /// Executes trusted code in-process. The entry must follow the C ABI, including
 /// returning via LR. This does not install an SFI return gate or a slot table.
 pub fn runJitRaw(code: []const u32, arg0: u64, arg1: u64, arg2: u64) !u64 {
-    if (!jit_supported) return error.UnsupportedPlatform;
+    if (!executable.live) return error.UnsupportedPlatform;
     const bytes = std.mem.sliceAsBytes(code);
     const mem = try loadJitBytes(bytes);
     defer std.posix.munmap(mem);
@@ -421,7 +198,7 @@ const Writer = struct {
                 try self.put(enc.addReg(rn, base, rn));
             }
         }
-        try self.put(if (store) enc.strUoff(rt, rn, scaled) else enc.ldrUoff(rt, rn, scaled));
+        try self.put(if (store) enc.str64Imm(rt, rn, scaled) else enc.ldr64Imm(rt, rn, scaled));
     }
 };
 
@@ -504,15 +281,14 @@ pub const CompiledFn = struct {
 const BranchFixup = struct {
     at: usize,
     id: u32,
-    kind: enum { b, cbz, cbnz },
-    rt: u5,
+    kind: union(enum) { b, cbz: u5, cbnz: u5 },
 
     fn resolve(f: BranchFixup, target: usize) !u32 {
         const delta = @as(i64, @intCast(target)) - @as(i64, @intCast(f.at));
         return switch (f.kind) {
             .b => enc.b(std.math.cast(i26, delta) orelse return error.BranchOutOfRange),
-            .cbz => enc.cbz(f.rt, std.math.cast(i19, delta) orelse return error.BranchOutOfRange),
-            .cbnz => enc.cbnz(f.rt, std.math.cast(i19, delta) orelse return error.BranchOutOfRange),
+            .cbz => |rt| enc.cbz(rt, std.math.cast(i19, delta) orelse return error.BranchOutOfRange),
+            .cbnz => |rt| enc.cbnz(rt, std.math.cast(i19, delta) orelse return error.BranchOutOfRange),
         };
     }
 };
@@ -540,7 +316,7 @@ pub const Tier0Emitter = struct {
         const size = (start + @as(u32, desc.local_count) * 8 + 15) & ~@as(u32, 15);
         try w.adjust(size, true);
         if (save) {
-            try w.put(enc.stpSigned(29, 30, 31, 0));
+            try w.put(enc.stp64(29, 30, 31, 0));
             try w.put(enc.addImm(29, 31, 0, false));
         }
 
@@ -564,19 +340,19 @@ pub const Tier0Emitter = struct {
                 .mov => if (d != l) try w.put(enc.movReg(d, l)),
                 .add => try w.put(enc.addReg(d, l, r)),
                 .sub => try w.put(enc.subReg(d, l, r)),
-                .mul => try w.put(enc.mul(d, l, r)),
-                .sdiv => try w.put(enc.sdiv(d, l, r)),
-                .udiv => try w.put(enc.udiv(d, l, r)),
+                .mul => try w.put(enc.mulReg(d, l, r)),
+                .sdiv => try w.put(enc.sdivReg(d, l, r)),
+                .udiv => try w.put(enc.udivReg(d, l, r)),
                 .bit_and => try w.put(enc.andReg(d, l, r)),
                 .bit_or => try w.put(enc.orrReg(d, l, r)),
                 .bit_xor => try w.put(enc.eorReg(d, l, r)),
-                .shl => try w.put(enc.lslv(d, l, r)),
-                .lsr => try w.put(enc.lsrv(d, l, r)),
-                .asr => try w.put(enc.asrv(d, l, r)),
-                .neg => try w.put(enc.neg(d, l)),
+                .shl => try w.put(enc.lslvReg(d, l, r)),
+                .lsr => try w.put(enc.lsrvReg(d, l, r)),
+                .asr => try w.put(enc.asrvReg(d, l, r)),
+                .neg => try w.put(enc.subReg(d, 31, l)),
                 .srem, .urem => {
-                    try w.put(if (inst.op == .srem) enc.sdiv(16, l, r) else enc.udiv(16, l, r));
-                    try w.put(enc.msub(d, 16, r, l));
+                    try w.put(if (inst.op == .srem) enc.sdivReg(16, l, r) else enc.udivReg(16, l, r));
+                    try w.put(enc.msubReg(d, 16, r, l));
                 },
                 .cmp_eq, .cmp_ne, .cmp_slt, .cmp_sle, .cmp_sgt, .cmp_sge, .cmp_ult, .cmp_ule, .cmp_ugt, .cmp_uge => {
                     const conditions = [_]enc.Cond{ .eq, .ne, .lt, .le, .gt, .ge, .cc, .ls, .hi, .cs };
@@ -614,8 +390,7 @@ pub const Tier0Emitter = struct {
                     const fix = BranchFixup{
                         .at = buf.items.len,
                         .id = std.math.cast(u32, imm) orelse return error.InvalidLabel,
-                        .kind = if (inst.op == .jmp) .b else if (inst.op == .br_if) .cbnz else .cbz,
-                        .rt = l,
+                        .kind = if (inst.op == .jmp) .b else if (inst.op == .br_if) .{ .cbnz = l } else .{ .cbz = l },
                     };
                     if (count < fixes.len) {
                         fixes[count] = fix;
@@ -640,7 +415,7 @@ pub const Tier0Emitter = struct {
                 },
                 .ret => {
                     if (l != 0) try w.put(enc.movReg(0, l));
-                    if (save) try w.put(enc.ldpSigned(29, 30, 31, 0));
+                    if (save) try w.put(enc.ldp64(29, 30, 31, 0));
                     try w.adjust(size, false);
                     try w.put(if (strict and opts.strict_zero_lr_ret) enc.retReg(17) else enc.RET);
                 },
@@ -685,9 +460,9 @@ test "branch offsets count emitted words and leaf frames cost nothing" {
 
 test "strict verifier distinguishes operands from immediate fields" {
     const t = std.testing;
-    try verifySfiStrict(&.{ enc.movk(1, 0xffff, 3), enc.ldrUoff(3, 31, 4095), enc.retReg(17) }, false);
+    try verifySfiStrict(&.{ enc.movk(1, 0xffff, 3), enc.ldr64Imm(3, 31, 4095), enc.retReg(17) }, false);
     try verifySfiStrict(&.{enc.RET}, true);
-    for ([_]u32{ enc.RET, enc.msub(1, 2, 3, 18), enc.stpSigned(0, 28, 31, 0), enc.addReg(0, 1, 26) }) |word| {
+    for ([_]u32{ enc.RET, enc.msubReg(1, 2, 3, 18), enc.stp64(0, 28, 31, 0), enc.addReg(0, 1, 26) }) |word| {
         try t.expectError(error.SfiForbiddenRegister, verifySfiStrict(&.{ enc.NOP, word }, false));
     }
     for ([_]u32{ enc.bl(0), enc.blr(0), enc.svc(0), 0xd53b_4200, 0xd420_0000 }) |word| {

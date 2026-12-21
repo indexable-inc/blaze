@@ -536,7 +536,7 @@ const SliceBatch = struct {
             defer if (self.loaded == null) alloc.free(src);
             file.byte_len = src.len;
             file.items = (try sliceSource(alloc, src)).items;
-            Blake3.hash(src, &file.file_hash, .{});
+            file.file_hash = @import("../cas.zig").hashRaw(src);
         }
     }
 };

@@ -108,12 +108,6 @@ pub const UpdateState = struct {
         return std.mem.sliceTo(&s.etag, 0);
     }
 };
-fn atomic(io: Io, name: S, bytes: S) !void {
-    var tmp = try cwd().createFileAtomic(io, name, .{ .replace = true });
-    defer tmp.deinit(io);
-    try tmp.file.writeStreamingAll(io, bytes);
-    try tmp.replace(io);
-}
 fn home(a: A, env: Env) !S {
     return lookup(env, "BLAZE_HOME") orelse try path.join(a, &.{ lookup(env, "HOME") orelse return error.MissingHome, ".blaze" });
 }
@@ -164,7 +158,7 @@ fn hint(a: A, io: Io, env: Env, version: S) !void {
         s.flags |= pending;
         s.checked_epoch_sec = time;
     }
-    try atomic(io, name, &s.encode());
+    try @import("publication.zig").write(io, cwd(), name, &.{&s.encode()}, .{});
     if (notify) std.debug.print("hint: blaze {s} available (current: {s}) -- run 'blaze self update'\n", .{ s.latest(), current });
     if (spawn) {
         const child = try std.process.spawn(io, .{ .argv = &.{ exe, "toolchain", "_refresh-update-state" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = if (windows) null else 0, .create_no_window = windows });
@@ -175,9 +169,7 @@ fn hint(a: A, io: Io, env: Env, version: S) !void {
     }
 }
 pub fn digest(bytes: S) [64]u8 {
-    var hash: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(bytes, &hash, .{});
-    return std.fmt.bytesToHex(hash, .lower);
+    return std.fmt.bytesToHex(@import("../cas.zig").hashRaw(bytes), .lower);
 }
 // Like store/exec.zig, trust a local immutable file while its identity and
 // change timestamp match. A copied or modified entry must pass a full hash.
@@ -362,7 +354,7 @@ pub const Store = struct {
     }
     pub fn writePin(s: Store, dir: S, v: S) !void {
         if (!validVersion(v)) return error.InvalidVersion;
-        try atomic(s.io, try s.join(&.{ dir, ".blaze-toolchain" }), try fmt(s.a, "{s}\n", .{v}));
+        try @import("publication.zig").write(s.io, cwd(), try s.join(&.{ dir, ".blaze-toolchain" }), &.{try fmt(s.a, "{s}\n", .{v})}, .{});
     }
     pub fn pin(s: Store, v: S) !void {
         return s.writePin(".", v);
@@ -430,7 +422,7 @@ pub const Store = struct {
         } else if (!eq(status, "304") or tag.len == 0) return error.InvalidResponse;
         next.checked_epoch_sec = now(s.io);
         next.flags &= ~@as(u8, pending);
-        try atomic(s.io, name, &next.encode());
+        try @import("publication.zig").write(s.io, cwd(), name, &.{&next.encode()}, .{});
     }
     pub fn release(s: Store, version: ?S) !Release {
         if (lookup(s.env, "BLAZE_RELEASE_URL")) |url| {

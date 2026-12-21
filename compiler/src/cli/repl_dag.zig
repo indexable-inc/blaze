@@ -32,8 +32,7 @@ const Node = struct {
         canonical.step_valid = empty;
         const data = try std.json.Stringify.valueAlloc(a, canonical, .{});
         defer a.free(data);
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(data, &hash, .{});
+        const hash = @import("../cas.zig").hashRaw(data);
         return std.fmt.bytesToHex(hash[0..8].*, .lower);
     }
 };
@@ -84,17 +83,13 @@ pub const Dag = struct {
     }
 
     fn publish(self: Dag, path: Bytes, bytes: Bytes, mode: Publication) !void {
-        var tmp = try cwd().createFileAtomic(self.io, path, .{
-            .replace = mode == .advance,
-            .permissions = if (@import("builtin").os.tag == .windows) .default_file else @fromBackingInt(@intCast(0o600)),
-        });
-        defer tmp.deinit(self.io);
-        try tmp.file.writeStreamingAll(self.io, bytes);
-        try tmp.file.sync(self.io);
-        if (mode == .advance) return tmp.replace(self.io);
-        tmp.link(self.io) catch |err| switch (err) {
+        @import("../store/publication.zig").write(self.io, cwd(), path, &.{bytes}, .{ .kind = .private, .sync = .file, .mode = if (mode == .advance) .replace else .immutable }) catch |err| switch (err) {
             error.PathAlreadyExists => {
-                if (mode == .branch) return error.BranchExists;
+                switch (mode) {
+                    .advance => return err,
+                    .branch => return error.BranchExists,
+                    .step => {},
+                }
                 const existing = try cwd().readFileAlloc(self.io, path, self.a, .limited(max_node));
                 if (!eq(existing, bytes)) return error.ValIdCollision;
             },

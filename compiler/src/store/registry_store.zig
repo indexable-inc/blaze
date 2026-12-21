@@ -147,11 +147,7 @@ pub const Registry = struct {
         defer a.free(leaves);
         for (leaves, 0..) |*leaf, i| leaf.* = blockHash(payload, i);
         e.buf.items[8..40].* = cas.hashRaw(std.mem.sliceAsBytes(leaves));
-        var tmp = try dir.createFileAtomic(io, &path, .{ .replace = true });
-        defer tmp.deinit(io);
-        try tmp.file.writeStreamingAll(io, e.buf.items);
-        try tmp.file.sync(io);
-        try tmp.replace(io);
+        try @import("publication.zig").write(io, dir, &path, &.{e.buf.items}, .{ .sync = .file });
     }
 
     pub fn mapPending(self: *const Registry, a: A, key: Id) !Pending {

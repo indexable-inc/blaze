@@ -321,8 +321,7 @@ const Snapshot = struct {
             const path = try std.fs.path.join(s.a, &.{ prefix, e.name });
             const access = seconds(stat.atime orelse stat.mtime);
             const reused = access > created;
-            var key: [32]u8 = undefined;
-            std.crypto.hash.Blake3.hash(path, &key, .{});
+            const key = @import("../cas.zig").hashRaw(path);
             try s.entries.append(s.a, .{
                 .key = key,
                 .size_bytes = stat.size,

@@ -14,8 +14,7 @@ const elapsedMs = @import("common.zig").elapsedMs;
 const Bytes = @import("common.zig").Bytes;
 const eq = @import("common.zig").eq;
 const Target = @import("target.zig").Target;
-const tryJobs = @import("target.zig").tryJobs;
-const parseDepSpec = @import("target.zig").parseDepSpec;
+const CommandOptions = @import("target.zig").Options;
 const Input = @import("target.zig").Input;
 
 const fixes = @import("fix.zig");
@@ -50,12 +49,9 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var options = fixes.Options.init(init.minimal.environ);
     var platform: ?Bytes = null;
     var target: Target = .{};
-    var jobs: u32 = 0;
-    var show_stats = false;
-    var include_tests = false;
+    var shared: CommandOptions = .{ .command = .check };
     var resolve_cargo_lock = false;
-    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
-    defer deps.deinit(gpa);
+    defer shared.deps.deinit(gpa);
 
     var i: usize = 0;
     var patches = try PatchOptions.init(init.minimal.environ);
@@ -67,26 +63,10 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
             continue;
         }
         if (try patches.consume(args, &i)) continue;
-        if (try target.option(args, &i)) continue;
-        if (try tryJobs(args, &i, &jobs)) continue;
+        if (try shared.consume(gpa, &target, args, &i)) continue;
 
-        if (std.mem.eql(u8, arg, "--stats")) {
-            show_stats = true;
-        } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
+        if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
             resolve_cargo_lock = true;
-        } else if (std.mem.eql(u8, arg, "--test")) {
-            include_tests = true;
-        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
-            i += 1;
-            const dep = parseDepSpec(args[i]) orelse {
-                return diagnose("invalid --dep '{s}' (expected name=path)", .{args[i]});
-            };
-            try deps.append(gpa, dep);
-        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
-            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
-                return diagnose("invalid '{s}' (expected --dep=name=path)", .{arg});
-            };
-            try deps.append(gpa, dep);
         } else if (target.positional != null or std.mem.startsWith(u8, arg, "-")) {
             return diagnose("unexpected argument '{s}'", .{arg});
         } else {
@@ -97,7 +77,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     const a = scratch.allocator();
     if (options.undo != null) return options.restore(a, io, target.positional orelse ".", stdout);
     if (options.apply and target.positional != null and !try workspace.pathExists(io, target.positional.?)) return diagnose("--fix requires a local path", .{});
-    const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, false);
+    const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, shared.command);
     if (input.has_cargo_lock) resolve_cargo_lock = true;
     const path = input.path;
 
@@ -107,9 +87,9 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .expansion_failure = .{ .arena = a, .result = &expansion },
         .heap_policy = effectiveHeapPolicy(patches.policy()),
         .target = platform orelse (workspace.LoadOptions{}).target,
-        .deps = deps.items,
-        .jobs = jobs,
-        .include_tests = include_tests,
+        .deps = shared.deps.items,
+        .jobs = shared.jobs,
+        .include_tests = shared.tests,
         .environ = init.minimal.environ,
         .resolve_cargo_lock = resolve_cargo_lock,
         .compute_content_hashes = false,
@@ -184,7 +164,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         return status;
     }
     const summary = try bodies.describe(a);
-    const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(a, ws.files.len, parse_ms) else null;
+    const hint = try input.hint(a, ws.files.len, parse_ms, shared.stats or unified);
     if (unified) {
         const diagnostics = try checkDiagnostics(a, &ws, tctx.diagnostics.items, total_errors);
         try emitReport(io, .{
@@ -213,7 +193,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         return status;
     }
     if (hint) |h| try legacyHint(io, h);
-    if (show_stats) {
+    if (shared.stats) {
         try stdout.print(
             "blaze check: lex_parse_ms={d:.3} sema_ms={d:.3} total_ms={d:.3} crates={d} files={d} items={d} fns={d} sysroot_crates={d} errors={d}\n",
             .{

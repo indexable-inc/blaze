@@ -17,11 +17,7 @@ pub const Entry = struct {
         return std.mem.lessThan(u8, a.tool_name, b.tool_name);
     }
 };
-pub fn digest(b: Bytes) Hash {
-    var h: Hash = undefined;
-    std.crypto.hash.Blake3.hash(b, &h, .{});
-    return h;
-}
+pub const digest = @import("../cas.zig").hashRaw;
 fn read(b: Bytes, i: usize) u32 {
     return std.mem.readInt(u32, b[i..][0..4], .little);
 }
@@ -177,12 +173,6 @@ pub const Store = struct {
     fn parentPath(s: Store, id: u64) !Bytes {
         return s.path(try std.fmt.allocPrint(s.arena, "{d}.parent", .{id}));
     }
-    fn publish(s: Store, dest: Bytes, b: Bytes) !void {
-        var tmp = try workingDir().createFileAtomic(s.io, dest, .{ .replace = true });
-        defer tmp.deinit(s.io);
-        try tmp.file.writeStreamingAll(s.io, b);
-        try tmp.replace(s.io);
-    }
     pub fn switchGeneration(s: Store, b: Bytes, label: Bytes) !Generation {
         try verify(b);
         try workingDir().createDirPath(s.io, try s.path("."));
@@ -194,10 +184,7 @@ pub const Store = struct {
         const g: Generation = .{ .id = length / record_size + 1, .parent = if (parent) |p| p.id else 0, .hash = digest(b), .label = label };
         const rec = try g.record();
         if (g.parent >= g.id) return error.InvalidGeneration;
-        var tmp = try workingDir().createFileAtomic(s.io, try s.indexPath(g), .{ .replace = false });
-        defer tmp.deinit(s.io);
-        try tmp.file.writeStreamingAll(s.io, b);
-        tmp.link(s.io) catch |err| switch (err) {
+        @import("publication.zig").write(s.io, workingDir(), try s.indexPath(g), &.{b}, .{ .mode = .immutable }) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 var existing = try s.open(g);
                 existing.deinit();
@@ -206,9 +193,9 @@ pub const Store = struct {
         };
         // Only a new switch can push a generation. Its parent pointer is
         // consumed exactly once, by the rename that pops it off the stack.
-        if (parent) |p| try s.publish(try s.parentPath(g.id), &try p.record());
+        if (parent) |p| try @import("publication.zig").write(s.io, workingDir(), try s.parentPath(g.id), &.{&try p.record()}, .{});
         try log.writePositionalAll(s.io, &rec, length);
-        try s.publish(try s.path("current"), &rec);
+        try @import("publication.zig").write(s.io, workingDir(), try s.path("current"), &.{&rec}, .{});
         return g;
     }
     pub fn rollback(s: Store) !Generation {

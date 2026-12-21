@@ -1,3 +1,4 @@
+const build_output = @import("build_output.zig");
 const artifact_cache = @import("../store/artifact_cache.zig");
 const wire = @import("accel_wire.zig");
 const builtin = @import("builtin");
@@ -26,10 +27,8 @@ const emitDiagnostics = @import("common.zig").emitDiagnostics;
 const elapsedMs = @import("common.zig").elapsedMs;
 const Bytes = @import("common.zig").Bytes;
 const eq = @import("common.zig").eq;
-const nextValue = @import("common.zig").nextValue;
 const Target = @import("target.zig").Target;
-const tryJobs = @import("target.zig").tryJobs;
-const parseDepSpec = @import("target.zig").parseDepSpec;
+const CommandOptions = @import("target.zig").Options;
 const Input = @import("target.zig").Input;
 const frontendFailed = @import("check_cmd.zig").frontendFailed;
 const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
@@ -59,29 +58,7 @@ fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, exports: *std.Array
     if (packet) |id| id.* = remap[id.*];
 }
 
-const BuildTarget = enum {
-    aarch64_macos,
-    x86_64_sfi,
-    x86_64_linux,
-    x86_64_windows,
-
-    fn parse(value: Bytes) ?BuildTarget {
-        if (eq(value, "aarch64-macos") or eq(value, "aarch64")) return .aarch64_macos;
-        if (eq(value, "x86_64-sfi")) return .x86_64_sfi;
-        if (eq(value, "x86_64-linux") or eq(value, "x86_64-linux-gnu") or eq(value, "x86_64")) return .x86_64_linux;
-        if (eq(value, "x86_64-windows") or eq(value, "x86_64-windows-gnu")) return .x86_64_windows;
-        return null;
-    }
-
-    fn triple(self: BuildTarget) Bytes {
-        return switch (self) {
-            .aarch64_macos => "aarch64-apple-darwin",
-            .x86_64_linux => "x86_64-unknown-linux-gnu",
-            .x86_64_windows => "x86_64-pc-windows-gnu",
-            .x86_64_sfi => "x86_64-sfi",
-        };
-    }
-};
+const BuildTarget = @import("target.zig").BuildTarget;
 
 pub fn emitCertificate(init: std.process.Init, stdout: anytype, path: Bytes, source: Bytes, fn_name: Bytes, target: ?Bytes, bundle_path: Bytes, guest_path: ?Bytes) !u8 {
     const arch = BuildTarget.parse(target orelse "aarch64") orelse return diagnose("unknown target '{s}'", .{target.?});
@@ -117,138 +94,11 @@ pub fn emitCertificate(init: std.process.Init, stdout: anytype, path: Bytes, sou
 pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
     const gpa = init.gpa;
     const io = init.io;
-    var target: Target = .{};
     var patches = try @import("check_cmd.zig").PatchOptions.init(init.minimal.environ);
-    var superopt = false;
-    var super_path: ?Bytes = null;
-    var build_target: BuildTarget = .aarch64_macos;
-    var function_map = false;
-    var dsym = false;
-    var verify = false;
-    var ix_bin: ?Bytes = null;
-    var emit_ixtb_opt: ?Bytes = null;
-    var native_bundle = false;
-    var emit_ixtv_opt: ?[]const u8 = null;
-    var out_path_opt: ?[]const u8 = null;
-    var sfi_mode = false;
-    var sfi_bti = false;
-    var jobs: u32 = 0;
-    var show_stats = false;
-    var release_mode = false;
-    var include_tests = false;
-    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
-    defer deps.deinit(gpa);
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (try patches.consume(args, &i)) continue;
-        if (try target.option(args, &i)) continue;
-        if (try tryJobs(args, &i, &jobs)) continue;
-
-        if (eq(arg, "--verify")) {
-            verify = true;
-        } else if (eq(arg, "--ix-bin")) {
-            ix_bin = try nextValue(args, &i);
-        } else if (std.mem.startsWith(u8, arg, "--ix-bin=")) {
-            ix_bin = arg["--ix-bin=".len..];
-        } else if (eq(arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
-            const value = if (eq(arg, "--target")) try nextValue(args, &i) else arg["--target=".len..];
-            build_target = BuildTarget.parse(value) orelse return diagnose("unknown target '{s}'", .{value});
-        } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
-            continue; // Build already resolves Cargo.lock.
-        } else if (eq(arg, "--speculative")) {
-            return diagnose("'--speculative' is a synthetic microbenchmark only; run 'blaze bench-ood' instead", .{});
-        } else if (eq(arg, "--superopt")) {
-            superopt = true;
-        } else if (eq(arg, "--superopt-cache") or std.mem.startsWith(u8, arg, "--superopt-cache=")) {
-            super_path = if (eq(arg, "--superopt-cache")) try nextValue(args, &i) else arg["--superopt-cache=".len..];
-            if (super_path.?.len == 0) return diagnose("empty superopt cache path", .{});
-            superopt = true;
-        } else if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
-            sfi_mode = true;
-            sfi_bti = false;
-        } else if (std.mem.eql(u8, arg, "--sfi=bti")) {
-            sfi_mode = true;
-            sfi_bti = true;
-        } else if (eq(arg, "--debug-info") or eq(arg, "--dsym")) {
-            dsym = true;
-        } else if (std.mem.eql(u8, arg, "--function-map")) {
-            function_map = true;
-        } else if (std.mem.eql(u8, arg, "--stats")) {
-            show_stats = true;
-        } else if (eq(arg, "--release")) {
-            release_mode = true;
-        } else if (std.mem.eql(u8, arg, "--test")) {
-            include_tests = true;
-        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
-            i += 1;
-            const dep = parseDepSpec(args[i]) orelse {
-                return diagnose("invalid --dep '{s}' (expected name=path)", .{args[i]});
-            };
-            try deps.append(gpa, dep);
-        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
-            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
-                return diagnose("invalid '{s}' (expected --dep=name=path)", .{arg});
-            };
-            try deps.append(gpa, dep);
-        } else if (eq(arg, "--emit-bundle") or std.mem.startsWith(u8, arg, "--emit-bundle=") or eq(arg, "--emit-ixtb") or std.mem.startsWith(u8, arg, "--emit-ixtb=")) {
-            if (emit_ixtb_opt != null) return diagnose("duplicate bundle output", .{});
-            native_bundle = std.mem.startsWith(u8, arg, "--emit-bundle");
-            emit_ixtb_opt = if (std.mem.findScalar(u8, arg, '=')) |pos| arg[pos + 1 ..] else try nextValue(args, &i);
-        } else if (eq(arg, "--emit-ixtv")) {
-            emit_ixtv_opt = try nextValue(args, &i);
-        } else if (std.mem.startsWith(u8, arg, "--emit-ixtv=")) {
-            emit_ixtv_opt = arg["--emit-ixtv=".len..];
-        } else if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
-            i += 1;
-            out_path_opt = args[i];
-        } else if (target.positional != null or std.mem.startsWith(u8, arg, "-")) {
-            return diagnose("unexpected argument '{s}'", .{arg});
-        } else {
-            target.positional = arg;
-        }
-    }
-
-    if (verify) {
-        const source = target.positional orelse return diagnose("--verify requires a source file", .{});
-        if (!workspace.isSource(source)) return diagnose("--verify requires a .bl or .rs file", .{});
-        if (emit_ixtb_opt == null) emit_ixtb_opt = try std.mem.concat(init.arena.allocator(), u8, &.{ source, ".ixtb" });
-        if (ix_bin == null) ix_bin = workspace.lookupEnv(init.minimal.environ, "BLAZE_IX_BIN");
-        if (ix_bin) |bin| if (bin.len == 0) return diagnose("empty verifier path", .{});
-        sfi_mode = true;
-    } else if (ix_bin != null) return diagnose("--ix-bin requires --verify", .{});
-    if (out_path_opt == null and emit_ixtv_opt == null and emit_ixtb_opt == null and !target.reporting()) return diagnose("missing -o <out>, --emit-ixtv <path>, or --emit-ixtb <path>", .{});
-    if (superopt and super_path == null) {
-        const alloc = init.arena.allocator();
-        super_path = try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "superopt.cache" });
-    }
-    return emitBuild(gpa, io, stdout, .{
-        .super_path = super_path,
-        .target = target,
-        .build_target = build_target,
-        .patch_policy = patches.policy(),
-        .out = out_path_opt,
-        .packet = emit_ixtv_opt,
-        .function_map = function_map,
-        .dsym = dsym,
-        .bundle = emit_ixtb_opt,
-        .native_bundle = native_bundle,
-        .verify = verify,
-        .ix_bin = ix_bin,
-        .sfi = sfi_mode,
-        .bti = sfi_bti,
-        .stats = show_stats,
-        .release = release_mode,
-        .load = .{
-            .deps = deps.items,
-            .jobs = jobs,
-            .compute_content_hashes = false,
-            .include_tests = include_tests,
-            .resolve_cargo_lock = true,
-            .environ = init.minimal.environ,
-        },
-    });
+    var shared: CommandOptions = .{ .command = .build };
+    defer shared.deps.deinit(gpa);
+    const options = try @import("target.zig").parseBuild(init, args, &shared, &patches);
+    return emitBuild(gpa, io, stdout, options);
 }
 
 pub const BuildOptions = struct {
@@ -282,37 +132,12 @@ pub fn absolute(tmp: Allocator, io: Io, path: Bytes) !Bytes {
     return std.fs.path.join(tmp, &.{ try std.process.currentPathAlloc(io, tmp), path });
 }
 
-fn writeBundle(gpa: Allocator, io: Io, dest: Bytes, bundle: Bytes, show_stats: bool) !void {
-    const summary = try verify_bundle.verifyBundle(gpa, bundle);
-    const file = try Io.Dir.createFileAbsolute(io, dest, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, bundle);
-    if (show_stats) std.debug.print("blaze ixtb1: out={s} bytes={d} functions={d} calls={d} code_len={d}\n", .{ dest, bundle.len, summary.fn_count, summary.call_edges, summary.total_code_len });
-}
-
 const bzfn = @import("../store/dep_fn_cache.zig");
 
 fn matchLeaves(cache: *bzfn.Build, ws: *const workspace.Workspace, lowered: *const lower.LoweredModule, origins: []const u32, jobs: u32) !void {
     cache.lookup = .batched;
     try @import("../sema/lower/core/driver/mod.zig").matchRegistryLeaves(cache, ws, lowered, origins);
     try cache.matchBatch(&lowered.module, jobs);
-}
-
-fn compilerImageId(io: Io) ![32]u8 {
-    if (builtin.os.tag == .macos) {
-        const base = std.c._dyld_get_image_header_containing_address(@ptrCast(&compilerImageId)) orelse return error.MissingCompilerImage;
-        const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(base));
-        const commands: [*]const u8 = @as([*]const u8, @ptrCast(header)) + @sizeOf(std.macho.mach_header_64);
-        var it = try std.macho.LoadCommandIterator.init(header, commands[0..header.sizeofcmds]);
-        while (try it.next()) |lc| if (lc.hdr.cmd == .UUID) return @import("../cas.zig").hashRaw(&(lc.cast(std.macho.uuid_command) orelse return error.InvalidMachO).uuid);
-        return error.MissingCompilerId;
-    }
-    const file = try std.process.openExecutable(io, .{});
-    defer file.close(io);
-    const store = @import("../store/item_store.zig");
-    const mapping = try store.mapReadOnly(file, io, try file.length(io));
-    defer store.releaseMapping(mapping);
-    return @import("../cas.zig").hashRaw(mapping);
 }
 
 pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8 {
@@ -337,7 +162,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const sfi_bti = options.bti;
     const unified = !options.silent and common.cfg.unified() and !target.json_errors;
     const show_stats = !options.silent and options.stats and !unified;
-    const input = try Input.select(target, scratch.allocator(), io, options.load.environ, true);
+    const input = try Input.select(target, scratch.allocator(), io, options.load.environ, .build);
     const path = input.path;
     const output = if (options.out) |out| try absolute(scratch.allocator(), io, out) else null;
     const packet_path = if (options.packet) |out| try absolute(scratch.allocator(), io, out) else null;
@@ -406,7 +231,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     }
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
-    const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
+    const hint = try input.hint(scratch.allocator(), ws.files.len, parse_ms, show_stats or unified);
     if (show_stats) if (hint) |h| try legacyHint(io, h);
     const artifact = if (probe) |p| blk: {
         try artifact_cache.cacheExports(p.c, &ws, p.index.features_hash, mode, stats);
@@ -463,7 +288,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         const cpu = @import("../cpu_features.zig").nativeMask();
         const cpu_id = @import("../cas.zig").hashDomain("blaze.bzfn.compiler.v1", std.mem.asBytes(&cpu));
         // Keep compiler revisions separate even when the artifact probe is disabled.
-        const compiler = if (probe) |p| p.index.features_hash else try compilerImageId(io);
+        const compiler = if (probe) |p| p.index.features_hash else try artifact_cache.compilerId(io);
         const identity = @import("../store/fn_summary.zig").depKey(compiler, mode, cpu_id, options.build_target.triple(), @intFromBool(options.release));
         break :blk .{ .store = .{ .io = io, .dir = d }, .arena = tmp, .compiler = identity, .tier = @intFromBool(options.release) };
     } else null;
@@ -509,7 +334,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (!prune_release) after_opt = lowered.module.functions.items.len;
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
-    const build_view: BuildView = .{
+    const build_view: build_output.BuildView = .{
         .arena = scratch.allocator(),
         .io = io,
         .path = output orelse packet_path orelse bundle_path.?,
@@ -536,8 +361,8 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             const bundle = try verify_bundle.emitX86_64Bundle(gpa, pre_fns.?, &lowered.module);
             defer gpa.free(bundle);
             const generated_bundle = Io.Clock.Timestamp.now(io, .boot);
-            try writeBundle(gpa, io, dest, bundle, show_stats);
-            if (sidecar) |json| try verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
+            try build_output.writeBundle(gpa, io, dest, bundle, show_stats);
+            if (sidecar) |json| try build_output.verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
             if (output == null and packet_path == null) {
                 if (unified) try build_view.emit(io, generated_bundle);
                 return 0;
@@ -605,8 +430,8 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (bundle_path) |dest| {
         const bundle = if (sfi_mode) try verify_bundle.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled) else try verify_bundle.emitArmForNative(gpa, pre_fns.?, &lowered.module, lowered.entry_fn);
         defer gpa.free(bundle);
-        try writeBundle(gpa, io, dest, bundle, show_stats);
-        if (sidecar) |json| try verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
+        try build_output.writeBundle(gpa, io, dest, bundle, show_stats);
+        if (sidecar) |json| try build_output.verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
     }
     if (packet_path) |dest| {
         const offsets = compiled.fn_byte_offsets.items;
@@ -643,7 +468,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
                 const signed = if (show_stats) Io.Clock.Timestamp.now(io, .boot) else undefined;
                 try macho.publishImage(tmp, io, abs_out, bytes);
                 if (show_stats) try stdout.print("image_ms={d:.3} publish_ms={d:.3}\n", .{ elapsedMs(t5, signed), elapsedMs(signed, Io.Clock.Timestamp.now(io, .boot)) });
-                if (options.dsym) try saveDebug(tmp, io, options.load.environ, abs_out, bytes, &ws, &res, &lowered, origins.?, compiled.fn_byte_offsets.items);
+                if (options.dsym) try build_output.saveDebug(tmp, io, options.load.environ, abs_out, bytes, &ws, &res, &lowered, origins.?, compiled.fn_byte_offsets.items);
                 if (artifact) |key| try cache.?.putExecutable(key, bytes);
             }
         }
@@ -676,65 +501,6 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     }
 
     return 0;
-}
-
-const BuildView = struct {
-    arena: Allocator,
-    io: Io,
-    path: Bytes,
-    triple: Bytes,
-    mode: Bytes,
-    files: usize,
-    hits: u64,
-    total: u64,
-    hint: ?report.Hint,
-    times: [5]Io.Clock.Timestamp,
-
-    fn emit(self: BuildView, io: Io, generated: Io.Clock.Timestamp) !void {
-        const end = Io.Clock.Timestamp.now(self.io, .boot);
-        const t = self.times;
-        const name = std.fs.path.basename(self.path);
-        const bytes = (try Io.Dir.cwd().statFile(self.io, self.path, .{})).size;
-        const kb = @as(f64, @floatFromInt(bytes)) / 1024;
-        const a = self.arena;
-        const fmt = std.fmt.allocPrint;
-        try emitReport(io, .{
-            .header = .{
-                .command = "build",
-                .subject = name,
-                .summary = try fmt(a, "Built `{s}` {s}", .{ name, self.mode }),
-                .status = .ok,
-                .total_ms = elapsedMs(t[0], end),
-                .target_triple = self.triple,
-            },
-            .phases = &.{
-                .{ .name = "lex", .kind = .lex, .duration_ms = elapsedMs(t[0], t[1]) },
-                .{ .name = "sema", .kind = .sema, .duration_ms = elapsedMs(t[1], t[2]) },
-                .{ .name = "lower", .kind = .lower, .duration_ms = elapsedMs(t[2], t[3]) },
-                .{ .name = "opt", .kind = .opt, .duration_ms = elapsedMs(t[3], t[4]) },
-                .{ .name = "cg", .kind = .codegen, .duration_ms = elapsedMs(t[4], generated) },
-                .{ .name = "link", .kind = .link, .duration_ms = elapsedMs(generated, end) },
-            },
-            .metrics = &.{
-                .{ .label = "Files", .value = try fmt(a, "{d}", .{self.files}) },
-                .{ .label = "L1D Hit", .value = if (self.total == 0) "n/a" else try fmt(a, "{d:.1}%", .{100 * @as(f64, @floatFromInt(self.hits)) / @as(f64, @floatFromInt(self.total))}) },
-                .{ .label = "Output", .value = if (kb < 1024) try fmt(a, "{d:.2} KB", .{kb}) else try fmt(a, "{d:.2} MB", .{kb / 1024}) },
-                .{ .label = "Target", .value = self.triple, .tone = .ok },
-                .{ .label = "Mode", .value = self.mode, .tone = .ok },
-            },
-            .hints = if (self.hint) |h| &.{h} else &.{},
-        });
-    }
-};
-
-fn verifyContracts(tmp: Allocator, io: Io, dest: Bytes, bundle: Bytes, json: Bytes, specs: []const verify_bundle.ContractSpec, bin: ?Bytes) !void {
-    const data = try verify_bundle.emitContractSpecJson(tmp, bundle, specs);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = json, .data = data });
-    if (bin) |exe| {
-        const result = try std.process.run(tmp, io, .{ .argv = &.{ exe, dest } });
-        if (result.term != .exited or result.term.exited != 0) return diagnose("external verification failed ({any}): {s}{s}", .{ result.term, result.stderr, result.stdout });
-        std.debug.print("verified externally (receipt): {s}\n", .{result.stdout});
-    } else std.debug.print("verified locally (contracts + IXTB1 emitted; set BLAZE_IX_BIN for external kernel SCVE)\n", .{});
 }
 
 pub fn cmdPatches(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
@@ -783,103 +549,6 @@ fn reportPatchMatches(tmp: Allocator, io: Io, stdout: anytype, ws: *const worksp
     }
 }
 
-const debug = @import("../codegen/debug_sidecar.zig");
-const extents = @import("../store/extents.zig");
-const hash = extents.hash;
-
-fn debugStore(io: Io, env: std.process.Environ) !Io.Dir {
-    const home = workspace.lookupEnv(env, "HOME") orelse return error.MissingHome;
-    const parent = try Io.Dir.openDirAbsolute(io, home, .{});
-    defer parent.close(io);
-    return parent.createDirPathOpen(io, ".blaze/store/debug-v1", .{});
-}
-
-// A source-only edit can move declarations without changing executable bytes.
-// Atomically replace the verified extent for this output and image pair.
-fn debugKey(a: Allocator, io: Io, path: Bytes, img: Bytes) !Bytes {
-    const real = try Io.Dir.cwd().realPathFileAlloc(io, path, a);
-    return std.fmt.allocPrint(a, "{x}-{x}", .{ hash(real), hash(img) });
-}
-
-fn writeDsym(a: Allocator, io: Io, path: Bytes, uuid: [16]u8, index: debug.SidecarIndex) !void {
-    const bytes = try debug.emitDsymMacho(a, uuid, index);
-    const dir = try std.mem.concat(a, u8, &.{ path, ".dSYM/Contents/Resources/DWARF" });
-    try Io.Dir.cwd().createDirPath(io, dir);
-    try artifact_cache.emit(io, try std.fs.path.join(a, &.{ dir, std.fs.path.basename(path) }), bytes, false);
-}
-
-// SSA has function provenance but no instruction spans. Keep one declaration
-// row per source function and leave generated helper addresses unmapped.
-fn saveDebug(a: Allocator, io: Io, env: std.process.Environ, path: Bytes, img: Bytes, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, l: *const lower.LoweredModule, origins: []const u32, offsets: []const u32) !void {
-    const layout = try macho.debugLayout(img);
-    var files: std.ArrayList(Bytes) = .empty;
-    var ranges: std.ArrayList(debug.Range) = .empty;
-    const Source = struct { id: u32, starts: std.ArrayList(u32) = .empty };
-    var sources: std.AutoHashMapUnmanaged(u32, Source) = .empty;
-    for (offsets, 0..) |off, i| {
-        if (i >= origins.len or origins[i] >= l.fn_specs.items.len) continue;
-        const spec = l.fn_specs.items[origins[i]];
-        if (spec.kind != .fn_item or spec.item_id >= res.items.len) continue;
-        const file = res.items.items(.file_id)[spec.item_id];
-        const node = res.items.items(.ast_node)[spec.item_id];
-        if (file >= ws.files.len) return error.InvalidDebugSource;
-        const ast = ws.files.items(.ast)[file];
-        if (node >= ast.nodes.len) return error.InvalidDebugSource;
-        const tok = ast.nodes.items(.main_tok)[node];
-        const starts = ws.files.items(.lexed)[file].tokens.items(.start);
-        const src = ws.files.items(.src)[file];
-        if (tok >= starts.len or starts[tok] > src.len) return error.InvalidDebugSource;
-        const pos = starts[tok];
-        const entry = try sources.getOrPut(a, file);
-        const source = entry.value_ptr;
-        if (!entry.found_existing) {
-            source.* = .{ .id = @intCast(files.items.len) };
-            try files.append(a, ws.interner.get(ws.files.items(.path)[file]));
-            try source.starts.append(a, 0);
-            for (src, 0..) |c, j| if (c == '\n') {
-                try source.starts.append(a, @intCast(j + 1));
-            };
-        }
-        const lines = source.starts.items;
-        var lo: usize = 0;
-        var hi = lines.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (lines[mid] <= pos) lo = mid + 1 else hi = mid;
-        }
-        const rows = try a.alloc(debug.Row, 1);
-        rows[0] = .{ .pc_off = 0, .file_id = source.id, .line = @intCast(lo), .col = pos - lines[lo - 1] + 1 };
-        const end = if (i + 1 < offsets.len) offsets[i + 1] else layout.text_size;
-        if (end <= off or end > layout.text_size) return error.InvalidFunctionOffset;
-        const code: usize = layout.text_offset;
-        try ranges.append(a, .{ .base_pc = layout.text_addr + off, .size = @intCast(end - off), .map = .{ .id = hash(img[code + off .. code + end]), .name = l.module.functions.items[i].name, .rows = rows } });
-    }
-    if (ranges.items.len == 0) return error.NoDebugFunctions;
-    const index = try debug.SidecarIndex.init(files.items, ranges.items);
-    var out = Io.Writer.Allocating.init(a);
-    const w = &out.writer;
-    try w.writeLeb128(index.files.len);
-    for (index.files) |f| {
-        try w.writeAll(f);
-        try w.writeByte(0);
-    }
-    for (index.ranges) |r| {
-        try w.writeLeb128(r.base_pc - layout.text_addr);
-        try w.writeLeb128(r.size);
-        try w.writeAll(&r.map.id);
-        try w.writeAll(r.map.name);
-        try w.writeByte(0);
-        const row = r.map.rows[0];
-        try w.writeLeb128(row.file_id);
-        try w.writeLeb128(row.line);
-        try w.writeLeb128(row.col);
-    }
-    const store = try debugStore(io, env);
-    defer store.close(io);
-    try extents.write(a, io, store, try debugKey(a, io, path, img), &.{.{ .bytes = out.written(), .compress = true }});
-    try writeDsym(a, io, path, layout.uuid, index);
-}
-
 pub fn cmdDebugInfo(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
     const emit = args.len == 2 and eq(args[1], "--emit-dsym");
     if (!emit and !(args.len == 3 and eq(args[1], "--pc"))) return diagnose("expected debug-info <bin> (--pc <hex> | --emit-dsym)", .{});
@@ -887,32 +556,8 @@ pub fn cmdDebugInfo(init: std.process.Init, args: []const Bytes, stdout: anytype
     const io = init.io;
     const img = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30));
     const layout = try macho.debugLayout(img);
-    const store = try debugStore(io, init.minimal.environ);
-    defer store.close(io);
-    var hit = extents.open(a, io, store, try debugKey(a, io, args[0], img)) catch |err| switch (err) {
-        error.FileNotFound => return diagnose("no debug index for {s}, rebuild with --dsym", .{args[0]}),
-        else => return err,
-    };
-    defer hit.deinit();
-    if (hit.values.len != 1) return error.InvalidDebugIndex;
-    var rd = Io.Reader.fixed(hit.values[0]);
-    const count = try rd.takeLeb128(u32);
-    if (count > rd.bufferedLen()) return error.InvalidDebugSource;
-    const files = try a.alloc(Bytes, count);
-    for (files) |*f| f.* = try rd.takeSentinel(0);
-    var ranges: std.ArrayList(debug.Range) = .empty;
-    while (rd.bufferedLen() != 0) {
-        const off = try rd.takeLeb128(u32);
-        const size = try rd.takeLeb128(u32);
-        if (@as(u64, off) + size > layout.text_size) return error.InvalidFunctionOffset;
-        const id = (try rd.take(32))[0..32].*;
-        const name = try rd.takeSentinel(0);
-        const rows = try a.alloc(debug.Row, 1);
-        rows[0] = .{ .pc_off = 0, .file_id = try rd.takeLeb128(u32), .line = try rd.takeLeb128(u32), .col = try rd.takeLeb128(u32) };
-        try ranges.append(a, .{ .base_pc = try std.math.add(u64, layout.text_addr, off), .size = size, .map = .{ .id = id, .name = name, .rows = rows } });
-    }
-    const index = try debug.SidecarIndex.init(files, ranges.items);
-    if (emit) try writeDsym(a, io, args[0], layout.uuid, index) else {
+    const index = try build_output.readDebug(a, io, init.minimal.environ, args[0], img, layout);
+    if (emit) try build_output.writeDsym(a, io, args[0], layout.uuid, index) else {
         const hex = args[2];
         const pc = std.fmt.parseInt(u64, if (std.mem.startsWith(u8, hex, "0x")) hex[2..] else hex, 16) catch return diagnose("invalid hexadecimal PC", .{});
         const loc = index.symbolize(pc) orelse return diagnose("unmapped PC 0x{x}", .{pc});

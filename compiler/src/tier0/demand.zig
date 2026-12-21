@@ -10,7 +10,6 @@ const lower = @import("../sema/lower.zig");
 const jit = @import("../codegen/jit.zig");
 const ssa = @import("../ir/ssa/mod.zig");
 const slots = @import("slot_table.zig");
-const enc = @import("tier0_aarch64.zig").enc;
 const Allocator = std.mem.Allocator;
 const ItemId = lower.ItemId;
 const parser = lower.parser;
@@ -190,8 +189,8 @@ pub const LazyJitEngine = struct {
             slot.stub = offset.*;
             const back: i19 = @intCast(-@as(i32, @intCast(offset.* / 4)));
             stubs[4 * i ..][0..4].* = .{
-                literal(16, back), enc.movz(17, @intCast(i), 0),
-                literal(15, back), enc.br(15),
+                literal(16, back), arm.movz(17, @intCast(i), 0),
+                literal(15, back), arm.br(15),
             };
         }
         self.data_start = image.words.items.len * 4;
@@ -403,9 +402,6 @@ pub const LazyJitEngine = struct {
         inline for (1..4) |i| words[p.word_idx + i] = arm.movk(p.rd, @truncate(target >> (16 * i)), i);
     }
 
-    extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-    extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-
     fn branch(site: usize, target: usize) i26 {
         return @intCast(@divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(site)), 4));
     }
@@ -413,10 +409,7 @@ pub const LazyJitEngine = struct {
     fn patch(self: *LazyJitEngine, site: usize, word: u32) void {
         if (!jit.Lazy.supported_host) unreachable;
         const ptr: *u32 = @ptrCast(@alignCast(&self.table.slab[site]));
-        pthread_jit_write_protect_np(0);
-        @atomicStore(u32, ptr, word, .release);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(ptr, 4);
+        @import("../codegen/executable_memory.zig").patch(ptr, word);
     }
     fn publish(self: *LazyJitEngine, a: Allocator, id: ssa.FnId, entry: images.FnEntry, release: bool) !usize {
         const base = self.table.cursor;

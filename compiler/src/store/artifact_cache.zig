@@ -62,6 +62,19 @@ pub const ArtifactCache = struct {
         return .{ .extent = extent, .bytes = bytes };
     }
 
+    /// Unpublished shards need not exist. A journal reference makes
+    /// absence or damage worth reporting before rebuilding. I/O errors
+    /// always propagate, since replacing the shard cannot repair them.
+    fn reusable(self: ArtifactCache, id: ValId, source: enum { staging, journal }) !?Hit {
+        return self.read(id) catch |err| switch (err) {
+            error.Corrupt, error.WrongShard, error.FileNotFound => {
+                if (source == .journal) std.log.warn("extents/{s}: {s}, rebuilding", .{ std.fmt.bytesToHex(id, .lower), @errorName(err) });
+                return null;
+            },
+            else => return err,
+        };
+    }
+
     /// Only an absent manifest entry is a miss. A broken published
     /// reference must surface even if the underlying error is FileNotFound.
     pub fn get(self: ArtifactCache, key: Key) !?Hit {
@@ -79,18 +92,14 @@ pub const ArtifactCache = struct {
         try journal.insert(self.a, self.io, self.dir, .{ .key = key.valId(), .id = id });
     }
     fn stage(self: ArtifactCache, bytes: Bytes, compress: bool) !ValId {
-        const id = extents.hash(bytes);
-        if (self.read(id)) |existing| {
+        const shard = (extents.Entry{ .bytes = bytes, .compress = compress }).identify();
+        if (try self.reusable(shard.id, .staging)) |existing| {
             var hit = existing;
             hit.deinit();
-        } else |err| switch (err) {
-            error.FileNotFound, error.Corrupt, error.WrongShard => {
-                const path = std.fmt.bytesToHex(id, .lower);
-                try extents.write(self.a, self.io, self.dir, &path, &.{.{ .bytes = bytes, .compress = compress }});
-            },
-            else => return err,
+        } else {
+            try shard.publish(self.a, self.io, self.dir);
         }
-        return id;
+        return shard.id;
     }
 };
 
@@ -126,7 +135,7 @@ fn addField(h: *Hash, bytes: Bytes) void {
 }
 
 // Bind to the loaded image even if a concurrent installation replaced its path.
-fn compilerId(io: Io) !ValId {
+pub fn compilerId(io: Io) !ValId {
     if (builtin.os.tag == .macos) {
         const base = std.c._dyld_get_image_header_containing_address(@ptrCast(&compilerId)) orelse return error.MissingCompilerImage;
         const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(base));
@@ -141,16 +150,6 @@ fn compilerId(io: Io) !ValId {
     const mapping = try store.mapReadOnly(file, io, try file.length(io));
     defer store.releaseMapping(mapping);
     return extents.hash(mapping);
-}
-
-fn recover(cache: ArtifactCache, id: ValId) !?Hit {
-    return cache.read(id) catch |err| switch (err) {
-        error.Corrupt, error.WrongShard, error.FileNotFound => {
-            std.log.warn("extents/{s}: {s}, rebuilding", .{ std.fmt.bytesToHex(id, .lower), @errorName(err) });
-            return null;
-        },
-        else => return err,
-    };
 }
 
 // One shard per dependency. Files can be interleaved by the parallel
@@ -217,7 +216,7 @@ pub fn cacheExports(cache: ArtifactCache, ws: *const ws_api.Workspace, compiler:
     defer changes.deinit(cache.a);
     for (keys[0..count], files[0..count], results) |key, members, result| {
         if (result) |value| {
-            if (try recover(cache, value)) |existing| {
+            if (try cache.reusable(value, .journal)) |existing| {
                 var hit = existing;
                 defer hit.deinit();
                 if (hit.bytes.len != 0 and hit.bytes.ptr == hit.extent.mapping.ptr + hit.extent.rows[0].offset) stats.mapped += 1;
@@ -270,24 +269,16 @@ pub fn restore(cache: ArtifactCache, key: Key, path: Bytes, exec: bool, stats: *
         stats.hit_ns = start.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
         return true;
     }
-    var hit = try recover(cache, id) orelse return false;
+    var hit = try cache.reusable(id, .journal) orelse return false;
     defer hit.deinit();
     stats.hit_ns = start.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
     stats.raw = hit.bytes.len;
     stats.disk = hit.extent.mapping.len;
     stats.artifact = id;
     const before = Io.Clock.Timestamp.now(cache.io, .boot);
-    try emit(cache.io, path, hit.bytes, exec);
+    try @import("publication.zig").write(cache.io, .cwd(), path, &.{hit.bytes}, .{});
     stats.materialize_ns = before.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
     return true;
-}
-
-pub fn emit(io: Io, path: Bytes, bytes: Bytes, exec: bool) !void {
-    var file = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, bytes);
-    if (builtin.os.tag != .windows and exec) try file.file.setPermissions(io, .fromMode(0o755));
-    try file.replace(io);
 }
 
 const ws_api = @import("../sema/workspace/mod.zig");
@@ -324,7 +315,7 @@ pub const Probe = struct {
     }
     pub fn fetch(self: Probe, key: Key) !?Hit {
         const id = try journal.lookup(self.c.a, self.c.io, self.c.dir, key.valId()) orelse return null;
-        return recover(self.c, id);
+        return self.c.reusable(id, .journal);
     }
     pub fn lookup(self: Probe) !?Key {
         var hit = try self.fetch(self.index) orelse return null;

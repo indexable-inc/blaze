@@ -1,0 +1,289 @@
+//! Lower operations with fixed argument registers. All register arguments,
+//! including indirect targets, participate in one parallel move.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../../ir/ssa/mod.zig");
+const Function = ssa.Function;
+const ValueId = ssa.ValueId;
+const types = @import("types.zig");
+const CodegenMode = types.CodegenMode;
+const CodegenError = types.CodegenError;
+const SP = types.SP;
+const XZR = types.XZR;
+const SCR0 = types.SCR0;
+const SCR1 = types.SCR1;
+const CallPatch = types.CallPatch;
+const Move = types.Move;
+const emit = @import("emit.zig");
+const dstRegOr = emit.dstRegOr;
+const emitFuelCheck = emit.emitFuelCheck;
+const emitImm64 = emit.emitImm64;
+const emitLoadFromLoc = emit.emitLoadFromLoc;
+const emitStoreToLoc = emit.emitStoreToLoc;
+const emitParallelMoves = emit.emitParallelMoves;
+const emitMemchr = emit.emitMemchr;
+const enc = @import("enc.zig");
+
+const Calls = @This();
+const Sum = @import("../../ir/opt/reductions.zig").Sum;
+allocator: Allocator,
+code: *std.ArrayListUnmanaged(u32),
+func: *const Function,
+mode: CodegenMode,
+locs: []const types.Loc,
+
+fn arguments(self: Calls, args: []const ValueId, indirect: ?ValueId) CodegenError!void {
+    // x0..x7 and x17. No need to grow the block's phi move buffer.
+    var moves: [9]Move = undefined;
+    for (args, 0..) |arg, index| {
+        moves[index] = .{ .dst = .{ .tag = .reg, .val = @intCast(index) }, .src = self.locs[arg] };
+    }
+    var count = args.len;
+    if (indirect) |target| {
+        moves[count] = .{ .dst = .{ .tag = .reg, .val = SCR1 }, .src = self.locs[target] };
+        count += 1;
+    }
+    try emitParallelMoves(self.allocator, self.code, self.func, self.mode, moves[0..count]);
+}
+
+fn result(self: Calls, i: ValueId, reg: u5) CodegenError!void {
+    const dst = self.locs[i];
+    if (dst.tag != .none) try emitStoreToLoc(self.allocator, self.code, dst, reg);
+}
+
+pub const Target = union(enum) { direct: u32, indirect: ValueId };
+
+pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: Allocator, fuel_trap_patches: *std.ArrayListUnmanaged(u32), patch_allocator: Allocator, call_patches: *std.ArrayListUnmanaged(CallPatch)) CodegenError!void {
+    if (target == .indirect and self.mode.isSfi()) return error.UnsupportedOp;
+    const args = self.func.callArgsOf(i);
+    if (self.mode.isSfi()) {
+        // Charge x27 fuel proportional to stack frame size (1 unit per 16 bytes)
+        // so recursive calls cannot exhaust the stack before fuel runs out.
+        const call_fuel: u12 = @intCast(@max(@as(u32, 1), @min(@as(u32, 4095), frame_size >> 4)));
+        try emitFuelCheck(self.allocator, self.code, scratch, fuel_trap_patches, call_fuel);
+    }
+    // Store overflow arguments before shuffling registers. These slots are
+    // disjoint from all sources and this keeps x17 free for indirect calls.
+    if (args.len > 8 + 4096) return error.TooManyCallArgs;
+    const register_count = @min(args.len, 8);
+    for (args[register_count..], 0..) |a, slot| {
+        const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[a], SCR0);
+        try self.code.append(self.allocator, enc.str64Imm(src, SP, @intCast(slot)));
+    }
+
+    try self.arguments(args[0..register_count], switch (target) {
+        .direct => null,
+        .indirect => |v| v,
+    });
+    switch (target) {
+        .indirect => try self.code.append(self.allocator, enc.blr(SCR1)),
+        .direct => |callee| {
+            const patch_idx: u32 = @intCast(self.code.items.len);
+            try self.code.append(self.allocator, enc.NOP);
+            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
+        },
+    }
+    try self.result(i, 0);
+}
+
+pub fn memchr(self: Calls, i: ValueId, page_safe: bool) CodegenError!void {
+    if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+    try self.arguments(&.{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] }, null);
+    try emitMemchr(self.allocator, self.code, page_safe);
+    try self.result(i, 3);
+}
+
+pub const Atomic = enum { add, sub, xchg, @"and", @"or", xor, cas };
+
+pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
+    if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+    // x0 address, x1 operand/expected, x2 replacement, x3 old value, w4 status.
+    const cas = op == .cas;
+    const ty = self.func.insts.items(.ty)[i];
+
+    const args = [_]ValueId{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] };
+    try self.arguments(args[0..if (cas) @as(usize, 3) else 2], null);
+    if (cas and ty == .u8) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xff).?));
+    const retry = self.code.items.len;
+    try self.code.append(self.allocator, switch (ty) {
+        .u64 => enc.ldaxr64(3, 0),
+        .u32 => enc.ldaxr32(3, 0),
+        .u8 => enc.ldaxrb(3, 0),
+        .void, .ptr, .i1 => return error.UnsupportedOp,
+    });
+    try self.code.append(self.allocator, switch (op) {
+        .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
+        .add => enc.addReg(2, 3, 1),
+        .sub => enc.subReg(2, 3, 1),
+        .@"and" => enc.andReg(2, 3, 1),
+        .@"or" => enc.orrReg(2, 3, 1),
+        .xor => enc.eorReg(2, 3, 1),
+        .xchg => enc.movReg(2, 1),
+    });
+    const mismatch = self.code.items.len;
+    if (cas) try self.code.append(self.allocator, 0);
+    try self.code.append(self.allocator, switch (ty) {
+        .u64 => enc.stlxr64(4, 2, 0),
+        .u32 => enc.stlxr32(4, 2, 0),
+        .u8 => enc.stlxrb(4, 2, 0),
+        .void, .ptr, .i1 => unreachable,
+    });
+    try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
+    if (cas) {
+        try self.code.append(self.allocator, enc.b(2));
+        self.code.items[mismatch] = enc.bCond(.ne, @intCast(self.code.items.len - mismatch));
+        try self.code.append(self.allocator, enc.clrex());
+    }
+
+    try self.result(i, 3);
+}
+
+pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum) CodegenError!void {
+    const number = self.func.insts.items(.aux)[i];
+    const dst = self.locs[i];
+    if (number == ssa.SMULH) {
+        const args = self.func.callArgsOf(i);
+        if (args.len != 2) return error.UnsupportedOp;
+        const x = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[0]], SCR0);
+        const y = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[1]], SCR1);
+        const rd = dstRegOr(dst, SCR0);
+        try self.code.append(self.allocator, enc.smulhReg(rd, x, y));
+        try emitStoreToLoc(self.allocator, self.code, dst, rd);
+        return;
+    }
+    if (ssa.Neon.decode(number)) |neon| {
+        @branchHint(.unlikely);
+        return self.vector(i, neon, vectors, sum);
+    }
+    if (self.mode.isSfi()) return error.SyscallForbiddenInSfi;
+
+    const args = self.func.callArgsOf(i);
+    if (args.len > 6) return error.TooManyCallArgs;
+
+    try self.arguments(args, null);
+    // Darwin uses negative trap numbers for Mach and positive
+    // syscall numbers for BSD. SSA stores the low 32 bits.
+    const trap: i32 = @bitCast(number);
+    try emitImm64(self.allocator, self.code, 16, @bitCast(@as(i64, trap)), self.mode);
+    try self.code.append(self.allocator, enc.svc(0x80));
+    if (trap < 0) {
+        // Mach returns its result directly, without BSD carry.
+
+        return self.result(i, 0);
+    }
+    // Darwin returns positive errno with carry set.
+    // fork marks the child in x1. pipe returns a pair in
+    // x0/x1, packed low/high for the scalar SSA syscall ABI.
+    // These instructions preserve NZCV for errno handling.
+    if (number == 2 or number == 42) {
+        try self.code.append(self.allocator, enc.bCond(.cs, 3));
+        if (number == 2) {
+            try self.code.append(self.allocator, enc.cbz(1, 2));
+            try self.code.append(self.allocator, enc.movReg(0, XZR));
+        } else {
+            try self.code.append(self.allocator, enc.lslImm(1, 1, 32));
+            try self.code.append(self.allocator, enc.orrReg(0, 0, 1));
+        }
+    }
+    try self.code.append(self.allocator, enc.bCond(.cc, 2));
+    try self.code.append(self.allocator, enc.subReg(0, XZR, 0));
+
+    try self.result(i, 0);
+}
+
+fn vector(self: Calls, i: ValueId, neon: ssa.VectorOp, vectors: []const u5, sum: Sum) CodegenError!void {
+    const dst = self.locs[i];
+    if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+    const args = self.func.callArgsOf(i);
+    const reduction: Sum = if (neon == .sum) sum else .wrapping;
+    const count = neon.arity();
+    if (args.len != count) return error.UnsupportedOp;
+    const out_reg: u5 = if (neon.vectorResult() and vectors.len != 0) vectors[args[count - 1]] else 0;
+    // Only a read-modify-write needs v0 distinct from both inputs.
+    const load_acc = (neon == .vmla_f64x2 or neon == .vmla_u32x4) and out_reg == 0;
+    var inputs: [2]u5 = if (load_acc) .{ 1, 2 } else .{ 0, 1 };
+    const scalar = neon == .splat or neon == .vsplat64 or neon == .vsplat32 or neon == .viota64;
+    for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |*reg, j| {
+        const v = args[j];
+        if (!scalar and vectors.len != 0 and vectors[v] != 0) {
+            reg.* = vectors[v];
+        } else {
+            const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[v], SCR0);
+            if (neon == .load or neon == .vload128) reg.* = out_reg;
+            if (scalar) {
+                const dup = enc.dup16B(out_reg, base);
+                const size: u32 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
+                try self.code.append(self.allocator, dup + ((size - 1) << 16));
+                if (neon == .viota64) {
+                    try self.code.append(self.allocator, enc.addImm(SCR1, base, 1, false));
+                    try self.code.append(self.allocator, 0x4e181c00 | (@as(u32, SCR1) << 5) | out_reg);
+                }
+                continue;
+            }
+            try self.code.append(self.allocator, enc.ldrQ(reg.*, base, 0));
+        }
+    }
+    const n = inputs[0];
+    const m = inputs[1];
+    if (load_acc) {
+        const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[2]], SCR0);
+        try self.code.append(self.allocator, enc.ldrQ(0, base, 0));
+    }
+    const inst: ?u32 = switch (neon) {
+        .load, .vload128 => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
+        .vstore128 => {
+            if (vectors.len != 0 and vectors[args[1]] != 0) {
+                try self.code.append(self.allocator, enc.orr16B(vectors[args[1]], n, n));
+            } else {
+                const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[1]], SCR0);
+                try self.code.append(self.allocator, enc.strQ(n, base, 0));
+            }
+            return;
+        },
+        .splat, .vsplat64, .vsplat32, .viota64 => null,
+        .vadd_u64x2 => enc.neonBinary(0x4ee08400, out_reg, n, m),
+        .vadd_u32x4 => enc.neonBinary(0x4ea08400, out_reg, n, m),
+        .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
+        .vadd_f64x2 => enc.neonBinary(0x4e60d400, out_reg, n, m),
+        .vmla_f64x2 => enc.neonBinary(0x4e60cc00, out_reg, n, m),
+        .vmul_u64x2 => blk_mul: {
+            try self.code.appendSlice(self.allocator, &enc.mul2D(out_reg, n, m));
+            break :blk_mul null;
+        },
+        .vsum_u64x2 => 0x5ef1b800 | (@as(u32, n) << 5),
+        .eq => enc.cmeq16B(out_reg, n, m),
+        .and_, .vand128 => enc.neonBinary(0x4e201c00, out_reg, n, m),
+        .or_ => enc.orr16B(out_reg, n, m),
+        .xor, .vxor128 => enc.eor16B(out_reg, n, m),
+        .tbl => enc.neonBinary(0x4e000000, out_reg, n, m),
+        .pmax => enc.neonBinary(0x6e20a400, out_reg, n, m),
+        .rev16 => enc.neonBinary(0x4e201800, out_reg, n, 0),
+        .max => enc.umaxv16B(0, n),
+        .min => 0x6e31a800 | (@as(u32, n) << 5),
+        .sum => (switch (reduction) {
+            .bytes => @as(u32, 0x6e303800),
+            .words => @as(u32, 0x6eb03800),
+            .wrapping => @as(u32, 0x4e31b800),
+        }) | (@as(u32, n) << 5),
+        .shrn => blk_shift: {
+            if (self.func.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
+            const shift = self.func.constValueAt(args[1]);
+            if (shift == 0 or shift > 8) return error.UnsupportedOp;
+            break :blk_shift 0x0f008400 | (@as(u32, n) << 5) | (@as(u32, @intCast(16 - shift)) << 16);
+        },
+    };
+    if (inst) |word| try self.code.append(self.allocator, word);
+    if (out_reg != 0) return;
+    if (neon.vectorResult()) {
+        const out = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[count - 1]], SCR0);
+        try self.code.append(self.allocator, enc.strQ(0, out, 0));
+    } else if (dst.tag != .none) {
+        const rd = dstRegOr(dst, SCR0);
+        try self.code.append(self.allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else switch (reduction) {
+            .bytes => enc.umovHalf(rd),
+            .words => enc.fmovDToGpr(rd, 0),
+            .wrapping => if (neon == .vsum_u64x2) enc.fmovDToGpr(rd, 0) else enc.umovW_B0(rd, 0),
+        });
+        try emitStoreToLoc(self.allocator, self.code, dst, rd);
+    }
+}
