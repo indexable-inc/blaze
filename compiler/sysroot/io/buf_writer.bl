@@ -1,0 +1,229 @@
+use super::cursor::{BlazeIoError, BlazeIoErrorKind, BlazeWrite};
+
+pub const DEFAULT_BUF_CAPACITY: usize = 8192;
+
+/// Call flush or into_inner to observe errors. This blaze-zig version only
+/// schedules implicit Drop for zero-sized structs, so scope exit alone can
+/// lose pending bytes. Explicit drop(writer) drains them without reporting errors.
+pub struct BlazeBufWriter<W: BlazeWrite> {
+    inner: Option<W>,
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl<W: BlazeWrite> BlazeBufWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self::with_capacity(DEFAULT_BUF_CAPACITY, inner)
+    }
+
+    pub fn with_capacity(capacity: usize, inner: W) -> Self {
+        Self { inner: Some(inner), buf: Vec::with_capacity(capacity), cap: capacity }
+    }
+
+    pub fn buffer(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    pub fn get_ref(&self) -> &W {
+        match &self.inner {
+            Some(w) => w,
+            None => unreachable!(),
+        }
+    }
+
+    pub fn get_mut(&mut self) -> &mut W {
+        match &mut self.inner {
+            Some(w) => w,
+            None => unreachable!(),
+        }
+    }
+
+    pub fn flush_buf(&mut self) -> Result<(), BlazeIoError> {
+        let mut sent = 0;
+        let len = self.buf.len();
+        while sent < len {
+            let result = match &mut self.inner {
+                Some(w) => w.write(&self.buf[sent..]),
+                None => return Err(BlazeIoError::new(BlazeIoErrorKind::Other)),
+            };
+            let error = match result {
+                Ok(0) => BlazeIoError::new(BlazeIoErrorKind::WriteZero),
+                Ok(n) => {
+                    sent += n;
+                    continue;
+                }
+                Err(e) => e,
+            };
+            // Keep only the unacknowledged suffix for a retry.
+            self.buf.copy_within(sent.., 0);
+            self.buf.truncate(len - sent);
+            return Err(error);
+        }
+        self.buf.clear();
+        Ok(())
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<usize, BlazeIoError> {
+        if data.len() > self.cap - self.buf.len() {
+            self.flush_buf()?;
+        }
+        if data.len() >= self.cap {
+            return self.get_mut().write(data);
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    pub fn write_all(&mut self, data: &[u8]) -> Result<(), BlazeIoError> {
+        let mut sent = 0;
+        while sent < data.len() {
+            let n = self.write(&data[sent..])?;
+            if n == 0 {
+                return Err(BlazeIoError::new(BlazeIoErrorKind::WriteZero));
+            }
+            sent += n;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), BlazeIoError> {
+        self.flush_buf()?;
+        self.get_mut().flush()
+    }
+
+    pub fn into_inner(mut self) -> Result<W, BlazeIoError> {
+        let result = self.flush_buf();
+        let inner = self.inner.take();
+        result?;
+        match inner {
+            Some(w) => Ok(w),
+            None => Err(BlazeIoError::new(BlazeIoErrorKind::Other)),
+        }
+    }
+}
+
+impl<W: BlazeWrite> BlazeWrite for BlazeBufWriter<W> {
+    fn write(&mut self, data: &[u8]) -> Result<usize, BlazeIoError> {
+        BlazeBufWriter::write(self, data)
+    }
+
+    fn flush(&mut self) -> Result<(), BlazeIoError> {
+        BlazeBufWriter::flush(self)
+    }
+}
+
+impl<W: BlazeWrite> Drop for BlazeBufWriter<W> {
+    fn drop(&mut self) {
+        if self.inner.is_some() && !self.buf.is_empty() {
+            let _ = self.flush_buf();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlazeBufWriter;
+    use super::super::cursor::{BlazeIoError, BlazeWrite};
+
+    struct CountingWriter {
+        calls: usize,
+        bytes: usize,
+    }
+
+    impl BlazeWrite for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> Result<usize, BlazeIoError> {
+            self.calls += 1;
+            self.bytes += data.len();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> Result<(), BlazeIoError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn coalesces_tiny_writes() {
+        let mut writer = BlazeBufWriter::new(CountingWriter { calls: 0, bytes: 0 });
+        let mut i = 0;
+        while i < 1000 {
+            assert!(writer.write_all(b"12345678").is_ok());
+            i += 1;
+        }
+        assert_eq!(writer.get_ref().calls, 0);
+        assert_eq!(writer.buffer().len(), 8000);
+        assert!(writer.flush().is_ok());
+        assert_eq!(writer.get_ref().calls, 1);
+        assert_eq!(writer.get_ref().bytes, 8000);
+    }
+
+    #[test]
+    fn passes_large_writes_through_after_drain() {
+        let mut writer = BlazeBufWriter::with_capacity(4, CountingWriter { calls: 0, bytes: 0 });
+        assert!(writer.write_all(b"abc").is_ok());
+        assert!(writer.write_all(b"defg").is_ok());
+        assert!(writer.buffer().is_empty());
+        assert_eq!(writer.get_mut().calls, 2);
+        assert!(writer.write_all(b"h").is_ok());
+        match writer.into_inner() {
+            Ok(w) => assert_eq!(w.bytes, 8),
+            Err(_) => assert!(false),
+        }
+    }
+
+    struct ShortWriter {
+        calls: usize,
+    }
+
+    impl BlazeWrite for ShortWriter {
+        fn write(&mut self, data: &[u8]) -> Result<usize, BlazeIoError> {
+            self.calls += 1;
+            if self.calls == 1 { return Ok(1); }
+            if self.calls == 2 { return Ok(0); }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> Result<(), BlazeIoError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn retries_only_unsent_bytes() {
+        let mut writer = BlazeBufWriter::new(ShortWriter { calls: 0 });
+        assert!(writer.write_all(b"abc").is_ok());
+        assert!(writer.flush().is_err());
+        assert_eq!(writer.buffer().len(), 2);
+        assert_eq!(writer.buffer()[0], b'b');
+        assert!(writer.flush().is_ok());
+        assert_eq!(writer.get_ref().calls, 3);
+    }
+
+    struct ByteCounter<'a> {
+        total: &'a mut usize,
+    }
+
+    impl<'a> BlazeWrite for ByteCounter<'a> {
+        fn write(&mut self, data: &[u8]) -> Result<usize, BlazeIoError> {
+            *self.total += data.len();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> Result<(), BlazeIoError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drop_drains_pending_bytes() {
+        let mut total = 0usize;
+        let mut writer = BlazeBufWriter::new(ByteCounter { total: &mut total });
+        assert!(writer.write_all(b"abc").is_ok());
+        drop(writer);
+        assert_eq!(total, 3);
+    }
+}

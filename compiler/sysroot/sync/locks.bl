@@ -1,0 +1,420 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::ptr;
+
+#[repr(C)]
+struct Timespec { tv_sec: i64, tv_nsec: i64 }
+
+extern "C" {
+    fn abort() -> !;
+    fn calloc(n: usize, size: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn clock_gettime(id: i32, tp: *mut Timespec) -> i32;
+    fn pthread_mutex_init(p: *mut u8, attr: *mut u8) -> i32;
+    fn pthread_mutex_destroy(p: *mut u8) -> i32;
+    fn pthread_mutex_lock(p: *mut u8) -> i32;
+    fn pthread_mutex_trylock(p: *mut u8) -> i32;
+    fn pthread_mutex_unlock(p: *mut u8) -> i32;
+    fn pthread_rwlock_init(p: *mut u8, attr: *mut u8) -> i32;
+    fn pthread_rwlock_destroy(p: *mut u8) -> i32;
+    fn pthread_rwlock_rdlock(p: *mut u8) -> i32;
+    fn pthread_rwlock_tryrdlock(p: *mut u8) -> i32;
+    fn pthread_rwlock_wrlock(p: *mut u8) -> i32;
+    fn pthread_rwlock_trywrlock(p: *mut u8) -> i32;
+    fn pthread_rwlock_unlock(p: *mut u8) -> i32;
+    fn pthread_cond_init(p: *mut u8, attr: *mut u8) -> i32;
+    fn pthread_cond_destroy(p: *mut u8) -> i32;
+    fn pthread_cond_signal(p: *mut u8) -> i32;
+    fn pthread_cond_broadcast(p: *mut u8) -> i32;
+    fn pthread_cond_wait(p: *mut u8, mutex: *mut u8) -> i32;
+    fn pthread_cond_timedwait(p: *mut u8, mutex: *mut u8, tp: *const Timespec) -> i32;
+}
+
+fn sync_check(code: i32) { assert_eq!(code, 0); }
+fn sync_alloc(bytes: usize) -> *mut u8 {
+    let p = unsafe { calloc(1, bytes) };
+    assert!(!p.is_null());
+    p
+}
+
+// The native handle stays pinned. Only guards can access the boxed value.
+pub struct BlazeMutex<T> { raw: *mut u8, value: *mut T }
+unsafe impl<T: Send> Send for BlazeMutex<T> {}
+unsafe impl<T: Send> Sync for BlazeMutex<T> {}
+impl<T> BlazeMutex<T> {
+    pub fn new(value: T) -> Self {
+        let raw = sync_alloc(64);
+        unsafe {
+            let rc = pthread_mutex_init(raw, ptr::null_mut());
+            if rc != 0 { free(raw); sync_check(rc); }
+        }
+        Self { raw, value: Box::into_raw(Box::new(value)) }
+    }
+    pub fn get_mut(&mut self) -> &mut T { unsafe { &mut *self.value } }
+    pub fn into_inner(mut self) -> T {
+        let value = self.value;
+        self.value = ptr::null_mut();
+        drop(self);
+        unsafe { *Box::from_raw(value) }
+    }
+    pub fn lock(&self) -> BlazeMutexGuard<'_, T> {
+        unsafe { sync_check(pthread_mutex_lock(self.raw)); }
+        BlazeMutexGuard { owner: self, handle: self.raw }
+    }
+    pub fn try_lock(&self) -> Option<BlazeMutexGuard<'_, T>> {
+        let rc = unsafe { pthread_mutex_trylock(self.raw) };
+        if rc != 0 { return None; }
+        Some(BlazeMutexGuard { owner: self, handle: self.raw })
+    }
+}
+impl<T> Drop for BlazeMutex<T> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                sync_check(pthread_mutex_destroy(self.raw));
+                free(self.raw);
+                self.raw = ptr::null_mut();
+                if !self.value.is_null() { drop(Box::from_raw(self.value)); }
+                self.value = ptr::null_mut();
+            }
+        }
+    }
+}
+pub struct BlazeMutexGuard<'a, T> { owner: &'a BlazeMutex<T>, handle: *mut u8 }
+impl<'a, T> BlazeMutexGuard<'a, T> {
+    pub fn get(&self) -> &T { unsafe { &*self.owner.value } }
+    pub fn get_mut(&mut self) -> &mut T { unsafe { &mut *self.owner.value } }
+}
+impl<'a, T> Drop for BlazeMutexGuard<'a, T> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { sync_check(pthread_mutex_unlock(self.handle)); }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+// The native handle stays pinned. Only guards can access the boxed value.
+pub struct BlazeRwLock<T> { raw: *mut u8, value: *mut T }
+unsafe impl<T: Send> Send for BlazeRwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for BlazeRwLock<T> {}
+impl<T> BlazeRwLock<T> {
+    pub fn new(value: T) -> Self {
+        let raw = sync_alloc(256);
+        unsafe {
+            let rc = pthread_rwlock_init(raw, ptr::null_mut());
+            if rc != 0 { free(raw); sync_check(rc); }
+        }
+        Self { raw, value: Box::into_raw(Box::new(value)) }
+    }
+    pub fn get_mut(&mut self) -> &mut T { unsafe { &mut *self.value } }
+    pub fn into_inner(mut self) -> T {
+        let value = self.value;
+        self.value = ptr::null_mut();
+        drop(self);
+        unsafe { *Box::from_raw(value) }
+    }
+    pub fn read(&self) -> BlazeRwLockReadGuard<'_, T> {
+        unsafe { sync_check(pthread_rwlock_rdlock(self.raw)); }
+        BlazeRwLockReadGuard { owner: self, handle: self.raw }
+    }
+    pub fn try_read(&self) -> Option<BlazeRwLockReadGuard<'_, T>> {
+        let rc = unsafe { pthread_rwlock_tryrdlock(self.raw) };
+        if rc != 0 { return None; }
+        Some(BlazeRwLockReadGuard { owner: self, handle: self.raw })
+    }
+    pub fn write(&self) -> BlazeRwLockWriteGuard<'_, T> {
+        unsafe { sync_check(pthread_rwlock_wrlock(self.raw)); }
+        BlazeRwLockWriteGuard { owner: self, handle: self.raw }
+    }
+    pub fn try_write(&self) -> Option<BlazeRwLockWriteGuard<'_, T>> {
+        let rc = unsafe { pthread_rwlock_trywrlock(self.raw) };
+        if rc != 0 { return None; }
+        Some(BlazeRwLockWriteGuard { owner: self, handle: self.raw })
+    }
+}
+impl<T> Drop for BlazeRwLock<T> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                sync_check(pthread_rwlock_destroy(self.raw));
+                free(self.raw);
+                self.raw = ptr::null_mut();
+                if !self.value.is_null() { drop(Box::from_raw(self.value)); }
+                self.value = ptr::null_mut();
+            }
+        }
+    }
+}
+pub struct BlazeRwLockReadGuard<'a, T> { owner: &'a BlazeRwLock<T>, handle: *mut u8 }
+impl<'a, T> BlazeRwLockReadGuard<'a, T> {
+    pub fn get(&self) -> &T { unsafe { &*self.owner.value } }
+}
+impl<'a, T> Drop for BlazeRwLockReadGuard<'a, T> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { sync_check(pthread_rwlock_unlock(self.handle)); }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+pub struct BlazeRwLockWriteGuard<'a, T> { owner: &'a BlazeRwLock<T>, handle: *mut u8 }
+impl<'a, T> BlazeRwLockWriteGuard<'a, T> {
+    pub fn get(&self) -> &T { unsafe { &*self.owner.value } }
+    pub fn get_mut(&mut self) -> &mut T { unsafe { &mut *self.owner.value } }
+}
+impl<'a, T> Drop for BlazeRwLockWriteGuard<'a, T> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { sync_check(pthread_rwlock_unlock(self.handle)); }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+// The mutex serializes writers. Acquire readers observe only published values.
+pub struct BlazeOnceLock<T> {
+    gate: BlazeMutex<()>,
+    state: AtomicUsize,
+    slot: UnsafeCell<MaybeUninit<T>>,
+}
+unsafe impl<T: Send + Sync> Sync for BlazeOnceLock<T> {}
+impl<T> BlazeOnceLock<T> {
+    pub fn new() -> Self {
+        Self { gate: BlazeMutex::new(()), state: AtomicUsize::new(0),
+               slot: UnsafeCell::new(MaybeUninit::uninit()) }
+    }
+    pub fn get(&self) -> Option<&T> {
+        if self.state.load(Ordering::Acquire) != 2 { return None; }
+        unsafe { Some(&*(*self.slot.get()).as_ptr()) }
+    }
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let guard = self.gate.lock();
+        if self.state.load(Ordering::Acquire) == 2 { drop(guard); return Err(value); }
+        self.state.store(1, Ordering::Relaxed);
+        unsafe { ptr::write((*self.slot.get()).as_mut_ptr(), value); }
+        self.state.store(2, Ordering::Release);
+        drop(guard);
+        Ok(())
+    }
+    pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
+        if let Some(value) = self.get() { return value; }
+        let guard = self.gate.lock();
+        if self.state.load(Ordering::Acquire) != 2 {
+            self.state.store(1, Ordering::Relaxed);
+            unsafe { ptr::write((*self.slot.get()).as_mut_ptr(), f()); }
+            self.state.store(2, Ordering::Release);
+        }
+        drop(guard);
+        unsafe { &*(*self.slot.get()).as_ptr() }
+    }
+    pub fn take(&mut self) -> Option<T> {
+        if self.state.load(Ordering::Acquire) != 2 { return None; }
+        self.state.store(0, Ordering::Relaxed);
+        unsafe { Some(ptr::read((*self.slot.get()).as_ptr())) }
+    }
+    pub fn into_inner(mut self) -> Option<T> { let value = self.take(); drop(self); value }
+}
+impl<T> Drop for BlazeOnceLock<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+        unsafe { ptr::drop_in_place(&mut self.gate); }
+    }
+}
+
+pub struct BlazeSendError<T>(pub T);
+pub struct BlazeRecvError;
+pub enum BlazeTryRecvError { Empty, Disconnected }
+pub enum BlazeRecvTimeoutError { Timeout, Disconnected }
+
+pub struct BlazeChannel<T> {
+    refs: AtomicUsize,
+    sender_count: AtomicUsize,
+    mutex: *mut u8,
+    cond: *mut u8,
+    ring: *mut Ring<T>,
+}
+struct Ring<T> {
+    slots: *mut *mut T, head: usize, len: usize, cap: usize,
+    receiver_alive: bool,
+}
+pub struct BlazeSender<T> { shared: *mut BlazeChannel<T> }
+pub struct BlazeReceiver<T> { shared: *mut BlazeChannel<T> }
+
+// Only the mutex holder touches the ring. Each endpoint owns one reference.
+unsafe impl<T: Send> Send for BlazeSender<T> {}
+unsafe impl<T: Send> Sync for BlazeSender<T> {}
+unsafe impl<T: Send> Send for BlazeReceiver<T> {}
+
+impl<T> BlazeChannel<T> {
+    pub fn new() -> (BlazeSender<T>, BlazeReceiver<T>) {
+        BlazeChannel::<T>::with_capacity(8)
+    }
+    pub fn with_capacity(cap: usize) -> (BlazeSender<T>, BlazeReceiver<T>) {
+        let n = if cap == 0 { 1 } else { cap };
+        assert!(n <= isize::MAX as usize / 8);
+        unsafe {
+            let mutex = sync_alloc(64);
+            let cond = sync_alloc(64);
+            sync_check(pthread_mutex_init(mutex, ptr::null_mut()));
+            sync_check(pthread_cond_init(cond, ptr::null_mut()));
+            let ring = Box::into_raw(Box::new(Ring::<T> {
+                slots: sync_alloc(n * 8) as *mut *mut T,
+                head: 0, len: 0, cap: n, receiver_alive: true,
+            }));
+            let shared = Box::into_raw(Box::new(BlazeChannel::<T> {
+                refs: AtomicUsize::new(2), sender_count: AtomicUsize::new(1),
+                mutex, cond, ring,
+            }));
+            (BlazeSender { shared }, BlazeReceiver { shared })
+        }
+    }
+    unsafe fn release_endpoint(p: *mut BlazeChannel<T>) {
+        if (*p).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let r = (*p).ring;
+            while (*r).len > 0 { drop((*r).pop_front()); }
+            free((*r).slots as *mut u8);
+            drop(Box::from_raw(r));
+            sync_check(pthread_cond_destroy((*p).cond));
+            sync_check(pthread_mutex_destroy((*p).mutex));
+            free((*p).cond);
+            free((*p).mutex);
+            drop(Box::from_raw(p));
+        }
+    }
+}
+impl<T> Ring<T> {
+    unsafe fn pop_front(&mut self) -> T {
+        let item = *self.slots.add(self.head);
+        self.head = (self.head + 1) % self.cap;
+        self.len -= 1;
+        *Box::from_raw(item)
+    }
+    unsafe fn enqueue(&mut self, value: T) {
+        if self.len == self.cap {
+            assert!(self.cap <= isize::MAX as usize / 16);
+            let next = sync_alloc(self.cap * 16) as *mut *mut T;
+            let mut i = 0usize;
+            while i < self.len {
+                *next.add(i) = *self.slots.add((self.head + i) % self.cap);
+                i += 1;
+            }
+            free(self.slots as *mut u8);
+            self.slots = next;
+            self.head = 0;
+            self.cap *= 2;
+        }
+        let tail = (self.head + self.len) % self.cap;
+        *self.slots.add(tail) = Box::into_raw(Box::new(value));
+        self.len += 1;
+    }
+}
+impl<T> BlazeSender<T> {
+    pub fn clone_sender(&self) -> BlazeSender<T> {
+        unsafe {
+            let p = self.shared;
+            let old = (*p).refs.fetch_add(1, Ordering::Relaxed);
+            if old > isize::MAX as usize { abort(); }
+            (*p).sender_count.fetch_add(1, Ordering::Relaxed);
+            BlazeSender { shared: p }
+        }
+    }
+    pub fn send(&self, value: T) -> Result<(), BlazeSendError<T>> {
+        unsafe {
+            let p = self.shared;
+            sync_check(pthread_mutex_lock((*p).mutex));
+            let r = (*p).ring;
+            if !(*r).receiver_alive {
+                sync_check(pthread_mutex_unlock((*p).mutex));
+                return Err(BlazeSendError(value));
+            }
+            (*r).enqueue(value);
+            sync_check(pthread_cond_signal((*p).cond));
+            sync_check(pthread_mutex_unlock((*p).mutex));
+            Ok(())
+        }
+    }
+}
+impl<T> Clone for BlazeSender<T> {
+    fn clone(&self) -> Self { self.clone_sender() }
+}
+impl<T> Drop for BlazeSender<T> {
+    fn drop(&mut self) {
+        if self.shared.is_null() { return; }
+        let p = self.shared;
+        self.shared = ptr::null_mut();
+        unsafe {
+            sync_check(pthread_mutex_lock((*p).mutex));
+            if (*p).sender_count.fetch_sub(1, Ordering::Release) == 1 {
+                sync_check(pthread_cond_broadcast((*p).cond));
+            }
+            sync_check(pthread_mutex_unlock((*p).mutex));
+            BlazeChannel::<T>::release_endpoint(p);
+        }
+    }
+}
+impl<T> Drop for BlazeReceiver<T> {
+    fn drop(&mut self) {
+        if self.shared.is_null() { return; }
+        let p = self.shared;
+        self.shared = ptr::null_mut();
+        unsafe {
+            sync_check(pthread_mutex_lock((*p).mutex));
+            (*(*p).ring).receiver_alive = false;
+            sync_check(pthread_mutex_unlock((*p).mutex));
+            BlazeChannel::<T>::release_endpoint(p);
+        }
+    }
+}
+impl<T> BlazeReceiver<T> {
+    pub fn try_recv(&self) -> Result<T, BlazeTryRecvError> {
+        self.receive(false, ptr::null())
+    }
+    pub fn recv(&self) -> Result<T, BlazeRecvError> {
+        match self.receive(true, ptr::null()) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(BlazeRecvError),
+        }
+    }
+    pub fn recv_timeout(&self, timeout_ms: u64) -> Result<T, BlazeRecvTimeoutError> {
+        let mut end = Timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { sync_check(clock_gettime(0, &mut end)); }
+        let ns = end.tv_nsec + (timeout_ms % 1000) as i64 * 1000000;
+        end.tv_sec += (timeout_ms / 1000) as i64 + ns / 1000000000;
+        end.tv_nsec = ns % 1000000000;
+        match self.receive(true, &end) {
+            Ok(v) => Ok(v),
+            Err(BlazeTryRecvError::Empty) => Err(BlazeRecvTimeoutError::Timeout),
+            Err(BlazeTryRecvError::Disconnected) => Err(BlazeRecvTimeoutError::Disconnected),
+        }
+    }
+    fn receive(&self, wait: bool, end: *const Timespec) -> Result<T, BlazeTryRecvError> {
+        unsafe {
+            let p = self.shared;
+            let r = (*p).ring;
+            sync_check(pthread_mutex_lock((*p).mutex));
+            let mut expired = !wait;
+            while (*r).len == 0 {
+                if (*p).sender_count.load(Ordering::Acquire) == 0 {
+                    sync_check(pthread_mutex_unlock((*p).mutex));
+                    return Err(BlazeTryRecvError::Disconnected);
+                }
+                if expired {
+                    sync_check(pthread_mutex_unlock((*p).mutex));
+                    return Err(BlazeTryRecvError::Empty);
+                }
+                if end.is_null() {
+                    sync_check(pthread_cond_wait((*p).cond, (*p).mutex));
+                } else {
+                    let rc = pthread_cond_timedwait((*p).cond, (*p).mutex, end);
+                    if rc == 60 || rc == 110 { expired = true; }
+                    else { sync_check(rc); }
+                }
+            }
+            let value = (*r).pop_front();
+            sync_check(pthread_mutex_unlock((*p).mutex));
+            Ok(value)
+        }
+    }
+}

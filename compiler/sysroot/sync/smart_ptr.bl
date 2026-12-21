@@ -1,0 +1,259 @@
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
+extern "C" { fn abort() -> !; }
+
+struct RcInner<T> {
+    strong: usize,
+    value: MaybeUninit<T>,
+}
+
+pub struct BlazeRc<T> {
+    ptr: *mut RcInner<T>,
+}
+
+impl<T> BlazeRc<T> {
+    pub fn new(value: T) -> BlazeRc<T> {
+        let inner = RcInner {
+            strong: 1usize,
+            value: MaybeUninit::new(value),
+        };
+        BlazeRc { ptr: Box::into_raw(Box::new(inner)) }
+    }
+
+    pub fn strong_count(this: &BlazeRc<T>) -> usize {
+        // A borrowed owner keeps the allocation live.
+        unsafe { (*this.ptr).strong }
+    }
+
+    pub fn clone(&self) -> BlazeRc<T> {
+        // Increment before publishing another owner. Never wrap to zero.
+        unsafe {
+            let old = (*self.ptr).strong;
+            if old > isize::MAX as usize {
+                abort();
+            }
+            (*self.ptr).strong = old + 1;
+        }
+        BlazeRc { ptr: self.ptr }
+    }
+
+    pub fn as_ref(&self) -> &T {
+        // Every live owner holds an initialized value.
+        unsafe { &*(*self.ptr).value.as_ptr() }
+    }
+
+    pub fn get(&self) -> &T {
+        self.as_ref()
+    }
+
+    pub fn get_mut(this: &mut BlazeRc<T>) -> Option<&mut T> {
+        if BlazeRc::strong_count(this) != 1 {
+            return None;
+        }
+        // No weak handles can create a competing owner.
+        unsafe { Some(&mut *(*this.ptr).value.as_mut_ptr()) }
+    }
+
+    pub fn try_unwrap(mut this: BlazeRc<T>) -> Result<T, BlazeRc<T>> {
+        // Claim the only value and leave MaybeUninit inert during deallocation.
+        unsafe {
+            if (*this.ptr).strong != 1 {
+                return Err(this);
+            }
+            let value = core::ptr::read((*this.ptr).value.as_ptr());
+            drop(Box::from_raw(this.ptr));
+            this.ptr = core::ptr::null_mut();
+            Ok(value)
+        }
+    }
+
+    pub fn ptr_eq(a: &BlazeRc<T>, b: &BlazeRc<T>) -> bool {
+        a.ptr == b.ptr
+    }
+}
+
+impl<T> Clone for BlazeRc<T> {
+    fn clone(&self) -> BlazeRc<T> {
+        BlazeRc::clone(self)
+    }
+}
+
+impl<T> Drop for BlazeRc<T> {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        let ptr = self.ptr;
+        self.ptr = core::ptr::null_mut();
+        // Only the final owner destroys the payload and reclaims the box.
+        unsafe {
+            (*ptr).strong -= 1;
+            if (*ptr).strong == 0 {
+                core::ptr::drop_in_place((*ptr).value.as_mut_ptr());
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
+struct ArcInner<T> {
+    strong: AtomicUsize,
+    value: MaybeUninit<T>,
+}
+
+pub struct BlazeArc<T> {
+    ptr: *mut ArcInner<T>,
+}
+
+// Sharing an allocation permits both shared access and final destruction.
+unsafe impl<T: Send + Sync> Send for BlazeArc<T> {}
+unsafe impl<T: Send + Sync> Sync for BlazeArc<T> {}
+
+impl<T> BlazeArc<T> {
+    pub fn new(value: T) -> BlazeArc<T> {
+        let inner = ArcInner {
+            strong: AtomicUsize::new(1),
+            value: MaybeUninit::new(value),
+        };
+        BlazeArc { ptr: Box::into_raw(Box::new(inner)) }
+    }
+
+    pub fn strong_count(this: &BlazeArc<T>) -> usize {
+        // A borrowed owner keeps the allocation live.
+        unsafe { (*this.ptr).strong.load(Ordering::Acquire) }
+    }
+
+    pub fn clone(&self) -> BlazeArc<T> {
+        // Increment before publishing another owner. Never wrap to zero.
+        unsafe {
+            let old = (*self.ptr).strong.fetch_add(1, Ordering::Relaxed);
+            if old > isize::MAX as usize {
+                abort();
+            }
+        }
+        BlazeArc { ptr: self.ptr }
+    }
+
+    pub fn as_ref(&self) -> &T {
+        // Every live owner holds an initialized value.
+        unsafe { &*(*self.ptr).value.as_ptr() }
+    }
+
+    pub fn get(&self) -> &T {
+        self.as_ref()
+    }
+
+    pub fn get_mut(this: &mut BlazeArc<T>) -> Option<&mut T> {
+        if BlazeArc::strong_count(this) != 1 {
+            return None;
+        }
+        // No weak handles can create a competing owner.
+        unsafe { Some(&mut *(*this.ptr).value.as_mut_ptr()) }
+    }
+
+    pub fn try_unwrap(mut this: BlazeArc<T>) -> Result<T, BlazeArc<T>> {
+        // Claim the only value and leave MaybeUninit inert during deallocation.
+        unsafe {
+            if (*this.ptr).strong.compare_exchange(1, 0, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                return Err(this);
+            }
+            let value = core::ptr::read((*this.ptr).value.as_ptr());
+            drop(Box::from_raw(this.ptr));
+            this.ptr = core::ptr::null_mut();
+            Ok(value)
+        }
+    }
+
+    pub fn ptr_eq(a: &BlazeArc<T>, b: &BlazeArc<T>) -> bool {
+        a.ptr == b.ptr
+    }
+}
+
+impl<T> Clone for BlazeArc<T> {
+    fn clone(&self) -> BlazeArc<T> {
+        BlazeArc::clone(self)
+    }
+}
+
+impl<T> Drop for BlazeArc<T> {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        let ptr = self.ptr;
+        self.ptr = core::ptr::null_mut();
+        // Only the final owner destroys the payload and reclaims the box.
+        unsafe {
+            if (*ptr).strong.fetch_sub(1, Ordering::Release) == 1 {
+                (*ptr).strong.load(Ordering::Acquire);
+                core::ptr::drop_in_place((*ptr).value.as_mut_ptr());
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
+
+// Check ownership transfers with an observable, non-Copy payload.
+#[cfg(test)]
+struct CountDrop { count: *mut usize }
+#[cfg(test)]
+impl Drop for CountDrop {
+    fn drop(&mut self) { unsafe { *self.count += 1; } }
+}
+
+#[test]
+fn rc_ownership() {
+    let mut count = 0usize;
+    let mut a = BlazeRc::new(CountDrop { count: &mut count });
+    let b = a.clone();
+    assert!(BlazeRc::ptr_eq(&a, &b));
+    assert_eq!(BlazeRc::strong_count(&a), 2);
+    assert!(BlazeRc::get_mut(&mut a).is_none());
+    match BlazeRc::try_unwrap(b) {
+        Err(other) => drop(other),
+        Ok(_) => assert!(false),
+    }
+    assert_eq!(BlazeRc::strong_count(&a), 1);
+    assert_eq!(count, 0);
+    assert!(BlazeRc::get_mut(&mut a).is_some());
+    match BlazeRc::try_unwrap(a) {
+        Ok(value) => {
+            assert_eq!(count, 0);
+            drop(value);
+        }
+        Err(_) => assert!(false),
+    }
+    assert_eq!(count, 1);
+    let last = BlazeRc::new(CountDrop { count: &mut count });
+    drop(last);
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn arc_ownership() {
+    let mut count = 0usize;
+    let mut a = BlazeArc::new(CountDrop { count: &mut count });
+    let b = a.clone();
+    assert!(BlazeArc::ptr_eq(&a, &b));
+    assert_eq!(BlazeArc::strong_count(&a), 2);
+    assert!(BlazeArc::get_mut(&mut a).is_none());
+    match BlazeArc::try_unwrap(b) {
+        Err(other) => drop(other),
+        Ok(_) => assert!(false),
+    }
+    assert_eq!(BlazeArc::strong_count(&a), 1);
+    assert_eq!(count, 0);
+    assert!(BlazeArc::get_mut(&mut a).is_some());
+    match BlazeArc::try_unwrap(a) {
+        Ok(value) => {
+            assert_eq!(count, 0);
+            drop(value);
+        }
+        Err(_) => assert!(false),
+    }
+    assert_eq!(count, 1);
+    let last = BlazeArc::new(CountDrop { count: &mut count });
+    drop(last);
+    assert_eq!(count, 2);
+}

@@ -1,0 +1,302 @@
+pub mod traits;
+pub mod sources;
+pub mod adapters;
+
+pub use traits::{BlazeIterator, BlazeDoubleEndedIterator, BlazeExactSizeIterator};
+pub use sources::{
+    SliceIter, RangeIter, RangeInclusiveIter, RangeFromIter, OnceIter, EmptyIter, RepeatIter,
+    slice_iter, range_iter, range_inclusive, range_from, once, empty, repeat,
+};
+pub use adapters::{
+    MapIter, FilterIter, FilterMapIter, EnumerateIter, TakeIter, SkipIter, StepByIter,
+    ChainIter, ZipIter, PeekableIter, RevIter, FuseIter,
+};
+
+#[test]
+fn infinite_pipeline() {
+    let mut it = range_from(0).filter(|x| *x % 2 == 0).map(|x| x + 1).take(10);
+    let mut i = 0u64;
+    while i < 10 {
+        assert_eq!(it.next(), Some(i * 2 + 1));
+        i += 1;
+    }
+    assert!(it.next().is_none());
+}
+
+#[test]
+fn infinite_repeat() {
+    let it = TakeIter::new(repeat(42u64), 5);
+    let v = it.collect_vec();
+    assert_eq!(v.len(), 5);
+    assert_eq!(v[4], 42);
+}
+
+struct Pulses<'a> { polls: &'a mut usize }
+
+impl<'a> BlazeIterator for Pulses<'a> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        *self.polls += 1;
+        if *self.polls == 2 { None } else { Some(*self.polls) }
+    }
+}
+
+#[test]
+fn demand() {
+    let mut polls = 0usize;
+    {
+        let mut it = Pulses { polls: &mut polls }.map(|x| x + 1).take(1);
+        assert_eq!(it.next(), Some(2usize));
+        assert!(it.next().is_none());
+    }
+    assert_eq!(polls, 1);
+}
+
+#[test]
+fn fuse_stops_polling() {
+    let mut polls = 0usize;
+    {
+        let mut it = Pulses { polls: &mut polls }.fuse();
+        assert_eq!(it.next(), Some(1usize));
+        assert!(it.next().is_none());
+        assert!(it.next().is_none());
+    }
+    assert_eq!(polls, 2);
+}
+
+#[test]
+fn full_inclusive() {
+    let mut it = range_inclusive(0u64, u64::MAX);
+    assert_eq!(it.next(), Some(0u64));
+    assert_eq!(it.next_back(), Some(u64::MAX));
+    assert_eq!(it.next_back(), Some(u64::MAX - 1));
+    assert_eq!(it.next(), Some(1u64));
+}
+
+#[test]
+fn inclusive_top() {
+    let mut it = range_inclusive(u64::MAX - 2, u64::MAX);
+    assert_eq!(it.next(), Some(u64::MAX - 2));
+    assert_eq!(it.next(), Some(u64::MAX - 1));
+    assert_eq!(it.next(), Some(u64::MAX));
+    assert!(it.next().is_none());
+    assert!(it.next_back().is_none());
+}
+
+#[test]
+fn inclusive_singletons() {
+    let mut high = range_inclusive(u64::MAX, u64::MAX);
+    assert_eq!(high.next(), Some(u64::MAX));
+    assert!(high.next().is_none());
+    let mut low = range_inclusive(0, 0);
+    assert_eq!(low.next_back(), Some(0u64));
+    assert!(low.next().is_none());
+    let mut backwards = range_inclusive(5, 4);
+    assert!(backwards.next().is_none());
+    assert!(backwards.next_back().is_none());
+}
+
+#[test]
+fn composition() {
+    let mut it = empty::<u64>().chain(once(1u64)).chain(range_iter(2, 10))
+        .skip(1).step_by(3).enumerate().zip(range_from(10));
+    let Some(((i, x), y)) = it.next() else { assert!(false); return; };
+    assert_eq!(i, 0);
+    assert_eq!(x, 2);
+    assert_eq!(y, 10);
+    assert_eq!(it.count(), 2);
+}
+
+#[test]
+fn lookahead() {
+    let mut it = PeekableIter::new(RevIter::new(range_iter(1, 4)));
+    assert_eq!(it.peek(), Some(&3u64));
+    assert_eq!(it.peek(), Some(&3u64));
+    assert_eq!(it.next(), Some(3u64));
+    assert_eq!(it.last(), Some(1u64));
+}
+
+#[test]
+fn selected_values() {
+    let it = range_iter(0, 6).filter_map(|x| if x % 2 == 0 { Some(x * 2) } else { None });
+    assert_eq!(it.fold(0u64, |a, b| a + b), 12);
+}
+
+#[test]
+fn consumers() {
+    assert_eq!(range_iter(0, 10).count(), 10);
+    let mut r = range_iter(0, 10);
+    assert_eq!(r.find(|x| *x == 2), Some(2u64));
+    assert_eq!(r.position(|x| x == 4), Some(1usize));
+    assert_eq!(r.nth(2), Some(7u64));
+    assert!(r.any(|x| x == 8));
+    assert!(r.all(|x| x == 9));
+    assert!(r.next().is_none());
+}
+
+#[test]
+fn slice_ends() {
+    let data = [2u64, 3, 5];
+    let mut it = slice_iter(&data);
+    assert_eq!(it.len(), 3);
+    assert_eq!(it.next_back(), Some(&5u64));
+    assert_eq!(it.next(), Some(&2u64));
+    assert_eq!(it.len(), 1);
+    assert_eq!(it.next_back(), Some(&3u64));
+    assert!(it.is_empty());
+    assert!(it.next().is_none());
+}
+
+#[test]
+fn adapter_ends() {
+    let mut it = StepByIter::new(TakeIter::new(SkipIter::new(range_iter(1, 12), 1), 8), 3);
+    assert_eq!(it.len(), 3);
+    assert_eq!(it.next_back(), Some(8u64));
+    assert_eq!(it.next(), Some(2u64));
+    assert_eq!(it.next_back(), Some(5u64));
+    assert!(it.is_empty());
+}
+
+#[test]
+fn repeat_fluent() {
+    let mut it = RepeatIter::new(42u64).take(5);
+    assert_eq!(it.next(), Some(42u64));
+    assert_eq!(it.count(), 4);
+}
+
+#[test]
+fn explicit_pipeline() {
+    let even = FilterIter::new(range_from(0), |x: &u64| *x % 2 == 0);
+    let mut it = TakeIter::new(MapIter::new(even, |x: u64| x + 1), 10);
+    assert_eq!(it.next(), Some(1u64));
+    assert_eq!(it.last(), Some(19u64));
+}
+
+#[test]
+fn cached_gap() {
+    let mut polls = 0usize;
+    let mut it = PeekableIter::new(Pulses { polls: &mut polls });
+    assert_eq!(it.next(), Some(1usize));
+    assert!(it.peek().is_none());
+    assert!(it.peek().is_none());
+    assert!(it.next().is_none());
+    assert_eq!(it.next(), Some(3usize));
+}
+
+#[test]
+fn zip_ends() {
+    let mut it = ZipIter::new(EnumerateIter::new(range_iter(4, 9)), range_iter(10, 13));
+    assert_eq!(it.len(), 3);
+    let Some(((i, x), y)) = it.next_back() else { assert!(false); return; };
+    assert_eq!(i, 2);
+    assert_eq!(x, 6);
+    assert_eq!(y, 12);
+    assert_eq!(it.len(), 2);
+}
+
+#[test]
+fn chain_ends() {
+    let mut it = ChainIter::new(once(7u64), range_iter(8, 10));
+    assert_eq!(it.next_back(), Some(9u64));
+    assert_eq!(it.next(), Some(7u64));
+    assert_eq!(it.next(), Some(8u64));
+    assert!(it.next_back().is_none());
+}
+
+#[test]
+fn filter_map_and_double_ended() {
+    let mut fm = FilterMapIter::new(range_iter(1, 7), |x: u64| if x % 2 == 0 { Some(x * 10) } else { None });
+    assert_eq!(fm.next(), Some(20u64));
+    assert_eq!(fm.next_back(), Some(60u64));
+    assert_eq!(fm.next(), Some(40u64));
+    assert!(fm.next_back().is_none());
+
+    let mut m = MapIter::new(range_iter(1, 4), |x: u64| x * 3);
+    assert_eq!(m.len(), 3);
+    assert_eq!(m.next_back(), Some(9u64));
+    assert_eq!(m.len(), 2);
+    assert_eq!(m.next(), Some(3u64));
+    assert_eq!(m.next_back(), Some(6u64));
+    assert!(m.is_empty());
+
+    let mut f = FilterIter::new(range_iter(1, 6), |x: &u64| *x % 2 == 1);
+    assert_eq!(f.next_back(), Some(5u64));
+    assert_eq!(f.next(), Some(1u64));
+    assert_eq!(f.next_back(), Some(3u64));
+    assert!(f.next().is_none());
+}
+
+#[test]
+fn peekable_rev_and_fuse_ends() {
+    let mut p = PeekableIter::new(range_iter(10, 13));
+    assert_eq!(p.len(), 3);
+    assert_eq!(p.peek(), Some(&10u64));
+    assert_eq!(p.len(), 3);
+    assert_eq!(p.next_back(), Some(12u64));
+    assert_eq!(p.next_back(), Some(11u64));
+    assert_eq!(p.len(), 1);
+    assert_eq!(p.next_back(), Some(10u64));
+    assert!(p.is_empty());
+    assert!(p.next_back().is_none());
+
+    let mut r = RevIter::new(range_iter(1, 4));
+    assert_eq!(r.len(), 3);
+    assert_eq!(r.next(), Some(3u64));
+    assert_eq!(r.next_back(), Some(1u64));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r.next(), Some(2u64));
+    assert!(r.is_empty());
+
+    let mut f = FuseIter::new(range_iter(4, 6));
+    assert_eq!(f.len(), 2);
+    assert_eq!(f.next_back(), Some(5u64));
+    assert_eq!(f.next(), Some(4u64));
+    assert!(f.next_back().is_none());
+    assert_eq!(f.len(), 0);
+    assert!(f.next().is_none());
+}
+
+#[test]
+fn edge_cases_and_bounds() {
+    let mut rev_empty = range_iter(5, 3);
+    assert!(rev_empty.is_empty());
+    assert!(rev_empty.next().is_none());
+    assert!(rev_empty.next_back().is_none());
+
+    let mut eq_empty = range_iter(5, 5);
+    assert_eq!(eq_empty.len(), 0);
+    assert!(eq_empty.next().is_none());
+
+    let mut o = once(99u64);
+    assert_eq!(o.len(), 1);
+    assert_eq!(o.next_back(), Some(99u64));
+    assert!(o.is_empty());
+    assert!(o.next().is_none());
+
+    let mut e = empty::<u64>();
+    assert!(e.is_empty());
+    assert!(e.next().is_none());
+    assert!(e.next_back().is_none());
+
+    let mut rep = repeat(7u64);
+    assert_eq!(rep.next_back(), Some(7u64));
+    assert_eq!(rep.next(), Some(7u64));
+
+    let mut t0 = TakeIter::new(range_from(0), 0);
+    assert!(t0.next().is_none());
+
+    let mut sk = SkipIter::new(range_iter(0, 3), 100);
+    assert_eq!(sk.len(), 0);
+    assert!(sk.next_back().is_none());
+    assert!(sk.next().is_none());
+
+    let mut sb = StepByIter::new(range_iter(0, 7), 3);
+    assert_eq!(sb.len(), 3);
+    assert_eq!(sb.next(), Some(0u64));
+    assert_eq!(sb.len(), 2);
+    assert_eq!(sb.next_back(), Some(6u64));
+    assert_eq!(sb.len(), 1);
+    assert_eq!(sb.next_back(), Some(3u64));
+    assert_eq!(sb.len(), 0);
+    assert!(sb.next().is_none());
+}
