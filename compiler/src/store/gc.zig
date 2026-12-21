@@ -450,3 +450,88 @@ pub fn run(a: Alloc, io: Io, path: Path, c: Config, action: Action) !Report {
     _ = try sweep.step(null);
     return sweep.report;
 }
+
+/// Reclaim an exclusively retired extent, preserving EOF and every byte outside
+/// [offset, offset + len). Call only after durable retirement and reader drain.
+/// Whole-file Sweep victims still use unlink so outstanding mappings stay valid.
+/// Windows requires a synchronous writable handle. Only full allocation units
+/// can be returned to the filesystem.
+pub fn punchHole(fd: Io.File.Handle, offset: u64, len: u64) !void {
+    if (len == 0 or len > std.math.maxInt(i64) or offset > std.math.maxInt(i64) - len)
+        return error.InvalidRange;
+    const start: i64 = @intCast(offset);
+    const size: i64 = @intCast(len);
+    if (builtin.os.tag == .windows) {
+        const win = std.os.windows;
+        const api = struct {
+            extern "kernel32" fn DeviceIoControl(handle: win.HANDLE, code: u32, in: ?*const anyopaque, in_size: u32, out: ?*anyopaque, out_size: u32, returned: *u32, overlapped: ?*anyopaque) callconv(.winapi) win.BOOL;
+        };
+        const FSCTL_SET_SPARSE = 0x900c4;
+        const FSCTL_SET_ZERO_DATA = 0x980c8;
+        const range = extern struct { FileOffset: i64, BeyondFinalZero: i64 }{ .FileOffset = start, .BeyondFinalZero = start + size };
+        var returned: u32 = undefined;
+        if (api.DeviceIoControl(fd, FSCTL_SET_SPARSE, null, 0, null, 0, &returned, null) == .FALSE)
+            return error.SetSparseFailed;
+        if (api.DeviceIoControl(fd, FSCTL_SET_ZERO_DATA, &range, @sizeOf(@TypeOf(range)), null, 0, &returned, null) == .FALSE)
+            return error.SetZeroDataFailed;
+        return;
+    }
+    while (true) {
+        const err = switch (builtin.os.tag) {
+            .macos => blk: {
+                const fpunchhole_t = extern struct { flags: u32 = 0, reserved: u32 = 0, offset: i64, length: i64 };
+                const range = fpunchhole_t{ .offset = start, .length = size };
+                break :blk std.posix.errno(std.c.fcntl(fd, std.c.F.PUNCHHOLE, &range));
+            },
+            .linux => blk: {
+                const linux = std.os.linux;
+                break :blk linux.errno(linux.fallocate(fd, linux.FALLOC.FL_PUNCH_HOLE | linux.FALLOC.FL_KEEP_SIZE, start, size));
+            },
+            else => return error.Unsupported,
+        };
+        switch (err) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .OPNOTSUPP, .NOSYS => return error.Unsupported,
+            .INVAL => return error.InvalidRange,
+            .BADF => return error.BadFileDescriptor,
+            .PERM, .ACCES => return error.AccessDenied,
+            else => return std.posix.unexpectedErrno(err),
+        }
+    }
+}
+
+test "store.store_tests.GC F_PUNCHHOLE releases physical blocks and preserves live bytes in place" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "extents", .{ .read = true });
+    defer file.close(io);
+    const unit = 64 * 1024;
+    const bytes = try std.testing.allocator.alloc(u8, 4 * unit);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes[0..unit], 0x11);
+    @memset(bytes[unit .. 3 * unit], 0xdd);
+    @memset(bytes[3 * unit ..], 0x77);
+    try file.writePositionalAll(io, bytes, 0);
+    try file.sync(io);
+    const blocks = struct {
+        fn count(fd: Io.File.Handle) !i64 {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(fd, &st) != 0) return error.StatFailed;
+            return st.blocks;
+        }
+    };
+    const before = if (builtin.os.tag == .macos) try blocks.count(file.handle) else 0;
+    try std.testing.expectError(error.InvalidRange, punchHole(file.handle, std.math.maxInt(i64), 1));
+    try punchHole(file.handle, unit, 2 * unit);
+    try file.sync(io);
+    if (builtin.os.tag == .macos) try std.testing.expect(try blocks.count(file.handle) < before);
+    try std.testing.expectEqual(bytes.len, (try file.stat(io)).size);
+    @memset(bytes[unit .. 3 * unit], 0);
+    const actual = try std.testing.allocator.alloc(u8, bytes.len);
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, actual, 0));
+    try std.testing.expectEqualSlices(u8, bytes, actual);
+}
