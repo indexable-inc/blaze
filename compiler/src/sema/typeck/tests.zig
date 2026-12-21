@@ -349,6 +349,28 @@ test "enum discriminant uses the qualified module constant" {
     try std.testing.expectEqualSlices(u64, &.{ 0, 0x00200000 }, ctx.enum_variants.items(.discr));
 }
 
+test "enum discriminant uses a renamed module imported through grouped self" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\pub mod bindings {
+        \\    pub mod KeyAction { pub const PRESS: i32 = 1; pub const RELEASE: i32 = 2; }
+        \\}
+        \\pub use bindings as ffi;
+        \\mod key {
+        \\    use crate::{ffi::{self, KeyAction}};
+        \\    #[repr(i32)] enum Action { Press = ffi::KeyAction::PRESS, Release = KeyAction::RELEASE }
+        \\}
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(0, ctx.error_count);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, ctx.enum_variants.items(.discr));
+}
+
 test "slice parameter array length uses the enclosing module constant" {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSource(gpa, "example",

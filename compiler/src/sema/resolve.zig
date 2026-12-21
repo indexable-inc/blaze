@@ -1597,7 +1597,7 @@ pub fn collectBlockUse(
     aliases: *UseAliases,
     enum_globs: *std.ArrayListUnmanaged(ItemId),
 ) Allocator.Error!void {
-    _ = try resolveUseTree(gpa, ws, out, file_id, scope, null, null, true, start, end, .{
+    _ = try resolveUseTree(gpa, ws, out, file_id, scope, null, null, null, true, start, end, .{
         .block = .{ .aliases = aliases, .enum_globs = enum_globs },
     });
 }
@@ -1664,6 +1664,7 @@ fn resolveUseTree(
     file_id: FileId,
     dest_scope: ScopeId,
     base_scope: ?ScopeId,
+    base_binding: ?SymId,
     base_builtin: ?BuiltinPrefix,
     is_root: bool,
     start_tok: u32,
@@ -1680,6 +1681,7 @@ fn resolveUseTree(
 
     var builtin_prefix = base_builtin;
     var cur_scope: ?ScopeId = base_scope;
+    var module_binding = base_binding;
     var cur_enum_item: ?ItemId = null;
     if (t < end_tok and tok_tags[t] == .colon_colon) t += 1;
 
@@ -1709,6 +1711,7 @@ fn resolveUseTree(
             cur_enum_item = null;
         } else {
             const sym = try dest.intern(gpa, ws, file_id, t);
+            module_binding = sym;
             const lookup_scope = cur_scope orelse dest_scope;
             const resolved_item = out.lookupInScope(lookup_scope, sym);
             if (resolved_item == null) {
@@ -1875,7 +1878,7 @@ fn resolveUseTree(
                     depth -= 1;
                     if (depth == 0) {
                         if (k > elem_start) {
-                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, builtin_prefix, is_root and cur_scope == null and builtin_prefix == null, elem_start, k, dest);
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, module_binding, builtin_prefix, is_root and cur_scope == null and builtin_prefix == null, elem_start, k, dest);
                             if (!sub.all_resolved) status.all_resolved = false;
                             if (sub.added_any) status.added_any = true;
                             if (sub.has_glob) status.has_glob = true;
@@ -1886,7 +1889,7 @@ fn resolveUseTree(
                 .comma => {
                     if (depth == 1) {
                         if (k > elem_start) {
-                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, builtin_prefix, is_root and cur_scope == null and builtin_prefix == null, elem_start, k, dest);
+                            const sub = try resolveUseTree(gpa, ws, out, file_id, dest_scope, cur_scope, module_binding, builtin_prefix, is_root and cur_scope == null and builtin_prefix == null, elem_start, k, dest);
                             if (!sub.all_resolved) status.all_resolved = false;
                             if (sub.added_any) status.added_any = true;
                             if (sub.has_glob) status.has_glob = true;
@@ -1955,7 +1958,7 @@ fn resolveUseTree(
         const bind_sym = if (alias_ident) |aid|
             try dest.intern(gpa, ws, file_id, aid)
         else if (import_self)
-            out.items.items(.name)[target]
+            module_binding orelse out.items.items(.name)[target]
         else
             orig_sym;
         switch (dest) {
@@ -1979,7 +1982,7 @@ fn resolveUseNode(
     names: *ImportNames,
 ) Allocator.Error!UseResolveStatus {
     names.current = imp;
-    return resolveUseTree(gpa, ws, out, file_id, scope, null, null, true, imp.start, imp.end, .{ .module = .{ .out = out, .item = imp.item, .names = names } });
+    return resolveUseTree(gpa, ws, out, file_id, scope, null, null, null, true, imp.start, imp.end, .{ .module = .{ .out = out, .item = imp.item, .names = names } });
 }
 
 pub const io_error_owner = "std::io::Error";
