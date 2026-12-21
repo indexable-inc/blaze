@@ -524,7 +524,13 @@ pub const ResolveResult = struct {
             if (block_root) |item| return self.mod_scopes.get(item);
         }
         if (self.lookupInScope(scope, name)) |item| return self.mod_scopes.get(item);
-        return if (first) self.externalScope(ws, file, name) else null;
+        if (!first) return null;
+        if (self.externalScope(ws, file, name)) |actual| return actual;
+        // Indexed modules cover only part of core. Exposing them as a
+        // complete crate would hide imports from the rest of the sysroot.
+        const library = ws.library_file orelse return null;
+        if (!std.mem.eql(u8, ws.interner.get(name), "core")) return null;
+        return self.file_scopes.items[library];
     }
 
     pub fn pathType(res: *const ResolveResult, ws: *const workspace.Workspace, file_id: FileId, type_scope: ScopeId, first: u32, htok: u32, sym: SymId, block_root: ?ItemId) ?ItemId {
