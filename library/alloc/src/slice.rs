@@ -742,12 +742,7 @@ impl<T: Clone, V: Borrow<[T]>> Concat<T> for [V] {
     type Output = Vec<T>;
 
     fn concat(slice: &Self) -> Vec<T> {
-        let size = slice.iter().map(|slice| slice.borrow().len()).sum();
-        let mut result = Vec::with_capacity(size);
-        for v in slice {
-            result.extend_from_slice(v.borrow())
-        }
-        result
+        T::join_slices(slice, &[])
     }
 }
 
@@ -757,20 +752,7 @@ impl<T: Clone, V: Borrow<[T]>> Join<&T> for [V] {
     type Output = Vec<T>;
 
     fn join(slice: &Self, sep: &T) -> Vec<T> {
-        let mut iter = slice.iter();
-        let first = match iter.next() {
-            Some(first) => first,
-            None => return vec![],
-        };
-        let size = slice.iter().map(|v| v.borrow().len()).sum::<usize>() + slice.len() - 1;
-        let mut result = Vec::with_capacity(size);
-        result.extend_from_slice(first.borrow());
-
-        for v in iter {
-            result.push(sep.clone());
-            result.extend_from_slice(v.borrow())
-        }
-        result
+        T::join_slices(slice, core::slice::from_ref(sep))
     }
 }
 
@@ -780,22 +762,114 @@ impl<T: Clone, V: Borrow<[T]>> Join<&[T]> for [V] {
     type Output = Vec<T>;
 
     fn join(slice: &Self, sep: &[T]) -> Vec<T> {
-        let mut iter = slice.iter();
-        let first = match iter.next() {
-            Some(first) => first,
-            None => return vec![],
-        };
-        let size =
-            slice.iter().map(|v| v.borrow().len()).sum::<usize>() + sep.len() * (slice.len() - 1);
-        let mut result = Vec::with_capacity(size);
-        result.extend_from_slice(first.borrow());
+        T::join_slices(slice, sep)
+    }
+}
 
-        for v in iter {
+#[cfg(not(no_global_oom_handling))]
+trait SpecJoin: Sized {
+    #[inline(always)]
+    fn join_slices<V: Borrow<[Self]>>(slice: &[V], sep: &[Self]) -> Vec<Self> {
+        let Some((first, rest)) = slice.split_first() else { return Vec::new() };
+        let first = first.borrow();
+        // Keep the size reduction vectorizable. This is a reservation, never
+        // a safety bound: even a wrapped sum or a changing Borrow must not
+        // permit writes beyond the allocation.
+        let payload = rest.iter().fold(first.len(), |n, v| n.wrapping_add(v.borrow().len()));
+        let total = payload.wrapping_add(sep.len().wrapping_mul(rest.len()));
+        Self::fill(first, rest, sep, total)
+    }
+
+    fn fill<V: Borrow<[Self]>>(first: &[Self], rest: &[V], sep: &[Self], total: usize) -> Vec<Self>;
+}
+
+#[cfg(not(no_global_oom_handling))]
+impl<T: Clone> SpecJoin for T {
+    default fn fill<V: Borrow<[T]>>(first: &[T], rest: &[V], sep: &[T], total: usize) -> Vec<T> {
+        let mut result = Vec::with_capacity(total);
+        result.extend_from_slice(first);
+        for v in rest {
             result.extend_from_slice(sep);
-            result.extend_from_slice(v.borrow())
+            result.extend_from_slice(v.borrow());
         }
         result
     }
+}
+
+#[cfg(not(no_global_oom_handling))]
+impl<T: TrivialClone> SpecJoin for T {
+    #[inline(always)]
+    fn fill<V: Borrow<[T]>>(first: &[T], rest: &[V], sep: &[T], total: usize) -> Vec<T> {
+        // Keep short-copy dispatch out of the loop for large inputs.
+        let short = 32 / size_of::<T>().max(1);
+        if total > (rest.len() + 1).saturating_mul(short + sep.len().min(short)) {
+            join_copy::<false, _, _>(first, rest, sep, total)
+        } else {
+            join_copy::<true, _, _>(first, rest, sep, total)
+        }
+    }
+}
+
+#[cfg(not(no_global_oom_handling))]
+#[inline(always)]
+fn join_copy<const SHORT: bool, T: TrivialClone, V: Borrow<[T]>>(
+    first: &[T],
+    rest: &[V],
+    sep: &[T],
+    total: usize,
+) -> Vec<T> {
+    let mut result = Vec::<T>::with_capacity(total);
+    let dst = result.as_mut_ptr();
+    let mut used = first.len();
+    let Some(mut remaining) = sep.len().checked_mul(rest.len())
+        .and_then(|n| total.checked_sub(n))
+        .and_then(|n| n.checked_sub(used))
+    else {
+        panic!("joined slice length overflow");
+    };
+    // SAFETY: total includes first and the allocation is disjoint from all inputs.
+    unsafe { ptr::copy_nonoverlapping(first.as_ptr(), dst, used) };
+    for v in rest {
+        let part = v.borrow();
+        // Borrow may change its answer. All separators were budgeted up front.
+        assert!(part.len() <= remaining);
+        remaining -= part.len();
+        // SAFETY: Both writes fit the remaining output, the inputs are disjoint
+        // from the destination and TrivialClone permits bitwise cloning.
+        unsafe {
+            match sep.len() {
+                0 => {}
+                1 => ptr::copy_nonoverlapping(sep.as_ptr(), dst.add(used), 1),
+                2 => ptr::copy_nonoverlapping(sep.as_ptr(), dst.add(used), 2),
+                n => ptr::copy_nonoverlapping(sep.as_ptr(), dst.add(used), n),
+            }
+            used += sep.len();
+            let src = part.as_ptr();
+            let out = dst.add(used);
+            // Two fixed-size copies cover short parts without a dynamic
+            // memcpy call. Overlapping writes store the same elements.
+            let copy_ends = |width| {
+                let tail = part.len() - width;
+                ptr::copy_nonoverlapping(src, out, width);
+                ptr::copy_nonoverlapping(src.add(tail), out.add(tail), width);
+            };
+            match part.len() {
+                64 if !SHORT && size_of::<T>() == 1 => ptr::copy_nonoverlapping(src, out, 64),
+                n if !SHORT => ptr::copy_nonoverlapping(src, out, n),
+                0 => {}
+                1 => ptr::copy_nonoverlapping(src, out, 1),
+                2..=3 if size_of::<T>() <= 8 => copy_ends(2),
+                4..=7 if size_of::<T>() <= 4 => copy_ends(4),
+                8..=15 if size_of::<T>() <= 2 => copy_ends(8),
+                16..=32 if size_of::<T>() == 1 => copy_ends(16),
+                n => ptr::copy_nonoverlapping(src, out, n),
+            }
+            used += part.len();
+        }
+    }
+    // SAFETY: Only the initialized prefix is exposed if a borrow shrank.
+    unsafe { result.set_len(used) };
+    result
 }
 
 ////////////////////////////////////////////////////////////////////////////////

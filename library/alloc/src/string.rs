@@ -3847,3 +3847,247 @@ impl From<char> for String {
         c.to_string()
     }
 }
+
+#[cfg(not(no_global_oom_handling))]
+#[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+pub use inline_string::InlineString;
+
+#[cfg(not(no_global_oom_handling))]
+mod inline_string {
+    use super::String;
+    use core::{fmt, ops, ptr, slice, str};
+
+    /// An owned UTF-8 string storing up to 23 bytes inline before using the global allocator.
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    #[repr(transparent)]
+    pub struct InlineString {
+        storage: Storage,
+    }
+
+    const _: () = assert!(size_of::<InlineString>() == 24);
+
+    // Byte 23 is always initialized. Inline stores 0x80 | len there. Heap
+    // capacity fits isize and is encoded little-endian, leaving bit 63 clear.
+    #[repr(C)]
+    union Storage {
+        inline: [u8; 24],
+        heap: Heap,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Heap {
+        ptr: *mut u8,
+        len: usize,
+        padding: [u8; 16 - 2 * size_of::<usize>()],
+        capacity: u64,
+    }
+
+    impl Storage {
+        const EMPTY: Self = {
+            let mut inline = [0; 24];
+            inline[23] = 0x80;
+            Self { inline }
+        };
+    }
+
+    // SAFETY: As in String, sole ownership moves with the descriptor.
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    unsafe impl Send for InlineString {}
+
+    // SAFETY: Shared references only expose immutable bytes.
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    unsafe impl Sync for InlineString {}
+
+    impl InlineString {
+        /// Creates an empty string without allocating.
+        #[inline]
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn new() -> Self {
+            Self { storage: Storage::EMPTY }
+        }
+
+        /// Copies text, allocating only if it exceeds 23 bytes.
+        #[inline]
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn from_str(s: &str) -> Self {
+            if s.len() > 23 {
+                return Self::from_heap(String::from(s));
+            }
+            let mut inline = [0; 24];
+            inline[..s.len()].copy_from_slice(s.as_bytes());
+            inline[23] = 0x80 | s.len() as u8;
+            Self { storage: Storage { inline } }
+        }
+
+        fn from_heap(s: String) -> Self {
+            let (ptr, len, cap) = s.into_raw_parts();
+            let heap = Heap {
+                ptr,
+                len,
+                padding: [0; 16 - 2 * size_of::<usize>()],
+                capacity: (cap as u64).to_le(),
+            };
+            Self { storage: Storage { heap } }
+        }
+
+        #[inline]
+        fn tag(&self) -> u8 {
+            // SAFETY: Read only the common initialized byte, never the pointer as bytes.
+            unsafe { ptr::addr_of!(self.storage).cast::<u8>().add(23).read() }
+        }
+
+        /// Returns whether the text is stored inline.
+        #[inline]
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn is_inline(&self) -> bool {
+            self.tag() >= 0x80
+        }
+
+        /// Returns the byte length.
+        #[inline]
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn len(&self) -> usize {
+            if self.is_inline() {
+                usize::from(self.tag() & 0x7f)
+            } else {
+                // SAFETY: A clear tag selects the heap descriptor.
+                unsafe { self.storage.heap.len }
+            }
+        }
+
+        /// Returns whether the text is empty.
+        #[inline]
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        /// Borrows the UTF-8 bytes.
+        #[inline]
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn as_bytes(&self) -> &[u8] {
+            // SAFETY: The tag selects the active field. Both lengths count initialized
+            // bytes owned by self for the entire borrow.
+            unsafe {
+                if self.is_inline() {
+                    self.storage.inline.get_unchecked(..self.len())
+                } else {
+                    let h = self.storage.heap;
+                    slice::from_raw_parts(h.ptr, h.len)
+                }
+            }
+        }
+
+        /// Borrows the text.
+        #[inline]
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn as_str(&self) -> &str {
+            // SAFETY: Only complete UTF-8 strings are copied or appended.
+            unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+        }
+
+        /// Appends text, spilling to the heap when necessary.
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn push_str(&mut self, s: &str) {
+            if self.is_inline() {
+                let start = self.len();
+                let end = start + s.len();
+                if end <= 23 {
+                    // SAFETY: The tag selects inline storage and end excludes the tag.
+                    let bytes = unsafe { &mut self.storage.inline };
+                    bytes[start..end].copy_from_slice(s.as_bytes());
+                    bytes[23] = 0x80 | end as u8;
+                    return;
+                }
+                let mut text = String::with_capacity(end);
+                text.push_str(self.as_str());
+                text.push_str(s);
+                *self = Self::from_heap(text);
+            } else {
+                let mut text = self.take_heap();
+                text.push_str(s);
+                *self = Self::from_heap(text);
+            }
+        }
+
+        /// Appends one Unicode scalar.
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn push(&mut self, c: char) {
+            self.push_str(c.encode_utf8(&mut [0; 4]));
+        }
+
+        /// Releases any allocation and resets the string to empty.
+        #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+        pub fn clear(&mut self) {
+            *self = Self::new();
+        }
+
+        fn take_heap(&mut self) -> String {
+            assert!(!self.is_inline());
+            let old = core::mem::replace(&mut self.storage, Storage::EMPTY);
+            // SAFETY: from_heap recorded these exact raw parts. Replacing the descriptor
+            // first transfers sole ownership even if growth unwinds.
+            unsafe {
+                let h = old.heap;
+                String::from_raw_parts(h.ptr, h.len, u64::from_le(h.capacity) as usize)
+            }
+        }
+    }
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl Drop for InlineString {
+        fn drop(&mut self) {
+            if !self.is_inline() {
+                drop(self.take_heap());
+            }
+        }
+    }
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl Clone for InlineString {
+        fn clone(&self) -> Self {
+            Self::from_str(self.as_str())
+        }
+    }
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl ops::Deref for InlineString {
+        type Target = str;
+        fn deref(&self) -> &str {
+            self.as_str()
+        }
+    }
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl PartialEq for InlineString {
+        fn eq(&self, other: &Self) -> bool {
+            self.as_str() == other.as_str()
+        }
+    }
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl Eq for InlineString {}
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl fmt::Display for InlineString {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(self.as_str(), f)
+        }
+    }
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl fmt::Debug for InlineString {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(self.as_str(), f)
+        }
+    }
+
+    #[stable(feature = "blaze_inline_string", since = "CURRENT_RUSTC_VERSION")]
+    impl fmt::Write for InlineString {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.push_str(s);
+            Ok(())
+        }
+    }
+}

@@ -1636,7 +1636,7 @@ pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
     let mut template = fmt.template;
     let args = fmt.args;
 
-    let mut arg_index = 0;
+    let mut next_arg = args;
 
     // See comment on `fmt::Arguments` for the details of how the template is encoded.
 
@@ -1644,14 +1644,13 @@ pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
     // compiler/rustc_ast_lowering/src/format.rs.
     loop {
         // SAFETY: We can assume the template is valid.
-        let n = unsafe {
+        let mut n = unsafe {
             let n = template.read();
             template = template.add(1);
             n
         };
 
         if n == 0 {
-            // End of template.
             return Ok(());
         } else if n < 0x80 {
             // Literal string piece of length `n`.
@@ -1663,7 +1662,28 @@ pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
                 s
             };
             output.write_str(s)?;
-        } else if n == 0x80 {
+            // A short literal usually precedes a default placeholder. Decode
+            // the pair in one iteration, retaining the next opcode otherwise.
+            // SAFETY: Every template ends with a zero opcode.
+            n = unsafe { template.read() };
+            if n != 0xC0 {
+                continue;
+            }
+            // SAFETY: The placeholder precedes the terminator.
+            template = unsafe { template.add(1) };
+        }
+        if n == 0xC0 {
+            // Keep the writer pointer pair aligned for the default formatter.
+            #[repr(align(16))]
+            struct Aligned<'a>(Formatter<'a>);
+            let mut f = Aligned(Formatter::new(output, FormattingOptions::new()));
+            // SAFETY: A default placeholder refers to an existing argument.
+            unsafe { next_arg.as_ref().fmt(&mut f.0)? };
+            // SAFETY: The argument just formatted exists, so one past it is valid.
+            next_arg = unsafe { next_arg.add(1) };
+            continue;
+        }
+        if n == 0x80 {
             // Literal string piece with a 16-bit length.
 
             // SAFETY: We can assume the strings in the template are valid.
@@ -1675,18 +1695,6 @@ pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
                 s
             };
             output.write_str(s)?;
-        } else if n == 0xC0 {
-            // Placeholder for next argument with default options.
-            //
-            // Having this as a separate case improves performance for the common case.
-
-            // SAFETY: We can assume the template only refers to arguments that exist.
-            unsafe {
-                args.add(arg_index)
-                    .as_ref()
-                    .fmt(&mut Formatter::new(output, FormattingOptions::new()))?;
-            }
-            arg_index += 1;
         } else {
             // SAFETY: We can assume the template is valid.
             unsafe { assert_unchecked(n > 0xC0) };
@@ -1710,7 +1718,8 @@ pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
                     template = template.add(2);
                 }
                 if n & 8 != 0 {
-                    arg_index = usize::from(u16::from_le_bytes(template.cast_array().read()));
+                    let index = u16::from_le_bytes(template.cast_array().read());
+                    next_arg = args.add(usize::from(index));
                     template = template.add(2);
                 }
             }
@@ -1732,9 +1741,10 @@ pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
 
             // SAFETY: We can assume the template only refers to arguments that exist.
             unsafe {
-                args.add(arg_index).as_ref().fmt(&mut Formatter::new(output, opt))?;
+                next_arg.as_ref().fmt(&mut Formatter::new(output, opt))?;
             }
-            arg_index += 1;
+            // SAFETY: The argument just formatted exists, so one past it is valid.
+            next_arg = unsafe { next_arg.add(1) };
         }
     }
 }
