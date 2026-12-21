@@ -153,9 +153,25 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
     try caller.ret(try caller.call(id, .f32, &args));
     const call_id = try m.addFunction(a, try caller.finish());
 
-    for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
+    inline for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
         var c = try x86.compileModule(a, &m, mode);
         defer c.deinit(a);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var image = try @import("../jit.zig").JitArena.load(a, &c);
+            defer image.deinit();
+            const abi: std.lang.CallingConvention = if (mode == .native) .{ .x86_64_sysv = .{} } else .{ .x86_64_win = .{} };
+            const Fn = *const fn (*[2]u16, f32, u16, f32) callconv(abi) f32;
+            for ([_]u32{ id, call_id }) |target| {
+                const run = try image.getFn(Fn, target);
+                for ([_]u16{ 0, 1, 2, 0x7fff, 0x8000, 0xffff }) |input| {
+                    var words = [_]u16{ 9, 0 };
+                    const half: u16 = @bitCast(@as(i16, @bitCast(input)) >> 1);
+                    const sum = run(&words, 1.25, input, -0.5);
+                    try std.testing.expectEqual(@as(f32, 0.75), sum);
+                    try std.testing.expectEqualSlices(u16, &.{ 9 +% half, half }, &words);
+                }
+            }
+        }
         const code = c.functionBytes(id);
         for ([_][]const u8{
             "\x48\x0f\xbf\xc0",
