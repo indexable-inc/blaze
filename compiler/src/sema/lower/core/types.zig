@@ -95,6 +95,15 @@ pub const MonoFnSpec = struct {
     params: [max_params]MonoParamSpec = undefined,
     param_len: u8 = 0,
     ret_ty: TypeId = typeck.TY_VOID,
+
+    // The unused tail of the fixed parameter array is undefined. Avoid
+    // moving it through worker scratch, publication and serial snapshots.
+    pub fn copyTo(self: *const MonoFnSpec, dest: *MonoFnSpec) void {
+        inline for (comptime std.meta.fieldNames(MonoFnSpec)) |field| {
+            if (comptime !std.mem.eql(u8, field, "params")) @field(dest, field) = @field(self, field);
+        }
+        @memcpy(dest.params[0..self.param_len], self.params[0..self.param_len]);
+    }
 };
 
 pub const CaptureField = struct {

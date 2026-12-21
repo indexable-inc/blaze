@@ -408,3 +408,46 @@ test "swarm3 fold tuple retains inferred borrowed element" {
         \\}
     );
 }
+
+test "lower uneven waves preserve serial function IDs and call targets" {
+    const driver = @import("core/driver.zig");
+    const gpa = std.heap.smp_allocator;
+    // Each caller discovers a distinct leaf. Publishing in completion order
+    // would permute the second wave's IDs and the calls into that wave.
+    const source = comptime blk: {
+        @setEvalBranchQuota(10000);
+        var text: []const u8 =
+            \\fn main() -> i32 { a()+b()+c()+d()+e()+f()+g()+h()+i()+j()+k()+l()+m()+n()+o()+p() }
+        ;
+        for ("abcdefghijklmnop", 0..) |letter, i| {
+            const name = &[_]u8{letter};
+            text = text ++ "\nfn " ++ name ++ "() -> i32 { leaf_" ++ name ++ "(1)";
+            for (0..i) |_| text = text ++ " + 1";
+            text = text ++ " }" ++
+                "\nfn leaf_" ++ name ++ "(x: i32) -> i32 { x + " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " }";
+        }
+        break :blk text;
+    };
+    var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "wave_order", source, .{});
+    defer ws.deinit(gpa);
+    var res = try root.resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try root.typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var serial = try root.lowerWorkspace(gpa, &ws, &res, &tc, .{ .jobs = 1 });
+    defer serial.deinit(gpa);
+    var profile = driver.Profile{ .io = std.testing.io };
+    var parallel = try driver.lowerWithRoots(gpa, &ws, &res, &tc, .{ .jobs = 4 }, null, &profile);
+    defer parallel.deinit(gpa);
+    try std.testing.expect(profile.waves >= 2);
+    try std.testing.expectEqual(0, profile.retries);
+    try std.testing.expectEqual(serial.module.functions.items.len, parallel.module.functions.items.len);
+    for (serial.module.functions.items, parallel.module.functions.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected.name, actual.name);
+        try std.testing.expectEqual(expected.insts.len, actual.insts.len);
+        for (0..expected.insts.len) |i| {
+            try std.testing.expectEqualDeep(expected.insts.get(i), actual.insts.get(i));
+        }
+        try std.testing.expectEqualSlices(root.ValueId, expected.call_args.items, actual.call_args.items);
+    }
+}
