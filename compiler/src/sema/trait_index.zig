@@ -1,6 +1,7 @@
 //! Sorted discrimination paths with a first-hit accelerator.
 //! Include the importing suites for lazy test discovery. Run zig build test -Dfilter="resolve: nested tests" -Dfilter="registry BZDH maps" -Dfilter=trait_index -Dfilter=BZTR01
 const std = @import("std");
+const frontier = @import("../l1_frontier.zig");
 const A = std.mem.Allocator;
 const SymId = @import("../cas.zig").SymId;
 const ItemId = u32;
@@ -135,9 +136,11 @@ pub const TraitIndex = struct {
         if (slots.len == 0) return null;
         const row = FlatMethodEntry{ .trait = trait, .owner = owner, .method = method, .item = 0 };
         const key = row.key(domain);
-        const mask = slots.len - 1;
+        return probeAt(slots, rows, row, key, mix(key) & (slots.len - 1));
+    }
+
+    inline fn probeAt(slots: []const Slot, rows: []const FlatMethodEntry, row: FlatMethodEntry, key: ConcreteKey, home: usize) ?ItemId {
         // XOR enumerates all eight lanes of the home line before spilling.
-        const home = mix(key) & mask;
         var offset: usize = 0;
         while (true) : (offset += 1) {
             const s = slots[home ^ offset];
@@ -150,6 +153,35 @@ pub const TraitIndex = struct {
     pub fn lookup(self: *const TraitIndex, trait: SymId, head: SymId, method: SymId) ?ItemId {
         return self.get(.symbol, trait, head.index(), method);
     }
+
+    pub const Query = struct {
+        trait: SymId,
+        head: SymId,
+        method: SymId,
+
+        fn row(q: Query) FlatMethodEntry {
+            return .{ .trait = q.trait, .owner = q.head.index(), .method = q.method, .item = 0 };
+        }
+    };
+
+    /// Issue all independent reads before the first dependent probe. Keep
+    /// the original triples for wide-key fingerprint collision checks.
+    pub fn lookupBatch8(self: *const TraitIndex, queries: *const [8]Query) [8]?ItemId {
+        const slots = self.slots;
+        if (slots.len == 0) return @splat(null);
+        var keys: [8]ConcreteKey = undefined;
+        var homes: [8]usize = undefined;
+        inline for (0..8) |i| {
+            keys[i] = queries[i].row().key(.symbol);
+            homes[i] = mix(keys[i]) & (slots.len - 1);
+            frontier.prefetchRead(&slots[homes[i]]);
+        }
+        const rows = self.tables.get(.symbol).items;
+        var results: [8]?ItemId = undefined;
+        inline for (0..8) |i| results[i] = probeAt(slots, rows, queries[i].row(), keys[i], homes[i]);
+        return results;
+    }
+
     /// Caller supplies one output slot per blanket. Preserve source order.
     pub fn filterBlankets(self: *const TraitIndex, query_mask: u64, out_indices: []u32) []u32 {
         const masks = self.masks.items;
@@ -159,6 +191,8 @@ pub const TraitIndex = struct {
         var i: usize = 0;
         var n: usize = 0;
         while (i + 8 <= masks.len) : (i += 8) {
+            const line = frontier.APPLE_CACHE_LINE_BYTES / @sizeOf(u64);
+            if (i % line == 0 and i + 2 * line < masks.len) frontier.prefetchRead(&masks[i + 2 * line]);
             var bits: u8 = 0;
             inline for (0..4) |j| {
                 const m: V = masks[i + j * 2 ..][0..2].*;
@@ -318,6 +352,9 @@ test "trait_index canonical goals ignore binder names and ambient depth" {
 test "trait_index wide keys, precedence, SIMD tail and dense closure" {
     var idx: TraitIndex = .{};
     defer idx.deinit(t.allocator);
+    var queries: [8]TraitIndex.Query = undefined;
+    for (&queries, [_]u32{ none, 7, 8, 0, 7, none - 1, none, 1 }) |*q, head| q.* = .{ .trait = sym(1), .head = sym(head), .method = sym(3) };
+    try t.expectEqual(@as([8]?ItemId, @splat(null)), idx.lookupBatch8(&queries));
     for ([_]u32{ none, 7, none }) |id| try idx.add(t.allocator, .symbol, sym(1), id, sym(3), @intCast(idx.tables.get(.symbol).items.len));
     for ([_]u32{ 41, 42 }) |id| try idx.add(t.allocator, .builtin, sym(1), 7, sym(3), id);
     for (0..19) |i| try idx.addBlanket(t.allocator, @intCast(i), if (i % 3 == 0) 0 else 4);
@@ -330,6 +367,7 @@ test "trait_index wide keys, precedence, SIMD tail and dense closure" {
     try t.expectEqual(0, idx.lookup(sym(1), sym(none), sym(3)).?);
     try t.expectEqual(1, idx.lookup(sym(1), sym(7), sym(3)).?);
     try t.expectEqual(null, idx.lookup(sym(1), sym(8), sym(3)));
+    for (queries, idx.lookupBatch8(&queries)) |q, result| try t.expectEqual(idx.lookup(q.trait, q.head, q.method), result);
     try t.expectEqual(42, idx.builtinMethods().get(.{ .owner = sym(7), .trait_name = sym(1), .method = sym(3) }).?);
     var out: [19]u32 = undefined;
     try t.expectEqualSlices(u32, &.{ 0, 3, 6, 9, 12, 15, 18 }, idx.filterBlankets(2, &out));
@@ -407,4 +445,43 @@ test "trait_index silicon lookup and closure" {
     const closure = per(start, 100);
     const rejected = 100 - 100 * @as(f64, @floatFromInt(total)) / (256 * 256);
     std.debug.print("\nTrait index: {d:.2} ns/lookup, chain {d:.2} ns/lookup, 256 blankets {d:.2}% rejected {d:.2} ns/query, 128-trait closure {d:.2} ns\n", .{ direct, linear, rejected, simd, closure });
+}
+
+test "trait_index lookupBatch8 vs scalar" {
+    // A 2 MiB slot table exceeds L1. Both paths consume the same permutation.
+    const n = 65536;
+    var idx: TraitIndex = .{};
+    defer idx.deinit(t.allocator);
+    const batches = try t.allocator.alloc([8]TraitIndex.Query, n / 8);
+    defer t.allocator.free(batches);
+    for (batches, 0..) |*batch, b| {
+        for (batch, 0..) |*q, j| {
+            const id: u32 = @intCast(((b * 8 + j) * 40503) % n + 1);
+            q.* = .{ .trait = sym(id), .head = sym(1), .method = sym(2) };
+            try idx.add(t.allocator, .symbol, q.trait, 1, q.method, id);
+        }
+    }
+    try idx.finish(t.allocator);
+    var scalar: f64 = 0;
+    var batched: f64 = 0;
+    for (0..4) |round| {
+        for (0..2) |pass| {
+            var sum: u64 = 0;
+            const batch_first = (round + pass) % 2 == 0;
+            const start = now();
+            if (batch_first) {
+                for (batches) |*batch| {
+                    for (idx.lookupBatch8(batch)) |result| sum += result.?;
+                }
+                batched += per(start, n);
+            } else {
+                for (batches) |*batch| {
+                    for (batch) |q| sum += idx.lookup(q.trait, q.head, q.method).?;
+                }
+                scalar += per(start, n);
+            }
+            try t.expectEqual(n * (n + 1) / 2, sum);
+        }
+    }
+    std.debug.print("\nTrait index (2 MiB): scalar {d:.2} ns/lookup, batch8 {d:.2} ns/lookup\n", .{ scalar / 4, batched / 4 });
 }
