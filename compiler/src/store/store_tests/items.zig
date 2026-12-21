@@ -11,27 +11,50 @@ comptime {
     _ = daemon;
 }
 
+/// Every single-bit change to the file at `path` must be refused by `open`.
+/// Threads split the bytes, each writing to its own copy of the file.
 fn sweep(path: []const u8, bytes: []const u8, comptime open: anytype) !void {
-    const io = std.testing.io;
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
-    defer file.close(io);
-    for (bytes, 0..) |byte, i| {
-        for (0..8) |bit| {
-            errdefer std.debug.print("byte {d} bit {d}\n", .{ i, bit });
-            try file.writePositionalAll(io, &.{byte ^ (@as(u8, 1) << @intCast(bit))}, i);
-            if (open(path)) |value| {
-                var m = value;
-                m.deinit();
-                return error.AcceptedCorruption;
-            } else |err| switch (err) {
-                error.InvalidMagic, error.UnsupportedVersion, error.TruncatedObject, error.CorruptDigest, error.CorruptBounds, error.CorruptHashTable => {},
-                else => return err,
-            }
+    const Lane = struct {
+        fn run(source: []const u8, original: []const u8, lane: usize, lanes: usize, failure: *?anyerror) void {
+            check(source, original, lane, lanes) catch |err| {
+                failure.* = err;
+            };
         }
-        try file.writePositionalAll(io, &.{byte}, i);
-    }
-    var restored = try open(path);
-    restored.deinit();
+
+        fn check(source: []const u8, original: []const u8, lane: usize, lanes: usize) !void {
+            const io = std.testing.io;
+            const copy = try std.fmt.allocPrint(gpa, "{s}.flip{d}", .{ source, lane });
+            defer gpa.free(copy);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = copy, .data = original });
+            const file = try std.Io.Dir.cwd().openFile(io, copy, .{ .mode = .read_write });
+            defer file.close(io);
+            var i = lane;
+            while (i < original.len) : (i += lanes) {
+                const byte = original[i];
+                for (0..8) |bit| {
+                    errdefer std.debug.print("byte {d} bit {d}\n", .{ i, bit });
+                    try file.writePositionalAll(io, &.{byte ^ (@as(u8, 1) << @intCast(bit))}, i);
+                    if (open(copy)) |value| {
+                        var accepted = value;
+                        accepted.deinit();
+                        return error.AcceptedCorruption;
+                    } else |err| switch (err) {
+                        error.InvalidMagic, error.UnsupportedVersion, error.TruncatedObject, error.CorruptDigest, error.CorruptBounds, error.CorruptHashTable => {},
+                        else => return err,
+                    }
+                }
+                try file.writePositionalAll(io, &.{byte}, i);
+            }
+            var restored = try open(copy);
+            restored.deinit();
+        }
+    };
+    var failures: [6]?anyerror = @splat(null);
+    var threads: [failures.len]std.Thread = undefined;
+    for (&threads, &failures, 0..) |*thread, *failure, lane|
+        thread.* = try std.Thread.spawn(.{}, Lane.run, .{ path, bytes, lane, threads.len, failure });
+    for (threads) |thread| thread.join();
+    for (failures) |failure| if (failure) |err| return err;
 }
 
 test "item_store: .bzo atomic write, zero-copy mmap read, and fail-closed 1-bit flip sweep" {

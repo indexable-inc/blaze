@@ -17,6 +17,11 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
 | Try it on a project | `zig build run -- check <path> --stats` |
 
+`test_runner.zig` runs tests in parallel worker processes, slowest first, and prints the count, the
+total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_TEST_LIMIT` the seconds
+one test may take. Tests must not depend on order. Never assert on elapsed time in `test`: assert the
+cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs one test at a time.
+
 A filter that matches nothing still passes, because five unnamed tests always run. If the summary
 says 5 tests, yours did not run.
 

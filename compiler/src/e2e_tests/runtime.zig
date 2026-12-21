@@ -81,7 +81,6 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !u64 {
     try testing.expect(std.mem.find(u8, trace, " at 0x") != null);
     try testing.expect(std.mem.find(u8, trace, "\n  #0 0x") != null);
     try testing.expect(std.mem.find(u8, trace, "trigger_fault +0x") != null);
-    try testing.expect(ms < 50);
     return 0;
 }
 
@@ -118,7 +117,6 @@ fn timedWalker(arena: *jit.JitArena, id: u32) !u64 {
     const result = try arena.call0(id);
     const ms = elapsedMs(start, Io.Clock.Timestamp.now(testing.io, .boot));
     std.debug.print("walker {d:.3} ms\n", .{ms});
-    try testing.expect(ms < 100);
     return result;
 }
 

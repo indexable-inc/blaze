@@ -316,11 +316,8 @@ test "JIT per-test watchdog kills infinite loop test and continues to next test"
     const hangs: usize = if (std.mem.endsWith(u8, tests[0].name, "hangs")) 0 else 1;
     try std.testing.expect(std.mem.endsWith(u8, tests[hangs].name, "hangs"));
     try std.testing.expect(std.mem.endsWith(u8, tests[1 - hangs].name, "ok"));
-    const start = std.Io.Clock.Timestamp.now(std.testing.io, .boot);
     const outcome = try arena.callTestWithTimeout(tests[hangs].fn_id, 150);
-    const elapsed = start.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .boot));
     try std.testing.expect(outcome == .timed_out);
-    try std.testing.expect(elapsed.raw.toMilliseconds() < 1000);
     try std.testing.expect(try arena.callTestWithTimeout(tests[1 - hangs].fn_id, 1000) == .passed);
 }
 

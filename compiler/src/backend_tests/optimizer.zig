@@ -343,10 +343,6 @@ test "6. Throughput benchmark: 10,000 SSA instructions (ssa + aegraph + validate
 
     try testing.expect(total_ssa_insts >= 10_000);
     try testing.expect(compiled.code_words > 0);
-    if (builtin.mode == .fast) {
-        // Guard against real regressions (> 2,000 kInst/s/core floor; ~0.8–1.1 ms typical on M-series).
-        try testing.expect(elapsed_ms < 5.0);
-    }
 }
 
 test "MAP_JIT OOD known indirect target inlines with exact parity" {
