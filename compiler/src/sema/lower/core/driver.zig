@@ -46,6 +46,53 @@ pub fn lowerWorkspace(
     };
 }
 
+// Block declarations already have nominal IDs. Index their inherent methods
+// before workers start, keeping the resolver's shared tables immutable.
+fn registerBlockMethods(gpa: Allocator, scratch: Allocator, ws: *workspace.Workspace, res: *resolve.ResolveResult) !void {
+    if (res.block_types.count() == 0) return;
+    var visited: std.AutoHashMapUnmanaged(resolve.BlockNode, void) = .empty;
+    var cloned = false;
+    var blocks = res.block_types.keyIterator();
+    while (blocks.next()) |key| {
+        const block = key.block.node;
+        const fi = key.block.file;
+        if ((try visited.getOrPut(scratch, key.block)).found_existing) continue;
+        const ast = &ws.files.items(.ast)[fi];
+        const tags = ast.nodes.items(.tag);
+        const lhs = ast.nodes.items(.lhs);
+        const rhs = ast.nodes.items(.rhs);
+        const lexed = &ws.files.items(.lexed)[fi];
+        const src = ws.files.items(.src)[fi];
+        for (ast.extra_data.items[lhs[block]..rhs[block]]) |stmt| {
+            if (tags[stmt] != .stmt_item) continue;
+            const node = lhs[stmt];
+            if (node == parser.null_node or tags[node] != .item_impl or ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
+            const info = ast.implInfo(node);
+            if (info.is_negative or info.trait_ty != parser.null_node or info.self_ty == parser.null_node or tags[info.self_ty] != .ty_path) continue;
+            const start = lhs[info.self_ty];
+            if (rhs[info.self_ty] != start + 1) continue;
+            const symbol = ws.interner.lookup(resolve.tokText(src, lexed, start)) orelse continue;
+            const owner = res.blockType(fi, block, symbol) orelse continue;
+            for (info.members) |member| {
+                if (tags[member] != .item_fn or ast.cfg_disabled_nodes.contains(member) or (!ws.include_tests and ast.cfg_test_nodes.contains(member))) continue;
+                if (!cloned) {
+                    res.items = try res.items.clone(scratch);
+                    res.declaring_block = try res.declaring_block.clone(scratch);
+                    res.inherent_methods = try res.inherent_methods.clone(scratch);
+                    cloned = true;
+                }
+                const name = try ws.interner.intern(gpa, resolve.tokText(src, lexed, ast.fnInfo(member).name_tok));
+                const method: ItemId = @intCast(res.items.len);
+                const entry = try res.inherent_methods.getOrPut(scratch, .{ .owner = owner, .name = name });
+                if (entry.found_existing) return error.AmbiguousMethod;
+                entry.value_ptr.* = method;
+                try res.declaring_block.put(scratch, method, block);
+                try res.items.append(scratch, .{ .kind = .method_def, .name = name, .scope = res.items.items(.scope)[owner], .owner_type = symbol, .trait_name = .empty, .file_id = fi, .ast_node = member, .impl_node = node, .resolved = true });
+            }
+        }
+    }
+}
+
 fn lowerWorkspaceImpl(
     gpa: Allocator,
     ws: *workspace.Workspace,
@@ -65,9 +112,12 @@ fn lowerWorkspaceImpl(
     errdefer reported.* = out.reported_single;
 
     var local = original.*;
-    out.array_methods_start = original.items.len;
+    var storage = std.heap.ArenaAllocator.init(gpa);
+    defer storage.deinit();
+    try registerBlockMethods(gpa, storage.allocator(), ws, &local);
+    out.array_methods_start = local.items.len;
     try lower_traits.registerArrays(gpa, ws, &local);
-    defer if (local.items.len != original.items.len) local.items.deinit(gpa);
+    defer if (local.items.len != out.array_methods_start) local.items.deinit(gpa);
     const res = &local;
     const kinds = res.items.items(.kind);
     const names = res.items.items(.name);

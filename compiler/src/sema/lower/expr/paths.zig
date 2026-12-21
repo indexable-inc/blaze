@@ -44,12 +44,12 @@ const ImportedVariant = struct { enum_ty: TypeId, vloc: typeck.EnumVariantLoc };
 
 // Named variants have no ItemId in the resolver. Resolve the enum prefix
 // in the declaring scope, then look up only the requested leaf in that enum.
-fn variantInUses(self: *FnLowerer, scope: resolve.ScopeId, items: []const NodeIndex, sym: SymId) ?ImportedVariant {
+fn variantInUses(comptime Result: type, self: *FnLowerer, scope: resolve.ScopeId, items: []const NodeIndex, sym: SymId) ?Result {
     const a = &self.ws.files.items(.ast)[self.file_id];
     const tags = self.lexed().tokens.items(.tag);
     for (items) |node| {
         const item = if (a.nodes.items(.tag)[node] == .stmt_item) a.nodes.items(.lhs)[node] else node;
-        if (item == parser.null_node or a.nodes.items(.tag)[item] != .item_use) continue;
+        if (item == parser.null_node or a.nodes.items(.tag)[item] != .item_use or a.cfg_disabled_nodes.contains(item) or (!self.ws.include_tests and a.cfg_test_nodes.contains(item))) continue;
         const start = a.nodes.items(.lhs)[item];
         const end = a.nodes.items(.rhs)[item];
         var head = start;
@@ -60,7 +60,10 @@ fn variantInUses(self: *FnLowerer, scope: resolve.ScopeId, items: []const NodeIn
             while (leaf < end and tags[leaf] != .r_brace) {
                 const renamed = leaf + 2 < end and tags[leaf + 1] == .kw_as;
                 const binding = if (renamed) leaf + 2 else leaf;
-                if (std.mem.eql(u8, self.tokSlice(binding), self.ws.interner.get(sym))) {
+                if (Result == FnLowerer.BoundTag) {
+                    if (tags[leaf] == .star and head == start + 4 and (std.mem.eql(u8, self.tokSlice(start), "std") or std.mem.eql(u8, self.tokSlice(start), "core")) and std.mem.eql(u8, self.tokSlice(start + 2), "ops") and std.mem.eql(u8, self.tokSlice(head), "Bound"))
+                        return std.meta.stringToEnum(Result, self.ws.interner.get(sym));
+                } else if (std.mem.eql(u8, self.tokSlice(binding), self.ws.interner.get(sym))) {
                     const owner = self.ws.interner.lookup(self.tokSlice(head)) orelse break;
                     const id = self.res.pathItem(self.ws, self.file_id, scope, start, head, owner, null) orelse break;
                     const ty = self.tctx.item_to_type.get(id) orelse break;
@@ -78,10 +81,24 @@ fn variantInUses(self: *FnLowerer, scope: resolve.ScopeId, items: []const NodeIn
 }
 
 pub fn namedVariant(self: *FnLowerer, sym: SymId) ?ImportedVariant {
+    return importedVariant(ImportedVariant, self, sym);
+}
+
+pub fn importedBound(self: *FnLowerer, sym: SymId) ?FnLowerer.BoundTag {
+    if (self.lookupBlockUse(sym) orelse self.res.lookupInScope(self.scope, sym)) |_| return null;
+    if (self.localSubst().lookupBlockBuiltin(sym) orelse self.res.lookupBuiltinAlias(self.scope, sym)) |alias| {
+        if (std.mem.eql(u8, self.ws.interner.get(alias.namespace), "Bound")) return std.meta.stringToEnum(FnLowerer.BoundTag, self.ws.interner.get(alias.name));
+        return null;
+    }
+    if (std.meta.stringToEnum(FnLowerer.BoundTag, self.ws.interner.get(sym)) == null) return null;
+    return importedVariant(FnLowerer.BoundTag, self, sym);
+}
+
+fn importedVariant(comptime Result: type, self: *FnLowerer, sym: SymId) ?Result {
     const a = &self.ws.files.items(.ast)[self.file_id];
     var block = self.subst.block;
     while (block != parser.null_node and block < a.nodes.len and a.nodes.items(.tag)[block] == .expr_block) {
-        if (variantInUses(self, self.scope, a.extra_data.items[a.nodes.items(.lhs)[block]..a.nodes.items(.rhs)[block]], sym)) |found| return found;
+        if (variantInUses(Result, self, self.scope, a.extra_data.items[a.nodes.items(.lhs)[block]..a.nodes.items(.rhs)[block]], sym)) |found| return found;
         block = self.res.block_parents.get(.{ .file = self.file_id, .node = block }) orelse break;
     }
     var scope = self.scope;
@@ -91,7 +108,7 @@ pub fn namedVariant(self: *FnLowerer, sym: SymId) ?ImportedVariant {
         const node = self.res.items.items(.ast_node)[module];
         if (node == parser.null_node or a.nodes.items(.tag)[node] != .item_mod or a.nodes.items(.rhs)[node] == parser.null_node) return null;
         const items = a.extra_data.items[a.nodes.items(.lhs)[node]..a.nodes.items(.rhs)[node]];
-        if (variantInUses(self, scope, items, sym)) |found| return found;
+        if (variantInUses(Result, self, scope, items, sym)) |found| return found;
         const tags = self.lexed().tokens.items(.tag);
         for (items) |item| {
             if (a.nodes.items(.tag)[item] != .item_use) continue;
@@ -100,7 +117,7 @@ pub fn namedVariant(self: *FnLowerer, sym: SymId) ?ImportedVariant {
         } else return null;
         scope = self.res.scope_parent.get(scope) orelse return null;
     }
-    return variantInUses(self, scope, a.rootItems(), sym);
+    return variantInUses(Result, self, scope, a.rootItems(), sym);
 }
 
 pub fn scopedVariant(self: *FnLowerer, sym: SymId) ?ImportedVariant {
@@ -274,6 +291,7 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
         if (self.lookupScopedConst(sym)) |c_item| {
             return self.lowerConstItem(c_item);
         }
+        if (importedBound(self, sym) == .Unbounded) return self.emitBound(self.tctx.boundElem(hint_ty) orelse typeck.TY_ERROR, .Unbounded, null);
         if (scopedVariant(self, sym)) |found| {
             return self.emitEnumVariant(found.enum_ty, found.vloc, &.{});
         }
@@ -443,6 +461,52 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
                 }
             }
         }
+    }
+
+    // Preserve explicit implementations and evaluate only concrete owners.
+    // Core may be either a builtin namespace or a loaded dependency.
+    const Property = enum { SIZE, ALIGN, IS_ZST, MAX_SLICE_LEN, LAYOUT };
+    if (std.meta.stringToEnum(Property, last_str)) |property| sized: {
+        const trait_sym = self.ws.interner.lookup("SizedTypeProperties") orelse break :sized;
+        if (self.lookupBlockUse(trait_sym) orelse self.res.lookupInScope(self.scope, trait_sym)) |item| {
+            const core_scope = self.res.externalScope(self.ws, self.file_id, self.ws.interner.lookup("core") orelse break :sized) orelse break :sized;
+            const mem = self.res.lookupInScope(core_scope, self.ws.interner.lookup("mem") orelse break :sized) orelse break :sized;
+            const scope = self.res.mod_scopes.get(mem) orelse break :sized;
+            if (self.res.lookupInScope(scope, trait_sym) != item) break :sized;
+        } else {
+            const imported = self.localSubst().lookupBlockBuiltin(trait_sym) orelse
+                self.res.lookupBuiltinAlias(self.scope, trait_sym) orelse break :sized;
+            if (imported.name != trait_sym or !std.mem.eql(u8, self.ws.interner.get(imported.namespace), "mem")) break :sized;
+        }
+        const ty = if (segs.len >= 2)
+            try self.associatedOwner(segs, try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[segs.len - 2])))
+        else blk: {
+            // <T as SizedTypeProperties>::CONST has a single outer path segment.
+            const leaf = segs.toks[0];
+            if (tags[start_tok] != .lt or leaf < start_tok + 6 or tags[leaf - 4] != .kw_as or
+                !std.mem.eql(u8, self.tokSlice(leaf - 3), "SizedTypeProperties")) break :sized;
+            break :blk try self.resolveTypeSpan(start_tok + 1, leaf - 4);
+        };
+        if (ty >= self.tctx.types.len or FnLowerer.typeHasUnknown(self.tctx, ty) or ty == typeck.TY_STR or ty == typeck.TY_SLICE_U8) break :sized;
+        switch (self.tctx.types.items(.tag)[ty]) {
+            .generic_param, .type_var, .slice, .dyn_trait => break :sized,
+            else => {},
+        }
+        const layout = self.tctx.layoutOf(ty);
+        const value: u64 = switch (property) {
+            .SIZE => layout.size,
+            .ALIGN => layout.@"align",
+            .IS_ZST => @intFromBool(layout.size == 0),
+            .MAX_SLICE_LEN => if (layout.size == 0) std.math.maxInt(u64) else @as(u64, std.math.maxInt(i64)) / layout.size,
+            .LAYOUT => {
+                const alloc_ty = try self.tctx.internAllocLayout(self.gpa, self.ws);
+                const slot = try self.emitEntryAlloca(self.tctx.layoutOf(alloc_ty).size, 8);
+                try self.b.store64(slot, try self.b.constU64(layout.size), 0);
+                try self.b.store64(slot, try self.b.constU64(layout.@"align"), 8);
+                return .{ .kind = .agg_ptr, .ty = alloc_ty, .val = slot };
+            },
+        };
+        return .{ .kind = .scalar, .ty = if (property == .IS_ZST) typeck.TY_BOOL else typeck.TY_USIZE, .val = try self.b.constU64(value) };
     }
 
     // Resolve the value constructor in the declaration scope. Empty tuple

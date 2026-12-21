@@ -57,6 +57,23 @@ pub fn stringBoundary(self: *FnLowerer, ptr: ValueId, len: ValueId, index: Value
     return self.b.readVar(valid, done);
 }
 
+// Convert a Bound<usize> to a half-open endpoint. A successor is valid
+// only below len, so usize::MAX cannot wrap back into the slice.
+fn sliceEndpoint(self: *FnLowerer, pair: Val, field: typeck.FieldLoc, len: ValueId, first: bool) !ValueId {
+    const elem = self.tctx.boundElem(field.ty) orelse return error.UnsupportedConstruct;
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const open = if (first) zero else len;
+    if (elem != typeck.TY_USIZE) return error.UnsupportedConstruct;
+    const tag = try b.load64(pair.val, field.offset);
+    const value = try b.load64(pair.val, field.offset + 8);
+    const unbounded = try b.cmp(.cmp_eq, tag, try b.constU64(@backingInt(FnLowerer.BoundTag.Unbounded)));
+    const advance = try b.cmp(.cmp_eq, tag, try b.constU64(@backingInt(if (first) FnLowerer.BoundTag.Excluded else FnLowerer.BoundTag.Included)));
+    const within = try b.cmp(.cmp_ult, value, len);
+    const next = try b.select(.u64, within, try b.add(value, try b.select(.u64, within, try b.constU64(1), zero)), try b.constU64(std.math.maxInt(u64)));
+    return b.select(.u64, unbounded, open, try b.select(.u64, advance, next, value));
+}
+
 /// Indexing and get share element strides and bounds. Only indexing traps.
 pub fn sliceAccess(self: *FnLowerer, base: Val, index: NodeIndex, bounds: ?union(enum) { pair: [2]ValueId, range: Val }, mode: enum { checked, optional, optional_mut, unchecked, unchecked_mut }) anyerror!Val {
     const mutable = mode == .optional_mut or mode == .unchecked_mut;
@@ -102,13 +119,22 @@ pub fn sliceAccess(self: *FnLowerer, base: Val, index: NodeIndex, bounds: ?union
         end = if (hi == parser.null_node) len else try self.toScalar(try self.lowerExpr(hi));
         inclusive = self.lexed().tokens.items(.tag)[nodes.items(.main_tok)[index]] == .dot_dot_eq;
     } else {
-        const idx = if (bounds) |given| given.range else try self.lowerExpr(index);
+        const idx = if (bounds) |given| given.range else if (nodes.items(.tag)[index] == .expr_tuple) blk: {
+            const bound = try self.tctx.internBound(self.gpa, self.ws, typeck.TY_USIZE);
+            break :blk try self.lowerExprWithHint(index, try self.tctx.internTuple(self.gpa, &.{ bound, bound }));
+        } else try self.lowerExpr(index);
         if (idx.ty < self.tctx.types.len and self.tctx.types.items(.tag)[idx.ty] == .range_ty) {
             const shape = self.tctx.rangeKind(idx.ty);
             start = if (shape.hasStart()) try self.b.load64(idx.val, 0) else try self.b.constU64(0);
             end = if (shape.hasEnd()) try self.b.load64(idx.val, self.tctx.rangeStride(idx.ty)) else len;
             inclusive = shape.isInclusive();
-        } else start = try self.toScalar(idx);
+        } else if (idx.ty < self.tctx.types.len and self.tctx.types.items(.tag)[idx.ty] == .tuple and self.tctx.types.items(.b)[idx.ty] == 2) {
+            start = try sliceEndpoint(self, idx, self.tupleField(idx.ty, 0) orelse return error.UnsupportedConstruct, len, true);
+            end = try sliceEndpoint(self, idx, self.tupleField(idx.ty, 1) orelse return error.UnsupportedConstruct, len, false);
+        } else {
+            if (is_string) return error.UnsupportedConstruct;
+            start = try self.toScalar(idx);
+        }
     }
 
     const address = try self.b.gep(ptr, start, @max(self.tctx.layoutOf(elem).size, 1));

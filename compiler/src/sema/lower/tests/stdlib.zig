@@ -421,3 +421,101 @@ test "Drop moves through a tuple wrapper preserve sibling cleanup" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "alloc lowering bound" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "alloc_bound",
+        \\use std::ops::Bound::{Included, Excluded as Open, Unbounded};
+        \\fn decode(b: core::ops::Bound<u8>) -> u8 {
+        \\    match b { Bound::Included(i) => i, Bound::Excluded(i) => i + 1, Bound::Unbounded => 0 }
+        \\}
+        \\fn glob() -> u8 { use core::ops::Bound::*; decode(Excluded(6u8)) }
+        \\#[test] fn check_bounds() {
+        \\    assert_eq!(decode(Included(4u8)), 4u8);
+        \\    assert_eq!(decode(Open(4u8)), 5u8);
+        \\    assert_eq!(decode(Unbounded), 0u8);
+        \\    assert_eq!(glob(), 7u8);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "alloc lowering local" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "alloc_local",
+        \\mod nested {
+        \\    #[test] fn check_local() {
+        \\        struct Governor(u32);
+        \\        impl Governor { fn new() -> Self { Self(7) } }
+        \\        assert_eq!(Governor::new().0, 7u32);
+        \\    }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "alloc lowering properties" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "alloc_properties",
+        \\use core::mem::{self, SizedTypeProperties};
+        \\fn number<T>() {
+        \\    let l = T::LAYOUT;
+        \\    assert_eq!(l.size(), T::SIZE);
+        \\    assert_eq!(l.align(), T::ALIGN);
+        \\    let q = <T as SizedTypeProperties>::LAYOUT;
+        \\    assert_eq!(q.size(), 2usize);
+        \\    assert_eq!(T::BITS, 16u32);
+        \\    assert_eq!(T::MAX, 65535u16);
+        \\}
+        \\fn zst<T>() { assert!(T::IS_ZST); assert_eq!(T::MAX_SLICE_LEN, usize::MAX); }
+        \\#[test] fn check_properties() { number::<u16>(); zst::<()>(); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "alloc lowering while" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "alloc_while",
+        \\struct Stack<T> { ptr: *mut T, full: bool }
+        \\impl<T> Stack<T> {
+        \\    fn new() -> Self { Self { ptr: core::ptr::null_mut(), full: false } }
+        \\    fn push(&mut self, val: T) { self.ptr = Box::into_raw(Box::new(val)); self.full = true; }
+        \\    fn pop(&mut self) -> Option<T> {
+        \\        if !self.full { return None; }
+        \\        self.full = false;
+        \\        Some(unsafe { *Box::from_raw(self.ptr) })
+        \\    }
+        \\}
+        \\#[test] fn check_while() {
+        \\    let mut stack = Stack::new();
+        \\    for n in [3u32] { stack.push((n, 4u32)); }
+        \\    let mut sum = 0u32;
+        \\    'outer: while let Some((a, b)) = stack.pop() {
+        \\        sum += a + b;
+        \\        continue 'outer;
+        \\    }
+        \\    assert_eq!(sum, 7u32);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "alloc lowering endpoints" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "alloc_endpoints",
+        \\use core::ops::Bound::*;
+        \\#[test] fn check_endpoints() {
+        \\    let mut s = String::from("abcd");
+        \\    s.replace_range((Excluded(0usize), Included(2usize)), "x");
+        \\    assert_eq!(s.as_str(), "axd");
+        \\    assert!(s.get((Unbounded, Included(usize::MAX))).is_none());
+        \\    assert!(s.get((Excluded(usize::MAX), Unbounded)).is_none());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
