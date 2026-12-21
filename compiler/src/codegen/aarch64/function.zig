@@ -47,6 +47,7 @@ pub fn compileFunction(
     patch_allocator: Allocator,
     func: *const Function,
     mode: CodegenMode,
+    masks: []const regalloc.Clobbers,
     code: *std.ArrayListUnmanaged(u32),
     call_patches: *std.ArrayListUnmanaged(CallPatch),
     fn_addr_patches: *std.ArrayListUnmanaged(FnAddrPatch),
@@ -63,7 +64,7 @@ pub fn compileFunction(
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
 
-    const allocation = try regalloc.allocate(scratch, func, mode);
+    const allocation = try regalloc.allocate(scratch, func, mode, masks);
     const locs = allocation.locs;
     const use_count = allocation.use_count;
     const delayed = try scratch.alloc(u32, allocation.single_user.len);

@@ -16,6 +16,25 @@ const function = @import("function.zig");
 const compileFunction = function.compileFunction;
 const enc = @import("enc.zig");
 
+const Clobbers = @import("regalloc.zig").Clobbers;
+
+// Integer leaves only. Each accepted instruction writes Rd or has no
+// destination. Reject unknown encodings including pending relocation NOPs.
+fn leafMask(words: []const u32) Clobbers {
+    if (words.len == 0) return .abi;
+    var mask: u32 = 0;
+    for (words) |word| {
+        if (word == enc.RET or word >> 26 == 5 or word >> 24 == 0x54 or
+            word & 0x7e000000 == 0x34000000) continue;
+        switch (word & 0x1f000000) {
+            0x10000000, 0x11000000, 0x12000000, 0x13000000, 0x0a000000, 0x0b000000, 0x1a000000, 0x1b000000 => {},
+            else => return .abi,
+        }
+        mask |= @as(u32, 1) << @truncate(word);
+    }
+    return .{ .gpr = mask & Clobbers.abi.gpr, .fpr = 0 };
+}
+
 const FnCompiled = struct {
     words: std.ArrayListUnmanaged(u32) = .empty,
     calls: std.ArrayListUnmanaged(CallPatch) = .empty,
@@ -30,6 +49,7 @@ const CompileBatch = struct {
     module: *const Module,
     mode: CodegenMode,
     order: []usize,
+    masks: []const Clobbers,
     arenas: []std.heap.ArenaAllocator,
     results: []FnCompiled,
 
@@ -38,13 +58,17 @@ const CompileBatch = struct {
     }
 
     fn run(batch: *const CompileBatch, job: usize, worker: *work_pool.WorkerCtx) void {
+        batch.compile(job, worker.worker_id);
+    }
+
+    fn compile(batch: *const CompileBatch, job: usize, worker_id: usize) void {
         const idx = batch.order[job];
         const result = &batch.results[idx];
-        const arena = batch.arenas[worker.worker_id].allocator();
+        const arena = batch.arenas[worker_id].allocator();
         result.* = .{};
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
-        result.frame = compileFunction(arena, scratch.allocator(), arena, &batch.module.functions.items[idx], batch.mode, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
+        result.frame = compileFunction(arena, scratch.allocator(), arena, &batch.module.functions.items[idx], batch.mode, batch.masks, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
     }
 };
 
@@ -70,12 +94,35 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
     var rodata_patches: std.ArrayListUnmanaged(RodataPatch) = .empty;
 
     const count = module.functions.items.len;
-    if (count >= 8) {
+    if (count >= 8 or (mode == .native and count > 1)) {
         const order = try scratch.alloc(usize, count);
         for (order, 0..) |*idx, i| idx.* = i;
         std.mem.sortUnstable(usize, order, module, CompileBatch.heavier);
         const results = try scratch.alloc(FnCompiled, count);
+        const masks = try scratch.alloc(Clobbers, count);
+        @memset(masks, .abi);
+        var leaves: usize = 0;
+        if (mode == .native) {
+            for (order, 0..) |idx, i| {
+                for (module.functions.items[idx].insts.items(.op)) |op| {
+                    if (op == .call or op == .call_indirect) break;
+                } else {
+                    std.mem.swap(usize, &order[leaves], &order[i]);
+                    leaves += 1;
+                }
+            }
+        }
         const active_arenas = blk: {
+            if (count < 8) {
+                const workers = try scratch.alloc(std.heap.ArenaAllocator, 1);
+                workers[0] = std.heap.ArenaAllocator.init(allocator);
+                const batch: CompileBatch = .{ .module = module, .mode = mode, .order = order, .arenas = workers, .results = results, .masks = masks };
+                for (order, 0..) |idx, i| {
+                    batch.compile(i, 0);
+                    if (i < leaves) masks[idx] = leafMask(results[idx].words.items);
+                }
+                break :blk workers;
+            }
             const lease = work_pool.acquireSharedPool() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.WorkerPoolUnavailable,
@@ -83,8 +130,14 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
             defer lease.release();
             const workers = try scratch.alloc(std.heap.ArenaAllocator, lease.pool.threadCount());
             for (workers) |*arena| arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            const batch: CompileBatch = .{ .module = module, .mode = mode, .order = order, .arenas = workers, .results = results };
-            lease.pool.parallelForLpt(count, &batch, CompileBatch.run);
+            var batch: CompileBatch = .{ .module = module, .mode = mode, .order = order, .arenas = workers, .results = results, .masks = masks };
+            if (leaves != 0) lease.pool.parallelForLpt(leaves, &batch, CompileBatch.run);
+            if (leaves < count) {
+                for (order[0..leaves]) |idx| masks[idx] = leafMask(results[idx].words.items);
+                batch.order = order[leaves..];
+                std.mem.sortUnstable(usize, batch.order, module, CompileBatch.heavier);
+                lease.pool.parallelForLpt(batch.order.len, &batch, CompileBatch.run);
+            }
             break :blk workers;
         };
         defer for (active_arenas) |*arena| arena.deinit();
@@ -114,7 +167,7 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
         for (module.functions.items) |*func| {
             const start_word: u32 = @intCast(out.words.items.len);
             out.fn_byte_offsets.appendAssumeCapacity(start_word * 4);
-            const frame = try compileFunction(allocator, scratch, scratch, func, mode, &out.words, &call_patches, &fn_addr_patches, &rodata_patches, &out.global_patches, &out.extern_patches);
+            const frame = try compileFunction(allocator, scratch, scratch, func, mode, &.{}, &out.words, &call_patches, &fn_addr_patches, &rodata_patches, &out.global_patches, &out.extern_patches);
             out.fn_frame_sizes.appendAssumeCapacity(frame);
         }
     }

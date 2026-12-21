@@ -39,7 +39,14 @@ pub const Allocation = struct {
     frame_size: u32,
     lr_save_bytes: u32,
 };
-pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) CodegenError!Allocation {
+// SIMD slots are leaf-only. The GPR allocator consumes the low 16 bits.
+pub const Clobbers = struct {
+    gpr: u32,
+    fpr: u32,
+    pub const abi: Clobbers = .{ .gpr = 0x3ffff, .fpr = 0xffff00ff };
+};
+
+pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode, masks: []const Clobbers) CodegenError!Allocation {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     const ops = func.insts.items(.op);
@@ -48,11 +55,11 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
     const auxs = func.insts.items(.aux);
 
     // ------------------------------------------------------------------------
-    // Step 1: Compute live intervals (loop-aware) & crosses_call flags.
+    // Step 1: Compute live intervals (loop-aware) & killed flags.
     // ------------------------------------------------------------------------
     const iv_start = try scratch.alloc(u32, n_insts);
     const iv_end = try scratch.alloc(u32, n_insts);
-    const crosses_call = try scratch.alloc(u8, n_insts);
+    const killed = try scratch.alloc(u16, n_insts);
     const use_count = try scratch.alloc(u32, n_insts);
     const use_weight = try scratch.alloc(u32, n_insts);
     const loop_depth = try scratch.alloc(u32, n_blocks);
@@ -102,7 +109,7 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
 
     @memset(iv_start, NONE);
     @memset(iv_end, 0);
-    @memset(crosses_call, 0);
+    @memset(killed, 0);
 
     var call_positions: std.ArrayListUnmanaged(u32) = .empty;
 
@@ -312,10 +319,38 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
         @memset(calls_before, 0);
         for (call_positions.items) |pos| calls_before[pos + 1] = 1;
         for (1..calls_before.len) |pos| calls_before[pos] += calls_before[pos - 1];
+        // Range OR tree over calls, so long live ranges never rescan a loop.
+        const n = call_positions.items.len;
+        const tree = try scratch.alloc(u16, 2 * n);
+        for (call_positions.items, tree[n..]) |pos, *mask| {
+            mask.* = 0xffff;
+            if (ops[pos] == .call and auxs[pos] < masks.len) {
+                const argc: u4 = @intCast(@min(8, func.callArgsOf(pos).len));
+                mask.* = @as(u16, @truncate(masks[auxs[pos]].gpr)) | ((@as(u16, 1) << argc) - 1);
+            }
+        }
+        var k = n;
+        while (k > 1) {
+            k -= 1;
+            tree[k] = tree[k * 2] | tree[k * 2 + 1];
+        }
         for (iv_start, 0..) |start, v| {
             if (start == NONE) continue;
             const first = if (ops[v] == .param) 0 else if (start == v) start + 1 else start;
-            crosses_call[v] = @intFromBool(calls_before[iv_end[v]] > calls_before[first]);
+            var l = n + calls_before[first];
+            var r = n + calls_before[iv_end[v]];
+            while (l < r) {
+                if (l & 1 != 0) {
+                    killed[v] |= tree[l];
+                    l += 1;
+                }
+                if (r & 1 != 0) {
+                    r -= 1;
+                    killed[v] |= tree[r];
+                }
+                l >>= 1;
+                r >>= 1;
+            }
         }
     }
 
@@ -376,8 +411,9 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
         const i: u32 = @intCast(i_usize);
         if (ops[i] != .param or iv_start[i] == NONE) continue;
         var chosen: ?u5 = null;
-        if (crosses_call[i] == 0) {
+        if (killed[i] != 0xffff) {
             for (caller_pool) |r| {
+                if (killed[i] & (@as(u16, 1) << @intCast(r)) != 0) continue;
                 if (reg_free_at[r] == 0) {
                     chosen = r;
                     break;
@@ -427,7 +463,16 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
         if (!ops[i].producesValue() or ops[i] == .stack_alloc) continue;
         const cur_start = iv_start[i];
 
-        const eligible: []const u5 = if (crosses_call[i] == 0) caller_pool else &.{};
+        var allowed: [native_regs.len]u5 = undefined;
+        const eligible: []const u5 = if (killed[i] == 0) caller_pool else if (killed[i] == 0xffff) &.{} else blk: {
+            var len: usize = 0;
+            for (caller_pool) |r| {
+                if (killed[i] & (@as(u16, 1) << @intCast(r)) != 0) continue;
+                allowed[len] = r;
+                len += 1;
+            }
+            break :blk allowed[0..len];
+        };
         var chosen: ?u5 = null;
         if (mode == .native) {
             // Only reuse a partner whose interval has ended. Check both
