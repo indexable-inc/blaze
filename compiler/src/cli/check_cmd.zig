@@ -18,12 +18,36 @@ const tryJobs = @import("target.zig").tryJobs;
 const parseDepSpec = @import("target.zig").parseDepSpec;
 const Input = @import("target.zig").Input;
 
+const fixes = @import("fix.zig");
+
+const Recheck = struct {
+    input: Input,
+    gpa: Allocator,
+    io: Io,
+    opts: workspace.LoadOptions,
+    policy: scripts.PatchPolicy,
+    pub fn count(self: Recheck) !usize {
+        var ws = try loadPatched(self.input, self.gpa, self.io, self.opts, self.policy, null);
+        defer ws.deinit(self.gpa);
+        var res = try resolve.resolveWorkspace(self.gpa, &ws);
+        defer res.deinit(self.gpa);
+        var ctx = try typeck.checkWorkspace(self.gpa, &ws, &res);
+        defer ctx.deinit(self.gpa);
+        return errorCount(&ws, &res, &ctx);
+    }
+};
+fn errorCount(ws: *const workspace.Workspace, res: *const resolve.ResolveResult, ctx: *const typeck.TypeContext) usize {
+    return @as(usize, ws.totalParseErrors()) + ws.totalInvalidTokens() + res.error_count + ctx.error_count;
+}
+
 pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
     for (args) |arg| if (eq(arg, "--verify")) return @import("build_cmd.zig").cmdBuild(init, args, stdout);
     const gpa = init.gpa;
     const io = init.io;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
+    var options = fixes.Options.init(init.minimal.environ);
+    var platform: ?Bytes = null;
     var target: Target = .{};
     var jobs: u32 = 0;
     var show_stats = false;
@@ -36,6 +60,11 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var patches = try PatchOptions.init(init.minimal.environ);
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (try options.consume(args, &i)) continue;
+        if (std.mem.startsWith(u8, arg, "--target=")) {
+            platform = arg[9..];
+            continue;
+        }
         if (try patches.consume(args, &i)) continue;
         if (try target.option(args, &i)) continue;
         if (try tryJobs(args, &i, &jobs)) continue;
@@ -63,12 +92,17 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
             target.positional = arg;
         }
     }
+    try options.validate();
+    const a = scratch.allocator();
+    if (options.undo != null) return options.restore(a, io, target.positional orelse ".", stdout);
+    if (options.apply and target.positional != null and !try workspace.pathExists(io, target.positional.?)) return diagnose("--fix requires a local path", .{});
     const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, false);
     if (input.has_cargo_lock) resolve_cargo_lock = true;
     const path = input.path;
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try loadPatched(input, gpa, io, .{
+    const opts: workspace.LoadOptions = .{
+        .target = platform orelse (workspace.LoadOptions{}).target,
         .deps = deps.items,
         .jobs = jobs,
         .include_tests = include_tests,
@@ -76,7 +110,8 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .resolve_cargo_lock = resolve_cargo_lock,
         .compute_content_hashes = false,
         .dep_interface_only = resolve_cargo_lock,
-    }, patches.policy(), null);
+    };
+    var ws = try loadPatched(input, gpa, io, opts, patches.policy(), null);
     defer ws.deinit(gpa);
     const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t_start, t_lex_parse);
@@ -87,12 +122,19 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
     const unified = common.cfg.unified() and !target.json_errors;
-    if (!unified and target.reporting()) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
+    if (!options.apply and !options.json and !unified and target.reporting()) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
     const t_sema = Io.Clock.Timestamp.now(io, .boot);
 
-    const total_errors = ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + tctx.error_count;
-
-    const a = scratch.allocator();
+    const total_errors = errorCount(&ws, &res, &tctx);
+    if (input.id == null and (options.apply or options.hints or options.json)) {
+        const verify = Recheck{ .input = input, .gpa = gpa, .io = io, .opts = opts, .policy = patches.policy() };
+        const result = options.run(a, io, path, &ws, stdout, total_errors, verify) catch |err| blk: {
+            if (options.apply or err == error.WriteFailed) return err;
+            std.debug.print("warn: edition hint unavailable for {s}: {t}\n", .{ path, err });
+            break :blk null;
+        };
+        if (result) |status| return status;
+    }
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(a, ws.files.len, parse_ms) else null;
     if (unified) {
         const diagnostics = try checkDiagnostics(a, &ws, tctx.diagnostics.items, total_errors);
