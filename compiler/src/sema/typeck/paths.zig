@@ -468,7 +468,8 @@ pub fn resolveTypeTokensUncached(
         if (try instantiateGenericTypeFromTokens(gpa, ws, res, ctx, decl, file_id, begin, args_end, subst)) |inst| return inst;
         return ctx.item_to_type.get(decl) orelse TY_ERROR;
     }
-    if (htok == start_tok or std.mem.eql(u8, qualifier, "aarch64") or std.mem.eql(u8, qualifier, "arch")) {
+    if (htok == start_tok or std.mem.eql(u8, qualifier, "x86_64") or std.mem.eql(u8, qualifier, "aarch64") or std.mem.eql(u8, qualifier, "arch")) {
+        if (try ctx.x86Vector(gpa, ws, name)) |ty| return ty;
         if (try ctx.neonType(gpa, ws, name)) |ty| return ty;
     }
     // C void pointers advance in bytes, but their pointee is distinct from u8.

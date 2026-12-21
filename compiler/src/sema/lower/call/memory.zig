@@ -22,6 +22,11 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
     const last_str = site.last_str;
     const scoped_owner = site.scoped_owner;
     const imported_fn = site.imported_fn;
+    if (args.len == 0 and std.mem.eql(u8, last_str, "zeroed") and segs.len >= 2 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem") and scoped_owner == null) {
+        const ty = if (path_turbofish) |span| try self.resolveTypeSpan(span[0], span[1]) else if (hint_ty != typeck.TY_ERROR) hint_ty else try inferZeroed(self, call_node);
+        if (typeHasUnknown(self.tctx, ty)) return error.UnsupportedConstruct;
+        return try self.emitLoadTyped(try self.zeroedSlot(ty), 0, ty);
+    }
 
     const iter_fn: ?[]const u8 = blk: {
         if (imported_fn) |alias| {
@@ -311,4 +316,27 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
     }
 
     return null;
+}
+
+// For a zero-initialized out parameter, the following call supplies the
+// pointee type. Restrict the search to the enclosing block's remaining uses.
+fn inferZeroed(self: *FnLowerer, call: root.NodeIndex) !typeck.TypeId {
+    const a = self.ast();
+    const tags = a.nodes.items(.tag);
+    var index = call + 1;
+    while (index < tags.len) : (index += 1) {
+        if (tags[index] != .stmt_let) continue;
+        const info = a.letInfo(index);
+        if (info.init_expr != call) continue;
+        const sym = try typeck.extractPatNameInAst(a, self.gpa, self.ws, self.file_id, info.pat);
+        var block = index + 1;
+        while (block < tags.len) : (block += 1) {
+            if (tags[block] != .expr_block) continue;
+            const stmts = a.extra_data.items[a.nodes.items(.lhs)[block]..a.nodes.items(.rhs)[block]];
+            const at = std.mem.indexOfScalar(root.NodeIndex, stmts, index) orelse continue;
+            return try self.inferLocalUses(sym, .other, stmts[at + 1 ..], &.{}) orelse typeck.TY_ERROR;
+        }
+        break;
+    }
+    return typeck.TY_ERROR;
 }

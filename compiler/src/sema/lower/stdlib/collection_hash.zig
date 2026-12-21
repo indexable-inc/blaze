@@ -123,14 +123,13 @@ fn emitKeyHash(self: *FnLowerer, mixer: ?root.resolve.ItemId, val: Val, stored_t
 }
 
 pub fn hashCall(self: *FnLowerer, comptime name: []const u8, args: []const ValueId) anyerror!ValueId {
+    // A failed body can leave a placeholder with no live function name.
+    // Index helpers by a symbol that cannot collide with a Rust identifier.
+    const key = try self.ws.interner.intern(self.gpa, "$" ++ name);
     if (self.out.wave_parent) |parent| {
-        for (parent.module.functions.items, 0..) |*func, i| {
-            if (std.mem.eql(u8, func.name, name)) return self.b.call(@as(u32, @intCast(i)) | root.LoweredModule.published, func.ret_type, args);
-        }
+        if (parent.fn_by_name.get(key)) |id| return self.b.call(id | root.LoweredModule.published, parent.fn_abis.items[id].ssa_ret_type, args);
     }
-    for (self.out.module.functions.items, 0..) |*func, i| {
-        if (std.mem.eql(u8, func.name, name)) return self.b.call(@intCast(i), func.ret_type, args);
-    }
+    if (self.out.fn_by_name.get(key)) |id| return self.b.call(id, self.out.fn_abis.items[id].ssa_ret_type, args);
     const emit = comptime if (std.mem.eql(u8, name, "__blaze_hash_bytes"))
         runtime_helpers.emitHashBytes
     else if (std.mem.eql(u8, name, "__blaze_hash_insert_slot"))
@@ -143,6 +142,7 @@ pub fn hashCall(self: *FnLowerer, comptime name: []const u8, args: []const Value
         @compileError("unknown hash helper " ++ name);
     const func = try emit(self.gpa);
     const id = try appendRuntimeHelper(self.gpa, self.out, func, func.param_count, func.ret_type);
+    try self.out.fn_by_name.put(self.gpa, key, id);
     if (func.ret_type == .u64) self.out.fn_abis.items[id].ret_ty = typeck.TY_U64;
     return self.b.call(id, func.ret_type, args);
 }

@@ -318,7 +318,7 @@ pub fn matchesBlanketBound(self: *FnLowerer, ty: TypeId, owner: SymId, bound: Sy
         const right = self.tctx.boundElem(self.tupleField(ty, 1).?.ty) orelse return false;
         return left == right or left == typeck.TY_ERROR or right == typeck.TY_ERROR;
     }
-    if (eql(u8, trait_name, "AsRawFd") or eql(u8, trait_name, "AsFd")) return self.isFd(ty);
+    if (eql(u8, trait_name, "AsRawHandle") or eql(u8, trait_name, "AsRawFd") or eql(u8, trait_name, "AsFd")) return self.isFd(ty);
     if (eql(u8, trait_name, "Write"))
         return self.fdWriter(ty) or isTcpStream(self, ty) or self.tctx.io_sink == ty or self.bufWriterInner(ty) != null or
             (self.tctx.types.items(.tag)[ty] == .vec_ty and self.bufferElem(ty) == typeck.TY_U8);
@@ -464,7 +464,7 @@ pub fn builtinImplMethod(self: *FnLowerer, symbol: SymId, name: SymId, ty: TypeI
         };
         const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, row.file_id, info.self_ty, &.{ .scope = row.scope });
         if (target == typeck.TY_ERROR or (ty != typeck.TY_ERROR and target != ty)) continue;
-        const scoped = self.res.lookupInScope(self.scope, row.trait_name) != null;
+        const scoped = self.ws.files.items(.crate_id)[row.file_id] == self.ws.files.items(.crate_id)[self.file_id] and self.res.lookupInScope(self.scope, row.trait_name) != null;
         if (visible and !scoped) continue;
         ambiguous = selected != null and visible == scoped;
         visible = scoped;

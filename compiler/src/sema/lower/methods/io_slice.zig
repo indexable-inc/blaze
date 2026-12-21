@@ -341,7 +341,8 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             }
             const mut_ptr = std.mem.eql(u8, meth_name, "as_mut_ptr");
             if (args.len == 0 and (mut_ptr or std.mem.eql(u8, meth_name, "as_ptr"))) {
-                const view = try self.coerceToByteSlice(recv);
+                const buffer = if (mut_ptr) try @import("vec.zig").refineZeroBuffer(self, recv_node, recv, hint_ty) else recv;
+                const view = try self.coerceToByteSlice(buffer);
                 const elem = self.tctx.sliceElemType(view.ty) orelse return error.UnsupportedConstruct;
                 return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, elem, mut_ptr), .val = view.val };
             }

@@ -288,6 +288,7 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
         }
         if (tag == .metadata_ty) {
             const metadata = try self.loadThroughRefs(recv);
+            if (std.mem.eql(u8, name, "file_attributes") and std.mem.eql(u8, self.ast().cfg_env.target_os, "windows")) return try self.emitLoadTyped(metadata.val, 4, typeck.TY_U32);
             const symlink = std.mem.eql(u8, name, "is_symlink");
             if (dir or file or symlink) return Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.pathMode(try self.b.load64(metadata.val, 0), if (symlink) 0o120000 else if (dir) 0o040000 else 0o100000) };
             if (self.tctx.types.items(.a)[ty] != 0) {
@@ -424,6 +425,7 @@ pub fn fsQuery(self: *FnLowerer, input: Val, operation: Helper) !Val {
         else => return error.UnsupportedConstruct,
     };
     const ty = try self.tctx.internResult(self.gpa, payload, try self.tctx.internIoError(self.gpa));
+    if ((operation == .fs_metadata or operation == .fs_symlink_metadata or operation == .file_metadata) and std.mem.eql(u8, self.ast().cfg_env.target_os, "windows")) return windowsMetadata(self, input, operation, ty);
     const layout = self.tctx.layoutOf(ty);
     const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
     const helper_id = try self.helper(operation);
@@ -460,4 +462,56 @@ pub fn readDirNext(self: *FnLowerer, receiver: Val) anyerror!Val {
 pub fn pathMode(self: *FnLowerer, mode: ValueId, expected: u64) !ValueId {
     const kind = try self.b.bitAnd(mode, try self.b.constU64(0o170000));
     return self.b.cmp(.cmp_eq, kind, try self.b.constU64(expected));
+}
+
+// Both Win32 records start with attributes and three FILETIMEs. Keep the
+// attributes next to the normalized mode so a hidden file stays distinct
+// from a writable one.
+fn windowsMetadata(self: *FnLowerer, input: Val, operation: Helper, ty: TypeId) anyerror!Val {
+    const b = &self.b;
+    const slot = try self.zeroedSlot(ty);
+    const info = try self.emitEntryAlloca(52, 8);
+    const zero = try b.constU64(0);
+    const fd = operation == .file_metadata;
+    var path: ?Val = null;
+    const rc = if (fd) blk: {
+        const sym = try self.out.module.internExternSym(self.gpa, "GetFileInformationByHandle");
+        break :blk try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.load64(input.val, 0), info });
+    } else blk: {
+        const wide = try @import("../methods/string_vec.zig").wideBuffer(self, input);
+        try self.pushVec(wide, .{ .kind = .scalar, .val = zero, .ty = typeck.TY_U16 });
+        path = wide;
+        const sym = try self.out.module.internExternSym(self.gpa, "GetFileAttributesExW");
+        break :blk try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.load64(wide.val, 0), zero, info });
+    };
+    const fail = try b.createBlock();
+    const ok = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, rc, zero), fail, ok);
+    try enter(b, fail);
+    const last = try self.out.module.internExternSym(self.gpa, "GetLastError");
+    const code = try b.callIndirect(try b.externAddr(last), .u64, &.{});
+    try b.store64(slot, try b.constU64(1), 0);
+    try b.store64(slot, code, 8);
+    try b.jump(done);
+    try enter(b, ok);
+    const attrs = try b.load32(info, 0);
+    try b.store32(slot, attrs, 12);
+    var mode = try b.select(.u64, try b.bitAnd(attrs, try b.constU64(16)), try b.constU64(0o040000), try b.constU64(0o100000));
+    if (operation == .fs_symlink_metadata) mode = try b.select(.u64, try b.bitAnd(attrs, try b.constU64(1024)), try b.constU64(0o120000), mode);
+    try b.store32(slot, mode, 8);
+    const size_off: u32 = if (fd) 32 else 28;
+    const high = try b.shl(try b.load32(info, size_off), try b.constU64(32));
+    try b.store64(slot, try b.bitOr(high, try b.load32(info, size_off + 4)), 16);
+    const hz = try b.constU64(10_000_000);
+    inline for (.{ runtime_helpers.MetadataTime.created, runtime_helpers.MetadataTime.accessed, runtime_helpers.MetadataTime.modified }, 0..) |field, i| {
+        const ticks = try b.load64(info, 4 + i * 8);
+        const dst = 8 + @backingInt(field);
+        try b.store64(slot, try b.sub(try b.udiv(ticks, hz), try b.constU64(11_644_473_600)), dst);
+        try b.store64(slot, try b.mul(try b.urem(ticks, hz), try b.constU64(100)), dst + 8);
+    }
+    try b.jump(done);
+    try enter(b, done);
+    if (path) |wide| try self.dropValue(wide);
+    return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
 }

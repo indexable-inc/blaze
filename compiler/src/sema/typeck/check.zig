@@ -37,8 +37,9 @@ const evalConstU64 = constants_mod.evalConstU64;
 pub fn checkWorkspace(
     gpa: Allocator,
     ws: *workspace.Workspace,
-    res: *const resolve.ResolveResult,
+    res: *resolve.ResolveResult,
 ) !TypeContext {
+    try @import("windows.zig").register(gpa, ws, res);
     return checkWithThreshold(gpa, ws, res, 1024);
 }
 
@@ -287,6 +288,15 @@ fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const reso
 
     // Pass 4 publishes in the same Kahn order as the declaration passes.
     try signatures(gpa, ws, res, &ctx, functions, threshold);
+    // SSA functions and static getters borrow interned names through
+    // optimization. Reserve body spellings and generated getter names before
+    // publishing any of those slices, including in serial workspaces.
+    var remaining: usize = 0;
+    for (ws.files.items(.src)) |src| remaining += src.len;
+    for (kinds) |kind| if (kind == .static_def or kind == .const_def) {
+        remaining += "__blaze_static_4294967295".len;
+    };
+    try ws.interner.bytes.ensureUnusedCapacity(gpa, remaining);
     return ctx;
 }
 
