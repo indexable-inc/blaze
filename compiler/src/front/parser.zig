@@ -597,14 +597,14 @@ const Parser = struct {
 
         // Parse leading inner attributes `#![...]`.
         while (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-            const attr = try self.parseInnerAttr();
+            const attr = try self.parseInnerAttr(true);
             try items.append(self.gpa, attr);
         }
 
         while (self.peek() != .eof) {
             const before = self.pos;
             if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-                const attr = try self.parseInnerAttr();
+                const attr = try self.parseInnerAttr(false);
                 try items.append(self.gpa, attr);
                 continue;
             }
@@ -622,7 +622,7 @@ const Parser = struct {
         self.ast.nodes.items(.rhs)[0] = span.end;
     }
 
-    fn parseInnerAttr(self: *Parser) Allocator.Error!NodeIndex {
+    fn parseInnerAttr(self: *Parser, file_scope: bool) Allocator.Error!NodeIndex {
         const start_tok = self.advance(); // #
         _ = self.advance(); // !
         const lbr = self.pos;
@@ -633,6 +633,7 @@ const Parser = struct {
                 self.applyAttr(&meta, lbr + 1, end_tok - 1, 0);
                 if (meta.no_std) self.ast.summary.has_no_std = true;
                 if (meta.no_core) self.ast.summary.has_no_core = true;
+                if (file_scope and (meta.is_cfg_disabled or (meta.is_cfg_test and !self.cfg_env.is_test))) try self.ast.cfg_disabled_nodes.put(self.gpa, 0, {});
             }
             return self.addNode(.inner_attr, start_tok, lbr, end_tok);
         }
@@ -939,7 +940,7 @@ const Parser = struct {
         while (self.peek() != .r_brace and self.peek() != .eof) {
             const before = self.pos;
             if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-                try members.append(self.gpa, try self.parseInnerAttr());
+                try members.append(self.gpa, try self.parseInnerAttr(false));
                 continue;
             }
             if (self.eat(.semi)) continue;
@@ -984,7 +985,7 @@ const Parser = struct {
             while (self.peek() != .r_brace and self.peek() != .eof) {
                 const before = self.pos;
                 if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-                    try members.append(self.gpa, try self.parseInnerAttr());
+                    try members.append(self.gpa, try self.parseInnerAttr(false));
                     continue;
                 }
                 if (self.eat(.semi)) continue;
@@ -1318,7 +1319,7 @@ const Parser = struct {
             while (self.peek() != .r_brace and self.peek() != .eof) {
                 const before = self.pos;
                 if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-                    try members.append(self.gpa, try self.parseInnerAttr());
+                    try members.append(self.gpa, try self.parseInnerAttr(false));
                     continue;
                 }
                 if (self.eat(.semi)) continue;
@@ -1363,7 +1364,7 @@ const Parser = struct {
             while (self.peek() != .r_brace and self.peek() != .eof) {
                 const before = self.pos;
                 if (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-                    try members.append(self.gpa, try self.parseInnerAttr());
+                    try members.append(self.gpa, try self.parseInnerAttr(false));
                     continue;
                 }
                 if (self.eat(.semi)) continue;
@@ -1507,7 +1508,7 @@ const Parser = struct {
 
         // Inner attributes inside blocks `#![...]`.
         while (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-            try self.scratch.append(self.gpa, try self.parseInnerAttr());
+            try self.scratch.append(self.gpa, try self.parseInnerAttr(false));
         }
 
         while (self.peek() != .r_brace and self.peek() != .eof) {
@@ -2152,7 +2153,7 @@ const Parser = struct {
 
         if (self.eat(.l_brace)) {
             while (self.peek() == .pound and self.peekAt(1) == .bang and self.peekAt(2) == .l_bracket) {
-                _ = try self.parseInnerAttr();
+                _ = try self.parseInnerAttr(false);
             }
             while (self.peek() != .r_brace and self.peek() != .eof) {
                 const before = self.pos;

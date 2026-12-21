@@ -461,6 +461,53 @@ pub const Workspace = struct {
         }
 
         try graph.resolve(&ws, gpa, opts, null);
+        // Keep the complete directory index. Only resolve modules reachable
+        // from targets after local and imported macros have introduced links.
+        const active = try tmp.alloc(bool, ws.files.len);
+        @memset(active, true);
+        const failures = try tmp.alloc(bool, ws.files.len);
+        @memset(failures, false);
+        var work: std.ArrayListUnmanaged(FileId) = .empty;
+        for (batch.files, results) |input, slot| {
+            const id = by_sym[ws.interner.lookup(input.path).?.index()];
+            const cid = ws.files.items(.crate_id)[id];
+            const member = members.items[cid];
+            const pkg = graph.packages.items[cid].m;
+            const local = if (member.prefix.len != 0 and input.path.len > member.prefix.len and input.path[member.prefix.len] == '/' and std.mem.startsWith(u8, input.path, member.prefix)) input.path[member.prefix.len + 1 ..] else input.path;
+            const parent_dir = std.fs.path.dirname(local) orelse "";
+            const managed = std.mem.startsWith(u8, local, "src/") or std.mem.startsWith(u8, local, "tests/");
+            const root = ws.crates.items(.root_file)[cid];
+            active[id] = root == NONE or root == id or pkg.package.name.len == 0 or !managed or
+                std.mem.eql(u8, parent_dir, "tests") or std.mem.eql(u8, parent_dir, "src/bin") or std.mem.eql(u8, local, "src/main.rs") or
+                ((std.mem.startsWith(u8, parent_dir, "tests/") or std.mem.startsWith(u8, parent_dir, "src/bin/")) and std.mem.eql(u8, std.fs.path.basename(local), "main.rs"));
+            for ([_][]const manifest.TargetEntry{ pkg.bins.items, pkg.tests.items }) |targets| {
+                for (targets) |target| if (target.path) |path| {
+                    if (std.mem.eql(u8, path, local)) active[id] = true;
+                };
+            }
+            failures[id] = slot.compile_error;
+            if (active[id]) try work.append(tmp, id);
+        }
+        while (work.pop()) |id| {
+            const ast = &ws.files.items(.ast)[id];
+            if (ast.cfg_disabled_nodes.contains(0)) continue;
+            if (failures[id]) return error.CompileError;
+            for (ast.rootItems()) |node| {
+                const child = ws.lookupModFile(id, node) orelse continue;
+                if (active[child]) continue;
+                active[child] = true;
+                try work.append(tmp, child);
+            }
+        }
+
+        // Directory indexing retains every declaration. A test build only
+        // resolves active targets. Use the persisted root cfg bit so the
+        // same selection survives a workspace cache round trip.
+        if (opts.include_tests) {
+            for (active, ws.files.items(.ast)) |reachable, *ast| {
+                if (!reachable) try ast.cfg_disabled_nodes.put(ws.shards[0].allocator(), 0, {});
+            }
+        }
         return ws;
     }
 
@@ -1406,6 +1453,7 @@ fn expandModule(ws: *Workspace, gpa: Allocator, source: ModuleSource, id: FileId
 }
 
 const ParsedFileSlot = struct {
+    compile_error: bool = false,
     row: ?SourceFileRow = null,
     failure: ?anyerror = null,
 };
@@ -1492,7 +1540,13 @@ const Batch = struct {
             const rel = std.fs.path.dirname(path) orelse "";
             const base = if (rel.len == 0) self.base_dir else try std.fs.path.join(alloc, &.{ self.base_dir, rel });
             defer if (rel.len != 0) alloc.free(base);
-            if (try macro.MacroEngine.expandLexed(alloc, data, &lexed.tokens, &cfg_env, .{ .io = self.io, .base_dir = base, .file_path = path })) |expanded| {
+            if (macro.MacroEngine.expandLexed(alloc, data, &lexed.tokens, &cfg_env, .{ .io = self.io, .base_dir = base, .file_path = path }) catch |err| switch (err) {
+                error.CompileError => blk: {
+                    self.results[idx].compile_error = true;
+                    break :blk null;
+                },
+                else => return err,
+            }) |expanded| {
                 const replacement = try lexer.lex(alloc, expanded);
                 lexed.deinit(alloc);
                 lexed = replacement;

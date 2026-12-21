@@ -23,8 +23,24 @@ pub const ScopeId = u32;
 
 pub const HostType = enum {
     Scope,
-    Stdin, StdinLock, Stdout, StdoutLock, Stderr, StderrLock,
-    BorrowedFd, OwnedFd, File, OpenOptions, ChildStdin, ChildStdout, ChildStderr, Stdio, Command, Child, ExitStatus, Output,
+    Stdin,
+    StdinLock,
+    Stdout,
+    StdoutLock,
+    Stderr,
+    StderrLock,
+    BorrowedFd,
+    OwnedFd,
+    File,
+    OpenOptions,
+    ChildStdin,
+    ChildStdout,
+    ChildStderr,
+    Stdio,
+    Command,
+    Child,
+    ExitStatus,
+    Output,
 
     pub fn matches(namespace: []const u8, name: []const u8) bool {
         const kind = std.meta.stringToEnum(HostType, name) orelse return false;
@@ -541,8 +557,14 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
             try out.crate_scopes.put(gpa, sym, scope);
             // A crate root can itself be a use leaf, including in a group.
             const item = try addItem(gpa, &out, .{
-                .kind = .module, .name = sym, .scope = 0, .owner_type = .empty,
-                .trait_name = .empty, .file_id = root_fi, .ast_node = 0, .resolved = true,
+                .kind = .module,
+                .name = sym,
+                .scope = 0,
+                .owner_type = .empty,
+                .trait_name = .empty,
+                .file_id = root_fi,
+                .ast_node = 0,
+                .resolved = true,
             });
             try out.mod_scopes.put(gpa, item, scope);
             try out.module_items.put(gpa, scope, item);
@@ -826,6 +848,7 @@ const Extraction = struct {
     }
 
     fn extract(self: *Extraction, a: Allocator, ws: *const workspace.Workspace, fi: FileId) !void {
+        if (ws.files.items(.ast)[fi].cfg_disabled_nodes.contains(0)) return;
         const ast = &ws.files.items(.ast)[fi];
         try self.decls.ensureTotalCapacity(a, ast.summary.item_count);
         try self.names.ensureTotalCapacity(a, ast.summary.item_count);

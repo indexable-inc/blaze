@@ -813,3 +813,37 @@ test "climb diverging assignment leaves slice SSA slots untouched" {
     defer ws.deinit(gpa);
     try @import("sema/lower/tests.zig").runLoweredTests(&ws, "slice_exit", 1);
 }
+
+test "climb follows active Cargo modules before reporting compile_error" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app/src");
+    try write(tmp.dir, "app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    try write(tmp.dir, "app/src/lib.rs", "#[cfg(any())] mod absent; mod enabled;");
+    try write(tmp.dir, "app/src/absent.rs", "compile_error!(\"inactive\");");
+    try write(tmp.dir, "app/src/enabled.rs", "#[test] fn active_module() { assert_eq!(2 + 2, 4); }");
+    const root = try tmp.dir.realPathFileAlloc(io, "app", gpa);
+    defer gpa.free(root);
+    const Workspace = @import("sema/workspace.zig").Workspace;
+    var ws = try Workspace.loadFromPathWithOptions(gpa, io, root, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try t.expectEqual(3, ws.files.len);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "active_module", 1);
+    try write(tmp.dir, "app/src/lib.rs", "mod absent;");
+    try t.expectError(error.CompileError, Workspace.loadFromPath(gpa, io, root));
+}
+
+test "climb inner cfg disables only its module and its children" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app/src/disabled");
+    try write(tmp.dir, "app/Cargo.toml", "[package]\nname = \"suite\"\nversion = \"0.1.0\"\n");
+    try write(tmp.dir, "app/src/lib.rs", "mod disabled; #[test] fn cfg_visible() { assert!(true); }");
+    try write(tmp.dir, "app/src/disabled.rs", "#![cfg(any())] mod child; #[test] fn cfg_hidden() { assert!(false); }");
+    try write(tmp.dir, "app/src/disabled/child.rs", "compile_error!(\"inactive child\");");
+    const root = try tmp.dir.realPathFileAlloc(io, "app", gpa);
+    defer gpa.free(root);
+    var ws = try @import("sema/workspace.zig").Workspace.loadFromPathWithOptions(gpa, io, root, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "cfg_", 1);
+}
