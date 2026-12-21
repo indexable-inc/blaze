@@ -78,8 +78,10 @@ fn dispatch(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
+    // Both streams may be one redirected file (`blaze check > log 2>&1`), so they append in
+    // order. A positional writer starts at byte 0 and overwrites what was written before it.
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    var stdout_fw: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
 
     const filtered = try init.arena.allocator().alloc(Bytes, args.len);
@@ -101,7 +103,7 @@ fn dispatch(init: std.process.Init) !u8 {
     if (n == 0) return diagnose("missing command, see blaze --help", .{});
     if (json_errors and common.cfg.explicit_format == null) common.cfg.format = .plain;
     var err_buf: [4096]u8 = undefined;
-    var err_fw: Io.File.Writer = .init(.stderr(), io, &err_buf);
+    var err_fw: Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
     const rc = try execute(init, common.command, filtered[1..n], stdout, &err_fw.interface);
     try err_fw.interface.flush();
     try stdout.flush();
@@ -207,6 +209,15 @@ fn publishCertificate(init: std.process.Init, dir: Io.Dir, source: Bytes, model:
 fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anytype, stderr: *Io.Writer) !u8 {
     const gpa = init.gpa;
     const io = init.io;
+    if (eq(cmd, "--version") or eq(cmd, "-V") or eq(cmd, "version")) {
+        try stdout.print("blaze {s}\n", .{@import("store/toolchain.zig").current_version});
+        return 0;
+    }
+    if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
+        try stdout.writeAll(usage);
+        return 0;
+    }
+    if (asksForHelp(args) and try printCommandUsage(stdout, cmd)) return 0;
     if (eq(cmd, "ood-info") or eq(cmd, "bench-ood")) {
         if (args.len != 0) return diagnose("{s} takes no arguments", .{cmd});
         if (eq(cmd, "ood-info") and common.cfg.unified()) try emitReport(io, try wire.buildAccelInfoReport(init.arena.allocator())) else if (eq(cmd, "ood-info")) try wire.cmdAccelInfo(stdout) else try wire.cmdBenchAccel(gpa, io, stdout);
@@ -264,52 +275,73 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
     if (eq(cmd, "debug-info")) return @import("cli/build_cmd.zig").cmdDebugInfo(init, args, stdout);
     if (eq(cmd, "run") or eq(cmd, "test")) return cmdRun(init, args, if (eq(cmd, "run")) stderr else stdout, eq(cmd, "test"));
-    if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try printUsage(stdout);
-        return 0;
-    }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});
 }
 
-fn printUsage(w: anytype) !void {
-    try w.print(
-        \\blaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
-        \\
-        \\Remote paths: gh:owner/repo[@ref][/sub]  --refresh (fetch again)
-        \\Global options: --format=tty|plain|json|agent|html  --report-html <path>
-        \\Usage:
-        \\  blaze repl [--session=<id>] [--json]             Evaluate one line at a time
-        \\  blaze eval [--session=<id>] [--reset] [--json] <code>
-        \\  blaze mcp                                       Serve blaze_eval and blaze_rpc over stdio
-        \\  blaze ood-info                    Probe host acceleration and sandbox support
-        \\  blaze bench-ood                   Run synthetic acceleration microbenchmarks
-        \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
-        \\  blaze know [--check] [path or word]...         Facts about this repository, checked against the tree
-        \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze patches [--no-patches] [--disable-patch <crate>]...  List recipes and versions
-        \\  BLAZE_DISABLE_PATCHES=serde_json,libc disables named recipes for build and patches.
-        \\  blaze patch <b3:val_id> <delta_file> [--stats]
-        \\  blaze export <b3:val_id> [--bl <out_dir> | --rs <out_dir>] [--macho <out_bin>] [--stats]
-        \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
-        \\
-        \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
-        \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>] [--failed-only] [--state=<path>] [--top=<N>]
-        \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
-        \\  Build requires --verify, -o, --emit-bundle, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 --emit-ixtb with -o requires --sfi.
-        \\  test accepts --timeout-ms <N> per JIT test (default 5000).
-        \\  blaze verify --shallow <file.rs> [--emit-cert=<dir> [--target=<target>] [--store-cert]]
-        \\  blaze check [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
-        \\  blaze gpu emit --target=metal|ptx|spirv|wgsl FILE
-        \\  blaze gpu run FILE | blaze run --gpu=metal FILE
-        \\    Map fn kernel(tid: u32) -> u32 over 1048576 lanes (straight-line +, -, *, &, |, ^).
-        \\  blaze run [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
-        \\  blaze deploy [PATH] [--app NAME] [--endpoint HOST:PORT|URL] [--transport ixtp01|http] [--protocols ixtp01,http,ws,webtransport] [--fuel N] [--memory-mb N] [--cap-net PEER_HEX] [--irreversible] [--key SEED] [--out PATH] [--dry-run] [--json]
-        \\  blaze build [--no-patches] [--disable-patch=<crate>]... [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows|x86_64-linux-gnu|x86_64-windows-gnu] [--dsym | --debug-info] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1> | --emit-bundle=<path>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
-        \\  blaze debug-info <bin> (--pc <hex> | --emit-dsym)
-        \\
-    , .{});
+/// Arguments after `--` belong to the program being run.
+fn asksForHelp(args: []const Bytes) bool {
+    for (args) |arg| {
+        if (eq(arg, "--")) return false;
+        if (eq(arg, "--help") or eq(arg, "-h")) return true;
+    }
+    return false;
 }
+
+/// Prints the usage lines of one command. False when the command documents itself.
+fn printCommandUsage(w: *Io.Writer, cmd: Bytes) !bool {
+    var found = false;
+    var lines = std.mem.splitScalar(u8, usage, '\n');
+    while (lines.next()) |line| {
+        const rest = std.mem.trimStart(u8, line, " ");
+        if (!std.mem.startsWith(u8, rest, "blaze ")) continue;
+        const name = rest["blaze ".len..][0 .. std.mem.findScalar(u8, rest["blaze ".len..], ' ') orelse rest.len - "blaze ".len];
+        if (!eq(name, cmd)) continue;
+        if (!found) try w.writeAll("Usage:\n");
+        found = true;
+        try w.print("  {s}\n", .{rest});
+    }
+    return found;
+}
+
+const usage =
+    \\blaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
+    \\
+    \\Remote paths: gh:owner/repo[@ref][/sub]  --refresh (fetch again)
+    \\Global options: --format=tty|plain|json|agent|html  --report-html <path>
+    \\Usage:
+    \\  blaze repl [--session=<id>] [--json]             Evaluate one line at a time
+    \\  blaze eval [--session=<id>] [--reset] [--json] <code>
+    \\  blaze mcp                                       Serve blaze_eval and blaze_rpc over stdio
+    \\  blaze ood-info                    Probe host acceleration and sandbox support
+    \\  blaze bench-ood                   Run synthetic acceleration microbenchmarks
+    \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
+    \\  blaze know [--check] [path or word]...         Facts about this repository, checked against the tree
+    \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+    \\  blaze patches [--no-patches] [--disable-patch <crate>]...  List recipes and versions
+    \\  BLAZE_DISABLE_PATCHES=serde_json,libc disables named recipes for build and patches.
+    \\  blaze patch <b3:val_id> <delta_file> [--stats]
+    \\  blaze export <b3:val_id> [--bl <out_dir> | --rs <out_dir>] [--macho <out_bin>] [--stats]
+    \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
+    \\
+    \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
+    \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>] [--failed-only] [--state=<path>] [--top=<N>]
+    \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
+    \\  Build requires --verify, -o, --emit-bundle, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 --emit-ixtb with -o requires --sfi.
+    \\  test accepts --timeout-ms <N> per JIT test (default 5000).
+    \\  blaze verify --shallow <file.rs> [--emit-cert=<dir> [--target=<target>] [--store-cert]]
+    \\  blaze check [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
+    \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
+    \\  blaze gpu emit --target=metal|ptx|spirv|wgsl FILE
+    \\  blaze gpu run FILE | blaze run --gpu=metal FILE
+    \\    Map fn kernel(tid: u32) -> u32 over 1048576 lanes (straight-line +, -, *, &, |, ^).
+    \\  blaze run [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
+    \\  blaze deploy [PATH] [--app NAME] [--endpoint HOST:PORT|URL] [--transport ixtp01|http] [--protocols ixtp01,http,ws,webtransport] [--fuel N] [--memory-mb N] [--cap-net PEER_HEX] [--irreversible] [--key SEED] [--out PATH] [--dry-run] [--json]
+    \\  blaze build [--no-patches] [--disable-patch=<crate>]... [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows|x86_64-linux-gnu|x86_64-windows-gnu] [--dsym | --debug-info] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1> | --emit-bundle=<path>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
+    \\  blaze debug-info <bin> (--pc <hex> | --emit-dsym)
+    \\  blaze store status|gc [--dry-run] [--json]        Show or trim the artifact store
+    \\  blaze --version                                 Print the version
+    \\
+;
 
 fn cmdExplain(io: Io, args: []const Bytes, stdout: *Io.Writer) !u8 {
     if (args.len > 1) return diagnose("explain takes at most one topic (fast-run, inc-test, superopt, or all)", .{});

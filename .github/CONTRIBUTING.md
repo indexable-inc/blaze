@@ -20,7 +20,7 @@ blaze is never built with cargo or rustc (AGENTS.md, rule blaze-builds-blaze).
 blaze test -p blaze-engine -p parser -p syntax
 ```
 
-CI (`.github/workflows/blaze.yaml`) runs one fast `ci` job with the release `.github/blaze-cli-version` pins: the gate (`tools/gate.txt`) and `blaze test` on Linux arm64. Lean proofs run in `.github/workflows/lean.yaml` when `lean/**` changes.
+CI runs the native compiler's test suite on macOS, Linux and Windows for every pull request. The same command locally: `cd compiler && zig build test --summary all && zig fmt --check .`
 
 The real gate is real crates' own test suites passing under blaze, and tests that state their
 expected result: see [docs/harness.md](../docs/harness.md). Run what fits your change and say in the pull request

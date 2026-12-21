@@ -28,21 +28,9 @@ Stage only the agreed files and inspect the staged diff before committing.
 Credit each contributor's diagnosis, suggestion or patch in the message.
 Keep each `Co-authored-by: Name <id+login@users.noreply.github.com>` trailer through the squash.
 
-Rebase onto current `origin/main` after writers finish. Repeat checks if the merge
-would change the tested tree. From the root, run all three duplicate checks.
-[The gate](../../../tools/gate.txt) includes only the first.
+Then `tools/land.sh "Title" body.md` rebases, runs the compiler gate, pushes and merges
+([contributing](../../../docs/contributing.md#landing-a-change)).
 
-```sh
-blaze run -q -p scripts --bin dups -- '{"command":"check"}'
-blaze run -q -p scripts --bin dups -- '{"command":"vocab-check","base":"origin/main"}'
-blaze run -q -p scripts --bin dups -- '{"command":"jank"}'
-```
-
-- For workflow edits, run both commands from the repository root.
-  ```sh
-  LC_ALL=C bash .github/scripts/check-ci.sh
-  bash .github/scripts/test-assets.sh
-  ```
 - For changes under `crates/`, run the affected tests and the [gate runner](../../../scripts/src/bin/gate.rs).
   Build the older Rust compiler and launcher from the clean commit and keep them together.
   Use an absolute binary path and an empty work directory outside the checkout.
@@ -54,13 +42,7 @@ blaze run -q -p scripts --bin dups -- '{"command":"jank"}'
 
 ## Publish
 
-Before tagging stable, dispatch [the release gate](../../../.github/workflows/ecosystem-release-gate.yml)
-with `release_gate=true` and verify the tested commit still matches the candidate.
-Publication runs independently.
-
-- Require `zig-compiler-3os` to pass for the native compiler on macOS, Linux and Windows.
-- Require `ecosystem-stable-gate` to pass every `stable-required` entry in `ci/ecosystem.json`.
-  A `climbing` failure does not block publication.
+Before tagging stable, follow [Before a stable release](../../../docs/release.md#before-a-stable-release).
 
 Dispatch `.github/workflows/release.yaml` from the verified branch with the desired `tag`.
 Set `promote_stable=true` to update both channels or explicitly set `promote_stable=false` for canary only.

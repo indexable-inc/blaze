@@ -1,5 +1,5 @@
 # The gate runs 7 rows on up to 6 workers without compiling the workspace.
-# blaze.yaml's `ci` job runs this exact list via scripts/src/bin/gate.rs.
+# scripts/src/bin/gate.rs runs this list. No workflow does.
 #
 # A row:  name | seconds | base | command
 #   name     unique, what the run prints

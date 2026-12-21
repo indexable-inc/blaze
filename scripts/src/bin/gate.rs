@@ -1,15 +1,10 @@
-//! gate: runs tools/gate.txt, the one list of the tree's checks, for local runs and for
-//! blaze.yaml's `ci` job alike, after checking that blaze.yaml runs no unlisted check beside it.
+//! gate: runs tools/gate.txt, the one list of the tree's script checks.
 //! `DOC` below is what its usage error prints.
 //!
 //!     blaze run -q -p scripts --bin gate -- '{"command": "run", "scripts": "target/debug"}'
 //!     blaze run -q -p scripts --bin gate -- '{"command": "check"}'
 //!     blaze run -q -p scripts --bin gate -- '{"command": "stage1_subset"}'
 //!     blaze run -q -p scripts --bin gate -- selftest
-//!
-//! Why (2026-11-20): local checks and CI's steps were two lists, and a gate that runs different
-//! things in two places is two gates. Now both name this runner and tools/gate.txt; the check
-//! below refuses any script, Python, bun or cargo check added beside the list in blaze.yaml.
 
 #![forbid(unsafe_code)]
 
@@ -28,9 +23,6 @@ const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's check
                      one line a row (`ok` or `FAIL`, its name, its seconds; a failure's last lines
                      after it); exits 1 naming each row that failed
               check  stage1_subset passes, bootstrap and CLI stage inputs agree and resolve, the list parses,
-                     blaze.yaml's `ci` job runs this runner exactly once and no
-                     other step runs an unlisted check (script, Python, bun, cargo) outside
-                     `CI_ONLY_STEPS`, and no job calls a script outside `CI_ONLY_SCRIPTS`
               sync_stage1_graph  rewrite the fixture from manifests (--sync-stage1-graph or --write-stage1-graph)
               stage1_subset  check only the Stage-1 graph, manifests and production syntax for mblaze
     scripts   the built scripts' directory, `$BLAZE_SCRIPTS` in each row (required by `run`)
@@ -64,7 +56,6 @@ const CLI_GRAPH: &str = "crates/blaze-cli/src/build_id_graph.rs";
 const SCRIPT: &str = "gate";
 /// The list, from the root.
 const LIST: &str = "tools/gate.txt";
-const WORKFLOW: &str = ".github/workflows/blaze.yaml";
 const STAGE1_GRAPH: &str = "tools/mblaze/tests/stage1_graph.txt";
 const BOOTSTRAP: &str = "blaze-bootstrap";
 const STAGE1_BLAZE_2026_11_ALLOWLIST: [&str; 19] = [
@@ -73,25 +64,12 @@ const STAGE1_BLAZE_2026_11_ALLOWLIST: [&str; 19] = [
     "blaze-id", "blaze-impls", "blaze-portable-pgo", "blaze-tier", "blaze-toolchain",
     "blaze-unit-graph", "blaze-unwind", "blaze-zstd", "edition",
 ];
-/// The job of the workflow that runs the list.
-const JOB: &str = "ci";
 /// What a row's separator is: ` | ` (a command may hold more; only the first three split).
 const SEP: &str = " | ";
 /// The longest a row may run (rule 69: sized to the row, never unbounded).
 const MOST_SECONDS: u64 = 3600;
 /// How many of a failure's last lines are printed under it.
 const TAIL: usize = 12;
-
-/// The steps of the `ci` job allowed to perform CI-only work outside the gate list, each with why.
-const CI_ONLY_STEPS: [(&str, &str); 1] = [
-    ("compute affected workspace crates", "produces GitHub Actions outputs used by the later test step"),
-];
-
-/// The scripts `blaze.yaml` may call directly, each with why it is not a row of `tools/gate.txt`.
-const CI_ONLY_SCRIPTS: [(&str, &str); 2] = [
-    ("gate", "the runner itself, called by the `ci` job's gate step"),
-    ("changed", "calculates affected workspace crates for GitHub Actions outputs used by the later test step"),
-];
 
 /// Why a gate input is refused (rule 19: each names the file and line).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,14 +86,6 @@ enum GateError {
     Empty,
     /// The base is not a commit's hex name, so it cannot be put in a command.
     Base { base: String },
-    /// The workflow has no `ci` job.
-    NoJob,
-    /// A step of the `ci` job runs an unlisted check beside the runner.
-    Step { line: usize, what: &'static str, text: String },
-    /// A job calls a script that is neither the runner nor a named CI-only one.
-    Script { line: usize, script: String },
-    /// The `ci` job runs the runner in no step, or in two.
-    GateSteps { count: usize },
 }
 
 impl fmt::Display for GateError {
@@ -128,14 +98,6 @@ impl fmt::Display for GateError {
             GateError::TwoRows { line, name } => write!(f, "{LIST}:{line}: a second row named {name:?}"),
             GateError::Empty => write!(f, "{LIST} has no row"),
             GateError::Base { base } => write!(f, "base {base:?} is not a commit's hex name"),
-            GateError::NoJob => write!(f, "{WORKFLOW} has no `{JOB}:` job"),
-            GateError::Step { line, what, text } => {
-                write!(f, "{WORKFLOW}:{line}: a step of the `{JOB}` job {what}: {text}; make it a row of {LIST}, or a row of CI_ONLY_STEPS (scripts/src/bin/gate.rs) saying why it cannot be one")
-            }
-            GateError::Script { line, script } => {
-                write!(f, "{WORKFLOW}:{line}: calls the script {script:?} outside the gate; make it a row of {LIST}, or a row of CI_ONLY_SCRIPTS (scripts/src/bin/gate.rs) saying why it cannot be one")
-            }
-            GateError::GateSteps { count } => write!(f, "{WORKFLOW}: the `{JOB}` job runs the gate in {count} steps, not one"),
         }
     }
 }
@@ -212,132 +174,6 @@ fn command_of(row: &Row, scripts: &str, base: Option<&str>) -> Result<String, Ga
     // The directory in single quotes, each `'` closed, escaped and reopened.
     let quoted = scripts.replace('\'', r"'\''");
     Ok(format!("BLAZE_SCRIPTS='{quoted}'; export BLAZE_SCRIPTS; {command}"))
-}
-
-/// Whether `text` starts a check: a script, Python, bun or cargo.
-fn runs_a_check(text: &str) -> Option<&'static str> {
-    if text.contains("BLAZE_SCRIPTS/") || text.contains("$bin/") {
-        return Some("calls a script");
-    }
-    if text.contains("uv run") || text.contains("python") {
-        return Some("runs Python");
-    }
-    if text.split_whitespace().any(|word| word == "bun" || word == "bunx") {
-        return Some("runs bun");
-    }
-    if text.split_whitespace().any(|word| word == "cargo") {
-        return Some("runs cargo");
-    }
-    None
-}
-
-/// Whether `text` is a call of the runner's `run`.
-fn is_gate_run(text: &str) -> bool {
-    text.replace("\\\n", "").lines().any(|line| {
-        line.trim_start().strip_prefix("\"$BLAZE_SCRIPTS/gate\"").is_some_and(|args| {
-            args.starts_with(char::is_whitespace) && args.contains(r#"\"command\": \"run\""#)
-        })
-    })
-}
-
-/// A step of a job: its first line, its name and its run text (empty for a `uses:` step).
-struct Step {
-    line: usize,
-    name: Option<String>,
-    run: String,
-}
-
-/// The indentation of `line`.
-fn indent(line: &str) -> usize {
-    line.len() - line.trim_start().len()
-}
-
-/// The value of `key:` on `line` (after an optional `- `), when the line holds it.
-fn key_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let body = line.trim_start();
-    let body = body.strip_prefix("- ").unwrap_or(body);
-    body.strip_prefix(key)?.strip_prefix(':').map(str::trim)
-}
-
-/// The steps of job `job` of the workflow's `lines`: its lines from its `  job:` to the next job.
-fn steps_of(lines: &[&str], job: &str) -> Result<Vec<Step>, GateError> {
-    let head = format!("  {job}:");
-    let start = lines.iter().position(|line| line.trim_end() == head).ok_or(GateError::NoJob)?;
-    let end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, line)| indent(line) == 2 && !line.trim_start().starts_with('#') && line.trim_end().ends_with(':'))
-        .map_or(lines.len(), |(at, _)| at);
-    let mut steps: Vec<Step> = Vec::new();
-    let mut job_lines = lines.iter().copied().enumerate().take(end).skip(start + 1).peekable();
-    while let Some((at, line)) = job_lines.next() {
-        if indent(line) == 6 && line.trim_start().starts_with("- ") {
-            steps.push(Step { line: at + 1, name: None, run: String::new() });
-        }
-        let Some(step) = steps.last_mut() else {
-            continue;
-        };
-        if indent(line) <= 8 && !line.trim_start().starts_with('#') {
-            if let Some(name) = key_value(line, "name") {
-                step.name = Some(name.trim_matches(['\'', '"']).to_owned());
-            }
-            if let Some(value) = key_value(line, "run") {
-                let key_indent = indent(line) + if line.trim_start().starts_with("- ") { 2 } else { 0 };
-                if matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
-                    let mut body = Vec::new();
-                    while let Some((_, body_line)) = job_lines.next_if(|(_, next)| next.trim().is_empty() || indent(next) > key_indent) {
-                        body.push(body_line.trim());
-                    }
-                    step.run = body.join(if value.starts_with('>') { " " } else { "\n" });
-                    continue;
-                }
-                step.run = match value.strip_prefix('\'').and_then(|it| it.strip_suffix('\'')) {
-                    Some(quoted) => quoted.replace("''", "'"),
-                    None => value.to_owned(),
-                };
-            }
-        }
-    }
-    Ok(steps)
-}
-
-/// The workflow's `text`: the `ci` job runs the runner in one step, no other step runs an
-/// unlisted check (script, Python, bun, cargo) outside `CI_ONLY_STEPS`, and no job calls another
-/// script outside `CI_ONLY_SCRIPTS`.
-fn check_workflow(text: &str) -> Result<(), GateError> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut gate_steps = 0;
-    for step in steps_of(&lines, JOB)? {
-        if step.run.is_empty() {
-            continue;
-        }
-        if is_gate_run(&step.run) {
-            gate_steps += 1;
-            continue;
-        }
-        if step.name.as_deref().is_some_and(|name| CI_ONLY_STEPS.iter().any(|(it, _)| *it == name)) {
-            continue;
-        }
-        if let Some(what) = runs_a_check(&step.run) {
-            let first = step.run.lines().next().unwrap_or_default().to_owned();
-            return Err(GateError::Step { line: step.line, what, text: first });
-        }
-    }
-    if gate_steps != 1 {
-        return Err(GateError::GateSteps { count: gate_steps });
-    }
-    for (at, line) in lines.iter().enumerate() {
-        let mut rest = *line;
-        while let Some((_, after)) = rest.split_once("$BLAZE_SCRIPTS/") {
-            rest = after;
-            let script: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-            if !CI_ONLY_SCRIPTS.iter().any(|(it, _)| *it == script) {
-                return Err(GateError::Script { line: at + 1, script });
-            }
-        }
-    }
-    Ok(())
 }
 
 fn unread(path: &Path, cause: std::io::Error) -> GateError {
@@ -1976,10 +1812,9 @@ fn sync_stage1_graph(root: &Path) -> Result<usize, GateError> {
     Ok(graph.len())
 }
 
-/// The list, after the workflow is checked against it.
+/// The list, after the crate graph is checked.
 fn checked(root: &Path) -> Result<Vec<Row>, GateError> {
     let rows = parse_list(&read(&root.join(LIST))?)?;
-    check_workflow(&read(&root.join(WORKFLOW))?)?;
     derive_graph(root, Walk::Cli)?;
     Ok(rows)
 }
@@ -2774,24 +2609,6 @@ fn selftest() {
     expect(run == "BLAZE_SCRIPTS='/t/it'\\''s'; export BLAZE_SCRIPTS; \"$BLAZE_SCRIPTS/stops\" '{\"command\": \"check\", \"base\": \"abc1234\"}'", "the base is added and the directory quoted");
     expect(command_of(first, "d", Some("abc1234")).is_ok_and(|it| it.ends_with("\"$BLAZE_SCRIPTS/rustcsites\"")), "a row of no base takes none");
     expect(matches!(command_of(second, "d", Some("main; rm -rf /")), Err(GateError::Base { .. })), "a base that is no hex name is refused");
-    // The workflow: the `ci` job's one gate step plus non-check setup steps hold; any unlisted check is refused.
-    let flow = "jobs:\n  ci:\n    name: ci\n    steps:\n      - uses: actions/checkout@v7\n      - name: scope\n        run: echo ok\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n";
-    expect(check_workflow(flow).is_ok(), "the gate step, uses steps, and setup steps hold");
-    let split = flow.replace("/gate\" ", "/gate\" \\\n          ");
-    expect(check_workflow(&split).is_ok(), "a continued gate command is one call");
-    let folded = flow.replace("run: |", "run: >-").replace("/gate\" ", "/gate\"\n          ");
-    expect(check_workflow(&folded).is_ok(), "a folded gate command is one call");
-    let python = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: uv run --frozen ruff check\n");
-    expect(matches!(check_workflow(&python), Err(GateError::Step { line: 6, what: "runs Python", .. })), "a Python step beside the gate is refused by its line");
-    let cargo = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: cargo test -p blaze-lint\n");
-    expect(matches!(check_workflow(&cargo), Err(GateError::Step { what: "runs cargo", .. })), "a cargo step beside the gate is refused");
-    let inline = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: '\"$BLAZE_SCRIPTS/rustcsites\"'\n");
-    expect(matches!(check_workflow(&inline), Err(GateError::Step { what: "calls a script", .. })), "an inline script step is refused");
-    let elsewhere = format!("{flow}  extra:\n    steps:\n      - run: '\"$BLAZE_SCRIPTS/docs\" x'\n");
-    expect(matches!(check_workflow(&elsewhere), Err(GateError::Script { line: 16, .. })), "a script another job calls is refused unless named");
-    let twice = format!("{flow}      - run: '\"$BLAZE_SCRIPTS/gate\" \"{{\\\"command\\\": \\\"run\\\"}}\"'\n");
-    expect(check_workflow(&twice) == Err(GateError::GateSteps { count: 2 }), "two gate steps are refused");
-    expect(check_workflow("jobs:\n  other:\n") == Err(GateError::NoJob), "no ci job is refused");
     println!("{SCRIPT} selftest: ok");
 }
 

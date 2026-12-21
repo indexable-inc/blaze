@@ -15,7 +15,7 @@
 //! lines that name `Global` (the number moving to frames brings down later). Each column of
 //! tools/ratchets/alloc-sites.txt only shrinks, except `global` while any
 //! `// alloc:` line is left: converting those to `Global` raises it. It runs with no
-//! compiler: a gate step of the `scripts` job (.github/workflows/blaze.yaml), beside `domains`.
+//! compiler: a row of tools/gate.txt, beside `domains`.
 //!
 //! The `signatures` column (2026-11-14) counts the function signatures that fix a caller's
 //! allocator: a std collection or box with its allocator left to the default or given as

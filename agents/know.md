@@ -128,7 +128,7 @@ Edits there are lost unless the bump script changes too.
 
 ## tools/gate.txt is the only list of checks
 about: scripts
-holds: scripts/src/bin/gate.rs has `CI_ONLY_SCRIPTS`
+holds: scripts/src/bin/gate.rs has `const LIST: &str = "tools/gate.txt"`
 A check that is not listed there fails the gate itself.
 
 ## Status regions leak into scrollback, not the visible screen

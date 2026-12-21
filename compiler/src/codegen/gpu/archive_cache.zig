@@ -119,6 +119,8 @@ pub fn benchmark() !void {
     defer r.pop(pool);
     const dev = r.create() orelse return error.MetalUnavailable;
     defer r.release(dev);
+    // A virtual machine's GPU sometimes reports that a pipeline cannot be archived at all.
+    if (std.mem.find(u8, r.utf8(r.send(Obj, dev, "name", .{})), "Paravirtual") != null) return error.SkipZigTest;
     // Fresh entry point avoids accidentally timing Metal's system cache twice.
     var nonce: [8]u8 = undefined;
     io.random(&nonce);

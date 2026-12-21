@@ -84,6 +84,32 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     try testing.expectEqualStrings(output[3], output[4]);
 }
 
+test "e2e 16: both output streams share one redirected file, and every command explains itself" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // the redirection is a POSIX shell's
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.rs", .data = "pub fn bad() -> u32 { \"x\" }\n" });
+    const run = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ "/bin/sh", "-c", "echo first > log; \"$0\" check bad.rs >> log 2>&1; \"$0\" check bad.rs > both 2>&1", exe } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, run.term);
+    for ([_][]const u8{ "log", "both" }) |name| {
+        const text = try tmp.dir.readFileAlloc(io, name, a, .unlimited);
+        for ([_][]const u8{ "bad.rs:1:23: E0308", "1 errors)\n", "check failed for 'bad.rs'" }) |part|
+            try testing.expect(std.mem.find(u8, text, part) != null);
+    }
+    for ([_][]const u8{ "check", "build", "run", "test", "climb", "store" }) |cmd| {
+        const help = try std.process.run(a, io, .{ .argv = &.{ exe, cmd, "--help" } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, help.term);
+        try testing.expect(std.mem.find(u8, help.stdout, cmd) != null);
+    }
+    const version = try std.process.run(a, io, .{ .argv = &.{ exe, "--version" } });
+    try testing.expect(std.mem.startsWith(u8, version.stdout, "blaze "));
+}
+
 // The "e2e 16:" group depends on the installed CLI even in filtered builds.
 test "e2e 16: build --dsym matches the live executable after a one-page code edit" {
     const builtin = @import("builtin");
