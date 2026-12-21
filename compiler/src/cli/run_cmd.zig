@@ -421,6 +421,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             .module = &lowered.module,
             .tests = lowered.test_fns.items,
             .cache_path = cache_path,
+            .jobs = shared.jobs,
             .timeout_ms = timeout_ms,
             .panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
             .ignored = &ignored,
