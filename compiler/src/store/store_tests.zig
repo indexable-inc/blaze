@@ -1012,3 +1012,50 @@ test "debug sidecar rejects invalid ranges, stale handles and truncated records"
     rec.id = id;
     try t.expectError(error.EndOfStream, rec.load(gpa, &pack));
 }
+
+test "registry dep pack survives workspace GC and serves a cold second workspace" {
+    const registry = @import("registry_store.zig");
+    const deps = @import("dep_pack.zig");
+    const t = std.testing;
+    var home = t.tmpDir(.{});
+    defer home.cleanup();
+    var first = t.tmpDir(.{});
+    defer first.cleanup();
+    var second = t.tmpDir(.{});
+    defer second.cleanup();
+    const path = ".zig-cache/tmp/" ++ first.sub_path ++ "/pack.zbp";
+    const other = ".zig-cache/tmp/" ++ second.sub_path ++ "/pack.zbp";
+    const key = registry.Key{ .crate_name = "serde", .version = "1.0.0", .source_blake3 = extents.hash("source"), .features_hash = extents.hash("std"), .target_triple = "aarch64-apple-darwin" };
+    var digest: item_store.Hash = undefined;
+    {
+        var scope = try registry.Registry.open(gpa, t.io, home.dir);
+        defer scope.close();
+        try t.expect(try deps.lookup(&scope, key, path) == null);
+        var entries = fixtures;
+        entries[0] = .{ .item_name = "@blaze.inputs", .sig_hash = key.valId(), .export_slice = "\x00" };
+        try item_store.writeZbpAtomic(gpa, path, entries[0..64]);
+        var wrong = key;
+        wrong.features_hash = extents.hash("alloc");
+        try t.expectError(error.DepPackChanged, deps.lookup(&scope, wrong, path));
+        var pack = try deps.lookup(&scope, key, path) orelse return error.MissingPack;
+        defer pack.deinit();
+        digest = extents.hash(pack.bytes());
+        try t.expectEqual(0, scope.global_registry_hits);
+        var local = artifact_cache.ArtifactCache{ .a = gpa, .io = t.io, .dir = try artifact_cache.ArtifactCache.openDir(t.io, home.dir) };
+        defer local.dir.close(t.io);
+        try local.put(.{ .crate_name = key.crate_name, .ver = key.version, .content_blake3 = key.source_blake3, .features_hash = key.features_hash }, pack.bytes(), false);
+    }
+    try first.dir.deleteFile(t.io, "pack.zbp");
+    try home.dir.deleteTree(t.io, ".blaze/store/extents");
+    var scope = try registry.Registry.open(gpa, t.io, home.dir);
+    defer scope.close();
+    const start = now();
+    var hit = try deps.lookup(&scope, key, other) orelse return error.MissingPack;
+    defer hit.deinit();
+    std.debug.print("[bench:store] cold registry lookup {d} us\n", .{elapsed(start) / 1000});
+    try t.expect(scope.global_registry_hits > 0);
+    try t.expectEqual(digest, extents.hash(hit.bytes()));
+    var changed = key;
+    changed.target_triple = "x86_64-unknown-linux-gnu";
+    try t.expect(try deps.lookup(&scope, changed, other) == null);
+}
