@@ -762,7 +762,7 @@ test "resolve: nested tests import parent bindings and preserve trait method ord
         try testing.expect(tc.isInt(ty) and tc.isInt128(ty));
         try testing.expectEqual(ty == typeck.TY_I128, tc.isSigned(ty));
         try testing.expectEqual(16, tc.layoutOf(ty).size);
-        try testing.expectEqual(8, tc.layoutOf(ty).@"align");
+        try testing.expectEqual(16, tc.layoutOf(ty).@"align");
     }
     const inspect = out.lookupFn(ws.interner.lookup("inspect").?) orelse return error.MissingInspect;
     const probe_item = out.lookupInScope(out.items.items(.scope)[inspect], probe) orelse return error.MissingProbe;
@@ -1090,4 +1090,240 @@ test "concat! decodes string escapes without double-escaping and round-trips con
     const cfg_val = try engine.expandInvocation(gpa, "cfg", "feature = \"foo\\x2dbar\"", &env, opts);
     defer gpa.free(cfg_val);
     try testing.expectEqualStrings("true", cfg_val);
+}
+
+test "front regression: negative impl is absent from positive trait lookup" {
+    const gpa = testing.allocator;
+    var ws = try Workspace.loadFromSource(gpa, "probe", "trait Send {} struct T; impl !Send for T {}");
+    defer ws.deinit(gpa);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    const ast = &ws.files.items(.ast)[0];
+    try testing.expectEqual(3, ast.rootItems().len);
+    const node = ast.rootItems()[2];
+    try testing.expect(ast.isNegativeImpl(node));
+    const info = ast.implInfo(node);
+    try testing.expect(info.is_negative);
+    try testing.expect(info.negated_trait_ty != parser.null_node);
+    try testing.expectEqual(parser.null_node, info.trait_ty);
+    var out = try resolve.resolveWorkspace(gpa, &ws);
+    defer out.deinit(gpa);
+    try testing.expect(!out.hasTraitImpl(ws.interner.lookup("T").?, ws.interner.lookup("Send").?));
+}
+
+test "front regression: binding flags and generic close before initializer" {
+    const gpa = testing.allocator;
+    const src = "fn f() { let x @ pat = a; let ref mut x @ pat = b; let x: Option<i32>= None; }";
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    const body = ast.fnInfo(ast.rootItems()[0]).body;
+    const lhs = ast.nodes.items(.lhs);
+    const rhs = ast.nodes.items(.rhs);
+    const toks = ast.nodes.items(.main_tok);
+    const stmts = ast.extra_data.items[lhs[body]..rhs[body]];
+    try testing.expectEqual(3, stmts.len);
+    for (stmts[0..2], [_]u32{ 0, 3 }) |stmt, flags| {
+        const pat = ast.letInfo(stmt).pat;
+        try testing.expectEqual(.pat_ident, ast.nodes.items(.tag)[pat]);
+        try testing.expectEqualStrings("x", lexed.slice(src, toks[pat]));
+        try testing.expectEqual(flags, rhs[pat]);
+        try testing.expect(lhs[pat] != parser.null_node);
+        try testing.expectEqualStrings("pat", lexed.slice(src, toks[lhs[pat]]));
+    }
+    const info = ast.letInfo(stmts[2]);
+    try testing.expectEqual(.ty_path, ast.nodes.items(.tag)[info.ty]);
+    try testing.expectEqualStrings("Option", lexed.slice(src, toks[info.ty]));
+    try testing.expectEqualStrings("i32", lexed.slice(src, toks[info.ty] + 2));
+    try testing.expectEqual(.expr_path, ast.nodes.items(.tag)[info.init_expr]);
+    try testing.expectEqualStrings("None", lexed.slice(src, toks[info.init_expr]));
+}
+
+test "front regression: binary operators continue block expressions" {
+    const gpa = testing.allocator;
+    const src = "fn f() { if c { 10 } else { 20 } - 5 } fn g() { match x { _ => 10 } + 1 } fn h() { if c { x = 1; } &[] }";
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    const lhs = ast.nodes.items(.lhs);
+    const tags = ast.nodes.items(.tag);
+    try testing.expectEqual(3, ast.rootItems().len);
+    for (ast.rootItems()[0..2], [_]parser.NodeTag{ .expr_if, .expr_match }) |item, expected| {
+        const body = ast.fnInfo(item).body;
+        const stmts = ast.extra_data.items[lhs[body]..ast.nodes.items(.rhs)[body]];
+        try testing.expectEqual(1, stmts.len);
+        try testing.expectEqual(.stmt_expr, tags[stmts[0]]);
+        const expr = lhs[stmts[0]];
+        try testing.expectEqual(.expr_binary, tags[expr]);
+        try testing.expectEqual(expected, tags[lhs[expr]]);
+    }
+    // Single-line unit `if` without `else` (as produced by macro expansion) must NOT swallow `&[]` as bitwise AND.
+    const h_body = ast.fnInfo(ast.rootItems()[2]).body;
+    const h_stmts = ast.extra_data.items[lhs[h_body]..ast.nodes.items(.rhs)[h_body]];
+    try testing.expectEqual(2, h_stmts.len);
+    try testing.expectEqual(.expr_if, tags[lhs[h_stmts[0]]]);
+    try testing.expectEqual(.expr_unary, tags[lhs[h_stmts[1]]]);
+}
+
+test "front regression: conditional no_std follows feature selection" {
+    const gpa = testing.allocator;
+    const src = "#![cfg_attr(not(feature = \"std\"), no_std)]";
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    for ([_]bool{ true, false }) |enabled| {
+        var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &.{ .features = if (enabled) &.{"std"} else &.{} });
+        defer ast.deinit(gpa);
+        try testing.expectEqual(0, ast.summary.error_count);
+        try testing.expectEqual(!enabled, ast.summary.has_no_std);
+    }
+}
+
+test "front regression: macro locations, inactive generic items and delimiter EOF" {
+    const gpa = testing.allocator;
+    const expand = macro.MacroEngine.expandSource;
+    try testing.expectError(error.CompileError, expand(gpa, "compile_error!(\"bad\");", &.{}, .{}));
+    try testing.expectError(error.NoMatchingRule, expand(gpa, "line!(", &.{}, .{}));
+    const src =
+        \\#[cfg(false)] compile_error!("bad");
+        \\#[cfg(false)] struct Foo<A, B> { x: A, y: B }
+        \\#[cfg(false)] struct Hidden<A, B> { x: A, y: compile_error!("inactive field") }
+        \\column!(); line!(); file!(); module_path!();
+    ;
+    const out = try expand(gpa, src, &.{}, .{ .file_path = "lib.rs", .module_path = "demo::m" }) orelse return error.ExpectedExpansion;
+    defer gpa.free(out);
+    try testing.expect(std.mem.endsWith(u8, out, "1; 4; \"lib.rs\"; \"demo::m\";"));
+}
+
+test "front regression: lock version components and manifest inheritance" {
+    const gpa = testing.allocator;
+    try testing.expect(manifest.matchesVersionPrefix("1.0.0", "1"));
+    try testing.expect(!manifest.matchesVersionPrefix("10.0.0", "1"));
+    try testing.expect(manifest.matchesVersionPrefix("1.2.0", "1.2"));
+    try testing.expect(!manifest.matchesVersionPrefix("1.20.0", "1.2"));
+    var m = try manifest.parse(gpa,
+        \\[package]
+        \\name = "probe"
+        \\version.workspace = true
+        \\description = "a\nb\"c\\d"
+        \\[workspace]
+        \\exclude = ["vendor", "tools"]
+        \\[dependencies]
+        \\foo = { version = "1", default-features = false }
+        \\[dependencies.bar]
+        \\version = "2"
+        \\default-features = false
+    );
+    defer m.deinit(gpa);
+    try testing.expect(m.package.version_workspace);
+    try testing.expectEqualStrings("a\nb\"c\\d", m.package.description.?);
+    try testing.expectEqual(2, m.workspace_exclude.items.len);
+    try testing.expectEqualStrings("vendor", m.workspace_exclude.items[0]);
+    try testing.expectEqualStrings("tools", m.workspace_exclude.items[1]);
+    try testing.expect(!m.findDependency("foo").?.default_features);
+    try testing.expect(!m.findDependency("bar").?.default_features);
+}
+
+test "front regression: Cargo graph propagates test cfg to disk sources" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"probe\"\nversion = \"1.0.0\"\n[lib]\npath = \"lib.rs\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data = "#[cfg(test)] fn secret_test() {}\n#[cfg(all(test))] fn env_test() {}" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    for ([_]bool{ true, false }) |enabled| {
+        var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .include_tests = enabled });
+        defer ws.deinit(gpa);
+        try testing.expectEqual(0, ws.totalParseErrors());
+        const ast = &ws.files.items(.ast)[ws.crates.items(.root_file)[0]];
+        try testing.expect(ast.cfg_test_nodes.contains(ast.rootItems()[0]));
+        var out = try resolve.resolveWorkspace(gpa, &ws);
+        defer out.deinit(gpa);
+        for ([_][]const u8{ "secret_test", "env_test" }) |name| {
+            const found = if (ws.interner.lookup(name)) |sym| out.lookupFn(sym) != null else false;
+            try testing.expectEqual(enabled, found);
+        }
+    }
+}
+
+test "front regression: union offsets and aligned enum payloads" {
+    const gpa = testing.allocator;
+    var ws = try Workspace.loadFromSource(gpa, "probe",
+        \\union U { a: u8, b: u64, c: [u8; 12] }
+        \\enum E { Big(u128), Small(u8) }
+        \\fn probe(u: U, e: E, r: Result<u128, u8>) {}
+    );
+    defer ws.deinit(gpa);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var out = try resolve.resolveWorkspace(gpa, &ws);
+    defer out.deinit(gpa);
+    var tc = try typeck.checkWorkspace(gpa, &ws, &out);
+    defer tc.deinit(gpa);
+    const item = out.lookupFn(ws.interner.lookup("probe").?).?;
+    const params = tc.fnSigParams(tc.fn_sigs.get(item).?);
+    try testing.expectEqual(3, params.len);
+    for ([_][]const u8{ "a", "b", "c" }) |name| {
+        const field = tc.lookupStructField(params[0].ty, ws.interner.lookup(name).?) orelse return error.MissingField;
+        try testing.expectEqual(0, field.offset);
+    }
+    try testing.expectEqual(8, tc.layoutOf(params[0].ty).@"align");
+    try testing.expectEqual(16, tc.layoutOf(params[0].ty).size);
+    try testing.expectEqual(.enum_ty, tc.types.items(.tag)[params[1].ty]);
+    try testing.expectEqual(.result_ty, tc.types.items(.tag)[params[2].ty]);
+    for (params[1..]) |param| {
+        try testing.expectEqual(16, tc.layoutOf(param.ty).@"align");
+        try testing.expectEqual(32, tc.layoutOf(param.ty).size);
+    }
+}
+
+test "front regression: generic keys include trailing arguments and qualified type identity" {
+    const gpa = testing.allocator;
+    var ws = try Workspace.loadFromSource(gpa, "probe",
+        \\struct Big<A, B, C, D, E, F> { a: A, b: B, c: C, d: D, e: E, f: F }
+        \\fn probe<'a>(
+        \\    base: Big<u8, u8, u8, u8, u8, u8>,
+        \\    fifth: Big<u8, u8, u8, u8, u16, u8>,
+        \\    sixth: Big<u8, u8, u8, u8, u8, u16>,
+        \\    bytes: Cow<'a, [u8]>, byte: Cow<'a, u8>, text: Cow<'a, str>,
+        \\    reader: std::io::Take<u64>, iter: std::iter::Take<std::vec::IntoIter<u64>>
+        \\) {}
+    );
+    defer ws.deinit(gpa);
+    try testing.expectEqual(0, ws.totalParseErrors());
+    var out = try resolve.resolveWorkspace(gpa, &ws);
+    defer out.deinit(gpa);
+    var tc = try typeck.checkWorkspace(gpa, &ws, &out);
+    defer tc.deinit(gpa);
+    const item = out.lookupFn(ws.interner.lookup("probe").?).?;
+    const params = tc.fnSigParams(tc.fn_sigs.get(item).?);
+    try testing.expectEqual(8, params.len);
+    const tags = tc.types.items(.tag);
+    for (params[0..3]) |param| try testing.expectEqual(.struct_ty, tags[param.ty]);
+    try testing.expect(params[0].ty != params[1].ty and params[0].ty != params[2].ty and params[1].ty != params[2].ty);
+    for (params[3..6]) |param| try testing.expectEqual(.cow_ty, tags[param.ty]);
+    const slice = params[3].ty;
+    const scalar = params[4].ty;
+    const str = params[5].ty;
+    try testing.expect(slice != scalar and slice != str and scalar != str);
+    try testing.expect(!tc.unify(slice, scalar));
+    try testing.expectEqual(.struct_ty, tags[params[6].ty]);
+    try testing.expect(std.mem.endsWith(u8, ws.interner.get(tc.structNameSym(params[6].ty).?), "::io::Take"));
+    try testing.expectEqual(.vec_ty, tags[params[7].ty]);
+}
+
+test "front regression: occurs check rejects recursive bindings in both directions" {
+    const gpa = testing.allocator;
+    var tc = try typeck.TypeContext.init(gpa);
+    defer tc.deinit(gpa);
+    const v = try tc.freshVar(gpa);
+    const opt = try tc.internOption(gpa, v);
+    const ref_v = try tc.internRef(gpa, v, false);
+    try testing.expect(!tc.unify(v, opt));
+    try testing.expect(!tc.unify(ref_v, v));
+    try testing.expectEqual(v, tc.resolveType(v));
+    try testing.expect(tc.unify(v, typeck.TY_U8));
 }

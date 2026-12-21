@@ -197,6 +197,7 @@ pub const Ast = struct {
     /// Borrowed from source during module discovery. The store persists resolved edges.
     module_paths: std.AutoHashMapUnmanaged(NodeIndex, []const u8) = .empty,
     /// Nodes excluded by a predicate other than exact #[cfg(test)].
+    negative_impls: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     cfg_disabled_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     /// Items annotated with #[cfg(test)].
     cfg_test_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
@@ -247,6 +248,7 @@ pub const Ast = struct {
         self.extra_data.deinit(gpa);
         self.link_names.deinit(gpa);
         self.module_paths.deinit(gpa);
+        self.negative_impls.deinit(gpa);
         self.cfg_disabled_nodes.deinit(gpa);
         self.cfg_test_nodes.deinit(gpa);
         self.ignore_nodes.deinit(gpa);
@@ -307,7 +309,13 @@ pub const Ast = struct {
         return self.extra_data.items[extra_start + 1 .. extra_start + 1 + arg_count];
     }
 
+    pub fn isNegativeImpl(self: *const Ast, node: NodeIndex) bool {
+        return self.negative_impls.contains(node);
+    }
+
     pub const ImplInfo = struct {
+        is_negative: bool = false,
+        negated_trait_ty: NodeIndex = null_node,
         trait_ty: NodeIndex,
         self_ty: NodeIndex,
         members: []const NodeIndex,
@@ -320,8 +328,11 @@ pub const Ast = struct {
         if (slice.len < 2) {
             return .{ .trait_ty = null_node, .self_ty = null_node, .members = &.{} };
         }
+        const negative = self.isNegativeImpl(node);
         return .{
-            .trait_ty = slice[0],
+            .is_negative = negative,
+            .negated_trait_ty = if (negative) slice[0] else null_node,
+            .trait_ty = if (negative) null_node else slice[0],
             .self_ty = slice[1],
             .members = slice[2..],
         };
@@ -515,6 +526,8 @@ const Parser = struct {
     lens: []const u32,
     pos: u32,
     ast: *Ast,
+    // Unconsumed suffix of the angle closer at pos - 1.
+    pending: ?TokenTag = null,
     depth: u32 = 0,
 
     const max_depth: u32 = 256;
@@ -524,7 +537,8 @@ const Parser = struct {
     }
 
     inline fn peekAt(self: *const Parser, offset: u32) TokenTag {
-        const idx = self.pos + offset;
+        if (offset == 0) if (self.pending) |suffix| return suffix;
+        const idx = self.pos + offset - @as(u32, @intFromBool(self.pending != null));
         if (idx >= self.tags.len) return .eof;
         return self.tags[idx];
     }
@@ -535,6 +549,10 @@ const Parser = struct {
     }
 
     inline fn advance(self: *Parser) u32 {
+        if (self.pending != null) {
+            self.pending = null;
+            return self.pos - 1;
+        }
         const cur = self.pos;
         if (self.peek() != .eof) self.pos += 1;
         return cur;
@@ -608,25 +626,21 @@ const Parser = struct {
         _ = self.advance(); // !
         const lbr = self.pos;
         if (self.peek() == .l_bracket) {
-            // Detect `#![no_std]` and `#![no_core]` (including inside `#![cfg_attr(..., no_std)]`).
             const end_tok = self.skipBalanced(.l_bracket, .r_bracket);
-            var k = lbr + 1;
-            while (k < end_tok) : (k += 1) {
-                if (self.tags[k] == .ident) {
-                    const name = self.tokSlice(k);
-                    if (std.mem.eql(u8, name, "no_std")) {
-                        self.ast.summary.has_no_std = true;
-                    } else if (std.mem.eql(u8, name, "no_core")) {
-                        self.ast.summary.has_no_core = true;
-                    }
-                }
+            if (end_tok > lbr + 1 and self.tags[end_tok - 1] == .r_bracket) {
+                var meta: AttrMeta = .{};
+                self.applyAttr(&meta, lbr + 1, end_tok - 1, 0);
+                if (meta.no_std) self.ast.summary.has_no_std = true;
+                if (meta.no_core) self.ast.summary.has_no_core = true;
             }
             return self.addNode(.inner_attr, start_tok, lbr, end_tok);
         }
         return self.recordError();
     }
 
-    const OuterAttrMeta = struct {
+    const AttrMeta = struct {
+        no_std: bool = false,
+        no_core: bool = false,
         count: u32 = 0,
         link_name: ?u32 = null,
         module_path: ?[]const u8 = null,
@@ -640,7 +654,7 @@ const Parser = struct {
         derives: DeriveFlags = .{},
     };
 
-    fn recordAttrs(self: *Parser, meta: OuterAttrMeta, node: NodeIndex) Allocator.Error!void {
+    fn recordAttrs(self: *Parser, meta: AttrMeta, node: NodeIndex) Allocator.Error!void {
         if (meta.link_name) |tok| try self.ast.link_names.put(self.gpa, node, tok);
         if (meta.module_path) |path| {
             if (node != null_node and self.ast.nodes.items(.tag)[node] == .item_mod)
@@ -656,7 +670,7 @@ const Parser = struct {
         if (meta.derives.any()) try self.ast.derive_flags.put(self.gpa, node, meta.derives);
     }
 
-    fn applyOuterAttr(self: *Parser, meta: *OuterAttrMeta, start: u32, end_tok: u32, depth: u32) void {
+    fn applyAttr(self: *Parser, meta: *AttrMeta, start: u32, end_tok: u32, depth: u32) void {
         if (depth >= max_depth) {
             self.ast.summary.error_count += 1;
             meta.is_cfg_disabled = true;
@@ -673,7 +687,11 @@ const Parser = struct {
         }
         if (start < end_tok and self.tags[start].isIdentLike()) {
             const attr_name = self.tokSlice(start);
-            if (std.mem.eql(u8, attr_name, "should_panic")) {
+            if (start + 1 == end_tok and std.mem.eql(u8, attr_name, "no_std")) {
+                meta.no_std = true;
+            } else if (start + 1 == end_tok and std.mem.eql(u8, attr_name, "no_core")) {
+                meta.no_core = true;
+            } else if (std.mem.eql(u8, attr_name, "should_panic")) {
                 meta.is_should_panic = true;
             } else if (std.mem.eql(u8, attr_name, "ignore")) {
                 meta.is_ignore = true;
@@ -707,7 +725,7 @@ const Parser = struct {
                         if (part == first) {
                             if (!macro.evalCfgTokens(self.cfg_env, self.src, self.tags, self.starts, self.lens, first, i)) return;
                         } else if (part < i) {
-                            self.applyOuterAttr(meta, part, i, depth + 1);
+                            self.applyAttr(meta, part, i, depth + 1);
                         }
                         part = i + 1;
                     } else switch (self.tags[i]) {
@@ -749,14 +767,14 @@ const Parser = struct {
         }
     }
 
-    fn skipOuterAttrsMeta(self: *Parser) Allocator.Error!OuterAttrMeta {
-        var meta: OuterAttrMeta = .{};
+    fn skipOuterAttrsMeta(self: *Parser) Allocator.Error!AttrMeta {
+        var meta: AttrMeta = .{};
         while (self.peek() == .pound and self.peekAt(1) == .l_bracket) {
             const start_tok = self.advance(); // #
             const lbr = self.pos;
             const end_tok = self.skipBalanced(.l_bracket, .r_bracket);
             if (end_tok > lbr + 1 and self.tags[end_tok - 1] == .r_bracket)
-                self.applyOuterAttr(&meta, lbr + 1, end_tok - 1, 0);
+                self.applyAttr(&meta, lbr + 1, end_tok - 1, 0);
             _ = try self.addNode(.outer_attr, start_tok, lbr, end_tok);
             meta.count += 1;
         }
@@ -1004,36 +1022,8 @@ const Parser = struct {
 
     fn parseGenerics(self: *Parser) Allocator.Error!NodeIndex {
         if (self.peek() != .lt) return null_node;
-        const start_tok = self.advance(); // <
-        var angle_depth: u32 = 1;
-        while (self.peek() != .eof and angle_depth > 0) {
-            switch (self.peek()) {
-                .lt => {
-                    angle_depth += 1;
-                    _ = self.advance();
-                },
-                .gt => {
-                    angle_depth -= 1;
-                    _ = self.advance();
-                },
-                .shr => {
-                    // `>>` closes two generic lists if depth >= 2, else consume 1.
-                    if (angle_depth >= 2) {
-                        angle_depth -= 2;
-                        _ = self.advance();
-                    } else {
-                        angle_depth = 0;
-                        _ = self.advance();
-                    }
-                },
-                .l_paren, .l_bracket, .l_brace => {
-                    _ = self.skipBalancedAny();
-                },
-                else => {
-                    _ = self.advance();
-                },
-            }
-        }
+        const start_tok = self.pos;
+        self.skipAngleBalanced();
         return self.addNode(.generic_params, start_tok, start_tok, self.pos);
     }
 
@@ -1315,7 +1305,7 @@ const Parser = struct {
 
         _ = try self.parseGenerics();
         _ = self.eat(.kw_const);
-        _ = self.eat(.bang);
+        const negative = self.eat(.bang);
         const first_ty = try self.parseType();
         var trait_ty: NodeIndex = null_node;
         var self_ty: NodeIndex = first_ty;
@@ -1351,7 +1341,9 @@ const Parser = struct {
         }
 
         const span = try self.pushSpan(members.items);
-        return self.addNode(.item_impl, kw_tok, span.start, span.end);
+        const node = try self.addNode(.item_impl, kw_tok, span.start, span.end);
+        if (negative) try self.ast.negative_impls.put(self.gpa, node, {});
+        return node;
     }
 
     fn parseTypeAliasItem(self: *Parser) Allocator.Error!NodeIndex {
@@ -1412,6 +1404,26 @@ const Parser = struct {
         }
     }
 
+    fn atGt(self: *const Parser) bool {
+        return switch (self.peek()) {
+            .gt, .gt_eq, .shr, .shr_eq => true,
+            else => false,
+        };
+    }
+
+    fn eatGt(self: *Parser) bool {
+        const suffix: ?TokenTag = switch (self.peek()) {
+            .gt => null,
+            .gt_eq => .eq,
+            .shr => .gt,
+            .shr_eq => .gt_eq,
+            else => return false,
+        };
+        _ = self.advance();
+        self.pending = suffix;
+        return true;
+    }
+
     fn skipAngleBalanced(self: *Parser) void {
         if (self.peek() != .lt) return;
         _ = self.advance();
@@ -1422,13 +1434,9 @@ const Parser = struct {
                     depth += 1;
                     _ = self.advance();
                 },
-                .gt => {
+                .gt, .gt_eq, .shr, .shr_eq => {
+                    _ = self.eatGt();
                     depth -= 1;
-                    _ = self.advance();
-                },
-                .shr => {
-                    depth = if (depth >= 2) depth - 2 else 0;
-                    _ = self.advance();
                 },
                 .l_paren, .l_bracket, .l_brace => {
                     _ = self.skipBalancedAny();
@@ -1483,7 +1491,7 @@ const Parser = struct {
         return self.addNode(.expr_block, open_tok, span.start, span.end);
     }
 
-    fn parseStmt(self: *Parser, meta: OuterAttrMeta) Allocator.Error!NodeIndex {
+    fn parseStmt(self: *Parser, meta: AttrMeta) Allocator.Error!NodeIndex {
         if (self.peek() == .kw_let) {
             return self.parseLetStmt();
         }
@@ -1494,7 +1502,7 @@ const Parser = struct {
             return self.addNode(.stmt_item, self.ast.nodes.items(.main_tok)[item], item, null_node);
         }
 
-        const expr = try self.parseStmtOrArmExpr();
+        const expr = try self.parseStmtOrArmExpr(false);
         if (self.eat(.semi)) {
             return self.addNode(.stmt_expr_semi, self.ast.nodes.items(.main_tok)[expr], expr, null_node);
         }
@@ -1559,30 +1567,64 @@ const Parser = struct {
         };
     }
 
-    /// Parses an expression at statement or match-arm root position.
-    /// Per Rust's `ExpressionWithBlock` grammar, a block-terminated expression
-    /// (`{ ... }`, `if`, `match`, `while`, `for`, `loop`, `unsafe { ... }`, etc.)
-    /// ends immediately at `}` unless explicitly continued by `.` or `?` (it never
-    /// greedily swallows a following `(`, `[`, `&`, `-`, `|`, or `*` that starts
-    /// the next statement or match arm pattern).
-    fn parseStmtOrArmExpr(self: *Parser) Allocator.Error!NodeIndex {
-        if (self.isBlockExprStart()) {
-            var lhs = try self.parsePrimaryExpr(true);
-            while (self.peek() == .dot or self.peek() == .question) {
-                lhs = try self.parsePostfixExpr(lhs, true);
-            }
-            // If immediately followed by `.` / `?` we already consumed it; if followed by
-            // an unambiguous infix continuation like `+`, `==`, `as`, `&&`, `||`, continue.
-            const next = self.peek();
-            if (next == .plus or next == .slash or next == .percent or next == .kw_as or
-                next == .eq_eq or next == .bang_eq or next == .lt_eq or next == .gt_eq or
-                next == .amp_amp or next == .pipe_pipe or isAssignOp(next))
-            {
-                return self.parseInfixTail(lhs, 1, true);
-            }
-            return lhs;
+    fn isUnitOnlyBlockExpr(self: *const Parser, node: NodeIndex) bool {
+        if (node == null_node) return false;
+        const tags = self.ast.nodes.items(.tag);
+        const lhss = self.ast.nodes.items(.lhs);
+        const rhss = self.ast.nodes.items(.rhs);
+        return switch (tags[node]) {
+            .expr_while, .expr_for => true,
+            .expr_if => blk: {
+                const start = lhss[node];
+                const end = rhss[node];
+                if (end - start < 3) break :blk true;
+                const then_blk = self.ast.extra_data.items[start + 1];
+                const else_branch = self.ast.extra_data.items[start + 2];
+                break :blk else_branch == null_node or self.isUnitOnlyBlockExpr(then_blk) or self.isUnitOnlyBlockExpr(else_branch);
+            },
+            .expr_block => blk: {
+                const start = lhss[node];
+                const end = rhss[node];
+                if (start >= end) break :blk true;
+                const last_stmt = self.ast.extra_data.items[end - 1];
+                if (tags[last_stmt] != .stmt_expr) break :blk true;
+                break :blk self.isUnitOnlyBlockExpr(lhss[last_stmt]);
+            },
+            .expr_unsafe_block, .expr_const_block, .expr_try_block => self.isUnitOnlyBlockExpr(lhss[node]),
+            else => false,
+        };
+    }
+
+    fn parseStmtOrArmExpr(self: *Parser, in_arm: bool) Allocator.Error!NodeIndex {
+        if (!self.isBlockExprStart()) return self.parseExpr(true);
+        const primary = try self.parsePrimaryExpr(true);
+        // Unit-producing block statements (`if c { ... }` without `else`, `while`, `for`,
+        // or blocks without a tail value) cannot continue into a binary/postfix operator —
+        // even when macro expansion has collapsed newlines onto a single line.
+        if (self.isUnitOnlyBlockExpr(primary)) return primary;
+        // A bare block can be followed by a new statement or a comma-less arm.
+        switch (self.peek()) {
+            .l_paren => return primary,
+            .amp => if (self.peekAt(1) == .kw_mut) return primary else ambiguous: {
+                if (in_arm) return primary;
+                const prev = self.pos - 1;
+                const end = self.starts[prev] + self.lens[prev];
+                if (end >= self.starts[self.pos]) break :ambiguous;
+                const gap = self.src[end..self.starts[self.pos]];
+                if (std.mem.indexOfScalar(u8, gap, '\n') != null) return primary;
+            },
+            .minus, .star, .amp_amp, .pipe, .pipe_pipe, .l_bracket, .dot_dot, .dot_dot_eq, .lt => ambiguous: {
+                if (in_arm) return primary;
+                const prev = self.pos - 1;
+                const end = self.starts[prev] + self.lens[prev];
+                if (end >= self.starts[self.pos]) break :ambiguous;
+                const gap = self.src[end..self.starts[self.pos]];
+                if (std.mem.indexOfScalar(u8, gap, '\n') != null) return primary;
+            },
+            else => {},
         }
-        return self.parseExpr(true);
+        const lhs = try self.parsePostfixExpr(primary, true);
+        return self.parseInfixTail(lhs, 1, true);
     }
 
     fn infixBp(tag: TokenTag) struct { l: u8, r: u8 } {
@@ -1822,7 +1864,7 @@ const Parser = struct {
                 if (self.eat(.kw_as)) {
                     _ = try self.parseType();
                 }
-                _ = self.eat(.gt);
+                _ = self.eatGt();
                 while (self.eat(.colon_colon)) {
                     if (self.peek() == .lt) {
                         self.skipAngleBalanced();
@@ -2063,7 +2105,7 @@ const Parser = struct {
                     guard_expr = try self.parseExpr(true);
                 }
                 _ = self.eat(.fat_arrow);
-                const body = try self.parseStmtOrArmExpr();
+                const body = try self.parseStmtOrArmExpr(true);
                 const arm_node = try self.addNode(.expr_match_arm, arm_tok, pat, body);
                 try self.recordAttrs(arm_meta, arm_node);
                 if (guard_expr != null_node) try self.ast.match_arm_guards.put(self.gpa, arm_node, guard_expr);
@@ -2309,12 +2351,18 @@ const Parser = struct {
                 _ = self.advance();
                 var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
                 defer elems.deinit(self.gpa);
+                var has_comma = false;
                 while (self.peek() != .r_paren and self.peek() != .eof) {
                     const before = self.pos;
                     try elems.append(self.gpa, try self.parsePattern());
-                    if (!self.eat(.comma) and self.pos == before and self.peek() != .r_paren) _ = self.advance();
+                    if (self.eat(.comma)) {
+                        has_comma = true;
+                    } else if (self.pos == before and self.peek() != .r_paren) {
+                        _ = self.advance();
+                    }
                 }
                 _ = self.eat(.r_paren);
+                if (!has_comma and elems.items.len == 1) return elems.items[0];
                 const span = try self.pushSpan(elems.items);
                 return self.addNode(.pat_tuple, tok, span.start, span.end);
             },
@@ -2360,7 +2408,7 @@ const Parser = struct {
                 _ = self.advance();
                 _ = try self.parseType();
                 if (self.eat(.kw_as)) _ = try self.parseType();
-                _ = self.eat(.gt);
+                _ = self.eatGt();
                 while (self.eat(.colon_colon)) {
                     if (self.peek().isAnyKeywordOrIdent()) _ = self.advance();
                 }
@@ -2394,7 +2442,7 @@ const Parser = struct {
                 }
                 if (self.eat(.at)) {
                     const sub = try self.parseSinglePattern();
-                    return self.addNode(.pat_ident, tok, sub, null_node);
+                    return self.addNode(.pat_ident, tok, sub, 0);
                 }
                 if (self.peek() == .l_paren) {
                     _ = self.advance();
@@ -2528,7 +2576,7 @@ const Parser = struct {
                 while (self.eat(.plus)) {
                     if (self.peek() == .lifetime) {
                         _ = self.advance();
-                    } else if (self.peek() != .comma and self.peek() != .r_paren and self.peek() != .gt and self.peek() != .l_brace and self.peek() != .semi) {
+                    } else if (self.peek() != .comma and self.peek() != .r_paren and !self.atGt() and self.peek() != .l_brace and self.peek() != .semi) {
                         _ = try self.parseTypeBoundTerm();
                     }
                 }
@@ -2540,7 +2588,7 @@ const Parser = struct {
                 while (self.eat(.plus)) {
                     if (self.peek() == .lifetime) {
                         _ = self.advance();
-                    } else if (self.peek() != .comma and self.peek() != .r_paren and self.peek() != .gt and self.peek() != .l_brace and self.peek() != .semi) {
+                    } else if (self.peek() != .comma and self.peek() != .r_paren and !self.atGt() and self.peek() != .l_brace and self.peek() != .semi) {
                         _ = try self.parseTypeBoundTerm();
                     }
                 }
@@ -2593,7 +2641,7 @@ const Parser = struct {
                 _ = self.advance();
                 _ = try self.parseType();
                 if (self.eat(.kw_as)) _ = try self.parseType();
-                _ = self.eat(.gt);
+                _ = self.eatGt();
                 while (self.eat(.colon_colon)) {
                     if (self.peek().isAnyKeywordOrIdent()) _ = self.advance();
                     if (self.peek() == .lt) self.skipAngleBalanced();
