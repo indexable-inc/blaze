@@ -1,6 +1,6 @@
 ---
 name: perf-and-tracing
-description: "How a slow thing is found and fixed: open your third eye to the literal silicon & speed-of-light floor on any hardware given — design zero-cost sans-IO cores so the exact same codebase hits the literal speed-of-light floor (min RTTs, 0-RTT UDP+FEC/overlapped prefetch, single-flight streams, wire bytes) and silicon floor (commodity NIC -> `io_uring` `SEND_ZC`/GSO / `AF_XDP` -> ConnectX `mlx5` Direct Verbs/`BlueFlame` MMIO/1-sided RDMA on lossy switches -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC, pre-registered zero-copy DMA/NVMe, HW SIMD/crypto, L1/L2 cache-line-dense SoA, zero stray syscalls/allocs) instead of defaulting to generic TCP/HTTP/tarballs/kernel copies/scalar loops; explicitly call out which exact hot-path bottleneck (inline line-rate BLAKE3+FEC, `IXTP01` framing, hardware SFI/bounds, CAS lookup) wins on custom FPGA/SmartNIC or custom ASIC AND the concrete scale threshold where it pays off; **`.orc` empirical telemetry & scaling verification:** verify algorithmic scaling via `perfladder` (Theil-Sen slope `α̂ <= 1.15` for per-body/per-item hot paths, `α̂ <= 1.35` otherwise, Amdahl serial fraction `s`), run interleaved `AB`/`BA` causal tests with `BF10` via `blaze run -q -p scripts --bin swarm -- ab --rev-a <A> --rev-b <B> --pairs <N> --cmd <shell>`, record every real build/bench to `tools/orc/kpis.tab` via `scripts --bin swarm -- kpi record` + check BOCPD changepoints via `kpi report`, calibrate priors via `scripts --bin swarm -- calibrate` (`tools/orc/{priors,machines}.tab`, Brier score), run `<30s` inner oracles (`canary_ladder`, `smith`, `perfladder`), and flag any **>50% speedup** opportunity with **`🚨`**; a span names every stretch of worker time, `self_cpu_ns` is filled, and `.blaze/profile.txt` plus stack samples answer which item took the time; before tuning, compare against the physical floor and replace flawed architectures/protocols clean-slate (single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs + LPT heaviest-first scheduling to eliminate fixed-batch/wavefront stragglers, zero-copy wire layouts); eliminate phase barriers (`Max`, never `Sum`); and quote before/after from spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, designing or rethinking protocols/transports/storage/kernels, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
+description: "Load before investigating anything slow, optimizing compilers/kernels/protocols/storage/caches, scheduling pipelines, adding tracing, or making a speed claim. Covers L1-cache-first & silicon-floor OOD discipline (128 KiB L1D / 192 KiB L1I / 128 B lines, scratch slabs, frontier @prefetch, batch-8 MLP, 8 B/inst SoA IR, hot/cold L1I, LDNP/STNP, 512-bit SME2/zero-copy GPU, zero-ABI IPRA, NOP-patched guards, lazy speculative compilation, Futamura specialization, transitive-ValId incremental execution), hardware-floor/speed-of-light analysis, .orc perfladder/AB-BA/kpi calibration, and span-grounded profiling."
 ---
 
 # Performance and tracing
@@ -38,6 +38,40 @@ between attempts, including any nested owner checks. Avoid adding overlapping ti
 For a `type_record` peak from `Check`, `peak_rounds` and `round_time` report the
 slowest owner's inference rounds and their total duration. The difference from
 that owner's peak includes fills between rounds and work outside inference.
+
+## L1-Cache-First & Silicon-Floor OOD Discipline
+
+Design compilers, IRs, runtimes, and emitted binaries around Apple Silicon's literal cache geometry
+(**`128 KiB` L1D**, **`192 KiB` L1I**, **`128 B` cache lines**) so hot working sets never spill to
+L2/DRAM and execution never pays legacy ABI or interpretation taxes:
+
+1. **L1D residency & memory-level parallelism (MLP):**
+   - **Reusable per-core `128 KiB` L1D scratch slabs:** reset in `O(1)` per item/function so hot
+     passes reuse warm L1D lines with zero heap churn or cross-core cache-line bouncing.
+   - **`8 B/inst` compact SoA IR:** pack instructions, operands, and side metadata into dense SoA
+     arrays so an entire hot function fits inside a handful of `128 B` cache lines.
+   - **Frontier `@prefetch` + batch-8 MLP lookups:** issue `PRFM PLDL1KEEP` (reused structures) or
+     `PRFM PLDL1STRM` (streaming scans) along the frontier and batch 8 independent lookups together
+     to saturate hardware load/store queues instead of serial pointer chasing.
+   - **`LDNP` / `STNP` non-temporal streaming:** stream write-once or cold-read buffers (object/CAS
+     emission, bulk copies, cold logs) past L1/L2 so bulk I/O never evicts hot L1D working sets.
+2. **L1I residency & zero-overhead execution:**
+   - **Hot/cold L1I partitioning:** keep hot fast paths contiguous within `192 KiB` L1I and split
+     panic, diagnostic, and slow recovery paths into cold sections.
+   - **Zero-ABI IPRA:** run interprocedural register allocation across internal calls to eliminate
+     caller/callee-save spills and ABI register shuffles.
+   - **`NOP`-patched guards:** emit zero-branch-cost speculative fast paths patched in-place only on
+     deoptimization or invariant invalidation.
+   - **Lazy speculative compilation & Futamura runtime specialization:** compile and specialize hot
+     code paths on demand with known runtime constants/types instead of paying upfront generic codegen
+     or dispatch overhead.
+3. **Bandwidth-bound offload & incremental execution floor:**
+   - **512-bit SME2 / zero-copy GPU offload:** lower bandwidth- or compute-bound dense kernels onto
+     512-bit SME2 streaming vectors or zero-copy unified-memory Metal/GPU compute whenever scalar/NEON
+     saturates CPU issue width or memory bandwidth.
+   - **Transitive-`ValId` incremental execution:** key compiled artifacts and pure evaluation steps by
+     content-addressed transitive `ValId` digests so untouched subgraphs skip both recompilation and
+     re-execution.
 
 ## Full-send curriculum & <100 ms budget
 
@@ -162,83 +196,28 @@ See [docs/plan/design/auto-perf.md](../../../docs/plan/design/auto-perf.md).
 
 ## sharpen-your-tools (rule 88)
 
-**Mandatory `.orc` Mathematical Execution Gate (`blaze run -q -p scripts --bin swarm` +
-`tools/orc/{priors,kpis,machines}.tab`):** Minimize long-horizon expected completion time across
-compiler dev, CI/releases, debugging, and agent orchestration — NEVER fake timeouts or duration
-estimates in prose (`timeout 300s`, `"~10m"`). Before ANY `> 2 min` build, test, bench, CI, deploy,
-or skip/deferral, run `blaze run -q -p scripts --bin swarm` (`validate <plan.orc>`, `start
-<plan.orc> --bg --no-ui`, `updates <run_id>`, `status <run_id>`, `abort <run_id>`, `calibrate`, `kpi
-record`/`report`, `ab`) backed by `tools/orc/{priors,kpis,machines}.tab` (layered under
-`~/.blaze/orc/{history,kpis}.tab`) and cite the `.orc` receipt. (1) **Bellman Fix Amortization
-(`J(a) = E[T_now] + γ·N_siblings·E[T_recur]`):** Model non-trivial fixes in `.orc` (`fix "..."` with
-`five_whys`, `sibling_sites: measured(N, from: "blaze query ...")`, `t_recur`, `gamma: 0.9`) so
-long-horizon math biases structurally toward root-cause/type/PL/lint fixes over point patches. (2)
-**Outer-loop gate, `forbid(bin, mode)` (`P = 0`), Bayesian `at <t>` checkpoints & fast-loop-first:**
-Gate every `> 2 min` command on empirical `from_history("<job_key>")` priors and `E[T] = T /
-P(pass)` — never launch a long command with low or zero `P(pass)` when a cheaper falsifier or fix
-lowers `E[T_done]`. **Memoize `forbid(bin, mode)` traps (`P = 0`):** once a `(bin, mode)`
-combination is known broken/dead, record it in `.orc` history immediately so no lane burns minutes
-on `E[T] = ∞`. **Fix the broken fast inner loop instead of routing around it:** when a ~2m fast
-inner loop (lazy-JIT build, targeted unit/DST test) breaks, fix that fast inner loop directly rather
-than routing around it with a 10× slower outer loop (`--aot-experimental`, full workspace rebuild,
-or remote CI). **Attach explicit Bayesian `at <t>` survival checkpoints:** every `> 2 min` run
-declares concrete `probe every ...` + `stop_when:` + `at <t>` checkpoints to verify live
-spans/progress or abort and pivot early. (3) **Geometric Bug Posterior (`E[bugs_left] >= 2`) & `<
-30s` Inner Oracles (`canary_ladder`, `smith`, `perfladder`):** After fixing any bug in a `> 5m`
-outer loop (cost `T_out`), assume posterior `E[bugs_left] >= 2` (never `0` / "last bug"). With `K =
-E[bugs_left] >= 2`, re-entering the slow outer loop directly costs `(K + 1) * T_out`, whereas
-running/expanding `< 30s` inner oracles (`blaze test -p blaze-ladder --test canary_ladder`, `smith`,
-`perfladder`, or a targeted unit/DST repro) costs `T_oracle + K*t_in + T_out << (K+1)*T_out`. Always
-run 5-Whys to find the failure class and run/expand the `< 30s` inner oracles covering the remaining
-surface BEFORE re-entering the slow outer loop. (4) **Parallel / Capped-Core Side-Check Rule, `🚨`
->50% Speedup Alerts & Empirical Calibration:** Run any capped-core falsifier or disjoint task `a`
-(isolated temp worktree, seam audit, or next-wave staging) in parallel with a slow build whenever
-`E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) * C_contention`); NEVER skip on a
-binary "0 CPU" taboo or vague conflict risk — skip/defer ONLY with an `.orc` witness of a concrete
-`(worker, file)` / data dependency OR `E[T_done | a] >= E[T_done | wait]` (`agents-are-a-cost`,
-`every-command-has-a-timeout`, `pipeline-dont-barrier`). Flag any **>50% speedup** opportunity
-(e.g., Amdahl moldable core/machine reallocation via `tools/orc/machines.tab`) with **`🚨`**. Log
-every real run to `tools/orc/kpis.tab` (`scripts --bin swarm -- kpi record`) and calibrate forecasts
-with `scripts --bin swarm -- calibrate` (Brier score & bias factor). (5) **No-reset recovery:**
-recover from failures in place — fix the failing seam, drop only the failing branch from a batch, or
-repair the broken local binary via local recovery (`blaze-builds-blaze`) — rather than throwing away
-valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **Fail-Fast by Cost
-Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
-compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
-loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
-invariants -> ms syntax/signatures/wire framing -> sub-second deterministic checks (`zig build test`,
-`blaze test`, formal/soundness checkers) -> s targeted unit/DST/check -> min full
-build/release/real-project run**) so cheap invariants fail at millisecond 0 instead of burning
-minutes on pre-test LLM diff reviews. **Never hide a cheap check behind an expensive stage** and
-never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
-a smaller loop (`#![no_std]` fixture, single-crate test, filtered unit/DST/E2E check) proves the
-exact seam in ms/s; escalate only *after* cheaper falsifiers and the tight loop are green. If
-verifying a single change takes minutes, STOP immediately and build a faster loop first — **even
-when doing so requires a substantial rearchitecture up front**. Reach for `blaze repl`/`blaze eval
---session`, `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze
-inspect`, `blaze codemod`, and `blaze prof` before grepping or paging large files; emit local
-Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box,
-write clean textual IR dumpers (`mfmt`), and wire single-function diff/regression harnesses before
-grinding.
+Follow the `.orc` mathematical gate (`blaze run -q -p scripts --bin swarm` over
+`tools/orc/{priors,kpis,machines}.tab`) defined in `build-and-test`. For performance work:
+
+- **Scaling & causal proof:** gate hot-path complexity with `perfladder` (`α̂ <= 1.15` for per-item
+  paths, `<= 1.35` otherwise), verify before/after speedups with interleaved `AB`/`BA` + `BF10`
+  (`swarm -- ab`), log runs to `tools/orc/kpis.tab` (`swarm -- kpi record`), and calibrate priors
+  (`swarm -- calibrate`). Flag **>50% speedup** opportunities with **`🚨`**.
+- **Cost-ordered falsification (`µs/ms -> ms -> s -> min`):** run cheap deterministic checks
+  (`< 2 s` Debug `zig build test` / `blaze test`, `canary_ladder`, `smith`, `perfladder`, extracted
+  10-line repros) before slow release/benchmark loops — never gate builds/tests on slow pre-test LLM
+  diff reviews.
+- **Inspect directly:** emit local Mach-O/ELF `N_SECT` symbols so `sample`, `nm`, `otool -tV`, and
+  `lldb` work out of the box; reach for `blaze prof`, `blaze query`, and textual IR dumps (`mfmt`)
+  before grepping.
 
 ## soa-for-parallel-vecs (rule 95)
 
-Never pass or store bundles of three or more equal-length parallel `Vec` columns indexed by the same
-entity/node/block/row id, nor `K` separate same-type vectors for fixed-`K` partitions, nor
-`Vec<Vec<T>>`, nor parallel `Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate
-`(ptr, len, cap)` headers, multiply allocator traffic and power-of-two doubling waste, and repeat
-bounds checks on every column access. Reach for the canonical 0-byte-stored-allocator `using alloc:
-Alloc<'_>` data-oriented primitives (migrating existing `Unmanaged*`/`Frame*`/`A*` duplicates toward
-them; never adding new duplicates, see `docs/plan/design/using-alloc-unification.md`): (1)
-**`Soa<C>`** (+ `soa!` + `BrandedIdx<'len>` / `with_soa_branded` / `with_soa_cols!`) — 16 B header,
-1 alignment-sorted slab, single length proof; (2) **`Buckets`** (`BucketCounts` / `BucketBuilder`) —
-1 contiguous backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3)
-**`Lists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`BitCol` / `SmallTagCol`** (wired into
-`BrandedBitCol`), **`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous
-enum tables. Keep separate vectors only for genuinely different-length append logs, and wrap those
-in narrow push-only/drain-only views (`narrow-collection-views`).
-
-See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
+Avoid bundles of `>= 3` parallel `Vec` columns, `Vec<Vec<T>>`, or `Vec<bool>` flags. Use the
+canonical 0-byte-allocator `using alloc` primitives — `Soa<C>` (+ `BrandedIdx<'len>`), `Buckets`,
+`Lists` (flat CSR), `BitCol`/`SmallTagCol`, `packed_flags!`, and `archetypal!` — to keep hot data
+cache-line-dense and eliminate duplicate headers and bounds checks (full rules in `changing-code`
+and `memory-and-data`).
 
 ## hardware-floor-bstd (rule 99)
 
@@ -303,29 +282,13 @@ utilization stays high instead of stalling behind one straggler.
 
 ## author-lints-vs-optimizer (rule 103)
 
-**3-Layer "Author/Lints vs Optimizer" Contract:** Keep strict ownership boundaries between source
-authoring/checking, deterministic abstraction erasure, and silicon lowering: (1) **Author +
-types/lints own layout, effects, and algorithms:** express data layout (`#[repr(soa)]`, `Soa<C>`,
-`Buckets`, `Lists`, `BitCol`), purity and effects (`#[blaze::pure]`, explicit `using` capabilities,
-`#![blaze::sans_io]`), explicit allocation (`using alloc: Alloc<'_>`, `region`), and algorithmic
-complexity directly in source and types. Never ask the optimizer to guess data layout or rescue bad
-imperative code — enforce layout, effect, allocation, and algorithmic discipline at check time via
-types and deny-by-default lints (`type-then-lint-then-rule`), and surface hot optimization blockers
-via PGO-guided diagnostics (`blaze-lint::pgo`, `pgo-by-default`) instead of adding slow, brittle
-heuristic heroics to the optimizer. (2) **Write high-level functional composition; the optimizer
-guarantees zero cost:** prefer pure, high-level expressions (`.iter().map`/`.filter`/`.fold`,
-`zip_exact`, associative `reduce`, `machine`, `#[repr(wire)]`, `Soa`+`Idx` transforms;
-`sans-io-cores`) whose abstraction the optimizer deterministically erases — `defunc`, inlining,
-SROA, `PURE` hoisting, `stream_fusion`, `bce_hoist`, and TCO — down to the same tight IR as
-hand-lowered scalar code. When high-level functional code fails to erase cleanly, fix the
-deterministic erasure pass in the optimizer rather than regressing first-party code to brittle
-hand-unrolled imperative loops (`own-the-language`). (3) **Optimizer alone owns silicon lowering:**
-register allocation, SIMD/GPU vector width (`NEON`/`SVE`/`SME2`/`AVX`), loop unrolling, and
-instruction scheduling belong in the compiler (`blaze-lir` / `blaze-emit`), not hand-tuned in user
-code (outside isolated hardware-floor `bstd`/driver escape hatches where no portable abstraction
-exists, `hardware-floor-bstd`). Keep automatic layout/allocation rescue passes (auto-SoA,
-heap-to-stack) cheap and bounded strictly as a safety net for third-party `crates.io` code — never
-as a crutch for first-party code.
+Keep the 3-layer ownership contract (full spec in `changing-code`): (1) authors + types/lints own
+data layout (`#[repr(soa)]`, `Soa<C>`), purity/effects (`using`), explicit allocation, and
+algorithms; (2) functional composition (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`,
+`#[repr(wire)]`) deterministically erases (`defunc`, inlining, SROA, `stream_fusion`, `bce_hoist`,
+TCO); (3) the optimizer owns silicon lowering (regalloc, `NEON`/`SVE`/`SME2`/`AVX`/GPU width,
+unrolling, scheduling). Keep heuristic auto-SoA/heap-to-stack passes bounded strictly as a
+third-party `crates.io` safety net.
 
 ## Hot-leaf SOTA checklist (hit >100% of C on attempt #1)
 

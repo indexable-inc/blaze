@@ -1,13 +1,9 @@
 ---
 name: changing-code
-description: "Use before designing, changing or refactoring Blaze code, moving APIs, adding crates or lints, optimizing or fixing recurring failures. Default to Blaze type proofs for state transitions, bounds, verified inputs, region roles, effects and errors. Covers sans-IO architecture, whole-tree migrations, no-god-files modularity (~300–800 LOC soft ceiling, split past ~1,000 LOC) for parallel 6–10 fast-Codex velocity, syntax-aware edits and duplication checks. See testing for durable or concurrent state."
+description: "Use before designing, changing or refactoring Blaze code, moving APIs, adding crates or lints, optimizing or fixing recurring failures. Default to Blaze type proofs for state transitions, bounds, verified inputs, region roles, effects and errors. Covers sans-IO architecture, whole-tree migrations, no-god-files modularity (~300–600 LOC, split before ~1,000 LOC) for 100% file-disjoint parallel fast-mode Codex workers with subagents and immediate fusion, syntax-aware edits and duplication checks. See testing for durable or concurrent state."
 ---
 
 # Changing code across blaze
-
-## fix-through-blaze-lints (rule 13)
-
-Merged into rule 72, `edit-rust-by-syntax` (`changing-code` skill).
 
 ## sans-io-cores (rule 14)
 
@@ -54,10 +50,6 @@ question its existence. Absorb needed behavior into `blaze`/`bstd` and delete re
 unprompted in the same change. Prefer `blaze check`, `blaze ci`, `blaze mcp` and
 `blaze codemod` over external task runners (`justfile`, `Makefile`) or Python/shell glue.
 Aim for negative net LOC when retiring a mechanism.
-
-## best-long-term-design (rule 28)
-
-Merged into rule 62, `sota-first` (`changing-code` skill).
 
 ## spec-then-build (rule 29)
 
@@ -120,7 +112,7 @@ When the base has a list, no count may grow after accounting for moves between c
 List each library with no dependents and its reason in `tools/ratchets/orphans.txt`.
 Before every PR run the three commands below.
 Review `jank` for orphaned `.rs` files, cross-crate public struct/enum name collisions and
-oversized monoliths (keep source files ~300–800 LOC; split proactively past ~1,000 LOC).
+oversized monoliths (keep source files `~300–600 LOC`; split proactively before `~1,000 LOC`).
 
 ```sh
 blaze run -q -p scripts --bin dups -- '{"command":"check","base":"origin/main"}'
@@ -186,14 +178,6 @@ flag it (`flag-jank-or-monumentous-in-all-caps`) and start it.
 
 See [docs/contributing.md#what-a-change-needs](../../../docs/contributing.md#what-a-change-needs).
 
-## build-the-missing-piece (rule 58)
-
-Merged into rule 55, `own-the-language` (`compiler-correctness` skill).
-
-## unease-is-work (rule 59)
-
-Merged into rule 54, `guard-the-cause` (`changing-code` skill).
-
 ## sota-first (rule 62)
 
 Design every architecture, protocol, language primitive and product/UX for 2040 from physics.
@@ -203,9 +187,13 @@ better design and replace flawed layers outright (`whole-ports`, `own-the-langua
 unnecessary layers before tuning. Effort alone never rules out a clean `#![no_std]` `bstd` rewrite
 of dependencies, front ends or protocols. Apply `scripts-take-typed-input` to every capability.
 
-**Derive the floor.** Minimize RTTs and wire bytes (0-RTT, overlapped prefetch), account for IPC,
-L1/L2 cache lines, SIMD width and RAM/NVMe IOPS, and eliminate copies, needless syscalls and
-allocations. Lock in the optimal path with types (`using`, `machine`, `#[blaze::linear]`,
+**Derive the floor.** Minimize RTTs and wire bytes (0-RTT, overlapped prefetch), design around L1
+cache geometry (`128 KiB` L1D / `192 KiB` L1I / `128 B` lines — reusable per-core scratch slabs,
+`8 B/inst` compact SoA IR, frontier `@prefetch`, batch-8 MLP, `LDNP`/`STNP`, hot/cold L1I
+partitioning, zero-ABI IPRA, `NOP`-patched guards, lazy speculative compilation, Futamura
+specialization, 512-bit SME2/zero-copy GPU offload, transitive-`ValId` incremental execution; see
+`perf-and-tracing`), account for IPC, SIMD width and RAM/NVMe IOPS, and eliminate copies, needless
+syscalls and allocations. Lock in the optimal path with types (`using`, `machine`, `#[blaze::linear]`,
 `#[repr(wire)]`, `#[repr(soa)]`, proof tokens) and deny-by-default lints.
 
 - Replace regex/text checks and per-file AST rescans with structural types or one incremental
@@ -241,12 +229,13 @@ and promote every proven general primitive directly to `bstd`. For objective imp
 by measurement, profiling or analysis with no contested tradeoff, implement immediately, verify
 with proof/DST/oracles/smoke and admin-merge via PR without asking.
 
-Use disjoint parallel write-only lanes (`agents-are-a-cost`, `fan-out-write-only`). Wire everything
-together, then build, verify and measure once as a whole. No placeholders, stopgap waves or
-per-wave check/profile loops. Mechanically bind any unavoidable one-release bootstrap workaround
-(CI/release scripts, compiler flags, runtime/protocol pins, migrations) to the exact broken version,
-pin or condition (`if pin != "<broken>" { fail("delete stopgap") }`). Advancing the pin or fixing
-the fault must force immediate deletion.
+Decompose work into file-disjoint parallel tracks (`agents-are-a-cost`, `fan-out-write-only`) and
+fuse & land finished disjoint tracks immediately while longer tracks continue — no placeholders,
+stopgap waves, or blocking green branches on an entire wave. Mechanically bind any unavoidable
+one-release bootstrap workaround (CI/release scripts, compiler flags, runtime/protocol pins,
+migrations) to the exact broken version, pin or condition
+(`if pin != "<broken>" { fail("delete stopgap") }`). Advancing the pin or fixing the fault must
+force immediate deletion.
 
 **Stop on the second fix.** Count by mechanism and symptom regardless of cause. Before a second
 fix in one week to either lands, halt every lane working on it. Also stop for a conditional fast
@@ -285,14 +274,6 @@ and writes canonically sorted JSONL). `kb '{"command":"check"}'` validates all t
 What must always hold belongs in a type, lint, or rule (`type-then-lint-then-rule`,
 `guard-the-cause`), not a KB entry; when several entries share a failure class, fix the class
 architecturally.
-
-## end-state-not-hill-climb (rule 66)
-
-Merged into rule 62, `sota-first` (`changing-code` skill).
-
-## within-ten-percent-of-the-floor (rule 67)
-
-Merged into rule 62, `sota-first` (`changing-code` skill).
 
 ## edit-rust-by-syntax (rule 72)
 
@@ -377,10 +358,6 @@ enforce the returned policy.
   workspace bans wildcard arms on finite enums for every edition. Mark bootstrap crates
   `#[blaze::stage0]`.
 
-## correct-by-construction (rule 76)
-
-Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
-
 ## strategy-is-a-type-parameter (rule 78)
 
 **Generics vs capabilities (`<T>` vs `using`/`&dyn`):** use `<T>` generics for data layout,
@@ -432,10 +409,6 @@ read this code, and a name at the use is where a mistake is seen. bstd's API fol
 thing is made, and blaze's own crates use it (`blaze-uses-its-extensions`). blaze builds it: a
 struct expression with `..` and no base takes each unset field's default, a constant of the field's
 type.
-
-## newtypes-and-named-returns (rule 85)
-
-Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
 
 ## flag-jank-or-monumentous-in-all-caps (rule 89)
 
@@ -502,10 +475,10 @@ See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/usin
 ## refactor-friction-by-construction (rule 96)
 
 **No god files by default (modularity for parallel agent velocity):** Keep source files small and
-split by clear responsibility (**~300–800 LOC soft ceiling**; split proactively when a file crosses
-**~1,000 LOC** instead of growing a monolith). Keep `compiler/src/sema/lower/` split into
-file-disjoint feature modules (`expr`, `call`, `methods`, `iter`, `traits`, `stdlib`) so `6–10`
-fast-mode Codex workers edit, build, and merge in parallel without colliding on one giant file.
+split by clear responsibility (**`~300–600 LOC`** target; split proactively before **`~1,000 LOC`**
+instead of growing a monolith). Keep `compiler/src/sema/lower/` split into file-disjoint feature
+modules (`expr`, `call`, `methods`, `iter`, `traits`, `stdlib`) specifically so parallel fast-mode
+Codex workers stay 100% file-disjoint and fuse with zero merge conflicts.
 
 After every research pass or code change, fix structural friction by construction — never leave a
 comment hoping the next reader catches it: split oversized files into cohesive phase/feature
@@ -571,6 +544,8 @@ as a crutch for first-party code.
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
 2. **Bottom-up DAG hill climbing (`blaze climb` + `--collect-errors=200`):** start from leaf crates (`depth 0` in `Cargo.lock` topological order) up to the root binary. Run `blaze climb <workspace> --json` (or `--collect-errors=200` with poison recovery) to get ALL deduplicated blocker clusters in ONE `< 2 s` pass ranked by Bellman EV (`crates_unlocked`, `hits`) — NEVER top-down 1-error serial loops.
-3. **Modular file-disjoint parallel fast-Codex swarm (`-c service_tier=fast` mandatory):** keep files modular (~300–800 LOC soft ceiling; split past ~1,000 LOC; `compiler/src/sema/lower/{expr,call,methods,iter,traits,stdlib}`) and fan out `6–10` fast-mode Codex workers (`bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` — NEVER without `-c service_tier=fast`; `--yolo` subagents allowed; escalate to `medium`/`high` only if stuck) on the top `6–10` blocker clusters in parallel, each with an extracted 10-line standalone repro (isolated worktree; `< 50` orchestrator steps; code/read-only analysis ONLY — zero builds/tests/git/PR/CI inside Codex).
-4. **Fast `< 2 s` Debug inner loop, `5 s` JIT watchdog & differential `rustc` oracle:** verify with incremental Debug `zig build` / `zig build test` / `blaze test` / formal checkers (never pre-test LLM diff reviews); enforce a hard `5 s` per-test timeout in `blaze test`/`blaze climb`, cross-check newly green leaf crates against `rustc` output, and reserve `-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and install. If `difft` panics on a non-UTF-8 env var, use `git diff --no-ext-diff -- <path>`.
-5. **Built-in `inherit` workers own verification & landing:** inspect diffs, run checks/tests and Rule-68 smoke, open/merge PRs, and clean up worktrees.
+3. **Group related tracks & spawn parallel fast-mode Codex workers (`-c service_tier=fast` mandatory, subagents enabled):** keep modules `~300–600 LOC` (proactively split before `~1,000 LOC`, e.g. `compiler/src/sema/lower/{expr,call,methods,iter,traits,stdlib}`), place each track in a file-disjoint worktree, and delegate coding to:
+   `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast`
+   Explicitly allow Codex to spawn its own parallel subagents for independent subtasks; **NEVER omit `-c service_tier=fast`** (escalate reasoning effort to `medium`/`high` only if stuck; zero git push/merge/PR/CI inside Codex).
+4. **Fast `< 2 s` Debug inner loop, zero pre-test LLM diff reviews & `5 s` JIT watchdog:** never gate builds/tests on slow pre-test LLM diff reviews. Verify with incremental Debug `zig build` / `zig build test` / `blaze test` / formal checkers (hard `5 s` per-test JIT timeout; differential `rustc` oracle on newly green leaf crates), and reserve `-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and install. If `difft` panics on a non-UTF-8 env var, use `git diff --no-ext-diff -- <path>`.
+5. **Continuous DAG & immediate fusion:** coordinator/built-in workers own verification, PRs, and landing — fuse and land finished disjoint tracks immediately while longer debugging tracks continue, then remove merged worktrees.
