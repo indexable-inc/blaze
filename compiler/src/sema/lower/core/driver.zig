@@ -1530,3 +1530,21 @@ test "BZFN lowering skips the verified dependency body and preserves the caller 
         } else try t.expect(f.insts.len > 0);
     }
 }
+
+/// Source ownership survives pruning via the same origin map as debug info.
+/// A machine leaf need not be a lowering leaf: even dead expressions can
+/// discover more work or intern data, so retain discovery and hash its result.
+pub fn matchRegistryLeaves(cache: *@import("../../../store/dep_fn_cache.zig").Build, ws: *const workspace.Workspace, out: *const LoweredModule, origins: []const u32) !void {
+    try cache.prepare(out.module.functions.items.len);
+    for (0..@min(origins.len, out.module.functions.items.len)) |i| {
+        const id = origins[i];
+        if (id >= out.fn_specs.items.len) continue;
+        const spec = &out.fn_specs.items[id];
+        if (spec.kind != .fn_item or spec.file_id >= ws.files.len) continue;
+        const owner = ws.files.items(.crate_id)[spec.file_id];
+        const pack = ws.dep_packs.getPtr(owner) orelse continue;
+        const rows = pack.owner.extent.rows;
+        if (rows.len != 1) return error.InvalidDepPack;
+        try cache.consider(rows[0].id, &out.module, i);
+    }
+}

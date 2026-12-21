@@ -21,7 +21,9 @@ const Clobbers = @import("regalloc.zig").Clobbers;
 const FULL_CALLER_SAVED: u32 = (1 << 19) - 1;
 const computeArm64ClobberMask = @import("../../store/fn_summary.zig").computeArm64ClobberMask;
 
+const DepBuild = @import("../../store/dep_fn_cache.zig").Build;
 const FnCompiled = struct {
+    mapped: ?[]const u32 = null,
     words: std.ArrayListUnmanaged(u32) = .empty,
     calls: std.ArrayListUnmanaged(CallPatch) = .empty,
     addresses: std.ArrayListUnmanaged(FnAddrPatch) = .empty,
@@ -32,6 +34,9 @@ const FnCompiled = struct {
     frame: CodegenError!u32 = undefined,
     clobber_mask: u32 = FULL_CALLER_SAVED,
 
+    fn code(r: *const FnCompiled) []const u32 {
+        return r.mapped orelse r.words.items;
+    }
     fn summarize(r: *const FnCompiled, masks: []const u32) u32 {
         if (r.words.items.len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
         var mask = computeArm64ClobberMask(r.words.items);
@@ -169,20 +174,24 @@ pub fn compileOptimizedModuleFused(allocator: Allocator, module: *Module, mode: 
     var dirty: []bool = undefined;
     _ = try opt.rounds(allocator, module, .{}, &dirty);
     defer allocator.free(dirty);
-    return emit(true, true, allocator, module, mode, dirty);
+    return emit(true, true, allocator, module, mode, dirty, null);
 }
 
 /// Compiles an entire `Module` into a flat, position-independent AArch64 image
 /// usable identically in both `MAP_JIT` and standalone Mach-O executables.
 pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenMode) CodegenError!CompiledModule {
-    return emit(false, true, allocator, module, mode, null);
+    return emit(false, true, allocator, module, mode, null, null);
 }
 
 pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: CodegenMode) CodegenError!CompiledModule {
-    return emit(false, false, allocator, module, mode, null);
+    return emit(false, false, allocator, module, mode, null, null);
 }
 
-fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, pending: ?[]bool) (if (fused) anyerror else CodegenError)!CompiledModule {
+pub fn compileWithDeps(a: Allocator, m: *const Module, cache: *DepBuild) !CompiledModule {
+    return emit(false, true, a, m, .native, null, cache);
+}
+
+fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
 
@@ -220,6 +229,12 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         // Fused jobs classify after optimization. Emit leaves in the first pass.
         var first: usize = 0;
         for (module.functions.items, results, 0..) |*f, *r, i| {
+            if (@as(?*DepBuild, cache)) |b| if (b.hits[i]) |hit| {
+                const e = hit.entry();
+                r.* = .{ .mapped = e.words, .frame = e.frame_size, .clobber_mask = e.summary.clobber_mask };
+                b.count += 1;
+                continue;
+            };
             if (!fused and masks != null) r.is_leaf = CompileBatch.leaf(f);
             if (fused or masks == null or r.is_leaf) {
                 order[first] = i;
@@ -239,8 +254,15 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         for (results) |*result| {
             out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
             out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
-            total += result.words.items.len;
+            total += result.code().len;
             if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
+        }
+        if (@as(?*DepBuild, cache)) |b| {
+            for (results, 0..) |*r, i| {
+                if (r.mapped != null or r.calls.items.len + r.addresses.items.len + r.rodata.items.len + r.globals.items.len + r.externs.items.len != 0) continue;
+                try b.capture(i, module.functions.items[i].name, r.code(), try r.frame, r.clobber_mask);
+            }
+            try b.publish();
         }
         const padded = std.mem.alignForward(usize, total, @max(1, module.rodata_alignment / 4));
         if (padded > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
@@ -258,7 +280,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                 for (m.results.len * lane / n..m.results.len * (lane + 1) / n) |i| {
                     const result = &m.results[i];
                     const base = m.offsets[i] / 4;
-                    @memcpy(m.words[base..][0..result.words.items.len], result.words.items);
+                    @memcpy(m.words[base..][0..result.code().len], result.code());
                     for (result.calls.items) |cp| {
                         const at = base + cp.word_idx;
                         const delta = @as(i64, m.offsets[cp.callee] / 4) - at;
@@ -320,4 +342,37 @@ fn patchAddress(words: []u32, word_idx: u32, rd: u5, target_byte: i64) CodegenEr
     const page_off: u12 = @intCast(target_byte & 0xFFF);
     words[word_idx] = enc.adrp(rd, page_delta);
     words[word_idx + 1] = enc.addImm(rd, rd, page_off, false);
+}
+
+test "store.store_tests. BZFN native leaf splice preserves callers and invalidates changed bodies" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u64{ 42, 42, 43, 42 }, [_]usize{ 0, 1, 0, 1 }) |value, hits| {
+        var m: Module = .{};
+        var leaf = try ssa.SsaBuilder.init(a, "dep", &.{}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(try leaf.constU64(value));
+        const id = try m.addFunction(a, try leaf.finish());
+        var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
+        defer caller.deinit();
+        caller.switchToBlock(try caller.createBlock());
+        try caller.ret(try caller.call(id, .u64, &.{}));
+        _ = try m.addFunction(a, try caller.finish());
+
+        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
+        defer cache.deinit();
+        try cache.prepare(2);
+        for (0..2) |i| try cache.consider(@splat(2), &m, i);
+        try t.expect(cache.pending[1]);
+        const expected = try compileModule(a, &m, .native);
+        const actual = try compileWithDeps(a, &m, &cache);
+        try t.expectEqual(hits, cache.count);
+        try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+    }
 }

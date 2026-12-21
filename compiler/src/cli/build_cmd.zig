@@ -429,7 +429,17 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
     const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
     const before_prune = lowered.module.functions.items.len;
-    const origins = if (options.dsym) try tmp.alloc(u32, before_prune) else null;
+    const bzfn = @import("../store/dep_fn_cache.zig");
+    var deps: ?bzfn.Build = if (options.build_target == .aarch64_macos and !sfi_mode and ws.dep_packs.count() != 0 and
+        packet_path == null and bundle_path == null and options.super_path == null and workspace.lookupEnv(load.environ, "BLAZE_NO_DEP_HEAP") == null)
+    blk: {
+        const d = try bzfn.openDir(io, workspace.lookupEnv(load.environ, "HOME") orelse return error.MissingHome);
+        errdefer d.close(io);
+        const identity = probe orelse try artifact_cache.Probe.init(.{ .io = io, .dir = d, .a = tmp }, tmp, path, "bzfn", mode, load);
+        break :blk .{ .store = .{ .io = io, .dir = d }, .arena = tmp, .compiler = identity.index.features_hash, .tier = @intFromBool(options.release) };
+    } else null;
+    defer if (deps) |*b| b.deinit();
+    const origins = if (options.dsym or deps != null) try tmp.alloc(u32, before_prune) else null;
     if (origins) |ids| for (ids, 0..) |*id, i| {
         id.* = @intCast(i);
     };
@@ -442,6 +452,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const optimization_inputs = lowered.module.functions.items.len;
     const prune_release = options.release and packet_path == null and bundle_path == null;
     var after_opt: usize = undefined;
+    if (!options.release) if (deps) |*b| try lowering.matchRegistryLeaves(b, &ws, &lowered, origins.?);
     const opt_stats = if (prune_release) optimized: {
         const driver = @import("../ir/opt/driver.zig");
         var dirty: []bool = undefined;
@@ -457,7 +468,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             try pruneBuild(gpa, &lowered, &exports, null, null, origins);
         }
         break :optimized totals;
-    } else try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+    } else if (deps) |*b| try @import("../ir/opt/driver.zig").runBatch(.dev, gpa, &lowered.module, b.pending, options.load.jobs, null, null, true) else try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
         .level = if (options.release) .release else .dev,
         .hot_cold_layout = packet_path == null and bundle_path == null,
         .jobs = options.load.jobs,
@@ -551,9 +562,10 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         .sfi_aarch64_v1
     else
         .sc_sfi_guard4g;
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
+    if (options.release) if (deps) |*b| try lowering.matchRegistryLeaves(b, &ws, &lowered, origins.?);
+    var compiled = if (deps) |*b| try @import("../codegen/aarch64/module.zig").compileWithDeps(gpa, &lowered.module, b) else try aarch64.compileModule(gpa, &lowered.module, cg_mode);
     defer compiled.deinit(gpa);
-    if (show_stats) try stdout.print("files={d} functions_lowered={d} optimization_inputs={d} functions_before_prune={d} functions_after_prune={d} functions_emitted={d}\n", .{ ws.files.len, before_prune, optimization_inputs, after_opt, lowered.module.functions.items.len, compiled.fn_byte_offsets.items.len });
+    if (show_stats) try stdout.print("bzfn_hits={d} files={d} functions_lowered={d} optimization_inputs={d} functions_before_prune={d} functions_after_prune={d} functions_emitted={d}\n", .{ if (deps) |b| b.count else 0, ws.files.len, before_prune, optimization_inputs, after_opt, lowered.module.functions.items.len, compiled.fn_byte_offsets.items.len });
     if (options.function_map) for (lowered.module.functions.items, compiled.fn_byte_offsets.items) |func, off| std.debug.print("fn {x} {s}\n", .{ off, func.name });
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
