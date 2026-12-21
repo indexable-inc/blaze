@@ -69,7 +69,7 @@ pub fn lowerClosureExpr(self: *FnLowerer, closure_node: NodeIndex) anyerror!Val 
         switch (loc.kind) {
             .scalar_slot => {
                 if (is_move_closure) {
-                    const v = try self.b.load64(loc.slot_a, 0);
+                    const v = (try self.readLocal(loc)).val;
                     try cap_names.append(self.gpa, loc.name);
                     try cap_tys.append(self.gpa, loc.ty);
                     try cap_fields.append(self.gpa, .{

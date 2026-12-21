@@ -182,9 +182,11 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                                 loc.slot_b = self.allocVarId();
                             }
                         },
-                        .scalar => {
-                            loc.kind = if (needs_slot) .scalar_slot else .scalar_var;
-                            loc.slot_a = if (needs_slot) try self.emitEntryAlloca(8, 8) else self.allocVarId();
+                        // A loop header can already read this variable or slot.
+                        // Refining a scalar's type must preserve that storage.
+                        .scalar => if (needs_slot and loc.kind != .scalar_slot) {
+                            loc.kind = .scalar_slot;
+                            loc.slot_a = try self.emitEntryAlloca(8, 8);
                         },
                         .void_val => {},
                     }

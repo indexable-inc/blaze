@@ -235,6 +235,11 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                                 (std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "String") and (std.mem.eql(u8, fn_nm, "from_utf8") or std.mem.eql(u8, fn_nm, "from_utf8_unchecked")))))) and cargs.len == 1)
                         {
                             if (tags[cargs[0]] == .expr_path and rhss[cargs[0]] > lhss[cargs[0]] and std.mem.eql(u8, self.tokSlice(rhss[cargs[0]] - 1), target_name)) {
+                                if (kind == .other and segs.len >= 2) {
+                                    if (root.primitiveFromName(self.tokSlice(segs.toks[segs.len - 2]))) |num| {
+                                        if (self.tctx.isInt(num) or self.tctx.isFloat(num)) return try self.tctx.internArray(self.gpa, typeck.TY_U8, self.tctx.layoutOf(num).size);
+                                    }
+                                }
                                 elem_ty = typeck.TY_U8;
                                 break;
                             }
@@ -332,9 +337,6 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                         };
                     }
                 }
-                // Let the first slice supply the element type during lowering before
-                // defaulting any later unsuffixed push argument to i32.
-                if (kind == .vector and receiver == var_sym and args.len == 1 and std.mem.eql(u8, mname, "extend_from_slice")) return null;
                 const once_set = kind == .once and args.len == 1 and std.mem.eql(u8, mname, "set");
                 const push = kind == .vector and args.len == 1 and std.mem.eql(u8, mname, "push");
                 const insert = ((kind == .set and args.len == 1) or (kind == .map and args.len == 2)) and std.mem.eql(u8, mname, "insert");
@@ -372,7 +374,7 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                         if (kind == .set) return try self.tctx.internSet(self.gpa, types[0]);
                         return try self.tctx.internMap(self.gpa, types[0], types[1]);
                     }
-                } else if (receiver == var_sym and args.len == 1 and std.mem.eql(u8, mname, "copy_from_slice")) {
+                } else if (receiver == var_sym and args.len == 1 and (std.mem.eql(u8, mname, "copy_from_slice") or (kind == .vector and std.mem.eql(u8, mname, "extend_from_slice")))) {
                     var source_node = args[0];
                     if (tags[source_node] == .expr_unary) source_node = lhss[source_node];
                     if (tags[source_node] == .expr_index) source_node = lhss[source_node];
@@ -384,14 +386,23 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                             }
                         }
                     }
-                    if (self.lookupLocal(try self.localPathSym(source_node))) |local| {
-                        const ty = self.tctx.derefAll(local.ty);
-                        elem_ty = self.tctx.sliceElemType(local.ty);
-                        if (ty < self.tctx.types.len) {
-                            const tag = self.tctx.types.items(.tag)[ty];
-                            if (tag == .array or tag == .vec_ty) elem_ty = self.tctx.types.items(.a)[ty];
-                        }
-                        if (kind == .other and elem_ty != null) {
+                    const source = try self.localPathSym(source_node);
+                    var params = closure_params;
+                    const source_ty = while (params.len != 0) {
+                        const param = params[params.len - 1];
+                        if (param.name == source) break param.ty;
+                        params = params[0 .. params.len - 1];
+                    } else if (self.lookupLocal(source)) |local| local.ty else typeck.TY_ERROR;
+                    const elem = self.arrayElemHint(source_ty);
+                    if (kind == .vector) {
+                        // An unknown slice must constrain the stride at lowering
+                        // time, before a later unsuffixed push defaults to i32.
+                        if (elem == typeck.TY_ERROR) return null;
+                        return try self.tctx.internVec(self.gpa, elem);
+                    }
+                    if (elem != typeck.TY_ERROR) {
+                        elem_ty = elem;
+                        if (kind == .other) {
                             if (view_fallback == null) view_fallback = try self.tctx.internSlice(self.gpa, elem_ty.?);
                             elem_ty = null;
                         }

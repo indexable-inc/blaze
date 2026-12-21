@@ -265,11 +265,7 @@ pub fn readLocal(self: *FnLowerer, loc: LocalBinding) !Val {
             .ty = loc.ty,
             .val = try self.b.readVar(loc.slot_a, self.b.current_block),
         },
-        .scalar_slot => .{
-            .kind = .scalar,
-            .ty = loc.ty,
-            .val = try self.b.load64(loc.slot_a, 0),
-        },
+        .scalar_slot => try self.emitLoadTyped(loc.slot_a, 0, loc.ty),
         .agg_slot => .{
             .kind = .agg_ptr,
             .ty = loc.ty,

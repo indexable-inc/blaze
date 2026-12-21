@@ -167,3 +167,42 @@ pub fn sliceAccess(self: *FnLowerer, base: Val, index: NodeIndex, bounds: ?union
     try self.emitStoreTyped(slot, 8, result.ty, result);
     return .{ .kind = .agg_ptr, .ty = opt, .val = slot };
 }
+
+// Preserve the slice descriptor through view conversions. A fresh iterator
+// has no consumed prefix, and Cell<T> has the same layout as T.
+pub fn lowerSliceConversion(self: *FnLowerer, recv: NodeIndex, name: []const u8, hint: TypeId) anyerror!?Val {
+    const a = self.ast();
+    const tags = a.nodes.items(.tag);
+    const lhs = a.nodes.items(.lhs);
+    const eql = std.mem.eql;
+    if (eql(u8, name, "as_slice_of_cells") and tags[recv] == .expr_call and a.callArgs(recv).len == 1) {
+        const callee = lhs[recv];
+        if (tags[callee] != .expr_path) return null;
+        const path = self.collectPathSegments(lhs[callee], a.nodes.items(.rhs)[callee]);
+        if (path.len < 2 or !eql(u8, self.tokSlice(path.toks[path.len - 2]), "Cell") or
+            !eql(u8, self.tokSlice(path.toks[path.len - 1]), "from_mut") or try self.scopedOwner(path) != null) return null;
+        var slice = try self.lowerExpr(a.callArgs(recv)[0]);
+        if (slice.kind != .slice or self.tctx.types.items(.tag)[slice.ty] != .ref_mut) return error.UnsupportedConstruct;
+        const elem = self.tctx.sliceElemType(slice.ty) orelse return error.UnsupportedConstruct;
+        const cell = try self.tctx.internCell(self.gpa, elem, false);
+        slice.ty = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, cell), false);
+        return slice;
+    }
+    if (tags[recv] != .expr_method_call or a.methodCallArgs(recv).len != 0) return null;
+    const method = self.tokSlice(a.nodes.items(.main_tok)[recv]);
+    if (eql(u8, name, "unwrap_or_default") and eql(u8, method, "try_into") and self.tctx.types.items(.tag)[hint] == .array) {
+        const result = try self.lowerExprWithHint(recv, try self.tctx.internResult(self.gpa, hint, typeck.TY_ERROR));
+        if (self.tctx.types.items(.tag)[result.ty] != .result_ty) return error.UnsupportedConstruct;
+        return try self.lowerUnwrapOr(result.val, result.ty, .default);
+    }
+    if (eql(u8, name, "as_slice") and eql(u8, method, "iter")) {
+        if (try self.hintReceiverType(lhs[recv], &.{}, recv)) |ty| {
+            if (self.tctx.structNameSym(self.tctx.derefAll(ty)) != null) return null;
+        }
+        const iter = try self.lowerExpr(recv);
+        const spec = self.iterators.get(iter.val) orelse return error.UnsupportedConstruct;
+        if (spec.mode != .elements or spec.last != null or spec.builtin != .none) return error.UnsupportedConstruct;
+        return try self.coerceToByteSlice(spec.source);
+    }
+    return null;
+}

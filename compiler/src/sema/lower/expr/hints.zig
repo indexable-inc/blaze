@@ -199,7 +199,7 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
         },
         else => return false,
     };
-    for ([_][]const u8{ "from_fn", "collect", "try_into", "default", "new", "with_capacity", "unwrap", "expect", "parse" }) |candidate| {
+    for ([_][]const u8{ "from_fn", "collect", "try_into", "default", "new", "with_capacity", "unwrap", "unwrap_or_default", "expect", "parse" }) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
     }
     return false;

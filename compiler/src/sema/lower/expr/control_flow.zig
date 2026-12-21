@@ -213,14 +213,21 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
         const ty = try self.patternHint(a.nodes.items(.lhs)[arm]);
         if (ty != typeck.TY_ERROR) break ty;
     } else typeck.TY_ERROR;
-    const scrut = try self.lowerExprWithHint(items[0], scrutinee_hint);
+    var scrut = try self.lowerExprWithHint(items[0], scrutinee_hint);
+    // Without its enum type a bare variant looks like an irrefutable binding.
+    if (!self.recovering and scrut.ty == typeck.TY_ERROR and scrut.kind == .scalar and
+        self.tctx.types.items(.tag)[scrutinee_hint] == .enum_ty and !self.tctx.enumHasPayload(scrutinee_hint))
+        scrut.ty = scrutinee_hint;
     if (self.recovering and scrut.ty == typeck.TY_ERROR) return self.poisonVal();
     var arms = items[1..];
     while (arms.len != 0 and a.cfg_disabled_nodes.contains(arms[arms.len - 1])) arms = arms[0 .. arms.len - 1];
     if (arms.len == 0) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
 
     const merge_blk = try self.b.createBlock();
-    const hint_ty = try self.inferMatchResultHint(arms, scrut.ty, expected_ty);
+    const inferred = try self.inferMatchResultHint(arms, scrut.ty, expected_ty);
+    // A slice pattern supplies a length, but no element stride. Wait for a
+    // concrete arm before allocating the result or copying any array bytes.
+    const hint_ty = if (self.tctx.types.items(.tag)[inferred] == .array and self.tctx.types.items(.a)[inferred] == typeck.TY_ERROR) typeck.TY_ERROR else inferred;
     const res_var = self.allocVarId();
     const res_len_var = self.allocVarId();
     var agg_slot: ValueId = NONE;
