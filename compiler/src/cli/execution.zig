@@ -233,7 +233,7 @@ const TestExit = enum(u8) { invocation_failed = 101, timeout, pass, fail };
 pub fn runTest(arena: *const jit.JitArena, entry: lower.LoweredTest, timeout_ms: u32) !report.TestStatus {
     if (comptime builtin.cpu.arch != .aarch64 or (!builtin.os.tag.isDarwin() and builtin.os.tag != .linux))
         return error.UnsupportedPlatform;
-    const pid = std.c.fork();
+    const pid = @import("../codegen/executable_memory.zig").fork();
     if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
         const outcome = arena.callTestWithTimeout(entry.fn_id, timeout_ms) catch std.c._exit(@backingInt(TestExit.invocation_failed));

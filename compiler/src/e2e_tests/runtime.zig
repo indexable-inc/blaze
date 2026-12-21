@@ -47,7 +47,7 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !u64 {
     if (std.c.pipe(&pipe) != 0) return error.PipeFailed;
     defer _ = std.c.close(pipe[0]);
     const start = Io.Clock.Timestamp.now(testing.io, .boot);
-    const pid = std.c.fork();
+    const pid = @import("../codegen/executable_memory.zig").fork();
     if (pid == 0) {
         _ = std.c.close(pipe[0]);
         if (std.c.dup2(pipe[1], 2) < 0) std.c._exit(2);

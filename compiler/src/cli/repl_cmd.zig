@@ -55,7 +55,7 @@ fn execute(a: A, image: images.Image, hit: bool) !Result {
     var fds: [2]c_int = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     defer _ = std.c.close(fds[0]);
-    const pid = std.c.fork();
+    const pid = @import("../codegen/executable_memory.zig").fork();
     if (pid == 0) {
         _ = std.c.close(fds[0]);
         if (std.c.dup2(fds[1], 1) < 0) std.c._exit(1);
