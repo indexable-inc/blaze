@@ -11,6 +11,16 @@ pub const munmap = std.posix.munmap;
 pub const msync = std.c.msync;
 pub const getenv = std.c.getenv;
 
+/// Linux opens non-iterable directories with O_PATH. Such a descriptor
+/// supports relative lookup but fsync returns EBADF. Open the same directory
+/// for reading through the caller's handle, even if it was renamed.
+pub fn syncDirectory(io: Io, dir: Io.Dir) !void {
+    const parent = if (os == .linux) try dir.openDir(io, ".", .{ .iterate = true }) else dir;
+    defer if (os == .linux) parent.close(io);
+    const file: Io.File = .{ .handle = parent.handle, .flags = .{ .nonblocking = false } };
+    try file.sync(io);
+}
+
 pub const Entry = struct {
     name: Bytes,
     kind: Io.File.Kind,

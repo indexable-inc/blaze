@@ -146,7 +146,7 @@ pub fn cloneFileForFs(io: Io, k: FsKind, src: []const u8, dst: []const u8) !Clon
 }
 
 /// Exclusive publication. False requests named fallback before publication.
-pub fn atomicWriteHint(dir: Io.Dir, name: [:0]const u8, data: []const u8) !bool {
+pub fn atomicWriteHint(io: Io, dir: Io.Dir, name: [:0]const u8, data: []const u8) !bool {
     if (os != .linux) return false;
     if (name.len == 0 or std.mem.findAny(u8, name, "/\x00") != null) return error.InvalidName;
     const fd = dir.handle;
@@ -164,7 +164,7 @@ pub fn atomicWriteHint(dir: Io.Dir, name: [:0]const u8, data: []const u8) !bool 
     }
     if (!policy.skip_fsync and L.fsync(tmp) != 0) return error.SyncFailed;
     if (L.linkat(tmp, "", fd, name, 0x1000) != 0) return false;
-    if (!policy.skip_fsync and L.fsync(fd) != 0) return error.PublishedButUnsynced;
+    if (!policy.skip_fsync) os_fast.syncDirectory(io, dir) catch return error.PublishedButUnsynced;
     return true;
 }
 
@@ -193,7 +193,7 @@ test "main.check filesystem clone isolation and exclusive publication" {
     defer tmp.cleanup();
     const io = t.io;
     const a = t.allocator;
-    if (!try atomicWriteHint(tmp.dir, "source", "before")) try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "before" });
+    if (!try atomicWriteHint(io, tmp.dir, "source", "before")) try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "before" });
     const src = try tmp.dir.realPathFileAlloc(io, "source", a);
     defer a.free(src);
     const dst = try std.mem.concat(a, u8, &.{ src, ".copy" });
