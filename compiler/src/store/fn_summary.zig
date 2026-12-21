@@ -1,5 +1,6 @@
 //! Per-function identity and the smaller set of facts observable by callers.
 const std = @import("std");
+const cpu_features = @import("../cpu_features.zig");
 const ssa = @import("../ir/ssa.zig");
 const Blake3 = std.crypto.hash.Blake3;
 pub const FnValId = [32]u8;
@@ -99,12 +100,31 @@ pub fn summaryHash(s: FnSummary) [32]u8 {
 }
 
 pub fn compiledKey(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, tier: u8, target_tag: []const u8) CompiledKey {
+    return compiledKeyForCpu(fn_valid, callee_summary_hashes, tier, target_tag, cpu_features.nativeMask());
+}
+
+fn compiledKeyForCpu(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, tier: u8, target_tag: []const u8, cpu_mask: u64) CompiledKey {
     var h = Blake3.init(.{});
+    var mask: [8]u8 = undefined;
+    std.mem.writeInt(u64, &mask, cpu_mask, .little);
+    h.update(&mask);
     h.update(&fn_valid);
-    h.update(std.mem.sliceAsBytes(callee_summary_hashes));
+    put(&h, std.mem.sliceAsBytes(callee_summary_hashes));
     h.update(&.{tier});
     h.update(target_tag);
     return finish(&h);
+}
+
+test "store.store_tests. compiledKey separates cpu_mask even for the same target and tier" {
+    const id: FnValId = @splat(7);
+    const tag = "aarch64-macos";
+    const mask = cpu_features.nativeMask();
+    const key = compiledKey(id, &.{}, 1, tag);
+    try std.testing.expectEqual(key, compiledKeyForCpu(id, &.{}, 1, tag, mask));
+    for (0..64) |bit_index| {
+        const changed = mask ^ (@as(u64, 1) << @intCast(bit_index));
+        try std.testing.expect(!std.meta.eql(key, compiledKeyForCpu(id, &.{}, 1, tag, changed)));
+    }
 }
 
 const abi_mask = (1 << 19) - 1;

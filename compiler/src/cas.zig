@@ -10,6 +10,8 @@
 //!   header, entry table, and payload.
 
 const std = @import("std");
+const cpu_features = @import("cpu_features.zig");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 
@@ -252,7 +254,31 @@ pub const StringInterner = struct {
     }
 
     inline fn hashBytes(bytes: []const u8) u64 {
-        return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, bytes);
+        if (comptime builtin.cpu.arch == .aarch64) {
+            if (cpu_features.native().crc32) return crcArm(bytes);
+        }
+        return @call(.never_inline, std.hash.crc.@"CRC-32/ISCSI".hash, .{bytes});
+    }
+
+    // Slot selection only. Equality always compares the original bytes.
+    inline fn crcArm(bytes: []const u8) u32 {
+        var crc: u32 = 0xffffffff;
+        var rest = bytes;
+        while (rest.len >= 8) : (rest = rest[8..]) {
+            crc = asm (".arch_extension crc\ncrc32cx w9, w9, %[word]"
+                : [result] "={x9}" (-> u32),
+                : [seed] "{x9}" (crc),
+                  [word] "r" (std.mem.readInt(u64, rest[0..8], .little)),
+            );
+        }
+        for (rest) |byte| {
+            crc = asm (".arch_extension crc\ncrc32cb w9, w9, w10"
+                : [result] "={x9}" (-> u32),
+                : [seed] "{x9}" (crc),
+                  [byte] "{x10}" (@as(u32, byte)),
+            );
+        }
+        return ~crc;
     }
 
     fn nextPow2(n: usize) usize {
@@ -260,6 +286,16 @@ pub const StringInterner = struct {
         return std.math.ceilPowerOfTwo(usize, n) catch std.math.maxInt(usize);
     }
 };
+
+test "fast.interner crc32cx and crc32cb match portable CRC32C for unaligned words and tails" {
+    _ = cpu_features;
+    try std.testing.expectEqual(@as(u64, 0xe3069283), StringInterner.hashBytes("123456789"));
+    const bytes = "_unaligned_string_with_tail";
+    for (1..bytes.len + 1) |end| {
+        const key = bytes[1..end];
+        try std.testing.expectEqual(@as(u64, std.hash.crc.@"CRC-32/ISCSI".hash(key)), StringInterner.hashBytes(key));
+    }
+}
 
 test "worker symbol overlays share existing IDs and isolate misses across rehash" {
     const gpa = std.testing.allocator;
@@ -598,7 +634,7 @@ pub const LtHash = struct {
 
     // Both the XOF stream and the committed state use little-endian lanes.
     fn swapIfBig(self: *LtHash) void {
-        if (@import("builtin").cpu.arch.endian() == .big) {
+        if (builtin.cpu.arch.endian() == .big) {
             for (&self.blocks) |*block| block.* = @byteSwap(block.*);
         }
     }
@@ -667,7 +703,7 @@ test "LtHash exact inverse over 1000 items" {
 }
 
 test "LtHash benchmark single replacement in 1000 32-byte items" {
-    if (@import("builtin").mode != .fast) return;
+    if (builtin.mode != .fast) return;
     const Timestamp = std.Io.Clock.Timestamp;
     var items: [1000]ContentId = undefined;
     var replacements: [1000]ContentId = undefined;
