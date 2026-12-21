@@ -728,10 +728,10 @@ pub const MacroEngine = struct {
             return error.MissingVirtualFile;
         }
 
-        // On the single-thread target each key has one lazy static payload.
+        // Keep the lazy payload layout but mark its per-thread constructor.
         if (std.mem.eql(u8, name, "thread_local") and self.findDefIndex(name) == null) {
             const wrapper = try lexToMTokens(a, "std::sync::LazyLock<", 0);
-            const ctor = try lexToMTokens(a, "> = std::sync::LazyLock::new(|| {", 0);
+            const ctor = try lexToMTokens(a, "> = std::thread::LocalKey::new(|| {", 0);
             const end = try lexToMTokens(a, "});", 0);
             var items: std.ArrayListUnmanaged(MToken) = .empty;
             var i: usize = 0;

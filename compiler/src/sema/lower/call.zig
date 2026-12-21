@@ -161,14 +161,14 @@ pub fn threadBuilderSpawn(self: *FnLowerer, node: NodeIndex) anyerror!?Val {
         if (!std.mem.eql(u8, self.tokSlice(path.toks[path.len - 3]), "thread") or
             !std.mem.eql(u8, self.tokSlice(path.toks[path.len - 2]), "Builder")) return null;
     }
-    // Cooperative tasks have no host thread to rename. Evaluate the argument before capturing the closure.
+    // Evaluate the argument before capturing the closure.
     if (name) |arg| {
         const string = try self.tctx.internString(self.gpa);
         const value = try self.lowerExprWithHint(arg, string);
         if (value.ty != string) return error.UnsupportedConstruct;
         try self.dropValue(value);
     }
-    return try @import("stdlib.zig").ioOk(self, try self.spawnThread(a.methodCallArgs(node)[0]));
+    return try @import("stdlib.zig").ioOk(self, try @import("stdlib.zig").spawnThread(self, a.methodCallArgs(node)[0]));
 }
 
 // Compare the complemented integer before the public payload.
@@ -366,7 +366,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             // Link the previous catcher and panic code before the aligned jmp_buf.
             const b = &self.b;
             const frame = try self.emitEntryAlloca(272, 16);
-            const top = try b.globalAddr(48);
+            const top = try b.globalAddr(runtime_helpers.CATCH_TOP_OFF);
             try b.store64(frame, try b.load64(top, 0), 0);
             try b.store64(top, frame, 0);
             const sym = try self.out.module.internExternSym(self.gpa, "_setjmp");
@@ -391,8 +391,8 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             }
             b.switchToBlock(caught);
             try b.sealBlock(caught);
-            try b.store64(try b.globalAddr(48), try b.load64(frame, 0), 0);
-            try b.store64(try b.globalAddr(56), try b.constU64(0), 0);
+            try b.store64(try b.globalAddr(runtime_helpers.CATCH_TOP_OFF), try b.load64(frame, 0), 0);
+            try b.store64(try b.globalAddr(runtime_helpers.PANICKING_OFF), try b.constU64(0), 0);
             try b.store64(result, try b.constU64(1), 0);
             try b.store64(result, try b.load64(frame, 8), 8);
             try b.jump(done);
@@ -466,7 +466,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
         if (args.len == 0 and std.mem.eql(u8, name, "panicking"))
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (self.opts.mode == .native) try self.b.load64(try self.b.globalAddr(56), 0) else try self.b.constU64(0) };
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (self.opts.mode == .native) try self.b.load64(try self.b.globalAddr(runtime_helpers.PANICKING_OFF), 0) else try self.b.constU64(0) };
     }
     if (args.len == 1 and segs.len >= 2 and std.mem.eql(u8, last_str, "force") and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "LazyLock") and scoped_owner == null)
@@ -554,8 +554,8 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             scoped_owner == null and std.mem.eql(u8, namespace, "atomic");
         const fn_name = if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str;
         if (atomic_fn and (std.mem.eql(u8, fn_name, "fence") or std.mem.eql(u8, fn_name, "compiler_fence"))) {
-            // The single-thread target has no other thread to synchronize with.
             try self.checkAtomicOrder(args[0], .fence);
+            try self.b.atomicFence();
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
         if (scoped_owner == null and std.mem.eql(u8, namespace, "Box") and
@@ -791,7 +791,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (args.len == 1 and isConversion(owner, last_str))
             return self.convertInto((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), hint_ty);
         if (args.len == 1 and std.mem.eql(u8, owner, "thread")) {
-            if (std.mem.eql(u8, last_str, "spawn")) return self.spawnThread(args[0]);
+            if (std.mem.eql(u8, last_str, "spawn")) return @import("stdlib.zig").spawnThread(self, args[0]);
             if (std.mem.eql(u8, last_str, "scope")) {
                 const scope_ty = try self.tctx.internHost(self.gpa, self.ws, .Scope);
                 return lowerThreadScope(self, args[0], scope_ty, hint_ty);
@@ -972,6 +972,13 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (args.len == 1 and std.mem.eql(u8, last_str, "unescape_bytes") and
             (std.mem.eql(u8, owner, "Vec") or std.mem.eql(u8, owner, "ByteVec")))
             return self.transformBytes(.bstr_unescape, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
+        if (std.mem.eql(u8, owner, "Clone") and args.len == 1 and std.mem.eql(u8, last_str, "clone")) {
+            const arg = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+            const tag = self.tctx.types.items(.tag)[arg.ty];
+            if (tag != .ref_imm and tag != .ref_mut) return error.UnsupportedConstruct;
+            const ty = self.tctx.derefType(arg.ty);
+            return self.emitDeepClone(try self.emitLoadTyped(arg.val, 0, ty), ty);
+        }
         if (std.mem.eql(u8, owner, "RefCell") and args.len == 1 and std.mem.eql(u8, last_str, "clone")) {
             const source = try self.loadThroughRefs((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
             if (self.tctx.types.items(.tag)[source.ty] != .mutex_ty or self.tctx.types.items(.b)[source.ty] != 2)
@@ -981,7 +988,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (std.mem.eql(u8, owner, "Weak") and args.len == 1 and std.mem.eql(u8, last_str, "clone")) {
             const weak = try self.loadThroughRefs((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
             if (self.tctx.types.items(.tag)[weak.ty] != .weak_ty) return error.UnsupportedConstruct;
-            return weak;
+            return self.emitDeepClone(weak, weak.ty);
         }
         if (std.mem.eql(u8, owner, "Arc") and args.len == 2 and std.mem.eql(u8, last_str, "ptr_eq")) {
             const left = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
@@ -992,7 +999,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(left.val, 0), try self.b.load64(right.val, 0)) };
         }
         if ((std.mem.eql(u8, owner, "Arc") or std.mem.eql(u8, owner, "Rc")) and args.len == 1 and
-            (std.mem.eql(u8, last_str, "clone") or std.mem.eql(u8, last_str, "make_mut") or std.mem.eql(u8, last_str, "downgrade")))
+            (std.mem.eql(u8, last_str, "clone") or std.mem.eql(u8, last_str, "strong_count") or std.mem.eql(u8, last_str, "weak_count") or std.mem.eql(u8, last_str, "make_mut") or std.mem.eql(u8, last_str, "downgrade")))
         {
             const arg = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
             const box_ty = self.tctx.derefType(arg.ty);
@@ -1001,19 +1008,24 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             if ((ref_tag != .ref_mut and (make_mut or ref_tag != .ref_imm)) or
                 self.tctx.types.items(.tag)[box_ty] != .box_ty or self.tctx.types.items(.b)[box_ty] != 1)
                 return error.UnsupportedConstruct;
-            if (std.mem.eql(u8, last_str, "clone")) return self.emitLoadTyped(arg.val, 0, box_ty);
+            if (std.mem.eql(u8, last_str, "clone")) return self.emitDeepClone(try self.emitLoadTyped(arg.val, 0, box_ty), box_ty);
             if (isPairType(self.tctx, box_ty)) return error.UnsupportedConstruct;
             const old_ptr = try self.b.load64(arg.val, 0);
+            if (std.mem.eql(u8, last_str, "strong_count") or std.mem.eql(u8, last_str, "weak_count")) {
+                const weak = std.mem.eql(u8, last_str, "weak_count");
+                const count = try self.b.atomicLoad(.u64, try self.b.sub(old_ptr, try self.b.constU64(if (weak) 8 else 16)));
+                return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = if (weak) try self.b.sub(count, try self.b.constU64(1)) else count };
+            }
             if (std.mem.eql(u8, last_str, "downgrade")) {
+                _ = try self.b.atomicRmwAdd(.u64, try self.b.sub(old_ptr, try self.b.constU64(8)), try self.b.constU64(1));
                 return .{ .kind = .scalar, .ty = try self.tctx.internWeak(self.gpa, self.tctx.derefType(box_ty)), .val = old_ptr };
             }
 
             const inner_ty = self.tctx.derefType(box_ty);
             const inner = try self.emitLoadTyped(old_ptr, 0, inner_ty);
             const cloned = try self.emitDeepClone(inner, inner_ty);
-            const size = @max(self.tctx.layoutOf(inner_ty).size, 8);
-            const new_ptr = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(size)});
-            try self.emitStoreTyped(new_ptr, 0, inner_ty, cloned);
+            const new_ptr = (try self.boxValue(owner, cloned, box_ty, inner_ty)).val;
+            try self.dropValue(.{ .kind = .scalar, .ty = box_ty, .val = old_ptr });
             try self.b.store64(arg.val, new_ptr, 0);
             return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, inner_ty, true), .val = new_ptr };
         }
@@ -1468,13 +1480,15 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             ((args.len == 1 and std.mem.eql(u8, last_str, "new")) or (args.len == 2 and std.mem.eql(u8, last_str, "with_capacity"))))
         {
             if (std.mem.eql(u8, ns, "BufReader")) return self.newBufReader(args);
-            // Write through eagerly, but preserve capacity expression side effects.
-            if (args.len == 2) _ = (try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal());
+            const capacity = if (args.len == 2) (try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()).val else try self.b.constU64(8192);
             const inner = (try lowerArgument(self, args[args.len - 1], typeck.TY_ERROR) orelse return self.poisonVal());
             const ty = try self.tctx.internBufWriter(self.gpa, self.ws, inner.ty);
             const layout = self.tctx.layoutOf(ty);
             const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
-            try self.emitStoreTyped(slot, 0, inner.ty, inner);
+            try self.b.store64(slot, try self.b.call(try self.helper(.box_alloc), .ptr, &.{capacity}), 0);
+            try self.b.store64(slot, try self.b.constU64(0), 8);
+            try self.b.store64(slot, capacity, 16);
+            try self.emitStoreTyped(slot, 24, inner.ty, inner);
             return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
         }
         if (args.len > 0 and (std.mem.eql(u8, ns, "Read") or std.mem.eql(u8, ns, "BufRead") or std.mem.eql(u8, ns, "BufReader") or std.mem.eql(u8, ns, "Take")) and
@@ -2498,6 +2512,23 @@ pub fn typeHasUnknown(tc: *const typeck.TypeContext, ty: TypeId) bool {
         .result_ty => return typeHasUnknown(tc, a) or typeHasUnknown(tc, b),
         .tuple => for (tc.extra_types.items[a..][0..b]) |elem| {
             if (typeHasUnknown(tc, elem)) return true;
+        },
+        else => {},
+    }
+    return false;
+}
+
+pub fn typeHasParam(tc: *const typeck.TypeContext, ty: TypeId) bool {
+    if (ty == typeck.TY_ERROR or ty >= tc.types.len) return true;
+    const a = tc.types.items(.a)[ty];
+    const b = tc.types.items(.b)[ty];
+    switch (tc.types.items(.tag)[ty]) {
+        .generic_param, .type_var => return true,
+        .option_ty, .vec_ty, .cell_ty, .box_ty, .weak_ty, .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .mutex_ty, .set_ty => return typeHasParam(tc, a),
+        .result_ty, .map_ty => return typeHasParam(tc, a) or typeHasParam(tc, b),
+        .struct_ty => if (tc.wrappingInner(ty)) |inner| return typeHasParam(tc, inner),
+        .tuple => for (tc.extra_types.items[a..][0..b]) |elem| {
+            if (typeHasParam(tc, elem)) return true;
         },
         else => {},
     }
@@ -4402,6 +4433,9 @@ pub fn emitGenericItemCall(
         if (owner_slots[index] != typeck.TY_ERROR and inferred_owner.lookup(sym) == null)
             inferred_owner.add(sym, owner_slots[index]);
     }
+    if (owner_item != NONE and owner_params.len != 0 and inferred_owner.len == 0 and owner_ty == self_ty) {
+        if (self.fieldOwner(owner_item)) |field_ty| owner_ty = field_ty;
+    }
     // Self has no argument syntax. Resolve the header with inferred arguments first.
     const owner_node = if (impl_node != parser.null_node) target_ast.implInfo(impl_node).self_ty else finfo.ret_ty;
     if (owner_ty == self_ty and inferred_owner.len != 0 and owner_node != parser.null_node) {
@@ -4784,7 +4818,8 @@ fn lowerThreadScope(self: *FnLowerer, callback: NodeIndex, scope_ty: TypeId, hin
     b.switchToBlock(inspect);
     try b.sealBlock(inspect);
     const state = try b.load64(entry, 8);
-    try b.branch(try b.cmp(.cmp_eq, try b.load64(state, 8), zero), dispatch, advance);
+    const joined = try b.gep(state, try b.constU64(@import("stdlib.zig").ThreadBlock.joined_off), 1);
+    try b.branch(try b.cmp(.cmp_eq, try b.atomicLoad(.u64, joined), try b.constU64(1)), advance, dispatch);
     b.switchToBlock(dispatch);
     try b.sealBlock(dispatch);
     const site = try b.load64(entry, 24);
@@ -4795,7 +4830,6 @@ fn lowerThreadScope(self: *FnLowerer, callback: NodeIndex, scope_ty: TypeId, hin
         b.switchToBlock(run);
         try b.sealBlock(run);
         _ = try self.emitFnPointerCall(.{ .kind = .dyn_obj, .ty = ty, .val = try b.load64(state, 0), .len = try b.load64(entry, 16) }, &.{});
-        try b.store64(state, try b.constU64(1), 8);
         try b.jump(advance);
         b.switchToBlock(next);
         try b.sealBlock(next);

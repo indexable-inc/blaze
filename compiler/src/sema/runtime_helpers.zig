@@ -24,6 +24,15 @@ pub const MAP_PRIVATE_ANON: u64 = 0x1002;
 /// `[p - 16] = total_bytes`, `[p - 8] = ALLOC_MAGIC` and `SYS_munmap` on free.
 const ALLOC_BUMP_CUR_OFF: u32 = 32;
 const ALLOC_BUMP_END_OFF: u32 = 40;
+pub const ALLOC_TLS_GET_FN_OFF: u32 = 48;
+pub const ALLOC_TLS_SET_FN_OFF: u32 = 56;
+pub const ALLOC_TLS_KEY_OFF: u32 = 64;
+pub const LOCAL_KEY_OFF: u32 = 72;
+pub const MPSC_INIT_LOCK_OFF: u32 = 80;
+pub const ONCE_LOCK_OFF: u32 = 88;
+pub const ONCE_OWNER_OFF: u32 = 96;
+pub const CATCH_TOP_OFF: u32 = 112;
+pub const PANICKING_OFF: u32 = 120;
 const ALLOC_MAX_SMALL: u64 = 65536;
 const ALLOC_SLAB_BYTES: u64 = 4 * 1024 * 1024;
 const ALLOC_HEADER_BYTES: u64 = 16;
@@ -597,7 +606,7 @@ pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
         const eof = try b.createBlock();
         const events = try b.lsr(try b.load32(fds, i * 8 + 4), try b.constU64(16));
         try b.branch(events, read, next);
-        try enter(&b, read);
+        b.switchToBlock(read);
         const fd = try b.load32(fds, i * 8);
         const vec = try b.gep(output, try b.constU64(8 + i * 24), 1);
         const chunk = try b.constU64(8192);
@@ -608,7 +617,8 @@ pub fn emitCapture(gpa: Allocator, reserve_fn: FnId) !ssa.Function {
         try b.branch(try b.cmp(.cmp_lt, n, zero), fail, advance);
         try enter(&b, fail);
         const read_errno = try b.sub(zero, n);
-        try b.branch(try b.cmp(.cmp_eq, read_errno, eintr), next, abort_read);
+        try b.branch(try b.cmp(.cmp_eq, read_errno, eintr), read, abort_read);
+        try b.sealBlock(read);
         try enter(&b, abort_read);
         try b.store64(err, read_errno, 0);
         try b.jump(finish);
@@ -787,7 +797,7 @@ pub fn emitBufRead(gpa: Allocator, extend: FnId, validate: FnId) !ssa.Function {
     const n = try b.syscall(DARWIN_SYS_READ, &.{ inner, target, try ioChunk(&b, limit) });
     const checked = try b.createBlock();
     const failed = try b.createBlock();
-    try b.branch(try b.bitAnd(append, try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(4)))), loop, checked);
+    try b.branch(try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(4))), loop, checked);
     try enter(&b, checked);
     try b.writeVar(0, checked, n);
     try b.branch(try b.cmp(.cmp_lt, n, zero), failed, commit);
@@ -947,8 +957,9 @@ fn writeAll(gpa: Allocator, comptime owned: bool) !ssa.Function {
     try b.branch(try b.cmp(.cmp_ult, off, len), write, done);
     try enter(&b, write);
     const n = try b.syscall(DARWIN_SYS_WRITE, &.{ fd, try b.gep(ptr, off, 1), try ioChunk(&b, try b.sub(len, off)) });
-    try b.writeVar(1, write, try b.add(off, n));
-    try b.branch(try b.cmp(.cmp_le, n, zero), fail, loop);
+    const interrupted = try b.cmp(.cmp_eq, n, try b.sub(zero, try b.constU64(4)));
+    try b.writeVar(1, write, try b.select(.u64, interrupted, off, try b.add(off, n)));
+    try b.branch(try b.bitOr(interrupted, try b.cmp(.cmp_lt, zero, n)), loop, fail);
     try b.sealBlock(loop);
     try enter(&b, fail);
     if (owned) _ = try b.syscall(DARWIN_SYS_CLOSE, &.{fd});
@@ -1103,12 +1114,50 @@ pub fn emitBoxAlloc(gpa: Allocator) !ssa.Function {
     const sz_raw = try b.select(.u64, try b.cmp(.cmp_ult, req, min_sz), min_sz, req);
     const aligned = try b.bitAnd(try b.add(sz_raw, try b.constU64(15)), try b.constU64(~@as(u64, 15)));
     const need = try b.add(aligned, header);
+    const get = try b.load64(try b.globalAddr(ALLOC_TLS_GET_FN_OFF), 0);
+    const single = try b.createBlock();
+    const threaded = try b.createBlock();
+    const check = try b.createBlock();
+    const refill = try b.createBlock();
+    const install = try b.createBlock();
+    const bump = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, get, zero), single, threaded);
+
+    // Each thread keeps its cursor and limit in the first two slab words.
+    try enter(&b, threaded);
+    const key = try b.load64(try b.globalAddr(ALLOC_TLS_KEY_OFF), 0);
+    const tls = try b.callIndirect(get, .ptr, &.{key});
+    try b.branch(try b.cmp(.cmp_eq, tls, zero), refill, check);
+    try enter(&b, check);
+    const cursor = try b.load64(tls, 0);
+    const remaining = try b.sub(try b.load64(tls, 8), cursor);
+    try b.branch(try b.cmp(.cmp_ule, need, remaining), bump, refill);
+    try enter(&b, bump);
+    try b.store64(tls, try b.add(cursor, need), 0);
+    try b.writeVar(1, bump, cursor);
+    const publish = try b.createBlock();
+    try b.jump(publish);
+
+    try enter(&b, refill);
+    const bytes = try b.constU64(ALLOC_SLAB_BYTES);
+    const fresh = try b.syscall(DARWIN_SYS_MMAP, &.{ zero, bytes, prot, flags, neg1, zero });
+    try b.branch(try b.bitOr(try b.cmp(.cmp_lt, fresh, zero), try b.cmp(.cmp_ult, fresh, page)), oom, install);
+    try enter(&b, install);
+    const first = try b.gep(fresh, header, 1);
+    try b.store64(fresh, try b.add(first, need), 0);
+    try b.store64(fresh, try b.add(fresh, bytes), 8);
+    const set = try b.load64(try b.globalAddr(ALLOC_TLS_SET_FN_OFF), 0);
+    const rc = try b.callIndirect(set, .u64, &.{ key, fresh });
+    try b.writeVar(1, install, first);
+    try b.branch(try b.cmp(.cmp_eq, rc, zero), publish, oom);
+
+    try enter(&b, single);
     const g_cur = try b.globalAddr(ALLOC_BUMP_CUR_OFF);
     const g_end = try b.globalAddr(ALLOC_BUMP_END_OFF);
     const cur = try b.load64(g_cur, 0);
     const end = try b.load64(g_end, 0);
     const avail = try b.sub(end, cur);
-    try b.writeVar(1, small_blk, cur);
+    try b.writeVar(1, single, cur);
     try b.branch(try b.cmp(.cmp_ule, need, avail), bump_blk, refill_blk);
 
     try enter(&b, refill_blk);
@@ -1123,9 +1172,13 @@ pub fn emitBoxAlloc(gpa: Allocator) !ssa.Function {
     try b.jump(bump_blk);
 
     b.switchToBlock(bump_blk);
-    const base = try b.readVar(1, bump_blk);
+    const start = try b.readVar(1, bump_blk);
     try b.sealBlock(bump_blk);
-    try b.store64(g_cur, try b.add(base, need), 0);
+    try b.store64(g_cur, try b.add(start, need), 0);
+    try b.writeVar(1, bump_blk, start);
+    try b.jump(publish);
+    try enter(&b, publish);
+    const base = try b.readVar(1, publish);
     try b.store64(base, zero, 0);
     try b.store64(base, magic, 8);
     try b.ret(try b.gep(base, header, 1));
@@ -1986,7 +2039,6 @@ fn emitStringCopy(gpa: Allocator, reserve_fn: FnId, comptime op: enum { repeat, 
     const allocate = try b.createBlock();
     const header = try b.createBlock();
     const body = try b.createBlock();
-    const fail = try b.createBlock();
     const done = try b.createBlock();
     try enter(&b, entry);
     const out = try b.param(0);
@@ -2000,7 +2052,11 @@ fn emitStringCopy(gpa: Allocator, reserve_fn: FnId, comptime op: enum { repeat, 
         const size = try b.mul(len, count);
         const overflow = try b.cmp(.cmp_ne, try b.umulh(len, count), zero);
         const too_large = try b.cmp(.cmp_ult, try b.constU64(std.math.maxInt(i64)), size);
+        const fail = try b.createBlock();
         try b.branch(try b.bitOr(overflow, too_large), fail, allocate);
+        try enter(&b, fail);
+        _ = try b.syscall(DARWIN_SYS_EXIT, &.{try b.constU64(102)});
+        try b.ret(null);
         break :blk size;
     } else blk: {
         try b.jump(allocate);
@@ -2019,24 +2075,14 @@ fn emitStringCopy(gpa: Allocator, reserve_fn: FnId, comptime op: enum { repeat, 
     // A nonzero total guarantees a nonempty source.
     const index = if (op == .repeat) try b.urem(i, len) else i;
     const byte = try b.load8(try b.gep(src, index, 1), 0);
-    const write = if (op == .lowercase) blk: {
-        const ascii = try b.createBlock();
-        try b.branch(try b.cmp(.cmp_ult, byte, try b.constU64(128)), ascii, fail);
-        try enter(&b, ascii);
-        break :blk ascii;
-    } else body;
     const value = if (op == .lowercase) blk: {
         const upper = try b.cmp(.cmp_ult, try b.sub(byte, try b.constU64('A')), try b.constU64(26));
         break :blk try b.select(.u64, upper, try b.add(byte, try b.constU64('a' - 'A')), byte);
     } else byte;
     try b.store8(try b.gep(dst, i, 1), value, 0);
-    try b.writeVar(0, write, try b.add(i, one));
+    try b.writeVar(0, body, try b.add(i, one));
     try b.jump(header);
     try b.sealBlock(header);
-
-    try enter(&b, fail);
-    _ = try b.syscall(DARWIN_SYS_EXIT, &.{try b.constU64(if (op == .repeat) 102 else 103)});
-    try b.ret(null);
     try enter(&b, done);
     try b.store64(out, total, 8);
     try b.ret(null);
@@ -2260,6 +2306,174 @@ pub fn closeOwned(b: *SsaBuilder, slots: ValueId, offset: u32) !void {
     try enter(b, next);
 }
 
+// Share argv's mapping and cleanup paths. Reserve one pointer per possible
+// entry plus a sentinel, then room for every set, including overwritten ones.
+const SpawnEnv = struct {
+    inherited: ValueId,
+    ops: ValueId,
+    size: ValueId,
+    inherited_len: ValueId,
+    vector_bytes: ValueId,
+};
+
+fn planSpawnEnv(b: *SsaBuilder, cmd: ValueId, argv_bytes: ValueId) !SpawnEnv {
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const empty = try b.stackAlloc(8, 8);
+    try b.store64(empty, zero, 0);
+    const inherited = try processEnvp(b, empty);
+    const ops = try b.load64(cmd, 64);
+    const scratch = try b.stackAlloc(24, 8);
+    try b.store64(scratch, zero, 0);
+    try b.store64(scratch, zero, 8);
+    try b.store64(scratch, argv_bytes, 16);
+    const custom = try b.createBlock();
+    const scan = try b.createBlock();
+    const step = try b.createBlock();
+    const reserve_ptrs = try b.createBlock();
+    const measure = try b.createBlock();
+    const add = try b.createBlock();
+    const finish = try b.createBlock();
+    const invalid = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, ops, zero), done, custom);
+    try enter(b, custom);
+    const count = try b.load64(ops, 16);
+    const entries = try b.load64(ops, 8);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(ops, 0), zero), scan, reserve_ptrs);
+    b.switchToBlock(scan);
+    const n = try b.load64(scratch, 0);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(try b.gep(inherited, n, 8), 0), zero), reserve_ptrs, step);
+    try enter(b, step);
+    try b.store64(scratch, try b.add(n, one), 0);
+    try b.jump(scan);
+    try b.sealBlock(scan);
+    try enter(b, reserve_ptrs);
+    const slots = try b.add(try b.add(try b.load64(scratch, 0), count), one);
+    const vector_bytes = try b.shl(slots, try b.constU64(3));
+    try b.store64(scratch, vector_bytes, 8);
+    try b.store64(scratch, try b.add(argv_bytes, vector_bytes), 16);
+    try b.writeVar(5, reserve_ptrs, zero);
+    try b.jump(measure);
+    b.switchToBlock(measure);
+    const i = try b.readVar(5, measure);
+    try b.branch(try b.cmp(.cmp_ult, i, count), add, finish);
+    try enter(b, add);
+    const op = try b.gep(entries, try b.mul(i, try b.constU64(40)), 1);
+    const key = try b.load64(op, 8);
+    const kl = try b.load64(op, 16);
+    const vl = try b.load64(op, 32);
+    const bad_key = try b.bitOr(try b.cmp(.cmp_eq, kl, zero), try b.cmp(.cmp_ult, try b.memchr(key, try b.constU64('='), kl), kl));
+    const nul = try b.bitOr(try b.cmp(.cmp_ult, try b.memchr(key, zero, kl), kl), try b.cmp(.cmp_ult, try b.memchr(try b.load64(op, 24), zero, vl), vl));
+    const bytes = try b.add(try b.add(kl, vl), try b.constU64(2));
+    try b.store64(scratch, try b.add(try b.load64(scratch, 16), bytes), 16);
+    try b.writeVar(5, add, try b.add(i, one));
+    try b.branch(try b.bitOr(bad_key, nul), invalid, measure);
+    try b.sealBlock(measure);
+    try enter(b, invalid);
+    try b.ret(try b.constU64(22));
+    try enter(b, finish);
+    try b.jump(done);
+    try enter(b, done);
+    return .{ .inherited = inherited, .ops = ops, .size = try b.load64(scratch, 16), .inherited_len = try b.load64(scratch, 0), .vector_bytes = try b.load64(scratch, 8) };
+}
+
+fn spawnEnv(b: *SsaBuilder, plan: SpawnEnv, vec: ValueId) !ValueId {
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const eq = try b.constU64('=');
+    const custom = try b.createBlock();
+    const loop = try b.createBlock();
+    const inspect = try b.createBlock();
+    const scan = try b.createBlock();
+    const compare = try b.createBlock();
+    const byte = try b.createBlock();
+    const advance = try b.createBlock();
+    const remove = try b.createBlock();
+    const apply = try b.createBlock();
+    const append = try b.createBlock();
+    const next = try b.createBlock();
+    const finish = try b.createBlock();
+    const done = try b.createBlock();
+    const plain = try b.cmp(.cmp_eq, plan.ops, zero);
+    try b.branch(plain, done, custom);
+    try enter(b, custom);
+    const count = try b.load64(plan.ops, 16);
+    const entries = try b.load64(plan.ops, 8);
+    const state = try b.stackAlloc(32, 8);
+    try b.store64(state, plan.inherited_len, 0);
+    try b.store64(state, try b.gep(vec, plan.vector_bytes, 1), 8);
+    try emitWordCopy(b, vec, plan.inherited, try b.shl(plan.inherited_len, try b.constU64(3)), 6);
+    try b.writeVar(7, b.current_block, zero);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const i = try b.readVar(7, loop);
+    const len = try b.load64(state, 0);
+    try b.branch(try b.cmp(.cmp_ult, i, count), inspect, finish);
+    try enter(b, inspect);
+    const op = try b.gep(entries, try b.mul(i, try b.constU64(40)), 1);
+    const key = try b.load64(op, 8);
+    const kl = try b.load64(op, 16);
+    try b.store64(state, zero, 16);
+    try b.jump(scan);
+    b.switchToBlock(scan);
+    const j = try b.load64(state, 16);
+    try b.branch(try b.cmp(.cmp_ult, j, len), compare, apply);
+    try enter(b, compare);
+    const slot = try b.gep(vec, j, 8);
+    const item = try b.load64(slot, 0);
+    try b.store64(state, zero, 24);
+    try b.jump(byte);
+    b.switchToBlock(byte);
+    const k = try b.load64(state, 24);
+    const ch = try b.load8(try b.gep(item, k, 1), 0);
+    const separator = try b.createBlock();
+    const match = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, k, kl), separator, match);
+    try enter(b, separator);
+    try b.branch(try b.cmp(.cmp_eq, ch, eq), remove, advance);
+    try enter(b, match);
+    try b.store64(state, try b.add(k, one), 24);
+    try b.branch(try b.cmp(.cmp_eq, ch, try b.load8(try b.gep(key, k, 1), 0)), byte, advance);
+    try b.sealBlock(byte);
+    try enter(b, advance);
+    try b.store64(state, try b.add(j, one), 16);
+    try b.jump(scan);
+    try b.sealBlock(scan);
+    // Swap-remove the old binding before applying each operation in order.
+    try enter(b, remove);
+    const last = try b.sub(len, one);
+    try b.store64(slot, try b.load64(try b.gep(vec, last, 8), 0), 0);
+    try b.store64(state, last, 0);
+    try b.jump(apply);
+    try enter(b, apply);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(op, 0), zero), append, next);
+    try enter(b, append);
+    const dst = try b.load64(state, 8);
+    const pos = try b.load64(state, 0);
+    try b.store64(try b.gep(vec, pos, 8), dst, 0);
+    try b.store64(state, try b.add(pos, one), 0);
+    try emitWordCopy(b, dst, key, kl, 8);
+    const sep = try b.gep(dst, kl, 1);
+    try b.store8(sep, eq, 0);
+    const value = try b.gep(sep, one, 1);
+    const vl = try b.load64(op, 32);
+    try emitWordCopy(b, value, try b.load64(op, 24), vl, 9);
+    const end = try b.gep(value, vl, 1);
+    try b.store8(end, zero, 0);
+    try b.store64(state, try b.gep(end, one, 1), 8);
+    try b.jump(next);
+    try enter(b, next);
+    try b.writeVar(7, next, try b.add(i, one));
+    try b.jump(loop);
+    try b.sealBlock(loop);
+    try enter(b, finish);
+    try b.store64(try b.gep(vec, len, 8), zero, 0);
+    try b.jump(done);
+    try enter(b, done);
+    return b.select(.ptr, plain, plan.inherited, vec);
+}
+
 /// The spawn copy contains argv, three fd selectors and an optional
 /// NUL-terminated working directory (pointer and byte length).
 /// The fourth pipe reports child setup errors and closes on successful exec.
@@ -2275,7 +2489,9 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     const none = try b.constU64(std.math.maxInt(u64));
     const args = try b.load64(cmd, 0);
     const len = try b.load64(cmd, 8);
-    const size = try b.shl(try b.add(len, one), try b.constU64(3));
+    const argv_bytes = try b.shl(try b.add(len, one), try b.constU64(3));
+    const plan = try planSpawnEnv(&b, cmd, argv_bytes);
+    const size = plan.size;
     const argv = try b.syscall(DARWIN_SYS_MMAP, &.{ zero, size, try b.constU64(PROT_RW), try b.constU64(MAP_PRIVATE_ANON), none, zero });
     const oom = try b.createBlock();
     const init = try b.createBlock();
@@ -2321,7 +2537,7 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     const dev = try b.stackAlloc(16, 8);
     try b.store64(dev, try b.constU64(0x6c756e2f7665642f), 0);
     try b.store64(dev, try b.constU64('l'), 8);
-    const env = try processEnvp(&b, dst);
+    const env = try spawnEnv(&b, plan, try b.gep(argv, argv_bytes, 1));
     inline for (0..4) |n| {
         const next = try b.createBlock();
         if (n < 3) {
@@ -2431,8 +2647,12 @@ pub fn emitSpawn(gpa: Allocator) !ssa.Function {
     try b.branch(try b.cmp(.cmp_eq, got, zero), success, reap);
     try enter(&b, reap);
     try b.store64(err, try b.select(.u64, try b.cmp(.cmp_lt, got, zero), try b.sub(zero, got), try b.load64(err, 0)), 0);
-    _ = try b.syscall(7, &.{ pid, zero, zero, zero });
-    try b.jump(failed);
+    const wait = try b.createBlock();
+    try b.jump(wait);
+    b.switchToBlock(wait);
+    const waited = try b.syscall(7, &.{ pid, zero, zero, zero });
+    try b.branch(try b.cmp(.cmp_eq, waited, try b.sub(zero, try b.constU64(4))), wait, failed);
+    try b.sealBlock(wait);
     try enter(&b, success);
     try b.store64(child, pid, 0);
     inline for (0..3) |n| {
@@ -2655,3 +2875,154 @@ pub const NestedJit = struct {
         if (writing) pthread_jit_write_protect_np(1);
     }
 };
+
+pub fn emitSplitMix64(b: *SsaBuilder, input: ValueId) !ValueId {
+    var x = input;
+    x = try b.mul(try b.bitXor(x, try b.lsr(x, try b.constU64(30))), try b.constU64(0xbf58476d1ce4e5b9));
+    x = try b.mul(try b.bitXor(x, try b.lsr(x, try b.constU64(27))), try b.constU64(0x94d049bb133111eb));
+    return b.bitXor(x, try b.lsr(x, try b.constU64(31)));
+}
+
+pub fn emitHashBytes(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_hash_bytes", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    try enter(&b, try b.createBlock());
+    const ptr = try b.param(0);
+    const len = try b.param(1);
+    const prime = try b.constU64(0x100000001b3);
+    const end = try b.bitAnd(len, try b.constU64(~@as(u64, 7)));
+    var offset = try b.constU64(0);
+    var hash = try b.bitXor(try b.constU64(0xcbf29ce484222325), len);
+    inline for (.{ 8, 1 }) |width| {
+        const loop = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        try b.writeVar(0, b.current_block, offset);
+        try b.writeVar(1, b.current_block, hash);
+        try b.jump(loop);
+
+        b.switchToBlock(loop);
+        offset = try b.readVar(0, loop);
+        hash = try b.readVar(1, loop);
+        try b.branch(try b.cmp(.cmp_ult, offset, if (width == 8) end else len), body, done);
+
+        try enter(&b, body);
+        const p = try b.gep(ptr, offset, 1);
+        const chunk = if (width == 8) try b.load64(p, 0) else try b.load8(p, 0);
+        try b.writeVar(1, body, try b.mul(try b.bitXor(hash, chunk), prime));
+        try b.writeVar(0, body, try b.add(offset, try b.constU64(width)));
+        try b.jump(loop);
+        try b.sealBlock(loop);
+        try enter(&b, done);
+    }
+    try b.ret(try emitSplitMix64(&b, hash));
+    return b.finish();
+}
+
+pub fn emitHashInsertSlot(gpa: Allocator) !ssa.Function {
+    return emitHashSlot(gpa, false);
+}
+
+pub fn emitHashRepointSlot(gpa: Allocator) !ssa.Function {
+    return emitHashSlot(gpa, true);
+}
+
+/// Insertion seeks an empty slot. Repointing seeks the unique old dense index
+/// and stops at an empty slot if the probe chain ends first.
+fn emitHashSlot(gpa: Allocator, comptime repoint: bool) !ssa.Function {
+    var b = if (repoint)
+        try SsaBuilder.init(gpa, "__blaze_hash_repoint_slot", &.{ .ptr, .u64, .u64, .u64, .u64 }, .void)
+    else
+        try SsaBuilder.init(gpa, "__blaze_hash_insert_slot", &.{ .ptr, .u64, .u64, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const next = try b.createBlock();
+    const write = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const buckets = try b.param(0);
+    const mask = try b.param(1);
+    const hash = try b.param(2);
+    const index_arg = try b.param(3);
+    const replacement = if (repoint) try b.param(4) else index_arg;
+    const zero = try b.constU64(0);
+    const shift = try b.constU64(32);
+    const target = if (repoint) index_arg else zero;
+    const high = try b.shl(replacement, shift);
+    try b.writeVar(0, entry, try b.bitAnd(hash, mask));
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const slot = try b.readVar(0, loop);
+    const p = try b.gep(buckets, slot, 8);
+    const word = try b.load64(p, 0);
+    const index = try b.lsr(word, shift);
+    if (repoint) {
+        const check = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, index, zero), done, check);
+        try enter(&b, check);
+    }
+    try b.branch(try b.cmp(.cmp_eq, index, target), write, next);
+    try enter(&b, next);
+    try b.writeVar(0, next, try b.bitAnd(try b.add(slot, try b.constU64(1)), mask));
+    try b.jump(loop);
+    try b.sealBlock(loop);
+
+    try enter(&b, write);
+    const low = try b.bitAnd(if (repoint) word else hash, try b.constU64(0xffffffff));
+    try b.store64(p, try b.bitOr(high, low), 0);
+    try b.jump(done);
+    try enter(&b, done);
+    try b.ret(null);
+    return b.finish();
+}
+
+pub fn emitHashDeleteSlot(gpa: Allocator) !ssa.Function {
+    var b = try SsaBuilder.init(gpa, "__blaze_hash_delete_slot", &.{ .ptr, .u64, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const check = try b.createBlock();
+    const move = try b.createBlock();
+    const next = try b.createBlock();
+    const done = try b.createBlock();
+    try enter(&b, entry);
+    const buckets = try b.param(0);
+    const mask = try b.param(1);
+    const deleted = try b.param(2);
+    const one = try b.constU64(1);
+    const zero = try b.constU64(0);
+    try b.writeVar(0, entry, deleted);
+    try b.writeVar(1, entry, deleted);
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const hole = try b.readVar(0, loop);
+    const scan = try b.bitAnd(try b.add(try b.readVar(1, loop), one), mask);
+    const word = try b.load64(try b.gep(buckets, scan, 8), 0);
+    const dest = try b.gep(buckets, hole, 8);
+    try b.branch(try b.cmp(.cmp_eq, try b.lsr(word, try b.constU64(32)), zero), done, check);
+
+    // Move only when the probe path from home to scan crosses the hole.
+    try enter(&b, check);
+    const home = try b.bitAnd(word, mask);
+    const dh = try b.bitAnd(try b.sub(hole, home), mask);
+    const ds = try b.bitAnd(try b.sub(scan, home), mask);
+    try b.writeVar(0, check, hole);
+    try b.branch(try b.cmp(.cmp_ult, dh, ds), move, next);
+    try enter(&b, move);
+    try b.store64(dest, word, 0);
+    try b.writeVar(0, move, scan);
+    try b.jump(next);
+    try enter(&b, next);
+    _ = try b.readVar(0, next);
+    try b.writeVar(1, next, scan);
+    try b.jump(loop);
+    try b.sealBlock(loop);
+
+    try enter(&b, done);
+    try b.store64(dest, zero, 0);
+    try b.ret(null);
+    return b.finish();
+}

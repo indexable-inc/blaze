@@ -101,6 +101,71 @@ pub fn fixedAliasSelf(tctx: *const typeck.TypeContext, item: ItemId) ?TypeId {
     return if (sig.fixed_alias) sig.owner_type_id else null;
 }
 
+// Impl slots follow declaration order, including gaps for const parameters.
+// Only explicit call arguments use the four-slot MonoKey.
+fn inferImplTypes(tc: *const typeck.TypeContext, params: typeck.GenericParamList, slots: *[8]TypeId, formal: TypeId, actual: TypeId) void {
+    if (formal >= tc.types.len or actual >= tc.types.len or actual == typeck.TY_ERROR) return;
+    const tags = tc.types.items(.tag);
+    const left = tc.types.items(.a);
+    const right = tc.types.items(.b);
+    const ft = tags[formal];
+    const at = tags[actual];
+    if (ft == .generic_param) {
+        const sym: SymId = @fromBackingInt(@intCast(left[formal]));
+        for (params.syms[0..params.len], 0..) |name, index| {
+            if (name != sym or params.is_const[index]) continue;
+            if (index < slots.len and slots[index] == typeck.TY_ERROR) slots[index] = actual;
+            break;
+        }
+        return;
+    }
+    // The canonical &[u8] has no reference or slice nodes to descend.
+    if (actual == typeck.TY_SLICE_U8 and ft == .ref_imm and tags[left[formal]] == .slice) {
+        inferImplTypes(tc, params, slots, left[left[formal]], typeck.TY_U8);
+        return;
+    }
+    if (ft != at and !(ft == .ref_imm and at == .ref_mut)) return;
+    if (tc.channelElem(formal)) |inner| {
+        if (tc.structNameSym(formal) != tc.structNameSym(actual)) return;
+        return inferImplTypes(tc, params, slots, inner, tc.channelElem(actual) orelse return);
+    }
+    if (tc.wrappingInner(formal)) |inner| {
+        const concrete = tc.wrappingInner(actual) orelse return;
+        return inferImplTypes(tc, params, slots, inner, concrete);
+    }
+    switch (ft) {
+        .ptr_const, .ptr_mut, .ref_imm, .ref_mut, .slice, .atomic_ty, .option_ty, .set_ty, .cow_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty => inferImplTypes(tc, params, slots, left[formal], left[actual]),
+        .array, .box_ty, .vec_ty, .mutex_ty, .cell_ty, .range_ty => {
+            if (right[formal] == right[actual])
+                inferImplTypes(tc, params, slots, left[formal], left[actual]);
+        },
+        .result_ty, .map_ty => {
+            inferImplTypes(tc, params, slots, left[formal], left[actual]);
+            inferImplTypes(tc, params, slots, right[formal], right[actual]);
+        },
+        .tuple => {
+            if (right[formal] != right[actual]) return;
+            const elems = tc.extra_types.items;
+            for (0..right[formal]) |i|
+                inferImplTypes(tc, params, slots, elems[left[formal] + i], elems[left[actual] + i]);
+        },
+        .struct_ty, .enum_ty => {
+            if (tc.boundElem(formal)) |elem| {
+                inferImplTypes(tc, params, slots, elem, tc.boundElem(actual) orelse return);
+                return;
+            }
+            if (FnLowerer.receiverItem(tc, formal) != FnLowerer.receiverItem(tc, actual)) return;
+            const pattern = tc.nominalSubst(formal) orelse return;
+            const instance = tc.nominalSubst(actual) orelse return;
+            for (pattern.args[0..pattern.len], 0..) |inner, i| {
+                const concrete = instance.lookup(pattern.params[i]) orelse continue;
+                inferImplTypes(tc, params, slots, inner, concrete);
+            }
+        },
+        else => {},
+    }
+}
+
 /// Match the declared Self pattern (including [T] and Vec<T>) against the
 /// same concrete owner during trait selection and monomorphization.
 pub fn implReceiverSubst(
@@ -143,11 +208,26 @@ pub fn implReceiverSubst(
             const pattern = sig.owner_type_id;
             const base = if (isRawPointer(tctx, pattern)) pattern else tctx.derefAll(pattern);
             const generics = try typeck.extractImplGenericParams(gpa, ws, fi, impl_node);
-            var slots: [4]TypeId = @splat(typeck.TY_ERROR);
-            FnLowerer.inferCallType(tctx, generics, &slots, base, concrete_self, false);
-            for (generics.syms[0..generics.len]) |sym| {
-                const index = FnLowerer.genericIndex(generics, sym) orelse continue;
-                if (slots[index] == typeck.TY_ERROR) continue;
+            var slots: [8]TypeId = @splat(typeck.TY_ERROR);
+            inferImplTypes(tctx, generics, &slots, base, concrete_self);
+            // Renamed impl parameters can consume all eight bindings. Retire
+            // nominal aliases first if they would crowd out the impl's names.
+            var needed: usize = subst.len;
+            for (generics.syms[0..generics.len], 0..) |sym, index| {
+                if (index < slots.len and slots[index] != typeck.TY_ERROR and subst.lookup(sym) == null) needed += 1;
+            }
+            if (needed > subst.params.len) {
+                var kept: u8 = 0;
+                for (subst.params[0..subst.len], 0..) |name, i| {
+                    if (std.mem.indexOfScalar(SymId, generics.syms[0..generics.len], name) == null) continue;
+                    subst.params[kept] = name;
+                    subst.args[kept] = subst.args[i];
+                    kept += 1;
+                }
+                subst.len = kept;
+            }
+            for (generics.syms[0..generics.len], 0..) |sym, index| {
+                if (index >= slots.len or slots[index] == typeck.TY_ERROR) continue;
                 for (subst.params[0..subst.len], 0..) |name, i| {
                     if (name == sym) {
                         subst.args[i] = slots[index];
@@ -193,16 +273,17 @@ pub fn resolveFnSpec(
     var c_idx: usize = 0;
     for (0..gparams.len) |gi| {
         if (gparams.is_const[gi]) {
-            const cval = if (c_idx < 4) const_args_in[c_idx] else 0;
+            const cval = if (c_idx < const_args_in.len) const_args_in[c_idx] else 0;
             subst.addConst(gparams.syms[gi], cval);
             c_idx += 1;
         } else {
-            const arg_ty = if (t_idx < 4 and type_args_in[t_idx] != typeck.TY_ERROR) type_args_in[t_idx] else typeck.TY_VOID;
-            if (require_body and gi >= declared.len and type_args_in[t_idx] == typeck.TY_ERROR)
-                return error.UnsupportedConstruct;
+            defer t_idx += 1;
+            const sym = gparams.syms[gi];
+            if (t_idx >= type_args_in.len and subst.lookup(sym) != null) continue;
+            const missing = t_idx >= type_args_in.len or type_args_in[t_idx] == typeck.TY_ERROR;
+            if (require_body and gi >= declared.len and missing) return error.UnsupportedConstruct;
             if (subst.len >= subst.params.len) return error.TooManyParams;
-            subst.add(gparams.syms[gi], arg_ty);
-            t_idx += 1;
+            subst.add(sym, if (missing) typeck.TY_VOID else type_args_in[t_idx]);
         }
     }
 
@@ -215,7 +296,7 @@ pub fn resolveFnSpec(
         const generics = try typeck.extractImplGenericParams(gpa, ws, fi, implementation);
         for (generics.syms[0..generics.len]) |sym| {
             const slot = FnLowerer.genericIndex(generics, sym) orelse continue;
-            if (type_args_in[slot] != typeck.TY_ERROR and subst.lookup(sym) == null)
+            if (slot < type_args_in.len and type_args_in[slot] != typeck.TY_ERROR and subst.lookup(sym) == null)
                 subst.add(sym, type_args_in[slot]);
         }
     }
@@ -919,6 +1000,31 @@ pub fn emitDeepClone(self: *FnLowerer, value: Val, ty: TypeId) anyerror!Val {
             return self.iteratorHandle(try self.cloneIterator(spec));
     }
     const tag = self.tctx.types.items(.tag)[ty];
+    if (tag == .cow_ty) {
+        const b = &self.b;
+        const result = try self.emitEntryAlloca(32, 8);
+        const borrowed = try b.createBlock();
+        const owned = try b.createBlock();
+        const done = try b.createBlock();
+        const cow_tag = try b.load64(value.val, 0);
+        try b.branch(try b.cmp(.cmp_eq, cow_tag, try b.constU64(0)), borrowed, owned);
+        b.switchToBlock(borrowed);
+        try b.sealBlock(borrowed);
+        try self.emitCopyBytes(result, value.val, 32);
+        try b.jump(done);
+        b.switchToBlock(owned);
+        try b.sealBlock(owned);
+        const owned_ty = try self.cowOwnedType(ty);
+        const offset = try b.constU64(8);
+        const src_buf = Val{ .kind = .agg_ptr, .ty = owned_ty, .val = try b.gep(value.val, offset, 1) };
+        const cloned = try self.copyBuffer(owned_ty, src_buf);
+        try b.store64(result, try b.constU64(1), 0);
+        try self.emitCopyBytes(try b.gep(result, offset, 1), cloned.val, 24);
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        return .{ .kind = .agg_ptr, .ty = ty, .val = result };
+    }
     if (tag == .mutex_ty and self.tctx.types.items(.b)[ty] == 2) {
         const inner = self.tctx.types.items(.a)[ty];
         const state = try self.b.load64(value.val, 0);
@@ -930,7 +1036,12 @@ pub fn emitDeepClone(self: *FnLowerer, value: Val, ty: TypeId) anyerror!Val {
         return self.newLock(payload, ty);
     }
     if (tag == .box_ty) {
-        if (self.tctx.types.items(.b)[ty] != 0) return value;
+        if (self.tctx.types.items(.b)[ty] != 0) {
+            // boxSlice and erased pairs do not promise a refcount header.
+            if (!root.isPairType(self.tctx, ty))
+                _ = try self.b.atomicRmwAdd(.u64, try self.b.sub(value.val, try self.b.constU64(16)), try self.b.constU64(1));
+            return value;
+        }
         if (self.tctx.isFatSlice(ty)) return self.boxSlice(value, "Box", self.tctx.derefType(ty));
         const inner = self.tctx.types.items(.a)[ty];
         const size = @max(self.tctx.layoutOf(inner).size, 8);
@@ -945,6 +1056,10 @@ pub fn emitDeepClone(self: *FnLowerer, value: Val, ty: TypeId) anyerror!Val {
                     return self.emitGenericItemCall(method, ty, value, &.{}, null, ty);
             }
         }
+    }
+    if (tag == .weak_ty) {
+        try weakRef(self, value.val, true);
+        return value;
     }
     if (!self.tctx.isAggregate(ty)) return value;
     if (tag == .map_ty or tag == .set_ty) {
@@ -995,8 +1110,105 @@ pub fn isMemDrop(self: *FnLowerer, segs: PathSegs) !bool {
 }
 
 pub fn mayNeedDrop(self: *FnLowerer, ty: TypeId) bool {
-    const tag = self.tctx.types.items(.tag)[ty];
-    return self.tctx.isAggregate(ty) or tag == .enum_ty or (tag == .box_ty and self.tctx.types.items(.b)[ty] == 0);
+    var visited: [64]TypeId = undefined;
+    var len: usize = 0;
+    return mayNeedDropDepth(self, ty, &visited, &len, false);
+}
+
+pub fn ownsWriter(self: *FnLowerer, ty: TypeId) bool {
+    var visited: [64]TypeId = undefined;
+    var len: usize = 0;
+    return mayNeedDropDepth(self, ty, &visited, &len, true);
+}
+
+fn mayNeedDropDepth(self: *FnLowerer, ty: TypeId, visited: *[64]TypeId, visited_len: *usize, comptime writers: bool) bool {
+    const tc = self.tctx;
+    if (ty >= tc.types.len or std.mem.indexOfScalar(TypeId, visited[0..visited_len.*], ty) != null) return false;
+    if (self.bufWriterInner(ty) != null) return true;
+    const tag = tc.types.items(.tag)[ty];
+    if (writers) switch (tag) {
+        .option_ty, .mutex_ty, .cell_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
+        else => return false,
+    };
+    const inner = tc.types.items(.a)[ty];
+    const extra = tc.types.items(.b)[ty];
+    switch (tag) {
+        .string_ty, .vec_ty, .map_ty, .set_ty, .cow_ty => return true,
+        .box_ty => return extra == 0 or !root.isPairType(tc, ty),
+        .weak_ty => return true,
+        .cell_ty => if (tc.isMaybeUninit(ty) or tc.isManuallyDrop(ty)) return false,
+        .array, .option_ty, .mutex_ty, .once_lock_ty, .lazy_lock_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
+        else => return false,
+    }
+    // Track the active path only. At the depth limit conservatively retain drop glue.
+    if (visited_len.* == visited.len) return !writers;
+    visited[visited_len.*] = ty;
+    visited_len.* += 1;
+    defer visited_len.* -= 1;
+    if (tag == .tuple) {
+        for (tc.extra_types.items[inner..][0..extra]) |elem|
+            if (mayNeedDropDepth(self, elem, visited, visited_len, writers)) return true;
+        return false;
+    }
+    if (tag != .struct_ty and tag != .enum_ty)
+        return mayNeedDropDepth(self, inner, visited, visited_len, writers) or
+            (tag == .result_ty and mayNeedDropDepth(self, extra, visited, visited_len, writers));
+
+    if (!writers) {
+        inline for (standard_streams) |stream| {
+            if (tc.hostType(stream.guard) == ty) return false;
+        }
+        inline for ([_]resolve.HostType{ .Command, .Stdio, .File, .OwnedFd, .ChildStdin, .ChildStdout, .ChildStderr }) |host| {
+            if (tc.hostType(host) == ty) return true;
+        }
+        if (tc.structNameSym(ty)) |owner| {
+            const name = self.ws.interner.get(owner);
+            if (std.mem.eql(u8, name, "$mpsc::Sender") or std.mem.eql(u8, name, "$mpsc::Receiver")) return true;
+            if (self.ws.interner.lookup("Drop")) |ts| {
+                if (self.ws.interner.lookup("drop")) |ms| {
+                    if (self.lookupTraitMethod(ty, owner, ts, ms) != null) return true;
+                }
+            }
+        }
+    }
+    if (tag == .struct_ty) {
+        const start = tc.structs.items(.field_start)[inner];
+        for (tc.fields.items(.ty)[start..][0..tc.structs.items(.field_len)[inner]]) |field_ty|
+            if (mayNeedDropDepth(self, field_ty, visited, visited_len, writers)) return true;
+        return false;
+    }
+    if (!tc.enumHasPayload(ty)) return false;
+    const first = tc.enums.items(.variant_start)[inner];
+    for (0..tc.enums.items(.variant_count)[inner]) |i| {
+        const start = tc.enum_variants.items(.payload_start)[first + i];
+        const len = tc.enum_variants.items(.payload_len)[first + i];
+        for (tc.enum_payload_tys.items[start..][0..len]) |payload|
+            if (mayNeedDropDepth(self, payload, visited, visited_len, writers)) return true;
+    }
+    return false;
+}
+
+fn weakRef(self: *FnLowerer, ptr: ValueId, comptime retain: bool) !void {
+    const b = &self.b;
+    const live = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ne, ptr, try b.constU64(0)), live, done);
+    b.switchToBlock(live);
+    try b.sealBlock(live);
+    const weak = try b.sub(ptr, try b.constU64(8));
+    const one = try b.constU64(1);
+    if (retain) {
+        _ = try b.atomicRmwAdd(.u64, weak, one);
+    } else {
+        const free = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, try b.atomicRmwSub(.u64, weak, one), one), free, done);
+        b.switchToBlock(free);
+        try b.sealBlock(free);
+        _ = try b.call(try self.helper(.box_free), .void, &.{try b.sub(ptr, try b.constU64(16))});
+    }
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
 }
 
 pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
@@ -1008,14 +1220,70 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
     const inner = self.tctx.types.items(.a)[ty];
     const extra = self.tctx.types.items(.b)[ty];
     const b = &self.b;
+    if (self.bufWriterInner(ty)) |writer_ty| {
+        const ptr = try b.load64(value.val, 0);
+        const release = try b.createBlock();
+        const done = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, ptr, try b.constU64(0)), done, release);
+        b.switchToBlock(release);
+        try b.sealBlock(release);
+        _ = try self.bufferedWrite(value, writer_ty, null);
+        _ = try b.call(try self.helper(.box_free), .void, &.{ptr});
+        try self.visitField(null, value.val, 24, writer_ty);
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        return;
+    }
+    if (tag == .weak_ty) return weakRef(self, value.val, false);
+    if (tag == .box_ty and extra == 1) {
+        if (root.isPairType(self.tctx, ty)) return;
+        const last = try b.createBlock();
+        const done = try b.createBlock();
+        const strong = try b.sub(value.val, try b.constU64(16));
+        const one = try b.constU64(1);
+        try b.branch(try b.cmp(.cmp_eq, try b.atomicRmwSub(.u64, strong, one), one), last, done);
+        b.switchToBlock(last);
+        try b.sealBlock(last);
+        try self.visitField(null, value.val, 0, inner);
+        try weakRef(self, value.val, false);
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        return;
+    }
     if (tag == .box_ty and extra == 0) {
         if (value.kind == .slice) {
             const elem = self.tctx.sliceElemType(ty) orelse return error.UnsupportedConstruct;
             return self.dropSequence(value.val, value.len, value.len, elem);
         }
         // An erased box stores its vtable separately from the allocation.
-        if (value.kind != .dyn_obj) try self.visitField(null, value.val, 0, inner);
+        if (value.kind == .dyn_obj)
+            try dropDynObject(self, value)
+        else
+            try self.visitField(null, value.val, 0, inner);
         _ = try b.call(try self.helper(.box_free), .void, &.{value.val});
+        return;
+    }
+    if (tag == .map_ty or tag == .set_ty) {
+        const elem = if (tag == .map_ty) try self.tctx.internTuple(self.gpa, &.{ inner, extra }) else inner;
+        return self.dropSequence(try b.load64(value.val, 0), try b.load64(value.val, 8), try b.load64(value.val, 16), elem);
+    }
+    if (tag == .vec_ty and extra == 1) {
+        try self.dropSequence(try b.load64(value.val, 0), try b.load64(value.val, 8), null, inner);
+        return freeSequenceStorage(self, try b.load64(value.val, 24), try b.load64(value.val, 16), self.tctx.layoutOf(inner).size);
+    }
+    if (tag == .cow_ty) {
+        const owned = try b.createBlock();
+        const done = try b.createBlock();
+        try b.branch(try b.load64(value.val, 0), owned, done);
+        b.switchToBlock(owned);
+        try b.sealBlock(owned);
+        const elem = if (inner == typeck.TY_STR) typeck.TY_U8 else inner;
+        try self.dropSequence(try b.load64(value.val, 8), try b.load64(value.val, 16), try b.load64(value.val, 24), elem);
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
         return;
     }
     if (tag == .vec_ty and self.isDeque(ty)) {
@@ -1069,40 +1337,46 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
         _ = try b.call(try self.structuralHelper(.drop, ty), .void, &.{value.val});
 }
 
-pub fn dropSequence(self: *FnLowerer, ptr: ValueId, len: ValueId, capacity: ?ValueId, elem: TypeId) anyerror!void {
+fn visitSequence(self: *FnLowerer, dest: ?ValueId, ptr: ValueId, len: ValueId, elem: TypeId, stride: u32) anyerror!void {
     const b = &self.b;
+    const check = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    const index = self.allocVarId();
+    try b.writeVar(index, b.current_block, try b.constU64(0));
+    try b.jump(check);
+    b.switchToBlock(check);
+    const i = try b.readVar(index, check);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const target = if (dest) |out| try b.gep(out, i, stride) else null;
+    try self.visitField(target, try b.gep(ptr, i, stride), 0, elem);
+    try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
+    try b.jump(check);
+    try b.sealBlock(check);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+}
+
+pub fn dropSequence(self: *FnLowerer, ptr: ValueId, len: ValueId, capacity: ?ValueId, elem: TypeId) anyerror!void {
     const stride = self.tctx.layoutOf(elem).size;
-    if (self.mayNeedDrop(elem)) {
-        const check = try b.createBlock();
-        const body = try b.createBlock();
-        const done = try b.createBlock();
-        const index = self.allocVarId();
-        try b.writeVar(index, b.current_block, try b.constU64(0));
-        try b.jump(check);
-        b.switchToBlock(check);
-        const i = try b.readVar(index, check);
-        try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
-        b.switchToBlock(body);
-        try b.sealBlock(body);
-        try self.visitField(null, try b.gep(ptr, i, stride), 0, elem);
-        try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
-        try b.jump(check);
-        try b.sealBlock(check);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
-    }
-    if (capacity) |cap| {
-        const bytes = try b.mul(cap, try b.constU64(@max(1, stride)));
-        const release = try b.createBlock();
-        const done = try b.createBlock();
-        try b.branch(bytes, release, done);
-        b.switchToBlock(release);
-        try b.sealBlock(release);
-        _ = try b.call(try self.helper(.box_free), .void, &.{ptr});
-        try b.jump(done);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
-    }
+    if (self.mayNeedDrop(elem)) try visitSequence(self, null, ptr, len, elem, stride);
+    if (capacity) |cap| try freeSequenceStorage(self, ptr, cap, stride);
+}
+
+fn freeSequenceStorage(self: *FnLowerer, ptr: ValueId, cap: ValueId, stride: u32) anyerror!void {
+    const b = &self.b;
+    const bytes = try b.mul(cap, try b.constU64(@max(1, stride)));
+    const release = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(bytes, release, done);
+    b.switchToBlock(release);
+    try b.sealBlock(release);
+    _ = try b.call(try self.helper(.box_free), .void, &.{ptr});
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
 }
 
 // A destination requests a deep clone. Without one, consume each live field.
@@ -1113,12 +1387,44 @@ pub fn visitField(self: *FnLowerer, dest: ?ValueId, source: ValueId, offset: u32
 }
 
 pub fn visitFields(self: *FnLowerer, dest: ?ValueId, source: ValueId, ty: TypeId) anyerror!void {
+    return walkFields(self, if (dest) |out| .{ .clone = out } else .drop, source, ty);
+}
+
+pub fn dropWriters(self: *FnLowerer, value: Val) anyerror!void {
+    if (self.bufWriterInner(value.ty) != null) return self.dropValue(value);
+    const tag = self.tctx.types.items(.tag)[value.ty];
+    if (tag == .mutex_ty or tag == .cell_ty) return @as(FieldAction, .writers).field(self, value.val, if (tag == .mutex_ty) 8 else 0, self.tctx.types.items(.a)[value.ty]);
+    try walkFields(self, .writers, value.val, value.ty);
+}
+
+const FieldAction = union(enum) {
+    writers,
+    clone: ValueId,
+    drop,
+    hash: struct { hasher: Val, helpers: *HashHelpers },
+
+    fn field(action: FieldAction, self: *FnLowerer, source: ValueId, offset: u32, ty: TypeId) anyerror!void {
+        if (ty == typeck.TY_VOID) return;
+        switch (action) {
+            .clone => |out| try self.visitField(out, source, offset, ty),
+            .drop => try self.visitField(null, source, offset, ty),
+            .writers => if (ownsWriter(self, ty)) try dropWriters(self, try self.emitLoadTyped(source, offset, ty)),
+            .hash => |h| try hashValue(self, try self.emitLoadTyped(source, offset, ty), h.hasher, ty, h.helpers),
+        }
+    }
+};
+
+fn walkFields(self: *FnLowerer, action: FieldAction, source: ValueId, ty: TypeId) anyerror!void {
     const tag = self.tctx.types.items(.tag)[ty];
     const data = self.tctx.types.items(.a)[ty];
     const extra = self.tctx.types.items(.b)[ty];
     if (tag == .option_ty or tag == .result_ty or tag == .enum_ty) {
         const discr = try self.b.load64(source, 0);
-        if (dest) |out| try self.b.store64(out, discr, 0);
+        switch (action) {
+            .clone => |out| try self.b.store64(out, discr, 0),
+            .drop, .writers => {},
+            .hash => |h| try hashScalar(self, h.hasher, .{ .kind = .scalar, .ty = typeck.TY_U64, .val = discr }),
+        }
         const count: u32 = switch (tag) {
             .option_ty => 1,
             .result_ty => 2,
@@ -1146,7 +1452,7 @@ pub fn visitFields(self: *FnLowerer, dest: ?ValueId, source: ValueId, ty: TypeId
                 else if (i == 0) data else extra;
                 const layout = self.tctx.layoutOf(pt);
                 offset = std.mem.alignForward(u32, offset, @max(layout.@"align", 1));
-                try self.visitField(dest, source, offset, pt);
+                try action.field(self, source, offset, pt);
                 offset += layout.size;
             }
             try self.b.jump(done);
@@ -1160,11 +1466,28 @@ pub fn visitFields(self: *FnLowerer, dest: ?ValueId, source: ValueId, ty: TypeId
         const count = if (tag == .tuple) extra else self.tctx.structs.items(.field_len)[data];
         for (0..count) |i| {
             const field = self.tupleField(ty, @intCast(i)) orelse self.tctx.lookupStructFieldByIndex(ty, @intCast(i)) orelse return error.UnsupportedConstruct;
-            try self.visitField(dest, source, field.offset, field.ty);
+            try action.field(self, source, field.offset, field.ty);
         }
-    } else if (dest) |out| {
+    } else if (action == .clone) {
+        const out = action.clone;
+        if (tag == .array and !canCopyArrayElement(self, data)) {
+            const layout = self.tctx.layoutOf(data);
+            const stride = std.mem.alignForward(u32, layout.size, @max(1, layout.@"align"));
+            if (extra > 8) return visitSequence(self, out, source, try self.b.constU64(extra), data, stride);
+            for (0..extra) |i| try self.visitField(out, source, @as(u32, @intCast(i)) * stride, data);
+            return;
+        }
         try self.emitCopyBytes(out, source, self.tctx.layoutOf(ty).size);
     }
+}
+
+fn canCopyArrayElement(self: *FnLowerer, ty: TypeId) bool {
+    const tc = self.tctx;
+    if (tc.isInt(ty) or tc.isFloat(ty) or ty == typeck.TY_BOOL or ty == typeck.TY_CHAR or ty == typeck.TY_VOID) return true;
+    if (tc.types.items(.tag)[ty] != .enum_ty or tc.enumHasPayload(ty)) return false;
+    const owner = tc.structNameSym(ty) orelse return true;
+    const sym = self.ws.interner.lookup("clone") orelse return true;
+    return self.lookupReceiverMethod(ty, owner, sym) == null;
 }
 
 pub const TargetTrait = enum { Into, AsRef, AsMut, RangeBounds };
@@ -1450,6 +1773,113 @@ pub fn collectDynOverrides(self: *FnLowerer, concrete: TypeId, trait: ItemId, ov
     }
 }
 
+const vtable_magic: u32 = 0x425A5654;
+const vtable_tail_bytes = 16;
+
+fn dynDropInPlaceFn(self: *FnLowerer, concrete: TypeId) anyerror!FnId {
+    const name = "__blaze_dyn_drop_in_place";
+    const id = try appendRuntimeHelper(self.gpa, self.out, .{ .name = name }, 1, .void);
+    var child = try self.helperBody(id, concrete, name, &.{.ptr});
+    defer child.deinit();
+    const raw = try child.b.param(0);
+    child.b.switchToBlock(child.body_entry);
+    if (self.mayNeedDrop(concrete)) {
+        const val = if (self.tctx.isAggregate(concrete))
+            Val{ .kind = .agg_ptr, .ty = concrete, .val = raw }
+        else
+            try child.emitLoadTyped(raw, 0, concrete);
+        try child.dropValue(val);
+    }
+    return child.finishHelperBody(id, null);
+}
+
+// Keep slot zero at the table address. The str_ptr extent includes the
+// destructor relocation so reachability follows it along with the methods.
+fn addVtableWithMeta(self: *FnLowerer, callees: []const FnId, concrete: TypeId) !struct { offset: u32, byte_len: u32 } {
+    const drop = try dynDropInPlaceFn(self, concrete);
+    const module = &self.out.module;
+    const start = try module.addVtable(self.gpa, callees);
+    if (module.rodata.items.len > NONE - vtable_tail_bytes) return error.RodataTooLarge;
+    _ = try module.addVtable(self.gpa, &.{drop});
+    const layout = self.tctx.layoutOf(concrete);
+    var tail: [12]u8 = undefined;
+    std.mem.writeInt(u32, tail[0..4], vtable_magic, .little);
+    std.mem.writeInt(u32, tail[4..8], layout.size, .little);
+    std.mem.writeInt(u32, tail[8..12], layout.@"align", .little);
+    try module.rodata.appendSlice(self.gpa, &tail);
+    return .{ .offset = start, .byte_len = @intCast(module.rodata.items.len - start) };
+}
+
+fn relativeTarget(self: *FnLowerer, entry: ValueId) !ValueId {
+    const b = &self.b;
+    const shift = try b.constU64(32);
+    const delta = try b.asr(try b.shl(try b.load32(entry, 0), shift), shift);
+    return b.gep(entry, delta, 1);
+}
+
+fn dropDynObject(self: *FnLowerer, value: Val) anyerror!void {
+    const trait_ty = self.tctx.derefAll(value.ty);
+    const sym = self.tctx.dynTraitSym(value.ty) orelse return error.UnsupportedConstruct;
+    const name = self.ws.interner.get(sym);
+    const read = std.mem.eql(u8, name, "std::io::Read") or
+        (std.mem.eql(u8, name, "Read") and self.res.traitMethods(sym).len == 0);
+    const iterator = self.tctx.dynIteratorItem(self.ws, value.ty) != null;
+    const count: u32 = if (read or iterator) 1 else @intCast((try self.virtualMethods(value.ty)).len);
+    const b = &self.b;
+    const done = try b.createBlock();
+    if (!iterator and (read or count == 0 or self.opts.collect_errors > 1)) {
+        const check = try b.createBlock();
+        const invoke = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ne, value.len, try b.constU64(0)), check, done);
+        b.switchToBlock(check);
+        try b.sealBlock(check);
+        const entry = try b.gep(value.len, try b.constU64(count), 4);
+        try b.branch(try b.cmp(.cmp_eq, try b.load32(entry, 4), try b.constU64(vtable_magic)), invoke, done);
+        b.switchToBlock(invoke);
+        try b.sealBlock(invoke);
+        _ = try b.callIndirect(try relativeTarget(self, entry), .void, &.{value.val});
+        try b.jump(done);
+    } else {
+        // Neither lazy tables nor iter.zig's single-slot tables guarantee a
+        // trailer. Snapshot before lowering destructors can grow the cache.
+        const Candidate = struct { offset: u32, len: u32, ty: TypeId };
+        var tables: std.ArrayList(Candidate) = .empty;
+        defer tables.deinit(self.gpa);
+        var lazy: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer lazy.deinit(self.gpa);
+        if (!iterator) {
+            const trait_item = self.tctx.types.items(.b)[trait_ty] - 1;
+            for (self.out.lazy_vtables.items) |vt| {
+                if (vt.trait_item != trait_item) continue;
+                try lazy.put(self.gpa, vt.rodata_start, {});
+                try tables.append(self.gpa, .{ .offset = vt.rodata_start, .len = vt.items_len * 4, .ty = vt.concrete_ty });
+            }
+        }
+        var it = self.out.vtable_cache.iterator();
+        while (it.next()) |entry| {
+            const offset = entry.value_ptr.*;
+            if (entry.key_ptr.trait_ty != trait_ty or lazy.contains(offset)) continue;
+            try tables.append(self.gpa, .{ .offset = offset, .len = count * 4 + vtable_tail_bytes, .ty = entry.key_ptr.concrete_ty });
+        }
+        for (tables.items) |table| {
+            if (!self.mayNeedDrop(table.ty)) continue;
+            const invoke = try b.createBlock();
+            const next = try b.createBlock();
+            const address = try b.strPtr(table.offset, table.len);
+            try b.branch(try b.cmp(.cmp_eq, value.len, address), invoke, next);
+            b.switchToBlock(invoke);
+            try b.sealBlock(invoke);
+            _ = try b.call(try dynDropInPlaceFn(self, table.ty), .void, &.{value.val});
+            try b.jump(done);
+            b.switchToBlock(next);
+            try b.sealBlock(next);
+        }
+        try b.jump(done);
+    }
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+}
+
 pub fn coerceToDynTrait(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Val {
     const trait_sym = self.tctx.dynTraitSym(target_ty) orelse return error.UnsupportedConstruct;
     if (v.kind == .dyn_obj) {
@@ -1474,17 +1904,18 @@ pub fn coerceToDynTrait(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Va
         return self.coerceToDynTrait(try self.emitLoadTyped(v.val, 0, concrete), target_ty);
     const key = VtableKey{ .concrete_ty = concrete, .trait_ty = self.tctx.derefAll(target_ty) };
     const iterator_item = self.tctx.dynIteratorItem(self.ws, target_ty);
-    if (is_read or iterator_item != null) {
-        const offset = self.out.vtable_cache.get(key) orelse blk: {
-            const callee = if (iterator_item) |item| try dynIteratorFn(self, concrete, item) else try self.dynReadFn(concrete);
-            const off = try self.out.module.addVtable(self.gpa, &.{callee});
-            try self.out.vtable_cache.put(self.gpa, key, off);
-            break :blk off;
-        };
-        return .{ .kind = .dyn_obj, .ty = target_ty, .val = v.val, .len = try self.b.strPtr(offset, 4) };
+    const special = is_read or iterator_item != null;
+    const methods: []const ItemId = if (special) &.{} else try self.virtualMethods(target_ty);
+    if (self.out.vtable_cache.get(key)) |offset| {
+        const count: usize = if (special) 1 else methods.len;
+        return .{ .kind = .dyn_obj, .ty = target_ty, .val = v.val, .len = try self.b.strPtr(offset, @intCast(count * 4 + vtable_tail_bytes)) };
     }
-    const methods = try self.virtualMethods(target_ty);
-    const offset = self.out.vtable_cache.get(key) orelse blk: {
+    const table = blk: {
+        if (special) {
+            const callee = if (iterator_item) |item| try dynIteratorFn(self, concrete, item) else try self.dynReadFn(concrete);
+            break :blk try addVtableWithMeta(self, &.{callee}, concrete);
+        }
+        if (methods.len == 0) break :blk try addVtableWithMeta(self, &.{}, concrete);
         const trait_item = self.tctx.types.items(.b)[key.trait_ty] - 1;
         var overrides: DynOverrides = .empty;
         defer overrides.deinit(self.gpa);
@@ -1492,8 +1923,6 @@ pub fn coerceToDynTrait(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Va
         defer checked.deinit(self.gpa);
         try checked.put(self.gpa, trait_item, {});
         try self.collectDynOverrides(concrete, trait_item, &overrides);
-        if (methods.len == 0)
-            return .{ .kind = .dyn_obj, .ty = target_ty, .val = v.val, .len = try self.b.constU64(0) };
         const callees = try self.gpa.alloc(FnId, methods.len);
         defer self.gpa.free(callees);
         for (methods, callees) |declaration, *callee| {
@@ -1509,11 +1938,10 @@ pub fn coerceToDynTrait(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Va
             };
             callee.* = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, concrete, @splat(typeck.TY_ERROR));
         }
-        const off = try self.out.module.addVtable(self.gpa, callees);
-        try self.out.vtable_cache.put(self.gpa, key, off);
-        break :blk off;
+        break :blk try addVtableWithMeta(self, callees, concrete);
     };
-    return .{ .kind = .dyn_obj, .ty = target_ty, .val = v.val, .len = try self.b.strPtr(offset, @intCast(methods.len * 4)) };
+    try self.out.vtable_cache.put(self.gpa, key, table.offset);
+    return .{ .kind = .dyn_obj, .ty = target_ty, .val = v.val, .len = try self.b.strPtr(table.offset, table.byte_len) };
 }
 
 pub fn emitDynCall(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!Val {
@@ -1551,9 +1979,7 @@ pub fn emitDynCallPrepared(self: *FnLowerer, recv: Val, name: []const u8, args: 
     }
     // Each signed PIC relocation is relative to its own slot.
     const entry = try self.b.gep(recv.len, try self.b.constU64(slot), 4);
-    const shift = try self.b.constU64(32);
-    const delta = try self.b.asr(try self.b.shl(try self.b.load32(entry, 0), shift), shift);
-    const addr = try self.b.gep(entry, delta, 1);
+    const addr = try relativeTarget(self, entry);
     const data = Val{ .kind = .scalar, .ty = spec.params[0].ty, .val = recv.val };
     return self.emitAbiCall(spec, abi, addr, data, eval_args[0..argc]);
 }
@@ -1872,4 +2298,169 @@ pub fn arrayMethod(self: *FnLowerer, ty: TypeId, trait: ?SymId, name: SymId) !?I
         selected = id;
     }
     return selected;
+}
+
+// Both arguments are already lowered. Hash::hash has one method type
+// parameter H, while Hasher::write has none.
+fn hashCall(self: *FnLowerer, item: ItemId, ty: TypeId, receiver: Val, arg: Val) anyerror!void {
+    const fi = self.res.items.items(.file_id)[item];
+    const node = self.res.items.items(.ast_node)[item];
+    const declared = try typeck.extractFnGenericParams(self.gpa, self.ws, fi, node);
+    const params = if (self.tctx.fn_sigs.get(item)) |sig| try sig.withInputs(declared) else declared;
+    var types: [4]TypeId = @splat(typeck.TY_ERROR);
+    if (params.len != 0) types[0] = self.tctx.derefAll(arg.ty);
+    const id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, types);
+    _ = try self.emitPreEvaluatedCall(id, receiver, &.{arg});
+}
+
+fn hashWriteBytes(self: *FnLowerer, hasher: Val, ptr: ValueId, len: ValueId) anyerror!void {
+    const ty = self.tctx.derefAll(hasher.ty);
+    const owner = self.tctx.structNameSym(ty) orelse return error.UnsupportedConstruct;
+    const receiver = try self.loadThroughRefs(hasher);
+    if (!std.mem.eql(u8, self.ws.interner.get(owner), "$hash::DefaultHasher")) {
+        const write = self.ws.interner.lookup("write") orelse return error.UnsupportedConstruct;
+        const item = self.lookupReceiverMethod(ty, owner, write) orelse return error.UnsupportedConstruct;
+        const bytes = Val{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = ptr, .len = len };
+        return hashCall(self, item, ty, receiver, bytes);
+    }
+
+    const b = &self.b;
+    const slot = receiver.val;
+    const cursor = try self.iteratorCounter();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(cursor, head);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const byte = try b.load8(try b.gep(ptr, i, 1), 0);
+    const x = try b.bitXor(try b.load64(slot, 0), byte);
+    try b.store64(slot, try b.mul(x, try b.constU64(0x100000001b3)), 0);
+    try b.writeVar(cursor, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+}
+
+fn hashScalar(self: *FnLowerer, hasher: Val, value: Val) !void {
+    const layout = self.tctx.layoutOf(value.ty);
+    const slot = try self.emitEntryAlloca(@max(layout.size, 1), @max(layout.@"align", 1));
+    try self.emitStoreTyped(slot, 0, value.ty, value);
+    try hashWriteBytes(self, hasher, slot, try self.b.constU64(layout.size));
+}
+
+// A derivation specializes helpers for a single hasher type. Publish each
+// aggregate before walking fields so recursive Box and Vec edges terminate.
+const HashHelpers = std.AutoHashMapUnmanaged(TypeId, FnId);
+
+pub fn emitDerivedHash(self: *FnLowerer, value_in: Val, hasher_in: Val, ty_in: TypeId) anyerror!void {
+    var helpers: HashHelpers = .empty;
+    defer helpers.deinit(self.gpa);
+    try hashValue(self, value_in, hasher_in, ty_in, &helpers);
+}
+
+fn hashValue(self: *FnLowerer, value_in: Val, hasher: Val, ty_in: TypeId, helpers: *HashHelpers) anyerror!void {
+    const tc = self.tctx;
+    const b = &self.b;
+    var value = value_in;
+    var ty = ty_in;
+    while (ty < tc.types.len) {
+        const kind = tc.types.items(.tag)[ty];
+        if (kind != .ref_imm and kind != .ref_mut and kind != .box_ty) break;
+        if (tc.isFatDyn(ty)) return error.UnsupportedConstruct;
+        const inner = tc.derefType(ty);
+        if (!tc.isFatSlice(ty)) value = try self.emitLoadTyped(value.val, 0, inner);
+        ty = inner;
+    }
+    if (ty == typeck.TY_VOID) return;
+    if (ty >= tc.types.len) return error.UnsupportedConstruct;
+    const tag = tc.types.items(.tag)[ty];
+    const data = tc.types.items(.a)[ty];
+    const extra = tc.types.items(.b)[ty];
+    if (tc.isInt(ty) or ty == typeck.TY_BOOL or ty == typeck.TY_CHAR or ty == typeck.TY_DURATION or ty == typeck.TY_INSTANT)
+        return hashScalar(self, hasher, value);
+    if (ty == typeck.TY_STR or tag == .string_ty or (tag == .cow_ty and data == typeck.TY_STR)) {
+        const bytes = try self.coerceToByteSlice(value);
+        try hashWriteBytes(self, hasher, bytes.val, bytes.len);
+        return hashScalar(self, hasher, .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try b.constU64(0xff) });
+    }
+    if (ty == typeck.TY_SLICE_U8 or tag == .slice or tag == .vec_ty or tag == .cow_ty) {
+        const elem = if (ty == typeck.TY_SLICE_U8) typeck.TY_U8 else data;
+        if (tag == .vec_ty and self.isDeque(ty)) {
+            const runs = try self.dequeSlices(value);
+            try hashScalar(self, hasher, .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try b.load64(value.val, 8) });
+            for (runs) |run| try hashElements(self, hasher, run.val, run.len, elem, helpers);
+            return;
+        }
+        const slice = try self.coerceToByteSlice(value);
+        try hashScalar(self, hasher, .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = slice.len });
+        return hashElements(self, hasher, slice.val, slice.len, elem, helpers);
+    }
+    if (tag == .array) return hashElements(self, hasher, value.val, try b.constU64(extra), data, helpers);
+    if (tag == .struct_ty or tag == .enum_ty) {
+        const owner = tc.structNameSym(ty) orelse return error.UnsupportedConstruct;
+        if (self.ws.interner.lookup("Hash")) |trait_sym| {
+            if (self.ws.interner.lookup("hash")) |method| {
+                if (self.lookupTraitMethod(ty, owner, trait_sym, method)) |item| {
+                    return hashCall(self, item, ty, value, hasher);
+                }
+            }
+        }
+        const item = if (tag == .struct_ty) tc.structs.items(.item_id)[data] else tc.enums.items(.item_id)[data];
+        if (item >= self.res.items.len) return error.UnsupportedConstruct;
+        const syntax = &self.ws.files.items(.ast)[self.res.items.items(.file_id)[item]];
+        const node = self.res.items.items(.ast_node)[item];
+        const derives = syntax.derive_flags.get(node) orelse return error.UnsupportedConstruct;
+        if (!derives.hash) return error.UnsupportedConstruct;
+        if (tag == .enum_ty and !tc.enumHasPayload(ty))
+            return hashScalar(self, hasher, .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.toScalar(value) });
+
+        const id = helpers.get(ty) orelse blk: {
+            const name = "__blaze_hash";
+            const id = try appendRuntimeHelper(self.gpa, self.out, .{ .name = name }, 2, .void);
+            try helpers.put(self.gpa, ty, id);
+            var child = try self.helperBody(id, ty, name, &.{ .ptr, .ptr });
+            defer child.deinit();
+            const source = try child.b.param(0);
+            var target = hasher;
+            target.val = try child.b.param(1);
+            child.b.switchToBlock(child.body_entry);
+            try walkFields(&child, .{ .hash = .{ .hasher = target, .helpers = helpers } }, source, ty);
+            break :blk try child.finishHelperBody(id, null);
+        };
+        _ = try b.call(id, .void, &.{ value.val, hasher.val });
+        return;
+    }
+    if (tag == .tuple or tag == .result_ty or tag == .option_ty)
+        return walkFields(self, .{ .hash = .{ .hasher = hasher, .helpers = helpers } }, value.val, ty);
+    return error.UnsupportedConstruct;
+}
+
+fn hashElements(self: *FnLowerer, hasher: Val, ptr: ValueId, len: ValueId, elem: TypeId, helpers: *HashHelpers) anyerror!void {
+    if (elem == typeck.TY_U8) return hashWriteBytes(self, hasher, ptr, len);
+    if (elem == typeck.TY_VOID) return;
+    const layout = self.tctx.layoutOf(elem);
+    const stride = std.mem.alignForward(u32, layout.size, @max(1, layout.@"align"));
+    const b = &self.b;
+    const cursor = try self.iteratorCounter();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(cursor, head);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const value = try self.emitLoadTyped(try b.gep(ptr, i, stride), 0, elem);
+    try hashValue(self, value, hasher, elem, helpers);
+    try b.writeVar(cursor, b.current_block, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
 }
