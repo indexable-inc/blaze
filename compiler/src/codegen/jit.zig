@@ -240,7 +240,11 @@ pub const JitArena = struct {
         if (@import("../store/os_fast.zig").linuxGuestSymbol(name)) |address| return address;
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
-        return @intFromPtr(dlsym(rtld_default, c_name.ptr) orelse return error.UnresolvedExternSymbol);
+        const address = dlsym(rtld_default, c_name.ptr) orelse {
+            if (builtin.is_test) std.debug.print("unresolved JIT symbol {s}\n", .{name});
+            return error.UnresolvedExternSymbol;
+        };
+        return @intFromPtr(address);
     }
     fn loadReserved(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module, lazy: ?*Lazy, patches: []const X86.Patch) JitError!JitArena {
         const x86 = @TypeOf(compiled.*) == X86Module;

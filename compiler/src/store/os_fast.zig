@@ -487,14 +487,16 @@ const GuestLock = struct {
     }
 };
 
-/// Bind the runtime helpers emitted for OnceLock and thread_local! directly.
-/// A statically linked host need not export its libc symbols through dlsym.
+fn guestMemoryBarrier() callconv(.c) void {
+    asm volatile ("dmb ish" ::: .{ .memory = true });
+}
+
+/// Darwin synchronization primitives in the AArch64 guest ABI. Linux libc
+/// provides the remaining guest imports, including the pthread TLS calls.
 pub fn linuxGuestSymbol(name: Bytes) ?usize {
-    if (os != .linux) return null;
+    if (os != .linux or @import("builtin").cpu.arch != .aarch64) return null;
+    if (std.mem.eql(u8, name, "OSMemoryBarrier")) return @intFromPtr(&guestMemoryBarrier);
     if (std.mem.eql(u8, name, "os_unfair_lock_lock")) return @intFromPtr(&GuestLock.acquire);
     if (std.mem.eql(u8, name, "os_unfair_lock_unlock")) return @intFromPtr(&GuestLock.release);
-    inline for (.{ "pthread_self", "sched_yield", "pthread_key_create", "pthread_getspecific", "pthread_setspecific", "calloc", "free" }) |sym_name| {
-        if (std.mem.eql(u8, name, sym_name)) return @intFromPtr(&@field(std.c, sym_name));
-    }
     return null;
 }
