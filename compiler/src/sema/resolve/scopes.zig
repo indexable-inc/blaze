@@ -196,6 +196,8 @@ pub const ResolveResult = struct {
     dependency_roots: ScopeMap = .empty,
     /// `(owner_type, method_name)` -> `ItemId` for builtin receivers
     method_map: std.AutoHashMapUnmanaged(MethodKey, ItemId) = .empty,
+    /// Sysroot additions never replace Rust candidates in the shared index.
+    extensions: std.AutoHashMapUnmanaged(struct { receiver: @import("paths.zig").ImplOwner, name: SymId }, ItemId) = .empty,
     alias_owners: std.AutoHashMapUnmanaged(ItemId, ItemId) = .empty,
     /// Methods whose impl header names an alias of the indexed owner.
     alias_methods: std.AutoHashMapUnmanaged(ItemId, void) = .empty,
@@ -246,6 +248,10 @@ pub const ResolveResult = struct {
     scope_count: u32 = 0,
     fixpoint_iters: u32 = 0,
     lang_items_registered: u32 = 0,
+    witnesses: std.ArrayList(Witness) = .empty,
+    witness_names: std.AutoHashMapUnmanaged(u64, WitnessId) = .empty,
+    witness_methods: std.AutoHashMapUnmanaged(struct { witness: WitnessId, name: SymId }, ItemId) = .empty,
+
     error_count: u32 = 0,
 
     pub fn traitMethods(self: *const ResolveResult, trait_name: SymId) []const SymId {
@@ -273,6 +279,10 @@ pub const ResolveResult = struct {
         self.block_types.deinit(gpa);
         self.scope_map.deinit(gpa);
         self.dependency_roots.deinit(gpa);
+        self.witness_names.deinit(gpa);
+        self.witness_methods.deinit(gpa);
+        self.witnesses.deinit(gpa);
+        self.extensions.deinit(gpa);
         self.method_map.deinit(gpa);
         self.alias_owners.deinit(gpa);
         self.alias_methods.deinit(gpa);
@@ -368,6 +378,28 @@ pub const ResolveResult = struct {
             }
         }
         return self.trait_index.get(if (constants != null) .nominal_const else .nominal, trait, owner, name);
+    }
+
+    pub const WitnessId = enum(u32) { _ };
+    pub const Witness = struct { name: SymId, trait: SymId, file: FileId, node: NodeIndex, scope: ScopeId };
+    pub fn witness(self: *const ResolveResult, scope: ScopeId, name: SymId) ?WitnessId {
+        return self.witness_names.get(packScopeKey(scope, name));
+    }
+
+    pub const SourceName = struct { sym: SymId, edition: workspace.Edition };
+
+    pub fn methodAt(self: *const ResolveResult, receiver: @import("paths.zig").ImplOwner, name: SourceName) ?ItemId {
+        const owner: @import("paths.zig").ImplOwner = switch (receiver) {
+            .item => |id| .{ .item = self.nominalOwner(id) },
+            .builtin => receiver,
+        };
+        if (name.edition == .blaze) {
+            if (self.extensions.get(.{ .receiver = owner, .name = name.sym })) |id| return id;
+        }
+        return switch (owner) {
+            .item => |id| self.lookupItemMethod(id, name.sym),
+            .builtin => |sym| self.lookupMethodOrTraitDefault(sym, name.sym),
+        };
     }
 
     pub fn lookupItemMethod(self: *const ResolveResult, item: ItemId, name: SymId) ?ItemId {

@@ -49,6 +49,7 @@ pub fn commitExpanded(ws: *Workspace, gpa: Allocator, tmp: Allocator, i: usize, 
         if (children.get(name)) |child| try ws.mod_files.put(gpa, prefix | node, child);
     }
     if (!row.batch_owned) {
+        ws.files.items(.origins)[i].deinit(gpa);
         ws.files.items(.ast)[i].deinit(gpa);
         ws.files.items(.lexed)[i].deinit(gpa);
         if (row.owns_src) gpa.free(row.src);
@@ -80,11 +81,19 @@ pub fn mayExpand(row: SourceFileRow, scope: *macro.MacroEngine) bool {
     return false;
 }
 
+pub fn rootLimit(ws: *const Workspace, alloc: Allocator, root: FileId) !?u32 {
+    if (root == NONE) return null;
+    const row = ws.files.get(root);
+    return try macro.recursionLimit(alloc, row.src, &row.lexed.tokens);
+}
+
 pub fn expandModuleTree(ws: *Workspace, gpa: Allocator, source: ModuleSource, root: FileId, cfg: macro.CfgEnv) !void {
-    var tree = ExpansionTree{ .ws = ws, .gpa = gpa, .source = source, .cfg = cfg, .scope = macro.MacroEngine.init(gpa) };
+    var tree = ExpansionTree{ .limit = try rootLimit(ws, gpa, root), .ws = ws, .gpa = gpa, .source = source, .cfg = cfg, .scope = macro.MacroEngine.init(gpa) };
     defer tree.scope.deinit();
+    tree.scope.edition = ws.crateEdition(ws.files.items(.crate_id)[root]);
     tree.exports = macro.MacroEngine.init(gpa);
     defer tree.exports.deinit();
+    tree.exports.edition = tree.scope.edition;
     defer if (tree.pool) |lease| lease.release();
     try tree.indexImports(root);
     try tree.visit(root, 0, null);
@@ -95,6 +104,7 @@ const ExpansionTree = struct {
     gpa: Allocator,
     source: ModuleSource,
     cfg: macro.CfgEnv,
+    limit: ?u32,
     scope: macro.MacroEngine,
     exports: macro.MacroEngine = undefined,
     imports: std.AutoHashMapUnmanaged(FileId, std.ArrayList(macro.MacroDef)) = .empty,
@@ -138,6 +148,7 @@ const ExpansionTree = struct {
                         const name = kw + @as(u32, if (row.lexed.tokens.items(.tag)[kw] == .kw_macro_rules) 2 else 1);
                         if (name >= row.lexed.tokens.len) continue;
                         try modules.getPtr(id).?.declarations.put(a, row.lexed.slice(row.src, name), node);
+                        self.exports.input_origins = row.origins;
                         if (hasMacroAttr(row, kw, "macro_export"))
                             try self.exports.registerDeclaration(row.src, &row.lexed.tokens, kw, row.ast.nodes.items(.rhs)[node]);
                     },
@@ -199,6 +210,7 @@ const ExpansionTree = struct {
                 if (owner == id and std.mem.eql(u8, alias, name)) return;
                 const decl = self.ws.files.get(owner);
                 const mark = self.scope.defs.items.len;
+                self.scope.input_origins = decl.origins;
                 try self.scope.registerDeclaration(decl.src, &decl.lexed.tokens, decl.ast.nodes.items(.main_tok)[node], decl.ast.nodes.items(.rhs)[node]);
                 if (self.scope.defs.items.len == mark) return;
                 break :blk self.scope.defs.pop().?;
@@ -247,6 +259,9 @@ const ExpansionTree = struct {
         // The qualified expansion pass resolves identifiers through imports and
         // treats kw_crate as the engine's local scope. Present our crate as an
         // import on a temporary token view, keeping source locations intact.
+        const Origins = @import("../../front/edition.zig").Origins;
+        var first: Origins = .{};
+        var last: Origins = .{};
         var qualified: ?[]u8 = null;
         if (self.exports.defs.items.len != 0 and mayExpand(row, &self.exports)) {
             var tokens = try row.lexed.tokens.clone(a);
@@ -254,12 +269,15 @@ const ExpansionTree = struct {
             for (tags, 0..) |tag, i| {
                 if (tag == .kw_crate and i + 3 < tags.len and tags[i + 1] == .colon_colon and tags[i + 3] == .bang) tags[i] = .ident;
             }
-            qualified = try macro.MacroEngine.expandLexed(a, row.src, &tokens, &self.cfg, .{ .imports = &.{.{ .alias = "crate", .package_name = "crate", .engine = &self.exports }} });
+            qualified = try macro.MacroEngine.expandLexed(a, row.src, &tokens, &self.cfg, .{ .max_depth = self.limit, .edition = self.scope.edition, .input_origins = row.origins, .origins = &first, .imports = &.{.{ .alias = "crate", .package_name = "crate", .engine = &self.exports }} });
         }
         const text = qualified orelse row.src;
         const lexed = if (qualified != null) try lexer.lex(a, text) else row.lexed;
-        const src = try macro.MacroEngine.expandLexed(a, text, &lexed.tokens, &self.cfg, .{ .inherited = inherited, .file_path = self.ws.interner.get(row.path) }) orelse qualified orelse return null;
-        return try parseExpanded(alloc, row, try alloc.dupe(u8, src), self.cfg, self.ws.compute_content_hashes);
+        const local = try macro.MacroEngine.expandLexed(a, text, &lexed.tokens, &self.cfg, .{ .max_depth = self.limit, .edition = self.scope.edition, .input_origins = if (qualified != null) first else row.origins, .origins = &last, .inherited = inherited, .file_path = self.ws.interner.get(row.path) });
+        const src = local orelse qualified orelse return null;
+        var next = try parseExpanded(alloc, row, try alloc.dupe(u8, src), self.cfg, self.ws.compute_content_hashes);
+        next.origins.runs = try (if (local != null) last else first).runs.clone(alloc);
+        return next;
     }
 
     // Plan across module boundaries while the visible prefix is unchanged.
@@ -348,6 +366,7 @@ const ExpansionTree = struct {
             if (row.ast.cfg_disabled_nodes.contains(node) or (!self.ws.include_tests and row.ast.cfg_test_nodes.contains(node))) continue;
             const kw = row.ast.nodes.items(.main_tok)[node];
             if (tag == .item_macro_rules) {
+                self.scope.input_origins = row.origins;
                 try self.scope.registerDeclaration(row.src, &row.lexed.tokens, kw, row.ast.nodes.items(.rhs)[node]);
                 plan = null;
             } else if (self.ws.lookupModFile(id, node)) |child| {

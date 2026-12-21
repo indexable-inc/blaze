@@ -108,9 +108,16 @@ pub fn collectBlockItems(gpa: Allocator, ws: *const workspace.Workspace, out: *E
             if (tags[stmt] != .stmt_item) continue;
             const node = lhs[stmt];
             if (node == parser.null_node or ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and ast.cfg_test_nodes.contains(node))) continue;
-            if (tags[node] == .item_foreign_mod) {
+            if (tags[node] == .item_foreign_mod or tags[node] == .item_impl) {
                 const first = out.decls.items.len;
-                try collectItems(gpa, ws, out, fi, body.scope, .empty, .empty, false, null, &.{node});
+                if (tags[node] == .item_impl) {
+                    // Local impl bodies need signatures and borrow checks too.
+                    // Keep their names in this block, out of module trait tables.
+                    const info = ast.implInfo(node);
+                    const owner = try out.record(gpa, extractTypeHead(ws, fi, info.self_ty));
+                    const tr = try out.record(gpa, extractTypeHead(ws, fi, info.trait_ty));
+                    try collectItems(gpa, ws, out, fi, body.scope, owner, tr, false, node, info.members);
+                } else try collectItems(gpa, ws, out, fi, body.scope, .empty, .empty, false, null, &.{node});
                 for (out.decls.items[first..]) |*decl| {
                     decl.block = block;
                     decl.parent_block = ancestors.getLastOrNull() orelse parser.null_node;
@@ -174,6 +181,11 @@ pub fn collectItems(
                 const info = if (cached) |c| c.info else ast.implInfo(node);
                 const owner = try out.record(gpa, if (cached) |c| c.owner else extractTypeHead(ws, file_id, info.self_ty));
                 const trait = try out.record(gpa, if (cached) |c| c.trait else extractTypeHead(ws, file_id, info.trait_ty));
+                if (ast.named_impls.get(node)) |name| {
+                    try out.named.append(gpa, .{ .name = try out.record(gpa, tokText(src, lexed, name)), .trait = trait, .node = node, .scope = scope });
+                    try collectItems(gpa, ws, out, file_id, scope, owner, trait, false, node, info.members);
+                    continue;
+                }
                 const param = if (owner == .empty) null else selfParamToken(ws, file_id, node, info.self_ty, out.names.items[@backingInt(owner) - 1]);
                 const blanket = param != null and tags[info.self_ty] == .ty_ref;
                 // Reference impls dispatch on the leading bound of the

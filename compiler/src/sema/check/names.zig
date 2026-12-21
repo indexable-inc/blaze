@@ -161,7 +161,7 @@ fn known(b: anytype, id: u32, depth: u8) bool {
     switch (row.tag) {
         .type_var => return false,
         .generic_param => return b.generic(b.ws.interner.get(@fromBackingInt(row.a))) == id,
-        .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .array, .slice, .option_ty, .vec_ty, .box_ty, .set_ty, .range_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty, .dyn_callable => return known(b, row.a, depth + 1),
+        .via, .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .array, .slice, .option_ty, .vec_ty, .box_ty, .set_ty, .range_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty, .dyn_callable => return known(b, row.a, depth + 1),
         .result_ty, .map_ty => return known(b, row.a, depth + 1) and known(b, row.b, depth + 1),
         .tuple, .fn_ptr => {
             const len = row.b + @as(u32, @intFromBool(row.tag == .fn_ptr));

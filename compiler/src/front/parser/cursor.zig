@@ -22,6 +22,7 @@ deferred_bodies: ?*std.AutoHashMapUnmanaged(NodeIndex, u32) = null,
 // Unconsumed suffix of the angle closer at pos - 1.
 pending: ?TokenTag = null,
 depth: u32 = 0,
+function_name: u32 = @import("ast.zig").null_node,
 
 pub const max_depth: u32 = 256;
 
@@ -135,13 +136,21 @@ pub fn eatGt(self: *Parser) bool {
     return true;
 }
 
-pub fn skipAngleBalanced(self: *Parser) void {
+pub fn skipAngleBalanced(self: *Parser) Allocator.Error!void {
     if (self.peek() != .lt and self.peek() != .shl) return;
     const double = self.peek() == .shl;
     _ = self.advance();
     var depth: u32 = if (double) 2 else 1;
     while (self.peek() != .eof and depth > 0) {
         switch (self.peek()) {
+            .ident => {
+                const prev = self.tags[self.pos - 1];
+                if ((prev.isIdentLike() or prev == .kw_Self or prev == .r_bracket or prev == .r_paren or prev == .gt or prev == .shr) and std.mem.eql(u8, self.tokSlice(self.pos), "via")) {
+                    try self.ast.via_tokens.put(self.gpa, self.pos, {});
+                    if (!self.peekAt(1).isIdentLike()) _ = try self.recordError();
+                }
+                _ = self.advance();
+            },
             .shl => {
                 depth += 2;
                 _ = self.advance();

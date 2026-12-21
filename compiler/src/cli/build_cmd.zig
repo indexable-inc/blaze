@@ -96,7 +96,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     const io = init.io;
     var patches = try @import("check_cmd.zig").PatchOptions.init(init.minimal.environ);
     var shared: CommandOptions = .{ .command = .build };
-    defer shared.deps.deinit(gpa);
+    defer shared.deinit(gpa);
     const options = try @import("target.zig").parseBuild(init, args, &shared, &patches);
     return emitBuild(gpa, io, stdout, options);
 }
@@ -197,7 +197,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     defer if (dir) |d| if (options.cache_dir == null) d.close(io);
     const cache: ?artifact_cache.ArtifactCache = if (dir) |d| .{ .a = gpa, .io = io, .dir = d } else null;
     const executable = !sfi_mode;
-    const mode = try std.fmt.allocPrint(tmp, "build/patches-v1/{s}/{}/{}/{}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release });
+    const mode = try std.fmt.allocPrint(tmp, "build/patches-v1/{s}/{}/{}/{}/{x}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release, options.load.featureKey() });
     var load = options.load;
     load.target = options.build_target.triple();
     // The emitter consumes ASTs only. Avoid initializing Metal solely to
@@ -243,7 +243,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     defer res.deinit(gpa);
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
-    try @import("../sema/check/run.zig").check(gpa, &ws, &res, &tctx);
+    try @import("../sema/check/run.zig").checkForEmission(gpa, &ws, &res, &tctx);
     if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, options.silent)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 

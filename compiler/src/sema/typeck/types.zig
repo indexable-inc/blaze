@@ -121,6 +121,7 @@ pub const TypeTag = enum(u8) {
     once_lock_ty = 30, // State word followed by T.
     lazy_lock_ty = 32, // Same cell layout, initializer supplied by the static.
     atomic_ty = 29, // Addressable bool, integer, or raw pointer on the single-thread target.
+    via = 34, // a = base type, b = witness index
     dyn_callable = 31, // a = fn_ptr signature, b = trait symbol. Fat pointer { env, code }.
 };
 

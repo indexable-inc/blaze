@@ -144,7 +144,7 @@ pub fn parseTypeWithBounds(self: *Parser, allow_plus_bounds: bool) Allocator.Err
             _ = self.eatGt();
             while (self.eat(.colon_colon)) {
                 if (self.peek().isAnyKeywordOrIdent()) _ = self.advance();
-                if (self.peek() == .lt) self.skipAngleBalanced();
+                if (self.peek() == .lt) try self.skipAngleBalanced();
             }
             break :blk try self.addNode(.ty_path, tok, tok, self.pos);
         },
@@ -169,6 +169,13 @@ pub fn parseTypeWithBounds(self: *Parser, allow_plus_bounds: bool) Allocator.Err
                 _ = try parseTypeBoundTerm(self);
             }
         } else break;
+    }
+    if (self.peek() == .ident and std.mem.eql(u8, self.tokSlice(self.pos), "via")) {
+        const via = self.advance();
+        try self.ast.via_tokens.put(self.gpa, via, {});
+        if (!self.peek().isIdentLike()) return self.recordError();
+        const witness = try parseTypePath(self, false);
+        return self.addNode(.ty_via, via, base, witness);
     }
     return base;
 }
@@ -206,12 +213,12 @@ fn parseTypePath(self: *Parser, allow_double_angle: bool) Allocator.Error!NodeIn
         if (self.peek() == .colon_colon) {
             _ = self.advance();
             if (self.peek() == .lt) {
-                self.skipAngleBalanced();
+                try self.skipAngleBalanced();
             } else if (self.peek().isAnyKeywordOrIdent()) {
                 _ = self.advance();
             } else break;
         } else if (self.peek() == .lt or (allow_double_angle and self.peek() == .shl)) {
-            self.skipAngleBalanced();
+            try self.skipAngleBalanced();
         } else if (self.peek() == .l_paren) {
             // `Fn(A, B) -> C`
             _ = self.skipBalanced(.l_paren);

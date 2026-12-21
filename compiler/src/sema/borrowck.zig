@@ -1,10 +1,11 @@
-//! Resolve scoped names to dense local IDs, compute last uses backwards,
-//! then interpret place accesses in evaluation order.
+//! Resolve scoped names to dense local IDs and link structured control flow.
+//! Both backwards loan expiry and forward place analysis use those edges.
 const std = @import("std");
 const parser = @import("../front/parser/mod.zig");
 const lexer = @import("../front/lexer.zig");
 const resolve = @import("resolve/mod.zig");
 const Workspace = @import("workspace/mod.zig").Workspace;
+const types = @import("typeck/types.zig");
 const Context = @import("typeck/context.zig").TypeContext;
 pub const Issue = struct {
     file: u32,
@@ -25,7 +26,7 @@ const none = parser.null_node;
 const E = A.Error;
 const Kind = enum { unknown, value, owned, shared, exclusive, raw, raw_mut };
 const State = enum { empty, ready, moved, maybe };
-const Local = struct { name: S, shadow: ?u32, mutable: bool, kind: Kind, state: State, last: u32 = 0, previous: u32, loan: ?*Place = null, origin: u32 = none };
+const Local = struct { short_input: bool = false, name: S, shadow: ?u32, mutable: bool, kind: Kind, state: State, last: u32 = 0, previous: u32, loan: ?*Place = null, origin: u32 = none };
 // The latest expiry suffices for each access class. A query reads
 // ancestor loans and the final subtree, never sibling fields.
 const Place = struct {
@@ -52,9 +53,17 @@ const Place = struct {
     }
 };
 const Op = enum { read, take, write, shared, exclusive, escape, escape_ref, activate, split, arm, join, backedge, break_to, continue_to, loop_start, unconditional_loop, diverge };
-const Event = struct { label: u32 = none, op: Op, id: u32, node: u32 = none, indirect: bool = false, holder: u32 = none, until: u32 = 0, next: u32 = none };
+// A structured graph needs only the enclosing fork index for a jump.
+// An edge can both repeat and exit when the next loop test can fail.
+const Edge = struct {
+    reachable: bool = false,
+    exits: bool = false,
+    repeats: bool = false,
+    target: u32 = 0,
+};
+const Event = struct { incoming: u32 = 0, edge: Edge = .{}, label: u32 = none, op: Op, id: u32, node: u32 = none, indirect: bool = false, holder: u32 = none, until: u32 = 0, next: u32 = none };
 const Change = struct { last_jump: usize = 0, before: State, merged: ?State = null, arms: usize = 0, seen: usize = 0, node: u32 };
-const Fork = struct { kind: Op, label: u32, entry_dead: bool, count: u32, changes: std.AutoHashMapUnmanaged(u32, Change) = .empty, dirty: std.ArrayList(u32) = .empty, arm: usize = 1, reachable: usize = 0, jumps: usize = 0 };
+const Fork = struct { count: u32, changes: std.AutoHashMapUnmanaged(u32, Change) = .empty, dirty: std.ArrayList(u32) = .empty, arm: usize = 1, incoming: usize, jumps: usize = 0 };
 const Body = struct {
     a: A,
     issues: *std.ArrayList(Issue),
@@ -73,7 +82,6 @@ const Body = struct {
     tok: []const u32,
     unsafe_scope: bool,
     returns_ref: bool,
-    dead: bool = false,
     top: u32 = none,
     temporary: u32 = none,
     names: std.StringHashMapUnmanaged(u32) = .empty,
@@ -123,14 +131,25 @@ const Body = struct {
             else => .unknown,
         };
     }
+    fn directReturnType(b: *Body, l: u32) ?types.TypeId {
+        if (l == none or b.tag[l] != .expr_path) return null;
+        const first = b.left[l];
+        if (b.right[l] <= first) return null;
+        const last = b.right[l] - 1;
+        if (last == first and b.names.contains(b.text(last))) return null;
+        const name = b.ws.interner.lookup(b.text(last)) orelse return null;
+        const item = b.res.pathItem(b.ws, b.res.items.items(.file_id)[b.item], b.scope, first, last, name, null) orelse return null;
+        const sig = b.ctx.fn_sigs.rows[item] orelse return null;
+        return sig.ret_ty;
+    }
     fn callKind(b: *Body, l: u32) Kind {
         if (l == none or b.tag[l] != .expr_path) return .unknown;
         const t = b.tok[l];
         const end = b.right[l];
         if (end == t + 1) {
-            if (b.ws.interner.lookup(b.text(t))) |name| if (b.res.lookupInScope(b.scope, name)) |item| if (b.ctx.fn_sigs.rows[item]) |sig| return switch (b.ctx.types.items(.tag)[sig.ret_ty]) {
+            if (b.directReturnType(l)) |ret_ty| return switch (b.ctx.types.items(.tag)[ret_ty]) {
                 .string_ty, .vec_ty, .box_ty => .owned,
-                .struct_ty => b.structKind(b.ctx.structs.items(.item_id)[b.ctx.types.items(.a)[sig.ret_ty]]),
+                .struct_ty => b.structKind(b.ctx.structs.items(.item_id)[b.ctx.types.items(.a)[ret_ty]]),
                 .ptr_const => .raw,
                 .ptr_mut => .raw_mut,
                 else => .unknown,
@@ -162,6 +181,38 @@ const Body = struct {
             .expr_literal => .value,
             else => .unknown,
         };
+    }
+    // Signature registration erases regions. Recover the lifetime predicates
+    // from the two headers that scope this method, never from sibling bodies.
+    fn staticRegions(b: *Body, node: u32, body: u32) E!std.StringHashMapUnmanaged(void) {
+        const Bound = struct { longer: S, shorter: S };
+        var bounds: std.ArrayList(Bound) = .empty;
+        const tags = b.lex.tokens.items(.tag);
+        for ([_]u32{ b.res.items.items(.impl_node)[b.item], node }) |owner| {
+            if (owner == none) continue;
+            var i = b.tok[owner] + 1;
+            const end = if (owner == node) b.tok[body] else b.tok[node];
+            while (i + 2 < end) : (i += 1) {
+                if (tags[i] == .l_brace) break;
+                if (tags[i] != .lifetime or tags[i + 1] != .colon) continue;
+                const longer = b.text(i);
+                i += 2;
+                while (i < end and tags[i] == .lifetime) {
+                    try bounds.append(b.a, .{ .longer = longer, .shorter = b.text(i) });
+                    if (i + 1 >= end or tags[i + 1] != .plus) break;
+                    i += 2;
+                }
+            }
+        }
+        var regions: std.StringHashMapUnmanaged(void) = .empty;
+        try regions.put(b.a, "'static", {});
+        while (true) {
+            const n = regions.count();
+            for (bounds.items) |edge| {
+                if (regions.contains(edge.shorter)) try regions.put(b.a, edge.longer, {});
+            }
+            if (regions.count() == n) return regions;
+        }
     }
     fn bind(b: *Body, n: u32, k: Kind, init: bool) E!void {
         if (n == none) return;
@@ -334,6 +385,8 @@ const Body = struct {
                     ev.until = b.pos();
                     b.temporary = ev.next;
                 }
+                if (!method and b.directReturnType(l) == types.TY_NEVER)
+                    try b.marker(.diverge);
             },
             .expr_tuple, .expr_array, .expr_struct_lit => for (b.list(n)) |child| try b.walk(child, if (op == .write) .write else .take),
             .expr_struct_field => if (r != none) {
@@ -409,73 +462,101 @@ const Body = struct {
         }
         v.state = state;
     }
-    // A break is another reachable arm of its target. So is a continue when
-    // the loop condition can then end the loop. Visit outer journals first
-    // to recover each binding's state on entry to that target.
-    fn recordJump(b: *Body, op: Op, label: u32) E!void {
-        if (b.dead) return;
-        b.dead = true;
-        var k = b.forks.items.len;
-        while (k > 0) {
-            k -= 1;
-            const target = &b.forks.items[k];
-            if (label == none) {
-                if (target.kind == .split) continue;
-            } else if (target.label == none or !b.is(target.label, b.text(label))) continue;
-            const exits = op == .break_to or target.kind == .loop_start;
-            if (exits) target.reachable += 1;
-            target.jumps += 1;
-            for (b.forks.items[k..]) |*frame| for (frame.dirty.items) |id| {
-                if (id >= target.count) continue;
-                const row = try target.changes.getOrPut(b.a, id);
-                const c = row.value_ptr;
-                if (!row.found_existing) {
-                    const change = frame.changes.get(id).?;
-                    c.* = .{ .before = change.before, .node = change.node };
-                }
-                if (c.last_jump == target.jumps) continue;
-                c.last_jump = target.jumps;
-                const state = b.locals.items[id].state;
-                if (op == .continue_to and state == .moved)
-                    try b.diag(c.node, "move_in_loop", "value moved on a previous loop iteration");
-                if (!exits) continue;
-                c.merged = if (c.merged) |x| merge(x, state) else state;
-                c.arms += 1;
-            };
-            return;
+    // Resolve destinations once. Each opening marker stores the number of
+    // reachable edges to its join, including exits from nested scopes.
+    fn linkFlow(b: *Body) E!void {
+        var stack: std.ArrayList(*Event) = .empty;
+        var reachable = true;
+        for (b.events.items) |*e| {
+            e.edge.reachable = reachable;
+            switch (e.op) {
+                .split, .loop_start, .unconditional_loop => {
+                    // Conditional loops may execute zero iterations.
+                    e.incoming = @intFromBool(reachable and e.op == .loop_start);
+                    try stack.append(b.a, e);
+                },
+                .arm, .join, .backedge => {
+                    const entry = stack.items[stack.items.len - 1];
+                    e.edge.repeats = reachable and e.op == .backedge;
+                    e.edge.exits = reachable and entry.op != .unconditional_loop;
+                    if (e.edge.exits) entry.incoming += 1;
+                    if (e.op == .arm) {
+                        reachable = entry.edge.reachable;
+                    } else {
+                        _ = stack.pop();
+                        reachable = entry.incoming != 0;
+                    }
+                },
+                .break_to, .continue_to => {
+                    if (!reachable) continue;
+                    reachable = false;
+                    var k = stack.items.len;
+                    while (k != 0) {
+                        k -= 1;
+                        const entry = stack.items[k];
+                        if (e.label == none) {
+                            if (entry.op == .split) continue;
+                        } else if (entry.label == none or !b.is(entry.label, b.text(e.label))) continue;
+                        e.edge.target = @intCast(k);
+                        e.edge.repeats = e.op == .continue_to;
+                        e.edge.exits = e.op == .break_to or entry.op == .loop_start;
+                        if (e.edge.exits) entry.incoming += 1;
+                        break;
+                    }
+                },
+                .diverge => reachable = false,
+                .read, .take, .write, .shared, .exclusive, .escape, .escape_ref, .activate => {},
+            }
         }
     }
-    fn finish(b: *Body, op: Op) E!void {
+    // Visit outer journals first to recover each binding's state on entry.
+    fn recordJump(b: *Body, edge: Edge) E!void {
+        if (!edge.exits and !edge.repeats) return;
+        const k = edge.target;
+        const target = &b.forks.items[k];
+        target.jumps += 1;
+        for (b.forks.items[k..]) |*frame| for (frame.dirty.items) |id| {
+            if (id >= target.count) continue;
+            const row = try target.changes.getOrPut(b.a, id);
+            const c = row.value_ptr;
+            if (!row.found_existing) {
+                const change = frame.changes.get(id).?;
+                c.* = .{ .before = change.before, .node = change.node };
+            }
+            if (c.last_jump == target.jumps) continue;
+            c.last_jump = target.jumps;
+            const state = b.locals.items[id].state;
+            if (edge.repeats and state == .moved)
+                try b.diag(c.node, "move_in_loop", "value moved on a previous loop iteration");
+            if (!edge.exits) continue;
+            c.merged = if (c.merged) |x| merge(x, state) else state;
+            c.arms += 1;
+        };
+    }
+    fn finish(b: *Body, e: Event) E!void {
         const f = &b.forks.items[b.forks.items.len - 1];
-        // Only conditional loops have an implicit exit before the body.
-        // Falling off the end of `loop` is strictly a backedge.
-        if (f.kind == .loop_start and !f.entry_dead) f.reachable += 1;
-        const falls_through = !b.dead and f.kind != .unconditional_loop;
-        if (falls_through) f.reachable += 1;
         for (f.dirty.items) |id| {
             const c = f.changes.getPtr(id).?;
             const v = &b.locals.items[id];
-            if (!b.dead and op == .backedge and v.state == .moved)
+            if (e.edge.repeats and v.state == .moved)
                 try b.diag(c.node, "move_in_loop", "value moved on a previous loop iteration");
-            if (falls_through) {
+            if (e.edge.exits) {
                 c.merged = if (c.merged) |x| merge(x, v.state) else v.state;
                 c.arms += 1;
             }
             v.state = c.before;
         }
-        if (op == .arm) {
+        if (e.op == .arm) {
             f.arm += 1;
-            b.dead = f.entry_dead;
             f.dirty.clearRetainingCapacity();
             return;
         }
         var done = b.forks.pop().?;
-        b.dead = done.reachable == 0;
         var it = done.changes.iterator();
         while (it.next()) |entry| {
             const c = entry.value_ptr;
             var state = c.merged orelse continue;
-            if (c.arms < done.reachable) state = merge(state, c.before);
+            if (c.arms < done.incoming) state = merge(state, c.before);
             try b.set(entry.key_ptr.*, state, c.node);
         }
     }
@@ -492,11 +573,12 @@ const Body = struct {
         return entry.value_ptr.*;
     }
     fn run(b: *Body) E!void {
+        try b.linkFlow();
         var i = b.pos();
         while (i > 0) {
             i -= 1;
             const e = b.events.items[i];
-            if (e.node == none) continue;
+            if (e.node == none or !e.edge.reachable) continue;
             const v = &b.locals.items[e.id];
             v.last = @max(v.last, i);
             if (e.holder != none and e.op == .take) v.last = @max(v.last, b.locals.items[e.holder].last);
@@ -504,20 +586,22 @@ const Body = struct {
         for (b.events.items, 0..) |*e, index| {
             if (e.node == none) {
                 switch (e.op) {
-                    .split, .loop_start, .unconditional_loop => try b.forks.append(b.a, .{ .count = e.id, .kind = e.op, .label = e.label, .entry_dead = b.dead }),
-                    .break_to, .continue_to => try b.recordJump(e.op, e.label),
-                    .diverge => b.dead = true,
-                    else => try b.finish(e.op),
+                    .split, .loop_start, .unconditional_loop => try b.forks.append(b.a, .{ .count = e.id, .incoming = e.incoming }),
+                    .break_to, .continue_to => try b.recordJump(e.edge),
+                    .diverge => {},
+                    .arm, .join, .backedge => try b.finish(e.*),
+                    else => unreachable,
                 }
                 continue;
             }
+            if (!e.edge.reachable) continue;
             const v = &b.locals.items[e.id];
             const n = e.node;
             const whole = b.tag[n] == .expr_path or b.tag[n] == .expr_struct_field or b.tag[n] == .expr_macro_call;
             const moving = whole and e.op == .take and v.kind == .owned;
             const writing = e.op == .write or e.op == .exclusive;
             const through = e.indirect or (!whole and (v.kind == .shared or v.kind == .exclusive));
-            if (!b.dead and (e.op != .write or !whole)) switch (v.state) {
+            if (e.op != .write or !whole) switch (v.state) {
                 .moved => try b.diag(n, "use_after_move", "use of a moved value"),
                 .empty, .maybe => try b.diag(n, "uninitialized", "binding is not initialized on every path"),
                 .ready => {},
@@ -531,9 +615,12 @@ const Body = struct {
             }
             if ((e.op == .escape_ref and !through and (whole or v.kind != .unknown)) or (e.op == .escape and v.origin != none and whole))
                 try b.diag(n, "dangling_reference", "cannot return a reference to a local binding");
+            if (e.op == .escape and whole and v.short_input)
+                try b.diag(n, "lifetime_outlives", "returned input reference must outlive 'static");
             const borrow = e.op == .shared or e.op == .exclusive;
             if (e.holder != none) {
                 const h = &b.locals.items[e.holder];
+                if (!borrow and whole) h.short_input = v.short_input;
                 h.origin = if (borrow) e.id else v.origin;
                 if (borrow) e.until = h.last + 1;
             }
@@ -596,6 +683,10 @@ pub fn check(ws: *const Workspace, res: *const resolve.ResolveResult, ctx: *cons
             if (!b.is(t, "extern") and !b.is(t, "async") and !std.mem.startsWith(u8, b.text(t), "\"")) break;
         }
         b.returns_ref = info.ret_ty != none and b.tag[info.ret_ty] == .ty_ref;
+        const regions = if (b.returns_ref and b.is(b.tok[info.ret_ty] + 1, "'static"))
+            try b.staticRegions(node, info.body)
+        else
+            null;
         for (info.params, 0..) |p, j| {
             if (j >= sig.param_len) break;
             const param = ctx.fn_params.items[sig.param_start + j];
@@ -604,7 +695,15 @@ pub fn check(ws: *const Workspace, res: *const resolve.ResolveResult, ctx: *cons
                 .string_ty, .vec_ty, .box_ty => Kind.owned,
                 else => b.ty(b.right[p]),
             };
+            const first = b.count();
             try b.bind(b.left[p], k, true);
+            if (regions) |known| {
+                const ty = b.right[p];
+                const pat = b.left[p];
+                if (b.count() == first or ty == none or b.tag[ty] != .ty_ref or !b.is(b.tok[ty], "&")) continue;
+                if (b.tag[pat] != .pat_ident and b.tag[pat] != .pat_path) continue;
+                b.locals.items[first].short_input = !known.contains(b.text(b.tok[ty] + 1));
+            }
         }
         try b.walk(info.body, if (b.returns_ref) .escape else .take);
         try b.run();

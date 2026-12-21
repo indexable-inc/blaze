@@ -9,6 +9,7 @@
 const std = @import("std");
 
 pub const MacroEngine = @import("engine.zig").MacroEngine;
+pub const recursionLimit = @import("budget.zig").recursionLimit;
 pub const Limit = @import("budget.zig").Limit;
 const cfg = @import("cfg.zig");
 const token = @import("token.zig");
@@ -141,6 +142,9 @@ pub const ExpansionDiagnostic = struct {
 };
 
 pub const ExpandOptions = struct {
+    edition: @import("../edition.zig").Edition = .rust2024,
+    input_origins: @import("../edition.zig").Origins = .{},
+    origins: ?*@import("../edition.zig").Origins = null,
     diagnostic: ?ExpansionDiagnostic.Sink = null,
     out_dir: ?*const std.StringHashMapUnmanaged([]u8) = null,
     file_path: []const u8 = "",
@@ -151,7 +155,7 @@ pub const ExpandOptions = struct {
     virtual_files: []const VirtualFile = &.{},
     io: ?std.Io = null,
     base_dir: ?[]const u8 = null,
-    max_depth: u32 = 128,
+    max_depth: ?u32 = null,
     max_tokens: usize = 2_000_000,
     max_calls: usize = 100_000,
     limit: ?*Limit = null,

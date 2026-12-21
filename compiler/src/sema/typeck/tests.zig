@@ -629,3 +629,44 @@ test "borrowck language entry point checks original Rust tokens" {
     try std.testing.expectError(error.UnionTypeMismatch, check(a, "fn f()->A | A {}"));
     try check(a, "fn requires() {} fn f(){ requires(); /* using (fs) */ let s=\"#[blaze::linear]\"; }");
 }
+
+test "borrowck branch exits only reach their targets" {
+    try expectAnalysis(
+        \\fn take(_: String) {}
+        \\fn look(_: &str) {}
+        \\fn main() {
+        \\    for i in 0..3u32 {
+        \\        let shown = format!("key{i}");
+        \\        if i == 1 {
+        \\            take(shown);
+        \\            continue;
+        \\        }
+        \\        look(&shown);
+        \\    }
+        \\    println!("done");
+        \\}
+    , null);
+    try expectAnalysis("fn f(b:bool){ 'outer: loop { let x=String::new(); loop { match b { true=>{ drop(x); continue 'outer; }, false=>break } } drop(x); } }", null);
+    try expectAnalysis("fn f(x:String,b:bool){ loop { if b { match b { true=>drop(x), false=>() } break; } drop(x); return; } }", null);
+    try expectAnalysis("fn f(x:String,b:bool){ if b { drop(x); return; } drop(x); }", null);
+    try expectAnalysis("fn f(x:String,b:bool){ if b { drop(x); panic!(); } drop(x); }", null);
+    try expectAnalysis("fn f(x:String,b:bool){ loop { if b { drop(x); break; } return; } drop(x); }", "use_after_move");
+}
+
+test "borrowck never returning call ends the arm" {
+    try expectAnalysis("mod m { pub fn fail()->! { loop {} } } fn f(x:String,b:bool){ match b { true=>{ drop(x); m::fail() }, false=>() } drop(x); }", null);
+    try expectAnalysis("fn stop()->! { panic!() } fn f(x:String,b:bool){ if b { drop(x); stop(); } drop(x); }", null);
+}
+
+test "borrowck unreachable reads cannot extend a loan" {
+    try expectAnalysis("fn f(mut x:i32){ let r=&x; x=2; return; drop(r); }", null);
+}
+
+test "borrowed inputs need an outlives path to static" {
+    try expectAnalysis("fn keep(x:&'static str)->&'static str { x }", null);
+    try expectAnalysis("fn keep<'a:'static>(x:&'a str)->&'static str { x }", null);
+    try expectAnalysis("struct S; impl<'a> S where 'a: 'static { fn keep(x:&'a str)->&'static str { x } }", null);
+    try expectAnalysis("fn keep<'a,'b:'static>(x:&'a str)->&'static str where 'a: 'b { x }", null);
+    try expectAnalysis("fn leak<'a>(x:&'a str)->&'static str { x }", "lifetime_outlives");
+    try expectAnalysis("fn leak(x:&str)->&'static str { return x; }", "lifetime_outlives");
+}

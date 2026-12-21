@@ -243,12 +243,20 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
     var last_impl: NodeIndex = parser.null_node;
     var last_file: FileId = workspace.NONE;
     var receiver: ImplOwner = undefined;
+    const sysroot = workspace.sysroot_loader.findSysrootCrate(ws);
     for (kinds, 0..) |kind, id| {
         if (kinds.len - id > 8 and (kinds[id + 8] == .method_def or kinds[id + 8] == .const_def))
             frontier.prefetchRead(&ws.files.items(.ast)[file_ids[id + 8]]);
         if ((kind != .method_def and kind != .const_def) or out.items.items(.flags)[id].is_blanket) continue;
         const node = out.items.items(.impl_node)[id];
-        if (node == parser.null_node) continue;
+        if (node == parser.null_node or out.declaring_block.contains(@intCast(id))) continue;
+        if (ws.files.items(.ast)[file_ids[id]].named_impls.get(node)) |tok| {
+            const file = file_ids[id];
+            const sym = ws.interner.lookup(tokText(ws.files.items(.src)[file], &ws.files.items(.lexed)[file], tok)) orelse continue;
+            const witness_id = out.witness(scopes[id], sym) orelse continue;
+            if (kind == .method_def) try out.witness_methods.put(gpa, .{ .witness = witness_id, .name = names[id] }, @intCast(id));
+            continue;
+        }
         const trait_name = out.items.items(.trait_name)[id];
         if (node != last_impl or file_ids[id] != last_file) {
             receiver = try implOwner(gpa, ws, &out, file_ids[id], scopes[id], node, out.items.items(.owner_type)[id]);
@@ -262,6 +270,19 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
             };
             try out.trait_index.add(gpa, .symbol, trait_name, @backingInt(head), names[id], @intCast(id));
             if (receiver == .item) try out.trait_index.add(gpa, .nominal, trait_name, out.nominalOwner(receiver.item), names[id], @intCast(id));
+        }
+        if (kind == .method_def and trait_name == .empty and sysroot == ws.files.items(.crate_id)[last_file]) {
+            const method_token = ws.files.items(.ast)[last_file].nodes.items(.main_tok)[out.items.items(.ast_node)[id]] + 1;
+            if (ws.editionAt(last_file, method_token) == .blaze) {
+                const owner: ImplOwner = switch (receiver) {
+                    .item => |item| .{ .item = out.nominalOwner(item) },
+                    .builtin => receiver,
+                };
+                const slot = try out.extensions.getOrPut(gpa, .{ .receiver = owner, .name = names[id] });
+                if (slot.found_existing) try out.next_method.put(gpa, @intCast(id), slot.value_ptr.*);
+                slot.value_ptr.* = @intCast(id);
+                continue;
+            }
         }
         const declared_owner = switch (receiver) {
             .item => |item| item,

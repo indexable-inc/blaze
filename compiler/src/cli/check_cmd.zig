@@ -51,7 +51,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var target: Target = .{};
     var shared: CommandOptions = .{ .command = .check };
     var resolve_cargo_lock = false;
-    defer shared.deps.deinit(gpa);
+    defer shared.deinit(gpa);
 
     var i: usize = 0;
     var patches = try PatchOptions.init(init.minimal.environ);
@@ -83,18 +83,15 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
     var expansion: @import("../front/macro/mod.zig").ExpansionDiagnostic = .{};
-    const opts: workspace.LoadOptions = .{
+    const opts: workspace.LoadOptions = shared.withSelection(.{
         .expansion_failure = .{ .arena = a, .result = &expansion },
         .heap_policy = effectiveHeapPolicy(patches.policy()),
         .target = platform orelse (workspace.LoadOptions{}).target,
-        .deps = shared.deps.items,
-        .jobs = shared.jobs,
-        .include_tests = shared.tests,
         .environ = init.minimal.environ,
         .resolve_cargo_lock = resolve_cargo_lock,
         .compute_content_hashes = false,
         .dep_interface_only = resolve_cargo_lock,
-    };
+    });
     var load_input = input;
     load_input.json_errors = false;
     var ws = loadPatched(load_input, gpa, io, opts, patches.policy(), null) catch |err| switch (err) {
@@ -432,7 +429,17 @@ pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOpt
     // every worker has finished, then rebind edges in file order.
     lease.pool.parallelForSteal(results.len, &patches, PatchTasks.work);
     for (results, 0..) |result, i| {
-        if (try result) |next| try workspace.commitExpanded(&ws, gpa, tmp, i, next);
+        const patched = result catch |err| switch (err) {
+            error.DeriveExpansionFailed => {
+                if (opts.expansion_failure) |sink| sink.result.* = .{
+                    .file = try sink.arena.dupe(u8, ws.interner.get(ws.files.items(.path)[i])),
+                    .message = "cannot expand derive with this item or helper attribute",
+                };
+                return error.CompileError;
+            },
+            else => return err,
+        };
+        if (patched) |next| try workspace.commitExpanded(&ws, gpa, tmp, i, next);
     }
     return ws;
 }
@@ -451,11 +458,24 @@ const PatchTasks = struct {
     fn patch(self: *PatchTasks, a: Allocator, i: usize) !?workspace.SourceFileRow {
         const row = self.ws.files.get(i);
         if (!std.mem.endsWith(u8, self.ws.interner.get(row.path), ".rs")) return null;
-        const src = try lang.patchRust(a, row.src, &row.lexed, .{ .disabled_crates = self.names }) orelse return null;
+        const Paths = @import("../front/derive_paths.zig").Paths;
+        const config = lang.PatchConfig{ .disabled_crates = self.names };
+        const paths = Paths{ .src = row.src, .lexed = &row.lexed, .ast = &row.ast, .config = config };
+        const canonical = try paths.canonical(a);
+        const input = canonical orelse row.src;
+        const lexed = if (canonical != null) try @import("../front/lexer.zig").lex(a, input) else row.lexed;
+        const src = try lang.patchRust(a, input, &lexed, config) orelse {
+            if (canonical != null) return error.DeriveExpansionFailed;
+            return null;
+        };
         var cfg = row.ast.cfg_env;
         cfg.is_test = self.opts.include_tests;
-        if (cfg.features.len == 0) cfg.features = self.opts.features;
-        return try workspace.parseExpanded(a, row, src, cfg, self.ws.compute_content_hashes);
+        const expanded = try workspace.parseExpanded(a, row, src, cfg, self.ws.compute_content_hashes);
+        if (canonical != null) {
+            const after = Paths{ .src = src, .lexed = &expanded.lexed, .ast = &expanded.ast, .config = config };
+            if (try after.remaining() != null) return error.DeriveExpansionFailed;
+        }
+        return expanded;
     }
 };
 
@@ -511,4 +531,170 @@ test "main.check directory reports only the active compile_error with its source
     try t.expectEqual(3, diag.line);
     try t.expectEqual(3, diag.col);
     try t.expectEqualStrings("missing feature", diag.message);
+}
+
+test "main.check feature selection changes active bodies on a warm workspace" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.createDir(t.io, "src", .default_dir);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "featprobe"
+        \\version = "0.1.0"
+        \\edition = "2021"
+        \\[features]
+        \\pg = []
+    });
+    try dir.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\pub fn ok() -> u32 { 1 }
+        \\#[cfg(feature = "pg")]
+        \\pub fn bad() -> u32 { "not a number" }
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var init: std.process.Init = undefined;
+    init.gpa = t.allocator;
+    init.io = t.io;
+    init.minimal.environ = .empty;
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    // Exercise both check snapshots and module heaps in an isolated test store.
+    const home = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{root}, 0);
+    const vars = [_:null]?[*:0]const u8{home.ptr};
+    if (@hasField(@TypeOf(init.minimal.environ.block), "slice")) init.minimal.environ = .{ .block = .{ .slice = &vars } };
+    var out = Io.Writer.Allocating.init(a);
+    try t.expectEqual(0, try cmdCheck(init, &.{ root, "--json" }, &out.writer));
+    try t.expectEqual(1, try cmdCheck(init, &.{ root, "--json", "--features", "pg" }, &out.writer));
+    try t.expectEqual(1, try cmdCheck(init, &.{ root, "--json", "--all-features" }, &out.writer));
+    try t.expectEqual(0, try cmdCheck(init, &.{ root, "--json", "--no-default-features" }, &out.writer));
+    try t.expectEqual(0, try cmdCheck(init, &.{ root, "--json" }, &out.writer));
+    try t.expectEqual(1, try cmdCheck(init, &.{ root, "--json", "--features=pg" }, &out.writer));
+}
+
+test "main.derived static string field accepts visitors and rejects escaping locals" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const layout =
+        \\#[derive(Debug, Clone, Copy, serde::Deserialize)]
+        \\pub struct Layout {
+        \\    pub root: &'static str,
+        \\}
+    ;
+    const invalid = layout ++
+        \\
+        \\fn bad() {
+        \\    struct Local;
+        \\    impl Local {
+        \\        fn leak() -> &'static u32 { let n = 42u32; &n }
+        \\    }
+        \\}
+    ;
+    for ([_]Bytes{ layout, invalid }, 0..) |src, i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data = src });
+        const file = try tmp.dir.realPathFileAlloc(io, "lib.rs", a);
+        defer a.free(file);
+        var ws = try loadPatched(.{ .path = file }, a, io, .{}, .{}, null);
+        defer ws.deinit(a);
+        var res = try resolve.resolveWorkspace(a, &ws);
+        defer res.deinit(a);
+        var ctx = try typeck.checkWorkspace(a, &ws, &res);
+        defer ctx.deinit(a);
+        for ([_]Bytes{ "visit_map", "visit_seq" }) |method| {
+            for (res.items.items(.name), ctx.fn_sigs.rows) |name, sig| {
+                if (sig != null and eq(ws.interner.get(name), method)) break;
+            } else return error.MissingVisitorBody;
+        }
+        try @import("../sema/check/run.zig").check(a, &ws, &res, &ctx);
+        try std.testing.expectEqual(i, errorCount(&ws, &res, &ctx));
+        if (i == 1) try std.testing.expectEqualStrings("dangling_reference", ctx.diagnostics.items[0].kind);
+    }
+}
+
+test "main.qualified derives resolve on both sides of a helper" {
+    const t = std.testing;
+    const src =
+        \\#[derive(serde::Serialize)]
+        \\#[serde(rename_all = "kebab-case")]
+        \\#[derive(serde::Deserialize)]
+        \\pub struct S;
+    ;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "sd1.rs", .data = src });
+    const path = try dir.dir.realPathFileAlloc(t.io, "sd1.rs", t.allocator);
+    defer t.allocator.free(path);
+    var ws = try loadPatched(.{ .path = path }, t.allocator, t.io, .{}, .{}, null);
+    defer ws.deinit(t.allocator);
+    var res = try resolve.resolveWorkspace(t.allocator, &ws);
+    defer res.deinit(t.allocator);
+    try t.expectEqual(0, res.error_count);
+    for ([_]Bytes{ "serialize", "deserialize" }) |method| {
+        for (res.items.items(.name)) |name| {
+            if (@backingInt(name) != resolve.NONE and eq(ws.interner.get(name), method)) break;
+        } else return error.MissingDerivedMethod;
+    }
+    var ctx = try typeck.checkWorkspace(t.allocator, &ws, &res);
+    defer ctx.deinit(t.allocator);
+    try @import("../sema/check/run.zig").check(t.allocator, &ws, &res, &ctx);
+    try t.expectEqual(0, errorCount(&ws, &res, &ctx));
+}
+
+test "main.a rejected helper cannot disappear beside a successful derive" {
+    const t = std.testing;
+    const src =
+        \\#[derive(serde::Serialize)]
+        \\struct Good;
+        \\#[derive(serde::Serialize)]
+        \\#[serde(rename_all = "bad-case")]
+        \\#[derive(serde::Deserialize)]
+        \\pub struct S;
+    ;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{ .sub_path = "sd1.rs", .data = src });
+    const path = try dir.dir.realPathFileAlloc(t.io, "sd1.rs", t.allocator);
+    defer t.allocator.free(path);
+    if (loadPatched(.{ .path = path }, t.allocator, t.io, .{}, .{}, null)) |ws| {
+        var loaded = ws;
+        loaded.deinit(t.allocator);
+        return error.AcceptedInvalidHelper;
+    } else |err| try t.expectEqual(error.CompileError, err);
+}
+
+test "main.workspace members unify forwarded features before parsing" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.createDirPath(t.io, "a/src");
+    try dir.dir.createDirPath(t.io, "b/src");
+    try dir.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers = [\"a\", \"b\"]" });
+    try dir.dir.writeFile(t.io, .{ .sub_path = "a/Cargo.toml", .data =
+        \\[package]
+        \\name = "a"
+        \\[features]
+        \\extra = ["b/pg"]
+        \\[dependencies]
+        \\b = { path = "../b" }
+    });
+    try dir.dir.writeFile(t.io, .{ .sub_path = "a/src/lib.rs", .data = "pub fn ok() {}" });
+    try dir.dir.writeFile(t.io, .{ .sub_path = "b/Cargo.toml", .data = "[package]\nname = \"b\"\n[features]\npg = []" });
+    try dir.dir.writeFile(t.io, .{ .sub_path = "b/src/lib.rs", .data =
+        \\#[cfg(feature = "pg")]
+        \\pub fn bad() -> u32 { "not a number" }
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var init: std.process.Init = undefined;
+    init.gpa = t.allocator;
+    init.io = t.io;
+    init.minimal.environ = .empty;
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    var out = Io.Writer.Allocating.init(a);
+    try t.expectEqual(0, try cmdCheck(init, &.{ root, "--json" }, &out.writer));
+    try t.expectEqual(1, try cmdCheck(init, &.{ root, "--json", "--features=a/extra" }, &out.writer));
+    try t.expectError(error.UnknownFeature, cmdCheck(init, &.{ root, "--json", "--features=missing" }, &out.writer));
 }

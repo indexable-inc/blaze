@@ -28,6 +28,10 @@ const Files = struct {
         frame(&h, f.ws.interner.get(row.path));
         h.update(std.mem.asBytes(&row.crate_id));
         if (cas.idEql(row.content_id, cas.zero_id)) frame(&h, row.src) else h.update(&row.content_id);
+        for (row.origins.runs.items) |run| {
+            h.update(std.mem.asBytes(&run.start));
+            h.update(&.{@backingInt(run.edition)});
+        }
         var disabled = row.ast.cfg_disabled_nodes.keyIterator();
         while (disabled.next()) |k| h.update(std.mem.asBytes(k));
         h.final(&f.ids[i]);
@@ -49,6 +53,7 @@ pub const Snapshot = struct {
         lease.pool.parallelForSteal(ids.len, Files{ .ws = ws, .ids = ids }, Files.digest);
         var h = Hash.init(.{});
         frame(&h, opts.target);
+        h.update(&opts.featureKey());
         h.update(&.{@intFromBool(ws.include_tests)});
         for (ws.crates.items(.name), ws.crates.items(.edition)) |name, edition| {
             frame(&h, ws.interner.get(name));
@@ -65,7 +70,7 @@ pub const Snapshot = struct {
         h.final(&config);
         return .{ .cache = .{ .a = a, .io = io, .dir = try home.createDirPathOpen(io, ".blaze/store/check", .{}) }, .key = .{
             .crate_name = "blaze.check",
-            .ver = "2",
+            .ver = "3",
             .features_hash = config,
             .content_blake3 = cas.hashDomain("check.files", std.mem.sliceAsBytes(ids)),
         } };

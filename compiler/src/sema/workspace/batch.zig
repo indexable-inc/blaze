@@ -1,3 +1,4 @@
+const Edition = @import("../../front/edition.zig").Edition;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const registry = @import("../../store/registry_store.zig");
@@ -12,7 +13,6 @@ const SourceFileRow = @import("mod.zig").SourceFileRow;
 const LoadOptions = @import("mod.zig").LoadOptions;
 const Workspace = @import("mod.zig").Workspace;
 const MemberMeta = @import("discovery.zig").MemberMeta;
-const matchOwningCrate = @import("discovery.zig").matchOwningCrate;
 const isIgnoredDir = @import("discovery.zig").isIgnoredDir;
 const isSource = @import("discovery.zig").isSource;
 const sourceStamp = @import("discovery.zig").sourceStamp;
@@ -33,7 +33,7 @@ pub const Batch = struct {
     dir: std.Io.Dir,
     io: std.Io,
     base_dir: []const u8,
-    members: []const MemberMeta,
+    members: []MemberMeta,
     compute_content_hashes: bool,
     results: []ParsedFileSlot = undefined,
     shards: []*std.heap.ArenaAllocator,
@@ -41,6 +41,8 @@ pub const Batch = struct {
     tasks: []Task = undefined,
     graph: *CargoGraph,
     root: manifest.Manifest = undefined,
+    selection: @import("membership.zig").Set = .{},
+    use_defaults: bool = false,
     manifest_error: ?anyerror = null,
     scope: ?*registry.Registry = null,
     snapshots: []Snapshot = &.{},
@@ -53,19 +55,53 @@ pub const Batch = struct {
         inputs: std.ArrayListUnmanaged(Input) = .empty,
         failure: ?anyerror = null,
     };
+    /// A cached root with an unchanged stamp already has a token stream.
+    /// Obtain the crate setting before workers re-expand external inputs.
+    pub fn readLimits(self: *Batch, tmp: Allocator) !void {
+        for (self.members, self.ws.crates.items(.root_file)) |*member, id| {
+            if (id == @import("mod.zig").NONE) continue;
+            if (self.scope != null) {
+                const snap = self.snapshots[member.crate_id];
+                if (snap.heap) |heap| {
+                    for (heap.files, snap.ids.items) |file, index| {
+                        if (index != id) continue;
+                        const input = self.files[id];
+                        if (cas.idEql(file.digest, input.digest) and std.mem.eql(u8, file.path, input.path)) {
+                            member.recursion_limit = try macro.recursionLimit(tmp, file.row.src, &file.row.lexed.tokens);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (member.recursion_limit == null) member.recursion_limit = try self.readLimit(tmp, id);
+        }
+    }
+
+    fn readLimit(self: *Batch, tmp: Allocator, idx: usize) !?u32 {
+        const input = &self.files[idx];
+        if (self.scope != null) {
+            input.data = try readStamped(self.dir, self.io, self.shards[0].allocator(), input.path, &input.digest);
+            input.expand = macro.MacroEngine.expansion(input.data);
+        }
+        if (std.mem.find(u8, input.data, "recursion_limit") == null) return @import("../../front/macro/budget.zig").default_depth;
+        var lexed = try lexer.lex(tmp, input.data);
+        defer lexed.deinit(tmp);
+        return try macro.recursionLimit(tmp, input.data, &lexed.tokens);
+    }
+
     pub fn parseFile(self: *Batch, alloc: Allocator, idx: usize) !SourceFileRow {
         const path = self.files[idx].path;
         const input = &self.files[idx];
-        if (self.scope != null) {
+        if (self.scope != null and input.data.len == 0) {
             input.data = try readStamped(self.dir, self.io, alloc, path, &input.digest);
             input.expand = macro.MacroEngine.expansion(input.data);
         }
-        const owner = input.owner orelse matchOwningCrate(path, self.members);
+        const owner = input.owner.?;
         const rel = std.fs.path.dirname(path) orelse "";
         const nested = input.expand != .none and rel.len != 0;
         const base = if (nested) try std.fs.path.join(alloc, &.{ self.base_dir, rel }) else self.base_dir;
         defer if (nested) alloc.free(base);
-        return parseSource(alloc, input.data, owner, &self.members[owner].cfg, self.compute_content_hashes, if (self.scope != null) &input.digest else null, if (input.expand == .none) null else .{ .io = self.io, .base_dir = base, .file_path = path }, .{ .indexed = &self.results[idx].compile_error });
+        return parseSource(alloc, input.data, owner, &self.members[owner].cfg, self.compute_content_hashes, if (self.scope != null) &input.digest else null, if (input.expand == .none) null else .{ .io = self.io, .base_dir = base, .edition = Edition.fromString(self.members[owner].edition), .file_path = path, .max_depth = self.members[owner].recursion_limit }, .{ .indexed = &self.results[idx].compile_error });
     }
 
     fn manifests(self: *Batch) !void {
@@ -73,12 +109,12 @@ pub const Batch = struct {
         const base = self.base_dir;
         const tmp = graph.tmp;
         const root = self.root;
-        if (root.package.name.len > 0 or root.workspace_members.items.len == 0) try register(graph, base, root);
-        for (root.workspace_members.items) |rel| {
-            if (excluded(&root, rel)) continue;
-            const sub = try canonical(graph, try std.fs.path.join(tmp, &.{ base, rel }));
-            if (graph.dirs.contains(sub)) continue;
-            try register(graph, sub, try read(graph, sub) orelse return error.MissingMemberManifest);
+        self.selection = try @import("membership.zig").collect(graph, base, root);
+        for (self.selection.entries.items) |*member| {
+            if (!self.use_defaults) member.selected = true;
+            if (!member.selected) continue;
+            const sub = if (std.mem.eql(u8, member.rel, ".")) base else try canonical(graph, try std.fs.path.join(tmp, &.{ base, member.rel }));
+            if (!graph.dirs.contains(sub)) try register(graph, sub, member.data);
         }
     }
     const Listing = struct {
@@ -211,7 +247,11 @@ pub const Batch = struct {
             count += task.inputs.items.len;
         }
         var inputs = try std.ArrayListUnmanaged(Input).initCapacity(tmp, count);
-        for (self.tasks) |task| inputs.appendSliceAssumeCapacity(task.inputs.items);
+        for (self.tasks) |task| {
+            for (task.inputs.items) |input| {
+                if (!self.root.has_workspace or self.selection.includes(input.path)) inputs.appendAssumeCapacity(input);
+            }
+        }
         self.files = if (self.graph.packages.items.len == 0) &.{} else inputs.items;
         std.mem.sortUnstable(Input, self.files, {}, struct {
             fn less(_: void, a: Input, b: Input) bool {
@@ -225,7 +265,7 @@ pub const Batch = struct {
         @memset(self.results, .{});
         var parse = Parse{ .batch = self, .order = try tmp.alloc(usize, n) };
         self.ws = ws;
-        if (self.scope != null) try restore(self, tmp, pool, gpa, opts);
+        if (self.scope != null) try restore(self, tmp, pool, gpa, opts) else try self.readLimits(tmp);
         var count: usize = 0;
         for (self.results, 0..) |result, i| {
             if (result.failure) |err| return err;
@@ -261,10 +301,29 @@ const ParseMode = union(enum) {
     disk: ?*std.heap.ArenaAllocator,
 };
 
-pub fn parseDisk(alloc: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, owner: u32, path: []const u8, cfg: *const macro.CfgEnv, digest: ?*cas.ContentId) !SourceFileRow {
-    const raw = try readStamped(std.Io.Dir.cwd(), io, alloc, path, digest);
+const DiskInput = struct {
+    alloc: Allocator,
+    scratch: ?*std.heap.ArenaAllocator = null,
+    io: std.Io,
+    ws: *const Workspace,
+    owner: u32,
+    edition: Edition,
+    path: []const u8,
+    cfg: *const macro.CfgEnv,
+    limit: ?u32,
+    digest: ?*cas.ContentId = null,
+};
+
+pub fn parseDisk(input: DiskInput) !SourceFileRow {
+    const path = input.path;
+    const raw = try readStamped(std.Io.Dir.cwd(), input.io, input.alloc, path, input.digest);
     const expand = macro.MacroEngine.expansion(raw) != .none or std.mem.find(u8, raw, "macro_use") != null;
-    return parseSource(alloc, raw, owner, cfg, ws.compute_content_hashes, digest, if (expand) .{ .io = io, .base_dir = std.fs.path.dirname(path) orelse "." } else null, .{ .disk = scratch });
+    return parseSource(input.alloc, raw, input.owner, input.cfg, input.ws.compute_content_hashes, input.digest, if (expand) .{
+        .max_depth = input.limit,
+        .io = input.io,
+        .edition = input.edition,
+        .base_dir = std.fs.path.dirname(path) orelse ".",
+    } else null, .{ .disk = input.scratch });
 }
 
 fn parseSource(alloc: Allocator, raw: []u8, owner: u32, cfg: *const macro.CfgEnv, hash: bool, digest: ?*cas.ContentId, expansion: ?macro.ExpandOptions, mode: ParseMode) !SourceFileRow {

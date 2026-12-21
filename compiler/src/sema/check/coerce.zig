@@ -21,6 +21,14 @@ fn name(b: anytype, ty: u32, depth: u8) E!?S {
     }
     const row = b.ctx.types.get(ty);
     switch (row.tag) {
+        .via => {
+            const inner = try name(b, row.a, depth + 1) orelse return null;
+            return try std.fmt.allocPrint(b.a, "{s} via {s}", .{ inner, b.ws.interner.get(b.res.witnesses.items[row.b].name) });
+        },
+        .set_ty => {
+            const inner = try name(b, row.a, depth + 1) orelse return null;
+            return try std.fmt.allocPrint(b.a, "BTreeSet<{s}>", .{inner});
+        },
         .prim => return b.ctx.builtinOwner(ty),
         .generic_param => return b.ws.interner.get(@fromBackingInt(row.a)),
         .struct_ty, .enum_ty => return b.ws.interner.get(b.ctx.structNameSym(ty) orelse return null),
@@ -60,6 +68,7 @@ pub fn coerce(b: anytype, n: u32, actual: u32, expected: u32) E!u32 {
     if (from < b.ctx.types.len and to < b.ctx.types.len) {
         const src = b.ctx.types.get(from);
         const dst = b.ctx.types.get(to);
+        if (b.ctx.witness_types.len != 0 and converts(b.ctx, from, to, 0)) return to;
         // The interner reserves a primitive ID for the shared byte slice.
         if (to == t.TY_SLICE_U8 and isRef(src.tag)) {
             const child = b.ctx.types.get(src.a);
@@ -86,4 +95,24 @@ pub fn coerce(b: anytype, n: u32, actual: u32, expected: u32) E!u32 {
     if (std.mem.eql(u8, want, got)) return b.unknown("generic arguments");
     try b.fail(b.tok[n], "E0308", try std.fmt.allocPrint(b.a, "expected `{s}`, found `{s}`", .{ want, got }));
     return t.TY_ERROR;
+}
+
+fn converts(ctx: *const @import("../typeck/context.zig").TypeContext, from: u32, to: u32, depth: u8) bool {
+    if (from == to) return true;
+    if (depth == 32) return false;
+    const x = ctx.types.get(from);
+    const y = ctx.types.get(to);
+    if (x.tag == .via) return x.a == to;
+    if (y.tag == .via) return y.a == from;
+    if (x.tag != y.tag or x.b != y.b) return false;
+    switch (x.tag) {
+        .ref_imm, .ref_mut, .array, .slice => return converts(ctx, x.a, y.a, depth + 1),
+        .tuple => {
+            for (ctx.extra_types.items[x.a..][0..x.b], ctx.extra_types.items[y.a..][0..y.b]) |l, r| {
+                if (!converts(ctx, l, r, depth + 1)) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
 }

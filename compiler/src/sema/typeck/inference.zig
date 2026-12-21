@@ -78,7 +78,7 @@ fn occursInDepth(self: *TypeContext, root: u32, input: TypeId, depth: u32) bool 
     const b = self.types.items(.b)[ty];
     switch (tag) {
         .type_var => return self.ufFind(a) == root,
-        .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty, .dyn_callable => return occursInDepth(self, root, a, depth + 1),
+        .via, .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty, .dyn_callable => return occursInDepth(self, root, a, depth + 1),
         .result_ty, .map_ty => return occursInDepth(self, root, a, depth + 1) or
             occursInDepth(self, root, b, depth + 1),
         .closure_ty => return occursInDepth(self, root, b, depth + 1),
@@ -141,7 +141,7 @@ pub fn unify(self: *TypeContext, a_in: TypeId, b_in: TypeId) bool {
     if (tags[a] == tags[b]) {
         return switch (tags[a]) {
             .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .weak_ty, .slice, .atomic_ty, .option_ty => self.unify(as[a], as[b]),
-            .array, .cow_ty => bs[a] == bs[b] and self.unify(as[a], as[b]),
+            .via, .array, .cow_ty => bs[a] == bs[b] and self.unify(as[a], as[b]),
             .result_ty => self.unify(as[a], as[b]) and self.unify(bs[a], bs[b]),
             else => a == b,
         };

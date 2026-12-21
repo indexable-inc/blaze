@@ -123,6 +123,7 @@ pub const NodeTag = enum(u8) {
     ty_fn_ptr,
     ty_paren,
     ty_macro,
+    ty_via, // lhs: base type, main_tok: via, rhs: witness path
 };
 
 comptime {
@@ -167,7 +168,7 @@ pub const DeriveFlags = packed struct(u8) {
     debug: bool = false,
     default: bool = false,
     hash: bool = false,
-    _pad: u1 = 0,
+    unexpanded: bool = false,
 
     pub fn any(self: DeriveFlags) bool {
         return @as(u8, @bitCast(self)) != 0;
@@ -195,6 +196,11 @@ pub const Ast = struct {
     /// Borrowed from source during module discovery. The store persists resolved edges.
     module_paths: std.AutoHashMapUnmanaged(NodeIndex, []const u8) = .empty,
     /// Nodes excluded by a predicate other than exact #[cfg(test)].
+    named_impls: std.AutoHashMapUnmanaged(NodeIndex, u32) = .empty,
+    /// Includes occurrences in balanced generic argument spans.
+    witness_scopes: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
+    impl_capabilities: std.AutoHashMapUnmanaged(NodeIndex, u32) = .empty,
+    via_tokens: std.AutoHashMapUnmanaged(u32, void) = .empty,
     negative_impls: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     cfg_disabled_nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
     /// Items annotated with #[cfg(test)].
@@ -246,6 +252,10 @@ pub const Ast = struct {
         self.extra_data.deinit(gpa);
         self.link_names.deinit(gpa);
         self.module_paths.deinit(gpa);
+        self.named_impls.deinit(gpa);
+        self.witness_scopes.deinit(gpa);
+        self.impl_capabilities.deinit(gpa);
+        self.via_tokens.deinit(gpa);
         self.negative_impls.deinit(gpa);
         self.cfg_disabled_nodes.deinit(gpa);
         self.cfg_test_nodes.deinit(gpa);
@@ -312,6 +322,7 @@ pub const Ast = struct {
     }
 
     pub const ImplInfo = struct {
+        name_tok: ?u32 = null,
         is_negative: bool = false,
         negated_trait_ty: NodeIndex = null_node,
         trait_ty: NodeIndex,
@@ -328,6 +339,7 @@ pub const Ast = struct {
         }
         const negative = self.isNegativeImpl(node);
         return .{
+            .name_tok = self.named_impls.get(node),
             .is_negative = negative,
             .negated_trait_ty = if (negative) slice[0] else null_node,
             .trait_ty = if (negative) null_node else slice[0],

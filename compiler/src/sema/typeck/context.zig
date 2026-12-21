@@ -38,7 +38,7 @@ const inference_mod = @import("inference.zig");
 const layout_mod = @import("layout.zig");
 const generics_mod = @import("generics.zig");
 
-pub const SignatureName = struct { sym: SymId = .empty, name: []const u8 = "", scope: resolve.ScopeId = 0, ty: TypeId = TY_ERROR };
+pub const SignatureName = struct { edition: @import("../../front/edition.zig").Edition = .rust2024, sym: SymId = .empty, name: []const u8 = "", scope: resolve.ScopeId = 0, ty: TypeId = TY_ERROR };
 
 // Indexed by the same dense ItemId as Signatures. TY_ERROR is a valid
 // resolved alias, so keep the unpublished state distinct.
@@ -113,6 +113,8 @@ pub const TypeContext = struct {
 
     // Borrowed only during pass 4, after all aliases and nominal IDs are fixed.
     collecting_inputs: ?InputGenerics = null,
+    via_sites: std.AutoHashMapUnmanaged(struct { file: u32, token: u32 }, bool) = .empty,
+    witness_types: []TypeId = &.{},
     signature_names: []SignatureName = &.{},
 
     const HostType = resolve.HostType;
@@ -273,7 +275,7 @@ pub const TypeContext = struct {
         var a = row.a;
         var b = row.b;
         switch (row.tag) {
-            .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty => a = try self.importLowerType(gpa, source, prefix, a) orelse return null,
+            .via, .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty => a = try self.importLowerType(gpa, source, prefix, a) orelse return null,
             .result_ty, .map_ty => {
                 a = try self.importLowerType(gpa, source, prefix, a) orelse return null;
                 b = try self.importLowerType(gpa, source, prefix, b) orelse return null;
@@ -356,6 +358,10 @@ pub const TypeContext = struct {
     }
 
     pub fn deinit(self: *TypeContext, gpa: Allocator) void {
+        if (!self.is_lower_snapshot) {
+            self.via_sites.deinit(gpa);
+            gpa.free(self.witness_types);
+        }
         self.diagnostics.deinit(gpa);
         self.bodies.reasons.deinit(gpa);
         if (!self.is_lower_snapshot) self.checked_literals.deinit(gpa);

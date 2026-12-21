@@ -1,4 +1,5 @@
 //! Priority-scheduled discovery and expansion with ordered DFS publication.
+const Edition = @import("../front/edition.zig").Edition;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cas = @import("../cas.zig");
@@ -17,6 +18,7 @@ pub const CrateLoadSpec = struct {
     crate_id: u32,
     name: []const u8,
     root_path: []const u8,
+    edition: []const u8 = "2024",
     cfg: macro.CfgEnv,
     locked: ?*const manifest.LockPackage = null,
 };
@@ -47,6 +49,7 @@ const Job = struct {
     local: ?Workspace = null,
     root_size: u64 = 0,
     imports_macros: bool = false,
+    recursion_limit: ?u32 = null,
     validation: []Validation = &.{},
     pending: usize = 0,
     failed: bool = false,
@@ -62,7 +65,13 @@ const Job = struct {
     fn probe(self: *Job, opts: api.LoadOptions, shared: ?registry.Registry) !void {
         const pkg = self.spec.locked orelse {
             if (opts.heap_policy == .all and shared != null and shared.?.heaps)
-                self.heap_key = opts.snapshotSlot("modules.stat.v1", self.spec.root_path, self.spec.name, self.spec.cfg);
+                self.heap_key = opts.snapshotSlot(.{
+                    .mode = "modules.stat.v1",
+                    .root = self.spec.root_path,
+                    .name = self.spec.name,
+                    .edition = self.spec.edition,
+                    .cfg = self.spec.cfg,
+                });
             return;
         };
         const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
@@ -79,7 +88,7 @@ const Job = struct {
             .crate_name = pkg.name,
             .version = pkg.version,
             .source_blake3 = if (crates_io) source else cas.hashDomain("blaze.other.registry.v1", &(cas.hashRaw(pkg.source orelse "") ++ source)),
-            .features_hash = api.depPackKey(pkg, checksum, self.spec.cfg, opts.include_tests),
+            .features_hash = api.depPackKey(pkg, checksum, self.spec.edition, self.spec.cfg, opts),
             .target_triple = opts.target,
         };
         const key = self.key.?.valId();
@@ -114,13 +123,26 @@ const Job = struct {
         try local.files.ensureTotalCapacity(a, self.paths.count());
         try local.mod_files.ensureTotalCapacity(a, self.paths.count());
         _ = try self.root.?.emit(a, local, 0);
+        // Worker-local file and crate IDs start at zero. Restore the
+        // package ID on publication, including for macro-generated modules.
+        @memset(local.files.items(.crate_id), 0);
+        try local.crates.append(a, .{
+            .name = try local.interner.intern(a, self.spec.name),
+            .edition = try local.interner.intern(a, self.spec.edition),
+            .sysroot_tier = api.detectSysrootTier(&local.files.items(.ast)[0].summary),
+            .root_file = 0,
+            .file_start = 0,
+            .file_len = @intCast(local.files.len),
+            .dep_start = 0,
+            .dep_len = 0,
+        });
         try api.expandModuleTree(local, a, .{ .disk = io }, 0, self.spec.cfg);
     }
 
     fn publish(self: *Job, gpa: Allocator, ws: *Workspace) !void {
         std.debug.assert(ws.crates.len == self.spec.crate_id);
         const name = try ws.interner.intern(gpa, self.spec.name);
-        const edition = try ws.interner.intern(gpa, "2024");
+        const edition = try ws.interner.intern(gpa, self.spec.edition);
         const start: u32 = @intCast(ws.files.len);
         if (self.heap) |heap| {
             if (self.key == null and ws.compute_content_hashes) heap.restoreContentIds();
@@ -135,6 +157,7 @@ const Job = struct {
         } else if (self.local) |*local| {
             for (0..local.files.len) |i| {
                 var row = local.files.get(i);
+                row.crate_id = self.spec.crate_id;
                 row.path = try ws.interner.intern(gpa, local.interner.get(row.path));
                 row.batch_owned = true;
                 try ws.files.append(gpa, row);
@@ -204,10 +227,24 @@ const Node = struct {
 
     fn load(self: *Node, a: Allocator, scratch: *std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace) !void {
         if (!self.parsed) {
-            self.row = try @import("workspace/batch.zig").parseDisk(a, scratch, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg, if (self.job.key == null and self.job.heap_key != null) &self.digest else null);
+            self.row = try @import("workspace/batch.zig").parseDisk(.{
+                .alloc = a,
+                .scratch = scratch,
+                .io = io,
+                .ws = ws,
+                .owner = self.job.spec.crate_id,
+                .edition = Edition.fromString(self.job.spec.edition),
+                .path = self.path,
+                .cfg = &self.job.spec.cfg,
+                .limit = self.job.recursion_limit,
+                .digest = if (self.job.key == null and self.job.heap_key != null) &self.digest else null,
+            });
             // Only the root is running until finishParse publishes its children.
             // A textual hint affects scheduling only, never macro visibility.
-            if (self.depth == 0) self.job.imports_macros = std.mem.find(u8, self.row.src, "macro_use") != null;
+            if (self.depth == 0) {
+                self.job.recursion_limit = try macro.recursionLimit(a, self.row.src, &self.row.lexed.tokens);
+                self.job.imports_macros = std.mem.find(u8, self.row.src, "macro_use") != null;
+            }
             self.parsed = true;
         }
         const ast = &self.row.ast;
@@ -326,7 +363,9 @@ const Validation = struct {
         if (!cas.idEql(stamp, file.digest)) {
             const data = try api.readSource(.cwd(), io, a, path);
             if (!api.externalInput(data, job.spec.cfg)) return;
-            const expanded = try macro.MacroEngine.expandSource(a, data, &job.spec.cfg, .{ .io = io, .base_dir = std.fs.path.dirname(path) orelse "." }) orelse data;
+            const root = files[0].row;
+            const limit = try macro.recursionLimit(a, root.src, &root.lexed.tokens);
+            const expanded = try macro.MacroEngine.expandSource(a, data, &job.spec.cfg, .{ .max_depth = limit, .edition = Edition.fromString(job.spec.edition), .io = io, .base_dir = std.fs.path.dirname(path) orelse "." }) orelse data;
             if (!cas.idEql(cas.hashRaw(&(stamp ++ cas.hashRaw(expanded))), file.digest)) return;
         }
         var node = Node{ .job = job, .path = path, .size = stat.size, .depth = if (self.index == 0) 0 else 1, .best_depth = 0, .parsed = true, .row = file.row };
