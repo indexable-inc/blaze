@@ -121,6 +121,13 @@ pub const Registry = struct {
     }
 
     pub fn writeHeap(self: *const Registry, a: A, key: Id, ws: *const api.Workspace, crate_id: u32) !void {
+        return self.writeSnapshot(a, key, ws, crate_id, null, null);
+    }
+
+    // Keep one BZDH layout. Immutable entries carry the rendered content ID.
+    // Mutable entries carry a source fingerprint in the same digest column.
+    // Their readers compute the rendered ID separately when requested.
+    pub fn writeSnapshot(self: *const Registry, a: A, key: Id, ws: *const api.Workspace, crate_id: u32, indices: ?[]const u32, inputs: ?[]const Id) !void {
         const io = self.storage.io;
         const dir = self.storage.dir;
         const path = heapPath(key);
@@ -131,7 +138,10 @@ pub const Registry = struct {
         e.buf.items[40..72].* = key;
         const crate = ws.crates.get(crate_id);
         try e.word(crate.file_len);
-        for (0..crate.file_len) |i| try e.file(ws, crate.file_start + @as(u32, @intCast(i)), crate.file_start, crate.file_len);
+        for (0..crate.file_len) |i| {
+            const index = if (indices) |ids| ids[i] else crate.file_start + @as(u32, @intCast(i));
+            try e.file(ws, index, crate.file_start, if (indices == null) crate.file_len else 0, if (inputs) |digests| digests[i] else null);
+        }
         const payload = e.buf.items[40..];
         const leaves = try a.alloc(Id, blockCount(payload));
         defer a.free(leaves);
@@ -174,10 +184,13 @@ pub fn identity(registry_id: Id, root: B) Id {
     return cas.hashDomain(magic, &(registry_id ++ cas.hashRaw(root)));
 }
 const Edge = extern struct { node: u32, child: u32 };
-const File = struct { path: B, row: api.SourceFileRow, edges: []const Edge, traits: TraitSummary };
+const File = struct { digest: Id, path: B, row: api.SourceFileRow, edges: []const Edge, traits: TraitSummary };
 pub const Heap = struct {
     mapping: []align(std.heap.page_size_min) const u8,
-    files: []const File,
+    files: []File,
+    pub fn restoreContentIds(self: Heap) void {
+        for (self.files) |*file| file.row.content_id = cas.hashDomain("blaze.src.v1", file.row.src);
+    }
     pub fn deinit(self: *Heap) void {
         store.releaseMapping(self.mapping);
         self.* = undefined;
@@ -227,11 +240,11 @@ const Encoder = struct {
             @memcpy(tight.items(field), list.items(field));
         }
     }
-    fn file(e: *Encoder, ws: *const api.Workspace, index: u32, start: u32, count: u32) !void {
+    fn file(e: *Encoder, ws: *const api.Workspace, index: u32, start: u32, count: u32, input: ?Id) !void {
         const row = ws.files.get(index);
         try e.string(ws.interner.get(row.path));
         try e.string(row.src);
-        const id = if (cas.idEql(row.content_id, cas.zero_id)) cas.hashDomain("blaze.src.v1", row.src) else row.content_id;
+        const id = input orelse if (cas.idEql(row.content_id, cas.zero_id)) cas.hashDomain("blaze.src.v1", row.src) else row.content_id;
         try e.buf.appendSlice(e.a, &id);
         try e.word(row.lexed.invalid_count);
         try e.word(row.lexed.doc_comment_count);
@@ -252,6 +265,7 @@ const Encoder = struct {
         const pos = e.buf.items.len;
         try e.word(0);
         for (ast.rootItems()) |node| {
+            if (count == 0) break;
             const child = ws.lookupModFile(index, node) orelse continue;
             if (child < start or child - start >= count) return error.ExternalModule;
             try e.word(node);
@@ -340,7 +354,7 @@ const Decoder = struct {
         }
         const edges: []const Edge = @alignCast(std.mem.bytesAsSlice(Edge, try d.take(@as(usize, try d.word()) * 8)));
         for (edges) |edge| if (edge.node >= ast.nodes.len or edge.child >= count) return error.Corrupt;
-        return .{ .path = path, .edges = edges, .traits = try decodeTraits(d, &ast), .row = .{ .src = src, .path = .empty, .crate_id = id, .batch_owned = true, .owns_src = false, .content_id = if (hash) digest else cas.zero_id, .ast = ast, .lexed = .{ .tokens = tokens, .invalid_count = invalid, .doc_comment_count = docs } } };
+        return .{ .digest = digest, .path = path, .edges = edges, .traits = try decodeTraits(d, &ast), .row = .{ .src = src, .path = .empty, .crate_id = id, .batch_owned = true, .owns_src = false, .content_id = if (hash) digest else cas.zero_id, .ast = ast, .lexed = .{ .tokens = tokens, .invalid_count = invalid, .doc_comment_count = docs } } };
     }
 };
 // Graph cfg strings die before the Workspace. Retain one snapshot per crate.
