@@ -86,6 +86,7 @@ pub const TypeContext = struct {
 
     error_count: u32 = 0,
     provisional_layout: bool = false,
+    owned_input_generics: std.ArrayListUnmanaged([]SymId) = .empty,
 
     // Borrowed only during pass 4, after all aliases and nominal IDs are fixed.
     collecting_inputs: ?InputGenerics = null,
@@ -217,6 +218,14 @@ pub const TypeContext = struct {
         return self;
     }
 
+    pub fn saveInputGenerics(self: *TypeContext, gpa: Allocator, syms: []const SymId) Allocator.Error![]const SymId {
+        if (syms.len == 0) return &.{};
+        const copy = try gpa.dupe(SymId, syms);
+        errdefer gpa.free(copy);
+        try self.owned_input_generics.append(gpa, copy);
+        return copy;
+    }
+
     pub fn deinit(self: *TypeContext, gpa: Allocator) void {
         self.diagnostics.deinit(gpa);
         self.diag_strings.promote(gpa).deinit();
@@ -234,6 +243,8 @@ pub const TypeContext = struct {
         self.enum_payload_field_names.deinit(gpa);
         self.fn_params.deinit(gpa);
         gpa.free(self.fn_sigs.rows);
+        for (self.owned_input_generics.items) |syms| gpa.free(syms);
+        self.owned_input_generics.deinit(gpa);
         self.item_to_type.deinit(gpa);
         self.generic_type_cache.deinit(gpa);
         self.* = .{};

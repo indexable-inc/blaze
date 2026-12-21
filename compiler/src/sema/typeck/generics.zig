@@ -53,9 +53,11 @@ pub fn nextGenericArg(tags: []const lexer.TokenTag, cursor: *u32, close: u32) ?[
 }
 
 pub const GenericParamList = struct {
-    defaults: [8]?struct { start: u32, end: u32 } = @splat(null),
-    syms: [8]SymId = @splat(.empty),
-    is_const: [8]bool = @splat(false),
+    pub const max_params = TypeSubst.max_type_params + TypeSubst.max_const_params;
+
+    defaults: [max_params]?struct { start: u32, end: u32 } = @splat(null),
+    syms: [max_params]SymId = @splat(.empty),
+    is_const: [max_params]bool = @splat(false),
     len: u8 = 0,
 };
 
@@ -126,7 +128,7 @@ fn extractGenericParamsAfterTok(gpa: Allocator, ws: *workspace.Workspace, file_i
                 if (depth == 1 and expect_param) next_is_const = true;
             },
             .ident => {
-                if (depth == 1 and expect_param and out.len < 8) {
+                if (depth == 1 and expect_param and out.len < out.syms.len) {
                     out.syms[out.len] = try ws.interner.intern(gpa, resolve.tokText(src, lexed, t));
                     out.is_const[out.len] = next_is_const;
                     out.len += 1;
@@ -168,8 +170,8 @@ pub fn instantiateGenericTypeFromTokens(
     const tok_tags = call_lexed.tokens.items(.tag);
 
     // Split top-level comma-separated generic args (skipping lifetimes `'a`).
-    var arg_starts: [8]u32 = undefined;
-    var arg_ends: [8]u32 = undefined;
+    var arg_starts: [GenericParamList.max_params]u32 = undefined;
+    var arg_ends: [GenericParamList.max_params]u32 = undefined;
     var arg_len: usize = 0;
     var seg_s = args_start;
     var d: u32 = 0;
@@ -181,7 +183,7 @@ pub fn instantiateGenericTypeFromTokens(
             .shr => d -|= 2,
             .comma => {
                 if (d == 0) {
-                    if (k > seg_s and tok_tags[seg_s] != .lifetime and arg_len < 8) {
+                    if (k > seg_s and tok_tags[seg_s] != .lifetime and arg_len < arg_starts.len) {
                         arg_starts[arg_len] = seg_s;
                         arg_ends[arg_len] = k;
                         arg_len += 1;
@@ -192,7 +194,7 @@ pub fn instantiateGenericTypeFromTokens(
             else => {},
         }
     }
-    if (args_end > seg_s and seg_s < tok_tags.len and tok_tags[seg_s] != .lifetime and arg_len < 8) {
+    if (args_end > seg_s and seg_s < tok_tags.len and tok_tags[seg_s] != .lifetime and arg_len < arg_starts.len) {
         arg_starts[arg_len] = seg_s;
         arg_ends[arg_len] = args_end;
         arg_len += 1;
@@ -223,7 +225,7 @@ pub fn instantiateGenericTypeFromTokens(
                     cval = evalConstU64(ws, res, ctx, cfi, init_e, outer_subst, 0) orelse 0;
                 }
             }
-            if (c_idx < 4) key.const_args[c_idx] = cval;
+            key.setConstArg(c_idx, cval);
             c_idx += 1;
             item_subst.addConst(gparams.syms[gi], cval);
         } else {
@@ -469,12 +471,13 @@ pub fn substituteType(self: *TypeContext, gpa: Allocator, ty: TypeId, subst: *co
         .set_ty => self.internSet(gpa, try self.substituteType(gpa, a, subst)),
         .cow_ty => internRaw(self, gpa, .cow_ty, try self.substituteType(gpa, a, subst), b),
         .tuple => blk: {
-            var elems: [8]TypeId = undefined;
-            const n = @min(b, 8);
-            for (0..n) |i| {
-                elems[i] = try self.substituteType(gpa, self.extra_types.items[a + i], subst);
+            var stack_elems: [16]TypeId = undefined;
+            const elems = if (b <= stack_elems.len) stack_elems[0..b] else try gpa.alloc(TypeId, b);
+            defer if (b > stack_elems.len) gpa.free(elems);
+            for (elems, 0..) |*elem, i| {
+                elem.* = try self.substituteType(gpa, self.extra_types.items[a + i], subst);
             }
-            break :blk self.internTuple(gpa, elems[0..n]);
+            break :blk self.internTuple(gpa, elems);
         },
         else => ty,
     };
