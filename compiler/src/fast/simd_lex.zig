@@ -1,5 +1,7 @@
 //! Rust token boundaries in original UTF-8 byte offsets.
 const std = @import("std");
+const m5_alien = @import("../accel/m5_alien.zig");
+const pmull_lexer = @import("../accel/pmull_lexer.zig");
 const A = std.mem.Allocator;
 pub const Tag = enum(u8) {
     eof = 0,
@@ -329,8 +331,47 @@ inline fn scanSimd(comptime m: Mode, s: []const u8, start: usize) usize {
         const b: V = p[i..][0..16].*;
         const stop_m = stops(m, b);
         if (stop_m != 0) return i + (if (comptime little) @ctz(stop_m) >> 2 else @ctz(stop_m));
+        // Keep the cheap first vector for short literals.
+        if (comptime m == .string and little) {
+            if (n - i >= 80) return scanStringBlocks(s, i + 16);
+        }
     }
     return scan(false, m, s, i);
+}
+
+fn scanStringBlocks(s: []const u8, start: usize) usize {
+    var i = start;
+    while (s.len - i >= 64) {
+        const bytes: @Vector(64, u8) = s[i..][0..64].*;
+        const quotes: u64 = @bitCast(bytes == @as(@TypeOf(bytes), @splat('"')));
+        const slashes: u64 = @bitCast(bytes == @as(@TypeOf(bytes), @splat('\\')));
+        var carry = false;
+        const quote_mask = quotes & ~pmull_lexer.escaped(slashes, &carry);
+        // Enter the block inside a literal. The first outside bit closes it.
+        const outside = m5_alien.pmullPrefixXor64(quote_mask);
+        if (outside != 0) return i + @ctz(outside);
+        i += 64;
+        // Position 64 is even, so only an odd-start carry escapes it.
+        if (i < s.len) i += @intFromBool(carry);
+    }
+    return scan(false, .string, s, i);
+}
+
+test "simd_lex: odd and even escape runs straddling quote blocks" {
+    for (0..68) |slashes| {
+        for (79..83) |position| {
+            var src: [155]u8 = @splat('a');
+            src[0] = '"';
+            @memset(src[position - slashes .. position], '\\');
+            src[position] = '"';
+            src[150] = '"';
+            var expected: usize = undefined;
+            var actual: usize = undefined;
+            const tag = quoted(false, &src, 0, false, 0, .str_lit, &expected);
+            try std.testing.expectEqual(tag, quoted(true, &src, 0, false, 0, .str_lit, &actual));
+            try std.testing.expectEqual(expected, actual);
+        }
+    }
 }
 
 inline fn scan(comptime fast: bool, comptime m: Mode, s: []const u8, start: usize) usize {
