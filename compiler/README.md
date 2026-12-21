@@ -24,7 +24,7 @@ total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_T
 one test may take. Tests must not depend on order. Never assert on elapsed time in `test`: assert the
 cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs one test at a time.
 
-The first test build needs curl, tar and network access for the ripgrep fixture.
+The first test build needs curl and network access for the ripgrep fixture.
 Zig caches the verified tree and registry in its build cache. Test workers receive
 that registry as CARGO_HOME. The runner prints each skipped test by name.
 

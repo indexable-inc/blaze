@@ -81,7 +81,18 @@ pub fn extract(a: A, io: Io, tmp: S, url: S, checksum: ?S) !void {
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         if (!eq(expected, &std.fmt.bytesToHex(digest, .lower))) return error.CrateChecksumMismatch;
     }
-    try run(a, io, &.{ "tar", "-xzf", tar, "-C", tmp, "--strip-components=1" });
+    // Extract through the directory handle. Host tar tools disagree about
+    // drive letters, backslashes and long paths on Windows.
+    const dir = try cwd().openDir(io, tmp, .{});
+    defer dir.close(io);
+    const file = try cwd().openFile(io, tar, .{});
+    defer file.close(io);
+    var input_buffer: [16384]u8 = undefined;
+    var input = file.reader(io, &input_buffer);
+    const window = try a.alloc(u8, std.compress.flate.max_window_len);
+    defer a.free(window);
+    var gzip: std.compress.flate.Decompress = .init(&input.interface, .gzip, window);
+    try std.tar.extract(io, dir, &gzip.reader, .{ .strip_components = 1 });
 }
 
 fn clone(a: A, io: Io, tmp: S, s: RemoteSpec) !void {
