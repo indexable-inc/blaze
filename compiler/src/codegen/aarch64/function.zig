@@ -106,6 +106,7 @@ pub fn compileFunction(
         block_word_off[b_idx] = @intCast(code.items.len);
 
         var i: u32 = blk.inst_start + 1;
+        if (mode == .native and blk.inst_end - i == 4 and try emitByteFill(allocator, code, func, allocation, b_idx, i)) i += 3;
         while (i < blk.inst_end) : (i += 1) {
             const op = ops[i];
             const dst = locs[i];
@@ -759,5 +760,60 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
         if (tag == .remat or tag == .stack_obj or a.iv_end[v] >= u) continue;
         for (a.locs[i + 1 .. u]) |gap| if (gap.tag != .remat) return false;
     }
+    return true;
+}
+
+// A single-entry latch with no effects except base[i] = byte and i += 1.
+// The unsigned header test proves i < end. Keep the original backedge
+// (including its phi move), returning to the header with i == end.
+fn emitByteFill(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, alloc: regalloc.Allocation, body: u32, i: u32) !bool {
+    const s = &f.insts;
+    const addr = s.get(i);
+    const step = s.get(i + 1);
+    const store = s.get(i + 2);
+    const back = s.get(i + 3);
+    if (addr.op != .gep or addr.aux != 1 or step.op != .add or step.lhs != addr.rhs or store.op != .store8 or store.lhs != i or store.aux != 0 or back.op != .jump) return false;
+    if (alloc.use_count[i] != 1 or alloc.use_count[i + 1] != 1) return false;
+    const one = s.get(step.rhs);
+    const byte = s.get(store.rhs);
+    if (one.op != .const_u64 or one.constVal() != 1 or byte.op != .const_u64) return false;
+    const preds = f.predsOf(body);
+    if (preds.len != 1 or preds[0] != back.aux) return false;
+    const header = f.blocks.items[back.aux];
+    const idx = addr.rhs;
+    if (addr.lhs == idx or s.get(idx).ty != .u64) return false;
+    if (header.inst_start + 1 != idx or header.inst_end != idx + 3 or s.get(idx).op != .phi) return false;
+    const test_inst = s.get(idx + 1);
+    const branch = s.get(idx + 2);
+    if (test_inst.op != .cmp_ult or test_inst.lhs != idx or test_inst.rhs == idx or branch.op != .branch or branch.lhs != idx + 1 or branch.rhs != body or branch.aux == body) return false;
+    for (f.phiArgsOf(idx)) |arg| {
+        if (arg.block == body and arg.value == i + 1) break;
+    } else return false;
+    const locs = alloc.locs;
+    if (locs[addr.lhs].tag != .reg or locs[idx].tag != .reg or locs[test_inst.rhs].tag != .reg) return false;
+    const base: u5 = @intCast(locs[addr.lhs].val);
+    const start: u5 = @intCast(locs[idx].val);
+    const end: u5 = @intCast(locs[test_inst.rhs].val);
+    try emitImm64(a, code, SCR2, (byte.constVal() & 255) * 0x0101010101010101, .native);
+    // For at least eight bytes, cover the tail with a final overlapping
+    // word ending exactly at end. No load or store crosses the range.
+    try code.appendSlice(a, &.{
+        enc.movReg(SCR0, start),
+        enc.subReg(SCR1, end, start),
+        enc.cmpImm(SCR1, 8),
+        enc.bCond(.cc, 8),
+        enc.subImm(SCR1, end, 8, false),
+        enc.strRegShift(SCR2, base, SCR0, false),
+        enc.addImm(SCR0, SCR0, 8, false),
+        enc.cmpReg(SCR0, SCR1),
+        enc.bCond(.cc, -3),
+        enc.strRegShift(SCR2, base, SCR1, false),
+        enc.b(5),
+        enc.strbReg(SCR2, base, SCR0),
+        enc.addImm(SCR0, SCR0, 1, false),
+        enc.cmpReg(SCR0, end),
+        enc.bCond(.cc, -3),
+    });
+    try emitStoreToLoc(a, code, locs[i + 1], end);
     return true;
 }

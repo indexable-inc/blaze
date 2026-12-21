@@ -968,3 +968,50 @@ test "CSSC signed and unsigned immediate limits and W forms" {
         try std.testing.expectEqual(want, try jit.runJitRaw(&.{ word, enc.RET }, x, 0, 0));
     }
 }
+
+test "native byte fill preserves bounds, stride and final induction value" {
+    const native_jit = @import("../jit.zig");
+    const a = std.testing.allocator;
+    for ([_]u32{ 1, 2 }) |stride| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "fill", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const base = try b.param(0);
+        try b.writeVar(0, entry, try b.param(1));
+        const end = try b.param(2);
+        const one = try b.constU64(1);
+        const byte = try b.constU64(0x1ab);
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        try b.branch(try b.cmp(.cmp_ult, i, end), body, exit);
+        b.switchToBlock(body);
+        const addr = try b.gep(base, i, stride);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.store8(addr, byte, 0);
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(i);
+        _ = try module.addFunction(a, try b.finish());
+        _ = try @import("../../ir/opt.zig").optimizeFunc(a, &module.functions.items[0]);
+        var image = try compileModule(a, &module, .native);
+        defer image.deinit(a);
+        try std.testing.expectEqual(stride == 1, std.mem.findScalar(u32, image.words.items, enc.cmpImm(@import("types.zig").SCR1, 8)) != null);
+        if (!native_jit.Lazy.supported_host) continue;
+        var arena = try native_jit.JitArena.load(a, &image);
+        defer arena.deinit();
+        for (0..9) |start| for (0..49) |limit| {
+            var bytes: [100]u8 = @splat(0x55);
+            var expected = bytes;
+            for (start..@max(start, limit)) |j| expected[j * stride] = 0xab;
+            try std.testing.expectEqual(@max(start, limit), try arena.call3(0, @intFromPtr(&bytes), start, limit));
+            try std.testing.expectEqualSlices(u8, &expected, &bytes);
+        };
+    }
+}
