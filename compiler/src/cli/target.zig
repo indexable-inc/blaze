@@ -289,9 +289,11 @@ pub const Input = struct {
         if (self.id != null and options.hasFeatureSelection()) return diagnose("feature selection requires a source manifest", .{});
         var load_options = options;
         load_options.workspace_selection = .defaults;
-        const result = if (self.id) |id|
-            valid_store.loadWorkspace(gpa, io, id, options.include_tests)
-        else
+        const result = if (self.id) |id| blk: {
+            const cache_root = try valid_store.resolveCacheDir(gpa, options.environ);
+            defer gpa.free(cache_root);
+            break :blk valid_store.loadWorkspace(gpa, io, cache_root, id, options.include_tests);
+        } else
             workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, load_options);
         return result catch |err| {
             if (!self.json_errors) return err;

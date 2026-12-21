@@ -541,7 +541,7 @@ pub fn lookupEnv(environ: std.process.Environ, comptime name: [:0]const u8) ?[]c
 }
 
 pub fn envVar(name: [*:0]const u8) ?[]const u8 {
-    return std.mem.span(std.c.getenv(name) orelse return null);
+    return std.mem.span(@import("../../store/os_fast.zig").getenv(name) orelse return null);
 }
 
 test "late module discovery preserves sibling roots and module links" {

@@ -3,8 +3,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+const pthread_jit_write_protect_np = @import("../store/os_fast.zig").pthread_jit_write_protect_np;
+const sys_icache_invalidate = @import("../store/os_fast.zig").sys_icache_invalidate;
 const now = @import("platform.zig").now;
 
 pub const NOP_INST: u32 = 0xD503_201F;
@@ -145,7 +145,7 @@ pub const Guards = struct {
     }
 
     pub fn deinit(self: *Guards) void {
-        std.posix.munmap(self.mapping);
+        @import("../store/os_fast.zig").munmap(self.mapping);
         self.* = undefined;
     }
 

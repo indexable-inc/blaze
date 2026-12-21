@@ -19,7 +19,7 @@ pub const BatchReport = struct {
 };
 
 const Jump = [32]u64;
-extern "c" fn siglongjmp(*Jump, c_int) noreturn;
+const siglongjmp = @import("../store/os_fast.zig").siglongjmp;
 extern fn blaze_batch_call(*Jump, usize, *sfi.SfiHostCtx, usize, u64, *u64) c_int;
 
 // Keep returns-twice semantics entirely outside Zig's optimizer. Save

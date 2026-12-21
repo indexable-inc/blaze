@@ -240,7 +240,7 @@ pub const GenericRuntime = struct {
     }
 
     pub fn deinit(self: *GenericRuntime) void {
-        std.posix.munmap(self.slab);
+        @import("../store/os_fast.zig").unmapPages(self.slab);
         self.* = undefined;
     }
 

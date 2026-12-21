@@ -11,30 +11,11 @@ const elapsedMs = @import("../e2e_tests.zig").elapsedMs;
 const runUpstreamTests = @import("../e2e_tests.zig").runUpstreamTests;
 const checkAndRunWorkspaceWith = @import("../e2e_tests.zig").checkAndRunWorkspaceWith;
 
-const Cache = struct {
-    const key = "BLAZE_CACHE_DIR";
-    extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-    extern "c" fn unsetenv([*:0]const u8) c_int;
-
-    fn install(root: [:0]const u8) !?[:0]u8 {
-        const old = if (std.c.getenv(key)) |p| try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
-        errdefer if (old) |p| testing.allocator.free(p);
-        if (setenv(key, root.ptr, 1) != 0) return error.CacheSetupFailed;
-        return old;
-    }
-
-    fn restore(old: ?[:0]u8) void {
-        defer if (old) |p| testing.allocator.free(p);
-        const rc = if (old) |p| setenv(key, p.ptr, 1) else unsetenv(key);
-        if (rc != 0) @panic("failed to restore BLAZE_CACHE_DIR");
-    }
-};
-
-fn runValId(id: valid_store.ValId) !u64 {
+fn runValId(root: []const u8, id: valid_store.ValId) !u64 {
     const gpa = testing.allocator;
     const parsed = valid_store.parseValId(&valid_store.formatValId(id)) orelse return error.InvalidValId;
     try testing.expectEqual(id, parsed);
-    var ws = try valid_store.loadWorkspace(gpa, testing.io, parsed, false);
+    var ws = try valid_store.loadWorkspace(gpa, testing.io, root, parsed, false);
     defer ws.deinit(gpa);
     return checkAndRunWorkspaceWith(&ws, jit.JitArena.call0);
 }
@@ -46,8 +27,6 @@ test "e2e 22: unified ValId roundtrip (import -> check b3:... -> run b3:... -> p
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const old = try Cache.install(root);
-    defer Cache.restore(old);
     const dir = tmp.dir;
     try dir.createDirPath(io, "app/src");
     try dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n" });
@@ -63,16 +42,16 @@ test "e2e 22: unified ValId roundtrip (import -> check b3:... -> run b3:... -> p
     defer gpa.free(delta);
     const output = try std.fs.path.join(gpa, &.{ root, "export" });
     defer gpa.free(output);
-    const saved = try valid_store.importPath(gpa, io, app, .{ .jobs = 1 });
+    const saved = try valid_store.importPath(gpa, io, root, app, .{ .jobs = 1 });
     defer gpa.free(saved.cache_path);
     try testing.expectEqual(2, saved.file_count);
-    try testing.expectEqual(42, try runValId(saved.val_id));
-    const patch = try valid_store.patchValId(gpa, io, saved.val_id, delta);
+    try testing.expectEqual(42, try runValId(root, saved.val_id));
+    const patch = try valid_store.patchValId(gpa, io, root, saved.val_id, delta);
     try testing.expectEqual(1, patch.patched_files);
     try testing.expectEqual(1, patch.untouched_files);
     try testing.expect(!std.mem.eql(u8, &saved.val_id, &patch.new_val_id));
-    try testing.expectEqual(132, try runValId(patch.new_val_id));
-    const exported = try valid_store.exportRs(gpa, io, patch.new_val_id, output);
+    try testing.expectEqual(132, try runValId(root, patch.new_val_id));
+    const exported = try valid_store.exportRs(gpa, io, root, patch.new_val_id, output);
     try testing.expectEqual(2, exported.file_count);
     const src = try dir.readFileAlloc(io, "export/src/main.rs", gpa, .limited(4096));
     defer gpa.free(src);
@@ -99,17 +78,15 @@ test "e2e 24: 105-file ripgrep check cold vs ValId warm load (0.00ms parse)" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const old = try Cache.install(root);
-    defer Cache.restore(old);
     const start = Io.Clock.Timestamp.now(io, .boot);
     var cold = try workspace.Workspace.loadFromPathWithOptions(gpa, io, ripgrep_root, .{});
     defer cold.deinit(gpa);
     try checkRipgrep(&cold);
     const cold_ms = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot));
-    const saved = try valid_store.saveWorkspace(gpa, io, &cold, false);
+    const saved = try valid_store.saveWorkspace(gpa, io, root, &cold, false);
     defer gpa.free(saved.cache_path);
     const reload = Io.Clock.Timestamp.now(io, .boot);
-    var warm = try valid_store.loadWorkspace(gpa, io, saved.val_id, false);
+    var warm = try valid_store.loadWorkspace(gpa, io, root, saved.val_id, false);
     defer warm.deinit(gpa);
     try checkRipgrep(&warm);
     const warm_ms = elapsedMs(reload, Io.Clock.Timestamp.now(io, .boot));
@@ -124,8 +101,6 @@ test "multi-file .bl crate runs, tests, patches and exports with source paths in
     const dir = tmp.dir;
     const root = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const old = try Cache.install(root);
-    defer Cache.restore(old);
 
     try dir.createDirPath(io, "app/src");
     try dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n" });
@@ -148,18 +123,18 @@ test "multi-file .bl crate runs, tests, patches and exports with source paths in
         defer ws.deinit(gpa);
         try testing.expectEqual(1, (try runUpstreamTests(&ws, null)).passed);
     }
-    const saved = try valid_store.importPath(gpa, io, app, .{ .jobs = 1 });
+    const saved = try valid_store.importPath(gpa, io, root, app, .{ .jobs = 1 });
     defer gpa.free(saved.cache_path);
     try testing.expectEqual(2, saved.file_count);
-    try testing.expectEqual(42, try runValId(saved.val_id));
-    const patch = try valid_store.patchValId(gpa, io, saved.val_id, delta);
+    try testing.expectEqual(42, try runValId(root, saved.val_id));
+    const patch = try valid_store.patchValId(gpa, io, root, saved.val_id, delta);
     try testing.expectEqual(1, patch.patched_files);
-    try testing.expectEqual(73, try runValId(patch.new_val_id));
+    try testing.expectEqual(73, try runValId(root, patch.new_val_id));
 
     var buffer: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const id = valid_store.formatValId(patch.new_val_id);
-    try testing.expectEqual(0, try @import("../main.zig").cmdExport(gpa, io, &.{ &id, "--bl", output }, &writer));
+    try testing.expectEqual(0, try @import("../main.zig").cmdExport(gpa, io, root, &.{ &id, "--bl", output }, &writer));
     const main_src = try dir.readFileAlloc(io, "export/src/main.bl", gpa, .limited(4096));
     defer gpa.free(main_src);
     try testing.expectEqualStrings(source, main_src);

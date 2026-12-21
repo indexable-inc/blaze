@@ -45,7 +45,7 @@ const Result = struct {
     }
 };
 
-extern "c" fn sandbox_init(profile: [*:0]const u8, flags: u64, message: ?*?[*:0]u8) c_int;
+const sandbox_init = @import("../store/os_fast.zig").sandbox_init;
 
 // Drain stdout concurrently with execution. A successful child appends its
 // scalar return register as a fixed-size trailer, outside the text protocol.

@@ -58,12 +58,14 @@ fn buildBlaze(b: *std.Build) void {
             "main.",              "codegen.aarch64.", "codegen.pe_coff_tests.", "lang.",                "cli.accel_wire.",
             "sema.",              "l1_frontier.",     "know.",
         } else &.{ "accel.", "codegen.neon_kernels", "valid_store." };
-        const runner = b.addRunArtifact(b.addTest(.{
+        const binary = b.addTest(.{
             .name = name,
             .root_module = tests,
             .filters = selected,
             .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
-        }));
+        });
+        const runner = b.addRunArtifact(binary);
+        if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         // Tests drive the installed CLI and projects on disk, which are not build inputs.
         runner.has_side_effects = true;
         // Timings need the machine to themselves.

@@ -162,6 +162,7 @@ test "e2e 2: real Rust fib(10), sum_slice(&[u8]), and impl Match -> live MAP_JIT
     var compiled = try compileNative(gpa, &lowered.module);
     defer compiled.deinit(gpa);
 
+    try @import("../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
 
@@ -242,6 +243,7 @@ test "e2e 6: signed remainder, Option<&[u8]>, u64::MAX inclusive range, const ar
     defer lowered.deinit(gpa);
     var compiled = try compileNative(gpa, &lowered.module);
     defer compiled.deinit(gpa);
+    try @import("../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
 

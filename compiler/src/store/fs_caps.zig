@@ -1,5 +1,6 @@
 //! Mount preferences are hints. Only a successful operation proves support.
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const os = @import("builtin").os.tag;
 const L = std.os.linux;
 const Io = std.Io;
@@ -45,28 +46,13 @@ fn volume(name: []const u16) FsKind {
     if (std.mem.eql(u16, name, &.{ 'N', 'T', 'F', 'S' })) return .ntfs;
     return .other;
 }
-const Win = struct {
-    const W = std.os.windows.HANDLE;
-    extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?W) callconv(.winapi) ?W;
-    extern "kernel32" fn CloseHandle(W) callconv(.winapi) i32;
-    extern "kernel32" fn GetVolumeInformationByHandleW(W, ?[*]u16, u32, ?*u32, ?*u32, ?*u32, [*]u16, u32) callconv(.winapi) i32;
-    extern "kernel32" fn DeviceIoControl(W, u32, *const anyopaque, u32, ?*anyopaque, u32, *u32, ?*anyopaque) callconv(.winapi) i32;
-};
-// Darwin statfs64 has 72 bytes before f_fstypename, Linux starts with
-// a native word. Reserve aligned space for either complete structure.
-const Stats = extern struct {
-    word: usize,
-    tail: [4096]u8,
-    fn kind(s: *const Stats) FsKind {
-        if (os == .linux) return magic(@truncate(s.word));
-        const name = std.mem.sliceTo(std.mem.asBytes(s)[72..88], 0);
-        inline for (.{ FsKind.apfs, FsKind.hfs, FsKind.tmpfs, FsKind.zfs }) |k| if (std.mem.eql(u8, name, @tagName(k))) return k;
-        return .other;
-    }
-};
-extern "c" fn statfs([*:0]const u8, *Stats) c_int;
-extern "c" fn fstatfs(c_int, *Stats) c_int;
-extern "c" fn clonefile([*:0]const u8, [*:0]const u8, u32) c_int;
+const Win = os_fast.Win;
+fn fsKind(s: *const os_fast.FsStats) FsKind {
+    if (os == .linux) return magic(@truncate(s.word));
+    const name = std.mem.sliceTo(std.mem.asBytes(s)[72..88], 0);
+    inline for (.{ FsKind.apfs, FsKind.hfs, FsKind.tmpfs, FsKind.zfs }) |k| if (std.mem.eql(u8, name, @tagName(k))) return k;
+    return .other;
+}
 pub fn probeHandle(fd: H) FsKind {
     if (os == .windows) {
         var name: [64]u16 = undefined;
@@ -74,8 +60,8 @@ pub fn probeHandle(fd: H) FsKind {
         return volume(std.mem.sliceTo(&name, 0));
     }
     if (os != .macos and os != .linux) return .other;
-    var st: Stats = undefined;
-    return if (fstatfs(fd, &st) == 0) st.kind() else .other;
+    var st: os_fast.FsStats = undefined;
+    return if (os_fast.fstatfs(fd, &st) == 0) fsKind(&st) else .other;
 }
 pub fn probePath(path: []const u8) FsKind {
     if (std.mem.findScalar(u8, path, 0) != null) return .other;
@@ -92,8 +78,8 @@ pub fn probePath(path: []const u8) FsKind {
     if (os != .macos and os != .linux) return .other;
     var buf: [4096]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0) catch return .other;
-    var st: Stats = undefined;
-    return if (statfs(z, &st) == 0) st.kind() else .other;
+    var st: os_fast.FsStats = undefined;
+    return if (os_fast.statfs(z, &st) == 0) fsKind(&st) else .other;
 }
 
 /// False requires overwriting the entire range. Pre-size ReFS destinations.
@@ -105,7 +91,7 @@ pub fn cloneRangeForFs(src: H, so: u64, dst: H, target: u64, len: u64) bool {
         const Range = extern struct { file: H, source: u64, dest: u64, size: u64 };
         const r = Range{ .file = src, .source = so, .dest = target, .size = len };
         var count: u32 = 0;
-        return Win.DeviceIoControl(dst, 0x00098344, &r, @sizeOf(Range), null, 0, &count, null) != 0;
+        return Win.DeviceIoControl(dst, 0x00098344, &r, @sizeOf(Range), null, 0, &count, null) != .FALSE;
     }
     if (os != .linux) return false;
     switch (strategyFor(probeHandle(dst)).clone_mode) {
@@ -135,9 +121,7 @@ pub fn clonePath(io: Io, src: []const u8, dst: []const u8) !CloneMode {
 pub fn cloneFileForFs(io: Io, k: FsKind, src: []const u8, dst: []const u8) !CloneMode {
     const mode = strategyFor(k).clone_mode;
     if (os == .macos and mode == .apfs_clonefile) {
-        var a: [4096]u8 = undefined;
-        var b: [4096]u8 = undefined;
-        if (clonefile(try std.fmt.bufPrintSentinel(&a, "{s}", .{src}, 0), try std.fmt.bufPrintSentinel(&b, "{s}", .{dst}, 0), 0) == 0) return mode;
+        return if (try os_fast.cloneOrCopyFileWithStats(io, src, dst)) mode else .copy;
     }
     const input = try cwd().openFile(io, src, .{});
     defer input.close(io);

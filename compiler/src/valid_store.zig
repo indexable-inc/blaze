@@ -50,12 +50,8 @@ pub fn resolveCacheDir(gpa: Allocator, environ: std.process.Environ) ![]u8 {
     if (@import("builtin").os.tag == .windows) return cacheDir(gpa, workspace.envVar("BLAZE_CACHE_DIR"), workspace.lookupEnv(environ, "HOME"));
     return cacheDir(gpa, environ.getPosix("BLAZE_CACHE_DIR"), environ.getPosix("HOME"));
 }
-threadlocal var test_cache: ?Bytes = null;
-fn cachePath(a: Allocator, id: ValId) ![]u8 {
-    if (@import("builtin").is_test) if (test_cache) |dir| return join(a, &.{ dir, "zbast", &(cas.formatHex(id) ++ ".zbast".*) });
-    const dir = try cacheDir(a, workspace.envVar("BLAZE_CACHE_DIR"), workspace.lookupEnv(.empty, "HOME"));
-    defer a.free(dir);
-    return join(a, &.{ dir, "zbast", &(cas.formatHex(id) ++ ".zbast".*) });
+fn cachePath(a: Allocator, cache_root: Bytes, id: ValId) ![]u8 {
+    return join(a, &.{ cache_root, "zbast", &(cas.formatHex(id) ++ ".zbast".*) });
 }
 fn now(io: Io) i96 {
     return Io.Clock.awake.now(io).toNanoseconds();
@@ -65,8 +61,8 @@ fn elapsed(io: Io, start: i96) f64 {
 }
 const crate_fields = .{ "root_file", "file_start", "file_len", "dep_start", "dep_len" };
 
-fn lookup(a: Allocator, io: Io, id: ValId) !codec.Blob {
-    const path = try cachePath(a, id);
+fn lookup(a: Allocator, io: Io, cache_root: Bytes, id: ValId) !codec.Blob {
+    const path = try cachePath(a, cache_root, id);
     defer a.free(path);
     return codec.Blob.open(a, io, path, id) catch |err| switch (err) {
         error.FileNotFound => error.MissingZbast,
@@ -74,17 +70,17 @@ fn lookup(a: Allocator, io: Io, id: ValId) !codec.Blob {
     };
 }
 
-fn finish(w: *Writer, a: Allocator, io: Io, n: u32, nc: u32, count: u32, tests: bool, start: i96) !ImportResult {
+fn finish(w: *Writer, a: Allocator, io: Io, cache_root: Bytes, n: u32, nc: u32, count: u32, tests: bool, start: i96) !ImportResult {
     const id = try w.seal(n, nc, count, tests);
-    const path = try cachePath(a, id);
+    const path = try cachePath(a, cache_root, id);
     errdefer a.free(path);
     try publication.write(io, cwd(), path, &.{w.buf.items}, .{ .make_path = true });
     return .{ .val_id = id, .file_count = n, .item_count = count, .elapsed_ms = elapsed(io, start), .cache_path = path };
 }
-pub fn loadWorkspace(gpa: Allocator, io: Io, val_id: ValId, include_tests: bool) !Workspace {
+pub fn loadWorkspace(gpa: Allocator, io: Io, cache_root: Bytes, val_id: ValId, include_tests: bool) !Workspace {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const blob = try lookup(arena.allocator(), io, val_id);
+    const blob = try lookup(arena.allocator(), io, cache_root, val_id);
     defer blob.deinit();
     if (blob.tests != include_tests) return error.IncludeTestsMismatch;
     if (blob.nc > blob.graph.len / (9 + 4 * crate_fields.len)) return bad;
@@ -151,7 +147,7 @@ fn relative(path: Bytes, base: ?Bytes) !Bytes {
     if (std.mem.startsWith(u8, path, "./")) return safe(path[2..]);
     return safe(path);
 }
-pub fn importPath(gpa: Allocator, io: Io, path: Bytes, opts: workspace.LoadOptions) !ImportResult {
+pub fn importPath(gpa: Allocator, io: Io, cache_root: Bytes, path: Bytes, opts: workspace.LoadOptions) !ImportResult {
     const start = now(io);
     var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, opts);
     defer ws.deinit(gpa);
@@ -161,7 +157,7 @@ pub fn importPath(gpa: Allocator, io: Io, path: Bytes, opts: workspace.LoadOptio
         const parent = std.fs.path.dirname(base) orelse ".";
         if (!try hasManifest(gpa, io, base) and try hasManifest(gpa, io, parent)) base = parent;
     }
-    return save(gpa, io, &ws, opts.include_tests, base, single, start);
+    return save(gpa, io, cache_root, &ws, opts.include_tests, base, single, start);
 }
 fn hasManifest(a: Allocator, io: Io, dir: Bytes) !bool {
     const path = try join(a, &.{ dir, "Cargo.toml" });
@@ -172,10 +168,10 @@ fn hasManifest(a: Allocator, io: Io, dir: Bytes) !bool {
     };
     return true;
 }
-pub fn saveWorkspace(gpa: Allocator, io: Io, ws: *const Workspace, include_tests: bool) !ImportResult {
-    return save(gpa, io, ws, include_tests, null, false, now(io));
+pub fn saveWorkspace(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, include_tests: bool) !ImportResult {
+    return save(gpa, io, cache_root, ws, include_tests, null, false, now(io));
 }
-fn save(gpa: Allocator, io: Io, ws: *const Workspace, tests: bool, base: ?Bytes, single: bool, start: i96) !ImportResult {
+fn save(gpa: Allocator, io: Io, cache_root: Bytes, ws: *const Workspace, tests: bool, base: ?Bytes, single: bool, start: i96) !ImportResult {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -247,14 +243,14 @@ fn save(gpa: Allocator, io: Io, ws: *const Workspace, tests: bool, base: ?Bytes,
         }
         total = try std.math.add(u32, total, try w.file(rel, f.crate_id, original, f.src, f.content_id, &f.lexed, &f.ast));
     }
-    return finish(&w, gpa, io, try narrow(ws.files.len), try narrow(ws.crates.len), total, tests, start);
+    return finish(&w, gpa, io, cache_root, try narrow(ws.files.len), try narrow(ws.crates.len), total, tests, start);
 }
 
-pub fn exportRs(gpa: Allocator, io: Io, id: ValId, out_dir: Bytes) !ExportResult {
+pub fn exportRs(gpa: Allocator, io: Io, cache_root: Bytes, id: ValId, out_dir: Bytes) !ExportResult {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const blob = try lookup(a, io, id);
+    const blob = try lookup(a, io, cache_root, id);
     defer blob.deinit();
     var r = Reader{ .b = blob.graph };
     const count = try r.num();
@@ -337,12 +333,12 @@ fn relink(index: *ModuleIndex, edges: []Edge, fid: usize, ast: *const parser.Ast
     }
 }
 
-pub fn patchValId(gpa: Allocator, io: Io, old_id: ValId, delta_path: Bytes) !PatchResult {
+pub fn patchValId(gpa: Allocator, io: Io, cache_root: Bytes, old_id: ValId, delta_path: Bytes) !PatchResult {
     const start = now(io);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const blob = try lookup(a, io, old_id);
+    const blob = try lookup(a, io, base, old_id);
     defer blob.deinit();
     if (blob.files.len == 0) return error.EmptyWorkspace;
     const delta = try cwd().readFileAlloc(io, delta_path, a, .limited(32 * 1024 * 1024));
@@ -412,7 +408,7 @@ pub fn patchValId(gpa: Allocator, io: Io, old_id: ValId, delta_path: Bytes) !Pat
     var table = Writer{ .a = a, .buf = .initBuffer(w.buf.items[edge_start..edge_end]) };
     try codec.writeEdges(&table, blob.edges);
     std.debug.assert(table.buf.items.len == edge_end - edge_start);
-    const result = try finish(&w, a, io, try narrow(blob.files.len), blob.nc, total, blob.tests, start);
+    const result = try finish(&w, a, io, base, try narrow(blob.files.len), blob.nc, total, blob.tests, start);
     return .{ .old_val_id = old_id, .new_val_id = result.val_id, .patched_items = matched, .patched_files = patched, .untouched_files = result.file_count - patched, .elapsed_ms = result.elapsed_ms };
 }
 
@@ -424,8 +420,6 @@ test "ZBA2 round trip, item patch and integrity" {
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(base);
-    test_cache = base;
-    defer test_cache = null;
     const input = try join(a, &.{ base, "input" });
     defer a.free(input);
     const output = try join(a, &.{ base, "output" });
@@ -437,39 +431,39 @@ test "ZBA2 round trip, item patch and integrity" {
     try publication.write(io, cwd(), try std.fmt.bufPrint(&tmp_buffer, "{s}/Cargo.toml", .{input}), &.{manifest}, .{ .make_path = true });
     try publication.write(io, cwd(), try std.fmt.bufPrint(&tmp_buffer, "{s}/src/lib.rs", .{input}), &.{"fn one() {}\nmod child;\nfn two() {}\n"}, .{ .make_path = true });
     try publication.write(io, cwd(), try std.fmt.bufPrint(&tmp_buffer, "{s}/src/child.rs", .{input}), &.{"#[cfg(any())] #[derive(Clone)] struct Foo;\n"}, .{ .make_path = true });
-    try t.expectError(error.MissingZbast, loadWorkspace(a, io, @splat(0), false));
-    const saved = try importPath(a, io, input, .{ .jobs = 1 });
+    try t.expectError(error.MissingZbast, loadWorkspace(a, io, base, @splat(0), false));
+    const saved = try importPath(a, io, base, input, .{ .jobs = 1 });
     defer a.free(saved.cache_path);
     try t.expectEqual(saved.val_id, parseValId(&formatValId(saved.val_id)).?);
     try t.expectEqual(2, saved.file_count);
     try publication.write(io, cwd(), delta, &.{"fn one() { let a = 123; }\nfn two() { one(); }"}, .{ .make_path = true });
-    const p = try patchValId(a, io, saved.val_id, delta);
+    const p = try patchValId(a, io, base, saved.val_id, delta);
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    const before = try lookup(scratch.allocator(), io, saved.val_id);
+    const before = try lookup(scratch.allocator(), io, base, saved.val_id);
     defer before.deinit();
-    const after = try lookup(scratch.allocator(), io, p.new_val_id);
+    const after = try lookup(scratch.allocator(), io, base, p.new_val_id);
     defer after.deinit();
     for (before.files, after.files) |old, new| {
         if (std.mem.eql(u8, old.path, "src/child.rs")) try t.expectEqualSlices(u8, old.raw, new.raw);
     }
-    const single = try importPath(a, io, try std.fmt.bufPrint(&tmp_buffer, "{s}/src/lib.rs", .{input}), .{});
+    const single = try importPath(a, io, base, try std.fmt.bufPrint(&tmp_buffer, "{s}/src/lib.rs", .{input}), .{});
     defer a.free(single.cache_path);
-    const one = try lookup(scratch.allocator(), io, single.val_id);
+    const one = try lookup(scratch.allocator(), io, base, single.val_id);
     defer one.deinit();
     try t.expectEqualStrings("src/lib.rs", one.files[0].path);
     var graph = Reader{ .b = one.graph };
     try t.expectEqual(1, try graph.num());
     try t.expectEqual(2, p.patched_items);
     try t.expectEqual(1, p.untouched_files);
-    var ws = try loadWorkspace(a, io, p.new_val_id, false);
+    var ws = try loadWorkspace(a, io, base, p.new_val_id, false);
     defer ws.deinit(a);
     try t.expectEqual(2, ws.totalFns());
     try t.expectEqual(1, ws.mod_files.count());
     var children = ws.mod_files.valueIterator();
     const child = ws.files.items(.ast)[children.next().?.*];
     try t.expect(child.cfg_disabled_nodes.contains(child.rootItems()[0]));
-    _ = try exportRs(a, io, p.new_val_id, output);
+    _ = try exportRs(a, io, base, p.new_val_id, output);
     const out = try tmp.dir.readFileAlloc(io, "output/src/lib.rs", a, .limited(1024));
     defer a.free(out);
     try t.expectEqualStrings("fn one() { let a = 123; }\nmod child;\nfn two() { one(); }\n", out);
@@ -480,7 +474,7 @@ test "ZBA2 round trip, item patch and integrity" {
     defer a.free(bytes);
     bytes[bytes.len - 1] ^= 1;
     try publication.write(io, cwd(), saved.cache_path, &.{bytes}, .{ .make_path = true });
-    try t.expectError(error.ValIdMismatch, loadWorkspace(a, io, saved.val_id, false));
+    try t.expectError(error.ValIdMismatch, loadWorkspace(a, io, base, saved.val_id, false));
 }
 
 // Open one component at a time so a pre-existing symlink cannot redirect export.
@@ -508,17 +502,15 @@ test "ZBA2 in-memory save and append" {
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(base);
-    test_cache = base;
-    defer test_cache = null;
     var ws = try Workspace.loadFromSource(a, "sample", "fn initial() {}");
     defer ws.deinit(a);
-    const saved = try saveWorkspace(a, io, &ws, false);
+    const saved = try saveWorkspace(a, io, base, &ws, false);
     defer a.free(saved.cache_path);
     const delta = try join(a, &.{ base, "delta.rs" });
     defer a.free(delta);
     try publication.write(io, cwd(), delta, &.{"fn extra() {}"}, .{ .make_path = true });
-    const patched = try patchValId(a, io, saved.val_id, delta);
-    var loaded = try loadWorkspace(a, io, patched.new_val_id, false);
+    const patched = try patchValId(a, io, base, saved.val_id, delta);
+    var loaded = try loadWorkspace(a, io, base, patched.new_val_id, false);
     defer loaded.deinit(a);
     try t.expectEqual(2, loaded.totalFns());
     try t.expectEqualStrings("fn initial() {}\nfn extra() {}", loaded.files.items(.src)[0]);

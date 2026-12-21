@@ -14,6 +14,16 @@ const macho = @import("codegen/macho.zig");
 
 pub const ripgrep_root = "/Volumes/Projects/tmp/big-repos/ripgrep";
 
+/// The JIT executes AArch64 instructions directly on the test host.
+pub fn requireArmJit() error{SkipZigTest}!void {
+    if (!jit.arm_host) return error.SkipZigTest;
+}
+
+/// Signed ARM64 Mach-O execution and writable MAP_JIT slabs require Apple silicon.
+pub fn requireAppleSilicon() error{SkipZigTest}!void {
+    if (!@import("codegen/executable_memory.zig").live) return error.SkipZigTest;
+}
+
 pub inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
     const ns: i96 = @max(@as(i96, 1), t0.durationTo(t1).raw.nanoseconds);
     return @as(f64, @floatFromInt(ns)) / @as(f64, std.time.ns_per_ms);
@@ -33,6 +43,7 @@ pub fn compileRunAndVerifyMachO(
     macho_path: []const u8,
     expected_exit: u8,
 ) !CompiledRunResult {
+    try requireAppleSilicon();
     const t0 = Io.Clock.Timestamp.now(io, .boot);
 
     var ws = try workspace.Workspace.loadFromSource(gpa, crate_name, rust_src);
@@ -127,6 +138,7 @@ pub fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct {
     defer lowered.deinit(gpa);
     var compiled = try compileNative(gpa, &lowered.module);
     defer compiled.deinit(gpa);
+    try requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
     var passed: usize = 0;

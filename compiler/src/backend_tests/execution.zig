@@ -69,6 +69,7 @@ test "JIT acquire/release, atomic RMW and CAS under contention" {
     }
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
 
@@ -221,6 +222,7 @@ test "2. Live MAP_JIT execution: recursive fib(10) == 55 and Braun loop sum_rang
     var compiled = try harness.compileNative(testing.allocator, &mod);
     defer compiled.deinit(allocator);
 
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
 
@@ -353,6 +355,7 @@ test "3. Live MAP_JIT execution: grep-matcher ByteSet 256-bit stack bitset + mem
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
 
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
 
@@ -419,6 +422,7 @@ test "native loop spills cold outer values but keeps the hot recurrence in regis
         }
         break;
     } else return error.MissingBackedge;
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(a, &native);
     defer arena.deinit();
     for ([_]u64{ 0, 1, 7, 100 }) |k|

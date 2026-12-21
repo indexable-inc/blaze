@@ -171,12 +171,12 @@ test "memo reuse after remapping, key separation and impure bypass" {
     const memo = 64 + @sizeOf(x.VerdictEntry);
     for ([_]i64{ 0, 8, 32, 64, memo, memo + @sizeOf(x.MemoEntry) }) |offset| {
         var byte: [1]u8 = undefined;
-        try t.expectEqual(1, std.c.pread(fd, &byte, 1, offset));
+        try t.expectEqual(1, @import("../store/os_fast.zig").pread(fd, &byte, 1, offset));
         byte[0] ^= 1;
-        try t.expectEqual(1, std.c.pwrite(fd, &byte, 1, offset));
+        try t.expectEqual(1, @import("../store/os_fast.zig").pwrite(fd, &byte, 1, offset));
         try t.expectError(error.IntegrityMismatch, x.MappedCache.openAndVerify(path));
         byte[0] ^= 1;
-        try t.expectEqual(1, std.c.pwrite(fd, &byte, 1, offset));
+        try t.expectEqual(1, @import("../store/os_fast.zig").pwrite(fd, &byte, 1, offset));
     }
 }
 

@@ -196,6 +196,7 @@ fn report(results: []const Result, order: []u32, jobs: usize, wall: u64, limit: 
                 },
                 .skip => {
                     skipped += 1;
+                    std.debug.print("SKIP {s}\n", .{t.name});
                     continue;
                 },
                 .fail => "failed",

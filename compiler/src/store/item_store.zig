@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const Allocator = std.mem.Allocator;
 const windows = @import("builtin").os.tag == .windows;
 const Mapping = []align(std.heap.page_size_min) const u8;
@@ -210,11 +211,11 @@ fn makeDir(path: []const u8) StoreError!void {
 }
 
 pub fn releaseMapping(mapping: Mapping) void {
-    if (windows) std.heap.page_allocator.free(mapping) else std.posix.munmap(mapping);
+    if (windows) std.heap.page_allocator.free(mapping) else os_fast.munmap(mapping);
 }
 
 pub fn mapReadOnly(file: std.Io.File, io: std.Io, size: usize) StoreError!Mapping {
-    if (!windows) return std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    if (!windows) return os_fast.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     const data = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), size);
     errdefer std.heap.page_allocator.free(data);
     const n = file.readPositionalAll(io, data, 0) catch return error.IoError;

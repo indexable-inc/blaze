@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const arm_host = builtin.cpu.arch == .aarch64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
+pub const arm_host = builtin.cpu.arch == .aarch64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
 const x86_host = builtin.cpu.arch == .x86_64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux or builtin.os.tag == .windows);
 const supported = arm_host or x86_host;
 const executable = @import("executable_memory.zig");
@@ -79,11 +79,8 @@ extern "c" fn blaze_test_longjmp(buf: *TestJmpBuf, code: u64) noreturn;
 
 const TEST_TIMEOUT_CODE: u64 = 0xDEAD_713E_0000_0001;
 const ITIMER_REAL = 0;
-const IntervalTimer = extern struct {
-    it_interval: std.c.timeval = .{ .sec = 0, .usec = 0 },
-    it_value: std.c.timeval = .{ .sec = 0, .usec = 0 },
-};
-extern "c" fn setitimer(which: c_int, timer: *const IntervalTimer, old: ?*IntervalTimer) c_int;
+const IntervalTimer = @import("../store/os_fast.zig").IntervalTimer;
+const setitimer = @import("../store/os_fast.zig").setitimer;
 
 fn alarmHandler(_: std.posix.SIG) callconv(.c) void {
     const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
@@ -127,7 +124,7 @@ const Arm = struct {
     }
 };
 
-extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+const dlsym = @import("../store/os_fast.zig").dlsym;
 
 pub const X86 = struct {
     pub const Error = error{ InvalidInstruction, OutOfRange };

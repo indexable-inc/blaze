@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const cwd = Io.Dir.cwd;
@@ -45,7 +46,7 @@ pub fn parseRemoteSpec(raw: S) error{InvalidRemoteSpec}!?RemoteSpec {
 
 fn env(e: std.process.Environ, comptime name: [:0]const u8) ?S {
     if (builtin.os.tag != .windows) if (e.getPosix(name)) |v| return v;
-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+    return if (os_fast.getenv(name)) |v| std.mem.span(v) else null;
 }
 
 fn home(a: A, e: std.process.Environ, comptime key: [:0]const u8, comptime suffix: S) !S {

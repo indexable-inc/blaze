@@ -6,6 +6,11 @@ const Io = std.Io;
 const L = std.os.linux;
 const W = std.os.windows;
 const Bytes = []const u8;
+pub const mmap = std.posix.mmap;
+pub const munmap = std.posix.munmap;
+pub const msync = std.c.msync;
+pub const getenv = std.c.getenv;
+
 pub const Entry = struct {
     name: Bytes,
     kind: Io.File.Kind,
@@ -114,6 +119,74 @@ pub fn bulkScanDir(io: Io, dir: Io.Dir, ctx: anytype, comptime visit: fn (@TypeO
     return 0;
 }
 
+// Both LP64 statvfs ABIs start with two unsigned longs. Darwin's block
+// and inode counters are 32-bit even on arm64. Linux adds six spare ints.
+pub const Disk = struct {
+    const Count = if (os == .macos) u32 else u64;
+    pub const Stat = extern struct {
+        bsize: u64,
+        frsize: u64,
+        blocks: Count,
+        bfree: Count,
+        bavail: Count,
+        files: Count,
+        ffree: Count,
+        favail: Count,
+        fsid: u64,
+        flags: u64,
+        namemax: u64,
+        spare: [6]c_int,
+    };
+    pub extern "c" fn fstatvfs(fd: c_int, stat: *Stat) c_int;
+    pub extern "c" fn getiopolicy_np(kind: c_int, scope: c_int) c_int;
+    pub extern "c" fn setiopolicy_np(kind: c_int, scope: c_int, policy: c_int) c_int;
+    const win = std.os.windows;
+    pub extern "kernel32" fn GetDiskFreeSpaceExW(path: [*:0]const u16, available: *u64, total: *u64, free: ?*u64) callconv(.winapi) win.BOOL;
+    pub extern "kernel32" fn OpenProcess(access: u32, inherit: win.BOOL, pid: u32) callconv(.winapi) ?win.HANDLE;
+};
+
+pub const Win = struct {
+    const Handle = W.HANDLE;
+    pub extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?Handle) callconv(.winapi) ?Handle;
+    pub extern "kernel32" fn CloseHandle(Handle) callconv(.winapi) i32;
+    pub extern "kernel32" fn GetVolumeInformationByHandleW(Handle, ?[*]u16, u32, ?*u32, ?*u32, ?*u32, [*]u16, u32) callconv(.winapi) i32;
+    pub extern "kernel32" fn DeviceIoControl(Handle, u32, ?*const anyopaque, u32, ?*anyopaque, u32, *u32, ?*anyopaque) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn GetModuleHandleW(name: [*:0]const u16) callconv(.winapi) ?Handle;
+    pub extern "kernel32" fn GetProcAddress(module: Handle, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    pub extern "kernel32" fn CreateFileMappingW(file: Handle, attrs: ?*anyopaque, protect: u32, high: u32, low: u32, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
+    pub extern "kernel32" fn VirtualFree(address: [*]u8, size: usize, flags: u32) callconv(.winapi) i32;
+    pub extern "kernel32" fn UnmapViewOfFile(address: [*]u8) callconv(.winapi) i32;
+};
+
+pub const Mach = struct {
+    pub const taskSelf = std.c.mach_task_self;
+    pub extern "c" fn mach_vm_allocate(task: u32, address: *u64, size: u64, flags: c_int) c_int;
+    pub extern "c" fn mach_vm_deallocate(task: u32, address: u64, size: u64) c_int;
+    pub extern "c" fn mach_vm_remap(
+        target: u32,
+        address: *u64,
+        size: u64,
+        mask: u64,
+        flags: c_int,
+        source: u32,
+        source_address: u64,
+        copy: c_int,
+        current: *c_int,
+        maximum: *c_int,
+        inheritance: u32,
+    ) c_int;
+};
+
+// Darwin statfs64 has 72 bytes before f_fstypename, Linux starts with
+// a native word. Reserve aligned space for either complete structure.
+pub const FsStats = extern struct {
+    word: usize,
+    tail: [4096]u8,
+};
+pub extern "c" fn statfs([*:0]const u8, *FsStats) c_int;
+pub extern "c" fn fstatfs(c_int, *FsStats) c_int;
+pub extern "c" fn fclonefileat(src: c_int, dst_dir: c_int, dst: [*:0]const u8, flags: u32) c_int;
+pub extern "c" fn renamex_np(a: [*:0]const u8, b: [*:0]const u8, flags: c_uint) c_int;
 extern "c" fn clonefile([*:0]const u8, [*:0]const u8, u32) c_int;
 
 pub fn adviseMapping(mapping: []align(std.heap.page_size_min) const u8) void {
@@ -138,28 +211,35 @@ fn buffered(io: Io, input: Io.File, output: Io.File, offset: u64) !void {
 
 /// Destination is a new private sibling. Publication belongs to the caller.
 pub fn cloneOrCopyFile(io: Io, src: Bytes, dst: Bytes) !void {
+    _ = try cloneOrCopyFileWithStats(io, src, dst);
+}
+
+/// Returns true only for a Darwin clonefile, the operation counted by Mach-O delta stats.
+pub fn cloneOrCopyFileWithStats(io: Io, src: Bytes, dst: Bytes) !bool {
     if (std.mem.indexOfScalar(u8, src, 0) != null or std.mem.indexOfScalar(u8, dst, 0) != null) return error.InvalidPath;
-    if (os == .linux) return linuxCopy(io, src, dst);
-    if (os == .windows) return windowsClone(io, src, dst);
-    if (os == .macos) {
-        const from = try std.posix.toPosixPath(src);
-        const to = try std.posix.toPosixPath(dst);
-        switch (std.posix.errno(clonefile(&from, &to, 0))) {
-            .SUCCESS => return,
-            .EXIST => return error.PathAlreadyExists,
-            .XDEV, .OPNOTSUPP, .NOSYS, .INVAL => {},
-            else => return error.CloneFailed,
+    if (os == .linux) {
+        try linuxCopy(io, src, dst);
+    } else if (os == .windows) {
+        try windowsClone(io, src, dst);
+    } else {
+        if (os == .macos) {
+            const from = try std.posix.toPosixPath(src);
+            const to = try std.posix.toPosixPath(dst);
+            switch (std.posix.errno(clonefile(&from, &to, 0))) {
+                .SUCCESS => return true,
+                .EXIST => return error.PathAlreadyExists,
+                .XDEV, .OPNOTSUPP, .NOSYS, .INVAL => {},
+                else => return error.CloneFailed,
+            }
         }
+        const dir = Io.Dir.cwd();
+        try dir.copyFile(src, dir, dst, io, .{ .replace = false });
     }
-    const dir = Io.Dir.cwd();
-    try dir.copyFile(src, dir, dst, io, .{ .replace = false });
+    return false;
 }
 
 fn symbol(comptime dll: Bytes, name: [*:0]const u8) ?*anyopaque {
-    const api = struct {
-        extern "kernel32" fn GetModuleHandleW([*:0]const u16) callconv(.winapi) ?W.HANDLE;
-        extern "kernel32" fn GetProcAddress(W.HANDLE, [*:0]const u8) callconv(.winapi) ?*anyopaque;
-    };
+    const api = Win;
     const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral(dll)) orelse return null;
     return api.GetProcAddress(module, name);
 }
@@ -351,3 +431,23 @@ fn linuxCopy(io: Io, src: Bytes, dst: Bytes) !void {
         }
     }
 }
+
+// Executable pages use VirtualFree on Windows and munmap on POSIX.
+pub const unmapPages = std.heap.PageAllocator.unmap;
+pub const pread = std.c.pread;
+pub const pwrite = std.c.pwrite;
+pub const mprotect = std.c.mprotect;
+pub extern "c" fn sandbox_init(profile_text: [*:0]const u8, flags: u64, message: ?*?[*:0]u8) c_int;
+pub extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+pub extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+pub extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+pub const IntervalTimer = extern struct {
+    it_interval: std.c.timeval = .{ .sec = 0, .usec = 0 },
+    it_value: std.c.timeval = .{ .sec = 0, .usec = 0 },
+};
+pub extern "c" fn setitimer(which: c_int, timer: *const IntervalTimer, old: ?*IntervalTimer) c_int;
+pub extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
+pub extern "c" fn siglongjmp(*[32]u64, c_int) noreturn;
+pub extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, actions: ?*anyopaque, attr: ?*anyopaque, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;
+pub extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;

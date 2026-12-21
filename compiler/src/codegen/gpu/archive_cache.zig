@@ -25,7 +25,7 @@ pub fn blobKey(canonical: Bytes, entry: Bytes, arch: Bytes, device: Bytes) artif
 
 pub fn pipeline(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes) !Obj {
     if (!apple) return error.UnsupportedPlatform;
-    const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
+    const home = std.mem.span(@import("../../store/os_fast.zig").getenv("HOME") orelse return error.NoHome);
     if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
     const root = try std.fs.path.join(a, &.{ home, ".blaze/store/gpu" });
     defer a.free(root);

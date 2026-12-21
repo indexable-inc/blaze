@@ -1,6 +1,7 @@
 //! Directory rename publishes immutable entries. GC and selection serialize
 //! on one lock. Hint readers only try a lock when a transition is due.
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const cwd = Io.Dir.cwd;
@@ -474,8 +475,6 @@ fn parsePin(raw: S, cargo: bool) !?S {
     return null;
 }
 
-extern "c" fn renamex_np(a: [*:0]const u8, b: [*:0]const u8, flags: c_uint) c_int;
-
 /// Success means the kernel exchanged both names at one linearization point.
 /// Never emulate exchange with three renames, which temporarily loses a name.
 pub fn atomicSwapPaths(a: S, b: S) !void {
@@ -486,7 +485,7 @@ pub fn atomicSwapPaths(a: S, b: S) !void {
     const linux = std.os.linux;
     const RENAME_SWAP = 0x00000002;
     const result = if (builtin.os.tag == .macos)
-        std.c.errno(renamex_np(&from, &to, RENAME_SWAP))
+        std.c.errno(os_fast.renamex_np(&from, &to, RENAME_SWAP))
     else
         linux.errno(linux.renameat2(linux.AT.FDCWD, &from, linux.AT.FDCWD, &to, .{ .EXCHANGE = true }));
     switch (result) {

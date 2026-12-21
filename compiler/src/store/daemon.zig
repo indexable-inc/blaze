@@ -93,7 +93,7 @@ const File = struct {
         errdefer g.free(b);
         var off: usize = 0;
         while (off < size) {
-            const n = c.pread(f.fd, b[off..].ptr, size - off, @intCast(off));
+            const n = @import("os_fast.zig").pread(f.fd, b[off..].ptr, size - off, @intCast(off));
             if (n < 0 and std.posix.errno(n) == .INTR) continue;
             if (n <= 0) return error.ReadFailed;
             off += @intCast(n);

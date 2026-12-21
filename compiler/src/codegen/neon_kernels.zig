@@ -321,8 +321,8 @@ pub fn emitNeonVecAddXor4x32(buf: []u32) []const u32 {
     return buf[0..c.pc];
 }
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+const pthread_jit_write_protect_np = @import("../store/os_fast.zig").pthread_jit_write_protect_np;
+const sys_icache_invalidate = @import("../store/os_fast.zig").sys_icache_invalidate;
 
 const builtin = @import("builtin");
 pub const supports_jit = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
@@ -331,7 +331,7 @@ pub const JitCode = if (supports_jit) struct {
     pub fn init(words: []const u32) !JitCode {
         if (words.len == 0) return error.EmptyCode;
         const bytes = std.mem.sliceAsBytes(words);
-        const mem = try std.posix.mmap(null, bytes.len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        const mem = try @import("../store/os_fast.zig").mmap(null, bytes.len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
         pthread_jit_write_protect_np(0);
         @memcpy(mem, bytes);
         pthread_jit_write_protect_np(1);
@@ -342,7 +342,7 @@ pub const JitCode = if (supports_jit) struct {
         return @ptrCast(self.mapping.ptr);
     }
     pub fn deinit(self: JitCode) void {
-        std.posix.munmap(self.mapping);
+        @import("../store/os_fast.zig").unmapPages(self.mapping);
     }
 } else void;
 

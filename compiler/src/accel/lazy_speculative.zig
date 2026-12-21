@@ -5,12 +5,12 @@ const supported = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
 const Atomic = std.atomic.Value;
 const Count = Atomic(usize);
 const spin = std.atomic.spinLoopHint;
-extern "c" fn clock_gettime_nsec_np(clock: c.clockid_t) u64;
+const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
 fn now() u64 {
     return clock_gettime_nsec_np(.UPTIME_RAW);
 }
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+const pthread_jit_write_protect_np = @import("../store/os_fast.zig").pthread_jit_write_protect_np;
+const sys_icache_invalidate = @import("../store/os_fast.zig").sys_icache_invalidate;
 extern "c" fn blaze_spec_enter(slots: usize, ctx: *Context, id: usize, x: u64, d: u64) u64;
 extern "c" fn blaze_spec_resolve_thunk() void;
 const Context = extern struct {
@@ -261,7 +261,7 @@ pub const LazySpeculativeJit = struct {
         const executed = try a.alloc(u8, n);
         @memset(executed, 0);
         const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(size);
-        errdefer std.posix.munmap(mem);
+        errdefer @import("../store/os_fast.zig").munmap(mem);
         j.* = .{ .arena = arena, .ctx = .{ .thunk = &blaze_spec_resolve_thunk, .callback = compileOnDemand, .stub_base = @intFromPtr(mem.ptr), .executed_ptr = executed.ptr, .owner = j }, .config = config, .mapping = mem, .code_cursor = start, .slots = slots, .slot_table = table, .worklist = queue, .workers = workers };
         const stubs: [*]u32 = @ptrCast(mem.ptr);
         pthread_jit_write_protect_np(0);
@@ -300,7 +300,7 @@ pub const LazySpeculativeJit = struct {
     pub fn deinit(j: *LazySpeculativeJit) void {
         if (!supported) return;
         j.shutdown();
-        std.posix.munmap(j.mapping);
+        @import("../store/os_fast.zig").munmap(j.mapping);
         const arena = j.arena;
         arena.deinit();
     }

@@ -202,7 +202,7 @@ fn runOs(store: env.Store, e: env.Entry, args: []const Bytes) !u8 {
 }
 
 const sfi = @import("../accel/in_daemon_sfi.zig");
-extern "c" fn sandbox_init(profile_text: [*:0]const u8, flags: u64, message: ?*?[*:0]u8) c_int;
+const sandbox_init = @import("../store/os_fast.zig").sandbox_init;
 
 // The guest ABI receives only a bounded argv and capability environment at
 // heap offset zero: argc (u32 LE), NUL-terminated argv, then BLAZE_CAP_FLAGS.

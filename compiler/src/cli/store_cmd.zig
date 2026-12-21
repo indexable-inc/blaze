@@ -28,7 +28,7 @@ pub fn cmdImport(init: std.process.Init, args: []const Bytes, stdout: anytype) !
     }
     const raw = target.positional orelse return diagnose("import requires a source path", .{});
     const path = if (try targets.remoteInput(init.arena.allocator(), io, init.minimal.environ, raw, target.refresh)) |remote| remote.path else raw;
-    const res = try valid_store.importPath(gpa, io, path, .{ .jobs = options.jobs, .deps = options.deps.items, .include_tests = options.tests });
+    const res = try valid_store.importPath(gpa, io, try valid_store.resolveCacheDir(init.arena.allocator(), init.minimal.environ), path, .{ .environ = init.minimal.environ, .jobs = options.jobs, .deps = options.deps.items, .include_tests = options.tests });
     defer gpa.free(res.cache_path);
     const id = valid_store.formatValId(res.val_id);
     try stdout.print("{s}\n", .{id});
@@ -40,16 +40,16 @@ fn requireId(arg: Bytes) !valid_store.ValId {
     return valid_store.parseValId(arg) orelse return diagnose("invalid ValId '{s}'", .{arg});
 }
 
-pub fn cmdPatch(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
+pub fn cmdPatch(gpa: Allocator, io: Io, cache_root: Bytes, args: []const Bytes, stdout: anytype) !u8 {
     if (args.len != 2 and !(args.len == 3 and eq(args[2], "--stats"))) return diagnose("expected patch <b3:val_id> <delta_file> [--stats]", .{});
-    const res = try valid_store.patchValId(gpa, io, try requireId(args[0]), args[1]);
+    const res = try valid_store.patchValId(gpa, io, cache_root, try requireId(args[0]), args[1]);
     const id = valid_store.formatValId(res.new_val_id);
     try stdout.print("{s}\n", .{id});
     if (args.len == 3) std.debug.print("blaze patch: val_id={s} patched_items={d} patched_files={d} untouched_files={d} ms={d:.3}\n", .{ id, res.patched_items, res.patched_files, res.untouched_files, res.elapsed_ms });
     return 0;
 }
 
-pub fn cmdExport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
+pub fn cmdExport(gpa: Allocator, io: Io, cache_root: Bytes, args: []const Bytes, stdout: anytype) !u8 {
     if (args.len == 0) return diagnose("export requires a ValId", .{});
     const id = try requireId(args[0]);
     var source_dir: ?Bytes = null;
@@ -70,7 +70,7 @@ pub fn cmdExport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !
     if (source_dir == null and binary == null) return diagnose("export requires --bl, --rs or --macho", .{});
     if (source_dir) |dir| {
         const start = Io.Clock.Timestamp.now(io, .boot);
-        const res = try valid_store.exportRs(gpa, io, id, dir);
+        const res = try valid_store.exportRs(gpa, io, cache_root, id, dir);
         try stdout.print("exported {d} files ({d} bytes) to {s}\n", .{ res.file_count, res.total_bytes, dir });
         if (stats) std.debug.print("blaze export: files={d} bytes={d} ms={d:.3}\n", .{ res.file_count, res.total_bytes, elapsedMs(start, .now(io, .boot)) });
     }

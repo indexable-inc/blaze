@@ -404,9 +404,9 @@ pub fn sampleRipgrepReport() Report {
 pub const renderHint = tty.renderHint;
 
 pub fn detectFormatFromEnv(is_tty: bool, flag: ?Format) Format {
-    const no = std.mem.span(std.c.getenv("NO_COLOR") orelse "");
-    const force = std.mem.span(std.c.getenv("CLICOLOR_FORCE") orelse "");
-    const ci = std.mem.span(std.c.getenv("CI") orelse "");
+    const no = std.mem.span(@import("../store/os_fast.zig").getenv("NO_COLOR") orelse "");
+    const force = std.mem.span(@import("../store/os_fast.zig").getenv("CLICOLOR_FORCE") orelse "");
+    const ci = std.mem.span(@import("../store/os_fast.zig").getenv("CI") orelse "");
     return detectFormat(is_tty, no.len != 0, force.len != 0 and !std.mem.eql(u8, force, "0"), ci.len != 0 and !std.mem.eql(u8, ci, "0") and !std.ascii.eqlIgnoreCase(ci, "false"), flag);
 }
 
