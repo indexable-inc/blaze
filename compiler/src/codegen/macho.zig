@@ -7,6 +7,7 @@
 //! `codesign --verify --strict` and executes natively on Apple Silicon without `ld64` or `codesign`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const parallel_macho = @import("../fast/parallel_macho.zig");
@@ -81,6 +82,27 @@ pub const MachOError = error{
     OutOfMemory,
 };
 
+/// Equal-length, disjoint spans. STNP hints that the output is cold. Keep the
+/// source temporal because the signing worker immediately hashes it.
+fn streamCopyNonTemporal(dst: []u8, src: []const u8) void {
+    std.debug.assert(dst.len == src.len);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch == .aarch64) {
+        while (src.len - i >= 64) : (i += 64) {
+            asm volatile (
+                \\ldp q0, q1, [%[src]]
+                \\ldp q2, q3, [%[src], #32]
+                \\stnp q0, q1, [%[dst]]
+                \\stnp q2, q3, [%[dst], #32]
+                :
+                : [src] "r" (src.ptr + i),
+                  [dst] "r" (dst.ptr + i),
+                : .{ .v0 = true, .v1 = true, .v2 = true, .v3 = true, .memory = true });
+        }
+    }
+    @memcpy(dst[i..], src[i..]);
+}
+
 /// Non-header signing slots. The first byte of the payload is page aligned.
 /// Workers own disjoint pages and digest slots, including any short last page.
 const SigningPages = struct {
@@ -88,10 +110,16 @@ const SigningPages = struct {
     payload: []const u8,
     hashes: []u8,
 
+    fn copyRange(self: SigningPages, start: usize, end: usize) void {
+        // Apply the threshold to the whole section, even for 4 KiB jobs.
+        const dst = self.image[start..end];
+        const src = self.payload[start..end];
+        if (self.payload.len >= 64 * 1024) streamCopyNonTemporal(dst, src) else @memcpy(dst, src);
+    }
+
     fn copy(self: SigningPages, index: usize, _: *work_pool.WorkerCtx) void {
         const start = index * CS_PAGE_SIZE;
-        const bytes = self.payload[start..@min(start + CS_PAGE_SIZE, self.payload.len)];
-        @memcpy(self.image[start..][0..bytes.len], bytes);
+        self.copyRange(start, @min(start + CS_PAGE_SIZE, self.payload.len));
     }
 
     fn sign(self: SigningPages, index: usize, worker: *work_pool.WorkerCtx) void {
@@ -100,8 +128,13 @@ const SigningPages = struct {
     }
 
     fn hash(self: SigningPages, index: usize) void {
+        // Only unpatched full pages have identical source bytes. Patched
+        // images clear payload before signing. Partial pages include padding.
         const start = index * CS_PAGE_SIZE;
-        const bytes = self.image[start..@min(start + CS_PAGE_SIZE, self.image.len)];
+        const bytes = if (start + CS_PAGE_SIZE <= self.payload.len)
+            self.payload[start..][0..CS_PAGE_SIZE]
+        else
+            self.image[start..@min(start + CS_PAGE_SIZE, self.image.len)];
         const digest = self.hashes[index * CS_HASH_SIZE ..][0..CS_HASH_SIZE];
         if (bytes.len == CS_PAGE_SIZE) {
             parallel_macho.sha256HashPage(bytes[0..CS_PAGE_SIZE], digest);
@@ -110,6 +143,28 @@ const SigningPages = struct {
         }
     }
 };
+
+test "Mach-O streaming copy preserves unaligned section boundaries and tails" {
+    const threshold = 64 * 1024;
+    var source: [threshold + 65]u8 align(64) = undefined;
+    var output: [threshold + 68]u8 align(64) = undefined;
+    for (&source, 0..) |*byte, i| byte.* = @truncate(i ^ (i >> 8));
+    for ([_]usize{ threshold - 1, threshold, threshold + 1, threshold + 63, threshold + 64 }) |len| {
+        @memset(&output, 0xa5);
+        const pages: SigningPages = .{
+            .payload = source[1..][0..len],
+            .image = output[3..][0..len],
+            .hashes = &.{},
+        };
+        var start: usize = 0;
+        while (start < len) : (start += CS_PAGE_SIZE) {
+            pages.copyRange(start, @min(start + CS_PAGE_SIZE, len));
+        }
+        try std.testing.expectEqualSlices(u8, pages.payload, pages.image);
+        try std.testing.expectEqual(@as(u8, 0xa5), output[2]);
+        try std.testing.expectEqual(@as(u8, 0xa5), output[len + 3]);
+    }
+}
 
 /// Emits a complete, ad-hoc SHA-256 signed Apple Silicon Mach-O executable image in memory.
 pub fn emitExecutable(
@@ -410,7 +465,8 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
             pages.payload = &.{};
         }
     } else {
-        @memcpy(pages.image[0..payload.len], payload);
+        pages.copyRange(0, payload.len);
+        pages.payload = &.{};
     }
 
     // Patch `.global_addr` sites to PIE-safe PC-relative `ADRP + ADD` targeting `__DATA,__bss`

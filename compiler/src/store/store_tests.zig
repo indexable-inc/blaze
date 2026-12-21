@@ -1951,3 +1951,69 @@ test "BZFN warm mmap verification and splice throughput for 1000 ARM64 functions
     const ns = median(&samples);
     std.debug.print("BZFN warm mmap + verify + splice 1000 functions median {d:.3} ms ({d} functions/s)\n", .{ sliceMillis(ns), 1_000_000_000_000 / @max(ns, 1) });
 }
+
+const EliasFano = @import("elias_fano.zig").EliasFano;
+
+fn checkOffsets(offsets: []const u32) !void {
+    var encoded = try EliasFano.encode(gpa, offsets);
+    defer encoded.deinit(gpa);
+    for (offsets, 0..) |expected, i| try std.testing.expectEqual(expected, encoded.get(i).?);
+    try std.testing.expect(encoded.get(offsets.len) == null);
+}
+
+test "Elias-Fano round trip handles empty, singleton, duplicates and sparse offsets" {
+    const max: u32 = std.math.maxInt(u32);
+    try checkOffsets(&.{});
+    try checkOffsets(&.{max});
+    try checkOffsets(&.{ 0, 0, 2, 2, 2, 3, 7 });
+    try checkOffsets(&.{ 0, 1, 0x80000000, max, max });
+    try std.testing.expectError(error.NotMonotone, EliasFano.encode(gpa, &.{ 42, 41 }));
+
+    // Exercise every low width, including fields split across two words,
+    // a run of empty high words and a duplicate across a block boundary.
+    var offsets: [257]u32 = @splat(0);
+    try checkOffsets(&offsets);
+    for (0..25) |shift| {
+        const end = max >> @as(u5, @intCast(shift));
+        for (offsets[0..255], 0..) |*v, i| v.* = @intCast(i * end / 1024);
+        offsets[255] = end;
+        offsets[256] = end;
+        try checkOffsets(&offsets);
+    }
+    offsets[256] -= 1;
+    try std.testing.expectError(error.NotMonotone, EliasFano.encode(gpa, &offsets));
+}
+
+test "Elias-Fano 50000 line starts compression and random access" {
+    const count = 50_000;
+    const offsets = try gpa.alloc(u32, count);
+    defer gpa.free(offsets);
+    const indices = try gpa.alloc(u32, count);
+    defer gpa.free(indices);
+    var rng = std.Random.DefaultPrng.init(137);
+    const random = rng.random();
+    var next: u32 = 0;
+    for (offsets, indices) |*offset, *index| {
+        offset.* = next;
+        next += 1 + random.uintLessThan(u32, 30);
+        index.* = random.uintLessThan(u32, count);
+    }
+
+    var encoded = try EliasFano.encode(gpa, offsets);
+    defer encoded.deinit(gpa);
+    for (offsets, 0..) |expected, i| try std.testing.expectEqual(expected, encoded.get(i).?);
+    var expected_sum: u64 = 0;
+    for (indices) |i| expected_sum += offsets[i];
+    const start = now();
+    var sum: u64 = 0;
+    for (indices) |i| sum += encoded.get(i).?;
+    const ns = elapsed(start);
+    try std.testing.expectEqual(expected_sum, sum);
+    const raw = count * @sizeOf(u32);
+    const bytes = encoded.sizeBytes();
+    const ratio = @as(f64, raw) / @as(f64, @floatFromInt(bytes));
+    std.debug.print("Elias-Fano {d} offsets: {d} -> {d} bytes ({d:.2}x), {d:.2} ns/lookup\n", .{
+        count, raw, bytes, ratio, @as(f64, @floatFromInt(ns)) / count,
+    });
+    try std.testing.expect(bytes <= raw / 4);
+}
