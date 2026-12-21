@@ -1,13 +1,12 @@
-//! Native Apple Silicon `MAP_JIT` W^X Lazy-JIT Runner.
-//!
-//! Allocates ONE shared page-aligned `MAP_JIT` RWX arena, toggles Apple Silicon W^X
-//! protection via `pthread_jit_write_protect_np(0/1)`, batch-stamps compiled AArch64
-//! code + embedded rodata, flushes the instruction cache via `sys_icache_invalidate`,
-//! and invokes compiled functions directly in-process in microseconds.
+//! Native W^X arena for AArch64 and x86-64 code with inline rodata.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const supported = builtin.cpu.arch == .aarch64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
+const arm_host = builtin.cpu.arch == .aarch64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
+const x86_host = builtin.cpu.arch == .x86_64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux or builtin.os.tag == .windows);
+const supported = arm_host or x86_host;
+const darwin_jit = arm_host and builtin.os.tag.isDarwin();
+const X86Module = @import("x86_64.zig").CompiledModule;
 const Allocator = std.mem.Allocator;
 const aarch64 = @import("aarch64.zig");
 const ssa = @import("../ir/ssa.zig");
@@ -24,7 +23,7 @@ threadlocal var active_test_jmp: ?*TestJmpBuf = null;
 // across the unwind boundary. Preserves all AAPCS64 callee-saved GPRs and
 // FP/SIMD registers (`x19..x30`, `sp`, `d8..d15`).
 comptime {
-    if (supported) {
+    if (arm_host) {
         const p = if (builtin.os.tag.isDarwin()) "_" else "";
         asm (".text\n" ++
                 ".p2align 2\n" ++
@@ -105,7 +104,7 @@ fn unblockAlarm() callconv(.c) void {
 }
 
 pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
-    if (!supported) std.process.exit(101);
+    if (!arm_host) std.process.exit(101);
     const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
     const buf = slot.* orelse std.process.exit(101);
     slot.* = null;
@@ -113,11 +112,120 @@ pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
 }
 
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+fn beginWrite() void {
+    if (darwin_jit) pthread_jit_write_protect_np(0);
+}
+fn endWrite(bytes: []u8) void {
+    if (darwin_jit) {
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(bytes.ptr, bytes.len);
+    }
+}
+
+const Arm = struct {
+    const enc = aarch64.enc;
+    fn patchAddress(buf: []u8, word_idx: u32, rd: u5, addr: u64) void {
+        const off = @as(usize, word_idx) * 4;
+        std.mem.writeInt(u32, buf[off..][0..4], aarch64.enc.movz(rd, @truncate(addr), 0), .little);
+        std.mem.writeInt(u32, buf[off + 4 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 16), 1), .little);
+        std.mem.writeInt(u32, buf[off + 8 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 32), 2), .little);
+        std.mem.writeInt(u32, buf[off + 12 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 48), 3), .little);
+    }
+    fn address(words: []u32, base: usize, idx: u32, rd: u5, target: usize) void {
+        const pages = @as(i64, @intCast(target >> 12)) - @as(i64, @intCast((base + @as(usize, idx) * 4) >> 12));
+        words[idx] = enc.adrp(rd, @intCast(pages));
+        words[idx + 1] = enc.addImm(rd, rd, @truncate(target), false);
+    }
+
+    fn flush(mem: []u8) void {
+        // Architectural AArch64 data/instruction cache synchronization using exact
+        // CTR_EL0 minimum line sizes (handles 32B, 64B, and 128B cores safely).
+        const ctr_el0 = asm ("mrs %[ret], ctr_el0"
+            : [ret] "=r" (-> u64),
+        );
+        const dline_bytes: usize = @as(usize, 4) << @as(u6, @truncate((ctr_el0 >> 16) & 0xF));
+        const iline_bytes: usize = @as(usize, 4) << @as(u6, @truncate(ctr_el0 & 0xF));
+
+        const start_addr: usize = @intFromPtr(mem.ptr);
+        const end_addr: usize = start_addr + mem.len;
+        var addr: usize = start_addr & ~(dline_bytes - 1);
+        while (addr < end_addr) : (addr += dline_bytes) {
+            asm volatile ("dc cvau, %[p]"
+                :
+                : [p] "r" (addr),
+                : .{ .memory = true });
+        }
+        asm volatile ("dsb ish" ::: .{ .memory = true });
+        addr = start_addr & ~(iline_bytes - 1);
+        while (addr < end_addr) : (addr += iline_bytes) {
+            asm volatile ("ic ivau, %[p]"
+                :
+                : [p] "r" (addr),
+                : .{ .memory = true });
+        }
+        asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
+    }
+};
+
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 
-pub const JitError = error{
+pub const X86 = struct {
+    pub const Error = error{ InvalidInstruction, OutOfRange };
+    pub const Patch = struct {
+        offset: u32,
+        kind: enum { branch, address, trampoline },
+        target: union(enum) { image: u32, global: u32, external: u64 },
+    };
+
+    pub fn trampoline(out: []u8, target: u64) Error!void {
+        if (out.len < 12) return error.InvalidInstruction;
+        out[0..2].* = .{ 0x48, 0xb8 };
+        std.mem.writeInt(u64, out[2..10], target, .little);
+        out[10..12].* = .{ 0xff, 0xe0 };
+    }
+
+    fn relative(field: *[4]u8, pc: u64, len: u64, target: u64) Error!void {
+        const next = std.math.add(u64, pc, len) catch return error.OutOfRange;
+        const delta = std.math.cast(i32, @as(i128, target) - next) orelse return error.OutOfRange;
+        std.mem.writeInt(i32, field, delta, .little);
+    }
+
+    pub fn patchBranch(out: []u8, pc: u64, target: u64) Error!void {
+        if (out.len < 5 or (out[0] != 0xe8 and out[0] != 0xe9)) return error.InvalidInstruction;
+        try relative(out[1..5], pc, 5, target);
+    }
+
+    pub fn patchAddress(out: []u8, pc: u64, target: u64) Error!void {
+        if (out.len < 7 or out[0] & 0xf8 != 0x48) return error.InvalidInstruction;
+        if (out[1] & 0xf8 == 0xb8 and out.len >= 10) {
+            std.mem.writeInt(u64, out[2..10], target, .little);
+        } else if ((out[1] == 0x8d or out[1] == 0x8b or out[1] == 0x89) and out[2] & 0xc7 == 5) {
+            try relative(out[3..7], pc, 7, target);
+        } else return error.InvalidInstruction;
+    }
+
+    fn apply(image: []u8, code_len: usize, globals: []u8, patches: []const Patch) Error!void {
+        for (patches) |p| {
+            if (p.offset >= code_len) return error.OutOfRange;
+            const out = image[p.offset..code_len];
+            const pc = @intFromPtr(out.ptr);
+            const target = switch (p.target) {
+                .image => |i| if (i < image.len) @intFromPtr(&image[i]) else return error.OutOfRange,
+                .global => |i| if (i < globals.len) @intFromPtr(&globals[i]) else return error.OutOfRange,
+                .external => |addr| if (addr != 0) addr else return error.OutOfRange,
+            };
+            switch (p.kind) {
+                .branch => try patchBranch(out, pc, target),
+                .address => try patchAddress(out, pc, target),
+                .trampoline => try trampoline(out, target),
+            }
+        }
+    }
+};
+
+pub const JitError = X86.Error || error{
     UnsupportedPlatform,
     TimerFailed,
     EmptyImage,
@@ -149,58 +257,58 @@ pub const JitArena = struct {
         return crash.Guard.install(&self.symbols);
     }
 
-    fn patchAddress(buf: []u8, word_idx: u32, rd: u5, addr: u64) void {
-        const off = @as(usize, word_idx) * 4;
-        std.mem.writeInt(u32, buf[off..][0..4], aarch64.enc.movz(rd, @truncate(addr), 0), .little);
-        std.mem.writeInt(u32, buf[off + 4 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 16), 1), .little);
-        std.mem.writeInt(u32, buf[off + 8 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 32), 2), .little);
-        std.mem.writeInt(u32, buf[off + 12 ..][0..4], aarch64.enc.movk(rd, @truncate(addr >> 48), 3), .little);
-    }
-
-    /// Batch-stamps an entire `CompiledModule` (all functions + embedded rodata)
+    /// into a single native executable mapping.
     /// into ONE shared Apple Silicon `MAP_JIT` arena.
-    pub fn load(allocator: Allocator, compiled: *const CompiledModule) JitError!JitArena {
+    pub fn load(allocator: Allocator, compiled: anytype) JitError!JitArena {
         if (!supported) return error.UnsupportedPlatform;
         return loadNamed(allocator, compiled, current_module);
     }
 
-    pub fn loadNamed(allocator: Allocator, compiled: *const CompiledModule, module: ?*const ssa.Module) JitError!JitArena {
-        return loadReserved(allocator, compiled, module, null);
+    pub fn loadNamed(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module) JitError!JitArena {
+        return loadReserved(allocator, compiled, module, null, &.{});
+    }
+    /// Supply additional instruction-start relocations for external or writable data.
+    /// Local references in ordinary backend images are already linked.
+    pub fn loadX86(allocator: Allocator, compiled: *const X86Module, patches: []const X86.Patch) JitError!JitArena {
+        return loadReserved(allocator, compiled, current_module, null, patches);
     }
 
-    fn loadReserved(allocator: Allocator, compiled: *const CompiledModule, module: ?*const ssa.Module, lazy: ?*Lazy) JitError!JitArena {
-        if (!supported) return error.UnsupportedPlatform;
+    fn loadReserved(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module, lazy: ?*Lazy, patches: []const X86.Patch) JitError!JitArena {
+        const x86 = @TypeOf(compiled.*) == X86Module;
+        if (x86 and !x86_host or !x86 and !arm_host) return error.UnsupportedPlatform;
+        const code_len: usize = if (x86) compiled.code_len else @as(usize, compiled.code_words) * 4;
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
+        if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
         const page_size: usize = std.heap.pageSize();
         const mapped_len = std.mem.alignForward(usize, if (lazy != null) Lazy.capacity else raw_bytes.len, page_size);
 
         const is_darwin = comptime builtin.os.tag.isDarwin();
-        const mem = try std.posix.mmap(
-            null,
-            mapped_len,
-            if (is_darwin)
-                .{ .READ = true, .WRITE = true, .EXEC = true }
-            else
-                .{ .READ = true, .WRITE = true },
-            if (is_darwin)
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }
-            else
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            -1,
-            0,
-        );
-        errdefer std.posix.munmap(mem);
+        const mem: []align(std.heap.page_size_min) u8 = if (darwin_jit)
+            try std.posix.mmap(null, mapped_len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0)
+        else
+            @alignCast((std.heap.PageAllocator.map(mapped_len, .fromByteUnits(page_size)) orelse return error.OutOfMemory)[0..mapped_len]);
+        errdefer std.heap.PageAllocator.unmap(mem);
 
         const offsets = try allocator.dupe(u32, compiled.fn_byte_offsets.items);
         errdefer allocator.free(offsets);
 
         var size: usize = if (lazy) |l| l.global_size else 256;
-        if (@hasField(CompiledModule, "globals_size")) {
+        if (!x86 and @hasField(CompiledModule, "globals_size")) {
             size = @max(size, @as(usize, compiled.globals_size));
         }
-        for (compiled.global_patches.items) |gp| {
+        const gp_list: []const @import("common.zig").GlobalPatch = if (x86) &.{} else compiled.global_patches.items;
+        const ep_list: []const @import("common.zig").ExternPatch = if (x86) &.{} else compiled.extern_patches.items;
+        const names: []const []u8 = if (x86) &.{} else compiled.extern_syms.items;
+        for (ep_list) |ep| {
+            if ((@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len or ep.sym_id >= names.len) return error.FnOutOfBounds;
+        }
+        for (patches) |p| switch (p.target) {
+            .global => |i| size = @max(size, @as(usize, i) + 64),
+            .image, .external => {},
+        };
+        for (gp_list) |gp| {
             if ((@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
             const needed = std.math.add(usize, gp.offset, 64) catch return error.OutOfMemory;
             size = @max(size, needed);
@@ -212,10 +320,10 @@ pub const JitArena = struct {
 
         // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
-        const addresses = try allocator.alloc(usize, compiled.extern_syms.items.len);
+        const addresses = try allocator.alloc(usize, names.len);
         defer if (lazy == null) allocator.free(addresses);
         errdefer if (lazy != null) allocator.free(addresses);
-        for (compiled.extern_syms.items, addresses) |sym, *address| {
+        if (!x86) for (names, addresses) |sym, *address| {
             var name: []const u8 = sym;
             if (name.len != 0 and name[0] == 1) {
                 name = name[1..];
@@ -225,50 +333,23 @@ pub const JitArena = struct {
             const c_name = try allocator.dupeSentinel(u8, name, 0);
             defer allocator.free(c_name);
             address.* = @intFromPtr(dlsym(rtld_default, c_name.ptr) orelse return error.UnresolvedExternSymbol);
-        }
+        };
 
-        const darwin_jit = is_darwin and builtin.cpu.arch == .aarch64;
-        if (darwin_jit) pthread_jit_write_protect_np(0);
-        @memcpy(mem[0..raw_bytes.len], raw_bytes);
-        for (compiled.global_patches.items) |gp| {
-            patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + gp.offset);
-        }
-        for (compiled.extern_patches.items) |ep| {
-            patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
-        }
-        if (darwin_jit) {
-            pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(mem.ptr, raw_bytes.len);
-        } else {
-            try std.process.protectMemory(mem, .{ .read = true, .execute = true });
-            if (builtin.cpu.arch == .aarch64) {
-                // Architectural AArch64 data/instruction cache synchronization using exact
-                // CTR_EL0 minimum line sizes (handles 32B, 64B, and 128B cores safely).
-                const ctr_el0 = asm ("mrs %[ret], ctr_el0"
-                    : [ret] "=r" (-> u64),
-                );
-                const dline_bytes: usize = @as(usize, 4) << @as(u6, @truncate((ctr_el0 >> 16) & 0xF));
-                const iline_bytes: usize = @as(usize, 4) << @as(u6, @truncate(ctr_el0 & 0xF));
-
-                const start_addr: usize = @intFromPtr(mem.ptr);
-                const end_addr: usize = start_addr + raw_bytes.len;
-                var addr: usize = start_addr & ~(dline_bytes - 1);
-                while (addr < end_addr) : (addr += dline_bytes) {
-                    asm volatile ("dc cvau, %[p]"
-                        :
-                        : [p] "r" (addr),
-                        : .{ .memory = true });
-                }
-                asm volatile ("dsb ish" ::: .{ .memory = true });
-                addr = start_addr & ~(iline_bytes - 1);
-                while (addr < end_addr) : (addr += iline_bytes) {
-                    asm volatile ("ic ivau, %[p]"
-                        :
-                        : [p] "r" (addr),
-                        : .{ .memory = true });
-                }
-                asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
+        {
+            beginWrite();
+            defer endWrite(mem[0..raw_bytes.len]);
+            @memcpy(mem[0..raw_bytes.len], raw_bytes);
+            if (x86) try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
+            for (gp_list) |gp| {
+                Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + gp.offset);
             }
+            for (ep_list) |ep| {
+                Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
+            }
+        }
+        if (!darwin_jit) {
+            try std.process.protectMemory(mem, .{ .read = true, .execute = true });
+            if (arm_host) Arm.flush(mem[0..raw_bytes.len]);
         }
 
         if (lazy) |l| {
@@ -277,17 +358,17 @@ pub const JitArena = struct {
             l.externs = addresses;
         }
         return .{
-            .symbols = .{ .base = @intFromPtr(mem.ptr), .len = @as(usize, compiled.code_words) * 4, .offsets = offsets, .functions = if (module) |m| m.functions.items else &.{} },
+            .symbols = .{ .base = @intFromPtr(mem.ptr), .len = code_len, .offsets = offsets, .functions = if (module) |m| m.functions.items else &.{} },
             .mem = mem,
             .globals = globals,
             .fn_byte_offsets = offsets,
-            .code_bytes = @as(usize, compiled.code_words) * 4,
+            .code_bytes = code_len,
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *JitArena) void {
-        if (supported) std.posix.munmap(self.mem);
+        if (supported) std.heap.PageAllocator.unmap(self.mem);
         self.allocator.free(self.globals);
         self.allocator.free(self.fn_byte_offsets);
         self.mem = &.{};
@@ -300,6 +381,7 @@ pub const JitArena = struct {
         if (!supported) return error.UnsupportedPlatform;
         if (fn_id >= self.fn_byte_offsets.len) return error.FnOutOfBounds;
         const off = self.fn_byte_offsets[fn_id];
+        if (off >= self.code_bytes) return error.FnOutOfBounds;
         const addr: usize = @intFromPtr(self.mem.ptr) + off;
         return @ptrFromInt(addr);
     }
@@ -311,7 +393,7 @@ pub const JitArena = struct {
     /// Timed calls require exclusive use of the process timer and SIGALRM
     /// blocked on all other threads.
     pub fn callTestWithTimeout(self: *const JitArena, fn_id: FnId, timeout_ms: u64) JitError!TestOutcome {
-        if (!supported) return error.UnsupportedPlatform;
+        if (!arm_host) return error.UnsupportedPlatform;
         var guard = self.installCrashBacktrace();
         defer guard.deinit();
         const entry = try self.getFn(*const fn () callconv(.c) void, fn_id);
@@ -458,7 +540,7 @@ pub const Lazy = struct {
             slot.* = .{ .owner = self, .id = @intCast(i), .target = @intFromPtr(&blaze_lazy_enter) };
             try out.fn_byte_offsets.append(a, @intCast(i * stride));
             const idx = i * stride / 4;
-            JitArena.patchAddress(std.mem.sliceAsBytes(out.words.items), @intCast(idx), 16, @intFromPtr(slot));
+            Arm.patchAddress(std.mem.sliceAsBytes(out.words.items), @intCast(idx), 16, @intFromPtr(slot));
             out.words.items[idx + 4] = enc.ldar64(17, 16);
             out.words.items[idx + 5] = 0xd61f0220; // br x17
             for (f.insts.items(.op), f.insts.items(.lhs)) |op, lhs| {
@@ -475,7 +557,7 @@ pub const Lazy = struct {
     }
 
     pub fn load(self: *Lazy, a: Allocator, image: *const CompiledModule) !JitArena {
-        return JitArena.loadReserved(a, image, self.module, self);
+        return JitArena.loadReserved(a, image, self.module, self, &.{});
     }
 
     fn resolve(slot: *Slot) callconv(.c) usize {
@@ -486,13 +568,8 @@ pub const Lazy = struct {
         return @atomicLoad(usize, &slot.target, .acquire);
     }
 
-    fn address(words: []u32, base: usize, idx: u32, rd: u5, target: usize) void {
-        const pages = @as(i64, @intCast(target >> 12)) - @as(i64, @intCast((base + @as(usize, idx) * 4) >> 12));
-        words[idx] = enc.adrp(rd, @intCast(pages));
-        words[idx + 1] = enc.addImm(rd, rd, @truncate(target), false);
-    }
-
     pub fn promote(self: *Lazy, id: FnId) !void {
+        if (!supported_host) return error.UnsupportedPlatform;
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
         defer self.lock.unlock();
         const slot = &self.slots[id];
@@ -514,15 +591,14 @@ pub const Lazy = struct {
             const delta = @as(i64, p.callee) * (stride / 4) - @as(i64, @intCast(base / 4)) - p.word_idx;
             words.items[p.word_idx] = enc.bl(@intCast(delta));
         }
-        for (pointers.items) |p| address(words.items, base, p.word_idx, p.rd, @as(usize, p.target_fn) * stride);
-        for (constants.items) |p| address(words.items, base, p.word_idx, p.rd, self.data + p.rodata_offset);
-        for (globals.items) |p| JitArena.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + p.offset);
-        for (externs.items) |p| JitArena.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
+        for (pointers.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, @as(usize, p.target_fn) * stride);
+        for (constants.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, self.data + p.rodata_offset);
+        for (globals.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + p.offset);
+        for (externs.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
         const dest = self.mem[base..][0..bytes.len];
-        pthread_jit_write_protect_np(0);
+        beginWrite();
         @memcpy(dest, bytes);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(dest.ptr, dest.len);
+        endWrite(dest);
         self.cursor += dest.len;
         self.count += 1;
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);
