@@ -1,7 +1,8 @@
 const std = @import("std");
 const wire = @import("protocol.zig");
 const box = @import("sandbox.zig");
-const Process = @import("transport.zig").Process;
+pub const channel = if (@import("builtin").os.tag == .windows) @import("windows.zig") else @import("transport.zig");
+const Process = channel.Process;
 const Status = @import("../../report/mod.zig").TestStatus;
 
 fn start(kind: wire.Kind, bytes: []const u8) !Process {

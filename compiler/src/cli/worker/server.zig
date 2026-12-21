@@ -1,6 +1,6 @@
 const std = @import("std");
 const wire = @import("protocol.zig");
-const channel = @import("transport.zig");
+const channel = @import("client.zig").channel;
 
 fn reply(code: wire.Code, index: u32) !void {
     try channel.write(std.mem.asBytes(&wire.Reply{ .code = @backingInt(code), .index = index }));
@@ -16,6 +16,7 @@ pub fn serve() !void {
     const bytes = try a.alloc(u8, @intCast(header.len));
     try channel.read(bytes);
     header.check(bytes) catch return reply(.invalid_image, 0);
+    if (comptime !@import("../../codegen/jit.zig").arm_host) return reply(.unsupported, 0);
     switch (kind) {
         .sandbox => {
             const result = @import("sandbox.zig").execute(a, bytes) catch |err| return reply(switch (@as(anyerror, err)) {

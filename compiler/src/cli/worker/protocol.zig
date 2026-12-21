@@ -18,7 +18,7 @@ pub const Header = extern struct {
         if (self.len != bytes.len or self.checksum != std.hash.Wyhash.hash(0, bytes)) return error.InvalidWorkerImage;
     }
 };
-pub const Code = enum(u32) { ready, passed, panicked, result, invalid_image, sandbox_failed, load_failed, execution_failed, capture_failed, guest_failed };
+pub const Code = enum(u32) { ready, passed, panicked, result, invalid_image, sandbox_failed, load_failed, execution_failed, capture_failed, guest_failed, unsupported };
 pub const Reply = extern struct {
     code: u32,
     index: u32 = 0,
@@ -36,10 +36,11 @@ pub const Reply = extern struct {
             .execution_failed => error.JitExecutionFailed,
             .capture_failed => error.OutputCaptureFailed,
             .guest_failed => error.GuestFailed,
+            .unsupported => error.UnsupportedPlatform,
         };
     }
 };
-test "worker rejects truncated or corrupt frames and invalid verdicts" {
+test "main.worker rejects truncated or corrupt frames and invalid verdicts" {
     const h = try Header.init(.tests, "abc");
     try std.testing.expectError(error.InvalidWorkerImage, h.check("ab"));
     try std.testing.expectError(error.InvalidWorkerImage, h.check("abd"));
