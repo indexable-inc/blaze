@@ -131,11 +131,26 @@ pub fn inferWhereOutputs(
             const slot = genericIndex(owner.?.params, self.ws.interner.lookup(resolve.tokText(target_src, lex, i + 4)) orelse continue) orelse continue;
             if (owner.?.slots[slot] == typeck.TY_ERROR) owner.?.slots[slot] = boundArgument(self, self.ws.interner.lookup(trait) orelse continue, callable) orelse continue;
         }
-        if (i + 7 < end and tags[i + 3] == .lt and tags[i + 5] == .eq and tags[i + 7] == .gt and
-            (std.mem.eql(u8, trait, "IntoIterator") or std.mem.eql(u8, trait, "Iterator")) and
-            std.mem.eql(u8, resolve.tokText(target_src, lex, i + 4), "Item"))
+        const into_iter = std.mem.eql(u8, trait, "IntoIterator");
+        if (i + 7 < end and tags[i + 3] == .lt and tags[i + 5] == .eq and
+            (tags[i + 7] == .gt or tags[i + 7] == .shr) and (into_iter or std.mem.eql(u8, trait, "Iterator")))
         {
+            const projection = resolve.tokText(target_src, lex, i + 4);
             const sym = self.ws.interner.lookup(resolve.tokText(target_src, lex, i + 6)) orelse continue;
+            // Iterator's blanket IntoIterator impl has IntoIter = Self.
+            if (into_iter and std.mem.eql(u8, projection, "IntoIter") and
+                (self.storedIterator(callable) != null or self.iteratorNextMethod(callable) != null or
+                    (kind == .vec_ty and self.tctx.types.items(.b)[callable] == 1)))
+            {
+                const slot = if (genericIndex(params, sym)) |index| &types[index] else if (owner) |o|
+                    &o.slots[genericIndex(o.params, sym) orelse continue]
+                else
+                    continue;
+                if (slot.* != typeck.TY_ERROR and slot.* != callable) return error.UnsupportedConstruct;
+                slot.* = callable;
+                continue;
+            }
+            if (!std.mem.eql(u8, projection, "Item")) continue;
             const slot = genericIndex(params, sym) orelse continue;
             const elem = if (self.isArgs(callable))
                 try self.argsItem(callable)
