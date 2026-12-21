@@ -152,26 +152,33 @@ fn follows(s: S, start: usize, sequence: []const S) bool {
     }
     return true;
 }
-pub fn mayContainBlaze2026(s: S) bool {
+fn detect(s: S) Features {
+    var flags: Features = .{};
     var i: usize = 0;
     while (next(s, &i)) |t| {
-        if (t.is("requires") or t.is("ensures") or t.is("proof") or t.is("ghost") or (t.is("->") and follows(s, i, &.{ "(", "", ":" }))) return true;
-        if (t.is("->") and follows(s, i, &.{ "", "|" })) return true;
-        if (t.is("#") and (follows(s, i, &.{ "[", "blaze", "::", "linear" }) or follows(s, i, &.{ "[", "blaze", "::", "reflect" }) or follows(s, i, &.{ "[", "repr", "(", "soa" }))) return true;
-        if (t.is(".") and follows(s, i, &.{"do"})) return true;
-        if (t.is("using") and follows(s, i, &.{ "", ":" })) return true;
-        if ((t.is("provide") or t.is("region")) and follows(s, i, &.{ "", "=" })) return true;
-        if (t.is("inline") and follows(s, i, &.{"for"})) return true;
-        if ((t.is("machine") or t.is("comptime")) and follows(s, i, &.{"fn"})) return true;
-        if (t.is("comptime") and follows(s, i, &.{"{"})) return true;
-        if ((t.is("fields_of") or t.is("field_count")) and follows(s, i, &.{ "::", "<" })) return true;
+        if (patchToken(t, s, i)) flags.patches = true;
+        if (flags.blaze) continue;
+        if (t.is("requires") or t.is("ensures") or t.is("proof") or t.is("ghost") or (t.is("->") and follows(s, i, &.{ "(", "", ":" }))) flags.blaze = true;
+        if (t.is("->") and follows(s, i, &.{ "", "|" })) flags.blaze = true;
+        if (t.is("#") and (follows(s, i, &.{ "[", "blaze", "::", "linear" }) or follows(s, i, &.{ "[", "blaze", "::", "reflect" }) or follows(s, i, &.{ "[", "repr", "(", "soa" }))) flags.blaze = true;
+        if (t.is(".") and follows(s, i, &.{"do"})) flags.blaze = true;
+        if (t.is("using") and follows(s, i, &.{ "", ":" })) flags.blaze = true;
+        if ((t.is("provide") or t.is("region")) and follows(s, i, &.{ "", "=" })) flags.blaze = true;
+        if (t.is("inline") and follows(s, i, &.{"for"})) flags.blaze = true;
+        if ((t.is("machine") or t.is("comptime")) and follows(s, i, &.{"fn"})) flags.blaze = true;
+        if (t.is("comptime") and follows(s, i, &.{"{"})) flags.blaze = true;
+        if ((t.is("fields_of") or t.is("field_count")) and follows(s, i, &.{ "::", "<" })) flags.blaze = true;
     }
-    return false;
+    return flags;
 }
 pub fn expandBlazeSource(gpa: A, path_or_name: S, src: S) Error!?[]u8 {
     _ = path_or_name;
-    if (!mayContainBlaze2026(src)) return null;
-    var owned: ?[]u8 = null;
+    return transform(gpa, src, .{ .native_markers = true });
+}
+pub fn transform(gpa: A, src: S, options: TransformOptions) Error!?[]u8 {
+    const f = detect(src);
+    var owned: ?[]u8 = if (f.patches and !options.patches.disable_all) try @import("patches/transform.zig").run(gpa, src, options) else null;
+    if (!f.blaze) return owned;
     errdefer if (owned) |buf| gpa.free(buf);
     inline for (.{ contracts.transform, @import("comptime_reflect.zig").transform, @import("linear_check.zig").checkAndStrip, @import("union_errors.zig").transform, @import("using_caps.zig").transform }) |pass| {
         if (try pass(gpa, owned orelse src)) |buf| {
@@ -181,3 +188,24 @@ pub fn expandBlazeSource(gpa: A, path_or_name: S, src: S) Error!?[]u8 {
     }
     return owned;
 }
+const Features = struct { blaze: bool = false, patches: bool = false };
+fn patchToken(t: Token, s: S, i: usize) bool {
+    if (t.is("paste")) return follows(s, i, &.{"!"});
+    if (!t.is("#")) return false;
+    var j = i;
+    if (!(next(s, &j) orelse return false).is("[")) return false;
+    const attr = next(s, &j) orelse return false;
+    return std.StaticStringMap(void).initComptime(.{ .{"derive"}, .{"instrument"}, .{"tracing"}, .{"tokio"}, .{"pin_project"} }).has(attr.text);
+}
+pub fn mayContainBlaze2026(s: S) bool {
+    const f = detect(s);
+    return f.blaze or f.patches;
+}
+pub const registry = @import("patches/registry.zig");
+pub const PatchConfig = registry.PatchConfig;
+pub const TransformOptions = struct {
+    patches: PatchConfig = .{},
+    stats: ?*registry.ComptimePatchStats = null,
+    /// The driver consumes derive flags directly for traits with dedicated lowering.
+    native_markers: bool = false,
+};
