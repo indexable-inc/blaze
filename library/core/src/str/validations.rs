@@ -216,10 +216,21 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
             }
             index += 1;
         } else {
-            // Ascii case, try to skip forward quickly.
-            // When the pointer is aligned, read 2 words of data per iteration
-            // until we find a word containing a non-ascii byte.
-            if align != usize::MAX && align.wrapping_sub(index).is_multiple_of(USIZE_BYTES) {
+            // NEON accepts unaligned loads. Stop before the first mixed block so
+            // the byte validator still sees every non-ASCII lead byte.
+            if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                if len - index >= 16 {
+                    index += const_eval_select!(
+                        @capture { v: &[u8], index: usize } -> usize:
+                        if const {
+                            0
+                        } else {
+                            v[index..].ascii_prefix_neon()
+                        }
+                    );
+                }
+            } else if align != usize::MAX && align.wrapping_sub(index).is_multiple_of(USIZE_BYTES) {
                 let ptr = v.as_ptr();
                 while index < blocks_end {
                     // SAFETY: since `align - index` and `ascii_block_size` are
@@ -237,11 +248,11 @@ pub(super) const fn run_utf8_validation(v: &[u8]) -> Result<(), Utf8Error> {
                     }
                     index += ascii_block_size;
                 }
-                // step from the point where the wordwise loop stopped
-                while index < len && v[index] < 128 {
-                    index += 1;
-                }
             } else {
+                index += 1;
+                continue;
+            }
+            while index < len && v[index] < 128 {
                 index += 1;
             }
         }
