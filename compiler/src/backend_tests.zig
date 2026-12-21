@@ -2618,3 +2618,65 @@ test "parallel reachability pins only live pointers and preserves distinct signa
     }
     try testing.expectEqualSlices(ssa.FnId, &.{ 0, 0, 1, 2 }, calls.items);
 }
+
+test "regalloc packed and general liveness agree across a diamond and a loop" {
+    const arm = @import("codegen/aarch64/regalloc.zig");
+    const x86 = @import("codegen/x86_64.zig");
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |loop| {
+        var mod: Module = .{};
+        defer mod.deinit(a);
+        var b = try testBuilder("liveness", &.{.u64});
+        defer b.deinit();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        const x = try b.param(0);
+        // Keep a high-lane value alive through the body even though its only
+        // use is after the join. Both shapes have one nontrivial phi.
+        var high = x;
+        for (0..121) |_| high = try b.add(high, x);
+        try b.writeVar(0, 0, x);
+        try b.jump(header);
+        b.switchToBlock(header);
+        if (!loop) try b.sealBlock(header);
+        const n = try b.readVar(0, header);
+        try b.branch(try b.cmp(.cmp_ne, n, try b.constU64(0)), body, done);
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        try b.writeVar(0, body, try b.sub(n, x));
+        try b.jump(if (loop) header else done);
+        if (loop) try b.sealBlock(header);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        _ = try b.stackAlloc(16, 8);
+        try b.ret(try b.add(high, try b.readVar(0, done)));
+        _ = try mod.addFunction(a, try b.finish());
+        const f = &mod.functions.items[0];
+        var values: usize = 0;
+        for (f.insts.items(.op)) |op| values += @intFromBool(op.producesValue());
+        try testing.expectEqual(128, values);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const packed_alloc = try arm.referenceAllocate(arena.allocator(), f, .native, &.{});
+        var packed_x86 = try x86.compileModule(a, &mod, .native);
+        defer packed_x86.deinit(a);
+
+        // Split the unused stack region without changing frame size or code.
+        const last = f.insts.len - 1;
+        const ret = f.insts.get(last);
+        const slot = std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) orelse return error.MissingStackSlot;
+        f.insts.items(.lhs)[slot] = 8;
+        try f.insts.append(a, ret);
+        f.insts.set(last, f.insts.get(slot));
+        f.blocks.items[done].inst_end += 1;
+        const general = try arm.referenceAllocate(arena.allocator(), f, .native, &.{});
+        try testing.expectEqualDeep(packed_alloc.locs[0..last], general.locs[0..last]);
+        for (packed_alloc.iv_end[0..last], 0..) |end, i| {
+            try testing.expectEqual(end + @as(u32, @intFromBool(i == ret.lhs)), general.iv_end[i]);
+        }
+        var general_x86 = try x86.compileModule(a, &mod, .native);
+        defer general_x86.deinit(a);
+        try testing.expectEqualSlices(u8, packed_x86.asBytes(), general_x86.asBytes());
+    }
+}
