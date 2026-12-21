@@ -28,8 +28,9 @@ Before touching an area, run `blaze know <path or words>`. Load the matching ski
   If a second copy exists, merge them.
 - **Work in parallel in one tree.** Give each writer its own files and an exact brief. Writers edit
   without building or running git. One person then builds once and fixes what broke.
-- **Land small finished pieces early.** Open a pull request with what you checked, then
-  `gh pr merge --squash --admin --delete-branch`. Never push to `main` directly.
+- **Land small finished pieces early.** One fix per branch, so a slow piece never holds up a
+  finished one. `tools/land.sh "Title" body.md` rebases, tests, pushes and merges in under a
+  minute. Never push to `main` directly.
 - **Leave others' work alone.** No `git stash` in a shared checkout, and look before you delete.
 
 ## Checks
@@ -37,15 +38,20 @@ Before touching an area, run `blaze know <path or words>`. Load the matching ski
 | When | Run in `compiler/` |
 |---|---|
 | While editing | `zig build check`, then `zig build test -Dfilter=<topic>` |
-| Before landing | `zig build test && zig fmt --check .` |
+| Before landing | nothing: `tools/land.sh` runs the full gate once, after the rebase |
 | Code generation or kernels changed | also `zig build test-bench` |
 | Installing, releasing, or OS or codegen changes | also ReleaseFast and all three systems, once, after the last rebase |
 
 For Rust code use `blaze`, not `cargo`. `rustc` is only for comparing results. The native
-`blaze check` does not check function bodies yet, so a pass there proves less than it says. Run
-the code or its tests. See [focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
+`blaze check` cannot decide every function body yet. It exits 2 and counts what it skipped, so
+only exit 0 means checked. See [focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
 
-Run at most three heavy builds at once on the Mac. Linux work goes in an ix virtual machine.
+Every pull request runs the compiler's tests on macOS, Linux and Windows. Open a draft to test a
+system you do not have. Compare its failures with those on `main` before merging.
+
+Run at most three heavy builds at once on the Mac, and none on battery: use a draft pull request.
+Time lost here has mostly been waiting on full builds nobody needed yet, so run the filtered test
+while editing and start other work while a long one runs.
 
 ## Code
 
