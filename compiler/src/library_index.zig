@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
     for (&sources, args[1..5]) |*s, file| s.* = try Source.init(a, try std.Io.Dir.cwd().readFileAlloc(init.io, file, a, .limited(8 << 20)));
     var out = std.Io.Writer.Allocating.init(a);
     const w = &out.writer;
-    try w.writeAll("pub const Method = struct { owner: []const u8, name: []const u8, source: []const u8 };\npub const methods = [_]Method{\n");
+    var index = Index.init(a);
     const module = sources[0];
     for (sources[1..3]) |definition| {
         var input = std.Io.Writer.Allocating.init(a);
@@ -72,22 +72,19 @@ pub fn main(init: std.process.Init) !void {
         }
         const expanded = try engine.expandSource(a, input.written(), &.{ .is_test = false }, .{ .file_path = "num/mod.rs", .module_path = "core::num" }) orelse return error.MissingExpansion;
         const s = try Source.init(a, expanded);
-        try emitMethods(w, s);
+        try emitMethods(&index, s);
     }
-    try emitMethods(w, module);
+    try emitMethods(&index, module);
     for (args[5 .. args.len - 1]) |file| {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, file, a, .limited(8 << 20));
-        try emitMethods(w, try Source.init(a, bytes));
+        try emitMethods(&index, try Source.init(a, bytes));
     }
-    try w.writeAll("};\npub const declarations = [_]Method{\n");
+    try index.writeGroups(w);
+    try w.writeAll("pub const Declaration = struct { name: []const u8, source: []const u8, functions: []const []const u8 };\npub const declarations = [_]Declaration{\n");
     const intr = sources[3];
     for (intr.tags(), 0..) |tag, i| {
         if (tag != .kw_fn or i < 2) continue;
-        var first = i;
-        if (intr.tags()[first - 1] == .kw_unsafe) first -= 1;
-        if (intr.tags()[first - 1] == .kw_const) first -= 1;
-        if (first == 0 or intr.tags()[first - 1] != .kw_pub) continue;
-        first -= 1;
+        const first = publicFunctionStart(intr, i) orelse continue;
         var j = first;
         while (j > 0 and intr.tags()[j - 1] == .r_bracket) {
             j -= 1;
@@ -107,11 +104,17 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         if (end == intr.tags().len) return error.InvalidDeclaration;
-        if (intrinsic) {
-            try w.print(".{{.owner=\"intrinsics\",.name=\"{s}\",.source=\"#[rustc_intrinsic] {f};\"}},\n", .{ intr.text(i + 1), std.zig.fmtString(intr.span(first, end - 1)) });
-        } else if (intr.tags()[end] == .l_brace) {
-            try w.print(".{{.owner=\"intrinsics\",.name=\"{s}\",.source=\"{f}\"}},\n", .{ intr.text(i + 1), std.zig.fmtString(intr.span(first, try intr.close(end))) });
-        }
+        const name = intr.text(i + 1);
+        const last = if (intrinsic) end else if (intr.tags()[end] == .l_brace) try intr.close(end) else continue;
+        const text = if (intrinsic)
+            try std.fmt.allocPrint(a, "#[rustc_intrinsic] {s};", .{intr.span(first, end - 1)})
+        else
+            intr.span(first, last);
+        try w.print(".{{.name=\"{s}\",.source=\"{f}\",", .{ name, std.zig.fmtString(text) });
+        var deps = Dependencies{};
+        if (!intrinsic) try deps.collect(a, intr, end, last, true);
+        try deps.writeFunctions(w);
+        try w.writeAll("},\n");
     }
     try w.writeAll("};\n");
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[args.len - 1], .data = out.written() });
@@ -124,7 +127,7 @@ fn publicFunctionStart(s: Source, i: usize) ?usize {
     return if (first > 0 and s.tags()[first - 1] == .kw_pub) first - 1 else null;
 }
 
-fn emitMethods(w: *std.Io.Writer, s: Source) !void {
+fn emitMethods(index: *Index, s: Source) !void {
     var count: usize = 0;
     for (s.tags(), 0..) |tag, i| {
         if (tag != .kw_impl) continue;
@@ -152,10 +155,174 @@ fn emitMethods(w: *std.Io.Writer, s: Source) !void {
                 j = last;
                 continue;
             };
-            try w.print(".{{.owner=\"{f}\",.name=\"{s}\",.source=\"{f}\"}},\n", .{ std.zig.fmtString(s.span(i + 1, brace - 1)), s.text(j + 1), std.zig.fmtString(s.span(first, last)) });
+            if (std.meta.stringToEnum(Member, s.text(j + 1))) |member| {
+                const group = &index.groups[@backingInt(member)];
+                try group.source.writer.print("impl {s} {{ {s} }}\n", .{ s.span(i + 1, brace - 1), s.span(first, last) });
+                try group.deps.collect(index.alloc, s, open, last, false);
+            }
             count += 1;
             j = last;
         }
     }
     if (count == 0) return error.EmptyImpl;
 }
+
+// Temporary boundary of the migration. Keep unconverted methods out of
+// the compiler binary until their handwritten lowering has been removed.
+const Member = enum {
+    first,
+    first_mut,
+    last,
+    last_mut,
+    is_ascii,
+    is_ascii_alphabetic,
+    is_ascii_digit,
+    is_ascii_octdigit,
+    is_ascii_alphanumeric,
+    is_ascii_hexdigit,
+    is_ascii_lowercase,
+    is_ascii_uppercase,
+    is_ascii_whitespace,
+    is_ascii_control,
+    is_ascii_graphic,
+    is_ascii_punctuation,
+    is_some,
+    is_none,
+    is_ok,
+    is_err,
+    from_le,
+    from_be,
+    to_le,
+    to_be,
+    swap_bytes,
+    reverse_bits,
+    abs_diff,
+    unsigned_abs,
+    checked_neg,
+    overflowing_neg,
+    overflowing_abs,
+    checked_abs,
+    checked_div,
+    checked_rem,
+    saturating_mul,
+    div_ceil,
+    checked_add_signed,
+    checked_sub_signed,
+    overflowing_add_signed,
+    overflowing_sub_signed,
+    abs,
+    copysign,
+    exp,
+    is_positive,
+    is_negative,
+    wrapping_abs,
+    saturating_add,
+    saturating_sub,
+    unchecked_shl,
+    unchecked_shr,
+    checked_shl,
+    checked_shr,
+    wrapping_shl,
+    wrapping_shr,
+    overflowing_shl,
+    overflowing_shr,
+    unbounded_shl,
+    unbounded_shr,
+    rotate_left,
+    rotate_right,
+    count_ones,
+    count_zeros,
+    leading_zeros,
+    leading_ones,
+    trailing_zeros,
+    trailing_ones,
+    cast_unsigned,
+    cast_signed,
+    next_power_of_two,
+    checked_next_power_of_two,
+    wrapping_next_power_of_two,
+    is_multiple_of,
+    overflowing_div,
+    overflowing_rem,
+    wrapping_div,
+    wrapping_rem,
+    saturating_div,
+    is_power_of_two,
+    bit_width,
+    isolate_lowest_one,
+    wrapping_neg,
+    wrapping_add,
+    wrapping_sub,
+    wrapping_mul,
+    checked_add,
+    checked_sub,
+    checked_mul,
+    overflowing_add,
+    overflowing_sub,
+    overflowing_mul,
+};
+
+const Dependencies = struct {
+    methods: std.EnumSet(Member) = .empty,
+    functions: std.array_hash_map.String(void) = .empty,
+
+    // Record edges from the already lexed body. This overapproximates
+    // candidates; receiver and trait resolution happen in the consumer.
+    fn collect(self: *Dependencies, a: std.mem.Allocator, s: Source, first: usize, last: usize, local: bool) !void {
+        const tags = s.tags();
+        for (first + 1..last) |i| {
+            if (tags[i] != .ident) continue;
+            const prev = tags[i - 1];
+            if (prev != .dot and prev != .colon_colon and !local) continue;
+            if (tags[i + 1] != .l_paren and tags[i + 1] != .colon_colon) continue;
+            const name = s.text(i);
+            if (prev == .colon_colon and std.mem.eql(u8, s.text(i - 2), "intrinsics")) {
+                try self.functions.put(a, name, {});
+            } else if (local and prev == .l_brace) {
+                try self.functions.put(a, name, {});
+            } else if (!local) {
+                if (std.meta.stringToEnum(Member, name)) |member| self.methods.insert(member);
+            }
+        }
+    }
+
+    fn writeFunctions(self: *const Dependencies, w: *std.Io.Writer) !void {
+        try w.writeAll(".functions=&.{");
+        for (self.functions.keys()) |name| try w.print("\"{s}\",", .{name});
+        try w.writeAll("}");
+    }
+};
+
+const Index = struct {
+    const Group = struct {
+        source: std.Io.Writer.Allocating,
+        deps: Dependencies = .{},
+    };
+    alloc: std.mem.Allocator,
+    groups: [@typeInfo(Member).@"enum".field_names.len]Group,
+
+    fn init(a: std.mem.Allocator) Index {
+        var index = Index{ .alloc = a, .groups = undefined };
+        for (&index.groups) |*g| g.* = .{ .source = .init(a) };
+        return index;
+    }
+
+    fn writeGroups(index: *Index, w: *std.Io.Writer) !void {
+        try w.writeAll("pub const Member = enum {");
+        inline for (@typeInfo(Member).@"enum".field_names) |field| try w.print("{s},", .{field});
+        try w.writeAll("};\npub const Group = struct { source: []const u8, methods: []const Member, functions: []const []const u8 };\npub const groups = [_]Group{\n");
+        for (&index.groups, 0..) |*group, i| {
+            if (group.source.written().len == 0) {
+                std.debug.print("missing library declaration for {s}\n", .{@tagName(@as(Member, @fromBackingInt(@intCast(i))))});
+                return error.MissingMethod;
+            }
+            try w.print(".{{.source=\"{f}\",.methods=&.{{", .{std.zig.fmtString(group.source.written())});
+            var methods = group.deps.methods.iterator();
+            while (methods.next()) |dep| try w.print(".{s},", .{@tagName(dep)});
+            try w.writeAll("},");
+            try group.deps.writeFunctions(w);
+            try w.writeAll("},\n");
+        }
+        try w.writeAll("};\n");
+    }
+};

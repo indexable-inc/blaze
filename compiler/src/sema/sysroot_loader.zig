@@ -268,98 +268,7 @@ test "attached sysroot resolves in a consumer test workspace" {
 }
 
 const outlines = @import("outlines");
-const Member = enum {
-    first,
-    first_mut,
-    last,
-    last_mut,
-    is_ascii,
-    is_ascii_alphabetic,
-    is_ascii_digit,
-    is_ascii_octdigit,
-    is_ascii_alphanumeric,
-    is_ascii_hexdigit,
-    is_ascii_lowercase,
-    is_ascii_uppercase,
-    is_ascii_whitespace,
-    is_ascii_control,
-    is_ascii_graphic,
-    is_ascii_punctuation,
-    is_some,
-    is_none,
-    is_ok,
-    is_err,
-    from_le,
-    from_be,
-    to_le,
-    to_be,
-    swap_bytes,
-    reverse_bits,
-    abs_diff,
-    unsigned_abs,
-    checked_neg,
-    overflowing_neg,
-    overflowing_abs,
-    checked_abs,
-    checked_div,
-    checked_rem,
-    saturating_mul,
-    div_ceil,
-    checked_add_signed,
-    checked_sub_signed,
-    overflowing_add_signed,
-    overflowing_sub_signed,
-    abs,
-    copysign,
-    exp,
-    is_positive,
-    is_negative,
-    wrapping_abs,
-    saturating_add,
-    saturating_sub,
-    unchecked_shl,
-    unchecked_shr,
-    checked_shl,
-    checked_shr,
-    wrapping_shl,
-    wrapping_shr,
-    overflowing_shl,
-    overflowing_shr,
-    unbounded_shl,
-    unbounded_shr,
-    rotate_left,
-    rotate_right,
-    count_ones,
-    count_zeros,
-    leading_zeros,
-    leading_ones,
-    trailing_zeros,
-    trailing_ones,
-    cast_unsigned,
-    cast_signed,
-    next_power_of_two,
-    checked_next_power_of_two,
-    wrapping_next_power_of_two,
-    is_multiple_of,
-    overflowing_div,
-    overflowing_rem,
-    wrapping_div,
-    wrapping_rem,
-    saturating_div,
-    is_power_of_two,
-    bit_width,
-    isolate_lowest_one,
-    wrapping_neg,
-    wrapping_add,
-    wrapping_sub,
-    wrapping_mul,
-    checked_add,
-    checked_sub,
-    checked_mul,
-    overflowing_add,
-    overflowing_sub,
-    overflowing_mul,
-};
+const Member = outlines.Member;
 
 pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
     if (!ws.sysroot_present[0] or ws.library_file != null) return;
@@ -381,13 +290,13 @@ pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
     var functions = std.StringHashMapUnmanaged(void).empty;
     defer functions.deinit(gpa);
     while (requested.count() != emitted.count()) {
-        const batch = requested.differenceWith(emitted);
+        var batch = requested.differenceWith(emitted).iterator();
         emitted = requested;
-        for (&outlines.methods) |*method| {
-            const member = std.meta.stringToEnum(Member, method.name) orelse continue;
-            if (!batch.contains(member)) continue;
-            try w.print("impl {s} {{ {s} }}\n", .{ method.owner, method.source });
-            try collectCalls(gpa, method.source, &requested, &functions, false);
+        while (batch.next()) |member| {
+            const group = &outlines.groups[@backingInt(member)];
+            try w.writeAll(group.source);
+            for (group.methods) |dep| requested.insert(dep);
+            for (group.functions) |dep| try functions.put(gpa, dep, {});
         }
     }
     try w.writeAll("pub mod intrinsics {\n");
@@ -399,7 +308,7 @@ pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
             if (!functions.contains(decl.name) or included.contains(decl.name)) continue;
             try included.put(gpa, decl.name, {});
             try w.print("{s}\n", .{decl.source});
-            try collectCalls(gpa, decl.source, &requested, &functions, true);
+            for (decl.functions) |dep| try functions.put(gpa, dep, {});
         }
         if (before == included.count()) return error.MissingIntrinsicDeclaration;
     }
@@ -413,21 +322,6 @@ pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
     ws.library_file = file;
     ws.files.items(.path)[file] = try ws.interner.intern(gpa, "<core>");
     try ws.crate_dag_order.insert(gpa, 0, id);
-}
-
-fn collectCalls(gpa: Allocator, src: []const u8, methods: *std.EnumSet(Member), functions: *std.StringHashMapUnmanaged(void), local: bool) !void {
-    var lex = try @import("../front/lexer.zig").lex(gpa, src);
-    defer lex.deinit(gpa);
-    const tags = lex.tokens.items(.tag);
-    for (tags, 0..) |tag, i| {
-        if (tag != .ident or i < 2 or tags[i + 1] != .l_paren) continue;
-        const name = lex.slice(src, i);
-        if (tags[i - 1] == .dot) {
-            if (std.meta.stringToEnum(Member, name)) |member| methods.insert(member);
-        } else if ((tags[i - 1] == .colon_colon and std.mem.eql(u8, lex.slice(src, i - 2), "intrinsics")) or (local and tags[i - 1] == .l_brace)) {
-            try functions.put(gpa, name, {});
-        }
-    }
 }
 
 test "unsupported intrinsic declarations fail only when called" {
