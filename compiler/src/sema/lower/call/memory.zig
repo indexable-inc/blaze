@@ -219,6 +219,12 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
     }
     if (args.len == 0 and (size_of or align_of or needs_drop)) {
         if (path_turbofish) |span| {
+            if (span[1] == span[0] + 1) {
+                if (try @import("simd.zig").vectorType(self, self.tokSlice(span[0]))) |vector| {
+                    // Intel integer vectors have natural alignment equal to their width.
+                    return .{ .kind = .scalar, .ty = if (needs_drop) typeck.TY_BOOL else typeck.TY_USIZE, .val = try self.b.constU64(if (needs_drop) 0 else self.tctx.layoutOf(vector).size) };
+                }
+            }
             const target_ty = try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1]);
             if (target_ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
             if (needs_drop) {

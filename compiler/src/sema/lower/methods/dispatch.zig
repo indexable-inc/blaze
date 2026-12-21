@@ -140,7 +140,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         if (raw or non_null) {
             const hint = try self.tctx.substituteType(self.gpa, hint_ty, &self.subst);
             const target = if (self.ast().method_turbofish.get(call_node)) |span|
-                try self.resolveTypeSpan(span[0], span[1] + @as(u32, @intFromBool(self.lexed().tokens.items(.tag)[span[1]] == .shr)))
+                (if (span[1] == span[0] + 1) try @import("../call/simd.zig").vectorType(self, self.tokSlice(span[0])) else null) orelse try self.resolveTypeSpan(span[0], span[1] + @as(u32, @intFromBool(self.lexed().tokens.items(.tag)[span[1]] == .shr)))
             else if (raw and hint < self.tctx.types.len and (self.tctx.types.items(.tag)[hint] == .ptr_const or self.tctx.types.items(.tag)[hint] == .ptr_mut))
                 self.tctx.derefType(hint)
             else if (non_null and self.tctx.structNameSym(hint) == self.tctx.structNameSym(manual_ty)) blk: {
@@ -378,6 +378,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                 return self.emitOptionNone(try self.tctx.internOption(self.gpa, typeck.TY_USIZE));
         }
         if (args.len == 0 and std.mem.eql(u8, self.ws.interner.get(owner), "OsString")) {
+            if (std.mem.eql(u8, meth_name, "encode_wide")) return @import("string_vec.zig").encodeWide(self, recv);
             if (std.mem.eql(u8, meth_name, "as_encoded_bytes")) return self.coerceToByteSlice(try self.loadThroughRefs(recv));
             if (std.mem.eql(u8, meth_name, "into_vec")) {
                 try self.consumeLocal(recv_node, .move);

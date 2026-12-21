@@ -481,6 +481,14 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
         if (std.mem.eql(u8, owner, "String") or std.mem.eql(u8, owner, "OsString") or std.mem.eql(u8, owner, "PathBuf")) {
             const string = if (std.mem.eql(u8, owner, "String")) try self.tctx.internString(self.gpa) else try self.tctx.internOwnedBuffer(self.gpa, try self.ws.interner.intern(self.gpa, owner));
             if (std.mem.eql(u8, last_str, "new")) return try self.newBuffer(string);
+            const lossy_wide = std.mem.eql(u8, owner, "String") and std.mem.eql(u8, last_str, "from_utf16_lossy");
+            if (args.len == 1 and (lossy_wide or (std.mem.eql(u8, owner, "OsString") and std.mem.eql(u8, last_str, "from_wide")))) {
+                const slice = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, typeck.TY_U16), false);
+                const arg = try lowerArgument(self, args[0], slice) orelse return try self.poisonVal();
+                const units = try self.coercePair(arg, slice);
+                if (units.kind != .slice or units.ty != slice) return error.UnsupportedConstruct;
+                return try fromWide(self, units, string, lossy_wide);
+            }
             if (args.len == 1 and std.mem.eql(u8, last_str, "with_capacity")) {
                 const cap = (try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal());
                 const buf = try self.newBuffer(string);
@@ -579,4 +587,44 @@ fn envCall(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
         else => if (segs.len == 1) return @import("intrinsics.zig").lowerIntrinsics(self, &qualified, self.lexed().tokens.items(.tag), null),
     }
     return null;
+}
+
+// The caller has proved i < input.len. Preserve unpaired surrogates for WTF-8.
+pub fn decodeWide(self: *FnLowerer, input: Val, i: root.ValueId) !struct { scalar: root.ValueId, next: root.ValueId } {
+    const b = &self.b;
+    const first = (try self.emitLoadTyped(try b.gep(input.val, i, 2), 0, typeck.TY_U16)).val;
+    const next = try b.add(i, try b.constU64(1));
+    // Reuse the final unit since it cannot be both a high and low surrogate.
+    const lookahead = try b.select(.u64, try b.cmp(.cmp_ult, next, input.len), next, i);
+    const second = (try self.emitLoadTyped(try b.gep(input.val, lookahead, 2), 0, typeck.TY_U16)).val;
+    const pair = try b.bitAnd(try self.scalarRange(first, 0xd800, 0xdbff), try self.scalarRange(second, 0xdc00, 0xdfff));
+    const high = try b.shl(try b.bitAnd(first, try b.constU64(0x3ff)), try b.constU64(10));
+    const low = try b.bitAnd(second, try b.constU64(0x3ff));
+    const combined = try b.add(try b.constU64(0x10000), try b.bitOr(high, low));
+    return .{ .scalar = try b.select(.u64, pair, combined, first), .next = try b.add(next, pair) };
+}
+
+fn fromWide(self: *FnLowerer, input: Val, ty: TypeId, lossy: bool) anyerror!Val {
+    const out = try self.newBuffer(ty);
+    const b = &self.b;
+    const pos = self.allocVarId();
+    const check = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    try b.writeVar(pos, b.current_block, try b.constU64(0));
+    try b.jump(check);
+    b.switchToBlock(check);
+    const i = try b.readVar(pos, check);
+    try b.branch(try b.cmp(.cmp_ult, i, input.len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const unit = try decodeWide(self, input, i);
+    const cp = if (lossy) try b.select(.u64, try self.scalarRange(unit.scalar, 0xd800, 0xdfff), try b.constU64(0xfffd), unit.scalar) else unit.scalar;
+    try self.pushChar(out, cp);
+    try b.writeVar(pos, b.current_block, unit.next);
+    try b.jump(check);
+    try b.sealBlock(check);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return out;
 }

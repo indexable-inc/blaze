@@ -12,6 +12,45 @@ const asciiBuffer = @import("num_char.zig").asciiBuffer;
 const asciiBytes = @import("num_char.zig").asciiBytes;
 const invokeCombinatorCallable = @import("option_result.zig").invokeCombinatorCallable;
 
+// Decode WTF-8 directly so lone surrogate code units survive OsStr round trips.
+pub fn encodeWide(self: *FnLowerer, recv: Val) anyerror!Val {
+    const bytes = try self.coerceToByteSlice(recv);
+    const units = try self.newVec(typeck.TY_U16);
+    const b = &self.b;
+    const pos = self.allocVarId();
+    const check = try b.createBlock();
+    const body = try b.createBlock();
+    const pair = try b.createBlock();
+    const last = try b.createBlock();
+    const done = try b.createBlock();
+    try b.writeVar(pos, b.current_block, try b.constU64(0));
+    try b.jump(check);
+    b.switchToBlock(check);
+    const i = try b.readVar(pos, check);
+    try b.branch(try b.cmp(.cmp_ult, i, bytes.len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const scalar = try self.readScalarAt(try b.gep(bytes.val, i, 1));
+    const cp = scalar.ch.val;
+    const bmp = try b.cmp(.cmp_ult, cp, try b.constU64(0x10000));
+    try b.branch(bmp, last, pair);
+    b.switchToBlock(pair);
+    try b.sealBlock(pair);
+    const high = try b.add(try b.constU64(0xd7c0), try b.lsr(cp, try b.constU64(10)));
+    try self.pushVec(units, .{ .kind = .scalar, .ty = typeck.TY_U16, .val = high });
+    try b.jump(last);
+    b.switchToBlock(last);
+    try b.sealBlock(last);
+    const low = try b.bitOr(try b.constU64(0xdc00), try b.bitAnd(cp, try b.constU64(0x3ff)));
+    try self.pushVec(units, .{ .kind = .scalar, .ty = typeck.TY_U16, .val = try b.select(.u64, bmp, cp, low) });
+    try b.writeVar(pos, b.current_block, try b.add(i, scalar.width));
+    try b.jump(check);
+    try b.sealBlock(check);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return self.vecIntoIter(units, typeck.TY_U16);
+}
+
 pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current: Val, pointee: TypeId) anyerror!Val {
     var recv = current;
     const recv_node = context.recv_node;
@@ -71,6 +110,8 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
     const deref_ty = self.tctx.derefAll(recv.ty);
     const string = deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .string_ty;
     const text = string or deref_ty == typeck.TY_STR;
+    if (args.len == 0 and text and (std.mem.eql(u8, meth_name, "encode_wide") or std.mem.eql(u8, meth_name, "encode_utf16")))
+        return encodeWide(self, recv);
     const lower_ascii = std.mem.eql(u8, meth_name, "to_ascii_lowercase");
     if (args.len == 0 and (lower_ascii or std.mem.eql(u8, meth_name, "to_ascii_uppercase") or
         (text and std.mem.eql(u8, meth_name, "to_uppercase"))) and asciiBuffer(self, recv.ty))

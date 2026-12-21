@@ -267,6 +267,14 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
         if (self.lookupLocal(sym)) |loc| {
             if (self.recovering and loc.ty == typeck.TY_ERROR) return try self.poisonVal();
             const deref_ty = self.tctx.derefAll(loc.ty);
+            if (deref_ty == loc.ty and deref_ty < self.tctx.types.len) {
+                const resolved = try @import("resolve_call.zig").resolveBlockAlias(self, deref_ty);
+                if (resolved != deref_ty and self.tctx.types.items(.tag)[resolved] == .fn_ptr) {
+                    var ptr = try self.readLocal(loc);
+                    ptr.ty = resolved;
+                    return try self.emitFnPointerCall(ptr, args);
+                }
+            }
             if (deref_ty < self.tctx.types.len and (self.tctx.types.items(.tag)[deref_ty] == .fn_ptr or
                 self.tctx.types.items(.tag)[deref_ty] == .dyn_callable))
             {

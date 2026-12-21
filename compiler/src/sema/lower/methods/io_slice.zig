@@ -61,6 +61,19 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     }
 
     const io_ty = self.tctx.derefAll(recv.ty);
+    if (args.len == 0 and
+        ((std.mem.eql(u8, meth_name, "into_raw_handle") and self.tctx.hostType(.File) == io_ty) or
+            (std.mem.eql(u8, meth_name, "as_raw_handle") and (self.readableFd(io_ty) or self.fdWriter(io_ty)))))
+    {
+        // HANDLE occupies the full host word, unlike a Unix i32 descriptor.
+        const handle = try self.loadThroughRefs(recv);
+        if (self.tctx.ffi_void == null) {
+            const name = try self.ws.interner.intern(self.gpa, "$core::ffi::c_void");
+            self.tctx.ffi_void = try self.tctx.createAnonStruct(self.gpa, name, &.{.empty}, &.{typeck.TY_U8});
+        }
+        const raw = try self.tctx.internPtr(self.gpa, self.tctx.ffi_void.?, true);
+        return self.emitLoadTyped(handle.val, 0, raw);
+    }
     if (args.len == 0 and std.mem.eql(u8, meth_name, "as_ptr")) {
         if (self.tctx.structNameSym(io_ty)) |owner| {
             if (std.mem.eql(u8, self.ws.interner.get(owner), "NonNull")) {
