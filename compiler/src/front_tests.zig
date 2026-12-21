@@ -1643,6 +1643,7 @@ test "front: declarative macro forms and separator-free type captures" {
     const src =
         \\pub macro each { ($($t:ty)*) => { $(impl Flag for $t {})* } }
         \\macro single($t:ty) { impl Flag for $t {} }
+        \\macro pairs { ($($t:ty $(=> $nz:ty)?),* $(,)?) => { $(impl Flag for $t {} $(impl Marker for $nz {})?)* } }
         \\#[rustc_builtin_macro] pub macro intrinsic() {}
     ;
     const gpa = testing.allocator;
@@ -1651,14 +1652,14 @@ test "front: declarative macro forms and separator-free type captures" {
     var ast = try parser.parse(gpa, src, &lexed.tokens);
     defer ast.deinit(gpa);
     try testing.expectEqual(0, ast.summary.error_count);
-    try testing.expectEqual(3, ast.rootItems().len);
+    try testing.expectEqual(4, ast.rootItems().len);
     var engine = macro.MacroEngine.init(gpa);
     defer engine.deinit();
-    for (ast.rootItems()[0..2]) |node| {
+    for (ast.rootItems()[0..3]) |node| {
         try engine.registerDeclaration(src, &lexed.tokens, ast.nodes.items(.main_tok)[node], ast.nodes.items(.rhs)[node]);
     }
-    try testing.expectEqual(.item_builtin_macro, ast.nodes.items(.tag)[ast.rootItems()[2]]);
-    for ([_][]const u8{ "each", "single" }, [_][]const u8{ "() Vec<u8> i16 bool", "u8" }, [_]u32{ 4, 1 }) |name, args, count| {
+    try testing.expectEqual(.item_builtin_macro, ast.nodes.items(.tag)[ast.rootItems()[3]]);
+    for ([_][]const u8{ "each", "single", "pairs" }, [_][]const u8{ "() Vec<u8> i16 bool", "u8", "(), f32, u8 => NonZeroU8, u16 => NonZeroU16," }, [_]u32{ 4, 1, 6 }) |name, args, count| {
         const out = try engine.expandInvocation(gpa, name, args, &.{}, .{});
         defer gpa.free(out);
         var tokens = try lexer.lex(gpa, out);
@@ -1747,4 +1748,39 @@ test "front: local macro items, projected turbofish and cast shifts" {
     defer ast.deinit(gpa);
     try testing.expectEqual(0, ast.summary.error_count);
     try testing.expectEqual(1, ast.summary.macro_def_count);
+}
+
+test "front: capability signatures and scoped bindings preserve the following statement" {
+    const src =
+        \\trait T { fn run() using out: &Out, cx: &Cx; }
+        \\fn f<T>() -> Result<(), E> using alloc: Alloc<'_> where T: Copy {
+        \\    with alloc = handle { work(); }
+        \\    with alloc = heap.alloc() { work() }?;
+        \\    Ok(())
+        \\}
+        \\fn with(using: usize) -> usize { using }
+    ;
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(3, ast.rootItems().len);
+}
+
+test "front: pure functions, function pointers and array iterator bounds" {
+    const src =
+        \\type Compute = pure fn(&i64) -> i64;
+        \\pure fn parity(value: &i64) -> i64 { *value % 2 }
+        \\fn fixed<'a, const N: usize>() -> Result<impl Iterator<Item = [u8; N]> + 'a, E> { todo!() }
+    ;
+    const gpa = testing.allocator;
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(3, ast.rootItems().len);
+    try testing.expectEqual(2, ast.summary.fn_count);
 }

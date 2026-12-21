@@ -1592,12 +1592,10 @@ fn matchRange(
         if (pat[pi].tag == .dollar and pi + 3 < pat.len and pat[pi + 2].tag == .colon) {
             const var_name = pat[pi + 1].text;
             const frag = pat[pi + 3].text;
-            // A trailing $(,)? starts with a dollar, but the fragment stops at the comma.
-            const follow: ?MToken = if (pi + 8 < pat.len and pat[pi + 4].tag == .dollar and
-                pat[pi + 5].tag == .l_paren and (pat[pi + 6].tag == .comma or pat[pi + 6].tag == .semi) and
-                ((pat[pi + 7].tag == .r_paren and pat[pi + 8].tag == .question) or pat[pi + 7].tag == .ident))
-                pat[pi + 6]
-            else if (pi + 4 < pat.len) pat[pi + 4] else null;
+            // A following metavariable or repetition has no literal dollar in
+            // the input. Let fragment boundaries stop at either the optional
+            // suffix or the enclosing separator, as in $($t:ty $(=> $u:ty)?),*.
+            const follow: ?MToken = if (pi + 4 < pat.len and pat[pi + 4].tag != .dollar) pat[pi + 4] else null;
             const cap_end = captureFragment(input, ii, frag, follow) orelse return null;
             try bindings.setSingle(a, var_name, input[ii..cap_end], std.mem.eql(u8, frag, "expr"));
             ii = cap_end;
