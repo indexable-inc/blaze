@@ -16,6 +16,7 @@ pub const layout = @import("layout/mod.zig");
 test {
     _ = ids;
     _ = layout;
+    _ = @import("code/eval.zig");
     _ = tokens;
     _ = tree;
     _ = &entry.Parsed;
