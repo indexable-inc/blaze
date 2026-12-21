@@ -514,7 +514,11 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     try out.trait_impls.ensureTotalCapacity(gpa, impls);
     try out.type_map.ensureTotalCapacity(gpa, types);
     try out.fn_map.ensureTotalCapacity(gpa, if (impls == 0) functions else functions / 2);
-    if (impls != 0) try out.method_map.ensureTotalCapacity(gpa, functions / 2);
+    if (impls != 0) {
+        try out.inherent_methods.ensureTotalCapacity(gpa, functions / 2);
+        try out.item_trait_methods.ensureTotalCapacity(gpa, impls);
+        try out.first_impl.ensureTotalCapacity(gpa, types);
+    }
     try out.scope_tail.resize(gpa, ws.files.len + 1);
     @memset(out.scope_tail.items, null);
     try out.mod_scopes.ensureTotalCapacity(gpa, @intCast(ws.files.len));
@@ -618,7 +622,8 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
     const file_ids = out.items.items(.file_id);
     const ast_nodes = out.items.items(.ast_node);
     const resolveds = out.items.items(.resolved);
-    var import_names: ImportNames = @splat(.{});
+    var import_names: ImportNames = .{};
+    defer import_names.glob_heads.deinit(gpa);
     var iter: u32 = 0;
     const max_iters: u32 = 8;
     while (dirty_imports.items.len > 0 and iter < max_iters) : (iter += 1) {
@@ -747,12 +752,22 @@ pub fn resolveWorkspace(gpa: Allocator, ws: *workspace.Workspace) !ResolveResult
         if (head.found_existing) imp.next_for_owner = head.value_ptr.*;
         head.value_ptr.* = impl_index;
     }
+    // Members of an impl share one receiver path. Import resolution and
+    // alias ownership have both settled before this pass.
+    var last_impl: NodeIndex = parser.null_node;
+    var last_file: FileId = workspace.NONE;
+    var receiver: ImplOwner = undefined;
     for (kinds, 0..) |kind, id| {
         if ((kind != .method_def and kind != .const_def) or out.items.items(.is_blanket)[id]) continue;
         const node = out.items.items(.impl_node)[id];
         if (node == parser.null_node) continue;
         const trait_name = out.items.items(.trait_name)[id];
-        const declared_owner = switch (try implOwner(gpa, ws, &out, file_ids[id], scopes[id], node, out.items.items(.owner_type)[id])) {
+        if (node != last_impl or file_ids[id] != last_file) {
+            receiver = try implOwner(gpa, ws, &out, file_ids[id], scopes[id], node, out.items.items(.owner_type)[id]);
+            last_impl = node;
+            last_file = file_ids[id];
+        }
+        const declared_owner = switch (receiver) {
             .item => |item| item,
             .builtin => |symbol| {
                 if (kind == .const_def) {
@@ -1408,7 +1423,10 @@ pub const UseAliases = std.ArrayListUnmanaged(struct { name: SymId, target: UseT
 
 // File tokens are immutable throughout the fixpoint. Cache only names
 // actually visited so unresolved paths keep their original interning order.
-const ImportNames = [512]struct { file: FileId = workspace.NONE, tok: u32 = 0, sym: SymId = .empty };
+const ImportNames = struct {
+    tokens: [512]struct { file: FileId = workspace.NONE, tok: u32 = 0, sym: SymId = .empty } = @splat(.{}),
+    glob_heads: std.AutoHashMapUnmanaged(struct { source: ScopeId, dest: ScopeId }, ?u32) = .empty,
+};
 
 const UseDestination = union(enum) {
     module: struct { out: *ResolveResult, item: ItemId, names: *ImportNames },
@@ -1437,7 +1455,7 @@ const UseDestination = union(enum) {
         const src = ws.files.items(.src)[file];
         const lexed = &ws.files.items(.lexed)[file];
         const names = switch (dest) {
-            .module => |m| m.names,
+            .module => |m| &m.names.tokens,
             .block => return ws.interner.intern(gpa, tokText(src, lexed, tok)),
         };
         const entry = &names[(tok +% file *% 97) % names.len];
@@ -1685,8 +1703,14 @@ fn resolveUseTree(
             status.all_resolved = false;
             return status;
         };
+        // Bindings are append-only and first-wins. Each glob edge needs
+        // only the prefix added since its last visit, in the same order.
+        const cursor = try module.names.glob_heads.getOrPut(gpa, .{ .source = source, .dest = dest_scope });
+        const stop = if (cursor.found_existing) cursor.value_ptr.* else null;
         var idx = out.scope_tail.items[source];
-        while (idx) |i| {
+        cursor.value_ptr.* = idx;
+        while (idx != stop) {
+            const i = idx.?;
             const entry = out.scope_entries.get(i);
             if (try bindScope(gpa, module.out, dest_scope, entry.name, entry.item)) status.added_any = true;
             idx = entry.previous;

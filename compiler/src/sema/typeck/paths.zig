@@ -65,6 +65,7 @@ pub fn resolveTypeTokensUncached(
     start_tok: u32,
     end_tok: u32,
     subst: *const TypeSubst,
+    bare_sym: ?SymId,
 ) Allocator.Error!TypeId {
     const lexed = &ws.files.items(.lexed)[file_id];
     const src = ws.files.items(.src)[file_id];
@@ -345,7 +346,7 @@ pub fn resolveTypeTokensUncached(
         @branchHint(.unlikely);
         return TY_ERROR;
     }
-    const name_sym = try ws.interner.intern(gpa, spelling);
+    const name_sym = bare_sym orelse try ws.interner.intern(gpa, spelling);
     const type_scope = subst.scope orelse res.file_scopes.items[file_id];
     const local: ?ItemId = if (htok != start_tok) null else blk: {
         if (subst.lookupBlockUse(name_sym)) |item| {
@@ -460,7 +461,7 @@ pub fn resolveTypeTokensUncached(
             .other => false,
         });
     // Resolve the declaration before interpreting its spelling as a builtin.
-    const scoped: ?ItemId = local orelse if (standard) null else res.pathType(ws, file_id, type_scope, first, htok, sym, block_root);
+    const scoped: ?ItemId = local orelse if (standard) null else if (first == htok) res.scopedType(type_scope, sym) else res.pathType(ws, file_id, type_scope, first, htok, sym, block_root);
     if (scoped) |decl| {
         // Bare type paths can omit all parameters when each has a default.
         const begin = if (gen_open) |go| go + 1 else args_end;

@@ -162,16 +162,21 @@ pub fn resolveTypePathTokens(
         }
     }
 
-    // Only .ident (never .kw_Self) can reuse its type without considering Self,
-    // generic arguments, or const expressions. Never cache an inference miss.
-    if (ctx.signature_names.len != 0 and end_tok == start_tok + 1 and tok_tags[start_tok] == .ident and subst.len == 0 and subst.aliases == null and subst.block == parser.null_node) {
+    // A bare identifier can reuse its declaration across signatures in
+    // one scope. Substitutions shadow it and must never enter the cache.
+    if (ctx.signature_names.len != 0 and end_tok == start_tok + 1 and tok_tags[start_tok] == .ident and subst.aliases == null and subst.block == parser.null_node) {
         const name = resolve.tokText(src, lexed, start_tok);
+        if (name.len == 0 or std.mem.eql(u8, name, "_")) return TY_ERROR;
         const scope = subst.scope orelse res.file_scopes.items[file_id];
-        const entry = &ctx.signature_names[std.hash.Wyhash.hash(0, name) % ctx.signature_names.len];
-        if (entry.scope == scope and std.mem.eql(u8, entry.name, name)) return entry.ty;
-        const ty = try resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst);
-        if (ty != TY_ERROR) entry.* = .{ .name = name, .scope = scope, .ty = ty };
+        const slot = name.len *% 37 +% @as(usize, name[0]) *% 17 +% name[name.len - 1];
+        const entry = &ctx.signature_names[slot % ctx.signature_names.len];
+        const hit = std.mem.eql(u8, entry.name, name);
+        const sym = if (hit) entry.sym else try ws.interner.intern(gpa, name);
+        if (subst.lookup(sym)) |ty| return ty;
+        if (hit and entry.scope == scope) return entry.ty;
+        const ty = try resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst, sym);
+        if (ty != TY_ERROR) entry.* = .{ .name = name, .scope = scope, .ty = ty, .sym = sym };
         return ty;
     }
-    return resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst);
+    return resolveTypeTokensUncached(gpa, ws, res, ctx, file_id, start_tok, end_tok, subst, null);
 }

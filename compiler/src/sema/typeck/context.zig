@@ -38,7 +38,24 @@ const inference_mod = @import("inference.zig");
 const layout_mod = @import("layout.zig");
 const generics_mod = @import("generics.zig");
 
-pub const SignatureName = struct { name: []const u8 = "", scope: resolve.ScopeId = 0, ty: TypeId = TY_ERROR };
+pub const SignatureName = struct { sym: SymId = .empty, name: []const u8 = "", scope: resolve.ScopeId = 0, ty: TypeId = TY_ERROR };
+
+// Indexed by the same dense ItemId as Signatures. TY_ERROR is a valid
+// resolved alias, so keep the unpublished state distinct.
+const ItemTypes = struct {
+    rows: []TypeId = &.{},
+    const missing = std.math.maxInt(TypeId);
+
+    pub fn get(self: ItemTypes, item: ItemId) ?TypeId {
+        if (item >= self.rows.len or self.rows[item] == missing) return null;
+        return self.rows[item];
+    }
+
+    pub fn init(self: *ItemTypes, gpa: Allocator, count: usize) !void {
+        self.rows = try gpa.alloc(TypeId, count);
+        @memset(self.rows, missing);
+    }
+};
 
 pub const TypeContext = struct {
     types: std.MultiArrayList(TypeRow) = .{},
@@ -75,7 +92,7 @@ pub const TypeContext = struct {
     ffi_void: ?TypeId = null,
     fn_params: std.ArrayListUnmanaged(FnParamSig) = .empty,
     fn_sigs: Signatures = .{},
-    item_to_type: std.AutoHashMapUnmanaged(ItemId, TypeId) = .empty,
+    item_to_type: ItemTypes = .{},
     alias_depth: u8 = 0,
     wrapping_name: ?SymId = null,
     channel_names: [2]?SymId = @splat(null),
@@ -338,7 +355,7 @@ pub const TypeContext = struct {
         gpa.free(self.fn_sigs.rows);
         for (self.owned_input_generics.items) |syms| gpa.free(syms);
         self.owned_input_generics.deinit(gpa);
-        self.item_to_type.deinit(gpa);
+        gpa.free(self.item_to_type.rows);
         self.generic_type_cache.deinit(gpa);
         self.* = .{};
     }

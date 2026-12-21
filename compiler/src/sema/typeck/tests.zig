@@ -396,3 +396,34 @@ test "generic type parameter resolves an associated constant through a blanket i
     }
     return error.MissingSignature;
 }
+
+test "signature cache respects generic shadowing after transitive glob imports" {
+    const gpa = std.testing.allocator;
+    var src: std.Io.Writer.Allocating = .init(gpa);
+    defer src.deinit();
+    try src.writer.writeAll(
+        \\use middle::*;
+        \\mod middle { pub use crate::origin::*; }
+        \\mod origin { pub struct Token; }
+        \\fn before(_: Token) {}
+        \\fn shadow<Token>(_: Token) {}
+        \\fn after(_: Token) {}
+    );
+    // Reach the large-workspace signature cache threshold.
+    for (0..253) |i| try src.writer.print("\nfn pad{d}() {{}}", .{i});
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example", src.written());
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    const token = ws.interner.lookup("Token").?;
+    const item = res.scopedType(res.file_scopes.items[0], token) orelse return error.MissingGlobImport;
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    const concrete = ctx.item_to_type.get(item).?;
+    const generic = try ctx.internGenericParam(gpa, token);
+    try std.testing.expect(generic != concrete);
+    try std.testing.expectEqual(3, ctx.fn_params.items.len);
+    for (ctx.fn_params.items, [_]TypeId{ concrete, generic, concrete }) |param, expected|
+        try std.testing.expectEqual(expected, param.ty);
+}

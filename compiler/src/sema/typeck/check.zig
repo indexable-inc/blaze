@@ -51,12 +51,10 @@ pub fn checkWorkspace(
     var functions: u32 = 0;
     var structs: u32 = 0;
     var enums: u32 = 0;
-    var aliases: u32 = 0;
     for (kinds) |kind| switch (kind) {
         .fn_def, .method_def => functions += 1,
         .struct_def, .union_def => structs += 1,
         .enum_def => enums += 1,
-        .type_alias => aliases += 1,
         else => {},
     };
     ctx.fn_sigs.rows = try gpa.alloc(?FnSig, kinds.len);
@@ -64,7 +62,7 @@ pub fn checkWorkspace(
     try ctx.fn_params.ensureTotalCapacity(gpa, @as(usize, functions) * 2);
     try ctx.structs.ensureTotalCapacity(gpa, structs);
     try ctx.enums.ensureTotalCapacity(gpa, enums);
-    try ctx.item_to_type.ensureTotalCapacity(gpa, structs + enums + aliases);
+    try ctx.item_to_type.init(gpa, kinds.len);
     const type_count = ctx.types.len + structs + enums + functions / 4;
     try ctx.types.ensureTotalCapacity(gpa, type_count);
     if (type_count * 10 >= ctx.slots.len * 7) try rehash(&ctx, gpa, type_count * 2);
@@ -94,7 +92,7 @@ pub fn checkWorkspace(
                     .layout_state = .unpublished,
                 });
                 const tid = try internRaw(&ctx, gpa, .struct_ty, sid, 0);
-                ctx.item_to_type.putAssumeCapacityNoClobber(item_id, tid);
+                ctx.item_to_type.rows[item_id] = tid;
             },
             .enum_def => {
                 const eid: EnumId = @intCast(ctx.enums.len);
@@ -115,7 +113,7 @@ pub fn checkWorkspace(
                     .layout_state = .unpublished,
                 });
                 const tid = try internRaw(&ctx, gpa, .enum_ty, eid, 0);
-                ctx.item_to_type.putAssumeCapacityNoClobber(item_id, tid);
+                ctx.item_to_type.rows[item_id] = tid;
             },
             else => {},
         }
@@ -138,7 +136,7 @@ pub fn checkWorkspace(
                 var alias_subst = TypeSubst{};
                 alias_subst.setItemScope(res, item_id);
                 const target_ty = try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, target_node, &alias_subst);
-                ctx.item_to_type.putAssumeCapacityNoClobber(item_id, target_ty);
+                ctx.item_to_type.rows[item_id] = target_ty;
             }
         }
     }
@@ -284,7 +282,7 @@ pub fn checkWorkspace(
     }
 
     // Pass 4: Resolve function & method signatures in Kahn topological order.
-    var signature_names: [256]SignatureName = undefined;
+    var signature_names: [512]SignatureName = undefined;
     if (functions >= 256) {
         @memset(&signature_names, .{});
         ctx.signature_names = &signature_names;
