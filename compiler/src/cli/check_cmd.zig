@@ -19,6 +19,7 @@ const parseDepSpec = @import("target.zig").parseDepSpec;
 const Input = @import("target.zig").Input;
 
 pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
+    for (args) |arg| if (eq(arg, "--verify")) return @import("build_cmd.zig").cmdBuild(init, args, stdout);
     const gpa = init.gpa;
     const io = init.io;
     var scratch = std.heap.ArenaAllocator.init(gpa);

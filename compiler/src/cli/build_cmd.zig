@@ -60,6 +60,8 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var super_path: ?Bytes = null;
     var build_target: BuildTarget = .aarch64_macos;
     var function_map = false;
+    var verify = false;
+    var ix_bin: ?Bytes = null;
     var emit_ixtb_opt: ?Bytes = null;
     var emit_ixtv_opt: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
@@ -78,7 +80,13 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
         if (try target.option(args, &i)) continue;
         if (try tryJobs(args, &i, &jobs)) continue;
 
-        if (eq(arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
+        if (eq(arg, "--verify")) {
+            verify = true;
+        } else if (eq(arg, "--ix-bin")) {
+            ix_bin = try nextValue(args, &i);
+        } else if (std.mem.startsWith(u8, arg, "--ix-bin=")) {
+            ix_bin = arg["--ix-bin=".len..];
+        } else if (eq(arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
             const value = if (eq(arg, "--target")) try nextValue(args, &i) else arg["--target=".len..];
             build_target = if (eq(value, "aarch64-macos"))
                 .aarch64_macos
@@ -143,6 +151,14 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
         }
     }
 
+    if (verify) {
+        const source = target.positional orelse return diagnose("--verify requires a source file", .{});
+        if (!workspace.isSource(source)) return diagnose("--verify requires a .bl or .rs file", .{});
+        if (emit_ixtb_opt == null) emit_ixtb_opt = try std.mem.concat(init.arena.allocator(), u8, &.{ source, ".ixtb" });
+        if (ix_bin == null) ix_bin = workspace.lookupEnv(init.minimal.environ, "BLAZE_IX_BIN");
+        if (ix_bin) |bin| if (bin.len == 0) return diagnose("empty verifier path", .{});
+        sfi_mode = true;
+    } else if (ix_bin != null) return diagnose("--ix-bin requires --verify", .{});
     if (out_path_opt == null and emit_ixtv_opt == null and emit_ixtb_opt == null and !target.reporting()) return diagnose("missing -o <out>, --emit-ixtv <path>, or --emit-ixtb <path>", .{});
     if (superopt and super_path == null) {
         const alloc = init.arena.allocator();
@@ -156,6 +172,8 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .packet = emit_ixtv_opt,
         .function_map = function_map,
         .bundle = emit_ixtb_opt,
+        .verify = verify,
+        .ix_bin = ix_bin,
         .sfi = sfi_mode,
         .bti = sfi_bti,
         .stats = show_stats,
@@ -172,6 +190,8 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
 }
 
 const BuildOptions = struct {
+    verify: bool = false,
+    ix_bin: ?Bytes = null,
     super_path: ?Bytes = null,
     silent: bool = false,
     release: bool = false,
@@ -227,7 +247,9 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const output = if (options.out) |out| try absolute(scratch.allocator(), io, out) else null;
     const packet_path = if (options.packet) |out| try absolute(scratch.allocator(), io, out) else null;
     const bundle_path = if (options.bundle) |out| try absolute(scratch.allocator(), io, out) else null;
-    const paths = [_]?Bytes{ output, packet_path, bundle_path, if (common.cfg.report_html) |dest| try absolute(scratch.allocator(), io, dest) else null };
+    const tmp = scratch.allocator();
+    const sidecar = if (options.verify) try std.mem.concat(tmp, u8, &.{ bundle_path.?[0 .. bundle_path.?.len - std.fs.path.extension(bundle_path.?).len], ".ixcs.json" }) else null;
+    const paths = [_]?Bytes{ sidecar, if (options.verify) path else null, output, packet_path, bundle_path, if (common.cfg.report_html) |dest| try absolute(scratch.allocator(), io, dest) else null };
     for (paths, 0..) |candidate, idx| {
         const dest = candidate orelse continue;
         const resolved = try std.fs.path.resolveAlloc(scratch.allocator(), &.{dest});
@@ -240,7 +262,9 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         }
     }
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try input.load(gpa, io, options.load);
+    const contracts = @import("../lang/contracts.zig");
+    const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
+    var ws = if (lowered_source) |unit| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(path), unit.source, options.load) else try input.load(gpa, io, options.load);
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
@@ -341,6 +365,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             defer gpa.free(bundle);
             const generated_bundle = Io.Clock.Timestamp.now(io, .boot);
             try writeBundle(gpa, io, dest, bundle, show_stats);
+            if (sidecar) |json| try verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
             if (output == null and packet_path == null) {
                 if (unified) try build_view.emit(generated_bundle);
                 return 0;
@@ -406,6 +431,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         const bundle = try ixtb.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled);
         defer gpa.free(bundle);
         try writeBundle(gpa, io, dest, bundle, show_stats);
+        if (sidecar) |json| try verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
     }
     if (packet_path) |dest| {
         const offsets = compiled.fn_byte_offsets.items;
@@ -510,3 +536,13 @@ const BuildView = struct {
         });
     }
 };
+
+fn verifyContracts(tmp: Allocator, io: Io, dest: Bytes, bundle: Bytes, json: Bytes, specs: []const ixtb.ContractSpec, bin: ?Bytes) !void {
+    const data = try ixtb.emitContractSpecJson(tmp, bundle, specs);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = json, .data = data });
+    if (bin) |exe| {
+        const result = try std.process.run(tmp, io, .{ .argv = &.{ exe, dest } });
+        if (result.term != .exited or result.term.exited != 0) return diagnose("external verification failed ({any}): {s}{s}", .{ result.term, result.stderr, result.stdout });
+        std.debug.print("verified externally (receipt): {s}\n", .{result.stdout});
+    } else std.debug.print("verified locally (contracts + IXTB1 emitted; set BLAZE_IX_BIN for external kernel SCVE)\n", .{});
+}

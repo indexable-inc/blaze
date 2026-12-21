@@ -309,6 +309,15 @@ test "IXTB1 four functions and both graphs on both ISAs" {
     for ([_]u8{ 1, 2 }) |isa| {
         const bytes = if (isa == 1) try emitAarch64Bundle(a, pre, &m, &c) else try emitX86_64Bundle(a, pre, &m);
         defer a.free(bytes);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const unit = try @import("../lang/contracts.zig").lower(arena.allocator(), "fn chain(x:u64) -> (r:u64) ensures(r >= x) {x}");
+        const json = try emitContractSpecJson(a, bytes, unit.specs);
+        defer a.free(json);
+        try std.testing.expect(std.mem.indexOf(u8, json, unit.specs[0].spec_valid) != null);
+        var stale = unit.specs[0];
+        stale.fn_name = "changed";
+        try std.testing.expectError(error.InvalidContractDigest, emitContractSpecJson(a, bytes, &.{stale}));
         const s = try verifyBundle(a, bytes);
         try std.testing.expect(s.isa == isa and s.fn_count == 4 and s.call_edges == 6 and s.total_code_len > 0);
     }
@@ -382,4 +391,18 @@ test "IXTB1 canonical order, framing and linkage" {
     const guard_bad_slot: u64 = 1 | (@as(u64, 1) << 16) | (@as(u64, 7) << 32) | (@as(u64, 7) << 48);
     std.mem.writeInt(u64, bytes[post + 8 ..][0..8], guard_bad_slot, .little);
     try std.testing.expectError(error.MissingCallTarget, verifyBundle(a, bytes));
+}
+
+pub const ContractSpec = @import("../lang/contracts.zig").ContractSpec;
+
+/// Separate envelope preserves strict IXTB1 framing and binds obligations to the exact code.
+pub fn emitContractSpecJson(a: Allocator, bundle: []const u8, specs: []const ContractSpec) ![]u8 {
+    _ = try verifyBundle(a, bundle);
+    for (specs) |spec| {
+        if (!std.mem.eql(u8, spec.spec_valid, &try spec.digest(a))) return error.InvalidContractDigest;
+    }
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bundle, &hash, .{});
+    const hex = std.fmt.bytesToHex(hash, .lower);
+    return std.json.Stringify.valueAlloc(a, .{ .format = "IXCS1", .ixtb_blake3 = @as([]const u8, &hex), .contracts = specs }, .{});
 }
