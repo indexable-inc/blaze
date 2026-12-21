@@ -1809,3 +1809,228 @@ test "backend NEON packedpair scan returns the first matching 64-byte group" {
     const rate = @as(f64, @floatFromInt(len_bytes * rounds)) / @as(f64, @floatFromInt(ns));
     std.debug.print("NEON packedpair, 256 KiB miss: {d:.2} GB/s\n", .{rate});
 }
+
+test "MAP_JIT OOD known indirect target inlines with exact parity" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var target = try testBuilder("increment", &.{.u64});
+    defer target.deinit();
+    try target.ret(try target.add(try target.param(0), try target.constU64(7)));
+    const id = try mod.addFunction(a, try target.finish());
+    var caller = try testBuilder("apply", &.{.u64});
+    defer caller.deinit();
+    const x = try caller.param(0);
+    try caller.ret(try caller.callIndirect(try caller.fnPtr(id), .u64, &.{x}));
+    const apply = try mod.addFunction(a, try caller.finish());
+    var other = try testBuilder("decrement", &.{.u64});
+    defer other.deinit();
+    try other.ret(try other.sub(try other.param(0), try other.constU64(9)));
+    const alt = try mod.addFunction(a, try other.finish());
+    var mixed = try testBuilder("mixed", &.{ .u64, .u64 });
+    defer mixed.deinit();
+    const choice = try mixed.cmp(.cmp_eq, try mixed.param(0), try mixed.constU64(0));
+    const callee = try mixed.select(.ptr, choice, try mixed.fnPtr(id), try mixed.fnPtr(alt));
+    try mixed.ret(try mixed.callIndirect(callee, .u64, &.{try mixed.param(1)}));
+    const dispatch = try mod.addFunction(a, try mixed.finish());
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    const guarded = mod.functions.items[dispatch].insts.items(.op);
+    try testing.expect(std.mem.findScalar(ssa.Op, guarded, .branch) != null);
+    try testing.expect(std.mem.findScalar(ssa.Op, guarded, .call_indirect) != null);
+    for (mod.functions.items[apply].insts.items(.op)) |op| try testing.expect(op != .call_indirect and op != .call);
+    for ([_]u64{ 0, 19, std.math.maxInt(u64) }) |v| {
+        try testing.expectEqual(v +% 7, try arena.call1(apply, v));
+        try testing.expectEqual(v +% 7, try arena.call2(dispatch, 0, v));
+        try testing.expectEqual(v -% 9, try arena.call2(dispatch, 1, v));
+    }
+}
+
+test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundaries" {
+    const a = testing.allocator;
+    const Loop = *const fn ([*]const u8, usize) callconv(.c) u64;
+    const Kind = enum { search, sum, count, sum32 };
+    const bytes = try a.alloc(u8, 65537);
+    defer a.free(bytes);
+    const data = bytes[1..];
+    const miss = std.math.maxInt(u64);
+    for (std.enums.values(Kind)) |kind| {
+        var mod: Module = .{};
+        defer mod.deinit(a);
+        var b = try testBuilder(@tagName(kind), &.{ .ptr, .u64 });
+        defer b.deinit();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const step = if (kind == .search) try b.createBlock() else body;
+        const hit = if (kind == .search) try b.createBlock() else null;
+        const done = try b.createBlock();
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const needle = if (kind == .count or kind == .search) try b.constU64('z') else null;
+        try b.writeVar(0, 0, zero);
+        if (kind != .search) try b.writeVar(1, 0, zero);
+        try b.jump(header);
+
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const acc = if (kind != .search) try b.readVar(1, header) else null;
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        const byte = if (kind == .sum32) try b.load32(try b.gep(ptr, i, 4), 0) else try b.load8(try b.gep(ptr, i, 1), 0);
+        const term = if (needle) |key| try b.cmp(.cmp_eq, byte, key) else byte;
+        if (hit) |found| {
+            try b.branch(term, found, step);
+            b.switchToBlock(step);
+            try b.sealBlock(step);
+        } else {
+            try b.writeVar(1, body, try b.add(acc.?, term));
+        }
+        try b.writeVar(0, step, try b.add(i, one));
+        try b.jump(header);
+        try b.sealBlock(header);
+        if (hit) |found| {
+            b.switchToBlock(found);
+            try b.sealBlock(found);
+            try b.ret(i);
+        }
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        try b.ret(acc orelse try b.constU64(miss));
+        _ = try mod.addFunction(a, try b.finish());
+
+        const f = &mod.functions.items[0];
+        // Signed and unsigned bounds agree for these short slices. The signed
+        // form deliberately excludes the scalar control from loop recognition.
+        const bound = std.mem.findScalar(ssa.Op, f.insts.items(.op), .cmp_ult).?;
+        f.insts.items(.op)[bound] = .cmp_lt;
+        try opt.validateModule(a, &mod);
+        var baseline = try aarch64.compileModule(a, &mod, .native);
+        defer baseline.deinit(a);
+        var before = try jit.JitArena.load(a, &baseline);
+        defer before.deinit();
+        f.insts.items(.op)[bound] = .cmp_ult;
+        _ = try opt.optimizeModule(a, &mod);
+        try opt.validateModule(a, &mod);
+        var optimized = try aarch64.compileModule(a, &mod, .native);
+        defer optimized.deinit(a);
+        // Only the transformed kernel should load 16 bytes (LDR Q).
+        for (baseline.words.items) |word| try testing.expect(word & 0xffc00000 != 0x3dc00000);
+        for (optimized.words.items) |word| {
+            if (word & 0xffc00000 == 0x3dc00000) break;
+        } else return error.MissingVectorLoad;
+        var after = try jit.JitArena.load(a, &optimized);
+        defer after.deinit();
+        const loops = [_]Loop{ try before.getFn(Loop, 0), try after.getFn(Loop, 0) };
+        for (data, 0..) |*v, index| v.* = if (index % 7 == 3) 'z' else 255;
+        const elements = if (kind == .sum32) data.len / 4 else data.len;
+        for ([_]usize{ 0, 1, 3, 4, 5, 15, 16, 17, 31, 32, 63, 64, 1025, 4096, elements }) |n| {
+            var expected: u64 = if (kind == .search) miss else 0;
+            for (data[0..n], 0..) |v, index| switch (kind) {
+                .sum => expected += v,
+                .sum32 => expected += std.mem.readInt(u32, data[index * 4 ..][0..4], .little),
+                .count => expected += @intFromBool(v == 'z'),
+                .search => if (v == 'z') {
+                    expected = index;
+                    break;
+                },
+            };
+            for (loops) |run| try testing.expectEqual(expected, run(data.ptr, n));
+        }
+        @memset(data, 255);
+        if (kind == .search) {
+            for ([_]usize{ 1, 15, 16, 17, 31, 32, 63, 64, 1025, 4096 }) |n| {
+                data[n - 1] = 'z';
+                for (loops) |run| {
+                    try testing.expectEqual(miss, run(data.ptr, n - 1));
+                    try testing.expectEqual(n - 1, run(data.ptr, n));
+                }
+                data[n - 1] = 255;
+            }
+        }
+        const expected: u64 = switch (kind) {
+            .search => miss,
+            .sum => 255 * data.len,
+            .sum32 => std.math.maxInt(u32) * elements,
+            .count => 0,
+        };
+        var rates: [2]f64 = undefined;
+        for (loops, &rates) |run, *rate| {
+            const start = std.Io.Clock.awake.now(testing.io);
+            for (0..64) |_| try testing.expectEqual(expected, run(data.ptr, elements));
+            const ns = start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+            rate.* = @as(f64, @floatFromInt(data.len * 64)) / @as(f64, @floatFromInt(ns));
+        }
+        std.debug.print("OOD {s} 64 KiB scalar {d:.2} GB/s optimized {d:.2} GB/s ({d:.2}x)\n", .{ @tagName(kind), rates[0], rates[1], rates[1] / rates[0] });
+    }
+}
+
+test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lanes" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    for ([_]bool{ true, false }) |fill| {
+        var b = try testBuilder(if (fill) "fill" else "equal", if (fill) &.{ .ptr, .u64, .u64 } else &.{ .ptr, .ptr, .u64 });
+        defer b.deinit();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        const base = try b.param(0);
+        const arg = try b.param(1);
+        const len = try b.param(2);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        try b.writeVar(0, 0, zero);
+        if (!fill) try b.writeVar(1, 0, zero);
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const acc = if (fill) len else try b.readVar(1, header);
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        const p = try b.gep(base, i, 1);
+        if (fill) {
+            try b.store8(p, arg, 0);
+        } else {
+            const lhs = try b.load8(p, 0);
+            const rhs = try b.load8(try b.gep(arg, i, 1), 0);
+            try b.writeVar(1, body, try b.add(acc, try b.cmp(.cmp_eq, lhs, rhs)));
+        }
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(header);
+        try b.sealBlock(header);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        try b.ret(acc);
+        _ = try mod.addFunction(a, try b.finish());
+    }
+    _ = try opt.optimizeModule(a, &mod);
+    try opt.validateModule(a, &mod);
+    var compiled = try aarch64.compileModule(a, &mod, .native);
+    defer compiled.deinit(a);
+    for ([_]u32{ 0x3d800000, 0x3dc00000 }) |opcode| {
+        for (compiled.words.items) |word| {
+            if (word & 0xffc00000 == opcode) break;
+        } else return error.MissingVectorMemoryOperation;
+    }
+    var arena = try jit.JitArena.load(a, &compiled);
+    defer arena.deinit();
+    const paint = try arena.getFn(*const fn ([*]u8, u64, usize) callconv(.c) usize, 0);
+    const equal = try arena.getFn(*const fn ([*]const u8, [*]const u8, usize) callconv(.c) usize, 1);
+    var dst: [1027]u8 = undefined;
+    var other: [1025]u8 = undefined;
+    for (&other, 0..) |*v, i| v.* = if (i % 3 == 0) 1 else 0xab;
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 1025 }) |n| {
+        @memset(&dst, 0x55);
+        const p = dst[1..].ptr;
+        try testing.expectEqual(n, paint(p, 0x1ab, n));
+        try testing.expectEqual(0x55, dst[0]);
+        try testing.expectEqual(0x55, dst[n + 1]);
+        for (dst[1..][0..n]) |v| try testing.expectEqual(0xab, v);
+        try testing.expectEqual(n, equal(p, p, n));
+        try testing.expectEqual(n - (n + 2) / 3, equal(p, &other, n));
+    }
+}

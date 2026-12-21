@@ -42,7 +42,7 @@ pub fn compileFunction(
     allocator: Allocator,
     scratch: Allocator,
     patch_allocator: Allocator,
-    func: *const Function,
+    original: *const Function,
     mode: CodegenMode,
     masks: []const regalloc.Clobbers,
     code: *std.ArrayListUnmanaged(u32),
@@ -52,6 +52,22 @@ pub fn compileFunction(
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
 ) CodegenError!u32 {
+    // The shared optimizer also feeds cross-target and sandbox builds.
+    // Materialize native-only instructions in worker-local storage.
+    var lowered: ?Function = null;
+    const reductions = @import("../../ir/opt/reductions.zig");
+    var sum: reductions.Sum = .wrapping;
+    var page_safe = false;
+    if (mode == .native) {
+        lowered = try reductions.lower(scratch, original, &sum);
+        if (original.blocks.items.len == 6 and original.insts.len <= 128) {
+            var copy = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
+            page_safe = @import("../../ir/opt/autovec.zig").runPageSafe(&copy);
+            if (page_safe) lowered = copy else copy.deinit(scratch);
+        }
+    }
+    defer if (lowered) |*f| f.deinit(scratch);
+    const func = if (lowered) |*f| f else original;
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     if (n_insts == 0 or n_blocks == 0) return 0;
@@ -432,6 +448,8 @@ pub fn compileFunction(
                         @branchHint(.unlikely);
                         if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                         const args = func.callArgsOf(i);
+                        const wide_bytes = neon == .sum and sum == .bytes;
+                        const wide_words = neon == .sum and sum == .words;
                         const count: usize = 1 + @as(usize, @intFromBool(neon.binary() or neon == .shrn)) + @as(usize, @intFromBool(neon.vectorResult()));
                         if (args.len != count) return error.UnsupportedOp;
                         const out_reg: u5 = if (neon.vectorResult() and vectors.len != 0) vectors[args[count - 1]] else 0;
@@ -460,7 +478,7 @@ pub fn compileFunction(
                             .rev16 => enc.neonBinary(0x4e201800, out_reg, n, 0),
                             .max => enc.umaxv16B(0, n),
                             .min => 0x6e31a800 | (@as(u32, n) << 5),
-                            .sum => 0x4e31b800 | (@as(u32, n) << 5),
+                            .sum => (if (wide_bytes) @as(u32, 0x6e303800) else if (wide_words) @as(u32, 0x6eb03800) else @as(u32, 0x4e31b800)) | (@as(u32, n) << 5),
                             .shrn => blk_shift: {
                                 if (ops[args[1]] != .const_u64) return error.UnsupportedOp;
                                 const shift = func.constValueAt(args[1]);
@@ -475,7 +493,7 @@ pub fn compileFunction(
                             try code.append(allocator, enc.strQ(0, out, 0));
                         } else if (dst.tag != .none) {
                             const rd = dstRegOr(dst, SCR0);
-                            try code.append(allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else enc.umovW_B0(rd, 0));
+                            try code.append(allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else if (wide_bytes) enc.umovHalf(rd) else if (wide_words) enc.fmovDToGpr(rd, 0) else enc.umovW_B0(rd, 0));
                             try emitStoreToLoc(allocator, code, dst, rd);
                         }
                         continue;
@@ -530,7 +548,7 @@ pub fn compileFunction(
                     try phi_moves.append(scratch, .{ .dst = .{ .tag = .reg, .val = 2 }, .src = locs[auxs[i]] });
                     try emitParallelMoves(allocator, code, func, mode, phi_moves.items);
 
-                    try emitMemchr(allocator, code);
+                    try emitMemchr(allocator, code, page_safe);
                     if (dst.tag != .none) try emitStoreToLoc(allocator, code, dst, 3);
                 },
                 .jump => {

@@ -50,6 +50,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), module, layout);
     var total: OptStats = .{};
     if (func.insts.len == 0 or func.blocks.items.len == 0) return total;
+    _ = @import("autovec.zig").run(func);
     if (func.insts.len > 32768) {
         total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false);
         slab.reset();

@@ -775,3 +775,119 @@ test "specialization binds multiple discriminants and preserves dynamic payload"
     try std.testing.expectEqual(Op.param, input.op);
     try std.testing.expectEqual(2, input.aux);
 }
+
+test "devirt resolves equal targets, guards a mixed select and leaves opaque parameters alone" {
+    const a = std.testing.allocator;
+    const Source = enum { known, mixed, unknown };
+    for ([_]Source{ .known, .mixed, .unknown }) |source| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var target = try ssa.SsaBuilder.init(a, "identity", &.{.u64}, .u64);
+        defer target.deinit();
+        target.switchToBlock(try target.createBlock());
+        try target.ret(try target.param(0));
+        const id = try m.addFunction(a, try target.finish());
+        var b = try ssa.SsaBuilder.init(a, "dispatch", &.{ .i1, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const cond = try b.param(0);
+        const other = try b.param(1);
+        const arg = try b.param(2);
+        const expected = try b.fnPtr(id);
+        const callee = switch (source) {
+            .known => try b.select(.ptr, cond, expected, try b.fnPtr(id)),
+            .mixed => try b.select(.ptr, cond, expected, other),
+            .unknown => other,
+        };
+        try b.ret(try b.callIndirect(callee, .u64, &.{arg}));
+        const caller = try m.addFunction(a, try b.finish());
+        try validateModule(a, &m);
+        const changed = try @import("devirt.zig").run(a, &m, caller);
+        try std.testing.expectEqual(source != .unknown, changed != 0);
+        try validateModule(a, &m);
+        const f = &m.functions.items[caller];
+        const ops = f.insts.items(.op);
+        const direct = std.mem.findScalar(Op, ops, .call);
+        try std.testing.expectEqual(source != .unknown, direct != null);
+        if (direct) |index| try std.testing.expectEqual(id, f.insts.items(.aux)[index]);
+        try std.testing.expectEqual(source != .known, std.mem.findScalar(Op, ops, .call_indirect) != null);
+    }
+}
+
+test "byte search and sum reject loop-carried stores" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |search| {
+        for ([_]bool{ false, true }) |write| {
+            for ([_]bool{ false, true }) |bounded| {
+                if (bounded and !search) continue;
+                var b = try ssa.SsaBuilder.init(a, "scan", &.{ .ptr, .u64 }, .u64);
+                defer b.deinit();
+                const entry = try b.createBlock();
+                const header = try b.createBlock();
+                const body = try b.createBlock();
+                const exit = try b.createBlock();
+                b.switchToBlock(entry);
+                const ptr = if (bounded) try b.stackAlloc(32, 16) else try b.param(0);
+                const len = if (bounded) try b.constU64(32) else try b.param(1);
+                const zero = try b.constU64(0);
+                const one = try b.constU64(1);
+                const needle = if (search) try b.constU64('z') else NONE;
+                try b.writeVar(0, entry, zero);
+                if (!search) try b.writeVar(1, entry, zero);
+                try b.jump(header);
+                b.switchToBlock(header);
+                const index = try b.readVar(0, header);
+                const sum = if (search) NONE else try b.readVar(1, header);
+                try b.branch(try b.cmp(.cmp_ult, index, len), body, exit);
+                b.switchToBlock(body);
+                const addr = try b.gep(ptr, index, 1);
+                const byte = try b.load8(addr, 0);
+                if (write) try b.store8(addr, byte, 1);
+                const step = if (search) try b.createBlock() else body;
+                if (search) {
+                    const hit = try b.createBlock();
+                    try b.branch(try b.cmp(.cmp_eq, byte, needle), hit, step);
+                    b.switchToBlock(hit);
+                    try b.ret(index);
+                    b.switchToBlock(step);
+                } else try b.writeVar(1, body, try b.add(sum, byte));
+                try b.writeVar(0, step, try b.add(index, one));
+                try b.jump(header);
+                b.switchToBlock(exit);
+                try b.ret(if (search) len else sum);
+                var f = try b.finish();
+                defer f.deinit(a);
+                try validateFunc(a, &f, null);
+                if (bounded) {
+                    _ = try optimizeFunc(a, &f);
+                    try validateFunc(a, &f, null);
+                    try std.testing.expectEqual(!write, std.mem.findScalar(Op, f.insts.items(.op), .memchr) != null);
+                    continue;
+                }
+                const reductions = @import("reductions.zig");
+                var sum_mode: reductions.Sum = .wrapping;
+                const changed = if (search) blk: {
+                    try std.testing.expect(!@import("autovec.zig").run(&f));
+                    break :blk @import("autovec.zig").runPageSafe(&f);
+                } else if (try reductions.lower(a, &f, &sum_mode)) |result| blk: {
+                    f.deinit(a);
+                    f = result;
+                    try std.testing.expectEqual(reductions.Sum.bytes, sum_mode);
+                    break :blk true;
+                } else false;
+                try std.testing.expectEqual(!write, changed);
+                try validateFunc(a, &f, null);
+                const ops = f.insts.items(.op);
+                try std.testing.expectEqual(write, std.mem.findScalar(Op, ops, .store8) != null);
+                if (!write) {
+                    if (search) {
+                        try std.testing.expect(std.mem.findScalar(Op, ops, .memchr) != null);
+                    } else {
+                        const site = std.mem.findScalar(Op, ops, .syscall) orelse return error.MissingReduction;
+                        try std.testing.expect(ssa.Neon.decode(f.insts.items(.aux)[site]) == .sum);
+                    }
+                }
+            }
+        }
+    }
+}
