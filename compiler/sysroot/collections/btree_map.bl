@@ -1,0 +1,310 @@
+struct BNode<K,V> { keys: Vec<K>, vals: Vec<V>, children: Vec<usize> }
+pub struct BlazeBTreeMap<K,V> {
+    nodes: Vec<BNode<K,V>>,
+    root: Option<usize>,
+    free_list: Vec<usize>,
+    size: usize,
+}
+impl<K: Ord + Clone,V: Clone> BlazeBTreeMap<K,V> {
+    pub fn new() -> Self {
+        Self { nodes: Vec::new(), root: None, free_list: Vec::new(), size: 0 }
+    }
+    fn alloc_node(&mut self) -> usize {
+        if let Some(id) = self.free_list.pop() { return id; }
+        let id = self.nodes.len();
+        self.nodes.push(BNode { keys: Vec::new(), vals: Vec::new(), children: Vec::new() });
+        id
+    }
+    pub fn len(&self) -> usize { self.size }
+    pub fn is_empty(&self) -> bool { self.size == 0 }
+    pub fn clear(&mut self) { *self = Self::new(); }
+
+    fn lower(&self, n: usize, key: &K) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.nodes[n].keys.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.nodes[n].keys[mid] < *key { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        lo
+    }
+
+    fn find(&self, key: &K) -> Option<(usize,usize)> {
+        let mut n = self.root?;
+        loop {
+            let i = self.lower(n,key);
+            if i < self.nodes[n].keys.len() && self.nodes[n].keys[i] == *key {
+                return Some((n,i));
+            }
+            if self.nodes[n].children.is_empty() { return None; }
+            n = self.nodes[n].children[i];
+        }
+    }
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let p = self.find(key)?;
+        Some(&self.nodes[p.0].vals[p.1])
+    }
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let p = self.find(key)?;
+        Some(&mut self.nodes[p.0].vals[p.1])
+    }
+    pub fn contains_key(&self, key: &K) -> bool { self.find(key).is_some() }
+
+    // Split a full child around its median before descending.
+    fn split(&mut self, parent: usize, i: usize) {
+        let a = self.nodes[parent].children[i];
+        let b = self.alloc_node();
+        let mid = self.nodes[a].keys.len() / 2;
+        self.nodes[b].keys = self.nodes[a].keys.split_off(mid+1);
+        self.nodes[b].vals = self.nodes[a].vals.split_off(mid+1);
+        if !self.nodes[a].children.is_empty() {
+            self.nodes[b].children = self.nodes[a].children.split_off(mid+1);
+        }
+        let k = self.nodes[a].keys.remove(mid);
+        let v = self.nodes[a].vals.remove(mid);
+        self.nodes[parent].keys.insert(i,k);
+        self.nodes[parent].vals.insert(i,v);
+        self.nodes[parent].children.insert(i+1,b);
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let mut n = match self.root {
+            Some(id) => id,
+            None => self.alloc_node(),
+        };
+        if self.nodes[n].keys.len() == 15 {
+            let parent = self.alloc_node();
+            self.nodes[parent].children.push(n);
+            self.split(parent,0);
+            n = parent;
+        }
+        self.root = Some(n);
+        loop {
+            let i = self.lower(n,&key);
+            if i < self.nodes[n].keys.len() && self.nodes[n].keys[i] == key {
+                let old = self.nodes[n].vals.remove(i);
+                self.nodes[n].vals.insert(i,value);
+                return Some(old);
+            }
+            if self.nodes[n].children.is_empty() {
+                self.nodes[n].keys.insert(i,key);
+                self.nodes[n].vals.insert(i,value);
+                self.size += 1;
+                return None;
+            }
+            let child = self.nodes[n].children[i];
+            if self.nodes[child].keys.len() == 15 { self.split(n,i); }
+            else { n = child; }
+        }
+    }
+}
+
+impl<K: Ord + Clone,V: Clone> BlazeBTreeMap<K,V> {
+    // A six-key child plus a separator and sibling fits in 14..=22
+    // slots. Redistribute through the median if the merged node is full.
+    fn repair(&mut self, p: usize, i: usize) {
+        let j = if i == 0 { 0usize } else { i-1 };
+        let a = self.nodes[p].children[j];
+        let b = self.nodes[p].children.remove(j+1);
+        let k = self.nodes[p].keys.remove(j);
+        let v = self.nodes[p].vals.remove(j);
+        self.nodes[a].keys.push(k);
+        self.nodes[a].vals.push(v);
+        while !self.nodes[b].keys.is_empty() {
+            let key = self.nodes[b].keys.remove(0);
+            let value = self.nodes[b].vals.remove(0);
+            self.nodes[a].keys.push(key);
+            self.nodes[a].vals.push(value);
+        }
+        while !self.nodes[b].children.is_empty() {
+            let child = self.nodes[b].children.remove(0);
+            self.nodes[a].children.push(child);
+        }
+        self.free_list.push(b);
+        if self.nodes[a].keys.len() >= 15 { self.split(p,j); }
+    }
+
+    fn erase(&mut self, n: usize, key: &K) -> Option<V> {
+        let i = self.lower(n,key);
+        let hit = i < self.nodes[n].keys.len() && self.nodes[n].keys[i] == *key;
+        if self.nodes[n].children.is_empty() {
+            if !hit { return None; }
+            self.nodes[n].keys.remove(i);
+            return Some(self.nodes[n].vals.remove(i));
+        }
+        let child = self.nodes[n].children[i];
+        let old = if hit {
+            let pred = self.edge(child,true);
+            let k = self.nodes[pred.0].keys[pred.1].clone();
+            let v = self.erase(child,&k)?;
+            self.nodes[n].keys[i] = k;
+            let prev = self.nodes[n].vals.remove(i);
+            self.nodes[n].vals.insert(i,v);
+            prev
+        } else { self.erase(child,key)? };
+        if self.nodes[child].keys.len() < 7 { self.repair(n,i); }
+        Some(old)
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let n = self.root?;
+        let old = self.erase(n,key)?;
+        self.size -= 1;
+        if self.nodes[n].keys.is_empty() {
+            self.root = self.nodes[n].children.pop();
+            self.free_list.push(n);
+        }
+        Some(old)
+    }
+
+    fn edge(&self, root: usize, last: bool) -> (usize,usize) {
+        let mut n = root;
+        while !self.nodes[n].children.is_empty() {
+            let i = if last { self.nodes[n].keys.len() } else { 0usize };
+            n = self.nodes[n].children[i];
+        }
+        let i = if last { self.nodes[n].keys.len()-1 } else { 0usize };
+        (n,i)
+    }
+    fn endpoint(&self, last: bool) -> Option<(&K,&V)> {
+        let p = self.edge(self.root?,last);
+        Some((&self.nodes[p.0].keys[p.1],&self.nodes[p.0].vals[p.1]))
+    }
+    pub fn first_key_value(&self) -> Option<(&K,&V)> { self.endpoint(false) }
+    pub fn last_key_value(&self) -> Option<(&K,&V)> { self.endpoint(true) }
+    fn pop_edge(&mut self, last: bool) -> Option<(K,V)> {
+        let p = self.endpoint(last)?;
+        let k = (*p.0).clone();
+        let v = self.remove(&k)?;
+        Some((k,v))
+    }
+    pub fn pop_first(&mut self) -> Option<(K,V)> { self.pop_edge(false) }
+    pub fn pop_last(&mut self) -> Option<(K,V)> { self.pop_edge(true) }
+
+    fn collect_range(&self, n: usize, start: &K, end: &K, out: &mut Vec<(K,V)>) {
+        let mut i = self.lower(n,start);
+        loop {
+            if !self.nodes[n].children.is_empty() {
+                self.collect_range(self.nodes[n].children[i],start,end,out);
+            }
+            if i == self.nodes[n].keys.len() || self.nodes[n].keys[i] > *end { return; }
+            out.push((self.nodes[n].keys[i].clone(),self.nodes[n].vals[i].clone()));
+            i += 1;
+        }
+    }
+    pub fn range(&self, start: &K, end_inclusive: &K) -> Vec<(K,V)> {
+        let mut out = Vec::new();
+        if *start > *end_inclusive { return out; }
+        if let Some(n) = self.root { self.collect_range(n,start,end_inclusive,&mut out); }
+        out
+    }
+    pub fn entries(&self) -> Vec<(K,V)> {
+        if let Some(first) = self.first_key_value() {
+            if let Some(last) = self.last_key_value() { return self.range(first.0,last.0); }
+        }
+        Vec::new()
+    }
+    pub fn keys(&self) -> Vec<K> {
+        let mut out = Vec::new();
+        for pair in self.entries() { out.push(pair.0); }
+        out
+    }
+    pub fn values(&self) -> Vec<V> {
+        let mut out = Vec::new();
+        for pair in self.entries() { out.push(pair.1); }
+        out
+    }
+}
+#[test]
+fn drain_tree() {
+    let mut m = BlazeBTreeMap::<i32,i32>::new();
+    for i in 0..2000 { m.insert(i,i); }
+    let all = m.keys();
+    assert_eq!(all.len(),2000);
+    for i in 0..2000 {
+        assert_eq!(all[i],i);
+        assert_eq!(m.remove(&i),Some(i));
+    }
+    assert!(m.is_empty());
+}
+
+pub struct BlazeBTreeSet<K> { map: BlazeBTreeMap<K,()> }
+impl<K: Ord + Clone> BlazeBTreeSet<K> {
+    pub fn new() -> Self { Self { map: BlazeBTreeMap::new() } }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn clear(&mut self) { self.map.clear(); }
+    pub fn insert(&mut self, key: K) -> bool { self.map.insert(key,()).is_none() }
+    pub fn remove(&mut self, key: &K) -> bool { self.map.remove(key).is_some() }
+    pub fn contains(&self, key: &K) -> bool { self.map.contains_key(key) }
+    pub fn first(&self) -> Option<&K> { let p = self.map.first_key_value()?; Some(p.0) }
+    pub fn last(&self) -> Option<&K> { let p = self.map.last_key_value()?; Some(p.0) }
+    pub fn pop_first(&mut self) -> Option<K> { let p = self.map.pop_first()?; Some(p.0) }
+    pub fn pop_last(&mut self) -> Option<K> { let p = self.map.pop_last()?; Some(p.0) }
+    pub fn range(&self, start: &K, end: &K) -> Vec<K> {
+        let mut out = Vec::new();
+        for pair in self.map.range(start,end) { out.push(pair.0); }
+        out
+    }
+    pub fn to_vec(&self) -> Vec<K> { self.map.keys() }
+}
+
+#[test]
+fn set_operations() {
+    let mut s = BlazeBTreeSet::<i32>::new();
+    for i in 0..2000 { assert!(s.insert(1999-i)); }
+    assert!(!s.insert(4));
+    assert_eq!(s.len(),2000);
+    assert!(s.contains(&4));
+    assert_eq!(s.first(),Some(&0));
+    assert_eq!(s.last(),Some(&1999));
+    assert_eq!(s.to_vec().len(),2000);
+    assert_eq!(s.range(&100,&200).len(),101);
+    assert_eq!(s.pop_first(),Some(0));
+    assert_eq!(s.pop_last(),Some(1999));
+    assert!(s.remove(&4));
+    assert!(!s.contains(&4));
+    s.clear();
+    assert!(s.is_empty());
+}
+
+#[test]
+fn random_map() {
+    let mut m = BlazeBTreeMap::<i32,i32>::new();
+    // Full-period LCG modulo 2048, skipping the upper 48 keys.
+    let mut x = 17i32;
+    for step in 0..2048 {
+        x = (x * 109 + 89) % 2048;
+        if x < 2000 { assert!(m.insert(x,x+3).is_none()); }
+    }
+    assert_eq!(m.len(),2000);
+    let entries = m.entries();
+    let vals = m.values();
+    for i in 0..2000 {
+        assert_eq!(entries[i].0,i);
+        assert_eq!(entries[i].1,i+3);
+        assert_eq!(vals[i],i+3);
+        if let Some(v) = m.get_mut(&i) { *v += 1; }
+        if let Some(v) = m.get(&i) { assert_eq!(*v,i+4); }
+        assert_eq!(m.get(&i),Some(&(i+4)));
+    }
+    let r = m.range(&318,&810);
+    assert_eq!(r.len(),493);
+    for j in 0..493 { assert_eq!(r[j].0,j+318); }
+    assert_eq!(m.insert(0,10),Some(4));
+    assert_eq!(m.pop_first(),Some((0,10)));
+    assert_eq!(m.pop_last(),Some((1999,2003)));
+    for step in 0..2048 {
+        x = (x * 109 + 89) % 2048;
+        if x > 0 && x < 1999 {
+            assert_eq!(m.remove(&x),Some(x+4));
+            assert!(!m.contains_key(&x));
+        }
+    }
+    assert!(m.is_empty());
+    m.insert(2,3);
+    assert!(m.contains_key(&2));
+    m.clear();
+    assert!(m.is_empty());
+}

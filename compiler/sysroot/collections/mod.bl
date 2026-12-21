@@ -1,0 +1,282 @@
+pub mod btree_map;
+pub mod hash_map;
+pub mod hash_set;
+pub mod sort;
+pub mod vec_deque;
+
+pub use btree_map::{BlazeBTreeMap, BlazeBTreeSet};
+pub use hash_map::{BlazeHash, BlazeHashMap, Entry};
+pub use hash_set::BlazeHashSet;
+pub use sort::{sort_by, sort_slice, sort_vec, sort_vec_by};
+pub use vec_deque::BlazeVecDeque;
+
+#[test]
+fn integration_hash_map_10k_entry_retain_rehash() {
+    let mut map = BlazeHashMap::<i32, i32>::new();
+    for i in 0..10000 {
+        assert!(map.insert(i, i * 3 + 1).is_none());
+    }
+    assert_eq!(map.len(), 10000);
+    assert!(map.capacity() >= 10000);
+
+    for i in 0..10000 {
+        assert!(map.contains_key(&i));
+        assert_eq!(map.get(&i), Some(&(i * 3 + 1)));
+    }
+
+    // Overwrite and mutate via get_mut and Entry API.
+    if let Some(v) = map.get_mut(&42) {
+        *v += 100;
+    }
+    assert_eq!(map.get(&42), Some(&(42 * 3 + 101)));
+
+    let e_occ = map.entry(42);
+    assert_eq!(*e_occ.key(), 42);
+    let occ_val = e_occ.and_modify(|v| *v += 10).or_insert(0);
+    assert_eq!(*occ_val, 42 * 3 + 111);
+
+    let e_vac = map.entry(10000);
+    assert_eq!(*e_vac.key(), 10000);
+    let vac_val = e_vac.or_insert_with(|| 999);
+    assert_eq!(*vac_val, 999);
+    assert_eq!(map.len(), 10001);
+
+    // Retain only even keys, doubling their values.
+    map.retain(|k, v| {
+        if *k % 2 == 0 {
+            *v *= 2;
+            true
+        } else {
+            false
+        }
+    });
+    assert_eq!(map.len(), 5001);
+    assert_eq!(map.get(&10000), Some(&1998));
+    assert_eq!(map.get(&1), None);
+
+    // Forced-collision delete/reinsert churn + growth rehash.
+    let mut churn = BlazeHashMap::<i32, i32>::with_capacity(5);
+    let mut colliding = Vec::new();
+    let mut cand = 0i32;
+    while colliding.len() < 5 {
+        if (cand.blaze_hash() & 7) == 5 {
+            colliding.push(cand);
+        }
+        cand += 1;
+    }
+    for k in &colliding {
+        assert!(churn.insert(*k, 1).is_none());
+    }
+    for step in 0usize..10000 {
+        let k = colliding[step % 5];
+        assert_eq!(churn.remove(&k), Some(1));
+        assert!(churn.insert(k, 1).is_none());
+    }
+    for i in 0..500 {
+        churn.insert(cand + i, i);
+    }
+    for k in &colliding {
+        assert_eq!(churn.get(k), Some(&1));
+    }
+
+    // Delete all remaining keys from the 10k map.
+    for i in 0..10001 {
+        if i % 2 == 0 {
+            assert!(map.remove(&i).is_some());
+        } else {
+            assert!(map.remove(&i).is_none());
+        }
+    }
+    assert!(map.is_empty());
+    map.clear();
+    assert_eq!(map.len(), 0);
+}
+
+#[test]
+fn integration_hash_set_bulk_and_algebra() {
+    let mut a = BlazeHashSet::<i32>::new();
+    let mut b = BlazeHashSet::<i32>::new();
+    for i in 0..2000 {
+        assert!(a.insert(i));
+    }
+    for i in 1000..3000 {
+        assert!(b.insert(i));
+    }
+    assert_eq!(a.len(), 2000);
+    assert_eq!(b.len(), 2000);
+
+    let inter = a.intersection(&b);
+    assert_eq!(inter.len(), 1000);
+    assert!(inter.contains(&1500));
+    assert!(!inter.contains(&500));
+
+    let diff = a.difference(&b);
+    assert_eq!(diff.len(), 1000);
+    assert!(diff.contains(&500));
+    assert!(!diff.contains(&1500));
+
+    let uni = a.union(&b);
+    assert_eq!(uni.len(), 3000);
+}
+
+#[test]
+fn integration_btree_2k_random_sorted_pop_remove() {
+    let mut map = BlazeBTreeMap::<i32, i32>::new();
+    let mut x = 37i32;
+    for _ in 0..2048 {
+        x = (x * 109 + 89) % 2048;
+        if x < 2000 {
+            assert!(map.insert(x, x * 2).is_none());
+        }
+    }
+    assert_eq!(map.len(), 2000);
+
+    let entries = map.entries();
+    assert_eq!(entries.len(), 2000);
+    for i in 0..2000 {
+        assert_eq!(entries[i].0, i);
+        assert_eq!(entries[i].1, i * 2);
+    }
+
+    assert_eq!(map.first_key_value(), Some((&0, &0)));
+    assert_eq!(map.last_key_value(), Some((&1999, &3998)));
+    assert_eq!(map.pop_first(), Some((0, 0)));
+    assert_eq!(map.pop_last(), Some((1999, 3998)));
+    assert_eq!(map.len(), 1998);
+
+    let sub = map.range(&500, &599);
+    assert_eq!(sub.len(), 100);
+    for j in 0..100 {
+        assert_eq!(sub[j].0, 500 + j);
+    }
+
+    for k in 1..1999 {
+        assert_eq!(map.remove(&k), Some(k * 2));
+    }
+    assert!(map.is_empty());
+
+    let mut set = BlazeBTreeSet::<i32>::new();
+    for i in 0..500 {
+        assert!(set.insert(499 - i));
+    }
+    assert_eq!(set.pop_first(), Some(0));
+    assert_eq!(set.pop_last(), Some(499));
+    assert_eq!(set.len(), 498);
+}
+
+#[test]
+fn integration_vec_deque_5k_interleaved_wraps() {
+    let mut dq = BlazeVecDeque::<i32>::new();
+    let mut expected_front = 0i32;
+    let mut expected_back = 0i32;
+
+    // 5,000 interleaved front/back pushes & pops forcing wraps and resizes.
+    for step in 0..5000 {
+        let m = step % 5;
+        if m == 0 || m == 1 {
+            dq.push_back(expected_back);
+            expected_back += 1;
+        } else if m == 2 {
+            expected_front -= 1;
+            dq.push_front(expected_front);
+        } else if m == 3 {
+            assert_eq!(dq.pop_front(), Some(expected_front));
+            expected_front += 1;
+        } else {
+            expected_back -= 1;
+            assert_eq!(dq.pop_back(), Some(expected_back));
+        }
+    }
+
+    let expected_len = (expected_back - expected_front) as usize;
+    assert_eq!(dq.len(), expected_len);
+    assert_eq!(dq.front(), Some(&expected_front));
+    assert_eq!(dq.back(), Some(&(expected_back - 1)));
+
+    for idx in 0..expected_len {
+        assert_eq!(dq.get(idx), Some(&(expected_front + idx as i32)));
+    }
+    while let Some(v) = dq.pop_front() {
+        assert_eq!(v, expected_front);
+        expected_front += 1;
+    }
+    assert_eq!(expected_front, expected_back);
+    assert!(dq.is_empty());
+}
+
+#[test]
+fn integration_sort_20k_adversarial_and_cross_collections() {
+    // 1. Reverse 20,000
+    let mut rev = Vec::with_capacity(20000);
+    let mut i = 20000usize;
+    while i > 0 {
+        i -= 1;
+        rev.push(i);
+    }
+    sort_slice(&mut rev);
+    for idx in 0..20000 {
+        assert_eq!(rev[idx], idx);
+    }
+
+    // 2. Organ-pipe 20,000
+    let mut pipe = Vec::with_capacity(20000);
+    for k in 0..10000usize {
+        pipe.push(k);
+    }
+    for k in 0..10000usize {
+        pipe.push(9999 - k);
+    }
+    sort_slice(&mut pipe);
+    for idx in 0..20000 {
+        assert_eq!(pipe[idx], idx / 2);
+    }
+
+    // 3. Random 20,000
+    let mut rnd = Vec::with_capacity(20000);
+    let mut seed = 1234567u64;
+    for _ in 0..20000 {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        rnd.push(seed as usize);
+    }
+    sort_vec(&mut rnd);
+    for idx in 1..20000 {
+        assert!(rnd[idx - 1] <= rnd[idx]);
+    }
+
+    // 4. All-equal 20,000
+    let mut eq = Vec::with_capacity(20000);
+    for _ in 0..20000 {
+        eq.push(42i32);
+    }
+    sort_slice(&mut eq);
+    assert_eq!(eq[0], 42);
+    assert_eq!(eq[19999], 42);
+
+    // 5. Cross-collection roundtrip: HashMap -> sort_vec == BTreeMap::keys == VecDeque
+    let mut hm = BlazeHashMap::<i32, i32>::new();
+    let mut bt = BlazeBTreeMap::<i32, i32>::new();
+    let mut hs = BlazeHashSet::<i32>::new();
+    let mut x = 13i32;
+    for _ in 0..512 {
+        x = (x * 73 + 41) % 512;
+        hm.insert(x, x * 10);
+        bt.insert(x, x * 10);
+        hs.insert(x);
+    }
+    let mut hm_keys = hm.keys();
+    sort_vec(&mut hm_keys);
+    let bt_keys = bt.keys();
+    assert_eq!(hm_keys.len(), 512);
+    assert_eq!(bt_keys.len(), 512);
+    assert_eq!(hs.len(), 512);
+
+    let mut dq = BlazeVecDeque::<i32>::new();
+    for idx in 0..512 {
+        assert_eq!(hm_keys[idx], bt_keys[idx]);
+        dq.push_back(hm_keys[idx]);
+    }
+    for idx in 0..512 {
+        assert_eq!(dq.pop_front(), Some(idx as i32));
+    }
+    assert!(dq.is_empty());
+}

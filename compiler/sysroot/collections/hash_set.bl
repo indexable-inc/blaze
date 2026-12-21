@@ -1,0 +1,107 @@
+use super::hash_map::{BlazeHash, BlazeHashMap};
+
+pub struct BlazeHashSet<K> {
+    map: BlazeHashMap<K, ()>,
+}
+
+impl<K: BlazeHash + Eq> BlazeHashSet<K> {
+    pub fn new() -> Self {
+        Self { map: BlazeHashMap::<K, ()>::new() }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { map: BlazeHashMap::<K, ()>::with_capacity(cap) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn insert(&mut self, value: K) -> bool {
+        self.map.insert(value, ()).is_none()
+    }
+
+    pub fn remove(&mut self, value: &K) -> bool {
+        self.map.remove(value).is_some()
+    }
+
+    pub fn contains(&self, value: &K) -> bool {
+        self.map.contains_key(value)
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub fn retain<F: FnMut(&K) -> bool>(&mut self, mut f: F) {
+        self.map.retain(|key, _| f(key));
+    }
+}
+
+impl<K: BlazeHash + Eq + Clone> BlazeHashSet<K> {
+    pub fn to_vec(&self) -> Vec<K> {
+        self.map.keys()
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        let mut result = Self::with_capacity(self.len() + other.len());
+        for key in self.to_vec() {
+            result.insert(key);
+        }
+        for key in other.to_vec() {
+            result.insert(key);
+        }
+        result
+    }
+
+    pub fn intersection(&self, other: &Self) -> Self {
+        if self.len() > other.len() {
+            return other.filtered(self, true);
+        }
+        self.filtered(other, true)
+    }
+
+    pub fn difference(&self, other: &Self) -> Self {
+        self.filtered(other, false)
+    }
+
+    fn filtered(&self, other: &Self, present: bool) -> Self {
+        let mut result = Self::new();
+        for key in self.to_vec() {
+            if other.contains(&key) == present {
+                result.insert(key);
+            }
+        }
+        result
+    }
+}
+
+#[test]
+fn set_operations() {
+    let mut a = BlazeHashSet::<i32>::new();
+    let mut b = BlazeHashSet::<i32>::with_capacity(2);
+    assert!(a.insert(1));
+    assert!(!a.insert(1));
+    assert!(a.insert(2));
+    assert!(b.insert(2));
+    assert!(b.insert(3));
+    let both = a.intersection(&b);
+    assert_eq!(both.len(), 1);
+    assert!(both.contains(&2));
+    let only_a = a.difference(&b);
+    assert_eq!(only_a.len(), 1);
+    assert!(only_a.contains(&1));
+    let mut all = a.union(&b);
+    assert_eq!(all.len(), 3);
+    all.retain(|x| *x != 2);
+    assert_eq!(all.to_vec().len(), 2);
+    assert!(!all.remove(&2));
+    assert!(all.remove(&1));
+    assert!(all.contains(&3));
+    all.clear();
+    assert!(all.is_empty());
+}
