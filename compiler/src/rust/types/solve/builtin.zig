@@ -1,0 +1,320 @@
+//! Explicit impls, including negative ones, take precedence.
+const ty = @import("../ty.zig");
+const fold = @import("../fold.zig");
+const relate = @import("../relate.zig");
+const query = @import("../../items/query.zig");
+const Def = @import("../../ids.zig").Def;
+const Term = ty.Term;
+const Result = @import("root.zig").Result;
+const yes: Result = .{ .status = .yes };
+const maybe: Result = .{ .status = .ambiguous };
+
+fn check(ok: bool, goal: Term) Result {
+    return if (ok) yes else .{ .status = .no, .failed = goal };
+}
+
+pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
+    const p = s.ts.get(goal);
+    const tr = switch (p) {
+        .is_trait => |x| if (x.polarity == .positive) x.trait else return null,
+        .is_projection => |x| s.q.parent(x.def) orelse return null,
+        else => return null,
+    };
+    const proj = p == .is_projection;
+    const args = s.ts.items(if (proj) p.is_projection.args else p.is_trait.args);
+    if (args.len == 0 or args[0].sort != .ty) return error.InvalidTraitArguments;
+    const t = s.table.shallow(args[0].term());
+    const k = s.ts.get(t);
+    const lang = s.q.langOf(tr);
+    if (k == .infer and k.infer.kind == .general and lang != .pointee_sized and lang != .destruct and lang != .pointee_trait and lang != .discriminant_kind) return maybe;
+    if (!proj and p.is_trait.constness != .not) return error.UnsupportedConstBuiltin;
+    if (lang) |item| switch (item) {
+        .pointee_trait, .discriminant_kind => {
+            if (!proj) return yes;
+            const out = if (item == .pointee_trait) try metadata(s, t, 0) else try discriminant(s, k);
+            return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
+        },
+        .pointee_sized, .destruct => return yes,
+        .sized, .meta_sized => {
+            const meta = item == .meta_sized;
+            switch (k) {
+                .prim => |v| return check(meta or v != .str, goal),
+                .dynamic, .slice => return check(meta, goal),
+                .foreign => return check(false, goal),
+                .param, .placeholder, .alias => return null,
+                .infer => |v| return if (v.kind == .general) maybe else yes,
+                else => {},
+            }
+            if (try tail(s, k)) |last| return try s.require(tr, last);
+            return yes;
+        },
+        .tuple_trait => return check(k == .tuple, goal),
+        .fn_ptr_trait => return check(k == .fn_ptr, goal),
+        .copy, .clone => switch (k) {
+            .prim => |v| return check(v != .str, goal),
+            .fn_ptr, .fn_def, .ptr => return yes,
+            .ref => |r| return check(r.mutability == .not, goal),
+            .tuple, .array, .closure => return structural(s, tr, k),
+            .infer => |v| return if (v.kind == .general) maybe else yes,
+            else => return null,
+        },
+        .unsize => {
+            if (args.len != 2) return error.InvalidTraitArguments;
+            const to = s.table.shallow(args[1].term());
+            const dst = s.ts.get(to);
+            if (k == .infer or dst == .infer) return maybe;
+            if (dst == .dynamic) return try s.object(t, to);
+            if (k == .array and dst == .slice) return check(try relate.eq(s.table, k.array.elem, dst.slice.elem), goal);
+            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) return try unsizeStruct(s, tr, k.adt, dst.adt, goal);
+            return check(false, goal);
+        },
+        .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => return callable(s, item, k, goal, args),
+        .coroutine, .future_trait, .iterator, .async_iterator => {
+            if (k != .coroutine) return null;
+            const c = k.coroutine;
+            const info = try s.q.coroutine(c.def);
+            const expected: query.LangItem = switch (info.kind) {
+                .plain => .coroutine,
+                .future => .future_trait,
+                .gen => .iterator,
+                .async_gen => .async_iterator,
+            };
+            if (item != expected) return null;
+            if (item == .coroutine) {
+                if (args.len != 2) return error.InvalidTraitArguments;
+                if (!try relate.eq(s.table, args[1].term(), try fold.subst(s.ts, info.resume_ty, c.args))) return check(false, goal);
+            }
+            if (!proj) return yes;
+            const value = switch (item) {
+                .iterator, .async_iterator => info.yield_ty,
+                .future_trait => info.output,
+                .coroutine => switch (s.q.langOf(p.is_projection.def) orelse return error.UnknownCoroutineItem) {
+                    .coroutine_yield => info.yield_ty,
+                    .coroutine_return => info.output,
+                    else => return error.UnknownCoroutineItem,
+                },
+                else => unreachable,
+            };
+            return check(try relate.eq(s.table, p.is_projection.term.term(), try fold.subst(s.ts, value, c.args)), goal);
+        },
+        else => {},
+    };
+    if (proj or !(try s.q.trait(tr)).flags.auto) return null;
+    if (lang == .freeze) switch (k) {
+        .adt => |a| if ((try s.q.adt(a.def)).flags.unsafe_cell) return check(false, goal),
+        .ptr, .ref => return yes,
+        else => {},
+    };
+    if (lang == .unpin and k == .coroutine) return error.UnknownCoroutineMovability;
+    return structural(s, tr, k);
+}
+fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
+    switch (k) {
+        .tuple => |x| {
+            const fields = s.ts.items(x.elems);
+            return if (fields.len == 0) null else fields[fields.len - 1].term();
+        },
+        .adt => |a| {
+            const adt = try s.q.adt(a.def);
+            if (adt.kind != .struct_) return null;
+            const fields = adt.variants[0].fields;
+            if (fields.len == 0) return null;
+            return try fold.subst(s.ts, try s.q.typeOf(fields[fields.len - 1]), a.args);
+        },
+        .pattern => |p| return p.ty,
+        else => return null,
+    }
+}
+
+fn metadata(s: anytype, t: Term, depth: usize) anyerror!?Term {
+    if (depth >= 128) return error.MetadataOverflow;
+    const k = s.ts.get(t);
+    switch (k) {
+        .prim => |p| return if (p == .str) .usize else .unit,
+        .slice => return .usize,
+        .dynamic => return try s.ts.make(.{ .adt = .{ .def = s.q.lang(.dyn_metadata) orelse return error.MissingMetadataItem, .args = try s.ts.list(&.{.of(.ty, t)}) } }),
+        .param, .alias, .placeholder, .infer => {
+            const tr = s.q.lang(.sized) orelse return error.MissingSizedItem;
+            const r = try s.require(tr, t);
+            if (r.status == .overflow) return error.MetadataOverflow;
+            return if (r.status == .yes) .unit else null;
+        },
+        else => {},
+    }
+    if (try tail(s, k)) |last| return metadata(s, last, depth + 1);
+    return .unit;
+}
+
+fn discriminant(s: anytype, k: ty.Kind) anyerror!?Term {
+    switch (k) {
+        .adt => |a| {
+            const adt = try s.q.adt(a.def);
+            if (adt.kind != .enum_) return .prim(.u8);
+            return .prim(adt.repr.int orelse .isize);
+        },
+        .coroutine => return error.UnknownCoroutineDiscriminant,
+        .infer, .param, .alias, .placeholder => return null,
+        else => return .prim(.u8),
+    }
+}
+
+fn all(s: anytype, tr: Def, args: Term) anyerror!Result {
+    var result = yes;
+    for (s.ts.items(args)) |arg| {
+        if (arg.sort != .ty) continue;
+        const nested = try s.require(tr, arg.term());
+        switch (nested.status) {
+            .yes => {},
+            .no, .overflow => return nested,
+            .ambiguous => result = nested,
+        }
+    }
+    return result;
+}
+
+fn structural(s: anytype, tr: Def, k: ty.Kind) anyerror!?Result {
+    switch (k) {
+        .adt => |a| {
+            const adt = try s.q.adt(a.def);
+            if (adt.flags.phantom_data) return try all(s, tr, a.args);
+            var result = yes;
+            for (adt.variants) |v| {
+                for (v.fields) |field| {
+                    const value = try fold.subst(s.ts, try s.q.typeOf(field), a.args);
+                    const nested = try s.require(tr, value);
+                    switch (nested.status) {
+                        .yes => {},
+                        .no, .overflow => return nested,
+                        .ambiguous => result = nested,
+                    }
+                }
+            }
+            return result;
+        },
+        .tuple => |x| return try all(s, tr, x.elems),
+        inline .closure, .coroutine_closure => |c| {
+            const captures = (try s.q.callable(c.def)).captures;
+            return try all(s, tr, try fold.subst(s.ts, captures, c.args));
+        },
+        .coroutine => |c| {
+            const fields = (try s.q.coroutine(c.def)).fields;
+            return try all(s, tr, try fold.subst(s.ts, fields, c.args));
+        },
+        inline .ptr, .ref, .pattern => |p| return try s.require(tr, p.ty),
+        inline .array, .slice => |a| return try s.require(tr, a.elem),
+        .prim, .fn_ptr, .fn_def, .err => return yes,
+        .infer => return maybe,
+        .alias, .dynamic, .foreign, .param, .placeholder => return null,
+        else => return error.InvalidAutoSelf,
+    }
+}
+fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []const ty.Arg) anyerror!?Result {
+    if (args.len < 2) return error.InvalidTraitArguments;
+    const async_call = item == .async_fn or item == .async_fn_mut or item == .async_fn_once;
+    const requested: ty.ClosureKind = switch (item) {
+        .@"fn", .async_fn => .fn_,
+        .fn_mut, .async_fn_mut => .fn_mut,
+        .fn_once, .async_fn_once => .fn_once,
+        else => unreachable,
+    };
+    var params: Term = .no_args;
+    const sig: query.Signature = switch (k) {
+        .fn_ptr => |ptr| .{ .regions = ptr.regions, .sig = ptr.sig, .constness = .not, .has_self = false },
+        .fn_def => |f| blk: {
+            params = f.args;
+            break :blk try s.q.signature(f.def);
+        },
+        inline .closure, .coroutine_closure => |c| blk: {
+            const info = try s.q.callable(c.def);
+            if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
+            params = c.args;
+            break :blk info.signature;
+        },
+        else => return null,
+    };
+    var term = if (k == .fn_ptr) sig.sig else try fold.subst(s.ts, sig.sig, params);
+    if (sig.regions != 0) {
+        var short: [8]ty.Arg = undefined;
+        const vars = if (sig.regions <= short.len) short[0..sig.regions] else try s.table.a.alloc(ty.Arg, sig.regions);
+        defer if (sig.regions > short.len) s.table.a.free(vars);
+        for (vars) |*v| v.* = .of(.region, try s.table.fresh(.region, .general));
+        term = try fold.open(s.ts, term, try s.ts.list(vars));
+    }
+    const raw = s.ts.get(term).sig;
+    if (raw.flags.is_unsafe or raw.flags.variadic) return check(false, goal);
+    const values = s.ts.items(raw.tys);
+    if (values.len == 0) return error.InvalidSignature;
+    const input = try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(values[0 .. values.len - 1]) } });
+    if (!try relate.eq(s.table, args[1].term(), input)) return check(false, goal);
+    const out = values[values.len - 1].term();
+    const p = s.ts.get(goal);
+    if (async_call) {
+        const future = s.q.lang(.future_trait) orelse return error.MissingFutureTrait;
+        const proof = try s.require(future, out);
+        if (proof.status != .yes) return proof;
+        if (p == .is_projection) switch (s.q.langOf(p.is_projection.def) orelse return error.UnknownAsyncItem) {
+            .async_fn_once_output => return try s.prove(try s.ts.make(.{ .is_projection = .{
+                .regions = 0,
+                .def = s.q.lang(.future_output) orelse return error.MissingFutureOutput,
+                .args = try s.ts.list(&.{.of(.ty, out)}),
+                .term = p.is_projection.term,
+            } })),
+            .call_ref_future, .call_once_future => {},
+            else => return error.UnknownAsyncItem,
+        };
+    }
+    if (p == .is_projection) return check(try relate.eq(s.table, p.is_projection.term.term(), out), goal);
+    return yes;
+}
+
+// A parameter may change only if the last field uses it and no other field does.
+const TailParams = struct {
+    ts: ty.Types,
+    allowed: []bool,
+    last: bool = true,
+    depth: usize = 0,
+    pub fn visit(self: *TailParams, t: Term) anyerror!Term {
+        if (!self.ts.flags(t).has_param) return t;
+        if (self.depth >= 128) return error.UnsizeOverflow;
+        self.depth += 1;
+        defer self.depth -= 1;
+        switch (self.ts.get(t)) {
+            .param => |x| {
+                if (x.index >= self.allowed.len) return error.InvalidTraitArguments;
+                self.allowed[x.index] = self.last;
+                return t;
+            },
+            else => return fold.mapChildren(self.ts, t, self),
+        }
+    }
+};
+
+fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @FieldType(ty.Kind, "adt"), goal: Term) anyerror!Result {
+    const adt = try s.q.adt(src.def);
+    if (adt.kind != .struct_) return check(false, goal);
+    const fields = adt.variants[0].fields;
+    if (fields.len == 0) return check(false, goal);
+    const from = s.ts.items(src.args);
+    const to = s.ts.items(dst.args);
+    if (from.len != to.len) return error.InvalidTraitArguments;
+    var buf: [32]bool = undefined;
+    const allowed = if (from.len <= buf.len) buf[0..from.len] else try s.table.a.alloc(bool, from.len);
+    defer if (from.len > buf.len) s.table.a.free(allowed);
+    @memset(allowed, false);
+    var scan = TailParams{ .ts = s.ts, .allowed = allowed };
+    const last = try scan.visit(try s.q.typeOf(fields[fields.len - 1]));
+    scan.last = false;
+    for (fields[0 .. fields.len - 1]) |field| _ = try scan.visit(try s.q.typeOf(field));
+    for (from, to, allowed) |a, b, change| {
+        if (!change and !try relate.eq(s.table, a.term(), b.term())) return check(false, goal);
+    }
+    const a = try fold.subst(s.ts, last, src.args);
+    const b = try fold.subst(s.ts, last, dst.args);
+    return s.prove(try s.ts.make(.{ .is_trait = .{
+        .trait = tr,
+        .args = try s.ts.list(&.{ .of(.ty, a), .of(.ty, b) }),
+        .regions = 0,
+        .constness = .not,
+        .polarity = .positive,
+    } }));
+}

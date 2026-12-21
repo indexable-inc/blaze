@@ -96,6 +96,7 @@ pub const Kind = union(enum(u8)) {
     /// Reported already; equal to everything.
     err: struct {},
 
+    re_infer: struct { id: u32 },
     re_static: struct {},
     /// Bodies use this for every region. `flow/` gives them identities again.
     re_erased: struct {},
@@ -183,6 +184,10 @@ pub const Types = struct {
 
     pub const Local = Words;
 
+    pub fn allocator(self: Types) A {
+        return self.global.shards[0].arena.child_allocator;
+    }
+
     fn words(self: Types, t: Term) []const u32 {
         const id = @backingInt(t);
         return if (id & local_bit != 0) self.local.?.get(id & ~local_bit) else self.global.get(id);
@@ -225,8 +230,8 @@ pub const Types = struct {
             @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
             return self.store(f, buf[0 .. args.len + 1]);
         }
-        const long = try std.heap.smp_allocator.alloc(u32, args.len + 1);
-        defer std.heap.smp_allocator.free(long);
+        const long = try self.allocator().alloc(u32, args.len + 1);
+        defer self.allocator().free(long);
         long[0] = head(.list, f);
         @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
         return self.store(f, long);
@@ -265,6 +270,7 @@ pub const Types = struct {
         return switch (kind) {
             .infer, .ct_infer => .{ .has_infer = true },
             .param, .ct_param => .{ .has_param = true },
+            .re_infer => .{ .has_region = true, .has_infer = true },
             .re_param => .{ .has_param = true, .has_region = true },
             .alias => .{ .has_alias = true },
             .placeholder => .{ .has_placeholder = true },
