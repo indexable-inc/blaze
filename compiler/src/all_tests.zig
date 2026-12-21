@@ -6,6 +6,7 @@ comptime {
     _ = @import("backend_tests.zig");
     _ = @import("e2e_tests.zig");
     _ = @import("store/store_tests.zig");
+    _ = @import("store/compact_index.zig");
     _ = @import("store/gh_fetch.zig");
     _ = @import("tier0/tier0_tests.zig");
     _ = @import("fast/fast_tests.zig");
