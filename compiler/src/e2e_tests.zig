@@ -1343,8 +1343,8 @@ test "Cargo test root imports a renamed dev dependency without its dev back-edge
     try testing.expectEqual(1, ws.crate_dep_edges.items.len);
     var res = try resolve.resolveWorkspace(gpa, &ws);
     defer res.deinit(gpa);
-    for (res.items.items(.kind), res.items.items(.resolved)) |kind, resolved| {
-        if (kind == .use_import) return testing.expect(resolved);
+    for (res.items.items(.kind), res.items.items(.flags)) |kind, flags| {
+        if (kind == .use_import) return testing.expect(flags.resolved);
     }
     return error.MissingImport;
 }

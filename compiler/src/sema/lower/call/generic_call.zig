@@ -147,9 +147,9 @@ pub fn emitGenericItemCallWithReceiver(
     const node = self.res.items.items(.ast_node)[item_id];
     const target_ast = &self.ws.files.items(.ast)[fi];
     const finfo = target_ast.fnInfo(node);
-    if (finfo.body == parser.null_node and self.res.items.items(.is_foreign)[item_id] and self.res.items.items(.kind)[item_id] == .fn_def) {
+    if (finfo.body == parser.null_node and self.res.items.items(.flags)[item_id].is_foreign and self.res.items.items(.kind)[item_id] == .fn_def) {
         if (self_recv != null) return error.UnsupportedConstruct;
-        return self.emitExternCall(self.res.items.get(item_id), arg_nodes);
+        return self.emitExternCall(item_id, arg_nodes);
     }
     const declared = try typeck.extractFnGenericParams(self.gpa, self.ws, fi, node);
     const gparams = if (self.tctx.fn_sigs.get(item_id)) |sig| try sig.withInputs(declared) else declared;
@@ -174,7 +174,7 @@ pub fn emitGenericItemCallWithReceiver(
     }
     const impl_node = self.res.items.items(.impl_node)[item_id];
     var owner_params: typeck.GenericParamList = .{};
-    const owner_item = if (effective_recv == null and !self.res.items.items(.is_blanket)[item_id]) receiverItem(self.tctx, owner_ty) else NONE;
+    const owner_item = if (effective_recv == null and !self.res.items.items(.flags)[item_id].is_blanket) receiverItem(self.tctx, owner_ty) else NONE;
     if (owner_item != NONE and self.instantiatedOwner(owner_item, owner_ty) == null) {
         const expected_owner = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
             self.tctx.types.items(.a)[hint_ty]

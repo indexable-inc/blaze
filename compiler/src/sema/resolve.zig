@@ -70,6 +70,14 @@ pub const ItemKind = enum(u8) {
     use_import = 11,
 };
 
+pub const ItemFlags = packed struct(u8) {
+    is_foreign: bool = false,
+    is_blanket: bool = false,
+    is_ref_blanket: bool = false,
+    resolved: bool,
+    _reserved: u4 = 0,
+};
+
 pub const ItemRow = struct {
     kind: ItemKind,
     name: SymId,
@@ -79,12 +87,17 @@ pub const ItemRow = struct {
     file_id: FileId,
     ast_node: NodeIndex,
     impl_node: NodeIndex = parser.null_node,
-    is_foreign: bool = false,
-    is_blanket: bool = false,
-    is_ref_blanket: bool = false,
-    link_name: ?[]const u8 = null,
-    resolved: bool,
+    flags: ItemFlags,
 };
+
+comptime {
+    // MultiArrayList stores columns without inter-field padding.
+    var bytes = 0;
+    for (@typeInfo(ItemRow).@"struct".field_types) |T| bytes += @sizeOf(T);
+    if (@sizeOf(ItemFlags) != 1 or bytes != 30) @compileError("expected 30 bytes per resolver item");
+    if (@sizeOf(usize) == 8 and bytes - 1 + 4 * @sizeOf(bool) + @sizeOf(?[]const u8) != 49)
+        @compileError("expected 49 -> 30 bytes per item on 64-bit targets");
+}
 
 pub const ScopeEntry = struct {
     scope: ScopeId,
@@ -158,6 +171,7 @@ pub const ResolveResult = struct {
     first_blanket_impl: std.AutoHashMapUnmanaged(ItemId, usize) = .empty,
 
     items: std.MultiArrayList(ItemRow) = .{},
+    link_names: std.AutoHashMapUnmanaged(ItemId, []const u8) = .empty,
     scope_entries: std.MultiArrayList(ScopeEntry) = .{},
     /// Packed `(scope_id << 32) | sym_id` -> `ItemId`
     scope_map: ScopeMap = .empty,
@@ -227,7 +241,9 @@ pub const ResolveResult = struct {
     }
 
     pub fn deinit(self: *ResolveResult, gpa: Allocator) void {
-        for (self.items.items(.link_name)) |name| if (name) |bytes| gpa.free(bytes);
+        var names = self.link_names.valueIterator();
+        while (names.next()) |name| gpa.free(name.*);
+        self.link_names.deinit(gpa);
         self.items.deinit(gpa);
         self.scope_entries.deinit(gpa);
         self.item_by_node.deinit(gpa);
@@ -593,7 +609,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
                 .trait_name = .empty,
                 .file_id = root_fi,
                 .ast_node = 0,
-                .resolved = true,
+                .flags = .{ .resolved = true },
             });
             try out.mod_scopes.put(gpa, item, scope);
             try out.module_items.put(gpa, scope, item);
@@ -646,7 +662,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
     const scopes = out.items.items(.scope);
     const file_ids = out.items.items(.file_id);
     const ast_nodes = out.items.items(.ast_node);
-    const resolveds = out.items.items(.resolved);
+    const flags = out.items.items(.flags);
     var token_count: usize = 0;
     for (dirty_imports.items) |*imp| {
         imp.offset = token_count;
@@ -680,14 +696,14 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
                 const tok = imp.start;
                 if (tok + 2 < imp.end and lexed.tokens.items(.tag)[tok + 1] == .kw_as)
                     names[item_id] = try ws.interner.intern(gpa, tokText(ws.files.items(.src)[fi], lexed, tok + 2));
-                resolveds[item_id] = true;
+                flags[item_id].resolved = true;
                 _ = try bindScope(gpa, &out, scope, names[item_id], item_id);
                 progress = true;
             } else {
                 std.debug.assert(kind == .use_import);
                 const res_u = try resolveUseNode(gpa, ws, &out, fi, scope, imp, &import_names);
                 if (res_u.added_any) progress = true;
-                if (res_u.all_resolved) resolveds[item_id] = true;
+                if (res_u.all_resolved) flags[item_id].resolved = true;
                 if (!res_u.all_resolved or res_u.has_glob) {
                     // Keep glob/unresolved imports active until fixpoint settles so transitive
                     // `pub use` -> `use crate::*` -> `use super::*` chains propagate completely.
@@ -791,7 +807,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
     var last_file: FileId = workspace.NONE;
     var receiver: ImplOwner = undefined;
     for (kinds, 0..) |kind, id| {
-        if ((kind != .method_def and kind != .const_def) or out.items.items(.is_blanket)[id]) continue;
+        if ((kind != .method_def and kind != .const_def) or out.items.items(.flags)[id].is_blanket) continue;
         const node = out.items.items(.impl_node)[id];
         if (node == parser.null_node) continue;
         const trait_name = out.items.items(.trait_name)[id];
@@ -959,10 +975,12 @@ const Extraction = struct {
                 .file_id = fi,
                 .ast_node = d.node,
                 .impl_node = d.impl_node,
-                .is_foreign = d.is_foreign,
-                .is_blanket = d.is_blanket,
-                .is_ref_blanket = d.is_ref_blanket,
-                .resolved = d.kind != .extern_crate and d.kind != .use_import,
+                .flags = .{
+                    .is_foreign = d.is_foreign,
+                    .is_blanket = d.is_blanket,
+                    .is_ref_blanket = d.is_ref_blanket,
+                    .resolved = d.kind != .extern_crate and d.kind != .use_import,
+                },
             });
             if (d.is_foreign and d.kind == .fn_def) {
                 if (ws.files.items(.ast)[fi].link_names.get(d.node)) |tok| {
@@ -970,8 +988,9 @@ const Extraction = struct {
                     if (tok >= lexed.tokens.len) return error.InvalidLiteral;
                     const raw = tokText(ws.files.items(.src)[fi], lexed, tok);
                     const bytes = try lexer.unescapeStringLit(gpa, raw, lexed.tokens.items(.tag)[tok]);
-                    out.items.items(.link_name)[item_id] = bytes;
+                    errdefer gpa.free(bytes);
                     if (bytes.len == 0 or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.InvalidLiteral;
+                    try out.link_names.putNoClobber(gpa, item_id, bytes);
                 }
             }
             if (d.is_blanket) {

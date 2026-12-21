@@ -46,7 +46,8 @@ fn forkTestProcess(reporter: usize) callconv(.c) c_int {
     return pid;
 }
 
-pub fn emitExternCall(self: *FnLowerer, row: resolve.ItemRow, args: []const NodeIndex) anyerror!Val {
+pub fn emitExternCall(self: *FnLowerer, item_id: resolve.ItemId, args: []const NodeIndex) anyerror!Val {
+    const row = self.res.items.get(item_id);
     const decl = self.ws.files.items(.ast)[row.file_id].fnInfo(row.ast_node);
     var values: [8]ValueId = undefined;
     if (args.len > values.len) return error.TooManyParams;
@@ -75,7 +76,7 @@ pub fn emitExternCall(self: *FnLowerer, row: resolve.ItemRow, args: []const Node
         typeck.TY_BOOL...typeck.TY_ISIZE => .u64,
         else => if (isPtrType(self.tctx, ret)) .ptr else return error.UnsupportedConstruct,
     };
-    const name = row.link_name orelse self.ws.interner.get(row.name);
+    const name = self.res.link_names.get(item_id) orelse self.ws.interner.get(row.name);
     const result = if (runtime_helpers.NestedJit.supported and self.opts.test_panic_addr != 0 and args.len == 1 and std.mem.eql(u8, name, "pthread_jit_write_protect_np")) blk: {
         const target = try self.b.constTyped(.ptr, @intFromPtr(&runtime_helpers.NestedJit.protect));
         break :blk try self.b.callIndirect(target, ir, values[0..1]);

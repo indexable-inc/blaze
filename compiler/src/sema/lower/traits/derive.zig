@@ -311,7 +311,7 @@ pub fn registerArrays(gpa: Allocator, ws: *workspace.Workspace, res: *resolve.Re
                 res.items = try res.items.clone(gpa);
                 cloned = true;
             }
-            try res.items.append(gpa, .{ .kind = .method_def, .name = try ws.interner.intern(gpa, name), .scope = row.scope, .owner_type = .empty, .trait_name = row.trait_name, .file_id = fi, .ast_node = member, .impl_node = row.impl_node, .resolved = true });
+            try res.items.append(gpa, .{ .kind = .method_def, .name = try ws.interner.intern(gpa, name), .scope = row.scope, .owner_type = .empty, .trait_name = row.trait_name, .file_id = fi, .ast_node = member, .impl_node = row.impl_node, .flags = .{ .resolved = true } });
         }
     }
 }
