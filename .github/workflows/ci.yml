@@ -1,6 +1,6 @@
 # The compiler's full test suite on every system it supports.
 # `ci` is the check the main branch requires. The same gate locally:
-#   cd compiler && zig build test --summary all && zig fmt --check .
+#   cd compiler && zig build gate
 name: ci
 
 on:

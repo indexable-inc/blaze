@@ -52,7 +52,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 
 ## Check (in `compiler/`)
 
-- Editing: `zig build check`; `zig build test -Dfilter=<topic>`. Full gate: only `land.sh`, once.
+- Editing: `zig build check`; `zig build test -Dfilter=<topic>`. Full gate: `zig build gate` (tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, exit 2 = some bodies skipped. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
