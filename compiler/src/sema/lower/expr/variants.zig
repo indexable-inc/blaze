@@ -154,7 +154,12 @@ pub fn emitResultErr(self: *FnLowerer, err_val: Val, hint_ty: TypeId) !Val {
     const one = try self.b.constU64(1);
     try self.b.store64(slot, one, 0); // tag = 1 (Err)
     if (err_ty != typeck.TY_VOID) {
-        const payload = if (err_val.ty != err_ty and self.isAnyhowError(err_ty)) try self.eraseError(err_val, err_ty) else err_val;
+        const payload = if (err_val.ty != err_ty and self.isAnyhowError(err_ty))
+            try self.eraseError(err_val, err_ty)
+        else if (err_val.ty != err_ty and self.isBoxedError(err_ty))
+            try self.boxErrorMessage(err_ty, err_val)
+        else
+            err_val;
         try storeTaggedPayload(self, slot, layout.size, err_ty, payload);
     }
     return .{ .kind = .agg_ptr, .ty = res_ty, .val = slot };

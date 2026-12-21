@@ -44,14 +44,14 @@ pub fn inferNoneOptionHint(self: *FnLowerer, var_sym: SymId, stmts: []const Node
                             const inner = cargs[0];
                             if (tags[inner] == .expr_tuple) {
                                 const elems = a.extra_data.items[lhss[inner]..rhss[inner]];
-                                var etys: [8]TypeId = @splat(typeck.TY_ERROR);
-                                const n_e = @min(elems.len, 8);
-                                // A loop can consume the previous iteration before this assignment.
-                                // Preserve the word layout for unresolved loop-carried inputs.
-                                for (elems[0..n_e], 0..) |elem, i| {
-                                    etys[i] = try self.hintReceiverType(elem, stmts, n) orelse if (tags[elem] == .expr_path) typeck.TY_U64 else typeck.TY_ERROR;
+                                const etys = try self.gpa.alloc(TypeId, elems.len);
+                                defer self.gpa.free(etys);
+                                // A branch-local binding may be an aggregate. Leave unknown
+                                // fields open for refineAggregate at the assignment.
+                                for (elems, 0..) |elem, i| {
+                                    etys[i] = try self.hintReceiverType(elem, stmts, n) orelse typeck.TY_ERROR;
                                 }
-                                const tup_ty = try self.tctx.internTuple(self.gpa, etys[0..n_e]);
+                                const tup_ty = try self.tctx.internTuple(self.gpa, etys);
                                 return try self.tctx.internOption(self.gpa, tup_ty);
                             }
                             if (tags[inner] == .expr_struct_lit) {
@@ -329,6 +329,12 @@ pub fn hintReceiverType(self: *FnLowerer, node: NodeIndex, stmts: []const NodeIn
     const lhs = a.nodes.items(.lhs);
     const main = a.nodes.items(.main_tok);
     const item = switch (tags[node]) {
+        .expr_try => {
+            const ty = try self.hintReceiverType(lhs[node], stmts, use_node) orelse return null;
+            const tag = self.tctx.types.items(.tag)[ty];
+            if (tag == .result_ty or tag == .option_ty) return self.tctx.types.items(.a)[ty];
+            return null;
+        },
         .expr_literal => return switch (self.lexed().tokens.items(.tag)[main[node]]) {
             .byte_lit => typeck.TY_U8,
             .str_lit, .raw_str_lit => try self.tctx.internRef(self.gpa, typeck.TY_STR, false),
@@ -386,6 +392,10 @@ pub fn hintReceiverType(self: *FnLowerer, node: NodeIndex, stmts: []const NodeIn
             const callee = lhs[node];
             if (tags[callee] != .expr_path) return null;
             const path = self.collectPathSegments(lhs[callee], a.nodes.items(.rhs)[callee]);
+            if (path.len == 1 and std.mem.eql(u8, self.tokSlice(path.toks[0]), "Some") and a.callArgs(node).len == 1) {
+                const inner = try self.hintReceiverType(a.callArgs(node)[0], stmts, use_node) orelse return null;
+                return try self.tctx.internOption(self.gpa, inner);
+            }
             if (path.len > 0 and std.mem.eql(u8, self.tokSlice(path.toks[path.len - 1]), "Wrapping") and a.callArgs(node).len == 1) {
                 const inner = try self.hintReceiverType(a.callArgs(node)[0], stmts, use_node) orelse return null;
                 return try self.tctx.internWrapping(self.gpa, self.ws, inner);

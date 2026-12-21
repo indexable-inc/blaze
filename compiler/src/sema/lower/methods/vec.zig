@@ -1,3 +1,4 @@
+const lowerOwnedArgument = @import("../call/construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("../call.zig").lowerArgument;
 const root = @import("../../lower.zig");
 const std = root.std;
@@ -31,6 +32,8 @@ pub fn refinesVecElem(self: *FnLowerer, expected: TypeId, inferred: TypeId) bool
         target = self.bufferElem(target);
         actual = self.bufferElem(actual);
     }
+    if (self.tctx.types.items(.tag)[target] == .tuple and self.tctx.types.items(.tag)[actual] == .tuple)
+        return FnLowerer.typeHasUnknown(self.tctx, target) and !FnLowerer.typeHasUnknown(self.tctx, actual);
     return target == typeck.TY_ERROR and actual != typeck.TY_ERROR;
 }
 
@@ -311,6 +314,7 @@ pub fn dequeMethod(self: *FnLowerer, node: NodeIndex, recv: Val, name: []const u
     const b = &self.b;
     if (args.len == 1 and (eq(u8, name, "push_front") or eq(u8, name, "push_back"))) {
         const value = try self.lowerExprWithHint(args[0], elem);
+        try self.consumeLocal(args[0], .move);
         const dest = if (self.refinesVecElem(elem, value.ty)) try self.inferVecReceiver(node, recv, value.ty) else recv;
         try self.pushDeque(dest, value, eq(u8, name, "push_front"));
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
@@ -379,7 +383,7 @@ pub fn dequeMethod(self: *FnLowerer, node: NodeIndex, recv: Val, name: []const u
     }
     if (args.len == 2 and eq(u8, name, "insert")) {
         const i = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
-        const input = try lowerArgument(self, args[1], elem) orelse return try self.poisonVal();
+        const input = try lowerOwnedArgument(self, args[1], elem) orelse return try self.poisonVal();
         const dest = if (self.refinesVecElem(elem, input.ty)) try self.inferVecReceiver(node, recv, input.ty) else recv;
         const item = self.bufferElem(dest.ty);
         const value = if (input.kind == .agg_ptr) try self.emitSnapshot(input.val, item) else input;

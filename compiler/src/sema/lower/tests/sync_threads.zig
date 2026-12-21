@@ -497,3 +497,110 @@ test "AtomicIsize get_mut aliases the slot read by load" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "worker stack supports nested large array frames" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "worker_stack",
+        \\use std::thread;
+        \\fn nested(n: usize) -> usize {
+        \\    let mut bytes = [0u8; 65536];
+        \\    bytes[n] = 1;
+        \\    let inner = if n == 0 { 0 } else { nested(n - 1) };
+        \\    inner + bytes[n] as usize
+        \\}
+        \\#[test] fn check_stack() {
+        \\    let worker = thread::spawn(|| nested(8));
+        \\    assert_eq!(worker.join().unwrap(), 9usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "spawn releases moved child pipe on worker return" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "pipe_capture",
+        \\use std::io::{Read, Write};
+        \\use std::process::{Command, Stdio};
+        \\use std::thread;
+        \\#[test] fn check_eof() {
+        \\    let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        \\    let mut input = child.stdin.take().unwrap();
+        \\    let worker = thread::spawn(move || { input.write_all(b"hello").unwrap(); });
+        \\    worker.join().unwrap();
+        \\    let mut pipe = child.stdout.take().unwrap();
+        \\    let mut bytes = Vec::new();
+        \\    assert_eq!(pipe.read_to_end(&mut bytes).unwrap(), 5usize);
+        \\    assert_eq!(bytes.as_slice(), b"hello");
+        \\    drop(pipe);
+        \\    assert!(child.wait().unwrap().success());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "match try_lock guard stays locked until drop or scope exit" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "match_try_lock",
+        \\use std::sync::{Arc, Mutex};
+        \\use std::thread;
+        \\#[test] fn check_guard_lifetime() {
+        \\    let m = Mutex::new(Vec::<usize>::new());
+        \\    for _ in 0..1 {
+        \\        let mut guard = match m.try_lock() {
+        \\            Err(_) => continue,
+        \\            Ok(g) => g,
+        \\        };
+        \\        assert!(m.try_lock().is_err());
+        \\        guard.push(7);
+        \\        drop(guard);
+        \\        assert!(m.try_lock().is_ok());
+        \\    }
+        \\    let n = match m.try_lock() {
+        \\        Ok(g) => g.len(),
+        \\        Err(_) => 0,
+        \\    };
+        \\    assert_eq!(n, 1usize);
+        \\    assert!(m.try_lock().is_ok());
+        \\}
+        \\#[test] fn check_pool_contention() {
+        \\    let shared = Arc::new(Mutex::new(vec![1usize, 2, 3, 4]));
+        \\    let mut handles = Vec::new();
+        \\    for _ in 0..4 {
+        \\        let s = Arc::clone(&shared);
+        \\        handles.push(thread::spawn(move || {
+        \\            for _ in 0..200 {
+        \\                let mut v = loop {
+        \\                    let mut g = match s.try_lock() {
+        \\                        Err(_) => continue,
+        \\                        Ok(g) => g,
+        \\                    };
+        \\                    if let Some(x) = g.pop() {
+        \\                        break x;
+        \\                    }
+        \\                    drop(g);
+        \\                    thread::yield_now();
+        \\                };
+        \\                v += 1;
+        \\                loop {
+        \\                    let mut g = match s.try_lock() {
+        \\                        Err(_) => continue,
+        \\                        Ok(g) => g,
+        \\                    };
+        \\                    g.push(v);
+        \\                    break;
+        \\                }
+        \\            }
+        \\        }));
+        \\    }
+        \\    for h in handles {
+        \\        h.join().unwrap();
+        \\    }
+        \\    let sum: usize = shared.lock().unwrap().iter().copied().sum();
+        \\    assert_eq!(sum, 810usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 2);
+}

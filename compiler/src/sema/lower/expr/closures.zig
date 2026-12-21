@@ -182,6 +182,7 @@ pub fn lowerClosureExpr(self: *FnLowerer, closure_node: NodeIndex) anyerror!Val 
         const floc = self.tctx.lookupStructFieldByIndex(env_struct_ty, @intCast(idx)).?;
         cf.field_offset = floc.offset;
         try self.emitStoreTyped(env_slot, floc.offset, floc.ty, cap_vals.items[idx]);
+        if (!cf.by_slot_ptr) try self.consumeBinding(self.localIndex(cf.name) orelse return error.UnknownVariable);
     }
 
     try self.out.closures.append(self.gpa, .{
@@ -199,4 +200,73 @@ pub fn lowerClosureExpr(self: *FnLowerer, closure_node: NodeIndex) anyerror!Val 
     });
 
     return .{ .kind = .agg_ptr, .ty = closure_ty, .val = env_slot };
+}
+
+// A spawned FnOnce owns its environment. Register moved pipe ends with
+// ordinary scope cleanup so early returns close them, but moves disarm it.
+fn trackOwnedCaptures(self: *FnLowerer, captures: []const CaptureField) !void {
+    const first = self.locals.items.len - captures.len;
+    for (captures, first..) |capture, index| {
+        if (capture.by_slot_ptr) continue;
+        inline for ([_]root.resolve.HostType{ .ChildStdin, .ChildStdout, .ChildStderr }) |stream| {
+            if (self.tctx.hostType(stream) == capture.ty) {
+                try self.held_locks.append(self.gpa, .{
+                    .slot = self.locals.items[index].slot_a,
+                    .file_offset = 0,
+                    .binding = index,
+                    .depth = self.loops.items.len,
+                    .drop_ty = capture.ty,
+                });
+            }
+        }
+    }
+}
+
+pub fn bindEnvironment(lowerer: *FnLowerer, spec: root.MonoFnSpec, captures: []const CaptureField) !void {
+    const abi = lowerer.abi;
+    const tctx = lowerer.tctx;
+    // Materialize ALL incoming SSA params first (contiguous at entry before any env loads).
+    const incoming = try abi.incoming(&lowerer.b);
+    var ssa_p: u8 = 0;
+    if (abi.has_sret) {
+        lowerer.sret_ptr = incoming[ssa_p];
+        ssa_p += 1;
+    }
+
+    const first_arg: usize = @intFromBool(spec.param_len != 0 and spec.params[0].is_self);
+    const env_ptr = if (first_arg != 0) incoming[ssa_p] else root.NONE;
+    ssa_p += @intCast(first_arg);
+
+    var explicit_p_a: [root.max_params]root.ValueId = @splat(root.NONE);
+    var explicit_p_b: [root.max_params]root.ValueId = @splat(root.NONE);
+    for (spec.params[first_arg..spec.param_len], 0..) |p, pi| {
+        if (p.ty == typeck.TY_VOID) continue;
+        if (root.isPairType(tctx, p.ty)) {
+            explicit_p_a[pi] = incoming[ssa_p];
+            explicit_p_b[pi] = incoming[ssa_p + 1];
+            ssa_p += 2;
+        } else {
+            explicit_p_a[pi] = incoming[ssa_p];
+            ssa_p += 1;
+        }
+    }
+
+    lowerer.b.switchToBlock(lowerer.body_entry);
+    try lowerer.bindCaptures(env_ptr, captures);
+    if (spec.closure_abi == .owned_environment) try trackOwnedCaptures(lowerer, captures);
+
+    // Bind the argument as a pattern even when its ABI is a scalar (&tuple).
+    for (spec.params[first_arg..spec.param_len], 0..) |p, pi| {
+        if (p.ty == typeck.TY_VOID) {
+            try lowerer.bindClosureArgument(p.pat_node, .{ .kind = .void_val, .ty = p.ty }, p.ty);
+            continue;
+        }
+        const arg = Val{
+            .ty = p.ty,
+            .kind = if (root.isPairType(tctx, p.ty)) pairKind(tctx, p.ty) else if (tctx.isAggregate(p.ty)) .agg_ptr else .scalar,
+            .val = explicit_p_a[pi],
+            .len = explicit_p_b[pi],
+        };
+        try lowerer.bindClosureArgument(p.pat_node, arg, p.ty);
+    }
 }

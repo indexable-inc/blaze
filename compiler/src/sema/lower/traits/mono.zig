@@ -308,6 +308,7 @@ pub fn ensureClosureFn(
 
     var spec = MonoFnSpec{
         .kind = .closure,
+        .closure_abi = convention,
         .item_id = NONE,
         .file_id = crec.file_id,
         .self_ty = crec.self_ty,
@@ -316,7 +317,7 @@ pub fn ensureClosureFn(
         .ret_ty = ret_ty,
     };
 
-    if (convention == .environment) {
+    if (convention != .function_pointer) {
         const env_ptr_ty = try tctx.internRef(gpa, crec.env_struct_ty, true);
         spec.params[0] = .{
             .name = try ws.interner.intern(gpa, "__env"),

@@ -110,8 +110,10 @@ pub fn borrowTailLiteral(self: *FnLowerer, ref_ty: TypeId, nodes: []const NodeIn
         try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(size)})
     else
         try self.emitEntryAlloca(size, alignment);
-    for (fields, values) |field, value|
+    for (fields, values, nodes) |field, value, node| {
         try self.emitStoreTyped(ptr, field.offset, if (field.index == tail.index) value.ty else field.ty, value);
+        try consumeField(self, node);
+    }
     return .{ .kind = .slice, .ty = ref_ty, .val = ptr, .len = try self.b.constU64(len) };
 }
 
@@ -204,7 +206,9 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
                     ety = try typeck.instantiateGenericType(self.gpa, self.ws, self.res, self.tctx, key, subst);
                 }
                 const concrete = self.tctx.lookupEnumVariant(ety, vsym) orelse return error.UnsupportedConstruct;
-                return self.emitEnumVariant(ety, concrete, values);
+                const result = try self.emitEnumVariant(ety, concrete, values);
+                for (field_nodes) |field| try consumeField(self, field);
+                return result;
             }
         }
     }
@@ -285,7 +289,16 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
             break :blk try self.readLocal(loc);
         };
         try self.emitStoreTyped(slot, floc.offset, floc.ty, fval);
+        try consumeField(self, fnode);
     }
 
     return .{ .kind = .agg_ptr, .ty = struct_ty, .val = slot };
+}
+
+fn consumeField(self: *FnLowerer, field: NodeIndex) !void {
+    const nodes = self.ast().nodes;
+    const init = nodes.items(.rhs)[field];
+    if (init != parser.null_node) return self.consumeLocal(init, .move);
+    const name = try self.ws.interner.intern(self.gpa, self.tokSlice(nodes.items(.main_tok)[field]));
+    try self.consumeBinding(self.localIndex(name) orelse return error.UnknownVariable);
 }

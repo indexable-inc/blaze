@@ -88,6 +88,7 @@ pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union
     const inner_ty = if (keep_option) ty else self.tctx.types.items(.a)[ty];
     // Explicit defaults are eager. Default::default() runs only on None or Err.
     const eager: ?Val = if (fallback == .eager) try self.lowerExprWithHint(fallback.eager, inner_ty) else null;
+    if (fallback == .eager) try self.consumeLocal(fallback.eager, .move);
     if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
     if (inner_ty == typeck.TY_VOID and fallback != .lazy) return .{ .kind = .void_val, .ty = inner_ty };
     const tag_v = try self.b.load64(ptr, 0);
@@ -106,6 +107,7 @@ pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union
 
     self.b.switchToBlock(success_blk);
     try self.b.sealBlock(success_blk);
+    if (eager) |unused| try self.dropValue(unused);
     if (inner_ty != typeck.TY_VOID) {
         const payload = try self.emitLoadTyped(ptr, if (keep_option) 0 else 8, inner_ty);
         if (agg_slot != NONE) {
@@ -121,6 +123,8 @@ pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union
 
     self.b.switchToBlock(default_blk);
     try self.b.sealBlock(default_blk);
+    if (fallback != .lazy and self.tctx.types.items(.tag)[ty] == .result_ty)
+        try self.visitField(null, ptr, 8, self.tctx.types.items(.b)[ty]);
     const def_val = switch (fallback) {
         .default => try self.emitDefaultValue(inner_ty),
         .eager => eager.?,
@@ -158,14 +162,17 @@ pub fn lowerUnwrapOr(self: *FnLowerer, ptr: ValueId, ty: TypeId, fallback: union
 pub const OptionBinary = enum { @"or", @"and", xor, zip };
 
 pub fn dropOptionPayloadIf(self: *FnLowerer, opt: Val, discard: ValueId) anyerror!void {
-    const inner = self.tctx.types.items(.a)[opt.ty];
+    try dropPayloadIf(self, opt.val, self.tctx.types.items(.a)[opt.ty], discard);
+}
+
+pub fn dropPayloadIf(self: *FnLowerer, ptr: ValueId, inner: TypeId, discard: ValueId) anyerror!void {
     if (!self.mayNeedDrop(inner)) return;
     const drop = try self.b.createBlock();
     const done = try self.b.createBlock();
     try self.b.branch(discard, drop, done);
     self.b.switchToBlock(drop);
     try self.b.sealBlock(drop);
-    try self.visitField(null, opt.val, 8, inner);
+    try self.visitField(null, ptr, 8, inner);
     try self.b.jump(done);
     self.b.switchToBlock(done);
     try self.b.sealBlock(done);
@@ -186,6 +193,7 @@ pub fn lowerOptionBinary(self: *FnLowerer, op: OptionBinary, ptr: ValueId, ty: T
     // An eager argument can mutate the receiver's original place.
     const left = try self.emitSnapshot(ptr, ty);
     const rhs = try self.lowerExprWithHint(node, rhs_hint);
+    try self.consumeLocal(node, .move);
     if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
     if (rhs.ty >= self.tctx.types.len or self.tctx.types.items(.tag)[rhs.ty] != .option_ty) return error.UnsupportedConstruct;
     const present = try self.b.load64(left.val, 0);
@@ -223,6 +231,7 @@ pub fn lowerConditionalOption(self: *FnLowerer, tag_v: ValueId, source: Conditio
         typeck.TY_ERROR;
     // then_some evaluates its argument even when the receiver is false.
     const eager: ?Val = if (source == .eager) try self.lowerExprWithHint(source.eager, out_inner_hint) else null;
+    if (source == .eager) try self.consumeLocal(source.eager, .move);
     if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
     const some_blk = try self.b.createBlock();
     const none_blk = try self.b.createBlock();
@@ -251,6 +260,7 @@ pub fn lowerConditionalOption(self: *FnLowerer, tag_v: ValueId, source: Conditio
 
     self.b.switchToBlock(none_blk);
     try self.b.sealBlock(none_blk);
+    if (eager) |unused| try self.dropValue(unused);
     try self.b.store64(out_slot, try self.b.constU64(0), 0);
     try self.b.jump(merge_blk);
 
@@ -326,7 +336,19 @@ pub fn invokeCombinatorCallable(self: *FnLowerer, node: NodeIndex, arg: Val, hin
     return self.invokeInlineCallable(node, arg, hint);
 }
 
-pub fn lowerPayloadMapOr(self: *FnLowerer, variant: enum { some, ok, err }, opt_ptr: ValueId, inner_ty: TypeId, def_v: Val, fn_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
+pub const MapOrVariant = enum { some, ok, err };
+
+pub const MapOrDefault = union(enum) {
+    eager: Val,
+    lazy_zero: NodeIndex,
+    lazy_err: struct { node: NodeIndex, err_ty: TypeId },
+};
+
+pub fn lowerPayloadMapOr(self: *FnLowerer, variant: MapOrVariant, opt_ptr: ValueId, inner_ty: TypeId, def_v: Val, fn_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
+    return lowerPayloadMapOrWith(self, variant, opt_ptr, inner_ty, .{ .eager = def_v }, fn_node, hint_ty);
+}
+
+pub fn lowerPayloadMapOrWith(self: *FnLowerer, variant: MapOrVariant, opt_ptr: ValueId, inner_ty: TypeId, def: MapOrDefault, fn_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
     if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
     const tag_v = try self.b.load64(opt_ptr, 0);
     const some_blk = try self.b.createBlock();
@@ -336,14 +358,23 @@ pub fn lowerPayloadMapOr(self: *FnLowerer, variant: enum { some, ok, err }, opt_
     const res_len_var = self.allocVarId();
     var agg_slot: ValueId = NONE;
     const match_zero = variant == .ok;
+    const eager_ty = switch (def) {
+        .eager => |v| v.ty,
+        else => typeck.TY_ERROR,
+    };
+    const eager_kind: @FieldType(Val, "kind") = switch (def) {
+        .eager => |v| v.kind,
+        else => .void_val,
+    };
     try self.b.branch(tag_v, if (match_zero) none_blk else some_blk, if (match_zero) some_blk else none_blk);
 
     self.b.switchToBlock(some_blk);
     try self.b.sealBlock(some_blk);
     const payload = if (inner_ty == typeck.TY_VOID) Val{ .kind = .void_val, .ty = inner_ty } else try self.emitLoadTyped(opt_ptr, 8, inner_ty);
-    const mapped = try invokeCombinatorCallable(self, fn_node, payload, if (def_v.ty != typeck.TY_ERROR) def_v.ty else hint_ty);
-    const res_ty = if (mapped.ty != typeck.TY_VOID and mapped.ty != typeck.TY_ERROR) mapped.ty else def_v.ty;
-    const res_kind = if (mapped.kind != .void_val) mapped.kind else def_v.kind;
+    const mapped = try invokeCombinatorCallable(self, fn_node, payload, if (eager_ty != typeck.TY_ERROR) eager_ty else hint_ty);
+    if (def == .eager and !self.isTerminated()) try self.dropValue(def.eager);
+    var res_ty = if (mapped.ty != typeck.TY_VOID and mapped.ty != typeck.TY_ERROR) mapped.ty else if (eager_ty != typeck.TY_ERROR) eager_ty else hint_ty;
+    var res_kind = if (mapped.kind != .void_val) mapped.kind else eager_kind;
     if (res_kind == .agg_ptr) {
         const layout = self.tctx.layoutOf(res_ty);
         agg_slot = try self.emitEntryAlloca(layout.size, layout.@"align");
@@ -358,15 +389,31 @@ pub fn lowerPayloadMapOr(self: *FnLowerer, variant: enum { some, ok, err }, opt_
 
     self.b.switchToBlock(none_blk);
     try self.b.sealBlock(none_blk);
-    if (agg_slot != NONE) {
-        try self.emitStoreTyped(agg_slot, 0, res_ty, def_v);
-    } else if (isPairKind(res_kind)) {
-        try self.b.writeVar(res_var, self.b.current_block, def_v.val);
-        try self.b.writeVar(res_len_var, self.b.current_block, def_v.len);
-    } else if (res_kind == .scalar) {
-        try self.b.writeVar(res_var, self.b.current_block, try self.toScalar(def_v));
+    const def_v = switch (def) {
+        .eager => |v| v,
+        .lazy_zero => |node| try self.invokeInlineCallableZero(node, res_ty),
+        .lazy_err => |info| blk: {
+            const err_val = if (info.err_ty == typeck.TY_VOID) Val{ .kind = .void_val, .ty = info.err_ty } else try self.emitLoadTyped(opt_ptr, 8, info.err_ty);
+            break :blk try invokeCombinatorCallable(self, info.node, err_val, res_ty);
+        },
+    };
+    if (!self.isTerminated()) {
+        if (res_ty == typeck.TY_VOID or res_ty == typeck.TY_ERROR) res_ty = def_v.ty;
+        if (res_kind == .void_val) res_kind = def_v.kind;
+        if (agg_slot == NONE and res_kind == .agg_ptr) {
+            const layout = self.tctx.layoutOf(res_ty);
+            agg_slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+        }
+        if (agg_slot != NONE) {
+            try self.emitStoreTyped(agg_slot, 0, res_ty, def_v);
+        } else if (isPairKind(res_kind)) {
+            try self.b.writeVar(res_var, self.b.current_block, def_v.val);
+            try self.b.writeVar(res_len_var, self.b.current_block, def_v.len);
+        } else if (res_kind == .scalar) {
+            try self.b.writeVar(res_var, self.b.current_block, try self.toScalar(def_v));
+        }
+        try self.b.jump(merge_blk);
     }
-    try self.b.jump(merge_blk);
 
     self.b.switchToBlock(merge_blk);
     try self.b.sealBlock(merge_blk);
@@ -429,6 +476,7 @@ pub fn lowerResultMap(self: *FnLowerer, ptr: ValueId, ty: TypeId, arg: NodeIndex
     // Eager operands may overwrite the receiver's backing place.
     const res_ptr = if (eager) (try self.emitSnapshot(ptr, ty)).val else ptr;
     const rhs = if (eager) try self.lowerExprWithHint(arg, arg_hint) else null;
+    if (eager) try self.consumeLocal(arg, .move);
     if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
     const tag_v = try self.b.load64(res_ptr, 0);
     const selected = try self.b.cmp(if (on_err) .cmp_ne else .cmp_eq, tag_v, try self.b.constU64(0));

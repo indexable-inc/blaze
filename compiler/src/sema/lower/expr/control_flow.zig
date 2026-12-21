@@ -94,6 +94,7 @@ pub fn lowerIfExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: Type
     }
 
     const then_v = try self.coercePair(try self.lowerExprWithHint(then_node, hint_ty), hint_ty);
+    try self.consumeLocal(then_node, .move);
     self.locals.shrinkRetainingCapacity(saved_then_locals);
     if (self.recovering and then_v.ty == typeck.TY_ERROR) return self.poisonVal();
     if (!self.isTerminated()) {
@@ -140,6 +141,7 @@ pub fn lowerIfExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: Type
         else
             typeck.TY_ERROR;
         const else_v = try self.coercePair(try self.lowerExprWithHint(else_node, else_hint), else_hint);
+        try self.consumeLocal(else_node, .move);
         if (self.recovering and else_v.ty == typeck.TY_ERROR) return self.poisonVal();
         if (!self.isTerminated()) {
             any_reaches_merge = true;
@@ -274,6 +276,7 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
         defer self.held_locks.shrinkRetainingCapacity(arm_locks);
         try self.bindPattern(pat_node, scrut, scrut.ty);
         const bv = try self.coercePair(try self.lowerExprWithHint(body_node, if (res_ty != typeck.TY_VOID) res_ty else hint_ty), if (res_ty != typeck.TY_VOID) res_ty else hint_ty);
+        try self.consumeLocal(body_node, .move);
         self.locals.shrinkRetainingCapacity(saved_locals);
         if (self.recovering and bv.ty == typeck.TY_ERROR) return self.poisonVal();
 

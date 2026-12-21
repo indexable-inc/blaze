@@ -44,7 +44,7 @@ pub fn constructTupleStruct(self: *FnLowerer, declared: TypeId, args: anytype) a
             if (@TypeOf(args[0]) != Val) values = try self.gpa.alloc(Val, args.len);
             for (args, 0..) |arg, idx| {
                 const field = self.tctx.lookupStructFieldByIndex(declared, @intCast(idx)) orelse return error.UnsupportedConstruct;
-                const value = if (@TypeOf(arg) == Val) arg else try lowerArgument(self, arg, field.ty) orelse return self.poisonVal();
+                const value = if (@TypeOf(arg) == Val) arg else try lowerOwnedArgument(self, arg, field.ty) orelse return self.poisonVal();
                 if (values) |buffer| buffer[idx] = value;
                 inferCallType(self.tctx, params, &key.type_args, field.ty, value.ty, false);
             }
@@ -55,10 +55,17 @@ pub fn constructTupleStruct(self: *FnLowerer, declared: TypeId, args: anytype) a
     const slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
     for (args, 0..) |arg, idx| {
         const field = self.tctx.lookupStructFieldByIndex(sty, @intCast(idx)) orelse return error.UnsupportedConstruct;
-        const value = if (@TypeOf(arg) == Val) arg else if (values) |buffer| buffer[idx] else try lowerArgument(self, arg, field.ty) orelse return self.poisonVal();
+        const value = if (@TypeOf(arg) == Val) arg else if (values) |buffer| buffer[idx] else try lowerOwnedArgument(self, arg, field.ty) orelse return self.poisonVal();
         try self.emitStoreTyped(slot, field.offset, field.ty, value);
     }
     return .{ .kind = .agg_ptr, .ty = sty, .val = slot };
+}
+
+/// By-value builtin arguments transfer the binding to the destination.
+pub fn lowerOwnedArgument(self: *FnLowerer, node: NodeIndex, hint: TypeId) anyerror!?Val {
+    const value = try lowerArgument(self, node, hint) orelse return null;
+    try self.consumeLocal(node, .move);
+    return value;
 }
 
 /// Stop before a builtin consumes a poisoned operand, including inline
@@ -281,7 +288,7 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
 pub fn lowerVariantCall(self: *FnLowerer, ty: TypeId, loc: typeck.EnumVariantLoc, args: []const NodeIndex) anyerror!Val {
     var values: [max_params]Val = undefined;
     if (args.len != loc.payload_tys.len or args.len > values.len) return error.UnsupportedConstruct;
-    for (args, loc.payload_tys, 0..) |arg, pt, i| values[i] = try lowerArgument(self, arg, pt) orelse return self.poisonVal();
+    for (args, loc.payload_tys, 0..) |arg, pt, i| values[i] = try lowerOwnedArgument(self, arg, pt) orelse return self.poisonVal();
     return self.emitEnumVariant(ty, loc, values[0..args.len]);
 }
 

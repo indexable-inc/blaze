@@ -19,6 +19,7 @@ const floatQueryType = FnLowerer.floatQueryType;
 const PathSegs = FnLowerer.PathSegs;
 const primitiveFromName = root.primitiveFromName;
 const CallSite = @import("dispatch.zig").CallSite;
+const lowerOwnedArgument = @import("construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("construct.zig").lowerArgument;
 const unknownFunction = @import("construct.zig").unknownFunction;
 const convertArray = @import("construct.zig").convertArray;
@@ -263,7 +264,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                 const ty = self.tctx.derefAll(recv.ty);
                 const symbol = self.concreteOwner(ty, .empty);
                 if (try @import("../traits.zig").arrayMethod(self, ty, trait, method) orelse self.traitMethodOrDefault(ty, symbol, trait, method)) |item|
-                    return self.emitGenericItemCall(item, ty, recv, args[1..], path_turbofish, hint_ty);
+                    return @import("generic_call.zig").emitGenericItemCallWithReceiver(self, item, ty, recv, args[0], args[1..], path_turbofish, hint_ty);
                 if (write_all) {
                     if (try self.collectionMethod(args[0], recv, last_str, args[1..])) |value| return value;
                     const data = try self.coerceToByteSlice((try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return self.poisonVal()));
@@ -305,7 +306,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                     const generic_source = is_from_impl and implementation != parser.null_node and
                         (try typeck.extractImplGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[meth_item], implementation)).len != 0;
                     if (is_from_impl and (count > 1 or infer_target or generic_source)) {
-                        const source = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
+                        const source = (try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
                         const hinted = if (infer_target) self.instantiatedOwner(owner_item, hint_ty) else null;
                         const infer_item = if (infer_target and hinted == null) owner_item else null;
                         const symbol = self.res.items.items(.owner_type)[meth_item];
@@ -374,7 +375,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                 dst_ty = try self.resolveTypeSpan(target[0], target[1]);
         }
         if (dst_ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
-        const val = (try lowerArgument(self, args[0], src_ty) orelse return self.poisonVal());
+        const val = (try lowerOwnedArgument(self, args[0], src_ty) orelse return self.poisonVal());
         const src_layout = self.tctx.layoutOf(val.ty);
         const dst_layout = self.tctx.layoutOf(dst_ty);
         if (val.ty == typeck.TY_ERROR or src_layout.size != dst_layout.size) return error.UnsupportedConstruct;

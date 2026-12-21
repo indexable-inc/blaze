@@ -133,6 +133,7 @@ fn entrySlotMethod(self: *FnLowerer, slot: Val, name: []const u8, args: []const 
     const vt = self.tctx.types.items(.b)[map.ty];
     if (args.len == 1 and std.mem.eql(u8, name, "insert")) {
         _ = try self.collectionInsert(map, key, try self.lowerExprWithHint(args[0], vt));
+        try self.consumeLocal(args[0], .move);
     } else if (args.len != 0) return null else if (std.mem.eql(u8, name, "remove")) {
         const removed = try self.collectionAccess(map, key, .remove, null, .{});
         try self.emitBoundsCheck(try self.b.load64(removed.val, 0));
@@ -207,11 +208,15 @@ pub fn collectionMethod(self: *FnLowerer, recv_node: NodeIndex, recv: Val, name:
     if (std.mem.eql(u8, name, "insert") and args.len == @as(usize, if (map) 2 else 1)) {
         const key = try self.lowerExprWithHint(args[0], self.tctx.types.items(.a)[ty]);
         const value = if (map) try self.lowerExprWithHint(args[1], self.tctx.types.items(.b)[ty]) else null;
+        for (args) |arg| try self.consumeLocal(arg, .move);
         return try self.collectionInsert(recv, key, value);
     }
     if (args.len != 1) return null;
-    if (map and std.mem.eql(u8, name, "entry"))
-        return try self.collectionAccess(try self.loadThroughRefs(recv), try self.lowerExprWithHint(args[0], self.tctx.types.items(.a)[ty]), .entry, null, .{});
+    if (map and std.mem.eql(u8, name, "entry")) {
+        const key = try self.lowerExprWithHint(args[0], self.tctx.types.items(.a)[ty]);
+        try self.consumeLocal(args[0], .move);
+        return try self.collectionAccess(try self.loadThroughRefs(recv), key, .entry, null, .{});
+    }
     const op: CollectionOp = if (std.mem.eql(u8, name, if (map) "contains_key" else "contains"))
         .contains
     else if (std.mem.eql(u8, name, "remove"))
@@ -248,7 +253,9 @@ pub fn collectionEntry(self: *FnLowerer, receiver: NodeIndex, name: []const u8, 
     const ty = self.tctx.derefAll(recv.ty);
     if (self.tctx.types.items(.tag)[ty] != .map_ty) return error.UnsupportedConstruct;
     const key = try self.lowerExprWithHint(keys[0], self.tctx.types.items(.a)[ty]);
+    try self.consumeLocal(keys[0], .move);
     const eager = if (op == .or_insert and node == receiver) try self.lowerExprWithHint(args[0], self.tctx.types.items(.b)[ty]) else null;
+    if (eager != null) try self.consumeLocal(args[0], .move);
     return try self.collectionAccess(recv, key, op, eager, .{
         .modifier = if (node != receiver) receiver else parser.null_node,
         .init = if (args.len == 1) args[0] else parser.null_node,
@@ -396,7 +403,10 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
         try b.jump(next);
         b.switchToBlock(next);
         try b.sealBlock(next);
-        if (op == .or_insert) initial = try self.lowerExprWithHint(calls.init, vt);
+        if (op == .or_insert) {
+            initial = try self.lowerExprWithHint(calls.init, vt);
+            try self.consumeLocal(calls.init, .move);
+        }
     }
     const result = if (map and !entry) try self.emitOptionNone(try self.tctx.internOption(self.gpa, result_ty)) else null;
     const ptr_var = self.allocVarId();
@@ -416,6 +426,10 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
         }
     }
     if (op == .insert and map) try self.emitStoreTyped(slot, 0, vt, value orelse return error.UnsupportedConstruct);
+    if (op == .or_insert) {
+        const unused = initial orelse return error.UnsupportedConstruct;
+        if (self.mayNeedDrop(unused.ty)) try self.dropValue(unused);
+    }
     if (op == .remove) {
         const last = try b.sub(len, one);
         const current = try hashTable(self, recv.val, layout.stride);

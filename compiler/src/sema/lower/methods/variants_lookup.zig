@@ -1,3 +1,5 @@
+const emitGenericItemCallWithReceiver = @import("../call/generic_call.zig").emitGenericItemCallWithReceiver;
+const lowerOwnedArgument = @import("../call/construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("../call.zig").lowerArgument;
 const root = @import("../../lower.zig");
 const std = root.std;
@@ -31,8 +33,10 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         if (outer == .option_ty or outer == .result_ty) {
             const inner = self.tctx.types.items(.a)[deref_ty];
             const tag = self.tctx.types.items(.tag)[inner];
-            if ((outer == .option_ty and tag == .result_ty) or (outer == .result_ty and tag == .option_ty))
+            if ((outer == .option_ty and tag == .result_ty) or (outer == .result_ty and tag == .option_ty)) {
+                try self.consumeLocal(recv_node, .move);
                 return transpose(self, (try self.loadThroughRefs(recv)).val, deref_ty, outer == .option_ty);
+            }
         }
     }
 
@@ -40,11 +44,15 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
     if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .option_ty) {
         const inner_ty = self.tctx.types.items(.a)[deref_ty];
         const opt_ptr = (try self.loadThroughRefs(recv)).val;
-        if (args.len == 0 and std.mem.eql(u8, meth_name, "flatten") and self.tctx.types.items(.tag)[inner_ty] == .option_ty)
+        if (args.len == 0 and std.mem.eql(u8, meth_name, "flatten") and self.tctx.types.items(.tag)[inner_ty] == .option_ty) {
+            try self.consumeLocal(recv_node, .move);
             return self.lowerUnwrapOr(opt_ptr, deref_ty, .default);
+        }
         if (args.len == 1) {
-            if (std.meta.stringToEnum(OptionBinary, meth_name)) |op|
+            if (std.meta.stringToEnum(OptionBinary, meth_name)) |op| {
+                try self.consumeLocal(recv_node, .move);
                 return self.lowerOptionBinary(op, opt_ptr, deref_ty, args[0], hint_ty);
+            }
         }
         if (std.mem.eql(u8, meth_name, "is_some")) {
             const tag_v = try self.b.load64(opt_ptr, 0);
@@ -55,10 +63,12 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, tag_v, try self.b.constU64(0)) };
         }
         if (unwrap_unchecked) {
+            try self.consumeLocal(recv_node, .move);
             if (inner_ty == typeck.TY_VOID) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
             return self.emitLoadTyped(opt_ptr, 8, inner_ty);
         }
         if (std.mem.eql(u8, meth_name, "unwrap") or std.mem.eql(u8, meth_name, "expect")) {
+            try self.consumeLocal(recv_node, .move);
             // Evaluate `expect(msg)` argument eagerly so side effects are preserved.
             for (args) |arg_n| _ = (try lowerArgument(self, arg_n, typeck.TY_ERROR) orelse return self.poisonVal());
             if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
@@ -93,24 +103,33 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return .{ .kind = .agg_ptr, .ty = out_ty, .val = slot };
         }
         if (std.mem.eql(u8, meth_name, "map") and args.len == 1) {
+            try self.consumeLocal(recv_node, .move);
             return self.lowerConditionalOption(try self.b.load64(opt_ptr, 0), .{
                 .map = .{ .ptr = opt_ptr, .ty = inner_ty, .func = args[0] },
             }, hint_ty);
         }
         if (std.mem.eql(u8, meth_name, "map_or") and args.len == 2) {
+            try self.consumeLocal(recv_node, .move);
             // Evaluate the default eagerly, before branching on the tag.
-            const on_none = (try lowerArgument(self, args[0], hint_ty) orelse return self.poisonVal());
+            const on_none = (try lowerOwnedArgument(self, args[0], hint_ty) orelse return self.poisonVal());
             return self.lowerPayloadMapOr(.some, opt_ptr, inner_ty, on_none, args[1], hint_ty);
+        }
+        if (std.mem.eql(u8, meth_name, "map_or_else") and args.len == 2) {
+            try self.consumeLocal(recv_node, .move);
+            return @import("option_result.zig").lowerPayloadMapOrWith(self, .some, opt_ptr, inner_ty, .{ .lazy_zero = args[0] }, args[1], hint_ty);
         }
         const is_none_or = std.mem.eql(u8, meth_name, "is_none_or");
         if (args.len == 1 and (is_none_or or std.mem.eql(u8, meth_name, "is_some_and"))) {
+            try self.consumeLocal(recv_node, .move);
             const on_none = Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(@intFromBool(is_none_or)) };
             return self.lowerPayloadMapOr(.some, opt_ptr, inner_ty, on_none, args[0], typeck.TY_BOOL);
         }
         if (std.mem.eql(u8, meth_name, "and_then") and args.len == 1) {
+            try self.consumeLocal(recv_node, .move);
             return self.lowerOptionAndThen(opt_ptr, inner_ty, args[0], hint_ty);
         }
         if (std.mem.eql(u8, meth_name, "or_else") and args.len == 1) {
+            try self.consumeLocal(recv_node, .move);
             return self.lowerUnwrapOr(opt_ptr, deref_ty, .{ .or_else = args[0] });
         }
         const insert = args.len == 1 and std.mem.eql(u8, meth_name, "insert");
@@ -119,7 +138,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         const get_with = args.len == 1 and std.mem.eql(u8, meth_name, "get_or_insert_with");
         const get_default = args.len == 0 and std.mem.eql(u8, meth_name, "get_or_insert_default");
         if (insert or replace or get_value or get_with or get_default) {
-            const eager = if (insert or replace or get_value) (try lowerArgument(self, args[0], inner_ty) orelse return self.poisonVal()) else null;
+            const eager = if (insert or replace or get_value) (try lowerOwnedArgument(self, args[0], inner_ty) orelse return self.poisonVal()) else null;
             if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
 
             var old: ValueId = NONE;
@@ -165,12 +184,13 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return .{ .kind = .agg_ptr, .ty = deref_ty, .val = copy_slot };
         }
         if ((std.mem.eql(u8, meth_name, "ok_or") or std.mem.eql(u8, meth_name, "ok_or_else")) and args.len == 1) {
+            try self.consumeLocal(recv_node, .move);
             const is_else = std.mem.eql(u8, meth_name, "ok_or_else");
             const err_hint: TypeId = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
                 self.tctx.types.items(.b)[hint_ty]
             else
                 typeck.TY_ERROR;
-            const eager_err: ?Val = if (!is_else) (try lowerArgument(self, args[0], err_hint) orelse return self.poisonVal()) else null;
+            const eager_err: ?Val = if (!is_else) (try lowerOwnedArgument(self, args[0], err_hint) orelse return self.poisonVal()) else null;
             const tag_v = try self.b.load64(opt_ptr, 0);
             const some_blk = try self.b.createBlock();
             const none_blk = try self.b.createBlock();
@@ -200,6 +220,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
 
             self.b.switchToBlock(some_blk);
             try self.b.sealBlock(some_blk);
+            if (eager_err) |unused| try self.dropValue(unused);
             try self.b.store64(out_slot, try self.b.constU64(0), 0);
             if (inner_ty != typeck.TY_VOID) {
                 const iv = try self.emitLoadTyped(opt_ptr, 8, inner_ty);
@@ -212,6 +233,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return .{ .kind = .agg_ptr, .ty = res_ty, .val = out_slot };
         }
         if (std.mem.eql(u8, meth_name, "filter") and args.len == 1) {
+            try self.consumeLocal(recv_node, .move);
             const layout = self.tctx.layoutOf(deref_ty);
             const out_slot = try self.emitEntryAlloca(@max(layout.size, 8), @max(layout.@"align", 8));
             try self.b.store64(out_slot, try self.b.constU64(0), 0);
@@ -226,7 +248,9 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             const ref_ptr = try self.b.gep(opt_ptr, try self.b.constU64(8), 1);
             const ref_ty = try self.tctx.internRef(self.gpa, inner_ty, false);
             const pred_v = try invokeCombinatorCallable(self, args[0], .{ .kind = .scalar, .ty = ref_ty, .val = ref_ptr }, typeck.TY_BOOL);
-            try self.b.branch(try self.toScalar(pred_v), keep_blk, done_blk);
+            const keep = try self.toScalar(pred_v);
+            if (self.mayNeedDrop(inner_ty)) try self.dropOptionPayloadIf(.{ .kind = .agg_ptr, .val = opt_ptr, .ty = deref_ty }, try self.b.cmp(.cmp_eq, keep, try self.b.constU64(0)));
+            try self.b.branch(keep, keep_blk, done_blk);
 
             self.b.switchToBlock(keep_blk);
             try self.b.sealBlock(keep_blk);
@@ -246,6 +270,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         const res_ptr = try self.toScalar(recv);
         const lazy_context = std.mem.eql(u8, meth_name, "with_context");
         if (args.len == 1 and (lazy_context or std.mem.eql(u8, meth_name, "context"))) {
+            try self.consumeLocal(recv_node, .move);
             const eager = if (lazy_context) null else (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
             const erased = try self.tctx.internAnyhowError(self.gpa, self.ws);
             const result_ty = try self.tctx.internResult(self.gpa, ok_ty, erased);
@@ -282,11 +307,13 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_ne, tag_v, try self.b.constU64(0)) };
         }
         if (unwrap_unchecked or (args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_err_unchecked"))) {
+            try self.consumeLocal(recv_node, .move);
             const payload_ty = if (unwrap_unchecked) ok_ty else err_ty;
             if (payload_ty == typeck.TY_VOID) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
             return self.emitLoadTyped(res_ptr, 8, payload_ty);
         }
         if (std.mem.eql(u8, meth_name, "unwrap") or std.mem.eql(u8, meth_name, "expect")) {
+            try self.consumeLocal(recv_node, .move);
             for (args) |arg_n| _ = (try lowerArgument(self, arg_n, typeck.TY_ERROR) orelse return self.poisonVal());
             if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
             const tag_v = try self.b.load64(res_ptr, 0);
@@ -295,10 +322,13 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return self.emitLoadTyped(res_ptr, 8, ok_ty);
         }
         if (args.len == 0 and (std.mem.eql(u8, meth_name, "ok") or std.mem.eql(u8, meth_name, "err"))) {
+            try self.consumeLocal(recv_node, .move);
             const want_err = std.mem.eql(u8, meth_name, "err");
             const payload_ty = if (want_err) err_ty else ok_ty;
             const tag_v = try self.b.load64(res_ptr, 0);
             const present = try self.b.cmp(if (want_err) .cmp_ne else .cmp_eq, tag_v, try self.b.constU64(0));
+            const discarded = if (want_err) ok_ty else err_ty;
+            if (self.mayNeedDrop(discarded)) try @import("option_result.zig").dropPayloadIf(self, res_ptr, discarded, try self.b.cmp(.cmp_eq, present, try self.b.constU64(0)));
             const opt_ty = try self.tctx.internOption(self.gpa, payload_ty);
             const layout = self.tctx.layoutOf(opt_ty);
             const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
@@ -310,6 +340,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
         }
         if (std.mem.eql(u8, meth_name, "unwrap_err") or std.mem.eql(u8, meth_name, "expect_err")) {
+            try self.consumeLocal(recv_node, .move);
             for (args) |arg_n| _ = (try lowerArgument(self, arg_n, typeck.TY_ERROR) orelse return self.poisonVal());
             if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
             const tag_v = try self.b.load64(res_ptr, 0);
@@ -319,18 +350,28 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         }
         if (args.len == 1) {
             const op = std.meta.stringToEnum(ResultOp, meth_name);
-            if (op) |method| return self.lowerResultMap((try self.loadThroughRefs(recv)).val, deref_ty, args[0], hint_ty, method);
+            if (op) |method| {
+                try self.consumeLocal(recv_node, .move);
+                return self.lowerResultMap((try self.loadThroughRefs(recv)).val, deref_ty, args[0], hint_ty, method);
+            }
         }
         if (std.mem.eql(u8, meth_name, "map_or") and args.len == 2) {
-            const on_err = (try lowerArgument(self, args[0], hint_ty) orelse return self.poisonVal());
+            try self.consumeLocal(recv_node, .move);
+            const on_err = (try lowerOwnedArgument(self, args[0], hint_ty) orelse return self.poisonVal());
             return self.lowerPayloadMapOr(.ok, res_ptr, ok_ty, on_err, args[1], hint_ty);
+        }
+        if (std.mem.eql(u8, meth_name, "map_or_else") and args.len == 2) {
+            try self.consumeLocal(recv_node, .move);
+            return @import("option_result.zig").lowerPayloadMapOrWith(self, .ok, res_ptr, ok_ty, .{ .lazy_err = .{ .node = args[0], .err_ty = err_ty } }, args[1], hint_ty);
         }
         const test_err = std.mem.eql(u8, meth_name, "is_err_and");
         if (args.len == 1 and (test_err or std.mem.eql(u8, meth_name, "is_ok_and"))) {
+            try self.consumeLocal(recv_node, .move);
             const unmatched = Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.constU64(0) };
             return self.lowerPayloadMapOr(if (test_err) .err else .ok, res_ptr, if (test_err) err_ty else ok_ty, unmatched, args[0], typeck.TY_BOOL);
         }
         if (std.mem.eql(u8, meth_name, "map_err") and args.len == 1) {
+            try self.consumeLocal(recv_node, .move);
             const err_hint: TypeId = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .result_ty)
                 self.tctx.types.items(.b)[hint_ty]
             else
@@ -380,7 +421,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         receiver_owner = owner;
         const method = try self.ws.interner.intern(self.gpa, meth_name);
         if (self.res.lookupMethodOrTraitDefault(owner, method)) |item|
-            return self.emitGenericItemCall(item, deref_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            return emitGenericItemCallWithReceiver(self, item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
     }
 
     // The ABI borrows the buffer as the method's fat self pointer.
@@ -392,7 +433,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         const method = try self.ws.interner.intern(self.gpa, meth_name);
         if (self.res.lookupMethodOrTraitDefault(owner, method)) |item| {
             const target = if (string) typeck.TY_STR else try self.tctx.internSlice(self.gpa, typeck.TY_U8);
-            return self.emitGenericItemCall(item, target, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            return emitGenericItemCallWithReceiver(self, item, target, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
         }
     }
 
@@ -400,20 +441,20 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         if (self.ws.interner.lookup("slice")) |owner| {
             const method = try self.ws.interner.intern(self.gpa, meth_name);
             if (self.res.lookupMethodOrTraitDefault(owner, method)) |item|
-                return self.emitGenericItemCall(item, deref_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+                return emitGenericItemCallWithReceiver(self, item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
         }
     }
 
     if (self.ws.interner.lookup(meth_name)) |sym| {
         if (try @import("../traits.zig").arrayMethod(self, deref_ty, null, sym)) |item|
-            return self.emitGenericItemCall(item, deref_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            return emitGenericItemCallWithReceiver(self, item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
     }
     // 7. User-defined inherent method, trait impl method, inherited trait default method,
     //    OR blanket `impl<'a, M: Trait> Trait for &'a M` dispatch.
     if (self.tctx.structNameSym(deref_ty)) |owner_sym| {
         const meth_sym = try self.ws.interner.intern(self.gpa, meth_name);
         if (try self.lookupDotMethod(deref_ty, owner_sym, meth_sym)) |meth_item| {
-            return self.emitGenericItemCall(meth_item, deref_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            return emitGenericItemCallWithReceiver(self, meth_item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
         }
         if (try self.derefMethod(deref_ty, false)) |shared| {
             if (depth == 8) return error.UnsupportedConstruct;
@@ -452,7 +493,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             if (self.takesReceiver(item)) {
                 // Generic Self can escape into a field. The local marker has no cursor storage.
                 if (local_iterator) recv = try self.iteratorArgument(recv, typeck.TY_ERROR);
-                return self.emitGenericItemCall(item, if (local_iterator) recv.ty else deref_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+                return emitGenericItemCallWithReceiver(self, item, if (local_iterator) recv.ty else deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
             }
         }
     }
@@ -521,11 +562,8 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
     }
 
     // Blanket ToString also covers built-in Display types such as ParseFloatError.
-    if (args.len == 0 and std.mem.eql(u8, meth_name, "to_string")) {
-        const dest = try self.newBuffer(try self.tctx.internString(self.gpa));
-        try self.formatValue(dest, recv, "");
-        return dest;
-    }
+    if (args.len == 0 and std.mem.eql(u8, meth_name, "to_string"))
+        return @import("dispatch.zig").displayString(self, recv);
     if (args.len == 1 and std.mem.eql(u8, meth_name, "fmt")) {
         const dest = try self.loadThroughRefs((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
         if (dest.ty != try self.tctx.internString(self.gpa)) return error.UnsupportedConstruct;

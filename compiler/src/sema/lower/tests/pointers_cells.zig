@@ -598,6 +598,8 @@ test "UnsafeCell exposes ManuallyDrop storage for dereference, take and drop" {
         \\        value: UnsafeCell::new(ManuallyDrop::new(BoxStruct { start: 2, end: 7 })),
         \\    };
         \\    unsafe {
+        \\        let borrow = |p: *mut ManuallyDrop<BoxStruct>| &**p;
+        \\        assert_eq!(borrow(owner.value.get()).width(), 5usize);
         \\        let md = &mut *owner.value.get();
         \\        assert_eq!(md.width(), 5usize);
         \\        md.end = 11;
