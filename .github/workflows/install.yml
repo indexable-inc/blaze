@@ -46,5 +46,5 @@ jobs:
           grep -qx 'hello from blaze' out
           time blaze check
           time blaze run
-          # No release so far passes this on Linux: issue 4713.
+          # No release so far passes this on Linux arm64. Remove the exception with the first that does.
           time blaze test || [ "$RUNNER_OS" = Linux ]
