@@ -1,9 +1,13 @@
 //! Publish complete files in one directory operation. Immutable objects link
 //! once, selectors replace. A caller seeing PathAlreadyExists must validate
 //! the winner according to its format before accepting it.
-const Io = @import("std").Io;
-const windows = @import("builtin").os.tag == .windows;
-const Sync = enum { none, file, directory };
+const std = @import("std");
+const Io = std.Io;
+const os = @import("builtin").os.tag;
+const windows = os == .windows;
+/// `file`: a power cut cannot leave the name with missing bytes. Use it when
+/// nothing checks the content on reading. It may still lose the whole write.
+const Sync = enum { none, file };
 const Options = struct {
     mode: enum { replace, immutable } = .replace,
     kind: union(enum) { data, private, executable, preserve: Io.File.Permissions } = .data,
@@ -26,19 +30,30 @@ pub fn write(io: Io, dir: Io.Dir, path: []const u8, parts: []const []const u8, o
     if (!windows and options.kind == .executable) try tmp.file.setPermissions(io, .fromMode(0o755));
     switch (options.mode) {
         .immutable => {
-            if (options.sync != .none) try tmp.file.sync(io);
+            if (options.sync != .none) try order(io, tmp.file);
             try tmp.link(io);
         },
         .replace => try replace(io, &tmp, options.sync != .none),
     }
-    // Directory durability is requested only for a leaf in this directory.
-    if (!windows and options.sync == .directory) {
-        const parent: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-        try parent.sync(io);
-    }
 }
 
 pub fn replace(io: Io, tmp: *Io.File.Atomic, sync: bool) !void {
-    if (sync) try tmp.file.sync(io);
+    if (sync) try order(io, tmp.file);
     try tmp.replace(io);
+}
+
+/// Everything written to `file` reaches the disk before anything written
+/// later. On Darwin `fsync` does not promise that: the drive may reorder.
+pub fn order(io: Io, file: Io.File) !void {
+    if (os == .macos) {
+        while (true) switch (std.posix.errno(std.c.fcntl(file.handle, std.c.F.BARRIERFSYNC, @as(c_int, 0)))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .OPNOTSUPP, .INVAL, .NOTTY => break, // The filesystem has no barrier.
+            .NOSPC => return error.NoSpaceLeft,
+            .IO => return error.InputOutput,
+            else => |err| return std.posix.unexpectedErrno(err),
+        };
+    }
+    try file.sync(io);
 }

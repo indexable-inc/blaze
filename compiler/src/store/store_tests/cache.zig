@@ -102,7 +102,7 @@ test "store journal dirty-only commits, uncommitted tail, corrupt frame and cras
     var rows: [100]journal.Change = undefined;
     for (&rows, support.fixtures) |*row, f| row.* = .{ .key = extents.hash(f.item_name), .id = extents.hash(f.export_slice) };
     try t.expectEqual(100, try journal.commit(gpa, t.io, tmp.dir, &rows));
-    const path = "manifest.journal";
+    const path = journal.log;
     const before = (try tmp.dir.statFile(t.io, path, .{})).size;
     const old = rows[9];
     rows[9].id = extents.hash("new");
@@ -123,8 +123,13 @@ test "store journal dirty-only commits, uncommitted tail, corrupt frame and cras
     try t.expectError(error.CorruptLog, journal.lookup(gpa, t.io, tmp.dir, old.key));
     for ([_]usize{ 1, 64, 143 }) |cut| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes[0 .. bytes.len - cut] });
-        try t.expectEqual(old.id, (try journal.lookup(gpa, t.io, tmp.dir, old.key)).?);
+        try t.expectError(error.CorruptLog, journal.lookup(gpa, t.io, tmp.dir, old.key));
     }
+    bytes[bytes.len - 1] ^= 1;
+    // The second commit wrote the second slot. Without it the first governs.
+    bytes[4096] ^= 1;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+    try t.expectEqual(old.id, (try journal.lookup(gpa, t.io, tmp.dir, old.key)).?);
     try t.expectEqual(1, try journal.commit(gpa, t.io, tmp.dir, &rows));
     try t.expectEqual(rows[9].id, (try journal.lookup(gpa, t.io, tmp.dir, old.key)).?);
 }
@@ -203,12 +208,12 @@ test "store live build cache hit, same-mtime edit and corrupt extent repair" {
     var sink = std.Io.Writer.Allocating.init(a);
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
     try t.expect(stats.hit_ns == null and stats.reused == 0);
-    const before = (try dir.statFile(io, "manifest.journal", .{})).size;
+    const before = (try dir.statFile(io, journal.log, .{})).size;
     const first = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
     try tmp.dir.deleteFile(io, "program");
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
     try t.expect(stats.hit_ns != null and stats.preparse_hits == 1);
-    try t.expectEqual(before, (try dir.statFile(io, "manifest.journal", .{})).size);
+    try t.expectEqual(before, (try dir.statFile(io, journal.log, .{})).size);
     try t.expectEqualSlices(u8, first, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
     try t.expectEqual(stats.raw, stats.disk);
     std.debug.print("cache hit {d} ns, {d}/{d} bytes\n", .{ stats.hit_ns.?, stats.disk, stats.raw });

@@ -260,13 +260,11 @@ fn eligible(name: Path) bool {
 // ArtifactCache.get treats a missing published extent as corruption. Until
 // journal transactions can retire keys, its entire namespace is indivisible.
 fn journaled(io: Io, dir: Io.Dir) !bool {
-    inline for (.{ "manifest.head", "manifest.journal" }) |name| {
-        if (dir.statFile(io, name, .{ .follow_symlinks = false })) |_| return true else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-    }
-    return false;
+    _ = dir.statFile(io, @import("journal.zig").log, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
 }
 fn seconds(ts: Io.Timestamp) u64 {
     return @intCast(@max(0, ts.toSeconds()));
