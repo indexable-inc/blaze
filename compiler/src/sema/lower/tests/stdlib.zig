@@ -553,68 +553,6 @@ test "sibling imports through a parent glob preserve type and constant bindings"
     try runLoweredTests(&ws, "check_", 1);
 }
 
-test "lower wavefront collapses deep concrete calls and matches serial SSA" {
-    const driver = @import("../core/driver.zig");
-    const gpa = std.heap.smp_allocator;
-    // Each level alone fills a batch. A breadth-first barrier per level takes eight waves.
-    const source = comptime blk: {
-        @setEvalBranchQuota(10000);
-        var text: []const u8 = "fn main() -> i32 { 0";
-        for ("abcdefghijklmnop") |letter| text = text ++ " + " ++ &[_]u8{letter} ++ "0()";
-        text = text ++ " }\nfn unused() -> i32 { 99 }\n";
-        for ("abcdefghijklmnop") |letter| {
-            const prefix = &[_]u8{letter};
-            for ("0123456", "1234567") |level, next| {
-                text = text ++ "fn " ++ prefix ++ &[_]u8{level} ++ "() -> i32 { " ++ prefix ++ &[_]u8{next} ++ "() + 1 }\n";
-            }
-            text = text ++ "fn " ++ prefix ++ "7() -> i32 { 42 }\n";
-        }
-        break :blk text;
-    };
-    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "wave_depth", source, .{});
-    defer ws.deinit(gpa);
-    var res = try root.resolve.resolveWorkspace(gpa, &ws);
-    defer res.deinit(gpa);
-    var tc = try root.typeck.checkWorkspace(gpa, &ws, &res);
-    defer tc.deinit(gpa);
-    var serial = try driver.lowerWithRoots(gpa, &ws, &res, &tc, .{ .jobs = 1 }, null, null);
-    defer serial.deinit(gpa);
-    const expected = serial.module.functions.items;
-    var ids: std.StringHashMapUnmanaged(u32) = .empty;
-    defer ids.deinit(gpa);
-    for (expected, 0..) |func, id| try ids.putNoClobber(gpa, func.name, @intCast(id));
-
-    for ([_]u32{ 2, 4 }) |jobs| {
-        var profile = driver.Profile{ .io = std.testing.io };
-        var out = try driver.lowerWithRoots(gpa, &ws, &res, &tc, .{ .jobs = jobs }, null, &profile);
-        defer out.deinit(gpa);
-        try std.testing.expect(profile.waves > 0 and profile.waves <= 5);
-        try std.testing.expect(profile.serial_count <= 1);
-        try std.testing.expectEqual(0, profile.retries);
-        try @import("../../../ir/opt.zig").validateModule(gpa, &out.module);
-        const actual = out.module.functions.items;
-        try std.testing.expectEqual(expected.len, actual.len);
-        const seen = try gpa.alloc(bool, expected.len);
-        defer gpa.free(seen);
-        @memset(seen, false);
-        for (actual) |func| {
-            const id = ids.get(func.name) orelse return error.UnexpectedFunction;
-            try std.testing.expect(!seen[id]);
-            seen[id] = true;
-            const reference = expected[id];
-            try std.testing.expectEqualDeep(reference.blocks.items, func.blocks.items);
-            try std.testing.expectEqualDeep(reference.call_args.items, func.call_args.items);
-            try std.testing.expectEqual(reference.insts.len, func.insts.len);
-            for (0..func.insts.len) |i| {
-                var inst = func.insts.get(i);
-                // Normalize module-local IDs while checking the actual target of every edge.
-                if (inst.op == .call) inst.aux = ids.get(actual[inst.aux].name) orelse return error.UnexpectedCallee;
-                try std.testing.expectEqualDeep(reference.insts.get(i), inst);
-            }
-        }
-    }
-}
-
 test "lower wavefront publishes shared statics once" {
     const driver = @import("../core/driver.zig");
     const gpa = std.heap.smp_allocator;

@@ -336,12 +336,9 @@ fn lowerWorkspaceImpl(
             job.* = .{ .index = @intCast(index), .weight = BodyJob.estimate(ws, res, spec) };
         }
         std.mem.sortUnstable(BodyJob, jobs.items, {}, BodyJob.heavier);
-        var wave = Wave{ .jobs = jobs.items, .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = @max(16, out.static_end), .type_count = tctx.types.len, .first_id = out.fn_specs.items.len };
+        var wave = Wave{ .jobs = jobs.items, .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = @max(16, out.static_end), .type_count = tctx.types.len };
         wave.opts.print_error = false;
-        wave.buckets = try gpa.alloc(Wave.Bucket, @max(256, @min(16384, kinds.len)));
-        @memset(wave.buckets, .init(null));
-        defer wave.deinit();
-        lease.?.pool.parallelFor(workers.len, &wave, Wave.run);
+        lease.?.pool.parallelForLpt(pending, &wave, Wave.run);
         const joined = if (profile) |p| p.now() else 0;
         if (profile) |p| {
             p.parallel_ns += joined - begin;
@@ -353,23 +350,7 @@ fn lowerWorkspaceImpl(
         errdefer for (slots) |*slot| {
             if (slot.result) |*func| func.deinit(gpa);
         };
-        // Commit only bodies actually requested by the owner. Leave calls
-        // requiring new global types or closure records for the next snapshot.
-        var cursor = next;
-        var deferred: std.ArrayList(FnId) = .empty;
-        defer deferred.deinit(gpa);
-        var keep = next + pending;
-        while (cursor < out.work_queue.items.len) : (cursor += 1) {
-            const id = out.work_queue.items[cursor];
-            const slot = if (cursor < next + pending) &slots[cursor - next] else wave.completed(id) orelse {
-                try deferred.append(gpa, id);
-                continue;
-            };
-            if (cursor >= next + pending) {
-                out.work_queue.items[keep] = id;
-                keep += 1;
-            }
-            slot.id = id;
+        for (slots) |*slot| {
             if (slot.failure) |err| return err;
             if (slot.result != null and try wave.publish(slot)) continue;
             if (slot.result) |*func| {
@@ -385,8 +366,7 @@ fn lowerWorkspaceImpl(
             };
             try serial(gpa, ws, res, tctx, &out, opts, slot.id, &scratch);
         }
-        @memcpy(out.work_queue.items[keep..], deferred.items);
-        next = keep;
+        next += pending;
     }
     if (out.diagnostics.items.len != 0) return out;
 
@@ -453,8 +433,6 @@ const StaticData = struct {
     target: u32 = 0,
 };
 const Slot = struct {
-    children: ?*Wave.Local = null,
-    depth: u8 = 0,
     id: FnId,
     result: ?ssa.Function = null,
     statics: @FieldType(LoweredModule, "static_offsets") = .empty,
@@ -523,155 +501,26 @@ const Wave = struct {
     static_start: u32,
     type_count: usize,
 
-    buckets: []Bucket = &.{},
-    head: Bucket = .init(null),
-    rank: std.atomic.Value(usize) = .init(0),
-    busy: std.atomic.Value(usize) = .init(0),
-    ready: std.ArrayList(?*Slot) = .empty,
-    first_id: usize,
-
-    const Bucket = std.atomic.Value(?*Task);
     fn sharedKey(self: *const Wave, key: lower.MonoKey) bool {
         if (key.self_ty >= self.type_count) return false;
         for (key.type_args) |ty| if (ty >= self.type_count) return false;
         return true;
     }
 
-    // A task may borrow only immutable signature data from another worker.
-    // All task storage lives through join, including discarded discoveries.
-    const Task = struct {
-        key: lower.MonoKey,
-        signature: ?*const MonoFnSpec,
-        next: ?*Task,
-        sibling: ?*Task,
-        // Written only by the owner after join, on the first published edge.
-        assigned: ?FnId = null,
-        slot: Slot = .{ .id = NONE },
-    };
-
-    // A signature containing worker-local IDs must stay on its originating
-    // worker. Bound speculative expansion across recursive generic calls.
-    const Local = struct {
-        index: usize,
-        spec: MonoFnSpec,
-        slot: Slot = .{ .id = NONE },
-        next: ?*Local,
-    };
-
-    fn releaseChildren(self: *Wave, slot: *Slot) void {
-        var cursor = slot.children;
-        while (cursor) |child| : (cursor = child.next) {
-            self.releaseChildren(&child.slot);
-            if (child.slot.result) |*func| func.deinit(self.gpa);
-        }
-    }
-
-    fn deinit(self: *Wave) void {
-        for (self.slots) |*slot| self.releaseChildren(slot);
-        for (self.buckets) |*bucket| {
-            var cursor = bucket.load(.monotonic);
-            while (cursor) |t| : (cursor = t.sibling) {
-                self.releaseChildren(&t.slot);
-                if (t.slot.result) |*func| func.deinit(self.gpa);
-            }
-        }
-        self.gpa.free(self.buckets);
-        self.ready.deinit(self.gpa);
-    }
-
-    fn lookup(head: ?*Task, key: lower.MonoKey) ?*Task {
-        var cursor = head;
-        while (cursor) |t| : (cursor = t.sibling) {
-            if (std.meta.eql(t.key, key)) return t;
-        }
-        return null;
-    }
-
-    fn run(self: *Wave, _: usize, ctx: *pool.WorkerCtx) void {
+    fn run(self: *Wave, rank: usize, ctx: *pool.WorkerCtx) void {
+        const i = self.jobs[rank].index;
+        const slot = &self.slots[i];
+        slot.* = .{ .id = self.out.work_queue.items[self.start + i] };
         const w = &self.workers[ctx.worker_id];
-        // Fault in disjoint pages of the unused signature capacity while the
-        // owner still exposes only the immutable prefix.
-        if (self.start < 16) {
-            const spare = self.out.fn_specs.unusedCapacitySlice();
-            var i: usize = ctx.worker_id * 8;
-            while (i < spare.len) : (i += self.workers.len * 8) {
-                spare[i].param_len = 0;
-            }
-        }
-        _ = self.busy.fetchAdd(1, .seq_cst);
-        while (true) {
-            const rank = self.rank.fetchAdd(1, .monotonic);
-            if (rank >= self.jobs.len) break;
-            const i = self.jobs[rank].index;
-            const slot = &self.slots[i];
-            slot.* = .{ .id = self.out.work_queue.items[self.start + i] };
-            self.execute(w, slot, null);
-        }
-        while (true) {
-            const t = self.head.load(.acquire) orelse {
-                _ = self.busy.fetchSub(1, .seq_cst);
-                while (self.head.load(.acquire) == null) {
-                    if (self.busy.load(.seq_cst) == 0) return;
-                    std.Thread.yield() catch {};
-                }
-                _ = self.busy.fetchAdd(1, .seq_cst);
-                continue;
-            };
-            if (self.head.cmpxchgWeak(t, t.next, .acq_rel, .acquire) == null)
-                self.execute(w, &t.slot, t);
-        }
-    }
-
-    // Append-only hash chains and single-use queue nodes. No task can be
-    // popped twice or freed before join, so the head cannot suffer ABA.
-    fn enqueue(self: *Wave, w: *Worker, slot: *Slot) !void {
-        for (slot.keys, slot.specs) |key, spec| {
-            if (key != .item or !self.sharedKey(key.item)) continue;
-            const bucket = &self.buckets[key.item.item_id % self.buckets.len];
-            var sibling = bucket.load(.acquire);
-            if (lookup(sibling, key.item) != null) continue;
-            const task = try w.memory.allocator().create(Task);
-            task.* = .{ .key = key.item, .signature = spec, .next = null, .sibling = sibling };
-            while (bucket.cmpxchgWeak(sibling, task, .acq_rel, .acquire)) |other| {
-                if (lookup(other, key.item) != null) break;
-                sibling = other;
-                task.sibling = other;
-            } else {
-                task.next = self.head.load(.acquire);
-                while (self.head.cmpxchgWeak(task.next, task, .acq_rel, .acquire)) |other| task.next = other;
-            }
-        }
-    }
-
-    fn execute(self: *Wave, w: *Worker, slot: *Slot, task: ?*Task) void {
-        self.executeOne(w, slot, task, null);
-        self.executeChildren(w, slot);
-    }
-
-    fn executeChildren(self: *Wave, w: *Worker, slot: *Slot) void {
-        if (slot.result == null) return;
-        var cursor = slot.children;
-        while (cursor) |child| : (cursor = child.next) {
-            if (!w.ready) break;
-            child.slot.depth = slot.depth + 1;
-            self.executeOne(w, &child.slot, null, &child.spec);
-            self.executeChildren(w, &child.slot);
-        }
-    }
-
-    fn executeOne(self: *Wave, w: *Worker, slot: *Slot, task: ?*Task, local_spec: ?*const MonoFnSpec) void {
-        defer if (slot.result != null) self.enqueue(w, slot) catch |err| {
-            slot.failure = err;
-        };
         defer w.slab.reset();
         // Errors and discoveries requiring global state are resolved by the
         // owner at this exact FIFO position, including diagnostic reporting.
-        self.lowerBody(w, slot, task, local_spec, false) catch |err| {
+        self.lowerBody(w, slot, false) catch |err| {
             if (err == error.RequiresOwner) {
                 // Repeat against an independent module for first-use statics
                 // and inherited closure bounds. Never write the frozen prefix.
                 w.slab.reset();
-                self.lowerBody(w, slot, task, local_spec, true) catch |second| {
+                self.lowerBody(w, slot, true) catch |second| {
                     w.ready = false;
                     if (second == error.OutOfMemory) slot.failure = second;
                 };
@@ -684,7 +533,7 @@ const Wave = struct {
         };
     }
 
-    fn lowerBody(self: *Wave, w: *Worker, slot: *Slot, task: ?*Task, local_spec: ?*const MonoFnSpec, isolated: bool) !void {
+    fn lowerBody(self: *Wave, w: *Worker, slot: *Slot, isolated: bool) !void {
         const a = w.memory.allocator();
         if (!w.ready) {
             if (!w.used) _ = w.memory.reset(.retain_capacity);
@@ -755,12 +604,8 @@ const Wave = struct {
             w.mono.clearRetainingCapacity();
             w.fast.clearRetainingCapacity();
         }
-        const spec = if (local_spec) |sig| sig.* else if (task) |t| blk: {
-            if (t.signature) |sig| break :blk sig.*;
-            const k = t.key;
-            break :blk try lower_traits.resolveFnSpec(a, w.ws, self.res, w.tc, k.item_id, k.self_ty, k.type_args, k.const_args, true);
-        } else parent.fn_specs.items[slot.id];
-        const abi = if (task != null or local_spec != null) try computeFnAbiFromSpec(w.tc, spec.item_id, NONE, &spec) else parent.fn_abis.items[slot.id];
+        const spec = parent.fn_specs.items[slot.id];
+        const abi = parent.fn_abis.items[slot.id];
         switch (spec.kind) {
             .fn_item => try lowerFunctionBody(a, w.ws, self.res, w.tc, &local, spec, abi, self.opts, &scratch),
             .closure => try lowerClosureBody(a, w.ws, self.res, w.tc, &local, spec, abi, self.opts, &scratch),
@@ -870,22 +715,6 @@ const Wave = struct {
             if (key == .generated and spec_row.kind != .runtime_helper) return;
             if (spec_row.kind == .closure and spec_row.param_len > 4 + @as(usize, @intFromBool(spec_row.closure_abi != .function_pointer))) return;
         }
-        if (!isolated and slot.depth < 3) {
-            for (slot.keys, local.fn_specs.items, 0..) |key, *child_spec, i| {
-                switch (key) {
-                    .closure => |c| if (c.closure_id < slot.closure_start) continue,
-                    .item => |k| if (self.sharedKey(k)) continue,
-                    else => continue,
-                }
-                const child = try a.create(Local);
-                child.* = .{ .index = i, .spec = undefined, .next = slot.children };
-                child_spec.copyTo(&child.spec);
-                slot.children = child;
-            }
-        }
-        if (local_spec != null) for (slot.keys) |key| {
-            if (key == .closure and key.closure.closure_id >= parent.closures.items.len and key.closure.closure_id < slot.closure_start) return;
-        };
         slot.data = local.module.rodata.items;
         slot.alignment = @max(local.module.rodata_alignment, if (slot.entries.len + slot.lazy.len > 0) @as(u32, 4) else 1);
         slot.externs = local.module.extern_syms.items;
@@ -1028,18 +857,6 @@ const Wave = struct {
         return try typeck.instantiateGenericType(self.gpa, self.ws, self.res, self.tc, key, subst);
     }
 
-    fn bind(self: *Wave, target: FnId, slot: *Slot) !void {
-        if (target < self.first_id) return;
-        const index = target - self.first_id;
-        if (index >= self.ready.items.len) try self.ready.appendNTimes(self.gpa, null, index + 1 - self.ready.items.len);
-        if (self.ready.items[index] == null) self.ready.items[index] = slot;
-    }
-
-    fn completed(self: *Wave, id: FnId) ?*Slot {
-        const index = id - self.first_id;
-        return if (index < self.ready.items.len) self.ready.items[index] else null;
-    }
-
     fn publish(self: *Wave, slot: *Slot) !bool {
         // A nonzero local origin keeps the builder from folding gep(0).
         // Preserve alignment when placing a worker's arena after earlier slots.
@@ -1175,23 +992,9 @@ const Wave = struct {
                 };
                 unreachable;
             },
-            .item => |key| blk: {
-                const task = lookup(self.buckets[key.item_id % self.buckets.len].load(.monotonic), key);
-                if (task) |t| if (t.assigned) |assigned| break :blk assigned;
-                const target = if (signature) |spec| try self.registerResolved(key, spec) else self.out.mono_map.get(key) orelse try lower_traits.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tc, self.out, key.item_id, key.self_ty, key.type_args, key.const_args);
-                if (task) |t| {
-                    t.assigned = target;
-                    try self.bind(target, &t.slot);
-                }
-                break :blk target;
-            },
+            .item => |key| if (signature) |spec| try self.registerResolved(key, spec) else self.out.mono_map.get(key) orelse try lower_traits.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tc, self.out, key.item_id, key.self_ty, key.type_args, key.const_args),
             .closure => |key| try lower.ensureClosureFn(self.gpa, self.ws, self.res, self.tc, self.out, key.closure_id, &key.arg_tys, key.ret_ty, key.abi),
         };
-        var cursor = slot.children;
-        while (cursor) |child| : (cursor = child.next) {
-            if (child.slot.result == null and child.slot.failure == null) continue;
-            try self.bind(slot.ids[child.index], &child.slot);
-        }
         const base = try module.addAlignedRodata(self.gpa, slot.data, slot.alignment);
         for (slot.constants) |*entry| {
             const cached = try self.out.const_rodata_cache.getOrPut(self.gpa, entry.item);
