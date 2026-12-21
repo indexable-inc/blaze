@@ -1089,3 +1089,41 @@ fn nextMarked(masks: []const Masks, comptime field: []const u8, start: usize, en
     }
     return i * 64 + @ctz(bits);
 }
+
+pub const metal_supported = apple;
+pub const scanBlocks = sme.neonScan;
+
+/// The caller owns whole, zero-padded pages. Only complete logical
+/// chunks can contribute GPU chaining values to the BLAKE3 tree.
+pub fn scanAndHashMetal(bulk: *Bulk, slab: []const u8, len: usize, masks: []Masks) ![32]u8 {
+    if (!apple) return error.UnsupportedPlatform;
+    const gpu = try bulk.device();
+    try gpu.scan(slab, masks);
+    if (len == slab.len) return gpu.blake3(slab);
+    const pages = std.heap.page_allocator;
+    const cvs = try pages.alloc([8]u32, slab.len / 1024);
+    defer pages.free(cvs);
+    try gpu.chunks(slab, cvs);
+    const Blake3 = std.crypto.hash.Blake3;
+    var state = Blake3.init(.{});
+    const empty = state.chunk;
+    // Leave the final chunk (including an exact 1024-byte tail) to
+    // std so it can apply ROOT correctly even for a single chunk.
+    const prefix = (len -| 1) / 1024;
+    for (cvs[0..prefix], 0..) |cv, i| {
+        state.cv_stack[state.cv_stack_len] = cv;
+        state.cv_stack_len += 1;
+        state.chunk.chunk_counter = i + 1;
+        // Zig 0.17 merges pending sibling CVs on the first byte of
+        // the next chunk. Discard that partial chunk when the GPU
+        // has already computed its complete CV.
+        if (i + 1 < prefix and i % 2 == 1) {
+            state.update(slab[(i + 1) * 1024 ..][0..1]);
+            state.chunk = empty;
+        }
+    }
+    state.update(slab[prefix * 1024 .. len]);
+    var digest: [32]u8 = undefined;
+    state.final(&digest);
+    return digest;
+}
