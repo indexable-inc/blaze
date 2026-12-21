@@ -60,7 +60,7 @@ pub fn parseItems(gpa: Allocator, src: []const u8, tokens: *const TokenList, cfg
     defer p.scratch.deinit(gpa);
 
     try decls.parseFile(&p);
-    if (ast.summary.macro_call_count != 0) try ast.retainCfg(gpa, cfg_env);
+    if (deferred_bodies != null or ast.summary.macro_call_count != 0) try ast.retainCfg(gpa, cfg_env);
     return ast;
 }
 
@@ -68,7 +68,7 @@ pub fn parseItems(gpa: Allocator, src: []const u8, tokens: *const TokenList, cfg
 /// instantiate methods from the same impl concurrently.
 pub fn parseBody(gpa: Allocator, src: []const u8, tokens: *const TokenList, opening: u32, function_name: u32, ast: *Ast) !NodeIndex {
     try ast.nodes.append(gpa, .{ .tag = .root, .main_tok = 0, .lhs = 0, .rhs = 0 });
-    var p = Parser{ .gpa = gpa, .src = src, .tags = tokens.items(.tag), .starts = tokens.items(.start), .lens = tokens.items(.len), .pos = opening, .function_name = function_name, .ast = ast };
+    var p = Parser{ .gpa = gpa, .src = src, .tags = tokens.items(.tag), .starts = tokens.items(.start), .lens = tokens.items(.len), .pos = opening, .function_name = function_name, .cfg_env = &ast.cfg_env, .ast = ast };
     defer p.scratch.deinit(gpa);
     const block = try @import("blocks.zig").parseBlock(&p);
     if (ast.summary.error_count != 0) return error.InvalidLibraryBody;

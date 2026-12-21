@@ -446,7 +446,7 @@ pub const Workspace = struct {
     }
 
     pub fn addSource(self: *Workspace, gpa: Allocator, crate_name: []const u8, src_in: []const u8, outline_only: bool) !void {
-        const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
+        const cfg_env = macro.CfgEnv{ .is_test = self.include_tests and !outline_only };
         var committed = false;
         var owned = try lang.expandBlazeSource(gpa, crate_name, src_in);
         errdefer if (!committed) if (owned) |buf| gpa.free(buf);

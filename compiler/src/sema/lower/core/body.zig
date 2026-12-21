@@ -319,11 +319,18 @@ pub fn lowerFunctionBody(
 
     if (res.declaring_block.get(spec.item_id)) |block| try lowerer.bindEnclosingItems(block);
     const outline = lowerer.ast();
-    var private: parser.Ast = .{};
-    defer private.deinit(gpa);
-    const body = if (if (ws.library_file == fi) ws.deferred_bodies.get(node) else null) |opening| blk: {
-        const block = try parser.parseBody(gpa, ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi].tokens, opening, outline.fnInfo(node).name_tok, &private);
-        lowerer.macro_ast = try @import("../expr/macros.zig").retainMacroAst(&lowerer, &private);
+    const opening = if (ws.library_file == fi) ws.deferred_bodies.get(node) else null;
+    const body = if (opening) |start| blk: {
+        if (out.parsed_bodies.get(spec.item_id)) |parsed| {
+            lowerer.macro_ast = parsed.tree;
+            break :blk parsed.block;
+        }
+        var private: parser.Ast = .{ .cfg_env = outline.cfg_env };
+        defer private.deinit(gpa);
+        const block = try parser.parseBody(gpa, ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi].tokens, start, outline.fnInfo(node).name_tok, &private);
+        const tree = try @import("../expr/macros.zig").retainMacroAst(&lowerer, &private);
+        try out.parsed_bodies.put(gpa, spec.item_id, .{ .tree = tree, .block = block });
+        lowerer.macro_ast = tree;
         break :blk block;
     } else outline.fnInfo(node).body;
     defer lowerer.macro_ast = null;

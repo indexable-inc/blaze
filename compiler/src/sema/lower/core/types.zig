@@ -223,6 +223,9 @@ pub const LoweredModule = struct {
 
     into_iter_items: std.AutoHashMapUnmanaged(struct { file: FileId, node: NodeIndex }, ItemId) = .empty,
 
+    // Parsed once per reached declaration, shared by its specializations.
+    // The retained syntax trees are owned by macro_asts.
+    parsed_bodies: std.AutoHashMapUnmanaged(ItemId, struct { tree: *parser.Ast, block: NodeIndex }) = .empty,
     macro_asts: std.ArrayListUnmanaged(*parser.Ast) = .empty,
     lazy_vtables: std.ArrayListUnmanaged(LazyVtable) = .empty,
     lazy_vtable_items: std.ArrayListUnmanaged(ItemId) = .empty,
@@ -305,6 +308,7 @@ pub const LoweredModule = struct {
             tree.deinit(gpa);
             gpa.destroy(tree);
         }
+        self.parsed_bodies.deinit(gpa);
         self.macro_asts.deinit(gpa);
         self.test_fns.deinit(gpa);
         self.fn_by_name.deinit(gpa);

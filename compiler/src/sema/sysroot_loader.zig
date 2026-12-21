@@ -381,3 +381,25 @@ test "explicit intrinsic paths resolve the indexed declaration" {
     try run(&ws, "local_owner", 1);
     try std.testing.expectError(error.UnsupportedIntrinsic, run(&ws, "missing_op", 1));
 }
+
+test "generic library bodies are parsed once and unreachable bodies stay deferred" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "consumer",
+        \\fn unused(n: u64) -> u32 { n.count_ones() }
+        \\#[test] fn check() {
+        \\    assert!(Some(3u8).is_some());
+        \\    assert!(Some(3u64).is_some());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try @import("typeck.zig").checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var out = try @import("lower.zig").lowerWorkspace(gpa, &ws, &res, &tc, .{ .test_mode = true, .test_filter = "check" });
+    defer out.deinit(gpa);
+    try std.testing.expect(ws.deferred_bodies.count() > 1);
+    try std.testing.expectEqual(1, out.parsed_bodies.count());
+    var keys = out.parsed_bodies.keyIterator();
+    try std.testing.expectEqualStrings("is_some", ws.interner.get(res.items.items(.name)[keys.next().?.*]));
+}
