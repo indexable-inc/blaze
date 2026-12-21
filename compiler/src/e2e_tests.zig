@@ -2228,6 +2228,75 @@ test "e2e 25: ripgrep Cargo.lock registry dependencies reuse verified .zbp inter
         try testing.expect(deltas[deltas.len / 2] < 2.0);
 }
 
+test "e2e small resolved source skips automatic structural lexing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const env = [_:null]?[*:0]const u8{"BLAZE_GPU_LEX=auto"};
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(testing.allocator, testing.io, "tiny", "fn main() {}", .{
+        .environ = .{ .block = .{ .slice = &env } },
+    });
+    defer ws.deinit(testing.allocator);
+    try testing.expectEqual(1, ws.totalFns());
+    try testing.expect(ws.lex_telemetry == null);
+}
+
+test "e2e global registry shares a locked dependency across workspaces with identical binaries" {
+    const build = @import("cli/build_cmd.zig");
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var first: ?[]const u8 = null;
+    for (0..2) |i| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+            \\[package]
+            \\name = "consumer"
+            \\version = "0.1.0"
+            \\[dependencies]
+            \\cfg-if = "1.0.5"
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data =
+            \\version = 4
+            \\[[package]]
+            \\name = "consumer"
+            \\version = "0.1.0"
+            \\dependencies = ["cfg-if"]
+            \\[[package]]
+            \\name = "cfg-if"
+            \\version = "1.0.5"
+            \\source = "registry+https://github.com/rust-lang/crates.io-index"
+            \\checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+        });
+        try tmp.dir.createDirPath(io, "src");
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/main.rs", .data =
+            \\cfg_if::cfg_if! {
+            \\    if #[cfg(unix)] { fn answer() -> i32 { 42 } }
+            \\    else { fn answer() -> i32 { 1 } }
+            \\}
+            \\fn main() -> i32 { answer() }
+        });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var sink = Io.Writer.Allocating.init(a);
+        defer sink.deinit();
+        // Bypass executable restoration so both builds exercise the dependency loader.
+        try testing.expectEqual(0, try build.emitBuild(testing.allocator, io, &sink.writer, .{
+            .target = .{ .positional = root, .refresh = true, .quiet = true },
+            .out = try std.fs.path.join(a, &.{ root, "consumer" }),
+            .stats = true,
+            .load = .{ .resolve_cargo_lock = true, .environ = testing.environ },
+        }));
+        const bytes = try tmp.dir.readFileAlloc(io, "consumer", a, .limited(1024 * 1024));
+        try testing.expect(bytes.len > 0);
+        if (i == 0) {
+            first = bytes;
+        } else {
+            try testing.expect(std.mem.indexOf(u8, sink.written(), "global_registry_hits=1") != null);
+            try testing.expectEqualSlices(u8, first.?, bytes);
+        }
+    }
+}
+
 test "e2e 26: blaze test executes both upstream cfg-if 1.0.5 tests from ripgrep's lockfile" {
     try expectLockedTests("cfg-if", "1.0.5", null, 2);
 }

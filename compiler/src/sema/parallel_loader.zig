@@ -39,6 +39,41 @@ pub fn ensureShards(gpa: Allocator, ws: *Workspace, count: usize) !void {
     ws.shards = next;
 }
 
+const registry = @import("../store/registry_store.zig");
+const dep_pack = @import("../store/dep_pack.zig");
+
+pub const Interface = struct {
+    owner: dep_pack.Pack,
+    macros: []const u8,
+
+    pub fn deinit(self: *Interface) void {
+        self.owner.deinit();
+    }
+
+    // Registry extents verify the entire content digest before exposing bytes.
+    // Read only the first ZBP2 row written below. The extent owns the mapping,
+    // so opening or unmapping the embedded pack as a standalone file is invalid.
+    fn inputs(owner: *const dep_pack.Pack, key: cas.ContentId) ![]const u8 {
+        const b = owner.bytes();
+        if (b.len < 64 or !std.mem.eql(u8, b[0..4], "ZBP2") or std.mem.readInt(u32, b[4..8], .little) != 1)
+            return error.InvalidDepPack;
+        const n: usize = std.mem.readInt(u32, b[8..12], .little);
+        const slots: usize = std.mem.readInt(u32, b[12..16], .little);
+        const names: usize = std.mem.readInt(u32, b[16..20], .little);
+        const exports: usize = std.mem.readInt(u32, b[20..24], .little);
+        const start = 64 + 48 * n + 4 * slots;
+        if (n == 0 or start + names + exports != b.len or names < metadata.len or
+            std.mem.readInt(u32, b[64..68], .little) != 0 or
+            std.mem.readInt(u32, b[64 + 4 * n ..][0..4], .little) != metadata.len or
+            !std.mem.eql(u8, b[start..][0..metadata.len], metadata) or
+            !cas.idEql(b[64 + 8 * n ..][0..32].*, key) or
+            std.mem.readInt(u32, b[64 + 40 * n ..][0..4], .little) != 0) return error.InvalidDepPack;
+        const len = std.mem.readInt(u32, b[64 + 44 * n ..][0..4], .little);
+        if (len == 0 or len > exports) return error.InvalidDepPack;
+        return b[start + names ..][0..len];
+    }
+};
+
 const Job = struct {
     spec: CrateLoadSpec,
     paths: std.StringHashMapUnmanaged(*Node) = .empty,
@@ -51,9 +86,11 @@ const Job = struct {
     path: ?[]const u8 = null,
     key: cas.ContentId = undefined,
     tier: SysrootTier = undefined,
-    pack: ?dep_store.MappedZbp = null,
+    pack: ?Interface = null,
+    scope: ?registry.Registry = null,
+    registry_key: registry.Key = undefined,
 
-    fn probe(self: *Job, tmp: Allocator, opts: api.LoadOptions) !void {
+    fn probe(self: *Job, tmp: Allocator, opts: api.LoadOptions, shared: ?registry.Registry) !void {
         const pkg = self.spec.locked orelse return;
         const environ = opts.environ;
         const home = api.lookupEnv(environ, "HOME") orelse return error.MissingHome;
@@ -65,25 +102,27 @@ const Job = struct {
         }
 
         const dir = try std.fs.path.join(tmp, &.{ home, ".blaze/cache/zig-v1/deps" });
-        const key = api.depPackKey(pkg, checksum, self.spec.cfg, opts.include_tests);
+        const features = api.depPackKey(pkg, checksum, self.spec.cfg, opts.include_tests);
+        if (isCratesIo(pkg)) {
+            self.scope = shared.?;
+            self.registry_key = .{ .crate_name = pkg.name, .version = pkg.version, .source_blake3 = cas.hashRaw(checksum), .features_hash = features, .target_triple = opts.target };
+        }
+        const key = if (self.scope != null) self.registry_key.valId() else features;
         const path = try std.fmt.allocPrint(tmp, "{s}/{s}-{s}-{s}.zbp", .{ dir, pkg.name, pkg.version, std.fmt.bytesToHex(key, .lower) });
         self.path = path;
         self.key = key;
-        if (dep_store.openZbpMmapVerified(path)) |mapped| {
-            var pack = mapped;
-
-            if (pack.lookup(metadata)) |entry| {
-                if (cas.idEql(entry.sig_hash, key) and entry.export_slice.len >= 1 and entry.export_slice[0] <= @backingInt(SysrootTier.std)) {
-                    self.pack = pack;
-                    self.tier = @fromBackingInt(@intCast(entry.export_slice[0]));
-                    return;
-                }
-            }
-            pack.deinit();
-        } else |err| switch (err) {
-            error.NotFound, error.InvalidMagic, error.UnsupportedVersion, error.TruncatedObject, error.CorruptBounds, error.CorruptDigest, error.CorruptHashTable => {},
-            else => return err,
-        }
+        var owner: dep_pack.Pack = if (self.scope) |*scope|
+            try dep_pack.lookup(scope, self.registry_key, path) orelse return
+        else
+            .{ .local = dep_store.openZbpMmapVerified(path) catch |err| switch (err) {
+                error.NotFound => return,
+                else => return err,
+            } };
+        errdefer owner.deinit();
+        const inputs = try Interface.inputs(&owner, key);
+        if (inputs[0] > @backingInt(SysrootTier.std)) return error.InvalidDepPack;
+        self.tier = @fromBackingInt(@intCast(inputs[0]));
+        self.pack = .{ .owner = owner, .macros = inputs[1..] };
     }
     fn write(self: *Job, ws: *const Workspace) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -107,7 +146,8 @@ const Job = struct {
         errdefer pack.deinit();
         const entry = pack.lookup(metadata) orelse return error.InvalidDepPack;
         if (!cas.idEql(entry.sig_hash, key)) return error.DepPackChanged;
-        self.pack = pack;
+        if (self.scope) |*scope| try scope.publish(self.registry_key, &pack);
+        self.pack = .{ .owner = .{ .local = pack }, .macros = entry.export_slice[1..] };
     }
 
     // Isolate generated modules and all mutable symbol tables until join.
@@ -143,6 +183,7 @@ const Job = struct {
         if (self.pack != null) {
             try self.attach(gpa, ws);
             ws.dep_pack_hits += 1;
+            if (self.scope) |scope| ws.global_registry_hits += scope.global_registry_hits;
         }
     }
 
@@ -265,7 +306,14 @@ pub fn locate(a: Allocator, io: std.Io, dir: []const u8, base: []const u8, root:
     return null;
 }
 
+fn isCratesIo(pkg: *const manifest.LockPackage) bool {
+    const source = pkg.source orelse return false;
+    return std.mem.eql(u8, source, "registry+https://github.com/rust-lang/crates.io-index") or
+        std.mem.eql(u8, source, "sparse+https://index.crates.io/");
+}
+
 const Tasks = struct {
+    scope: ?registry.Registry = null,
     io: std.Io,
     ws: *Workspace,
     opts: api.LoadOptions,
@@ -274,7 +322,7 @@ const Tasks = struct {
 
     fn probe(self: *Tasks, i: usize, w: *Worker) void {
         const job = &self.jobs[i];
-        job.probe(self.ws.shards[w.worker_id].allocator(), self.opts) catch |err| {
+        job.probe(self.ws.shards[w.worker_id].allocator(), self.opts, self.scope) catch |err| {
             job.failure = err;
         };
     }
@@ -440,8 +488,21 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     defer for (jobs) |*job| {
         if (job.pack) |*pack| pack.deinit();
     };
+    const probe_start = std.Io.Clock.awake.now(io);
     var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
+    // Borrow one directory across workers. Each job owns its hit counter.
+    for (specs) |spec| {
+        const pkg = spec.locked orelse continue;
+        if (!isCratesIo(pkg)) continue;
+        const home = try std.Io.Dir.openDirAbsolute(io, api.lookupEnv(opts.environ, "HOME") orelse return error.MissingHome, .{});
+        defer home.close(io);
+        tasks.scope = try registry.Registry.open(std.heap.smp_allocator, io, home);
+        break;
+    }
+    defer if (tasks.scope) |*scope| scope.close();
     pool.parallelFor(jobs.len, &tasks, Tasks.probe);
+    const parse_start = std.Io.Clock.awake.now(io);
+    ws.dep_probe_ns = probe_start.durationTo(parse_start).nanoseconds;
     var sched = Scheduler{ .tmp = tmp, .io = io, .ws = ws };
     var misses: std.ArrayListUnmanaged(*Job) = .empty;
     for (jobs) |*job| {
@@ -457,6 +518,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
         const worker_count = pool.threadCount();
         pool.parallelFor(worker_count, &sched, Scheduler.worker);
     }
+    ws.parse_expand_ns = parse_start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
     if (sched.failure) |err| return err;
     for (jobs) |*job| {
         if (job.root) |root| try root.check(tmp);
