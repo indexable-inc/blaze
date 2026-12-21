@@ -121,23 +121,10 @@ pub fn virtualMethods(self: *FnLowerer, ty: TypeId) ![]const ItemId {
     return slots.items;
 }
 
-pub fn dynImpl(self: *FnLowerer, concrete: TypeId, trait: ItemId) ?resolve.TraitImplRow {
-    const owner = receiverItem(self.tctx, concrete);
-    var next = self.res.first_impl.get(owner);
-    while (next) |index| {
-        const row = self.res.trait_impls.items[index];
-        if (row.trait_item == trait) return row;
-        next = row.next_for_owner;
-    }
-    next = self.res.first_blanket_impl.get(trait);
-    while (next) |index| {
-        const row = self.res.trait_impls.items[index];
-        next = row.next_for_owner;
-        const bound = row.blanket_bound orelse continue;
-        if (bound == .empty or self.res.hasItemTraitImpl(owner, bound)) return row;
-    }
-    return null;
-}
+const selection = @import("selection.zig");
+const ti = @import("../../trait_index.zig");
+
+pub const dynImpl = selection.dynImpl;
 
 pub const DynOverrides = std.AutoHashMapUnmanaged(struct { trait: ItemId, name: SymId }, ItemId);
 
@@ -306,17 +293,18 @@ pub fn coerceToDynTrait(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Va
         const trait_item = self.tctx.types.items(.b)[key.trait_ty] - 1;
         var overrides: DynOverrides = .empty;
         defer overrides.deinit(self.gpa);
-        var checked: std.AutoHashMapUnmanaged(ItemId, void) = .empty;
-        defer checked.deinit(self.gpa);
-        try checked.put(self.gpa, trait_item, {});
-        try self.collectDynOverrides(concrete, trait_item, &overrides);
+        // Scope completed override sets to this vtable. Repeated slots of
+        // the same trait share selection, even across supertrait diamonds.
+        const checked = try self.gpa.create(ti.GoalCache);
+        defer self.gpa.destroy(checked);
+        checked.* = .{};
+        try collectOnce(self, concrete, trait_item, &overrides, checked);
         const callees = try self.gpa.alloc(FnId, methods.len);
         defer self.gpa.free(callees);
         for (methods, callees) |declaration, *callee| {
             const method = self.res.items.items(.name)[declaration];
             const slot_trait = self.res.virtual_method_trait.get(declaration) orelse trait_item;
-            if (!(try checked.getOrPut(self.gpa, slot_trait)).found_existing)
-                try self.collectDynOverrides(concrete, slot_trait, &overrides);
+            try collectOnce(self, concrete, slot_trait, &overrides, checked);
             const item = overrides.get(.{ .trait = slot_trait, .name = method }) orelse default: {
                 const tree = &self.ws.files.items(.ast)[self.res.items.items(.file_id)[declaration]];
                 if (tree.fnInfo(self.res.items.items(.ast_node)[declaration]).body == parser.null_node)
@@ -369,4 +357,14 @@ pub fn emitDynCallPrepared(self: *FnLowerer, recv: Val, name: []const u8, args: 
     const addr = try relativeTarget(self, entry);
     const data = Val{ .kind = .scalar, .ty = spec.params[0].ty, .val = recv.val };
     return self.emitAbiCall(spec, abi, addr, data, eval_args[0..argc]);
+}
+
+fn collectOnce(self: *FnLowerer, concrete: TypeId, trait: ItemId, overrides: *DynOverrides, cache: *ti.GoalCache) !void {
+    const goal = ti.Goal{ .trait = self.res.items.items(.name)[trait], .self_shape_hash = concrete, .arg_shape_hash = trait };
+    if (cache.get(goal) != null) {
+        selection.hits.cached += 1;
+        return;
+    }
+    try self.collectDynOverrides(concrete, trait, overrides);
+    cache.put(goal, .{ .found = trait });
 }

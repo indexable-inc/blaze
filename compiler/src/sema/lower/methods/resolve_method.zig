@@ -392,13 +392,17 @@ pub fn lookupDotMethod(self: *FnLowerer, ty: TypeId, owner: SymId, name: SymId) 
     return selected orelse fallback;
 }
 
+const selection = @import("../traits/selection.zig");
 pub fn lookupTraitMethod(self: *FnLowerer, ty: TypeId, owner: SymId, trait_sym: SymId, name: SymId) ?ItemId {
     const item = receiverItem(self.tctx, ty);
     if (item != NONE) {
-        const head = self.res.item_trait_methods.get(.{ .owner = item, .name = name }) orelse return null;
+        const head = if (self.res.indexed_impls == self.res.trait_impls.items.len)
+            selection.indexed(self.res, .nominal, trait_sym, self.res.nominalOwner(item), name) orelse return null
+        else
+            self.res.item_trait_methods.get(.{ .owner = item, .name = name }) orelse return null;
         return self.selectMethod(ty, head, trait_sym, null);
     }
-    return self.res.impl_methods.get(.{ .owner = owner, .trait_name = trait_sym, .method = name });
+    return selection.indexed(self.res, .builtin, trait_sym, owner.index(), name);
 }
 
 fn inheritedMethod(self: *FnLowerer, ty: TypeId, owner: SymId, trait: ItemId, name: SymId, fuel: *usize) ?ItemId {
@@ -452,10 +456,8 @@ pub fn builtinImplMethod(self: *FnLowerer, symbol: SymId, name: SymId, ty: TypeI
         cursor = row.next_for_owner;
         const ast_file = &self.ws.files.items(.ast)[row.file_id];
         const info = ast_file.implInfo(row.impl_node);
-        const method = for (info.members) |member| {
-            const item = self.res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
-            if (self.res.items.items(.name)[item] == name) break item;
-        } else blk: {
+        // Unqualified calls still need every visible trait for ambiguity.
+        const method = builtinOverride(self.res, row, symbol, name) orelse blk: {
             const item = self.res.trait_methods.get(.{ .owner_type = row.trait_name, .method_name = name }) orelse continue;
             const decl = &self.ws.files.items(.ast)[self.res.items.items(.file_id)[item]];
             if (decl.fnInfo(self.res.items.items(.ast_node)[item]).body == parser.null_node) continue;
@@ -630,4 +632,13 @@ pub fn fieldOwner(self: *FnLowerer, item: ItemId) ?TypeId {
         }
     }
     return candidate;
+}
+
+fn builtinOverride(res: *const root.resolve.ResolveResult, row: root.resolve.TraitImplRow, symbol: SymId, name: SymId) ?ItemId {
+    const id = selection.indexed(res, .builtin, row.trait_name, symbol.index(), name) orelse return null;
+    if (res.items.items(.file_id)[id] == row.file_id and res.items.items(.impl_node)[id] == row.impl_node) return id;
+    for (selection.overloads(res, .builtin, row.trait_name, symbol.index(), name)) |entry| {
+        if (res.items.items(.file_id)[entry.item] == row.file_id and res.items.items(.impl_node)[entry.item] == row.impl_node) return entry.item;
+    }
+    return null;
 }

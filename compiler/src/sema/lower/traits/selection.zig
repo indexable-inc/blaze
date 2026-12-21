@@ -15,6 +15,30 @@ const MonoKey = root.MonoKey;
 const FnLowerer = root.FnLowerer;
 const isRawPointer = @import("mono.zig").isRawPointer;
 
+const ti = @import("../../trait_index.zig");
+pub threadlocal var hits: struct { concrete: usize = 0, blanket: usize = 0, cached: usize = 0 } = .{};
+
+pub fn indexed(res: *const resolve.ResolveResult, domain: ti.Domain, trait: SymId, owner: u32, method: SymId) ?ItemId {
+    const id = res.trait_index.get(domain, trait, owner, method) orelse return null;
+    hits.concrete += 1;
+    return id;
+}
+
+fn compare(a: ti.FlatMethodEntry, b: ti.FlatMethodEntry) std.math.Order {
+    if (a.trait != b.trait) return std.math.order(a.trait.index(), b.trait.index());
+    if (a.owner != b.owner) return std.math.order(a.owner, b.owner);
+    return std.math.order(a.method.index(), b.method.index());
+}
+
+// A discriminator omits trait arguments and declaration scope. Only consult
+// the equal range when the preferred leaf fails those extra constraints.
+pub fn overloads(res: *const resolve.ResolveResult, domain: ti.Domain, trait: SymId, owner: u32, method: SymId) []const ti.FlatMethodEntry {
+    const rows = res.trait_index.tables.get(domain).items;
+    const key = ti.FlatMethodEntry{ .trait = trait, .owner = owner, .method = method, .item = 0 };
+    const lo, const hi = std.sort.equalRange(ti.FlatMethodEntry, rows, key, compare);
+    return rows[lo..hi];
+}
+
 pub fn lookupIndexImpl(
     gpa: Allocator,
     ws: *workspace.Workspace,
@@ -26,53 +50,70 @@ pub fn lookupIndexImpl(
 ) Allocator.Error!?ItemId {
     const trait_name = ws.interner.lookup(if (mutable) "IndexMut" else "Index") orelse return null;
     const method_name = ws.interner.lookup(if (mutable) "index_mut" else "index") orelse return null;
-    const Owner = struct { head: ?usize = null, ty: TypeId = typeck.TY_ERROR };
+    const Owner = struct { key: ?u32 = null, domain: ti.Domain = .builtin, ty: TypeId = typeck.TY_ERROR };
     var owners: [3]Owner = @splat(.{});
     const tag = tctx.types.items(.tag)[indexed_ty];
     switch (tag) {
-        .struct_ty, .enum_ty => owners[0] = .{ .head = res.first_impl.get(FnLowerer.receiverItem(tctx, indexed_ty)), .ty = indexed_ty },
+        .struct_ty, .enum_ty => owners[0] = .{ .domain = .nominal, .key = res.nominalOwner(FnLowerer.receiverItem(tctx, indexed_ty)), .ty = indexed_ty },
         .vec_ty, .array, .slice, .prim => {
             const elem = if (tag == .vec_ty or tag == .array) tctx.types.items(.a)[indexed_ty] else tctx.sliceElemType(indexed_ty) orelse return null;
             if (tag == .vec_ty) {
-                if (ws.interner.lookup("Vec")) |sym| owners[0] = .{ .head = res.first_builtin_impl.get(sym), .ty = indexed_ty };
+                if (ws.interner.lookup("Vec")) |sym| owners[0] = .{ .key = sym.index(), .ty = indexed_ty };
             }
             const slice = try tctx.internSlice(gpa, elem);
             if (elem == typeck.TY_U8) {
-                if (ws.interner.lookup("[u8]")) |sym| owners[1] = .{ .head = res.first_builtin_impl.get(sym), .ty = slice };
+                if (ws.interner.lookup("[u8]")) |sym| owners[1] = .{ .key = sym.index(), .ty = slice };
             }
-            if (ws.interner.lookup("slice")) |sym| owners[2] = .{ .head = res.first_builtin_impl.get(sym), .ty = slice };
+            if (ws.interner.lookup("slice")) |sym| owners[2] = .{ .key = sym.index(), .ty = slice };
         },
         else => return null,
     }
     for (owners) |owner| {
-        var cursor = owner.head;
-        while (cursor) |index| {
-            const row = res.trait_impls.items[index];
-            cursor = row.next_for_owner;
-            if (row.trait_name != trait_name) continue;
-            const ast = &ws.files.items(.ast)[row.file_id];
-            const info = ast.implInfo(row.impl_node);
-            const method = for (info.members) |member| {
-                const item = res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
-                if (res.items.items(.name)[item] == method_name) break item;
-            } else continue;
-            const subst = try implReceiverSubst(gpa, ws, res, tctx, method, owner.ty);
-            const target = try typeck.resolveTypeNodeWithSubst(gpa, ws, res, tctx, row.file_id, info.self_ty, &subst);
-            if (target != owner.ty) continue;
-
-            // Trait paths store their generic arguments as a token span.
-            const tags = ws.files.items(.lexed)[row.file_id].tokens.items(.tag);
-            var open = ast.nodes.items(.lhs)[info.trait_ty];
-            const end = ast.nodes.items(.rhs)[info.trait_ty];
-            while (open < end and tags[open] != .lt) open += 1;
-            if (open + 2 >= end) continue;
-            const close = if (tags[end - 1] == .shr) end else end - 1;
-            const arg_end = if (tags[close - 1] == .comma) close - 1 else close;
-            const arg = try typeck.resolveTypePathTokens(gpa, ws, res, tctx, row.file_id, open + 1, arg_end, &subst);
-            if (arg != typeck.TY_ERROR and arg == idx_ty) return method;
+        const key = owner.key orelse continue;
+        if (owner.domain == .nominal and res.indexed_impls != res.trait_impls.items.len) {
+            var next = res.first_impl.get(key);
+            while (next) |i| {
+                if (i < res.indexed_impls) break;
+                const row = res.trait_impls.items[i];
+                next = row.next_for_owner;
+                if (row.trait_name != trait_name) continue;
+                const tree = &ws.files.items(.ast)[row.file_id];
+                for (tree.implInfo(row.impl_node).members) |member| {
+                    const id = res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
+                    if (res.items.items(.name)[id] == method_name and try matchesIndex(gpa, ws, res, tctx, id, owner.ty, idx_ty)) return id;
+                }
+            }
+        }
+        const first = indexed(res, owner.domain, trait_name, key, method_name) orelse continue;
+        if (try matchesIndex(gpa, ws, res, tctx, first, owner.ty, idx_ty)) return first;
+        var alternatives = overloads(res, owner.domain, trait_name, key, method_name);
+        while (alternatives.len != 0) {
+            const id = alternatives[alternatives.len - 1].item;
+            alternatives = alternatives[0 .. alternatives.len - 1];
+            if (id != first and try matchesIndex(gpa, ws, res, tctx, id, owner.ty, idx_ty)) return id;
         }
     }
     return null;
+}
+
+fn matchesIndex(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tctx: *typeck.TypeContext, method: ItemId, receiver: TypeId, idx_ty: TypeId) !bool {
+    const file = res.items.items(.file_id)[method];
+    const ast = &ws.files.items(.ast)[file];
+    const info = ast.implInfo(res.items.items(.impl_node)[method]);
+    const subst = try implReceiverSubst(gpa, ws, res, tctx, method, receiver);
+    const target = try typeck.resolveTypeNodeWithSubst(gpa, ws, res, tctx, file, info.self_ty, &subst);
+    if (target != receiver) return false;
+
+    // Trait paths store their generic arguments as a token span.
+    const tags = ws.files.items(.lexed)[file].tokens.items(.tag);
+    var open = ast.nodes.items(.lhs)[info.trait_ty];
+    const end = ast.nodes.items(.rhs)[info.trait_ty];
+    while (open < end and tags[open] != .lt) open += 1;
+    if (open + 2 >= end) return false;
+    const close = if (tags[end - 1] == .shr) end else end - 1;
+    const arg_end = if (tags[close - 1] == .comma) close - 1 else close;
+    const arg = try typeck.resolveTypePathTokens(gpa, ws, res, tctx, file, open + 1, arg_end, &subst);
+    return arg != typeck.TY_ERROR and arg == idx_ty;
 }
 
 pub fn fixedAliasSelf(tctx: *const typeck.TypeContext, item: ItemId) ?TypeId {
@@ -418,4 +459,52 @@ pub fn registerRelaxedDefaults(scratch: Allocator, ws: *const workspace.Workspac
             }
         }
     }
+}
+
+pub fn dynImpl(self: *FnLowerer, concrete: TypeId, trait: ItemId) ?resolve.TraitImplRow {
+    const owner = FnLowerer.receiverItem(self.tctx, concrete);
+    const res = self.res;
+    const name = res.items.items(.name)[trait];
+    if (res.indexed_impls != res.trait_impls.items.len) {
+        var next = res.first_impl.get(owner);
+        while (next) |i| {
+            if (i < res.indexed_impls) break;
+            const row = res.trait_impls.items[i];
+            if (row.trait_item == trait) return row;
+            next = row.next_for_owner;
+        }
+    }
+    if (indexed(res, .nominal, name, owner, .empty)) |id| {
+        const row = res.trait_impls.items[id];
+        if (row.trait_item == trait) return row;
+        for (overloads(res, .nominal, name, owner, .empty)) |entry| {
+            const other = res.trait_impls.items[entry.item];
+            if (other.trait_item == trait) return other;
+        }
+    }
+    if (!res.first_blanket_impl.contains(trait)) return null;
+    // Match the resolver's newest-first precedence, including across chunks.
+    // Bound self parameters have an unconstrained constructor mask.
+    const mask = ti.signature(name, .any, .empty);
+    var candidates: [128]u32 = undefined;
+    var end = res.trait_index.masks.items.len;
+    while (end != 0) {
+        const start = (end - 1) / candidates.len * candidates.len;
+        var chunk = ti.TraitIndex{};
+        chunk.masks.items = @alignCast(res.trait_index.masks.items[start..end]);
+        chunk.blankets.items = res.trait_index.blankets.items[start..end];
+        var matches = chunk.filterBlankets(mask, &candidates);
+        while (matches.len != 0) {
+            const row = res.trait_impls.items[matches[matches.len - 1]];
+            matches = matches[0 .. matches.len - 1];
+            if (row.trait_item != trait or row.is_ref_blanket) continue;
+            const bound = row.blanket_bound orelse continue;
+            if (bound == .empty or res.hasItemTraitImpl(owner, bound)) {
+                hits.blanket += 1;
+                return row;
+            }
+        }
+        end = start;
+    }
+    return null;
 }
