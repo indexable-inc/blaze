@@ -1,3 +1,11 @@
+//! plan(arena, &cache, dir, options) reads Cargo.toml and the workspace lock.
+//! debug(units, writer) lists units with dependency indices. Keep both arenas alive.
+//! Cache expects index/<name> JSON lines and src/<name>-<version>/Cargo.toml.
+//! Supply Cache.online only to refresh the index. No source downloads or execution.
+//!
+//! blaze ladder <top> --rung=graph reports the first missing source per failed root.
+//! Add --unlocked to ignore lockfiles or --oracle to compare index selections
+//! through each root publication date against the withheld lockfile.
 const std = @import("std");
 const m = @import("model.zig");
 const A = std.mem.Allocator;
@@ -164,5 +172,43 @@ test "rust.package backtrack a compatible selection and split build features" {
         try t.expect(nodes[2].host and !nodes[1].host);
         try t.expectEqual(@as(usize, @intFromBool(resolver == 1)), nodes[1].features.len);
         try t.expectEqualStrings("extra", nodes[2].features[0]);
+    }
+}
+
+test "rust.package resolver preference, links and locked yanks" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cache = .{ .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
+    const data =
+        \\{"name":"child","vers":"1.0.0","deps":[],"features":{},"yanked":false}
+        \\{"name":"child","vers":"1.1.0","deps":[],"features":{},"yanked":false,"links":"native","rust_version":"1.77"}
+        \\{"name":"child","vers":"1.2.0","deps":[],"features":{},"yanked":true}
+    ;
+    try c.headers.put(a, "child", try index.parse(a, data));
+    const lock = try Lock.parse(a,
+        \\version = 4
+        \\[[package]]
+        \\name = "parent"
+        \\version = "0.1.0"
+        \\dependencies = [
+        \\ "child",
+        \\]
+        \\[[package]]
+        \\name = "child"
+        \\version = "1.2.0"
+        \\source = "registry+https://github.com/rust-lang/crates.io-index"
+    );
+    const Case = struct { resolver: u8, links: ?S = null, locked: bool = false, want: S };
+    for ([_]Case{
+        .{ .resolver = 2, .want = "1.1.0" },
+        .{ .resolver = 3, .want = "1.0.0" },
+        .{ .resolver = 2, .links = "native", .want = "1.0.0" },
+        .{ .resolver = 3, .locked = true, .want = "1.2.0" },
+    }) |case| {
+        const root: m.Package = .{ .name = "parent", .version = "0.1.0", .resolver = case.resolver, .rust_version = "1.75", .links = case.links, .deps = &.{.{ .package = "child", .name = "alias", .req = "1" }} };
+        const nodes = try resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .lock = if (case.locked) lock else .{} });
+        try t.expectEqualStrings(case.want, nodes[1].pkg.version);
     }
 }
