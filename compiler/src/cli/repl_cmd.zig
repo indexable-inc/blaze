@@ -16,6 +16,11 @@ const typeck = @import("../sema/typeck.zig");
 const lower = @import("../sema/lower.zig");
 const jit = @import("../codegen/jit.zig");
 const arm = @import("../codegen/aarch64.zig");
+const opt = @import("../ir/opt.zig");
+const images = @import("../store/jit_image.zig");
+const summary = @import("../store/fn_summary.zig");
+const Blake3 = std.crypto.hash.Blake3;
+const release_tier = 1;
 const max_size = 1 << 20;
 const supported = builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin();
 
@@ -32,6 +37,7 @@ const Result = struct {
     diagnostics: []const typeck.Diagnostic = &.{},
     session: Bytes = "default",
     step_valid: ?Bytes = null,
+    jit_cache_hit: bool = false,
     elapsed_ms: f64 = 0,
 
     fn failure(a: A, kind: Bytes) !Result {
@@ -43,11 +49,9 @@ extern "c" fn sandbox_init(profile: [*:0]const u8, flags: u64, message: ?*?[*:0]
 
 // Drain stdout concurrently with execution. A successful child appends its
 // scalar return register as a fixed-size trailer, outside the text protocol.
-fn execute(a: A, module: *lower.LoweredModule, ty: typeck.TypeId) !Result {
+fn execute(a: A, image: images.Image, hit: bool) !Result {
     if (comptime !supported) return error.UnsupportedPlatform;
-    const entry = module.main_fn orelse return error.NoMain;
-    var compiled = try arm.compileModule(a, &module.module, .native);
-    defer compiled.deinit(a);
+    if (image.kind != .scalar and image.kind != .void_ret) return error.InvalidReplImage;
     var fds: [2]c_int = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     defer _ = std.c.close(fds[0]);
@@ -59,9 +63,9 @@ fn execute(a: A, module: *lower.LoweredModule, ty: typeck.TypeId) !Result {
         _ = std.c.close(0);
         _ = std.c.alarm(5);
         // MAP_JIT mappings and their write protection belong to the executing process.
-        const loaded = jit.JitArena.loadNamed(std.heap.page_allocator, &compiled, &module.module) catch std.c._exit(5);
+        const loaded = jit.JitArena.loadNamed(std.heap.page_allocator, &image.compiled, null) catch std.c._exit(5);
         if (sandbox_init("(version 1)(deny default)", 0, null) != 0) std.c._exit(4);
-        const word = loaded.call0(entry) catch std.c._exit(2);
+        const word = loaded.call0(image.main) catch std.c._exit(2);
         if (std.c.write(1, std.mem.asBytes(&word), 8) != 8) std.c._exit(3);
         std.c._exit(0);
     }
@@ -91,11 +95,7 @@ fn execute(a: A, module: *lower.LoweredModule, ty: typeck.TypeId) !Result {
     if (status != 0 or output.items.len < 8) return error.JitExecutionFailed;
     const end = output.items.len - 8;
     const value = std.mem.readInt(i64, output.items[end..][0..8], .little);
-    return .{ .stdout = output.items[0..end], .value = switch (ty) {
-        typeck.TY_BOOL => .{ .bool = value != 0 },
-        typeck.TY_VOID => .null,
-        else => .{ .integer = value },
-    } };
+    return .{ .stdout = output.items[0..end], .jit_cache_hit = hit, .value = if (image.kind == .void_ret) .null else if (image.size == 1) .{ .bool = value != 0 } else .{ .integer = value } };
 }
 
 fn rejected(a: A, diagnostics: []const typeck.Diagnostic) !Result {
@@ -108,7 +108,12 @@ fn rejected(a: A, diagnostics: []const typeck.Diagnostic) !Result {
     return .{ .ok = false, .diagnostics = copy };
 }
 
-fn compile(a: A, io: Io, src: Bytes, mode: Mode) !Result {
+const Cache = struct {
+    store: images.Store,
+    key: [32]u8,
+};
+
+fn compile(a: A, io: Io, src: Bytes, mode: Mode, cache: ?Cache) !Result {
     const start = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromSource(a, "repl", src);
     defer ws.deinit(a);
@@ -130,9 +135,10 @@ fn compile(a: A, io: Io, src: Bytes, mode: Mode) !Result {
         if (abi.item_id < names.len and names[abi.item_id] == identity) break abi.ret_ty;
     } else typeck.TY_VOID;
     if (mode == .verify) return obligations(a, src, &module, names, &ws);
+    _ = try opt.optimizeModuleWithOptions(a, &module.module, .{ .level = .release, .jobs = 1 });
+    var compiled = try arm.compileModule(a, &module.module, .native);
+    defer compiled.deinit(a);
     if (mode == .inspect) {
-        var compiled = try arm.compileModule(a, &module.module, .native);
-        defer compiled.deinit(a);
         var insts: usize = 0;
         var blocks: usize = 0;
         for (module.module.functions.items) |f| {
@@ -142,10 +148,20 @@ fn compile(a: A, io: Io, src: Bytes, mode: Mode) !Result {
         const label: Bytes = if (ty == typeck.TY_VOID) "()" else tc.builtinOwner(ty) orelse return error.UnsupportedResultType;
         return structured(a, .{ .type = label, .ssa_insts = insts, .ssa_blocks = blocks, .code_words = compiled.words.items.len, .compile_us = micros(io, start) });
     }
-    switch (ty) {
-        typeck.TY_VOID, typeck.TY_BOOL, typeck.TY_U8...typeck.TY_ISIZE => return execute(a, &module, ty),
-        else => return error.UnsupportedResultType,
-    }
+    const image = images.Image{
+        .compiled = compiled,
+        .main = module.main_fn orelse return error.NoMain,
+        .opt_tier = release_tier,
+        .kind = if (ty == typeck.TY_VOID) .void_ret else .scalar,
+        .size = switch (ty) {
+            typeck.TY_VOID => 0,
+            typeck.TY_BOOL => 1,
+            typeck.TY_U8...typeck.TY_ISIZE => 8,
+            else => return error.UnsupportedResultType,
+        },
+    };
+    if (cache) |c| try c.store.saveImage(a, c.key, image);
+    return execute(a, image, false);
 }
 
 fn structured(a: A, data: anytype) !Result {
@@ -227,6 +243,8 @@ const dag = @import("repl_dag.zig");
 const Mode = enum { evaluate, inspect, verify };
 const Keyword = enum { @"fn", @"struct", @"enum", @"const", impl, trait, let };
 const Source = struct {
+    store_root: Bytes,
+    session_valid: [32]u8,
     items: std.ArrayList(u8) = .empty,
     bindings: std.ArrayList(u8) = .empty,
     probes: std.ArrayList(u8) = .empty,
@@ -246,19 +264,46 @@ const Source = struct {
         return true;
     }
     fn load(d: dag.Dag, parent: Bytes, verify: bool) !Source {
-        var s: Source = .{};
-        for (try d.definitions(parent)) |line| if (!try s.append(d.a, line, verify)) return error.InvalidDefinition;
+        var s: Source = .{ .store_root = std.fs.path.dirname(d.root) orelse return error.EmptyStorePath, .session_valid = undefined };
+        // History also records elapsed times and expression results. Only the
+        // ordered definitions of this head affect the next compilation.
+        var state = Blake3.init(.{});
+        state.update("blaze.repl.v1");
+        for (try d.definitions(parent)) |line| {
+            if (!try s.append(d.a, line, verify)) return error.InvalidDefinition;
+            state.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, line.len)));
+            state.update(line);
+        }
+        state.final(&s.session_valid);
         return s;
+    }
+    fn openCache(self: Source, io: Io, code: Bytes, definition: bool) !Cache {
+        var expr: [32]u8 = undefined;
+        var hash = Blake3.init(.{});
+        hash.update(&.{@intFromBool(definition)});
+        hash.update(code);
+        hash.final(&expr);
+        return .{
+            .key = summary.compiledKey(self.session_valid, &.{expr}, release_tier, images.target_tag),
+            .store = .{ .io = io, .dir = try images.openStoreDir(io, self.store_root) },
+        };
     }
     fn evaluate(self: Source, a: A, io: Io, code: Bytes, mode: Mode, definition: bool) !Result {
         const statement = definition or code.len == 0 or std.mem.endsWith(u8, code, ";");
-        const src = try std.mem.concat(a, u8, &.{
-            self.items.items,                          "\nfn __blaze_value<T>(x:T)->T{x}\nfn main() -> i64 {\n",
-            self.bindings.items,                       self.probes.items,
-            if (statement) "" else "__blaze_value(\n", if (definition) "" else code,
-            if (statement) "\n0" else "\n)",           "\n}\n",
-        });
-        var result = try compile(a, io, src, mode);
+        const cache = if (mode == .evaluate) try self.openCache(io, code, definition) else null;
+        defer if (cache) |c| c.store.dir.close(io);
+        var result = blk: {
+            if (cache) |c| {
+                if (try c.store.loadImage(a, c.key, release_tier)) |image| break :blk try execute(a, image, true);
+            }
+            const src = try std.mem.concat(a, u8, &.{
+                self.items.items,                          "\nfn __blaze_value<T>(x:T)->T{x}\nfn main() -> i64 {\n",
+                self.bindings.items,                       self.probes.items,
+                if (statement) "" else "__blaze_value(\n", if (definition) "" else code,
+                if (statement) "\n0" else "\n)",           "\n}\n",
+            });
+            break :blk try compile(a, io, src, mode, cache);
+        };
         if (statement and mode == .evaluate) result.value = .null;
         return result;
     }
@@ -550,7 +595,8 @@ test "e2e_tests. repl JIT expressions and session rollback across reload" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var session: Session = .{ .root = dir };
+    const root = try std.fs.path.join(a, &.{ dir, "sessions" });
+    var session: Session = .{ .root = root };
     const answer = try session.eval(a, io, "21 * 2", false);
     try std.testing.expectEqual(@as(i64, 42), answer.value.integer);
     try std.testing.expect((try session.eval(a, io, "true", false)).value.bool);
@@ -564,12 +610,45 @@ test "e2e_tests. repl JIT expressions and session rollback across reload" {
         try std.testing.expect(!bad.ok and bad.diagnostics.len > 0);
         const invalid = try session.eval(a, io, "fn bad() -> i64 { missing() }", false);
         try std.testing.expect(!invalid.ok and eq(invalid.diagnostics[0].kind, "UnknownFunction"));
-        session = .{ .root = dir };
+        session = .{ .root = root };
         const value = try session.eval(a, io, "sq(b) + 6", false);
         try std.testing.expect(value.ok and value.value.integer == 42);
         try std.testing.expect((try session.eval(a, io, "", true)).ok);
         try std.testing.expectEqualStrings("", (try session.eval(a, io, ":defs", false)).value.string);
     }
+}
+
+test "e2e_tests. repl JIT cache reexecutes images across undo and checkout" {
+    if (!supported) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const session: Session = .{ .root = try std.fs.path.join(a, &.{ root, "sessions" }) };
+    const def = try session.eval(a, io, "let n = 7;", false);
+    try t.expect(def.ok);
+    const cold = try session.eval(a, io, "n * 6", false);
+    try t.expect(cold.ok and !cold.jit_cache_hit and cold.value.integer == 42);
+    const repeat = try session.eval(a, io, "n * 6", false);
+    try t.expect(repeat.jit_cache_hit and repeat.value.integer == 42);
+    try t.expect((try session.eval(a, io, ":undo 2", false)).ok);
+    try t.expect((try session.eval(a, io, "n * 6", false)).jit_cache_hit);
+    try t.expect((try session.eval(a, io, "let n = 9;", true)).ok);
+    const changed = try session.eval(a, io, "n * 6", false);
+    try t.expect(changed.ok and !changed.jit_cache_hit and changed.value.integer == 54);
+    const checkout = try std.mem.concat(a, u8, &.{ ":checkout ", def.step_valid.? });
+    try t.expect((try session.eval(a, io, checkout, false)).ok);
+    const restored = try session.eval(a, io, "n * 6", false);
+    try t.expect(restored.jit_cache_hit and restored.value.integer == 42);
+    const print = "println!(\"again\");";
+    try t.expect((try session.eval(a, io, print, false)).ok);
+    const warm = try session.eval(a, io, print, false);
+    try t.expect(warm.jit_cache_hit);
+    try t.expectEqualStrings("again\n", warm.stdout);
 }
 
 test "e2e_tests. repl MCP round trip" {
@@ -628,7 +707,7 @@ test "e2e_tests. repl branch snapshot introspection and hypotheses" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const session: Session = .{ .root = dir };
+    const session: Session = .{ .root = try std.fs.path.join(a, &.{ dir, "sessions" }) };
     const source = "fn square(x:i64)->i64{x*x}";
     const def = try session.eval(a, io, source, false);
     try std.testing.expect(def.ok);

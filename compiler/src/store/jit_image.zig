@@ -1,15 +1,35 @@
-//! Eager AArch64 image before JitArena.load applies process-local relocations.
-//! Never serialize lazy trampolines, arena addresses or resolved symbols.
+//! Relocatable ARM64 images and individual functions before JIT installation.
+//! The caller owns a scratch arena. No decoded slice aliases the input.
 const std = @import("std");
-const aarch64 = @import("../codegen/aarch64.zig");
+const types = @import("../codegen/aarch64/types.zig");
 const Allocator = std.mem.Allocator;
-const magic = "BZJIT01";
+const magic = "BZJIT02";
+pub const FnSummary = @import("fn_summary.zig").FnSummary;
+const native_tag = target_tag;
 
 pub const Image = struct {
-    compiled: aarch64.CompiledModule,
+    compiled: types.CompiledModule,
     main: u32,
     kind: enum { scalar, void_ret, sret, result },
     size: usize,
+    opt_tier: u8 = 0,
+    target_tag: []const u8 = native_tag,
+    summaries: []const FnSummary = &.{},
+};
+
+pub const FnEntry = struct {
+    compiled_key: [32]u8,
+    summary: FnSummary,
+    words: []const u32,
+    frame_size: u32 = 0,
+    extern_syms: []const []const u8 = &.{},
+    extern_patches: []const types.ExternPatch = &.{},
+    global_patches: []const types.GlobalPatch = &.{},
+    calls: []const types.CallPatch = &.{},
+    pointers: []const types.FnAddrPatch = &.{},
+    constants: []const types.RodataPatch = &.{},
+    opt_tier: u8 = 1,
+    target_tag: []const u8 = native_tag,
 };
 
 fn put(w: *std.Io.Writer, value: usize) !void {
@@ -18,79 +38,280 @@ fn put(w: *std.Io.Writer, value: usize) !void {
     try w.writeAll(&b);
 }
 
-pub fn encode(a: Allocator, image: Image) ![]const u8 {
-    var buf = std.Io.Writer.Allocating.init(a);
-    const w = &buf.writer;
-    const m = image.compiled;
-    try w.writeAll(magic);
-    try put(w, image.main);
-    try put(w, @backingInt(image.kind));
-    try put(w, image.size);
-    try put(w, m.code_words);
-    for ([_][]const u32{ m.words.items, m.fn_byte_offsets.items, m.fn_frame_sizes.items }) |items| {
-        try put(w, items.len);
-        try w.writeAll(std.mem.sliceAsBytes(items));
-    }
-    try put(w, m.extern_syms.items.len);
-    for (m.extern_syms.items) |name| {
-        try put(w, name.len);
-        try w.writeAll(name);
-    }
-    inline for (.{ m.global_patches.items, m.extern_patches.items }, .{ "offset", "sym_id" }) |patches, field| {
-        try put(w, patches.len);
-        for (patches) |p| {
-            try put(w, p.word_idx);
-            try put(w, @field(p, field));
-            try put(w, p.rd);
-        }
-    }
-    return buf.written();
-}
-
 fn get(r: *std.Io.Reader) !u32 {
     return std.mem.readInt(u32, (try r.take(4))[0..4], .little);
 }
 
-/// The caller owns a scratch arena. Duplicate every borrowed extent slice.
+fn writeSlice(w: *std.Io.Writer, items: anytype) !void {
+    try put(w, items.len);
+    try w.writeAll(std.mem.sliceAsBytes(items));
+}
+
+fn readSlice(comptime T: type, a: Allocator, r: *std.Io.Reader) ![]T {
+    const n: usize = try get(r);
+    if (n > r.bufferedLen() / @sizeOf(T)) return error.Corrupt;
+    const items = try a.alloc(T, n);
+    @memcpy(std.mem.sliceAsBytes(items), try r.take(n * @sizeOf(T)));
+    return items;
+}
+
+fn writePatches(w: *std.Io.Writer, patches: anytype, comptime field: []const u8) !void {
+    try put(w, patches.len);
+    for (patches) |p| {
+        try put(w, p.word_idx);
+        try put(w, @field(p, field));
+        if (@hasField(@TypeOf(p), "rd")) try put(w, p.rd);
+    }
+}
+
+fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, limit: usize, comptime field: []const u8, comptime width: usize) ![]T {
+    const n = try get(r);
+    if (n > r.bufferedLen() / (if (@hasField(T, "rd")) @as(usize, 12) else 8)) return error.Corrupt;
+    const items = try a.alloc(T, n);
+    for (items) |*p| {
+        p.word_idx = try get(r);
+        const value = try get(r);
+        if (p.word_idx > words or words - p.word_idx < width or value >= limit) return error.Corrupt;
+        @field(p, field) = value;
+        if (@hasField(T, "rd")) p.rd = std.math.cast(u5, try get(r)) orelse return error.Corrupt;
+    }
+    return items;
+}
+
+pub fn encode(a: Allocator, image: Image) ![]const u8 {
+    return writeRecord(a, image);
+}
+pub fn encodeFn(a: Allocator, entry: FnEntry) ![]const u8 {
+    return writeRecord(a, entry);
+}
+
+fn writeRecord(a: Allocator, value: anytype) ![]const u8 {
+    const single = @TypeOf(value) == FnEntry;
+    var buf = std.Io.Writer.Allocating.init(a);
+    errdefer buf.deinit();
+    const w = &buf.writer;
+    try w.writeAll(magic);
+    try w.writeAll(&.{ @intFromBool(single), value.opt_tier });
+    try writeSlice(w, value.target_tag);
+    if (single) {
+        try w.writeAll(&value.compiled_key);
+        try w.writeAll(std.mem.asBytes(&value.summary));
+        try put(w, value.frame_size);
+        try writeSlice(w, value.words);
+        try writePatches(w, value.calls, "callee");
+        try writePatches(w, value.pointers, "target_fn");
+        try writePatches(w, value.constants, "rodata_offset");
+    } else {
+        const m = value.compiled;
+        try put(w, value.main);
+        try put(w, @backingInt(value.kind));
+        try put(w, value.size);
+        try put(w, m.code_words);
+        try writeSlice(w, value.summaries);
+        try writeSlice(w, m.words.items);
+        try writeSlice(w, m.fn_byte_offsets.items);
+        try writeSlice(w, m.fn_frame_sizes.items);
+    }
+    const syms = if (single) value.extern_syms else value.compiled.extern_syms.items;
+    try put(w, syms.len);
+    for (syms) |sym| try writeSlice(w, sym);
+    try writePatches(w, if (single) value.global_patches else value.compiled.global_patches.items, "offset");
+    try writePatches(w, if (single) value.extern_patches else value.compiled.extern_patches.items, "sym_id");
+    return buf.toOwnedSlice();
+}
+
 pub fn decode(a: Allocator, bytes: []const u8) !Image {
+    return readRecord(Image, a, bytes);
+}
+pub fn decodeFn(a: Allocator, bytes: []const u8) !FnEntry {
+    return readRecord(FnEntry, a, bytes);
+}
+
+fn readRecord(comptime T: type, a: Allocator, bytes: []const u8) !T {
+    const single = T == FnEntry;
     var reader = std.Io.Reader.fixed(bytes);
     const r = &reader;
-    if (!std.mem.eql(u8, try r.take(magic.len), magic)) return error.Corrupt;
-    var image = Image{ .compiled = .{}, .main = try get(r), .kind = switch (try get(r)) {
-        0 => .scalar,
-        1 => .void_ret,
-        2 => .sret,
-        3 => .result,
-        else => return error.Corrupt,
-    }, .size = try get(r) };
-    const m = &image.compiled;
-    m.code_words = try get(r);
-    for ([_]*std.ArrayList(u32){ &m.words, &m.fn_byte_offsets, &m.fn_frame_sizes }) |list| {
-        const n: usize = try get(r);
-        if (n > r.bufferedLen() / 4) return error.Corrupt;
-        @memcpy(std.mem.sliceAsBytes(try list.addManyAsSlice(a, n)), try r.take(n * 4));
+    if (!std.mem.eql(u8, try r.take(magic.len), magic) or try r.takeByte() != @intFromBool(single)) return error.Corrupt;
+    var out: T = undefined;
+    out.opt_tier = try r.takeByte();
+    if (out.opt_tier > 1) return error.Corrupt;
+    out.target_tag = try readSlice(u8, a, r);
+    const unlimited = std.math.maxInt(usize);
+    if (single) {
+        @memcpy(&out.compiled_key, try r.take(32));
+        @memcpy(std.mem.asBytes(&out.summary), try r.take(@sizeOf(FnSummary)));
+        out.frame_size = try get(r);
+        out.words = try readSlice(u32, a, r);
+        if (out.words.len == 0) return error.Corrupt;
+        out.calls = try readPatches(types.CallPatch, a, r, out.words.len, unlimited, "callee", 1);
+        out.pointers = try readPatches(types.FnAddrPatch, a, r, out.words.len, unlimited, "target_fn", 2);
+        out.constants = try readPatches(types.RodataPatch, a, r, out.words.len, unlimited, "rodata_offset", 2);
+    } else {
+        out.main = try get(r);
+        out.kind = switch (try get(r)) {
+            0 => .scalar,
+            1 => .void_ret,
+            2 => .sret,
+            3 => .result,
+            else => return error.Corrupt,
+        };
+        out.size = try get(r);
+        const m = &out.compiled;
+        m.* = .{};
+        m.code_words = try get(r);
+        out.summaries = try readSlice(FnSummary, a, r);
+        m.words = .fromOwnedSlice(try readSlice(u32, a, r));
+        m.fn_byte_offsets = .fromOwnedSlice(try readSlice(u32, a, r));
+        m.fn_frame_sizes = .fromOwnedSlice(try readSlice(u32, a, r));
+        const offsets = m.fn_byte_offsets.items;
+        if (m.code_words > m.words.items.len or out.main >= offsets.len or offsets.len != m.fn_frame_sizes.items.len or offsets[out.main] / 4 >= m.code_words or (out.summaries.len != 0 and out.summaries.len != offsets.len)) return error.Corrupt;
+        for (offsets) |off| if (off % 4 != 0 or off / 4 > m.code_words) return error.Corrupt;
     }
-    const offsets = m.fn_byte_offsets.items;
-    if (m.code_words > m.words.items.len or image.main >= offsets.len or offsets.len != m.fn_frame_sizes.items.len or offsets[image.main] / 4 >= m.code_words) return error.Corrupt;
-    for (offsets) |off| if (off % 4 != 0 or off / 4 > m.code_words) return error.Corrupt;
     const symbols = try get(r);
-    for (0..symbols) |_| {
-        const len = try get(r);
-        try m.extern_syms.append(a, try a.dupe(u8, try r.take(len)));
-    }
-    inline for (.{ &m.global_patches, &m.extern_patches }, .{ "offset", "sym_id" }, 0..) |list, field, i| {
-        const count = try get(r);
-        for (0..count) |_| {
-            const idx = try get(r);
-            const value = try get(r);
-            const rd = try get(r);
-            if (idx > m.code_words or m.code_words - idx < 4 or rd > 31 or (i == 1 and value >= symbols)) return error.Corrupt;
-            const patch = try list.addOne(a);
-            patch.word_idx = idx;
-            @field(patch, field) = value;
-            patch.rd = @intCast(rd);
-        }
+    if (symbols > r.bufferedLen() / 4) return error.Corrupt;
+    const names = try a.alloc([]u8, symbols);
+    for (names) |*name| name.* = try readSlice(u8, a, r);
+    const count = if (single) out.words.len else out.compiled.code_words;
+    const globals = try readPatches(types.GlobalPatch, a, r, count, unlimited, "offset", 4);
+    const externs = try readPatches(types.ExternPatch, a, r, count, symbols, "sym_id", 4);
+    if (single) {
+        out.extern_syms = names;
+        out.global_patches = globals;
+        out.extern_patches = externs;
+    } else {
+        out.compiled.extern_syms = .fromOwnedSlice(names);
+        out.compiled.global_patches = .fromOwnedSlice(globals);
+        out.compiled.extern_patches = .fromOwnedSlice(externs);
     }
     if (r.bufferedLen() != 0) return error.Corrupt;
-    return image;
+    return out;
+}
+// DISK
+const host = @import("builtin");
+pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT02/" ++ @import("toolchain.zig").current_version;
+
+pub fn openDir(io: std.Io, home: []const u8) !std.Io.Dir {
+    const parent = try std.Io.Dir.openDirAbsolute(io, home, .{});
+    defer parent.close(io);
+    return parent.createDirPathOpen(io, ".blaze/store/jit", .{});
+}
+
+pub fn openStoreDir(io: std.Io, root: []const u8) !std.Io.Dir {
+    const parent = try std.Io.Dir.cwd().createDirPathOpen(io, root, .{});
+    defer parent.close(io);
+    return parent.createDirPathOpen(io, "jit", .{});
+}
+
+/// Borrowed jit directory. The short filename is only a locator. Verify the
+/// full key and payload together before decoding any executable bytes.
+pub const Store = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+
+    fn digest(key: [32]u8, bytes: []const u8) [32]u8 {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update(&key);
+        h.update(bytes);
+        var hash: [32]u8 = undefined;
+        h.final(&hash);
+        return hash;
+    }
+
+    fn save(self: Store, path: []const u8, key: [32]u8, bytes: []const u8) !void {
+        var tmp = try self.dir.createFileAtomic(self.io, path, .{ .replace = true });
+        defer tmp.deinit(self.io);
+        try tmp.file.writeStreamingAll(self.io, bytes);
+        try tmp.file.writeStreamingAll(self.io, &key);
+        try tmp.file.writeStreamingAll(self.io, &digest(key, bytes));
+        try tmp.replace(self.io);
+    }
+
+    fn load(self: Store, a: Allocator, path: []const u8, key: [32]u8) !?[]const u8 {
+        const raw = self.dir.readFileAlloc(self.io, path, a, .limited(512 << 20)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if (raw.len < 64) return error.Corrupt;
+        const bytes = raw[0 .. raw.len - 64];
+        const trailer = raw[bytes.len..];
+        if (!std.mem.eql(u8, trailer[0..32], &key)) return null;
+        if (!std.mem.eql(u8, trailer[32..], &digest(key, bytes))) return error.Corrupt;
+        return bytes;
+    }
+
+    fn fnPath(key: [32]u8) [24]u8 {
+        return "fn/".* ++ std.fmt.bytesToHex(key[0..8].*, .lower) ++ ".bzfn".*;
+    }
+    pub fn saveFn(self: Store, a: Allocator, entry: FnEntry) !void {
+        try self.dir.createDirPath(self.io, "fn");
+        try self.save(&fnPath(entry.compiled_key), entry.compiled_key, try encodeFn(a, entry));
+    }
+    pub fn loadFn(self: Store, a: Allocator, key: [32]u8) !?FnEntry {
+        const entry = try decodeFn(a, try self.load(a, &fnPath(key), key) orelse return null);
+        if (entry.opt_tier != 1 or !std.mem.eql(u8, entry.target_tag, target_tag)) return null;
+        if (!std.mem.eql(u8, &entry.compiled_key, &key)) return error.Corrupt;
+        return entry;
+    }
+    pub fn saveImage(self: Store, a: Allocator, key: [32]u8, image: Image) !void {
+        try self.save(&(std.fmt.bytesToHex(key, .lower) ++ ".bzjit".*), key, try encode(a, image));
+    }
+    pub fn loadImage(self: Store, a: Allocator, key: [32]u8, tier: u8) !?Image {
+        const image = try decode(a, try self.load(a, &(std.fmt.bytesToHex(key, .lower) ++ ".bzjit".*), key) orelse return null);
+        return if (image.opt_tier == tier and std.mem.eql(u8, image.target_tag, target_tag)) image else null;
+    }
+};
+
+test "store.store_tests. BZJIT02 function publication, collision, replacement and corruption" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const store: Store = .{ .dir = dir.dir, .io = t.io };
+    const key: [32]u8 = @splat(3);
+    var entry: FnEntry = .{ .compiled_key = key, .summary = .{ .fn_valid = @splat(9), .clobber_mask = 7 }, .words = &.{ 0x94000000, 0, 0, 0, 0, 0xd65f03c0 }, .frame_size = 16, .calls = &.{.{ .word_idx = 0, .callee = 2 }}, .extern_syms = &.{"puts"}, .extern_patches = &.{.{ .word_idx = 1, .rd = 12, .sym_id = 0 }} };
+    try t.expect(try store.loadFn(a, key) == null);
+    try store.saveFn(a, entry);
+    var other = key;
+    other[31] = 5;
+    try t.expect(try store.loadFn(a, other) == null);
+    const hit = (try store.loadFn(a, key)) orelse return error.MissingImage;
+    try t.expectEqualDeep(entry, hit);
+    entry.frame_size = 32;
+    try store.saveFn(a, entry);
+    try t.expectEqual(@as(u32, 32), (try store.loadFn(a, key)).?.frame_size);
+    const name = Store.fnPath(key);
+    const raw = try dir.dir.readFileAlloc(t.io, &name, a, .limited(4096));
+    raw[10] ^= 1;
+    try dir.dir.writeFile(t.io, .{ .sub_path = &name, .data = raw });
+    try t.expectError(error.Corrupt, store.loadFn(a, key));
+    entry.calls = &.{.{ .word_idx = 6, .callee = 0 }};
+    try t.expectError(error.Corrupt, decodeFn(a, try encodeFn(a, entry)));
+}
+
+test "store.store_tests. BZJIT02 module summary table and checked boundaries" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var m: types.CompiledModule = .{ .code_words = 1 };
+    try m.words.append(a, 0xd65f03c0);
+    try m.fn_byte_offsets.append(a, 0);
+    try m.fn_frame_sizes.append(a, 16);
+    const image: Image = .{ .main = 0, .kind = .scalar, .size = 8, .compiled = m, .opt_tier = 1, .summaries = &.{.{ .fn_valid = @splat(7), .clobber_mask = 3, .flags = .{ .has_const_ret = true }, .const_ret = 42 }} };
+    const bytes = try encode(a, image);
+    try t.expectEqualStrings("BZJIT02", bytes[0..7]);
+    const hit = try decode(a, bytes);
+    try t.expectEqualDeep(image.summaries, hit.summaries);
+    try t.expectEqualSlices(u32, m.words.items, hit.compiled.words.items);
+    try t.expectError(error.Corrupt, decodeFn(a, bytes));
+    for (0..bytes.len) |end| {
+        if (decode(a, bytes[0..end])) |_| return error.TruncationAccepted else |err| switch (err) {
+            error.EndOfStream, error.Corrupt => {},
+            else => return err,
+        }
+    }
+    m.fn_byte_offsets.items[0] = 1;
+    try t.expectError(error.Corrupt, decode(a, try encode(a, image)));
 }
