@@ -8,7 +8,7 @@
 //! The world is one program (`world()`, its source in the comment there); each case is one fn
 //! of it whose body is built node by node.
 //!
-//! Planted bugs, each caught by a named control (testing skill, `blaze_sim::control` style):
+//! Planted bugs, each caught by a named control (bstd skill, `blaze_sim::control` style):
 //! - `Plant::AutoderefShort` (autoderef stops one step early): `control_autoderef_short`;
 //! - `Plant::IgnoreWhereClauses` (the owner's where-clauses never reach the param env):
 //!   `control_where_clause_ignored`;

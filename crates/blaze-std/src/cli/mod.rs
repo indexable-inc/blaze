@@ -2281,7 +2281,7 @@ mod tests {
         let mut cmd = OwnString::new_in(h.alloc());
         assert!(suggest_command_line_into(&UX_APP, args, &err, &mut cmd).expect("cmd"));
         assert_eq!(cmd.as_str(), "blaze run -- seize");
-        // Test-parse the rendered suggestion right back into `parse_in` (`design-ux` rule).
+        // Test-parse the rendered suggestion right back into `parse_in`.
         let reparsed = parse_in(&UX_APP, &["run", "--", "seize"], h.alloc());
         assert!(matches!(reparsed, Ok(ParseOutcome::Matched(_))), "{reparsed:?}");
 

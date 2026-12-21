@@ -72,7 +72,7 @@ Proposed AGENTS.md rule (to add in `AGENTS.md`, not edited here):
 > a check the proof makes redundant is removed, an edge that cannot be taken is not emitted, an
 > attribute the proof justifies is set, in every tier. A proved fact that changes no code is a
 > bug with an issue. Every spend goes through `facts_of` and `Facts::license`, so the code's key
-> names the fact. Skill: `compiler-correctness`.
+> names the fact. Skill: `compiler`.
 
 **Inferred facts are spent in crates that did not opt in.** Yes. An inferred fact is a property
 of the code as written, as much as its type is; spending it changes no program's behavior

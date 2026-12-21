@@ -263,7 +263,7 @@ impl fmt::Display for ApplyPatchError {
 
 impl core::error::Error for ApplyPatchError {}
 
-/// Test-only planted bugs for verifying our property-test oracles (`testing` skill).
+/// Test-only planted bugs for verifying our property-test oracles (`bstd` skill).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DiffPlant {
     None,

@@ -1,4 +1,4 @@
-//! bstd's deterministic simulation tests (skill `testing`, dst-not-review): each draws a plan
+//! bstd's deterministic simulation tests (skill `bstd`, dst-not-review): each draws a plan
 //! from a `blaze_sim` tape, runs bstd's real capabilities on [`Io`]'s simulation, and checks one invariant
 //! after every step. Each has a planted bug ([`Plant`]) its oracle must catch in one of
 //! [`CONTROL_SEEDS`] seeded plans, so a green run is not a blind oracle's.

@@ -148,7 +148,7 @@ pub enum RecvError {
     Stopped(Stopped),
 }
 
-/// A planted bug in the ring's index arithmetic, for its test's control (skill `testing`):
+/// A planted bug in the ring's index arithmetic, for its test's control (skill `bstd`):
 /// always [`Slip::None`] outside this crate's tests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "the planted slip is made by the tests only"))]

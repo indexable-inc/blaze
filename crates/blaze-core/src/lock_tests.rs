@@ -1,4 +1,4 @@
-//! The named locks under simulation (`testing` skill, dst-not-review;
+//! The named locks under simulation (`bstd` skill;
 //! docs/plan/design/named-locks.md, section 8).
 //!
 //! The convoy DST: workers take a hot lock, run a critical section on the virtual clock that

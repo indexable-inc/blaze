@@ -676,7 +676,7 @@ of the worker (D171), and never re-measures what bstd measures.
   crates/blaze-std/src/telemetry.rs and telemetry/; `blaze` runs at `Spans` under `--stats`
   (printed to stderr) and at `Totals` otherwise. A command's own profile, each phase's tasks
   planned and entered, wasted entries and why each task was entered, is `.blaze/profile.txt`
-  (crates/blaze-cli/src/phases.rs, print.rs; the `debugging` skill reads it).
+  (crates/blaze-cli/src/phases.rs, print.rs).
 - **Spans and events are blaze-trace's** (crates/blaze-trace). A site is static data the macro
   makes where it is written (name, target, level, file, line, field names) with one state word;
   a span's edges and an event are fixed 32-byte entries in the calling thread's ring, timed by

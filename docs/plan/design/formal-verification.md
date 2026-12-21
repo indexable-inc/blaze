@@ -21,7 +21,7 @@ parts this one builds on, and it links to them rather than repeating them:
 - **How unsafe code is checked today**: [unsafe.md](unsafe.md), with the shared-memory rules in
   [end-state.md](end-state.md).
 - **Testing, including DST**: the
-  [testing skill](../../../.agents/skills/testing/SKILL.md).
+  [bstd skill](../../../.agents/skills/bstd/SKILL.md).
 - **The store and incremental checks**: [bottom.md](bottom.md).
 
 ## Decisions (2026-11-04; the Verus tier retired 2026-11-10)
@@ -66,7 +66,7 @@ replaces it (rule 43; D40, [proofs-for-sans-io.md](proofs-for-sans-io.md), which
 sans-IO code the translator reads a conformance test per world model and each translated
 function run as its Lean model and as built code).
 
-- **DST stays the requirement.** The testing skill's `dst-not-review` rule holds for all
+- **DST stays the requirement.** The bstd skill's simulation requirement holds for all
   concurrent, durable, crash-recovering, billing and data-deleting code, proved or not. A
   proof covers a model of the code. A DST runs the real binary that blaze built.
 - **What gets a proof.** A small core whose interface has stopped moving and whose bug would
@@ -1203,8 +1203,8 @@ effects, so the model's effects are the core's effects.
   retire, pin) and the postmortem ring's `flushed` mark, together (the profile crate's
   `history/` and `flight/postmortem.rs`, deleted on 2026-11-27 with the profile, end-state.md
   D178; the next durable writer takes its place as the target).
-- **The crash classes it must rule out**, from the 2026-11-04 review and the testing skill's
-  table:
+- **The crash classes it must rule out**, from the 2026-11-04 review and the original
+  simulation checklist:
   - no fsync before the manifest rename;
   - a crash between commit and consumption;
   - a flush that fails part way;
@@ -1277,4 +1277,4 @@ nightly bump, and a proof that breaks on a bump blocks the bump. It must not be 
 7. **Model the binary?** Should v0 proofs model what the code generator emits, so that the
    proof covers the binary, or stay at MIR until v4?
 8. **The C1 to C4 labels.** The 2026-11-04 review's crash-class numbering is not in the
-   tree. Should it be recorded in the testing skill, so that v3's target can cite the labels?
+   tree. Should it be recorded in the bstd skill, so that v3's target can cite the labels?

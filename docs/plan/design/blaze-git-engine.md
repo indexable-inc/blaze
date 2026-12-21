@@ -65,7 +65,7 @@ All objects keep their exact Git SHA-1 OID (`Oid::of(kind, body)`), so wire comp
 4. **`SmartHttpServer`**:
    - Sans-IO HTTP/1.1 parser (including `Transfer-Encoding: chunked` and `Git-Protocol: version=2`) serving all four Git Smart HTTP endpoints (`GET/POST info/refs`, `git-upload-pack`, `git-receive-pack`).
 
-## Proof & Testing (`testing` skill)
+## Proof & Testing (`bstd` skill)
 
 1. **Codec & Storage DST (`blaze_sim::check`)**: round-trip random object graphs through `BGOB`/`BGIX`/`BGRF`/`CGPH`, bit-flip corruption detection, and planted-bug controls (`SkipSlabCrcCheck`, `SkipPackOidVerify`).
 2. **ORT 3-Way Merge DST (`blaze_sim::check`)**: commutativity of clean merges, fast-forward/up-to-date, O(changed) subtree skip invariant, conflict markers, D/F conflicts, criss-cross merge-base, and planted-bug control (`SkipThreeWayConflict`).

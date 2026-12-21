@@ -16,7 +16,7 @@ once. This page is what to do.
 | `agents/know.md` | Hard-won facts, each with a check that it still holds. |
 
 Before touching an area, run `blaze know <path or words>`. Load the matching skill from
-`.agents/skills/`, starting with [must_read_blaze](.agents/skills/must_read_blaze/SKILL.md).
+`.agents/skills/`, starting with [blaze](.agents/skills/blaze/SKILL.md).
 
 ## How to work
 
@@ -43,7 +43,7 @@ Before touching an area, run `blaze know <path or words>`. Load the matching ski
 
 For Rust code use `blaze`, not `cargo`. `rustc` is only for comparing results. The native
 `blaze check` does not check function bodies yet, so a pass there proves less than it says. Run
-the code or its tests. More in [build-and-test](.agents/skills/build-and-test/SKILL.md).
+the code or its tests. See [focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
 
 Run at most three heavy builds at once on the Mac. Linux work goes in an ix virtual machine.
 

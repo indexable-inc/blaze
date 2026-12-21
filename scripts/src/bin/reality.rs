@@ -23,7 +23,7 @@ The input is one JSON object (unknown fields refused, Rule 42):
 
     command   write   generate agents/LIVE_REALITY.md (fails if > 60 lines)
               check   recompute in memory, diff byte-for-byte against agents/LIVE_REALITY.md,
-                      and verify .agents/skills/must_read_blaze/SKILL.md links it without
+                      and verify .agents/skills/blaze/SKILL.md links it without
                       citing moved crates/blaze-std/src/cli.rs
     root      the checkout (".")
 "#;
@@ -53,7 +53,7 @@ mod atomic;
 
 const SCRIPT: &str = "scripts/src/bin/reality.rs";
 const OUTPUT_PATH: &str = "agents/LIVE_REALITY.md";
-const MUST_READ_SKILL_PATH: &str = ".agents/skills/must_read_blaze/SKILL.md";
+const BLAZE_SKILL_PATH: &str = ".agents/skills/blaze/SKILL.md";
 const MOVED_CLI_PATH: &str = "crates/blaze-std/src/cli.rs";
 const TIER_SEAM_PATH: &str = "crates/blaze-tier/src/seam.rs";
 const HOMES_PATH: &str = "tools/homes.txt";
@@ -1685,7 +1685,7 @@ fn skill_prose(text: &str) -> String {
 
 fn check_skill_doc(root: &Path) -> Vec<String> {
     let mut problems = Vec::new();
-    let text = match read_utf8(root, MUST_READ_SKILL_PATH) {
+    let text = match read_utf8(root, BLAZE_SKILL_PATH) {
         Ok(text) => text,
         Err(why) => {
             problems.push(why);
@@ -1696,7 +1696,7 @@ fn check_skill_doc(root: &Path) -> Vec<String> {
     let link = compile_regex(
         r#"!?\[[^\]\n]*\]\(\s*(<[^<>\r\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)"#,
     );
-    let dir = MUST_READ_SKILL_PATH.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let dir = BLAZE_SKILL_PATH.rsplit_once('/').map_or("", |(dir, _)| dir);
     let prose = skill_prose(&text);
     let linked = link.captures_iter(&prose).any(|cap| {
         let (Some(full), Some(dest)) = (cap.get(0), cap.get(1)) else { return false };
@@ -1713,11 +1713,11 @@ fn check_skill_doc(root: &Path) -> Vec<String> {
         !path.contains(':') && blaze_script::pypath::normpath(&blaze_script::pypath::join(dir, path)) == OUTPUT_PATH
     });
     if !linked {
-        problems.push(format!("{MUST_READ_SKILL_PATH}: does not link `{OUTPUT_PATH}`"));
+        problems.push(format!("{BLAZE_SKILL_PATH}: does not link `{OUTPUT_PATH}`"));
     }
     if text.contains(MOVED_CLI_PATH) {
         problems.push(format!(
-            "{MUST_READ_SKILL_PATH}: cites moved path `{MOVED_CLI_PATH}` (use `crates/blaze-std/src/cli/mod.rs`)"
+            "{BLAZE_SKILL_PATH}: cites moved path `{MOVED_CLI_PATH}` (use `crates/blaze-std/src/cli/mod.rs`)"
         ));
     }
     problems
@@ -1943,8 +1943,8 @@ mod tests {
     );
     put_file(
         root,
-        MUST_READ_SKILL_PATH,
-        "# Must-Read\nRead [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md) and `crates/blaze-std/src/cli/mod.rs`.\n",
+        BLAZE_SKILL_PATH,
+        "# Blaze\nRead [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md) and `crates/blaze-std/src/cli/mod.rs`.\n",
     );
 }
 
@@ -2350,7 +2350,7 @@ fn unrelated() {
         "<!-- [ledger](../../../agents/LIVE_REALITY.md) -->",
         "Before <!--\n```\n[ledger](../../../agents/LIVE_REALITY.md)\n--> after",
     ] {
-        put_file(tmp.path(), MUST_READ_SKILL_PATH, body);
+        put_file(tmp.path(), BLAZE_SKILL_PATH, body);
         let no_link = check_reality(tmp.path());
         expect(
             SCRIPT,
@@ -2370,21 +2370,21 @@ fn unrelated() {
         r"[ledger\\](../../../agents/LIVE_REALITY.md)",
         r"\![ledger](../../../agents/LIVE_REALITY.md)",
     ] {
-        put_file(tmp.path(), MUST_READ_SKILL_PATH, body);
+        put_file(tmp.path(), BLAZE_SKILL_PATH, body);
         expect(SCRIPT, check_skill_doc(tmp.path()).is_empty(), &format!("valid link in {body:?}"));
     }
 
     for title in ["'single'", "\"double\"", "(parenthesized)"] {
         let body = format!("~~~md\n<!--\n~~~~\n<!-- hidden --> [ledger](../../../agents/LIVE_REALITY.md {title})");
-        put_file(tmp.path(), MUST_READ_SKILL_PATH, &body);
+        put_file(tmp.path(), BLAZE_SKILL_PATH, &body);
         expect(SCRIPT, check_skill_doc(tmp.path()).is_empty(), &format!("valid title in {body:?}"));
     }
 
     // Cite moved cli.rs path -> check must fail.
     put_file(
         tmp.path(),
-        MUST_READ_SKILL_PATH,
-        "# Must-Read\nRead [ledger](../../../agents/LIVE_REALITY.md) and `crates/blaze-std/src/cli.rs`.\n",
+        BLAZE_SKILL_PATH,
+        "# Blaze\nRead [ledger](../../../agents/LIVE_REALITY.md) and `crates/blaze-std/src/cli.rs`.\n",
     );
     let moved_path = check_reality(tmp.path());
     expect(

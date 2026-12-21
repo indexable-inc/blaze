@@ -231,9 +231,7 @@ why, not what was changed. Messages printed to the user say what happened and wh
 did about it in one line.
 
 When a build is slow, reruns what it should reuse, holds too much memory or a cycle will not
-settle, find out from the profile, not by guessing: the `debugging` skill
-([.agents/skills/debugging/SKILL.md](../.agents/skills/debugging/SKILL.md)) says what a run
-records, how to read it and the method.
+settle, follow the profiling steps in the [compiler skill](../.agents/skills/compiler/SKILL.md).
 
 ## What a change needs
 
@@ -300,13 +298,11 @@ a shell script that is `set -euo pipefail` on its first line; in Python,
 
 ### Tests
 
-How blaze tests its own code is the `testing` skill
-([.agents/skills/testing/SKILL.md](../.agents/skills/testing/SKILL.md)), the one home for it:
-which tests to write and how few, property tests and simulations on blaze's own engine
-(`crates/blaze-sim`; never proptest, quickcheck, arbitrary or bolero), deterministic simulation
-tests on `blaze_core::sim::Sim` and their oracles, and testing a causal claim. Concurrent, durable,
-crash-recovering, billing and data-deleting code is proven by a deterministic simulation test,
-not by a code review (rule `dst-not-review`).
+Use `crates/blaze-sim` for property tests and simulations. Never use proptest, quickcheck,
+arbitrary or bolero. Follow the
+[bstd skill](../.agents/skills/bstd/SKILL.md#simulation-tests) for fault injection,
+replay and controls. Cover concurrent, durable, crash-recovering, billing and
+data-deleting code with deterministic simulation tests.
 
 An incremental-build bug gets a regression test ([harness.md](harness.md#adding-a-test)): a
 test in `crates/blaze-cli/tests/` or `crates/blaze-engine` with the project, the edit and what
