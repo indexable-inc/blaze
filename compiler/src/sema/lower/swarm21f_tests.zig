@@ -75,7 +75,7 @@ test "swarm21f UDP peek leaves the datagram queued with array buffers" {
         \\    assert_eq!(n, 2);
         \\    assert_eq!(src.port(), dst.port());
         \\    assert_eq!(prefix[1], 42);
-        \\    let mut buf = [0u8; 4];
+        \\    let mut buf = [0; 65536];
         \\    let (size, peer) = socket.recv_from(&mut buf).unwrap();
         \\    assert_eq!(size, 3);
         \\    assert_eq!(peer.port(), src.port());
@@ -459,4 +459,237 @@ test "swarm21f V6 constructor preserves the unspecified address" {
         \\    assert!(addr.is_unspecified());
         \\}
     );
+}
+
+test "swarm21f vector conversion infers width from the consumer" {
+    try run(
+        \\fn second(pair: [&str; 2]) -> Result<usize, u8> { Ok(pair[1].len()) }
+        \\fn decode(line: &str) -> Result<usize, u8> {
+        \\    let fields = line.split('\t').collect::<Vec<_>>().try_into().map_err(|_| 7u8)?;
+        \\    second(fields)
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(decode("a\txyz").unwrap(), 3usize);
+        \\    assert!(decode("a").is_err());
+        \\    assert!(decode("a\tb\tc").is_err());
+        \\}
+    );
+}
+
+test "swarm21f command lends stderr to a reader" {
+    try run(
+        \\use std::process::{Command, Stdio};
+        \\use std::io::{BufRead, BufReader};
+        \\#[test] fn check() {
+        \\    let mut cmd = Command::new("/bin/sh");
+        \\    cmd.arg("-c").arg("echo x >&2").stderr(Stdio::piped());
+        \\    let mut child = cmd.spawn().unwrap();
+        \\    drop(cmd);
+        \\    let mut reader = BufReader::new(child.stderr.as_mut().unwrap());
+        \\    let mut line = String::new();
+        \\    let n = reader.read_line(&mut line).unwrap();
+        \\    assert!(child.wait().unwrap().success());
+        \\    assert_eq!(n, 2usize);
+        \\    assert_eq!(line.as_str(), "x\n");
+        \\}
+    );
+}
+
+test "swarm21f result map drop preserves errors" {
+    try run(
+        \\fn value(ok: bool) -> Result<u32, u8> {
+        \\    if ok { Ok(42u32) } else { Err(3u8) }
+        \\}
+        \\fn discard(ok: bool) -> Result<(), u8> {
+        \\    value(ok).map(drop)
+        \\}
+        \\#[test] fn check() {
+        \\    assert!(discard(true).is_ok());
+        \\    assert_eq!(discard(false).unwrap_err(), 3u8);
+        \\}
+    );
+}
+
+test "swarm21f mapped optional array supports iteration" {
+    try run(
+        \\#[test] fn check() {
+        \\    let a = 1u64;
+        \\    let b = 2u64;
+        \\    let items = [&a, &b].map(|x| Some(*x));
+        \\    assert!(items.iter().all(|item| item.unwrap_or(0) > 0));
+        \\    assert!(!items.iter().all(|item| item.unwrap_or(0) == 1));
+        \\}
+    );
+}
+
+test "swarm21f array conversion follows a destructured closure parameter" {
+    try run(
+        \\fn parse(line: &str, consume: impl Fn([&str; 2]) -> Result<usize, u8>) -> Result<usize, u8> {
+        \\    let fields = line.split('\t').collect::<Vec<_>>().try_into().map_err(|_| 1u8)?;
+        \\    consume(fields)
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(parse("x\tyz", |[a, b]| Ok(a.len() + b.len())).unwrap(), 3usize);
+        \\    let short: Result<[u8; 2], Vec<u8>> = vec![9u8].try_into();
+        \\    let original = short.unwrap_err();
+        \\    assert_eq!(original.len(), 1usize);
+        \\    assert_eq!(original[0], 9u8);
+        \\}
+    );
+}
+
+test "swarm21f hex pairs collect and convert" {
+    try run(
+        \\fn decode(s: &str) -> Result<Vec<u8>, u8> {
+        \\    let digit = |b: u8| -> Result<u32, u8> { (b as char).to_digit(16).ok_or(1u8) };
+        \\    s.as_bytes().chunks_exact(2).map(|p| Ok((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
+        \\}
+        \\fn bytes<const N: usize>(s: &str) -> [u8; N] {
+        \\    std::convert::TryInto::try_into(decode(s).unwrap()).unwrap()
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(bytes::<3>("aF1300"), [175u8, 19, 0]);
+        \\    assert!(decode("0g").is_err());
+        \\}
+    );
+}
+
+test "swarm21f overlapping and partial slices" {
+    try run(
+        \\#[test] fn check() {
+        \\    let v = vec![1u8, 2, 3];
+        \\    assert!(v.windows(2).any(|w| w == [2u8, 3]));
+        \\    assert_eq!((&v).windows(4).len(), 0usize);
+        \\    let a = [1u8, 2, 3];
+        \\    assert_eq!(a.windows(2).rev().next().unwrap()[0], 2u8);
+        \\    assert_eq!((&a).chunks(2).count(), 2usize);
+        \\    let s: &[u8] = &a;
+        \\    assert_eq!(s.chunks_exact(2).count(), 1usize);
+        \\}
+    );
+}
+
+test "swarm21f slice reader advances" {
+    try run(
+        \\fn take(input: &mut &[u8]) -> u8 {
+        \\    let mut bytes = [0u8; 2];
+        \\    std::io::Read::read_exact(input, &mut bytes).unwrap();
+        \\    bytes[1]
+        \\}
+        \\#[test] fn check() {
+        \\    let mut s: &[u8] = &[1u8, 2, 3];
+        \\    assert_eq!(take(&mut s), 2u8);
+        \\    assert_eq!(s.len(), 1usize);
+        \\    assert_eq!(s[0], 3u8);
+        \\    let mut buf = [0u8; 2];
+        \\    assert!(std::io::Read::read_exact(&mut s, &mut buf).is_err());
+        \\    assert!(s.is_empty());
+        \\}
+    );
+}
+
+test "swarm21f map slots" {
+    try run(
+        \\use std::collections::BTreeMap;
+        \\use std::collections::btree_map::Entry;
+        \\#[test] fn check() {
+        \\    let mut m: BTreeMap<u32, u32> = BTreeMap::new();
+        \\    if let Entry::Vacant(slot) = m.entry(3u32) {
+        \\        *slot.insert(5u32) += 1;
+        \\    }
+        \\    if let Entry::Occupied(mut slot) = m.entry(3u32) {
+        \\        assert_eq!(*slot.key(), 3u32);
+        \\        assert_eq!(*slot.get(), 6u32);
+        \\        *slot.get_mut() += 1;
+        \\        assert_eq!(slot.remove(), 7u32);
+        \\    } else { panic!(); }
+        \\    assert!(m.is_empty());
+        \\}
+    );
+}
+
+test "swarm21f argument errors convert to boxed errors" {
+    try run(
+        \\fn value(item: Option<String>) -> Result<String, Box<dyn std::error::Error>> {
+        \\    let v = item.ok_or_else(|| format!("missing"))?;
+        \\    Ok(v)
+        \\}
+        \\#[test] fn check() {
+        \\    assert!(value(None).is_err());
+        \\    assert!(value(Some(String::new())).is_ok());
+        \\}
+    );
+}
+
+test "swarm21f debug builder formats nested floats" {
+    try run(
+        \\use std::fmt;
+        \\#[derive(Debug)]
+        \\struct Point { x: f64 }
+        \\struct Line { start: Point }
+        \\impl fmt::Debug for Line {
+        \\    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        \\        f.debug_struct("Line").field("start", &self.start).finish()
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    let line = Line { start: Point { x: 1.25 } };
+        \\    let text = format!("{:?}", line);
+        \\    assert!(text.contains("1.25"));
+        \\}
+    );
+}
+
+test "swarm21f UDP receives into inferred arrays through borrowed tuple loop bindings" {
+    const addr = std.Io.net.Ip4Address.loopback(0);
+    const src = try std.fmt.allocPrint(std.testing.allocator,
+        \\use std::net::UdpSocket;
+        \\use std::time::Duration;
+        \\#[test] fn check() {{
+        \\    let a = UdpSocket::bind("{f}").unwrap();
+        \\    let b = UdpSocket::bind("{f}").unwrap();
+        \\    let mut total = 0usize;
+        \\    for (src, dst, bytes) in [(&a, &b, vec![11u8, 12]), (&b, &a, vec![21u8, 22, 23])] {{
+        \\        dst.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        \\        src.send_to(&bytes, dst.local_addr().unwrap()).unwrap();
+        \\        let mut buf = [0; 512];
+        \\        let (len, from) = dst.recv_from(&mut buf).unwrap();
+        \\        assert_eq!(from.port(), src.local_addr().unwrap().port());
+        \\        assert_eq!(len, bytes.len());
+        \\        assert_eq!(buf[1], bytes[1]);
+        \\        total += len;
+        \\    }}
+        \\    assert_eq!(total, 5);
+        \\}}
+    , .{ addr, addr });
+    defer std.testing.allocator.free(src);
+    try run(src);
+}
+
+test "swarm21f TCP listener operations lower with a typed descriptor parameter" {
+    const gpa = std.testing.allocator;
+    // Enqueue the parameterized function as an IR root without invoking it.
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "listener",
+        \\use std::net::TcpListener;
+        \\#[test] fn check(listener: TcpListener) {
+        \\    listener.set_nonblocking(true).unwrap();
+        \\    let addr = listener.local_addr().unwrap();
+        \\    let (stream, peer) = listener.accept().unwrap();
+        \\    stream.set_nodelay(true).unwrap();
+        \\    let mut peek_buf = [0u8; 8];
+        \\    let _ = stream.peek(&mut peek_buf).unwrap();
+        \\    let ports = (addr.port(), peer.port());
+        \\    let copy = listener.try_clone().unwrap();
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var out = try lowerWorkspace(gpa, &ws, &res, &tc, .{ .test_mode = true });
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(1, out.test_fns.items.len);
+    try std.testing.expectEqual(0, out.diagnostics.items.len);
+    try @import("../../ir/opt.zig").validateModule(gpa, &out.module);
 }
