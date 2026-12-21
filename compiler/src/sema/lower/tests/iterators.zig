@@ -446,3 +446,103 @@ test "lowered semantics float reduce" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "returned nested flat_map keeps producer bindings and loop exits" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\struct Seed { start: usize }
+        \\impl Seed {
+        \\    fn generate(self) -> impl Iterator<Item = usize> {
+        \\        let limit = self.start + 4usize;
+        \\        (self.start..limit).flat_map(move |i| {
+        \\            let base = i * 10usize;
+        \\            (0usize..2usize).map(move |j| base + j + limit)
+        \\        })
+        \\    }
+        \\}
+        \\#[test] fn check_nested() {
+        \\    let seed = Seed { start: 1usize };
+        \\    let limit = 99usize;
+        \\    let mut total = 0usize;
+        \\    for n in seed.generate() {
+        \\        if n == 16usize { continue; }
+        \\        if n == 26usize { break; }
+        \\        total += n;
+        \\    }
+        \\    assert_eq!(total, 40usize);
+        \\    assert_eq!(limit, 99usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "for bindings release owned items on each loop edge" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\use std::cell::Cell;
+        \\thread_local! { static DROPS: Cell<u32> = const { Cell::new(0) }; }
+        \\struct Guard(u32);
+        \\impl Drop for Guard {
+        \\    fn drop(&mut self) { DROPS.with(|c| c.set(c.get() + self.0)); }
+        \\}
+        \\#[test] fn check_cleanup() {
+        \\    for g in (1u32..5u32).map(|i| Guard(i)) {
+        \\        if g.0 == 1 { continue; }
+        \\        if g.0 == 3 { break; }
+        \\        DROPS.with(|c| assert_eq!(c.get(), 1));
+        \\    }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 6));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "returned flat_map resumes the current buffer after next" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\struct Seed { start: usize }
+        \\impl Seed {
+        \\    fn pairs(self) -> impl Iterator<Item = usize> {
+        \\        let first = self.start;
+        \\        (0usize..2usize).flat_map(move |i| [first + i, first + i + 10usize])
+        \\    }
+        \\}
+        \\#[test] fn check_resume() {
+        \\    let seed = Seed { start: 1usize };
+        \\    let mut pairs = seed.pairs();
+        \\    assert_eq!(pairs.next(), Some(1usize));
+        \\    let mut sum = 0usize;
+        \\    for value in pairs { sum += value; }
+        \\    assert_eq!(sum, 25usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "boxed returned iterator captures locals in its producer" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\struct Seed { start: usize }
+        \\impl Seed {
+        \\    fn values(self) -> impl Iterator<Item = usize> {
+        \\        let offset = self.start + 1usize;
+        \\        (0usize..2usize).map(move |i| i + offset)
+        \\    }
+        \\}
+        \\fn boxed() -> Box<dyn Iterator<Item = usize>> {
+        \\    let seed = Seed { start: 7usize };
+        \\    Box::new(seed.values())
+        \\}
+        \\#[test] fn check_boxed() {
+        \\    let mut it = boxed();
+        \\    assert_eq!(it.next(), Some(8usize));
+        \\    assert_eq!(it.next(), Some(9usize));
+        \\    assert_eq!(it.next(), None);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

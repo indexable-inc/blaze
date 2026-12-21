@@ -44,6 +44,8 @@ pub const FnLowerer = struct {
     reported_location: bool = false,
     iterators: std.AutoHashMapUnmanaged(ValueId, IterSpec) = .empty,
     adapters: std.ArrayListUnmanaged(Adapter) = .empty,
+    iterator_bindings: std.ArrayListUnmanaged(LocalBinding) = .empty,
+    iterator_producers: std.ArrayListUnmanaged(IterCallable.Producer) = .empty,
     gpa: Allocator,
     ws: *workspace.Workspace,
     res: *const resolve.ResolveResult,

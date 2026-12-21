@@ -1386,6 +1386,8 @@ pub const FnLists = struct {
     held_locks: @FieldType(FnLowerer, "held_locks") = .empty,
     iterators: @FieldType(FnLowerer, "iterators") = .empty,
     adapters: @FieldType(FnLowerer, "adapters") = .empty,
+    iterator_bindings: @FieldType(FnLowerer, "iterator_bindings") = .empty,
+    iterator_producers: @FieldType(FnLowerer, "iterator_producers") = .empty,
     mutated_locals: std.AutoHashMapUnmanaged(SymId, void) = .empty,
     slot_locals: @FieldType(FnLowerer, "slot_locals") = .empty,
 

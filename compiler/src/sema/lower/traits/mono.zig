@@ -381,13 +381,13 @@ pub fn lowerAssociatedConst(self: *FnLowerer, segs: PathSegs, owner: SymId, name
     const owner_item_raw = receiverItem(self.tctx, ty);
     const owner_item: ?ItemId = if (owner_item_raw != NONE) owner_item_raw else null;
     if (self.res.lookupAssocConstWithTraits(self.ws, owner_item, concrete, name)) |item|
-        return try self.lowerItemAccess(item, false, ty);
+        return try self.lowerItemAccess(item, .value, ty);
     if (ty == typeck.TY_ERROR) return null;
     const item = self.res.lookupBlanket(name, null) orelse return null;
     if (self.res.items.items(.kind)[item] != .const_def) return null;
-    return try self.lowerItemAccess(item, false, ty);
+    return try self.lowerItemAccess(item, .value, ty);
 }
 
 pub fn lowerConstItem(self: *FnLowerer, item_id: ItemId) anyerror!Val {
-    return self.lowerItemAccess(item_id, false, typeck.TY_ERROR);
+    return self.lowerItemAccess(item_id, .value, typeck.TY_ERROR);
 }

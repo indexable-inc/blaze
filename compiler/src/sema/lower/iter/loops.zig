@@ -270,6 +270,7 @@ pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) a
                 }
             }
         }
+        const first_cursor = self.next_var_id;
         const source = try self.lowerExprWithHint(iter_node, iter_hint);
         if (self.recovering and source.ty == typeck.TY_ERROR) return try self.poisonVal();
         try self.consumeLocal(iter_node, .move);
@@ -281,7 +282,7 @@ pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) a
             }
             return err;
         };
-        return self.consumeIterator(iter, .{ .body = .{ .pat = pat_node, .block = body_node } }, typeck.TY_VOID);
+        return self.consumeIterator(iter, .{ .body = .{ .pat = pat_node, .block = body_node, .first_cursor = first_cursor } }, typeck.TY_VOID);
     }
     const r_tok = a.nodes.items(.main_tok)[iter_node];
     const inclusive = self.lexed().tokens.items(.tag)[r_tok] == .dot_dot_eq;

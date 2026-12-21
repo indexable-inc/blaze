@@ -82,7 +82,7 @@ fn lowerPlaceAddrImpl(self: *FnLowerer, node: NodeIndex, use: PlaceUse) anyerror
                 const decl = self.res.items.items(.ast_node)[item];
                 const kw = self.ws.files.items(.ast)[fi].nodes.items(.main_tok)[decl];
                 if (!shared and self.ws.files.items(.lexed)[fi].tokens.items(.tag)[kw + 1] != .kw_mut) return null;
-                const place = try self.lowerItemAccess(item, true, typeck.TY_ERROR);
+                const place = try self.lowerItemAccess(item, .address, typeck.TY_ERROR);
                 if (place.lazy_payload_ref) return null;
                 return .{ .ptr = place.val, .ty = place.ty };
             };
@@ -185,7 +185,11 @@ pub fn derefIndexBase(self: *FnLowerer, base: Val, ty: TypeId, mutable: bool) an
 }
 
 pub fn lowerIndexReference(self: *FnLowerer, node: NodeIndex, index: NodeIndex, mutable: bool) anyerror!Val {
-    const base = try self.lowerExpr(node);
+    const nodes = self.ast().nodes;
+    const base = if (!mutable and nodes.items(.tag)[node] == .expr_path)
+        try @import("paths.zig").lowerPathForAccess(self, node, nodes.items(.lhs)[node], nodes.items(.rhs)[node], typeck.TY_ERROR, .read_index)
+    else
+        try self.lowerExpr(node);
     if (self.recovering and base.ty == typeck.TY_ERROR) return self.poisonVal();
     return self.lowerIndexAddrWithVal(base, try self.lowerExpr(index), mutable);
 }

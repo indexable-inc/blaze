@@ -114,8 +114,37 @@ pub const IterCallable = struct {
     node: NodeIndex,
     macro_ast: ?*const parser.Ast,
     owner: ItemId,
-    receiver: ?LocalBinding = null,
-    receiver_ty: TypeId = typeck.TY_ERROR,
+    producer_id: ?usize = null,
+
+    pub const Producer = struct {
+        start: usize,
+        end: usize,
+        self_ty: TypeId,
+        subst: typeck.TypeSubst,
+    };
+
+    pub fn enterProducer(call: IterCallable, lower: *FnLowerer, frame: *IteratorFrame) !void {
+        const id = call.producer_id orelse return error.UnsupportedConstruct;
+        const producer = lower.iterator_producers.items[id];
+        frame.* = .{
+            .file_id = lower.res.items.items(.file_id)[call.owner],
+            .scope = lower.res.items.items(.scope)[call.owner],
+            .item_id = call.owner,
+            .self_ty = producer.self_ty,
+            .subst = producer.subst,
+        };
+        try frame.locals.appendSlice(lower.gpa, lower.iterator_bindings.items[producer.start..producer.end]);
+        frame.exchange(lower);
+        lower.iterator_caller = frame;
+    }
+
+    pub fn leaveProducer(lower: *FnLowerer, frame: *IteratorFrame) void {
+        frame.exchange(lower);
+        frame.locals.deinit(lower.gpa);
+        frame.local_glob_enums.deinit(lower.gpa);
+        frame.use_aliases.deinit(lower.gpa);
+        frame.slot_locals.deinit(lower.gpa);
+    }
 
     pub fn invoke(call: IterCallable, lower: *FnLowerer, arg: ?Val, hint: TypeId) anyerror!Val {
         return call.invokeWithEnv(lower, arg, hint, call.environment);
@@ -124,25 +153,11 @@ pub const IterCallable = struct {
     pub fn invokeWithEnv(call: IterCallable, lower: *FnLowerer, arg: ?Val, hint: TypeId, env: ?Val) anyerror!Val {
         if (lower.item_id != call.owner) {
             // A returned adapter can outlive its producer's inline frame.
-            // Keep the receiver binding, never a pointer to the old stack frame.
-            if (call.receiver) |receiver| {
-                const method = try root.resolveFnSpec(lower.gpa, lower.ws, lower.res, lower.tctx, call.owner, call.receiver_ty, @splat(typeck.TY_ERROR), @splat(0), true);
-                var producer: IteratorFrame = .{
-                    .file_id = method.file_id,
-                    .scope = lower.res.items.items(.scope)[call.owner],
-                    .item_id = call.owner,
-                    .self_ty = method.self_ty,
-                    .subst = method.subst,
-                };
-                producer.exchange(lower);
-                defer {
-                    producer.exchange(lower);
-                    producer.locals.deinit(lower.gpa);
-                    producer.local_glob_enums.deinit(lower.gpa);
-                    producer.use_aliases.deinit(lower.gpa);
-                    producer.slot_locals.deinit(lower.gpa);
-                }
-                try lower.locals.append(lower.gpa, receiver);
+            // Keep its lexical bindings, never a pointer to the old stack frame.
+            if (call.producer_id != null) {
+                var frame: IteratorFrame = undefined;
+                try call.enterProducer(lower, &frame);
+                defer leaveProducer(lower, &frame);
                 return call.invokeWithEnv(lower, arg, hint, env);
             }
             const frame = lower.iterator_caller orelse return error.UnsupportedConstruct;
@@ -227,13 +242,18 @@ fn associatedCallback(self: *FnLowerer, node: NodeIndex, arg: Val) anyerror!?Val
     return null;
 }
 
-pub fn iterCallable(self: *FnLowerer, node: NodeIndex) IterCallable {
+pub fn iterCallable(self: *FnLowerer, node: NodeIndex) !IterCallable {
     var call: IterCallable = .{ .node = node, .macro_ast = self.macro_ast, .owner = self.item_id };
-    if (self.iterator_caller != null and self.locals.items.len == 1 and self.self_ty != typeck.TY_ERROR) {
-        if (self.ws.interner.lookup("self")) |sym| {
-            call.receiver = self.lookupLocal(sym);
-            call.receiver_ty = self.self_ty;
-        }
+    if (self.iterator_caller != null) {
+        const start = self.iterator_bindings.items.len;
+        try self.iterator_bindings.appendSlice(self.gpa, self.locals.items);
+        call.producer_id = self.iterator_producers.items.len;
+        try self.iterator_producers.append(self.gpa, .{
+            .start = start,
+            .end = self.iterator_bindings.items.len,
+            .self_ty = self.self_ty,
+            .subst = self.subst,
+        });
     }
     return call;
 }

@@ -76,7 +76,7 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         }
         const from_fn = std.mem.eql(u8, name, "from_fn");
         if (args.len == 1 and (from_fn or std.mem.eql(u8, name, "repeat_with"))) {
-            const call = self.iterCallable(args[0]);
+            const call = try self.iterCallable(args[0]);
             // Materialize captures while the mapper's locals are still in scope.
             const source: Val = if (from_fn and a.nodes.items(.tag)[args[0]] == .expr_closure)
                 try self.lowerClosureExpr(args[0])
