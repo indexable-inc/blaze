@@ -14,6 +14,8 @@ comptime {
     _ = @import("x86_64_tests.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("main.zig");
+    _ = @import("store/bundle.zig");
+    _ = @import("cli/deploy_cmd.zig");
     _ = @import("ir/verify_bundle.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("lang/lang_tests.zig");
