@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+pub const ixtb = @import("ir/ixtb.zig");
 pub const ixtv1 = @import("ir/ixtv1.zig");
 pub const valid_store = @import("valid_store.zig");
 pub const store_slice = @import("store/item_slice.zig");
@@ -98,12 +99,12 @@ fn printUsage(w: anytype) !void {
         \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
         \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>]
         \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
-        \\  Build requires -o or --emit-ixtv unless N > 1 or --json-errors is set. Both outputs may be requested together.
+        \\  Build requires -o, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 bundles with -o require --sfi.
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--release] [--stats]
         \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
-        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
         \\
     , .{});
 }
@@ -725,6 +726,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     const io = init.io;
     var target: Target = .{};
     var build_target: BuildTarget = .aarch64_macos;
+    var emit_ixtb_opt: ?Bytes = null;
     var emit_ixtv_opt: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
     var sfi_mode = false;
@@ -779,6 +781,10 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
                 return 1;
             };
             try deps.append(gpa, dep);
+        } else if (eq(arg, "--emit-ixtb")) {
+            emit_ixtb_opt = try nextValue(args, &i);
+        } else if (std.mem.startsWith(u8, arg, "--emit-ixtb=")) {
+            emit_ixtb_opt = arg["--emit-ixtb=".len..];
         } else if (eq(arg, "--emit-ixtv")) {
             emit_ixtv_opt = try nextValue(args, &i);
         } else if (std.mem.startsWith(u8, arg, "--emit-ixtv=")) {
@@ -793,12 +799,13 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
         }
     }
 
-    if (out_path_opt == null and emit_ixtv_opt == null and !target.reporting()) return diagnose("missing -o <out> or --emit-ixtv <path>", .{});
+    if (out_path_opt == null and emit_ixtv_opt == null and emit_ixtb_opt == null and !target.reporting()) return diagnose("missing -o <out>, --emit-ixtv <path>, or --emit-ixtb <path>", .{});
     return emitBuild(gpa, io, stdout, .{
         .target = target,
         .build_target = build_target,
         .out = out_path_opt,
         .packet = emit_ixtv_opt,
+        .bundle = emit_ixtb_opt,
         .sfi = sfi_mode,
         .bti = sfi_bti,
         .stats = show_stats,
@@ -820,6 +827,7 @@ const BuildOptions = struct {
     target: Target,
     out: ?Bytes,
     packet: ?Bytes = null,
+    bundle: ?Bytes = null,
     sfi: bool = false,
     bti: bool = false,
     stats: bool,
@@ -833,15 +841,27 @@ fn absolute(tmp: Allocator, io: Io, path: Bytes) !Bytes {
     return std.fs.path.join(tmp, &.{ try std.process.currentPathAlloc(io, tmp), path });
 }
 
+fn writeBundle(gpa: Allocator, io: Io, dest: Bytes, bundle: Bytes, show_stats: bool) !void {
+    const summary = try ixtb.verifyBundle(gpa, bundle);
+    const file = try Io.Dir.createFileAbsolute(io, dest, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, bundle);
+    if (show_stats) std.debug.print("blaze ixtb1: out={s} bytes={d} functions={d} calls={d} code_len={d}\n", .{ dest, bundle.len, summary.fn_count, summary.call_edges, summary.total_code_len });
+}
+
 fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8 {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const target = options.target;
     const sfi_mode = switch (options.build_target) {
-        .aarch64_macos => options.sfi,
+        .aarch64_macos => options.sfi or (options.bundle != null and options.out == null),
         .x86_64_sfi => true,
         .x86_64_linux => false,
     };
+    if (options.bundle != null and options.build_target == .x86_64_linux)
+        return diagnose("--emit-ixtb requires --target x86_64-sfi or aarch64", .{});
+    if (options.bundle != null and !sfi_mode)
+        return diagnose("--emit-ixtb requires --sfi when combined with -o", .{});
     if (options.build_target == .x86_64_linux and options.packet != null)
         return diagnose("--emit-ixtv requires --target x86_64-sfi or aarch64", .{});
     const sfi_bti = options.bti;
@@ -850,7 +870,17 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     const path = input.path;
     const output = if (options.out) |out| try absolute(scratch.allocator(), io, out) else null;
     const packet_path = if (options.packet) |out| try absolute(scratch.allocator(), io, out) else null;
-    if (output != null and packet_path != null and eq(output.?, packet_path.?)) return diagnose("outputs must have distinct paths", .{});
+    const bundle_path = if (options.bundle) |out| try absolute(scratch.allocator(), io, out) else null;
+    const paths = [_]?Bytes{ output, packet_path, bundle_path };
+    for (paths, 0..) |candidate, idx| {
+        const dest = candidate orelse continue;
+        const resolved = try std.fs.path.resolveAlloc(scratch.allocator(), &.{dest});
+        for (paths[0..idx]) |prior| {
+            const other = prior orelse continue;
+            if (eq(resolved, try std.fs.path.resolveAlloc(scratch.allocator(), &.{other})))
+                return diagnose("outputs must have distinct paths", .{});
+        }
+    }
     const t0 = Io.Clock.Timestamp.now(io, .boot);
     var ws = try input.load(gpa, io, options.load);
     defer ws.deinit(gpa);
@@ -879,7 +909,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
         try emitDiagnostics(io, lowered.diagnostics.items, target.json_errors);
         return 1;
     }
-    if (output == null and packet_path == null) return 0;
+    if (output == null and packet_path == null and bundle_path == null) return 0;
     const t3 = Io.Clock.Timestamp.now(io, .boot);
 
     var fn_idx = lowered.main_fn orelse lowered.entry_fn orelse 0;
@@ -887,18 +917,26 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
     try pruneBuild(gpa, &lowered, packet_id);
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    const pre_fns = if (bundle_path != null) try ixtb.cloneModuleFunctions(gpa, &lowered.module) else null;
+    defer if (pre_fns) |fns| ixtb.freeClonedFunctions(gpa, fns);
     var pre = if (packet_path != null) try ixtv1.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
     defer if (pre) |*f| f.deinit(gpa);
     const opt_stats = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
-        .level = if (options.release) .release else .dev,
-        .hot_cold_layout = packet_path == null,
+        .level = if (options.release and bundle_path == null) .release else .dev,
+        .hot_cold_layout = packet_path == null and bundle_path == null,
         .jobs = options.load.jobs,
     });
-    if (options.release and packet_path == null) try pruneBuild(gpa, &lowered, null);
+    if (options.release and packet_path == null and bundle_path == null) try pruneBuild(gpa, &lowered, null);
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
     if (options.build_target != .aarch64_macos) {
+        if (bundle_path) |dest| {
+            const bundle = try ixtb.emitX86_64Bundle(gpa, pre_fns.?, &lowered.module);
+            defer gpa.free(bundle);
+            try writeBundle(gpa, io, dest, bundle, show_stats);
+            if (output == null and packet_path == null) return 0;
+        }
         var x86 = try x86_64.compileModule(gpa, &lowered.module, if (sfi_mode) .sfi_x86_64_v1_strict else .native);
         defer x86.deinit(gpa);
         const generated = Io.Clock.Timestamp.now(io, .boot);
@@ -953,6 +991,11 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
+    if (bundle_path) |dest| {
+        const bundle = try ixtb.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled);
+        defer gpa.free(bundle);
+        try writeBundle(gpa, io, dest, bundle, show_stats);
+    }
     if (packet_path) |dest| {
         const offsets = compiled.fn_byte_offsets.items;
         if (fn_idx >= offsets.len) return error.InvalidFunctionOffset;
@@ -990,7 +1033,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
             "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d} l1_hits={d}/{d} hot_cold={d}\n",
             .{
                 if (!sfi_mode) "macho_arm64" else if (sfi_bti) "sfi_aarch64_v1" else "sc_sfi_guard4g",
-                output orelse packet_path.?,
+                output orelse packet_path orelse bundle_path.?,
                 parse_ms,
                 elapsedMs(t1, t2),
                 elapsedMs(t2, t3),
@@ -1198,4 +1241,7 @@ fn cmdDaemon(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
         }
     }
     return diagnose("daemon did not become ready on {s} within 2000 ms", .{sock});
+}
+test {
+    _ = ixtb;
 }

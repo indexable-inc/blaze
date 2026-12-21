@@ -185,6 +185,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_ixtv1_tests = b.addRunArtifact(ixtv1_tests);
 
+    const ixtb_tests = b.addTest(.{
+        .name = "ixtb_tests",
+        // Keep both src/ir/ixtb.zig and its sibling code generators in the module.
+        .filters = &.{"ir.ixtb"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ixtb_tests = b.addRunArtifact(ixtb_tests);
+
     const valid_store_tests = b.addTest(.{
         .name = "valid_store_tests",
         .root_module = b.createModule(.{
@@ -223,6 +235,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ood_egraph_superopt_tests.step);
     test_step.dependOn(&run_x86_64_tests.step);
     test_step.dependOn(&run_ixtv1_tests.step);
+    test_step.dependOn(&run_ixtb_tests.step);
     test_step.dependOn(&run_valid_store_tests.step);
     test_step.dependOn(&run_neon_kernels_tests.step);
 }

@@ -6,6 +6,7 @@ const ssa = @import("ssa.zig");
 pub const MAGIC = "IXTV1";
 pub const VERSION: u8 = 1;
 pub const ISA_AARCH64: u8 = 1;
+pub const ISA_X86_64: u8 = 2;
 pub const FLAGS_STRICT_SFI: u8 = 1;
 
 pub const PacketSummary = struct {
@@ -39,7 +40,7 @@ const Reader = struct {
     fn args(r: *Reader) !void {
         _ = try r.take(2 * @as(usize, try r.get(u8)));
     }
-    fn graph(r: *Reader) !u16 {
+    fn graph(r: *Reader, visitor: anytype) !u16 {
         const count = try r.get(u16);
         for (0..count) |_| {
             const header = try r.take(5);
@@ -47,8 +48,14 @@ const Reader = struct {
             const n = try r.get(u16);
             for (0..n) |_| {
                 const inst = try r.take(16);
-                if (inst[0] > 16) return error.BadOpcode;
-                if (inst[0] == 9 and (inst[7] & 14) > 10) return error.BadComparison;
+                switch (inst[0]) {
+                    9 => if ((inst[7] >> 1) > 9) return error.BadComparison,
+                    17 => if (inst[7] > 1) return error.BadOpcode,
+                    18 => if (inst[7] > 7) return error.BadOpcode,
+                    27...255 => return error.BadOpcode,
+                    else => {},
+                }
+                if (@TypeOf(visitor) != @TypeOf(null)) try visitor.visit(inst[0..16]);
             }
             switch (try r.get(u8)) {
                 0 => _ = try r.take(2),
@@ -73,19 +80,29 @@ const Reader = struct {
 };
 
 pub fn verifyPacket(bytes: []const u8) !PacketSummary {
+    return verifyPacketForIsa(bytes, ISA_AARCH64);
+}
+
+pub fn verifyPacketForIsa(bytes: []const u8, expected_isa: u8) !PacketSummary {
+    return verifyPacketWithVisitor(bytes, expected_isa, null);
+}
+
+/// Visit both graphs during validation. Discard visitor state on failure.
+pub fn verifyPacketWithVisitor(bytes: []const u8, expected_isa: u8, visitor: anytype) !PacketSummary {
+    if (expected_isa != ISA_AARCH64 and expected_isa != ISA_X86_64) return error.BadIsa;
     var r = Reader{ .rest = bytes };
     if (!std.mem.eql(u8, try r.take(MAGIC.len), MAGIC)) return error.BadMagic;
     if (try r.get(u8) != VERSION) return error.BadVersion;
-    if (try r.get(u8) != ISA_AARCH64) return error.BadIsa;
+    if (try r.get(u8) != expected_isa) return error.BadIsa;
     if (try r.get(u8) != FLAGS_STRICT_SFI) return error.BadFlags;
     var s = PacketSummary{
         .version = VERSION,
-        .isa = ISA_AARCH64,
+        .isa = expected_isa,
         .flags = FLAGS_STRICT_SFI,
         .pre_entry = try r.get(u16),
         .post_entry = try r.get(u16),
-        .pre_blocks = try r.graph(),
-        .post_blocks = try r.graph(),
+        .pre_blocks = try r.graph(visitor),
+        .post_blocks = try r.graph(visitor),
         .alloc_count = try r.get(u16),
         .saved_count = 0,
         .frame_size = 0,
@@ -128,6 +145,7 @@ fn narrow(comptime T: type, x: anytype) !T {
 
 const Writer = struct {
     gpa: Allocator,
+    isa: u8,
     bytes: std.ArrayList(u8) = .empty,
     fn put(w: *Writer, comptime T: type, x: anytype) !void {
         var buf: [@sizeOf(T)]u8 = undefined;
@@ -206,7 +224,7 @@ const Graph = struct {
             .param => try w.inst(15, dst, x.aux, dst, 0, 0),
             .phi => try w.inst(15, dst, phi, dst, 0, 0),
             .copy => try w.inst(16, dst, try g.use(x.lhs, i), 0, 0, 0),
-            .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .gep => {
+            .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .umulh, .adds_c, .gep => {
                 if (x.op == .gep and x.aux != 1) {
                     try w.inst(3, dst, try g.use(x.rhs, i), 0, 1, x.aux);
                     return w.inst(1, dst, try g.use(x.lhs, i), dst, 0, 0);
@@ -220,11 +238,15 @@ const Graph = struct {
                     .bit_xor => 6,
                     .shl => 7,
                     .lsr => 8,
+                    .umulh => 17,
+                    .adds_c => 18,
                     else => 9,
                 };
                 const aux: u8 = switch (x.op) {
                     .cmp_ne => 2,
-                    .cmp_lt => 4,
+                    .cmp_lt, .adds_c => 4,
+                    .cmp_ult => 12,
+                    .cmp_ule => 14,
                     .cmp_le => 6,
                     else => 0,
                 };
@@ -236,10 +258,10 @@ const Graph = struct {
                 if (x.rhs > 2) return error.UnsupportedCallArity;
                 if (@as(u64, x.lhs) + x.rhs > g.f.call_args.items.len) return error.BadCall;
                 const a = g.f.callArgsOf(i);
-                try w.inst(14, dst, if (a.len > 0) try g.use(a[0], i) else dst, if (a.len > 1) try g.use(a[1], i) else dst, 0, x.aux);
+                try w.inst(14, dst, if (a.len > 0) try g.use(a[0], i) else dst, if (a.len > 1) try g.use(a[1], i) else dst, @intCast(a.len), x.aux);
             },
             .block, .jump, .branch, .ret, .nop => return error.BadLayout,
-            .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .udiv, .sdiv, .urem, .asr, .cmp_ult, .cmp_ule, .select, .syscall, .memchr, .umulh, .adds_c, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return error.UnsupportedOperation,
+            .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .udiv, .sdiv, .urem, .asr, .select, .syscall, .memchr, .subs_b, .call_indirect, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => return error.UnsupportedOperation,
         }
     }
 
@@ -314,9 +336,12 @@ const Graph = struct {
         }
     }
 
-    // Reconstruct a strict guard4g proposal. No callee-saved registers are
-    // available on the direct fuel-exhaustion exit.
-    fn allocation(g: Graph, frame: u16) !void {
+    fn wireLess(g: Graph, a: u32, b: u32) bool {
+        return g.wire(a) < g.wire(b);
+    }
+
+    // No callee-saved registers are available on the direct fuel-exhaustion exit.
+    fn allocation(g: Graph, frame: u16, extra_arm_regs: u32) !void {
         const w = g.w;
         const order = try w.gpa.alloc(u32, g.live.len);
         defer w.gpa.free(order);
@@ -336,14 +361,16 @@ const Graph = struct {
         std.mem.sort(u32, order[0..n], g.live, Interval.less);
         var free: [7]u32 = @splat(0);
         var spills: u16 = 0;
-        const base: u16 = @intFromBool(std.mem.indexOfScalar(ssa.Op, g.f.insts.items(.op), .call) != null);
+        const arm = w.isa == ISA_AARCH64;
+        const regs: []const u16 = if (arm) &.{ 9, 10, 11, 12, 13, 14, 15 } else &.{ 7, 6, 2, 1, 8, 9 };
+        const base: u16 = @intFromBool(arm and std.mem.indexOfScalar(ssa.Op, g.f.insts.items(.op), .call) != null);
         for (order[0..n]) |id| {
             const v = &g.live[id];
-            if (g.calls[v.end] <= v.start + 1) {
-                for (&free, 9..) |*available, reg| {
+            if (!arm or g.calls[v.end] <= v.start + 1) {
+                for (free[0..regs.len], regs) |*available, reg| {
                     if (available.* > v.start) continue;
                     available.* = v.end + 1;
-                    v.loc = @intCast(reg);
+                    v.loc = reg;
                     break;
                 }
             }
@@ -354,14 +381,40 @@ const Graph = struct {
                 spills += 1;
             }
         }
-        try w.put(u16, n);
+        const extra_mask: u32 = if (arm) extra_arm_regs else 0;
+        const extra_count: usize = @popCount(extra_mask);
+        try w.put(u16, n + extra_count);
+        // Reuse last-call scratch for records, preserving allocation order for spills.
+        const ids = g.calls[0..n];
+        var next: usize = 0;
+        var max_wire: u32 = 0;
         for (g.live, 0..) |v, id| {
             if (v.start == ssa.NONE) continue;
-            try w.put(u16, g.wire(@intCast(id)));
+            ids[next] = @intCast(id);
+            max_wire = @max(max_wire, g.wire(@intCast(id)));
+            next += 1;
+        }
+        if (!arm) std.mem.sort(u32, ids, g, wireLess);
+        for (ids, 0..) |id, i| {
+            const v = g.live[id];
+            if (i != 0 and g.wire(ids[i - 1]) == g.wire(id)) return error.DuplicateWireId;
+            try w.put(u16, g.wire(id));
             try w.put(u8, @intFromBool(v.spill));
             try w.put(u16, v.loc);
             try w.put(u16, v.start);
             try w.put(u16, v.end);
+        }
+        if (extra_mask != 0) {
+            var next_vreg: u32 = max_wire + 1;
+            for (0..32) |r| {
+                if ((extra_mask & (@as(u32, 1) << @intCast(r))) == 0) continue;
+                try w.put(u16, next_vreg);
+                try w.put(u8, 0);
+                try w.put(u16, r);
+                try w.put(u16, 0);
+                try w.put(u16, 0);
+                next_vreg += 1;
+            }
         }
         try w.put(u8, 0);
         try w.put(u16, std.mem.alignForward(u32, @max(frame, (base + spills) * 8), 16));
@@ -461,7 +514,32 @@ fn buildPostVregMap(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const
     return vmap;
 }
 
-fn graph(w: *Writer, f: *const ssa.Function, frame: ?u16, vmap: ?[]const u32) !void {
+/// Record caller-saved ABI/scratch registers (x1..x8, x16, x17) written by
+/// emitted AArch64 code so packet emission checks allow call argument moves
+/// and spill-reload temporaries alongside the primary x9..x15 register pool.
+fn scanArm64AbiScratchRegs(code_bytes: []const u8) u32 {
+    const ABI_SCRATCH_MASK: u32 = 0x0003_01fe; // x1..x8, x16, x17
+    var mask: u32 = 0;
+    var off: usize = 0;
+    while (off + 4 <= code_bytes.len) : (off += 4) {
+        const w = std.mem.readInt(u32, code_bytes[off..][0..4], .little);
+        const top6 = w >> 26;
+        // Skip branches, system, compare-and-branch, and test-and-branch.
+        if (top6 == 0b000101 or top6 == 0b100101 or top6 == 0b010101 or top6 == 0b110101 or
+            top6 == 0b001101 or top6 == 0b011010 or top6 == 0b011011 or
+            top6 == 0b101101 or top6 == 0b110100 or top6 == 0b101100) continue;
+        // Skip stores (STR unsigned-offset, STR register-offset, STP; bit 22 = 0 for STR, 1 for LDR).
+        if ((w & 0x3b40_0000) == 0x3900_0000 or
+            (w & 0x3b40_0c00) == 0x3800_0800 or
+            (w & 0x3a40_0000) == 0x2800_0000) continue;
+        const rd: u5 = @truncate(w);
+        const bit = @as(u32, 1) << rd;
+        if ((bit & ABI_SCRATCH_MASK) != 0) mask |= bit;
+    }
+    return mask;
+}
+
+fn graph(w: *Writer, f: *const ssa.Function, frame: ?u16, vmap: ?[]const u32, extra_arm_regs: u32) !void {
     if (f.blocks.items.len == 0) return error.MissingEntry;
     if (f.insts.len > 65536 or f.blocks.items.len > 65535) return error.PacketOverflow;
     const live = try w.gpa.alloc(Interval, f.insts.len);
@@ -474,32 +552,44 @@ fn graph(w: *Writer, f: *const ssa.Function, frame: ?u16, vmap: ?[]const u32) !v
     defer w.gpa.free(calls);
     const g = Graph{ .w = w, .f = f, .live = live, .back = back, .calls = calls, .vmap = vmap };
     try g.write();
-    if (frame) |size| try g.allocation(size);
+    if (frame) |size| try g.allocation(size, extra_arm_regs);
 }
 
 pub fn emitFromSsa(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_words: []const u32, frame_size: u32) ![]u8 {
-    if (frame_size > 65520) return error.FrameTooLarge;
     if (code_words.len > std.math.maxInt(u32) / 4) return error.PacketOverflow;
-    var w = Writer{ .gpa = gpa };
+    const code = std.mem.sliceAsBytes(code_words);
+    if (@import("builtin").target.cpu.arch.endian() == .little) return emitFromSsaForIsa(gpa, ISA_AARCH64, pre_fn, post_fn, code, frame_size);
+    const le = try gpa.alloc(u8, code.len);
+    defer gpa.free(le);
+    for (code_words, 0..) |word, i| std.mem.writeInt(u32, le[i * 4 ..][0..4], word, .little);
+    return emitFromSsaForIsa(gpa, ISA_AARCH64, pre_fn, post_fn, le, frame_size);
+}
+
+pub fn emitFromSsaForIsa(gpa: Allocator, isa: u8, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_bytes: []const u8, frame_size: u32) ![]u8 {
+    if (isa != ISA_AARCH64 and isa != ISA_X86_64) return error.BadIsa;
+    if (frame_size > 65520) return error.FrameTooLarge;
+    if (code_bytes.len > std.math.maxInt(u32)) return error.PacketOverflow;
+    var w = Writer{ .gpa = gpa, .isa = isa };
     errdefer w.bytes.deinit(gpa);
     try w.bytes.appendSlice(gpa, MAGIC);
     try w.put(u8, VERSION);
-    try w.put(u8, ISA_AARCH64);
+    try w.put(u8, isa);
     try w.put(u8, FLAGS_STRICT_SFI);
     try w.put(u16, 0);
     try w.put(u16, 0);
-    try graph(&w, pre_fn, null, null);
+    try graph(&w, pre_fn, null, null, 0);
     const vmap = try buildPostVregMap(gpa, pre_fn, post_fn);
     defer gpa.free(vmap);
-    try graph(&w, post_fn, @intCast(frame_size), vmap);
+    const extra_arm_regs: u32 = if (isa == ISA_AARCH64) scanArm64AbiScratchRegs(code_bytes) else 0;
+    try graph(&w, post_fn, @intCast(frame_size), vmap, extra_arm_regs);
     const shared = @min(pre_fn.blocks.items.len, post_fn.blocks.items.len);
     try w.put(u16, shared);
     for (0..shared) |b| {
         try w.put(u16, b);
         try w.put(u16, b);
     }
-    try w.put(u32, code_words.len * 4);
-    for (code_words) |word| try w.put(u32, word);
+    try w.put(u32, code_bytes.len);
+    try w.bytes.appendSlice(gpa, code_bytes);
     return w.bytes.toOwnedSlice(gpa);
 }
 
@@ -543,11 +633,25 @@ test "switch cases, saved registers, spills and invalid discriminants" {
     };
     const s = try verifyPacket(&packet);
     try std.testing.expectEqual(@as(u16, 1), s.spill_count);
-    inline for (.{ 0, 5, 6, 7, 16, 21, 47, 70, 79 }, .{ 0, 2, 2, 0, 2, 4, 17, 2, 15 }, .{ error.BadMagic, error.BadVersion, error.BadIsa, error.BadFlags, error.BadLoopMarker, error.BadTerminator, error.BadOpcode, error.BadLocation, error.BadFrame }) |offset, value, err| {
+    inline for (.{ 0, 5, 6, 7, 16, 21, 47, 70, 79 }, .{ 0, 2, 2, 0, 2, 4, 27, 2, 15 }, .{ error.BadMagic, error.BadVersion, error.BadIsa, error.BadFlags, error.BadLoopMarker, error.BadTerminator, error.BadOpcode, error.BadLocation, error.BadFrame }) |offset, value, err| {
         const old = packet[offset];
         packet[offset] = value;
         try std.testing.expectError(err, verifyPacket(&packet));
         packet[offset] = old;
+    }
+    packet[47] = 9;
+    for (12..20) |aux| {
+        packet[54] = @intCast(aux);
+        _ = try verifyPacket(&packet);
+    }
+    packet[54] = 20;
+    try std.testing.expectError(error.BadComparison, verifyPacket(&packet));
+    inline for (.{ 17, 18 }, .{ 1, 7 }) |op, limit| {
+        packet[47] = op;
+        packet[54] = limit;
+        _ = try verifyPacket(&packet);
+        packet[54] += 1;
+        try std.testing.expectError(error.BadOpcode, verifyPacket(&packet));
     }
 }
 
@@ -565,6 +669,12 @@ test "entry parameters compete for seven guard4g registers" {
     try std.testing.expectEqual(@as(u16, 8), s.alloc_count);
     try std.testing.expectEqual(@as(u16, 1), s.spill_count);
     try std.testing.expectError(error.FrameTooLarge, emitFromSsa(a, &f, &f, &.{}, 65521));
+    const x86 = try emitFromSsaForIsa(a, ISA_X86_64, &f, &f, &.{0xc3}, 0);
+    defer a.free(x86);
+    const summary = try verifyPacketForIsa(x86, ISA_X86_64);
+    try std.testing.expectEqual(@as(u16, 2), summary.spill_count);
+    try std.testing.expectEqual(@as(u16, 16), summary.frame_size);
+    try std.testing.expectError(error.BadIsa, verifyPacket(x86));
 }
 
 test "allocated padding operands and frameless leaf" {
