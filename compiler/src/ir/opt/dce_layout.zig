@@ -309,23 +309,27 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
         }
         break :ordered true;
     };
-    errdefer if (!in_place and !reuse) new_insts.deinit(allocator);
+    // Reordering needs disjoint input and output, but the final columns
+    // usually fit the owned allocation. Stage those writes on the worker slab.
+    const stage = !reuse and !in_place and live_count <= func.insts.capacity;
+    const dest = if (stage) scratch else allocator;
+    errdefer if (!in_place and !reuse) new_insts.deinit(dest);
 
     var new_phi_incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty;
-    errdefer new_phi_incomings.deinit(allocator);
+    errdefer new_phi_incomings.deinit(scratch);
     var new_call_args: std.ArrayListUnmanaged(ValueId) = .empty;
-    errdefer new_call_args.deinit(allocator);
+    errdefer new_call_args.deinit(scratch);
     if (in_place) {
         new_insts = func.insts;
     } else {
         if (reuse) {
             new_insts = func.insts;
             new_insts.len = 0;
-        } else try new_insts.setCapacity(allocator, live_count);
+        } else try new_insts.setCapacity(dest, live_count);
         if (func.phi_incomings.items.len > 0)
-            try new_phi_incomings.ensureTotalCapacity(allocator, func.phi_incomings.items.len);
+            try new_phi_incomings.ensureTotalCapacity(scratch, func.phi_incomings.items.len);
         if (func.call_args.items.len > 0)
-            try new_call_args.ensureTotalCapacity(allocator, func.call_args.items.len);
+            try new_call_args.ensureTotalCapacity(scratch, func.call_args.items.len);
 
         if (layout.order.len != 0) layout.apply(func);
         for (func.blocks.items, 0..) |*blk, b_idx| {
@@ -457,7 +461,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
                 }
                 const new_start: u32 = @intCast(new_phi_incomings.items.len);
                 for (func.phi_incomings.items[old_start .. old_start + count]) |inc| {
-                    try new_phi_incomings.append(allocator, .{
+                    try new_phi_incomings.append(scratch, .{
                         .block = layout.map(inc.block),
                         .value = resolveNew(canonical, remap, inc.value),
                     });
@@ -474,7 +478,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
                 }
                 const new_start: u32 = @intCast(new_call_args.items.len);
                 for (func.call_args.items[old_start .. old_start + argc]) |a| {
-                    try new_call_args.append(allocator, resolveNew(canonical, remap, a));
+                    try new_call_args.append(scratch, resolveNew(canonical, remap, a));
                 }
                 n_lhss[idx] = new_start;
             },
@@ -484,12 +488,26 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     if (in_place) return 0;
     const removed: u32 = if (orig_n > new_insts.len) @intCast(orig_n - new_insts.len) else 0;
 
-    if (!reuse) func.insts.deinit(allocator);
-    func.insts = new_insts;
-    func.phi_incomings.deinit(allocator);
-    func.phi_incomings = new_phi_incomings;
-    func.call_args.deinit(allocator);
-    func.call_args = new_call_args;
+    // Repeated ranges can expand a side table. Reserve both before
+    // publishing either, then copy back into the existing owned buffers.
+    try func.phi_incomings.ensureTotalCapacity(allocator, new_phi_incomings.items.len);
+    try func.call_args.ensureTotalCapacity(allocator, new_call_args.items.len);
+    if (stage) {
+        func.insts.len = new_insts.len;
+        inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| {
+            @memcpy(func.insts.items(field), new_insts.items(field));
+        }
+        new_insts.deinit(scratch);
+    } else {
+        if (!reuse) func.insts.deinit(allocator);
+        func.insts = new_insts;
+    }
+    func.phi_incomings.clearRetainingCapacity();
+    func.phi_incomings.appendSliceAssumeCapacity(new_phi_incomings.items);
+    func.call_args.clearRetainingCapacity();
+    func.call_args.appendSliceAssumeCapacity(new_call_args.items);
+    new_phi_incomings.deinit(scratch);
+    new_call_args.deinit(scratch);
 
     return removed;
 }
