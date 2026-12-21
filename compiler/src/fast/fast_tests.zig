@@ -646,3 +646,83 @@ test "workspace directory prelex honors GPU override before parsing" {
         try std.testing.expectEqual(1, ws.totalFns());
     }
 }
+
+const prefix_parse = @import("../accel/mod.zig").metal_prefix_parse;
+
+test "metal_prefix_parse: file-local spans and lexical state across block boundaries" {
+    const files = [_][]const u8{
+        \\fn f() { let a = "}"; /* } /* } */ } */ let b = r##"{ } }"##; // }
+        \\    let c = '{'; }
+        \\struct S { v: u8 }
+        \\impl S { fn m() {} }
+        ,
+        "struct T;",
+    };
+    const expected = [_]prefix_parse.ItemSpan{
+        .{ .file_idx = 0, .start_byte = 0, .end_byte = 85, .body_start = 7, .body_end = 85 },
+        .{ .file_idx = 0, .start_byte = 86, .end_byte = 104, .body_start = 95, .body_end = 104 },
+        .{ .file_idx = 0, .start_byte = 105, .end_byte = 125, .body_start = 112, .body_end = 125 },
+        .{ .file_idx = 1, .start_byte = 0, .end_byte = 9, .body_start = 9, .body_end = 9 },
+    };
+    inline for (.{ .cpu, .metal }) |backend| {
+        if (backend == .metal and !lex.metal_supported) continue;
+        var result = try prefix_parse.index(a, &files, backend);
+        defer result.deinit();
+        try t.expectEqualSlices(i32, &.{ 1, 0, 0 }, result.depths);
+        try t.expectEqualSlices(prefix_parse.ItemSpan, &expected, result.items);
+    }
+}
+
+fn comparePrefix(files: []const []const u8, bytes: usize) !void {
+    const start = now();
+    var cpu = try prefix_parse.index(smp, files, .cpu);
+    defer cpu.deinit();
+    const cpu_us = us(start);
+    const dispatch = now();
+    var gpu = try prefix_parse.index(smp, files, .metal);
+    defer gpu.deinit();
+    const metal_us = us(dispatch);
+    try t.expect(cpu.items.len > 0);
+    try t.expectEqualSlices(i32, cpu.depths, gpu.depths);
+    try t.expectEqualSlices(prefix_parse.ItemSpan, cpu.items, gpu.items);
+    print("[metal_prefix_parse] bytes={d} items={d} cpu_ms={d:.6} warm_metal_ms={d:.6} GB/s={d:.6} speedup={d:.4}x\n", .{
+        bytes, gpu.items.len, cpu_us / 1000, metal_us / 1000, @as(f64, @floatFromInt(bytes)) / (metal_us * 1000), cpu_us / metal_us,
+    });
+}
+
+test "metal_prefix_parse: live Metal parity on 105 ripgrep files and warm 16/64 MiB throughput" {
+    if (!lex.metal_supported) return error.SkipZigTest;
+    var corpus = try Corpus.load();
+    defer corpus.deinit();
+    const pool = try wp.WorkPool.init(smp, t.io, 18);
+    defer pool.deinit();
+    const files = try wp.readFilesParallel(pool, smp, corpus.paths, .mmap);
+    defer release(files);
+    var sources: [n][]const u8 = undefined;
+    for (files, &sources) |file, *source| source.* = file.data;
+    var warm = try prefix_parse.index(smp, sources[0..1], .metal);
+    defer warm.deinit();
+    try comparePrefix(&sources, corpus.bytes);
+
+    // Preserve whole source files and fill the last partial file with whitespace.
+    for ([_]usize{ 16, 64 }) |mib| {
+        const size = mib << 20;
+        const data = try smp.alloc(u8, size);
+        defer smp.free(data);
+        var batch: std.ArrayList([]const u8) = .empty;
+        defer batch.deinit(smp);
+        var tail = data;
+        while (tail.len > 0) {
+            const src = sources[batch.items.len % n];
+            if (src.len > tail.len) {
+                @memset(tail, ' ');
+                try batch.append(smp, tail);
+                break;
+            }
+            @memcpy(tail[0..src.len], src);
+            try batch.append(smp, tail[0..src.len]);
+            tail = tail[src.len..];
+        }
+        try comparePrefix(batch.items, size);
+    }
+}
