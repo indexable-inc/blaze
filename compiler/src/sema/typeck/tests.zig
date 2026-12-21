@@ -427,3 +427,64 @@ test "signature cache respects generic shadowing after transitive glob imports" 
     for (ctx.fn_params.items, [_]TypeId{ concrete, generic, concrete }) |param, expected|
         try std.testing.expectEqual(expected, param.ty);
 }
+
+test "parallel resolveWorkspace preserves serial item IDs and scope bindings" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
+        \\mod a; mod b; mod c; mod d; mod e; mod f; mod g; mod h;
+        \\use a::nested::{Value as First, make};
+        \\use h::nested::Value as Last;
+        \\use middle::*;
+        \\mod middle { pub use crate::origin::*; }
+        \\mod origin { pub use std::io::Error as IoError; pub enum Choice { A } pub use Choice::*; }
+    });
+    inline for (.{ "a", "b", "c", "d", "e", "f", "g", "h" }) |name| {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = name ++ ".rs",
+            .data = "pub mod nested { pub struct Value; pub fn make() -> Value { Value } } pub fn " ++ name ++ "() {}",
+        });
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "lib.rs", gpa);
+    defer gpa.free(path);
+    var reference = try workspace.Workspace.loadFromPath(gpa, io, path);
+    defer reference.deinit(gpa);
+    var ws = try workspace.Workspace.loadFromPath(gpa, io, path);
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(9, ws.files.len);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var serial = try resolve.resolveWorkspaceSerial(gpa, &reference);
+    defer serial.deinit(gpa);
+    var parallel = try resolve.resolveWorkspace(gpa, &ws);
+    defer parallel.deinit(gpa);
+
+    const root = parallel.file_scopes.items[ws.crates.items(.root_file)[0]];
+    const first = parallel.lookupInScope(root, ws.interner.lookup("First").?).?;
+    const last = parallel.lookupInScope(root, ws.interner.lookup("Last").?).?;
+    try std.testing.expect(first != last);
+    const alias = ws.interner.lookup("IoError") orelse return error.MissingAlias;
+    const builtin = parallel.lookupBuiltinAlias(root, alias) orelse return error.MissingBuiltin;
+    try std.testing.expectEqualStrings("Error", ws.interner.get(builtin.name));
+    try std.testing.expectEqualDeep(serial.lookupBuiltinAlias(root, alias), parallel.lookupBuiltinAlias(root, alias));
+    try std.testing.expectEqual(1, parallel.enumGlobsInScope(root).len);
+    try std.testing.expectEqualSlices(resolve.ItemId, serial.enumGlobsInScope(root), parallel.enumGlobsInScope(root));
+    try std.testing.expectEqual(serial.items.len, parallel.items.len);
+    for (0..serial.items.len) |id| {
+        try std.testing.expectEqualDeep(serial.items.get(id), parallel.items.get(id));
+    }
+    try std.testing.expectEqual(serial.scope_count, parallel.scope_count);
+    try std.testing.expectEqualSlices(resolve.ScopeId, serial.file_scopes.items, parallel.file_scopes.items);
+    try std.testing.expectEqualDeep(serial.scope_tail.items, parallel.scope_tail.items);
+    for (0..serial.scope_count) |i| {
+        const scope: resolve.ScopeId = @intCast(i);
+        try std.testing.expectEqual(serial.scope_parent.get(scope), parallel.scope_parent.get(scope));
+    }
+    try std.testing.expectEqual(serial.scope_entries.len, parallel.scope_entries.len);
+    for (0..serial.scope_entries.len) |i| {
+        const entry = serial.scope_entries.get(i);
+        try std.testing.expectEqualDeep(entry, parallel.scope_entries.get(i));
+        try std.testing.expectEqual(entry.item, parallel.lookupInScope(entry.scope, entry.name).?);
+    }
+}
