@@ -285,16 +285,24 @@ pub fn registryDir(self: *CargoGraph, paths: @import("mod.zig").LoadOptions.Carg
     return error.MissingRegistrySource;
 }
 
+// Cargo defaults a package with no edition to Rust 2015. Loose sources
+// have no Cargo compatibility contract and retain the compiler default.
+pub fn sourceEdition(m: manifest.Manifest) []const u8 {
+    if (m.package.edition.len != 0) return m.package.edition;
+    return if (m.package.name.len == 0) "2024" else "2015";
+}
+
 pub fn read(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {
     var m = try readRaw(self, dir) orelse return null;
-    if (m.package.version_workspace) {
+    if (m.package.version_workspace or m.package.edition_workspace) {
         var root = m;
         var base = dir;
         while (!root.has_workspace) {
-            base = std.fs.path.dirname(base) orelse return error.MissingWorkspaceVersion;
+            base = std.fs.path.dirname(base) orelse return if (m.package.edition_workspace) error.MissingWorkspaceEdition else error.MissingWorkspaceVersion;
             root = try readRaw(self, base) orelse continue;
         }
-        m.package.version = root.workspace_version orelse return error.MissingWorkspaceVersion;
+        if (m.package.version_workspace) m.package.version = root.workspace_version orelse return error.MissingWorkspaceVersion;
+        if (m.package.edition_workspace) m.package.edition = root.workspace_edition orelse return error.MissingWorkspaceEdition;
     }
     return m;
 }

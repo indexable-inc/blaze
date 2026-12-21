@@ -87,6 +87,11 @@ const Batch = struct {
     }
 };
 
+pub fn checkForEmission(gpa: A, ws: *const Workspace, res: *const Resolve, ctx: *Context) !void {
+    try check(gpa, ws, res, ctx);
+    if (ctx.error_count == 0) try @import("../typeck/contextual.zig").refuseEmission(gpa, ws, ctx);
+}
+
 pub fn check(gpa: A, ws: *const Workspace, res: *const Resolve, ctx: *Context) !void {
     _ = try analyze(gpa, ws, res, ctx, null);
 }

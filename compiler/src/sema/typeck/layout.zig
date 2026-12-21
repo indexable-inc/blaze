@@ -57,6 +57,7 @@ fn layoutOfDepth(self: *TypeContext, ty_in: TypeId, depth: u32) Layout {
     const b = self.types.items(.b)[ty];
 
     switch (tag) {
+        .via => return layoutOfDepth(self, a, depth + 1),
         .prim => return switch (ty) {
             TY_VOID, TY_NEVER => .{ .size = 0, .@"align" = 1 },
             TY_BOOL, TY_U8, TY_I8, TY_ORDERING, TY_FP_CATEGORY, TY_ATOMIC_ORDERING => .{ .size = 1, .@"align" = 1 },

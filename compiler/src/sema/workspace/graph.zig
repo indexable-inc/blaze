@@ -237,7 +237,7 @@ pub const CargoGraph = struct {
                 const name = pkg.m.lib_name orelse if (pkg.locked != null) pkg.m.package.name else pkg.alias;
                 break :blk DiskSource{ .name = try normalizeCrateName(self.tmp, name), .path = root };
             };
-            spec.* = .{ .crate_id = @intCast(idx), .name = source.name, .root_path = source.path, .cfg = pkg.cfg, .locked = pkg.locked };
+            spec.* = .{ .crate_id = @intCast(idx), .name = source.name, .root_path = source.path, .edition = @import("packages.zig").sourceEdition(pkg.m), .cfg = pkg.cfg, .locked = pkg.locked };
         }
         if (specs.len != 0) try loader.loadCratesParallel(gpa, self.io, ws, opts, specs);
         for (self.packages.items, 0..) |pkg, idx| {
@@ -396,6 +396,7 @@ pub const CargoGraph = struct {
                 pack.macros
             else
                 target.source.items;
+            target.engine.edition = ws.crateEdition(entry.key_ptr.*);
             if (src.len != 0) _ = try target.engine.registerFromSource(src);
         }
         // Workers only read the frozen engines and source tables. Module
@@ -449,7 +450,10 @@ const ImportTasks = struct {
             if (dep.engine.defs.items.len != 0) break;
         } else return null;
         const cfg = self.graph.packages.items[row.crate_id].cfg;
-        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps, .file_path = self.ws.interner.get(row.path) }) orelse return null;
-        return try parseExpanded(alloc, row, src, cfg, self.ws.compute_content_hashes);
+        var origins: @import("../../front/edition.zig").Origins = .{};
+        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .edition = self.ws.crateEdition(row.crate_id), .input_origins = row.origins, .origins = &origins, .imports = deps, .file_path = self.ws.interner.get(row.path) }) orelse return null;
+        var next = try parseExpanded(alloc, row, src, cfg, self.ws.compute_content_hashes);
+        next.origins = origins;
+        return next;
     }
 };

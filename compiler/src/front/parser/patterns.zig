@@ -113,7 +113,7 @@ pub fn parseSinglePattern(self: *Parser) Allocator.Error!NodeIndex {
             while (self.peek() == .colon_colon) {
                 _ = self.advance();
                 if (self.peek() == .lt) {
-                    self.skipAngleBalanced();
+                    try self.skipAngleBalanced();
                 } else if (self.peek().isAnyKeywordOrIdent()) {
                     _ = self.advance();
                 } else break;

@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const token = @import("token.zig");
 const MToken = token.MToken;
+const Edition = @import("../edition.zig").Edition;
 const isOpenDelim = token.isOpenDelim;
 const isCloseDelim = token.isCloseDelim;
 const findMatchingDelim = token.findMatchingDelim;
@@ -176,13 +177,13 @@ fn matchRange(
         // Capture `$name:frag`
         if (pat[pi].tag == .dollar and pi + 3 < pat.len and pat[pi + 2].tag == .colon) {
             const var_name = pat[pi + 1].text;
-            const frag = fragments.get(pat[pi + 3].text) orelse .unknown;
+            const frag = Fragment.fromDefinition(pat[pi + 3]);
             // A following metavariable or repetition has no literal dollar in
             // the input. Let fragment boundaries stop at either the optional
             // suffix or the enclosing separator, as in $($t:ty $(=> $u:ty)?),*.
             const follow: ?MToken = if (pi + 4 < pat.len and pat[pi + 4].tag != .dollar) pat[pi + 4] else null;
-            const cap_end = captureFragment(input, ii, frag, follow) orelse return null;
-            try bindings.setSingle(a, var_name, input[ii..cap_end], frag == .expr);
+            const cap_end = frag.capture(input, ii, follow, false) orelse return null;
+            try bindings.setSingle(a, var_name, input[ii..cap_end], frag.kind == .expr);
             ii = cap_end;
             pi += 4;
             continue;
@@ -221,13 +222,13 @@ fn matchRepItem(
     // If sub_pat is a single capture `$x:frag`, supply the repetition separator or rest_pat[0] as follow token!
     if (sub_pat.len == 4 and sub_pat[0].tag == .dollar and sub_pat[2].tag == .colon) {
         const follow: ?MToken = sep orelse (if (rest_pat.len > 0 and rest_pat[0].tag != .dollar) rest_pat[0] else null);
-        const frag = fragments.get(sub_pat[3].text) orelse .unknown;
-        const repeated_type = sep == null and (frag == .ty or frag == .path);
-        const cap_end = scanFragment(input, i_start, frag, follow, repeated_type) orelse return null;
+        const frag = Fragment.fromDefinition(sub_pat[3]);
+        const repeated_type = sep == null and (frag.kind == .ty or frag.kind == .path);
+        const cap_end = frag.capture(input, i_start, follow, repeated_type) orelse return null;
         if (cap_end == i_start) return null;
         try bindings.appendRepeatedValue(a, sub_pat[1].text, .{ .tokens = .{
             .slice = input[i_start..cap_end],
-            .group_expr = frag == .expr,
+            .group_expr = frag.kind == .expr,
         } });
         return cap_end;
     }
@@ -241,8 +242,8 @@ fn matchRepItem(
     return end;
 }
 
-pub const Fragment = enum { ident, lifetime, literal, block, tt, vis, item, meta, expr, ty, pat, path, stmt, unknown };
-const fragments = std.StaticStringMap(Fragment).initComptime(.{
+pub const Kind = enum { ident, lifetime, literal, block, tt, vis, item, meta, expr, ty, pat, path, stmt, unknown };
+const fragments = std.StaticStringMap(Kind).initComptime(.{
     .{ "ident", .ident },
     .{ "lifetime", .lifetime },
     .{ "literal", .literal },
@@ -258,11 +259,82 @@ const fragments = std.StaticStringMap(Fragment).initComptime(.{
     .{ "stmt", .stmt },
 });
 
-pub fn captureFragment(input: []const MToken, start: usize, frag: Fragment, follow: ?MToken) ?usize {
+// The fragment specifier belongs to the definition. Captures may come from a
+// different edition and must never change which arm wins.
+const Fragment = struct {
+    kind: Kind,
+    edition: Edition,
+
+    fn fromDefinition(spec: MToken) Fragment {
+        if (std.mem.eql(u8, spec.text, "expr_2021")) return .{ .kind = .expr, .edition = .rust2021 };
+        return .{ .kind = fragments.get(spec.text) orelse .unknown, .edition = spec.edition };
+    }
+
+    fn capture(self: Fragment, input: []const MToken, start: usize, follow: ?MToken, repeated_type: bool) ?usize {
+        if (self.kind == .expr and start < input.len) {
+            switch (self.edition) {
+                .rust2015, .rust2018, .rust2021 => {
+                    if (input[start].tag == .kw_const or std.mem.eql(u8, input[start].text, "_")) return null;
+                },
+                .rust2024, .blaze => {},
+            }
+        }
+        const end = scanFragment(input, start, self.kind, follow, repeated_type) orelse return null;
+        if (self.edition != .blaze) switch (self.kind) {
+            .expr, .ty, .path, .block, .item, .stmt => if (usesExtension(input[start..end])) return null,
+            .ident, .lifetime, .literal, .tt, .vis, .meta, .pat, .unknown => {},
+        };
+        return end;
+    }
+};
+
+const context_words = std.StaticStringMap(enum { prefix, infix }).initComptime(.{
+    .{ "with", .prefix },
+    .{ "using", .prefix },
+    .{ "linear", .prefix },
+    .{ "via", .infix },
+    .{ "is", .infix },
+});
+
+// Check syntax inside ordinary groups too. Macro arguments and attribute
+// payloads are token trees: their contents belong to a different matcher.
+fn usesExtension(tokens: []const MToken) bool {
+    var i: usize = 0;
+    var after_attribute: usize = 0;
+    while (i + 1 < tokens.len) : (i += 1) {
+        const t = tokens[i];
+        if (isOpenDelim(t.tag) and i != 0) {
+            const attr = tokens[i - 1].tag == .pound or
+                (i >= 2 and tokens[i - 2].tag == .pound and tokens[i - 1].tag == .bang);
+            const invocation = i >= 2 and tokens[i - 1].tag == .bang and tokens[i - 2].tag.isIdentLike();
+            const rules = i >= 3 and tokens[i - 3].tag == .kw_macro_rules and tokens[i - 2].tag == .bang;
+            if (attr or invocation or rules) {
+                i = findMatchingDelim(tokens, i) orelse return false;
+                if (attr) after_attribute = i + 1;
+                continue;
+            }
+        }
+        const next = tokens[i + 1].tag;
+        if (t.tag == .kw_impl and next.isIdentLike() and i + 2 < tokens.len and tokens[i + 2].tag == .colon) return true;
+        if (t.tag != .ident) continue;
+        switch (context_words.get(t.text) orelse continue) {
+            .prefix => if (next.isIdentLike() or next == .kw_Self or next == .kw_self or next == .kw_crate or next == .kw_super) return true,
+            .infix => {
+                if (i == after_attribute) continue;
+                const prev = tokens[i - 1].tag;
+                if (prev.isIdentLike() or prev == .kw_Self or prev == .kw_self or prev == .r_paren or prev == .r_bracket) return true;
+                if ((prev == .gt or prev == .shr) and next.isIdentLike()) return true;
+            },
+        }
+    }
+    return false;
+}
+
+pub fn captureFragment(input: []const MToken, start: usize, frag: Kind, follow: ?MToken) ?usize {
     return scanFragment(input, start, frag, follow, false);
 }
 
-fn scanFragment(input: []const MToken, start: usize, kind: Fragment, follow: ?MToken, repeated_type: bool) ?usize {
+fn scanFragment(input: []const MToken, start: usize, kind: Kind, follow: ?MToken, repeated_type: bool) ?usize {
     if (start >= input.len) return null;
     // Internal dispatch arms often start with @. A broad expression
     // matcher must not take that marker away from the literal arm.
@@ -435,12 +507,46 @@ test "expr cannot absorb an internal dispatch marker or skip a separator to reac
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const pat = try token.lexToMTokens(a, "$head:expr ; $tail:expr", 0);
+    const pat = try token.lexToMTokens(a, "$head:expr ; $tail:expr", .{});
     for ([_][]const u8{ "@step a ; b", "a,b ; c", "a => b ; c", ", ; b", "a ; =>" }) |src| {
         var bindings = Bindings{};
-        try std.testing.expect(!try matchPattern(a, pat, try token.lexToMTokens(a, src, 0), &bindings));
+        try std.testing.expect(!try matchPattern(a, pat, try token.lexToMTokens(a, src, .{}), &bindings));
     }
     var bindings = Bindings{};
-    const valid = try token.lexToMTokens(a, "|x, y| f(x, y) ; g::<A, B>()", 0);
+    const valid = try token.lexToMTokens(a, "|x, y| f(x, y) ; g::<A, B>()", .{});
     try std.testing.expect(try matchPattern(a, pat, valid, &bindings));
+}
+
+test "macro fragment grammar follows the definition even inside repetitions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { pattern: []const u8, input: []const u8, grammar: enum { all, modern, blaze, never } };
+    for ([_]Case{
+        .{ .pattern = "$x:expr", .input = "_", .grammar = .modern },
+        .{ .pattern = "$($x:expr),+", .input = "a, const { 1 }", .grammar = .modern },
+        .{ .pattern = "$x:expr_2021", .input = "const { 1 }", .grammar = .never },
+        .{ .pattern = "$x:expr_2021", .input = "(const { 1 })", .grammar = .all },
+        .{ .pattern = "$x:expr", .input = "with log = f() { call() }", .grammar = .blaze },
+        .{ .pattern = "$x:expr", .input = "f(with W { g() })", .grammar = .blaze },
+        .{ .pattern = "$x:expr", .input = "f::<T via W>()", .grammar = .blaze },
+        .{ .pattern = "$($x:ty),+", .input = "A, Set<T via W>", .grammar = .blaze },
+        .{ .pattern = "$x:expr", .input = "with.via(using, is, linear)", .grammar = .all },
+        .{ .pattern = "$x:expr", .input = "{ #[allow(unused)] via(); }", .grammar = .all },
+        .{ .pattern = "$x:expr", .input = "other!(with W { T via W })", .grammar = .all },
+        .{ .pattern = "$($x:tt)*", .input = "T via W", .grammar = .all },
+    }) |case| {
+        const input = try token.lexToMTokens(a, case.input, .{ .edition = .blaze });
+        for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze }) |edition| {
+            const pat = try token.lexToMTokens(a, case.pattern, .{ .edition = edition });
+            var bindings = Bindings{};
+            const expected = switch (case.grammar) {
+                .all => true,
+                .modern => edition == .rust2024 or edition == .blaze,
+                .blaze => edition == .blaze,
+                .never => false,
+            };
+            try std.testing.expectEqual(expected, try matchPattern(a, pat, input, &bindings));
+        }
+    }
 }

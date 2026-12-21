@@ -13,7 +13,7 @@ const findMatchingDelim = @import("token.zig").findMatchingDelim;
 const skipFollowingItem = @import("token.zig").skipFollowingItem;
 const lexToMTokens = @import("token.zig").lexToMTokens;
 const toMTokens = @import("token.zig").toMTokens;
-const renderTokens = @import("token.zig").renderTokens;
+const Tracker = @import("token.zig").Tracker;
 const renderRuns = @import("token.zig").renderRuns;
 const CfgEnv = @import("cfg.zig").CfgEnv;
 const evalCfgMTokens = @import("cfg.zig").evalCfgMTokens;
@@ -50,7 +50,7 @@ fn integrationLibrary(lib: *MacroEngine, toks: []const MToken, cfg: *const CfgEn
     var env = cfg.*;
     env.is_test = false;
     const ast = try @import("../parser/mod.zig").parseWithCfg(a, src, &lexed.tokens, &env);
-    const tokens = try toMTokens(a, src, &lexed.tokens, 0);
+    const tokens = try toMTokens(a, src, &lexed.tokens, .{ .edition = lib.edition });
     for (ast.rootItems()) |node| {
         if (ast.nodes.items(.tag)[node] != .item_macro_rules or ast.cfg_disabled_nodes.contains(node) or ast.cfg_test_nodes.contains(node)) continue;
         const kw = ast.nodes.items(.main_tok)[node];
@@ -196,6 +196,7 @@ pub fn expandLexed(
     var engine = MacroEngine.init(gpa);
     defer engine.deinit();
     const a = engine.alloc();
+    engine.edition = opts.edition;
     engine.budget = Budget.init(a, opts);
     // The source probe also sees comments, strings and suffix matches.
     // Reject those on the compact tag stream before materializing MToken.
@@ -217,7 +218,8 @@ pub fn expandLexed(
             }
         } else return null;
     }
-    const toks = try toMTokens(a, src, tokens, 0);
+    const toks = try toMTokens(a, src, tokens, .{ .edition = opts.edition, .origins = opts.input_origins });
+    var track = Tracker{ .current = opts.edition, .origins = opts.origins };
     // Only splice changed calls on the graph pass. The remaining source
     // already underwent local expansion and must retain its token spacing.
     if (opts.imports.len != 0) {
@@ -225,6 +227,7 @@ pub fn expandLexed(
         errdefer bytes.deinit(gpa);
         const starts = tokens.items(.start);
         var cursor: usize = 0;
+        var pending: usize = 0;
         var pos: usize = 0;
         while (pos < toks.len) {
             if (toks[pos].tag == .kw_macro_rules and pos + 3 < toks.len and isOpenDelim(toks[pos + 3].tag)) {
@@ -233,14 +236,15 @@ pub fn expandLexed(
                 const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
                 if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
                 const repl = try engine.invoke(.{ .qualified = .{ .def = call.def, .qualifier = call.qualifier } }, toks[call.open + 1 .. close], cfg_env, opts, 0);
-                try bytes.appendSlice(gpa, src[cursor..starts[pos]]);
-                try bytes.appendSlice(gpa, try renderTokens(a, repl));
+                try copyOriginal(gpa, &bytes, &track, src[cursor..starts[pos]], cursor, starts[pending..pos], toks[pending..pos]);
+                try @import("token.zig").appendRuns(gpa, &bytes, &.{repl}, &track);
+                pending = close + 1;
                 cursor = starts[close] + tokens.items(.len)[close];
                 pos = close + 1;
             } else pos = try opaqueEnd(toks, pos) orelse pos + 1;
         }
         if (cursor == 0) return null;
-        try bytes.appendSlice(gpa, src[cursor..]);
+        try copyOriginal(gpa, &bytes, &track, src[cursor..], cursor, starts[pending..toks.len], toks[pending..]);
         return try bytes.toOwnedSlice(gpa);
     }
     try engine.defs.ensureTotalCapacityPrecise(a, opts.inherited.len);
@@ -249,6 +253,7 @@ pub fn expandLexed(
     for (opts.inherited) |def| try engine.pushDef(def);
     var lib = MacroEngine.init(gpa);
     defer lib.deinit();
+    lib.edition = opts.edition;
     var local = opts;
     var imports: [1]MacroImport = undefined;
     if (try integrationLibrary(&lib, toks, cfg_env, opts)) |imp| {
@@ -256,7 +261,14 @@ pub fn expandLexed(
         local.imports = &imports;
     }
     const expanded = try expandItems(&engine, toks, cfg_env, local, 0) orelse return null;
-    return try renderRuns(gpa, expanded);
+    return try renderRuns(gpa, expanded, &track);
+}
+
+fn copyOriginal(gpa: Allocator, bytes: *std.ArrayList(u8), track: *Tracker, src: []const u8, base: usize, starts: []const u32, toks: []const MToken) Allocator.Error!void {
+    if (track.origins != null) {
+        for (starts, toks) |offset, tok| try track.mark(gpa, bytes.items.len + (offset - base), tok.edition);
+    }
+    try bytes.appendSlice(gpa, src);
 }
 
 pub fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError!?[]const []const MToken {
@@ -405,7 +417,7 @@ pub fn expandItems(engine: *MacroEngine, toks: []const MToken, cfg_env: *const C
                 const open_tag = toks[id + 2].tag;
                 const close = findMatchingDelim(toks, id + 2) orelse return error.NoMatchingRule;
                 const inner = toks[id + 3 .. close];
-                if (engine.invoke(.{ .local = .{ .name = name, .location = toks[id].location } }, inner, cfg_env, opts, depth)) |repl| {
+                if (engine.invoke(.{ .local = toks[id] }, inner, cfg_env, opts, depth)) |repl| {
                     const filtered = try filterCfgItems(engine, repl, cfg_env);
                     // A call with no surviving items must not leave its
                     // attributes on the next declaration or at EOF.
@@ -538,7 +550,7 @@ test "generic item boundaries and missing delimiters" {
         "type T<A, B> = Result<Vec<A>, B>;",
         "fn f<T: Into<Vec<u8>>>() -> Result<T, ()> where T: A, T: B {}",
     }) |item| {
-        const tokens = try lexToMTokens(engine.alloc(), item ++ " next", 0);
+        const tokens = try lexToMTokens(engine.alloc(), item ++ " next", .{});
         try std.testing.expectEqual(tokens.len - 1, skipFollowingItem(tokens, 0));
     }
     try std.testing.expect(findMatchingDelim(&.{}, 0) == null);
@@ -603,4 +615,33 @@ test "front integration nested concat consumes grouped expr literals" {
     , &.{}, .{}) orelse return error.ExpectedExpansion;
     defer a.free(result);
     try std.testing.expect(std.mem.endsWith(u8, result, "\"_RMC0TTpB3_E\";"));
+}
+
+test "source edition follows template and captured names across graph splices and re-expansion" {
+    const a = std.testing.allocator;
+    var lib = MacroEngine.init(a);
+    defer lib.deinit();
+    lib.edition = .blaze;
+    _ = try lib.registerFromSource("macro_rules! emit { ($method:ident) => { x.with().$method().via() } }");
+    var first: @import("../edition.zig").Origins = .{};
+    defer first.deinit(a);
+    const expanded = try MacroEngine.expandSource(a, "dep::emit!(using).linear(); line!();", &.{}, .{
+        .edition = .rust2018,
+        .imports = &.{.{ .alias = "dep", .package_name = "dep", .engine = &lib }},
+        .origins = &first,
+    }) orelse return error.ExpectedExpansion;
+    defer a.free(expanded);
+    var second: @import("../edition.zig").Origins = .{};
+    defer second.deinit(a);
+    const again = try MacroEngine.expandSource(a, expanded, &.{}, .{
+        .edition = .rust2018,
+        .input_origins = first,
+        .origins = &second,
+        .inherited = lib.defs.items,
+    }) orelse return error.ExpectedExpansion;
+    defer a.free(again);
+    for ([_][]const u8{ expanded, again }, [_]@import("../edition.zig").Origins{ first, second }) |src, origins| {
+        for ([_][]const u8{ "with", "via" }) |name| try std.testing.expectEqual(.blaze, origins.at(std.mem.indexOf(u8, src, name).?, .rust2018));
+        for ([_][]const u8{ "using", "linear" }) |name| try std.testing.expectEqual(.rust2018, origins.at(std.mem.indexOf(u8, src, name).?, .rust2018));
+    }
 }

@@ -222,6 +222,17 @@ fn parsePrefixExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIn
 }
 
 fn parsePrimaryExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeIndex {
+    if (self.peek() == .ident and self.peekAt(1).isIdentLike() and (self.peekAt(2) == .l_brace or self.peekAt(2) == .comma) and std.mem.eql(u8, self.tokSlice(self.pos), "with")) {
+        const start = self.advance();
+        var last = self.advance();
+        while (self.eat(.comma)) {
+            if (!self.peek().isIdentLike()) return self.recordError();
+            last = self.advance();
+        }
+        if (self.peek() != .l_brace) return self.recordError();
+        try self.ast.witness_scopes.put(self.gpa, start, .{ last, self.function_name });
+        return blocks.parseBlock(self);
+    }
     if (startsWithBinding(self)) {
         self.pos += 3;
         _ = try parseExpr(self, false);
@@ -324,7 +335,7 @@ fn parsePrimaryExpr(self: *Parser, allow_struct_lit: bool) Allocator.Error!NodeI
             _ = self.eatGt();
             while (self.eat(.colon_colon)) {
                 if (self.peek() == .lt) {
-                    self.skipAngleBalanced();
+                    try self.skipAngleBalanced();
                 } else if (self.peek().isAnyKeywordOrIdent()) {
                     _ = self.advance();
                 }
@@ -353,7 +364,7 @@ fn parsePathOrMacroOrStructExpr(self: *Parser, allow_struct_lit: bool) Allocator
     while (self.peek() == .colon_colon) {
         _ = self.advance();
         if (self.peek() == .lt or self.peek() == .shl) {
-            self.skipAngleBalanced();
+            try self.skipAngleBalanced();
         } else if (self.peek().isAnyKeywordOrIdent()) {
             _ = self.advance();
         } else break;
@@ -438,7 +449,7 @@ fn parsePostfixExpr(self: *Parser, initial_lhs: NodeIndex, allow_struct_lit: boo
                     if (self.peek() == .colon_colon and self.peekAt(1) == .lt) {
                         _ = self.advance(); // ::
                         const lt_tok = self.pos;
-                        self.skipAngleBalanced();
+                        try self.skipAngleBalanced();
                         const end_gt = if (self.pos > lt_tok + 1) self.pos - 1 else lt_tok + 1;
                         tf_span = .{ lt_tok + 1, end_gt };
                     }

@@ -26,6 +26,11 @@ pub const Cache = struct {
 fn ground(b: anytype, t: u32, trait: ty.SymId, copy: bool) Answer {
     const a = b.ctx.types.items(.a)[t];
     const id = switch (b.ctx.types.items(.tag)[t]) {
+        .via => {
+            const witness = b.res.witnesses.items[b.ctx.types.items(.b)[t]];
+            if (witness.trait == trait) return .proven;
+            return ground(b, a, trait, copy);
+        },
         .struct_ty => b.ctx.structs.items(.item_id)[a],
         .enum_ty => b.ctx.enums.items(.item_id)[a],
         .ref_imm, .ptr_const, .ptr_mut, .fn_ptr => return if (copy) .proven else .unknown,

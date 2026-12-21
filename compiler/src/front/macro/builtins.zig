@@ -46,7 +46,7 @@ pub fn isQualifiedBuiltin(name: []const u8) bool {
 pub fn expand(
     self: *MacroEngine,
     builtin: Builtin,
-    location: u32,
+    site: MToken,
     args: []const MToken,
     cfg_env: *const CfgEnv,
     opts: ExpandOptions,
@@ -73,18 +73,18 @@ pub fn expand(
             }
             const numeric = builtin == .line or builtin == .column;
             const text = if (numeric)
-                try std.fmt.allocPrint(self.budget.text, "{d}", .{location})
+                try std.fmt.allocPrint(self.budget.text, "{d}", .{site.location})
             else
                 try quoteLiteral(self.budget.text, .string, if (builtin == .file) opts.file_path else opts.module_path);
-            return a.dupe(MToken, &.{.{ .tag = if (numeric) .int_lit else .str_lit, .text = text, .hygiene = self.nextHygiene() }});
+            return a.dupe(MToken, &.{.{ .tag = if (numeric) .int_lit else .str_lit, .text = text, .edition = site.edition, .hygiene = self.nextHygiene() }});
         },
         .stringify => {
             const raw = try renderTokens(a, args);
             const quoted = try quoteLiteral(self.budget.text, .string, raw);
-            return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+            return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .edition = site.edition, .hygiene = self.nextHygiene() }});
         },
         .concat => {
-            return expandConcat(self, args, cfg_env, opts, depth);
+            return expandConcat(self, site, args, cfg_env, opts, depth);
         },
         .cfg_select => {
             var parser = CfgParser.fromTokens(cfg_env, args);
@@ -130,6 +130,7 @@ pub fn expand(
             return try a.dupe(MToken, &.{.{
                 .tag = if (ok) .kw_true else .kw_false,
                 .text = if (ok) "true" else "false",
+                .edition = site.edition,
                 .hygiene = self.nextHygiene(),
             }});
         },
@@ -140,13 +141,13 @@ pub fn expand(
             } else if (std.mem.eql(u8, key, "CARGO_PKG_VERSION")) cfg_env.package_version else null;
             if (builtin == .env) {
                 const quoted = try quoteLiteral(self.budget.text, .string, value orelse return error.UnknownMacro);
-                return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+                return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .edition = site.edition, .hygiene = self.nextHygiene() }});
             }
             try self.budget.produce(if (value == null) 1 else 4);
-            const present = value orelse return lexToMTokens(a, "None", self.nextHygiene());
+            const present = value orelse return lexToMTokens(a, "None", .{ .edition = site.edition, .hygiene = self.nextHygiene() });
             const quoted = try quoteLiteral(self.budget.text, .string, present);
             const s = try std.fmt.allocPrint(self.budget.text, "Some({s})", .{quoted});
-            return lexToMTokens(a, s, self.nextHygiene());
+            return lexToMTokens(a, s, .{ .edition = site.edition, .hygiene = self.nextHygiene() });
         },
         .include => {
             const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
@@ -184,7 +185,7 @@ pub fn expand(
             var lexed = try lexer.lex(a, content);
             defer lexed.deinit(a);
             try self.budget.produce(lexed.tokens.len -| 1);
-            const included = try toMTokens(a, content, &lexed.tokens, 0);
+            const included = try toMTokens(a, content, &lexed.tokens, .{ .edition = opts.edition });
             const runs = try @import("source.zig").expandItems(self, included, cfg_env, nested, depth + 1) orelse return included;
             return try std.mem.concat(a, MToken, runs);
         },
@@ -196,13 +197,13 @@ pub fn expand(
             } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
             const bytes = builtin == .include_bytes;
             const quoted = try quoteLiteral(self.budget.text, if (bytes) .bytes else .string, content);
-            return a.dupe(MToken, &.{.{ .tag = if (bytes) .byte_str_lit else .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+            return a.dupe(MToken, &.{.{ .tag = if (bytes) .byte_str_lit else .str_lit, .text = quoted, .edition = site.edition, .hygiene = self.nextHygiene() }});
         },
         // Keep the lazy payload layout but mark its per-thread constructor.
         .thread_local => {
-            const wrapper = try lexToMTokens(a, "std::sync::LazyLock<", 0);
-            const ctor = try lexToMTokens(a, "> = std::thread::LocalKey::new(|| {", 0);
-            const end = try lexToMTokens(a, "});", 0);
+            const wrapper = try lexToMTokens(a, "std::sync::LazyLock<", .{ .edition = site.edition });
+            const ctor = try lexToMTokens(a, "> = std::thread::LocalKey::new(|| {", .{ .edition = site.edition });
+            const end = try lexToMTokens(a, "});", .{ .edition = site.edition });
             var items: std.ArrayListUnmanaged(MToken) = .empty;
             var i: usize = 0;
             while (i < args.len) {
@@ -264,6 +265,7 @@ pub fn expandCfgIf(self: *MacroEngine, args: []const MToken, cfg_env: *const Cfg
 
 fn expandConcat(
     self: *MacroEngine,
+    site: MToken,
     args: []const MToken,
     cfg_env: *const CfgEnv,
     opts: ExpandOptions,
@@ -296,7 +298,7 @@ fn expandConcat(
         }
     }
     const quoted = try quoteLiteral(self.budget.text, .string, buf.items);
-    return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+    return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .edition = site.edition, .hygiene = self.nextHygiene() }});
 }
 
 fn lookupPair(pairs: []const []const u8, name: []const u8) ?[]const u8 {

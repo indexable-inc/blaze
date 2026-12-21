@@ -36,6 +36,10 @@ pub const Body = struct {
     reason: ?S = null,
     issue: ?Issue = null,
     depth: u32 = 0,
+    pub fn sourceName(b: *Body, token: u32, sym: t.SymId) resolve.ResolveResult.SourceName {
+        return .{ .sym = sym, .edition = b.ws.editionAt(b.res.items.items(.file_id)[b.item], token) };
+    }
+
     pub fn text(b: *Body, k: u32) S {
         return resolve.tokText(b.src, b.lex, k);
     }
@@ -88,7 +92,7 @@ pub const Body = struct {
                 if (b.is(b.left[n], "char")) return t.TY_CHAR;
                 if (b.is(b.left[n], "str")) return t.TY_STR;
                 if (@import("../typeck/builtins.zig").primitiveFromName(name)) |p| return p;
-                if (b.ws.interner.lookup(name)) |sym| if (b.res.scopedType(b.scope, sym)) |id| return b.ctx.item_to_type.get(id) orelse b.unknown("type alias");
+                if (b.ws.interner.lookup(name)) |sym| if (b.res.pathType(b.ws, b.res.items.items(.file_id)[b.item], b.scope, b.left[n], b.left[n], sym, null)) |id| return b.ctx.item_to_type.get(id) orelse b.unknown("type alias");
             },
             else => {},
         }
@@ -151,7 +155,7 @@ pub const Body = struct {
             .expr_path => if (r == l + 1) {
                 const name = b.text(l);
                 if (b.local(name)) |v| return v;
-                if (b.ws.interner.lookup(name)) |sym| if (b.res.scopedType(b.scope, sym)) |id| {
+                if (b.ws.interner.lookup(name)) |sym| if (b.res.pathType(b.ws, b.res.items.items(.file_id)[b.item], b.scope, b.left[n], b.left[n], sym, null)) |id| {
                     if (b.ctx.item_to_type.get(id)) |v| if (b.ctx.types.items(.tag)[v] == .struct_ty and b.ctx.structs.items(.field_len)[b.ctx.types.items(.a)[v]] == 0) return v;
                 };
             },

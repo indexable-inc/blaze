@@ -130,6 +130,8 @@ fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const reso
     try ctx.fields.ensureTotalCapacity(gpa, field_count);
     try ctx.enum_variants.ensureTotalCapacity(gpa, variant_count);
 
+    try @import("contextual.zig").register(gpa, ws, res, &ctx);
+
     // Pass 2: Resolve type aliases.
     for (res.topo_order.items) |item_id| {
         if (kinds[item_id] == .type_alias) {
@@ -288,6 +290,7 @@ fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const reso
 
     // Pass 4 publishes in the same Kahn order as the declaration passes.
     try signatures(gpa, ws, res, &ctx, functions, threshold);
+    try @import("contextual.zig").checkUses(gpa, ws, &ctx);
     try checkBodies(gpa, ws, res, &ctx, functions, body_threshold);
     // SSA functions and static getters borrow interned names through
     // optimization. Reserve body spellings and generated getter names before
@@ -597,7 +600,7 @@ const Lane = struct {
         var a = row.a;
         var b = row.b;
         switch (row.tag) {
-            .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty => a = l.ty(a),
+            .via, .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty => a = l.ty(a),
             .result_ty, .map_ty => {
                 a = l.ty(a);
                 b = l.ty(b);

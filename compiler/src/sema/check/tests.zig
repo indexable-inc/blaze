@@ -137,11 +137,16 @@ const cases = [_]Pair{
 };
 
 fn checkProgram(pair: Pair, valid: bool) !void {
+    try checkEdition(pair, valid, .rust2024);
+}
+
+fn checkEdition(pair: Pair, valid: bool, edition: workspace.Edition) !void {
     const src = if (valid) pair.good else pair.bad;
     errdefer std.debug.print("source: {s}\n", .{src});
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSource(gpa, "example", src);
     defer ws.deinit(gpa);
+    ws.crates.items(.edition)[0] = try ws.interner.intern(gpa, edition.name());
     try std.testing.expectEqual(0, ws.totalParseErrors());
     var res = try resolve.resolveWorkspace(gpa, &ws);
     defer res.deinit(gpa);
@@ -168,6 +173,24 @@ fn checkProgram(pair: Pair, valid: bool) !void {
     try std.testing.expectEqual(1 + std.mem.countScalar(u8, src[0..start], '\n'), d.line);
     try std.testing.expectEqual(1 + start - line_start, d.col);
     try std.testing.expect(d.message.len > 0);
+}
+
+test "contextual words remain Rust local paths and method names" {
+    inline for (.{ "with", "via", "using", "is", "linear" }) |name| {
+        const decl = "pub struct S; impl S { fn " ++ name ++ "(&self) -> u32 { 1 } } ";
+        const body = " { let " ++ name ++ " = x; " ++ name ++ "." ++ name ++ "() }";
+        const pair = Pair{
+            .good = decl ++ "pub fn f(x: S) -> u32" ++ body,
+            .bad = decl ++ "pub fn f(x: S) -> bool" ++ body,
+            .code = "E0308",
+            .token = name,
+            .bodies = 2,
+        };
+        for ([_]workspace.Edition{ .rust2015, .rust2018, .rust2021, .rust2024 }) |edition| {
+            try checkEdition(pair, true, edition);
+            try checkEdition(pair, false, edition);
+        }
+    }
 }
 
 test "body checker reports Rust codes at exact source locations and accepts valid counterparts" {
@@ -203,4 +226,119 @@ test "body checker unknowns poison constraints and a verified snapshot preserves
         try std.testing.expectEqual(2, ctx.bodies.total);
         try std.testing.expectEqual(@as(?u32, 1), ctx.bodies.reasons.get("qualified call"));
     }
+}
+
+test "contextual method visibility follows the name token across editions" {
+    const a = std.testing.allocator;
+    const src =
+        \\pub struct S;
+        \\pub trait User { fn via(&self) -> bool; }
+        \\impl User for S { fn via(&self) -> bool { true } }
+        \\impl S { fn via(&self) -> u32 { 1 } }
+        \\pub fn rust(s: S) -> bool { s.via() }
+        \\pub fn blaze(s: S) -> u32 { s.via() }
+    ;
+    var ws = try workspace.Workspace.loadFromSource(a, "blaze_sysroot", src);
+    defer ws.deinit(a);
+    const origins = &ws.files.items(.origins)[0];
+    try origins.record(a, std.mem.indexOf(u8, src, "impl S").?, .blaze);
+    try origins.record(a, std.mem.indexOf(u8, src, "pub fn rust").?, .rust2018);
+    try origins.record(a, std.mem.lastIndexOf(u8, src, "via").?, .blaze);
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    var ctx = try typeck.checkWorkspace(a, &ws, &res);
+    defer ctx.deinit(a);
+    try run.check(a, &ws, &res, &ctx);
+    try std.testing.expectEqual(0, ctx.error_count);
+    try std.testing.expectEqual(4, ctx.bodies.checked);
+}
+
+test "contextual syntax keeps named impls out of ordinary selection" {
+    const a = std.testing.allocator;
+    const src =
+        \\trait Key { fn key(&self) -> u32; }
+        \\struct S;
+        \\impl Special: Key for S { fn key(&self) -> u32 { 7 } }
+        \\fn f(x: S via Special, y: BTreeSet<S via Special>) -> u32 { x.key() }
+    ;
+    var ws = try workspace.Workspace.loadFromSource(a, "example", src);
+    defer ws.deinit(a);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    const ast = &ws.files.items(.ast)[0];
+    try std.testing.expectEqual(1, ast.named_impls.count());
+    try std.testing.expectEqual(2, ast.via_tokens.count());
+    try std.testing.expect(std.mem.indexOfScalar(@import("../../front/parser/mod.zig").NodeTag, ast.nodes.items(.tag), .ty_via) != null);
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    try std.testing.expectEqual(0, res.trait_impls.items.len);
+    try std.testing.expectEqual(0, res.item_trait_methods.count());
+}
+
+const witnessSource =
+    \\trait Key { fn key(&self) -> u32; }
+    \\struct S;
+    \\impl Special: Key for S { fn key(&self) -> u32 { 7 } }
+    \\impl S { fn key(&self) -> bool { true } }
+;
+
+test "contextual witness selects a method and satisfies a bound without leaking into S" {
+    const src = witnessSource ++
+        \\fn plain(x:S) -> bool { x.key() }
+        \\fn selected(x:S via Special) -> u32 { x.key() }
+        \\fn wrap(x:S) -> S via Special { x }
+        \\fn unwrap(x:S via Special) -> S { x }
+        \\fn need<T:Key>(x:T) {}
+        \\fn bound(x:S via Special) { need(x) }
+    ;
+    try checkProgram(.{ .good = src, .bad = "", .token = "", .code = "", .bodies = 8 }, true);
+}
+
+fn expectBoth(src: []const u8, first: []const u8, second: []const u8) !void {
+    const a = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(a, "example", src);
+    defer ws.deinit(a);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    var ctx = try typeck.checkWorkspace(a, &ws, &res);
+    defer ctx.deinit(a);
+    try run.check(a, &ws, &res, &ctx);
+    for (ctx.diagnostics.items) |d| {
+        if (std.mem.indexOf(u8, d.message, first) != null and std.mem.indexOf(u8, d.message, second) != null) return;
+    }
+    std.debug.print("missing {s} and {s} in {s}\n", .{ first, second, src });
+    for (ctx.diagnostics.items) |d| std.debug.print("{s}\n", .{d.message});
+    return error.MissingDiagnostic;
+}
+
+test "contextual BTreeSet rejects both directions and reports both element types" {
+    try expectBoth(witnessSource ++ "fn f(x:BTreeSet<S>) -> BTreeSet<S via Special> { x }", "BTreeSet<S>", "BTreeSet<S via Special>");
+    try expectBoth(witnessSource ++ "fn f(x:BTreeSet<S via Special>) -> BTreeSet<S> { x }", "BTreeSet<S>", "BTreeSet<S via Special>");
+}
+
+test "contextual trait refusals name both sides" {
+    inline for (.{ "Copy", "Drop", "Sized", "Send", "Sync", "Danger" }) |trait|
+        try expectBoth("unsafe trait Danger {} struct S; impl Wrong: " ++ trait ++ " for S {} fn f(x:S via Wrong) {}", "Wrong", trait);
+    try expectBoth(witnessSource ++ "struct Other; fn f(x:Other via Special) {}", "Other", "Special");
+    try expectBoth("struct S; fn f(x:S via Missing) {}", "S", "Missing");
+}
+
+test "contextual scopes, capabilities and unchecked positions are explicitly refused" {
+    try expectBoth("fn f() { with First, Second {} }", "First", "Second");
+    try expectBoth("pub fn exported() -> _ { with First { 0 } }", "First", "exported");
+    try expectBoth("trait Write {} struct File; impl Audited: Write for File using log: Log {}", "Audited", "log");
+    try expectBoth(witnessSource ++ "fn f() { sort::<S via Special>(); }", "via", "not supported yet");
+}
+
+test "contextual code generation refuses a checked witness before lowering" {
+    const a = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(a, "example", witnessSource ++ "fn f(x:S via Special) -> u32 { x.key() }");
+    defer ws.deinit(a);
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    var ctx = try typeck.checkWorkspace(a, &ws, &res);
+    defer ctx.deinit(a);
+    try run.checkForEmission(a, &ws, &res, &ctx);
+    try std.testing.expectEqual(1, ctx.error_count);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.diagnostics.items[0].message, "code generation") != null);
 }

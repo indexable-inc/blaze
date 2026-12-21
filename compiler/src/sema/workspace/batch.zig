@@ -1,3 +1,4 @@
+const Edition = @import("../../front/edition.zig").Edition;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const registry = @import("../../store/registry_store.zig");
@@ -65,7 +66,7 @@ pub const Batch = struct {
         const nested = input.expand != .none and rel.len != 0;
         const base = if (nested) try std.fs.path.join(alloc, &.{ self.base_dir, rel }) else self.base_dir;
         defer if (nested) alloc.free(base);
-        return parseSource(alloc, input.data, owner, &self.members[owner].cfg, self.compute_content_hashes, if (self.scope != null) &input.digest else null, if (input.expand == .none) null else .{ .io = self.io, .base_dir = base, .file_path = path }, .{ .indexed = &self.results[idx].compile_error });
+        return parseSource(alloc, input.data, owner, &self.members[owner].cfg, self.compute_content_hashes, if (self.scope != null) &input.digest else null, if (input.expand == .none) null else .{ .io = self.io, .base_dir = base, .edition = Edition.fromString(self.members[owner].edition), .file_path = path }, .{ .indexed = &self.results[idx].compile_error });
     }
 
     fn manifests(self: *Batch) !void {
@@ -261,10 +262,10 @@ const ParseMode = union(enum) {
     disk: ?*std.heap.ArenaAllocator,
 };
 
-pub fn parseDisk(alloc: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, owner: u32, path: []const u8, cfg: *const macro.CfgEnv, digest: ?*cas.ContentId) !SourceFileRow {
+pub fn parseDisk(alloc: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, owner: u32, edition: Edition, path: []const u8, cfg: *const macro.CfgEnv, digest: ?*cas.ContentId) !SourceFileRow {
     const raw = try readStamped(std.Io.Dir.cwd(), io, alloc, path, digest);
     const expand = macro.MacroEngine.expansion(raw) != .none or std.mem.find(u8, raw, "macro_use") != null;
-    return parseSource(alloc, raw, owner, cfg, ws.compute_content_hashes, digest, if (expand) .{ .io = io, .base_dir = std.fs.path.dirname(path) orelse "." } else null, .{ .disk = scratch });
+    return parseSource(alloc, raw, owner, cfg, ws.compute_content_hashes, digest, if (expand) .{ .io = io, .edition = edition, .base_dir = std.fs.path.dirname(path) orelse "." } else null, .{ .disk = scratch });
 }
 
 fn parseSource(alloc: Allocator, raw: []u8, owner: u32, cfg: *const macro.CfgEnv, hash: bool, digest: ?*cas.ContentId, expansion: ?macro.ExpandOptions, mode: ParseMode) !SourceFileRow {
