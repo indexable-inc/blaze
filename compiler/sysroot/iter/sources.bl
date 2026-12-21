@@ -1,0 +1,217 @@
+use crate::traits::{BlazeIterator, BlazeDoubleEndedIterator, BlazeExactSizeIterator};
+
+pub struct SliceIter<'a, T> {
+    slice: &'a [T],
+    front: usize,
+    back: usize,
+}
+
+impl<'a, T> SliceIter<'a, T> {
+    pub fn new(slice: &'a [T]) -> Self {
+        Self { slice, front: 0, back: slice.len() }
+    }
+}
+
+pub fn slice_iter<'a, T>(slice: &'a [T]) -> SliceIter<'a, T> {
+    SliceIter::new(slice)
+}
+
+impl<'a, T> BlazeIterator for SliceIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        if self.front == self.back { return None; }
+        let index = self.front;
+        self.front += 1;
+        self.slice.get(index)
+    }
+}
+
+impl<'a, T> BlazeDoubleEndedIterator for SliceIter<'a, T> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        if self.front == self.back { return None; }
+        self.back -= 1;
+        self.slice.get(self.back)
+    }
+}
+
+impl<'a, T> BlazeExactSizeIterator for SliceIter<'a, T> {
+    fn len(&self) -> usize { self.back - self.front }
+}
+
+pub struct RangeIter {
+    front: u64,
+    back: u64,
+}
+
+impl RangeIter {
+    pub fn new(start: u64, end: u64) -> Self {
+        Self { front: start, back: end }
+    }
+}
+
+pub fn range_iter(start: u64, end: u64) -> RangeIter {
+    RangeIter::new(start, end)
+}
+
+impl BlazeIterator for RangeIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        if self.front >= self.back { return None; }
+        let item = self.front;
+        self.front += 1;
+        Some(item)
+    }
+}
+
+impl BlazeDoubleEndedIterator for RangeIter {
+    fn next_back(&mut self) -> Option<u64> {
+        if self.front >= self.back { return None; }
+        self.back -= 1;
+        Some(self.back)
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+impl BlazeExactSizeIterator for RangeIter {
+    fn len(&self) -> usize {
+        self.back.saturating_sub(self.front) as usize
+    }
+}
+
+// The full inclusive range has 2^64 items, so no exact usize length exists.
+pub struct RangeInclusiveIter {
+    front: u64,
+    back: u64,
+    exhausted: bool,
+}
+
+impl RangeInclusiveIter {
+    pub fn new(start: u64, end: u64) -> Self {
+        Self { front: start, back: end, exhausted: start > end }
+    }
+}
+
+pub fn range_inclusive(start: u64, end: u64) -> RangeInclusiveIter {
+    RangeInclusiveIter::new(start, end)
+}
+
+impl BlazeIterator for RangeInclusiveIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        if self.exhausted { return None; }
+        let item = self.front;
+        if item == self.back {
+            self.exhausted = true;
+        } else {
+            self.front += 1;
+        }
+        Some(item)
+    }
+}
+
+impl BlazeDoubleEndedIterator for RangeInclusiveIter {
+    fn next_back(&mut self) -> Option<u64> {
+        if self.exhausted { return None; }
+        let item = self.back;
+        if item == self.front {
+            self.exhausted = true;
+        } else {
+            self.back -= 1;
+        }
+        Some(item)
+    }
+}
+
+// Infinite modular progression, including the transition from MAX to zero.
+pub struct RangeFromIter {
+    cursor: u64,
+}
+
+impl RangeFromIter {
+    pub fn new(start: u64) -> Self { Self { cursor: start } }
+}
+
+pub fn range_from(start: u64) -> RangeFromIter { RangeFromIter::new(start) }
+
+impl BlazeIterator for RangeFromIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let item = self.cursor;
+        self.cursor = item.wrapping_add(1);
+        Some(item)
+    }
+}
+
+pub struct OnceIter<T> {
+    remaining: Option<T>,
+}
+
+impl<T> OnceIter<T> {
+    pub fn new(item: T) -> Self { Self { remaining: Some(item) } }
+}
+
+pub fn once<T>(item: T) -> OnceIter<T> { OnceIter::new(item) }
+
+impl<T> BlazeIterator for OnceIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> { self.remaining.take() }
+}
+
+impl<T> BlazeDoubleEndedIterator for OnceIter<T> {
+    fn next_back(&mut self) -> Option<T> { self.next() }
+}
+
+impl<T> BlazeExactSizeIterator for OnceIter<T> {
+    fn len(&self) -> usize {
+        if self.remaining.is_some() { 1 } else { 0 }
+    }
+}
+
+pub struct EmptyIter<T> {
+    marker: core::marker::PhantomData<T>,
+}
+
+impl<T> EmptyIter<T> {
+    pub fn new() -> Self { Self { marker: core::marker::PhantomData } }
+}
+
+pub fn empty<T>() -> EmptyIter<T> { EmptyIter::<T>::new() }
+
+impl<T> BlazeIterator for EmptyIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> { None }
+}
+
+impl<T> BlazeDoubleEndedIterator for EmptyIter<T> {
+    fn next_back(&mut self) -> Option<T> { None }
+}
+
+impl<T> BlazeExactSizeIterator for EmptyIter<T> {
+    fn len(&self) -> usize { 0 }
+}
+
+pub struct RepeatIter<T> {
+    item: T,
+}
+
+impl<T> RepeatIter<T> {
+    pub fn new(item: T) -> Self { Self { item } }
+}
+
+pub fn repeat<T: Copy>(item: T) -> RepeatIter<T> { RepeatIter::new(item) }
+
+impl<T: Copy> BlazeIterator for RepeatIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> { Some(self.item) }
+}
+
+impl<T: Copy> BlazeDoubleEndedIterator for RepeatIter<T> {
+    fn next_back(&mut self) -> Option<T> { self.next() }
+}
