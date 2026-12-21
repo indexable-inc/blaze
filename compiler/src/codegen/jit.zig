@@ -273,6 +273,19 @@ pub const JitArena = struct {
         return loadReserved(allocator, compiled, current_module, null, patches);
     }
 
+    fn lookup(allocator: Allocator, sym: []const u8) JitError!usize {
+        const is_darwin = comptime builtin.os.tag.isDarwin();
+        const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
+        var name: []const u8 = sym;
+        if (name.len != 0 and name[0] == 1) {
+            name = name[1..];
+            if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
+        }
+        if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
+        const c_name = try allocator.dupeSentinel(u8, name, 0);
+        defer allocator.free(c_name);
+        return @intFromPtr(dlsym(rtld_default, c_name.ptr) orelse return error.UnresolvedExternSymbol);
+    }
     fn loadReserved(allocator: Allocator, compiled: anytype, module: ?*const ssa.Module, lazy: ?*Lazy, patches: []const X86.Patch) JitError!JitArena {
         const x86 = @TypeOf(compiled.*) == X86Module;
         if (x86 and !x86_host or !x86 and !arm_host) return error.UnsupportedPlatform;
@@ -284,7 +297,6 @@ pub const JitArena = struct {
         const page_size: usize = std.heap.pageSize();
         const mapped_len = std.mem.alignForward(usize, if (lazy != null) Lazy.capacity else raw_bytes.len, page_size);
 
-        const is_darwin = comptime builtin.os.tag.isDarwin();
         const mem: []align(std.heap.page_size_min) u8 = if (darwin_jit)
             try std.posix.mmap(null, mapped_len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0)
         else
@@ -319,20 +331,11 @@ pub const JitArena = struct {
         @memset(globals, 0);
 
         // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
-        const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
         const addresses = try allocator.alloc(usize, names.len);
         defer if (lazy == null) allocator.free(addresses);
         errdefer if (lazy != null) allocator.free(addresses);
         if (!x86) for (names, addresses) |sym, *address| {
-            var name: []const u8 = sym;
-            if (name.len != 0 and name[0] == 1) {
-                name = name[1..];
-                if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
-            }
-            if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
-            const c_name = try allocator.dupeSentinel(u8, name, 0);
-            defer allocator.free(c_name);
-            address.* = @intFromPtr(dlsym(rtld_default, c_name.ptr) orelse return error.UnresolvedExternSymbol);
+            address.* = try lookup(allocator, sym);
         };
 
         {
@@ -503,64 +506,121 @@ pub const Lazy = struct {
     const capacity = 128 << 20;
     const enc = aarch64.enc;
     const types = @import("aarch64/types.zig");
-    const Slot = extern struct { target: usize, owner: *Lazy, id: FnId };
+    // Keep constants at a fixed page offset as code and new stubs grow.
+    const data_base = 96 << 20;
     const stride = 24;
+    const Slot = struct {
+        target: usize,
+        owner: *Lazy,
+        id: FnId,
+        stub: usize,
+        body: ?usize = null,
+        callers: std.ArrayList(u32) = .empty,
+    };
+    lowering: ?struct { ctx: *anyopaque, request: *const fn (*anyopaque, Allocator, FnId) anyerror!void } = null,
+    copied: usize = 0,
+    vtables: usize = 0,
+
     allocator: Allocator,
     module: *const ssa.Module,
-    slots: []Slot,
-    global_size: usize = 256,
+    slots: std.ArrayList(*Slot) = .empty,
+    // Runtime helpers can be discovered after globals have escaped.
+    global_size: usize = @import("../sema/runtime_helpers/common.zig").ALLOC_BUMP_END_OFF + 64,
     mem: []u8 = &.{},
     globals: []u8 = &.{},
     externs: []usize = &.{},
-    data: usize,
     cursor: usize,
     count: usize = 0,
     lock: std.atomic.Mutex = .unlocked,
 
     pub fn deinit(self: *Lazy) void {
-        self.allocator.free(self.slots);
+        for (self.slots.items) |slot| {
+            slot.callers.deinit(self.allocator);
+            self.allocator.destroy(slot);
+        }
+        self.slots.deinit(self.allocator);
         self.allocator.free(self.externs);
     }
 
     pub fn prepare(self: *Lazy, a: Allocator, m: *const ssa.Module) !CompiledModule {
         if (!supported_host) return error.UnsupportedPlatform;
         const n = m.functions.items.len;
-        const data = std.mem.alignForward(usize, n * stride, @max(4, m.rodata_alignment));
-        const end = data + std.mem.alignForward(usize, m.rodata.items.len, 4);
-        if (end >= capacity) return error.BranchOutOfRange;
-        self.* = .{ .allocator = a, .module = m, .slots = try a.alloc(Slot, n), .data = data, .cursor = end };
+        if (n > data_base / stride) return error.BranchOutOfRange;
+        self.* = .{ .allocator = a, .module = m, .cursor = n * stride };
         errdefer self.deinit();
-        var out: CompiledModule = .{ .code_words = @intCast(data / 4) };
+        var out: CompiledModule = .{ .code_words = @intCast(self.cursor / 4) };
         errdefer out.deinit(a);
-        try out.words.resize(a, end / 4);
-        @memset(out.words.items, 0);
-        try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
-        for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
-        for (m.functions.items, self.slots, 0..) |*f, *slot, i| {
-            slot.* = .{ .owner = self, .id = @intCast(i), .target = @intFromPtr(&blaze_lazy_enter) };
-            try out.fn_byte_offsets.append(a, @intCast(i * stride));
-            const idx = i * stride / 4;
-            Arm.patchAddress(std.mem.sliceAsBytes(out.words.items), @intCast(idx), 16, @intFromPtr(slot));
-            out.words.items[idx + 4] = enc.ldar64(17, 16);
-            out.words.items[idx + 5] = 0xd61f0220; // br x17
-            for (f.insts.items(.op), f.insts.items(.lhs)) |op, lhs| {
-                if (op == .global_addr) self.global_size = @max(self.global_size, @as(usize, lhs) + 64);
-            }
-        }
-        const bytes = std.mem.sliceAsBytes(out.words.items)[data..];
-        @memcpy(bytes[0..m.rodata.items.len], m.rodata.items);
-        for (m.vtable_entries.items) |v| {
-            const delta = @as(i64, v.callee) * stride - @as(i64, @intCast(data + v.rodata_offset));
-            std.mem.writeInt(i32, bytes[v.rodata_offset..][0..4], @intCast(delta), .little);
+        try out.words.resize(a, self.cursor / 4);
+        for (m.functions.items, 0..) |_, i| {
+            const off = i * stride;
+            try out.fn_byte_offsets.append(a, @intCast(off));
+            const slot = try self.newSlot(off);
+            stubWords(out.words.items[off / 4 ..][0..6], slot);
         }
         return out;
     }
 
-    pub fn load(self: *Lazy, a: Allocator, image: *const CompiledModule) !JitArena {
-        return JitArena.loadReserved(a, image, self.module, self, &.{});
+    fn newSlot(self: *Lazy, offset: usize) !*Slot {
+        try self.slots.ensureUnusedCapacity(self.allocator, 1);
+        const slot = try self.allocator.create(Slot);
+        slot.* = .{ .owner = self, .id = @intCast(self.slots.items.len), .stub = offset, .target = @intFromPtr(&blaze_lazy_enter) };
+        self.slots.appendAssumeCapacity(slot);
+        return slot;
     }
 
-    fn resolve(slot: *Slot) callconv(.c) usize {
+    fn stubWords(words: *[6]u32, slot: *Slot) void {
+        Arm.patchAddress(std.mem.sliceAsBytes(words[0..]), 0, 16, @intFromPtr(&slot.target));
+        words[4] = enc.ldar64(17, 16);
+        words[5] = 0xd61f0220;
+    }
+
+    fn syncModule(self: *Lazy) !void {
+        const m = self.module;
+        while (self.slots.items.len < m.functions.items.len) {
+            if (self.cursor + stride > data_base) return error.BranchOutOfRange;
+            const slot = try self.newSlot(self.cursor);
+            const bytes = self.mem[self.cursor..][0..stride];
+            beginWrite();
+            stubWords(@ptrCast(@alignCast(bytes.ptr)), slot);
+            endWrite(bytes);
+            self.cursor += stride;
+        }
+        const ro = m.rodata.items;
+        if (ro.len > capacity - data_base) return error.BranchOutOfRange;
+        const bytes = self.mem[data_base..][0..ro.len];
+        if (ro.len != self.copied or self.vtables != m.vtable_entries.items.len) {
+            beginWrite();
+            @memcpy(bytes[self.copied..], ro[self.copied..]);
+            for (m.vtable_entries.items[self.vtables..]) |v| {
+                const delta = @as(i64, @intCast(self.slots.items[v.callee].stub)) - @as(i64, @intCast(data_base + v.rodata_offset));
+                std.mem.writeInt(i32, bytes[v.rodata_offset..][0..4], @intCast(delta), .little);
+            }
+            endWrite(bytes[self.copied..]);
+            self.copied = ro.len;
+            self.vtables = m.vtable_entries.items.len;
+        }
+        const names = m.extern_syms.items;
+        if (names.len > self.externs.len) {
+            const old = self.externs.len;
+            self.externs = try self.allocator.realloc(self.externs, names.len);
+            for (names[old..], self.externs[old..]) |name, *addr| addr.* = try JitArena.lookup(self.allocator, name);
+        }
+    }
+
+    pub fn load(self: *Lazy, a: Allocator, image: *const CompiledModule) !JitArena {
+        return JitArena.loadReserved(a, image, null, self, &.{});
+    }
+
+    fn patch(self: *Lazy, site: usize, target: usize, link: bool) void {
+        const delta: i26 = @intCast(@divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(site)), 4));
+        const bytes = self.mem[site..][0..4];
+        beginWrite();
+        @atomicStore(u32, @as(*u32, @ptrCast(@alignCast(bytes.ptr))), if (link) enc.bl(delta) else enc.b(delta), .release);
+        endWrite(bytes);
+    }
+
+    fn resolve(target: *usize) callconv(.c) usize {
+        const slot: *Slot = @alignCast(@fieldParentPtr("target", target));
         slot.owner.promote(slot.id) catch |err| {
             std.debug.print("blaze run: codegen failed for {s}: {s}\n", .{ slot.owner.module.functions.items[slot.id].name, @errorName(err) });
             std.process.exit(1);
@@ -572,8 +632,10 @@ pub const Lazy = struct {
         if (!supported_host) return error.UnsupportedPlatform;
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
         defer self.lock.unlock();
-        const slot = &self.slots[id];
+        const slot = self.slots.items[id];
         if (@atomicLoad(usize, &slot.target, .acquire) != @intFromPtr(&blaze_lazy_enter)) return;
+        if (self.lowering) |l| try l.request(l.ctx, self.allocator, id);
+        try self.syncModule();
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -586,13 +648,19 @@ pub const Lazy = struct {
         _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
         const base = self.cursor;
         const bytes = std.mem.sliceAsBytes(words.items);
-        if (bytes.len > capacity - base) return error.BranchOutOfRange;
+        if (bytes.len > data_base - base) return error.BranchOutOfRange;
+        for (globals.items) |p| if (p.offset > self.globals.len - 64) return error.FnOutOfBounds;
         for (calls.items) |p| {
-            const delta = @as(i64, p.callee) * (stride / 4) - @as(i64, @intCast(base / 4)) - p.word_idx;
+            const callee = self.slots.items[p.callee];
+            const target = if (p.callee == id) base else callee.body orelse blk: {
+                try callee.callers.append(self.allocator, @intCast(base + p.word_idx * 4));
+                break :blk callee.stub;
+            };
+            const delta = @as(i64, @intCast(target / 4)) - @as(i64, @intCast(base / 4)) - p.word_idx;
             words.items[p.word_idx] = enc.bl(@intCast(delta));
         }
-        for (pointers.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, @as(usize, p.target_fn) * stride);
-        for (constants.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, self.data + p.rodata_offset);
+        for (pointers.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, self.slots.items[p.target_fn].stub);
+        for (constants.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, data_base + p.rodata_offset);
         for (globals.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + p.offset);
         for (externs.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
         const dest = self.mem[base..][0..bytes.len];
@@ -601,6 +669,13 @@ pub const Lazy = struct {
         endWrite(dest);
         self.cursor += dest.len;
         self.count += 1;
+        slot.body = base;
+        // Publish only after I-cache synchronization. Aligned B/BL replacement
+        // lets concurrent callers execute either the old resolver or the body.
+        self.patch(slot.stub, base, false);
+        for (slot.callers.items) |site| self.patch(site, base, true);
+        slot.callers.clearAndFree(self.allocator);
+
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);
     }
 };
