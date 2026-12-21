@@ -1,5 +1,6 @@
 //! See README.md.
 pub const ids = @import("ids.zig");
+pub const syntax = @import("syntax/parse.zig");
 pub const tokens = @import("syntax/tokens.zig");
 pub const tree = @import("syntax/tree.zig");
 pub const entry = @import("syntax/entry.zig");
@@ -10,6 +11,7 @@ pub const query = @import("items/query.zig");
 
 test {
     _ = ids;
+    _ = syntax;
     _ = tokens;
     _ = tree;
     _ = &entry.Parsed;
