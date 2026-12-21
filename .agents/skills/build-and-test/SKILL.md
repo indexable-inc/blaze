@@ -16,9 +16,11 @@ cross-checks on newly green leaf crates. Reject unbuilt stubs loudly by default 
 
 **Native Zig compiler (`compiler/`).** The Zig `0.17.1` `blaze` compiler in `compiler/` has zero C,
 zero LLVM, and zero external linker. Keep `compiler/src/sema/lower/` split into file-disjoint
-feature modules (`expr`, `call`, `methods`, `iter`, `traits`, `stdlib`), run `< 2 s` incremental
-Debug `zig build` + `zig build test` during the inner loop, and reserve `-Doptimize=ReleaseFast`
-(`~15 s`) for the final benchmark, test pass, and install. Store verified `blaze` builds in
+feature modules (`expr`, `call`, `methods`, `iter`, `traits`, `stdlib`). Feature workers use Debug only.
+Batch incremental `zig build`, filtered tests (Zig `--test-filter`, aim for under 5–20 s) and the
+targeted smoke in one shell command chained with `&&`. Never run ReleaseFast or cross-compiles
+in this loop. The coordinator runs both once at the final [landing gate](../landing/SKILL.md).
+Store verified builds in
 `~/.blaze/store` tagged by `(version, git-commit, tree-digest)`.
 
 **Git-style CLI.** Split the 253-crate `blaze-cli` monolith into a tiny `blaze` mux, a core compiler
@@ -106,10 +108,8 @@ See [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wor
 Decompose related engineering tracks into file-disjoint worktrees and fan them out in parallel across
 fast-mode Codex workers (`codex-for-big-refactors`). Each worker owns strictly disjoint paths
 (`~300–600 LOC` modules; proactively split before `~1,000 LOC`), edits only via edit tools or
-syntax-aware rewrites (`edit-rust-by-syntax`), and runs zero git push/merge/PR/CI actions. Never
-gate builds or tests on slow pre-test LLM diff reviews — verify with `< 2 s` incremental Debug
-builds/tests (`zig build`, `zig build test`, `blaze test`) in the inner loop and reserve
-`-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and install. Treat work as a
+syntax-aware rewrites (`edit-rust-by-syntax`), and runs zero git push/merge/PR/CI actions.
+Start filtered Debug tests without waiting for diff review. Treat work as a
 **continuous task DAG with immediate fusion**: the moment any disjoint track finishes and passes
 verification, fuse and land it immediately while longer debugging tracks continue — never block
 ready disjoint branches waiting for an entire wave to finish.
@@ -117,7 +117,8 @@ ready disjoint branches waiting for an entire wave to finish.
 ## file-disjoint-worktrees (rule 36)
 
 Give each parallel track its own isolated git worktree branched off `origin/main` (e.g.
-`/tmp/blaze-wt-<track>`) and delete it immediately after merge (`clean-up-lane`). Two workers never
+`/tmp/blaze-wt-<track>`). On every exit, preserve the diff or hand it off, then from the parent
+checkout run `git worktree remove "/tmp/blaze-wt-$track" && git worktree prune`. Two workers never
 edit the same file: keep modules `~300–600 LOC` (split before `~1,000 LOC`) so parallel tracks stay
 100% file-disjoint and fuse with zero merge conflicts. If two changes must touch one file, group
 them into one track or serialize them with an explicit DAG edge. Never run `git stash` in a shared
@@ -258,14 +259,8 @@ case in one run (key every crate of std, check every item), then fix what it lis
    `blaze climb <workspace> --json` (or `--collect-errors=200` with poison recovery) to get ALL
    deduplicated blocker clusters across the workspace in ONE `< 2 s` pass, ranked by Bellman EV
    (`crates_unlocked`, `hits`).
-2. **Modular file-disjoint parallel fast-Codex swarm + `< 2 s` Debug inner loop:** Keep modules
-   `~300–600 LOC` (proactively split before `~1,000 LOC`, e.g. `compiler/src/sema/lower/{expr,call,
-   methods,iter,traits,stdlib}`) so `6–10` fast-mode Codex workers (`-c service_tier=fast`
-   mandatory, subagents enabled) attack the top blocker clusters in parallel across file-disjoint
-   worktrees — each with an extracted 10-line standalone repro and `< 2 s` incremental Debug
-   `zig build` / `zig build test` inner loop. Never gate builds/tests on slow pre-test LLM diff
-   reviews; reserve `-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and
-   install. Fuse and land finished disjoint tracks immediately while longer tracks continue.
+2. Give each of the top 6–10 blocker clusters a file-disjoint worker with a minimal standalone
+   repro. Use the filtered Debug loop above and land independent fixes as they pass.
 3. **Hard `5 s` per-test JIT watchdog + differential `rustc` oracle:** Enforce a `5 s` per-test
    timeout in `blaze test` / `blaze climb` so infinite-looping JIT tests never hang a worker, and
    cross-check newly green leaf crates against `rustc` output.
@@ -297,7 +292,7 @@ the `.orc` receipt:
 5. **No-reset recovery & fail-fast by cost order (`µs/ms -> ms -> s -> min`):** Recover in place
    (fix the failing seam, drop only the failing branch, repair local binary via `blaze-builds-blaze`).
    Order checks by ascending cost (**µs/ms graph/hash/schema/pin/flag -> ms syntax/sigs ->
-   `< 2 s` incremental Debug `zig build test` / `blaze test` / formal checkers -> s targeted
+   filtered Debug tests / formal checkers -> s targeted
    unit/DST -> min full build/release/real-project**). Never hide a cheap check behind an expensive
    stage or pay for a slow loop when a smaller loop proves the seam.
 
@@ -361,11 +356,12 @@ test passes end-to-end through the real new path and any replaced legacy path is
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. **Group related tracks & spawn parallel fast-mode Codex workers (`-c service_tier=fast` mandatory, subagents enabled):** rank blockers bottom-up via `blaze climb <workspace> --json` (or `--collect-errors=200`), decompose related engineering work into file-disjoint worktrees (keeping modules `~300–600 LOC`, proactively split before `~1,000 LOC`), and delegate coding to:
-   `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast`
-   Explicitly allow Codex to spawn its own parallel subagents for independent subtasks; **NEVER omit `-c service_tier=fast`** (escalate reasoning effort to `medium`/`high` only when stuck; zero git push/merge/PR/CI inside Codex).
-3. **Fast Debug inner loop, zero pre-test LLM diff reviews & `5 s` JIT watchdog:** never gate builds/tests on slow pre-test LLM diff reviews. Verify with `< 2 s` incremental Debug `zig build` / `zig build test` / `blaze test` (hard `5 s` per-test JIT timeout; differential `rustc` oracle on newly green leaf crates) and reserve `-Doptimize=ReleaseFast` (`~15 s`) for the final benchmark, test pass, and install.
-4. **Continuous DAG & immediate fusion:** coordinator/built-in workers own verification, PRs, and landing — fuse and land finished disjoint tracks immediately while longer debugging tracks continue, then remove merged worktrees (`clean-up-lane`).
+2. Install once with `bun add -g @openai/codex@latest` to save 4.7 s per launch. Set top-level
+   `service_tier = "fast"` in `~/.codex/config.toml` so parallel child agents inherit fast tier.
+3. Delegate multi-file reads and edits in one brief per worker (~5 s/step) instead of sequential
+   `read_file` turns. Allow independent child tasks and always use the global CLI
+   `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast`.
+4. Use `flash` for shell, git, verification and merge orchestration. Avoid `high` for these steps.
 
 ## no-scratch-store-bypass (rule 105)
 
@@ -395,7 +391,7 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 
 - Run each parallel track in an isolated file-disjoint worktree branched off `origin/main` (never
   `git stash`; keep modules `~300–600 LOC` so tracks never collide), fuse and land finished tracks
-  immediately while longer tracks continue, and delete merged worktrees on completion (`clean-up-lane`).
+  immediately while longer tracks continue, and remove worker worktrees on exit (`clean-up-lane`).
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
 - Builds, tests, smokes and benchmarks run on the Mac (rule 34); in CI, cross-compile all targets in parallel on ONE fast runner (`ix-cpu-32` via `--target` + `Sysroot::Pinned`) and reserve OS-specific runners strictly for native kernel execution checks.

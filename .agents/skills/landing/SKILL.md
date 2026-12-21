@@ -1,6 +1,6 @@
 ---
 name: landing
-description: "How a change gets to main and ships as a release: normal PRs verify locally on the Mac (`zig build test` Debug & ReleaseFast + 3-OS cross-compile `x86_64-linux-gnu` & `x86_64-windows-gnu`, plus `blaze-smoke 2` for Rust CLI changes) and admin-merge immediately (`gh pr merge --squash --admin --delete-branch`) because GitHub Actions CI is disabled on normal PRs; stable releases (`v0.x`, `v1.0`, `release/*`) run full 3-OS (`macos-15`, `ubuntu-latest`, `windows-latest`) + `ci/ecosystem.json` `stable-required` CI and require 100% GREEN before publishing; crediting people with `Co-authored-by:`; and Minecraft-style release versioning (see `.agents/skills/releasing/SKILL.md`). Load before committing, opening, merging (admin merges too) or finishing a pull request, picking up someone else's, or cutting a release."
+description: "Load before committing, opening or merging PRs, taking over a branch, or cutting a release. Covers the final Mac gate, admin merges, stable CI, attribution and versioning."
 ---
 
 # Landing changes
@@ -13,10 +13,11 @@ so finished work never sits on a stale branch:
 
 1. **Normal PRs (local Mac verification + immediate admin-merge):**
    - Rebase or merge current `origin/main` cleanly.
-   - Verify locally on the Mac:
-     - Native Zig compiler (`compiler/`): `zig build test` (Debug) and `zig build test -Doptimize=ReleaseFast`,
-       plus 3-OS cross-compile checks (`zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast`
-       and `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast`).
+   - Run the final Mac gate once per exact merge tree. Use `flash` for shell, git, verification
+     and merge orchestration. Chain build, tests and applicable smokes with `&&` in one command.
+     - Only here run ReleaseFast and the three-OS check. Workers iterate in filtered Debug only.
+       From the repo root, start with the macOS tests and Linux and Windows cross-compiles
+       `(cd compiler && zig build test && zig build test -Doptimize=ReleaseFast && zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast && zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast)`.
      - Rust CLI / runtime crates (`crates/`): run crate tests, `gate`, and the Rule-68 `blaze-smoke 2`
        quote on the exact clean tree when touching `crates/`.
      - Workflow / `.github/` edits: run `LC_ALL=C bash .github/scripts/check-ci.sh` and
@@ -62,7 +63,7 @@ build whenever `E[T_done | a] < E[T_done | wait]` (i.e. `p * T_saved > (1 - p) *
 declared via `.orc` `parallel_when:`), and flag any **>50% speedup** opportunity across
 machines/cores with **`🚨`**. You may skip or defer `a` ONLY if you cite an `.orc` receipt witnessing
 either (1) a concrete `(worker, file)` collision or data/runtime dependency, OR (2) `E[T_done | a]
->= E[T_done | wait]`. Otherwise branch an isolated temporary worktree (removed immediately on merge)
+>= E[T_done | wait]`. Otherwise branch an isolated temporary worktree (removed on worker exit)
 and dispatch the worker in that **same turn** rather than queuing behind the active worker. There is
 no cap on lanes beyond disjoint files and `E[T_done | a] < E[T_done | wait]`; if you are about to
 say a ready piece is "queued", "next", or "when a lane frees up", start it immediately instead.
@@ -87,7 +88,7 @@ Never run separate verification, rebase, or PR trains for parallel lanes. One in
 warm store to build the combined tree once and run one check, test, and exact-tree Rule-68
 `blaze-smoke 2` pass for the ready batch. If a branch fails, drop only that branch, verify the
 remaining exact tree on the same train, and land the rest together in one batch PR. Refresh
-installed binaries, mark the merged tasks done, and clean up their branches and worktrees. Coupled
+installed binaries, mark the merged tasks done, and clean up their branches. Each worker hands off its changes, removes its own `/tmp/blaze-wt-*` worktree and runs `git worktree prune` on exit. Coupled
 coding lanes are write-only. **Pause-and-resume lane coordination (`HOLD` on contention or
 clean-store witness):** When a P0 blocker or local `blaze` binary upgrade requires a clean store or
 causes heavy competing builds to satisfy `E[T_done | a] >= E[T_done | wait]`, message those
@@ -178,9 +179,7 @@ What `proof-before-merge` asks, step by step:
 
 ## How landing works
 
-Normal PRs verify locally on the Mac (`zig build test` Debug & ReleaseFast + 3-OS cross-compile
-`x86_64-linux-gnu` & `x86_64-windows-gnu`, plus `blaze-smoke 2` for Rust CLI changes), open a PR
-quoting the verification results, and **admin-merge immediately** (`gh pr merge --squash --admin --delete-branch`).
+Quote the final Mac gate results in the PR and **admin-merge immediately** (`gh pr merge --squash --admin --delete-branch`).
 GitHub Actions CI is disabled on normal PRs and reserved strictly for stable releases (`v0.x`, `v1.0`,
 `release/*`), scheduled runs, and `workflow_dispatch`. If a branch conflicts with `origin/main`,
 rebase/merge `origin/main`, re-run the local verification on the exact tree, and admin-merge.

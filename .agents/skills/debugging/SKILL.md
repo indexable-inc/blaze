@@ -102,8 +102,7 @@ measured total and the target component's measured share (Amdahl bound).
    `compiler/src/sema/lower/` split into file-disjoint feature modules (`expr`, `call`, `methods`,
    `iter`, `traits`, `stdlib`) so `6–10` fast-mode Codex workers attack the top `6–10` blocker
    clusters in parallel — each with an extracted 10-line standalone repro and `< 2 s` incremental
-   Debug `zig build` / `zig build test` inner loop. Reserve `-Doptimize=ReleaseFast` (`~15 s`)
-   strictly for the final benchmark, test pass, and install.
+   Debug builds with filtered tests (`--test-filter`). Run ReleaseFast and three-OS checks once at landing.
 3. **Hard `5 s` per-test JIT watchdog + differential `rustc` oracle:** Enforce a `5 s` per-test
    timeout in `blaze test` / `blaze climb` so infinite-looping JIT tests never hang a worker, and
    cross-check newly green leaf crates against `rustc` output.
@@ -150,9 +149,8 @@ repo, exit status, unchecked item count, and root cause upfront.
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. **Parallel fast-Codex swarm (`-c service_tier=fast` mandatory):** rank blockers bottom-up via `blaze climb <workspace> --json` (or `--collect-errors=200`) and fan out `6–10` fast-mode Codex workers (`bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` — NEVER without `-c service_tier=fast`; `--yolo` subagents allowed; escalate to `medium`/`high` only if stuck) across file-disjoint modules (`compiler/src/sema/lower/{expr,call,methods,iter,traits,stdlib}`), each with an extracted 10-line standalone repro (isolated worktree; `< 50` orchestrator steps; code/read-only analysis ONLY — zero builds/tests/git/PR/CI inside Codex).
-3. **Sub-second deterministic checks + `5 s` JIT watchdog:** verify with `< 2 s` incremental Debug `zig build test` / `blaze test` (hard `5 s` per-test JIT timeout; differential `rustc` oracle on newly green leaf crates) instead of pre-test LLM diff reviews; reserve `-Doptimize=ReleaseFast` for the end.
-4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run checks/tests and Rule-68 smoke, open/merge PRs, and clean up worktrees.
+2. Rank blockers with `blaze climb <workspace> --json`. Delegate multi-file analysis and edits to global `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` in file-disjoint worktrees. Follow AGENTS.md for inherited fast tier and cleanup.
+3. Use `flash` for orchestration. Chain the Debug build, filtered tests and smoke with `&&` in one command. Keep the 5 s per-test JIT watchdog.
 
 ## no-scratch-store-bypass (rule 105)
 
@@ -221,13 +219,19 @@ The launcher's former `PageBlock::ZERO` needed `repr(align(16384))` (14). Moving
 to a local still exceeds `MOST_SLOT_ALIGN` (12) in `blaze-emit/src/{pass.rs,opt/misel.rs}`.
 When only the bytes need page alignment, align a slice inside a preallocated heap buffer.
 
+## Crash traces
+
+Start with blaze-zig’s built-in backtrace (<1 ms) or symbolize a macOS report from
+`~/Library/Logs/DiagnosticReports/*.ips` with `atos` using the matching binary and load address.
+Only if more detail is needed, cap every debugger session below at eight seconds with `timeout 8 lldb`.
+
 ## In-process JIT slot timeouts after output
 
 - On macOS, take a short `sample <pid> 1` after output. Guest cleanup can still compile code.
   If `blaze-run-inproc-control` disappears while the process hangs, sample again immediately.
   Look for a TLS destructor blocked in `table::resolve` and the parent joining the runner.
 - Slots follow symbol discovery order (`Numbering::number` in `crates/blaze-launch-rt/src/run_mode.rs`).
-  In LLDB, compare the slot passed to `memory.thunk(slot)` in `make_thread_locals`
+  In the bounded session, compare the slot passed to `memory.thunk(slot)` in `make_thread_locals`
   (`run_mode/thread_locals.rs`) with `slot_id` in `table::resolve` **in the same run**.
   A match identifies the pthread key's thread-local ender. Check the resolver backtrace.
 - A stub timeout exits the whole process (`stub_wait::Line::stop`). In
@@ -237,14 +241,14 @@ When only the bytes need page alignment, align a slice inside a preallocated hea
 
 ## Darwin arm64: a reported SIGILL can follow a stack overflow
 
-For a macOS batch crash trace, use `lldb -b -o run -k 'bt 30' -- <binary> <args...>`
+For a macOS batch crash trace, use `timeout 8 lldb -b -o run -k 'bt 30' -- <binary> <args...>`
 because LLDB skips ordinary `-o` commands after `run` stops on SIGABRT.
 
-Run `lldb -- <binary> <args...>` in the failing directory. At the first stop after `run`, use
+Run `timeout 8 lldb -- <binary> <args...>` in the failing directory. At the first stop after `run`, use
 `thread backtrace all`, `register read`, `memory region $sp`, `memory region $fp` and
 ``disassemble --start-address `$pc-32` --count 20 --bytes``. A probe (`str xzr, [sp]` after
 decrementing SP) hitting a `---` page immediately below the writable stack explains
-`EXC_BAD_ACCESS`. To see the resulting BSD signals, start a fresh LLDB session and enter:
+`EXC_BAD_ACCESS`. To see the resulting BSD signals, start a fresh bounded session and enter:
 
 ```text
 settings set platform.plugin.darwin.ignored-exceptions EXC_BAD_ACCESS
@@ -261,9 +265,9 @@ a breakpoint at the enclosing function (e.g. `b blaze_http::tls`), `run`, then `
 Read the field list after `disagree on` first. The `want=` hex string gives the exact
 `want_bytes` key (one tag byte, 32 item bytes, 16 member bytes). Use that key to filter
 the offending cell directly. For `reads`, skip to the `cell_reads` instructions below.
-For older binaries or to inspect individual values, compare the entries in LLDB.
+For older binaries or to inspect individual values, compare the entries in a bounded session.
 
-Use `nm -n <binary>` to find `_blaze::again` near `store_entry`. In `lldb -- <binary>`,
+Use `nm -n <binary>` to find `_blaze::again` near `store_entry`. In `timeout 8 lldb -- <binary>`,
 run `disassemble -s <again-address> -c 100`. Find the `cbnz` after the call to `core::ne`
 and break on its unequal target. Specify the executable module so LLDB relocates the address.
 
@@ -305,7 +309,7 @@ at the call to `core::sort_unstable` in `OwnedRecorder::reads_of`. Inspect the r
 
 ## Darwin arm64 lock parent EINVAL
 
-In LLDB set `breakpoint set -n openat -c '$w2 == 0x21100100'` and `process launch`. Inspect the
+In the bounded session set `breakpoint set -n openat -c '$w2 == 0x21100100'` and `process launch`. Inspect the
 directory fd and flags with `register read w0 w2` and the path with `x/s $x1`.
 For this read-only directory open, probe the same fd and path before stepping.
 

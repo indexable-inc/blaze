@@ -193,7 +193,7 @@ verifying a single change takes minutes, STOP immediately and build a faster loo
 when doing so requires a substantial rearchitecture up front**. Reach for `blaze repl`/`blaze eval
 --session`, `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze
 inspect`, `blaze codemod`, and `blaze prof` before grepping or paging large files; emit local
-Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box,
+Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, and `objdump` work out of the box,
 write clean textual IR dumpers (`mfmt`), and wire single-function diff/regression harnesses before
 grinding.
 
@@ -218,9 +218,9 @@ and `x.match { ... }`.
 ## codex-for-big-refactors (rule 104)
 
 1. **Deterministic sweep first:** run `blaze codemod`, `astlog`, or `ast-grep` for syntax-driven token, rename, and AST rewrites (`edit-rust-by-syntax`).
-2. **Code-only Codex fast mode:** use `bunx @openai/codex@latest exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for heavy exploration, bug diagnosis, or big mechanical edits in an isolated git worktree (escalate to `medium`/`high` only if stuck on a hard bug). Strict boundary: code and read-only analysis ONLY — NEVER run builds/tests or git/PR/CI/Cloudflare/deploy ops inside Codex.
-3. **Sub-second deterministic checks first:** run sub-second deterministic checks/tests/oracles (`zig build test`, `blaze test`, formal/soundness checkers) instead of burning minutes on pre-test LLM diff reviews.
-4. **Built-in `inherit` workers own verification & landing:** inspect diffs, run `blaze check`/`blaze test` and Rule-68 smoke, open/merge PRs, and clean up worktrees.
+2. Delegate multi-file analysis and edits to global `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast`. Keep PRs and deployment with the coordinator.
+3. Run cheap deterministic checks before review. Batch the incremental Debug build, filtered tests (`--test-filter`) and Rule-68 smoke in one `&&` command. Aim for under 5–20 s per iteration.
+4. Use `flash` for verification and merge orchestration. Run ReleaseFast and the three-OS check once at the final landing gate.
 
 This skill is the one home for how blaze tests and formally verifies its own code. Other skills and
 docs point here: `build-and-test` says how tests are run (`blaze test`, the central loop, the main

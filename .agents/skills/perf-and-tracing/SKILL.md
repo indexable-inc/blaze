@@ -205,10 +205,10 @@ Follow the `.orc` mathematical gate (`blaze run -q -p scripts --bin swarm` over
   (`swarm -- calibrate`). Flag **>50% speedup** opportunities with **`🚨`**.
 - **Cost-ordered falsification (`µs/ms -> ms -> s -> min`):** run cheap deterministic checks
   (`< 2 s` Debug `zig build test` / `blaze test`, `canary_ladder`, `smith`, `perfladder`, extracted
-  10-line repros) before slow release/benchmark loops — never gate builds/tests on slow pre-test LLM
+  10-line repros) before the final release benchmark — never gate builds/tests on slow pre-test LLM
   diff reviews.
-- **Inspect directly:** emit local Mach-O/ELF `N_SECT` symbols so `sample`, `nm`, `otool -tV`, and
-  `lldb` work out of the box; reach for `blaze prof`, `blaze query`, and textual IR dumps (`mfmt`)
+- **Inspect directly:** emit local Mach-O/ELF `N_SECT` symbols so `sample`, `nm`, and `otool -tV`
+  work directly. Reach for `blaze prof`, `blaze query`, and textual IR dumps (`mfmt`)
   before grepping.
 
 ## soa-for-parallel-vecs (rule 95)
