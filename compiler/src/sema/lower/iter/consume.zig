@@ -228,21 +228,16 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         const next = try self.emitLoadTyped(parent.val, 8, item.ty);
         try self.b.writeVar(spec.index, self.b.current_block, try self.b.load64(parent.val, 0));
         try self.b.writeVar(spec.end, self.b.current_block, next.len);
-    } else if (spec.builtin == .from_fn) {
+    } else if (spec.builtin == .from_fn or spec.builtin == .repeat or spec.builtin == .repeat_with) {
         try self.b.jump(body);
         self.b.switchToBlock(body);
         try self.b.sealBlock(body);
-        item = try self.fromFnItem(spec, self.generatorHint(spec, consumer, hint), done);
-    } else if (spec.builtin == .repeat) {
-        try self.b.jump(body);
-        self.b.switchToBlock(body);
-        try self.b.sealBlock(body);
-        item = sequence;
-    } else if (spec.builtin == .repeat_with) {
-        try self.b.jump(body);
-        self.b.switchToBlock(body);
-        try self.b.sealBlock(body);
-        item = try spec.builtin.repeat_with.invoke(self, null, self.generatorHint(spec, consumer, hint));
+        item = if (spec.builtin == .repeat)
+            sequence
+        else if (spec.builtin == .from_fn)
+            try self.fromFnItem(spec, self.generatorHint(spec, consumer, hint), done)
+        else
+            try spec.builtin.repeat_with.invoke(self, null, self.generatorHint(spec, consumer, hint));
     } else if (spec.builtin != .none or spec.next_fn != null) {
         const opt = try self.pollIterator(spec);
         if (self.tctx.types.items(.tag)[opt.ty] != .option_ty) return error.UnsupportedConstruct;
