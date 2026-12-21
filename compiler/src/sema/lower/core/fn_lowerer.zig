@@ -529,7 +529,6 @@ pub const FnLowerer = struct {
     pub const floatExtrema = lower_methods.floatExtrema;
     pub const FpCategory = lower_methods.FpCategory;
     pub const floatBitsType = lower_methods.floatBitsType;
-    pub const floatQueryType = lower_methods.floatQueryType;
     pub const FloatMethod = lower_methods.FloatMethod;
     pub const floatMethod = lower_methods.floatMethod;
     pub const tryIntoArray = lower_methods.tryIntoArray;

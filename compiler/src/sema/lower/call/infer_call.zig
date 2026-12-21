@@ -8,7 +8,6 @@ const TypeId = root.TypeId;
 const substWithUses = root.substWithUses;
 const resolveFnSpec = root.resolveFnSpec;
 const FnLowerer = root.FnLowerer;
-const floatQueryType = FnLowerer.floatQueryType;
 const pathSegments = FnLowerer.pathSegments;
 const primitiveFromName = root.primitiveFromName;
 const reverseType = @import("construct.zig").reverseType;
@@ -91,7 +90,7 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                     if (self.libraryMethod(pty, last_nm)) |item| {
                         if (self.tctx.fn_sigs.get(item)) |sig| return sig.ret_ty;
                     }
-                    return floatQueryType(pty, last_nm) orelse pty;
+                    return pty;
                 }
                 const owner = try self.ws.interner.intern(self.gpa, owner_nm);
                 const shadowed = scope.lookupBlockUse(owner) != null or self.res.scopedType(module, owner) != null;

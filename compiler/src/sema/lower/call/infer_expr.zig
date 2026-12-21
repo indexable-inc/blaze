@@ -20,7 +20,6 @@ const FileTypeExt = FnLowerer.FileTypeExt;
 const FdMethod = FnLowerer.FdMethod;
 const Search = FnLowerer.Search;
 const FpCategory = FnLowerer.FpCategory;
-const floatQueryType = FnLowerer.floatQueryType;
 const AtomicOrdering = FnLowerer.AtomicOrdering;
 const PointerMath = FnLowerer.PointerMath;
 const pathSegments = FnLowerer.pathSegments;
@@ -306,9 +305,6 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
             if (args.len == 0 and self.tctx.types.items(.tag)[base_recv] == .vec_ty and
                 (if (self.isDeque(base_recv)) std.mem.eql(u8, method, "pop_front") or std.mem.eql(u8, method, "pop_back") else std.mem.eql(u8, method, "pop")))
                 return self.tctx.internOption(self.gpa, self.tctx.types.items(.a)[base_recv]);
-            if (args.len == 0 and self.tctx.isFloat(base_recv)) {
-                if (floatQueryType(base_recv, method)) |ty| return ty;
-            }
             if ((args.len == 1 and std.mem.eql(u8, method, "join")) or
                 (args.len == 0 and std.mem.eql(u8, method, "to_path_buf")))
             {

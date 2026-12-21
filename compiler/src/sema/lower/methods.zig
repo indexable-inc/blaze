@@ -105,7 +105,6 @@ pub const packF32 = @import("methods/num_char.zig").packF32;
 pub const floatExtrema = @import("methods/num_char.zig").floatExtrema;
 pub const FpCategory = @import("methods/num_char.zig").FpCategory;
 pub const floatBitsType = @import("methods/num_char.zig").floatBitsType;
-pub const floatQueryType = @import("methods/num_char.zig").floatQueryType;
 pub const FloatMethod = @import("methods/num_char.zig").FloatMethod;
 pub const floatMethod = @import("methods/num_char.zig").floatMethod;
 pub const tryIntoArray = @import("methods/num_char.zig").tryIntoArray;
