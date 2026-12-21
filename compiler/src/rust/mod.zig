@@ -1,6 +1,7 @@
 //! See README.md.
 const std = @import("std");
 pub const ids = @import("ids.zig");
+pub const syntax = @import("syntax/parse.zig");
 pub const tokens = @import("syntax/tokens.zig");
 pub const tree = @import("syntax/tree.zig");
 pub const entry = @import("syntax/entry.zig");
@@ -14,6 +15,7 @@ pub const graph = @import("flow/graph.zig");
 
 test {
     _ = ids;
+    _ = syntax;
     _ = tokens;
     _ = tree;
     _ = &entry.Parsed;
