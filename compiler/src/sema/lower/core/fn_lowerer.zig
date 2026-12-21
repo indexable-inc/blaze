@@ -56,6 +56,7 @@ pub const FnLowerer = struct {
 
     file_id: FileId,
     scope: resolve.ScopeId = 0,
+    imported_owner: ?struct { file: FileId, scope: resolve.ScopeId, tok: u32, alias: ?resolve.ResolveResult.BuiltinAlias } = null,
     item_id: ItemId,
     closure_body: NodeIndex = parser.null_node,
     self_ty: TypeId,

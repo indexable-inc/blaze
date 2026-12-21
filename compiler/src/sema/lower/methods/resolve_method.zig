@@ -19,9 +19,21 @@ const primitiveFromName = root.primitiveFromName;
 
 pub fn importedOwner(self: *FnLowerer, segs: PathSegs) ?resolve.ResolveResult.BuiltinAlias {
     if (segs.len != 2) return null;
-    const sym = self.ws.interner.lookup(self.tokSlice(segs.toks[0])) orelse return null;
-    if (self.lookupBlockUse(sym) != null) return null;
-    return self.localSubst().lookupBlockBuiltin(sym) orelse self.res.lookupBuiltinAlias(self.scope, sym);
+    const tok = segs.toks[0];
+    // Multiple call handlers probe the same path. Only file tokens and
+    // module bindings are immutable across changes to the block environment.
+    const subst = self.localSubst();
+    const stable = self.macro_ast == null and subst.aliases == null;
+    if (stable) {
+        if (self.imported_owner) |last| {
+            if (last.file == self.file_id and last.scope == self.scope and last.tok == tok) return last.alias;
+        }
+    }
+    const sym = self.ws.interner.lookup(self.tokSlice(tok)) orelse return null;
+    if (subst.lookupBlockUse(sym) != null) return null;
+    const alias = subst.lookupBlockBuiltin(sym) orelse self.res.lookupBuiltinAlias(self.scope, sym);
+    if (stable) self.imported_owner = .{ .file = self.file_id, .scope = self.scope, .tok = tok, .alias = alias };
+    return alias;
 }
 
 pub const PathMember = enum { is_separator, MAIN_SEPARATOR, MAIN_SEPARATOR_STR, absolute };
