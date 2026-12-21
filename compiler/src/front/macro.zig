@@ -28,7 +28,24 @@ pub const CfgEnv = struct {
     is_test: bool = false,
     debug_assertions: bool = true,
     features: []const []const u8 = &.{},
+    build_cfgs: []const []const u8 = &.{},
+    // Alternating names and values, retained alongside features by the parser.
+    out_files: []const []const u8 = &.{},
+    build_env: []const []const u8 = &.{},
     package_version: ?[]const u8 = null,
+
+    fn hasBuildCfg(self: *const CfgEnv, name: []const u8, value: ?[]const u8) bool {
+        for (self.build_cfgs) |cfg| {
+            if (value) |val| {
+                const eq = std.mem.indexOfScalar(u8, cfg, '=') orelse continue;
+                if (!std.mem.eql(u8, std.mem.trim(u8, cfg[0..eq], " \t"), name)) continue;
+                const quoted = std.mem.trim(u8, cfg[eq + 1 ..], " \t");
+                if (quoted.len >= 2 and quoted[0] == '"' and quoted[quoted.len - 1] == '"' and
+                    std.mem.eql(u8, quoted[1 .. quoted.len - 1], val)) return true;
+            } else if (std.mem.eql(u8, cfg, name)) return true;
+        }
+        return false;
+    }
 
     pub fn hasFeature(self: *const CfgEnv, feat: []const u8) bool {
         for (self.features) |f| {
@@ -205,7 +222,7 @@ const CfgParser = struct {
             .{ "true", .true },
             .{ "false", .false },
         });
-        return switch (flags.get(name) orelse return false) {
+        return switch (flags.get(name) orelse return self.env.hasBuildCfg(name, null)) {
             .@"test" => self.env.is_test,
             .debug_assertions => self.env.debug_assertions,
             .unix => std.mem.eql(u8, self.env.target_family, "unix"),
@@ -242,7 +259,7 @@ const CfgParser = struct {
             .{ "target_feature", .target_feature },
             .{ "feature", .feature },
         });
-        switch (keys.get(name) orelse return false) {
+        switch (keys.get(name) orelse return self.env.hasBuildCfg(name, val)) {
             .target_arch => return std.mem.eql(u8, self.env.target_arch, val),
             .target_os => return std.mem.eql(u8, self.env.target_os, val),
             .target_family => return std.mem.eql(u8, self.env.target_family, val),
@@ -397,7 +414,18 @@ pub fn isAnyhowMacro(name: []const u8) bool {
     };
 }
 
+pub const virtual_out_dir = "/__blaze_ram_out__";
+
+fn lookupPair(pairs: []const []const u8, name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 1 < pairs.len) : (i += 2) {
+        if (std.mem.eql(u8, pairs[i], name)) return pairs[i + 1];
+    }
+    return null;
+}
+
 pub const ExpandOptions = struct {
+    out_dir: ?*const std.StringHashMapUnmanaged([]u8) = null,
     file_path: []const u8 = "",
     module_path: []const u8 = "",
     inherited: []const MacroDef = &.{},
@@ -419,7 +447,7 @@ pub const MacroEngine = struct {
             var start_name = prefix.len;
             while (start_name > 0 and (std.ascii.isAlphanumeric(prefix[start_name - 1]) or prefix[start_name - 1] == '_')) start_name -= 1;
             if (std.mem.endsWith(u8, std.mem.trimEnd(u8, prefix[0..start_name], " \t\r\n"), "::")) result = .local;
-            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include", "include_str", "include_bytes", "option_env", "cfg", "file", "line", "column", "module_path", "compile_error" }) |name| {
+            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include", "include_str", "include_bytes", "env", "option_env", "cfg", "file", "line", "column", "module_path", "compile_error" }) |name| {
                 if (std.mem.endsWith(u8, prefix, name)) {
                     if (comptime std.mem.startsWith(u8, name, "include")) {
                         const start = prefix.len - name.len;
@@ -770,11 +798,15 @@ pub const MacroEngine = struct {
                     .hygiene = self.nextHygiene(),
                 }});
             },
-            .option_env => {
+            .env, .option_env => {
                 const key = try extractFirstStringArg(a, args);
-                const value: ?[]const u8 = for (opts.env_vars) |ev| {
+                const value: ?[]const u8 = if ((opts.out_dir != null or cfg_env.out_files.len != 0) and std.mem.eql(u8, key, "OUT_DIR")) virtual_out_dir else lookupPair(cfg_env.build_env, key) orelse for (opts.env_vars) |ev| {
                     if (std.mem.eql(u8, ev.key, key)) break ev.value;
                 } else if (std.mem.eql(u8, key, "CARGO_PKG_VERSION")) cfg_env.package_version else null;
+                if (builtin == .env) {
+                    const quoted = try quoteAsRustString(a, value orelse return error.UnknownMacro);
+                    return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+                }
                 const present = value orelse return lexToMTokens(a, "None", self.nextHygiene());
                 const quoted = try quoteAsRustString(a, present);
                 const s = try std.fmt.allocPrint(a, "Some({s})", .{quoted});
@@ -784,12 +816,30 @@ pub const MacroEngine = struct {
                 const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
                 if (expanded.len >= 2 and expanded[1].tag == .bang) return error.UnknownMacro;
                 const path = try extractFirstStringArg(a, expanded);
-                const content = for (opts.virtual_files) |vf| {
+                const prefix = virtual_out_dir ++ "/";
+                const base = opts.base_dir orelse "";
+                const relative = if (std.mem.startsWith(u8, path, prefix))
+                    path[prefix.len..]
+                else if (std.mem.eql(u8, base, virtual_out_dir))
+                    path
+                else if (std.mem.startsWith(u8, base, prefix))
+                    try std.fmt.allocPrint(a, "{s}/{s}", .{ base[prefix.len..], path })
+                else
+                    null;
+                const content: []const u8 = if (relative) |key| blk: {
+                    if (opts.out_dir) |files| break :blk files.get(key) orelse return error.MissingVirtualFile;
+                    break :blk lookupPair(cfg_env.out_files, key) orelse return error.MissingVirtualFile;
+                } else for (opts.virtual_files) |vf| {
                     if (std.mem.eql(u8, vf.path, path)) break vf.content;
                 } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
                 var nested = opts;
                 nested.file_path = path;
-                if (std.fs.path.dirname(path)) |dir| {
+                if (relative) |key| {
+                    nested.base_dir = if (std.mem.lastIndexOfScalar(u8, key, '/')) |slash|
+                        try std.fmt.allocPrint(a, "{s}/{s}", .{ virtual_out_dir, key[0..slash] })
+                    else
+                        virtual_out_dir;
+                } else if (std.fs.path.dirname(path)) |dir| {
                     nested.base_dir = if (std.fs.path.isAbsolute(dir) or opts.base_dir == null)
                         dir
                     else
@@ -1091,7 +1141,7 @@ pub const MacroEngine = struct {
                 if (self.isExpandable(name)) {
                     const inner = toks[id + 3 .. close];
                     const repl = self.expandCallTokens(name, toks[id].location, inner, cfg_env, opts, depth) catch |err| {
-                        if (err != error.UnknownMacro or !std.mem.eql(u8, name, "include")) return err;
+                        if (err != error.UnknownMacro or !(std.mem.eql(u8, name, "include") or std.mem.eql(u8, name, "env"))) return err;
                         i = close + 1;
                         continue;
                     };
@@ -1155,12 +1205,12 @@ pub const MacroEngine = struct {
 
     fn isSourceMacro(self: *const MacroEngine, name: []const u8) bool {
         return switch (builtins.get(name) orelse .other) {
-            .other, .cfg, .option_env => self.findDefIndex(name) != null,
+            .other, .cfg, .env, .option_env => self.findDefIndex(name) != null,
             .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .thread_local => true,
         };
     }
 
-    const Builtin = enum { other, line, column, file, module_path, compile_error, stringify, concat, include, include_str, include_bytes, cfg, option_env, thread_local };
+    const Builtin = enum { other, line, column, file, module_path, compile_error, stringify, concat, include, include_str, include_bytes, cfg, env, option_env, thread_local };
     const builtins = std.StaticStringMap(Builtin).initComptime(.{
         .{ "line", .line },
         .{ "column", .column },
@@ -1173,13 +1223,14 @@ pub const MacroEngine = struct {
         .{ "include_str", .include_str },
         .{ "include_bytes", .include_bytes },
         .{ "cfg", .cfg },
+        .{ "env", .env },
         .{ "option_env", .option_env },
         .{ "thread_local", .thread_local },
     });
     fn isQualifiedBuiltin(name: []const u8) bool {
         return switch (builtins.get(name) orelse .other) {
             .other, .thread_local => false,
-            .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .cfg, .option_env => true,
+            .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .cfg, .env, .option_env => true,
         };
     }
 

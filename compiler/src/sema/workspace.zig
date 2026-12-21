@@ -15,6 +15,7 @@ const pool_api = @import("../fast/work_pool.zig");
 const lexer = @import("../front/lexer.zig");
 const parser = @import("../front/parser.zig");
 pub const sysroot_loader = @import("sysroot_loader.zig");
+const runner = @import("../front/build_script_runner.zig");
 const manifest = @import("../front/manifest.zig");
 const macro = @import("../front/macro.zig");
 const lang = @import("../lang/mod.zig");
@@ -66,6 +67,10 @@ pub const DepSpec = struct {
 };
 
 pub const LoadOptions = struct {
+    target: []const u8 = "aarch64-apple-darwin",
+    patch_policy: manifest.patches.PatchPolicy = .{},
+    /// Caller owns the cache arena across workspace loads.
+    build_scripts: ?struct { cache: *runner.Cache, allocator: Allocator, files: []const runner.Pair = &.{} } = null,
     features: []const []const u8 = &.{},
     dep_interface_only: bool = false,
     compute_content_hashes: bool = true,
@@ -403,14 +408,14 @@ pub const Workspace = struct {
             const root = batch.root;
             try members.ensureTotalCapacity(tmp, graph.packages.items.len);
             try ws.crates.ensureTotalCapacity(gpa, graph.packages.items.len);
-            for (graph.packages.items, 0..) |pkg, i| {
+            for (graph.packages.items, 0..) |*pkg, i| {
+                try graph.configureBuild(pkg, opts, i != 0);
                 const m = pkg.m;
                 const name = m.lib_name orelse if (m.package.name.len > 0) m.package.name else std.fs.path.basename(pkg.dir);
                 const edition = if (m.package.edition.len > 0) m.package.edition else root.workspace_edition orelse "2024";
                 const prefix = if (pkg.dir.len > base.len) pkg.dir[base.len + 1 ..] else "";
                 try ws.crates.append(gpa, .{ .name = try ws.interner.intern(gpa, try normalizeCrateName(tmp, name)), .edition = try ws.interner.intern(gpa, edition), .sysroot_tier = .std, .root_file = NONE, .file_start = 0, .file_len = 0, .dep_start = 0, .dep_len = 0 });
-                var cfg = pkg.cfg;
-                cfg.is_test = opts.include_tests;
+                const cfg = pkg.cfg;
                 try members.append(tmp, .{ .cfg = cfg, .prefix = prefix, .crate_id = @intCast(i), .lib_path = if (m.lib_path) |p| try std.fs.path.join(tmp, &.{ prefix, p }) else null });
             }
             batch.members = members.items;
@@ -993,6 +998,81 @@ const CargoGraph = struct {
         return try self.canonical(if (std.fs.path.isAbsolute(rel)) rel else try std.fs.path.join(self.tmp, &.{ base, rel }));
     }
 
+    fn configureTarget(cfg: *macro.CfgEnv, opts: LoadOptions) void {
+        cfg.is_test = opts.include_tests;
+        var parts = std.mem.splitScalar(u8, opts.target, '-');
+        cfg.target_arch = parts.next().?;
+        const wasm = std.mem.eql(u8, cfg.target_arch, "wasm32");
+        cfg.target_pointer_width = if (wasm or std.mem.eql(u8, cfg.target_arch, "i686")) "32" else "64";
+        cfg.target_vendor = parts.next() orelse "unknown";
+        const os = parts.next() orelse if (wasm) "wasi" else "unknown";
+        cfg.target_os = if (std.mem.eql(u8, os, "darwin")) "macos" else os;
+        cfg.target_env = parts.next() orelse "";
+        cfg.target_family = if (wasm) "wasm" else if (std.mem.eql(u8, os, "windows")) "windows" else "unix";
+        if (wasm and std.mem.startsWith(u8, cfg.target_vendor, "wasip")) {
+            cfg.target_env = cfg.target_vendor[4..];
+            cfg.target_vendor = "unknown";
+        }
+    }
+
+    // Stable key/value pairs for AST retention and dependency pack hashing.
+    fn pairs(tmp: Allocator, table: anytype) ![]const []const u8 {
+        const keys = try tmp.alloc([]const u8, table.count());
+        var it = table.keyIterator();
+        for (keys) |*key| key.* = it.next().?.*;
+        std.mem.sort([]const u8, keys, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+        const result = try tmp.alloc([]const u8, keys.len * 2);
+        for (keys, 0..) |key, i| {
+            result[i * 2] = key;
+            result[i * 2 + 1] = table.get(key).?;
+        }
+        return result;
+    }
+
+    fn configureBuild(self: *CargoGraph, pkg: *Package, opts: LoadOptions, dependency: bool) !void {
+        const cfg = &pkg.cfg;
+        configureTarget(cfg, opts);
+        const info = pkg.m.package;
+        if (dependency) {
+            if (info.buildScriptCfgs(opts.target, opts.patch_policy)) |flags| {
+                cfg.build_cfgs = flags;
+                return;
+            }
+        }
+        const scripts = opts.build_scripts orelse return;
+        if (pkg.dir.len == 0 or info.name.len == 0) return;
+        const path = try std.fs.path.join(self.tmp, &.{ pkg.dir, info.build orelse "build.rs" });
+        const source = readFileAnyPath(self.tmp, self.io, path) catch |err| switch (err) {
+            error.FileNotFound => if (info.build == null) return else return err,
+            else => return err,
+        };
+        var vars: std.ArrayList(runner.Pair) = .empty;
+        inline for (.{ "arch", "os", "env", "family", "vendor", "pointer_width", "endian", "abi" }) |field| {
+            const key = try self.tmp.dupe(u8, "CARGO_CFG_TARGET_" ++ field);
+            _ = std.ascii.upperString(key, key);
+            try vars.append(self.tmp, .{ .key = key, .value = @field(cfg, "target_" ++ field) });
+        }
+        for (cfg.features) |feature| {
+            const key = try std.fmt.allocPrint(self.tmp, "CARGO_FEATURE_{s}", .{feature});
+            for (key) |*c| c.* = if (c.* == '-') '_' else std.ascii.toUpper(c.*);
+            try vars.append(self.tmp, .{ .key = key, .value = "1" });
+        }
+        const result = try scripts.cache.run(scripts.allocator, source, .{
+            .name = info.name,
+            .version = info.version,
+            .target = opts.target,
+            .vars = vars.items,
+            .files = scripts.files,
+        });
+        cfg.build_cfgs = result.env.cfgs.items;
+        cfg.out_files = try pairs(self.tmp, &result.env.files);
+        cfg.build_env = try pairs(self.tmp, &result.env.rustc_env);
+    }
+
     fn prepareRoot(self: *CargoGraph, opts: LoadOptions) !void {
         if (self.packages.items.len != 0 and self.packages.items[0].dir.len != 0) {
             const start = self.root_dir orelse self.packages.items[0].dir;
@@ -1027,7 +1107,7 @@ const CargoGraph = struct {
                 // Only retain manifest slices across package appends.
                 const groups = blk: {
                     const pkg = &self.packages.items[i];
-                    pkg.cfg.is_test = opts.include_tests;
+                    configureTarget(&pkg.cfg, opts);
                     pkg.edge_start = if (i == 0) 0 else @intCast(ws.crate_dep_edges.items.len);
                     break :blk [_][]const manifest.Dependency{
                         pkg.m.dependencies.items,
@@ -1042,7 +1122,7 @@ const CargoGraph = struct {
                         if (dep.optional and !pkg.optionalEnabled(dep.name)) continue;
                         if (opts.resolve_cargo_lock) {
                             if (dep.target) |target| {
-                                if (!std.mem.eql(u8, target, "aarch64-apple-darwin") and !try macro.evalCfg(self.tmp, &pkg.cfg, target)) continue;
+                                if (!std.mem.eql(u8, target, opts.target) and !try macro.evalCfg(self.tmp, &pkg.cfg, target)) continue;
                             }
                         }
                         const sym = try ws.interner.intern(gpa, try normalizeCrateName(self.tmp, dep.name));
@@ -1097,7 +1177,8 @@ const CargoGraph = struct {
         const loader = @import("parallel_loader.zig");
         const first_unloaded = ws.crates.len;
         const specs = try self.tmp.alloc(loader.CrateLoadSpec, self.packages.items.len - first_unloaded);
-        for (self.packages.items[first_unloaded..], specs, first_unloaded..) |pkg, *spec, idx| {
+        for (self.packages.items[first_unloaded..], specs, first_unloaded..) |*pkg, *spec, idx| {
+            try self.configureBuild(pkg, opts, idx != 0);
             const source = pkg.source orelse blk: {
                 const root = if (pkg.m.lib_path) |path|
                     try std.fs.path.join(self.tmp, &.{ pkg.dir, path })
@@ -1775,7 +1856,7 @@ fn hasMacroAttr(row: SourceFileRow, kw: u32, name: []const u8) bool {
 
 pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: macro.CfgEnv, is_test: bool) cas.ContentId {
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("blaze.dep.interface.v6");
+    hash.update("blaze.dep.interface.v7");
     hash.update(&cas.hashRaw(pkg.name));
     hash.update(&cas.hashRaw(pkg.version));
     hash.update(&cas.hashRaw(checksum));
@@ -1791,6 +1872,7 @@ pub fn depPackKey(pkg: *const manifest.LockPackage, checksum: []const u8, cfg: m
                 if (value) |v| hash.update(&cas.hashRaw(v));
             },
             []const []const u8 => {
+                hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, value.len)));
                 for (value) |feature| hash.update(&cas.hashRaw(feature));
             },
             else => @compileError("unhandled CfgEnv field"),
