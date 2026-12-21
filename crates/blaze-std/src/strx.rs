@@ -27,31 +27,12 @@ use crate::ansi::{Segment, char_width, has_ansi, segments, visible_width};
 #[inline]
 #[blaze::pure]
 pub(crate) fn split_str_at(s: &str, mid: usize) -> Option<(&str, &str)> {
-    Some((s.get(..mid)?, s.get(mid..)?))
+    s.split_at_checked(mid)
 }
 
 // ---------------------------------------------------------------------------
 // Word splitting & case conversions
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn ascii_bytes(mut bytes: &[u8], neon: Option<crate::cpu::Neon>) -> bool {
-    if let Some(neon) = neon {
-        while let Some((chunk, rest)) = bytes.split_first_chunk::<16>() {
-            if neon.hmax_u8x16(neon.load_u8x16(chunk)) >= 0x80 {
-                return false;
-            }
-            bytes = rest;
-        }
-    }
-    while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
-        if u64::from_ne_bytes(*chunk) & 0x8080_8080_8080_8080 != 0 {
-            return false;
-        }
-        bytes = rest;
-    }
-    bytes.iter().all(u8::is_ascii)
-}
 
 /// Zero-alloc iterator splitting an identifier or phrase into constituent words.
 ///
@@ -85,8 +66,8 @@ impl<'a> Iterator for Words<'a> {
 
 impl<'a> Words<'a> {
     fn is_ascii(&mut self) -> bool {
-        let bytes = self.rest.as_bytes();
-        *self.ascii.get_or_insert_with(|| ascii_bytes(bytes, crate::cpu::Neon::detect()))
+        let rest = self.rest;
+        *self.ascii.get_or_insert_with(|| rest.is_ascii())
     }
 
     fn next_ascii(&mut self) -> Option<&'a str> {
@@ -228,14 +209,7 @@ fn convert_case_in<A: Allocator + Copy>(
         };
         let upper = matches!(case, Case::ScreamingSnake);
         if ascii {
-            for (pos, byte) in word.bytes().enumerate() {
-                let mapped = if upper || (capitalize && pos == 0) {
-                    byte.to_ascii_uppercase()
-                } else {
-                    byte.to_ascii_lowercase()
-                };
-                out.try_push(char::from(mapped))?;
-            }
+            push_ascii_word(&mut out, word, upper, capitalize)?;
         } else if upper {
             push_uppercase(word, &mut out)?;
         } else if capitalize {
@@ -245,6 +219,30 @@ fn convert_case_in<A: Allocator + Copy>(
         }
     }
     Ok(out)
+}
+
+fn push_ascii_word<A: Allocator + Copy>(
+    out: &mut String<A>,
+    word: &str,
+    upper: bool,
+    capitalize: bool,
+) -> Result<(), AllocFailure> {
+    let start = out.len();
+    out.try_push_str(word)?;
+    // The old end is a UTF-8 boundary. Only fold the word, since a
+    // caller-supplied slug separator may itself be an uppercase letter.
+    let (_, appended) = out.as_mut_str().split_at_mut(start);
+    if upper {
+        appended.make_ascii_uppercase();
+    } else if capitalize {
+        // split_words yields nonempty words and this path is ASCII-only.
+        let (first, rest) = appended.split_at_mut(1);
+        first.make_ascii_uppercase();
+        rest.make_ascii_lowercase();
+    } else {
+        appended.make_ascii_lowercase();
+    }
+    Ok(())
 }
 
 /// Convert `input` to `snake_case` in `alloc`.
@@ -338,17 +336,15 @@ pub fn slugify_in<A: Allocator + Copy>(
     separator: char,
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
-    if !ascii_bytes(input.as_bytes(), crate::cpu::Neon::detect()) {
+    if !input.is_ascii() {
         return slugify_unicode_in(input, separator, alloc);
     }
     let mut out = String::try_with_capacity_in(input.len(), alloc)?;
-    for word in input.as_bytes().split(|b| !b.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+    for word in input.split(|b: char| !b.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
         if !out.is_empty() {
             out.try_push(separator)?;
         }
-        for byte in word {
-            out.try_push(char::from(byte.to_ascii_lowercase()))?;
-        }
+        push_ascii_word(&mut out, word, false, false)?;
     }
     Ok(out)
 }
@@ -698,24 +694,6 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
 
     use super::*;
-
-    #[test]
-    fn ascii_detection_checks_every_lane_and_tail() {
-        for len in 0..=64 {
-            let storage = [0x7f; 64];
-            for neon in [None, crate::cpu::Neon::detect()] {
-                assert!(storage.get(..len).is_some_and(|s| ascii_bytes(s, neon)));
-                for pos in 0..len {
-                    let mut marked = storage;
-                    if let Some(lane) = marked.get_mut(pos) {
-                        *lane = 0x80;
-                    }
-                    assert!(marked.get(..len).is_some_and(|s| !ascii_bytes(s, neon)),
-                        "length {len}, byte {pos}");
-                }
-            }
-        }
-    }
 
     #[test]
     fn split_words_caches_ascii_after_first_use() {

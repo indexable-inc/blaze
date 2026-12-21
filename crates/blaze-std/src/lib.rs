@@ -523,6 +523,8 @@ pub mod bytes {
 /// |---|---|---|
 /// | [`text::FixedString`] | a `String` for a short text with a known bound | `N` bytes inline, no allocation; a write past `N` is refused and the refusal stays ([`text::Overflow`]) |
 pub mod text {
+    #[cfg(blaze)]
+    pub use alloc::string::InlineString;
     pub use blaze_bytes::{Text, text_of};
     pub use blaze_own::{FixedString, Overflow};
 }
