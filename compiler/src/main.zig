@@ -214,6 +214,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return 0;
     }
     if (eq(cmd, "explain")) return cmdExplain(args, stdout);
+    if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "import")) return cmdImport(init, args, stdout);
     if (eq(cmd, "patches")) return @import("cli/build_cmd.zig").cmdPatches(init, args, stdout);
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
