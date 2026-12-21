@@ -111,11 +111,7 @@ test "32 MiB streaming and 64 KiB hot table after 16 MiB scan" {
     print("Scalar              {d:.2}        {d:.3}\n", .{ r.scalar_gb_s, r.reprobe_after_scalar_ns });
 }
 
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
-
-fn now() u64 {
-    return clock_gettime_nsec_np(.UPTIME_RAW);
-}
+const now = @import("platform.zig").now;
 
 fn ratio(base: u64, optimized: u64) f64 {
     return @as(f64, @floatFromInt(base)) / @as(f64, @floatFromInt(optimized));

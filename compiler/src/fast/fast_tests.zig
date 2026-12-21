@@ -346,6 +346,7 @@ fn cleanup(path: []const u8) void {
 }
 
 test "parallel_macho: 2.0 MiB (512 pages) zero-copy mmap signed ARM64 Mach-O (exit=42) + codesign --verify --strict + 1-core vs 18-core cold emit" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
     const payload = try m.makeExit42Payload(a, limit);
     defer a.free(payload);
     const pool = try wp.WorkPool.init(smp, t.io, 18);

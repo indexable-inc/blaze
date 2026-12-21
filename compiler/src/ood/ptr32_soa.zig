@@ -321,11 +321,7 @@ pub const SoaBenchResult = struct {
     hot_mask: HotFieldMask,
 };
 
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
-
-fn now() u64 {
-    return clock_gettime_nsec_np(.UPTIME_RAW);
-}
+const now = @import("platform.zig").now;
 
 fn ratio(a: u64, b: u64) f64 {
     return @as(f64, @floatFromInt(a)) / @as(f64, @floatFromInt(b));

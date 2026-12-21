@@ -107,6 +107,7 @@ const code_off: usize = alignUp64(mach_hdr_size + sizeofcmds, 4096);
 var sequence = std.atomic.Value(u64).init(0);
 
 pub fn emitMmapMachO(out_path: []const u8, payload: []const u8, opts: EmitOptions) !EmitStats {
+    if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
     if (payload.len == 0) return error.EmptyImage;
     if (opts.entry_offset % 4 != 0 or opts.entry_offset +| 4 > payload.len) return error.InvalidEntryOffset;
     if (out_path.len == 0 or std.mem.findScalar(u8, out_path, 0) != null) return error.InvalidPath;

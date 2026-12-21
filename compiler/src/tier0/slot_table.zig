@@ -70,7 +70,7 @@ pub const SlotTableJit = struct {
         @memset(slots, 0);
         @memset(spans, .{ .byte_offset = 0, .byte_len = 0, .version = 0 });
 
-        const slab = try std.posix.mmap(
+        const slab = if (builtin.os.tag == .windows) try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), slab_bytes) else try std.posix.mmap(
             null,
             slab_bytes,
             if (darwin)
@@ -94,7 +94,7 @@ pub const SlotTableJit = struct {
     }
 
     pub fn deinit(self: *SlotTableJit) void {
-        std.posix.munmap(self.slab);
+        if (builtin.os.tag == .windows) std.heap.page_allocator.free(self.slab) else std.posix.munmap(self.slab);
         self.allocator.free(self.spans);
         self.allocator.free(self.slots);
         self.* = undefined;

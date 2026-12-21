@@ -5,7 +5,7 @@ const testing = std.testing;
 const print = std.debug.print;
 const mib = 1024 * 1024;
 
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const now = @import("../ood/platform.zig").now;
 
 test "M5 Max streaming vector length" {
     try testing.expect(sme.hasSme2());
@@ -87,11 +87,11 @@ fn rate(comptime func: anytype, args: anytype) f64 {
     var times: [samples]u64 = undefined;
     for (0..times.len + 1) |i| {
         asm volatile ("" ::: .{ .memory = true });
-        const start = clock_gettime_nsec_np(.UPTIME_RAW);
+        const start = now();
         const result = @call(.auto, func, args);
         if (@TypeOf(result) != void) std.mem.doNotOptimizeAway(result);
         asm volatile ("" ::: .{ .memory = true });
-        const elapsed = clock_gettime_nsec_np(.UPTIME_RAW) - start;
+        const elapsed = now() - start;
         if (i != 0) times[i - 1] = elapsed;
     }
     std.mem.sort(u64, &times, {}, std.sort.asc(u64));

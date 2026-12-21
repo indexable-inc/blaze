@@ -67,6 +67,7 @@ test "UDP loopback through a borrowed socket and a socket field" {
 }
 
 test "file locks contend across opens and share ownership across clones" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var buf: [96]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "/tmp/blaze_swarm21c_lock_{d}", .{std.c.getpid()});

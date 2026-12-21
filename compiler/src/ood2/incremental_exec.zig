@@ -275,16 +275,17 @@ pub const MappedCache = struct {
     ms: []const M,
     blob: Str,
     pub fn deinit(s: MappedCache) void {
+        if (@import("builtin").os.tag == .windows) unreachable; // No POSIX mapping can be opened here.
         std.posix.munmap(s.mapping);
     }
     pub fn openAndVerify(path: [*:0]const u8) !MappedCache {
+        if (@import("builtin").os.tag == .windows) return error.Unsupported;
         const fd = c.open(path, .{ .ACCMODE = .RDONLY });
         if (fd < 0) return error.OpenFailed;
         defer _ = c.close(fd);
-        var stat: c.Stat = undefined;
-        if (c.fstat(fd, &stat) != 0) return error.StatFailed;
-        if (stat.size < 64) return bad;
-        const buf = try std.posix.mmap(null, @intCast(stat.size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        const len = @import("../ood/platform.zig").mappingSize(fd) catch return error.StatFailed;
+        if (len < 64) return bad;
+        const buf = try std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         errdefer std.posix.munmap(buf);
         const h = std.mem.bytesAsValue(Header, buf[0..64]);
         if (!std.mem.eql(u8, &h.magic, "BXEC") or h.version != 1 or h.flags != 0 or h.total_bytes != buf.len or !std.mem.eql(u8, &seal(buf[0..32], buf[64..]), &h.file_digest)) return bad;
@@ -347,6 +348,7 @@ pub const CacheStore = struct {
         return s.ms.get(d ++ k) orelse (s.mapped orelse return null).lookupMemo(d, k);
     }
     pub fn saveAtomic(s: *CacheStore, path: [*:0]const u8) !void {
+        if (@import("builtin").os.tag == .windows) return error.Unsupported;
         var arena = std.heap.ArenaAllocator.init(s.a);
         defer arena.deinit();
         const a = arena.allocator();
@@ -411,13 +413,7 @@ pub const CacheStore = struct {
         if (c.rename(temp, path) != 0) return error.RenameFailed;
     }
 };
-extern "c" fn clock_gettime_nsec_np(clock: c.clockid_t) u64;
-pub fn now() u64 {
-    if (@import("builtin").os.tag == .macos) return clock_gettime_nsec_np(.UPTIME_RAW);
-    var t: c.timespec = undefined;
-    if (c.clock_gettime(.MONOTONIC, &t) != 0) unreachable;
-    return @intCast(t.sec * 1000000000 + t.nsec);
-}
+pub const now = @import("../ood/platform.zig").now;
 pub const SuiteReport = struct {
     total_tests: usize,
     executed_tests: usize,

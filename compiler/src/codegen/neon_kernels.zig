@@ -324,7 +324,9 @@ pub fn emitNeonVecAddXor4x32(buf: []u32) []const u32 {
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 
-pub const JitCode = struct {
+const builtin = @import("builtin");
+pub const supports_jit = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
+pub const JitCode = if (supports_jit) struct {
     mapping: []align(std.heap.page_size_min) u8,
     pub fn init(words: []const u32) !JitCode {
         if (words.len == 0) return error.EmptyCode;
@@ -342,7 +344,7 @@ pub const JitCode = struct {
     pub fn deinit(self: JitCode) void {
         std.posix.munmap(self.mapping);
     }
-};
+} else void;
 
 test {
     _ = @import("neon_kernels_tests.zig");

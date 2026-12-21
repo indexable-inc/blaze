@@ -194,6 +194,7 @@ test "ripgrep lock resolves workspace and registry and obeys every edge" {
 }
 
 test "watchdog kills and reaps a busy shell" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const res = try c.runSubprocessWithWatchdog(gpa, io, &.{ "/bin/sh", "-c", "while :; do :; done" }, 200);
     defer res.deinit(gpa);
     try t.expect(res.timed_out and res.elapsed_ms >= 200 and res.elapsed_ms < 500);
@@ -321,12 +322,13 @@ test "oracle detects differing pass counts even when both commands exit successf
         .signal = null,
         .timed_out = false,
         .elapsed_ms = 0,
-        .child_pid = 1,
+        .child_pid = if (@import("builtin").os.tag == .windows) @ptrFromInt(1) else 1,
     };
     try t.expectEqual(c.DiffStatus.mismatch, c.classifyDiff(result, oracle));
 }
 
 test "oracle compiles and runs a passing Rust leaf after unsupported options retry" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const probe = c.runSubprocessWithWatchdog(gpa, io, &.{ "rustc", "--version" }, 10_000) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
@@ -430,6 +432,7 @@ test "cycle flags distinguish a cycle from a crate that depends on it" {
 }
 
 test "watchdog drains both pipes beyond their capture limits" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const script =
         \\head -c 2200000 /dev/zero
         \\head -c 2200000 /dev/zero >&2
@@ -444,6 +447,7 @@ test "watchdog drains both pipes beyond their capture limits" {
 }
 
 test "CLI forwards timeout with both option spellings and retries older binaries" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);

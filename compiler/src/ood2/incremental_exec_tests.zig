@@ -85,6 +85,7 @@ fn scenario(name: []const u8, engine: *Engine, f: *Fixture, inputs: *const x.Cap
 }
 
 test "500 tests over 2000 functions: isolated edits and capability changes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var f: Fixture = .{};
     f.init();
     var inputs = x.CapInputs.init(a);
@@ -134,6 +135,7 @@ fn echo(count: *usize, args: []const u8) ![]const u8 {
 }
 
 test "memo reuse after remapping, key separation and impure bypass" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var buf: [100]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "/tmp/bxec-memo-{d}-{d}", .{ std.c.getpid(), x.now() }, 0);
     defer _ = std.c.unlink(path);
@@ -188,6 +190,7 @@ test "invalid edge fails closed even outside requested closure" {
 }
 
 test "overlay preserves mapped entries and lookup rechecks tags independently of file seal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var buf: [100]u8 = undefined;
     const path = try std.fmt.bufPrintSentinel(&buf, "/tmp/bxec-merge-{d}-{d}", .{ std.c.getpid(), x.now() }, 0);
     defer _ = std.c.unlink(path);
