@@ -891,3 +891,23 @@ test "byte search and sum reject loop-carried stores" {
         }
     }
 }
+
+test "function edges preserve order across SIMD boundaries and scalar tails" {
+    const Edges = @import("remap.zig").Edges;
+    var ops: [67]Op = @splat(.nop);
+    ops[16] = .fn_ptr;
+    ops[31] = .call;
+    ops[32] = .call;
+    ops[65] = .fn_ptr;
+    ops[66] = .call;
+    inline for (.{ false, true }) |pointers| {
+        for (0..ops.len + 1) |len| {
+            var edges = Edges{ .ops = ops[0..len] };
+            for (ops[0..len], 0..) |op, i| {
+                if (op == .call or (pointers and op == .fn_ptr))
+                    try std.testing.expectEqual(@as(?usize, i), edges.next(pointers));
+            }
+            try std.testing.expectEqual(@as(?usize, null), edges.next(pointers));
+        }
+    }
+}

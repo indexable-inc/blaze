@@ -54,6 +54,7 @@ pub const TypeContext = struct {
     uf_bound: std.ArrayListUnmanaged(TypeId) = .empty,
 
     // Struct, field, enum, and function signature SoA tables.
+    lower_structs: ?*LowerStructs = null,
     structs: std.MultiArrayList(StructRow) = .{},
     fields: std.MultiArrayList(FieldRow) = .{},
     enums: std.MultiArrayList(EnumRow) = .{},
@@ -256,20 +257,51 @@ pub const TypeContext = struct {
         return try internRaw(self, gpa, row.tag, a, b);
     }
 
+    // The owner only appends nominal rows during lowering. Retain the large
+    // immutable substitutions across waves, but refresh mutable layout data.
+    // One snapshot per worker can borrow this buffer until FIFO publication.
+    pub const LowerStructs = struct {
+        allocator: Allocator,
+        rows: std.MultiArrayList(StructRow) = .{},
+        prefix: usize = 0,
+
+        fn refresh(self: *LowerStructs, source: std.MultiArrayList(StructRow)) !void {
+            self.rows.len = self.prefix;
+            try self.rows.resize(self.allocator, source.len);
+            inline for (std.enums.values(std.MultiArrayList(StructRow).Field)) |tag| {
+                const start = if (tag == .subst) self.prefix else 0;
+                @memcpy(self.rows.items(tag)[start..], source.items(tag)[start..]);
+            }
+            self.prefix = source.len;
+        }
+    };
+
+    pub fn appendStruct(self: *TypeContext, gpa: Allocator, row: StructRow) !void {
+        if (self.lower_structs) |cache| {
+            try cache.rows.append(cache.allocator, row);
+            self.structs = cache.rows;
+        } else try self.structs.append(gpa, row);
+    }
+
     /// One worker's view of a frozen wave. Signatures, parameters, their
     /// generic names and the item index are immutable after type checking.
     /// Allocate in the worker arena and reset it instead of calling deinit,
     /// which would free those borrowed tables. New IDs are local to this view.
-    pub fn lowerSnapshot(self: *const TypeContext, gpa: Allocator) Allocator.Error!TypeContext {
+    pub fn lowerSnapshot(self: *const TypeContext, gpa: Allocator, cache: ?*LowerStructs) Allocator.Error!TypeContext {
         std.debug.assert(self.collecting_inputs == null and self.signature_names.len == 0);
         var local = self.*;
         local.frozen = self;
+        local.lower_structs = cache;
+        if (cache) |rows| {
+            try rows.refresh(self.structs);
+            local.structs = rows.rows;
+        } else local.structs = try self.structs.clone(gpa);
         local.generic_type_cache = .empty;
         local.slots = try gpa.dupe(u32, self.slots);
         inline for (.{
-            "types",            "extra_types",              "uf_parent", "uf_bound",
-            "structs",          "fields",                   "enums",     "enum_variants",
-            "enum_payload_tys", "enum_payload_field_names", "bounds",
+            "types",                    "extra_types", "uf_parent",     "uf_bound",
+            "fields",                   "enums",       "enum_variants", "enum_payload_tys",
+            "enum_payload_field_names", "bounds",
         }) |field| {
             @field(local, field) = try @field(self, field).clone(gpa);
         }
@@ -662,3 +694,28 @@ pub const TypeContext = struct {
         return generics_mod.fnSigParams(self, sig);
     }
 };
+
+test "lower snapshots discard local nominal rows and refresh layout at publication" {
+    const gpa = std.testing.allocator;
+    var owner = try TypeContext.init(gpa);
+    defer owner.deinit(gpa);
+    var cache = TypeContext.LowerStructs{ .allocator = gpa };
+    defer cache.rows.deinit(gpa);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = try owner.createAnonStruct(gpa, .empty, &.{.empty}, &.{TY_U64});
+    owner.structs.items(.subst)[0].self_ty = TY_U64;
+    var first = try owner.lowerSnapshot(a, &cache);
+    first.structs.items(.size)[0] = 0;
+    _ = try first.createAnonStruct(a, .empty, &.{.empty}, &.{TY_U8});
+    try std.testing.expectEqual(1, owner.structs.len);
+    _ = try owner.createAnonStruct(gpa, .empty, &.{.empty}, &.{types_mod.TY_U32});
+    owner.structs.items(.subst)[1].self_ty = types_mod.TY_U32;
+    _ = arena.reset(.retain_capacity);
+    const next = try owner.lowerSnapshot(a, &cache);
+    try std.testing.expectEqualSlices(u32, &.{ 8, 4 }, next.structs.items(.size));
+    try std.testing.expectEqual(TY_U64, next.structs.items(.subst)[0].self_ty);
+    try std.testing.expectEqual(types_mod.TY_U32, next.structs.items(.subst)[1].self_ty);
+}

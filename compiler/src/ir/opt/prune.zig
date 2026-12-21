@@ -79,11 +79,15 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
         l1.FrontierPrefetch.prefetchBfsAhead(functions, queue.ids, head, queue.len);
         const func = &functions[queue.ids[head]];
         const insts = func.insts.slice();
+        if (slots.len == 0) {
+            var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
+            while (edges.next(true)) |i| try queue.visit(insts.items(.aux)[i]);
+            continue;
+        }
         addresses.clearRetainingCapacity();
         for (insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try queue.visit(insts.items(.aux)[i]),
             .str_ptr, .gep, .load8, .load32, .load64 => {
-                if (slots.len == 0) continue;
                 const ops = insts.items(.op);
                 const lhs = insts.items(.lhs);
                 const rhs = insts.items(.rhs);
@@ -154,13 +158,16 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
         id.* = live;
         live += 1;
     }
+    if (live == functions.len and referenced.popCount() == entries.len) return remap;
     for (functions, remap) |*func, id| {
         if (id == NONE) {
             func.deinit(allocator);
             continue;
         }
-        for (func.insts.items(.op), func.insts.items(.aux)) |op, *aux| {
-            if (op == .call or op == .fn_ptr) aux.* = remap[aux.*];
+        var edges = @import("remap.zig").Edges{ .ops = func.insts.items(.op) };
+        while (edges.next(true)) |i| {
+            const aux = &func.insts.items(.aux)[i];
+            aux.* = remap[aux.*];
         }
         functions[id] = func.*;
     }

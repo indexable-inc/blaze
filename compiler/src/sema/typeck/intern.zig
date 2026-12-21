@@ -160,7 +160,7 @@ pub fn createAnonStruct(self: *TypeContext, gpa: Allocator, name: SymId, field_n
             .@"align" = 1,
         });
     }
-    try self.structs.append(gpa, .{
+    try self.appendStruct(gpa, .{
         .item_id = NONE,
         .name = name,
         .is_tuple = false,

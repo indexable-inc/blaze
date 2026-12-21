@@ -152,6 +152,7 @@ fn lowerWorkspaceImpl(
     defer {
         for (workers) |*w| {
             w.slab.deinit();
+            w.structs.rows.deinit(gpa);
             w.memory.deinit();
         }
         gpa.free(workers);
@@ -171,6 +172,7 @@ fn lowerWorkspaceImpl(
             workers = try gpa.alloc(Worker, lease.?.pool.threadCount());
             for (workers) |*w| {
                 w.slab.init(gpa);
+                w.structs = .{ .allocator = gpa };
                 w.memory = std.heap.ArenaAllocator.init(gpa);
             }
         }
@@ -230,6 +232,7 @@ fn serial(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveR
 }
 
 const Worker = struct {
+    structs: typeck.TypeContext.LowerStructs,
     slab: BuilderArena,
     memory: std.heap.ArenaAllocator,
     ready: bool,
@@ -302,12 +305,12 @@ const Wave = struct {
         const a = w.memory.allocator();
         if (!w.ready) {
             if (!w.used) _ = w.memory.reset(.retain_capacity);
-            w.used = true;
             w.ws = try a.create(workspace.Workspace);
             w.tc = try a.create(typeck.TypeContext);
             w.ws.* = self.ws.*;
             w.ws.interner = self.ws.interner.overlay();
-            w.tc.* = try self.tc.lowerSnapshot(a);
+            w.tc.* = try self.tc.lowerSnapshot(a, if (w.used) null else &w.structs);
+            w.used = true;
             w.closures = self.out.closures;
             w.lists = .{};
             w.specs = .empty;

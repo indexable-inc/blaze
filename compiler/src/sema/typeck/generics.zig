@@ -285,7 +285,7 @@ pub fn instantiateGenericType(
     if (kind == .struct_def or kind == .union_def) {
         const repr = def_ast.reprs.get(def_node) orelse parser.Repr{};
         const sid: StructId = @intCast(ctx.structs.len);
-        try ctx.structs.append(gpa, .{
+        try ctx.appendStruct(gpa, .{
             .item_id = item_id,
             .name = res.items.items(.name)[item_id],
             .is_tuple = false,
