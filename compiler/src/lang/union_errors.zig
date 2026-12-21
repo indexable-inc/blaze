@@ -211,15 +211,17 @@ pub fn transform(gpa: Alloc, src: Str) Error!?[]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const t = try lang.tokenize(a, src);
+    const t = try lang.codeTokens(a, src);
     var c: Context = .{ .a = a, .t = t, .src = src };
     var functions: std.ArrayList(Function) = .empty;
     var defs: std.ArrayList(u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var i: usize = 0;
     while (i < t.len) : (i += 1) {
-        if (!c.is(i, "fn") or !c.is(i + 2, "(")) continue;
-        const params = i + 2;
+        if (!c.is(i, "fn")) continue;
+        var params = i + 2;
+        if (c.is(params, "<")) params = try lang.match(t, params) + 1;
+        if (!c.is(params, "(")) continue;
         var j = try c.step(params);
         var tag: ?Tag = null;
         if (c.is(j, "->") and c.is(j + 2, "|")) {

@@ -77,7 +77,7 @@ fn expression(ts: Tokens, depth: usize) Error!void {
 
 // All slices borrow the input or the caller's arena.
 pub fn lower(a: A, src: S) Error!Result {
-    const ts = try lang.tokenize(a, src);
+    const ts = try lang.codeTokens(a, src);
     const out = try a.dupe(u8, src);
     var specs: std.ArrayList(ContractSpec) = .empty;
     var erased: std.StringHashMapUnmanaged(void) = .empty;

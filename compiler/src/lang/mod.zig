@@ -108,6 +108,24 @@ pub fn tokenize(a: A, s: S) Error![]Token {
     while (next(s, &i)) |t| try out.append(a, t);
     return out.toOwnedSlice(a);
 }
+// Keep attribute payloads opaque while preserving source offsets for edits.
+fn nextCode(s: S, pos: *usize) ?Token {
+    while (next(s, pos)) |tok| {
+        if (!tok.is("#") or follows(s, pos.*, &.{ "[", "blaze", "::", "linear", "]" })) return tok;
+        var j = pos.*;
+        if (follows(s, j, &.{"!"})) _ = next(s, &j);
+        const end = closing(s, j, "[", "]") orelse return tok;
+        pos.* = end + 1;
+    }
+    return null;
+}
+pub fn codeTokens(a: A, s: S) Error![]Token {
+    var out: std.ArrayList(Token) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (nextCode(s, &i)) |t| try out.append(a, t);
+    return out.toOwnedSlice(a);
+}
 pub fn match(ts: []const Token, i: usize) Error!usize {
     if (i >= ts.len) return error.InvalidBlazeSyntax;
     const close: S = if (ts[i].is("(")) ")" else if (ts[i].is("{")) "}" else if (ts[i].is("[")) "]" else if (ts[i].is("<")) ">" else return error.InvalidBlazeSyntax;
@@ -115,6 +133,7 @@ pub fn match(ts: []const Token, i: usize) Error!usize {
     for (ts[i + 1 ..], i + 1..) |t, j| {
         if (t.is(ts[i].text)) depth += 1;
         if (t.is(close)) depth -= 1;
+        if (close[0] == '>' and t.is(">>")) depth -|= 2;
         if (depth == 0) return j;
     }
     return error.InvalidBlazeSyntax;
@@ -377,24 +396,36 @@ fn lowerCheckedRust(a: A, src: S, lexed: *const lexer.LexResult) Error!?[]u8 {
     const tags = lexed.tokens.items(.tag);
     var signature = false;
     var passes = Passes{};
-    for (tags, 0..) |tag, i| switch (tag) {
-        .kw_fn => signature = true,
-        .l_brace, .semi => signature = false,
-        .pound => {
-            if (i + 6 < tags.len and (tags[i + 6] == .kw_struct or tags[i + 6] == .kw_pub) and tags[i + 1] == .l_bracket and tags[i + 3] == .colon_colon and tags[i + 5] == .r_bracket and
-                std.mem.eql(u8, lexed.slice(src, i + 2), "blaze") and std.mem.eql(u8, lexed.slice(src, i + 4), "linear")) passes.linear = true;
-        },
-        .pipe => {
-            if (signature and i >= 2 and tags[i - 2] == .arrow and tags[i - 1] == .ident) passes.unions = true;
-        },
-        .ident => {
-            if (!signature or i == 0 or tags[i - 1] == .kw_fn) continue;
-            const name = lexed.slice(src, i);
-            if (tags[i + 1] == .l_paren and (std.mem.eql(u8, name, "requires") or std.mem.eql(u8, name, "ensures"))) passes.contract = true;
-            if ((tags[i + 1] == .l_paren or (i + 2 < tags.len and tags[i + 2] == .colon)) and std.mem.eql(u8, name, "using")) passes.caps = true;
-        },
-        else => {},
-    };
+    var attr_depth: usize = 0;
+    for (tags, 0..) |tag, i| {
+        if (attr_depth != 0) {
+            if (tag == .l_bracket) attr_depth += 1;
+            if (tag == .r_bracket) attr_depth -= 1;
+            continue;
+        }
+        if (tag == .l_bracket and i > 0 and (tags[i - 1] == .pound or (i >= 2 and tags[i - 1] == .bang and tags[i - 2] == .pound))) {
+            attr_depth = 1;
+            continue;
+        }
+        switch (tag) {
+            .kw_fn => signature = true,
+            .l_brace, .semi => signature = false,
+            .pound => {
+                if (i + 5 < tags.len and tags[i + 1] == .l_bracket and tags[i + 3] == .colon_colon and tags[i + 5] == .r_bracket and
+                    std.mem.eql(u8, lexed.slice(src, i + 2), "blaze") and std.mem.eql(u8, lexed.slice(src, i + 4), "linear")) passes.linear = true;
+            },
+            .pipe => {
+                if (signature and i >= 2 and tags[i - 2] == .arrow and tags[i - 1] == .ident) passes.unions = true;
+            },
+            .ident => {
+                if (!signature or i == 0 or tags[i - 1] == .kw_fn) continue;
+                const name = lexed.slice(src, i);
+                if (tags[i + 1] == .l_paren and (std.mem.eql(u8, name, "requires") or std.mem.eql(u8, name, "ensures"))) passes.contract = true;
+                if ((tags[i + 1] == .l_paren or (i + 2 < tags.len and tags[i + 2] == .colon)) and std.mem.eql(u8, name, "using")) passes.caps = true;
+            },
+            else => {},
+        }
+    }
     var owned: ?[]u8 = null;
     errdefer if (owned) |buf| a.free(buf);
     try applyPasses(a, src, &owned, passes);
@@ -411,7 +442,7 @@ fn usingCaps(a: A, src: S) Error!?[]u8 {
     var pos: usize = 0;
     var start: usize = 0;
     var signature = false;
-    while (next(src, &pos)) |t| {
+    while (nextCode(src, &pos)) |t| {
         if (t.is("fn")) {
             _ = next(src, &pos);
             signature = true;

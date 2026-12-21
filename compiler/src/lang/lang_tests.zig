@@ -377,3 +377,31 @@ test "JIT type_info workspace includes" {
     defer a.free(src);
     try live(src, 6);
 }
+
+test "workspace checks distinguish Rust metadata from Blaze declarations" {
+    const prelude =
+        \\#![allow(dead_code)]
+        \\use core::{fmt, mem};
+        \\mod other;
+        \\/// fn bad() using (fs, fs) {}
+        \\/* nested /* requires(>) */ #[blaze::linear] */
+        \\const S: &str = r#"fn f() ensures(>) {}"#;
+        \\#[meta(fn fake() using (fs, fs) {})]
+        \\pub(crate) fn need<'a, T: Into<Vec<u8>>>(x: &'a T) using (fs) {}
+        \\
+    ;
+    try lang.checkSource(a, prelude ++ "fn ok(){ with fs = grant { need(&x); } }");
+    try t.expectError(error.MissingCapability, lang.checkSource(a, prelude ++ "fn bad(){ need(&x); }"));
+    try t.expectError(error.DuplicateCapability, lang.checkSource(a, prelude ++ "fn bad() using (fs, fs) {}"));
+    try t.expectError(error.MalformedContract, lang.checkSource(a, prelude ++ "fn bad<T>() ensures(x >) {}"));
+    try t.expectError(error.LinearNotConsumed, lang.checkSource(a, prelude ++
+        \\#[blaze::linear] #[derive(Debug)] pub(crate) struct Handle(i64);
+        \\fn bad<'a>(h: Handle) {}
+    ));
+}
+
+// Focused filters can omit the transitive import through sema/typeck.zig.
+// Keep the workspace diagnostics in zig build test -Dfilter=lang.lang_tests -Dfilter=sema.typeck.tests.
+comptime {
+    _ = @import("../sema/typeck/tests.zig");
+}
