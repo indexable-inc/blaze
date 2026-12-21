@@ -5,6 +5,60 @@ const item_store = @import("item_store.zig");
 const c = std.c;
 const Alloc = std.mem.Allocator;
 const limit = 65536;
+const root_op: u8 = 5;
+
+/// Separate invalidation queue. Item queries consume change counts
+/// independently and must never clear evidence of a write for a build.
+pub const Watcher = struct {
+    g: Alloc,
+    kq: i32,
+    index: [32]u8,
+    key: [32]u8,
+    value: [32]u8 = undefined,
+    fds: std.ArrayList(i32) = .empty,
+
+    fn deinit(w: *Watcher) void {
+        _ = c.close(w.kq);
+        for (w.fds.items) |fd| _ = c.close(fd);
+        w.fds.deinit(w.g);
+    }
+    pub fn watch(w: *Watcher, path: []const u8) !void {
+        return w.register(path, false);
+    }
+    pub fn watchAncestor(w: *Watcher, path: []const u8) !void {
+        return w.register(path, true);
+    }
+    fn register(w: *Watcher, path: []const u8, ancestor: bool) !void {
+        if (os != .macos) return error.UnsupportedPlatform;
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidRoots;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
+        const fd = c.open(name.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true });
+        if (fd < 0) return error.WatchOpenFailed;
+        errdefer _ = c.close(fd);
+        const change = [_]c.Kevent{.{ .ident = @intCast(fd), .filter = c.EVFILT.VNODE, .flags = c.EV.ADD | c.EV.CLEAR, .fflags = replaced | c.NOTE.WRITE | c.NOTE.EXTEND | c.NOTE.ATTRIB | c.NOTE.REVOKE | c.NOTE.LINK, .data = 0, .udata = @intFromBool(ancestor) }};
+        if (c.kevent(w.kq, &change, 1, &.{}, 0, null) != 0) return error.RegisterFailed;
+        try w.fds.append(w.g, fd);
+    }
+    fn clean(w: *Watcher) bool {
+        var event: [1]c.Kevent = undefined;
+        const zero = c.timespec{ .sec = 0, .nsec = 0 };
+        // An unrelated sibling rename (notably -o in /tmp) only matters
+        // if it can change ancestor configuration. Recheck absence on a
+        // directory event, never on a clean query.
+        for (0..64) |_| {
+            const n = c.kevent(w.kq, &.{}, 0, &event, 1, &zero);
+            if (n == 0) return true;
+            if (n < 0) return false;
+            const e = event[0];
+            if (e.udata == 0 or e.flags & c.EV.ERROR != 0 or e.fflags & ~@as(u32, c.NOTE.WRITE | c.NOTE.EXTEND | c.NOTE.LINK) != 0) return false;
+            for ([_][:0]const u8{ "Cargo.toml", "Cargo.lock", ".cargo" }) |leaf| {
+                if (c.faccessat(@intCast(e.ident), leaf.ptr, 0, 0) == 0 or std.posix.errno(-1) != .NOENT) return false;
+            }
+        }
+        return false;
+    }
+};
 const replaced = c.NOTE.RENAME | c.NOTE.DELETE;
 pub const Op = enum(u8) { ping = 1, query_file = 2, dirty_items = 3, shutdown = 4 };
 pub const Status = enum(u8) { ok = 0, not_found = 1, bad_request = 2, internal_error = 3 };
@@ -100,6 +154,29 @@ fn reply(fd: i32, r: Response) !void {
     try send(fd, &b);
 }
 pub const Client = struct {
+    /// The root query has a distinct fixed-width reply. Older daemons return
+    /// a 21-byte bad-request frame, which cannot be mistaken for a digest.
+    pub fn root(socket_path: []const u8, index: [32]u8, data: []const u8) !?[32]u8 {
+        if (os != .macos or data.len == 0 or data.len > limit - 33) return null;
+        const addr = try address(socket_path);
+        const fd = try socket();
+        defer _ = c.close(fd);
+        try protect(fd);
+        if (c.connect(fd, @ptrCast(&addr), addr.len) != 0) return switch (std.posix.errno(-1)) {
+            .NOENT, .CONNREFUSED => null,
+            else => error.ConnectFailed,
+        };
+        var b: [limit + 4]u8 = undefined;
+        std.mem.writeInt(u32, b[0..4], @intCast(data.len + 33), .little);
+        b[4] = root_op;
+        b[5..37].* = index;
+        @memcpy(b[37..][0..data.len], data);
+        try send(fd, b[0 .. 37 + data.len]);
+        try read(fd, b[0..4], null);
+        if (std.mem.readInt(u32, b[0..4], .little) != 33) return null;
+        try read(fd, b[4..37], null);
+        return if (b[4] == @backingInt(Status.ok)) b[5..37].* else null;
+    }
     pub fn request(socket_path: []const u8, op: Op, payload: []const u8) !Response {
         if (os != .macos and os != .linux) return error.UnsupportedPlatform;
         if (payload.len >= limit) return error.RequestTooLarge;
@@ -137,6 +214,37 @@ pub const Client = struct {
     }
 };
 pub const Daemon = struct {
+    fn rootDigest(d: *Daemon, payload: []const u8) ![32]u8 {
+        if (payload.len <= 32 or payload[payload.len - 1] != 0) return error.InvalidRoots;
+        var key: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(payload, &key, .{});
+        if (d.snapshot) |*s| {
+            if (std.mem.eql(u8, &s.key, &key) and s.clean()) return s.value;
+            s.deinit();
+            d.snapshot = null;
+        }
+        var arena = std.heap.ArenaAllocator.init(d.g);
+        defer arena.deinit();
+        var threaded = std.Io.Threaded.init(d.g, .{});
+        defer threaded.deinit();
+        const a = arena.allocator();
+        const probe = @import("artifact_cache.zig").Probe{
+            .a = a,
+            .c = .{ .a = d.g, .io = threaded.io(), .dir = std.Io.Dir.cwd() },
+            .started = 0,
+            .index = .{ .crate_name = "", .ver = "", .features_hash = @splat(0), .content_blake3 = @splat(0) },
+        };
+        var w = Watcher{ .g = d.g, .kq = c.kqueue(), .key = key, .index = payload[0..32].* };
+        if (w.kq < 0) return error.KqueueFailed;
+        errdefer w.deinit();
+        const result = try probe.inventory(payload[32..], null, &w);
+        // A write while the inventory was being assembled invalidates the
+        // entire snapshot, even if the item-level diff happens to be empty.
+        if (w.fds.items.len == 0 or !w.clean()) return error.UnstableInput;
+        w.value = result.content_blake3;
+        d.snapshot = w;
+        return w.value;
+    }
     g: Alloc,
     store: item_store.ItemStore,
     addr: c.sockaddr.un,
@@ -149,6 +257,7 @@ pub const Daemon = struct {
     dirty_sig_changed: u64 = 0,
     dirty_body_only_changed: u64 = 0,
     retries: usize = 0,
+    snapshot: ?Watcher = null,
 
     // Claim a live handle before dereferencing it. No allocation survives stop.
     next: ?*Daemon = null,
@@ -235,6 +344,7 @@ pub const Daemon = struct {
                 unlock();
                 send(d.wake[1], "x") catch |err| std.log.err("daemon wake: {t}", .{err});
                 d.thread.join();
+                if (d.snapshot) |*s| s.deinit();
                 _ = c.close(d.listener);
                 _ = c.unlink(@ptrCast(&d.addr.path));
                 for (d.wake) |fd| _ = c.close(fd);
@@ -419,6 +529,19 @@ pub const Daemon = struct {
         var buf: [limit]u8 = undefined;
         const valid = len >= 1 and len <= limit;
         if (valid) try read(fd, buf[0..len], d.wake[0]);
+        if (valid and buf[0] == root_op) {
+            var frame: [37]u8 = @splat(0);
+            std.mem.writeInt(u32, frame[0..4], 33, .little);
+            if (d.rootDigest(buf[1..len])) |id| {
+                frame[4] = @backingInt(Status.ok);
+                frame[5..37].* = id;
+            } else |err| {
+                std.log.warn("daemon root scan: {t}", .{err});
+                frame[4] = @backingInt(Status.internal_error);
+            }
+            try send(fd, &frame);
+            return false;
+        }
         const start_ns = try now();
         var r = Response{ .status = .bad_request, .sig_changed_count = 0, .body_only_changed_count = 0, .total_items = 0, .elapsed_ns = 0 };
         var quit = false;
@@ -451,6 +574,13 @@ test "resident daemon watches .bl and .rs replacements" {
     const d = try Daemon.start(std.testing.allocator, cfg);
     defer d.stop();
     try std.testing.expectEqual(2, (try Client.ping(sock)).total_items);
+    const root_dir = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root_dir);
+    const roots = try std.fmt.allocPrint(std.testing.allocator, "{s}\x00", .{root_dir});
+    defer std.testing.allocator.free(roots);
+    const index: [32]u8 = @splat(7);
+    const baseline = try Client.root(sock, index, roots) orelse return error.MissingDigest;
+    try std.testing.expectEqual(baseline, try Client.root(sock, index, roots) orelse return error.MissingDigest);
     try tmp.dir.writeFile(io, .{ .sub_path = "tmp", .data = "fn f(){2}" });
     try tmp.dir.rename("tmp", tmp.dir, "a.rs", io);
     try std.testing.expectEqual(1, (try Client.request(sock, .dirty_items, &.{0})).body_only_changed_count);
@@ -459,6 +589,15 @@ test "resident daemon watches .bl and .rs replacements" {
     try tmp.dir.rename("tmp", tmp.dir, "b.bl", io);
     try std.testing.expectEqual(1, (try Client.queryFile(sock, "b.bl")).body_only_changed_count);
     try std.testing.expectEqual(0, (try Client.dirtyItems(sock)).body_only_changed_count);
+    const changed = try Client.root(sock, index, roots) orelse return error.MissingDigest;
+    try std.testing.expect(!std.mem.eql(u8, &baseline, &changed));
+    const source = try tmp.dir.openFile(io, "a.rs", .{ .mode = .read_write });
+    defer source.close(io);
+    const stamp = (try source.stat(io)).mtime;
+    try source.writePositionalAll(io, "3", "fn f(){".len);
+    try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    const edited = try Client.root(sock, index, roots) orelse return error.MissingDigest;
+    try std.testing.expect(!std.mem.eql(u8, &changed, &edited));
     try std.testing.expectEqual(Status.ok, (try Client.shutdown(sock)).status);
     d.stop();
     d.stop();

@@ -1,5 +1,8 @@
-//! Immutable parsed/lowered dependency bundles. Each committed tuple names
-//! one content digest. Compression and physical placement never enter the key.
+const pool = @import("../fast/work_pool.zig");
+const daemon = @import("daemon.zig");
+const images = @import("exec.zig");
+// Immutable parsed/lowered dependency bundles. Each committed tuple names
+// one content digest. Compression and physical placement never enter the key.
 const std = @import("std");
 const extents = @import("extents.zig");
 const journal = @import("journal.zig");
@@ -70,6 +73,10 @@ pub const ArtifactCache = struct {
     pub fn put(self: ArtifactCache, key: Key, bytes: []const u8, compress: bool) !void {
         try journal.insert(self.a, self.io, self.dir, .{ .key = key.valId(), .id = try self.stage(bytes, compress) });
     }
+    pub fn putExecutable(self: ArtifactCache, key: Key, bytes: Bytes) !void {
+        const id = try images.stage(self.io, self.dir, bytes);
+        try journal.insert(self.a, self.io, self.dir, .{ .key = key.valId(), .id = id });
+    }
     fn stage(self: ArtifactCache, bytes: Bytes, compress: bool) !ValId {
         const id = extents.hash(bytes);
         if (self.read(id)) |existing| {
@@ -92,6 +99,11 @@ const Bytes = []const u8;
 const builtin = @import("builtin");
 
 pub const Stats = struct {
+    file_count: usize = 0,
+    discovery_ns: i96 = 0,
+    hash_ns: i96 = 0,
+    daemon_ns: i96 = 0,
+    daemon_hit: bool = false,
     preparse_hits: usize = 0,
     mapped: usize = 0,
     reused: usize = 0,
@@ -204,6 +216,17 @@ pub fn cacheExports(cache: ArtifactCache, ws: *const ws_api.Workspace, compiler:
 pub fn restore(cache: ArtifactCache, key: Key, path: Bytes, exec: bool, stats: *Stats) !bool {
     const start = Io.Clock.Timestamp.now(cache.io, .boot);
     const id = try journal.lookup(cache.a, cache.io, cache.dir, key.valId()) orelse return false;
+    if (exec) {
+        const size = images.restore(cache.io, cache.dir, id, path) catch |err| switch (err) {
+            error.FileNotFound, error.Corrupt => return false,
+            else => return err,
+        };
+        stats.raw = size;
+        stats.disk = size;
+        stats.artifact = id;
+        stats.hit_ns = start.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
+        return true;
+    }
     var hit = try recover(cache, id) orelse return false;
     defer hit.deinit();
     stats.hit_ns = start.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
@@ -226,12 +249,14 @@ const ws_api = @import("../sema/workspace.zig");
 const Paths = std.StringHashMapUnmanaged(void);
 
 /// The mutable index only tells us where to scan. Binary keys always
-/// require a fresh sorted inventory and a digest of every file.
+/// require a sorted inventory and every digest, or a still-clean watch.
 pub const Probe = struct {
     c: ArtifactCache,
     a: std.mem.Allocator,
     index: Key,
     started: i96,
+    socket: ?Bytes = null,
+    timings: ?*Stats = null,
     pub fn init(c: ArtifactCache, a: std.mem.Allocator, path: Bytes, name: Bytes, mode: Bytes, o: ws_api.LoadOptions) !Probe {
         var h = Hash.init(.{});
         addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, ".", a));
@@ -259,6 +284,19 @@ pub const Probe = struct {
     pub fn lookup(self: Probe) !?Key {
         var hit = try self.fetch(self.index) orelse return null;
         defer hit.deinit();
+        if (comptime builtin.os.tag == .macos) if (self.socket) |sock| {
+            const query_start = Io.Clock.Timestamp.now(self.c.io, .boot);
+            if (try daemon.Client.root(sock, self.index.valId(), hit.bytes)) |id| {
+                var key = self.index;
+                key.ver = "image-v1";
+                key.content_blake3 = id;
+                if (self.timings) |t| {
+                    t.daemon_hit = true;
+                    t.daemon_ns = query_start.durationTo(Io.Clock.Timestamp.now(self.c.io, .boot)).raw.toNanoseconds();
+                }
+                return key;
+            }
+        };
         return self.scan(hit.bytes, null);
     }
     pub fn record(self: Probe, ws: *const ws_api.Workspace) !?Key {
@@ -299,59 +337,70 @@ pub const Probe = struct {
         return key;
     }
     fn scan(self: Probe, data: Bytes, expected: ?*Paths) !?Key {
-        return self.inventory(data, expected) catch |err| switch (err) {
+        return self.inventory(data, expected, null) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.UnstableInput, error.AccessDenied => null,
             else => return err,
         };
     }
-    fn inventory(self: Probe, data: Bytes, expected: ?*Paths) !Key {
+    pub fn inventory(self: Probe, data: Bytes, expected: ?*Paths, watcher: ?*daemon.Watcher) !Key {
+        const start = Io.Clock.Timestamp.now(self.c.io, .boot);
         const a = self.a;
         const io = self.c.io;
         var paths: Paths = .empty;
         var seen: Paths = .empty;
         var h = Hash.init(.{});
-        h.update(&self.index.valId());
+        h.update(&(if (watcher) |w| w.index else self.index.valId()));
         var roots = std.mem.tokenizeScalar(u8, data, 0);
+        var jobs: std.ArrayList(Tree) = .empty;
+        defer for (jobs.items) |*job| job.arena.deinit();
         while (roots.next()) |root| {
+            if (watcher) |w| try w.watch(root);
+            try jobs.append(a, .{ .io = io, .root = root });
             var parent: ?Bytes = root;
             while (parent) |p| : (parent = std.fs.path.dirname(p)) {
                 if ((try seen.getOrPut(a, p)).found_existing) break;
+                if (watcher) |w| {
+                    if (!std.mem.eql(u8, p, root)) try w.watchAncestor(p);
+                    const config = try std.fs.path.join(a, &.{ p, ".cargo" });
+                    if (try ws_api.pathExists(io, config)) try w.watch(config);
+                }
                 for ([_]Bytes{ "Cargo.toml", "Cargo.lock", ".cargo/config", ".cargo/config.toml" }) |leaf| {
                     const path = try std.fs.path.join(a, &.{ p, leaf });
                     if (try ws_api.pathExists(io, path)) try paths.put(a, path, {});
                 }
             }
-            const dir = try Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
-            defer dir.close(io);
-            var walk = try dir.walkSelectively(a);
-            defer walk.deinit();
-            while (try walk.next(io)) |e| {
-                if (e.kind == .directory) {
-                    if (!std.mem.eql(u8, e.basename, ".git") and !std.mem.eql(u8, e.basename, ".blaze") and !std.mem.eql(u8, e.basename, "target") and !std.mem.eql(u8, e.basename, ".zig-cache")) try walk.enter(io, e);
-                    continue;
-                }
-                if (e.kind == .sym_link) {
-                    const resolved = try dir.realPathFileAlloc(io, e.path, a);
-                    if (!std.mem.startsWith(u8, resolved, root) or resolved.len <= root.len or resolved[root.len] != std.fs.path.sep) return error.UnstableInput;
-                    addField(&h, e.path);
-                    addField(&h, resolved);
-                    if (!ws_api.isSource(e.basename)) continue;
-                }
-                if (!ws_api.isSource(e.basename) and !std.mem.eql(u8, e.basename, "Cargo.toml") and !std.mem.eql(u8, e.basename, "Cargo.lock")) continue;
-                try paths.put(a, try std.fs.path.join(a, &.{ root, e.path }), {});
-            }
+        }
+        if (watcher == null and jobs.items.len >= 4) {
+            const lease = try pool.acquireSharedPool();
+            defer lease.release();
+            lease.pool.parallelForLpt(jobs.items.len, jobs.items, Tree.run);
+        } else for (jobs.items) |*job| job.result = job.collect(watcher);
+        for (jobs.items) |job| {
+            try job.result;
+            for (job.links.items) |link| addField(&h, link);
+            for (job.files.items) |file| try paths.put(a, file, {});
         }
         const names = try a.alloc(Bytes, paths.count());
         var it = paths.keyIterator();
         for (names) |*n| n.* = it.next().?.*;
         std.mem.sortUnstable(Bytes, names, {}, less);
-        const sums = try a.alloc(?ValId, names.len);
-        var group: Io.Group = .init;
-        const lanes = @min(8, names.len);
-        for (0..lanes) |i| group.async(io, digest, .{ self.c, names, sums, i, lanes });
-        try group.await(io);
+        if (watcher) |w| for (names) |name| try w.watch(name);
+        const scan_end = Io.Clock.Timestamp.now(io, .boot);
+        const sums = try a.alloc(anyerror!ValId, names.len);
+        if (names.len < 8) {
+            for (names, 0..) |name, i| sums[i] = hashFile(io, name);
+        } else {
+            const lease = try pool.acquireSharedPool();
+            defer lease.release();
+            lease.pool.parallelForLpt(names.len, Batch{ .io = io, .names = names, .sums = sums }, Batch.digest);
+        }
+        if (self.timings) |t| {
+            t.file_count = names.len;
+            t.discovery_ns = start.durationTo(scan_end).raw.toNanoseconds();
+            t.hash_ns = scan_end.durationTo(Io.Clock.Timestamp.now(io, .boot)).raw.toNanoseconds();
+        }
         for (names, sums) |path, sum| {
-            const id = sum orelse return error.UnstableInput;
+            const id = try sum;
             // The loader can replace f.src with macro-expanded bytes. Bind
             // the image to the original disk bytes and reject concurrent edits.
             if (expected) |map| {
@@ -367,19 +416,56 @@ pub const Probe = struct {
         h.final(&key.content_blake3);
         return key;
     }
+    const Tree = struct {
+        io: Io,
+        root: Bytes,
+        arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+        files: std.ArrayList(Bytes) = .empty,
+        links: std.ArrayList(Bytes) = .empty,
+        result: anyerror!void = undefined,
+        fn run(jobs: []Tree, i: usize, _: *pool.WorkerCtx) void {
+            jobs[i].result = jobs[i].collect(null);
+        }
+        fn collect(job: *Tree, watcher: ?*daemon.Watcher) !void {
+            const io = job.io;
+            const root = job.root;
+            const a = job.arena.allocator();
+            const dir = try Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
+            defer dir.close(io);
+            var walk = try dir.walkSelectively(a);
+            defer walk.deinit();
+            while (try walk.next(io)) |e| {
+                if (e.kind == .directory) {
+                    if (!std.mem.eql(u8, e.basename, ".git") and !std.mem.eql(u8, e.basename, ".blaze") and !std.mem.eql(u8, e.basename, "target") and !std.mem.eql(u8, e.basename, ".zig-cache")) {
+                        if (watcher) |w| try w.watch(try std.fs.path.join(a, &.{ root, e.path }));
+                        try walk.enter(io, e);
+                    }
+                    continue;
+                }
+                if (e.kind == .sym_link) {
+                    if (watcher != null and ws_api.isSource(e.basename)) return error.UnstableInput;
+                    const resolved = try dir.realPathFileAlloc(io, e.path, a);
+                    if (!std.mem.startsWith(u8, resolved, root) or resolved.len <= root.len or resolved[root.len] != std.fs.path.sep) return error.UnstableInput;
+                    try job.links.append(a, try a.dupe(u8, e.path));
+                    try job.links.append(a, resolved);
+                    if (!ws_api.isSource(e.basename)) continue;
+                }
+                if (!ws_api.isSource(e.basename) and !std.mem.eql(u8, e.basename, "Cargo.toml") and !std.mem.eql(u8, e.basename, "Cargo.lock")) continue;
+                try job.files.append(a, try std.fs.path.join(a, &.{ root, e.path }));
+            }
+        }
+    };
     fn less(_: void, x: Bytes, y: Bytes) bool {
         return std.mem.lessThan(u8, x, y);
     }
-    fn digest(c: ArtifactCache, names: []const Bytes, sums: []?ValId, start: usize, stride: usize) Io.Cancelable!void {
-        var i = start;
-        while (i < names.len) : (i += stride) {
-            sums[i] = hashFile(c.io, names[i]) catch |err| {
-                std.log.warn("cache input {s}: {s}", .{ names[i], @errorName(err) });
-                sums[i] = null;
-                continue;
-            };
+    const Batch = struct {
+        io: Io,
+        names: []const Bytes,
+        sums: []anyerror!ValId,
+        fn digest(b: Batch, i: usize, _: *pool.WorkerCtx) void {
+            b.sums[i] = hashFile(b.io, b.names[i]);
         }
-    }
+    };
     fn hashFile(io: Io, path: Bytes) !ValId {
         const file = try Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);

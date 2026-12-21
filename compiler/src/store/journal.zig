@@ -33,18 +33,21 @@ fn replay(a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: [
     defer arena.deinit();
     var routing: ?Routing = null;
     var s: State = .{};
-    var f: [80]u8 = undefined;
+    // The caller holds the inode lock through replay. Map only the
+    // committed prefix and verify the entire chain before returning.
+    const store = @import("item_store.zig");
+    const mapping = if (limit != 0) try store.mapReadOnly(file, io, @intCast(limit)) else null;
+    defer if (mapping) |m| store.releaseMapping(m);
     while (limit - s.end >= 80) {
-        if (try file.readPositionalAll(io, &f, s.end) != 80) return error.CorruptLog;
+        const frame = mapping.?[@intCast(s.end)..];
+        const f = frame[0..80];
         const n = std.mem.readInt(u32, f[8..12], .little);
         if (!std.mem.eql(u8, f[0..8], magic) or n == 0 or !std.mem.eql(u8, f[16..48], &s.chain)) return error.CorruptLog;
         const length = std.mem.readInt(u32, f[12..16], .little);
         const size = @as(u64, length) + 80;
         if (length < @as(u64, n) * 64 + 8) return error.CorruptLog;
         if (size > limit - s.end) break;
-        const bytes = try a.alloc(u8, length);
-        defer a.free(bytes);
-        if (try file.readPositionalAll(io, bytes, s.end + 80) != bytes.len) return error.CorruptLog;
+        const bytes = frame[80..][0..length];
         s.chain = digest(f[0..48], bytes);
         if (!std.mem.eql(u8, &s.chain, f[48..80])) return error.CorruptLog;
         const page = try Page.load(bytes, n);

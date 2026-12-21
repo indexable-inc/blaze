@@ -539,7 +539,7 @@ test "store live build cache hit, same-mtime edit and corrupt extent repair" {
     try t.expect(stats.hit_ns != null and stats.preparse_hits == 1);
     try t.expectEqual(before, (try dir.statFile(io, "manifest.journal", .{})).size);
     try t.expectEqualSlices(u8, first, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
-    try t.expect(stats.disk < stats.raw);
+    try t.expectEqual(stats.raw, stats.disk);
     std.debug.print("cache hit {d} ns, {d}/{d} bytes\n", .{ stats.hit_ns.?, stats.disk, stats.raw });
     try source.writePositionalAll(io, "1", "fn main() -> i32 { util::answer() + ".len);
     try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = fixed } });
@@ -552,7 +552,7 @@ test "store live build cache hit, same-mtime edit and corrupt extent repair" {
     try t.expect(!std.mem.eql(u8, first, changed));
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
     try t.expect(stats.hit_ns != null);
-    const path = std.fmt.bytesToHex(stats.artifact, .lower);
+    const path = "exec/".* ++ std.fmt.bytesToHex(stats.artifact, .lower);
     try dir.writeFile(io, .{ .sub_path = &path, .data = "corrupt" });
     try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
     try t.expect(stats.hit_ns == null and stats.preparse_hits == 0 and stats.reused == 1);
@@ -572,8 +572,28 @@ test "store live build cache hit, same-mtime edit and corrupt extent repair" {
     try t.expectEqual(0, stats.preparse_hits);
     var release = opts;
     release.release = true;
-    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, release));
-    try t.expectEqual(0, stats.preparse_hits);
+    inline for (.{ .aarch64_macos, .x86_64_linux, .x86_64_windows }, .{ "\xcf\xfa\xed\xfe", "\x7fELF", "MZ" }) |target, magic| {
+        release.build_target = target;
+        try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, release));
+        try t.expectEqual(0, stats.preparse_hits);
+        const cold = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
+        try t.expect(std.mem.startsWith(u8, cold, magic));
+        try tmp.dir.writeFile(io, .{ .sub_path = "program", .data = "stale" });
+        try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, release));
+        try t.expectEqual(1, stats.preparse_hits);
+        const stored = "exec/".* ++ std.fmt.bytesToHex(stats.artifact, .lower);
+        try t.expectEqualSlices(u8, cold, try dir.readFileAlloc(io, &stored, a, .limited(1024 * 1024)));
+        try t.expectEqualSlices(u8, cold, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
+        if (@import("builtin").os.tag == .macos) {
+            const output_stat = try tmp.dir.statFile(io, "program", .{});
+            try t.expect(output_stat.inode != (try dir.statFile(io, &stored, .{})).inode);
+            try t.expectEqual(0o755, output_stat.permissions.toMode() & 0o777);
+            if (target == .aarch64_macos) {
+                const result = try std.process.run(a, io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", out } });
+                try t.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+            }
+        }
+    }
 }
 
 test "store live run restores a JIT image before parsing and executes edited code" {
