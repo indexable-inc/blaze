@@ -18,6 +18,7 @@ const macho = @import("../codegen/macho.zig");
 const x86_64 = @import("../codegen/x86_64.zig");
 const report = @import("../report/mod.zig");
 const common = @import("common.zig");
+const manifest = @import("../front/manifest.zig");
 const emitReport = @import("common.zig").emitReport;
 const legacyHint = @import("common.zig").legacyHint;
 const diagnose = @import("common.zig").diagnose;
@@ -56,6 +57,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     const gpa = init.gpa;
     const io = init.io;
     var target: Target = .{};
+    var patches = try patchOptions(init);
     var superopt = false;
     var super_path: ?Bytes = null;
     var build_target: BuildTarget = .aarch64_macos;
@@ -77,6 +79,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (try patches.consume(args, &i)) continue;
         if (try target.option(args, &i)) continue;
         if (try tryJobs(args, &i, &jobs)) continue;
 
@@ -168,6 +171,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .super_path = super_path,
         .target = target,
         .build_target = build_target,
+        .patch_policy = patches.policy(),
         .out = out_path_opt,
         .packet = emit_ixtv_opt,
         .function_map = function_map,
@@ -190,6 +194,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
 }
 
 pub const BuildOptions = struct {
+    patch_policy: manifest.patches.PatchPolicy = .{},
     cache_dir: ?Io.Dir = null,
     cache_stats: ?*artifact_cache.Stats = null,
     verify: bool = false,
@@ -299,6 +304,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
     var ws = if (lowered_source) |unit| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(path), unit.source, options.load) else try input.load(gpa, io, options.load);
     defer ws.deinit(gpa);
+    if (show_stats) try reportPatchMatches(tmp, io, stdout, &ws, options);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
@@ -582,4 +588,51 @@ fn verifyContracts(tmp: Allocator, io: Io, dest: Bytes, bundle: Bytes, json: Byt
         if (result.term != .exited or result.term.exited != 0) return diagnose("external verification failed ({any}): {s}{s}", .{ result.term, result.stderr, result.stdout });
         std.debug.print("verified externally (receipt): {s}\n", .{result.stdout});
     } else std.debug.print("verified locally (contracts + IXTB1 emitted; set BLAZE_IX_BIN for external kernel SCVE)\n", .{});
+}
+
+fn patchOptions(init: std.process.Init) !common.PatchOptions {
+    return common.PatchOptions.init(workspace.lookupEnv(init.minimal.environ, "BLAZE_DISABLE_PATCHES"));
+}
+
+pub fn cmdPatches(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
+    var options = try patchOptions(init);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (!try options.consume(args, &i)) return diagnose("unexpected patches argument '{s}'", .{args[i]});
+    }
+    for (manifest.patches.entries) |entry| {
+        try stdout.print("{s}\t{s}", .{ entry.name, if (options.policy().disabled(entry.name)) "disabled" else "active" });
+        for (entry.versions) |version| try stdout.print(" {s}", .{version});
+        try stdout.writeAll("\n");
+    }
+    return 0;
+}
+
+fn reportPatchMatches(tmp: Allocator, io: Io, stdout: anytype, ws: *const workspace.Workspace, options: BuildOptions) !void {
+    const triple: Bytes = switch (options.build_target) {
+        .aarch64_macos => "aarch64-apple-darwin",
+        .x86_64_linux => "x86_64-unknown-linux-gnu",
+        .x86_64_windows => "x86_64-pc-windows-gnu",
+        .x86_64_sfi => return,
+    };
+    for (ws.crates.items(.name), ws.crates.items(.root_file)) |name, root| {
+        if (root >= ws.files.len) continue;
+        const file = ws.interner.get(ws.files.items(.path)[root]);
+        const dir = std.fs.path.dirname(file) orelse continue;
+        const pkg: manifest.PackageInfo = if (eq(std.fs.path.basename(dir), "src")) blk: {
+            const path = try std.fs.path.join(tmp, &.{ std.fs.path.dirname(dir) orelse ".", "Cargo.toml" });
+            const src = Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            break :blk (try manifest.parse(tmp, src)).package;
+        } else .{
+            .name = ws.interner.get(name),
+            .version = ws.files.items(.ast)[root].cfg_env.package_version orelse continue,
+        };
+        const cfgs = pkg.buildScriptCfgs(triple, options.patch_policy) orelse continue;
+        try stdout.print("patch_candidate={s}@{s}", .{ pkg.name, pkg.version });
+        for (cfgs) |cfg| try stdout.print(" cfg={s}", .{cfg});
+        try stdout.writeAll("\n");
+    }
 }
