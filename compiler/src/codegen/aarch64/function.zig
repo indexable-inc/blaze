@@ -71,6 +71,7 @@ pub fn compileFunction(
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
+    const vectors: []const u5 = if (mode == .native and !has_calls) try regalloc.vectorSlots(scratch, func, use_count) else &.{};
     const outgoing_bytes = allocation.outgoing_bytes;
     const locals_base = allocation.locals_base;
     const spills_base = allocation.spills_base;
@@ -494,7 +495,60 @@ pub fn compileFunction(
                     }
                 },
                 .syscall => {
+                    if (ssa.Neon.decode(auxs[i])) |neon| {
+                        @branchHint(.unlikely);
+                        if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+                        const args = func.callArgsOf(i);
+                        const count: usize = 1 + @as(usize, @intFromBool(neon.binary() or neon == .shrn)) + @as(usize, @intFromBool(neon.vectorResult()));
+                        if (args.len != count) return error.UnsupportedOp;
+                        const out_reg: u5 = if (neon.vectorResult() and vectors.len != 0) vectors[args[count - 1]] else 0;
+                        var inputs = [_]u5{ 0, 1 };
+                        for (inputs[0..if (neon.binary()) @as(usize, 2) else 1], 0..) |*reg, j| {
+                            const v = args[j];
+                            if (vectors.len != 0 and vectors[v] != 0) {
+                                reg.* = vectors[v];
+                            } else {
+                                const base = try emitLoadFromLoc(allocator, code, func, mode, locs[v], SCR0);
+                                if (neon == .load or neon == .splat) reg.* = out_reg;
+                                try code.append(allocator, if (neon == .splat) enc.dup16B(reg.*, base) else enc.ldrQ(reg.*, base, 0));
+                            }
+                        }
+                        const n = inputs[0];
+                        const m = inputs[1];
+                        const inst: ?u32 = switch (neon) {
+                            .load => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
+                            .splat => null,
+                            .eq => enc.cmeq16B(out_reg, n, m),
+                            .and_ => enc.neonBinary(0x4e201c00, out_reg, n, m),
+                            .or_ => enc.orr16B(out_reg, n, m),
+                            .xor => enc.eor16B(out_reg, n, m),
+                            .tbl => enc.neonBinary(0x4e000000, out_reg, n, m),
+                            .pmax => enc.neonBinary(0x6e20a400, out_reg, n, m),
+                            .rev16 => enc.neonBinary(0x4e201800, out_reg, n, 0),
+                            .max => enc.umaxv16B(0, n),
+                            .min => 0x6e31a800 | (@as(u32, n) << 5),
+                            .sum => 0x4e31b800 | (@as(u32, n) << 5),
+                            .shrn => blk_shift: {
+                                if (ops[args[1]] != .const_u64) return error.UnsupportedOp;
+                                const shift = func.constValueAt(args[1]);
+                                if (shift == 0 or shift > 8) return error.UnsupportedOp;
+                                break :blk_shift 0x0f008400 | (@as(u32, n) << 5) | (@as(u32, @intCast(16 - shift)) << 16);
+                            },
+                        };
+                        if (inst) |word| try code.append(allocator, word);
+                        if (out_reg != 0) continue;
+                        if (neon.vectorResult()) {
+                            const out = try emitLoadFromLoc(allocator, code, func, mode, locs[args[count - 1]], SCR0);
+                            try code.append(allocator, enc.strQ(0, out, 0));
+                        } else if (dst.tag != .none) {
+                            const rd = dstRegOr(dst, SCR0);
+                            try code.append(allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else enc.umovW_B0(rd, 0));
+                            try emitStoreToLoc(allocator, code, dst, rd);
+                        }
+                        continue;
+                    }
                     if (mode.isSfi()) return error.SyscallForbiddenInSfi;
+
                     const args = func.callArgsOf(i);
                     if (args.len > 6) return error.TooManyCallArgs;
                     phi_moves.clearRetainingCapacity();

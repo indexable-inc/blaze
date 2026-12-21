@@ -1626,3 +1626,148 @@ test "MAP_JIT native scaled register and unaligned immediate addressing exchange
         try testing.expectEqualSlices(u8, &expected, &bytes);
     }
 }
+
+test "backend NEON byte intrinsics match scalar lanes, wrapping reductions and narrowing" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    const operations = [_]ssa.Neon{ .rev16, .pmax, .load, .splat, .eq, .and_, .or_, .xor, .tbl, .max, .min, .sum, .shrn };
+    inline for (operations) |op| {
+        var b = try testBuilder(@tagName(op), &.{ .ptr, .ptr, .ptr, .u64 });
+        defer b.deinit();
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const out = try b.param(2);
+        const byte = try b.param(3);
+        const rhs = switch (op) {
+            .eq, .and_, .or_, .xor, .tbl, .pmax => y,
+            .shrn => try b.constU64(4),
+            else => ssa.NONE,
+        };
+        const dest = switch (op) {
+            .max, .min, .sum, .shrn => ssa.NONE,
+            else => out,
+        };
+        const value = try b.neon(op, if (op == .splat) byte else x, rhs, dest);
+        try b.ret(if (dest == ssa.NONE) value else try b.constU64(0));
+        _ = try mod.addFunction(a, try b.finish());
+    }
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    const Fn = *const fn ([*]const u8, [*]const u8, [*]u8, u64) callconv(.c) u64;
+    var storage: [17]u8 = undefined;
+    const x = storage[1..];
+    const y = [_]u8{ 0, 15, 16, 255, 128, 1, 2, 7, 4, 9, 5, 6, 13, 12, 11, 10 };
+    inline for (operations, 0..) |op, id| {
+        const run = try arena.getFn(Fn, id);
+        for (0..256) |seed| {
+            const byte: u8 = @intCast(seed);
+            for (x, 0..) |*lane, i| lane.* = byte +% @as(u8, @intCast(i * 13));
+            var out: [16]u8 = undefined;
+            const actual = run(x, &y, &out, seed | 0x100);
+            switch (op) {
+                .max => try testing.expectEqual(@as(u64, std.mem.max(u8, x)), actual),
+                .min => try testing.expectEqual(@as(u64, std.mem.min(u8, x)), actual),
+                .sum => {
+                    var sum: u8 = 0;
+                    for (x) |v| sum +%= v;
+                    try testing.expectEqual(@as(u64, sum), actual);
+                },
+                .shrn => {
+                    var expected: [8]u8 = undefined;
+                    for (&expected, 0..) |*lane, i| lane.* = (x[i * 2] >> 4) | (x[i * 2 + 1] << 4);
+                    try testing.expectEqual(std.mem.readInt(u64, &expected, .little), actual);
+                },
+                else => for (x, y, out, 0..) |l, r, got, lane| {
+                    const want: u8 = switch (op) {
+                        .load => l,
+                        .splat => byte,
+                        .eq => if (l == r) 255 else 0,
+                        .and_ => l & r,
+                        .or_ => l | r,
+                        .xor => l ^ r,
+                        .tbl => if (r < 16) x[r] else 0,
+                        .rev16 => x[lane ^ 1],
+                        .pmax => blk: {
+                            const src = if (lane < 8) x else &y;
+                            const pair = (lane % 8) * 2;
+                            break :blk @max(src[pair], src[pair + 1]);
+                        },
+                        else => unreachable,
+                    };
+                    try testing.expectEqual(want, got);
+                },
+            }
+        }
+    }
+}
+
+test "backend NEON packedpair scan returns the first matching 64-byte group" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try testBuilder("packedpair", &.{ .ptr, .u64 });
+    defer b.deinit();
+    const body = try b.createBlock();
+    const advance = try b.createBlock();
+    const hit = try b.createBlock();
+    const miss = try b.createBlock();
+    const base = try b.param(0);
+    const len = try b.param(1);
+    const none = ssa.NONE;
+    const first = try b.neon(.splat, try b.constU64('x'), none, try b.stackAlloc(16, 16));
+    const second = try b.neon(.splat, try b.constU64('y'), none, try b.stackAlloc(16, 16));
+    var slots: [23]ssa.ValueId = undefined;
+    for (&slots) |*slot| slot.* = try b.stackAlloc(16, 16);
+    try b.writeVar(0, 0, try b.constU64(0));
+    try b.jump(body);
+    b.switchToBlock(body);
+    const offset = try b.readVar(0, body);
+    const ptr = try b.gep(base, offset, 1);
+    var any: ssa.ValueId = none;
+    for (0..4) |i| {
+        const s = slots[i * 5 ..][0..5];
+        const left = try b.neon(.load, try b.gep(ptr, try b.constU64(i * 16), 1), none, s[0]);
+        const right = try b.neon(.load, try b.gep(ptr, try b.constU64(i * 16 + 1), 1), none, s[1]);
+        const l = try b.neon(.eq, left, first, s[2]);
+        const r = try b.neon(.eq, right, second, s[3]);
+        const pair = try b.neon(.and_, l, r, s[4]);
+        any = if (i == 0) pair else try b.neon(.or_, any, pair, slots[19 + i]);
+    }
+    const found = try b.neon(.max, any, none, none);
+    try b.branch(try b.cmp(.cmp_ne, found, try b.constU64(0)), hit, advance);
+    b.switchToBlock(advance);
+    try b.sealBlock(advance);
+    const next = try b.add(offset, try b.constU64(64));
+    try b.writeVar(0, advance, next);
+    try b.branch(try b.cmp(.cmp_ult, next, len), body, miss);
+    try b.sealBlock(body);
+    b.switchToBlock(hit);
+    try b.sealBlock(hit);
+    try b.ret(offset);
+    b.switchToBlock(miss);
+    try b.sealBlock(miss);
+    try b.ret(len);
+    _ = try mod.addFunction(a, try b.finish());
+    var arena = try loadTestModule(&mod);
+    defer arena.deinit();
+    const scan = try arena.getFn(*const fn ([*]const u8, usize) callconv(.c) usize, 0);
+    // The second load needs one readable byte after the final candidate.
+    const len_bytes = 256 * 1024;
+    const buf = try a.alloc(u8, len_bytes + 1);
+    defer a.free(buf);
+    @memset(buf, 'a');
+    for (0..128) |i| {
+        buf[i] = 'x';
+        try testing.expectEqual(@as(usize, 128), scan(buf.ptr, 128));
+        buf[i + 1] = 'y';
+        try testing.expectEqual(i / 64 * 64, scan(buf.ptr, 128));
+        @memset(buf[i..][0..2], 'a');
+    }
+    const rounds = 512;
+    const start = std.Io.Clock.awake.now(testing.io);
+    for (0..rounds) |_| try testing.expectEqual(@as(usize, len_bytes), scan(buf.ptr, len_bytes));
+    const ns = start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+    const rate = @as(f64, @floatFromInt(len_bytes * rounds)) / @as(f64, @floatFromInt(ns));
+    std.debug.print("NEON packedpair, 256 KiB miss: {d:.2} GB/s\n", .{rate});
+}

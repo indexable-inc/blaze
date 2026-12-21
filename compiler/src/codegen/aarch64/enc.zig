@@ -517,3 +517,15 @@ pub inline fn strWRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
 pub inline fn strbReg(rt: u5, rn: u5, rm: u5) u32 {
     return 0x3820_0000 | indexed(rt, rn, rm, false);
 }
+
+pub const strQ = Neon.strQ;
+pub const eor16B = Neon.eor16B;
+
+pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
+    const Fields = packed struct(u32) { rd: u5, rn: u5, low: u6, rm: u5, high: u11 };
+    var bits: Fields = @bitCast(base);
+    bits.rd = d;
+    bits.rn = n;
+    bits.rm = m;
+    return @bitCast(bits);
+}
