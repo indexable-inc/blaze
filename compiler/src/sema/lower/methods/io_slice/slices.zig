@@ -60,14 +60,24 @@ pub fn dispatch(self: *FnLowerer, context: @import("../dispatch.zig").Call, recv
             if (self.tctx.sliceElemType(bytes.ty) == typeck.TY_U8)
                 return .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = bytes.val, .len = bytes.len };
         }
-        const at_front = context.op == .first or context.op == .first_mut;
-        if (args.len == 0 and (at_front or context.op == .last or context.op == .last_mut)) {
-            const sl = try self.coerceToByteSlice(recv);
-            const elem = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
-            const ref = try self.tctx.internRef(self.gpa, elem, context.op == .first_mut or context.op == .last_mut);
-            const has = try self.b.cmp(.cmp_ne, sl.len, try self.b.constU64(0));
-            const ptr = if (at_front) sl.val else try self.b.gep(sl.val, try self.b.sub(sl.len, has), @max(1, self.tctx.layoutOf(elem).size));
-            return self.scalarOption(ref, ptr, has);
+        // Arrays and vectors borrow a slice for methods on [T].
+        if (base_ty != typeck.TY_STR and self.tctx.types.items(.tag)[base_ty] != .string_ty) slice_impl: {
+            const owner = self.ws.interner.lookup("slice") orelse break :slice_impl;
+            const name = self.ws.interner.lookup(context.meth_name) orelse break :slice_impl;
+            const method = self.res.lookupMethod(owner, name) orelse break :slice_impl;
+            if (self.res.items.items(.file_id)[method] != self.ws.library_file) break :slice_impl;
+            var view = try self.coerceToByteSlice(recv);
+            const elem = self.tctx.sliceElemType(view.ty) orelse return error.UnsupportedConstruct;
+            const ty = try self.tctx.internSlice(self.gpa, elem);
+            const sig = self.tctx.fn_sigs.get(method) orelse return error.UnknownFunction;
+            const params = self.tctx.fnSigParams(sig);
+            if (params.len == 0 or !params[0].is_self) break :slice_impl;
+            if (params[0].self_is_mut) {
+                if (recv.ty == typeck.TY_SLICE_U8) return error.UnsupportedConstruct;
+                try self.requireMutablePath(initial.ty, base_ty);
+                view.ty = try self.tctx.internRef(self.gpa, ty, true);
+            }
+            return @import("../../call/generic_call.zig").emitGenericItemCallWithReceiver(self, method, ty, view, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
         }
         const is_text = base_ty == typeck.TY_STR or (base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .string_ty);
         if (args.len == 0 and context.op == .is_ascii and asciiBuffer(self, recv.ty))

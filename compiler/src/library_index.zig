@@ -125,8 +125,10 @@ fn emitMethods(w: *std.Io.Writer, s: Source) !void {
             const close = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), owner, .gt) orelse return error.InvalidImpl;
             owner = close + 1;
         }
-        if (s.tags()[owner] != .ident) continue;
         var brace = owner + 1;
+        if (s.tags()[owner] == .l_bracket) {
+            brace = (std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), owner, .r_bracket) orelse return error.InvalidImpl) + 1;
+        } else if (s.tags()[owner] != .ident) continue;
         if (s.tags()[brace] == .lt) {
             const close = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), brace, .gt) orelse return error.InvalidImpl;
             brace = close + 1;

@@ -269,6 +269,10 @@ test "attached sysroot resolves in a consumer test workspace" {
 
 const outlines = @import("outlines");
 const Member = enum {
+    first,
+    first_mut,
+    last,
+    last_mut,
     is_ascii,
     is_ascii_alphabetic,
     is_ascii_digit,
