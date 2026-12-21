@@ -11,6 +11,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const registry = @import("../store/registry_store.zig");
+const os_fast = @import("../store/os_fast.zig");
 const cas = @import("../cas.zig");
 const pool_api = @import("../fast/work_pool.zig");
 const lexer = @import("../front/lexer.zig");
@@ -1785,7 +1786,11 @@ const ParsedFileSlot = struct {
 const limit = 32 * 1024 * 1024;
 
 pub fn sourceStamp(stat: std.Io.File.Stat) cas.ContentId {
-    return cas.hashDomain("bzdh.stat.v1", &(std.mem.toBytes(stat.inode) ++ std.mem.toBytes(stat.size) ++ std.mem.toBytes(stat.mtime.nanoseconds) ++ std.mem.toBytes(stat.ctime.nanoseconds)));
+    return stampFields(stat.inode, stat.size, stat.mtime.nanoseconds, stat.ctime.nanoseconds);
+}
+
+fn stampFields(inode: std.Io.File.INode, size: u64, mtime: i128, ctime: i128) cas.ContentId {
+    return cas.hashDomain("bzdh.stat.v1", &(std.mem.toBytes(inode) ++ std.mem.toBytes(size) ++ std.mem.toBytes(mtime) ++ std.mem.toBytes(ctime)));
 }
 
 pub fn externalInput(raw: []const u8, cfg: macro.CfgEnv) bool {
@@ -1803,6 +1808,7 @@ pub fn readStamped(dir: std.Io.Dir, io: std.Io, alloc: Allocator, path: []const 
     const size = stat.size;
     var full_buf: ?[]u8 = null;
     if (size < limit) {
+        os_fast.adviseRead(file, size);
         // A single contiguous read covers the data and the growth probe.
         const buf = try alloc.alloc(u8, @intCast(size + 1));
         errdefer alloc.free(buf);
@@ -1927,6 +1933,7 @@ const Batch = struct {
                 error.FileNotFound, error.Corrupt, error.AccessDenied => continue,
                 else => return err,
             };
+            os_fast.adviseMapping(pending.mapping);
             snap.pending = pending;
             for (0..pending.leaves.len) |i| try blocks.append(tmp, .{ .pending = pending, .index = i });
         }
@@ -1958,7 +1965,7 @@ const Batch = struct {
     }
 
     const Input = struct { path: []u8, data: []u8 = &.{}, digest: cas.ContentId = undefined, expected: ?cas.ContentId = null, size: usize = 0, expand: macro.MacroEngine.Expansion = .none };
-    const Entry = struct { path: []u8, directory: bool };
+    const Entry = struct { path: []u8, directory: bool, stamp: ?struct { size: u64, digest: cas.ContentId } = null };
     const Task = struct {
         entry: Entry,
         children: std.ArrayListUnmanaged(Entry) = .empty,
@@ -2013,20 +2020,44 @@ const Batch = struct {
             try graph.register(sub, try graph.read(sub) orelse return error.MissingMemberManifest);
         }
     }
+    const Listing = struct {
+        batch: *Batch,
+        parent: []const u8,
+        alloc: Allocator,
+        pending: *std.ArrayListUnmanaged(Entry),
+
+        fn visit(self: *Listing, entry: os_fast.Entry) anyerror!void {
+            try self.add(entry.name, entry.kind, entry);
+        }
+
+        fn add(self: *Listing, name: []const u8, kind: std.Io.File.Kind, metadata: ?os_fast.Entry) !void {
+            const directory = kind == .directory;
+            if (directory) {
+                if (isIgnoredDir(name)) return;
+            } else if (kind != .file or !isSource(name)) return;
+            const path = if (self.parent.len == 0) try self.alloc.dupe(u8, name) else try std.fs.path.join(self.alloc, &.{ self.parent, name });
+            if (directory and excluded(&self.batch.root, path)) return;
+            var entry = Entry{ .path = path, .directory = directory };
+            if (!directory) {
+                if (metadata) |m| {
+                    if (m.inode) |inode| entry.stamp = .{ .size = m.size, .digest = stampFields(@intCast(inode), m.size, m.mtime_ns, m.ctime_ns) };
+                }
+            }
+            try self.pending.append(self.alloc, entry);
+        }
+    };
+
     fn list(self: *Batch, parent: []const u8, alloc: Allocator, pending: *std.ArrayListUnmanaged(Entry)) !void {
         const root = parent.len == 0;
         var dir = if (root) self.dir else try self.dir.openDir(self.io, parent, .{ .iterate = true });
         defer if (!root) dir.close(self.io);
-        var it = dir.iterateAssumeFirstIteration();
-        while (try it.next(self.io)) |entry| {
-            const directory = entry.kind == .directory;
-            if (directory) {
-                if (isIgnoredDir(entry.name)) continue;
-            } else if (entry.kind != .file or !isSource(entry.name)) continue;
-            const path = if (root) try alloc.dupe(u8, entry.name) else try std.fs.path.join(alloc, &.{ parent, entry.name });
-            if (directory and excluded(&self.root, path)) continue;
-            try pending.append(alloc, .{ .path = path, .directory = directory });
+        var listing = Listing{ .batch = self, .parent = parent, .alloc = alloc, .pending = pending };
+        if (self.scope != null) {
+            _ = try os_fast.bulkScanDir(self.io, dir, &listing, Listing.visit);
+            return;
         }
+        var it = dir.iterateAssumeFirstIteration();
+        while (try it.next(self.io)) |entry| try listing.add(entry.name, entry.kind, null);
     }
     fn walk(self: *Batch, task: *Task, alloc: Allocator) !void {
         // Iterative DFS keeps just one directory open even on deep trees.
@@ -2036,7 +2067,9 @@ const Batch = struct {
             if (entry.directory) {
                 try self.list(entry.path, alloc, &pending);
             } else {
-                if (self.scope != null) {
+                if (entry.stamp) |stamp| {
+                    try task.inputs.append(alloc, .{ .path = entry.path, .size = @intCast(stamp.size), .digest = stamp.digest });
+                } else if (self.scope != null) {
                     const stat = try self.dir.statFile(self.io, entry.path, .{});
                     try task.inputs.append(alloc, .{ .path = entry.path, .size = @intCast(stat.size), .digest = sourceStamp(stat) });
                 } else {

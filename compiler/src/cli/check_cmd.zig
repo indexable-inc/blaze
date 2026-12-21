@@ -323,7 +323,7 @@ const entries = lang.registry.PatchRegistry.entries;
 
 // Both command parsers pass every option here before Target consumes
 // refresh flags. Build passes only the patch policy on to loadPatched.
-threadlocal var bypass_heaps = false;
+threadlocal var heap_policy: @FieldType(workspace.LoadOptions, "heap_policy") = .all;
 
 pub const PatchOptions = struct {
     names: [entries.len + scripts.entries.len]Bytes = undefined,
@@ -331,7 +331,8 @@ pub const PatchOptions = struct {
     all: bool = false,
 
     pub fn init(env: std.process.Environ) !PatchOptions {
-        bypass_heaps = false;
+        _ = @import("../store/os_fast.zig").caps();
+        heap_policy = .all;
         var result: PatchOptions = .{};
         var names = std.mem.tokenizeScalar(u8, workspace.lookupEnv(env, "BLAZE_DISABLE_PATCHES") orelse "", ',');
         while (names.next()) |part| {
@@ -355,7 +356,10 @@ pub const PatchOptions = struct {
     }
     pub fn consume(self: *PatchOptions, args: []const Bytes, i: *usize) !bool {
         const arg = args[i.*];
-        if (@import("target.zig").refreshFlag(arg)) bypass_heaps = true;
+        // --no-cache rebuilds mutable inputs. Locked registry ASTs remain
+        // checksum-keyed. Explicit --refresh still bypasses both kinds.
+        if (eq(arg, "--refresh")) heap_policy = .disabled;
+        if (eq(arg, "--no-cache") and heap_policy == .all) heap_policy = .registry_only;
         if (eq(arg, "--no-patches")) {
             self.all = true;
         } else if (eq(arg, "--disable-patch")) {
@@ -381,7 +385,7 @@ pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOpt
         const previous = lang.setDisabled(config);
         defer lang.restoreDisabled(previous);
         var load = opts;
-        load.heap_policy = if (bypass_heaps or policy.disable_all or policy.disabled_crates.len != 0) .disabled else .all;
+        load.heap_policy = if (policy.disable_all or policy.disabled_crates.len != 0) .disabled else heap_policy;
         break :blk if (source) |src| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(input.path), src, load) else try input.load(gpa, io, load);
     };
     errdefer ws.deinit(gpa);
@@ -430,3 +434,22 @@ const PatchTasks = struct {
         return try workspace.parseExpanded(a, row, src, cfg, self.ws.compute_content_hashes);
     }
 };
+
+test "os_fast no-cache retains registry heaps and refresh wins in either order" {
+    const saved = heap_policy;
+    defer heap_policy = saved;
+    var options = try PatchOptions.init(.empty);
+    var i: usize = 0;
+    const t = std.testing;
+    try t.expect(!try options.consume(&.{"--no-cache"}, &i));
+    try t.expectEqual(.registry_only, heap_policy);
+    if (@import("builtin").os.tag != .windows) {
+        const vars = [_:null]?[*:0]const u8{"BLAZE_NO_DEP_HEAP=1"};
+        const load = workspace.LoadOptions{ .heap_policy = heap_policy, .environ = .{ .block = .{ .slice = &vars } } };
+        try t.expect(!load.heapsEnabled());
+    }
+    try t.expect(!try options.consume(&.{"--refresh"}, &i));
+    try t.expectEqual(.disabled, heap_policy);
+    try t.expect(!try options.consume(&.{"--no-cache"}, &i));
+    try t.expectEqual(.disabled, heap_policy);
+}

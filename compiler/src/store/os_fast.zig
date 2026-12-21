@@ -1,0 +1,360 @@
+//! Native store operations. Probe once per process, negotiate filesystem
+//! support separately on each volume.
+const std = @import("std");
+const os = @import("builtin").os.tag;
+const Io = std.Io;
+const L = std.os.linux;
+const W = std.os.windows;
+const Bytes = []const u8;
+pub const Entry = struct {
+    name: Bytes,
+    kind: Io.File.Kind,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128 = 0,
+    inode: ?Io.File.INode = null,
+};
+fn read(comptime T: type, b: Bytes, offset: usize) T {
+    return std.mem.readInt(T, b[offset..][0..@sizeOf(T)], .little);
+}
+
+pub const OsCaps = struct {
+    linux_major: u16 = 0,
+    linux_minor: u16 = 0,
+    io_uring_sqpoll: bool = false,
+    futex_waitv: bool = false,
+    landlock_v5: bool = false,
+    io_uring_cbpf_filter: bool = false,
+    io_uring_non_circular: bool = false,
+    rseq_slice_ext: bool = false,
+    openat2_emptypath: bool = false,
+    create_io_ring: bool = false,
+    nt_query: ?*anyopaque = null,
+    copy_file2: ?*anyopaque = null,
+
+    fn probe() OsCaps {
+        var c: OsCaps = .{};
+        if (os == .windows) {
+            c.create_io_ring = symbol("kernelbase.dll", "CreateIoRing") != null;
+            c.nt_query = symbol("ntdll.dll", "NtQueryDirectoryFileEx");
+            c.copy_file2 = symbol("kernelbase.dll", "CopyFile2");
+        }
+        if (os == .linux) linuxProbe(&c);
+        return c;
+    }
+};
+
+var boot = std.atomic.Value(u8).init(0);
+var features: OsCaps = undefined;
+pub fn caps() *const OsCaps {
+    if (boot.load(.acquire) != 2) {
+        if (boot.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+            features = .probe();
+            boot.store(2, .release);
+        } else while (boot.load(.acquire) != 2) std.atomic.spinLoopHint();
+    }
+    return &features;
+}
+
+fn metadata(io: Io, dir: Io.Dir, name: Bytes) !Entry {
+    if (os == .linux) if (linuxMetadata(dir, name)) |s| return s;
+    const s = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    return .{ .name = name, .kind = s.kind, .size = s.size, .mtime_ns = s.mtime.nanoseconds, .ctime_ns = s.ctime.nanoseconds, .inode = @intCast(s.inode) };
+}
+
+// sys/attr.h: RETURNED_ATTRS, FILEID, CHGTIME, MODTIME, OBJTYPE, NAME
+// and FILE_DATALENGTH. Packed fields have only 4-byte alignment.
+const AttrList = extern struct { count: u16 = 5, reserved: u16 = 0, common: u32 = 0x82000c09, volume: u32 = 0, directory: u32 = 0, file: u32 = 0x200, fork: u32 = 0 };
+extern "c" fn getattrlistbulk(fd: c_int, attrs: *AttrList, buf: [*]u8, len: usize, options: u64) c_int;
+fn timestamp(b: Bytes, offset: usize) i128 {
+    return @as(i128, read(i64, b, offset)) * 1_000_000_000 + read(i64, b, offset + 8);
+}
+fn darwinEntry(io: Io, dir: Io.Dir, b: Bytes) !Entry {
+    // attrreference_t offsets start at the reference after length and attribute_set_t.
+    if (b.len < 32 or read(u32, b, 4) & 1 == 0) return error.InvalidDirectoryRecord;
+    const start = @as(usize, 24) + read(u32, b, 24);
+    const n = read(u32, b, 28);
+    if (n == 0 or start + n > b.len or b[start + n - 1] != 0) return error.InvalidDirectoryRecord;
+    const name = b[start .. start + n - 1];
+    if (read(u32, b, 4) != (AttrList{}).common or b.len < 76) return metadata(io, dir, name);
+    const kind: Io.File.Kind = switch (read(u32, b, 32)) {
+        1 => .file,
+        2 => .directory,
+        5 => .sym_link,
+        else => .unknown,
+    };
+    const data = read(u32, b, 16) & 0x200 != 0;
+    if ((data and b.len < 84) or (!data and kind == .file)) return metadata(io, dir, name);
+    return .{ .name = name, .kind = kind, .size = if (data) read(u64, b, 76) else 0, .mtime_ns = timestamp(b, 36), .ctime_ns = timestamp(b, 52), .inode = read(u64, b, 68) };
+}
+
+/// Requires a freshly opened iterable directory. Names expire at callback
+/// return. Retry only before delivery, so no callback can be replayed.
+/// Returns the number of native bulk reads including EOF, or zero for iteration.
+pub fn bulkScanDir(io: Io, dir: Io.Dir, ctx: anytype, comptime visit: fn (@TypeOf(ctx), Entry) anyerror!void) !usize {
+    if (os == .macos) {
+        var buf: [65536]u8 align(8) = undefined;
+        var calls: usize = 0;
+        var attrs: AttrList = .{};
+        while (true) {
+            const count = getattrlistbulk(dir.handle, &attrs, &buf, buf.len, 0);
+            if (count < 0) {
+                if (std.posix.errno(count) == .INTR) continue;
+                if (calls == 0) break;
+                return error.DirectoryReadFailed;
+            }
+            calls += 1;
+            if (count == 0) return calls;
+            var rest: Bytes = &buf;
+            for (0..@intCast(count)) |_| {
+                if (rest.len < 4) return error.InvalidDirectoryRecord;
+                const n = read(u32, rest, 0);
+                if (n > rest.len) return error.InvalidDirectoryRecord;
+                try visit(ctx, try darwinEntry(io, dir, rest[0..n]));
+                rest = rest[n..];
+            }
+        }
+    }
+    if (os == .windows) if (try windowsScan(dir, ctx, visit)) |n| return n;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| try visit(ctx, try metadata(io, dir, e.name));
+    return 0;
+}
+
+extern "c" fn clonefile([*:0]const u8, [*:0]const u8, u32) c_int;
+
+pub fn adviseMapping(mapping: []align(std.heap.page_size_min) const u8) void {
+    if (os == .macos and mapping.len >= 256 * 1024) _ = std.c.madvise(@constCast(mapping.ptr), mapping.len, std.c.MADV.WILLNEED);
+}
+pub fn adviseRead(file: Io.File, size: u64) void {
+    if (os != .macos or size < 256 * 1024) return;
+    const hint = extern struct { offset: i64, count: i32 }{ .offset = 0, .count = @intCast(@min(size, 16 * 1024 * 1024)) };
+    _ = std.c.fcntl(file.handle, 44, &hint);
+}
+
+fn buffered(io: Io, input: Io.File, output: Io.File, offset: u64) !void {
+    var pos = offset;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = try input.readPositional(io, &.{&buf}, pos);
+        if (n == 0) return;
+        try output.writePositionalAll(io, buf[0..n], pos);
+        pos += n;
+    }
+}
+
+/// Destination is a new private sibling. Publication belongs to the caller.
+pub fn cloneOrCopyFile(io: Io, src: Bytes, dst: Bytes) !void {
+    if (std.mem.indexOfScalar(u8, src, 0) != null or std.mem.indexOfScalar(u8, dst, 0) != null) return error.InvalidPath;
+    if (os == .linux) return linuxCopy(io, src, dst);
+    if (os == .windows) return windowsClone(io, src, dst);
+    if (os == .macos) {
+        const from = try std.posix.toPosixPath(src);
+        const to = try std.posix.toPosixPath(dst);
+        switch (std.posix.errno(clonefile(&from, &to, 0))) {
+            .SUCCESS => return,
+            .EXIST => return error.PathAlreadyExists,
+            .XDEV, .OPNOTSUPP, .NOSYS, .INVAL => {},
+            else => return error.CloneFailed,
+        }
+    }
+    const dir = Io.Dir.cwd();
+    try dir.copyFile(src, dir, dst, io, .{ .replace = false });
+}
+
+fn symbol(comptime dll: Bytes, name: [*:0]const u8) ?*anyopaque {
+    const api = struct {
+        extern "kernel32" fn GetModuleHandleW([*:0]const u16) callconv(.winapi) ?W.HANDLE;
+        extern "kernel32" fn GetProcAddress(W.HANDLE, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    };
+    const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral(dll)) orelse return null;
+    return api.GetProcAddress(module, name);
+}
+
+// The iterable directory is synchronous, as required by Io.Threaded.
+// Only switch enumerators before delivering the first batch.
+fn windowsScan(dir: Io.Dir, ctx: anytype, comptime visit: fn (@TypeOf(ctx), Entry) anyerror!void) !?usize {
+    const Query = *const fn (W.HANDLE, ?W.HANDLE, ?*anyopaque, ?*anyopaque, *W.IO_STATUS_BLOCK, *anyopaque, u32, W.FILE.INFORMATION_CLASS, u32, ?*W.UNICODE_STRING) callconv(.winapi) W.NTSTATUS;
+    const query: Query = @ptrCast(caps().nt_query orelse return null);
+    var buf: [64 * 1024]u8 align(8) = undefined;
+    var calls: usize = 0;
+    while (true) {
+        var iosb: W.IO_STATUS_BLOCK = undefined;
+        calls += 1;
+        switch (query(dir.handle, null, null, null, &iosb, &buf, buf.len, .IdBothDirectory, @intFromBool(calls == 1), null)) {
+            .SUCCESS => {},
+            .NO_MORE_FILES, .NO_SUCH_FILE => return calls,
+            .ACCESS_DENIED => return error.AccessDenied,
+            else => |status| return if (calls == 1) null else W.unexpectedStatus(status),
+        }
+        if (iosb.Information > buf.len) return error.BadDirectoryRecord;
+        var row: Bytes = buf[0..iosb.Information];
+        while (true) {
+            // FILE_ID_BOTH_DIR_INFORMATION: FileId at 96, FileName at 104.
+            if (row.len < 104) return error.BadDirectoryRecord;
+            const next = read(u32, row, 0);
+            const end = if (next == 0) row.len else next;
+            const n = read(u32, row, 60);
+            if (end > row.len or end < 104 or n > end - 104 or n == 0 or (n | next) & 1 != 0) return error.BadDirectoryRecord;
+            const wide: [*]const u16 = @ptrCast(@alignCast(row[104..].ptr));
+            var storage: [Io.Dir.max_name_bytes]u8 = undefined;
+            const units = wide[0 .. n / 2];
+            if (std.unicode.calcWtf8Len(units) > storage.len) return error.NameTooLong;
+            const name = storage[0..std.unicode.wtf16LeToWtf8(&storage, units)];
+            if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
+                const attrs = read(u32, row, 56);
+                try visit(ctx, .{
+                    .name = name,
+                    .kind = if (attrs & 0x400 != 0) .sym_link else if (attrs & 0x10 != 0) .directory else .file,
+                    .inode = read(i64, row, 96),
+                    .size = read(u64, row, 40),
+                    .mtime_ns = W.fromSysTime(read(i64, row, 24)).nanoseconds,
+                    .ctime_ns = W.fromSysTime(read(i64, row, 32)).nanoseconds,
+                });
+            }
+            if (next == 0) break;
+            row = row[next..];
+        }
+    }
+}
+
+fn windowsClone(io: Io, src: Bytes, dst: Bytes) !void {
+    const dir = Io.Dir.cwd();
+    {
+        const input = try dir.openFile(io, src, .{});
+        defer input.close(io);
+        const size = try input.length(io);
+        const output = try dir.createFile(io, dst, .{ .exclusive = true, .read = true });
+        errdefer dir.deleteFile(io, dst) catch |err| std.log.err("remove partial clone {s}: {s}", .{ dst, @errorName(err) });
+        defer output.close(io);
+        if (size == 0) return;
+        // ReFS requires an allocated destination range and cluster-aligned
+        // extents. Clone whole clusters and copy the unaligned tail.
+        const count = std.mem.alignBackward(u64, size, 65536);
+        const Extents = extern struct { source: W.HANDLE, from: u64 = 0, to: u64 = 0, count: u64 };
+        const request = Extents{ .source = input.handle, .count = count };
+        if (count != 0) {
+            if (output.setLength(io, count)) {
+                const result = try io.operate(.{ .device_io_control = .{
+                    .file = output,
+                    .code = @bitCast(@as(u32, 0x00098344)),
+                    .in = std.mem.asBytes(&request),
+                } });
+                if (result.device_io_control.u.Status == .SUCCESS) return buffered(io, input, output, count);
+            } else |err| switch (err) {
+                error.Canceled => return err,
+                else => {}, // A volume unable to extend may still support an exact-size copy.
+            }
+        }
+    }
+    try dir.deleteFile(io, dst);
+    if (caps().copy_file2) |addr| {
+        const Params = extern struct { size: u32 = @sizeOf(@This()), flags: u32 = 1, cancel: ?*i32 = null, callback: ?*anyopaque = null, context: ?*anyopaque = null };
+        const copy: *const fn ([*:0]const u16, [*:0]const u16, *const Params) callconv(.winapi) i32 = @ptrCast(addr);
+        const a = std.heap.page_allocator;
+        const from = try std.unicode.wtf8ToWtf16LeAllocZ(a, src);
+        defer a.free(from);
+        const to = try std.unicode.wtf8ToWtf16LeAllocZ(a, dst);
+        defer a.free(to);
+        if (copy(from, to, &.{}) >= 0) return; // COPY_FILE_FAIL_IF_EXISTS
+    }
+    try dir.copyFile(src, dir, dst, io, .{ .replace = false });
+}
+
+// Linux UAPI. Never weaken RESOLVE_BENEATH on a failed lookup. Empty
+// path means reopen the base descriptor, not the current directory.
+pub fn openBeneath(base: L.fd_t, path: [:0]const u8) !L.fd_t {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidPath;
+    const empty_path = 1 << 26;
+    const flags: u32 = @bitCast(L.O{ .CLOEXEC = true });
+    const how = [3]u64{ flags | (if (path.len == 0) @as(u32, empty_path) else 0), 0, 0x08 };
+    const r = L.syscall4(.openat2, @bitCast(@as(isize, base)), @intFromPtr(path.ptr), @intFromPtr(&how), @sizeOf(@TypeOf(how)));
+    return switch (L.errno(r)) {
+        .SUCCESS => @intCast(r),
+        .NOSYS, .INVAL => error.Unsupported,
+        .XDEV => error.PathOutsideRoot,
+        .NOENT => error.FileNotFound,
+        .ACCES, .PERM => error.AccessDenied,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
+fn probeRing(flags: u32, c: *OsCaps) bool {
+    var p = std.mem.zeroes(L.io_uring_params);
+    p.flags = flags;
+    const fd = L.io_uring_setup(2, &p);
+    if (L.errno(fd) != .SUCCESS) return false;
+    defer _ = L.close(@intCast(fd));
+    // REGISTER_BPF_FILTER with one unreadable argument reaches copy_from_user
+    // only if the opcode exists. No filter is installed on this ephemeral ring.
+    if (c.linux_major >= 7 and !c.io_uring_cbpf_filter)
+        c.io_uring_cbpf_filter = L.errno(L.syscall4(.io_uring_register, fd, 37, 0, 1)) == .FAULT;
+    return true;
+}
+
+fn linuxProbe(c: *OsCaps) void {
+    var uts: L.utsname = undefined;
+    if (L.errno(L.uname(&uts)) != .SUCCESS) return;
+    var parts = std.mem.tokenizeAny(u8, std.mem.sliceTo(&uts.release, 0), ".-");
+    c.linux_major = std.fmt.parseInt(u16, parts.next() orelse return, 10) catch return;
+    c.linux_minor = std.fmt.parseInt(u16, parts.next() orelse return, 10) catch return;
+    const version = @as(u32, c.linux_major) << 16 | c.linux_minor;
+    if (version >= 0x50001) c.io_uring_sqpoll = probeRing(L.IORING_SETUP_SQPOLL, c);
+    if (version >= 0x50010) c.futex_waitv = L.errno(L.syscall5(.futex_waitv, 0, 0, 0, 0, 0)) == .INVAL;
+    if (version >= 0x6000a) {
+        const abi = L.syscall3(.landlock_create_ruleset, 0, 0, 1);
+        c.landlock_v5 = L.errno(abi) == .SUCCESS and abi >= 5;
+    }
+    if (version < 0x70000) return;
+    // SQ_REWIND requires NO_SQARRAY and cannot be combined with SQPOLL.
+    c.io_uring_non_circular = probeRing((1 << 20) | (1 << 16), c);
+    if (!c.io_uring_non_circular and !c.io_uring_sqpoll) _ = probeRing(0, c);
+    c.rseq_slice_ext = L.errno(L.syscall5(.prctl, 79, 1, 0, 0, 0)) == .SUCCESS;
+    if (version < 0x70002) return;
+    const base = openBeneath(L.AT.FDCWD, ".") catch return;
+    defer _ = L.close(base);
+    const again = openBeneath(base, "") catch return;
+    _ = L.close(again);
+    c.openat2_emptypath = true;
+}
+
+fn linuxMetadata(dir: Io.Dir, name: Bytes) ?Entry {
+    const path = std.posix.toPosixPath(name) catch return null;
+    var s: L.Statx = undefined;
+    if (L.errno(L.statx(dir.handle, &path, L.AT.SYMLINK_NOFOLLOW, .BASIC_STATS, &s)) != .SUCCESS) return null;
+    if (!s.mask.TYPE or !s.mask.SIZE or !s.mask.CTIME or !s.mask.MTIME or !s.mask.INO) return null;
+    return .{
+        .name = name,
+        .size = s.size,
+        .inode = s.ino,
+        .kind = switch (s.mode & L.S.IFMT) {
+            L.S.IFDIR => .directory,
+            L.S.IFREG => .file,
+            L.S.IFLNK => .sym_link,
+            else => return null,
+        },
+        .mtime_ns = @as(i128, s.mtime.sec) * 1_000_000_000 + s.mtime.nsec,
+        .ctime_ns = @as(i128, s.ctime.sec) * 1_000_000_000 + s.ctime.nsec,
+    };
+}
+
+fn linuxCopy(io: Io, src: Bytes, dst: Bytes) !void {
+    const dir = Io.Dir.cwd();
+    const input = try dir.openFile(io, src, .{});
+    defer input.close(io);
+    const output = try dir.createFile(io, dst, .{ .exclusive = true, .permissions = (try input.stat(io)).permissions });
+    errdefer dir.deleteFile(io, dst) catch |err| std.log.err("cleanup {s}: {t}", .{ dst, err });
+    defer output.close(io);
+    if (L.errno(L.ioctl(output.handle, 0x40049409, @intCast(input.handle))) == .SUCCESS) return;
+    var pos: u64 = 0;
+    while (true) {
+        const n = L.copy_file_range(input.handle, null, output.handle, null, 1 << 30, 0);
+        switch (L.errno(n)) {
+            .SUCCESS => if (n == 0) return else {
+                pos += n;
+            },
+            .INTR => continue,
+            else => return buffered(io, input, output, pos),
+        }
+    }
+}
