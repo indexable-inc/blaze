@@ -234,6 +234,11 @@ pub const GuestReport = struct {
         self.allocator.free(self.outcomes);
     }
 };
+/// Pass the unpatched output of aarch64.compileModule(a, module, .guest).
+/// This preserves the native ABI for Worker and reserves the registers
+/// needed by the translator. Every outcome corresponds to the same index
+/// in tests. Only .worker requests a separate process. Traps always fail,
+/// even with should_panic. Release the report with deinit().
 pub fn runGuestTests(a: std.mem.Allocator, compiled: *const @import("../codegen/aarch64.zig").CompiledModule, tests: []const @import("../sema/lower.zig").LoweredTest, timeout_ms: u32) !GuestReport {
     const outcomes = try a.alloc(GuestOutcome, tests.len);
     errdefer a.free(outcomes);

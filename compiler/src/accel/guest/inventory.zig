@@ -1,5 +1,5 @@
 //! BLAZE_GUEST_INVENTORY=1 zig build test -Dfilter='Guest fixtures inventory' -Dfilter=SfiTestPool
-//! Compile and verify only. Upstream e2e selections may overlap the full leaves.
+//! Run eligible tests in Guest. Upstream e2e selections may overlap the full leaves.
 const std = @import("std");
 const t = std.testing;
 const Workspace = @import("../../sema/workspace/mod.zig").Workspace;
@@ -11,11 +11,13 @@ const Counts = struct {
     discovered: usize = 0,
     compiled: usize = 0,
     eligible: usize = 0,
+    passed: usize = 0,
+    timeout: usize = 0,
     blocked: usize = 0,
     reasons: std.array_hash_map.String(usize) = .empty,
 
     fn report(c: *Counts, label: Bytes) void {
-        std.debug.print("Guest {s} discovered={d} compiled={d} eligible={d} blocked_suites={d}", .{ label, c.discovered, c.compiled, c.eligible, c.blocked });
+        std.debug.print("Guest {s} discovered={d} compiled={d} eligible={d} passed={d} timeout={d} blocked_suites={d}", .{ label, c.discovered, c.compiled, c.eligible, c.passed, c.timeout, c.blocked });
         for (c.reasons.keys(), c.reasons.values()) |reason, n| std.debug.print(" {s}={d}", .{ reason, n });
         std.debug.print("\n", .{});
         c.reasons.deinit(a);
@@ -58,17 +60,22 @@ const Counts = struct {
         try execution.pruneRun(a, &lowered, true);
         var compiled = try @import("../../codegen/aarch64.zig").compileModule(a, &lowered.module, .guest);
         defer compiled.deinit(a);
-        for (lowered.test_fns.items) |entry| {
+        const report_data = try @import("../sfi_test_runner.zig").runGuestTests(a, &compiled, lowered.test_fns.items, 1000);
+        defer report_data.deinit();
+        for (lowered.test_fns.items, report_data.outcomes) |entry, outcome| {
             c.compiled += 1;
-            var scratch = std.heap.ArenaAllocator.init(a);
-            defer scratch.deinit();
-            _ = @import("translate.zig").translate(scratch.allocator(), &compiled, entry.fn_id) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                const value = try c.reasons.getOrPut(a, @errorName(err));
-                if (!value.found_existing) value.value_ptr.* = 0;
-                value.value_ptr.* += 1;
-                continue;
-            };
+            switch (outcome) {
+                .worker => |err| {
+                    const value = try c.reasons.getOrPut(a, @errorName(err));
+                    if (!value.found_existing) value.value_ptr.* = 0;
+                    value.value_ptr.* += 1;
+                    continue;
+                },
+                .passed => c.passed += 1,
+                .timeout => c.timeout += 1,
+                .failed => std.debug.print("Guest mismatch {s} {s}\n", .{ name, entry.name }),
+                .ignored => return error.UnexpectedIgnore,
+            }
             c.eligible += 1;
         }
     }
@@ -129,11 +136,21 @@ test "Guest fixtures inventory" {
         const path = try std.fs.path.join(tmp, &.{ cargo, "registry/src/blaze-crates-io/" ++ pkg ++ "/src/lib.rs" });
         upstream.path(pkg, path, filter) catch |err| upstream.failure(pkg, err);
     }
+    const runtime = @embedFile("../../e2e_tests/runtime.zig");
+    var selected: std.Io.Writer.Allocating = .init(tmp);
+    try selected.writer.writeAll("fn double(x:u32)->u32{x+x}\n#[test] #[should_panic] fn selected_panic(){panic!(\"expected\");}\n");
+    for (0..16) |i| try selected.writer.print("#[test] fn selected_{d}() {{ assert_eq!(double({d}u32),{d}u32); }}\n", .{ i, i, i * 2 });
+    try selected.writer.writeAll(try fixture(tmp, runtime[std.mem.find(u8, runtime, "test watchdog reports timeout") orelse return error.MissingFixture ..], ".sub_path = \"lib.rs\", .data ="));
+    var live = try Workspace.loadFromSourceWithOptions(a, t.io, "runtime", selected.written(), .{ .include_tests = true });
+    defer live.deinit(a);
+    upstream.scan("runtime", &live, null) catch |err| upstream.failure("runtime", err);
+    try t.expectEqual(upstream.eligible, upstream.passed + upstream.timeout);
+    try t.expectEqual(1, upstream.timeout);
     var leaves = Counts{};
     defer leaves.report("leaves");
     std.debug.print("Guest DAG leaves={d}\n", .{dag.leafCount()});
     for (dag.nodes) |node| {
         if (node.deps.len != 0) continue;
-        leaves.path(node.name, node.entry_path, null) catch |err| leaves.failure(node.name, err);
+        leaves.path(node.name, node.dir_path, null) catch |err| leaves.failure(node.name, err);
     }
 }

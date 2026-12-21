@@ -151,6 +151,18 @@ fn block(b: *Builder, m: *const Module, start: usize) !void {
             continue;
         }
         const size: u2 = @truncate(w >> 30);
+        // No other thread can access this lane. Lower the backend's
+        // exclusive sequences to uncontended loads and stores.
+        if (w == enc.clrex() or w == enc.dmbIsh()) continue;
+        if (w & 0x3ffffc00 == 0x08dffc00 or w & 0x3ffffc00 == 0x089ffc00 or w & 0x3ffffc00 == 0x085ffc00) {
+            try b.memory(d, n, size, load, 0);
+            continue;
+        }
+        if (w & 0x3fe0fc00 == 0x0800fc00) {
+            try b.memory(d, n, size, false, 0);
+            try b.emit(enc.movz(try native(rm), 0, 0));
+            continue;
+        }
         if (w & 0x3f800000 == 0x39000000) {
             try b.memory(d, n, size, load, @intCast((w >> 10 & 4095) << size));
             continue;

@@ -46,6 +46,18 @@ fn check(a: std.mem.Allocator, ws: *Workspace, label: []const u8, count: usize, 
     defer results.deinit();
     try testing.expectEqual(count, results.outcomes.len);
     std.debug.print("Guest {s} tests={d} total_ns={d}\n", .{ label, count, ns });
+    // Only the embedded, trusted compiler fixtures are native oracles.
+    if (std.mem.eql(u8, label, "calls") or std.mem.eql(u8, label, "values")) {
+        var native = try aarch64.compileModule(a, &lowered.module, .native);
+        defer native.deinit(a);
+        var jit_arena = try jit.JitArena.loadNamed(a, &native, &lowered.module);
+        defer jit_arena.deinit();
+        for (tests, results.outcomes) |entry, outcome| {
+            const oracle = try jit_arena.callTest(entry.fn_id);
+            const passed = if (entry.should_panic) oracle == .panicked else oracle == .passed;
+            try testing.expect(if (passed) outcome == .passed else outcome == .failed);
+        }
+    }
     var wrong: usize = 0;
     var failed: usize = 0;
     for (tests, results.outcomes) |entry, outcome| {

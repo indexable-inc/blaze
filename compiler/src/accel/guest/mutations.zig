@@ -2,7 +2,7 @@
 //! class. Never execute mutants to decide whether they are safe.
 const std = @import("std");
 const t = std.testing;
-const verify = @import("verify.zig").verify;
+const verify = @import("verify.zig").check;
 const sfi = @import("../in_daemon_sfi.zig");
 
 fn writable(r: u5) bool {
@@ -24,6 +24,8 @@ fn harmless(words: []const u32, body: usize, i: usize) !void {
         try t.expect(target >= 0 and target < body);
         return;
     }
+    // The only indirect transfers use immutable host gates.
+    if (w == 0xd63f0320 or w == 0xd61f0300) return;
     switch (w >> 25 & 15) {
         4, 6, 12, 14 => {
             // Single integer transfer, unsigned word index, no writeback.
@@ -53,6 +55,7 @@ fn harmless(words: []const u32, body: usize, i: usize) !void {
 pub fn check(a: std.mem.Allocator, words: []const u32) !void {
     var engine = try sfi.SfiEngine.init(.batch);
     defer engine.deinit();
+    engine.guest.ctx.strict = 2;
     const bytes = try engine.prepareBatch(words);
     const copy = try a.dupe(u32, engine.staging[0 .. bytes / 4]);
     defer a.free(copy);
@@ -60,7 +63,7 @@ pub fn check(a: std.mem.Allocator, words: []const u32) !void {
         const mask = @as(u32, 1) << @intCast(bit);
         w.* ^= mask;
         defer w.* ^= mask;
-        verify(copy, words.len, true) catch continue;
+        verify(copy, words.len, true, true) catch continue;
         try harmless(copy, words.len, i);
     };
 }
