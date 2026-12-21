@@ -147,58 +147,88 @@ fn capture(gpa: Allocator, stream: *std.ArrayListUnmanaged(u8), buf: []const u8,
     return false;
 }
 
-// Windows pipes support asynchronous reads through Io instead of poll(2).
-fn watchWindows(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64, progress: Deadline) !SubprocessResult {
-    const start = Io.Clock.Timestamp.now(io, .boot);
-    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
-    defer child.kill(io);
-    const handle = child.id.?;
-    var streams: [2]std.ArrayListUnmanaged(u8) = .{ .empty, .empty };
-    defer for (&streams) |*stream| stream.deinit(gpa);
-    var deadline = timeout_ms;
-    var timed_out = false;
-    {
+// A pending pipe read on Windows may only complete when the writer exits.
+// Wait on the process independently, killing it before joining the reader.
+const WindowsOutput = struct {
+    gpa: Allocator,
+    io: Io,
+    pipes: [2]Io.File,
+    streams: [2]std.ArrayListUnmanaged(u8) = .{ .empty, .empty },
+    deadline: std.atomic.Value(u64),
+    start: Io.Clock.Timestamp,
+    timeout_ms: u64,
+    progress: Deadline,
+    failure: ?anyerror = null,
+
+    fn drain(self: *WindowsOutput) void {
+        self.readPipes() catch |err| {
+            self.failure = err;
+        };
+    }
+    fn readPipes(self: *WindowsOutput) !void {
         var buffer: Io.File.MultiReader.Buffer(2) = undefined;
         var multi: Io.File.MultiReader = undefined;
-        multi.init(gpa, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        multi.init(self.gpa, self.io, buffer.toStreams(), &self.pipes);
         defer multi.deinit();
         while (true) {
-            const remaining = deadline -| watchElapsed(io, start);
-            if (remaining == 0) {
-                timed_out = true;
-                break;
-            }
-            multi.fill(16384, .{ .duration = .{ .clock = .boot, .raw = .fromMilliseconds(std.math.cast(i64, remaining) orelse return error.Overflow) } }) catch |err| switch (err) {
-                error.Timeout => {
-                    timed_out = true;
-                    break;
-                },
+            multi.fill(16384, .none) catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => return err,
             };
-            for (&streams, 0..) |*stream, i| {
+            for (&self.streams, 0..) |*stream, i| {
                 const reader = multi.reader(i);
-                if (try capture(gpa, stream, reader.buffered(), progress == .per_test and i == 1))
-                    deadline = watchElapsed(io, start) +| timeout_ms +| 500;
+                if (try capture(self.gpa, stream, reader.buffered(), self.progress == .per_test and i == 1))
+                    self.deadline.store(watchElapsed(self.io, self.start) +| self.timeout_ms +| 500, .release);
                 reader.tossBuffered();
             }
         }
         try multi.checkAnyError();
     }
-    // A process can close its pipes before it exits. Bound this wait too.
+};
+
+fn watchWindows(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64, progress: Deadline) !SubprocessResult {
+    const start = Io.Clock.Timestamp.now(io, .boot);
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    const handle = child.id.?;
+    var output = WindowsOutput{
+        .gpa = gpa,
+        .io = io,
+        .pipes = .{ child.stdout.?, child.stderr.? },
+        .start = start,
+        .timeout_ms = timeout_ms,
+        .deadline = .init(timeout_ms),
+        .progress = progress,
+    };
+    child.stdout = null;
+    child.stderr = null;
+    defer for (output.pipes) |pipe| pipe.close(io);
+    defer for (&output.streams) |*stream| stream.deinit(gpa);
     var code: ?u8 = null;
-    if (!timed_out) {
-        timed_out = !try @import("../store/os_fast.zig").waitWindowsProcess(handle, deadline -| watchElapsed(io, start));
-        if (!timed_out) {
-            const term = try child.wait(io);
-            if (term == .exited) code = term.exited;
+    var timed_out = false;
+    {
+        var reader: ?std.Thread = null;
+        defer if (reader) |thread| thread.join();
+        defer child.kill(io);
+        reader = try std.Thread.spawn(.{}, WindowsOutput.drain, .{&output});
+        while (true) {
+            const end = output.deadline.load(.acquire);
+            if (try @import("../store/os_fast.zig").waitWindowsProcess(handle, end -| watchElapsed(io, start))) {
+                const term = try child.wait(io);
+                if (term == .exited) code = term.exited;
+                break;
+            }
+            if (end == output.deadline.load(.acquire)) {
+                timed_out = true;
+                break;
+            }
         }
     }
-    const out = try streams[0].toOwnedSlice(gpa);
+    if (output.failure) |err| return err;
+    const out = try output.streams[0].toOwnedSlice(gpa);
     errdefer gpa.free(out);
     return .{
         .stdout = out,
-        .stderr = try streams[1].toOwnedSlice(gpa),
+        .stderr = try output.streams[1].toOwnedSlice(gpa),
         .child_pid = handle,
         .timed_out = timed_out,
         .elapsed_ms = watchElapsed(io, start),
