@@ -360,6 +360,73 @@ test "reserved byte keys and distinct set counts" {
     try runLoweredTests(&ws, "check_", 1);
 }
 
+test "boxed generic iterators poll only on demand" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\use std::cell::Cell;
+        \\fn passthrough<'a, I: Iterator<Item = usize> + 'a>(it: I)
+        \\    -> Box<dyn Iterator<Item = usize> + 'a> { Box::new(it) }
+        \\#[test] fn check_stream() {
+        \\    let polls = Cell::new(0usize);
+        \\    let source = (1usize..6usize).filter_map(|n| {
+        \\        polls.set(polls.get() + 1usize);
+        \\        if n == 2usize { None } else { Some(n) }
+        \\    });
+        \\    let mut it = passthrough(source);
+        \\    // Catch eager collection before running the unbounded case.
+        \\    assert_eq!(polls.get(), 0usize);
+        \\    assert_eq!(it.next(), Some(1usize));
+        \\    assert_eq!(polls.get(), 1usize);
+        \\    assert_eq!(it.next(), Some(3usize));
+        \\    assert_eq!(polls.get(), 3usize);
+        \\    let infinite = std::iter::repeat(7usize).map(|x| x + 1);
+        \\    let mut stream = passthrough(infinite);
+        \\    assert_eq!(stream.next(), Some(8usize));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "slab rollover preserves live allocations and page layouts" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\#[test] fn check_slab() {
+        \\    let live = Box::new(99usize);
+        \\    for i in 0usize..10001usize {
+        \\        let b = Box::new(i);
+        \\        let mut v = Vec::new();
+        \\        for j in 0usize..35usize { v.push(i + j); }
+        \\        let mut s = String::from("abc");
+        \\        s.push_str("0123456789012345678901234567890123456789");
+        \\        assert_eq!(s.len(), 43usize);
+        \\        assert_eq!(v[0], *b);
+        \\        assert_eq!(v[34], i + 34usize);
+        \\    }
+        \\    {
+        \\        let mut large = vec![1u8; 70001usize];
+        \\        large.push(2u8);
+        \\        assert_eq!(large[70000], 1u8);
+        \\        assert_eq!(large[70001], 2u8);
+        \\    }
+        \\    assert_eq!(*live, 99usize);
+        \\    unsafe {
+        \\        let small = std::alloc::Layout::new::<u64>();
+        \\        let p = std::alloc::alloc_zeroed(small);
+        \\        assert_eq!(*(p as *mut u64), 0u64);
+        \\        std::alloc::dealloc(p, small);
+        \\        let Ok(layout) = std::alloc::Layout::from_size_align(128usize, 64usize) else { panic!() };
+        \\        let q = std::alloc::alloc_zeroed(layout);
+        \\        assert_eq!((q as usize) % 64usize, 0usize);
+        \\        assert_eq!(*q.add(127usize), 0u8);
+        \\        std::alloc::dealloc(q, layout);
+        \\    }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
 test "owned vector cursor persists across calls" {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "cursor",
@@ -5403,4 +5470,64 @@ test "qualified Ok and Err retain the user enum discriminants" {
     , .{ .include_tests = true });
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_variants", 1);
+}
+
+test "boxed concrete iterators retain range and receiver state" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\struct Counter { current: u32 }
+        \\impl Iterator for Counter {
+        \\    type Item = u32;
+        \\    fn next(&mut self) -> Option<u32> {
+        \\        self.current += 1u32;
+        \\        Some(self.current)
+        \\    }
+        \\}
+        \\#[test] fn check_concrete() {
+        \\    let mut r: Box<dyn Iterator<Item = u32>> = Box::new(1u32..4u32);
+        \\    assert_eq!(r.next(), Some(1u32));
+        \\    assert_eq!(r.next(), Some(2u32));
+        \\    assert_eq!(r.next(), Some(3u32));
+        \\    assert!(r.next().is_none());
+        \\    assert!(r.next().is_none());
+        \\    let mut wide: Box<dyn Iterator<Item = u128>> = Box::new(18446744073709551615u128..18446744073709551617u128);
+        \\    assert_eq!(wide.next(), Some(18446744073709551615u128));
+        \\    assert_eq!(wide.next(), Some(18446744073709551616u128));
+        \\    assert!(wide.next().is_none());
+        \\    let mut counter: Box<dyn Iterator<Item = u32>> = Box::new(Counter { current: 10u32 });
+        \\    assert_eq!(counter.next(), Some(11u32));
+        \\    assert_eq!(counter.next(), Some(12u32));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "AddAssign dispatches by-ref vs by-value rhs without self-recursion" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "fixture",
+        \\use std::ops::AddAssign;
+        \\struct Tally { total: usize, count: usize }
+        \\impl AddAssign for Tally {
+        \\    fn add_assign(&mut self, rhs: Tally) {
+        \\        *self += &rhs;
+        \\    }
+        \\}
+        \\impl<'a> AddAssign<&'a Tally> for Tally {
+        \\    fn add_assign(&mut self, rhs: &'a Tally) {
+        \\        self.total += rhs.total;
+        \\        self.count += rhs.count;
+        \\    }
+        \\}
+        \\#[test] fn check_add_assign() {
+        \\    let mut a = Tally { total: 10usize, count: 1usize };
+        \\    let b = Tally { total: 5usize, count: 2usize };
+        \\    a += &b;
+        \\    a += Tally { total: 7usize, count: 3usize };
+        \\    assert_eq!(a.total, 22usize);
+        \\    assert_eq!(a.count, 6usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
 }
