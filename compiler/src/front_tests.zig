@@ -1181,6 +1181,17 @@ test "front regression: conditional no_std follows feature selection" {
     }
 }
 
+test "front regression: standalone is_x86_feature_detected expands on baseline x86_64" {
+    const gpa = testing.allocator;
+    inline for (.{ "linux", "windows" }) |os| {
+        const expanded = try macro.MacroEngine.expandSource(gpa,
+            \\is_x86_feature_detected!("avx2")
+        , &.{ .target_arch = "x86_64", .target_os = os, .target_env = "gnu" }, .{}) orelse return error.ExpectedExpansion;
+        defer gpa.free(expanded);
+        try testing.expectEqualStrings("false", expanded);
+    }
+}
+
 test "front regression: macro locations, inactive generic items and delimiter EOF" {
     const gpa = testing.allocator;
     const expand = macro.MacroEngine.expandSource;
