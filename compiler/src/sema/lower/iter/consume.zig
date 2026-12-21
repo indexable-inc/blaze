@@ -128,8 +128,10 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         try self.b.sealBlock(mapped);
         const outer = try self.emitLoadTyped(opt.val, 8, self.tctx.types.items(.a)[opt.ty]);
         const inner = if (flat.mapper) |mapper| try mapper.invoke(self, outer, typeck.TY_ERROR) else outer;
-        if (self.iterators.get(inner.val)) |generator| {
-            if (generator.builtin != .from_fn or generator.last != null) return error.UnsupportedConstruct;
+        const cursor = self.iterators.get(inner.val);
+        if (cursor != null and cursor.?.builtin == .from_fn) {
+            const generator = cursor.?;
+            if (generator.last != null) return error.UnsupportedConstruct;
             // end indicates an active generator. Keep its environment across next calls.
             try self.b.writeVar(flat.data, self.b.current_block, if (generator.source.kind == .void_val) try self.b.constU64(0) else generator.source.val);
             try self.b.writeVar(spec.end, self.b.current_block, try self.b.constU64(1));
@@ -149,7 +151,17 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         } else {
             const inner_ty = self.tctx.derefAll(inner.ty);
             if (inner_ty >= self.tctx.types.len) return error.UnsupportedConstruct;
-            const elem, const inner_data, const inner_count = switch (self.tctx.types.items(.tag)[inner_ty]) {
+            const elem, const inner_data, const inner_count = if (cursor) |it| blk: {
+                // Array::into_iter owns its remaining contiguous suffix. Carry
+                // that suffix through the same refill loop as a bare array.
+                if (it.builtin != .none or it.last != null or it.mode != .elements or it.cycle or
+                    it.reverse or it.borrow or it.flat_map != null or it.next_fn != null or
+                    self.tctx.types.items(.tag)[it.source.ty] != .array) return error.UnsupportedConstruct;
+                const ty = self.tctx.types.items(.a)[it.source.ty];
+                const start = try self.b.readVar(it.index, self.b.current_block);
+                const ptr = try self.b.gep(it.source.val, start, @max(self.tctx.layoutOf(ty).size, 1));
+                break :blk .{ ty, ptr, try remainingItems(self, it) };
+            } else switch (self.tctx.types.items(.tag)[inner_ty]) {
                 .array => .{ self.tctx.types.items(.a)[inner_ty], inner.val, try self.b.constU64(self.tctx.types.items(.b)[inner_ty]) },
                 .option_ty => .{ self.tctx.types.items(.a)[inner_ty], try self.b.gep(inner.val, try self.b.constU64(8), 1), try self.b.load64(inner.val, 0) },
                 else => blk: {

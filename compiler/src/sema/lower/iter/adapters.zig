@@ -118,13 +118,44 @@ pub fn filterItem(self: *FnLowerer, node: IterCallable, item: Val, header: Block
     try self.b.sealBlock(accepted);
 }
 
+// Only advertise exact bounds when all sources and adapters have known
+// cardinality. Inspect the whole chain before emitting any cursor reads.
+fn hasExactLength(self: *FnLowerer, spec: IterSpec) bool {
+    if (spec.builtin != .none or spec.next_fn != null or spec.cycle or spec.flat_map != null or
+        spec.set_op != null or spec.unbounded or spec.full_span != null or
+        (spec.mode != .elements and spec.mode != .chunks and spec.mode != .windows)) return false;
+    var current = spec.last;
+    while (current) |id| : (current = self.adapters.items[id].previous) switch (self.adapters.items[id].op) {
+        .copy, .map, .enumerate, .step, .take, .skip => {},
+        .zip => |rhs| if (!hasExactLength(self, rhs)) return false,
+        .filter, .filter_map, .take_while, .skip_while => return false,
+    };
+    return true;
+}
+
+pub fn exactLength(self: *FnLowerer, spec: IterSpec) !?ValueId {
+    if (!hasExactLength(self, spec)) return null;
+    return try remainingAt(self, spec, spec.last);
+}
+
 // A reversed enumerate or step_by counts outputs of its immediate input,
 // including earlier strides.
 fn remainingAt(self: *FnLowerer, spec: IterSpec, last: ?usize) anyerror!ValueId {
     const stage = self.adapters.items[last orelse return remainingItems(self, spec)];
     const n = try remainingAt(self, spec, stage.previous);
-    if (stage.op != .step) return n;
     const b = &self.b;
+    switch (stage.op) {
+        .zip, .take, .skip => {
+            const limit = if (stage.op == .zip)
+                try remainingAt(self, stage.op.zip, stage.op.zip.last)
+            else
+                try b.readVar(if (stage.op == .take) stage.op.take else stage.op.skip, b.current_block);
+            const clipped = try b.select(.u64, try b.cmp(.cmp_ult, n, limit), n, limit);
+            return if (stage.op == .skip) b.sub(n, clipped) else clipped;
+        },
+        .step => {},
+        .copy, .map, .enumerate, .filter, .filter_map, .take_while, .skip_while => return n,
+    }
     const stride = stage.op.step;
     const skip = try b.readVar(stride.skip, b.current_block);
     const tail = try b.cmp(.cmp_ult, skip, try b.urem(n, stride.width));
