@@ -1,0 +1,324 @@
+const std = @import("std");
+const ssa = @import("../../../ir/ssa/mod.zig");
+const Module = ssa.Module;
+const aarch64 = @import("../../aarch64.zig");
+const compileModule = aarch64.compileModule;
+const enc = aarch64.enc;
+const jit = @import("../../../tier0/tier0_aarch64.zig");
+const builtin = @import("builtin");
+
+const regalloc = @import("../regalloc.zig");
+
+fn expectNativeAllocation(scratch: std.mem.Allocator, func: *const ssa.Function, path: enum { forward, general }) !regalloc.Allocation {
+    try std.testing.expectEqual(path == .forward, (try regalloc.tryForward(scratch, func, &.{})) != null);
+    const expected = try regalloc.referenceAllocate(scratch, func, .native, &.{});
+    const actual = try regalloc.allocate(scratch, func, .native, &.{});
+    try std.testing.expectEqualDeep(expected.locs, actual.locs);
+    try std.testing.expectEqualSlices(u32, expected.iv_end, actual.iv_end);
+    try std.testing.expectEqualSlices(u32, expected.use_count, actual.use_count);
+    try std.testing.expectEqualSlices(u32, expected.single_user, actual.single_user);
+    try std.testing.expectEqualSlices(u5, expected.saved_callee[0..expected.saved_callee_len], actual.saved_callee[0..actual.saved_callee_len]);
+    inline for (.{ "has_calls", "outgoing_bytes", "locals_base", "spills_base", "frame_size", "lr_save_bytes" }) |field| {
+        try std.testing.expectEqual(@field(expected, field), @field(actual, field));
+    }
+    return actual;
+}
+
+test "native regalloc matches general scan at last use and under spill pressure" {
+    for ([_]usize{ 1, 13, 26 }) |width| {
+        errdefer std.debug.print("register pressure width {d}\n", .{width});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "pressure", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const k = try b.constU64(7);
+        var live: [26]ssa.ValueId = undefined;
+        for (live[0..width]) |*v| v.* = try b.add(x, y);
+        var sum = try b.mul(live[0], k);
+        for (live[1..width]) |v| sum = try b.add(sum, v);
+        try b.ret(sum);
+        const func = try b.finish();
+        const alloc = try expectNativeAllocation(a, &func, if (width < 26) .forward else .general);
+        const ops = func.insts.items(.op);
+        const param = std.mem.findScalar(ssa.Op, ops, .param).?;
+        try std.testing.expect(alloc.locs[std.mem.findScalar(ssa.Op, ops, .const_u64).?].tag == .remat);
+        if (width == 1) {
+            try std.testing.expect(alloc.locs[std.mem.findScalar(ssa.Op, ops, .add).?].val != alloc.locs[param].val);
+            try std.testing.expectEqual(alloc.locs[param].val, alloc.locs[std.mem.findScalar(ssa.Op, ops, .mul).?].val);
+        }
+        if (width == 26) try std.testing.expect(alloc.frame_size > alloc.spills_base);
+    }
+}
+
+test "native regalloc matches general scan for cross-block uses and phi edges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "diamond", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const merge = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    try b.branch(try b.cmp(.cmp_ult, x, y), left, right);
+    b.switchToBlock(left);
+    try b.writeVar(0, left, try b.add(x, y));
+    try b.jump(merge);
+    b.switchToBlock(right);
+    try b.writeVar(0, right, try b.sub(x, y));
+    try b.jump(merge);
+    b.switchToBlock(merge);
+    try b.sealBlock(merge);
+    try b.ret(try b.readVar(0, merge));
+    const func = try b.finish();
+    try std.testing.expect(std.mem.findScalar(ssa.Op, func.insts.items(.op), .phi) != null);
+    _ = try expectNativeAllocation(a, &func, .forward);
+}
+
+test "native regalloc preserves call-crossing values and stack offsets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "frame", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const p = try b.stackAlloc(24, 16);
+    try b.store64(p, x, 8);
+    const y = try b.call(0, .u64, &.{p});
+    try b.ret(try b.add(x, y));
+    const func = try b.finish();
+    const alloc = try expectNativeAllocation(a, &func, .forward);
+    const ops = func.insts.items(.op);
+    const param = std.mem.findScalar(ssa.Op, ops, .param).?;
+    try std.testing.expectEqual(19, alloc.locs[param].val);
+    try std.testing.expectEqual(32, alloc.locs[std.mem.findScalar(ssa.Op, ops, .stack_alloc).?].val);
+    const masks = [_]u32{1 << 9};
+    const partial = try regalloc.allocate(a, &func, .native, &masks);
+    try std.testing.expectEqual(10, partial.locs[param].val);
+    try std.testing.expectEqualDeep((try regalloc.referenceAllocate(a, &func, .native, &masks)).locs, partial.locs);
+}
+
+test "native regalloc rejects a self edge even for a small function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "loop", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    try b.branch(x, loop, exit);
+    b.switchToBlock(exit);
+    try b.ret(x);
+    const func = try b.finish();
+    _ = try expectNativeAllocation(a, &func, .general);
+}
+
+test "native regalloc orders equal starts by value id in a shuffled DAG" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "shuffled", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const exit = try b.createBlock();
+    const body = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(body);
+    b.switchToBlock(body);
+    const first = try b.add(x, x);
+    const second = try b.sub(first, x);
+    try b.jump(exit);
+    b.switchToBlock(exit);
+    try b.ret(try b.add(second, first));
+    const func = try b.finish();
+    const alloc = try regalloc.referenceAllocate(a, &func, .native, &.{});
+    const sum = func.blocks.items[exit].inst_end - 2;
+    const lhs = func.insts.items(.lhs)[sum];
+    const rhs = func.insts.items(.rhs)[sum];
+    try std.testing.expect(sum < rhs and rhs < lhs);
+    try std.testing.expectEqual(func.blocks.items[body].inst_end - 1, alloc.iv_end[rhs]);
+    try std.testing.expectEqual(alloc.iv_end[rhs], alloc.iv_end[lhs]);
+    try std.testing.expect(alloc.locs[rhs].tag == .reg and alloc.locs[lhs].tag == .reg);
+    try std.testing.expect(alloc.locs[rhs].val < alloc.locs[lhs].val);
+}
+
+fn stackTraffic(words: []const u32) struct { loads: usize, stores: usize } {
+    var loads: usize = 0;
+    var stores: usize = 0;
+    for (words) |word| {
+        // Load/store major opcode, Rn = SP. Includes pair saves and restores.
+        if (word & 0x0a00_03e0 != 0x0800_03e0) continue;
+        if (word & (1 << 22) != 0) loads += 1 else stores += 1;
+    }
+    return .{ .loads = loads, .stores = stores };
+}
+
+test "native IPRA keeps loop values across BL without spills and excludes a written x9" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |writes_x9| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "accumulate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const loop = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const bias = try b.param(0);
+        try b.writeVar(0, entry, try b.param(1));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(loop);
+        b.switchToBlock(loop);
+        const count = try b.readVar(0, loop);
+        const sum = try b.readVar(1, loop);
+        const term = try b.call(1, .u64, if (writes_x9) &.{count} else &.{});
+        const total = try b.add(sum, try b.add(bias, term));
+        const next = try b.sub(count, try b.constU64(1));
+        try b.writeVar(0, loop, next);
+        try b.writeVar(1, loop, total);
+        try b.branch(next, loop, exit);
+        b.switchToBlock(exit);
+        try b.ret(total);
+        _ = try module.addFunction(a, try b.finish());
+
+        var leaf = try ssa.SsaBuilder.init(a, "term", if (writes_x9) &.{.u64} else &.{}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(if (writes_x9) try leaf.param(0) else try leaf.constU64(3));
+        _ = try module.addFunction(a, try leaf.finish());
+
+        var image = try compileModule(a, &module, .native);
+        defer image.deinit(a);
+        var full = try @import("../module.zig").compileFullAbi(a, &module, .native);
+        defer full.deinit(a);
+        const target = image.fn_byte_offsets.items[1] / 4;
+        const words = image.words.items[0..target];
+        const baseline = full.words.items[0 .. full.fn_byte_offsets.items[1] / 4];
+        const mask = @import("../../../store/fn_summary.zig").computeArm64ClobberMask(image.words.items[target..]);
+        try std.testing.expectEqual(@as(u32, if (writes_x9) 0x201 else 1), mask);
+        if (!writes_x9) {
+            // Exercise a two-register leaf independently of the SSA emitter's
+            // preference for x9 as its first temporary.
+            const helper = [_]u32{ enc.movz(1, 3, 0), enc.movReg(0, 1), enc.RET };
+            const helper_mask = @import("../../../store/fn_summary.zig").computeArm64ClobberMask(&helper);
+            try std.testing.expectEqual(3, helper_mask);
+            const types = @import("../types.zig");
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const tmp = arena.allocator();
+            var code: std.ArrayListUnmanaged(u32) = .empty;
+            var calls: std.ArrayListUnmanaged(types.CallPatch) = .empty;
+            var addresses: std.ArrayListUnmanaged(types.FnAddrPatch) = .empty;
+            var rodata: std.ArrayListUnmanaged(types.RodataPatch) = .empty;
+            var globals: std.ArrayListUnmanaged(types.GlobalPatch) = .empty;
+            var externs: std.ArrayListUnmanaged(types.ExternPatch) = .empty;
+            const frame = try @import("../function.zig").compileFunction(tmp, tmp, tmp, &module.functions.items[0], .native, &.{ 0, helper_mask }, &code, &calls, &addresses, &rodata, &globals, &externs);
+            try std.testing.expectEqual(16, frame);
+            try std.testing.expectEqual(1, calls.items.len);
+            const pc = calls.items[0].word_idx;
+            code.items[pc] = enc.bl(@intCast(code.items.len - pc));
+            try std.testing.expectEqualSlices(u32, words, code.items);
+            try code.appendSlice(tmp, &helper);
+            if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+                try std.testing.expectEqual(40960, try jit.runJitRaw(code.items, 7, 4096, 0));
+            }
+        }
+        const bias_reg: u5 = if (writes_x9) 10 else 9;
+        try std.testing.expect(std.mem.findScalar(u32, words, enc.movReg(bias_reg, 0)) != null);
+        for (words, 0..) |word, pc| {
+            if (word == enc.bl(@intCast(target - pc))) break;
+        } else return error.MissingCall;
+        // Only the FP/LR pair may touch the stack.
+        try std.testing.expectEqual(16, image.fn_frame_sizes.items[0]);
+        const traffic = stackTraffic(words);
+        const conservative = stackTraffic(baseline);
+        try std.testing.expectEqual(1, traffic.loads);
+        try std.testing.expectEqual(1, traffic.stores);
+        try std.testing.expect(traffic.loads < conservative.loads and traffic.stores < conservative.stores);
+        try std.testing.expect(words.len < baseline.len);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            const n: u64 = 4096;
+            const expected: u64 = if (writes_x9) n * 7 + n * (n + 1) / 2 else n * 10;
+            try std.testing.expectEqual(expected, try jit.runJitRaw(image.words.items, 7, n, 0));
+            try std.testing.expectEqual(expected, try jit.runJitRaw(full.words.items, 7, n, 0));
+        }
+    }
+}
+
+test "native IPRA mutual recursion preserves full ABI on both edges" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    for ([_]ssa.FnId{ 1, 0 }) |other| {
+        var b = try ssa.SsaBuilder.init(a, "triangular", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const step = try b.createBlock();
+        const base = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        try b.branch(n, step, base);
+        b.switchToBlock(step);
+        const prev = try b.call(other, .u64, &.{try b.sub(n, try b.constU64(1))});
+        try b.ret(try b.add(n, prev));
+        b.switchToBlock(base);
+        try b.ret(n);
+        _ = try module.addFunction(a, try b.finish());
+    }
+    var image = try compileModule(a, &module, .native);
+    defer image.deinit(a);
+    var full = try @import("../module.zig").compileFullAbi(a, &module, .native);
+    defer full.deinit(a);
+    try std.testing.expectEqualSlices(u32, full.words.items, image.words.items);
+    for (image.fn_frame_sizes.items) |size| try std.testing.expectEqual(32, size);
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        try std.testing.expectEqual(528, try jit.runJitRaw(image.words.items, 32, 0, 0));
+    }
+}
+
+test "native IPRA propagates x10 through a forward call chain" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var caller = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer caller.deinit();
+    caller.switchToBlock(try caller.createBlock());
+    const live = try caller.param(0);
+    try caller.ret(try caller.add(live, try caller.call(1, .u64, &.{})));
+    _ = try module.addFunction(a, try caller.finish());
+
+    var middle = try ssa.SsaBuilder.init(a, "middle", &.{}, .u64);
+    defer middle.deinit();
+    middle.switchToBlock(try middle.createBlock());
+    try middle.ret(try middle.call(2, .u64, &.{ try middle.constU64(2), try middle.constU64(3) }));
+    _ = try module.addFunction(a, try middle.finish());
+
+    var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64 }, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    try leaf.ret(try leaf.add(try leaf.param(0), try leaf.param(1)));
+    _ = try module.addFunction(a, try leaf.finish());
+    var image = try compileModule(a, &module, .native);
+    defer image.deinit(a);
+    const words = image.words.items[0 .. image.fn_byte_offsets.items[1] / 4];
+    // x9 is local to middle, x10 and x11 are written only by leaf.
+    try std.testing.expect(std.mem.findScalar(u32, words, enc.movReg(12, 0)) != null);
+    try std.testing.expectEqual(16, image.fn_frame_sizes.items[0]);
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        try std.testing.expectEqual(42, try jit.runJitRaw(image.words.items, 37, 0, 0));
+    }
+}

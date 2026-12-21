@@ -109,7 +109,9 @@ pub const Store = struct {
         if (size < 64 or size > limit) return error.Corrupt;
         var map = try f.createMemoryMap(s.io, .{ .len = size, .protection = .{ .read = true, .write = false } });
         errdefer map.destroy(s.io);
-        const bytes = try jit.Store.verify(map.memory, c.dep_valid) orelse return error.Corrupt;
+        const bytes = jit.Store.verify(map.memory, c.dep_valid) catch |err| switch (err) {
+            error.KeyMismatch, error.Corrupt => return error.Corrupt,
+        };
         var reader = Io.Reader.fixed(bytes);
         const r = &reader;
         if (!std.mem.eql(u8, try r.take(magic.len), magic)) return error.Corrupt;

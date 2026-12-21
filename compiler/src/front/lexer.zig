@@ -12,6 +12,9 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const runs = @import("lex_runs.zig");
+const rules = @import("lex_scan.zig");
+const ParserScanner = rules.Scanner(.parser);
 
 pub const TokenTag = enum(u8) {
     eof = 0,
@@ -140,10 +143,7 @@ pub const TokenTag = enum(u8) {
     caret_eq, // ^=
 
     pub fn isWeakKeyword(self: TokenTag) bool {
-        return switch (self) {
-            .kw_macro_rules, .kw_union, .kw_default, .kw_auto, .kw_raw, .kw_try, .kw_gen => true,
-            else => false,
-        };
+        return self == .kw_macro_rules or (@backingInt(self) >= @backingInt(TokenTag.kw_union) and @backingInt(self) <= @backingInt(TokenTag.kw_gen));
     }
 
     pub fn isIdentLike(self: TokenTag) bool {
@@ -227,7 +227,7 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
         var k = i + 2;
         while (k < n and (src[k] == ' ' or src[k] == '\t' or src[k] == '\r')) : (k += 1) {}
         if (k >= n or src[k] != '[') {
-            i = scanRun(fast, .comment, src, i);
+            i = runs.scan(fast, .line, src, i);
         }
     }
 
@@ -236,363 +236,34 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
         const token_tag: TokenTag = token: {
             if (i == n) break :token .eof;
             const c = src[i];
-
-            switch (c) {
-                ' ', 0x09...0x0d => {
-                    i += 1;
-                    if (i < n and src[i] <= ' ') i = scanRun(fast, .space, src, i + 1);
-                    continue;
-                },
-
-                // Comments (`//`, `/* ... */` with nesting) vs `/` and `/=`.
-                '/' => {
-                    if (i + 1 < n) {
-                        const next = src[i + 1];
-                        if (next == '/') {
-                            if (i + 2 < n and (src[i + 2] == '/' or src[i + 2] == '!')) {
-                                doc_comment_count += 1;
-                            }
-                            i += 2;
-                            i = scanRun(fast, .comment, src, i);
-                            if (i < n) i += 1;
-                            continue;
-                        } else if (next == '*') {
-                            if (i + 2 < n and (src[i + 2] == '*' or src[i + 2] == '!')) {
-                                doc_comment_count += 1;
-                            }
-                            i += 2;
-                            var depth: u32 = 1;
-                            while (i < n and depth > 0) {
-                                i = scanRun(fast, .block, src, i);
-                                if (i == n) break;
-                                if (i + 1 < n and src[i] == '/' and src[i + 1] == '*') {
-                                    depth += 1;
-                                    i += 2;
-                                } else if (i + 1 < n and src[i] == '*' and src[i + 1] == '/') {
-                                    depth -= 1;
-                                    i += 2;
-                                } else {
-                                    i += 1;
-                                }
-                            }
-                            continue;
-                        } else if (next == '=') {
-                            i += 2;
-                            break :token .slash_eq;
-                        }
-                    }
-                    i += 1;
-                    break :token .slash;
-                },
-
-                // Identifiers, keywords, raw idents (`r#ident`), raw/byte/C strings (`r#"..."#`, `b"..."`, `br#"..."#`, `c"..."`, `cr#"..."#`, `b'a'`).
-                'a'...'z', 'A'...'Z', '_' => {
-                    // Check raw/byte/C literal prefixes before falling back to identifier.
-                    if (c == 'r') {
-                        if (i + 1 < n and src[i + 1] == '"') {
-                            i = scanRawString(fast, src, i + 1, 0);
-                            break :token .raw_str_lit;
-                        } else if (i + 1 < n and src[i + 1] == '#') {
-                            // Could be raw string `r#"..."#` OR raw identifier `r#ident`.
-                            var hashes: usize = 0;
-                            var k = i + 1;
-                            while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                            if (k < n and src[k] == '"') {
-                                i = scanRawString(fast, src, k, hashes);
-                                break :token .raw_str_lit;
-                            } else if (hashes == 1 and k < n and isIdentStartByte(src[k])) {
-                                i = scanIdentTail(fast, src, k);
-                                break :token .raw_ident;
-                            }
-                        }
-                    } else if (c == 'b') {
-                        if (i + 1 < n) {
-                            const next = src[i + 1];
-                            if (next == '"') {
-                                i = scanQuotedString(fast, src, i + 2);
-                                break :token .byte_str_lit;
-                            } else if (next == '\'') {
-                                i = scanCharLit(src, i + 2);
-                                break :token .byte_lit;
-                            } else if (next == 'r') {
-                                var hashes: usize = 0;
-                                var k = i + 2;
-                                while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                                if (k < n and src[k] == '"') {
-                                    i = scanRawString(fast, src, k, hashes);
-                                    break :token .raw_byte_str_lit;
-                                }
-                            }
-                        }
-                    } else if (c == 'c') {
-                        if (i + 1 < n) {
-                            const next = src[i + 1];
-                            if (next == '"') {
-                                i = scanQuotedString(fast, src, i + 2);
-                                break :token .c_str_lit;
-                            } else if (next == 'r') {
-                                var hashes: usize = 0;
-                                var k = i + 2;
-                                while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                                if (k < n and src[k] == '"') {
-                                    i = scanRawString(fast, src, k, hashes);
-                                    break :token .raw_c_str_lit;
-                                }
-                            }
-                        }
-                    }
-
-                    i = scanIdentTail(fast, src, i + 1);
-                    const word = src[start..i];
-                    const tag = classifyKeyword(word);
-                    break :token tag;
-                },
-
-                // Numeric literals (decimal, 0x, 0o, 0b, float, exponent, suffixes).
-                '0'...'9' => {
-                    const res = scanNumber(fast, src, i);
-                    i = res.end;
-                    break :token res.tag;
-                },
-
-                // Quoted string literal `"..."`.
-                '"' => {
-                    i = scanQuotedString(fast, src, i + 1);
-                    break :token .str_lit;
-                },
-
-                // Char literal `'a'`, `'\n'`, `'\u{...}'` vs Lifetime `'a`, `'static`, `'_`.
-                '\'' => {
-                    const res = scanTick(fast, src, i);
-                    i = res.end;
-                    break :token res.tag;
-                },
-
-                // Punctuation & operators.
-                '(' => {
-                    i += 1;
-                    break :token .l_paren;
-                },
-                ')' => {
-                    i += 1;
-                    break :token .r_paren;
-                },
-                '[' => {
-                    i += 1;
-                    break :token .l_bracket;
-                },
-                ']' => {
-                    i += 1;
-                    break :token .r_bracket;
-                },
-                '{' => {
-                    i += 1;
-                    break :token .l_brace;
-                },
-                '}' => {
-                    i += 1;
-                    break :token .r_brace;
-                },
-                ',' => {
-                    i += 1;
-                    break :token .comma;
-                },
-                ';' => {
-                    i += 1;
-                    break :token .semi;
-                },
-                '#' => {
-                    i += 1;
-                    break :token .pound;
-                },
-                '$' => {
-                    i += 1;
-                    break :token .dollar;
-                },
-                '?' => {
-                    i += 1;
-                    break :token .question;
-                },
-                '@' => {
-                    i += 1;
-                    break :token .at;
-                },
-                '~' => {
-                    i += 1;
-                    break :token .tilde;
-                },
-                ':' => {
-                    if (i + 1 < n and src[i + 1] == ':') {
-                        i += 2;
-                        break :token .colon_colon;
-                    } else {
-                        i += 1;
-                        break :token .colon;
-                    }
-                },
-                '.' => {
-                    if (i + 1 < n and src[i + 1] == '.') {
-                        if (i + 2 < n and src[i + 2] == '=') {
-                            i += 3;
-                            break :token .dot_dot_eq;
-                        } else if (i + 2 < n and src[i + 2] == '.') {
-                            i += 3;
-                            break :token .dot_dot_dot;
-                        } else {
-                            i += 2;
-                            break :token .dot_dot;
-                        }
-                    } else {
-                        i += 1;
-                        break :token .dot;
-                    }
-                },
-                '=' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .eq_eq;
-                    } else if (i + 1 < n and src[i + 1] == '>') {
-                        i += 2;
-                        break :token .fat_arrow;
-                    } else {
-                        i += 1;
-                        break :token .eq;
-                    }
-                },
-                '!' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .bang_eq;
-                    } else {
-                        i += 1;
-                        break :token .bang;
-                    }
-                },
-                '<' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .lt_eq;
-                    } else if (i + 1 < n and src[i + 1] == '<') {
-                        if (i + 2 < n and src[i + 2] == '=') {
-                            i += 3;
-                            break :token .shl_eq;
-                        } else {
-                            i += 2;
-                            break :token .shl;
-                        }
-                    } else {
-                        i += 1;
-                        break :token .lt;
-                    }
-                },
-                '>' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .gt_eq;
-                    } else if (i + 1 < n and src[i + 1] == '>') {
-                        if (i + 2 < n and src[i + 2] == '=') {
-                            i += 3;
-                            break :token .shr_eq;
-                        } else {
-                            i += 2;
-                            break :token .shr;
-                        }
-                    } else {
-                        i += 1;
-                        break :token .gt;
-                    }
-                },
-                '+' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .plus_eq;
-                    } else {
-                        i += 1;
-                        break :token .plus;
-                    }
-                },
-                '-' => {
-                    if (i + 1 < n and src[i + 1] == '>') {
-                        i += 2;
-                        break :token .arrow;
-                    } else if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .minus_eq;
-                    } else {
-                        i += 1;
-                        break :token .minus;
-                    }
-                },
-                '*' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .star_eq;
-                    } else {
-                        i += 1;
-                        break :token .star;
-                    }
-                },
-                '%' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .percent_eq;
-                    } else {
-                        i += 1;
-                        break :token .percent;
-                    }
-                },
-                '&' => {
-                    if (i + 1 < n and src[i + 1] == '&') {
-                        i += 2;
-                        break :token .amp_amp;
-                    } else if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .amp_eq;
-                    } else {
-                        i += 1;
-                        break :token .amp;
-                    }
-                },
-                '|' => {
-                    if (i + 1 < n and src[i + 1] == '|') {
-                        i += 2;
-                        break :token .pipe_pipe;
-                    } else if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .pipe_eq;
-                    } else {
-                        i += 1;
-                        break :token .pipe;
-                    }
-                },
-                '^' => {
-                    if (i + 1 < n and src[i + 1] == '=') {
-                        i += 2;
-                        break :token .caret_eq;
-                    } else {
-                        i += 1;
-                        break :token .caret;
-                    }
-                },
-                else => {
-                    // Non-ASCII UTF-8 identifier (or Unicode whitespace / symbol).
-                    if (c >= 0x80) {
-                        const cp_len = utf8SeqLen(c);
-                        if (isUnicodeWhitespace(src, i)) |ws_len| {
-                            i += ws_len;
-                            continue;
-                        }
-                        i = scanIdentTail(fast, src, @min(n, i + cp_len));
-                        break :token .ident;
-                    } else {
-                        i += 1;
-                        invalid_count += 1;
-                        break :token .invalid;
-                    }
-                },
+            if (runs.accepts(.space, c)) {
+                i = runs.scan(fast, .separator, src, i + 1);
+                continue;
             }
+            if (c == '/' and i + 1 < n) {
+                const next = src[i + 1];
+                if (next == '/' or next == '*') {
+                    if (i + 2 < n and (src[i + 2] == next or src[i + 2] == '!')) doc_comment_count += 1;
+                    i += 2;
+                    if (next == '/') {
+                        i = runs.scan(fast, .line, src, i);
+                        if (i < n) i += 1;
+                    } else i = rules.blockEnd(fast, src, i, null) orelse n;
+                    continue;
+                }
+            }
+            if (c >= 128) {
+                if (rules.isUnicodeWhitespace(src, i)) |width| {
+                    i += width;
+                    continue;
+                }
+            }
+            const t = ParserScanner.nextToken(fast, src[i..]);
+            i += t.end;
+            // The parser counts unknown bytes separately from malformed ticks.
+            if (t.tag == .invalid and c != '\'') invalid_count += 1;
+            break :token t.tag;
         };
-
         if (count == cap) {
             // MultiArrayList copies only the published prefix when growing.
             tokens.len = count;
@@ -618,7 +289,7 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
             // A single space is the common separator in generated tables.
             if (i < n and src[i] == ' ') {
                 i += 1;
-                if (i < n and src[i] <= ' ') i = scanRun(fast, .space, src, i + 1);
+                if (i < n and src[i] <= ' ') i = runs.scan(fast, .separator, src, i + 1);
             }
         }
     }
@@ -630,375 +301,15 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
     };
 }
 
-inline fn isIdentStartAscii(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
-}
-
-inline fn isIdentStartByte(c: u8) bool {
-    return isIdentStartAscii(c) or c >= 0x80;
-}
-
-inline fn isIdentContAscii(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
-}
-
-inline fn utf8SeqLen(lead: u8) usize {
-    if (lead < 0x80) return 1;
-    if ((lead & 0xE0) == 0xC0) return 2;
-    if ((lead & 0xF0) == 0xE0) return 3;
-    if ((lead & 0xF8) == 0xF0) return 4;
-    return 1;
-}
-
-fn isUnicodeWhitespace(src: []const u8, idx: usize) ?usize {
-    const n = src.len;
-    const b0 = src[idx];
-    // NBSP U+00A0: C2 A0, NEL U+0085: C2 85
-    if (b0 == 0xC2 and idx + 1 < n and (src[idx + 1] == 0xA0 or src[idx + 1] == 0x85)) return 2;
-    // U+2000..U+200A, U+2028, U+2029, U+202F: E2 80 ...
-    if (b0 == 0xE2 and idx + 2 < n and src[idx + 1] == 0x80) {
-        const b2 = src[idx + 2];
-        if ((b2 >= 0x80 and b2 <= 0x8A) or b2 == 0xA8 or b2 == 0xA9 or b2 == 0xAF) return 3;
-    }
-    // Ideographic space U+3000: E3 80 80
-    if (b0 == 0xE3 and idx + 2 < n and src[idx + 1] == 0x80 and src[idx + 2] == 0x80) return 3;
-    return null;
-}
-
-const Run = enum { space, comment, decimal, ident, hex, string, raw, block };
-const V = @Vector(16, u8);
-inline fn v(x: u8) V {
-    return @splat(x);
-}
-const Lanes = @Vector(16, bool);
-const little = @import("builtin").cpu.arch.endian() == .little;
-const Mask = if (little) u64 else u16;
-
-inline fn either(a: Lanes, b: Lanes) Lanes {
-    return @select(bool, a, @as(Lanes, @splat(true)), b);
-}
-
-// On little-endian NEON, SHRN packs two adjacent lane flags into each byte.
-inline fn vecMoveMask4(cond: Lanes) u64 {
-    const bytes = @select(u8, cond, v(0xff), v(0));
-    const words: @Vector(8, u16) = @bitCast(bytes);
-    const nibbles: @Vector(8, u8) = @truncate(words >> @as(@Vector(8, u4), @splat(4)));
-    return @bitCast(nibbles);
-}
-
-inline fn stops(comptime m: Run, b: V) Mask {
-    const digits = either((b -% v('0')) <= v(9), b == v('_'));
-    const letters = (b | v(32)) -% v('a');
-    const cond = switch (m) {
-        .space => b <= v(' '),
-        .ident => either(digits, letters <= v(25)),
-        .decimal => digits,
-        .hex => either(digits, letters <= v(5)),
-        .string => either(b == v('"'), b == v('\\')),
-        .raw => b == v('"'),
-        .comment => b == v('\n'),
-        .block => either(b == v('/'), b == v('*')),
-    };
-    const bits: Mask = if (comptime little) vecMoveMask4(cond) else @bitCast(cond);
-    return switch (m) {
-        .space, .ident, .decimal, .hex => ~bits,
-        .string, .raw, .comment, .block => bits,
-    };
-}
-inline fn prefixLength(comptime run: Run, bytes: V) usize {
-    return @ctz(stops(run, bytes)) >> (if (little) 2 else 0);
-}
-
-inline fn scanRun(comptime fast: bool, comptime run: Run, src: []const u8, start: usize) usize {
-    var i = start;
-    while (fast and src.len - i >= 16) : (i += 16) {
-        const count = prefixLength(run, src[i..][0..16].*);
-        if (count != 16) return i + count;
-    }
-    while (i < src.len) : (i += 1) {
-        const c = src[i];
-        const keep = switch (run) {
-            .space => c <= ' ',
-            .comment => c != '\n',
-            .decimal => std.ascii.isDigit(c) or c == '_',
-            .ident => isIdentContAscii(c),
-            .hex => isHexDigit(c) or c == '_',
-            .string => c != '"' and c != '\\',
-            .raw => c != '"',
-            .block => c != '/' and c != '*',
-        };
-        if (!keep) break;
-    }
-    return i;
-}
-
-fn scanIdentTail(comptime fast: bool, src: []const u8, start: usize) usize {
-    var i = start;
-    while (i < src.len) {
-        i = scanRun(fast, .ident, src, i);
-        if (i == src.len or src[i] < 0x80 or isUnicodeWhitespace(src, i) != null) break;
-        i = @min(src.len, i + utf8SeqLen(src[i]));
-    }
-    return i;
-}
-
-fn scanQuotedString(comptime fast: bool, src: []const u8, start: usize) usize {
-    var i = start;
-    const n = src.len;
-    while (i < n) {
-        i = scanRun(fast, .string, src, i);
-        if (i == n) break;
-        if (src[i] == '"') return i + 1;
-        i = @min(n, i + 2);
-    }
-    return n;
-}
-
-/// `quote_pos` points to the opening `"` of a raw string with `hashes` `#` chars.
-fn scanRawString(comptime fast: bool, src: []const u8, quote_pos: usize, hashes: usize) usize {
-    var i = quote_pos + 1;
-    const n = src.len;
-    while (i < n) {
-        const next_quote = scanRun(fast, .raw, src, i);
-        if (next_quote == n) return n;
-        var k = next_quote + 1;
-        var matched: usize = 0;
-        while (matched < hashes and k < n and src[k] == '#') {
-            k += 1;
-            matched += 1;
-        }
-        if (matched == hashes) return k;
-        i = next_quote + 1;
-    }
-    return n;
-}
-
-fn scanCharLit(src: []const u8, start: usize) usize {
-    var i = start;
-    const n = src.len;
-    if (i < n and src[i] == '\\') {
-        i = @min(n, i + 2);
-        while (i < n and src[i] != '\'' and src[i] != '\n') : (i += 1) {}
-        if (i < n and src[i] == '\'') return i + 1;
-        return i;
-    }
-    if (i < n) {
-        i = @min(n, i + utf8SeqLen(src[i]));
-        if (i < n and src[i] == '\'') return i + 1;
-    }
-    return i;
-}
-
-const ScanOutcome = struct { tag: TokenTag, end: usize };
-
-/// Disambiguates char literals (`'a'`, `'\''`, `'\u{1F600}'`, `'🦀'`) from lifetimes (`'a`, `'static`, `'_`).
-fn scanTick(comptime fast: bool, src: []const u8, tick_pos: usize) ScanOutcome {
-    const n = src.len;
-    const i = tick_pos + 1;
-    if (i >= n) return .{ .tag = .invalid, .end = n };
-
-    const c = src[i];
-    // Escaped char literal: `'\n'`, `'\''`, `'\x7f'`, `'\u{...}'`.
-    if (c == '\\') {
-        return .{ .tag = .char_lit, .end = scanCharLit(src, i) };
-    }
-
-    // Raw lifetime `'r#ident` (Rust 2021+).
-    if (c == 'r' and i + 2 < n and src[i + 1] == '#' and isIdentStartByte(src[i + 2])) {
-        return .{ .tag = .lifetime, .end = scanIdentTail(fast, src, i + 2) };
-    }
-
-    // Check if a single UTF-8 scalar is immediately followed by closing `'`.
-    const cp_len = utf8SeqLen(c);
-    const after_cp = @min(n, i + cp_len);
-    if (c != '\'' and c != '\n' and c != '\r' and after_cp < n and src[after_cp] == '\'') {
-        return .{ .tag = .char_lit, .end = after_cp + 1 };
-    }
-
-    // Lifetime `'ident` or `'_`.
-    if (isIdentStartByte(c)) {
-        return .{ .tag = .lifetime, .end = scanIdentTail(fast, src, after_cp) };
-    }
-
-    return .{ .tag = .invalid, .end = i };
-}
-
-fn scanNumber(comptime fast: bool, src: []const u8, start: usize) ScanOutcome {
-    const n = src.len;
-    var i = start;
-    var is_float = false;
-
-    if (src[i] == '0' and i + 1 < n) {
-        const prefix = src[i + 1];
-        if (prefix == 'x' or prefix == 'X') {
-            i += 2;
-            i = scanRun(fast, .hex, src, i);
-            i = scanLiteralSuffix(fast, src, i);
-            return .{ .tag = .int_lit, .end = i };
-        } else if (prefix == 'o' or prefix == 'O') {
-            i += 2;
-            while (i < n and ((src[i] >= '0' and src[i] <= '7') or src[i] == '_')) : (i += 1) {}
-            i = scanLiteralSuffix(fast, src, i);
-            return .{ .tag = .int_lit, .end = i };
-        } else if (prefix == 'b' or prefix == 'B') {
-            i += 2;
-            while (i < n and (src[i] == '0' or src[i] == '1' or src[i] == '_')) : (i += 1) {}
-            i = scanLiteralSuffix(fast, src, i);
-            return .{ .tag = .int_lit, .end = i };
-        }
-    }
-
-    i = scanRun(fast, .decimal, src, i);
-
-    // Fractional part: `.` followed by neither `.` nor ident-start (keeps `0..10` and `0.abs()` as int!).
-    if (i < n and src[i] == '.') {
-        const next_is_dot = (i + 1 < n and src[i + 1] == '.');
-        const next_is_ident = (i + 1 < n and isIdentStartByte(src[i + 1]));
-        if (!next_is_dot and !next_is_ident) {
-            is_float = true;
-            i += 1;
-            i = scanRun(fast, .decimal, src, i);
-        }
-    }
-
-    // Scientific exponent: `e`/`E` followed by optional `+`/`-` and digits.
-    if (i < n and (src[i] == 'e' or src[i] == 'E')) {
-        var k = i + 1;
-        if (k < n and (src[k] == '+' or src[k] == '-')) k += 1;
-        if (k < n and ((src[k] >= '0' and src[k] <= '9') or src[k] == '_')) {
-            is_float = true;
-            i = k;
-            i = scanRun(fast, .decimal, src, i);
-        }
-    }
-
-    // Optional numeric type suffix (e.g. `u64`, `usize`, `i32`, `f64`).
-    const suffix_start = i;
-    i = scanLiteralSuffix(fast, src, i);
-    if (!is_float and i > suffix_start) {
-        const suf = src[suffix_start..i];
-        if (std.mem.eql(u8, suf, "f32") or std.mem.eql(u8, suf, "f64") or std.mem.eql(u8, suf, "f16") or std.mem.eql(u8, suf, "f128")) {
-            is_float = true;
-        }
-    }
-
-    return .{ .tag = if (is_float) .float_lit else .int_lit, .end = i };
-}
-
-inline fn isHexDigit(c: u8) bool {
-    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
-}
-
-fn scanLiteralSuffix(comptime fast: bool, src: []const u8, start: usize) usize {
-    if (start < src.len and isIdentStartAscii(src[start])) {
-        return scanIdentTail(fast, src, start + 1);
-    }
-    return start;
-}
-
-/// Branch-predicted length + first-byte Rust keyword classifier (~1-2 ns/ident).
-inline fn classifyKeyword(word: []const u8) TokenTag {
-    return switch (word.len) {
-        2 => switch (word[0]) {
-            'a' => if (word[1] == 's') .kw_as else .ident,
-            'f' => if (word[1] == 'n') .kw_fn else .ident,
-            'i' => switch (word[1]) {
-                'f' => .kw_if,
-                'n' => .kw_in,
-                else => .ident,
-            },
-            else => .ident,
-        },
-        3 => switch (word[0]) {
-            'd' => if (std.mem.eql(u8, word, "dyn")) .kw_dyn else .ident,
-            'f' => if (std.mem.eql(u8, word, "for")) .kw_for else .ident,
-            'g' => if (std.mem.eql(u8, word, "gen")) .kw_gen else .ident,
-            'l' => if (std.mem.eql(u8, word, "let")) .kw_let else .ident,
-            'm' => switch (word[1]) {
-                'o' => if (word[2] == 'd') .kw_mod else .ident,
-                'u' => if (word[2] == 't') .kw_mut else .ident,
-                else => .ident,
-            },
-            'p' => if (std.mem.eql(u8, word, "pub")) .kw_pub else .ident,
-            'r' => switch (word[1]) {
-                'a' => if (word[2] == 'w') .kw_raw else .ident,
-                'e' => if (word[2] == 'f') .kw_ref else .ident,
-                else => .ident,
-            },
-            't' => if (std.mem.eql(u8, word, "try")) .kw_try else .ident,
-            'u' => if (std.mem.eql(u8, word, "use")) .kw_use else .ident,
-            else => .ident,
-        },
-        4 => switch (word[0]) {
-            'a' => if (std.mem.eql(u8, word, "auto")) .kw_auto else .ident,
-            'e' => switch (word[1]) {
-                'l' => if (std.mem.eql(u8, word, "else")) .kw_else else .ident,
-                'n' => if (std.mem.eql(u8, word, "enum")) .kw_enum else .ident,
-                else => .ident,
-            },
-            'i' => if (std.mem.eql(u8, word, "impl")) .kw_impl else .ident,
-            'l' => if (std.mem.eql(u8, word, "loop")) .kw_loop else .ident,
-            'm' => if (std.mem.eql(u8, word, "move")) .kw_move else .ident,
-            's' => if (std.mem.eql(u8, word, "self")) .kw_self else .ident,
-            'S' => if (std.mem.eql(u8, word, "Self")) .kw_Self else .ident,
-            't' => switch (word[1]) {
-                'r' => if (std.mem.eql(u8, word, "true")) .kw_true else .ident,
-                'y' => if (std.mem.eql(u8, word, "type")) .kw_type else .ident,
-                else => .ident,
-            },
-            else => .ident,
-        },
-        5 => switch (word[0]) {
-            'a' => switch (word[1]) {
-                's' => if (std.mem.eql(u8, word, "async")) .kw_async else .ident,
-                'w' => if (std.mem.eql(u8, word, "await")) .kw_await else .ident,
-                else => .ident,
-            },
-            'b' => if (std.mem.eql(u8, word, "break")) .kw_break else .ident,
-            'c' => switch (word[1]) {
-                'o' => if (std.mem.eql(u8, word, "const")) .kw_const else .ident,
-                'r' => if (std.mem.eql(u8, word, "crate")) .kw_crate else .ident,
-                else => .ident,
-            },
-            'f' => if (std.mem.eql(u8, word, "false")) .kw_false else .ident,
-            'm' => if (std.mem.eql(u8, word, "match")) .kw_match else .ident,
-            's' => if (std.mem.eql(u8, word, "super")) .kw_super else .ident,
-            't' => if (std.mem.eql(u8, word, "trait")) .kw_trait else .ident,
-            'u' => if (std.mem.eql(u8, word, "union")) .kw_union else .ident,
-            'w' => switch (word[2]) {
-                'e' => if (std.mem.eql(u8, word, "where")) .kw_where else .ident,
-                'i' => if (std.mem.eql(u8, word, "while")) .kw_while else .ident,
-                else => .ident,
-            },
-            else => .ident,
-        },
-        6 => switch (word[0]) {
-            'e' => if (std.mem.eql(u8, word, "extern")) .kw_extern else .ident,
-            'r' => if (std.mem.eql(u8, word, "return")) .kw_return else .ident,
-            's' => switch (word[2]) {
-                'a' => if (std.mem.eql(u8, word, "static")) .kw_static else .ident,
-                'r' => if (std.mem.eql(u8, word, "struct")) .kw_struct else .ident,
-                else => .ident,
-            },
-            'u' => if (std.mem.eql(u8, word, "unsafe")) .kw_unsafe else .ident,
-            else => .ident,
-        },
-        7 => if (std.mem.eql(u8, word, "default")) .kw_default else .ident,
-        8 => if (std.mem.eql(u8, word, "continue")) .kw_continue else .ident,
-        11 => if (std.mem.eql(u8, word, "macro_rules")) .kw_macro_rules else .ident,
-        else => .ident,
-    };
-}
-
 test "SIMD runs stop at the same byte as scalar scanning in every lane" {
-    inline for (comptime std.meta.tags(Run)) |run| {
-        const fill: u8 = if (run == .space) ' ' else '0';
+    inline for (comptime std.meta.tags(runs.Mode)) |run| {
+        const fill: u8 = if (run == .space or run == .separator) ' ' else '0';
         var src: [16]u8 = @splat(fill);
         for (0..16) |lane| {
             for (0..256) |byte| {
                 src[lane] = @intCast(byte);
-                const expected: usize = if (scanRun(false, run, src[lane .. lane + 1], 0) == 1) 16 else lane;
-                try std.testing.expectEqual(expected, prefixLength(run, src));
+                const expected: usize = if (runs.scan(false, run, src[lane .. lane + 1], 0) == 1) 16 else lane;
+                try std.testing.expectEqual(expected, runs.prefixLength(run, src));
             }
             src[lane] = fill;
         }

@@ -33,7 +33,7 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (rhs.tag == .remat and ra != XZR) {
         const imm = func.constValueAt(rhs.val);
         const shift: u6 = @truncate(imm);
-        const mask = if (mode == .native and (op == .bit_and or op == .bit_or or op == .bit_xor)) enc.encodeLogicalImm64(imm) else null;
+        const mask = if (mode == .native and (op == .bit_and or op == .bit_or or op == .bit_xor)) enc.encodeLogicalImm64(imm) else if (op == .bit_and) enc.LogicalImm64.lowMask(imm) else null;
         const word: ?u32 = switch (op) {
             .add => if (imm <= 4095) enc.addImm(rd, ra, @intCast(imm), false) else null,
             .sub => if (imm <= 4095) enc.subImm(rd, ra, @intCast(imm), false) else null,
@@ -42,10 +42,7 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
             .asr => if (shift == 0) enc.movReg(rd, ra) else enc.asrImm(rd, ra, shift),
             .bit_or => if (mask) |m| enc.orrImm(rd, ra, m) else null,
             .bit_xor => if (imm == std.math.maxInt(u64)) enc.mvnReg(rd, ra) else if (mask) |m| enc.eorImm(rd, ra, m) else null,
-            .bit_and => if (mask) |m| enc.andImm(rd, ra, m) else if (imm != 0 and imm != std.math.maxInt(u64) and (imm & (imm + 1)) == 0)
-                enc.andMaskImm(rd, ra, @intCast(@ctz(~imm)))
-            else
-                null,
+            .bit_and => if (mask) |m| enc.andImm(rd, ra, m) else null,
             else => null,
         };
         if (word) |inst| {
@@ -275,8 +272,9 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
         if (right and ops[i] == .bit_and and ops[other] == .const_u64) {
             const mask = func.constValueAt(other);
             const width = @ctz(~mask);
-            if (width > 0 and width < 64 and width + k <= 64 and mask & (mask +% 1) == 0)
-                break :inst enc.ubfx(rd, rm, k, @intCast(width));
+            if (width < 64 and mask & (mask +% 1) == 0) {
+                if (enc.BitRange.init(k, width)) |range| break :inst enc.ubfx(rd, rm, range);
+            }
         }
         const rn = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[other], SCR1);
         break :inst switch (ops[i]) {

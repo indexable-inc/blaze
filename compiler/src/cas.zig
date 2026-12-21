@@ -9,6 +9,7 @@
 //!   verify-once BLAKE3 `.zbp` serialization with 1-bit tamper rejection across
 //!   header, entry table, and payload.
 
+const wire = @import("store/cas_pack.zig");
 const std = @import("std");
 const cpu_features = @import("cpu_features.zig");
 const builtin = @import("builtin");
@@ -216,23 +217,10 @@ pub const StringInterner = struct {
             pos = (pos + 1) & mask;
         }
 
-        if (self.bytes.items.len > std.math.maxInt(u32) or text.len > std.math.maxInt(u32) - self.bytes.items.len) {
-            return error.OutOfMemory;
-        }
         if (self.count() >= std.math.maxInt(u32)) return error.OutOfMemory;
-
-        // Guard against aliased subslices pointing inside `self.bytes` before reallocation.
-        var aliased_copy: ?[]u8 = null;
-        defer if (aliased_copy) |buf| gpa.free(buf);
-        const safe_text = if (slicesOverlap(self.bytes.items, text)) blk: {
-            const copy = try gpa.dupe(u8, text);
-            aliased_copy = copy;
-            break :blk copy;
-        } else text;
-
-        const off: u32 = @intCast(self.bytes.items.len);
-        const len: u32 = @intCast(safe_text.len);
-        try self.bytes.appendSlice(gpa, safe_text);
+        const off = try appendRecord(&self.bytes, gpa, text);
+        errdefer self.bytes.items.len = off;
+        const len: u32 = @intCast(text.len);
         const sym_idx: u32 = @intCast(self.spans.len);
         try self.spans.append(gpa, .{ .off = off, .len = len, .hash = h });
         self.slots[pos] = sym_idx + 1;
@@ -412,22 +400,10 @@ pub const PackSlab = struct {
             try self.rehash(gpa, self.index_slots.len * 2);
         }
 
-        if (self.payload.items.len > std.math.maxInt(u32) or data.len > std.math.maxInt(u32) - self.payload.items.len) {
-            return error.OutOfMemory;
-        }
         if (self.entries.len >= std.math.maxInt(u32)) return error.OutOfMemory;
-
-        var aliased_copy: ?[]u8 = null;
-        defer if (aliased_copy) |buf| gpa.free(buf);
-        const safe_data = if (slicesOverlap(self.payload.items, data)) blk: {
-            const copy = try gpa.dupe(u8, data);
-            aliased_copy = copy;
-            break :blk copy;
-        } else data;
-
-        const off: u32 = @intCast(self.payload.items.len);
-        const len: u32 = @intCast(safe_data.len);
-        try self.payload.appendSlice(gpa, safe_data);
+        const off = try appendRecord(&self.payload, gpa, data);
+        errdefer self.payload.items.len = off;
+        const len: u32 = @intCast(data.len);
         const idx: u32 = @intCast(self.entries.len);
         try self.entries.append(gpa, .{
             .id = id,
@@ -457,79 +433,24 @@ pub const PackSlab = struct {
     pub fn serialize(self: *const PackSlab, gpa: Allocator) Allocator.Error![]u8 {
         const entry_count: u32 = @intCast(self.entries.len);
         const payload_len: u32 = @intCast(self.payload.items.len);
-        const table_bytes = @as(usize, entry_count) * entry_record_size;
-        const total = header_size + table_bytes + payload_len;
-
+        const total = wire.encodedSize(entry_count, payload_len) catch return error.OutOfMemory;
         const out = try gpa.alloc(u8, total);
-        errdefer gpa.free(out);
-
-        @memcpy(out[0..4], &magic);
-        std.mem.writeInt(u32, out[4..8], format_version, .little);
-        std.mem.writeInt(u32, out[8..12], entry_count, .little);
-        std.mem.writeInt(u32, out[12..16], payload_len, .little);
-
-        const ids = self.entries.items(.id);
-        const offs = self.entries.items(.offset);
-        const lens = self.entries.items(.len);
-        const kinds = self.entries.items(.kind);
-
-        var cursor: usize = header_size;
-        for (0..self.entries.len) |i| {
-            @memcpy(out[cursor .. cursor + 32], &ids[i]);
-            std.mem.writeInt(u32, out[cursor + 32 ..][0..4], offs[i], .little);
-            std.mem.writeInt(u32, out[cursor + 36 ..][0..4], lens[i], .little);
-            out[cursor + 40] = @backingInt(kinds[i]);
-            out[cursor + 41] = 0;
-            out[cursor + 42] = 0;
-            out[cursor + 43] = 0;
-            cursor += entry_record_size;
-        }
-
-        @memcpy(out[cursor .. cursor + payload_len], self.payload.items);
-
-        // Seal header prefix [0..16] + body [48..total] into [16..48].
-        var hasher = Blake3.init(.{});
-        hasher.update("blaze.pack.slab.v1:");
-        hasher.update(out[0..16]);
-        hasher.update(out[header_size..total]);
-        hasher.final(out[16..48]);
-
+        wire.encode(self, out);
         return out;
     }
 
     /// Verify-once `.zbp` loader: checks magic, version, whole-slab BLAKE3 digest,
     /// entry bounds, and every entry's content digest. Any 1-bit flip anywhere is rejected.
     pub fn deserializeVerified(gpa: Allocator, bytes: []const u8) PackError!PackSlab {
-        if (bytes.len < header_size) return error.TruncatedPack;
-        if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.InvalidMagic;
-        const ver = std.mem.readInt(u32, bytes[4..8], .little);
-        if (ver != format_version) return error.UnsupportedVersion;
-
-        const entry_count = std.mem.readInt(u32, bytes[8..12], .little);
-        const payload_len = std.mem.readInt(u32, bytes[12..16], .little);
-        const table_bytes = std.math.mul(usize, entry_count, entry_record_size) catch return error.TruncatedPack;
-        const body_bytes = std.math.add(usize, table_bytes, payload_len) catch return error.TruncatedPack;
-        const expected_total = std.math.add(usize, header_size, body_bytes) catch return error.TruncatedPack;
-        if (bytes.len != expected_total) return error.TruncatedPack;
-
-        // Verify whole-slab BLAKE3 seal first (rejects any 1-bit tamper in header/table/payload).
-        var expected_digest: ContentId = undefined;
-        var hasher = Blake3.init(.{});
-        hasher.update("blaze.pack.slab.v1:");
-        hasher.update(bytes[0..16]);
-        hasher.update(bytes[header_size..expected_total]);
-        hasher.final(&expected_digest);
-        if (!std.mem.eql(u8, bytes[16..48], &expected_digest)) {
-            return error.CorruptHeaderDigest;
-        }
-
+        const header = try wire.verify(bytes);
+        const entry_count = header.entry_count;
+        const payload_slice = header.payload;
+        const payload_len = payload_slice.len;
         var slab = PackSlab{};
         errdefer slab.deinit(gpa);
 
         try slab.entries.ensureTotalCapacity(gpa, entry_count);
         try slab.payload.ensureTotalCapacity(gpa, payload_len);
-        const payload_start = header_size + table_bytes;
-        const payload_slice = bytes[payload_start .. payload_start + payload_len];
         slab.payload.appendSliceAssumeCapacity(payload_slice);
 
         if (entry_count > 0) {
@@ -539,15 +460,11 @@ pub const PackSlab = struct {
         var cursor: usize = header_size;
         var expected_offset: u32 = 0;
         for (0..entry_count) |i| {
-            const id: ContentId = bytes[cursor..][0..32].*;
-            const off = std.mem.readInt(u32, bytes[cursor + 32 ..][0..4], .little);
-            const len = std.mem.readInt(u32, bytes[cursor + 36 ..][0..4], .little);
-            const kind_raw = bytes[cursor + 40];
-            if (bytes[cursor + 41] != 0 or bytes[cursor + 42] != 0 or bytes[cursor + 43] != 0) {
-                return error.CorruptEntryBounds;
-            }
-            const kind = std.enums.fromInt(EntryKind, kind_raw) orelse return error.InvalidEntryKind;
-
+            const entry = try wire.readEntry(bytes[cursor..][0..entry_record_size]);
+            const id = entry.id;
+            const off = entry.offset;
+            const len = entry.len;
+            const kind = entry.kind;
             // Enforce contiguous non-overlapping payload slices and unique IDs (prevents
             // quadratic probing and repeated-hashing DoS on crafted packs).
             if (off != expected_offset) return error.CorruptEntryBounds;
@@ -559,12 +476,7 @@ pub const PackSlab = struct {
             const actual_id = contentIdFor(kind, payload_slice[off..end]);
             if (!idEql(id, actual_id)) return error.CorruptEntryDigest;
 
-            slab.entries.appendAssumeCapacity(.{
-                .id = id,
-                .offset = off,
-                .len = len,
-                .kind = kind,
-            });
+            slab.entries.appendAssumeCapacity(entry);
             slab.insertSlot(id, @intCast(i));
             cursor += entry_record_size;
         }
@@ -597,26 +509,33 @@ pub const PackSlab = struct {
     }
 
     fn rehash(self: *PackSlab, gpa: Allocator, new_cap: usize) Allocator.Error!void {
-        const cap = std.math.ceilPowerOfTwo(usize, @max(64, new_cap)) catch std.math.maxInt(usize);
+        const cap = std.math.ceilPowerOfTwo(usize, @max(64, new_cap)) catch return error.OutOfMemory;
         const new_slots = try gpa.alloc(u32, cap);
         @memset(new_slots, empty_slot);
-        const mask = cap - 1;
-        const ids = self.entries.items(.id);
-        for (0..self.entries.len) |i| {
-            var pos: usize = @truncate(slotHash(ids[i]) & mask);
-            while (new_slots[pos] != empty_slot) {
-                pos = (pos + 1) & mask;
-            }
-            new_slots[pos] = @intCast(i + 1);
-        }
         if (self.index_slots.len > 0) gpa.free(self.index_slots);
         self.index_slots = new_slots;
+        for (self.entries.items(.id), 0..) |id, i| self.insertSlot(id, @intCast(i));
     }
 
     inline fn slotHash(id: ContentId) u64 {
         return std.mem.readInt(u64, id[0..8], .little);
     }
 };
+
+/// A record may borrow this arena. Roll back to the returned offset
+/// if adding the corresponding metadata fails.
+fn appendRecord(arena: *std.ArrayListUnmanaged(u8), gpa: Allocator, data: []const u8) Allocator.Error!u32 {
+    const off = arena.items.len;
+    if (off > std.math.maxInt(u32) or data.len > std.math.maxInt(u32) - off) return error.OutOfMemory;
+    if (slicesOverlap(arena.items, data) and off + data.len > arena.capacity) {
+        const copy = try gpa.dupe(u8, data);
+        defer gpa.free(copy);
+        try arena.appendSlice(gpa, copy);
+    } else {
+        try arena.appendSlice(gpa, data);
+    }
+    return @intCast(off);
+}
 
 fn slicesOverlap(backing: []const u8, probe: []const u8) bool {
     if (backing.len == 0 or probe.len == 0) return false;

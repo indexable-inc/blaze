@@ -274,7 +274,7 @@ pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), page
         // An early return proves readability only through the first hit.
         // Peel at page boundaries before issuing any speculative load.
         if (page_safe) {
-            try code.appendSlice(allocator, &.{ enc.ubfx(9, 3, 0, 12), enc.cmpImm(9, 4096 - width) });
+            try code.appendSlice(allocator, &.{ enc.ubfx(9, 3, comptime enc.BitRange.init(0, 12).?), enc.cmpImm(9, 4096 - width) });
             crossings[idx] = code.items.len;
             try code.append(allocator, enc.NOP);
         }

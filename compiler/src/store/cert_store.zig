@@ -57,20 +57,7 @@ fn readExact(dir: Dir, path: []const u8, comptime n: usize) ![n]u8 {
     return buf[0..n].*;
 }
 
-fn publish(dir: Dir, path: []const u8, bytes: []const u8, comptime replace: bool) !void {
-    var tmp = try dir.dir.createFileAtomic(dir.io, path, .{ .replace = replace });
-    defer tmp.deinit(dir.io);
-    try tmp.file.writeStreamingAll(dir.io, bytes);
-    try tmp.file.sync(dir.io);
-    if (replace) return tmp.replace(dir.io);
-    tmp.link(dir.io) catch |err| switch (err) {
-        error.PathAlreadyExists => {
-            const existing = try readExact(dir, path, @sizeOf(CertRecord.Wire));
-            if (!std.mem.eql(u8, &existing, bytes)) return error.ValIdCollision;
-        },
-        else => return err,
-    };
-}
+const publication = @import("publication.zig");
 
 const Index = enum {
     model,
@@ -96,9 +83,16 @@ const Index = enum {
 pub fn put(dir: Dir, rec: CertRecord) !void {
     const bytes = rec.encode();
     const id = hash(&bytes);
-    try publish(dir, &std.fmt.bytesToHex(id, .lower), &bytes, false);
-    try publish(dir, &Index.model.path(rec.model_valid), &id, true);
-    try publish(dir, &Index.spec.path(rec.spec_valid), &id, true);
+    const name = std.fmt.bytesToHex(id, .lower);
+    publication.write(dir.io, dir.dir, &name, &.{&bytes}, .{ .sync = .file, .mode = .immutable }) catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            const existing = try readExact(dir, &name, @sizeOf(CertRecord.Wire));
+            if (!std.mem.eql(u8, &existing, &bytes)) return error.ValIdCollision;
+        },
+        else => return err,
+    };
+    try publication.write(dir.io, dir.dir, &Index.model.path(rec.model_valid), &.{&id}, .{ .sync = .file });
+    try publication.write(dir.io, dir.dir, &Index.spec.path(rec.spec_valid), &.{&id}, .{ .sync = .file });
 }
 
 pub fn getByModel(dir: Dir, model_valid: Id) !?CertRecord {
@@ -146,14 +140,14 @@ test "certificate rejects redirected indices, truncation, tampering and object c
     var bytes = example.encode();
     const id = hash(&bytes);
     const wrong: Id = @splat(0);
-    try publish(dir, &Index.spec.path(wrong), &id, true);
+    try publication.write(dir.io, dir.dir, &Index.spec.path(wrong), &.{&id}, .{ .sync = .file });
     try t.expectError(error.Corrupt, getBySpec(dir, wrong));
     const name = std.fmt.bytesToHex(id, .lower);
     bytes[101] ^= 1;
-    try publish(dir, &name, &bytes, true);
+    try publication.write(dir.io, dir.dir, &name, &.{&bytes}, .{ .sync = .file });
     try t.expectError(error.Corrupt, getByModel(dir, example.model_valid));
     try t.expectError(error.ValIdCollision, put(dir, example));
-    try publish(dir, &name, bytes[0..139], true);
+    try publication.write(dir.io, dir.dir, &name, &.{bytes[0..139]}, .{ .sync = .file });
     try t.expectError(error.Corrupt, getBySpec(dir, example.spec_valid));
 }
 

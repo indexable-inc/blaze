@@ -74,13 +74,13 @@ fn verify(b: []const u8, f: Format, len: usize) StoreError!Hash {
     return digest;
 }
 
-fn finish(gpa: Allocator, path: []const u8, b: []u8, f: Format, fields: [4]u32, extra: u64) StoreError!void {
+fn finish(path: []const u8, b: []u8, f: Format, fields: [4]u32, extra: u64) StoreError!void {
     b[0..4].* = f.magic().*;
     put(b, 1, 1);
     for (fields, 2..) |v, i| put(b, i, v);
     std.mem.writeInt(u64, b[24..32], extra, .little);
     b[32..64].* = f.digest(b);
-    try publish(gpa, path, b);
+    try publish(path, b);
 }
 
 pub const BzoInput = struct { code_words: []const u32, rodata: []const u8, relocs: []const Reloc, mode: CompileMode = .jit, compiler_abi: u64 = 1 };
@@ -140,7 +140,7 @@ pub fn writeBzoAtomic(gpa: Allocator, file_path: []const u8, input: BzoInput) St
     @memcpy(b[64..codeEnd(n)], std.mem.sliceAsBytes(input.code_words));
     @memcpy(b[codeEnd(n)..end], std.mem.sliceAsBytes(input.relocs));
     @memcpy(b[end..], input.rodata);
-    try finish(gpa, file_path, b, .bzo, .{ n, r, d, @backingInt(input.mode) }, input.compiler_abi);
+    try finish(file_path, b, .bzo, .{ n, r, d, @backingInt(input.mode) }, input.compiler_abi);
 }
 
 pub fn openBzoMmapVerified(file_path: []const u8) StoreError!MappedBzo {
@@ -201,11 +201,6 @@ pub const ItemStore = struct {
     }
 };
 
-fn checkedPath(path: []const u8) StoreError![std.posix.PATH_MAX - 1:0]u8 {
-    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidKey;
-    return std.posix.toPosixPath(path) catch error.IoError;
-}
-
 fn makeDir(path: []const u8) StoreError!void {
     if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidKey;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -240,35 +235,10 @@ fn mapFile(path: []const u8) StoreError!Mapping {
     return mapReadOnly(file, io, size);
 }
 
-extern "c" fn mkstemp(template: [*:0]u8) c_int;
-
-fn publish(gpa: std.mem.Allocator, path: []const u8, bytes: []const u8) StoreError!void {
-    if (windows) {
-        if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidKey;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var tmp = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch return error.IoError;
-        defer tmp.deinit(io);
-        tmp.file.writeStreamingAll(io, bytes) catch return error.IoError;
-        return tmp.replace(io) catch error.IoError;
-    }
-    const z = try checkedPath(path);
-    const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}.tmp.XXXXXX", .{path}, 0);
-    defer gpa.free(tmp);
-    const fd = mkstemp(tmp.ptr);
-    if (fd < 0) return error.IoError;
-    errdefer _ = std.c.unlink(tmp.ptr);
-    {
-        errdefer _ = std.c.close(fd);
-        var remaining = bytes;
-        while (remaining.len != 0) {
-            const n = std.c.write(fd, remaining.ptr, @min(remaining.len, 1 << 30));
-            if (n < 0 and std.posix.errno(n) == .INTR) continue;
-            if (n <= 0) return error.IoError;
-            remaining = remaining[@intCast(n)..];
-        }
-    }
-    if (std.c.close(fd) != 0) return error.IoError;
-    if (std.c.rename(tmp.ptr, &z) != 0) return error.IoError;
+fn publish(path: []const u8, bytes: []const u8) StoreError!void {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidKey;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    @import("publication.zig").write(io, .cwd(), path, &.{bytes}, .{ .kind = .private }) catch return error.IoError;
 }
 
 pub const ExportEntry = struct { item_name: []const u8, sig_hash: Hash, export_slice: []const u8 };
@@ -418,7 +388,7 @@ pub fn writeZbpAtomic(gpa: Allocator, file_path: []const u8, entries: []const Ex
         no += e.item_name.len;
         eo += e.export_slice.len;
     }
-    try finish(gpa, file_path, b, .zbp, .{ n, s, names, exports }, 0);
+    try finish(file_path, b, .zbp, .{ n, s, names, exports }, 0);
 }
 
 test "mapped snapshots and single-bit corruption" {
@@ -483,7 +453,7 @@ test "pack structure is checked even with a matching digest" {
         @memcpy(b, pack.mapping);
         put(b, field, 0xffffffff);
         b[32..64].* = Format.zbp.digest(b);
-        try publish(g, path, b);
+        try publish(path, b);
         try t.expectError(expected, openZbpMmapVerified(path));
     }
 }

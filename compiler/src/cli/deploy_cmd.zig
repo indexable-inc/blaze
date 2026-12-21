@@ -19,10 +19,7 @@ pub fn run(init: std.process.Init, args: []const Bytes, out: *Io.Writer) !u8 {
     const pkg = try bundle.DeployPackage.decode(bytes);
     const m = pkg.manifest;
     if (flags.out) |dest| {
-        var f = try cwd().createFileAtomic(io, dest, .{ .replace = true });
-        defer f.deinit(io);
-        try f.file.writeStreamingAll(io, bytes);
-        try f.replace(io);
+        try @import("../store/publication.zig").write(io, cwd(), dest, &.{bytes}, .{});
     }
     const id = cas.formatHex(m.bundle_id);
     const val = cas.formatHex(m.val_id);

@@ -4,7 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const darwin = builtin.os.tag.isDarwin();
-const apple_silicon = darwin and builtin.cpu.arch == .aarch64;
+const executable = @import("../codegen/executable_memory.zig");
 
 extern "c" fn blaze_slot_call3(entry: usize, slot_table: usize, a0: u64, a1: u64, a2: u64) u64;
 
@@ -50,7 +50,7 @@ pub const HotSwapResult = struct {
 };
 
 pub const SlotTableJit = struct {
-    slab: []align(std.heap.page_size_min) u8,
+    slab: executable.Pages,
     cursor: usize,
     slots: []align(8) usize,
     spans: []SlotSpan,
@@ -68,20 +68,7 @@ pub const SlotTableJit = struct {
         @memset(slots, 0);
         @memset(spans, .{ .byte_offset = 0, .byte_len = 0, .version = 0 });
 
-        const slab = if (builtin.os.tag == .windows) try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), slab_bytes) else try std.posix.mmap(
-            null,
-            slab_bytes,
-            if (darwin)
-                .{ .READ = true, .WRITE = true, .EXEC = true }
-            else
-                .{ .READ = true, .WRITE = true },
-            if (darwin)
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }
-            else
-                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            -1,
-            0,
-        );
+        const slab = try executable.map(slab_bytes, .slots);
         return .{
             .slab = slab,
             .cursor = 0,
@@ -92,7 +79,7 @@ pub const SlotTableJit = struct {
     }
 
     pub fn deinit(self: *SlotTableJit) void {
-        if (builtin.os.tag == .windows) std.heap.page_allocator.free(self.slab) else std.posix.munmap(self.slab);
+        std.heap.PageAllocator.unmap(self.slab);
         self.allocator.free(self.spans);
         self.allocator.free(self.slots);
         self.* = undefined;
@@ -116,7 +103,7 @@ pub const SlotTableJit = struct {
         const dest = self.slab[off..end];
         const new_addr = @intFromPtr(dest.ptr);
 
-        @import("tier0_aarch64.zig").publishJitBytes(dest, bytes);
+        executable.publish(dest, bytes);
 
         @atomicStore(usize, &self.slots[slot], new_addr, .release);
         self.spans[slot] = .{ .byte_offset = off, .byte_len = bytes.len, .version = version };
@@ -149,7 +136,7 @@ pub const SlotTableJit = struct {
         const entry = @atomicLoad(usize, &self.slots[slot], .acquire);
         if (entry == 0) return error.EmptySlot;
         // The portable RW mapping supports inspection only.
-        if (!apple_silicon) return error.UnsupportedPlatform;
+        if (!executable.live) return error.UnsupportedPlatform;
         return blaze_slot_call3(entry, @intFromPtr(self.slots.ptr), a0, a1, a2);
     }
 

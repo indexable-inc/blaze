@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const arm_host = builtin.cpu.arch == .aarch64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
 const x86_host = builtin.cpu.arch == .x86_64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux or builtin.os.tag == .windows);
 const supported = arm_host or x86_host;
-const darwin_jit = arm_host and builtin.os.tag.isDarwin();
+const executable = @import("executable_memory.zig");
 const X86Module = @import("x86_64.zig").CompiledModule;
 const Allocator = std.mem.Allocator;
 const aarch64 = @import("aarch64.zig");
@@ -111,17 +111,6 @@ pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
     blaze_test_longjmp(buf, if (code == 0) 101 else code);
 }
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-fn beginWrite() void {
-    if (darwin_jit) pthread_jit_write_protect_np(0);
-}
-fn endWrite(bytes: []u8) void {
-    if (darwin_jit) {
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(bytes.ptr, bytes.len);
-    }
-}
-
 const Arm = struct {
     const enc = aarch64.enc;
     fn patchAddress(buf: []u8, word_idx: u32, rd: u5, addr: u64) void {
@@ -136,38 +125,7 @@ const Arm = struct {
         words[idx] = enc.adrp(rd, @intCast(pages));
         words[idx + 1] = enc.addImm(rd, rd, @truncate(target), false);
     }
-
-    fn flush(mem: []u8) void {
-        // Architectural AArch64 data/instruction cache synchronization using exact
-        // CTR_EL0 minimum line sizes (handles 32B, 64B, and 128B cores safely).
-        const ctr_el0 = asm ("mrs %[ret], ctr_el0"
-            : [ret] "=r" (-> u64),
-        );
-        const dline_bytes: usize = @as(usize, 4) << @as(u6, @truncate((ctr_el0 >> 16) & 0xF));
-        const iline_bytes: usize = @as(usize, 4) << @as(u6, @truncate(ctr_el0 & 0xF));
-
-        const start_addr: usize = @intFromPtr(mem.ptr);
-        const end_addr: usize = start_addr + mem.len;
-        var addr: usize = start_addr & ~(dline_bytes - 1);
-        while (addr < end_addr) : (addr += dline_bytes) {
-            asm volatile ("dc cvau, %[p]"
-                :
-                : [p] "r" (addr),
-                : .{ .memory = true });
-        }
-        asm volatile ("dsb ish" ::: .{ .memory = true });
-        addr = start_addr & ~(iline_bytes - 1);
-        while (addr < end_addr) : (addr += iline_bytes) {
-            asm volatile ("ic ivau, %[p]"
-                :
-                : [p] "r" (addr),
-                : .{ .memory = true });
-        }
-        asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
-    }
 };
-
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 
@@ -247,7 +205,7 @@ pub fn traceExit(code: u64) callconv(.c) noreturn {
 pub const JitArena = struct {
     symbols: crash.Table,
 
-    mem: []align(std.heap.page_size_min) u8,
+    mem: executable.Pages,
     globals: []u8,
     fn_byte_offsets: []u32,
     code_bytes: usize,
@@ -294,13 +252,7 @@ pub const JitArena = struct {
         if (raw_bytes.len == 0) return error.EmptyImage;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
-        const page_size: usize = std.heap.pageSize();
-        const mapped_len = std.mem.alignForward(usize, if (lazy != null) Lazy.capacity else raw_bytes.len, page_size);
-
-        const mem: []align(std.heap.page_size_min) u8 = if (darwin_jit)
-            try std.posix.mmap(null, mapped_len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0)
-        else
-            @alignCast((std.heap.PageAllocator.map(mapped_len, .fromByteUnits(page_size)) orelse return error.OutOfMemory)[0..mapped_len]);
+        const mem = try executable.map(if (lazy != null) Lazy.capacity else raw_bytes.len, .image);
         errdefer std.heap.PageAllocator.unmap(mem);
 
         const offsets = try allocator.dupe(u32, compiled.fn_byte_offsets.items);
@@ -339,8 +291,8 @@ pub const JitArena = struct {
         };
 
         {
-            beginWrite();
-            defer endWrite(mem[0..raw_bytes.len]);
+            executable.beginWrite();
+            defer if (executable.live) executable.endWrite(mem[0..raw_bytes.len]);
             @memcpy(mem[0..raw_bytes.len], raw_bytes);
             if (x86) try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
             for (gp_list) |gp| {
@@ -350,10 +302,7 @@ pub const JitArena = struct {
                 Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
             }
         }
-        if (!darwin_jit) {
-            try std.process.protectMemory(mem, .{ .read = true, .execute = true });
-            if (arm_host) Arm.flush(mem[0..raw_bytes.len]);
-        }
+        try executable.seal(mem, raw_bytes.len);
 
         if (lazy) |l| {
             l.mem = mem;
@@ -580,22 +529,22 @@ pub const Lazy = struct {
             if (self.cursor + stride > data_base) return error.BranchOutOfRange;
             const slot = try self.newSlot(self.cursor);
             const bytes = self.mem[self.cursor..][0..stride];
-            beginWrite();
+            executable.beginWrite();
             stubWords(@ptrCast(@alignCast(bytes.ptr)), slot);
-            endWrite(bytes);
+            executable.endWrite(bytes);
             self.cursor += stride;
         }
         const ro = m.rodata.items;
         if (ro.len > capacity - data_base) return error.BranchOutOfRange;
         const bytes = self.mem[data_base..][0..ro.len];
         if (ro.len != self.copied or self.vtables != m.vtable_entries.items.len) {
-            beginWrite();
+            executable.beginWrite();
             @memcpy(bytes[self.copied..], ro[self.copied..]);
             for (m.vtable_entries.items[self.vtables..]) |v| {
                 const delta = @as(i64, @intCast(self.slots.items[v.callee].stub)) - @as(i64, @intCast(data_base + v.rodata_offset));
                 std.mem.writeInt(i32, bytes[v.rodata_offset..][0..4], @intCast(delta), .little);
             }
-            endWrite(bytes[self.copied..]);
+            executable.endWrite(bytes[self.copied..]);
             self.copied = ro.len;
             self.vtables = m.vtable_entries.items.len;
         }
@@ -614,9 +563,7 @@ pub const Lazy = struct {
     fn patch(self: *Lazy, site: usize, target: usize, link: bool) void {
         const delta: i26 = @intCast(@divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(site)), 4));
         const bytes = self.mem[site..][0..4];
-        beginWrite();
-        @atomicStore(u32, @as(*u32, @ptrCast(@alignCast(bytes.ptr))), if (link) enc.bl(delta) else enc.b(delta), .release);
-        endWrite(bytes);
+        executable.patch(@ptrCast(@alignCast(bytes.ptr)), if (link) enc.bl(delta) else enc.b(delta));
     }
 
     fn resolve(target: *usize) callconv(.c) usize {
@@ -664,9 +611,7 @@ pub const Lazy = struct {
         for (globals.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, @intFromPtr(self.globals.ptr) + p.offset);
         for (externs.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
         const dest = self.mem[base..][0..bytes.len];
-        beginWrite();
-        @memcpy(dest, bytes);
-        endWrite(dest);
+        executable.publish(dest, bytes);
         self.cursor += dest.len;
         self.count += 1;
         slot.body = base;

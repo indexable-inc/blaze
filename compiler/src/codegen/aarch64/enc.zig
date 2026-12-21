@@ -1,6 +1,6 @@
 //! Bit-exact AArch64 instruction encoders.
 const types = @import("types.zig");
-const Cond = types.Cond;
+pub const Cond = types.Cond;
 const SFI_BASE_REG = types.SFI_BASE_REG;
 const Neon = @import("../neon_kernels.zig").NeonEnc;
 pub const andByteW = Neon.andByteW;
@@ -52,28 +52,43 @@ pub fn hasHbc() bool {
     return hostFeature("hw.optional.arm.FEAT_HBC");
 }
 
-pub inline fn cnt(rd: u5, rn: u5) u32 {
-    return 0xDAC0_1C00 | (@as(u32, rn) << 5) | rd;
-}
-
+pub const cnt = TwoRegisters(0xDAC0_1C00).encode;
 pub inline fn cntW(rd: u5, rn: u5) u32 {
     return cnt(rd, rn) & 0x7FFF_FFFF;
 }
 
-pub inline fn ctz(rd: u5, rn: u5) u32 {
-    return 0xDAC0_1800 | (@as(u32, rn) << 5) | rd;
-}
-
+pub const ctz = TwoRegisters(0xDAC0_1800).encode;
 pub inline fn ctzW(rd: u5, rn: u5) u32 {
     return ctz(rd, rn) & 0x7FFF_FFFF;
 }
 
-pub inline fn abs(rd: u5, rn: u5) u32 {
-    return 0xDAC0_2000 | (@as(u32, rn) << 5) | rd;
-}
-
+pub const abs = TwoRegisters(0xDAC0_2000).encode;
 pub inline fn absW(rd: u5, rn: u5) u32 {
     return abs(rd, rn) & 0x7FFF_FFFF;
+}
+
+fn ThreeRegisters(comptime opcode: u32) type {
+    return struct {
+        pub inline fn encode(rd: u5, rn: u5, rm: u5) u32 {
+            return opcode | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+        }
+    };
+}
+
+fn UnsignedOffset(comptime opcode: u32) type {
+    return struct {
+        pub inline fn encode(rt: u5, rn: u5, offset: u12) u32 {
+            return opcode | (@as(u32, offset) << 10) | (@as(u32, rn) << 5) | rt;
+        }
+    };
+}
+
+fn TwoRegisters(comptime opcode: u32) type {
+    return struct {
+        pub inline fn encode(rd: u5, rn: u5) u32 {
+            return opcode | (@as(u32, rn) << 5) | rd;
+        }
+    };
 }
 
 // Both formats use bit 0 of opc for unsigned and bit 1 for minimum.
@@ -122,7 +137,15 @@ pub inline fn cbnzW(rt: u5, word_delta: i19) u32 {
 }
 pub const NOP: u32 = 0xD503_201F;
 pub const BTI_C: u32 = 0xD503_245F;
-pub const RET: u32 = 0xD65F_03C0;
+pub const RET = retReg(types.LR);
+
+pub inline fn retReg(rn: u5) u32 {
+    return 0xD65F_0000 | (@as(u32, rn) << 5);
+}
+
+pub inline fn br(rn: u5) u32 {
+    return 0xD61F_0000 | (@as(u32, rn) << 5);
+}
 
 pub inline fn brk(imm16: u16) u32 {
     return 0xD420_0000 | (@as(u32, imm16) << 5);
@@ -146,10 +169,6 @@ pub inline fn asrImm(rd: u5, rn: u5, shift: u6) u32 {
 
 pub inline fn lslImm(rd: u5, rn: u5, shift: u6) u32 {
     return 0xD340_0000 | (@as(u32, @as(u6, 0) -% shift) << 16) | (@as(u32, 63 - shift) << 10) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn andMaskImm(rd: u5, rn: u5, ones: u6) u32 {
-    return 0x9240_0000 | (@as(u32, ones - 1) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
 pub inline fn ldar64(rt: u5, rn: u5) u32 {
@@ -225,18 +244,12 @@ pub inline fn movn(rd: u5, imm16: u16, hw: u2) u32 {
     return 0x9280_0000 | (@as(u32, hw) << 21) | (@as(u32, imm16) << 5) | rd;
 }
 
-pub inline fn addReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x8B00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
+pub const addReg = ThreeRegisters(0x8B00_0000).encode;
 pub inline fn addRegLsl(rd: u5, rn: u5, rm: u5, shift: u6) u32 {
     return 0x8B00_0000 | (@as(u32, rm) << 16) | (@as(u32, shift) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
-pub inline fn subReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xCB00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
+pub const subReg = ThreeRegisters(0xCB00_0000).encode;
 pub inline fn addImm(rd: u5, rn: u5, imm12: u12, shift12: bool) u32 {
     const sh: u32 = if (shift12) 1 << 22 else 0;
     return 0x9100_0000 | sh | (@as(u32, imm12) << 10) | (@as(u32, rn) << 5) | rd;
@@ -265,42 +278,19 @@ pub inline fn cmpWReg(rn: u5, rm: u5) u32 {
     return 0x6B00_001F | (@as(u32, rm) << 16) | (@as(u32, rn) << 5);
 }
 
-pub inline fn umulhReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9BC0_7C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn smulhReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9B40_7C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn addsReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xAB00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn adcReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9A00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn sbcReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xDA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn adcsReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xBA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn subsReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xEB00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn sbcsReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xFA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
+pub const umulhReg = ThreeRegisters(0x9BC0_7C00).encode;
+pub const smulhReg = ThreeRegisters(0x9B40_7C00).encode;
+pub const addsReg = ThreeRegisters(0xAB00_0000).encode;
+pub const adcReg = ThreeRegisters(0x9A00_0000).encode;
+pub const sbcReg = ThreeRegisters(0xDA00_0000).encode;
+pub const adcsReg = ThreeRegisters(0xBA00_0000).encode;
+pub const subsReg = ThreeRegisters(0xEB00_0000).encode;
+pub const sbcsReg = ThreeRegisters(0xFA00_0000).encode;
 pub inline fn blr(rn: u5) u32 {
     return 0xD63F_0000 | (@as(u32, rn) << 5);
 }
 
+pub const mul = mulReg;
 pub inline fn mulReg(rd: u5, rn: u5, rm: u5) u32 {
     return maddReg(rd, rn, rm, types.XZR);
 }
@@ -317,42 +307,18 @@ pub inline fn msubReg(rd: u5, rn: u5, rm: u5, ra: u5) u32 {
     return multiplyAccumulate(0x9B00_8000, rd, rn, rm, ra);
 }
 
-pub inline fn udivReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9AC0_0800 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn sdivReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9AC0_0C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn andReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x8A00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn orrReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xAA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
+pub const udivReg = ThreeRegisters(0x9AC0_0800).encode;
+pub const sdivReg = ThreeRegisters(0x9AC0_0C00).encode;
+pub const andReg = ThreeRegisters(0x8A00_0000).encode;
+pub const orrReg = ThreeRegisters(0xAA00_0000).encode;
 pub inline fn mvnReg(rd: u5, rn: u5) u32 {
     return 0xAA20_03E0 | (@as(u32, rn) << 16) | rd;
 }
 
-pub inline fn eorReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0xCA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn lslvReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9AC0_2000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn lsrvReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9AC0_2400 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
-pub inline fn asrvReg(rd: u5, rn: u5, rm: u5) u32 {
-    return 0x9AC0_2800 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
-}
-
+pub const eorReg = ThreeRegisters(0xCA00_0000).encode;
+pub const lslvReg = ThreeRegisters(0x9AC0_2000).encode;
+pub const lsrvReg = ThreeRegisters(0x9AC0_2400).encode;
+pub const asrvReg = ThreeRegisters(0x9AC0_2800).encode;
 pub inline fn cset(rd: u5, cond: Cond) u32 {
     const inv: u32 = @backingInt(cond.invert());
     return 0x9A9F_07E0 | (inv << 12) | rd;
@@ -367,30 +333,12 @@ pub inline fn csneg(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
 }
 
 // Unsigned-offset memory ops
-pub inline fn ldrbImm(rt: u5, rn: u5, uimm12: u12) u32 {
-    return 0x3940_0000 | (@as(u32, uimm12) << 10) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn strbImm(rt: u5, rn: u5, uimm12: u12) u32 {
-    return 0x3900_0000 | (@as(u32, uimm12) << 10) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldr32Imm(rt: u5, rn: u5, uimm12_scaled4: u12) u32 {
-    return 0xB940_0000 | (@as(u32, uimm12_scaled4) << 10) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn str32Imm(rt: u5, rn: u5, uimm12_scaled4: u12) u32 {
-    return 0xB900_0000 | (@as(u32, uimm12_scaled4) << 10) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn ldr64Imm(rt: u5, rn: u5, uimm12_scaled8: u12) u32 {
-    return 0xF940_0000 | (@as(u32, uimm12_scaled8) << 10) | (@as(u32, rn) << 5) | rt;
-}
-
-pub inline fn str64Imm(rt: u5, rn: u5, uimm12_scaled8: u12) u32 {
-    return 0xF900_0000 | (@as(u32, uimm12_scaled8) << 10) | (@as(u32, rn) << 5) | rt;
-}
-
+pub const ldrbImm = UnsignedOffset(0x3940_0000).encode;
+pub const strbImm = UnsignedOffset(0x3900_0000).encode;
+pub const ldr32Imm = UnsignedOffset(0xB940_0000).encode;
+pub const str32Imm = UnsignedOffset(0xB900_0000).encode;
+pub const ldr64Imm = UnsignedOffset(0xF940_0000).encode;
+pub const str64Imm = UnsignedOffset(0xF900_0000).encode;
 // Register-offset byte load `[Xn, Xm]` for fast `memchr` loop
 pub inline fn ldrbReg(rt: u5, rn: u5, rm: u5) u32 {
     // size=00, V=0, opc=01, option=011(LSL), S=0
@@ -462,16 +410,19 @@ pub inline fn fcvtzsD(rd: u5, vn: u5) u32 {
     return 0x9E78_0000 | (@as(u32, vn) << 5) | rd;
 }
 
-// Pair load/store (signed offset, scaled by 8)
-pub inline fn stp64(rt1: u5, rt2: u5, rn: u5, imm7_scaled8: i7) u32 {
-    const u7_bits: u32 = @as(u7, @bitCast(imm7_scaled8));
-    return 0xA900_0000 | (u7_bits << 15) | (@as(u32, rt2) << 10) | (@as(u32, rn) << 5) | rt1;
+// Pair displacements count eight-byte elements, including for writeback.
+fn Pair(comptime opcode: u32) type {
+    return struct {
+        pub inline fn encode(rt: u5, rt2: u5, rn: u5, offset: i7) u32 {
+            const scaled: u32 = @as(u7, @bitCast(offset));
+            return opcode | (scaled << 15) | (@as(u32, rt2) << 10) | (@as(u32, rn) << 5) | rt;
+        }
+    };
 }
-
-pub inline fn ldp64(rt1: u5, rt2: u5, rn: u5, imm7_scaled8: i7) u32 {
-    const u7_bits: u32 = @as(u7, @bitCast(imm7_scaled8));
-    return 0xA940_0000 | (u7_bits << 15) | (@as(u32, rt2) << 10) | (@as(u32, rn) << 5) | rt1;
-}
+pub const stp64 = Pair(0xA900_0000).encode;
+pub const ldp64 = Pair(0xA940_0000).encode;
+pub const stpPre = Pair(0xA980_0000).encode;
+pub const ldpPost = Pair(0xA8C0_0000).encode;
 
 // Control flow & PC-relative addressing
 pub inline fn b(word_delta: i26) u32 {
@@ -521,15 +472,29 @@ pub inline fn csetm(rd: u5, cond: Cond) u32 {
     return 0xDA9F_03E0 | (@as(u32, @backingInt(cond.invert())) << 12) | rd;
 }
 
-pub inline fn ubfx(rd: u5, rn: u5, lsb: u6, width: u6) u32 {
-    const last = lsb + (width - 1);
-    return 0xD340_0000 | (@as(u32, lsb) << 16) | (@as(u32, last) << 10) | (@as(u32, rn) << 5) | rd;
+pub const BitRange = struct {
+    first: u6,
+    last: u6,
+
+    pub fn init(first: u6, width: u7) ?BitRange {
+        if (width == 0 or width > 64 - @as(u7, first)) return null;
+        return .{ .first = first, .last = @intCast(first + (width - 1)) };
+    }
+};
+
+pub inline fn ubfx(rd: u5, rn: u5, range: BitRange) u32 {
+    return 0xD340_0000 | (@as(u32, range.first) << 16) | (@as(u32, range.last) << 10) | (@as(u32, rn) << 5) | rd;
 }
 
 pub const LogicalImm64 = struct {
     n: u1,
     immr: u6,
     imms: u6,
+
+    pub fn lowMask(value: u64) ?LogicalImm64 {
+        if (value == 0 or value & (value +% 1) != 0 or value == ~@as(u64, 0)) return null;
+        return .{ .n = 1, .immr = 0, .imms = @intCast(@ctz(~value) - 1) };
+    }
 
     inline fn bits(self: LogicalImm64) u32 {
         return (@as(u32, self.n) << 22) | (@as(u32, self.immr) << 16) | (@as(u32, self.imms) << 10);

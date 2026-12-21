@@ -350,8 +350,7 @@ const SpeculativePrewarm = struct {
 pub const Daemon = struct {
     fn rootDigest(d: *Daemon, payload: []const u8) ![32]u8 {
         if (payload.len <= 32 or payload[payload.len - 1] != 0) return error.InvalidRoots;
-        var key: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(payload, &key, .{});
+        const key = @import("../cas.zig").hashRaw(payload);
         if (d.snapshot) |*s| {
             if (std.mem.eql(u8, &s.key, &key) and s.clean()) return s.value;
             s.deinit();

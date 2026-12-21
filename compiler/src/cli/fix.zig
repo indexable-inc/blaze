@@ -1,5 +1,6 @@
 //! Plan against unexpanded disk bytes. All slices live in the check arena.
 const std = @import("std");
+const publication = @import("../store/publication.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Bytes = []const u8;
@@ -249,14 +250,6 @@ const Plan = struct {
         if (create) try base.createDirPath(p.io, "checkpoints");
         return base.openDir(p.io, "checkpoints", .{ .follow_symlinks = false });
     }
-    fn atomic(p: Plan, dir: Io.Dir, file: Bytes, data: Bytes, permissions: Io.File.Permissions) !void {
-        var tmp = try dir.createFileAtomic(p.io, file, .{ .replace = true, .permissions = permissions });
-        defer tmp.deinit(p.io);
-        try tmp.file.writeStreamingAll(p.io, data);
-        try tmp.file.sync(p.io);
-        try tmp.replace(p.io);
-    }
-
     fn absolute(p: Plan, dir: Io.Dir, path: Bytes) !Bytes {
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const len = try dir.realPath(p.io, &buf);
@@ -291,8 +284,8 @@ const Plan = struct {
         }
         const data = try std.json.Stringify.valueAlloc(p.a, entries, .{});
         const id = try digest(p.a, data);
-        try p.atomic(store, try fmt(p.a, "{s}.chk", .{id}), data, .default_file);
-        try p.atomic(store, "latest", id, .default_file);
+        try publication.write(p.io, store, try fmt(p.a, "{s}.chk", .{id}), &.{data}, .{ .sync = .file });
+        try publication.write(p.io, store, "latest", &.{id}, .{ .sync = .file });
         return id;
     }
 
@@ -322,7 +315,7 @@ const Plan = struct {
         const stat = try p.dir.statFile(p.io, file, .{ .follow_symlinks = false });
         if (stat.kind != .file or !eq(expected, try p.read(p.dir, file))) return error.WorkspaceChanged;
         if (snapshot) |src| return p.publishClone(src, p.dir, file, data, stat.permissions);
-        try p.atomic(p.dir, file, data, stat.permissions);
+        try publication.write(p.io, p.dir, file, &.{data}, .{ .kind = .{ .preserve = stat.permissions }, .sync = .file });
     }
     fn commit(p: Plan, changes: []const Change) !void {
         var written: usize = 0;

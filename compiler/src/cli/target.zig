@@ -219,7 +219,7 @@ pub const Input = struct {
     id: ?valid_store.ValId = null,
     quiet: bool = false,
 
-    pub fn select(target: Target, tmp: Allocator, io: Io, environ: std.process.Environ, executable: bool) !Input {
+    pub fn select(target: Target, tmp: Allocator, io: Io, environ: std.process.Environ, command: Command) !Input {
         var local = target;
         var locked = false;
         if (target.positional) |arg| {
@@ -229,7 +229,7 @@ pub const Input = struct {
                 locked = remote.has_cargo_lock;
             }
         }
-        return .{ .has_cargo_lock = locked, .path = try local.selectPath(tmp, io, executable), .quiet = target.quiet, .json_errors = target.json_errors };
+        return .{ .has_cargo_lock = locked, .path = try local.selectPath(tmp, io, commands.get(command).executable), .quiet = target.quiet, .json_errors = target.json_errors };
     }
 
     pub fn load(self: Input, gpa: Allocator, io: Io, options: workspace.LoadOptions) !workspace.Workspace {
@@ -248,10 +248,198 @@ pub const Input = struct {
         return if (self.id != null) 0 else elapsedMs(start, end);
     }
 
-    pub fn hint(_: Input, a: Allocator, files: usize, ms: f64) !report.Hint {
+    pub fn hint(self: Input, a: Allocator, files: usize, ms: f64, requested: bool) !?report.Hint {
+        if (!requested or self.quiet or self.id != null) return null;
         return .{
             .text = try std.fmt.allocPrint(a, "Save ~{d:.1} ms/run ({d} files) {s} run `blaze explain fast-run` for details", .{ ms, files, if (common.cfg.format == .plain) "--" else "—" }),
             .command = "blaze explain fast-run",
         };
     }
 };
+
+pub const Command = enum { build, check, run, tests, import_source };
+const commands = std.EnumArray(Command, struct { executable: bool, release: bool }).init(.{
+    .build = .{ .executable = true, .release = true },
+    .check = .{ .executable = false, .release = false },
+    .run = .{ .executable = true, .release = true },
+    .import_source = .{ .executable = false, .release = false },
+    .tests = .{ .executable = false, .release = true },
+});
+
+pub const Options = struct {
+    command: Command,
+    jobs: u32 = 0,
+    stats: bool = false,
+    release: bool = false,
+    tests: bool = false,
+    deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty,
+
+    pub fn consume(self: *Options, gpa: Allocator, target: *Target, args: []const Bytes, i: *usize) !bool {
+        if (self.command == .import_source) {
+            if (refreshFlag(args[i.*])) {
+                target.refresh = true;
+                return true;
+            }
+        } else if (try target.option(args, i)) return true;
+        if (try tryJobs(args, i, &self.jobs)) return true;
+        const arg = args[i.*];
+        if (eq(arg, "--stats")) {
+            self.stats = true;
+        } else if (eq(arg, "--release") and commands.get(self.command).release) {
+            self.release = true;
+        } else if (eq(arg, "--test")) {
+            self.tests = true;
+        } else {
+            const separate = eq(arg, "--dep") and (self.command == .import_source or i.* + 1 < args.len);
+            if (!separate and !std.mem.startsWith(u8, arg, "--dep=")) return false;
+            const value = if (separate) blk: {
+                if (self.command == .import_source) break :blk try common.nextValue(args, i);
+                i.* += 1;
+                break :blk args[i.*];
+            } else arg["--dep=".len..];
+            const dep = parseDepSpec(value) orelse {
+                if (self.command == .import_source) return diagnose("expected name=path, got '{s}'", .{value});
+                if (separate) return diagnose("invalid --dep '{s}' (expected name=path)", .{value});
+                return diagnose("invalid '{s}' (expected --dep=name=path)", .{arg});
+            };
+            try self.deps.append(gpa, dep);
+        }
+        return true;
+    }
+};
+
+pub const BuildTarget = enum {
+    aarch64_macos,
+    x86_64_sfi,
+    x86_64_linux,
+    x86_64_windows,
+
+    pub fn parse(value: Bytes) ?BuildTarget {
+        if (eq(value, "aarch64-macos") or eq(value, "aarch64")) return .aarch64_macos;
+        if (eq(value, "x86_64-sfi")) return .x86_64_sfi;
+        if (eq(value, "x86_64-linux") or eq(value, "x86_64-linux-gnu") or eq(value, "x86_64")) return .x86_64_linux;
+        if (eq(value, "x86_64-windows") or eq(value, "x86_64-windows-gnu")) return .x86_64_windows;
+        return null;
+    }
+
+    pub fn triple(self: BuildTarget) Bytes {
+        return switch (self) {
+            .aarch64_macos => "aarch64-apple-darwin",
+            .x86_64_linux => "x86_64-unknown-linux-gnu",
+            .x86_64_windows => "x86_64-pc-windows-gnu",
+            .x86_64_sfi => "x86_64-sfi",
+        };
+    }
+};
+
+/// Dependencies and disabled patch names borrow the caller's option storage.
+pub fn parseBuild(init: std.process.Init, args: []const Bytes, shared: *Options, patches: *@import("check_cmd.zig").PatchOptions) !@import("build_cmd.zig").BuildOptions {
+    const gpa = init.gpa;
+    var target: Target = .{};
+    var superopt = false;
+    var super_path: ?Bytes = null;
+    var build_target: BuildTarget = .aarch64_macos;
+    var function_map = false;
+    var dsym = false;
+    var verify = false;
+    var ix_bin: ?Bytes = null;
+    var emit_ixtb_opt: ?Bytes = null;
+    var native_bundle = false;
+    var emit_ixtv_opt: ?[]const u8 = null;
+    var out_path_opt: ?[]const u8 = null;
+    var sfi_mode = false;
+    var sfi_bti = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (try patches.consume(args, &i)) continue;
+        if (try shared.consume(gpa, &target, args, &i)) continue;
+
+        if (eq(arg, "--verify")) {
+            verify = true;
+        } else if (eq(arg, "--ix-bin")) {
+            ix_bin = try common.nextValue(args, &i);
+        } else if (std.mem.startsWith(u8, arg, "--ix-bin=")) {
+            ix_bin = arg["--ix-bin=".len..];
+        } else if (eq(arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
+            const value = if (eq(arg, "--target")) try common.nextValue(args, &i) else arg["--target=".len..];
+            build_target = BuildTarget.parse(value) orelse return diagnose("unknown target '{s}'", .{value});
+        } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
+            continue; // Build already resolves Cargo.lock.
+        } else if (eq(arg, "--speculative")) {
+            return diagnose("'--speculative' is a synthetic microbenchmark only; run 'blaze bench-ood' instead", .{});
+        } else if (eq(arg, "--superopt")) {
+            superopt = true;
+        } else if (eq(arg, "--superopt-cache") or std.mem.startsWith(u8, arg, "--superopt-cache=")) {
+            super_path = if (eq(arg, "--superopt-cache")) try common.nextValue(args, &i) else arg["--superopt-cache=".len..];
+            if (super_path.?.len == 0) return diagnose("empty superopt cache path", .{});
+            superopt = true;
+        } else if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
+            sfi_mode = true;
+            sfi_bti = false;
+        } else if (std.mem.eql(u8, arg, "--sfi=bti")) {
+            sfi_mode = true;
+            sfi_bti = true;
+        } else if (eq(arg, "--debug-info") or eq(arg, "--dsym")) {
+            dsym = true;
+        } else if (std.mem.eql(u8, arg, "--function-map")) {
+            function_map = true;
+        } else if (eq(arg, "--emit-bundle") or std.mem.startsWith(u8, arg, "--emit-bundle=") or eq(arg, "--emit-ixtb") or std.mem.startsWith(u8, arg, "--emit-ixtb=")) {
+            if (emit_ixtb_opt != null) return diagnose("duplicate bundle output", .{});
+            native_bundle = std.mem.startsWith(u8, arg, "--emit-bundle");
+            emit_ixtb_opt = if (std.mem.findScalar(u8, arg, '=')) |pos| arg[pos + 1 ..] else try common.nextValue(args, &i);
+        } else if (eq(arg, "--emit-ixtv")) {
+            emit_ixtv_opt = try common.nextValue(args, &i);
+        } else if (std.mem.startsWith(u8, arg, "--emit-ixtv=")) {
+            emit_ixtv_opt = arg["--emit-ixtv=".len..];
+        } else if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
+            i += 1;
+            out_path_opt = args[i];
+        } else if (target.positional != null or std.mem.startsWith(u8, arg, "-")) {
+            return diagnose("unexpected argument '{s}'", .{arg});
+        } else {
+            target.positional = arg;
+        }
+    }
+
+    if (verify) {
+        const source = target.positional orelse return diagnose("--verify requires a source file", .{});
+        if (!workspace.isSource(source)) return diagnose("--verify requires a .bl or .rs file", .{});
+        if (emit_ixtb_opt == null) emit_ixtb_opt = try std.mem.concat(init.arena.allocator(), u8, &.{ source, ".ixtb" });
+        if (ix_bin == null) ix_bin = workspace.lookupEnv(init.minimal.environ, "BLAZE_IX_BIN");
+        if (ix_bin) |bin| if (bin.len == 0) return diagnose("empty verifier path", .{});
+        sfi_mode = true;
+    } else if (ix_bin != null) return diagnose("--ix-bin requires --verify", .{});
+    if (out_path_opt == null and emit_ixtv_opt == null and emit_ixtb_opt == null and !target.reporting()) return diagnose("missing -o <out>, --emit-ixtv <path>, or --emit-ixtb <path>", .{});
+    if (superopt and super_path == null) {
+        const alloc = init.arena.allocator();
+        super_path = try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "superopt.cache" });
+    }
+    return .{
+        .super_path = super_path,
+        .target = target,
+        .build_target = build_target,
+        .patch_policy = patches.policy(),
+        .out = out_path_opt,
+        .packet = emit_ixtv_opt,
+        .function_map = function_map,
+        .dsym = dsym,
+        .bundle = emit_ixtb_opt,
+        .native_bundle = native_bundle,
+        .verify = verify,
+        .ix_bin = ix_bin,
+        .sfi = sfi_mode,
+        .bti = sfi_bti,
+        .stats = shared.stats,
+        .release = shared.release,
+        .load = .{
+            .deps = shared.deps.items,
+            .jobs = shared.jobs,
+            .compute_content_hashes = false,
+            .include_tests = shared.tests,
+            .resolve_cargo_lock = true,
+            .environ = init.minimal.environ,
+        },
+    };
+}

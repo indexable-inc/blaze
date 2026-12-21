@@ -10,38 +10,29 @@ const elapsedMs = @import("common.zig").elapsedMs;
 const Bytes = @import("common.zig").Bytes;
 const eq = @import("common.zig").eq;
 const nextValue = @import("common.zig").nextValue;
-const refreshFlag = @import("target.zig").refreshFlag;
-const remoteInput = @import("target.zig").remoteInput;
-const tryJobs = @import("target.zig").tryJobs;
-const parseDepSpec = @import("target.zig").parseDepSpec;
+const targets = @import("target.zig");
 const emitBuild = @import("build_cmd.zig").emitBuild;
 
 pub fn cmdImport(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
     const gpa = init.gpa;
     const io = init.io;
-    var refresh = false;
-    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
-    defer deps.deinit(gpa);
-    var jobs: u32 = 0;
-    var tests = false;
-    var stats = false;
-    var source: ?Bytes = null;
+    var options: targets.Options = .{ .command = .import_source };
+    defer options.deps.deinit(gpa);
+    var target: targets.Target = .{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
+        if (try options.consume(gpa, &target, args, &i)) continue;
         const arg = args[i];
-        if (try tryJobs(args, &i, &jobs)) continue;
-        if (refreshFlag(arg)) refresh = true else if (eq(arg, "--test")) tests = true else if (eq(arg, "--stats")) stats = true else if (eq(arg, "--dep") or std.mem.startsWith(u8, arg, "--dep=")) {
-            const value = if (eq(arg, "--dep")) try nextValue(args, &i) else arg[6..];
-            try deps.append(gpa, parseDepSpec(value) orelse return diagnose("expected name=path, got '{s}'", .{value}));
-        } else if (source == null and !std.mem.startsWith(u8, arg, "-")) source = arg else return diagnose("unexpected argument '{s}'", .{arg});
+        if (target.positional != null or std.mem.startsWith(u8, arg, "-")) return diagnose("unexpected argument '{s}'", .{arg});
+        target.positional = arg;
     }
-    const raw = source orelse return diagnose("import requires a source path", .{});
-    const path = if (try remoteInput(init.arena.allocator(), io, init.minimal.environ, raw, refresh)) |remote| remote.path else raw;
-    const res = try valid_store.importPath(gpa, io, path, .{ .jobs = jobs, .deps = deps.items, .include_tests = tests });
+    const raw = target.positional orelse return diagnose("import requires a source path", .{});
+    const path = if (try targets.remoteInput(init.arena.allocator(), io, init.minimal.environ, raw, target.refresh)) |remote| remote.path else raw;
+    const res = try valid_store.importPath(gpa, io, path, .{ .jobs = options.jobs, .deps = options.deps.items, .include_tests = options.tests });
     defer gpa.free(res.cache_path);
     const id = valid_store.formatValId(res.val_id);
     try stdout.print("{s}\n", .{id});
-    if (stats) std.debug.print("blaze import: val_id={s} files={d} items={d} ms={d:.3} path={s}\n", .{ id, res.file_count, res.item_count, res.elapsed_ms, res.cache_path });
+    if (options.stats) std.debug.print("blaze import: val_id={s} files={d} items={d} ms={d:.3} path={s}\n", .{ id, res.file_count, res.item_count, res.elapsed_ms, res.cache_path });
     return 0;
 }
 
@@ -110,30 +101,35 @@ pub fn cmdDaemon(init: std.process.Init, args: []const Bytes, stdout: anytype) !
     var socket: ?Bytes = null;
     var dir: Bytes = ".";
     var foreground = false;
-    var action: ?Bytes = null;
+    const Action = enum { start, status, stop };
+    var action: ?Action = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (eq(arg, "--dir")) dir = try nextValue(args, &i) else if (eq(arg, "--socket")) socket = try nextValue(args, &i) else if (eq(arg, "--foreground")) foreground = true else if (action == null and (eq(arg, "start") or eq(arg, "status") or eq(arg, "stop"))) action = arg else return diagnose("unexpected daemon argument '{s}'", .{arg});
+        if (eq(arg, "--dir")) dir = try nextValue(args, &i) else if (eq(arg, "--socket")) socket = try nextValue(args, &i) else if (eq(arg, "--foreground")) foreground = true else if (action == null) {
+            action = std.meta.stringToEnum(Action, arg) orelse return diagnose("unexpected daemon argument '{s}'", .{arg});
+        } else return diagnose("unexpected daemon argument '{s}'", .{arg});
     }
     const sock = socket orelse try std.fs.path.join(tmp, &.{ cache, "daemon.sock" });
-    const op = action orelse "status";
-    if (eq(op, "status")) {
-        const start = Io.Clock.Timestamp.now(io, .boot);
-        const r = store_daemon.Client.dirtyItems(sock) catch |err| {
-            if (err != error.ConnectFailed) return err;
-            std.debug.print("blaze daemon: not running ({s})\n", .{sock});
-            return 1;
-        };
-        const us = @divTrunc(start.durationTo(.now(io, .boot)).raw.nanoseconds, std.time.ns_per_us);
-        if (r.status != .ok) return error.DaemonStatusFailed;
-        try stdout.print("blaze daemon: running socket={s} items={d} sig_changed={d} body_only_changed={d} rtt_us={d}\n", .{ sock, r.total_items, r.sig_changed_count, r.body_only_changed_count, us });
-        return 0;
-    }
-    if (eq(op, "stop")) {
-        if ((try store_daemon.Client.shutdown(sock)).status != .ok) return error.DaemonShutdownFailed;
-        try stdout.print("blaze daemon: stopped ({s})\n", .{sock});
-        return 0;
+    switch (action orelse .status) {
+        .start => {},
+        .status => {
+            const start = Io.Clock.Timestamp.now(io, .boot);
+            const r = store_daemon.Client.dirtyItems(sock) catch |err| {
+                if (err != error.ConnectFailed) return err;
+                std.debug.print("blaze daemon: not running ({s})\n", .{sock});
+                return 1;
+            };
+            const us = @divTrunc(start.durationTo(.now(io, .boot)).raw.nanoseconds, std.time.ns_per_us);
+            if (r.status != .ok) return error.DaemonStatusFailed;
+            try stdout.print("blaze daemon: running socket={s} items={d} sig_changed={d} body_only_changed={d} rtt_us={d}\n", .{ sock, r.total_items, r.sig_changed_count, r.body_only_changed_count, us });
+            return 0;
+        },
+        .stop => {
+            if ((try store_daemon.Client.shutdown(sock)).status != .ok) return error.DaemonShutdownFailed;
+            try stdout.print("blaze daemon: stopped ({s})\n", .{sock});
+            return 0;
+        },
     }
     if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
     if (try pingDaemon(sock) != null) {

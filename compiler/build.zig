@@ -69,7 +69,14 @@ fn buildBlaze(b: *std.Build) void {
 fn needsCli(b: *std.Build, filters: []const []const u8) bool {
     if (filters.len == 0) return true;
     // Match descriptions too (e.g. "JIT arena"). The CLI UX test also uses zig-out.
-    inline for (.{ "lang/lang_tests", "e2e_tests" }) |suite| {
+    inline for (.{ "lang/lang_tests", "e2e_tests/cli" }) |suite| {
+        const namespace = comptime blk: {
+            var name = suite.*;
+            for (&name) |*c| {
+                if (c.* == '/') c.* = '.';
+            }
+            break :blk name;
+        };
         const source = @embedFile("src/" ++ suite ++ ".zig");
         var lines = std.mem.tokenizeScalar(u8, source, '\n');
         while (lines.next()) |line| {
@@ -77,8 +84,7 @@ fn needsCli(b: *std.Build, filters: []const []const u8) bool {
             if (!std.mem.startsWith(u8, line, prefix)) continue;
             const end = std.mem.findScalarLast(u8, line, '"') orelse return true;
             const description = line[prefix.len..end];
-            if (std.mem.eql(u8, suite, "e2e_tests") and !std.mem.startsWith(u8, description, "e2e 16:")) continue;
-            const name = b.fmt("{s}.test.{s}", .{ if (std.mem.eql(u8, suite, "e2e_tests")) "e2e_tests" else "lang.lang_tests", description });
+            const name = b.fmt("{s}.test.{s}", .{ &namespace, description });
             for (filters) |filter| if (std.mem.find(u8, name, filter) != null) return true;
         }
     }

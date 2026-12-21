@@ -7,16 +7,15 @@ const verify_packet = @import("../ir/verify_packet.zig");
 const x = @import("x86_64.zig");
 const elf = @import("elf64.zig");
 const a = std.testing.allocator;
+const Builder = ssa.SsaBuilder;
 const expect = std.testing.expect;
 const strict = x.CodegenMode.sfi_x86_64_v1_strict;
-const Builder = ssa.SsaBuilder;
-
-fn builder(name: []const u8) !Builder {
-    var b = try Builder.init(a, name, &.{.u64}, .u64);
-    errdefer b.deinit();
-    b.switchToBlock(try b.createBlock());
-    try b.sealBlock(0);
-    return b;
+const fixtures = @import("x86_64_tests/fixtures.zig");
+const builder = fixtures.builder;
+const sumTo = fixtures.sumTo;
+const has = fixtures.has;
+comptime {
+    _ = @import("x86_64_tests/native.zig");
 }
 
 fn compute() !ssa.Function {
@@ -25,37 +24,6 @@ fn compute() !ssa.Function {
     const product = try b.mul(try b.param(0), try b.constU64(3));
     try b.ret(try b.add(product, try b.constU64(7)));
     return b.finish();
-}
-
-fn sumTo() !ssa.Function {
-    var b = try builder("sum_to");
-    defer b.deinit();
-    const head = try b.createBlock();
-    const body = try b.createBlock();
-    const done = try b.createBlock();
-    const zero = try b.constU64(0);
-    const one = try b.constU64(1);
-    try b.writeVar(0, 0, try b.param(0));
-    try b.writeVar(1, 0, zero);
-    try b.jump(head);
-    b.switchToBlock(head);
-    const n = try b.readVar(0, head);
-    const total = try b.readVar(1, head);
-    try b.branch(try b.cmp(.cmp_ne, n, zero), body, done);
-    try b.sealBlock(body);
-    b.switchToBlock(body);
-    try b.writeVar(0, body, try b.sub(n, one));
-    try b.writeVar(1, body, try b.add(total, n));
-    try b.jump(head);
-    try b.sealBlock(head);
-    try b.sealBlock(done);
-    b.switchToBlock(done);
-    try b.ret(total);
-    return b.finish();
-}
-
-fn has(bytes: []const u8, pattern: []const u8) bool {
-    return std.mem.indexOf(u8, bytes, pattern) != null;
 }
 
 fn gp(r: u8) !void {
@@ -224,29 +192,31 @@ test "sandbox indexed accesses require adjacent zero extension and forbidden ops
     var c = try x.compileModule(a, &m, strict);
     defer c.deinit(a);
     try expect((try inspect(c.functionBytes(0), c.fn_frame_sizes.items[0])).accesses == 4);
-    for (0..6) |kind| {
+    const Forbidden = enum { load, store, global, syscall, direct, indirect };
+    for (std.enums.values(Forbidden)) |kind| {
+        errdefer std.debug.print("forbidden {s}\n", .{@tagName(kind)});
         var bad: ssa.Module = .{};
         defer bad.deinit(a);
         var f = try builder("bad");
         defer f.deinit();
         const p = try f.param(0);
         const result = switch (kind) {
-            0 => try f.load64(p, 0),
-            1 => blk: {
+            .load => try f.load64(p, 0),
+            .store => blk: {
                 try f.store64(p, p, 0);
                 break :blk p;
             },
-            2 => try f.globalAddr(0),
-            3 => try f.syscall(1, &.{}),
-            4 => try f.call(0, .u64, &.{p}),
-            else => try f.callIndirect(p, .u64, &.{p}),
+            .global => try f.globalAddr(0),
+            .syscall => try f.syscall(1, &.{}),
+            .direct => try f.call(0, .u64, &.{p}),
+            .indirect => try f.callIndirect(p, .u64, &.{p}),
         };
         try f.ret(result);
         _ = try bad.addFunction(a, try f.finish());
         const expected: x.CodegenError = switch (kind) {
-            0...2 => error.UnconfinedMemForbiddenInSfi,
-            3 => error.SyscallForbiddenInSfi,
-            else => error.DirectCallForbiddenInSfi,
+            .load, .store, .global => error.UnconfinedMemForbiddenInSfi,
+            .syscall => error.SyscallForbiddenInSfi,
+            .direct, .indirect => error.DirectCallForbiddenInSfi,
         };
         try std.testing.expectError(expected, x.compileModule(a, &bad, strict));
     }
@@ -434,110 +404,10 @@ test "parallel moves preserve register and spill aliases across cycles and fanou
     try std.testing.expectEqual(@as(u8, 22), model.spill);
 }
 
-test "x86 native module covers every SSA opcode and rebases address patches" {
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    const callee = try m.addFunction(a, try sumTo());
-    var b = try builder("all_ops");
-    defer b.deinit();
-    const n = try b.param(0);
-    const d = try b.constU64(3);
-    const ptr = try b.stackAlloc(32, 16);
-    _ = try b.strPtr(try m.addRodata(a, "x"), 1);
-    _ = try b.globalAddr(24);
-    const sym = try m.internExternSym(a, "symbol");
-    _ = try b.externAddr(sym);
-    _ = try b.gep(ptr, d, 2);
-    try b.store8(ptr, n, 0);
-    try b.store32(ptr, n, 4);
-    try b.store64(ptr, n, 8);
-    _ = try b.load8(ptr, 0);
-    _ = try b.load32(ptr, 4);
-    _ = try b.load64(ptr, 8);
-    try b.sfiStore8(n, d);
-    try b.sfiStore64(n, d);
-    _ = try b.sfiLoad8(n);
-    _ = try b.sfiLoad64(n);
-    _ = try b.call(callee, .u64, &.{n});
-    _ = try b.callIndirect(try b.fnPtr(callee), .u64, &.{n});
-    _ = try b.syscall(39, &.{});
-    for (std.enums.values(ssa.Op)) |op| {
-        if (op.isCompare()) {
-            _ = try b.select(.u64, try b.cmp(op, n, d), d, n);
-        } else switch (op) {
-            .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .fadd, .fsub, .fmul, .fdiv => _ = try b.binop(op, .u64, n, d),
-            else => {},
-        }
-    }
-    _ = try b.fneg(n);
-    _ = try b.fsqrt(n);
-    _ = try b.i64ToF64(n);
-    _ = try b.u64ToF64(n);
-    _ = try b.f64ToI64(n);
-    _ = try b.f64ToU64(n);
-    _ = try b.memchr(ptr, n, d);
-    _ = try b.atomicLoad(.u64, ptr);
-    try b.atomicStore(.u64, ptr, n);
-    _ = try b.atomicRmwAdd(.u64, ptr, n);
-    _ = try b.atomicRmwSub(.u64, ptr, n);
-    _ = try b.atomicRmwXchg(.u64, ptr, n);
-    _ = try b.atomicRmwAnd(.u64, ptr, n);
-    _ = try b.atomicRmwOr(.u64, ptr, n);
-    _ = try b.atomicRmwXor(.u64, ptr, n);
-    _ = try b.atomicCas(.u64, ptr, d, n);
-    try b.atomicFence();
-    // finish strips nop and copy. Install them after linearization.
-    _ = try b.add(n, d);
-    try b.ret(try b.add(n, d));
-    const id = try m.addFunction(a, try b.finish());
-    const insts = &m.functions.items[id].insts;
-    insts.set(insts.len - 3, .{ .op = .nop, .ty = .void });
-    insts.items(.op)[insts.len - 2] = .copy;
-    var covered: std.EnumSet(ssa.Op) = .{};
-    for (m.functions.items) |f| for (f.insts.items(.op)) |op| covered.insert(op);
-    try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());
-    var c = try x.compileModule(a, &m, .native);
-    defer c.deinit(a);
-    const code = c.functionBytes(id);
-    for ([_]u8{ 0x58, 0x5c, 0x59, 0x5e, 0x51 }) |opcode| try expect(has(code, &.{ 0xf2, 0x0f, opcode }));
-    try expect(std.mem.count(u8, code, "\x0f\x2e") >= 4);
-    try expect(std.mem.count(u8, code, "\x0f\x2a") >= 2);
-    try expect(std.mem.count(u8, code, "\x0f\x2c") >= 2);
-    for ([_][]const u8{ "\x66\x0f\x74", "\x66\x0f\xd7", "\x0f\xbc", "\x49\xf7\xe2", "\x0f\xae\xf0" }) |bytes| try expect(has(code, bytes));
-    try expect(std.mem.count(u8, code, "\xf0\x49\x0f\xc1") == 2);
-    try expect(std.mem.count(u8, code, "\xf0\x49\x0f\xb1") == 4);
-    try expect(std.mem.count(u8, code, "\x0f\x92\xc0\x0f\xb6\xc0") == 2);
-    for ([_][]const u8{
-        "\x0f\x94\xc0\x0f\x9b\xc4\x20\xe0", // ordered equality
-        "\x0f\x95\xc0\x0f\x9a\xc4\x08\xe0", // unordered or unequal
-        "\x0f\x97\xc0", "\x0f\x93\xc0", // reversed < and <=
-        "\x4c\x31\xd0", // negate by toggling the sign bit
-        "\x44\x38\x14\x01", // scalar memchr tail
-        "\x49\x8b\x02",
-        "\x49\x89\x02",
-        "\x49\x87\x02",
-        "\x48\xf7\xd8\xf0\x49\x0f\xc1", // neg then lock xadd
-        "\x4c\x21\xd9", "\x4c\x09\xd9", "\x4c\x31\xd9", // CAS loop updates
-    }) |pattern| try expect(has(code, pattern));
-    for ([_][]const u8{
-        "\x49\x8b\x02",                     "\x49\x89\x02",         "\x49\x87\x02",
-        "\x48\xf7\xd8\xf0\x49\x0f\xc1\x02", "\x4c\x01\xd0\x0f\x92", "\x4c\x29\xd0\x0f\x92",
-        "\x0f\x94\xc0\x0f\x9b",             "\x0f\x95\xc0\x0f\x9a", "\x2e\xc8\x0f\x97",
-        "\x2e\xc8\x0f\x93",                 "\x48\x0f\xba\xe8\x3f", "\xf2\x0f\x58\xc0",
-    }) |seq| try expect(has(code, seq));
-    for ([_]u8{ 0x21, 0x09, 0x31 }) |opcode| try expect(has(code, &.{ 0x4c, opcode, 0xd9, 0xf0, 0x49, 0x0f, 0xb1, 0x0a, 0x75 }));
-    try expect(c.global_patches.items.len == 1 and c.extern_patches.items.len == 1);
-    const global = c.global_patches.items[0];
-    const ext = c.extern_patches.items[0];
-    try expect(global.offset == 24 and ext.sym_id == sym);
-    for ([_]u32{ global.word_idx, ext.word_idx }) |at| {
-        try expect(at >= c.fn_byte_offsets.items[id] + 3);
-        try std.testing.expectEqualSlices(u8, "\x48\x8d\x05\x00\x00\x00\x00", c.asBytes()[at - 3 ..][0..7]);
-    }
-}
-
 test "x86 strict rejects native addresses and unconfined memory operations" {
-    for ([_]ssa.Op{ .global_addr, .extern_addr, .atomic_load, .memchr }) |op| {
+    const Forbidden = enum { global_addr, extern_addr, atomic_load, memchr };
+    for (std.enums.values(Forbidden)) |op| {
+        errdefer std.debug.print("forbidden {s}\n", .{@tagName(op)});
         var m: ssa.Module = .{};
         defer m.deinit(a);
         var b = try builder("forbidden");
@@ -548,217 +418,8 @@ test "x86 strict rejects native addresses and unconfined memory operations" {
             .extern_addr => try b.externAddr(try m.internExternSym(a, "sym")),
             .atomic_load => try b.atomicLoad(.u64, n),
             .memchr => try b.memchr(n, n, n),
-            else => unreachable,
         });
         _ = try m.addFunction(a, try b.finish());
         try std.testing.expectError(error.UnconfinedMemForbiddenInSfi, x.compileModule(a, &m, strict));
     }
-}
-
-test "x86 eight arguments use aligned SysV and Win64 frames and home space" {
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    var leaf = try Builder.init(a, "last", &@as([8]ssa.IrType, @splat(.u64)), .u64);
-    defer leaf.deinit();
-    leaf.switchToBlock(try leaf.createBlock());
-    try leaf.sealBlock(0);
-    try leaf.ret(try leaf.param(7));
-    const target = try m.addFunction(a, try leaf.finish());
-    var b = try builder("caller");
-    defer b.deinit();
-    const v = try b.param(0);
-    try b.ret(try b.call(target, .u64, &@as([8]ssa.ValueId, @splat(v))));
-    const caller = try m.addFunction(a, try b.finish());
-    for ([_]x.CodegenMode{ .native, .native_win64 }, [_]u8{ 8, 56 }) |mode, last| {
-        var c = try x.compileModule(a, &m, mode);
-        defer c.deinit(a);
-        const frame = c.fn_frame_sizes.items[caller];
-        try expect(frame >= last + 8 and frame % 16 == 0);
-        const code = c.functionBytes(caller);
-        try expect(std.mem.startsWith(u8, code, "\x55\x48\x89\xe5"));
-        try expect(has(code, &.{ 0x24, last }));
-        try expect(has(c.functionBytes(target), &.{ 0x24, @intCast(c.fn_frame_sizes.items[target] + 16 + last) }));
-    }
-}
-
-test "x86 parallel layout preserves function order and fuses single-use comparisons" {
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    for (0..18) |i| {
-        var b = try builder("patch");
-        defer b.deinit();
-        try b.ret(try b.globalAddr(@intCast(i * 8)));
-        _ = try m.addFunction(a, try b.finish());
-    }
-    const loop = try m.addFunction(a, try sumTo());
-    var c = try x.compileModule(a, &m, .native);
-    defer c.deinit(a);
-    try expect(c.global_patches.items.len == 18);
-    for (c.global_patches.items, 0..) |p, i| {
-        try expect(p.offset == i * 8);
-        try expect(p.word_idx >= c.fn_byte_offsets.items[i]);
-        try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
-    }
-    try expect(has(c.functionBytes(loop), "\x4c\x39\xd0\x0f\x84"));
-}
-
-const JitArena = @import("jit.zig").JitArena;
-const live_x86 = @import("builtin").cpu.arch == .x86_64;
-
-fn publish(m: *ssa.Module) !JitArena {
-    var image = try x.compileModule(a, m, .native);
-    defer image.deinit(a);
-    return JitArena.load(a, &image);
-}
-
-test "x86 live SSE2 arithmetic comparisons sqrt and integer conversions" {
-    if (comptime !live_x86) return error.SkipZigTest;
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    const cases = [_]struct { op: ssa.Op, input: u64, expected: u64 }{
-        .{ .op = .fadd, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 6)) },
-        .{ .op = .fsub, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 2)) },
-        .{ .op = .fmul, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 8)) },
-        .{ .op = .fdiv, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 2)) },
-        .{ .op = .fcmp_eq, .input = @bitCast(@as(f64, 2)), .expected = 1 },
-        .{ .op = .fcmp_ne, .input = @bitCast(@as(f64, 4)), .expected = 1 },
-        .{ .op = .fcmp_lt, .input = @bitCast(@as(f64, -1)), .expected = 1 },
-        .{ .op = .fcmp_le, .input = @bitCast(@as(f64, 4)), .expected = 0 },
-        .{ .op = .fsqrt, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, 2)) },
-        .{ .op = .fneg, .input = @bitCast(@as(f64, 4)), .expected = @bitCast(@as(f64, -4)) },
-        .{ .op = .i64_to_f64, .input = @bitCast(@as(i64, -4)), .expected = @bitCast(@as(f64, -4)) },
-        .{ .op = .f64_to_i64, .input = @bitCast(@as(f64, -4.75)), .expected = @bitCast(@as(i64, -4)) },
-        .{ .op = .u64_to_f64, .input = 0xc000000000000000, .expected = 0x43e8000000000000 },
-        .{ .op = .f64_to_u64, .input = 0x43e8000000000000, .expected = 0xc000000000000000 },
-    };
-    for (cases) |case| {
-        var b = try builder(@tagName(case.op));
-        defer b.deinit();
-        const v = try b.param(0);
-        const two = try b.constU64(@bitCast(@as(f64, 2)));
-        try b.ret(switch (case.op) {
-            .fsqrt => try b.fsqrt(v),
-            .fneg => try b.fneg(v),
-            .i64_to_f64 => try b.i64ToF64(v),
-            .f64_to_i64 => try b.f64ToI64(v),
-            .u64_to_f64 => try b.u64ToF64(v),
-            .f64_to_u64 => try b.f64ToU64(v),
-            .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try b.cmp(case.op, v, two),
-            .fadd, .fsub, .fmul, .fdiv => try b.binop(case.op, .u64, v, two),
-            else => unreachable,
-        });
-        _ = try m.addFunction(a, try b.finish());
-    }
-    var arena = try publish(&m);
-    defer arena.deinit();
-    for (cases, 0..) |case, i| try std.testing.expectEqual(case.expected, try arena.call1(@intCast(i), case.input));
-}
-
-test "x86 live LOCK atomics return old values and update memory" {
-    if (comptime !live_x86) return error.SkipZigTest;
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    const ops = [_]ssa.Op{ .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_cas };
-    for (ops) |op| {
-        var b = try builder(@tagName(op));
-        defer b.deinit();
-        const p = try b.param(0);
-        const k = try b.constU64(5);
-        const old = switch (op) {
-            .atomic_store => blk: {
-                try b.atomicStore(.u64, p, k);
-                try b.atomicFence();
-                break :blk try b.atomicLoad(.u64, p);
-            },
-            .atomic_rmw_add => try b.atomicRmwAdd(.u64, p, k),
-            .atomic_rmw_sub => try b.atomicRmwSub(.u64, p, try b.constU64(2)),
-            .atomic_rmw_xchg => try b.atomicRmwXchg(.u64, p, try b.constU64(7)),
-            .atomic_rmw_and => try b.atomicRmwAnd(.u64, p, k),
-            .atomic_rmw_or => try b.atomicRmwOr(.u64, p, try b.constU64(2)),
-            .atomic_rmw_xor => try b.atomicRmwXor(.u64, p, k),
-            .atomic_cas => try b.atomicCas(.u64, p, try b.constU64(2), k),
-            else => unreachable,
-        };
-        try b.ret(old);
-        _ = try m.addFunction(a, try b.finish());
-    }
-    var arena = try publish(&m);
-    defer arena.deinit();
-    var cell: u64 = 0;
-    for ([_]u64{ 5, 5, 10, 8, 7, 5, 7, 2, 5 }, [_]u64{ 5, 10, 8, 7, 5, 7, 2, 5, 5 }, 0..) |old, new, i| {
-        try std.testing.expectEqual(old, try arena.call1(@intCast(i), @intFromPtr(&cell)));
-        try std.testing.expectEqual(new, cell);
-    }
-}
-
-test "x86 live SSE2 memchr vector boundaries scalar tail and miss" {
-    if (comptime !live_x86) return error.SkipZigTest;
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    var b = try builder("scan");
-    defer b.deinit();
-    var bytes: [38]u8 = @splat(0);
-    try b.ret(try b.memchr(try b.param(0), try b.constU64(255), try b.constU64(bytes.len)));
-    const scan = try m.addFunction(a, try b.finish());
-    var arena = try publish(&m);
-    defer arena.deinit();
-    for ([_]usize{ 0, 15, 16, 37 }) |i| {
-        bytes[i] = 255;
-        try std.testing.expectEqual(@as(u64, i), try arena.call1(scan, @intFromPtr(&bytes)));
-        bytes[i] = 0;
-    }
-    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
-}
-
-test "x86 live eight arguments recursive call and fused cmp jcc" {
-    if (comptime !live_x86) return error.SkipZigTest;
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    var leaf = try Builder.init(a, "decimal", &@as([8]ssa.IrType, @splat(.u64)), .u64);
-    defer leaf.deinit();
-    leaf.switchToBlock(try leaf.createBlock());
-    try leaf.sealBlock(0);
-    var value = try leaf.param(0);
-    const ten = try leaf.constU64(10);
-    for (1..8) |i| value = try leaf.add(try leaf.mul(value, ten), try leaf.param(@intCast(i)));
-    const local = try leaf.stackAlloc(128, 128);
-    try leaf.ret(try leaf.add(value, try leaf.bitAnd(local, try leaf.constU64(127))));
-    const target = try m.addFunction(a, try leaf.finish());
-    var b = try builder("recur");
-    defer b.deinit();
-    const n = try b.param(0);
-    const step = try b.createBlock();
-    const base = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_ne, n, try b.constU64(0)), step, base);
-    try b.sealBlock(step);
-    b.switchToBlock(step);
-    const rec = try b.call(1, .u64, &.{try b.sub(n, try b.constU64(1))});
-    try b.ret(try b.add(n, rec));
-    try b.sealBlock(base);
-    b.switchToBlock(base);
-    var args: [8]ssa.ValueId = undefined;
-    for (&args, 1..) |*arg, i| arg.* = try b.constU64(@intCast(i));
-    try b.ret(try b.call(target, .u64, &args));
-    const entry = try m.addFunction(a, try b.finish());
-    var arena = try publish(&m);
-    defer arena.deinit();
-    try std.testing.expectEqual(@as(u64, 12345678), try arena.call1(entry, 0));
-    try std.testing.expectEqual(@as(u64, 12345733), try arena.call1(entry, 10));
-}
-
-test "x86 native frames exceed IXTV1 capacity" {
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    var b = try builder("large");
-    defer b.deinit();
-    const ptr = try b.stackAlloc(65536, 16);
-    try b.store64(ptr, try b.param(0), 65528);
-    try b.ret(try b.load64(ptr, 65528));
-    _ = try m.addFunction(a, try b.finish());
-    for ([_]x.CodegenMode{ .native, .native_win64 }) |mode| {
-        var image = try x.compileModule(a, &m, mode);
-        defer image.deinit(a);
-        try expect(image.fn_frame_sizes.items[0] >= 65536);
-    }
-    try std.testing.expectError(error.FrameTooLarge, x.compileModule(a, &m, .sfi_x86_64_v1_strict));
 }
