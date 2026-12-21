@@ -227,3 +227,16 @@ test "store.store_tests. fn_summary differing returns and effects never publish 
     try std.testing.expect(!effect.flags.is_pure and !effect.flags.is_leaf and effect.flags.has_const_ret);
     try std.testing.expectEqual(@as(u64, 0), effect.const_ret);
 }
+
+/// dep_valid must include transitive inputs and codegen settings. mono is the
+/// stable signature digest, never a session-local type or function index.
+pub fn depKey(dep_valid: FnValId, path: []const u8, mono: FnValId, target: []const u8, tier: u8) CompiledKey {
+    var h = Blake3.init(.{});
+    h.update("BZFN01");
+    h.update(&dep_valid);
+    put(&h, path);
+    h.update(&mono);
+    put(&h, target);
+    h.update(&.{tier});
+    return finish(&h);
+}

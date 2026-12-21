@@ -1,5 +1,5 @@
 //! Relocatable ARM64 images and individual functions before JIT installation.
-//! The caller owns a scratch arena. No decoded slice aliases the input.
+//! The caller owns a scratch arena. decode and decodeFn own copies. readMappedFn borrows aligned words.
 const std = @import("std");
 const types = @import("../codegen/aarch64/types.zig");
 const Allocator = std.mem.Allocator;
@@ -32,13 +32,13 @@ pub const FnEntry = struct {
     target_tag: []const u8 = native_tag,
 };
 
-fn put(w: *std.Io.Writer, value: usize) !void {
+pub fn put(w: *std.Io.Writer, value: usize) !void {
     var b: [4]u8 = undefined;
     std.mem.writeInt(u32, &b, std.math.cast(u32, value) orelse return error.ImageTooLarge, .little);
     try w.writeAll(&b);
 }
 
-fn get(r: *std.Io.Reader) !u32 {
+pub fn get(r: *std.Io.Reader) !u32 {
     return std.mem.readInt(u32, (try r.take(4))[0..4], .little);
 }
 
@@ -86,10 +86,19 @@ pub fn encodeFn(a: Allocator, entry: FnEntry) ![]const u8 {
 }
 
 fn writeRecord(a: Allocator, value: anytype) ![]const u8 {
-    const single = @TypeOf(value) == FnEntry;
     var buf = std.Io.Writer.Allocating.init(a);
     errdefer buf.deinit();
-    const w = &buf.writer;
+    try writeBody(&buf.writer, value);
+    return buf.toOwnedSlice();
+}
+
+/// Stream the identical BZJIT02 record directly into a surrounding pack.
+pub fn writeFn(w: *std.Io.Writer, entry: FnEntry) !void {
+    try writeBody(w, entry);
+}
+
+fn writeBody(w: *std.Io.Writer, value: anytype) !void {
+    const single = @TypeOf(value) == FnEntry;
     try w.writeAll(magic);
     try w.writeAll(&.{ @intFromBool(single), value.opt_tier });
     try writeSlice(w, value.target_tag);
@@ -117,7 +126,6 @@ fn writeRecord(a: Allocator, value: anytype) ![]const u8 {
     for (syms) |sym| try writeSlice(w, sym);
     try writePatches(w, if (single) value.global_patches else value.compiled.global_patches.items, "offset");
     try writePatches(w, if (single) value.extern_patches else value.compiled.extern_patches.items, "sym_id");
-    return buf.toOwnedSlice();
 }
 
 pub fn decode(a: Allocator, bytes: []const u8) !Image {
@@ -128,20 +136,40 @@ pub fn decodeFn(a: Allocator, bytes: []const u8) !FnEntry {
 }
 
 fn readRecord(comptime T: type, a: Allocator, bytes: []const u8) !T {
-    const single = T == FnEntry;
     var reader = std.Io.Reader.fixed(bytes);
-    const r = &reader;
+    const result = try readBody(T, a, &reader, false);
+    if (reader.bufferedLen() != 0) return error.Corrupt;
+    return result;
+}
+
+/// Consumes one self-delimiting record from a fixed mapping.
+pub fn readMappedFn(a: Allocator, r: *std.Io.Reader) !FnEntry {
+    return readBody(FnEntry, a, r, true);
+}
+
+pub fn wordOffset(tag: []const u8) usize {
+    return magic.len + 2 + 4 + tag.len + 32 + @sizeOf(FnSummary) + 4 + 4;
+}
+
+fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: bool) !T {
+    const single = T == FnEntry;
     if (!std.mem.eql(u8, try r.take(magic.len), magic) or try r.takeByte() != @intFromBool(single)) return error.Corrupt;
     var out: T = undefined;
     out.opt_tier = try r.takeByte();
     if (out.opt_tier > 1) return error.Corrupt;
-    out.target_tag = try readSlice(u8, a, r);
+    out.target_tag = if (mapped) try r.take(try get(r)) else try readSlice(u8, a, r);
     const unlimited = std.math.maxInt(usize);
     if (single) {
         @memcpy(&out.compiled_key, try r.take(32));
         @memcpy(std.mem.asBytes(&out.summary), try r.take(@sizeOf(FnSummary)));
         out.frame_size = try get(r);
-        out.words = try readSlice(u32, a, r);
+        out.words = if (mapped) blk: {
+            const n = try get(r);
+            if (n > r.bufferedLen() / 4) return error.Corrupt;
+            const raw = try r.take(@as(usize, n) * 4);
+            if (@intFromPtr(raw.ptr) % 4 != 0) return error.Corrupt;
+            break :blk std.mem.bytesAsSlice(u32, @as([]align(4) const u8, @alignCast(raw)));
+        } else try readSlice(u32, a, r);
         if (out.words.len == 0) return error.Corrupt;
         out.calls = try readPatches(types.CallPatch, a, r, out.words.len, unlimited, "callee", 1);
         out.pointers = try readPatches(types.FnAddrPatch, a, r, out.words.len, unlimited, "target_fn", 2);
@@ -183,7 +211,7 @@ fn readRecord(comptime T: type, a: Allocator, bytes: []const u8) !T {
         out.compiled.global_patches = .fromOwnedSlice(globals);
         out.compiled.extern_patches = .fromOwnedSlice(externs);
     }
-    if (r.bufferedLen() != 0) return error.Corrupt;
+
     return out;
 }
 // DISK
@@ -217,7 +245,7 @@ pub const Store = struct {
         return hash;
     }
 
-    fn save(self: Store, path: []const u8, key: [32]u8, bytes: []const u8) !void {
+    pub fn save(self: Store, path: []const u8, key: [32]u8, bytes: []const u8) !void {
         var tmp = try self.dir.createFileAtomic(self.io, path, .{ .replace = true });
         defer tmp.deinit(self.io);
         try tmp.file.writeStreamingAll(self.io, bytes);
@@ -231,6 +259,10 @@ pub const Store = struct {
             error.FileNotFound => return null,
             else => return err,
         };
+        return verify(raw, key);
+    }
+
+    pub fn verify(raw: []const u8, key: [32]u8) !?[]const u8 {
         if (raw.len < 64) return error.Corrupt;
         const bytes = raw[0 .. raw.len - 64];
         const trailer = raw[bytes.len..];
