@@ -34,7 +34,7 @@ const Input = @import("target.zig").Input;
 const frontendFailed = @import("check_cmd.zig").frontendFailed;
 const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
 
-fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId, pending: ?[]bool) !void {
+fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId, pending: ?[]bool, origins: ?[]u32) !void {
     var roots: [3]ssa.FnId = undefined;
     var count: usize = 0;
     for ([_]?ssa.FnId{ lowered.entry_fn, lowered.main_fn, if (packet) |id| id.* else null }) |root| {
@@ -47,6 +47,9 @@ fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId,
     const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, roots[0..count]);
     defer gpa.free(remap);
     // Stable compaction moves IDs only toward the front, including new clones.
+    if (origins) |ids| for (remap, 0..) |id, old| {
+        if (id != ssa.NONE and id < ids.len) ids[id] = if (old < ids.len) ids[old] else ssa.NONE;
+    };
     if (pending) |dirty| for (remap, 0..) |id, old| {
         if (id != ssa.NONE) dirty[id] = dirty[old];
     };
@@ -66,6 +69,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var super_path: ?Bytes = null;
     var build_target: BuildTarget = .aarch64_macos;
     var function_map = false;
+    var dsym = false;
     var verify = false;
     var ix_bin: ?Bytes = null;
     var emit_ixtb_opt: ?Bytes = null;
@@ -99,9 +103,9 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
                 .aarch64_macos
             else if (eq(value, "x86_64-sfi"))
                 .x86_64_sfi
-            else if (eq(value, "x86_64-linux"))
+            else if (eq(value, "x86_64-linux") or eq(value, "x86_64-linux-gnu"))
                 .x86_64_linux
-            else if (eq(value, "x86_64-windows"))
+            else if (eq(value, "x86_64-windows") or eq(value, "x86_64-windows-gnu"))
                 .x86_64_windows
             else
                 return diagnose("unknown target '{s}'", .{value});
@@ -121,6 +125,8 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
         } else if (std.mem.eql(u8, arg, "--sfi=bti")) {
             sfi_mode = true;
             sfi_bti = true;
+        } else if (eq(arg, "--debug-info") or eq(arg, "--dsym")) {
+            dsym = true;
         } else if (std.mem.eql(u8, arg, "--function-map")) {
             function_map = true;
         } else if (std.mem.eql(u8, arg, "--stats")) {
@@ -179,6 +185,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .out = out_path_opt,
         .packet = emit_ixtv_opt,
         .function_map = function_map,
+        .dsym = dsym,
         .bundle = emit_ixtb_opt,
         .verify = verify,
         .ix_bin = ix_bin,
@@ -212,6 +219,7 @@ pub const BuildOptions = struct {
     packet: ?Bytes = null,
     bundle: ?Bytes = null,
     function_map: bool = false,
+    dsym: bool = false,
     sfi: bool = false,
     bti: bool = false,
     stats: bool,
@@ -250,6 +258,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         return diagnose("--emit-ixtb requires --sfi when combined with -o", .{});
     if (options.build_target == .x86_64_linux and options.packet != null)
         return diagnose("--emit-ixtv requires --target x86_64-sfi or aarch64", .{});
+    if (options.dsym and (sfi_mode or options.build_target != .aarch64_macos or options.out == null)) return diagnose("--dsym requires native Mach-O output via -o", .{});
     const sfi_bti = options.bti;
     const unified = !options.silent and common.cfg.unified() and !target.json_errors;
     const show_stats = !options.silent and options.stats and !unified;
@@ -276,7 +285,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     var local_stats: artifact_cache.Stats = .{};
     const stats = options.cache_stats orelse &local_stats;
     stats.* = .{};
-    const eligible = !options.patch_policy.disable_all and options.patch_policy.disabled_crates.len == 0 and input.id == null and output != null and packet_path == null and bundle_path == null and options.super_path == null and !options.function_map and !options.exporting and !target.reporting() and !target.refresh;
+    const eligible = !options.dsym and !options.patch_policy.disable_all and options.patch_policy.disabled_crates.len == 0 and input.id == null and output != null and packet_path == null and bundle_path == null and options.super_path == null and !options.function_map and !options.exporting and !target.reporting() and !target.refresh;
     const dir = if (eligible) blk: {
         if (options.cache_dir) |d| break :blk d;
         if (builtin.is_test) break :blk null;
@@ -353,7 +362,11 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
     const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
     const before_prune = lowered.module.functions.items.len;
-    try pruneBuild(gpa, &lowered, packet_id, null);
+    const origins = if (options.dsym) try tmp.alloc(u32, before_prune) else null;
+    if (origins) |ids| for (ids, 0..) |*id, i| {
+        id.* = @intCast(i);
+    };
+    try pruneBuild(gpa, &lowered, packet_id, null, origins);
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const pre_fns = if (bundle_path != null) try verify_bundle.cloneModuleFunctions(gpa, &lowered.module) else null;
     defer if (pre_fns) |fns| verify_bundle.freeClonedFunctions(gpa, fns);
@@ -368,13 +381,13 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         var totals = try driver.rounds(gpa, &lowered.module, .{ .jobs = options.load.jobs }, &dirty);
         defer gpa.free(dirty);
         after_opt = lowered.module.functions.items.len;
-        try pruneBuild(gpa, &lowered, null, dirty);
+        try pruneBuild(gpa, &lowered, null, dirty, origins);
         const remaining = dirty[0..lowered.module.functions.items.len];
         if (std.mem.findScalar(bool, remaining, true) != null) {
             const final = try driver.runBatch(.release, gpa, &lowered.module, remaining, options.load.jobs, null, null, true);
             inline for (.{ "folded", "cse_hits", "strength_reduced", "dce_removed", "blocks_reordered", "l1_slab_hits", "l1_overflow_allocs" }) |name| @field(totals, name) += @field(final, name);
             // Final cleanup can remove additional indirect references.
-            try pruneBuild(gpa, &lowered, null, null);
+            try pruneBuild(gpa, &lowered, null, null, origins);
         }
         break :optimized totals;
     } else try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
@@ -521,6 +534,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
                 const bytes = try macho.emitExecutable(gpa, &compiled, entry_id, ident);
                 defer gpa.free(bytes);
                 try artifact_cache.emit(io, abs_out, bytes, true);
+                if (options.dsym) try saveDebug(tmp, io, options.load.environ, abs_out, bytes, &ws, &res, &lowered, origins.?, compiled.fn_byte_offsets.items);
                 if (artifact) |key| try cache.?.putExecutable(key, bytes);
             }
         }
@@ -662,4 +676,142 @@ fn reportPatchMatches(tmp: Allocator, io: Io, stdout: anytype, ws: *const worksp
         for (cfgs) |cfg| try stdout.print(" cfg={s}", .{cfg});
         try stdout.writeAll("\n");
     }
+}
+
+const debug = @import("../codegen/debug_sidecar.zig");
+const extents = @import("../store/extents.zig");
+const hash = extents.hash;
+
+fn debugStore(io: Io, env: std.process.Environ) !Io.Dir {
+    const home = workspace.lookupEnv(env, "HOME") orelse return error.MissingHome;
+    const parent = try Io.Dir.openDirAbsolute(io, home, .{});
+    defer parent.close(io);
+    return parent.createDirPathOpen(io, ".blaze/store/debug-v1", .{});
+}
+
+// A source-only edit can move declarations without changing executable bytes.
+// Atomically replace the verified extent for this output and image pair.
+fn debugKey(a: Allocator, io: Io, path: Bytes, img: Bytes) !Bytes {
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, path, a);
+    return std.fmt.allocPrint(a, "{x}-{x}", .{ hash(real), hash(img) });
+}
+
+fn writeDsym(a: Allocator, io: Io, path: Bytes, uuid: [16]u8, index: debug.SidecarIndex) !void {
+    const bytes = try debug.emitDsymMacho(a, uuid, index);
+    const dir = try std.mem.concat(a, u8, &.{ path, ".dSYM/Contents/Resources/DWARF" });
+    try Io.Dir.cwd().createDirPath(io, dir);
+    try artifact_cache.emit(io, try std.fs.path.join(a, &.{ dir, std.fs.path.basename(path) }), bytes, false);
+}
+
+// SSA has function provenance but no instruction spans. Keep one declaration
+// row per source function and leave generated helper addresses unmapped.
+fn saveDebug(a: Allocator, io: Io, env: std.process.Environ, path: Bytes, img: Bytes, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, l: *const lower.LoweredModule, origins: []const u32, offsets: []const u32) !void {
+    const layout = try macho.debugLayout(img);
+    var files: std.ArrayList(Bytes) = .empty;
+    var ranges: std.ArrayList(debug.Range) = .empty;
+    const Source = struct { id: u32, starts: std.ArrayList(u32) = .empty };
+    var sources: std.AutoHashMapUnmanaged(u32, Source) = .empty;
+    for (offsets, 0..) |off, i| {
+        if (i >= origins.len or origins[i] >= l.fn_specs.items.len) continue;
+        const spec = l.fn_specs.items[origins[i]];
+        if (spec.kind != .fn_item or spec.item_id >= res.items.len) continue;
+        const file = res.items.items(.file_id)[spec.item_id];
+        const node = res.items.items(.ast_node)[spec.item_id];
+        if (file >= ws.files.len) return error.InvalidDebugSource;
+        const ast = ws.files.items(.ast)[file];
+        if (node >= ast.nodes.len) return error.InvalidDebugSource;
+        const tok = ast.nodes.items(.main_tok)[node];
+        const starts = ws.files.items(.lexed)[file].tokens.items(.start);
+        const src = ws.files.items(.src)[file];
+        if (tok >= starts.len or starts[tok] > src.len) return error.InvalidDebugSource;
+        const pos = starts[tok];
+        const entry = try sources.getOrPut(a, file);
+        const source = entry.value_ptr;
+        if (!entry.found_existing) {
+            source.* = .{ .id = @intCast(files.items.len) };
+            try files.append(a, ws.interner.get(ws.files.items(.path)[file]));
+            try source.starts.append(a, 0);
+            for (src, 0..) |c, j| if (c == '\n') {
+                try source.starts.append(a, @intCast(j + 1));
+            };
+        }
+        const lines = source.starts.items;
+        var lo: usize = 0;
+        var hi = lines.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (lines[mid] <= pos) lo = mid + 1 else hi = mid;
+        }
+        const rows = try a.alloc(debug.Row, 1);
+        rows[0] = .{ .pc_off = 0, .file_id = source.id, .line = @intCast(lo), .col = pos - lines[lo - 1] + 1 };
+        const end = if (i + 1 < offsets.len) offsets[i + 1] else layout.text_size;
+        if (end <= off or end > layout.text_size) return error.InvalidFunctionOffset;
+        const code: usize = layout.text_offset;
+        try ranges.append(a, .{ .base_pc = layout.text_addr + off, .size = @intCast(end - off), .map = .{ .id = hash(img[code + off .. code + end]), .name = l.module.functions.items[i].name, .rows = rows } });
+    }
+    if (ranges.items.len == 0) return error.NoDebugFunctions;
+    const index = try debug.SidecarIndex.init(files.items, ranges.items);
+    var out = Io.Writer.Allocating.init(a);
+    const w = &out.writer;
+    try w.writeLeb128(index.files.len);
+    for (index.files) |f| {
+        try w.writeAll(f);
+        try w.writeByte(0);
+    }
+    for (index.ranges) |r| {
+        try w.writeLeb128(r.base_pc - layout.text_addr);
+        try w.writeLeb128(r.size);
+        try w.writeAll(&r.map.id);
+        try w.writeAll(r.map.name);
+        try w.writeByte(0);
+        const row = r.map.rows[0];
+        try w.writeLeb128(row.file_id);
+        try w.writeLeb128(row.line);
+        try w.writeLeb128(row.col);
+    }
+    const store = try debugStore(io, env);
+    defer store.close(io);
+    try extents.write(a, io, store, try debugKey(a, io, path, img), &.{.{ .bytes = out.written(), .compress = true }});
+    try writeDsym(a, io, path, layout.uuid, index);
+}
+
+pub fn cmdDebugInfo(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
+    const emit = args.len == 2 and eq(args[1], "--emit-dsym");
+    if (!emit and !(args.len == 3 and eq(args[1], "--pc"))) return diagnose("expected debug-info <bin> (--pc <hex> | --emit-dsym)", .{});
+    const a = init.arena.allocator();
+    const io = init.io;
+    const img = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30));
+    const layout = try macho.debugLayout(img);
+    const store = try debugStore(io, init.minimal.environ);
+    defer store.close(io);
+    var hit = extents.open(a, io, store, try debugKey(a, io, args[0], img)) catch |err| switch (err) {
+        error.FileNotFound => return diagnose("no debug index for {s}, rebuild with --dsym", .{args[0]}),
+        else => return err,
+    };
+    defer hit.deinit();
+    if (hit.values.len != 1) return error.InvalidDebugIndex;
+    var rd = Io.Reader.fixed(hit.values[0]);
+    const count = try rd.takeLeb128(u32);
+    if (count > rd.bufferedLen()) return error.InvalidDebugSource;
+    const files = try a.alloc(Bytes, count);
+    for (files) |*f| f.* = try rd.takeSentinel(0);
+    var ranges: std.ArrayList(debug.Range) = .empty;
+    while (rd.bufferedLen() != 0) {
+        const off = try rd.takeLeb128(u32);
+        const size = try rd.takeLeb128(u32);
+        if (@as(u64, off) + size > layout.text_size) return error.InvalidFunctionOffset;
+        const id = (try rd.take(32))[0..32].*;
+        const name = try rd.takeSentinel(0);
+        const rows = try a.alloc(debug.Row, 1);
+        rows[0] = .{ .pc_off = 0, .file_id = try rd.takeLeb128(u32), .line = try rd.takeLeb128(u32), .col = try rd.takeLeb128(u32) };
+        try ranges.append(a, .{ .base_pc = try std.math.add(u64, layout.text_addr, off), .size = size, .map = .{ .id = id, .name = name, .rows = rows } });
+    }
+    const index = try debug.SidecarIndex.init(files, ranges.items);
+    if (emit) try writeDsym(a, io, args[0], layout.uuid, index) else {
+        const hex = args[2];
+        const pc = std.fmt.parseInt(u64, if (std.mem.startsWith(u8, hex, "0x")) hex[2..] else hex, 16) catch return diagnose("invalid hexadecimal PC", .{});
+        const loc = index.symbolize(pc) orelse return diagnose("unmapped PC 0x{x}", .{pc});
+        try stdout.print("{s}:{d}:{d} {s}\n", .{ loc.file, loc.line, loc.col, loc.fn_name });
+    }
+    return 0;
 }

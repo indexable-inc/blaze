@@ -707,3 +707,54 @@ pub fn patchDeltaExecutable(allocator: Allocator, io: std.Io, base_path: []const
     try dir.rename(tmp, dir, out_path, io);
     return .{ .dirty_pages = dirty };
 }
+
+pub const DebugLayout = struct {
+    uuid: [16]u8,
+    text_addr: u64,
+    text_offset: u32,
+    text_size: u64,
+};
+
+/// Read the signed executable's load commands on demand. The first page
+/// suffices for Blaze images, including those restored from the delta cache.
+pub fn debugLayout(img: []const u8) error{InvalidMachO}!DebugLayout {
+    const invalid = error.InvalidMachO;
+    if (img.len < 32 or std.mem.readInt(u32, img[0..4], .little) != MH_MAGIC_64 or
+        std.mem.readInt(u32, img[4..8], .little) != CPU_TYPE_ARM64 or
+        std.mem.readInt(u32, img[12..16], .little) != MH_EXECUTE) return invalid;
+    const ncmds = std.mem.readInt(u32, img[16..20], .little);
+    const size = std.mem.readInt(u32, img[20..24], .little);
+    if (size > img.len - 32) return invalid;
+    var cmds = img[32..][0..size];
+    var uuid: ?[16]u8 = null;
+    var addr: ?u64 = null;
+    var offset: u32 = 0;
+    var len: u64 = 0;
+    for (0..ncmds) |_| {
+        if (cmds.len < 8) return invalid;
+        const kind = std.mem.readInt(u32, cmds[0..4], .little);
+        const bytes = std.mem.readInt(u32, cmds[4..8], .little);
+        if (bytes < 8 or bytes % 8 != 0 or bytes > cmds.len) return invalid;
+        const cmd = cmds[0..bytes];
+        cmds = cmds[bytes..];
+        if (kind == LC_UUID) {
+            if (bytes != 24 or uuid != null) return invalid;
+            uuid = cmd[8..24].*;
+        } else if (kind == LC_SEGMENT_64) {
+            if (bytes < 72 or (bytes - 72) % 80 != 0 or
+                std.mem.readInt(u32, cmd[64..68], .little) != (bytes - 72) / 80) return invalid;
+            if (!std.mem.eql(u8, cmd[8..15], "__TEXT\x00")) continue;
+            var sections = cmd[72..];
+            while (sections.len != 0) : (sections = sections[80..]) {
+                if (!std.mem.eql(u8, sections[0..7], "__text\x00")) continue;
+                if (addr != null) return invalid;
+                addr = std.mem.readInt(u64, sections[32..40], .little);
+                offset = std.mem.readInt(u32, sections[48..52], .little);
+                len = std.mem.readInt(u64, sections[40..48], .little);
+                if (len == 0 or len > std.math.maxInt(u64) - addr.?) return invalid;
+            }
+        }
+    }
+    if (cmds.len != 0) return invalid;
+    return .{ .uuid = uuid orelse return invalid, .text_addr = addr orelse return invalid, .text_size = len, .text_offset = offset };
+}
