@@ -22,6 +22,23 @@ const Expr = struct {
     x: ?Ref = null,
     y: ?Ref = null,
     z: ?Ref = null,
+    pub fn jsonStringify(e: Ref, j: *std.json.Stringify) std.json.Stringify.Error!void {
+        // Reserve space for the member array and its records in Stringify's stack.
+        if (j.indent_level > 250) return error.WriteFailed;
+        try j.beginObject();
+        try j.objectField("op");
+        try j.write(@tagName(e.op));
+        try j.objectField("label");
+        if (e.variant) |tag| {
+            // The label is a qualified identifier. Both components came from ident().
+            try j.print("\"{s}::{s}\"", .{ e.label, tag });
+        } else try j.write(e.label);
+        inline for (.{ "n", "x", "y", "z", "members" }) |field| {
+            try j.objectField(field);
+            try j.write(@field(e, field));
+        }
+        try j.endObject();
+    }
     fn run(e: Ref, a: A, args: []const Value, item: ?u32) anyerror!Value {
         switch (e.op) {
             .construct => {
@@ -83,6 +100,36 @@ pub const Model = struct {
     params: []const Binding,
     lets: []const Ref,
     outputs: []const Ref,
+    fn_name: S = "",
+    has_main: bool = false,
+    spec_len: usize = 0,
+
+    /// Roots are let definitions in slot order followed by the tuple outputs.
+    /// An arg index addresses params, then the preceding let definitions.
+    pub fn toCertJson(m: Model, a: A, fn_name: S, spec_valid_hex: S, model_valid_hex: S) ![]u8 {
+        const params = try a.alloc(struct { name: S, ty: S, unique: bool }, m.params.len);
+        defer a.free(params);
+        for (params, m.params) |*dst, b| dst.* = .{ .name = b.name, .ty = b.ty, .unique = b.unique };
+        const outputs = try a.alloc(S, m.outputs.len);
+        defer a.free(outputs);
+        for (outputs, m.outputs) |*dst, e| dst.* = e.text;
+        const exprs = try std.mem.concat(a, Ref, &.{ m.lets, m.outputs });
+        defer a.free(exprs);
+        var out = std.Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        try std.json.Stringify.value(.{
+            .format = "BZSC1",
+            .version = 1,
+            .fn_name = fn_name,
+            .spec_valid = spec_valid_hex,
+            .model_valid = model_valid_hex,
+            .params = params,
+            .outputs = outputs,
+            .exprs = exprs,
+            .text = m.text,
+        }, .{}, &out.writer);
+        return out.toOwnedSlice();
+    }
     /// One canonical ownership root per mutable argument.
     pub fn checkUnique(m: Model, roots: []const usize) !void {
         var count: usize = 0;
@@ -111,6 +158,22 @@ pub const Model = struct {
         return out;
     }
 };
+/// Hash the canonical def prefix through the closed spec. The tuple encodes
+/// output arity and types. Append one byte per borrow-erased unique flag.
+pub fn specValId(m: Model) [32]u8 {
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update(m.text[0..m.spec_len]);
+    for (m.params) |p| h.update(&.{@intFromBool(p.unique)});
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
+pub fn modelValId(m: Model) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(m.text, &digest, .{});
+    return digest;
+}
 const ops = std.StaticStringMap(Op).initComptime(.{
     .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "<", .lt }, .{ "<=", .le }, .{ ">", .gt }, .{ ">=", .ge }, .{ "==", .equal }, .{ "!=", .ne },
 });
@@ -244,9 +307,21 @@ const Parser = struct {
         try p.lets.append(p.a, e);
         return p.node(.{ .op = .arg, .n = @intCast(i), .text = name });
     }
+    fn assignment(p: *Parser, old: Ref) !Ref {
+        const op = ops.get(p.peek()) orelse {
+            try p.need("=");
+            return p.expr(0);
+        };
+        if (op != .add and op != .sub and op != .mul) return error.UnsupportedSyntax;
+        p.ts = p.ts[1..];
+        try p.need("=");
+        const rhs = try p.expr(0);
+        return p.node(.{ .op = op, .x = old, .y = rhs, .text = try std.fmt.allocPrint(p.a, "({s} {s} {s})", .{ @tagName(op), old.text, rhs.text }) });
+    }
     fn statement(p: *Parser, w: *std.Io.Writer) !void {
         if (p.eat("let")) {
             const name = try p.ident();
+            if (p.eat(":")) _ = try p.ty();
             try p.need("=");
             const v = try p.save(try p.expr(0), w);
             try p.need(";");
@@ -268,8 +343,7 @@ const Parser = struct {
             try p.need("{");
             try p.need("*");
             try p.need(item);
-            try p.need("=");
-            const body = try p.expr(0);
+            const body = try p.assignment(p.lookup(item).?.value);
             try p.need(";");
             try p.need("}");
             _ = p.vars.pop();
@@ -280,19 +354,78 @@ const Parser = struct {
         if (!p.eat("*")) return error.UnsafeRequiresDeepModel;
         const b = p.lookup(try p.ident()) orelse return error.UnsupportedSyntax;
         if (!b.unique) return error.UnsupportedSyntax;
-        try p.need("=");
-        b.value = try p.save(try p.expr(0), w);
+        b.value = try p.save(try p.assignment(b.value), w);
         try p.need(";");
     }
 };
 pub fn translate(a: A, source: S) !Model {
-    const ts = try lang.tokenize(a, source);
+    return translateTarget(a, source, null);
+}
+
+/// Select only top-level definitions, ignoring nested items and token trees.
+pub fn translateTarget(a: A, source: S, target: ?S) !Model {
+    const tokens = try lang.tokenize(a, source);
+    var selected: ?Model = null;
+    var rejected: ?anyerror = null;
+    var main: ?[]const lang.Token = null;
+    var i: usize = 0;
+    var start: usize = 0;
+    while (i < tokens.len) : (i += 1) {
+        const t = tokens[i];
+        if (t.is("(") or t.is("[")) {
+            i = try lang.match(tokens, i);
+        } else if (t.is(";")) {
+            start = i + 1;
+        } else if (t.is("{")) {
+            i = try lang.match(tokens, i);
+            start = i + 1;
+        } else if (t.is("fn") and i + 2 < tokens.len and tokens[i + 2].is("(")) {
+            const name = tokens[i + 1].text;
+            const begin = i;
+            i = try lang.match(tokens, i + 2);
+            while (i < tokens.len and !tokens[i].is("{") and !tokens[i].is(";")) : (i += 1) {
+                if (tokens[i].is("(") or tokens[i].is("[")) i = try lang.match(tokens, i);
+            }
+            if (i == tokens.len) return error.UnsupportedSyntax;
+            if (tokens[i].is("{")) {
+                i = try lang.match(tokens, i);
+                var first = begin;
+                for (tokens[start..begin], start..) |prefix, j| {
+                    if (prefix.is("unsafe") or prefix.is("extern")) first = j;
+                }
+                const def = tokens[first .. i + 1];
+                if (eq(name, "main")) main = def;
+                const candidate = if (target) |wanted| eq(name, wanted) else !eq(name, "main");
+                if (candidate and selected == null) {
+                    if (translateDefinition(a, def)) |model| {
+                        selected = model;
+                    } else |err| switch (err) {
+                        error.UnsafeRequiresDeepModel, error.RawPointerRequiresDeepModel, error.UnsupportedSyntax => {
+                            if (target != null) return err;
+                            if (rejected == null) rejected = err;
+                        },
+                        else => return err,
+                    }
+                }
+            }
+            start = i + 1;
+        }
+    }
+    var model = selected orelse blk: {
+        if (target != null) return error.FunctionNotFound;
+        if (rejected) |err| return err;
+        break :blk try translateDefinition(a, main orelse return error.UnsupportedSyntax);
+    };
+    model.has_main = main != null;
+    return model;
+}
+
+fn translateDefinition(a: A, ts: []const lang.Token) !Model {
     for (ts, 0..) |t, i| {
         if (t.is("*") and i + 1 < ts.len and (ts[i + 1].is("mut") or ts[i + 1].is("const"))) return error.RawPointerRequiresDeepModel;
         if (t.is("unsafe") or t.is("extern") or t.is("syscall")) return error.UnsafeRequiresDeepModel;
     }
     var p = Parser{ .a = a, .ts = ts };
-    _ = p.eat("pub");
     try p.need("fn");
     const name = try p.ident();
     try p.need("(");
@@ -346,10 +479,16 @@ pub fn translate(a: A, source: S) !Model {
         @memcpy(p.vars.items, params);
     }
     try p.need("{");
-    try w.writeAll(")\n (body (let* (");
-    while (!eq(p.peek(), "}") and (!returns or eq(p.peek(), "let") or eq(p.peek(), "for") or (eq(p.peek(), "*") and p.ts.len > 2 and p.ts[2].is("=")))) try p.statement(w);
+    try w.writeAll(")");
+    const spec_len = buf.written().len;
+    try w.writeAll("\n (body (let* (");
+    while (!eq(p.peek(), "}") and (!returns or eq(p.peek(), "let") or eq(p.peek(), "for") or (eq(p.peek(), "*") and p.ts.len > 2 and (p.ts[2].is("=") or (p.ts.len > 3 and p.ts[3].is("=")))))) try p.statement(w);
     var outputs: std.ArrayList(Ref) = .empty;
-    if (returns) try outputs.append(a, try p.expr(0));
+    if (returns) {
+        const explicit = p.eat("return");
+        try outputs.append(a, try p.expr(0));
+        if (explicit) _ = p.eat(";");
+    }
     try p.need("}");
     if (p.ts.len != 0) return error.UnsupportedSyntax;
     for (p.vars.items[0..p.count]) |b| if (b.unique) {
@@ -358,5 +497,36 @@ pub fn translate(a: A, source: S) !Model {
     try w.writeAll(") (tuple");
     for (outputs.items) |r| try w.print(" {s}", .{r.text});
     try w.print("))))\n(thm {s}.correct (satisfies {s} (spec {s})))", .{ name, name, name });
-    return .{ .text = buf.written(), .params = params, .lets = p.lets.items, .outputs = outputs.items };
+    return .{ .text = buf.written(), .params = params, .lets = p.lets.items, .outputs = outputs.items, .fn_name = name, .spec_len = spec_len };
+}
+
+test "shallow certificate identities separate contract and implementation" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const src = "fn main() { f(3); } pub fn f(x:i64) -> i64 requires(x >= 0) { x * 2 } fn other() -> i64 { return 1; }";
+    const m = try translate(a, src);
+    try std.testing.expect(m.has_main);
+    try std.testing.expectEqualStrings("f", m.fn_name);
+    const other = try translateTarget(a, src, "other");
+    try std.testing.expectEqualStrings("1", other.outputs[0].text);
+    try std.testing.expectError(error.FunctionNotFound, translateTarget(a, src, "missing"));
+    const twice = try translate(a, "fn f(x: i64)->i64 requires(x>=0){ x + x }");
+    const changed = try translate(a, "fn f(x: i64)->i64 requires(x>0){ x + x }");
+    try std.testing.expectEqual(specValId(m), specValId(twice));
+    try std.testing.expect(!eq(&modelValId(m), &modelValId(twice)));
+    try std.testing.expect(!eq(&specValId(changed), &specValId(twice)));
+}
+
+test "shallow BZSC1 preserves expression slots and unique roots" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const m = try translate(a, "fn inc_all(v: &mut Vec<u32>) { for x in v.iter_mut() { *x += 1; } }");
+    const spec = std.fmt.bytesToHex(specValId(m), .lower);
+    const model = std.fmt.bytesToHex(modelValId(m), .lower);
+    const json = try m.toCertJson(a, m.fn_name, &spec, &model);
+    try std.testing.expectEqualStrings(json, try m.toCertJson(a, m.fn_name, &spec, &model));
+    for ([_]S{ "\"format\":\"BZSC1\"", "\"unique\":true", "\"outputs\":[\"$1\"]", "\"op\":\"map\"", "\"op\":\"item\"", "\"op\":\"add\"" }) |part|
+        try std.testing.expect(std.mem.find(u8, json, part) != null);
 }

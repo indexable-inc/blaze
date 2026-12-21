@@ -65,6 +65,14 @@ const BuildTarget = enum {
     x86_64_linux,
     x86_64_windows,
 
+    fn parse(value: Bytes) ?BuildTarget {
+        if (eq(value, "aarch64-macos") or eq(value, "aarch64")) return .aarch64_macos;
+        if (eq(value, "x86_64-sfi")) return .x86_64_sfi;
+        if (eq(value, "x86_64-linux") or eq(value, "x86_64-linux-gnu") or eq(value, "x86_64")) return .x86_64_linux;
+        if (eq(value, "x86_64-windows") or eq(value, "x86_64-windows-gnu")) return .x86_64_windows;
+        return null;
+    }
+
     fn triple(self: BuildTarget) Bytes {
         return switch (self) {
             .aarch64_macos => "aarch64-apple-darwin",
@@ -74,6 +82,37 @@ const BuildTarget = enum {
         };
     }
 };
+
+pub fn emitCertificate(init: std.process.Init, stdout: anytype, path: Bytes, source: Bytes, fn_name: Bytes, target: ?Bytes, bundle_path: Bytes, guest_path: ?Bytes) !u8 {
+    const arch = BuildTarget.parse(target orelse "aarch64") orelse return diagnose("unknown target '{s}'", .{target.?});
+    const a = init.arena.allocator();
+    const unit = try @import("../lang/contracts.zig").lower(a, source);
+    // Lowering retains parameterized library functions only as explicit
+    // exports. Mark this root in the in-memory source, preserving its body.
+    const lang = @import("../lang/mod.zig");
+    const ts = try lang.tokenize(a, unit.source);
+    var i: usize = 0;
+    const rooted = while (i < ts.len) : (i += 1) {
+        if (ts[i].is("{") or ts[i].is("[") or ts[i].is("(")) {
+            i = try lang.match(ts, i);
+            continue;
+        }
+        if (!ts[i].is("fn") or i + 1 == ts.len or !ts[i + 1].is(fn_name)) continue;
+        if (eq(fn_name, "main")) break unit.source;
+        const modifier: Bytes = if (i > 0 and ts[i - 1].is("pub")) "extern \"C\" " else "pub extern \"C\" ";
+        break try std.mem.concat(a, u8, &.{ unit.source[0..ts[i].start], modifier, unit.source[ts[i].start..] });
+    } else return error.MissingCertificateFunction;
+    return emitBuild(init.gpa, init.io, stdout, .{
+        .target = .{ .positional = path },
+        .build_target = if (arch == .x86_64_sfi) .x86_64_linux else arch,
+        .out = guest_path,
+        .bundle = bundle_path,
+        .native_bundle = true,
+        .cert_source = rooted,
+        .stats = false,
+        .load = .{ .environ = init.minimal.environ, .compute_content_hashes = false },
+    });
+}
 
 pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
     const gpa = init.gpa;
@@ -88,6 +127,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     var verify = false;
     var ix_bin: ?Bytes = null;
     var emit_ixtb_opt: ?Bytes = null;
+    var native_bundle = false;
     var emit_ixtv_opt: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
     var sfi_mode = false;
@@ -114,16 +154,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
             ix_bin = arg["--ix-bin=".len..];
         } else if (eq(arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
             const value = if (eq(arg, "--target")) try nextValue(args, &i) else arg["--target=".len..];
-            build_target = if (eq(value, "aarch64-macos"))
-                .aarch64_macos
-            else if (eq(value, "x86_64-sfi"))
-                .x86_64_sfi
-            else if (eq(value, "x86_64-linux") or eq(value, "x86_64-linux-gnu"))
-                .x86_64_linux
-            else if (eq(value, "x86_64-windows") or eq(value, "x86_64-windows-gnu"))
-                .x86_64_windows
-            else
-                return diagnose("unknown target '{s}'", .{value});
+            build_target = BuildTarget.parse(value) orelse return diagnose("unknown target '{s}'", .{value});
         } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
             continue; // Build already resolves Cargo.lock.
         } else if (eq(arg, "--speculative")) {
@@ -161,10 +192,10 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
                 return diagnose("invalid '{s}' (expected --dep=name=path)", .{arg});
             };
             try deps.append(gpa, dep);
-        } else if (eq(arg, "--emit-ixtb")) {
-            emit_ixtb_opt = try nextValue(args, &i);
-        } else if (std.mem.startsWith(u8, arg, "--emit-ixtb=")) {
-            emit_ixtb_opt = arg["--emit-ixtb=".len..];
+        } else if (eq(arg, "--emit-bundle") or std.mem.startsWith(u8, arg, "--emit-bundle=") or eq(arg, "--emit-ixtb") or std.mem.startsWith(u8, arg, "--emit-ixtb=")) {
+            if (emit_ixtb_opt != null) return diagnose("duplicate bundle output", .{});
+            native_bundle = std.mem.startsWith(u8, arg, "--emit-bundle");
+            emit_ixtb_opt = if (std.mem.findScalar(u8, arg, '=')) |pos| arg[pos + 1 ..] else try nextValue(args, &i);
         } else if (eq(arg, "--emit-ixtv")) {
             emit_ixtv_opt = try nextValue(args, &i);
         } else if (std.mem.startsWith(u8, arg, "--emit-ixtv=")) {
@@ -202,6 +233,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .function_map = function_map,
         .dsym = dsym,
         .bundle = emit_ixtb_opt,
+        .native_bundle = native_bundle,
         .verify = verify,
         .ix_bin = ix_bin,
         .sfi = sfi_mode,
@@ -233,6 +265,8 @@ pub const BuildOptions = struct {
     out: ?Bytes,
     packet: ?Bytes = null,
     bundle: ?Bytes = null,
+    native_bundle: bool = false,
+    cert_source: ?Bytes = null,
     function_map: bool = false,
     dsym: bool = false,
     sfi: bool = false,
@@ -261,15 +295,16 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     defer scratch.deinit();
     const target = options.target;
     const sfi_mode = switch (options.build_target) {
-        .aarch64_macos => options.sfi or (options.bundle != null and options.out == null),
+        .aarch64_macos => options.sfi or (!options.native_bundle and options.bundle != null and options.out == null),
         .x86_64_sfi => true,
         .x86_64_linux, .x86_64_windows => false,
     };
-    if (options.build_target == .x86_64_windows and (options.bundle != null or options.packet != null or options.sfi))
+    const strict_bundle = options.bundle != null and !options.native_bundle;
+    if (options.build_target == .x86_64_windows and (strict_bundle or options.packet != null or options.sfi))
         return diagnose("x86_64-windows does not support --emit-ixtb, --emit-ixtv or --sfi", .{});
-    if (options.bundle != null and options.build_target == .x86_64_linux)
+    if (strict_bundle and options.build_target == .x86_64_linux)
         return diagnose("--emit-ixtb requires --target x86_64-sfi or aarch64", .{});
-    if (options.bundle != null and !sfi_mode)
+    if (strict_bundle and !sfi_mode)
         return diagnose("--emit-ixtb requires --sfi when combined with -o", .{});
     if (options.build_target == .x86_64_linux and options.packet != null)
         return diagnose("--emit-ixtv requires --target x86_64-sfi or aarch64", .{});
@@ -284,7 +319,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const bundle_path = if (options.bundle) |out| try absolute(scratch.allocator(), io, out) else null;
     const tmp = scratch.allocator();
     const sidecar = if (options.verify) try std.mem.concat(tmp, u8, &.{ bundle_path.?[0 .. bundle_path.?.len - std.fs.path.extension(bundle_path.?).len], ".ixcs.json" }) else null;
-    const paths = [_]?Bytes{ sidecar, if (options.verify) path else null, output, packet_path, bundle_path, if (common.cfg.report_html) |dest| try absolute(scratch.allocator(), io, dest) else null };
+    const paths = [_]?Bytes{ sidecar, if (options.verify or options.native_bundle) try absolute(tmp, io, path) else null, output, packet_path, bundle_path, if (common.cfg.report_html) |dest| try absolute(scratch.allocator(), io, dest) else null };
     for (paths, 0..) |candidate, idx| {
         const dest = candidate orelse continue;
         const resolved = try std.fs.path.resolveAlloc(scratch.allocator(), &.{dest});
@@ -335,7 +370,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     };
     const contracts = @import("../lang/contracts.zig");
     const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
-    var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, load, options.patch_policy, if (lowered_source) |unit| unit.source else null);
+    var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, load, options.patch_policy, if (lowered_source) |unit| unit.source else options.cert_source);
     defer ws.deinit(gpa);
     if (show_stats) {
         var source_bytes: usize = 0;
@@ -523,7 +558,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
     if (bundle_path) |dest| {
-        const bundle = try verify_bundle.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled);
+        const bundle = if (sfi_mode) try verify_bundle.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled) else try verify_bundle.emitArmForNative(gpa, pre_fns.?, &lowered.module, lowered.entry_fn);
         defer gpa.free(bundle);
         try writeBundle(gpa, io, dest, bundle, show_stats);
         if (sidecar) |json| try verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
