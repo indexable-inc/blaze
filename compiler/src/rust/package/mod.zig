@@ -25,10 +25,26 @@ pub const Cache = struct {
     io: std.Io,
     index_dir: S,
     src_dir: S,
+    /// Opt in with a thread-safe allocator. Each active frontier refreshes once per cache.
+    online: ?A = null,
     headers: std.StringHashMapUnmanaged([]const index.Record) = .empty,
+    missing: std.StringHashMapUnmanaged(void) = .empty,
+    last_missing: ?S = null,
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
+    pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Dep) !void {
+        const allocator = c.online orelse return;
+        var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+        next: for (requests) |r| {
+            const d = deps[r.dep];
+            if (d.path != null or c.headers.contains(d.package)) continue;
+            for (patches) |patch| if (std.mem.eql(u8, patch.package, d.package)) continue :next;
+            try names.put(a, d.package, {});
+        }
+        try fetch(allocator, c.io, c.index_dir, names.keys());
+        for (names.keys()) |name| _ = try c.records(name);
+    }
     pub fn records(c: *Cache, name: S) ![]const index.Record {
         if (c.headers.get(name)) |rs| return rs;
         if (name.len == 0) return error.InvalidRegistryName;
@@ -52,8 +68,17 @@ pub const Cache = struct {
     pub fn registry(c: *Cache, name: S, r: index.Record) !m.Package {
         var buf: [4096]u8 = undefined;
         const dir = try std.fmt.bufPrint(&buf, "{s}/{s}-{s}", .{ c.src_dir, name, r.text });
+        if (c.missing.getKey(dir)) |key| {
+            c.last_missing = key;
+            return error.MissingRegistrySource;
+        }
         return c.local(dir) catch |err| switch (err) {
-            error.FileNotFound => error.MissingRegistrySource,
+            error.FileNotFound => {
+                const key = try c.a.dupe(u8, dir);
+                try c.missing.put(c.a, key, {});
+                c.last_missing = key;
+                return error.MissingRegistrySource;
+            },
             else => err,
         };
     }
@@ -70,14 +95,16 @@ fn readLock(a: A, io: std.Io, dir: S) !Lock {
 pub const Options = m.Options;
 pub const resolve = solver.resolve;
 pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
+    c.last_missing = null;
     const w = try ws.read(a, c.io, dir);
-    const nodes = try resolve(a, c, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = try readLock(a, c.io, w.dir) });
+    const nodes = try resolve(a, c, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     return @import("units.zig").emit(a, nodes, opts);
 }
 
 // The oracle checks version membership only. Index records do not specify target paths.
 const Historical = struct {
     c: *Cache,
+    pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Dep) !void {}
     pub fn records(h: Historical, name: S) ![]const index.Record {
         return h.c.records(name);
     }

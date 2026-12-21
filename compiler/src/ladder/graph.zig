@@ -1,4 +1,4 @@
-//! blaze ladder <top or top/src> --rung=graph [--oracle]
+//! blaze ladder <top or top/src> --rung=graph [--oracle] [--unlocked]
 //! TSV order defines the population. Missing sources stay in the denominator.
 const std = @import("std");
 const p = @import("../rust/package/mod.zig");
@@ -22,9 +22,10 @@ const Lane = struct {
 };
 
 const Case = struct { dir: S, bytes: u64, fault: ?anyerror = null };
-const Result = struct { fault: ?anyerror = null, packages: usize = 0, ns: u64 = 0, lane: usize = 0 };
+const Result = struct { missing: ?S = null, fault: ?anyerror = null, packages: usize = 0, ns: u64 = 0, lane: usize = 0 };
 const Batch = struct {
     lanes: []Lane,
+    opts: p.Options,
     cases: []const Case,
     results: []Result,
 
@@ -37,8 +38,8 @@ const Batch = struct {
             return;
         }
         const start = now();
-        const units = p.plan(a, &lane.cache, case.dir, .{}) catch |err| {
-            self.results[i] = .{ .fault = err, .ns = now() - start };
+        const units = p.plan(a, &lane.cache, case.dir, self.opts) catch |err| {
+            self.results[i] = .{ .fault = err, .ns = now() - start, .missing = lane.cache.last_missing };
             return;
         };
         const elapsed = now() - start;
@@ -143,7 +144,7 @@ fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e6;
 }
 
-pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, w: *Io.Writer) !u8 {
+pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, unlocked: bool, w: *Io.Writer) !u8 {
     const canonical = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
     const base = if (std.mem.eql(u8, std.fs.path.basename(canonical), "src")) std.fs.path.dirname(canonical) orelse return error.MissingCorpus else canonical;
     const src = try std.fs.path.join(a, &.{ base, "src" });
@@ -159,7 +160,8 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, w: *Io.Writer) !u8 {
     const workers = try pool.WorkPool.initWithArena(a, io, threads, 0);
     defer workers.deinit();
     const results = try a.alloc(Result, cases.len);
-    const batch: Batch = .{ .lanes = &lanes, .cases = cases, .results = results };
+    const batch: Batch = .{ .opts = .{ .use_lock = !unlocked }, .lanes = &lanes, .cases = cases, .results = results };
+    if (unlocked) try w.writeAll("Ignoring root lockfiles\n");
     const start = now();
     workers.parallelFor(cases.len, &batch, Batch.work);
     const warm = now();
@@ -169,12 +171,19 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, w: *Io.Writer) !u8 {
     var ns: u64 = 0;
     var passed: usize = 0;
     var largest: usize = 0;
+    var missing: Faults = .{};
     var faults: Faults = .{};
     for (cases, results, 0..) |case, result, i| {
         bytes += case.bytes;
         ns += result.ns;
         if (result.fault) |err| {
             try faults.record(a, case.dir, err);
+            if (result.missing) |path| {
+                const key = std.fs.path.basename(path);
+                const item = try missing.map.getOrPut(a, key);
+                if (!item.found_existing) item.value_ptr.* = .{ .kind = key, .example = std.fs.path.basename(case.dir) };
+                item.value_ptr.count += 1;
+            }
             continue;
         }
         passed += 1;
@@ -188,12 +197,16 @@ pub fn run(a: A, io: Io, root: S, top: usize, oracle: bool, w: *Io.Writer) !u8 {
         const dir = cases[largest].dir;
         const tmp = lane.reset();
         const begin = now();
-        const units = try p.plan(tmp, &lane.cache, dir, .{});
+        const units = try p.plan(tmp, &lane.cache, dir, batch.opts);
         const duration = now() - begin;
         if (try packageCount(tmp, units) != results[largest].packages) return error.UnstablePlan;
         try w.print("largest {s}: {d} packages, {d} units, warm {d:.3} ms\n", .{ std.fs.path.basename(dir), results[largest].packages, units.len, ms(duration) });
     }
     try faults.report(top, w);
+    if (missing.map.count() != 0) {
+        try w.print("{d} distinct first missing registry sources\n", .{missing.map.count()});
+        try missing.report(@min(5, top), w);
+    }
     return @intFromBool(passed != cases.len);
 }
 
@@ -211,7 +224,7 @@ test "rust.package graph ladder counts missing roots and repeats a warm plan" {
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);
     const root = try tmp.dir.realPathFileAlloc(t.io, "src", a);
-    try t.expectEqual(1, try run(a, t.io, root, 10, false, &out.writer));
+    try t.expectEqual(1, try run(a, t.io, root, 10, false, false, &out.writer));
     for ([_]S{ "1/2 planned", "largest first-1.2.3: 1 packages", "e.g. second-1.2.3" }) |part|
         try t.expect(std.mem.indexOf(u8, out.written(), part) != null);
 }

@@ -161,7 +161,7 @@ const Solver = struct {
             return error.VersionConflict;
         };
         s.next += 1;
-        const p = try provider.registry(d.package,r);
+        const p = try provider.registry(d.package, r);
         if (!eq(p.name, d.package) or !eq(p.version, r.text)) return error.RegistryMismatch;
         const id = try s.add(p, host, false, idx);
         try selected.append(s.a, .{ .v = r.version, .id = id });
@@ -186,10 +186,18 @@ const Solver = struct {
             s.nodes.items[id].enabled = exp.features;
             var edges: std.ArrayList(m.Edge) = .empty;
             try edges.ensureTotalCapacity(s.a, exp.requests.len);
+            var active: std.ArrayList(m.Request) = .empty;
+            try active.ensureTotalCapacity(s.a, exp.requests.len);
             for (exp.requests) |r| {
                 const d = n.p.deps[r.dep];
                 const host = n.host or d.kind == .build;
                 if (d.target) |expr| if (!try @import("cfg.zig").matches(expr, if (host) opts.host else opts.target)) continue;
+                active.appendAssumeCapacity(r);
+            }
+            try provider.prepare(s.a, n.p.deps, active.items, s.in.patches);
+            for (active.items) |r| {
+                const d = n.p.deps[r.dep];
+                const host = n.host or d.kind == .build;
                 const child = s.choose(provider, id, d, host) catch |err| {
                     try s.conflict.append(s.a, id);
                     return err;
