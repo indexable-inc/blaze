@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Land the current branch on main: rebase, gate, push, pull request, squash merge.
+# Land the current branch on main: merge main in, gate, push, pull request, squash merge.
 # Usage: tools/land.sh "Title" BODY.md     (from a clean checkout, on a branch)
-# Stops at the first failure and leaves the branch as it was, rebased.
+# Stops at the first failure and leaves the branch with main merged in.
 set -euo pipefail
 [ $# -eq 2 ] && [ -s "$2" ] || { sed -n '2,4p' "$0" >&2; exit 2; }
 title=$1
@@ -17,7 +17,8 @@ export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TI
 retry() { "$@" || { echo "land: retrying: $*" >&2; "$@"; }; }
 
 retry git fetch -q origin main
-git rebase -q origin/main
+# Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
+git merge -q --no-edit origin/main
 if ! git diff --quiet origin/main HEAD -- compiler; then
     log=$(mktemp)
     if ! (cd compiler && zig build gate --summary all) > "$log" 2>&1; then
@@ -28,7 +29,7 @@ if ! git diff --quiet origin/main HEAD -- compiler; then
     grep -E 'passed,' "$log"
     rm -f "$log"
 fi
-retry git push -q --force-with-lease -u origin "$branch"
+retry git push -q -u origin "$branch"
 gh pr view "$branch" --json url --jq .url 2>/dev/null ||
     gh pr create --head "$branch" --base main --title "$title" --body "$body"
 gh pr edit "$branch" --title "$title" --body "$body" > /dev/null
