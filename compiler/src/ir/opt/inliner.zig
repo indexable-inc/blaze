@@ -12,10 +12,10 @@ const NONE = ssa.NONE;
 /// Inlines straight-line leaves and small control-flow graphs
 /// directly at call sites across the module, returning the number of inlined call sites.
 pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: usize) !u32 {
-    return inlineSmallFunctionsTracked(allocator, module, max_insts, null);
+    return inlineSmallFunctionsTracked(allocator, module, max_insts, null, false);
 }
 
-pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool) !u32 {
+pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool) !u32 {
     if (modified) |mask| @memset(mask, false);
     const n_fns = module.functions.items.len;
     if (n_fns == 0) return 0;
@@ -97,16 +97,24 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     const graphs = try scratch.alloc(?Graph, n_fns);
     for (module.functions.items, 0..) |*f, i| graphs[i] = if (eligible.get(i)) null else classify(f, i);
     var total: u32 = 0;
-    for (module.functions.items, 0..) |*caller, id| {
-        if (caller.insts.len > 8192) continue;
+    var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
+    for (0..n_fns) |id| {
+        const insts = module.functions.items[id].insts;
+        if (insts.len > 8192) continue;
         var added: usize = 0;
         var count: u32 = 0;
-        for (caller.insts.items(.op), caller.insts.items(.aux)) |op, target| {
-            if (op != .call or !canInline(id, target, eligible, graphs)) continue;
+        for (insts.items(.op), insts.items(.aux), 0..) |op, target, i| {
+            if (op != .call) continue;
+            if (!canInline(id, target, eligible, graphs)) {
+                if (specialize and id != target and target < n_fns) try variants.redirect(allocator, module, id, i, target);
+                continue;
+            }
             added += module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
             count += 1;
             if (added > 4096) break;
         }
+        // Appending variants may relocate Function records, but never their SSA columns.
+        const caller = &module.functions.items[id];
         if (count == 0 or added > 4096 or caller.insts.len + added > 8192) continue;
         var result = caller.*;
         result.insts = .{};

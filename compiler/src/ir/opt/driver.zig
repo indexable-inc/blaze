@@ -1,3 +1,4 @@
+const spec = @import("specialize.zig");
 const ssa = @import("../ssa.zig");
 const cfg = @import("cfg.zig");
 const licm = @import("licm.zig");
@@ -247,11 +248,17 @@ pub fn optimizeModuleWithOptions(allocator: Allocator, module: *Module, opts: Op
     var slab_pool = try l1.L1SlabPool.init(std.heap.smp_allocator, std.heap.smp_allocator, workers);
     defer slab_pool.deinit();
     var total: OptStats = .{};
-    const modified = try allocator.alloc(bool, module.functions.items.len);
-    defer allocator.free(modified);
-    @memset(modified, true);
+    const changes = try allocator.alloc(bool, module.functions.items.len + spec.max_clones);
+    defer allocator.free(changes);
+    @memset(changes, true);
     for (0..4) |round| {
-        if (round != 0 and try inlineSmallFunctionsTracked(allocator, module, 155, modified) == 0) break;
+        if (round != 0) {
+            const before = module.functions.items.len;
+            const inlined = try inlineSmallFunctionsTracked(allocator, module, 155, changes[0..before], round == 1);
+            // New bodies join the same parallel cleanup batch.
+            if (inlined == 0 and module.functions.items.len == before) break;
+        }
+        const modified = changes[0..module.functions.items.len];
         if (lease) |owned| {
             mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, owned.pool, &slab_pool, opts.hot_cold_layout));
         } else {

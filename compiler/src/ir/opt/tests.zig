@@ -449,7 +449,7 @@ test "LICM moves a header load and dependent arithmetic only in a read-only loop
         const x = try b.param(1);
         try b.jump(header);
         b.switchToBlock(header);
-        const sum = try b.add(try b.load64(ptr, 0), x);
+        const sum = try b.add(try b.udiv(try b.load64(ptr, 0), x), x);
         try b.branch(sum, latch, exit);
         b.switchToBlock(latch);
         if (writes) try b.store64(ptr, sum, 0);
@@ -463,6 +463,7 @@ test "LICM moves a header load and dependent arithmetic only in a read-only loop
         const blk = f.blocks.items[if (writes) header else entry];
         const ops = f.insts.items(.op)[blk.inst_start..blk.inst_end];
         try std.testing.expect(std.mem.findScalar(Op, ops, .load64) != null);
+        try std.testing.expect(std.mem.findScalar(Op, ops, .udiv) != null);
         try std.testing.expect(std.mem.findScalar(Op, ops, .add) != null);
     }
 }
@@ -676,4 +677,101 @@ test "inlining relocates a loop phi and its backedge after a caller jump" {
             break;
         }
     } else return error.MissingBackedge;
+}
+
+test "specialization folds bool and tag branches, reuses clones and bounds growth" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    // System calls keep these graphs out of the ordinary inliner.
+    for (0..10) |i| {
+        const ty: ssa.IrType = if (i == 0) .i1 else .u64;
+        var b = try ssa.SsaBuilder.init(a, "choose", &.{ty}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        const flag = try b.param(0);
+        try b.branch(if (i == 0) flag else try b.cmp(.cmp_eq, flag, try b.constU64(1)), yes, no);
+        b.switchToBlock(yes);
+        try b.ret(try b.syscall(20, &.{}));
+        b.switchToBlock(no);
+        try b.ret(try b.syscall(24, &.{}));
+        const id = try m.addFunction(a, try b.finish());
+
+        var c = try ssa.SsaBuilder.init(a, "calls", &.{ty}, .u64);
+        defer c.deinit();
+        c.switchToBlock(try c.createBlock());
+        for ([_]u64{ 1, 1, 0, 2 }) |v| {
+            if (ty == .i1 and v == 2) continue;
+            _ = try c.call(id, .u64, &.{try c.constTyped(ty, v)});
+        }
+        try c.ret(try c.call(id, .u64, &.{try c.param(0)}));
+        _ = try m.addFunction(a, try c.finish());
+    }
+    _ = try optimizeModuleWithOptions(a, &m, .{ .level = .dev });
+    try std.testing.expectEqual(20, m.functions.items.len);
+    _ = try optimizeModuleWithOptions(a, &m, .{ .jobs = 18 });
+    try validateModule(a, &m);
+    try std.testing.expectEqual(36, m.functions.items.len);
+    for (0..10) |i| {
+        const generic = &m.functions.items[2 * i];
+        try std.testing.expect(std.mem.findScalar(Op, generic.insts.items(.op), .branch) != null);
+        const caller = &m.functions.items[2 * i + 1];
+        var calls: usize = 0;
+        for (caller.insts.items(.op), caller.insts.items(.aux)) |op, target| {
+            if (op != .call) continue;
+            const expected = if (i >= 8 or calls >= 3) 2 * i else 20 + 2 * i + @as(usize, @intFromBool(calls == 2));
+            try std.testing.expectEqual(expected, target);
+            calls += 1;
+        }
+        try std.testing.expectEqual(@as(usize, if (i == 0) 4 else 5), calls);
+    }
+    for (m.functions.items[20..], 0..) |*clone, i| {
+        try std.testing.expect(clone.insts.len < m.functions.items[i / 2 * 2].insts.len);
+        const ops = clone.insts.items(.op);
+        try std.testing.expect(std.mem.findScalar(Op, ops, .branch) == null);
+        try std.testing.expectEqual(1, std.mem.countScalar(Op, ops, .syscall));
+        const call = std.mem.findScalar(Op, ops, .syscall).?;
+        try std.testing.expectEqual(@as(u32, if (i % 2 == 0) 20 else 24), clone.insts.items(.aux)[call]);
+    }
+}
+
+test "specialization binds multiple discriminants and preserves dynamic payload" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "dispatch", &.{ .i1, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const check = try b.createBlock();
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    const flag = try b.param(0);
+    const tag = try b.param(1);
+    const payload = try b.param(2);
+    try b.branch(flag, check, no);
+    b.switchToBlock(check);
+    try b.branch(try b.cmp(.cmp_eq, tag, try b.constU64(0x100000001)), yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.syscall(20, &.{payload}));
+    b.switchToBlock(no);
+    try b.ret(try b.syscall(24, &.{}));
+    const id = try m.addFunction(a, try b.finish());
+    var c = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer c.deinit();
+    c.switchToBlock(try c.createBlock());
+    try c.ret(try c.call(id, .u64, &.{ try c.constTyped(.i1, 1), try c.constU64(0x100000001), try c.param(0) }));
+    _ = try m.addFunction(a, try c.finish());
+    _ = try optimizeModule(a, &m);
+    try validateModule(a, &m);
+    try std.testing.expectEqual(3, m.functions.items.len);
+    const f = &m.functions.items[2];
+    const ops = f.insts.items(.op);
+    try std.testing.expect(std.mem.findScalar(Op, ops, .branch) == null);
+    const call = std.mem.findScalar(Op, ops, .syscall) orelse return error.MissingCall;
+    try std.testing.expectEqual(20, f.insts.items(.aux)[call]);
+    const input = f.insts.get(f.callArgsOf(call)[0]);
+    try std.testing.expectEqual(Op.param, input.op);
+    try std.testing.expectEqual(2, input.aux);
 }
