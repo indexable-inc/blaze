@@ -154,14 +154,14 @@ fn allocate(comptime simd: bool, a: A, s: []const u8) A.Error!TokenStream {
     const tags = try a.alloc(u8, s.len + 1);
     errdefer a.free(tags);
     const starts = try a.alloc(u32, s.len + 1);
-    var out = run(simd, s, tags, starts);
+    var out = run(simd, s, tags, starts, null);
     out.owned = true;
     out.cap = tags.len;
     return out;
 }
 /// Buffers and source must be disjoint. Source length must fit u32.
 pub fn lexIntoBuffers(src: []const u8, tags_buf: []u8, starts_buf: []u32) TokenStream {
-    return run(true, src, tags_buf, starts_buf);
+    return run(true, src, tags_buf, starts_buf, null);
 }
 
 inline fn keyword(s: []const u8) Tag {
@@ -483,11 +483,11 @@ fn word(comptime f: bool, s: []const u8) Token {
     return tok(keyword(s[0..end]), end);
 }
 
-inline fn blockEnd(comptime f: bool, s: []const u8, start: usize) ?usize {
+inline fn blockEnd(comptime f: bool, s: []const u8, start: usize, masks: ?[]const Masks) ?usize {
     var i = start;
     var depth: usize = 1;
     while (depth != 0) {
-        i = scan(f, .block, s, i);
+        i = if (masks) |ms| nextMarked(ms, "comment", i, s.len) else scan(f, .block, s, i);
         if (i == s.len) return null;
         const a = s[i];
         i += 1;
@@ -528,7 +528,7 @@ fn trivia(comptime f: bool, s: []const u8, start: usize, comptime preserve_docs:
             i = scan(f, .line, s, i);
             continue;
         }
-        i = blockEnd(f, s, i) orelse return opening;
+        i = blockEnd(f, s, i, null) orelse return opening;
     }
     return i;
 }
@@ -559,7 +559,7 @@ fn nextToken(comptime f: bool, s: []const u8) Token {
     };
 }
 
-fn run(comptime f: bool, s: []const u8, tags: []u8, starts: []u32) TokenStream {
+fn run(comptime f: bool, s: []const u8, tags: []u8, starts: []u32, masks: ?[]const Masks) TokenStream {
     std.debug.assert(s.len <= std.math.maxInt(u32));
     std.debug.assert(tags.len >= s.len + 1 and starts.len >= s.len + 1);
     const tags_ptr = tags.ptr;
@@ -703,11 +703,11 @@ fn run(comptime f: bool, s: []const u8, tags: []u8, starts: []u32) TokenStream {
                 '/' => blk: {
                     const next = at(s, i);
                     if (next == '/') {
-                        i = scanSimd(.line, s, i + 1);
+                        i = if (masks) |ms| nextMarked(ms, "newline", i + 1, n) else scanSimd(.line, s, i + 1);
                         continue;
                     }
                     if (next == '*') {
-                        if (blockEnd(true, s, i + 1)) |end| {
+                        if (blockEnd(true, s, i + 1, masks)) |end| {
                             i = end;
                             continue;
                         }
@@ -1007,3 +1007,85 @@ const xid = [_]u32{
     0x80003, 0xa9b80, 0xa9c03, 0xae078, 0xae083, 0xb3ab8, 0xb3ac3,  0xbaf84,  0xbafc3, 0xbb978,
     0xbe003, 0xbe878, 0xc0003, 0xc4d2c, 0xc4d43, 0xcd1e8, 0x380401, 0x3807c0,
 };
+
+const sme = @import("../accel/sme2_512bit.zig");
+const Metal = @import("../accel/metal_zerocopy.zig").MetalContext;
+const apple = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
+pub const Masks = sme.Masks;
+pub fn maskCount(n: usize) usize {
+    return n / 64 + @as(usize, @intFromBool(n % 64 != 0));
+}
+
+fn pageAligned(ptr: anytype) bool {
+    return @intFromPtr(ptr) % std.heap.pageSize() == 0;
+}
+
+/// Reuse compiled kernels across a workspace. Only lend complete pages
+/// to Metal, never round past the source. One context per worker.
+pub const Bulk = struct {
+    gpu: ?Metal = null,
+    stream: ?sme.Structural = null,
+    // M5 Max predicate stores trail NEON. Opt in on machines where streaming wins.
+    prefer_streaming: bool = false,
+    const threshold = 16 * 1024 * 1024;
+
+    pub fn deinit(self: *Bulk) void {
+        if (self.gpu) |gpu| gpu.deinit();
+        if (self.stream) |stream| stream.deinit();
+        self.* = .{};
+    }
+
+    fn device(self: *Bulk) !*Metal {
+        if (self.gpu == null) self.gpu = try Metal.init();
+        return &self.gpu.?;
+    }
+
+    /// Candidate bytes include those inside literals and comments.
+    pub fn scanSource(self: *Bulk, src: []const u8, out: []Masks) !void {
+        if (out.len != maskCount(src.len)) return error.InvalidMaskCount;
+        if (!apple) return sme.scalarScan(src, out);
+        if (src.len >= threshold and pageAligned(src.ptr) and pageAligned(out.ptr)) {
+            const n = src.len - src.len % (2 * std.heap.pageSize());
+            try (try self.device()).scan(src[0..n], out[0 .. n / 64]);
+            return sme.neonScan(src[n..], out[n / 64 ..]);
+        }
+        if (self.prefer_streaming and src.len >= 4096) {
+            if (self.stream == null) {
+                self.stream = sme.Structural.init() catch |err| switch (err) {
+                    error.UnsupportedSvl => null,
+                    else => return err,
+                };
+                self.prefer_streaming = self.stream != null;
+            }
+            if (self.stream) |stream| return stream.scan(src, out);
+        }
+        sme.neonScan(src, out);
+    }
+
+    pub fn hash(self: *Bulk, src: []const u8) ![32]u8 {
+        if (apple and src.len >= threshold and pageAligned(src.ptr) and src.len % (32 * std.heap.pageSize()) == 0)
+            return (try self.device()).blake3(src);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(src, &digest, .{});
+        return digest;
+    }
+
+    /// Retain masks for line indexing alongside tokens. Buffers must be disjoint.
+    pub fn tokenize(self: *Bulk, src: []const u8, masks: []Masks, tags: []u8, starts: []u32) !TokenStream {
+        if (src.len > std.math.maxInt(u32) or tags.len <= src.len or starts.len <= src.len) return error.InvalidTokenCapacity;
+        try self.scanSource(src, masks);
+        return run(true, src, tags, starts, masks);
+    }
+};
+
+fn nextMarked(masks: []const Masks, comptime field: []const u8, start: usize, end: usize) usize {
+    if (start >= end) return end;
+    var i = start / 64;
+    var bits = @field(masks[i], field) & (@as(u64, std.math.maxInt(u64)) << @as(u6, @truncate(start)));
+    while (bits == 0) {
+        i += 1;
+        if (i == masks.len) return end;
+        bits = @field(masks[i], field);
+    }
+    return i * 64 + @ctz(bits);
+}

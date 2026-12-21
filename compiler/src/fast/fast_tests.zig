@@ -525,3 +525,34 @@ test "chase_lev: pointer jobs prefetch from a seeded owner queue" {
     try wp.runDynamicDag(*usize, a, 1, &.{ &values[0], &values[1] }, {}, Visit.run);
     try t.expectEqualSlices(usize, &.{ 2, 3 }, &values);
 }
+
+test "bulk workspace token and hash parity across dispatch boundaries" {
+    const pages = std.heap.page_allocator;
+    var bulk = lex.Bulk{ .prefer_streaming = true };
+    defer bulk.deinit();
+    const line = "fn foo() { /* outer /* inner */ end */ log(\"/*\"); } // }\n";
+    const large = 16 * 1024 * 1024;
+    const input = try pages.alloc(u8, large + 63);
+    defer pages.free(input);
+    for (input, 0..) |*b, i| b.* = line[i % line.len];
+    const masks = try pages.alloc(lex.Masks, lex.maskCount(input.len));
+    defer pages.free(masks);
+    const tags = try pages.alloc(u8, input.len + 1);
+    defer pages.free(tags);
+    const starts = try pages.alloc(u32, input.len + 1);
+    defer pages.free(starts);
+    for ([_]usize{ 0, 63, 64, 65, 4095, 4096, 8195, large + 63 }) |len| {
+        const src = input[0..len];
+        var expected = try lex.lexScalar(pages, src);
+        defer expected.deinit(pages);
+        const actual = try bulk.tokenize(src, masks[0..lex.maskCount(len)], tags, starts);
+        try t.expectEqual(expected.invalid_count, actual.invalid_count);
+        try t.expectEqualSlices(u8, expected.tags, actual.tags);
+        try t.expectEqualSlices(u32, expected.starts, actual.starts);
+    }
+    for ([_]usize{ 0, 1025, large }) |len| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(input[0..len], &digest, .{});
+        try t.expectEqualSlices(u8, &digest, &try bulk.hash(input[0..len]));
+    }
+}
