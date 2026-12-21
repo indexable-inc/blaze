@@ -472,3 +472,29 @@ pub fn waitWindowsProcess(handle: W.HANDLE, timeout_ms: u64) !bool {
         else => |status| W.unexpectedStatus(status),
     };
 }
+
+/// The ARM guest reserves one zero-filled, four-byte word for an unfair
+/// lock. A pthread_mutex_t would overlap the next global on Linux.
+const GuestLock = struct {
+    comptime {
+        if (@sizeOf(Io.Mutex) != 4 or @alignOf(Io.Mutex) > 4) @compileError("guest lock layout mismatch");
+    }
+    fn acquire(m: *Io.Mutex) callconv(.c) void {
+        m.lockUncancelable(Io.Threaded.global_single_threaded.io());
+    }
+    fn release(m: *Io.Mutex) callconv(.c) void {
+        m.unlock(Io.Threaded.global_single_threaded.io());
+    }
+};
+
+/// Bind the runtime helpers emitted for OnceLock and thread_local! directly.
+/// A statically linked host need not export its libc symbols through dlsym.
+pub fn linuxGuestSymbol(name: Bytes) ?usize {
+    if (os != .linux) return null;
+    if (std.mem.eql(u8, name, "os_unfair_lock_lock")) return @intFromPtr(&GuestLock.acquire);
+    if (std.mem.eql(u8, name, "os_unfair_lock_unlock")) return @intFromPtr(&GuestLock.release);
+    inline for (.{ "pthread_self", "sched_yield", "pthread_key_create", "pthread_getspecific", "pthread_setspecific", "calloc", "free" }) |sym_name| {
+        if (std.mem.eql(u8, name, sym_name)) return @intFromPtr(&@field(std.c, sym_name));
+    }
+    return null;
+}

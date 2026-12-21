@@ -237,6 +237,7 @@ pub const JitArena = struct {
             if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
         }
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
+        if (@import("../store/os_fast.zig").linuxGuestSymbol(name)) |address| return address;
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
         return @intFromPtr(dlsym(rtld_default, c_name.ptr) orelse return error.UnresolvedExternSymbol);
