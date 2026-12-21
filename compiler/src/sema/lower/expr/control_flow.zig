@@ -16,6 +16,7 @@ const pairKind = root.pairKind;
 const FnLowerer = root.FnLowerer;
 const typeHasUnknown = FnLowerer.typeHasUnknown;
 const addressPattern = @import("patterns.zig").addressPattern;
+const ownership = @import("../traits/ownership.zig");
 
 // =========================================================================
 // Control Flow (`if` / `if let` / `match` / `while` / `for` / `loop`)
@@ -60,6 +61,9 @@ pub fn lowerCondition(self: *FnLowerer, root_node: NodeIndex, failure: BlockId) 
         self.b.switchToBlock(success);
         try self.b.sealBlock(success);
         if (is_let) try self.bindPattern(pat, value, value.ty);
+        if (is_let and !root.isPtrType(self.tctx, value.ty) and ownership.patternMovesValue(self, pat)) {
+            try self.consumeLocal(a.nodes.items(.rhs)[n], .move);
+        }
     }
     return true;
 }
@@ -275,6 +279,9 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
         const arm_locks = self.held_locks.items.len;
         defer self.held_locks.shrinkRetainingCapacity(arm_locks);
         try self.bindPattern(pat_node, scrut, scrut.ty);
+        if (!root.isPtrType(self.tctx, scrut.ty) and ownership.patternMovesValue(self, pat_node)) {
+            try self.consumeLocal(items[0], .move);
+        }
         const bv = try self.coercePair(try self.lowerExprWithHint(body_node, if (res_ty != typeck.TY_VOID) res_ty else hint_ty), if (res_ty != typeck.TY_VOID) res_ty else hint_ty);
         try self.consumeLocal(body_node, .move);
         self.locals.shrinkRetainingCapacity(saved_locals);

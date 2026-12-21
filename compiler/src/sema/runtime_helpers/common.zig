@@ -13,15 +13,7 @@ pub const DARWIN_SYS_EXIT: u32 = 1;
 pub const PROT_RW: u64 = 3;
 pub const MAP_PRIVATE_ANON: u64 = 0x1002;
 
-/// User-space 4 MiB bump-slab allocator layout inside `__DATA,__bss` (`globals`):
-///   offset 32: bump_cur  (u64)
-///   offset 40: bump_end  (u64)
-/// Small/medium allocations (`<= 64 KiB`) are 16-byte-aligned bump allocations out of
-/// OS-zeroed 4 MiB anonymous slabs (zero syscalls on fast path, zero UAF on shallow copies).
-/// Large allocations (`> 64 KiB`) use direct anonymous `SYS_mmap` with a 16-byte header
-/// `[p - 16] = total_bytes`, `[p - 8] = ALLOC_MAGIC` and `SYS_munmap` on free.
-pub const ALLOC_BUMP_CUR_OFF: u32 = 32;
-pub const ALLOC_BUMP_END_OFF: u32 = 40;
+// Offsets 32 and 40 remain reserved for the old bump pointers.
 pub const ALLOC_TLS_GET_FN_OFF: u32 = 48;
 pub const ALLOC_TLS_SET_FN_OFF: u32 = 56;
 pub const ALLOC_TLS_KEY_OFF: u32 = 64;
@@ -31,10 +23,23 @@ pub const ONCE_LOCK_OFF: u32 = 88;
 pub const ONCE_OWNER_OFF: u32 = 96;
 pub const CATCH_TOP_OFF: u32 = 112;
 pub const PANICKING_OFF: u32 = 120;
-pub const ALLOC_MAX_SMALL: u64 = 65536;
-pub const ALLOC_SLAB_BYTES: u64 = 4 * 1024 * 1024;
+
+// Each 64-byte global class holds a free list head (+0) and spinlock (+8).
+// Keep both single-thread bump pointers beyond the entire class table so
+// global address patches reserve enough space even after dead code removal.
+pub const ALLOC_NUM_CLASSES: u64 = 13;
+pub const ALLOC_GLOBAL_CLASSES_OFF: u32 = 128;
+pub const ALLOC_BUMP_CUR_OFF: u32 = 960;
+pub const ALLOC_BUMP_END_OFF: u32 = 968;
+pub const ALLOC_SLAB_BYTES: u64 = 1024 * 1024;
+// TLS starts with bump_cur and bump_end, then a (head, count) pair per class.
+pub const ALLOC_TLS_BYTES: u64 = 4096;
+
+// Class c holds 16 << c payload bytes, excluding the header and padding.
 pub const ALLOC_HEADER_BYTES: u64 = 16;
+pub const ALLOC_MAX_SMALL: u64 = 65536;
 pub const ALLOC_MAGIC: u64 = 0x424C_5A41_4C4C_4F43; // "BLZALLOC"
+pub const ALLOC_FREED_MAGIC: u64 = 0x424C_5A46_5245_4544; // "BLZFREED"
 
 pub const DARWIN_SYS_READ = 3;
 pub const DARWIN_SYS_WRITE = 4;
