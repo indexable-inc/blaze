@@ -820,7 +820,7 @@ fn nested_comments_hide_declarations_and_inner_docs_until_the_outer_close() {
         for _ in 0..4096 {
             text.push_str("/*");
         }
-        text.push_str("\n//! fake docs/plan/fake.md\npub fn phantom() {}\n");
+        text.push_str("\n//! fake docs\npub fn phantom() {}\n");
         for _ in 0..4095 {
             text.push_str("*/");
         }

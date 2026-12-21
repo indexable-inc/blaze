@@ -6,7 +6,7 @@ date: 2026-11-15
 # The store, next
 
 The store is `crates/blaze-cas/src/plain` (its module doc is the format). The reference is Relax's
-`compiler/src/store.rs` (MIT, read, not run). Goal order: incremental compile (after a restart
+`store.rs` (MIT, read, not run). Goal order: incremental compile (after a restart
 too) and lints, then memory, cold compile, disk cleanup, disk. Remote records are supported and not
 in the order; fetching them is an option, off unless chosen.
 
