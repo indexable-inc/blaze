@@ -625,3 +625,93 @@ test "lazy native run lowers only taken functions from source through recursive 
         try equal(cold, unlowered);
     }
 }
+
+const runtime = @import("../codegen/futamura_runtime.zig");
+
+noinline fn genericMap(values: []i64, mul: i64, add: i64) void {
+    for (values) |*v| v.* = v.* *% mul +% add;
+}
+
+test "futamura first match, vector tails and wrapping affine parity" {
+    var engine: runtime.RuntimeSpecializer = .{};
+    defer engine.deinit();
+    var buf: [160]u8 = undefined;
+    for ([_][]const u8{ "", "x", "xx", "aba", "a\x00\xffa", "abcdefgh", "aaaaaaaaaaaaaaab", "0123456789abcdef", "0123456789abcdefg", "a long literal with repeated a long literal" }) |needle| {
+        const search = try engine.specializeLiteralSearch(needle);
+        try expect(engine.emitted_bytes < 256);
+        for (0..65) |offset| {
+            @memset(&buf, 'a');
+            const end = offset + needle.len;
+            @memcpy(buf[offset..end], needle);
+            @memcpy(buf[end..][0..needle.len], needle);
+            for ([_]usize{ offset, end -| 1, end, buf.len }) |n|
+                try equal(std.mem.find(u8, buf[0..n], needle), search.find(buf[0..n]));
+        }
+    }
+    for ([_]i64{ 0, 1, -1, 8, -37, std.math.minInt(i64), 0x123456789abcdef }) |mul| {
+        for ([_]i64{ 0, -13, std.math.maxInt(i64) }) |add| {
+            const map = try engine.specializeAffineLoop(mul, add);
+            for (0..34) |len| {
+                var actual: [34]i64 = undefined;
+                for (&actual, 0..) |*v, i| v.* = @as(i64, @intCast(i)) *% 0x73219876abcdef01;
+                var expected = actual;
+                genericMap(expected[0..len], mul, add);
+                map.apply(actual[0..len]);
+                try std.testing.expectEqualSlices(i64, &expected, &actual);
+            }
+        }
+    }
+}
+
+fn reportStencil(name: []const u8, engine: *const runtime.RuntimeSpecializer, bytes: usize, generic: f64, specialized: f64) void {
+    const size: f64 = @floatFromInt(bytes);
+    std.debug.print("futamura {s} {s} specialization_us={d} emitted_bytes={d} generic={d:.2} GB/s futamura_specialized={d:.2} GB/s speedup={d:.2}x\n", .{ name, @tagName(builtin.mode), engine.specialization_us, engine.emitted_bytes, size / generic, size / specialized, generic / specialized });
+}
+
+test "futamura live literal and affine throughput" {
+    if (!runtime.native) return error.SkipZigTest;
+    var engine: runtime.RuntimeSpecializer = .{};
+    defer engine.deinit();
+    const corpus = try allocator.alloc(u8, 16 * 1024 * 1024);
+    defer allocator.free(corpus);
+    const line = "let item = list[index];         ";
+    @memcpy(corpus[0..line.len], line);
+    var filled: usize = line.len;
+    while (filled < corpus.len) : (filled *= 2) @memcpy(corpus[filled..][0..filled], corpus[0..filled]);
+    var needle = "literal".*;
+    std.mem.doNotOptimizeAway(&needle);
+    @memcpy(corpus[corpus.len - needle.len ..], &needle);
+    const search = try engine.specializeLiteralSearch(&needle);
+    try expect(engine.emitted_bytes > 0 and engine.emitted_bytes < 256);
+    var a: f64 = 0;
+    var b: f64 = 0;
+    const rounds = if (builtin.mode == .debug) 2 else 8;
+    for (0..rounds) |_| {
+        std.mem.doNotOptimizeAway(corpus.ptr);
+        const start = Clock.now(io);
+        const expected = std.mem.find(u8, corpus, &needle);
+        const mid = Clock.now(io);
+        const actual = search.find(corpus);
+        const end = Clock.now(io);
+        try equal(@as(?usize, corpus.len - needle.len), expected);
+        try equal(expected, actual);
+        a += @floatFromInt(start.durationTo(mid).nanoseconds);
+        b += @floatFromInt(mid.durationTo(end).nanoseconds);
+    }
+    reportStencil("literal", &engine, corpus.len * rounds, a, b);
+
+    var values: [4096]i64 = undefined;
+    for (&values, 0..) |*v, i| v.* = @intCast(i);
+    var reference = values;
+    var config = [_]i64{ 8, -17 };
+    std.mem.doNotOptimizeAway(&config);
+    const map = try engine.specializeAffineLoop(config[0], config[1]);
+    const repeats = 256;
+    const start = Clock.now(io);
+    for (0..repeats) |_| genericMap(&reference, config[0], config[1]);
+    const mid = Clock.now(io);
+    for (0..repeats) |_| map.apply(&values);
+    const end = Clock.now(io);
+    try std.testing.expectEqualSlices(i64, &reference, &values);
+    reportStencil("affine", &engine, @sizeOf(@TypeOf(values)) * repeats, @floatFromInt(start.durationTo(mid).nanoseconds), @floatFromInt(mid.durationTo(end).nanoseconds));
+}
