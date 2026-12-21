@@ -162,7 +162,7 @@ pub fn instantiateGenericTypeFromTokens(
     const gparams = try extractItemGenericParams(gpa, ws, def_fi, def_node);
     // A forward alias may not have a cached item_to_type entry yet. Expand its
     // RHS in the declaring scope using the same depth bound as generic aliases.
-    const pending_alias = kind == .type_alias and !ctx.item_to_type.contains(item_id);
+    const pending_alias = kind == .type_alias and ctx.item_to_type.get(item_id) == null;
     if (gparams.len == 0 and !pending_alias) return null;
 
     const call_lexed = &ws.files.items(.lexed)[call_file_id];
