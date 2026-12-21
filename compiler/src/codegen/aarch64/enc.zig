@@ -529,3 +529,8 @@ pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
     bits.rm = m;
     return @bitCast(bits);
 }
+
+/// UMOV Wd, V0.H[0] after UADDLV H0, Vn.16B.
+pub inline fn umovHalf(rd: u5) u32 {
+    return 0x0e023c00 | @as(u32, rd);
+}

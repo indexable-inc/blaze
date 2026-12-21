@@ -24,6 +24,8 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
 
+    var total: u32 = 0;
+
     // Classify eligible straight-line pure/leaf callees (`bb0 -> jump* -> ret`, no branches/loops/calls).
     var eligible = try l1.DenseBitset.init(scratch, n_fns);
     defer eligible.deinit(scratch);
@@ -95,10 +97,22 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     }
 
     const graphs = try scratch.alloc(?Graph, n_fns);
-    for (module.functions.items, 0..) |*f, i| graphs[i] = if (eligible.get(i)) null else classify(f, i);
-    var total: u32 = 0;
+    for (module.functions.items, 0..) |*f, i| {
+        graphs[i] = null;
+        if (eligible.get(i)) continue;
+        // Straight-line leaves have already proved they contain no calls.
+        // Promote before classifying the remaining graphs, since a guard
+        // changes both the block count and the caller instruction IDs.
+        const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize);
+        if (modified) |mask| {
+            mask[i] = promoted != 0;
+            total += promoted;
+        }
+        graphs[i] = classify(f, i);
+    }
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
     for (0..n_fns) |id| {
+        if (eligible.get(id)) continue;
         const insts = module.functions.items[id].insts;
         if (insts.len > 8192) continue;
         var added: usize = 0;
@@ -303,7 +317,7 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
     return graph;
 }
 
-const BlockMap = struct {
+pub const BlockMap = struct {
     base: BlockId = 0,
     starts: []const BlockId = &.{},
     ends: []const BlockId = &.{},
@@ -315,7 +329,7 @@ const BlockMap = struct {
     }
 };
 
-fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i: usize, inst: *Inst, map: []const ValueId, blocks: BlockMap) !void {
+pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i: usize, inst: *Inst, map: []const ValueId, blocks: BlockMap) !void {
     operands(inst, map);
     switch (inst.op) {
         .block, .jump => inst.aux = blocks.entry(inst.aux),
