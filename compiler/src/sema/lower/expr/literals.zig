@@ -61,9 +61,10 @@ pub fn lowerLiteral(self: *FnLowerer, tok: u32, hint_ty: TypeId) !Val {
             } else parseByteOrCharLit(text);
             return .{ .kind = .scalar, .ty = typeck.TY_CHAR, .val = try self.b.constU64(cval) };
         },
-        .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit => {
+        .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit => {
             const bytes = try lexer.unescapeStringLit(self.gpa, text, ttag);
             defer self.gpa.free(bytes);
+            if (ttag == .c_str_lit or ttag == .raw_c_str_lit) return self.literalBytes(bytes, try cStrRef(self.tctx, self.gpa));
             if (ttag == .byte_str_lit or ttag == .raw_byte_str_lit) {
                 const ty = try self.byteStringType(bytes.len);
                 const off = try self.out.module.addAlignedRodata(self.gpa, bytes, 8);
@@ -99,4 +100,32 @@ pub fn copyArray(self: *FnLowerer, src_ptr: ValueId, array_ty: TypeId) !Val {
     const slot = try self.emitEntryAlloca(@max(layout.size, 1), layout.@"align");
     try self.emitCopyBytes(slot, src_ptr, layout.size);
     return .{ .kind = .agg_ptr, .ty = array_ty, .val = slot };
+}
+
+// Like &Path, &CStr has a distinct reference identity but shares a
+// slice ABI. Its metadata counts the terminating NUL.
+pub fn cStrRef(tc: *typeck.TypeContext, gpa: std.mem.Allocator) !TypeId {
+    const bytes = try tc.internSlice(gpa, typeck.TY_U8);
+    return @import("../../typeck/intern.zig").internRaw(tc, gpa, .ref_imm, bytes, 1);
+}
+
+pub fn lowerCStrMethod(self: *FnLowerer, node: NodeIndex, name: []const u8) anyerror!?Val {
+    const pointer = std.mem.eql(u8, name, "as_ptr");
+    const bytes = std.mem.eql(u8, name, "to_bytes");
+    if (!pointer and !bytes and !std.mem.eql(u8, name, "to_bytes_with_nul")) return null;
+    if (self.ast().nodes.items(.tag)[node] == .expr_literal) {
+        const tok = self.ast().nodes.items(.main_tok)[node];
+        const tag = self.lexed().tokens.items(.tag)[tok];
+        if (tag != .c_str_lit and tag != .raw_c_str_lit) return null;
+    } else {
+        const sym = try self.localPathSym(node);
+        if (sym == .empty) return null;
+        const loc = self.lookupLocal(sym) orelse return null;
+        if (!self.tctx.isFatSlice(loc.ty) or self.tctx.types.items(.b)[loc.ty] != 1 or loc.ty != try cStrRef(self.tctx, self.gpa)) return null;
+    }
+    var recv = try self.lowerExprWithHint(node, typeck.TY_ERROR);
+    if (pointer) return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, typeck.TY_I8, false), .val = recv.val };
+    recv.ty = typeck.TY_SLICE_U8;
+    if (bytes) recv.len = try self.b.sub(recv.len, try self.b.constU64(1));
+    return recv;
 }

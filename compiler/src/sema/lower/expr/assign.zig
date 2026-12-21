@@ -284,6 +284,13 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
 
+    if (ltag == .expr_path) {
+        const sym = try self.localPathSym(lhs_node);
+        if (sym != .empty and self.lookupScopedConst(sym) == null) {
+            self.noteError("UnknownVariable", self.ws.interner.get(sym), lhs_node, "unresolved assignment target");
+            return error.UnknownVariable;
+        }
+    }
     return error.UnsupportedConstruct;
 }
 

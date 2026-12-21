@@ -297,7 +297,10 @@ pub fn lowerFormat(self: *FnLowerer, args: []const NodeIndex, mode: enum { forma
         else => null,
     } else null;
     const dest = direct orelse try self.newBuffer(try self.tctx.internString(self.gpa));
-    if (args.len > index) try self.formatInto(dest, args[index..]);
+    if (args.len > index) self.formatInto(dest, args[index..]) catch |err| switch (err) {
+        error.PoisonedOperand => return self.poisonVal(),
+        else => return err,
+    };
     if (mode == .writeln) try self.formatLiteral(dest, "\n");
     const receiver = writer orelse return dest;
     if (direct != null) return self.formatOk();
@@ -353,6 +356,8 @@ pub fn formatInto(self: *FnLowerer, dest: Val, args: []const NodeIndex) anyerror
             if (self.subst.lookupConst(sym)) |val| break :blk Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(val) };
             break :blk try self.lowerConstItem(self.lookupScopedConst(sym) orelse return error.UnsupportedConstruct);
         };
+        // Implicit captures can refer to a failed initializer in an earlier statement.
+        if (self.recovering and arg.ty == typeck.TY_ERROR) return error.PoisonedOperand;
         try self.formatValue(dest, arg, if (split < field.len) field[split + 1 ..] else "");
         start = close + 1;
     }

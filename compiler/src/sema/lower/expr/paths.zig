@@ -44,7 +44,7 @@ const ImportedVariant = struct { enum_ty: TypeId, vloc: typeck.EnumVariantLoc };
 
 // Named variants have no ItemId in the resolver. Resolve the enum prefix
 // in the declaring scope, then look up only the requested leaf in that enum.
-fn variantInUses(comptime Result: type, self: *FnLowerer, scope: resolve.ScopeId, items: []const NodeIndex, sym: SymId) ?Result {
+fn variantInUses(comptime Result: type, self: *FnLowerer, scope: resolve.ScopeId, block: NodeIndex, items: []const NodeIndex, sym: SymId) ?Result {
     const a = &self.ws.files.items(.ast)[self.file_id];
     const tags = self.lexed().tokens.items(.tag);
     for (items) |node| {
@@ -65,7 +65,8 @@ fn variantInUses(comptime Result: type, self: *FnLowerer, scope: resolve.ScopeId
                         return std.meta.stringToEnum(Result, self.ws.interner.get(sym));
                 } else if (std.mem.eql(u8, self.tokSlice(binding), self.ws.interner.get(sym))) {
                     const owner = self.ws.interner.lookup(self.tokSlice(head)) orelse break;
-                    const id = self.res.pathItem(self.ws, self.file_id, scope, start, head, owner, null) orelse break;
+                    const local = if (head == start) self.res.blockType(self.file_id, block, owner) else null;
+                    const id = local orelse self.res.pathItem(self.ws, self.file_id, scope, start, head, owner, null) orelse break;
                     const ty = self.tctx.item_to_type.get(id) orelse break;
                     const name = self.ws.interner.lookup(self.tokSlice(leaf)) orelse break;
                     const loc = self.tctx.lookupEnumVariant(ty, name) orelse break;
@@ -98,7 +99,7 @@ fn importedVariant(comptime Result: type, self: *FnLowerer, sym: SymId) ?Result 
     const a = &self.ws.files.items(.ast)[self.file_id];
     var block = self.subst.block;
     while (block != parser.null_node and block < a.nodes.len and a.nodes.items(.tag)[block] == .expr_block) {
-        if (variantInUses(Result, self, self.scope, a.extra_data.items[a.nodes.items(.lhs)[block]..a.nodes.items(.rhs)[block]], sym)) |found| return found;
+        if (variantInUses(Result, self, self.scope, block, a.extra_data.items[a.nodes.items(.lhs)[block]..a.nodes.items(.rhs)[block]], sym)) |found| return found;
         block = self.res.block_parents.get(.{ .file = self.file_id, .node = block }) orelse break;
     }
     var scope = self.scope;
@@ -108,7 +109,7 @@ fn importedVariant(comptime Result: type, self: *FnLowerer, sym: SymId) ?Result 
         const node = self.res.items.items(.ast_node)[module];
         if (node == parser.null_node or a.nodes.items(.tag)[node] != .item_mod or a.nodes.items(.rhs)[node] == parser.null_node) return null;
         const items = a.extra_data.items[a.nodes.items(.lhs)[node]..a.nodes.items(.rhs)[node]];
-        if (variantInUses(Result, self, scope, items, sym)) |found| return found;
+        if (variantInUses(Result, self, scope, parser.null_node, items, sym)) |found| return found;
         const tags = self.lexed().tokens.items(.tag);
         for (items) |item| {
             if (a.nodes.items(.tag)[item] != .item_use) continue;
@@ -117,7 +118,7 @@ fn importedVariant(comptime Result: type, self: *FnLowerer, sym: SymId) ?Result 
         } else return null;
         scope = self.res.scope_parent.get(scope) orelse return null;
     }
-    return variantInUses(Result, self, scope, a.rootItems(), sym);
+    return variantInUses(Result, self, scope, parser.null_node, a.rootItems(), sym);
 }
 
 pub fn scopedVariant(self: *FnLowerer, sym: SymId) ?ImportedVariant {

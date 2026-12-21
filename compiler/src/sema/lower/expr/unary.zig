@@ -74,6 +74,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
                     else
                         typeck.TY_ERROR;
                     var view = try self.lowerSliceRangeWithHint(base_node, idx_node, base_hint, is_mut);
+                    if (self.recovering and view.ty == typeck.TY_ERROR) return self.poisonVal();
                     if (is_mut) view.ty = try self.mutableSliceRef(view.ty);
                     return view;
                 }
@@ -131,6 +132,7 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
                 break :blk try self.lowerPlaceAddr(target, if (is_mut) .mutable else .shared);
             };
             if (place) |lv| {
+                if (self.recovering and lv.ty == typeck.TY_ERROR) return self.poisonVal();
                 if (lv.tail_len != null) return self.borrowUnsizedPlace(lv, is_mut);
                 // Dereferencing String produces str even without an expected type
                 // (e.g. iter().map(|s| &**s)). An ordinary &*s on &String

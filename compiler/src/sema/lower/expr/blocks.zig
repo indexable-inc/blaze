@@ -70,7 +70,23 @@ pub fn bindBlockItems(self: *FnLowerer, block: NodeIndex) !void {
         }
         if (a.nodes.items(.tag)[item] != .item_use) continue;
         if (self.macro_ast == null) self.subst.block = block;
-        try resolve.collectBlockUse(self.gpa, self.ws, self.res, self.file_id, self.scope, a.nodes.items(.lhs)[item], a.nodes.items(.rhs)[item], &self.use_aliases, &globs);
+        const start = a.nodes.items(.lhs)[item];
+        const end = a.nodes.items(.rhs)[item];
+        const tags = self.lexed().tokens.items(.tag);
+        // The module use resolver cannot see a block-local enum. Consult
+        // the resolver's complete block index even for forward declarations.
+        if (start + 2 < end and tags[start + 1] == .colon_colon and tags[start + 2] == .star) {
+            if (self.ws.interner.lookup(self.tokSlice(start))) |name| {
+                const declared = if (self.macro_ast == null) self.res.blockType(self.file_id, block, name) else null;
+                if (declared orelse self.lookupBlockUse(name)) |owner| {
+                    if (self.res.items.items(.kind)[owner] == .enum_def) {
+                        try globs.append(self.gpa, owner);
+                        continue;
+                    }
+                }
+            }
+        }
+        try resolve.collectBlockUse(self.gpa, self.ws, self.res, self.file_id, self.scope, start, end, &self.use_aliases, &globs);
     }
     for (globs.items) |item| {
         const ty = self.tctx.item_to_type.get(item) orelse return error.UnsupportedConstruct;

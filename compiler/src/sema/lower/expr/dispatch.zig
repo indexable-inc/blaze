@@ -25,7 +25,14 @@ pub fn lowerExprWithHint(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
     const saved_place = @import("places.zig").method_recv_place;
     @import("places.zig").method_recv_place = .{};
     defer @import("places.zig").method_recv_place = saved_place;
+    const before = self.out.diagnostics.items.len;
     return lowerExprWithHintImpl(self, node, hint_ty) catch |err| {
+        @branchHint(.unlikely);
+        // A recovered child can leave its caller without a usable type or
+        // layout. Only suppress an unnamed cascade in this expression tree.
+        if (err == error.UnsupportedConstruct and self.last_err_kind == null and
+            self.out.diagnostics.items.len > before) return self.poisonVal();
+        self.reportLocation(node);
         if (try self.recordRecoveredError(err, node)) return self.poisonVal();
         return err;
     };
@@ -60,7 +67,6 @@ fn mapConstructorInput(self: *FnLowerer, node: NodeIndex, recv: NodeIndex, hint:
 }
 
 fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) anyerror!Val {
-    errdefer self.reportLocation(node);
     if (node == parser.null_node or self.isTerminated()) {
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
@@ -116,6 +122,9 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
             return self.lowerCall(node, lhs, hint_ty);
         },
         .expr_method_call => {
+            if (a.methodCallArgs(node).len == 0) {
+                if (try @import("literals.zig").lowerCStrMethod(self, lhs, self.tokSlice(main_tok))) |v| return v;
+            }
             if (try @import("../call.zig").threadBuilderSpawn(self, node)) |spawned| return spawned;
             if (std.mem.eql(u8, self.tokSlice(main_tok), "extend")) {
                 if (try lowerVecExtend(self, lhs, a.methodCallArgs(node))) |result| return result;
@@ -179,6 +188,10 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
             for (elems, 0..) |node_idx, i| {
                 const field = if (hinted) self.tupleField(hint_ty, @intCast(i)) else null;
                 vals[i] = try self.lowerExprWithHint(node_idx, if (field) |f| f.ty else typeck.TY_ERROR);
+                if (self.recovering and vals[i].ty == typeck.TY_ERROR) {
+                    tys[i] = typeck.TY_ERROR;
+                    continue;
+                }
                 if (field) |f| {
                     if (isPairType(self.tctx, f.ty) and !typeHasUnknown(self.tctx, f.ty)) vals[i] = try self.coercePair(vals[i], f.ty);
                     if (self.tctx.isInt(f.ty) and self.tctx.isInt(vals[i].ty) and f.ty != vals[i].ty) {
@@ -192,6 +205,7 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
                 }
                 tys[i] = vals[i].ty;
             }
+            if (self.recovering and std.mem.indexOfScalar(TypeId, tys, typeck.TY_ERROR) != null) return self.poisonVal();
             const ty = try self.tctx.internTuple(self.gpa, tys);
             const layout = self.tctx.layoutOf(ty);
             const ptr = try self.emitEntryAlloca(layout.size, layout.@"align");

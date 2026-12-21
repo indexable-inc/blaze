@@ -299,3 +299,87 @@ test "borrowed Result slice constrains Vec element before closure capture" {
         \\#[test] fn check() { collect(b"ab"); }
     );
 }
+
+test "front integration block macro declares local items visible to later statements" {
+    try runCheck("block_macro_items",
+        \\#[test] fn check() {
+        \\    macro_rules! declare {
+        \\        ($name:ident, $base:ident, $read:ident) => {
+        \\            struct $name { value: i32 }
+        \\            static $base: i32 = 40;
+        \\            fn $read(x: $name) -> i32 { x.value + $base }
+        \\        };
+        \\    }
+        \\    declare!(Elem, BASE, read);
+        \\    let item = Elem { value: 2 };
+        \\    assert_eq!(read(item), 42);
+        \\    assert_eq!(BASE, 40);
+        \\}
+    );
+}
+
+test "front integration local enum variants resolve by path, glob and alias" {
+    try runCheck("block_enum",
+        \\#[test] fn check() {
+        \\    enum State { A, B }
+        \\    use State::*;
+        \\    use State::B as End;
+        \\    assert_eq!(State::B as usize, 1);
+        \\    assert_eq!(A as usize, 0);
+        \\    assert_eq!(End as usize, 1);
+        \\}
+    );
+}
+
+test "front integration assertion macros accept messages and typed preconditions" {
+    try runCheck("assert_utilities",
+        \\#[test] fn check() {
+        \\    assert_matches!(42, 42, "m");
+        \\    assert_unsafe_precondition!(check_library_ub, "m", (x: usize = 2, y: usize = 3) => x < y);
+        \\}
+    );
+}
+
+test "front integration nested call preserves inner error and independent sibling" {
+    const gpa = std.testing.allocator;
+    var ws = try root.workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "nested_error",
+        \\enum E { V { x: i32 } }
+        \\fn take(_: E) {}
+        \\#[test] fn check() {
+        \\    let bad = take(E::V { x: missing() });
+        \\    another();
+        \\    assert_eq!(format!("{bad}"), "");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    var res = try root.resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try root.typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var out = try root.lowerWorkspace(gpa, &ws, &res, &tc, .{ .test_mode = true, .collect_errors = 200 });
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(2, out.diagnostics.items.len);
+    for (out.diagnostics.items, [_][]const u8{ "missing", "another" }, 4..) |diag, symbol, line| {
+        try std.testing.expectEqualStrings("UnknownFunction", diag.kind);
+        try std.testing.expectEqualStrings(symbol, diag.symbol);
+        try std.testing.expectEqual(line, diag.line);
+    }
+}
+
+test "front integration C strings retain the NUL through borrowed function arguments" {
+    try runCheck("c_string_literal",
+        \\use core::ffi::CStr;
+        \\fn inspect(name: &CStr) {
+        \\    assert_eq!(name.to_bytes().len(), 2);
+        \\    assert_eq!(name.to_bytes_with_nul().len(), 3);
+        \\    assert_eq!(unsafe { *name.as_ptr().add(2) }, 0);
+        \\}
+        \\#[test] fn check() {
+        \\    inspect(c"ab");
+        \\    inspect(cr"\n");
+        \\    let raw = cr#""""#;
+        \\    assert_eq!(raw.to_bytes()[0], 34u8);
+        \\    inspect(raw);
+        \\}
+    );
+}

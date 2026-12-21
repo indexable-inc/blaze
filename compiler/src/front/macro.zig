@@ -456,6 +456,7 @@ pub const MacroEngine = struct {
             }
             pos = bang + 1;
         }
+        if (result == .none and pos != 0 and std.mem.indexOf(u8, data, "macro") != null) return .local;
         return result;
     }
     arena: std.heap.ArenaAllocator,
@@ -1178,53 +1179,12 @@ pub const MacroEngine = struct {
 
     fn expandActive(self: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError![]const MToken {
         if (depth >= opts.max_depth) return error.MaxExpansionDepth;
-        const a = self.alloc();
-        var out: std.ArrayListUnmanaged(MToken) = .empty;
-
-        var pending: usize = 0;
-        var i: usize = 0;
-        while (i < toks.len) {
-            if (toks[i].tag == .kw_macro_rules and i + 3 < toks.len and isOpenDelim(toks[i + 3].tag)) {
-                i = (findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule) + 1;
-                continue;
-            }
-            if (!possibleCall(toks, i)) {
-                i += 1;
-                continue;
-            }
-            if (self.qualified(toks, i, opts)) |call| {
-                const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
-                if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
-                try out.appendSlice(a, toks[pending..i]);
-                try out.appendSlice(a, try self.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, depth));
-                i = close + 1;
-                pending = i;
-                continue;
-            }
-            if (localCall(toks, i)) |id| {
-                const name = toks[id].text;
-                const close = findMatchingDelim(toks, id + 2) orelse return error.NoMatchingRule;
-                if (self.isExpandable(name)) {
-                    const inner = toks[id + 3 .. close];
-                    const repl = self.expandCallTokens(name, toks[id].location, inner, cfg_env, opts, depth) catch |err| {
-                        if (err != error.UnknownMacro or !(std.mem.eql(u8, name, "include") or std.mem.eql(u8, name, "env"))) return err;
-                        i = close + 1;
-                        continue;
-                    };
-                    try out.appendSlice(a, toks[pending..i]);
-                    try out.appendSlice(a, repl);
-                    i = close + 1;
-                    pending = i;
-                    // Consume trailing `;` after brace-less item macro call if followed by stmt boundary?
-                    // Leave `;` intact if present inside expressions; only strip standalone `;` after `{}` macro if needed.
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        if (pending == 0) return toks;
-        try out.appendSlice(a, toks[pending..]);
-        return out.items;
+        // A failed transcription must not leak partial declarations.
+        const mark = self.defs.items.len;
+        errdefer self.shrinkDefs(mark);
+        // Transcribed tokens can declare macros and local items too.
+        const runs = try self.expandItems(toks, cfg_env, opts, depth) orelse return toks;
+        return std.mem.concat(self.alloc(), MToken, runs);
     }
 
     /// Evaluates top-level `#[cfg(...)]` attributes on emitted items/blocks and drops
@@ -1336,6 +1296,7 @@ pub const MacroEngine = struct {
             const starts = tokens.items(.start);
             const lens = tokens.items(.len);
             for (tags, 0..) |tag, i| {
+                if (tag == .ident and std.mem.eql(u8, src[starts[i]..][0..lens[i]], "macro")) break;
                 if (tag == .bang and i != 0) {
                     if (tags[i - 1] == .kw_macro_rules or (i >= 2 and tags[i - 2] == .colon_colon)) break;
                     const name = src[starts[i - 1]..][0..lens[i - 1]];
@@ -1460,6 +1421,25 @@ pub const MacroEngine = struct {
                 }
             }
 
+            // Keep the template opaque until invocation.
+            if (toks[i].tag == .ident and std.mem.eql(u8, toks[i].text, "macro") and
+                i + 2 < toks.len and toks[i + 1].tag.isIdentLike() and isOpenDelim(toks[i + 2].tag))
+            {
+                const open = i + 2;
+                const close = findMatchingDelim(toks, open) orelse return error.NoMatchingRule;
+                const shorthand = toks[open].tag == .l_paren;
+                const end = if (shorthand) blk: {
+                    if (close + 1 >= toks.len or toks[close + 1].tag != .l_brace) return error.NoMatchingRule;
+                    break :blk findMatchingDelim(toks, close + 1) orelse return error.NoMatchingRule;
+                } else close;
+                if (!builtinDeclaration(toks, i)) {
+                    const rules = if (shorthand) toks[open .. end + 1] else toks[open + 1 .. end];
+                    try engine.registerRules(toks[i + 1].text, rules, shorthand);
+                }
+                i = end + 1;
+                continue;
+            }
+
             // Register `macro_rules! name { ... }` and preserve it verbatim (without expanding its body).
             if (toks[i].tag == .kw_macro_rules and i + 3 < toks.len and
                 toks[i + 1].tag == .bang and toks[i + 2].tag.isIdentLike() and
@@ -1522,7 +1502,7 @@ pub const MacroEngine = struct {
                         try out.append(a, filtered);
                         i = close + 1;
                         // Consume trailing `;` after an item-producing macro call `foo!(...);`.
-                        const item_scope = scopes.items.len == 0 or scopes.items[scopes.items.len - 1].module;
+                        const item_scope = if (scopes.getLastOrNull()) |scope| scope.module else depth == 0;
                         if ((item_scope or std.mem.eql(u8, name, "thread_local")) and i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
                             filtered.len > 0 and (filtered[filtered.len - 1].tag == .r_brace or filtered[filtered.len - 1].tag == .semi))
                         {
@@ -1531,7 +1511,7 @@ pub const MacroEngine = struct {
                         pending = i;
                         continue;
                     } else |err| {
-                        if (err == error.CompileError or err == error.OutOfMemory) return err;
+                        if (err == error.CompileError or err == error.OutOfMemory or (depth != 0 and err != error.UnknownMacro)) return err;
                         if (std.mem.eql(u8, name, "include") and err != error.UnknownMacro) return err;
                         i = close + 1;
                         continue;
@@ -1953,6 +1933,8 @@ fn scanFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?
                     if (follow) |f| {
                         if (i > start and tokEql(input[i], f)) return i;
                     }
+                    // In $ret:ty $body:block a brace starts the body.
+                    if (is_ty_like and i > start and input[i].tag == .l_brace and input[i - 1].tag != .bang) return i;
                     // In `$($t:ty)*` there is no separator. A new type after a
                     // completed path or group starts the next capture. Keep path
                     // continuations, generic arguments and bounds together.
@@ -2527,4 +2509,28 @@ test "generic item boundaries and missing delimiters" {
     }
     try std.testing.expect(findMatchingDelim(&.{}, 0) == null);
     try std.testing.expectError(error.NoMatchingRule, MacroEngine.expandSource(std.testing.allocator, "line!(", &.{}, .{}));
+}
+
+test "front integration transcribed declarations share block scope" {
+    const a = std.testing.allocator;
+    const result = try MacroEngine.expandSource(a,
+        \\macro_rules! install { () => {
+        \\    macro_rules! emit { () => { struct Local; static COUNT: i32 = 42; } }
+        \\    emit!();
+        \\} }
+        \\fn f() { install!(); emit!(); }
+        \\fn g() { emit!(); }
+    , &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer a.free(result);
+    try std.testing.expectEqual(4, std.mem.count(u8, result, "COUNT"));
+}
+
+test "front integration shorthand macro" {
+    const a = std.testing.allocator;
+    const result = try MacroEngine.expandSource(a,
+        \\macro define($name:ident, $ret:ty $body:block) { fn $name() -> $ret $body }
+        \\fn f() { define!(answer, u32 { 42 }); }
+    , &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer a.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "fn answer") != null);
 }
