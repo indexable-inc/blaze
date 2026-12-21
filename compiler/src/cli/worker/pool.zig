@@ -81,3 +81,33 @@ pub const Pool = struct {
         return .{ .status = status, .duration_ms = @as(f64, @floatFromInt(now() - start_ns)) / 1e6 };
     }
 };
+
+test "main.worker crash timeout and native OS calls in order with and without cache" {
+    if (comptime @import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main.bl", .data =
+        \\#[test] fn file() { assert!(std::fs::metadata(".").unwrap().is_dir()); }
+        \\#[test] fn thread() { let t = std::thread::spawn(|| -> usize { 42 }); assert_eq!(t.join().unwrap(),42usize); }
+        \\#[test] #[should_panic] fn fault() { let p = std::hint::black_box(8usize) as *const u64; assert_eq!(unsafe { *p }, 0); }
+        \\#[test] #[should_panic] fn expected() { panic!("expected"); }
+        \\#[test] fn hang() { loop { std::hint::black_box(1); } }
+        \\#[test] fn after() { assert_eq!(1+1,2); }
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "main.bl", t.allocator);
+    defer t.allocator.free(root);
+    const cache = try std.mem.concat(t.allocator, u8, &.{ root, ".bxec" });
+    defer t.allocator.free(cache);
+    const args = [_][]const u8{ root, "--jobs=1", "--timeout-ms=100", "--inc-cache", cache };
+    for ([_]usize{ 3, 5, 5 }) |len| {
+        var out = std.Io.Writer.Allocating.init(t.allocator);
+        defer out.deinit();
+        try t.expectEqual(1, try @import("../run_cmd.zig").execute(t.allocator, t.io, .empty, args[0..len], &out.writer, true, tmp.dir));
+        var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        for ([_][]const u8{ "test file ... ok", "test thread ... ok", "test fault ... FAILED", "test expected ... ok", "test hang ... TIMEOUT", "test after ... ok" }) |prefix| {
+            const line = lines.next() orelse return error.MissingWorkerResult;
+            try t.expect(std.mem.startsWith(u8, line, prefix));
+        }
+    }
+}
