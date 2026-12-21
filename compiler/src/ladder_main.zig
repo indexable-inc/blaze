@@ -1,0 +1,13 @@
+//! `zig build ladder -- <crates dir>... --rung=<rung>`: the front end's score, without
+//! the rest of the compiler, so an optimised build takes seconds.
+const std = @import("std");
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    var buffer: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    // A score below the top is a result, not a failure.
+    _ = try @import("ladder/mod.zig").command(a, init.io, args[1..], &out.interface);
+    try out.interface.flush();
+}
