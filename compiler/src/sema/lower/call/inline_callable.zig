@@ -265,7 +265,7 @@ pub fn invokeInlineCallableArgs(self: *FnLowerer, fn_node: NodeIndex, values: []
                     if (params.len != values.len) return error.UnsupportedConstruct;
                     for (params, values) |param, value| inferCallType(self.tctx, generics, &types, param.ty, value.ty, true);
                     const skip: usize = @intFromBool(params.len != 0 and params[0].is_self);
-                    try self.inferWhereOutputs(item, owner_ty, values[skip..], hint_ty, generics, &types);
+                    try self.inferWhereOutputs(item, owner_ty, values[skip..], hint_ty, generics, &types, null);
                 }
                 const id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, owner_ty, types);
                 const spec = self.out.fn_specs.items[id];

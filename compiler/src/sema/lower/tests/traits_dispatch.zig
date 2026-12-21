@@ -550,3 +550,84 @@ test "frontier dispatch selects nominal, Vec, byte slice, generic slice and blan
     try std.testing.expectEqual(1, out.test_fns.items.len);
     try std.testing.expect(selection.hits.cached > before.cached);
 }
+
+test "generic projection blanket constant binds Self per instantiation" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "dispatch",
+        \\use core::mem;
+        \\trait Properties: Sized { const IS_ZERO_SIZED: bool = mem::size_of::<Self>() == 0; }
+        \\impl<T> Properties for T {}
+        \\fn tiny<T>() -> bool { T::IS_ZERO_SIZED }
+        \\#[test] fn check_constant() { assert!(tiny::<[u8; 0]>()); assert!(!tiny::<u32>()); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_constant", 1);
+}
+
+test "generic projection calls associated type trait method" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "dispatch",
+        \\trait UniformSampler { fn new() -> usize; }
+        \\trait SampleUniform { type Sampler: UniformSampler; }
+        \\struct Draw;
+        \\impl UniformSampler for Draw { fn new() -> usize { 42 } }
+        \\impl SampleUniform for u32 { type Sampler = Draw; }
+        \\fn draw<X: SampleUniform>() -> usize { X::Sampler::new() }
+        \\#[test] fn check_sampler() { assert_eq!(draw::<u32>(), 42usize); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_sampler", 1);
+}
+
+test "generic projection From array binds impl types and const length" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "dispatch",
+        \\trait From<A> { fn from(a: A) -> Self; }
+        \\struct Bag<T> { first: T, len: usize }
+        \\impl<T, const N: usize> From<[T; N]> for Bag<T> {
+        \\    fn from(a: [T; N]) -> Self { Bag { first: a[0], len: N } }
+        \\}
+        \\#[test] fn check_from() {
+        \\    let a = Bag::from([9u32, 4u32]);
+        \\    let b: Bag<u32> = From::from([7u32]);
+        \\    assert_eq!(a.len, 2usize); assert_eq!(b.len, 1usize);
+        \\    assert_eq!(a.first, 9u32); assert_eq!(b.first, 7u32);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_from", 1);
+}
+
+test "generic projection infers the owner from a blanket trait argument" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "dispatch",
+        \\trait BorrowLike<T> {}
+        \\impl<T> BorrowLike<T> for T {}
+        \\trait Source { type Factory; }
+        \\struct Maker;
+        \\impl Maker { fn create() -> usize { 41 } }
+        \\impl Source for u32 { type Factory = Maker; }
+        \\struct Holder<X>(X);
+        \\impl<X: Source> Holder<X> {
+        \\    fn make<B>(b: B) -> usize where B: BorrowLike<X> { X::Factory::create() }
+        \\}
+        \\#[test] fn check_bound() { assert_eq!(Holder::make(7u32), 41usize); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_bound", 1);
+}
+
+test "generic projection Self reaches a default associated function" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "dispatch",
+        \\trait Endian { fn read() -> usize { 43 } }
+        \\struct Big;
+        \\impl Endian for Big {}
+        \\trait Header { type Order: Endian; fn value() -> usize { Self::Order::read() } }
+        \\struct Packet<E>(E);
+        \\impl<Order: Endian> Header for Packet<Order> { type Order = Order; }
+        \\#[test] fn check_default() { assert_eq!(Packet::<Big>::value(), 43usize); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_default", 1);
+}

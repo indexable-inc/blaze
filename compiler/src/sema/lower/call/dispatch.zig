@@ -62,7 +62,7 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
     // Resolve the declaration in its scope and substitute any call-site arguments.
     // Nominal aliases retain their item identity for variant and impl lookup.
     const alias_ty = local_alias orelse if (declared_owner != null and self.res.items.items(.kind)[declared_owner.?] == .type_alias)
-        try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1)
+        try resolveAliasOwner(self, segs, declared_owner.?)
     else
         typeck.TY_ERROR;
     const builtin_alias: ?[]const u8 = switch (self.tctx.types.items(.tag)[alias_ty]) {
@@ -217,3 +217,22 @@ pub const CallSite = struct {
     scoped_owner: ?ItemId,
     imported_fn: ?resolve.ResolveResult.BuiltinAlias,
 };
+
+fn resolveAliasOwner(self: *FnLowerer, segs: FnLowerer.PathSegs, alias: root.ItemId) !TypeId {
+    const ty = try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1);
+    if (ty != typeck.TY_ERROR) return ty;
+    // A builtin namespace can hide a loaded core type. Follow the declaration
+    // in its own module so transparent niche constructors retain their bodies.
+    const row = self.res.items.get(alias);
+    const ast = &self.ws.files.items(.ast)[row.file_id];
+    const rhs = ast.nodes.items(.rhs)[row.ast_node];
+    if (rhs == root.parser.null_node) return ty;
+    const path = ast.nodes.get(rhs);
+    if (path.tag != .ty_path or path.rhs < path.lhs + 3) return ty;
+    const src = self.ws.files.items(.src)[row.file_id];
+    const lex = &self.ws.files.items(.lexed)[row.file_id];
+    if (!std.mem.eql(u8, resolve.tokText(src, lex, path.lhs), "core")) return ty;
+    const name = self.ws.interner.lookup(resolve.tokText(src, lex, path.rhs - 1)) orelse return ty;
+    const item = self.res.pathType(self.ws, row.file_id, row.scope, path.lhs, path.rhs - 1, name, null) orelse return ty;
+    return self.tctx.item_to_type.get(item) orelse ty;
+}

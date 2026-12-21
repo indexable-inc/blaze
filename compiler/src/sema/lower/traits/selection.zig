@@ -39,6 +39,26 @@ pub fn overloads(res: *const resolve.ResolveResult, domain: ti.Domain, trait: Sy
     return rows[lo..hi];
 }
 
+/// An impl with no override has no method entry of its own. Consult only
+/// this declaration's impls, preserving the concrete Self for default bodies.
+pub fn associatedFunction(self: *FnLowerer, ty: TypeId, name: SymId, call: FnLowerer.PathCall) !?FnLowerer.PathMethod {
+    const item = FnLowerer.receiverItem(self.tctx, ty);
+    if (item == NONE) return null;
+    const owner = self.concreteOwner(ty, .empty);
+    var cursor = self.res.first_impl.get(item);
+    var selected: ?ItemId = null;
+    while (cursor) |index| {
+        const row = self.res.trait_impls.items[index];
+        cursor = row.next_for_owner;
+        const method = self.traitMethodOrDefault(ty, owner, row.trait_name, name) orelse continue;
+        if (self.takesReceiver(method) or !self.matchesPathCall(method, ty, call)) continue;
+        _ = try matchImplHead(self, row, ty) orelse continue;
+        if (selected != null and selected != method) return error.AmbiguousMethod;
+        selected = method;
+    }
+    return if (selected) |method| .{ .item = method, .ty = ty } else null;
+}
+
 pub fn lookupIndexImpl(
     gpa: Allocator,
     ws: *workspace.Workspace,
@@ -184,6 +204,46 @@ fn inferImplTypes(tc: *const typeck.TypeContext, params: typeck.GenericParamList
         },
         else => {},
     }
+}
+
+/// A default method has no impl node of its own. Match its declaring
+/// trait's impl head before projecting the alias, since the declaration's
+/// parameter names need not match those in the impl.
+pub fn projectSelf(self: *FnLowerer, ty: TypeId, name: []const u8) !?TypeId {
+    if (self.item_id == NONE) return null;
+    const trait = self.res.items.items(.trait_name)[self.item_id];
+    const owner = FnLowerer.receiverItem(self.tctx, ty);
+    if (trait == .empty or owner == NONE) return null;
+    for (overloads(self.res, .nominal, trait, self.res.nominalOwner(owner), .empty)) |entry| {
+        const row = self.res.trait_impls.items[entry.item];
+        const fi = row.file_id;
+        const rhs = @import("../../typeck/projection.zig").associatedTypeRhs(self.ws, fi, row.impl_node, name) orelse continue;
+        if (rhs == parser.null_node) continue;
+        const subst = try matchImplHead(self, row, ty) orelse continue;
+        return try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, fi, rhs, &subst);
+    }
+    return null;
+}
+
+fn matchImplHead(self: *FnLowerer, row: resolve.TraitImplRow, ty: TypeId) !?typeck.TypeSubst {
+    const fi = row.file_id;
+    const impl = self.ws.files.items(.ast)[fi].implInfo(row.impl_node);
+    if (impl.is_negative) return null;
+    const params = try typeck.extractImplGenericParams(self.gpa, self.ws, fi, row.impl_node);
+    var subst = typeck.TypeSubst{ .scope = row.scope, .self_ty = ty };
+    if (params.len > 8) return error.TooManyParams;
+    for (params.syms[0..params.len], 0..) |sym, i| {
+        if (params.is_const[i]) return null;
+        subst.add(sym, try self.tctx.internGenericParam(self.gpa, sym));
+    }
+    if (params.len != 0) {
+        const pattern = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, fi, impl.self_ty, &subst);
+        var slots: [8]TypeId = @splat(typeck.TY_ERROR);
+        inferImplTypes(self.tctx, params, &slots, pattern, ty);
+        @memcpy(subst.args[0..params.len], slots[0..params.len]);
+    }
+    const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, fi, impl.self_ty, &subst);
+    return if (target == ty) subst else null;
 }
 
 /// Match the declared Self pattern (including [T] and Vec<T>) against the
@@ -416,6 +476,27 @@ pub fn scanTraitBounds(self: *FnLowerer, trait: TargetTrait, generic: []const u8
 // A trailing ?Sized relaxes the implicit Sized bound. Preserve the positive
 // predicate when the resolver has not populated the blanket default index.
 pub fn registerRelaxedDefaults(scratch: Allocator, ws: *const workspace.Workspace, res: *resolve.ResolveResult) !void {
+    // Index unconditional constant bodies once per lowering session. The
+    // resolver owns the original map, so extend only a scratch copy.
+    var copied_members = false;
+    var constants = res.assoc_consts.iterator();
+    while (constants.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const trait = res.lookupType(key.owner_type) orelse continue;
+        const index = res.first_blanket_impl.get(trait) orelse continue;
+        const row = res.trait_impls.items[index];
+        if (row.blanket_bound != .empty or row.is_ref_blanket or res.blanket_members.contains(key)) continue;
+        const item = entry.value_ptr.*;
+        const ast = &ws.files.items(.ast)[res.items.items(.file_id)[item]];
+        if (ast.nodes.items(.rhs)[res.items.items(.ast_node)[item]] == parser.null_node) continue;
+        if (!copied_members) {
+            res.blanket_members = try res.blanket_members.clone(scratch);
+            copied_members = true;
+        }
+        try res.blanket_members.put(scratch, key, item);
+        const unqualified = try res.blanket_members.getOrPut(scratch, .{ .owner_type = .empty, .method_name = key.method_name });
+        unqualified.value_ptr.* = if (unqualified.found_existing) null else item;
+    }
     const original = res.blanket_defaults;
     var cloned = false;
     for (res.trait_impls.items) |row| {

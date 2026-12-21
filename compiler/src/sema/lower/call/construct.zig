@@ -12,7 +12,7 @@ const NONE = root.NONE;
 const max_params = root.max_params;
 const Val = root.Val;
 const resolveFnSpec = root.resolveFnSpec;
-const ensureMonoFn = root.ensureMonoFn;
+
 const FnLowerer = root.FnLowerer;
 const PathMethod = FnLowerer.PathMethod;
 const PathSegs = FnLowerer.PathSegs;
@@ -165,7 +165,8 @@ pub fn cowFrom(self: *FnLowerer, source: Val, hint_ty: TypeId) anyerror!Val {
 }
 
 pub fn convertInto(self: *FnLowerer, recv: Val, hint_ty: TypeId) anyerror!Val {
-    if (hint_ty == typeck.TY_ERROR or hint_ty >= self.tctx.types.len or hint_ty == recv.ty) return recv;
+    if (hint_ty == typeck.TY_ERROR or hint_ty >= self.tctx.types.len) return recv;
+    if (hint_ty == recv.ty) return try self.callFromImpl(self.concreteOwner(hint_ty, .empty), hint_ty, recv, null) orelse recv;
     if (self.tctx.types.items(.tag)[hint_ty] == .cow_ty) return self.cowFrom(recv, hint_ty);
     const deref_ty = self.tctx.derefAll(recv.ty);
     const htag = self.tctx.types.items(.tag)[hint_ty];
@@ -212,14 +213,34 @@ pub fn convertInto(self: *FnLowerer, recv: Val, hint_ty: TypeId) anyerror!Val {
     return recv;
 }
 
+pub fn fromCandidates(self: *FnLowerer, ty: TypeId, symbol: SymId, trait: SymId, name: SymId) []const @import("../../trait_index.zig").FlatMethodEntry {
+    const selection = @import("../traits/selection.zig");
+    const owner = FnLowerer.receiverItem(self.tctx, ty);
+    if (self.tctx.isIoError(ty)) {
+        const io = self.ws.interner.lookup(resolve.io_error_owner) orelse return &.{};
+        return selection.overloads(self.res, .builtin, trait, io.index(), name);
+    }
+    if (owner != NONE) {
+        const entries = selection.overloads(self.res, .nominal, trait, self.res.nominalOwner(owner), name);
+        if (entries.len != 0) return entries;
+    }
+    // Synthetic std owners have no declaration in the source crate. The
+    // fully substituted impl head is checked before any candidate can win.
+    return selection.overloads(self.res, .symbol, trait, symbol.index(), name);
+}
+
 pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv: Val, infer_item: ?ItemId) anyerror!?Val {
     const recv_is_str = self.tctx.derefAll(recv.ty) == typeck.TY_STR;
     var best: ?PathMethod = null;
     var source_args: [4]TypeId = @splat(typeck.TY_ERROR);
     var exact = false;
-    for (self.res.from_methods.items) |conversion| {
+    var source_consts: [4]u64 = @splat(0);
+    const trait = self.ws.interner.lookup("From") orelse return null;
+    const name = self.ws.interner.lookup("from") orelse return null;
+    const candidates = fromCandidates(self, target_ty, target_sym, trait, name);
+
+    for (candidates) |conversion| {
         const from_item = conversion.item;
-        if (self.res.items.items(.owner_type)[from_item] != target_sym) continue;
         // Resolve the impl head before substituting Self. Both io::Error and
         // the caller's Error may implement From for the same source.
         const fi = self.res.items.items(.file_id)[from_item];
@@ -229,32 +250,58 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
         const generics = try typeck.extractImplGenericParams(self.gpa, self.ws, fi, implementation);
         var inferred: [4]TypeId = @splat(typeck.TY_ERROR);
         var bindings = typeck.TypeSubst{};
+        var constants: [4]u64 = @splat(0);
+        var present: [4]bool = @splat(false);
+        const ast = &self.ws.files.items(.ast)[fi];
         bindings.setItemScope(self.res, from_item);
         if (generics.len != 0) {
             // Impl parameters may differ in name and order from the target's.
             // Infer them before resolving Self, then validate the full signature.
             if (infer_item == null)
                 inferCallType(self.tctx, generics, &inferred, sig.owner_type_id, target_ty, false);
+            const formal = self.tctx.fnSigParams(sig)[0].ty;
+            const tags = self.tctx.types.items(.tag);
+            if (tags[recv.ty] == .array) {
+                const info = ast.fnInfo(self.res.items.items(.ast_node)[from_item]);
+                const param = ast.nodes.get(ast.nodes.items(.rhs)[info.params[0]]);
+                if (param.tag == .ty_array and param.rhs != root.parser.null_node) {
+                    const length = ast.nodes.get(param.rhs);
+                    if (length.tag == .expr_path and length.rhs == length.lhs + 1) {
+                        const text = resolve.tokText(self.ws.files.items(.src)[fi], &self.ws.files.items(.lexed)[fi], length.lhs);
+                        @import("generic_call.zig").bindArrayLength(self, generics, text, self.tctx.types.items(.b)[recv.ty], &constants, &present);
+                    }
+                    if (tags[formal] == .array)
+                        inferCallType(self.tctx, generics, &inferred, self.tctx.types.items(.a)[formal], self.tctx.types.items(.a)[recv.ty], false);
+                }
+            }
             try self.inferSourceType(generics, &inferred, self.tctx.fnSigParams(sig)[0].ty, recv.ty, false);
-            for (generics.syms[0..generics.len]) |sym| {
+            var ci: usize = 0;
+            for (generics.syms[0..generics.len], 0..) |sym, i| {
+                if (generics.is_const[i]) {
+                    if (ci >= present.len or !present[ci]) break;
+                    bindings.addConst(sym, constants[ci]);
+                    ci += 1;
+                    continue;
+                }
                 const slot = genericIndex(generics, sym) orelse break;
                 if (inferred[slot] == typeck.TY_ERROR) break;
                 bindings.add(sym, inferred[slot]);
             }
-            if (bindings.len != generics.len) continue;
+            if (bindings.len + ci != generics.len) continue;
         }
-        const declared = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, fi, conversion.target, &bindings);
+        const declared = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, fi, ast.implInfo(implementation).self_ty, &bindings);
         // An omitted argument list constrains the declaration, leaving
         // the source parameter to select the concrete specialization.
         if (infer_item) |item| {
             if (self.instantiatedOwner(item, declared) == null) continue;
         } else if (declared != target_ty) continue;
-        const fspec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, from_item, declared, inferred, @splat(0), true);
+        const fspec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, from_item, declared, inferred, constants, true);
         if (fspec.param_len != 1) continue;
         const pty = fspec.params[0].ty;
         if (pty == recv.ty) {
             if (exact) return error.UnknownFunction;
             source_args = inferred;
+            source_consts = constants;
             best = .{ .item = from_item, .ty = declared };
             if (infer_item == null) break;
             exact = true;
@@ -265,6 +312,7 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
             self.tctx.derefType(pty) == self.tctx.derefType(recv.ty))
         {
             source_args = inferred;
+            source_consts = constants;
             best = .{ .item = from_item, .ty = declared };
             continue;
         }
@@ -272,11 +320,19 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
             (self.tctx.isInt(pty) and self.tctx.isInt(recv.ty))))
         {
             source_args = inferred;
+            source_consts = constants;
             best = .{ .item = from_item, .ty = declared };
         }
     }
+    if (best == null and infer_item == null and recv.ty == target_ty) {
+        if (self.blanketMethod(target_ty, name, trait)) |item| {
+            const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, target_ty, source_args, source_consts, true);
+            if (spec.param_len == 1 and spec.params[0].ty == recv.ty and spec.ret_ty == target_ty)
+                best = .{ .item = item, .ty = target_ty };
+        }
+    }
     if (best) |method| {
-        const callee_id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, method.item, method.ty, source_args);
+        const callee_id = try root.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tctx, self.out, method.item, method.ty, source_args, source_consts);
         const eval_recv = if (self.tctx.isInt(self.out.fn_specs.items[callee_id].params[0].ty) and self.tctx.isInt(recv.ty))
             Val{ .kind = .scalar, .ty = self.out.fn_specs.items[callee_id].params[0].ty, .val = try self.toScalar(recv) }
         else
