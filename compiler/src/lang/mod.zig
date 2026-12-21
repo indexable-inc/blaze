@@ -173,7 +173,14 @@ fn detect(s: S) Features {
 }
 pub fn expandBlazeSource(gpa: A, path_or_name: S, src: S) Error!?[]u8 {
     _ = path_or_name;
-    return transform(gpa, src, .{ .native_markers = true });
+    var names: [registry.PatchRegistry.entries.len]S = undefined;
+    var mask = disabled.load(.acquire);
+    var n: usize = 0;
+    while (mask != 0) : (mask &= mask - 1) {
+        names[n] = registry.PatchRegistry.entries[@ctz(mask)].crate_name;
+        n += 1;
+    }
+    return transform(gpa, src, .{ .native_markers = true, .patches = .{ .disabled_crates = names[0..n], .disable_all = n == names.len } });
 }
 pub fn transform(gpa: A, src: S, options: TransformOptions) Error!?[]u8 {
     const f = detect(src);
@@ -189,13 +196,14 @@ pub fn transform(gpa: A, src: S, options: TransformOptions) Error!?[]u8 {
     return owned;
 }
 const Features = struct { blaze: bool = false, patches: bool = false };
+const patch_attributes = std.StaticStringMap(void).initComptime(.{ .{"derive"}, .{"instrument"}, .{"tracing"}, .{"tokio"}, .{"pin_project"} });
 fn patchToken(t: Token, s: S, i: usize) bool {
     if (t.is("paste")) return follows(s, i, &.{"!"});
     if (!t.is("#")) return false;
     var j = i;
     if (!(next(s, &j) orelse return false).is("[")) return false;
     const attr = next(s, &j) orelse return false;
-    return std.StaticStringMap(void).initComptime(.{ .{"derive"}, .{"instrument"}, .{"tracing"}, .{"tokio"}, .{"pin_project"} }).has(attr.text);
+    return patch_attributes.has(attr.text);
 }
 pub fn mayContainBlaze2026(s: S) bool {
     const f = detect(s);
@@ -209,3 +217,37 @@ pub const TransformOptions = struct {
     /// The driver consumes derive flags directly for traits with dedicated lowering.
     native_markers: bool = false,
 };
+
+// Disk loader workers share one CLI invocation. Publish only registry bits,
+// never pointers into argv or a command's stack.
+var disabled = std.atomic.Value(u32).init(0);
+pub fn setDisabled(config: PatchConfig) u32 {
+    var mask: u32 = 0;
+    for (registry.PatchRegistry.entries, 0..) |entry, i| {
+        if (!registry.enabled(config, entry.crate_name)) mask |= @as(u32, 1) << @intCast(i);
+    }
+    return disabled.swap(mask, .acq_rel);
+}
+pub fn restoreDisabled(mask: u32) void {
+    disabled.store(mask, .release);
+}
+
+// Disk Rust already has a token stream. Only tokenize again for an actual
+// patch candidate, avoiding whole-file language detection on every dependency.
+pub fn patchRust(gpa: A, src: S, lexed: *const @import("../front/lexer.zig").LexResult, config: PatchConfig) Error!?[]u8 {
+    if (config.disable_all) return null;
+    const tags = lexed.tokens.items(.tag);
+    scan: for (tags, 0..) |tag, i| {
+        if (tag == .bang and i > 0 and std.mem.eql(u8, lexed.slice(src, i - 1), "paste")) break;
+        if (tag != .pound or i + 2 >= tags.len or tags[i + 1] != .l_bracket) continue;
+        const attr = lexed.slice(src, i + 2);
+        if (!patch_attributes.has(attr)) continue;
+        if (!std.mem.eql(u8, attr, "derive")) break;
+        var j = i + 3;
+        while (j < tags.len and tags[j] != .r_bracket) : (j += 1) {
+            const name = registry.crateForDerive(lexed.slice(src, j)) orelse continue;
+            if (registry.enabled(config, name)) break :scan;
+        }
+    } else return null;
+    return @import("patches/transform.zig").run(gpa, src, .{ .patches = config, .native_markers = true });
+}

@@ -78,8 +78,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     defer deps.deinit(gpa);
 
     var i: usize = 0;
+    var patches = try @import("check_cmd.zig").PatchOptions.init(environ);
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (!harness and try patches.consume(args, &i)) continue;
         if (test_mode) {
             if (eq(arg, "--")) {
                 harness = true;
@@ -213,7 +215,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .environ = environ,
         .resolve_cargo_lock = true,
     };
-    const dir = if (!test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
+    const dir = if (!patches.all and patches.len == 0 and !test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
         if (cache_dir) |d| break :blk d;
         if (builtin.is_test) break :blk null;
         const home = workspace.lookupEnv(load.environ, "HOME") orelse break :blk null;
@@ -222,7 +224,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         break :blk try artifact_cache.ArtifactCache.openDir(io, parent);
     } else null;
     defer if (dir) |d| if (cache_dir == null) d.close(io);
-    const probe = if (dir) |d| try artifact_cache.Probe.init(.{ .a = gpa, .io = io, .dir = d }, tmp, path, "jit", if (release_mode) "release" else "debug", load) else null;
+    const probe = if (dir) |d| try artifact_cache.Probe.init(.{ .a = gpa, .io = io, .dir = d }, tmp, path, "jit", if (release_mode) "release/patches-v1" else "debug/patches-v1", load) else null;
     if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| {
         var hit = found;
         defer hit.deinit();
@@ -241,7 +243,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         } else if (show_stats) try stdout.print("blaze run: result={d} preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ result, elapsedMs(t5, t6), elapsedMs(t6, end), elapsedMs(t0, end), image.compiled.code_words });
         return @truncate(result);
     };
-    var ws = try input.load(gpa, io, load);
+    var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, load, patches.policy(), null);
     defer ws.deinit(gpa);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
