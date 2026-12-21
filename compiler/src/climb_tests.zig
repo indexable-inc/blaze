@@ -851,3 +851,34 @@ test "climb inner cfg disables only its module and its children" {
     defer ws.deinit(gpa);
     try @import("sema/lower/tests.zig").runLoweredTests(&ws, "cfg_", 1);
 }
+
+test "climb assertion operands constrain unsuffixed array locals in either order" {
+    var ws = try @import("sema/workspace.zig").Workspace.loadFromSourceWithOptions(gpa, io, "array_peer",
+        \\#[test] fn array_peer() {
+        \\    let bytes: [u8; 4] = [17, 129, 3, 255];
+        \\    let right = [17, 129, 3, 255];
+        \\    assert_eq!(bytes, right);
+        \\    let left = [17, 129, 3, 255];
+        \\    assert_eq!(left, bytes);
+        \\    let different = [17, 129, 3, 254];
+        \\    assert_ne!(bytes, different);
+        \\    assert_eq!(different[3], 254u8);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "array_peer", 1);
+}
+
+test "climb raw slice constructors infer pointer casts from the slice element" {
+    var ws = try @import("sema/workspace.zig").Workspace.loadFromSourceWithOptions(gpa, io, "cast_slice",
+        \\#[test] fn cast_slice() {
+        \\    let mut words = [0u32; 2];
+        \\    let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), 8) };
+        \\    bytes[7] = 93;
+        \\    let view: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), 8) };
+        \\    assert_eq!(view[7], 93);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "cast_slice", 1);
+}

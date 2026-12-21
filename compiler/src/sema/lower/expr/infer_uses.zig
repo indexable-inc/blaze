@@ -471,7 +471,7 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                 if (try self.inferLocalUses(var_sym, kind, parsed.args.items, closure_params)) |ty| return ty;
                 // A fixed-size return can constrain the other operand even
                 // when the method receiver is declared inside the loop.
-                if (parsed.args.items.len >= 2 and bang > 0 and std.mem.eql(u8, self.tokSlice(bang - 1), "assert_eq")) {
+                if (parsed.args.items.len >= 2 and bang > 0 and (std.mem.eql(u8, self.tokSlice(bang - 1), "assert_eq") or std.mem.eql(u8, self.tokSlice(bang - 1), "assert_ne"))) {
                     const operands = parsed.args.items[0..2];
                     for (operands, 0..) |operand, i| {
                         const call = operands[1 - i];
@@ -484,6 +484,11 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                                 !std.mem.eql(u8, self.tokSlice(parsed.ast.nodes.items(.main_tok)[ctor]), "Ok") or
                                 try self.localPathSym(payload[0]) != var_sym) continue;
                         } else if (try self.localPathSym(operand) != var_sym) continue;
+                        if (kind == .array and !wrapped and mtags[call] == .expr_path) {
+                            const peer = self.lookupLocal(try self.localPathSym(call)) orelse continue;
+                            if (peer.ty < self.tctx.types.len and self.tctx.types.items(.tag)[peer.ty] == .array and
+                                self.arrayElemHint(peer.ty) != typeck.TY_ERROR) return peer.ty;
+                        }
                         if (mtags[call] != .expr_call) continue;
                         const callee = parsed.ast.nodes.items(.lhs)[call];
                         if (mtags[callee] != .expr_path) continue;
