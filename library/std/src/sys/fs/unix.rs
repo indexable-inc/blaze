@@ -2393,6 +2393,16 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     let (reader, reader_metadata) = open_from(from)?;
     let (writer, writer_metadata) = open_to_and_set_permissions(to, &reader_metadata)?;
 
+    #[cfg(all(
+        feature = "blaze-sys", target_os = "linux", target_pointer_width = "64",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if reader_metadata.len() != 0 && writer_metadata.is_file()
+        && let Some(n) = crate::sys::blaze_sys_pal::copy_regular(reader.as_raw_fd(), writer.as_raw_fd())?
+    {
+        return Ok(n);
+    }
+
     io::copy(
         &mut cfm::CachedFileMetadata(reader, reader_metadata),
         &mut cfm::CachedFileMetadata(writer, writer_metadata),
@@ -2419,7 +2429,15 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
 
     let clonefile_result = run_path_with_cstr(to, &|to| {
         crate::sys::provider::caps::check_fs_c(to, crate::sys::provider::caps::FsOp::Write)?;
-        cvt(unsafe { libc::fclonefileat(reader.as_raw_fd(), libc::AT_FDCWD, to.as_ptr(), 0) })
+        cfg_select! {
+            all(
+                feature = "blaze-sys", target_os = "macos", target_pointer_width = "64",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ) => {
+                crate::sys::blaze_sys_pal::clone_file(reader.as_raw_fd(), to)
+            }
+            _ => cvt(unsafe { libc::fclonefileat(reader.as_raw_fd(), libc::AT_FDCWD, to.as_ptr(), 0) }),
+        }
     });
     match clonefile_result {
         Ok(_) => return Ok(reader_metadata.len()),

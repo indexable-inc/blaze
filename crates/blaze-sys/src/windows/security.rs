@@ -340,3 +340,29 @@ pub fn process_prng(out: &mut [u8]) -> Result<(), super::WinError> {
     // ProcessPrng writes them synchronously and retains no pointer.
     unsafe { ProcessPrng(out.as_mut_ptr(), len) }.ok()
 }
+
+/// Fill from the system-preferred CNG provider, mapping NTSTATUS to WinError.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn bcrypt_gen_random(out: &mut [u8]) -> Result<(), super::WinError> {
+    // SAFETY: bcrypt.h declares a handle, writable buffer and two ULONGs.
+    #[link(name = "bcrypt", kind = "raw-dylib")]
+    unsafe extern "system" {
+        #[blaze::noalloc(trusted = "system CNG provider")]
+        #[blaze::nopanic(trusted = "system CNG provider")]
+        fn BCryptGenRandom(algorithm: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    for chunk in out.chunks_mut(1 << 30) {
+        let len = u32::try_from(chunk.len())
+            .map_err(|_| super::WinError(super::foundation::ERROR_INVALID_PARAMETER))?;
+        // SAFETY: this flag requires a null algorithm. CNG writes only the supplied slice.
+        let status = unsafe {
+            BCryptGenRandom(core::ptr::null_mut(), chunk.as_mut_ptr(), len, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        };
+        if status < 0 {
+            return Err(super::WinError::from_ntstatus(status));
+        }
+    }
+    Ok(())
+}

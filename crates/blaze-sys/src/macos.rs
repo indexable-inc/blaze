@@ -2404,6 +2404,32 @@ pub fn timebase() -> (u32, u32) {
     (numer, denom)
 }
 
+/// Mach ticks since boot including time asleep.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn continuous_ticks() -> u64 {
+    // SAFETY: the commpage clock takes no arguments and retains no state.
+    unsafe { ffi::mach_continuous_time() }
+}
+
+/// Wall time from libSystem, with no timezone output.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn gettimeofday() -> Result<Timeval, crate::Errno> {
+    // SAFETY: Darwin sys/time.h takes a timeval pointer and an optional timezone.
+    unsafe extern "C" {
+        #[blaze::noalloc(trusted = "libSystem wall clock")]
+        #[blaze::nopanic(trusted = "libSystem wall clock")]
+        fn gettimeofday(tv: *mut Timeval, tz: *mut c_void) -> c_int;
+    }
+    let mut tv = Timeval::default();
+    // SAFETY: tv is writable for the entire call and the timezone is omitted.
+    if unsafe { gettimeofday(&raw mut tv, core::ptr::null_mut()) } != 0 {
+        return Err(crate::posix::signal::errno());
+    }
+    Ok(tv)
+}
+
 /// `struct timeval` on 64-bit macOS: a `time_t` and an `int` of microseconds, padded to 16.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]

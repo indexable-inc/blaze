@@ -93,6 +93,12 @@ cfg_select! {
 
 pub fn exit(code: i32) -> ! {
     cfg_select! {
+        all(
+            feature = "blaze-sys",
+            target_pointer_width = "64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        ) => crate::sys::blaze_sys_pal::exit(code),
         target_os = "hermit" => unsafe { hermit_abi::exit(code) },
         target_os = "linux" => unsafe {
             unique_thread_exit();
