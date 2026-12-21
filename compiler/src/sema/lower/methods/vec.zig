@@ -481,13 +481,11 @@ pub fn dequeSlices(self: *FnLowerer, vec: Val) ![2]Val {
     };
 }
 
-// An unsuffixed vec![0; n] has identical initialized bytes for any narrower
-// integer element. Its first pointer use can settle the type without moving
-// storage. Keep the conservative element capacity and reject prior uses.
-pub fn refineZeroBuffer(self: *FnLowerer, node: root.NodeIndex, recv: Val, hint: TypeId) !Val {
+// A first typed use can constrain an unsuffixed vec! initializer. Reject
+// annotated vectors and previous uses that already depend on its layout.
+pub fn refineIntegerBuffer(self: *FnLowerer, node: NodeIndex, recv: Val, elem: TypeId, use: enum { pointer, slice }) !Val {
     const tc = self.tctx;
-    if (tc.types.items(.tag)[hint] != .ptr_mut or tc.types.items(.tag)[recv.ty] != .vec_ty or self.bufferElem(recv.ty) != typeck.TY_U64) return recv;
-    const elem = tc.types.items(.a)[hint];
+    if (tc.types.items(.tag)[recv.ty] != .vec_ty or self.bufferElem(recv.ty) != typeck.TY_U64) return recv;
     if (!tc.isInt(elem) or tc.layoutOf(elem).size > 8 or elem == typeck.TY_U64) return recv;
     const name = try self.localPathSym(node);
     if (name == .empty or self.macro_ast != null) return recv;
@@ -504,7 +502,23 @@ pub fn refineZeroBuffer(self: *FnLowerer, node: root.NodeIndex, recv: Val, hint:
         const start = tree.nodes.items(.main_tok)[info.init_expr];
         const end = tree.nodes.items(.rhs)[info.init_expr];
         const tokens = self.lexed().tokens.items(.tag);
-        if (start + 5 >= end or !std.mem.eql(u8, self.tokSlice(start), "vec") or tokens[start + 1] != .bang or !std.mem.eql(u8, self.tokSlice(start + 3), "0") or tokens[start + 4] != .semi) return recv;
+        if (start + 3 >= end or !std.mem.eql(u8, self.tokSlice(start), "vec") or tokens[start + 1] != .bang or tokens[start + 3] != .int_lit) return recv;
+        const first = self.tokSlice(start + 3);
+        if (root.intLiteralSuffix(first) != null) return recv;
+        const zeroed = start + 5 < end and tokens[start + 4] == .semi and std.mem.eql(u8, first, "0");
+        if (!zeroed and use == .pointer) return recv;
+        const stride = tc.layoutOf(elem).size;
+        const old_stride = tc.layoutOf(self.bufferElem(recv.ty)).size;
+        if (!zeroed and stride < old_stride) {
+            // A loop could run the conversion again on already packed storage.
+            if (self.loops.items.len != 0) return error.UnsupportedConstruct;
+            // Existing slots were initialized at the default width. Packing
+            // forward never clobbers an unread slot, even in place.
+            const prefix = try self.coerceToByteSlice(recv);
+            try self.transferElements(prefix.val, prefix, elem, .narrow);
+            const capacity = try self.b.load64(recv.val, 16);
+            try self.b.store64(recv.val, try self.b.mul(capacity, try self.b.constU64(old_stride / stride)), 16);
+        }
         return self.inferVecReceiver(node, recv, elem);
     }
     return recv;

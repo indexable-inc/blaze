@@ -101,7 +101,7 @@ pub fn sequenceEq(self: *FnLowerer, left: Val, right: Val) anyerror!ValueId {
     const rhs = self.tctx.sliceElemType(right.ty) orelse typeck.TY_U8;
     const elem = if (lhs == typeck.TY_ERROR) rhs else lhs;
     const other = if (rhs == typeck.TY_ERROR) lhs else rhs;
-    if (elem == typeck.TY_U8) {
+    if (elem == typeck.TY_U8 and other == typeck.TY_U8) {
         const eq_fn = try ensureBytesEqFn(self.gpa, self.out);
         return self.b.call(eq_fn, .u64, &.{ left.val, left.len, right.val, right.len });
     }

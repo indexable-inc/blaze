@@ -341,7 +341,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             }
             const mut_ptr = std.mem.eql(u8, meth_name, "as_mut_ptr");
             if (args.len == 0 and (mut_ptr or std.mem.eql(u8, meth_name, "as_ptr"))) {
-                const buffer = if (mut_ptr) try @import("vec.zig").refineZeroBuffer(self, recv_node, recv, hint_ty) else recv;
+                const buffer = if (mut_ptr and self.tctx.types.items(.tag)[hint_ty] == .ptr_mut) try @import("vec.zig").refineIntegerBuffer(self, recv_node, recv, self.tctx.types.items(.a)[hint_ty], .pointer) else recv;
                 const view = try self.coerceToByteSlice(buffer);
                 const elem = self.tctx.sliceElemType(view.ty) orelse return error.UnsupportedConstruct;
                 return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, elem, mut_ptr), .val = view.val };
@@ -355,32 +355,14 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                 if (self.tctx.sliceElemType(bytes.ty) == typeck.TY_U8)
                     return .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = bytes.val, .len = bytes.len };
             }
-            if ((std.mem.eql(u8, meth_name, "first") or std.mem.eql(u8, meth_name, "first_mut")) and args.len == 0) {
+            const at_front = std.mem.eql(u8, meth_name, "first") or std.mem.eql(u8, meth_name, "first_mut");
+            if (args.len == 0 and (at_front or std.mem.eql(u8, meth_name, "last") or std.mem.eql(u8, meth_name, "last_mut"))) {
                 const sl = try self.coerceToByteSlice(recv);
-                const elem_ty = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
-                const is_mut = std.mem.eql(u8, meth_name, "first_mut");
-                const ref_elem_ty = try self.tctx.internRef(self.gpa, elem_ty, is_mut);
-                const opt_ty = try self.tctx.internOption(self.gpa, ref_elem_ty);
-                const has_any = try self.b.cmp(.cmp_ne, sl.len, try self.b.constU64(0));
-                const slot = try self.emitEntryAlloca(16, 8);
-                try self.b.store64(slot, has_any, 0);
-                try self.b.store64(slot, sl.val, 8);
-                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
-            }
-            if ((std.mem.eql(u8, meth_name, "last") or std.mem.eql(u8, meth_name, "last_mut")) and args.len == 0) {
-                const sl = try self.coerceToByteSlice(recv);
-                const elem_ty = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
-                const elem_sz = @max(@as(u32, 1), self.tctx.layoutOf(elem_ty).size);
-                const is_mut = std.mem.eql(u8, meth_name, "last_mut");
-                const ref_elem_ty = try self.tctx.internRef(self.gpa, elem_ty, is_mut);
-                const opt_ty = try self.tctx.internOption(self.gpa, ref_elem_ty);
-                const has_any = try self.b.cmp(.cmp_ne, sl.len, try self.b.constU64(0));
-                const last_idx = try self.b.sub(sl.len, try self.b.constU64(1));
-                const elem_ptr = try self.b.gep(sl.val, last_idx, elem_sz);
-                const slot = try self.emitEntryAlloca(16, 8);
-                try self.b.store64(slot, has_any, 0);
-                try self.b.store64(slot, elem_ptr, 8);
-                return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
+                const elem = self.tctx.sliceElemType(sl.ty) orelse typeck.TY_U8;
+                const ref = try self.tctx.internRef(self.gpa, elem, std.mem.endsWith(u8, meth_name, "_mut"));
+                const has = try self.b.cmp(.cmp_ne, sl.len, try self.b.constU64(0));
+                const ptr = if (at_front) sl.val else try self.b.gep(sl.val, try self.b.sub(sl.len, has), @max(1, self.tctx.layoutOf(elem).size));
+                return self.scalarOption(ref, ptr, has);
             }
             const is_text = base_ty == typeck.TY_STR or (base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .string_ty);
             if (args.len == 0 and std.mem.eql(u8, meth_name, "is_ascii") and asciiBuffer(self, recv.ty))
@@ -659,9 +641,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                     const tmp = try self.emitEntryAlloca(layout.size, layout.@"align");
                     const pa = try self.b.gep(dst.val, idx_a, layout.size);
                     const pb = try self.b.gep(dst.val, idx_b, layout.size);
-                    try self.emitCopyBytes(tmp, pa, layout.size);
-                    try self.emitCopyBytes(pa, pb, layout.size);
-                    try self.emitCopyBytes(pb, tmp, layout.size);
+                    try @import("ordering.zig").emitSwapBytes(self, pa, pb, tmp, layout.size);
                 }
                 return .{ .kind = .void_val, .ty = typeck.TY_VOID };
             }
@@ -690,9 +670,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                 const next_hi = try self.b.sub(hi, one);
                 const left = try self.b.gep(dst.val, lo, layout.size);
                 const right = try self.b.gep(dst.val, next_hi, layout.size);
-                try self.emitCopyBytes(tmp, left, layout.size);
-                try self.emitCopyBytes(left, right, layout.size);
-                try self.emitCopyBytes(right, tmp, layout.size);
+                try @import("ordering.zig").emitSwapBytes(self, left, right, tmp, layout.size);
                 try self.b.writeVar(lo_var, body, next_lo);
                 try self.b.writeVar(hi_var, body, next_hi);
                 try self.b.jump(hdr);
