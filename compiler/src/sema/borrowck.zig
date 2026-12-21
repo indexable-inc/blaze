@@ -6,7 +6,19 @@ const lexer = @import("../front/lexer.zig");
 const resolve = @import("resolve.zig");
 const Workspace = @import("workspace.zig").Workspace;
 const Context = @import("typeck/context.zig").TypeContext;
-pub const Issue = struct { item: u32, token: u32, kind: S, message: S };
+pub const Issue = struct {
+    file: u32,
+    offset: u32,
+    item: u32,
+    token: u32,
+    kind: S,
+    message: S,
+    pub fn lessThan(_: void, a: Issue, b: Issue) bool {
+        if (a.file != b.file) return a.file < b.file;
+        if (a.offset != b.offset) return a.offset < b.offset;
+        return a.item < b.item;
+    }
+};
 const A = std.mem.Allocator;
 const S = []const u8;
 const none = parser.null_node;
@@ -83,7 +95,7 @@ const Body = struct {
         return @intCast(b.events.items.len);
     }
     fn diag(b: *Body, n: u32, kind: S, msg: S) E!void {
-        try b.issues.append(std.heap.smp_allocator, .{ .item = b.item, .token = b.tok[n], .kind = kind, .message = msg });
+        try b.issues.append(std.heap.smp_allocator, .{ .file = b.res.items.items(.file_id)[b.item], .offset = b.lex.tokens.items(.start)[b.tok[n]], .item = b.item, .token = b.tok[n], .kind = kind, .message = msg });
     }
     fn named(b: *Body, t: u32) Kind {
         const name = b.text(t);
@@ -498,11 +510,9 @@ const Body = struct {
         }
     }
 };
-pub fn check(ws: *const Workspace, res: *const resolve.ResolveResult, ctx: *const Context, first: usize, end: usize, issues: *std.ArrayList(Issue)) E!void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    defer arena.deinit();
-    for (ctx.fn_sigs.rows[first..end], first..) |row, id| {
-        const sig = row orelse continue;
+pub fn check(ws: *const Workspace, res: *const resolve.ResolveResult, ctx: *const Context, ids: []const u32, arena: *std.heap.ArenaAllocator, issues: *std.ArrayList(Issue)) E!void {
+    for (ids) |id| {
+        const sig = ctx.fn_sigs.rows[id].?;
         const fi = res.items.items(.file_id)[id];
         const ast = &ws.files.items(.ast)[fi];
         const node = res.items.items(.ast_node)[id];
