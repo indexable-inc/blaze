@@ -73,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
         const s = try Source.init(a, expanded);
         try emitMethods(w, s);
     }
+    try emitMethods(w, module);
     for (args[5 .. args.len - 1]) |file| {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, file, a, .limited(8 << 20));
         try emitMethods(w, try Source.init(a, bytes));

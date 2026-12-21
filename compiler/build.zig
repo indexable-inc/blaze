@@ -24,7 +24,7 @@ fn buildBlaze(b: *std.Build) void {
         .link_libc = true,
     }) });
     const index = b.addRunArtifact(indexer);
-    for ([_][]const u8{ "num/mod.rs", "num/uint_macros.rs", "num/int_macros.rs", "intrinsics/mod.rs", "num/f32.rs", "num/f64.rs", "../../std/src/num/f32.rs", "../../std/src/num/f64.rs", "option.rs", "result.rs" }) |file|
+    for ([_][]const u8{ "num/mod.rs", "num/uint_macros.rs", "num/int_macros.rs", "intrinsics/mod.rs", "num/f32.rs", "num/f64.rs", "../../std/src/num/f32.rs", "../../std/src/num/f64.rs", "option.rs", "result.rs", "char/methods.rs" }) |file|
         index.addFileArg(b.path(b.fmt("../library/core/src/{s}", .{file})));
     const outlines = b.createModule(.{ .root_source_file = index.addOutputFileArg("outlines.zig") });
 

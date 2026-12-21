@@ -229,19 +229,7 @@ pub fn charProperty(self: *FnLowerer, cp: ValueId, property: CharProperty) !Val 
 }
 
 pub const AsciiMethod = enum {
-    is_ascii,
-    is_ascii_alphabetic,
-    is_ascii_digit,
-    is_ascii_octdigit,
-    is_ascii_alphanumeric,
-    is_ascii_hexdigit,
-    is_ascii_lowercase,
-    is_ascii_uppercase,
-    is_ascii_whitespace,
-    is_ascii_control,
     is_control,
-    is_ascii_graphic,
-    is_ascii_punctuation,
     to_ascii_lowercase,
     to_ascii_uppercase,
     eq_ignore_ascii_case,
@@ -362,32 +350,10 @@ pub fn charOrByteMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []c
     const v = x.val;
     const b = &self.b;
     const result = switch (op) {
-        .is_ascii => try b.cmp(.cmp_ule, v, try b.constU64(0x7f)),
-        .is_ascii_octdigit => try self.scalarRange(v, '0', '7'),
-        .is_ascii_digit => try self.scalarRange(v, '0', '9'),
-        .is_ascii_lowercase => try self.scalarRange(v, 'a', 'z'),
-        .is_ascii_uppercase => try self.scalarRange(v, 'A', 'Z'),
-        .is_ascii_alphabetic, .is_ascii_alphanumeric, .is_ascii_hexdigit => blk: {
-            const folded = try b.bitOr(v, try b.constU64(0x20));
-            const letter = try self.scalarRange(folded, 'a', if (op == .is_ascii_hexdigit) 'f' else 'z');
-            if (op == .is_ascii_alphabetic) break :blk letter;
-            break :blk try b.bitOr(letter, try self.scalarRange(v, '0', '9'));
-        },
-        .is_ascii_whitespace => blk: {
-            // Rust excludes vertical tab (0x0b).
-            const line = try b.bitOr(try self.scalarRange(v, 9, 10), try self.scalarRange(v, 12, 13));
-            break :blk try b.bitOr(line, try b.cmp(.cmp_eq, v, try b.constU64(' ')));
-        },
-        .is_ascii_control => try b.bitOr(try b.cmp(.cmp_ule, v, try b.constU64(31)), try b.cmp(.cmp_eq, v, try b.constU64(127))),
         .is_control => blk: {
             if (x.ty != typeck.TY_CHAR) return null;
             break :blk try b.bitOr(try b.cmp(.cmp_ule, v, try b.constU64(0x1f)), try self.scalarRange(v, 0x7f, 0x9f));
         },
-        .is_ascii_graphic => try self.scalarRange(v, '!', '~'),
-        .is_ascii_punctuation => try b.bitOr(
-            try b.bitOr(try self.scalarRange(v, '!', '/'), try self.scalarRange(v, ':', '@')),
-            try b.bitOr(try self.scalarRange(v, '[', 0x60), try self.scalarRange(v, '{', '~')),
-        ),
         .to_ascii_lowercase, .to_ascii_uppercase => return Val{
             .kind = .scalar,
             .ty = x.ty,
