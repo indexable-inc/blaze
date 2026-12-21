@@ -429,6 +429,7 @@ fn watchWait(pid: std.posix.pid_t, status: *c_int, flags: c_int) !bool {
 }
 
 pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64) !SubprocessResult {
+    if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
     const start = Io.Clock.Timestamp.now(io, .boot);
     var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
     const pid = child.id.?;
@@ -823,6 +824,7 @@ pub fn classifyDiff(blaze: CrateRunResult, oracle: SubprocessResult) DiffStatus 
 }
 
 fn oracleRun(io: Io, opts: RunOptions, entry: []const u8, result: *CrateRunResult) !DiffStatus {
+    if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
     const a = std.heap.page_allocator;
     var nonce: u128 = undefined;
     try io.randomSecure(std.mem.asBytes(&nonce));
@@ -1293,6 +1295,7 @@ pub fn emitRepros(gpa: Allocator, io: Io, dir_path: []const u8, dag: *const Crat
 }
 
 test "emitRepros through --emit-repros=<dir> writes ranked context and index" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const gpa = t.allocator;
     const io = t.io;

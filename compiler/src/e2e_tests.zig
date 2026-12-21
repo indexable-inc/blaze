@@ -2241,6 +2241,7 @@ test "e2e 28: blaze test executes upstream lexopt 0.3.2 test_first_codepoint" {
 }
 
 fn expectLockedTests(comptime name: []const u8, comptime version: []const u8, filter: ?[]const u8, expected: usize) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var scratch = std.heap.ArenaAllocator.init(gpa);

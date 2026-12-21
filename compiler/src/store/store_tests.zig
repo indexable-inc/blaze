@@ -3,14 +3,13 @@ const item_slice = @import("item_slice.zig");
 const item_store = @import("item_store.zig");
 const daemon = @import("daemon.zig");
 const history = @import("history.zig");
-const history_tests = @import("history_tests.zig");
 const gpa = std.testing.allocator;
 comptime {
     _ = item_slice;
     _ = item_store;
     _ = daemon;
     _ = history;
-    _ = history_tests;
+    if (@import("builtin").os.tag != .windows) _ = @import("history_tests.zig");
 }
 fn now() std.Io.Clock.Timestamp {
     return std.Io.Clock.Timestamp.now(std.testing.io, .boot);
@@ -236,6 +235,7 @@ fn queryLib(sock: [:0]const u8, wait_for_edit: bool) !TimedQuery {
 }
 
 test "daemon: live kqueue + AF_UNIX warm no-op, 1-fn body edit, 1-fn sig edit, and zero-leak shutdown" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

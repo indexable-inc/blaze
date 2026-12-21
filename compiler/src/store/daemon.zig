@@ -437,6 +437,7 @@ pub const Daemon = struct {
     }
 };
 test "resident daemon watches .bl and .rs replacements" {
+    if (os != .macos) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});

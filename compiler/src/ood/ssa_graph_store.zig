@@ -97,6 +97,7 @@ pub const GraphBuilder = struct {
         return data;
     }
     pub fn write(s: GraphBuilder, path: [*:0]const u8) !void {
+        if (builtin.os.tag == .windows) return error.Unsupported;
         const data = try s.serialize();
         defer s.a.free(data);
         const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true }, @as(c_uint, 0o600));
@@ -122,13 +123,13 @@ pub const MappedGraphStore = struct {
     aux_u64: []const u64,
 
     pub fn open(path: [*:0]const u8) !MappedGraphStore {
+        if (builtin.os.tag == .windows) return error.Unsupported;
         const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
         if (fd < 0) return error.OpenFailed;
         defer _ = std.c.close(fd);
-        var stat: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &stat) != 0) return error.SeekFailed;
-        if (stat.size < 64) return error.InvalidGraph;
-        const m = try std.posix.mmap(null, @intCast(stat.size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        const len = try @import("platform.zig").mappingSize(fd);
+        if (len < 64) return error.InvalidGraph;
+        const m = try std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
         errdefer std.posix.munmap(m);
         const h: *const BzgHeader = @ptrCast(m.ptr);
         const i = 64 + @as(usize, h.fn_count) * 64;
@@ -137,6 +138,7 @@ pub const MappedGraphStore = struct {
         return .{ .mapping = m, .header = h, .entries = std.mem.bytesAsSlice(FnEntry, @as([]align(8) u8, @alignCast(m[64..i]))), .insts = std.mem.bytesAsSlice(CompactInst, @as([]align(8) u8, @alignCast(m[i..j]))), .aux_u64 = std.mem.bytesAsSlice(u64, @as([]align(8) u8, @alignCast(m[j..]))) };
     }
     pub fn deinit(s: MappedGraphStore) void {
+        if (builtin.os.tag == .windows) unreachable; // No POSIX mapping can be opened here.
         std.posix.munmap(s.mapping);
     }
     fn view(s: MappedGraphStore, e: FnEntry) ?FnView {

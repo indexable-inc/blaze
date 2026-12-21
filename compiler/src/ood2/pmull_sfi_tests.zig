@@ -4,10 +4,8 @@ const a = t.allocator;
 const print = std.debug.print;
 const l = @import("pmull_lexer.zig");
 const s = @import("in_daemon_sfi.zig");
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
-fn now() u64 {
-    return clock_gettime_nsec_np(.UPTIME_RAW);
-}
+const now = @import("../ood/platform.zig").now;
+
 fn f(n: u64) f64 {
     return @floatFromInt(n);
 }

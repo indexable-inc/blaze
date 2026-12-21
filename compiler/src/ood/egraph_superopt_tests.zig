@@ -7,10 +7,8 @@ const eq = std.testing.expectEqual;
 const D = e.ExprDag;
 const O = e.Op;
 const all = std.math.maxInt(u64);
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
-fn now() u64 {
-    return clock_gettime_nsec_np(.UPTIME_RAW);
-}
+const now = @import("platform.zig").now;
+
 fn diff(d: *D, code: []const u8, n: usize) !void {
     const b = try e.emitArm64(a, d);
     defer a.free(b);
@@ -194,6 +192,7 @@ fn flip(fd: c_int, offset: usize) !void {
     try eq(1, std.c.pwrite(fd, &b, 1, @intCast(offset)));
 }
 test "ValId warm lookup, persistence and one-bit corruption" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var d = D.init(a);
     defer d.deinit();
     try body(&d);

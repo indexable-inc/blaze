@@ -349,6 +349,7 @@ pub const AstBuilder = struct {
         return bytes[32..64].*;
     }
     fn writeBytes(path: [*:0]const u8, bytes: []const u8) !void {
+        if (builtin.os.tag == .windows) return error.Unsupported;
         const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true }, @as(c_uint, 0o600));
         if (fd < 0) return error.OpenFailed;
         {
@@ -365,7 +366,7 @@ pub const AstBuilder = struct {
     }
 };
 
-pub const LoadError = error{ OpenFailed, SeekFailed, MapFailed, IntegrityMismatch, Unaligned };
+pub const LoadError = error{ Unsupported, OpenFailed, SeekFailed, MapFailed, IntegrityMismatch, Unaligned };
 pub const WalkStats = struct { node_count: usize = 0, root_count: usize = 0, valid: bool = true };
 
 pub const AstView = struct {
@@ -437,13 +438,12 @@ pub const MappedAstSlab = struct {
         return openAndVerifyParallel(path, null);
     }
     pub fn openAndVerifyParallel(path: [*:0]const u8, pool: ?*VerifyPool) LoadError!MappedAstSlab {
+        if (builtin.os.tag == .windows) return error.Unsupported;
         const mapping = blk: {
             const fd = std.c.open(path, .{ .ACCMODE = .RDONLY });
             if (fd < 0) return error.OpenFailed;
             defer _ = std.c.close(fd);
-            var stat: std.c.Stat = undefined;
-            if (std.c.fstat(fd, &stat) != 0) return error.SeekFailed;
-            const len = stat.size;
+            const len = try @import("platform.zig").mappingSize(fd);
             if (len < 64) return error.IntegrityMismatch;
             break :blk std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch return error.MapFailed;
         };
@@ -470,6 +470,7 @@ pub const MappedAstSlab = struct {
         return v;
     }
     pub fn deinit(self: *MappedAstSlab) void {
+        if (builtin.os.tag == .windows) unreachable; // No POSIX mapping can be opened here.
         std.posix.munmap(self.mapping);
         self.* = undefined;
     }
@@ -596,6 +597,7 @@ test "blake3KeyedFast matches std Blake3 bit-for-bit" {
 }
 
 test "mapped ZBA1 projects to Rust" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var b = AstBuilder.init(a);
     defer b.deinit();
@@ -613,6 +615,7 @@ test "mapped ZBA1 projects to Rust" {
 }
 
 test "single bit corruption fails closed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var b = AstBuilder.init(a);
     defer b.deinit();
@@ -635,6 +638,7 @@ test "single bit corruption fails closed" {
 }
 
 test "10k cold mapping verification and root walk" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var b = AstBuilder.init(a);
     defer b.deinit();

@@ -2,7 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const devirt = @import("pgo_devirt.zig");
-const supported = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+pub const supported = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
 const page = std.heap.page_size_min;
 const max_slot_words: usize = 512;
 pub const SlotId = u32;
@@ -49,10 +49,8 @@ pub fn evalReference(specs: []const FnSpec, slot_id: SlotId, arg0: u64, arg1: u6
     };
 }
 
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
-fn now() u64 {
-    return clock_gettime_nsec_np(.UPTIME_RAW);
-}
+const now = @import("platform.zig").now;
+
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 extern "c" fn blaze_pgo_enter(entry_addr: usize, ctx: *PgoRuntimeCtx, arg0: u64, arg1: u64) u64;
@@ -195,9 +193,9 @@ pub const AdaptiveJitEngine = struct {
     mapping: []align(page) u8,
     tier0_region: []u32,
     tier1_region: []u32,
-    tier0_mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    queue_mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    ready: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    tier0_mutex: if (supported) std.c.pthread_mutex_t else void = if (supported) std.c.PTHREAD_MUTEX_INITIALIZER else {},
+    queue_mutex: if (supported) std.c.pthread_mutex_t else void = if (supported) std.c.PTHREAD_MUTEX_INITIALIZER else {},
+    ready: if (supported) std.c.pthread_cond_t else void = if (supported) std.c.PTHREAD_COND_INITIALIZER else {},
     worker: ?std.Thread = null,
     stopping: bool = false,
     // Each slot can win the enqueue CAS once, so no wraparound is needed.
@@ -309,6 +307,7 @@ pub const AdaptiveJitEngine = struct {
     }
 
     pub fn waitForTier1(self: *AdaptiveJitEngine, id: SlotId, timeout_ns: u64) bool {
+        if (!supported) return false;
         if (id >= self.slots.len or !self.config.enable_background_tier1) return false;
         const start = now();
         while (self.slotTier(id) != .tier1) {

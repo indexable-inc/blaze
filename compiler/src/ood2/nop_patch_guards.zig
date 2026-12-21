@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const now = @import("../ood/platform.zig").now;
 
 pub const NOP_INST: u32 = 0xD503_201F;
 
@@ -163,13 +163,13 @@ pub const Guards = struct {
         if (site.armed == armed) return 0;
         const ptr: *u32 = @ptrFromInt(site.patch_pc);
         const word = if (armed) NOP_INST else try encodeB(site.patch_pc, site.slow_deopt_pc);
-        const start = clock_gettime_nsec_np(.UPTIME_RAW);
+        const start = now();
         // CMODX permits either instruction while this aligned store propagates.
         pthread_jit_write_protect_np(0);
         @atomicStore(u32, ptr, word, .release);
         pthread_jit_write_protect_np(1);
         sys_icache_invalidate(@ptrCast(ptr), 4);
-        const elapsed = clock_gettime_nsec_np(.UPTIME_RAW) - start;
+        const elapsed = now() - start;
         site.armed = armed;
         if (!armed) site.trip_count +|= 1;
         return elapsed;
