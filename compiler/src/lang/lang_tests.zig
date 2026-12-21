@@ -288,3 +288,92 @@ test "check and build verify emit linked artifacts and honor verifier failure" {
 test {
     _ = @import("patches/patch_tests.zig");
 }
+
+const constructors =
+    \\#[blaze::reflect] struct Pair { x:i64, y:i64 }
+    \\comptime fn soa<T, const N: usize>() -> type {
+    \\    struct { inline for f in type_info::<T>().fields { pub {f}: [f.ty; N], } }
+    \\}
+    \\comptime fn optional_fields<T>() -> type {
+    \\    struct { inline for f in bstd::reflect::type_info::<T>().fields { pub {f}: Option<f.ty>, } }
+    \\}
+;
+test "type_info canonical generated structs" {
+    const src = constructors ++ "\ntype A = soa::<Pair, 4>(); type B = soa::<Pair, 0x4>(); type C = optional_fields::<Pair>();";
+    try expanded(src, &.{ "pub x: [i64; 4]", "pub y: Option<i64>" }, &.{ "inline for", "type_info", "comptime fn" });
+    const out = (try lang.transform(a, src, .{})).?;
+    defer a.free(out);
+    try t.expectEqual(2, std.mem.count(u8, out, "pub struct __Blaze_"));
+    try t.expectEqual(5, std.mem.count(u8, out, "__Blaze_"));
+}
+test "type_info layout and sequences" {
+    try expanded(
+        \\#[blaze::reflect] struct Row { a:u8, b:[u32; 3], c:u16 }
+        \\fn f(){
+        \\ let off=type_info::<Row>().fields[2].offset;
+        \\ let align=type_info::<Row>().fields[1].align;
+        \\ let size=type_info::<Row>().size;
+        \\ let n=type_info::<[i16; 7]>().len;
+        \\ let el=type_info::<&[i16]>().element;
+        \\ let bits=type_info::<i32>().bits;
+        \\ let sign=type_info::<i32>().signed;
+        \\}
+    , &.{ "off=16", "align=4", "size=20", "n=7", "el=\"i16\"", "bits=32", "sign=true" }, &.{"type_info"});
+    try t.expectError(error.ComptimeEvalError, lang.transform(a, "#[blaze::reflect] struct R{x:i8} type_info::<R>().fields[1].name", .{}));
+    try t.expectError(error.InvalidBlazeSyntax, lang.transform(a, "#[blaze::reflect] struct R{x:i8} inline for v in type_info::<R>().variants {}", .{}));
+}
+test "type_info variant payloads and discriminants" {
+    try expanded(
+        \\#[blaze::reflect] enum Event { Start=-2, Data(u8, i64), End { code: i32 } }
+        \\fn f(){ inline for v in type_info::<Event>().variants {
+        \\ log(v.name,v.discriminant,v.payload,v.payload_count);
+        \\} }
+    , &.{ "log(\"Start\",-2,\"()\",0)", "log(\"Data\",-1,\"(u8, i64)\",2)", "log(\"End\",0,\"{ code: i32 }\",1)" }, &.{ "inline for", "type_info" });
+}
+test "JIT type_info reflection and constructors" {
+    try live(constructors ++
+        \\type Columns = soa::<Pair, 2>();
+        \\type Options = optional_fields::<Pair>();
+        \\#[blaze::reflect] enum Tag { A, B, C }
+        \\fn main() -> i64 {
+        \\ let p=Pair{x:10,y:20}; let mut sum:i64=0;
+        \\ let columns=Columns{x:[1,2],y:[3,4]}; sum += columns.y[1];
+        \\ inline for field in type_info::<Pair>().fields { sum += p.{field}; }
+        \\ inline for v in bstd::reflect::type_info::<Tag>().variants { sum += v.discriminant; }
+        \\ sum
+        \\}
+    , 37);
+}
+test "type_info workspace includes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "data", .data = "\x00\xff" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "text", .data = "x\"\n" });
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.symLink(t.io, "data", "leaf", .{});
+        try tmp.dir.symLink(t.io, "..", "parent", .{ .is_directory = true });
+        for ([_]S{ "include_bytes!(\"leaf\")", "include_str!(\"parent/file\")" }) |src|
+            try t.expectError(error.IncludePathEscape, lang.transform(a, src, .{ .workspace = tmp.dir }));
+    }
+    const options = lang.TransformOptions{ .workspace = tmp.dir };
+    const out = (try lang.transform(a, "include_bytes!(\"data\") include_str!(\"text\")", options)).?;
+    defer a.free(out);
+    try t.expectEqualStrings("b\"\\x00\\xff\" \"x\\\"\\n\"", out);
+    try t.expectError(error.IncludeInvalidUtf8, lang.transform(a, "include_str!(\"data\")", options));
+    try t.expectError(error.IncludeReadFailed, lang.transform(a, "include_str!(\"missing\")", options));
+    for ([_]S{ "include_bytes!(\"../data\")", "include_str!(\"/tmp/data\")", "include_bytes!(\"x/../data\")", "include_str!(\"C:/data\")" }) |src| try t.expectError(error.IncludePathEscape, lang.transform(a, src, options));
+}
+test "JIT type_info workspace includes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "fixture", .data = "abc" });
+    const src = try std.fmt.allocPrint(a,
+        \\fn main() -> i64 {{
+        \\ let s=include_str!(".zig-cache/tmp/{s}/fixture");
+        \\ let b=include_bytes!(".zig-cache/tmp/{s}/fixture");
+        \\ (s.len() + b.len()) as i64
+        \\}}
+    , .{ tmp.sub_path, tmp.sub_path });
+    defer a.free(src);
+    try live(src, 6);
+}

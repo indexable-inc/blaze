@@ -2,7 +2,7 @@ pub const contracts = @import("contracts.zig");
 const std = @import("std");
 const S = []const u8;
 const A = std.mem.Allocator;
-pub const Error = error{ MalformedContract, RuntimeErasedCall, OutOfMemory, MissingCapability, DuplicateCapability, UnionMatchNotExhaustive, UnionTypeMismatch, LinearNotConsumed, LinearUsedTwice, LinearBranchMismatch, ComptimeEvalError, ReflectUnknownStruct, InvalidBlazeSyntax };
+pub const Error = error{ IncludePathEscape, IncludeReadFailed, IncludeInvalidUtf8, MalformedContract, RuntimeErasedCall, OutOfMemory, MissingCapability, DuplicateCapability, UnionMatchNotExhaustive, UnionTypeMismatch, LinearNotConsumed, LinearUsedTwice, LinearBranchMismatch, ComptimeEvalError, ReflectUnknownStruct, InvalidBlazeSyntax };
 pub fn isIdentStart(c: u8) bool {
     return std.ascii.isAlphabetic(c) or c == '_' or c >= 128;
 }
@@ -157,6 +157,7 @@ fn detect(s: S) Features {
     var i: usize = 0;
     while (next(s, &i)) |t| {
         if (patchToken(t, s, i)) flags.patches = true;
+        if ((t.is("include_bytes") or t.is("include_str")) and follows(s, i, &.{"!"})) flags.embed = true;
         if (flags.blaze) continue;
         if (t.is("requires") or t.is("ensures") or t.is("proof") or t.is("ghost") or (t.is("->") and follows(s, i, &.{ "(", "", ":" }))) flags.blaze = true;
         if (t.is("->") and follows(s, i, &.{ "", "|" })) flags.blaze = true;
@@ -167,7 +168,7 @@ fn detect(s: S) Features {
         if (t.is("inline") and follows(s, i, &.{"for"})) flags.blaze = true;
         if ((t.is("machine") or t.is("comptime")) and follows(s, i, &.{"fn"})) flags.blaze = true;
         if (t.is("comptime") and follows(s, i, &.{"{"})) flags.blaze = true;
-        if ((t.is("fields_of") or t.is("field_count")) and follows(s, i, &.{ "::", "<" })) flags.blaze = true;
+        if ((t.is("type_info") or t.is("fields_of") or t.is("field_count")) and follows(s, i, &.{ "::", "<" })) flags.blaze = true;
     }
     return flags;
 }
@@ -185,8 +186,13 @@ pub fn expandBlazeSource(gpa: A, path_or_name: S, src: S) Error!?[]u8 {
 pub fn transform(gpa: A, src: S, options: TransformOptions) Error!?[]u8 {
     const f = detect(src);
     var owned: ?[]u8 = if (f.patches and !options.patches.disable_all) try @import("patches/transform.zig").run(gpa, src, options) else null;
-    if (!f.blaze) return owned;
     errdefer if (owned) |buf| gpa.free(buf);
+    if (f.embed) {
+        const replacement = try embed(gpa, owned orelse src, options.workspace orelse std.Io.Dir.cwd());
+        if (owned) |prev| gpa.free(prev);
+        owned = replacement;
+    }
+    if (!f.blaze) return owned;
     inline for (.{ contracts.transform, @import("comptime_reflect.zig").transform, @import("linear_check.zig").checkAndStrip, @import("union_errors.zig").transform, @import("using_caps.zig").transform }) |pass| {
         if (try pass(gpa, owned orelse src)) |buf| {
             if (owned) |prev| gpa.free(prev);
@@ -195,7 +201,7 @@ pub fn transform(gpa: A, src: S, options: TransformOptions) Error!?[]u8 {
     }
     return owned;
 }
-const Features = struct { blaze: bool = false, patches: bool = false };
+const Features = struct { embed: bool = false, blaze: bool = false, patches: bool = false };
 const patch_attributes = std.StaticStringMap(void).initComptime(.{ .{"derive"}, .{"instrument"}, .{"tracing"}, .{"tokio"}, .{"pin_project"} });
 fn patchToken(t: Token, s: S, i: usize) bool {
     if (t.is("paste")) return follows(s, i, &.{"!"});
@@ -207,11 +213,12 @@ fn patchToken(t: Token, s: S, i: usize) bool {
 }
 pub fn mayContainBlaze2026(s: S) bool {
     const f = detect(s);
-    return f.blaze or f.patches;
+    return f.embed or f.blaze or f.patches;
 }
 pub const registry = @import("patches/registry.zig");
 pub const PatchConfig = registry.PatchConfig;
 pub const TransformOptions = struct {
+    workspace: ?std.Io.Dir = null,
     patches: PatchConfig = .{},
     stats: ?*registry.ComptimePatchStats = null,
     /// The driver consumes derive flags directly for traits with dedicated lowering.
@@ -250,4 +257,75 @@ pub fn patchRust(gpa: A, src: S, lexed: *const @import("../front/lexer.zig").Lex
         }
     } else return null;
     return @import("patches/transform.zig").run(gpa, src, .{ .patches = config, .native_markers = true });
+}
+
+// Open one component per descriptor. A lexical check alone would allow
+// a parent symlink to redirect a later lookup outside the workspace.
+fn readInclude(a: A, io: std.Io, root: std.Io.Dir, path: S) Error![]u8 {
+    if (std.mem.indexOfAny(u8, path, "\\:\x00") != null) return error.IncludePathEscape;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return error.IncludePathEscape;
+    }
+    parts.reset();
+    var child: ?std.Io.Dir = null;
+    defer if (child) |d| d.close(io);
+    while (parts.next()) |part| {
+        const parent = child orelse root;
+        const stat = parent.statFile(io, part, .{ .follow_symlinks = false }) catch return error.IncludeReadFailed;
+        if (stat.kind == .sym_link) return error.IncludePathEscape;
+        if (parts.peek() != null) {
+            const d = parent.openDir(io, part, .{ .follow_symlinks = false }) catch return error.IncludeReadFailed;
+            if (child) |old| old.close(io);
+            child = d;
+            continue;
+        }
+        if (stat.kind != .file) return error.IncludeReadFailed;
+        const file = parent.openFile(io, part, .{ .follow_symlinks = false, .allow_directory = false }) catch return error.IncludeReadFailed;
+        defer file.close(io);
+        const info = file.stat(io) catch return error.IncludeReadFailed;
+        if (info.kind != .file or info.size > 16 * 1024 * 1024) return error.IncludeReadFailed;
+        const bytes = try a.alloc(u8, @intCast(info.size));
+        errdefer a.free(bytes);
+        if ((file.readPositionalAll(io, bytes, 0) catch return error.IncludeReadFailed) != bytes.len) return error.IncludeReadFailed;
+        return bytes;
+    }
+    return error.IncludePathEscape;
+}
+
+fn embed(a: A, src: S, root: std.Io.Dir) Error![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var pos: usize = 0;
+    var start: usize = 0;
+    while (next(src, &pos)) |tok| {
+        const binary = tok.is("include_bytes");
+        if (!(binary or tok.is("include_str")) or !follows(src, pos, &.{"!"})) continue;
+        _ = next(src, &pos);
+        if (!(next(src, &pos) orelse return error.InvalidBlazeSyntax).is("(")) return error.InvalidBlazeSyntax;
+        const lit = (next(src, &pos) orelse return error.InvalidBlazeSyntax).text;
+        if (lit.len < 2 or lit[0] != '"' or lit[lit.len - 1] != '"') return error.InvalidBlazeSyntax;
+        var close = next(src, &pos) orelse return error.InvalidBlazeSyntax;
+        if (close.is(",")) close = next(src, &pos) orelse return error.InvalidBlazeSyntax;
+        if (!close.is(")")) return error.InvalidBlazeSyntax;
+        const bytes = try readInclude(a, threaded.io(), root, lit[1 .. lit.len - 1]);
+        defer a.free(bytes);
+        if (!binary and !std.unicode.utf8ValidateSlice(bytes)) return error.IncludeInvalidUtf8;
+        try out.appendSlice(a, src[start..tok.start]);
+        if (binary) try out.append(a, 'b');
+        try out.append(a, '"');
+        for (bytes) |c| switch (c) {
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            '"', '\\' => try out.appendSlice(a, &.{ '\\', c }),
+            else => if (c < 32 or c == 127 or (binary and c >= 128)) try out.print(a, "\\x{x:0>2}", .{c}) else try out.append(a, c),
+        };
+        try out.append(a, '"');
+        start = pos;
+    }
+    try out.appendSlice(a, src[start..]);
+    return out.toOwnedSlice(a);
 }
