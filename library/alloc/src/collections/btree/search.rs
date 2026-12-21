@@ -230,15 +230,30 @@ impl<BorrowType, K, V, Type> NodeRef<BorrowType, K, V, Type> {
         let node = self.reborrow();
         let keys = node.keys();
         debug_assert!(start_index <= keys.len());
+        // SAFETY: A valid edge index is at most keys.len().
         // ignore-tidy-undocumented-unsafe
-        for (offset, k) in unsafe { keys.get_unchecked(start_index..) }.iter().enumerate() {
-            match key.cmp(k.borrow()) {
-                Ordering::Greater => {}
-                Ordering::Equal => return IndexResult::KV(start_index + offset),
-                Ordering::Less => return IndexResult::Edge(start_index + offset),
-            }
+        let tail = unsafe { keys.get_unchecked(start_index..) };
+        if tail.is_empty() {
+            return IndexResult::Edge(start_index);
         }
-        IndexResult::Edge(keys.len())
+
+        let mut base = 0usize;
+        let mut size = tail.len();
+        while size > 1 {
+            let half = size / 2;
+            let mid = base + half;
+            // SAFETY: base + size <= tail.len() and half < size. Advancing
+            // base by at most half and shrinking size by half preserves the bound.
+            let cmp = key.cmp(unsafe { tail.get_unchecked(mid) }.borrow());
+            base = core::hint::select_unpredictable(cmp != Ordering::Less, mid, base);
+            size -= half;
+        }
+        // SAFETY: size is now one, so base + 1 <= tail.len().
+        match key.cmp(unsafe { tail.get_unchecked(base) }.borrow()) {
+            Ordering::Equal => IndexResult::KV(start_index + base),
+            Ordering::Less => IndexResult::Edge(start_index + base),
+            Ordering::Greater => IndexResult::Edge(start_index + base + 1),
+        }
     }
 
     /// Finds an edge index in the node delimiting the lower bound of a range.

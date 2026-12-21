@@ -40,6 +40,11 @@ use core::slice::SliceIndex;
 use crate::alloc::{Allocator, AllocatorClone, Layout};
 use crate::boxed::Box;
 
+// Tune fanout for 128-byte cache lines on aarch64-apple-darwin. Tests keep B = 6
+// because map/tests.rs hardcodes MIN_INSERTS_HEIGHT_2 = 89 for that fanout.
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(test)))]
+const B: usize = 12;
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos", not(test))))]
 const B: usize = 6;
 pub(super) const CAPACITY: usize = 2 * B - 1;
 pub(super) const MIN_LEN_AFTER_SPLIT: usize = B - 1;

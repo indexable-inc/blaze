@@ -1,4 +1,8 @@
 cfg_select! {
+    all(target_os = "macos", not(miri)) => {
+        mod darwin;
+        pub use darwin::Mutex;
+    }
     any(
         all(target_os = "windows", not(target_vendor = "win7")),
         target_os = "linux",

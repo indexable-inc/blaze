@@ -1931,19 +1931,23 @@ impl Io {
         if let Some(slot) = self.peer_temp {
             return world.lock().peer_temps.get(slot).and_then(|entry| entry.1);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let is_native = matches!(world.lock().driver, Backend::Native(_));
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let is_native = false;
-        if !is_native {
-            return None;
+        return None;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let locked = world.lock();
+            if !matches!(locked.driver, Backend::Native(_)) {
+                return None;
+            }
+            if let Some(nonce) = locked.temp_nonce {
+                return Some(nonce);
+            }
+            // Drawing can reenter the driver. Keep the first nonce published by any caller.
+            drop(locked);
+            let drawn = self.draw_seed();
+            let mut locked = world.lock();
+            Some(*locked.temp_nonce.get_or_insert(drawn))
         }
-        if let Some(nonce) = world.lock().temp_nonce {
-            return Some(nonce);
-        }
-        let drawn = self.draw_seed();
-        let mut locked = world.lock();
-        Some(*locked.temp_nonce.get_or_insert(drawn))
     }
 
     /// Opened native filesystem root directory descriptor of this world when running on a real
