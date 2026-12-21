@@ -5,15 +5,15 @@ use core::num::NonZeroU64;
 
 pub(crate) type BitMaskWord = u64;
 pub(crate) type NonZeroBitMaskWord = NonZeroU64;
-pub(crate) const BITMASK_STRIDE: usize = 8;
-pub(crate) const BITMASK_ITER_MASK: BitMaskWord = 0x8080_8080_8080_8080;
+pub(crate) const BITMASK_STRIDE: usize = 4;
+pub(crate) const BITMASK_ITER_MASK: BitMaskWord = 0x8888_8888_8888_8888;
 
 /// Abstraction over a group of control tags which can be scanned in
 /// parallel.
 ///
-/// This implementation uses a 64-bit NEON value.
+/// This implementation uses a 128-bit NEON value.
 #[derive(Copy, Clone)]
-pub(crate) struct Group(neon::uint8x8_t);
+pub(crate) struct Group(neon::uint8x16_t);
 
 #[expect(clippy::use_self)]
 impl Group {
@@ -41,7 +41,7 @@ impl Group {
     /// Loads a group of tags starting at the given address.
     #[inline]
     pub(crate) unsafe fn load(ptr: *const Tag) -> Self {
-        unsafe { Group(neon::vld1_u8(ptr.cast())) }
+        unsafe { Group(neon::vld1q_u8(ptr.cast())) }
     }
 
     /// Loads a group of tags starting at the given address, which must be
@@ -49,7 +49,7 @@ impl Group {
     #[inline]
     pub(crate) unsafe fn load_aligned(ptr: *const Tag) -> Self {
         debug_assert_eq!(ptr.align_offset(mem::align_of::<Self>()), 0);
-        unsafe { Group(neon::vld1_u8(ptr.cast())) }
+        unsafe { Group(neon::vld1q_u8(ptr.cast())) }
     }
 
     /// Stores the group of tags to the given address, which must be
@@ -58,7 +58,17 @@ impl Group {
     pub(crate) unsafe fn store_aligned(self, ptr: *mut Tag) {
         debug_assert_eq!(ptr.align_offset(mem::align_of::<Self>()), 0);
         unsafe {
-            neon::vst1_u8(ptr.cast(), self.0);
+            neon::vst1q_u8(ptr.cast(), self.0);
+        }
+    }
+
+    // Each comparison byte is 0x00 or 0xff. Keep bits 4..12 of each
+    // little-endian pair so the lower address occupies the low nibble.
+    #[inline]
+    fn mask(cmp: neon::uint8x16_t) -> BitMask {
+        unsafe {
+            let packed = neon::vshrn_n_u16::<4>(neon::vreinterpretq_u16_u8(cmp));
+            BitMask(neon::vget_lane_u64::<0>(neon::vreinterpret_u64_u8(packed)))
         }
     }
 
@@ -67,8 +77,8 @@ impl Group {
     #[inline]
     pub(crate) fn match_tag(self, tag: Tag) -> BitMask {
         unsafe {
-            let cmp = neon::vceq_u8(self.0, neon::vdup_n_u8(tag.0));
-            BitMask(neon::vget_lane_u64(neon::vreinterpret_u64_u8(cmp), 0))
+            let cmp = neon::vceqq_u8(self.0, neon::vdupq_n_u8(tag.0));
+            Self::mask(cmp)
         }
     }
 
@@ -84,8 +94,8 @@ impl Group {
     #[inline]
     pub(crate) fn match_empty_or_deleted(self) -> BitMask {
         unsafe {
-            let cmp = neon::vcltz_s8(neon::vreinterpret_s8_u8(self.0));
-            BitMask(neon::vget_lane_u64(neon::vreinterpret_u64_u8(cmp), 0))
+            let cmp = neon::vcltzq_s8(neon::vreinterpretq_s8_u8(self.0));
+            Self::mask(cmp)
         }
     }
 
@@ -93,8 +103,8 @@ impl Group {
     #[inline]
     pub(crate) fn match_full(self) -> BitMask {
         unsafe {
-            let cmp = neon::vcgez_s8(neon::vreinterpret_s8_u8(self.0));
-            BitMask(neon::vget_lane_u64(neon::vreinterpret_u64_u8(cmp), 0))
+            let cmp = neon::vcgezq_s8(neon::vreinterpretq_s8_u8(self.0));
+            Self::mask(cmp)
         }
     }
 
@@ -112,8 +122,8 @@ impl Group {
         //   1111_1111 | 1000_0000 = 1111_1111
         //   0000_0000 | 1000_0000 = 1000_0000
         unsafe {
-            let special = neon::vcltz_s8(neon::vreinterpret_s8_u8(self.0));
-            Group(neon::vorr_u8(special, neon::vdup_n_u8(0x80)))
+            let special = neon::vcltzq_s8(neon::vreinterpretq_s8_u8(self.0));
+            Group(neon::vorrq_u8(special, neon::vdupq_n_u8(0x80)))
         }
     }
 }

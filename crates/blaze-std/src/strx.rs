@@ -34,6 +34,25 @@ pub(crate) fn split_str_at(s: &str, mid: usize) -> Option<(&str, &str)> {
 // Word splitting & case conversions
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn ascii_bytes(mut bytes: &[u8], neon: Option<crate::cpu::Neon>) -> bool {
+    if let Some(neon) = neon {
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<16>() {
+            if neon.hmax_u8x16(neon.load_u8x16(chunk)) >= 0x80 {
+                return false;
+            }
+            bytes = rest;
+        }
+    }
+    while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+        if u64::from_ne_bytes(*chunk) & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+        bytes = rest;
+    }
+    bytes.iter().all(u8::is_ascii)
+}
+
 /// Zero-alloc iterator splitting an identifier or phrase into constituent words.
 ///
 /// Splits on non-alphanumeric separators (`_`, `-`, whitespace, punctuation), camelCase
@@ -42,19 +61,61 @@ pub(crate) fn split_str_at(s: &str, mid: usize) -> Option<(&str, &str)> {
 #[derive(Clone, Debug)]
 pub struct Words<'a> {
     rest: &'a str,
+    ascii: Option<bool>,
 }
 
 /// Iterate over the words of `input` without allocating.
 #[inline]
 #[must_use]
 pub const fn split_words(input: &str) -> Words<'_> {
-    Words { rest: input }
+    Words { rest: input, ascii: None }
 }
 
 impl<'a> Iterator for Words<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.is_ascii() {
+            self.next_ascii()
+        } else {
+            self.next_unicode()
+        }
+    }
+}
+
+impl<'a> Words<'a> {
+    fn is_ascii(&mut self) -> bool {
+        let bytes = self.rest.as_bytes();
+        *self.ascii.get_or_insert_with(|| ascii_bytes(bytes, crate::cpu::Neon::detect()))
+    }
+
+    fn next_ascii(&mut self) -> Option<&'a str> {
+        let bytes = self.rest.as_bytes();
+        let Some(start) = bytes.iter().position(u8::is_ascii_alphanumeric) else {
+            self.rest = "";
+            return None;
+        };
+        let mut iter = bytes.get(start..)?.iter().copied().peekable();
+        let mut prev = iter.next()?;
+        let mut end = start + 1;
+        while let Some(curr) = iter.next() {
+            // Within a word, a non-uppercase ASCII predecessor is a digit or lowercase.
+            if !curr.is_ascii_alphanumeric()
+                || (curr.is_ascii_uppercase()
+                    && (!prev.is_ascii_uppercase()
+                        || iter.peek().is_some_and(u8::is_ascii_lowercase)))
+            {
+                break;
+            }
+            prev = curr;
+            end += 1;
+        }
+        let word = self.rest.get(start..end)?;
+        self.rest = self.rest.get(end..)?;
+        Some(word)
+    }
+
+    fn next_unicode(&mut self) -> Option<&'a str> {
         let mut iter = self.rest.char_indices();
         let start = loop {
             match iter.next() {
@@ -131,19 +192,67 @@ fn push_capitalized<A: Allocator>(word: &str, out: &mut String<A>) -> Result<(),
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Case {
+    Snake,
+    ScreamingSnake,
+    Kebab,
+    Camel,
+    Pascal,
+    Title,
+}
+
+fn convert_case_in<A: Allocator + Copy>(
+    mut words: Words<'_>,
+    case: Case,
+    alloc: A,
+) -> Result<String<A>, AllocFailure> {
+    let mut out = String::try_with_capacity_in(words.rest.len(), alloc)?;
+    let ascii = words.is_ascii();
+    let separator = match case {
+        Case::Snake | Case::ScreamingSnake => Some('_'),
+        Case::Kebab => Some('-'),
+        Case::Title => Some(' '),
+        Case::Camel | Case::Pascal => None,
+    };
+    for (idx, word) in words.enumerate() {
+        if idx > 0 {
+            if let Some(sep) = separator {
+                out.try_push(sep)?;
+            }
+        }
+        let capitalize = match case {
+            Case::Camel => idx > 0,
+            Case::Pascal | Case::Title => true,
+            Case::Snake | Case::ScreamingSnake | Case::Kebab => false,
+        };
+        let upper = matches!(case, Case::ScreamingSnake);
+        if ascii {
+            for (pos, byte) in word.bytes().enumerate() {
+                let mapped = if upper || (capitalize && pos == 0) {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte.to_ascii_lowercase()
+                };
+                out.try_push(char::from(mapped))?;
+            }
+        } else if upper {
+            push_uppercase(word, &mut out)?;
+        } else if capitalize {
+            push_capitalized(word, &mut out)?;
+        } else {
+            push_lowercase(word, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
 /// Convert `input` to `snake_case` in `alloc`.
 pub fn to_snake_case_in<A: Allocator + Copy>(
     input: &str,
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
-    let mut out = String::try_with_capacity_in(input.len(), alloc)?;
-    for (idx, word) in split_words(input).enumerate() {
-        if idx > 0 {
-            out.try_push('_')?;
-        }
-        push_lowercase(word, &mut out)?;
-    }
-    Ok(out)
+    convert_case_in(split_words(input), Case::Snake, alloc)
 }
 
 /// Convert `input` to `SCREAMING_SNAKE_CASE` in `alloc`.
@@ -151,14 +260,7 @@ pub fn to_screaming_snake_case_in<A: Allocator + Copy>(
     input: &str,
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
-    let mut out = String::try_with_capacity_in(input.len(), alloc)?;
-    for (idx, word) in split_words(input).enumerate() {
-        if idx > 0 {
-            out.try_push('_')?;
-        }
-        push_uppercase(word, &mut out)?;
-    }
-    Ok(out)
+    convert_case_in(split_words(input), Case::ScreamingSnake, alloc)
 }
 
 /// Convert `input` to `kebab-case` in `alloc`.
@@ -166,14 +268,7 @@ pub fn to_kebab_case_in<A: Allocator + Copy>(
     input: &str,
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
-    let mut out = String::try_with_capacity_in(input.len(), alloc)?;
-    for (idx, word) in split_words(input).enumerate() {
-        if idx > 0 {
-            out.try_push('-')?;
-        }
-        push_lowercase(word, &mut out)?;
-    }
-    Ok(out)
+    convert_case_in(split_words(input), Case::Kebab, alloc)
 }
 
 /// Convert `input` to `camelCase` in `alloc`.
@@ -181,15 +276,7 @@ pub fn to_camel_case_in<A: Allocator + Copy>(
     input: &str,
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
-    let mut out = String::try_with_capacity_in(input.len(), alloc)?;
-    for (idx, word) in split_words(input).enumerate() {
-        if idx == 0 {
-            push_lowercase(word, &mut out)?;
-        } else {
-            push_capitalized(word, &mut out)?;
-        }
-    }
-    Ok(out)
+    convert_case_in(split_words(input), Case::Camel, alloc)
 }
 
 /// Convert `input` to `PascalCase` in `alloc`.
@@ -197,11 +284,7 @@ pub fn to_pascal_case_in<A: Allocator + Copy>(
     input: &str,
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
-    let mut out = String::try_with_capacity_in(input.len(), alloc)?;
-    for word in split_words(input) {
-        push_capitalized(word, &mut out)?;
-    }
-    Ok(out)
+    convert_case_in(split_words(input), Case::Pascal, alloc)
 }
 
 /// Convert `input` to `Title Case` in `alloc`.
@@ -209,14 +292,7 @@ pub fn to_title_case_in<A: Allocator + Copy>(
     input: &str,
     alloc: A,
 ) -> Result<String<A>, AllocFailure> {
-    let mut out = String::try_with_capacity_in(input.len(), alloc)?;
-    for (idx, word) in split_words(input).enumerate() {
-        if idx > 0 {
-            out.try_push(' ')?;
-        }
-        push_capitalized(word, &mut out)?;
-    }
-    Ok(out)
+    convert_case_in(split_words(input), Case::Title, alloc)
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +334,26 @@ const fn fold_latin_special(ch: char) -> Option<&'static str> {
 /// folds common non-decomposing Latin letters (`ß`, `æ`, `œ`, `ø`, `đ`, `ł`, `þ`), lowercases
 /// ASCII alphanumerics, collapses runs of separators, and trims leading/trailing separators.
 pub fn slugify_in<A: Allocator + Copy>(
+    input: &str,
+    separator: char,
+    alloc: A,
+) -> Result<String<A>, AllocFailure> {
+    if !ascii_bytes(input.as_bytes(), crate::cpu::Neon::detect()) {
+        return slugify_unicode_in(input, separator, alloc);
+    }
+    let mut out = String::try_with_capacity_in(input.len(), alloc)?;
+    for word in input.as_bytes().split(|b| !b.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.try_push(separator)?;
+        }
+        for byte in word {
+            out.try_push(char::from(byte.to_ascii_lowercase()))?;
+        }
+    }
+    Ok(out)
+}
+
+fn slugify_unicode_in<A: Allocator + Copy>(
     input: &str,
     separator: char,
     alloc: A,
@@ -602,6 +698,85 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
 
     use super::*;
+
+    #[test]
+    fn ascii_detection_checks_every_lane_and_tail() {
+        for len in 0..=64 {
+            let storage = [0x7f; 64];
+            for neon in [None, crate::cpu::Neon::detect()] {
+                assert!(storage.get(..len).is_some_and(|s| ascii_bytes(s, neon)));
+                for pos in 0..len {
+                    let mut marked = storage;
+                    if let Some(lane) = marked.get_mut(pos) {
+                        *lane = 0x80;
+                    }
+                    assert!(marked.get(..len).is_some_and(|s| !ascii_bytes(s, neon)),
+                        "length {len}, byte {pos}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_words_caches_ascii_after_first_use() {
+        const WORDS: Words<'static> = split_words("HTTPServer2URLTest");
+        let mut words = WORDS;
+        assert_eq!(words.ascii, None);
+        assert_eq!(words.next(), Some("HTTP"));
+        assert_eq!(words.ascii, Some(true));
+        assert!(words.eq(["Server2", "URL", "Test"]));
+        let mut mixed = split_words("Été ASCII");
+        assert_eq!(mixed.next(), Some("Été"));
+        assert_eq!(mixed.next(), Some("ASCII"));
+        assert_eq!(mixed.ascii, Some(false));
+    }
+
+    fn check_unicode_equivalence(input: &str) -> Result<(), AllocFailure> {
+        let h = heap();
+        let alloc = h.alloc();
+        let reference = || Words { rest: input, ascii: Some(false) };
+        assert!(split_words(input).eq(reference()), "{input:?}");
+        for (case, actual) in [
+            (Case::Snake, to_snake_case_in(input, alloc)?),
+            (Case::ScreamingSnake, to_screaming_snake_case_in(input, alloc)?),
+            (Case::Kebab, to_kebab_case_in(input, alloc)?),
+            (Case::Camel, to_camel_case_in(input, alloc)?),
+            (Case::Pascal, to_pascal_case_in(input, alloc)?),
+            (Case::Title, to_title_case_in(input, alloc)?),
+        ] {
+            let expected = convert_case_in(reference(), case, alloc)?;
+            assert_eq!(actual.as_str(), expected.as_str(), "{input:?}");
+        }
+        let actual = slugify_in(input, '·', alloc)?;
+        let expected = slugify_unicode_in(input, '·', alloc)?;
+        assert_eq!(actual.as_str(), expected.as_str(), "{input:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn property_ascii_matches_unicode_reference() -> Result<(), AllocFailure> {
+        let h = heap();
+        let alloc = h.alloc();
+        for byte in 0u8..=127 {
+            let mut input = OwnString::new_in(alloc);
+            for prefix in ["_a", "9", "HTTP", "AB", "-"] {
+                input.try_push_str(prefix)?;
+                input.try_push(char::from(byte))?;
+                input.try_push_str("aB-")?;
+            }
+            check_unicode_equivalence(input.as_str())?;
+        }
+        let mut input = OwnString::new_in(alloc);
+        for byte in b"ABc9Xy-Z_".iter().copied().cycle().take(65) {
+            check_unicode_equivalence(input.as_str())?;
+            let mut mixed = OwnString::new_in(alloc);
+            mixed.try_push_str(input.as_str())?;
+            mixed.try_push_str("Éß_中HTTP5Doc e\u{301}Æ🚀ABC")?;
+            check_unicode_equivalence(mixed.as_str())?;
+            input.try_push(char::from(byte))?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn case_conversion_edge_cases() {

@@ -1,4 +1,8 @@
 cfg_select! {
+    all(target_os = "macos", not(miri)) => {
+        mod darwin;
+        pub use darwin::*;
+    }
     any(
         target_os = "linux",
         target_os = "android",

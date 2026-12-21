@@ -161,13 +161,12 @@ impl RawVecInner<Global> {
 }
 
 // Tiny Vecs are dumb. Skip to:
-// - 8 if the element size is 1, because any heap allocator is likely
-//   to round up a request of less than 8 bytes to at least 8 bytes.
+// - 32 for single-byte elements to avoid early reallocations as byte buffers grow.
 // - 4 if elements are moderate-sized (<= 1 KiB).
 // - 1 otherwise, to avoid wasting too much space for very short Vecs.
 const fn min_non_zero_cap(size: usize) -> usize {
     if size == 1 {
-        8
+        32
     } else if size <= 1024 {
         4
     } else {

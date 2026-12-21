@@ -786,6 +786,7 @@ pub fn read_to_string<R: Read>(mut reader: R) -> Result<String> {
 #[unstable(feature = "core_io_internals", reason = "exposed only for libstd", issue = "none")]
 pub const DEFAULT_BUF_SIZE: usize = cfg_select! {
     target_os = "espidf" => 512,
+    any(target_os = "macos", target_pointer_width = "64") => 32 * 1024,
     _ => 8 * 1024,
 };
 
