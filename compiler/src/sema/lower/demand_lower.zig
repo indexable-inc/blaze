@@ -58,6 +58,46 @@ fn flat(tc: *typeck.TypeContext, ty: TypeId, depth: u32) bool {
 
 const Image = std.ArrayList(u8);
 
+fn fitsIntegerWidth(tc: *typeck.TypeContext, ty: TypeId, size: u32, mag: u128, neg: bool) bool {
+    if (!tc.isInt(ty) or size == 0 or size > 16) return false;
+    const bits: u8 = @intCast(size * 8);
+    if (tc.isSigned(ty)) {
+        const limit: u128 = @as(u128, 1) << @intCast(bits - 1);
+        return if (neg) mag <= limit else mag < limit;
+    }
+    if (neg) return false;
+    if (bits == 128) return true;
+    const max_u: u128 = (@as(u128, 1) << @intCast(bits)) - 1;
+    return mag <= max_u;
+}
+
+fn parseIntMagnitude(txt: []const u8) ?u128 {
+    var digits = txt;
+    for ([_][]const u8{ "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize" }) |suffix| {
+        if (std.mem.endsWith(u8, txt, suffix)) {
+            digits = txt[0 .. txt.len - suffix.len];
+            break;
+        }
+    }
+    const radix: u8 = if (digits.len >= 2 and digits[0] == '0') switch (digits[1]) {
+        'x' => 16,
+        'o' => 8,
+        'b' => 2,
+        else => 10,
+    } else 10;
+    if (radix != 10) digits = digits[2..];
+    var value: u128 = 0;
+    var seen = false;
+    for (digits) |c| {
+        if (c == '_') continue;
+        const digit = std.fmt.charToDigit(c, radix) catch return null;
+        value = std.math.mul(u128, value, radix) catch return null;
+        value = std.math.add(u128, value, digit) catch return null;
+        seen = true;
+    }
+    return if (seen) value else null;
+}
+
 inline fn parseCharLit(txt: []const u8) ?u64 {
     if (!std.mem.startsWith(u8, txt, "'\\u{")) return root.parseByteOrCharLit(txt);
     if (txt.len < 7 or !std.mem.endsWith(u8, txt, "}'")) return null;
@@ -95,12 +135,16 @@ fn fillArray(self: *FnLowerer, elems: []const NodeIndex, elem: TypeId, image: *I
         if (scalar and tags[node] == .expr_literal) fast: {
             const t = toks[node];
             const txt = root.resolve.tokText(src, lex, t);
-            const bits = switch (kinds[t]) {
-                .int_lit => if (elem != typeck.TY_CHAR) typeck.parseRustInt(txt) orelse break :fast else return false,
+            const bits: u128 = switch (kinds[t]) {
+                .int_lit => blk: {
+                    if (elem == typeck.TY_CHAR) return false;
+                    const mag = parseIntMagnitude(txt) orelse return error.InvalidLiteral;
+                    if (!fitsIntegerWidth(tc, elem, size, mag, false)) return error.InvalidLiteral;
+                    break :blk mag;
+                },
                 .byte_lit, .char_lit => |k| if (elem == (if (k == .char_lit) typeck.TY_CHAR else typeck.TY_U8)) parseCharLit(txt) orelse return false else return false,
                 else => break :fast,
             };
-            if (size < 8 and bits >> @intCast(size * 8) != 0) return false;
             inline for (.{ 1, 2, 4, 8 }) |n| if (size == n) {
                 std.mem.writeInt(@Int(.unsigned, n * 8), dst[0..n], @truncate(bits), .little);
             };
@@ -133,6 +177,22 @@ pub fn literalImage(self: *FnLowerer, node: NodeIndex, ty: TypeId, image: *Image
     return false;
 }
 
+fn unparen(self: *FnLowerer, node: NodeIndex) NodeIndex {
+    const nodes = &self.ast().nodes;
+    var n = node;
+    while (n != parser.null_node and nodes.items(.tag)[n] == .expr_paren) n = nodes.items(.lhs)[n];
+    return n;
+}
+
+fn signedOperand(self: *FnLowerer, node: NodeIndex) struct { lit: NodeIndex, neg: bool } {
+    const n = unparen(self, node);
+    const nodes = &self.ast().nodes;
+    if (n != parser.null_node and nodes.items(.tag)[n] == .expr_unary and
+        self.lexed().tokens.items(.tag)[nodes.items(.main_tok)[n]] == .minus)
+        return .{ .lit = unparen(self, nodes.items(.lhs)[n]), .neg = true };
+    return .{ .lit = n, .neg = false };
+}
+
 fn encode(self: *FnLowerer, node: NodeIndex, ty: TypeId, image: *Image) anyerror!bool {
     if (node == parser.null_node) return false;
     const a = self.ast();
@@ -154,7 +214,37 @@ fn encode(self: *FnLowerer, node: NodeIndex, ty: TypeId, image: *Image) anyerror
         const sym = self.ws.interner.lookup(self.tokSlice(path.toks[path.len - 1])) orelse return false;
         if (path.len == 1 and (self.lookupLocal(sym) != null or self.subst.lookupConst(sym) != null)) return false;
         if (kind == .enum_ty) {
-            if (tc.lookupEnumVariant(ty, sym)) |variant| return writeBits(self, image, variant.discr, size);
+            if (path.len == 1) {
+                if (self.lookupScopedEnumVariant(sym)) |found| {
+                    if (found.enum_ty == ty) return writeBits(self, image, found.vloc.discr, size);
+                }
+            } else variant_path: {
+                const enum_name = self.tokSlice(path.toks[path.len - 2]);
+                if (path.len == 2 and std.mem.eql(u8, enum_name, "Self")) {
+                    if (self.self_ty != ty) return false;
+                } else {
+                    const enum_sym = self.ws.interner.lookup(enum_name) orelse break :variant_path;
+                    const res = self.res;
+                    const enum_item: ?root.ItemId = if (path.len == 2)
+                        self.lookupBlockUse(enum_sym) orelse res.scopedType(self.scope, enum_sym) orelse
+                            (if (self.file_id < res.file_scopes.items.len)
+                                res.lookupInScope(res.file_scopes.items[self.file_id], enum_sym)
+                            else
+                                null) orelse res.lookupType(enum_sym)
+                    else if (try self.moduleScope(path.toks[0 .. path.len - 2])) |mod_scope|
+                        res.lookupInScope(mod_scope, enum_sym)
+                    else
+                        null;
+                    const owner = enum_item orelse break :variant_path;
+                    switch (res.items.items(.kind)[owner]) {
+                        .enum_def => if (tc.item_to_type.get(owner) != ty and tc.enums.items(.item_id)[data] != owner) return error.InvalidLiteral,
+                        .type_alias => if (tc.item_to_type.get(owner) != ty) return false,
+                        else => break :variant_path,
+                    }
+                }
+                const variant = tc.lookupEnumVariant(ty, sym) orelse return false;
+                return writeBits(self, image, variant.discr, size);
+            }
         }
         const item = (if (path.len == 1) self.lookupScopedConst(sym) else self.res.lookupInScope(try self.moduleScope(path.toks[0 .. path.len - 1]) orelse return false, sym)) orelse return false;
         const items = &self.res.items;
@@ -228,11 +318,12 @@ fn encode(self: *FnLowerer, node: NodeIndex, ty: TypeId, image: *Image) anyerror
         }
         return true;
     }
-    const neg = tag == .expr_unary and token == .minus;
     const cast = tag == .expr_cast and tc.isInt(ty);
     if (cast and try root.resolveLowerTypeInAst(a, self.gpa, self.ws, self.res, tc, self.file_id, rhs, &self.localSubst()) != ty) return false;
-    const lit = if (neg or cast) lhs else node;
-    if (a.nodes.items(.tag)[lit] != .expr_literal) return false;
+    const operand = signedOperand(self, if (cast) lhs else node);
+    const neg = operand.neg;
+    const lit = operand.lit;
+    if (lit == parser.null_node or a.nodes.items(.tag)[lit] != .expr_literal) return false;
     const t = a.nodes.items(.main_tok)[lit];
     const txt = self.tokSlice(t);
     const bits: u128 = switch (self.lexed().tokens.items(.tag)[t]) {
@@ -242,12 +333,10 @@ fn encode(self: *FnLowerer, node: NodeIndex, ty: TypeId, image: *Image) anyerror
             break :blk parseCharLit(txt) orelse return false;
         },
         .int_lit => blk: {
-            if (!tc.isInt(ty) or (neg and !tc.isSigned(ty))) return false;
-            const v: u128 = if (std.mem.endsWith(u8, txt, "i128") or std.mem.endsWith(u8, txt, "u128"))
-                std.fmt.parseInt(u128, std.mem.trimEnd(u8, txt[0 .. txt.len - 4], "_"), 0) catch return false
-            else
-                typeck.parseRustInt(txt) orelse if (size == 16) std.fmt.parseInt(u128, txt, 0) catch return false else return false;
-            if (!cast and size < 16 and v >> @intCast(size * 8) != 0) return false;
+            if (!tc.isInt(ty)) return false;
+            if (!cast and neg and !tc.isSigned(ty)) return error.InvalidLiteral;
+            const v = parseIntMagnitude(txt) orelse return false;
+            if (!cast and !fitsIntegerWidth(tc, ty, size, v, neg)) return error.InvalidLiteral;
             break :blk if (neg) 0 -% v else v;
         },
         .float_lit => blk: {
@@ -299,6 +388,13 @@ const RodataData = struct {
     mode: enum { value, reference, static },
     fn emit(data: @This(), self: *FnLowerer, address: bool) !root.Val {
         const ptr = try self.b.strPtr(data.off, data.bytes);
+        if (data.mode == .value) {
+            // Each use of a by-value constant can be mutated independently.
+            const layout = self.tctx.layoutOf(data.ty);
+            const slot = try self.emitEntryAlloca(@max(8, layout.size), @max(8, layout.@"align"));
+            try self.emitCopyBytes(slot, ptr, data.bytes);
+            return .{ .kind = .agg_ptr, .ty = data.ty, .val = slot };
+        }
         if (data.count) |n| return .{ .kind = .slice, .ty = data.ty, .val = ptr, .len = try self.b.constU64(n) };
         if (data.mode == .reference) return .{ .kind = .scalar, .ty = data.ty, .val = ptr };
         if (data.mode == .static and !address) return self.emitLoadTyped(ptr, 0, data.ty);
@@ -456,8 +552,27 @@ pub fn lowerItemAccess(self: *FnLowerer, item: root.ItemId, address: bool, recei
     if (self.res.declaring_block.get(item)) |block| try ctx.bindEnclosingItems(block);
     const ty = try root.resolveLowerType(self.gpa, self.ws, self.res, self.tctx, ctx.file_id, type_node, &ctx.localSubst());
     if (ty == typeck.TY_ERROR or ty >= self.tctx.types.len) return expr.lowerItemAccess(self, item, address, receiver);
+    const tc = ctx.tctx;
+    if (tc.isInt(ty)) {
+        const operand = signedOperand(&ctx, init);
+        const lit_node = operand.lit;
+        if (lit_node != parser.null_node and a.nodes.items(.tag)[lit_node] == .expr_literal) {
+            const t = a.nodes.items(.main_tok)[lit_node];
+            if (ctx.lexed().tokens.items(.tag)[t] == .int_lit) {
+                const txt = ctx.tokSlice(t);
+                const mag = parseIntMagnitude(txt);
+                if (mag == null or !fitsIntegerWidth(tc, ty, tc.layoutOf(ty).size, mag.?, operand.neg)) {
+                    self.noteError("InvalidLiteral", txt, lit_node, "integer literal out of range for constant type");
+                    return error.InvalidLiteral;
+                }
+            }
+        }
+    }
     const static = a.nodes.items(.tag)[node] == .item_static;
     const tag = self.tctx.types.items(.tag)[ty];
+    if (!tc.isInt(ty) and isFlatConstantType(tc, ty) and (tag == .enum_ty or tc.layoutOf(ty).size < 8)) {
+        _ = try literalImage(&ctx, init, ty, buffer(&ctx));
+    }
     if (static and tag == .lazy_lock_ty) return expr.lowerItemAccess(self, item, address, receiver);
     const existing = self.out.static_getter_fns.get(item);
     if (existing == null and (!static or ctx.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[node] + 1] != .kw_mut)) {

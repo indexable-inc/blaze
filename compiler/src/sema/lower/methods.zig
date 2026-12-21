@@ -1274,11 +1274,25 @@ pub fn changeVecCapacity(self: *FnLowerer, vec: Val, amount: ValueId, grow: bool
         try self.emitBoundsCheck(try b.cmp(.cmp_ule, needed, try b.constU64(@as(u64, std.math.maxInt(i64)) / stride)));
         break :blk needed;
     } else try b.select(.u64, try b.cmp(.cmp_ult, amount, len), len, amount);
+    const needed_change = if (grow) try b.cmp(.cmp_ult, cap, target) else try b.cmp(.cmp_ult, target, cap);
+    try replaceStorage(self, vec, cap, target, needed_change);
+}
+
+fn linearizeDeque(self: *FnLowerer, vec: Val) !void {
+    const b = &self.b;
+    const cap = try b.load64(vec.val, 16);
+    try replaceStorage(self, vec, cap, cap, try b.load64(vec.val, 24));
+}
+
+fn replaceStorage(self: *FnLowerer, vec: Val, cap: ValueId, target: ValueId, needed: ValueId) anyerror!void {
+    const b = &self.b;
+    const elem = self.bufferElem(vec.ty);
+    const stride = @max(1, self.tctx.layoutOf(elem).size);
     const replace = try b.createBlock();
     const allocate = try b.createBlock();
     const commit = try b.createBlock();
     const done = try b.createBlock();
-    try b.branch(if (grow) try b.cmp(.cmp_ult, cap, target) else try b.cmp(.cmp_ult, target, cap), replace, done);
+    try b.branch(needed, replace, done);
     b.switchToBlock(replace);
     try b.sealBlock(replace);
     const next = try self.newBuffer(self.tctx.derefAll(vec.ty));
@@ -1288,13 +1302,15 @@ pub fn changeVecCapacity(self: *FnLowerer, vec: Val, amount: ValueId, grow: bool
     const bytes = try b.mul(target, try b.constU64(stride));
     try b.store64(next.val, try b.call(try self.helper(.box_alloc), .ptr, &.{bytes}), 0);
     try b.store64(next.val, target, 16);
-    try self.extendBuffer(next, vec, .move);
+    if (self.isDeque(vec.ty)) {
+        for (try self.dequeSlices(vec)) |run| try self.extendBuffer(next, run, .move);
+    } else try self.extendBuffer(next, vec, .move);
     try b.jump(commit);
     b.switchToBlock(commit);
     try b.sealBlock(commit);
     // The new mapping owns all live elements. Release only the old storage.
     try self.dropSequence(try b.load64(vec.val, 0), try b.constU64(0), cap, elem);
-    try self.emitCopyBytes(vec.val, next.val, 24);
+    try self.emitCopyBytes(vec.val, next.val, if (self.isDeque(vec.ty)) 32 else 24);
     try b.jump(done);
     b.switchToBlock(done);
     try b.sealBlock(done);
@@ -1324,15 +1340,12 @@ pub fn dequePtr(self: *FnLowerer, vec: Val, index: ValueId) !ValueId {
     return self.b.gep(try self.b.load64(vec.val, 0), try self.dequeIndex(vec, index), stride);
 }
 
-pub fn pushDeque(self: *FnLowerer, vec: Val, input: Val, front: bool) !void {
+fn growFullDeque(self: *FnLowerer, vec: Val, len: ValueId) !void {
     const b = &self.b;
     const elem = self.bufferElem(vec.ty);
-    const value = if (input.kind == .agg_ptr) try self.emitSnapshot(input.val, elem) else input;
-    const len = try b.load64(vec.val, 8);
     const cap = try b.load64(vec.val, 16);
     const head = try b.load64(vec.val, 24);
     const one = try b.constU64(1);
-    const zero = try b.constU64(0);
     const grow = try b.createBlock();
     const insert = try b.createBlock();
     try b.branch(try b.cmp(.cmp_eq, len, cap), grow, insert);
@@ -1347,12 +1360,54 @@ pub fn pushDeque(self: *FnLowerer, vec: Val, input: Val, front: bool) !void {
     try b.jump(insert);
     b.switchToBlock(insert);
     try b.sealBlock(insert);
+}
+
+pub fn pushDeque(self: *FnLowerer, vec: Val, input: Val, front: bool) !void {
+    const b = &self.b;
+    const elem = self.bufferElem(vec.ty);
+    const value = if (input.kind == .agg_ptr) try self.emitSnapshot(input.val, elem) else input;
+    const len = try b.load64(vec.val, 8);
+    try growFullDeque(self, vec, len);
+    const head = try b.load64(vec.val, 24);
+    const one = try b.constU64(1);
+    const zero = try b.constU64(0);
     if (front) {
         const end = try b.select(.u64, try b.cmp(.cmp_eq, head, zero), try b.load64(vec.val, 16), head);
         try b.store64(vec.val, try b.sub(end, one), 24);
     }
     try self.emitStoreTyped(try self.dequePtr(vec, if (front) zero else len), 0, elem, value);
     try b.store64(vec.val, try b.add(len, one), 8);
+}
+
+// Traverse the affected logical suffix in overlap-safe order, even across head.
+fn editDequeTail(self: *FnLowerer, vec: Val, start: ValueId, end: ValueId, action: enum { insert, remove, drop }) anyerror!void {
+    const b = &self.b;
+    const elem = self.bufferElem(vec.ty);
+    const cursor = self.allocVarId();
+    const check = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    const reverse = action == .insert;
+    const one = try b.constU64(1);
+    try b.writeVar(cursor, b.current_block, if (reverse) end else start);
+    try b.jump(check);
+    b.switchToBlock(check);
+    const i = try b.readVar(cursor, check);
+    try b.branch(try b.cmp(.cmp_ult, if (reverse) start else i, if (reverse) i else end), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const ptr = try self.dequePtr(vec, i);
+    if (action == .drop) {
+        try self.visitField(null, ptr, 0, elem);
+    } else {
+        const other = try self.dequePtr(vec, try b.sub(i, one));
+        try self.emitCopyBytes(if (reverse) ptr else other, if (reverse) other else ptr, self.tctx.layoutOf(elem).size);
+    }
+    try b.writeVar(cursor, b.current_block, if (reverse) try b.sub(i, one) else try b.add(i, one));
+    try b.jump(check);
+    try b.sealBlock(check);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
 }
 
 pub fn dequeMethod(self: *FnLowerer, node: NodeIndex, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
@@ -1365,26 +1420,120 @@ pub fn dequeMethod(self: *FnLowerer, node: NodeIndex, recv: Val, name: []const u
         try self.pushDeque(dest, value, eq(u8, name, "push_front"));
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    if (args.len == 0 and eq(u8, name, "clear")) {
-        if (self.mayNeedDrop(elem)) {
-            for (try self.dequeSlices(recv)) |run| try self.dropSequence(run.val, run.len, null, elem);
+    if (eq(u8, name, "iter") or eq(u8, name, "iter_mut") or eq(u8, name, "into_iter")) return null;
+    const unit = Val{ .kind = .void_val, .ty = typeck.TY_VOID };
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    if (args.len == 0) {
+        if (eq(u8, name, "len") or eq(u8, name, "capacity"))
+            return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try b.load64(recv.val, if (eq(u8, name, "len")) 8 else 16) };
+        if (eq(u8, name, "is_empty"))
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try b.cmp(.cmp_eq, try b.load64(recv.val, 8), zero) };
+        if (eq(u8, name, "as_slices")) {
+            var runs = try self.dequeSlices(recv);
+            const view = try self.tctx.internRef(self.gpa, runs[0].ty, false);
+            runs[0].ty = view;
+            runs[1].ty = view;
+            return try self.tuplePair(runs[0], runs[1]);
         }
-        try b.store64(recv.val, try b.constU64(0), 8);
-        try b.store64(recv.val, try b.constU64(0), 24);
-        return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+        if (eq(u8, name, "make_contiguous")) {
+            try linearizeDeque(self, recv);
+            const ty = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), true);
+            return .{ .kind = .slice, .ty = ty, .val = try b.load64(recv.val, 0), .len = try b.load64(recv.val, 8) };
+        }
     }
-    const pop = eq(u8, name, "pop_front") or eq(u8, name, "pop_back");
+    if ((args.len == 0 and eq(u8, name, "clear")) or (args.len == 1 and eq(u8, name, "truncate"))) {
+        const n = if (args.len == 0) zero else try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+        const old = try b.load64(recv.val, 8);
+        const kept = try b.select(.u64, try b.cmp(.cmp_ult, n, old), n, old);
+        try b.store64(recv.val, kept, 8);
+        if (self.mayNeedDrop(elem)) try editDequeTail(self, recv, kept, old, .drop);
+        try b.store64(recv.val, try b.select(.u64, kept, try b.load64(recv.val, 24), zero), 24);
+        return unit;
+    }
+    if (args.len == 1 and eq(u8, name, "contains")) {
+        const target = try lowerArgument(self, args[0], try self.tctx.internRef(self.gpa, elem, false)) orelse return try self.poisonVal();
+        const runs = try self.dequeSlices(recv);
+        const first = try self.sequenceContains(runs[0], elem, target);
+        const check_second = try b.createBlock();
+        const done = try b.createBlock();
+        const found = self.allocVarId();
+        try b.writeVar(found, b.current_block, first.val);
+        try b.branch(first.val, done, check_second);
+        b.switchToBlock(check_second);
+        try b.sealBlock(check_second);
+        const second = try self.sequenceContains(runs[1], elem, target);
+        try b.writeVar(found, b.current_block, second.val);
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try b.readVar(found, done) };
+    }
+    if (args.len == 2 and eq(u8, name, "swap")) {
+        const i = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+        const j = try self.toScalar(try self.lowerExprWithHint(args[1], typeck.TY_USIZE));
+        const count = try b.load64(recv.val, 8);
+        try self.emitBoundsCheck(try b.cmp(.cmp_ult, i, count));
+        try self.emitBoundsCheck(try b.cmp(.cmp_ult, j, count));
+        const layout = self.tctx.layoutOf(elem);
+        if (layout.size != 0) {
+            const tmp = try self.emitEntryAlloca(layout.size, layout.@"align");
+            try emitSwapBytes(self, try self.dequePtr(recv, i), try self.dequePtr(recv, j), tmp, layout.size);
+        }
+        return unit;
+    }
+    if (args.len == 2 and eq(u8, name, "insert")) {
+        const i = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+        const input = try lowerArgument(self, args[1], elem) orelse return try self.poisonVal();
+        const dest = if (self.refinesVecElem(elem, input.ty)) try self.inferVecReceiver(node, recv, input.ty) else recv;
+        const item = self.bufferElem(dest.ty);
+        const value = if (input.kind == .agg_ptr) try self.emitSnapshot(input.val, item) else input;
+        const count = try b.load64(dest.val, 8);
+        try self.emitBoundsCheck(try b.cmp(.cmp_ule, i, count));
+        try growFullDeque(self, dest, count);
+        try editDequeTail(self, dest, i, count, .insert);
+        try self.emitStoreTyped(try self.dequePtr(dest, i), 0, item, value);
+        try b.store64(dest.val, try b.add(count, one), 8);
+        return unit;
+    }
+    if (args.len == 1 and eq(u8, name, "append")) {
+        const hint = try self.tctx.internRef(self.gpa, self.tctx.derefAll(recv.ty), true);
+        const other = try lowerArgument(self, args[0], hint) orelse return try self.poisonVal();
+        if (!self.isDeque(other.ty)) return error.UnsupportedConstruct;
+        const item = self.bufferElem(other.ty);
+        const dest = if (self.refinesVecElem(elem, item)) try self.inferVecReceiver(node, recv, item) else recv;
+        if (self.bufferElem(dest.ty) != item) return error.UnsupportedConstruct;
+        try linearizeDeque(self, dest);
+        for (try self.dequeSlices(other)) |run| try self.extendBuffer(dest, run, .move);
+        try b.store64(other.val, zero, 8);
+        try b.store64(other.val, zero, 24);
+        return unit;
+    }
+    const fallible = eq(u8, name, "try_reserve") or eq(u8, name, "try_reserve_exact");
+    const reserve = fallible or eq(u8, name, "reserve") or eq(u8, name, "reserve_exact");
+    if ((args.len == 1 and (reserve or eq(u8, name, "shrink_to"))) or (args.len == 0 and eq(u8, name, "shrink_to_fit"))) {
+        const amount = if (args.len == 0) zero else try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+        if (elem == typeck.TY_ERROR) {
+            if (reserve) {
+                const i = self.localIndex(try self.localPathSym(node)) orelse return error.UnsupportedConstruct;
+                if (self.locals.items[i].pending_stride != null) return error.UnsupportedConstruct;
+                self.locals.items[i].pending_stride = .{ .reserve = try self.reserveVec(recv, elem, amount) };
+            }
+        } else try self.changeVecCapacity(recv, amount, reserve);
+        if (fallible) return try self.emitResultOk(unit, try self.tctx.internResult(self.gpa, typeck.TY_VOID, typeck.TY_VOID));
+        return unit;
+    }
+    const remove = eq(u8, name, "remove");
+    const pop = remove or eq(u8, name, "pop_front") or eq(u8, name, "pop_back");
     const back = eq(u8, name, "back") or eq(u8, name, "back_mut") or eq(u8, name, "pop_back");
-    const get = eq(u8, name, "get") or eq(u8, name, "get_mut");
+    const get = remove or eq(u8, name, "get") or eq(u8, name, "get_mut");
     if (get) {
         if (args.len != 1) return error.UnsupportedConstruct;
     } else if (args.len != 0 or !(pop or back or eq(u8, name, "front") or eq(u8, name, "front_mut"))) return null;
 
-    const zero = try b.constU64(0);
     const offset = if (get) try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE)) else zero;
     const len = try b.load64(recv.val, 8);
     const present = try b.cmp(.cmp_ult, offset, len);
-    const one = try b.constU64(1);
     const last = try b.sub(len, one);
     const ptr = try self.dequePtr(recv, try b.select(.u64, present, if (back) last else offset, zero));
     if (!pop) {
@@ -1399,7 +1548,9 @@ pub fn dequeMethod(self: *FnLowerer, node: NodeIndex, recv: Val, name: []const u
     try b.sealBlock(some);
     try b.store64(result.val, one, 0);
     try self.emitStoreTyped(result.val, 8, elem, try self.emitLoadTyped(ptr, 0, elem));
-    if (!back) try b.store64(recv.val, try self.dequeIndex(recv, one), 24);
+    if (remove) {
+        try editDequeTail(self, recv, try b.add(offset, one), len, .remove);
+    } else if (!back) try b.store64(recv.val, try self.dequeIndex(recv, one), 24);
     try b.store64(recv.val, last, 8);
     try b.jump(done);
     b.switchToBlock(done);
@@ -1528,26 +1679,35 @@ pub fn replaceVecRange(self: *FnLowerer, vec: Val, dst: Val, removed: Val, repla
 }
 
 pub fn moveBytes(self: *FnLowerer, dest: ValueId, source: ValueId, total_bytes: ValueId, backwards: ?ValueId) !void {
-    const hdr = try self.b.createBlock();
-    const body = try self.b.createBlock();
-    const done = try self.b.createBlock();
     const iv = self.allocVarId();
     try self.b.writeVar(iv, self.b.current_block, try self.b.constU64(0));
-    try self.b.jump(hdr);
-    self.b.switchToBlock(hdr);
-    const cur = try self.b.readVar(iv, hdr);
-    try self.b.branch(try self.b.cmp(.cmp_ult, cur, total_bytes), body, done);
-    self.b.switchToBlock(body);
-    try self.b.sealBlock(body);
-    const next = try self.b.add(cur, try self.b.constU64(1));
-    const index = if (backwards) |rev| try self.b.select(.u64, rev, try self.b.sub(total_bytes, next), cur) else cur;
-    const bv = try self.b.load8(try self.b.gep(source, index, 1), 0);
-    try self.b.store8(try self.b.gep(dest, index, 1), bv, 0);
-    try self.b.writeVar(iv, self.b.current_block, next);
-    try self.b.jump(hdr);
-    try self.b.sealBlock(hdr);
-    self.b.switchToBlock(done);
-    try self.b.sealBlock(done);
+    // Reverse moves consume high words first, leaving a short prefix.
+    inline for (.{ 8, 1 }) |width| {
+        const step = try self.b.constU64(width);
+        const hdr = try self.b.createBlock();
+        const body = try self.b.createBlock();
+        const done = try self.b.createBlock();
+        try self.b.jump(hdr);
+        self.b.switchToBlock(hdr);
+        const cur = try self.b.readVar(iv, hdr);
+        try self.b.branch(try self.b.cmp(.cmp_ult, try self.b.sub(total_bytes, cur), step), done, body);
+        self.b.switchToBlock(body);
+        try self.b.sealBlock(body);
+        const next = try self.b.add(cur, step);
+        const index = if (backwards) |rev| try self.b.select(.u64, rev, try self.b.sub(total_bytes, next), cur) else cur;
+        const src = try self.b.gep(source, index, 1);
+        const dst = try self.b.gep(dest, index, 1);
+        if (width == 8) {
+            try self.b.store64(dst, try self.b.load64(src, 0), 0);
+        } else {
+            try self.b.store8(dst, try self.b.load8(src, 0), 0);
+        }
+        try self.b.writeVar(iv, self.b.current_block, next);
+        try self.b.jump(hdr);
+        try self.b.sealBlock(hdr);
+        self.b.switchToBlock(done);
+        try self.b.sealBlock(done);
+    }
 }
 
 pub fn copyBuffer(self: *FnLowerer, ty: TypeId, source: Val) !Val {
@@ -2222,8 +2382,114 @@ pub fn compactSequence(self: *FnLowerer, seq: Val, elem: TypeId, vec: ?ValueId, 
 
 pub const SequenceComparison = union(enum) { natural, key: NodeIndex, comparator: NodeIndex };
 
-// Both stable and unstable sorts may preserve ties. Only swap strictly
-// inverted neighbors, leaving the sequence intact during user callbacks.
+fn emitCompareLess(self: *FnLowerer, a_ptr: ValueId, b_ptr: ValueId, elem: TypeId, ref: TypeId, order: SequenceComparison) anyerror!ValueId {
+    const b = &self.b;
+    const a_ref = Val{ .kind = .scalar, .ty = ref, .val = a_ptr };
+    const b_ref = Val{ .kind = .scalar, .ty = ref, .val = b_ptr };
+    return switch (order) {
+        .natural => try self.emitGenericLt(try self.emitLoadTyped(a_ptr, 0, elem), try self.emitLoadTyped(b_ptr, 0, elem)),
+        .key => |f| try self.emitGenericLt(
+            try self.invokeInlineCallable(f, a_ref, typeck.TY_ERROR),
+            try self.invokeInlineCallable(f, b_ref, typeck.TY_ERROR),
+        ),
+        .comparator => |f| blk: {
+            const result = try self.invokeInlineCallableArgs(f, &.{ a_ref, b_ref }, typeck.TY_ORDERING);
+            if (result.ty != typeck.TY_ORDERING) return error.UnsupportedConstruct;
+            break :blk try b.cmp(.cmp_lt, try self.toScalar(result), try b.constU64(0));
+        },
+    };
+}
+
+fn emitSwapBytes(self: *FnLowerer, a_ptr: ValueId, b_ptr: ValueId, tmp: ValueId, stride: u32) anyerror!void {
+    try self.emitCopyBytes(tmp, a_ptr, stride);
+    try self.emitCopyBytes(a_ptr, b_ptr, stride);
+    try self.emitCopyBytes(b_ptr, tmp, stride);
+}
+
+// Build from the last parent down, then extract maxima into the sorted suffix.
+// Both phases share one sift loop and one element-sized scratch slot.
+fn emitHeapSort(self: *FnLowerer, seq: Val, elem: TypeId, ref: TypeId, order: SequenceComparison, tmp: ValueId, stride: u32, done: @TypeOf(self.b.current_block)) anyerror!void {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const two = try b.constU64(2);
+    const phase = try b.createBlock();
+    const build = try b.createBlock();
+    const check_end = try b.createBlock();
+    const extract = try b.createBlock();
+    const sift = try b.createBlock();
+    const children = try b.createBlock();
+    const siblings = try b.createBlock();
+    const compare = try b.createBlock();
+    const swap = try b.createBlock();
+    const start_var = self.allocVarId();
+    const end_var = self.allocVarId();
+    const root_var = self.allocVarId();
+    const child_var = self.allocVarId();
+    try b.writeVar(start_var, b.current_block, try b.udiv(seq.len, two));
+    try b.writeVar(end_var, b.current_block, seq.len);
+    try b.jump(phase);
+
+    b.switchToBlock(phase);
+    const start = try b.readVar(start_var, phase);
+    const end = try b.readVar(end_var, phase);
+    try b.branch(try b.cmp(.cmp_eq, start, zero), check_end, build);
+
+    b.switchToBlock(build);
+    try b.sealBlock(build);
+    const parent = try b.sub(start, one);
+    try b.writeVar(start_var, build, parent);
+    try b.writeVar(root_var, build, parent);
+    try b.jump(sift);
+
+    b.switchToBlock(check_end);
+    try b.sealBlock(check_end);
+    try b.branch(try b.cmp(.cmp_ult, one, end), extract, done);
+    b.switchToBlock(extract);
+    try b.sealBlock(extract);
+    const last = try b.sub(end, one);
+    try emitSwapBytes(self, seq.val, try b.gep(seq.val, last, stride), tmp, stride);
+    try b.writeVar(end_var, b.current_block, last);
+    try b.writeVar(root_var, b.current_block, zero);
+    try b.jump(sift);
+
+    b.switchToBlock(sift);
+    const parent_index = try b.readVar(root_var, sift);
+    const size = try b.readVar(end_var, sift);
+    try b.branch(try b.cmp(.cmp_ult, parent_index, try b.udiv(size, two)), children, phase);
+
+    b.switchToBlock(children);
+    try b.sealBlock(children);
+    const left = try b.add(try b.add(parent_index, parent_index), one);
+    const right = try b.add(left, one);
+    try b.writeVar(child_var, children, left);
+    try b.branch(try b.cmp(.cmp_ult, right, size), siblings, compare);
+
+    b.switchToBlock(siblings);
+    try b.sealBlock(siblings);
+    const left_ptr = try b.gep(seq.val, left, stride);
+    const right_ptr = try b.gep(seq.val, right, stride);
+    const larger = try emitCompareLess(self, left_ptr, right_ptr, elem, ref, order);
+    try b.writeVar(child_var, b.current_block, try b.select(.u64, larger, right, left));
+    try b.jump(compare);
+
+    b.switchToBlock(compare);
+    try b.sealBlock(compare);
+    const child = try b.readVar(child_var, compare);
+    const root_ptr = try b.gep(seq.val, parent_index, stride);
+    const child_ptr = try b.gep(seq.val, child, stride);
+    try b.branch(try emitCompareLess(self, root_ptr, child_ptr, elem, ref, order), swap, phase);
+
+    b.switchToBlock(swap);
+    try b.sealBlock(swap);
+    try emitSwapBytes(self, root_ptr, child_ptr, tmp, stride);
+    try b.writeVar(root_var, b.current_block, child);
+    try b.jump(sift);
+    try b.sealBlock(sift);
+    try b.sealBlock(phase);
+}
+
+// Keep the exported lowering entry point. Heapsort can reorder equal keys.
 pub fn insertionSort(self: *FnLowerer, seq: Val, elem: TypeId, order: SequenceComparison) anyerror!Val {
     const b = &self.b;
     const layout = self.tctx.layoutOf(elem);
@@ -2239,6 +2505,15 @@ pub fn insertionSort(self: *FnLowerer, seq: Val, elem: TypeId, order: SequenceCo
     const swap = try b.createBlock();
     const next = try b.createBlock();
     const done = try b.createBlock();
+    const small = try b.createBlock();
+    const heap = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ult, seq.len, try b.constU64(17)), small, heap);
+    b.switchToBlock(heap);
+    try b.sealBlock(heap);
+    try emitHeapSort(self, seq, elem, ref, order, tmp, stride, done);
+
+    b.switchToBlock(small);
+    try b.sealBlock(small);
     const index = self.allocVarId();
     const cursor = self.allocVarId();
     try b.writeVar(index, b.current_block, one);
@@ -2258,26 +2533,10 @@ pub fn insertionSort(self: *FnLowerer, seq: Val, elem: TypeId, order: SequenceCo
     const prev = try b.sub(j, one);
     const cur_ptr = try b.gep(seq.val, j, stride);
     const prev_ptr = try b.gep(seq.val, prev, stride);
-    const cur_ref = Val{ .kind = .scalar, .ty = ref, .val = cur_ptr };
-    const prev_ref = Val{ .kind = .scalar, .ty = ref, .val = prev_ptr };
-    const inverted = switch (order) {
-        .natural => try self.emitGenericLt(try self.emitLoadTyped(cur_ptr, 0, elem), try self.emitLoadTyped(prev_ptr, 0, elem)),
-        .key => |f| try self.emitGenericLt(
-            try self.invokeInlineCallable(f, cur_ref, typeck.TY_ERROR),
-            try self.invokeInlineCallable(f, prev_ref, typeck.TY_ERROR),
-        ),
-        .comparator => |f| blk: {
-            const result = try self.invokeInlineCallableArgs(f, &.{ cur_ref, prev_ref }, typeck.TY_ORDERING);
-            if (result.ty != typeck.TY_ORDERING) return error.UnsupportedConstruct;
-            break :blk try b.cmp(.cmp_lt, try self.toScalar(result), try b.constU64(0));
-        },
-    };
-    try b.branch(inverted, swap, next);
+    try b.branch(try emitCompareLess(self, cur_ptr, prev_ptr, elem, ref, order), swap, next);
     b.switchToBlock(swap);
     try b.sealBlock(swap);
-    try self.emitCopyBytes(tmp, cur_ptr, layout.size);
-    try self.emitCopyBytes(cur_ptr, prev_ptr, layout.size);
-    try self.emitCopyBytes(prev_ptr, tmp, layout.size);
+    try emitSwapBytes(self, cur_ptr, prev_ptr, tmp, stride);
     try b.writeVar(cursor, b.current_block, prev);
     try b.jump(inner);
     try b.sealBlock(inner);
@@ -4108,21 +4367,73 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
 
                 // The length guard also admits an empty window at the end.
                 self.b.switchToBlock(compare);
-                const i = try self.b.readVar(index, compare);
-                const ptr = try self.b.gep(sl.val, i, stride);
-                const same = try self.sequenceEq(.{ .kind = .slice, .ty = sl.ty, .val = ptr, .len = needle.len }, needle);
-                try self.b.writeVar(matched, self.b.current_block, same);
-                if (search) {
+                if (is_text and !backward and search and stride == 1) {
+                    try self.b.sealBlock(compare);
+                    const setup = try self.b.createBlock();
+                    const scan = try self.b.createBlock();
+                    const candidate = try self.b.createBlock();
+                    const tail = try self.b.createBlock();
                     const advance = try self.b.createBlock();
-                    try self.b.branch(same, done, advance);
+                    const hit = try self.b.createBlock();
+                    const one = try self.b.constU64(1);
+                    try self.b.branch(try self.b.cmp(.cmp_eq, needle.len, zero), hit, setup);
+
+                    self.b.switchToBlock(setup);
+                    try self.b.sealBlock(setup);
+                    const first = try self.b.load8(needle.val, 0);
+                    const rest_len = try self.b.sub(needle.len, one);
+                    const rest_ptr = try self.b.gep(needle.val, one, 1);
+                    const limit = try self.b.add(last, one);
+                    try self.b.jump(scan);
+
+                    // Search only starts that leave enough bytes for the whole pattern.
+                    self.b.switchToBlock(scan);
+                    const start = try self.b.readVar(index, scan);
+                    const count = try self.b.sub(limit, start);
+                    const offset = try self.b.memchr(try self.b.gep(sl.val, start, 1), first, count);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, offset, count), candidate, done);
+
+                    self.b.switchToBlock(candidate);
+                    try self.b.sealBlock(candidate);
+                    const at = try self.b.add(start, offset);
+                    try self.b.writeVar(index, candidate, at);
+                    try self.b.branch(try self.b.cmp(.cmp_eq, rest_len, zero), hit, tail);
+
+                    self.b.switchToBlock(tail);
+                    try self.b.sealBlock(tail);
+                    const next = try self.b.add(at, one);
+                    const same = try self.sequenceEq(
+                        .{ .kind = .slice, .ty = sl.ty, .val = try self.b.gep(sl.val, next, 1), .len = rest_len },
+                        .{ .kind = .slice, .ty = needle.ty, .val = rest_ptr, .len = rest_len },
+                    );
+                    try self.b.branch(same, hit, advance);
                     self.b.switchToBlock(advance);
                     try self.b.sealBlock(advance);
-                    try self.b.writeVar(index, advance, if (backward) try self.b.sub(i, try self.b.constU64(1)) else try self.b.add(i, try self.b.constU64(1)));
-                    try self.b.branch(if (backward) try self.b.cmp(.cmp_ult, zero, i) else try self.b.cmp(.cmp_ult, i, last), compare, done);
-                } else {
+                    try self.b.writeVar(index, advance, next);
+                    try self.b.branch(try self.b.cmp(.cmp_ult, next, limit), scan, done);
+                    try self.b.sealBlock(scan);
+
+                    self.b.switchToBlock(hit);
+                    try self.b.sealBlock(hit);
+                    try self.b.writeVar(matched, hit, one);
                     try self.b.jump(done);
+                } else {
+                    const i = try self.b.readVar(index, compare);
+                    const ptr = try self.b.gep(sl.val, i, stride);
+                    const same = try self.sequenceEq(.{ .kind = .slice, .ty = sl.ty, .val = ptr, .len = needle.len }, needle);
+                    try self.b.writeVar(matched, self.b.current_block, same);
+                    if (search) {
+                        const advance = try self.b.createBlock();
+                        try self.b.branch(same, done, advance);
+                        self.b.switchToBlock(advance);
+                        try self.b.sealBlock(advance);
+                        try self.b.writeVar(index, advance, if (backward) try self.b.sub(i, try self.b.constU64(1)) else try self.b.add(i, try self.b.constU64(1)));
+                        try self.b.branch(if (backward) try self.b.cmp(.cmp_ult, zero, i) else try self.b.cmp(.cmp_ult, i, last), compare, done);
+                    } else {
+                        try self.b.jump(done);
+                    }
+                    try self.b.sealBlock(compare);
                 }
-                try self.b.sealBlock(compare);
                 self.b.switchToBlock(done);
                 try self.b.sealBlock(done);
                 const found = try self.b.readVar(matched, done);
@@ -4536,12 +4847,16 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             return self.joinStrings(recv, elem, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
     }
     if (args.len == 0 and std.mem.eql(u8, meth_name, "escape_bytes")) return self.transformBytes(.bstr_escape, recv);
-    if (string and args.len == 0 and std.mem.eql(u8, meth_name, "to_string"))
-        return .{ .kind = .agg_ptr, .ty = deref_ty, .val = recv.val };
-    if ((string or recv.kind == .slice) and (std.mem.eql(u8, meth_name, "to_owned") or std.mem.eql(u8, meth_name, "to_string"))) {
-        return self.copyBuffer(try self.tctx.internString(self.gpa), recv);
+    if (args.len == 0 and (string or recv.kind == .slice)) {
+        const owned = std.mem.eql(u8, meth_name, "to_owned");
+        if ((string or deref_ty == typeck.TY_STR) and (owned or std.mem.eql(u8, meth_name, "to_string")))
+            return self.copyBuffer(try self.tctx.internString(self.gpa), recv);
+        if (owned) {
+            const elem = self.tctx.sliceElemType(recv.ty) orelse return error.UnsupportedConstruct;
+            return self.copyBuffer(try self.tctx.internVec(self.gpa, elem), recv);
+        }
     }
-    if (string or (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .vec_ty)) {
+    if (string or (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .vec_ty and !self.isDeque(deref_ty))) {
         const elem = self.bufferElem(deref_ty);
         if (args.len == 0 and std.mem.eql(u8, meth_name, if (string) "into_boxed_str" else "into_boxed_slice"))
             return self.boxSlice(recv, "Box", typeck.TY_ERROR);
@@ -4718,7 +5033,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             const new_len = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
             const len = try self.b.load64(recv.val, 8);
             const clamped = try self.b.select(.u64, try self.b.cmp(.cmp_ult, new_len, len), new_len, len);
-            try self.b.store64(recv.val, clamped, 8);
+            try self.truncateVec(recv, elem, len, clamped);
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
         if (string and std.mem.eql(u8, meth_name, "as_str")) {
@@ -4734,7 +5049,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, vec_u8, true), .val = recv.val };
         }
         if (std.mem.eql(u8, meth_name, "clear")) {
-            try self.b.store64(recv.val, try self.b.constU64(0), 8);
+            try self.truncateVec(recv, elem, try self.b.load64(recv.val, 8), try self.b.constU64(0));
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
     }
@@ -4867,9 +5182,10 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         }
         if ((std.mem.eql(u8, meth_name, "copied") or std.mem.eql(u8, meth_name, "cloned")) and args.len == 0) {
             const inner_tag = self.tctx.types.items(.tag)[inner_ty];
-            if (inner_tag != .ref_imm and inner_tag != .ref_mut) return error.UnsupportedConstruct;
-            const val_ty = self.tctx.types.items(.a)[inner_ty];
-            const out_ty = try self.tctx.internOption(self.gpa, val_ty);
+            const fat = inner_ty == typeck.TY_STR or self.tctx.isFatSlice(inner_ty) or self.tctx.isFatDyn(inner_ty);
+            if (!fat and inner_tag != .ref_imm and inner_tag != .ref_mut) return error.UnsupportedConstruct;
+            const val_ty = if (fat) inner_ty else self.tctx.types.items(.a)[inner_ty];
+            const out_ty = if (fat) deref_ty else try self.tctx.internOption(self.gpa, val_ty);
             const layout = self.tctx.layoutOf(out_ty);
             const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
             const tag_v = try self.b.load64(opt_ptr, 0);
@@ -4879,9 +5195,11 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             try self.b.branch(try self.b.cmp(.cmp_ne, tag_v, try self.b.constU64(0)), some_blk, done_blk);
             self.b.switchToBlock(some_blk);
             try self.b.sealBlock(some_blk);
-            const ref_ptr = try self.b.load64(opt_ptr, 8);
-            const loaded = try self.emitLoadTyped(ref_ptr, 0, val_ty);
-            const payload = if (std.mem.eql(u8, meth_name, "cloned")) try self.emitDeepClone(loaded, val_ty) else loaded;
+            const loaded = if (fat)
+                try self.emitLoadTyped(opt_ptr, 8, inner_ty)
+            else
+                try self.emitLoadTyped(try self.b.load64(opt_ptr, 8), 0, val_ty);
+            const payload = if (!fat and std.mem.eql(u8, meth_name, "cloned")) try self.emitDeepClone(loaded, val_ty) else loaded;
             try self.emitStoreTyped(slot, 8, val_ty, payload);
             try self.b.jump(done_blk);
             self.b.switchToBlock(done_blk);
@@ -5309,6 +5627,12 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     }
     if (args.len == 1 and std.mem.eql(u8, meth_name, "partial_cmp"))
         return self.compareValues(recv, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), true);
+
+    if (args.len == 1 and std.mem.eql(u8, meth_name, "hash")) {
+        const hasher = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+        try @import("traits.zig").emitDerivedHash(self, recv, hasher, recv.ty);
+        return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+    }
 
     // Blanket ToString also covers built-in Display types such as ParseFloatError.
     if (args.len == 0 and std.mem.eql(u8, meth_name, "to_string")) {
