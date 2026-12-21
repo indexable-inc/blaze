@@ -12,7 +12,7 @@ const lowerArgument = @import("construct.zig").lowerArgument;
 const inferChannelElement = @import("threads.zig").inferChannelElement;
 const typeHasUnknown = @import("inference.zig").typeHasUnknown;
 
-pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool, align_of: bool, needs_drop: bool, path_tags: []const lexer.TokenTag, path_turbofish: ?[2]u32) anyerror!?Val {
+pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, path_tags: []const lexer.TokenTag, path_turbofish: ?[2]u32) anyerror!?Val {
     const a = site.a;
     const args = site.args;
     const call_node = site.call_node;
@@ -38,17 +38,7 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         return try self.emitLoadTyped(try self.zeroedSlot(ty), 0, ty);
     }
 
-    const iter_fn: ?[]const u8 = blk: {
-        if (imported_fn) |alias| {
-            if (std.mem.eql(u8, self.ws.interner.get(alias.namespace), "iter"))
-                break :blk self.ws.interner.get(alias.name);
-        }
-        if (scoped_owner != null or (segs.len != 2 and segs.len != 3)) break :blk null;
-        if (segs.len == 3 and !std.mem.eql(u8, self.tokSlice(segs.toks[0]), "std") and
-            !std.mem.eql(u8, self.tokSlice(segs.toks[0]), "core")) break :blk null;
-        break :blk if (std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "iter")) last_str else null;
-    };
-    if (iter_fn) |name| {
+    if (site.member(self, "iter")) |name| {
         const item_hint = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .vec_ty)
             self.bufferElem(hint_ty)
         else
@@ -90,15 +80,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
             });
         }
     }
-    const ptr_path = scoped_owner == null and (segs.len == 2 or (segs.len == 3 and
-        (std.mem.eql(u8, self.tokSlice(segs.toks[0]), "core") or std.mem.eql(u8, self.tokSlice(segs.toks[0]), "std")))) and
-        std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "ptr");
-    const swap_ranges = if (imported_fn) |alias|
-        std.mem.eql(u8, self.ws.interner.get(alias.namespace), "ptr") and
-            std.mem.eql(u8, self.ws.interner.get(alias.name), "swap_nonoverlapping")
-    else
-        ptr_path and std.mem.eql(u8, last_str, "swap_nonoverlapping");
-    if (swap_ranges and args.len == 3) {
+    const ptr_fn = site.member(self, "ptr") orelse "";
+    if (args.len == 3 and std.mem.eql(u8, ptr_fn, "swap_nonoverlapping")) {
         const explicit = if (path_turbofish) |span|
             try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1])
         else
@@ -144,12 +127,11 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         try b.sealBlock(done);
         return unit;
     }
-    if (ptr_path and args.len > 0) {
-        if (pointerOp(last_str, args.len - 1, false)) |op|
-            return try self.pointerOperation((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), op, args[1..]);
-    }
-    if (args.len == 0 and (ptr_path or segs.len == 1) and
-        (std.mem.eql(u8, last_str, "null") or std.mem.eql(u8, last_str, "null_mut")))
+    const ptr_ctor = if (args.len == 0 and segs.len == 1 and imported_fn == null) last_str else ptr_fn;
+    const mutable = std.mem.endsWith(u8, ptr_ctor, "_mut");
+    const base = if (mutable) ptr_ctor[0 .. ptr_ctor.len - "_mut".len] else ptr_ctor;
+    if ((args.len == 0 and std.mem.eql(u8, base, "null")) or
+        (args.len == 1 and (std.mem.eql(u8, base, "without_provenance") or std.mem.eql(u8, base, "with_exposed_provenance"))))
     {
         const elem = if (path_turbofish) |span|
             try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1])
@@ -157,8 +139,13 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
             .ptr_mut, .ptr_const => self.tctx.types.items(.a)[hint_ty],
             else => typeck.TY_U8,
         };
-        const ty = try self.tctx.internPtr(self.gpa, elem, std.mem.eql(u8, last_str, "null_mut"));
-        return .{ .kind = .scalar, .ty = ty, .val = try self.b.constU64(0) };
+        const ty = try self.tctx.internPtr(self.gpa, elem, mutable);
+        const addr = if (args.len == 0) try self.b.constU64(0) else try self.toScalar(try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal());
+        return .{ .kind = .scalar, .ty = ty, .val = addr };
+    }
+    if (ptr_fn.len != 0 and args.len > 0) {
+        if (pointerOp(ptr_fn, args.len - 1, false)) |op|
+            return try self.pointerOperation((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), op, args[1..]);
     }
     if (args.len == 1 and segs.len >= 2 and std.mem.eql(u8, last_str, "parse") and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "str"))
@@ -232,14 +219,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         }
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    const size_of_val = if (imported_fn) |alias|
-        std.mem.eql(u8, self.ws.interner.get(alias.namespace), "mem") and std.mem.eql(u8, self.ws.interner.get(alias.name), "size_of_val")
-    else if (scoped_owner == null and segs.len >= 2 and std.mem.eql(u8, last_str, "size_of_val"))
-        std.mem.eql(u8, if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]), "mem") and
-            (self.explicitStdOwner(segs) or try self.resolveFreeFnItem(segs) == null)
-    else
-        false;
-    if (args.len == 1 and size_of_val) {
+    const mem = site.member(self, "mem") orelse if (segs.len == 1 and imported_fn == null) last_str else "";
+    if (args.len == 1 and std.mem.eql(u8, mem, "size_of_val")) {
         const tc = self.tctx;
         const expected = if (path_turbofish) |span| try tc.internRef(self.gpa, try self.resolveTypeSpan(span[0], span[1]), false) else typeck.TY_ERROR;
         // Evaluate even sized operands exactly once, and peel just the outer borrow.
@@ -256,7 +237,9 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
             try self.b.constU64(tc.layoutOf(target).size);
         return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = bytes };
     }
-    if (args.len == 0 and (size_of or align_of or needs_drop)) {
+    const size_of = std.mem.eql(u8, mem, "size_of");
+    const needs_drop = std.mem.eql(u8, mem, "needs_drop");
+    if (args.len == 0 and (size_of or std.mem.eql(u8, mem, "align_of") or needs_drop)) {
         if (path_turbofish) |span| {
             if (span[1] == span[0] + 1) {
                 if (try @import("simd.zig").vectorType(self, self.tokSlice(span[0]))) |vector| {
@@ -276,23 +259,7 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
     }
 
     const SliceCtor = enum { from_raw_parts, from_raw_parts_mut, from_ref, from_mut };
-    const slice_ctor: ?SliceCtor = blk: {
-        if (imported_fn) |alias| {
-            if (!std.mem.eql(u8, self.ws.interner.get(alias.namespace), "slice")) break :blk null;
-            break :blk std.meta.stringToEnum(SliceCtor, self.ws.interner.get(alias.name));
-        }
-        if (scoped_owner != null or (segs.len != 2 and segs.len != 3)) break :blk null;
-        const ctor = std.meta.stringToEnum(SliceCtor, last_str) orelse break :blk null;
-        const owner = self.importedOwner(segs);
-        const module = if (owner) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
-        if (!std.mem.eql(u8, module, "slice")) break :blk null;
-        if (segs.len == 3 or owner != null) {
-            const root_node = if (owner) |alias| self.ws.interner.get(alias.namespace) else self.tokSlice(segs.toks[0]);
-            if (!std.mem.eql(u8, root_node, "std") and !std.mem.eql(u8, root_node, "core")) break :blk null;
-        } else if (try self.resolveFreeFnItem(segs) != null) break :blk null;
-        break :blk ctor;
-    };
-    if (slice_ctor) |ctor| {
+    if (std.meta.stringToEnum(SliceCtor, site.member(self, "slice") orelse "")) |ctor| {
         const raw = ctor == .from_raw_parts or ctor == .from_raw_parts_mut;
         const mut = ctor == .from_mut or ctor == .from_raw_parts_mut;
         if (args.len != @as(usize, if (raw) 2 else 1)) return error.UnsupportedConstruct;

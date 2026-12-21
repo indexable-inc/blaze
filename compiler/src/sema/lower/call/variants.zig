@@ -25,33 +25,12 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
     const alias_ty = site.alias_ty;
     const builtin_alias = site.builtin_alias;
     const scoped_owner = site.scoped_owner;
-    const imported_fn = site.imported_fn;
-
-    const neon_name: ?[]const u8 = blk: {
-        if (imported_fn) |alias| {
-            if (std.mem.eql(u8, self.ws.interner.get(alias.namespace), "aarch64"))
-                break :blk self.ws.interner.get(alias.name);
-        }
-        if (segs.len < 2 or scoped_owner != null) break :blk null;
-        const module = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
-        break :blk if (std.mem.eql(u8, module, "aarch64")) last_str else null;
-    };
-    if (neon_name) |name| {
+    if (site.member(self, "aarch64")) |name| {
         if (std.meta.stringToEnum(resolve.NeonIntrinsic, name)) |op|
             return try self.lowerNeon(op, args);
         if (try self.lowerNeonFamily(name, args)) |v| return v;
     }
-    const thread_fn: ?[]const u8 = blk: {
-        if (imported_fn) |alias| {
-            if (std.mem.eql(u8, self.ws.interner.get(alias.namespace), "thread"))
-                break :blk self.ws.interner.get(alias.name);
-        }
-        if (scoped_owner != null or (segs.len != 2 and segs.len != 3)) break :blk null;
-        if (segs.len == 3 and !std.mem.eql(u8, self.tokSlice(segs.toks[0]), "std")) break :blk null;
-        const module = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
-        break :blk if (std.mem.eql(u8, module, "thread")) last_str else null;
-    };
-    if (thread_fn) |name| {
+    if (site.member(self, "thread")) |name| {
         if (args.len == 1 and std.mem.eql(u8, name, "sleep")) {
             const duration = (try lowerArgument(self, args[0], typeck.TY_DURATION) orelse return try self.poisonVal());
             if (duration.ty != typeck.TY_DURATION) return error.UnsupportedConstruct;
@@ -155,12 +134,8 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
             if (std.mem.eql(u8, module, "anyhow") and (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "from") or std.mem.eql(u8, last_str, "msg")))
                 return try self.eraseError((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), try self.tctx.internAnyhowError(self.gpa, self.ws));
         }
-        const atomic_fn = if (imported_fn) |alias|
-            std.mem.eql(u8, self.ws.interner.get(alias.namespace), "atomic")
-        else
-            scoped_owner == null and std.mem.eql(u8, namespace, "atomic");
-        const fn_name = if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str;
-        if (atomic_fn and (std.mem.eql(u8, fn_name, "fence") or std.mem.eql(u8, fn_name, "compiler_fence"))) {
+        const fn_name = site.member(self, "atomic") orelse "";
+        if (std.mem.eql(u8, fn_name, "fence") or std.mem.eql(u8, fn_name, "compiler_fence")) {
             try self.checkAtomicOrder(args[0], .fence);
             try self.b.atomicFence();
             return .{ .kind = .void_val, .ty = typeck.TY_VOID };
@@ -258,32 +233,6 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
             const source = (try lowerOwnedArgument(self, args[0], if (owned and hinted) try self.cowOwnedType(hint_ty) else typeck.TY_ERROR) orelse return try self.poisonVal());
             if (from) return try self.cowFrom(source, hint_ty);
             return try self.makeCow(source, owned, hint_ty);
-        }
-    }
-
-    // 0. Invoking a local closure variable (`append(i, dst)`, `name_to_index(name)`, `matched(m)`)!
-    if (segs.len == 1) {
-        const sym = try self.ws.interner.intern(self.gpa, last_str);
-        if (self.lookupLocal(sym)) |loc| {
-            if (self.recovering and loc.ty == typeck.TY_ERROR) return try self.poisonVal();
-            const deref_ty = self.tctx.derefAll(loc.ty);
-            if (deref_ty == loc.ty and deref_ty < self.tctx.types.len) {
-                const resolved = try @import("resolve_call.zig").resolveBlockAlias(self, deref_ty);
-                if (resolved != deref_ty and self.tctx.types.items(.tag)[resolved] == .fn_ptr) {
-                    var ptr = try self.readLocal(loc);
-                    ptr.ty = resolved;
-                    return try self.emitFnPointerCall(ptr, args);
-                }
-            }
-            if (deref_ty < self.tctx.types.len and (self.tctx.types.items(.tag)[deref_ty] == .fn_ptr or
-                self.tctx.types.items(.tag)[deref_ty] == .dyn_callable))
-            {
-                return try self.emitFnPointerCall(try self.readLocal(loc), args);
-            }
-            if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .closure_ty) {
-                const env_val = try self.loadThroughRefs(try self.readLocal(loc));
-                return try self.emitClosureCall(deref_ty, env_val, args, hint_ty);
-            }
         }
     }
 

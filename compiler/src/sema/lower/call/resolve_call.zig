@@ -12,7 +12,6 @@ const FnLowerer = root.FnLowerer;
 const receiverItem = FnLowerer.receiverItem;
 const PathMethod = FnLowerer.PathMethod;
 const PathCall = FnLowerer.PathCall;
-const pair128 = FnLowerer.pair128;
 const IntEndian = FnLowerer.IntEndian;
 const floatBitsType = FnLowerer.floatBitsType;
 const floatQueryType = FnLowerer.floatQueryType;
@@ -96,30 +95,11 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
                 const n_bytes = self.tctx.layoutOf(pty).size;
                 const arr_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, n_bytes);
                 const arr_v = (try lowerArgument(self, args[0], arr_ty) orelse return self.poisonVal());
-                const ptr = try self.toScalar(arr_v);
-                if (self.tctx.isInt128(pty)) {
-                    var lo = try self.b.constU64(0);
-                    var hi = try self.b.constU64(0);
-                    var bi: u32 = 0;
-                    while (bi < 16) : (bi += 1) {
-                        const byte_v = try self.b.load8(ptr, bi);
-                        const logical = if (is_le) bi else 15 - bi;
-                        const shift_amt: u64 = @as(u64, logical & 7) * 8;
-                        const shifted = if (shift_amt == 0) byte_v else try self.b.shl(byte_v, try self.b.constU64(shift_amt));
-                        if (logical < 8) lo = try self.b.bitOr(lo, shifted) else hi = try self.b.bitOr(hi, shifted);
-                    }
-                    return pair128(pty, lo, hi);
-                }
-                var acc = try self.b.constU64(0);
-                var bi: u32 = 0;
-                while (bi < n_bytes) : (bi += 1) {
-                    const byte_v = try self.b.load8(ptr, bi);
-                    const shift_amt: u64 = if (is_le) @as(u64, bi) * 8 else @as(u64, n_bytes - 1 - bi) * 8;
-                    const shifted = if (shift_amt == 0) byte_v else try self.b.shl(byte_v, try self.b.constU64(shift_amt));
-                    acc = try self.b.bitOr(acc, shifted);
-                }
-                if (self.tctx.isSigned(pty)) acc = try self.signExtendFromType(acc, pty);
-                return .{ .kind = .scalar, .ty = pty, .val = acc };
+                const bits_ty = if (self.tctx.isFloat(pty)) floatBitsType(pty) else pty;
+                const bits = try self.emitLoadTyped(try self.toScalar(arr_v), 0, bits_ty);
+                const value = if (is_le) bits else (try self.integerMethod(bits, "to_be", &.{})) orelse return error.UnsupportedConstruct;
+                if (bits_ty == pty) return value;
+                return .{ .kind = .scalar, .ty = pty, .val = if (pty == typeck.TY_F32) try self.expandF32(value.val) else value.val };
             }
         }
     }
@@ -296,62 +276,26 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
         }
     }
 
-    // 10. Associated function call `Type::method(args...)` / `Self::method(args...)`!
-    if (segs.len >= 2) {
+    if (segs.len >= 2 and args.len == 0 and std.mem.eql(u8, last_str, "default")) {
         const owner_str = site.builtin_alias orelse self.tokSlice(segs.toks[segs.len - 2]);
-        const owner_sym = try self.ws.interner.intern(self.gpa, owner_str);
-        const meth_sym = try self.ws.interner.intern(self.gpa, last_str);
-        if (owner_sym != .empty) {
-            const owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (scoped_owner == null and std.mem.eql(u8, owner_str, "str")) typeck.TY_STR else try @import("../traits/mono.zig").projectedOwner(self, segs, owner_sym);
-            const call = PathCall{ .len = args.len, .first_node = if (args.len == 0) null else args[0] };
-            const resolved_method = try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call);
-            const method = resolved_method orelse try localBuiltinMethod(self, segs, owner_ty, owner_sym, meth_sym) orelse
-                try @import("../traits/selection.zig").associatedFunction(self, owner_ty, meth_sym, call);
-            if (args.len == 1 and std.mem.eql(u8, last_str, "from")) from_call: {
-                const trait = self.ws.interner.lookup("From") orelse break :from_call;
-                const qualified = owner_sym == trait and (scoped_owner == null or self.res.items.items(.kind)[scoped_owner.?] == .trait_def);
-                if (!qualified and method != null and self.res.items.items(.trait_name)[method.?.item] != trait) break :from_call;
-                const target = if (qualified) hint_ty else owner_ty;
-                if (target == typeck.TY_ERROR) break :from_call;
-                const owner_item = receiverItem(self.tctx, target);
-                const symbol = self.concreteOwner(target, owner_sym);
-                const candidates = @import("construct.zig").fromCandidates(self, target, symbol, trait, meth_sym);
-                if (candidates.len == 0 and !qualified) break :from_call;
-                const infer_target = !qualified and owner_item != NONE and
-                    segs.toks[segs.len - 1] == segs.toks[segs.len - 2] + 2 and
-                    self.instantiatedOwner(owner_item, target) == null and
-                    (try typeck.extractItemGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[owner_item], self.res.items.items(.ast_node)[owner_item])).len != 0;
-                if (!qualified and !infer_target and candidates.len == 1 and method != null) {
-                    const id = candidates[0].item;
-                    if ((try typeck.extractImplGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[id], self.res.items.items(.impl_node)[id])).len == 0) break :from_call;
-                }
-                const hinted = if (infer_target) self.instantiatedOwner(owner_item, hint_ty) else null;
-                const source = try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
-                return try self.callFromImpl(symbol, hinted orelse target, source, if (infer_target and hinted == null) owner_item else null) orelse unknownFunction(self, call_node, segs);
-            }
-            if (method) |selected| return self.emitGenericItemCall(selected.item, selected.ty, null, args, path_turbofish, hint_ty);
-            if (args.len == 0 and std.mem.eql(u8, last_str, "default")) {
-                // Resolve the owner just like a field type, preserving
-                // scoped imports and explicit generic arguments.
-                const default_owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (segs.len == 2 and std.mem.eql(u8, owner_str, "Self"))
-                    self.self_ty
-                else
-                    try self.resolveTypeSpan(segs.toks[0], segs.toks[segs.len - 1] - 1);
-                if (segs.toks[segs.len - 2] + 2 == segs.toks[segs.len - 1] and hint_ty < self.tctx.types.len and
-                    self.tctx.types.items(.tag)[default_owner_ty] == self.tctx.types.items(.tag)[hint_ty] and
-                    (std.mem.eql(u8, owner_str, "Vec") or std.mem.eql(u8, owner_str, "Option")))
-                    return self.emitDefaultValue(hint_ty);
-                if (default_owner_ty != typeck.TY_ERROR) return self.emitDefaultValue(default_owner_ty);
-            }
-        }
+
+        // Resolve the owner just like a field type, preserving
+        // scoped imports and explicit generic arguments.
+        const default_owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (segs.len == 2 and std.mem.eql(u8, owner_str, "Self"))
+            self.self_ty
+        else
+            try self.resolveTypeSpan(segs.toks[0], segs.toks[segs.len - 1] - 1);
+        if (segs.toks[segs.len - 2] + 2 == segs.toks[segs.len - 1] and hint_ty < self.tctx.types.len and
+            self.tctx.types.items(.tag)[default_owner_ty] == self.tctx.types.items(.tag)[hint_ty] and
+            (std.mem.eql(u8, owner_str, "Vec") or std.mem.eql(u8, owner_str, "Option")))
+            return self.emitDefaultValue(hint_ty);
+        if (default_owner_ty != typeck.TY_ERROR) return self.emitDefaultValue(default_owner_ty);
     }
 
-    // 11. Free function call (scoped via `use` imports first, then module/crate path, then global `fn_map`)!
-    if (try self.resolveFreeFnItem(segs)) |fn_item| {
-        return self.emitGenericItemCall(fn_item, typeck.TY_ERROR, null, args, path_turbofish, hint_ty);
-    }
     if (segs.len == 1) {
         const sym = try self.ws.interner.intern(self.gpa, last_str);
+        if (segs.start == segs.toks[0]) if (self.res.lookupFn(sym)) |item|
+            return self.emitGenericItemCall(item, typeck.TY_ERROR, null, args, path_turbofish, hint_ty);
         if (self.lookupLocal(sym) == null and self.lookupScopedConst(sym) == null) {
             if (self.lookupScopedEnumVariant(sym)) |found| return self.lowerVariantCall(found.enum_ty, found.vloc, args);
         }
@@ -657,4 +601,48 @@ fn decodeUtf16(self: *FnLowerer, units: Val) anyerror!Val {
     b.switchToBlock(done);
     try b.sealBlock(done);
     return self.vecIntoIter(output, result);
+}
+
+pub fn associatedCall(self: *FnLowerer, site: *const CallSite, path_turbofish: ?[2]u32) anyerror!?Val {
+    const args = site.args;
+    const segs = site.segs;
+    const alias_ty = site.alias_ty;
+    const scoped_owner = site.scoped_owner;
+    const hint_ty = site.hint_ty;
+    const last_str = site.last_str;
+    const call_node = site.call_node;
+    const owner_str = site.builtin_alias orelse self.tokSlice(segs.toks[segs.len - 2]);
+    const owner_sym = try self.ws.interner.intern(self.gpa, owner_str);
+    const meth_sym = try self.ws.interner.intern(self.gpa, last_str);
+    if (owner_sym != .empty) {
+        const owner_ty = if (alias_ty != typeck.TY_ERROR) alias_ty else if (scoped_owner == null and std.mem.eql(u8, owner_str, "str")) typeck.TY_STR else try @import("../traits/mono.zig").projectedOwner(self, segs, owner_sym);
+        const call = PathCall{ .len = args.len, .first_node = if (args.len == 0) null else args[0] };
+        const resolved_method = try self.pathMethod(segs, owner_ty, owner_sym, meth_sym, call);
+        const method = resolved_method orelse try localBuiltinMethod(self, segs, owner_ty, owner_sym, meth_sym) orelse
+            try @import("../traits/selection.zig").associatedFunction(self, owner_ty, meth_sym, call);
+        if (args.len == 1 and std.mem.eql(u8, last_str, "from")) from_call: {
+            const trait = self.ws.interner.lookup("From") orelse break :from_call;
+            const qualified = owner_sym == trait and (scoped_owner == null or self.res.items.items(.kind)[scoped_owner.?] == .trait_def);
+            if (!qualified and method != null and self.res.items.items(.trait_name)[method.?.item] != trait) break :from_call;
+            const target = if (qualified) hint_ty else owner_ty;
+            if (target == typeck.TY_ERROR) break :from_call;
+            const owner_item = receiverItem(self.tctx, target);
+            const symbol = self.concreteOwner(target, owner_sym);
+            const candidates = @import("construct.zig").fromCandidates(self, target, symbol, trait, meth_sym);
+            if (candidates.len == 0) break :from_call;
+            const infer_target = !qualified and owner_item != NONE and
+                segs.toks[segs.len - 1] == segs.toks[segs.len - 2] + 2 and
+                self.instantiatedOwner(owner_item, target) == null and
+                (try typeck.extractItemGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[owner_item], self.res.items.items(.ast_node)[owner_item])).len != 0;
+            if (!qualified and !infer_target and candidates.len == 1 and method != null) {
+                const id = candidates[0].item;
+                if ((try typeck.extractImplGenericParams(self.gpa, self.ws, self.res.items.items(.file_id)[id], self.res.items.items(.impl_node)[id])).len == 0) break :from_call;
+            }
+            const hinted = if (infer_target) self.instantiatedOwner(owner_item, hint_ty) else null;
+            const source = try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal();
+            return try self.callFromImpl(symbol, hinted orelse target, source, if (infer_target and hinted == null) owner_item else null) orelse return unknownFunction(self, call_node, segs);
+        }
+        if (method) |selected| return try self.emitGenericItemCall(selected.item, selected.ty, null, args, path_turbofish, hint_ty);
+    }
+    return null;
 }

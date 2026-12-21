@@ -37,6 +37,29 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
 
     const last_str = self.tokSlice(segs.toks[segs.len - 1]);
 
+    // Only the final path segment supplies generic arguments to the callee.
+    const path_tags = self.lexed().tokens.items(.tag);
+    const path_turbofish = self.pathTurbofish(segs, path_end);
+    if (segs.len == 1 and segs.start == segs.toks[0]) {
+        if (self.lookupLocal(try self.ws.interner.intern(self.gpa, last_str))) |loc| {
+            if (self.recovering and loc.ty == typeck.TY_ERROR) return self.poisonVal();
+            const ty = self.tctx.derefAll(loc.ty);
+            const resolved = if (ty == loc.ty) try @import("resolve_call.zig").resolveBlockAlias(self, ty) else ty;
+            switch (self.tctx.types.items(.tag)[resolved]) {
+                .fn_ptr, .dyn_callable => {
+                    var ptr = try self.readLocal(loc);
+                    if (resolved != ty) ptr.ty = resolved;
+                    return self.emitFnPointerCall(ptr, args);
+                },
+                .closure_ty => return self.emitClosureCall(ty, try self.loadThroughRefs(try self.readLocal(loc)), args, hint_ty),
+                else => {},
+            }
+        }
+    }
+    if (path_tags[segs.start] != .lt) {
+        if (try @import("construct.zig").scopedFunction(self, segs)) |item|
+            return self.emitGenericItemCall(item, typeck.TY_ERROR, null, args, path_turbofish, hint_ty);
+    }
     const declared_owner = try self.scopedOwner(segs);
     const local_alias: ?TypeId = if (declared_owner == null and segs.len == 2 and segs.start == segs.toks[0] and self.importedOwner(segs) == null) blk: {
         const owner = self.ws.interner.lookup(self.tokSlice(segs.toks[0])) orelse break :blk null;
@@ -48,17 +71,6 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         if (self.lookupLocal(binding) != null or self.lookupBlockUse(binding) != null) break :blk null;
         break :blk self.localSubst().lookupBlockBuiltin(binding) orelse self.res.lookupBuiltinAlias(self.scope, binding);
     } else null;
-    if (declared_owner == null and (segs.len >= 2 or imported_fn != null) and args.len == 1) {
-        const owner = if (imported_fn) |alias| self.ws.interner.get(alias.namespace) else if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
-        if (std.mem.eql(u8, owner, "Bound")) {
-            const tag = std.meta.stringToEnum(BoundTag, if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str) orelse return error.UnsupportedConstruct;
-            if (tag == .Unbounded) return error.UnsupportedConstruct;
-            const hint = try self.variantHint(segs, path_end, hint_ty, .enum_ty, null);
-            const elem = self.tctx.boundElem(hint) orelse typeck.TY_ERROR;
-            const value = (try lowerArgument(self, args[0], elem) orelse return self.poisonVal());
-            return self.emitBound(if (elem == typeck.TY_ERROR) value.ty else elem, tag, value);
-        }
-    }
     // Resolve the declaration in its scope and substitute any call-site arguments.
     // Nominal aliases retain their item identity for variant and impl lookup.
     const alias_ty = local_alias orelse if (declared_owner != null and self.res.items.items(.kind)[declared_owner.?] == .type_alias)
@@ -76,6 +88,35 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
         else => null,
     };
     const scoped_owner = if (builtin_alias == null) declared_owner else null;
+    const site: CallSite = .{
+        .a = a,
+        .args = args,
+        .call_node = call_node,
+        .callee_node = callee_node,
+        .hint_ty = hint_ty,
+        .path_end = path_end,
+        .segs = segs,
+        .last_str = last_str,
+        .declared_owner = declared_owner,
+        .alias_ty = alias_ty,
+        .builtin_alias = builtin_alias,
+        .scoped_owner = scoped_owner,
+        .imported_fn = imported_fn,
+    };
+    if (segs.len >= 2 and (scoped_owner == null or self.res.items.items(.kind)[scoped_owner.?] != .trait_def)) {
+        if (try @import("resolve_call.zig").associatedCall(self, &site, path_turbofish)) |value| return value;
+    }
+    if (declared_owner == null and (segs.len >= 2 or imported_fn != null) and args.len == 1) {
+        const owner = if (imported_fn) |alias| self.ws.interner.get(alias.namespace) else if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+        if (std.mem.eql(u8, owner, "Bound")) {
+            const tag = std.meta.stringToEnum(BoundTag, if (imported_fn) |alias| self.ws.interner.get(alias.name) else last_str) orelse return error.UnsupportedConstruct;
+            if (tag == .Unbounded) return error.UnsupportedConstruct;
+            const hint = try self.variantHint(segs, path_end, hint_ty, .enum_ty, null);
+            const elem = self.tctx.boundElem(hint) orelse typeck.TY_ERROR;
+            const value = (try lowerArgument(self, args[0], elem) orelse return self.poisonVal());
+            return self.emitBound(if (elem == typeck.TY_ERROR) value.ty else elem, tag, value);
+        }
+    }
     if (scoped_owner == null and args.len == 1) {
         const namespace = if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
         if (std.mem.eql(u8, namespace, "Arc") and std.mem.eql(u8, last_str, "as_ptr")) {
@@ -168,34 +209,9 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             .MAIN_SEPARATOR, .MAIN_SEPARATOR_STR => error.UnsupportedConstruct,
         };
     }
-    const site: CallSite = .{
-        .a = a,
-        .args = args,
-        .call_node = call_node,
-        .callee_node = callee_node,
-        .hint_ty = hint_ty,
-        .path_end = path_end,
-        .segs = segs,
-        .last_str = last_str,
-        .declared_owner = declared_owner,
-        .alias_ty = alias_ty,
-        .builtin_alias = builtin_alias,
-        .scoped_owner = scoped_owner,
-        .imported_fn = imported_fn,
-    };
     if (try @import("variants.zig").lowerVariantsAndBuiltins(self, &site)) |value| return value;
     if (try @import("std_owner.zig").lowerStdOwner(self, &site)) |value| return value;
-    const mem_fn: ?[]const u8 = if (imported_fn) |alias|
-        if (std.mem.eql(u8, self.ws.interner.get(alias.namespace), "mem")) self.ws.interner.get(alias.name) else null
-    else
-        null;
-    const size_of = std.mem.eql(u8, mem_fn orelse last_str, "size_of");
-    const align_of = std.mem.eql(u8, mem_fn orelse last_str, "align_of");
-    const needs_drop = std.mem.eql(u8, mem_fn orelse last_str, "needs_drop");
-    // Only the final path segment supplies generic arguments to the callee.
-    const path_tags = self.lexed().tokens.items(.tag);
-    const path_turbofish = self.pathTurbofish(segs, path_end);
-    if (try @import("memory.zig").lowerMemoryAndIter(self, &site, size_of, align_of, needs_drop, path_tags, path_turbofish)) |value| return value;
+    if (try @import("memory.zig").lowerMemoryAndIter(self, &site, path_tags, path_turbofish)) |value| return value;
     if (try @import("intrinsics.zig").lowerIntrinsics(self, &site, path_tags, path_turbofish)) |value| return value;
     return @import("resolve_call.zig").resolveCall(self, &site, path_tags, path_turbofish);
 }
@@ -216,6 +232,23 @@ pub const CallSite = struct {
     builtin_alias: ?[]const u8,
     scoped_owner: ?ItemId,
     imported_fn: ?resolve.ResolveResult.BuiltinAlias,
+
+    pub fn member(site: *const CallSite, self: *FnLowerer, comptime module: []const u8) ?[]const u8 {
+        const symbols = &self.ws.interner;
+        if (site.imported_fn) |alias|
+            return if (std.mem.eql(u8, symbols.get(alias.namespace), module)) symbols.get(alias.name) else null;
+        const path = site.segs;
+        if (site.scoped_owner != null or path.len < 2) return null;
+        const alias = self.importedOwner(path);
+        const owner = if (alias) |a| symbols.get(a.name) else self.tokSlice(path.toks[path.len - 2]);
+        if (!std.mem.eql(u8, owner, module)) return null;
+        if (path.len > 3 and !std.mem.eql(u8, module, "aarch64") and !std.mem.eql(u8, module, "atomic")) return null;
+        if (path.len >= 3 or alias != null) {
+            const first = if (alias) |a| symbols.get(a.namespace) else self.tokSlice(path.toks[0]);
+            if (!std.mem.eql(u8, first, "std") and !std.mem.eql(u8, first, "core") and !std.mem.eql(u8, first, "arch") and !std.mem.eql(u8, first, "sync")) return null;
+        }
+        return site.last_str;
+    }
 };
 
 fn resolveAliasOwner(self: *FnLowerer, segs: FnLowerer.PathSegs, alias: root.ItemId) !TypeId {
