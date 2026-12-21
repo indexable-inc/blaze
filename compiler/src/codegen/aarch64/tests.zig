@@ -265,3 +265,121 @@ test "native complements and same-source shifted operands take one instruction" 
         try std.testing.expectEqual(word, out.words.items[offset / 4 + 1] & 0xffff_ffe0);
     }
 }
+
+const regalloc = @import("regalloc.zig");
+
+fn expectNativeAllocation(scratch: std.mem.Allocator, func: *const ssa.Function, forward: bool) !regalloc.Allocation {
+    try std.testing.expectEqual(forward, (try regalloc.tryForward(scratch, func, &.{})) != null);
+    const expected = try regalloc.referenceAllocate(scratch, func, .native, &.{});
+    const actual = try regalloc.allocate(scratch, func, .native, &.{});
+    try std.testing.expectEqualDeep(expected.locs, actual.locs);
+    try std.testing.expectEqualSlices(u32, expected.iv_end, actual.iv_end);
+    try std.testing.expectEqualSlices(u32, expected.use_count, actual.use_count);
+    try std.testing.expectEqualSlices(u32, expected.single_user, actual.single_user);
+    try std.testing.expectEqualSlices(u5, expected.saved_callee[0..expected.saved_callee_len], actual.saved_callee[0..actual.saved_callee_len]);
+    inline for (.{ "has_calls", "outgoing_bytes", "locals_base", "spills_base", "frame_size", "lr_save_bytes" }) |field| {
+        try std.testing.expectEqual(@field(expected, field), @field(actual, field));
+    }
+    return actual;
+}
+
+test "native regalloc matches general scan at last use and under spill pressure" {
+    for ([_]usize{ 1, 13, 26 }) |width| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "pressure", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const k = try b.constU64(7);
+        var live: [26]ssa.ValueId = undefined;
+        for (live[0..width]) |*v| v.* = try b.add(x, y);
+        var sum = try b.mul(live[0], k);
+        for (live[1..width]) |v| sum = try b.add(sum, v);
+        try b.ret(sum);
+        const func = try b.finish();
+        const alloc = try expectNativeAllocation(a, &func, width < 26);
+        const ops = func.insts.items(.op);
+        const param = std.mem.findScalar(ssa.Op, ops, .param).?;
+        try std.testing.expect(alloc.locs[std.mem.findScalar(ssa.Op, ops, .const_u64).?].tag == .remat);
+        if (width == 1) {
+            try std.testing.expect(alloc.locs[std.mem.findScalar(ssa.Op, ops, .add).?].val != alloc.locs[param].val);
+            try std.testing.expectEqual(alloc.locs[param].val, alloc.locs[std.mem.findScalar(ssa.Op, ops, .mul).?].val);
+        }
+        if (width == 26) try std.testing.expect(alloc.frame_size > alloc.spills_base);
+    }
+}
+
+test "native regalloc matches general scan for cross-block uses and phi edges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "diamond", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const merge = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    try b.branch(try b.cmp(.cmp_ult, x, y), left, right);
+    b.switchToBlock(left);
+    try b.writeVar(0, left, try b.add(x, y));
+    try b.jump(merge);
+    b.switchToBlock(right);
+    try b.writeVar(0, right, try b.sub(x, y));
+    try b.jump(merge);
+    b.switchToBlock(merge);
+    try b.sealBlock(merge);
+    try b.ret(try b.readVar(0, merge));
+    const func = try b.finish();
+    try std.testing.expect(std.mem.findScalar(ssa.Op, func.insts.items(.op), .phi) != null);
+    _ = try expectNativeAllocation(a, &func, true);
+}
+
+test "native regalloc preserves call-crossing values and stack offsets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "frame", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const p = try b.stackAlloc(24, 16);
+    try b.store64(p, x, 8);
+    const y = try b.call(0, .u64, &.{p});
+    try b.ret(try b.add(x, y));
+    const func = try b.finish();
+    const alloc = try expectNativeAllocation(a, &func, true);
+    const ops = func.insts.items(.op);
+    const param = std.mem.findScalar(ssa.Op, ops, .param).?;
+    try std.testing.expectEqual(19, alloc.locs[param].val);
+    try std.testing.expectEqual(32, alloc.locs[std.mem.findScalar(ssa.Op, ops, .stack_alloc).?].val);
+    const masks = [_]regalloc.Clobbers{.{ .gpr = 1 << 9, .fpr = 0 }};
+    const partial = try regalloc.allocate(a, &func, .native, &masks);
+    try std.testing.expectEqual(10, partial.locs[param].val);
+    try std.testing.expectEqualDeep((try regalloc.referenceAllocate(a, &func, .native, &masks)).locs, partial.locs);
+}
+
+test "native regalloc rejects a self edge even for a small function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "loop", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    try b.branch(x, loop, exit);
+    b.switchToBlock(exit);
+    try b.ret(x);
+    const func = try b.finish();
+    _ = try expectNativeAllocation(a, &func, false);
+}
