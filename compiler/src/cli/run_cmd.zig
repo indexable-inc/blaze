@@ -35,7 +35,7 @@ const TestEnv = @import("test_env.zig").TestEnv;
 // Workspace loading currently returns only an error tag for a failed
 // expansion. A leading compile_error! is unconditional. Don't attribute
 // errors to later invocations which could be under cfg or in a macro body.
-fn expansionFailure(tmp: Allocator, io: Io, path: Bytes, pkg: ?Target.Package) !typeck.Diagnostic {
+pub fn expansionFailure(tmp: Allocator, io: Io, path: Bytes, pkg: ?Target.Package) !typeck.Diagnostic {
     var diag = typeck.Diagnostic{ .kind = "CompileError", .file = path, .message = "macro expansion failed (compile_error! or invalid cfg_select!)" };
     const root = if (workspace.isSource(path)) path else if (pkg) |p|
         if (p.data.lib_path) |rel| try std.fs.path.join(tmp, &.{ p.dir, rel }) else (try workspace.implicitSource(tmp, io, p.dir, "src/lib")) orelse return diag
@@ -47,6 +47,9 @@ fn expansionFailure(tmp: Allocator, io: Io, path: Bytes, pkg: ?Target.Package) !
     if (tags.len < 6 or !eq(tokens.slice(src, 0), "compile_error") or tags[1] != .bang or
         tags[2] != .l_paren or (tags[3] != .str_lit and tags[3] != .raw_str_lit) or tags[4] != .r_paren) return diag;
     diag.file = root;
+    const prefix = src[0..tokens.tokens.items(.start)[0]];
+    diag.line = @intCast(1 + std.mem.countScalar(u8, prefix, '\n'));
+    diag.col = @intCast(1 + prefix.len - (if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |i| i + 1 else 0));
     diag.message = src[tokens.tokens.items(.start)[0] .. tokens.tokens.items(.start)[4] + 1];
     return diag;
 }
@@ -348,6 +351,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     defer res.deinit(gpa);
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
+    try @import("../sema/check/run.zig").check(gpa, &ws, &res, &tctx);
     if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, false)) return 1;
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 

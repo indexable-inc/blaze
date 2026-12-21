@@ -28,7 +28,7 @@ pub fn recordError(self: *TypeContext, gpa: Allocator, ws: *const workspace.Work
     const lexed = &ws.files.items(.lexed)[fi];
     var diag = Diagnostic{
         .kind = kind,
-        .message = message,
+        .message = try alloc.dupe(u8, message),
         .file = try alloc.dupe(u8, ws.interner.get(ws.files.items(.path)[fi])),
         .fn_name = try alloc.dupe(u8, ws.interner.get(self.signature_name)),
     };
@@ -233,6 +233,23 @@ pub fn internRaw(self: *TypeContext, gpa: Allocator, tag: TypeTag, a: u32, b: u3
     }
 
     const h = hashTypeKey(self, tag, a, b);
+    const pos = probe(self, tag, a, b, h);
+    if (self.slots[pos] != 0) return self.slots[pos] - 1;
+
+    const new_id: TypeId = @intCast(self.types.len);
+    try self.types.append(gpa, .{ .tag = tag, .a = a, .b = b, .hash = h });
+    self.slots[pos] = new_id + 1;
+    return new_id;
+}
+
+/// Query the frozen interner without allocating in body workers.
+pub fn lookup(self: *const TypeContext, tag: TypeTag, a: u32, b: u32) ?TypeId {
+    if (self.slots.len == 0) return null;
+    const slot = self.slots[probe(self, tag, a, b, hashTypeKey(self, tag, a, b))];
+    return if (slot == 0) null else slot - 1;
+}
+
+fn probe(self: *const TypeContext, tag: TypeTag, a: u32, b: u32, h: u64) usize {
     const mask = self.slots.len - 1;
     var pos: usize = @truncate(h & mask);
 
@@ -246,15 +263,12 @@ pub fn internRaw(self: *TypeContext, gpa: Allocator, tag: TypeTag, a: u32, b: u3
         if (slot == 0) break;
         const tid = slot - 1;
         if (hashes[tid] == h and tags[tid] == tag and typeRowEql(self, tag, as[tid], bs[tid], a, b)) {
-            return tid;
+            break;
         }
         pos = (pos + 1) & mask;
     }
 
-    const new_id: TypeId = @intCast(self.types.len);
-    try self.types.append(gpa, .{ .tag = tag, .a = a, .b = b, .hash = h });
-    self.slots[pos] = new_id + 1;
-    return new_id;
+    return pos;
 }
 
 fn hashTypeKey(self: *const TypeContext, tag: TypeTag, a: u32, b: u32) u64 {

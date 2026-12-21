@@ -3355,9 +3355,9 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     const flag = "--disable-patch=serde_derive";
     const Case = struct { args: []const []const u8, env: []const u8 = "", exit: u8 = 0 };
     const cases = [_]Case{
-        .{ .args = &.{ exe, "check", "main.bl" } },
-        .{ .args = &.{ exe, "check", "main.bl", flag } },
-        .{ .args = &.{ exe, "check", "main.bl" }, .env = "serde_derive" },
+        .{ .args = &.{ exe, "check", "main.bl" }, .exit = 2 },
+        .{ .args = &.{ exe, "check", "main.bl", flag }, .exit = 2 },
+        .{ .args = &.{ exe, "check", "main.bl" }, .env = "serde_derive", .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl", "--no-patches" } },
         .{ .args = &.{ exe, "check", "main.bl", flag }, .env = "thiserror-impl" },
         .{ .args = &.{ exe, "build", "main.bl", flag, "--release", "-o", "program" } },

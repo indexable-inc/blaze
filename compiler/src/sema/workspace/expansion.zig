@@ -367,7 +367,7 @@ const ExpansionTree = struct {
 };
 
 pub const ParsedFileSlot = struct {
-    compile_error: bool = false,
+    compile_error: ?*macro.ExpansionDiagnostic = null,
     row: ?SourceFileRow = null,
     failure: ?anyerror = null,
 };

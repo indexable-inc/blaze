@@ -30,7 +30,7 @@ pub fn hit(self: *Batch, id: u32) bool {
 pub fn persist(self: *Batch, i: usize, _: *pool_api.WorkerCtx) void {
     const snap = &self.snapshots[i];
     if (snap.hit or snap.ids.items.len == 0) return;
-    for (snap.ids.items) |id| if (self.results[id].compile_error) return;
+    for (snap.ids.items) |id| if (self.results[id].compile_error != null) return;
     for (snap.ids.items, snap.digests) |id, *digest| digest.* = self.files[id].digest;
     self.scope.?.writeSnapshot(std.heap.smp_allocator, snap.slot, self.ws, @intCast(i), snap.ids.items, snap.digests) catch |err| switch (err) {
         error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => {},

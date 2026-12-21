@@ -9,7 +9,6 @@ const TypeId = root.TypeId;
 const FnLowerer = root.FnLowerer;
 const InferredBinding = FnLowerer.InferredBinding;
 const pushNodeChildren = root.pushNodeChildren;
-const inferIntLitType = root.inferIntLitType;
 const resolveLowerTypeInAst = root.resolveLowerTypeInAst;
 const LocalHintKind = @import("hints.zig").LocalHintKind;
 
@@ -392,13 +391,9 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                                 bindings = bindings[0 .. bindings.len - 1];
                             }
                             if (tags[source] == .expr_literal) {
+                                if (try self.hintReceiverType(source, stmts, n)) |t| break :blk t;
                                 const tok = a.nodes.items(.main_tok)[source];
-                                break :blk switch (self.lexed().tokens.items(.tag)[tok]) {
-                                    .int_lit => inferIntLitType(self.tokSlice(tok), typeck.TY_I32),
-                                    .kw_true, .kw_false => typeck.TY_BOOL,
-                                    .str_lit, .raw_str_lit => try self.tctx.internRef(self.gpa, typeck.TY_STR, false),
-                                    else => typeck.TY_ERROR,
-                                };
+                                break :blk if (self.lexed().tokens.items(.tag)[tok] == .int_lit) typeck.TY_I32 else typeck.TY_ERROR;
                             }
                             break :blk try self.hintReceiverType(source, stmts, n) orelse typeck.TY_ERROR;
                         };

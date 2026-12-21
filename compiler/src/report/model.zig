@@ -174,7 +174,34 @@ pub const RenderOptions = struct {
     title_override: ?[]const u8 = null,
 };
 
+pub const BodySummary = struct {
+    pub const Reason = struct {
+        name: []const u8,
+        count: u32,
+        pub fn before(_: void, l: Reason, r: Reason) bool {
+            if (l.count != r.count) return l.count > r.count;
+            return std.mem.lessThan(u8, l.name, r.name);
+        }
+    };
+
+    status: []const u8,
+    checked: u32,
+    total: u32,
+    errors: u32,
+    reasons: []const Reason,
+
+    pub fn describe(self: BodySummary, a: std.mem.Allocator) ![]const u8 {
+        var out = std.Io.Writer.Allocating.init(a);
+        try out.writer.print("{s}, {d}/{d} bodies checked", .{ self.status, self.checked, self.total });
+        for (self.reasons[0..@min(5, self.reasons.len)]) |r| {
+            try out.writer.print(", {s} ({d})", .{ r.name, r.count });
+        }
+        return out.written();
+    }
+};
+
 pub const Report = struct {
+    bodies: ?BodySummary = null,
     header: Header,
     metrics: []const MetricChip = &.{},
     phases: []const PhaseBar = &.{},

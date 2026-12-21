@@ -257,7 +257,7 @@ pub const Batch = struct {
 // Indexed sources may be unreachable. Delay their diagnostics until target
 // selection. A disk walk follows reachable modules and fails immediately.
 const ParseMode = union(enum) {
-    indexed: *bool,
+    indexed: *?*macro.ExpansionDiagnostic,
     disk: ?*std.heap.ArenaAllocator,
 };
 
@@ -280,11 +280,13 @@ fn parseSource(alloc: Allocator, raw: []u8, owner: u32, cfg: *const macro.CfgEnv
         defer if (scratch) |arena| {
             _ = arena.reset(.retain_capacity);
         };
-        const output = macro.MacroEngine.expandLexed(tmp, raw, &lexed.tokens, cfg, opts) catch |err| switch (err) {
+        var options = opts;
+        if (mode == .indexed) options.diagnostic = .{ .arena = alloc, .result = mode.indexed, .source = raw };
+        const output = macro.MacroEngine.expandLexed(tmp, raw, &lexed.tokens, cfg, options) catch |err| switch (err) {
             error.CompileError => switch (mode) {
                 .disk => return err,
                 .indexed => |failure| blk: {
-                    failure.* = true;
+                    if (failure.* == null) return err;
                     break :blk null;
                 },
             },

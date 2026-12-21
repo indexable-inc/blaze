@@ -33,6 +33,7 @@ const Recheck = struct {
         defer res.deinit(self.gpa);
         var ctx = try typeck.checkWorkspace(self.gpa, &ws, &res);
         defer ctx.deinit(self.gpa);
+        try @import("../sema/check/run.zig").check(self.gpa, &ws, &res, &ctx);
         return errorCount(&ws, &res, &ctx);
     }
 };
@@ -101,7 +102,10 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     const path = input.path;
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
+    var expansion: @import("../front/macro/mod.zig").ExpansionDiagnostic = .{};
     const opts: workspace.LoadOptions = .{
+        .expansion_failure = .{ .arena = a, .result = &expansion },
+        .heap_policy = effectiveHeapPolicy(patches.policy()),
         .target = platform orelse (workspace.LoadOptions{}).target,
         .deps = deps.items,
         .jobs = jobs,
@@ -111,12 +115,29 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .compute_content_hashes = false,
         .dep_interface_only = resolve_cargo_lock,
     };
-    var ws = loadPatched(input, gpa, io, opts, patches.policy(), null) catch |err| switch (err) {
+    var load_input = input;
+    load_input.json_errors = false;
+    var ws = loadPatched(load_input, gpa, io, opts, patches.policy(), null) catch |err| switch (err) {
+        error.CompileError => {
+            const diag: typeck.Diagnostic = if (expansion.file.len == 0)
+                try @import("run_cmd.zig").expansionFailure(a, io, path, null)
+            else
+                .{ .kind = "CompileError", .file = expansion.file, .line = expansion.line, .col = expansion.col, .message = expansion.message };
+            if (options.json or common.cfg.format == .json) {
+                try std.json.Stringify.value(.{ .errors = 1, .diagnostics = &[_]typeck.Diagnostic{diag} }, .{}, stdout);
+                try stdout.writeByte('\n');
+            } else try emitDiagnostics(io, &.{diag}, target.json_errors);
+            return 1;
+        },
         error.MissingCapability, error.DuplicateCapability, error.LinearNotConsumed, error.LinearUsedTwice, error.LinearBranchMismatch, error.MalformedContract, error.RuntimeErasedCall, error.UnionTypeMismatch, error.UnionMatchNotExhaustive, error.InvalidBlazeSyntax => {
             try emitDiagnostics(io, &.{.{ .kind = @errorName(err), .file = path, .message = @errorName(err) }}, target.json_errors);
             return 1;
         },
-        else => return err,
+        else => {
+            if (!target.json_errors) return err;
+            try emitDiagnostics(io, &.{.{ .kind = @errorName(err), .file = path }}, true);
+            return 1;
+        },
     };
     defer ws.deinit(gpa);
     const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
@@ -127,6 +148,9 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
 
     var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
     defer tctx.deinit(gpa);
+    const snapshot = if (tctx.error_count == 0) try @import("../sema/check/snapshot.zig").Snapshot.open(gpa, io, opts, &ws, &res) else null;
+    defer if (snapshot) |s| s.close();
+    const reused = try @import("../sema/check/run.zig").analyze(gpa, &ws, &res, &tctx, snapshot);
     const unified = common.cfg.unified() and !target.json_errors;
     if (!options.apply and !options.json and !unified) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
     const t_sema = Io.Clock.Timestamp.now(io, .boot);
@@ -141,6 +165,25 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         };
         if (result) |status| return status;
     }
+    const BodySummary = @import("../report/model.zig").BodySummary;
+    const b = &tctx.bodies;
+    const status: u8 = if (total_errors != 0) 1 else if (b.checked < b.total) 2 else 0;
+    const reasons = try a.alloc(BodySummary.Reason, b.reasons.keys().len);
+    for (reasons, b.reasons.keys(), b.reasons.values()) |*r, name, count| r.* = .{ .name = name, .count = count };
+    std.mem.sort(BodySummary.Reason, reasons, {}, BodySummary.Reason.before);
+    const bodies: BodySummary = .{
+        .status = if (status == 1) "error" else if (status == 2) "incomplete" else "ok",
+        .total = b.total,
+        .checked = b.checked,
+        .errors = b.errors,
+        .reasons = reasons,
+    };
+    if (options.json or target.json_errors) {
+        try std.json.Stringify.value(.{ .errors = total_errors, .bodies = bodies, .diagnostics = tctx.diagnostics.items, .hint = options.hint }, .{}, stdout);
+        try stdout.writeByte('\n');
+        return status;
+    }
+    const summary = try bodies.describe(a);
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(a, ws.files.len, parse_ms) else null;
     if (unified) {
         const diagnostics = try checkDiagnostics(a, &ws, tctx.diagnostics.items, total_errors);
@@ -148,10 +191,11 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
             .header = .{
                 .command = "check",
                 .subject = path,
-                .status = if (total_errors == 0) .ok else .err,
-                .summary = if (total_errors == 0) "Check passed" else "Check failed",
+                .status = if (status == 1) .err else if (status == 2) .warn else .ok,
+                .summary = summary,
                 .total_ms = elapsedMs(t_start, t_sema),
             },
+            .bodies = bodies,
             .phases = &.{
                 .{ .name = "lex", .kind = .lex, .duration_ms = parse_ms },
                 .{ .name = "sema", .kind = .sema, .duration_ms = elapsedMs(t_lex_parse, t_sema) },
@@ -166,7 +210,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
             .diagnostics = diagnostics,
             .hints = if (hint) |h| &.{h} else &.{},
         });
-        return @intFromBool(total_errors != 0);
+        return status;
     }
     if (hint) |h| try legacyHint(io, h);
     if (show_stats) {
@@ -185,21 +229,17 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
             },
         );
         try stdout.print("bzdh_hits={d}\n", .{ws.dep_heaps.items.len});
+        try stdout.print("body_hits={d}\n", .{reused});
         if (ws.dep_pack_hits != 0 or ws.dep_pack_misses != 0) {
             try stdout.print("dep_packs={d}/{d}\n", .{ ws.dep_pack_hits, ws.dep_pack_misses });
         }
-    } else if (total_errors == 0) {
-        try stdout.print(
-            "ok ({d} files, {d} items, {d} fns, {d} errors)\n",
-            .{ ws.files.len, res.items.len, ws.totalFns(), total_errors },
-        );
     }
-
+    try stdout.print("{s} ({d} files, {d} items, {d} fns, {d} errors)\n", .{ summary, ws.files.len, res.items.len, ws.totalFns(), total_errors });
     if (total_errors != 0) {
         if (!target.json_errors) std.debug.print("blaze: error: check failed for '{s}' with {d} errors\n", .{ path, total_errors });
         return 1;
     }
-    return 0;
+    return status;
 }
 
 fn isExternalRegistryFile(path: Bytes, crate_id: u32) bool {
@@ -377,6 +417,10 @@ pub const PatchOptions = struct {
 
 var load_mutex: Io.Mutex = .init;
 
+fn effectiveHeapPolicy(policy: scripts.PatchPolicy) @FieldType(workspace.LoadOptions, "heap_policy") {
+    return if (policy.disable_all or policy.disabled_crates.len != 0) .disabled else heap_policy;
+}
+
 pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOptions, policy: scripts.PatchPolicy, source: ?Bytes) !workspace.Workspace {
     const config: lang.PatchConfig = .{ .disable_all = policy.disable_all, .disabled_crates = policy.disabled_crates };
     var ws = blk: {
@@ -385,7 +429,7 @@ pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOpt
         const previous = lang.setDisabled(config);
         defer lang.restoreDisabled(previous);
         var load = opts;
-        load.heap_policy = if (policy.disable_all or policy.disabled_crates.len != 0) .disabled else heap_policy;
+        load.heap_policy = effectiveHeapPolicy(policy);
         break :blk if (source) |src| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(input.path), src, load) else try input.load(gpa, io, load);
     };
     errdefer ws.deinit(gpa);
@@ -452,4 +496,39 @@ test "os_fast no-cache retains registry heaps and refresh wins in either order" 
     try t.expectEqual(.disabled, heap_policy);
     try t.expect(!try options.consume(&.{"--no-cache"}, &i));
     try t.expectEqual(.disabled, heap_policy);
+}
+
+test "main.check directory reports only the active compile_error with its source span" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(t.io, .{
+        .sub_path = "probe.rs",
+        .data =
+        \\#[cfg(any())]
+        \\compile_error!("inactive");
+        \\  compile_error!("missing feature");
+        ,
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var init: std.process.Init = undefined;
+    init.gpa = t.allocator;
+    init.io = t.io;
+    init.minimal.environ = .empty;
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    var out = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try cmdCheck(init, &.{ root, "--json" }, &out.writer));
+    const result = try std.json.parseFromSliceLeaky(struct {
+        errors: u32,
+        diagnostics: []const typeck.Diagnostic,
+    }, a, out.written(), .{});
+    try t.expectEqual(1, result.errors);
+    try t.expectEqual(1, result.diagnostics.len);
+    const diag = result.diagnostics[0];
+    try t.expectEqualStrings("probe.rs", std.fs.path.basename(diag.file));
+    try t.expectEqual(3, diag.line);
+    try t.expectEqual(3, diag.col);
+    try t.expectEqualStrings("missing feature", diag.message);
 }

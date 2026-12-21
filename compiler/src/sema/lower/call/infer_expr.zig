@@ -449,18 +449,19 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
         },
         .expr_literal => {
             const tt = l.tokens.items(.tag)[main_tok];
-            return switch (tt) {
-                .kw_true, .kw_false => typeck.TY_BOOL,
-                .char_lit => typeck.TY_CHAR,
-                .byte_lit => typeck.TY_U8,
-                .byte_str_lit, .raw_byte_str_lit => blk: {
-                    const bytes = try lexer.unescapeStringLit(self.gpa, resolve.tokText(s, l, main_tok), tt);
+            if (ctx.macro_ast == null) if (self.tctx.checked_literals.get(.{ .file = fi, .node = node })) |t| return t;
+            const text = resolve.tokText(s, l, main_tok);
+            return switch (@import("../../check/literal.zig").classifyToken(tt, text)) {
+                .concrete => |t| t,
+                .integer => typeck.TY_I32,
+                .float => typeck.TY_F64,
+                .string => self.tctx.internRef(self.gpa, typeck.TY_STR, false),
+                .unknown => blk: {
+                    if (tt != .byte_str_lit and tt != .raw_byte_str_lit) break :blk typeck.TY_ERROR;
+                    const bytes = try lexer.unescapeStringLit(self.gpa, text, tt);
                     defer self.gpa.free(bytes);
                     break :blk self.byteStringType(bytes.len);
                 },
-                .str_lit, .raw_str_lit => self.tctx.internRef(self.gpa, typeck.TY_STR, false),
-                .int_lit => inferIntLitType(resolve.tokText(s, l, main_tok), typeck.TY_I32),
-                else => typeck.TY_U64,
             };
         },
         .expr_binary => {

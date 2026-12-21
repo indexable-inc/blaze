@@ -53,6 +53,7 @@ pub fn inferredArrayElem(self: *FnLowerer, elems: []const NodeIndex) anyerror!?T
                 }
             }
         } else if (ntags[en] == .expr_literal) {
+            if (self.macro_ast == null) if (self.tctx.checked_literals.get(.{ .file = self.file_id, .node = en })) |t| return t;
             const lt = self.lexed().tokens.items(.tag)[nmains[en]];
             if (lt == .byte_lit) {
                 return typeck.TY_U8;

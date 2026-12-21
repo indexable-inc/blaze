@@ -26,6 +26,16 @@ fn jsonLine(out: *Io.Writer, value: anytype) !void {
 }
 
 pub const Options = struct {
+    pub const EditionHint = struct {
+        code: Bytes = "edition_upgrade",
+        crate: Bytes,
+        current_edition: Bytes,
+        recommended_edition: Bytes = "blaze-1",
+        frontier_edition: Bytes = "blaze-next",
+        fix_command: Bytes = command,
+    };
+
+    hint: ?EditionHint = null,
     apply: bool = false,
     dry: bool = false,
     json: bool = false,
@@ -79,7 +89,7 @@ pub const Options = struct {
         return 0;
     }
 
-    pub fn run(o: Options, a: A, io: Io, path: Bytes, ws: *const workspace.Workspace, out: *Io.Writer, before: usize, verify: anytype) !?u8 {
+    pub fn run(o: *Options, a: A, io: Io, path: Bytes, ws: *const workspace.Workspace, out: *Io.Writer, before: usize, verify: anytype) !?u8 {
         const single = workspace.isSource(path);
         var base = if (single) std.fs.path.dirname(path) orelse "." else path;
         if (single) while (!try workspace.pathExists(io, try join(a, &.{ base, "Cargo.toml" }))) {
@@ -114,8 +124,9 @@ pub const Options = struct {
                 if ((try seen.getOrPut(a, cargo)).found_existing) break;
                 const ed = if (m.package.edition.len != 0) m.package.edition else ws.interner.get(ws.crates.items(.edition)[c]);
                 if (!o.apply and o.hints and !std.mem.startsWith(u8, ed, "blaze-")) {
-                    if (o.json) try jsonLine(out, .{ .code = "edition_upgrade", .crate = m.package.name, .current_edition = ed, .recommended_edition = "blaze-1", .frontier_edition = "blaze-next", .fix_command = command }) else std.debug.print("warn: crate '{s}' uses legacy edition \"{s}\" -- upgrade to \"blaze-1\" (or frontier \"blaze-next\") via: " ++ command ++ " (preview: --dry-run)\n", .{ m.package.name, ed });
-                    return if (o.json) @intFromBool(before != 0) else null;
+                    o.hint = .{ .crate = m.package.name, .current_edition = ed };
+                    if (!o.json) std.debug.print("warn: crate '{s}' uses legacy edition \"{s}\" -- upgrade to \"blaze-1\" (or frontier \"blaze-next\") via: " ++ command ++ " (preview: --dry-run)\n", .{ m.package.name, ed });
+                    return null;
                 }
                 if (o.edition) |target| {
                     if (m.package.edition_workspace) {
@@ -129,11 +140,7 @@ pub const Options = struct {
                 break;
             }
         };
-        if (!o.apply) {
-            if (!o.json) return null;
-            try jsonLine(out, .{ .errors = before });
-            return @intFromBool(before != 0);
-        }
+        if (!o.apply) return null;
         if (!local or owners.count() == 0) return common.diagnose("--fix requires a local Cargo package", .{});
         for (ws.files.items(.path), ws.files.items(.crate_id)) |sym, c| {
             const parent = owners.get(c) orelse continue;
@@ -143,7 +150,7 @@ pub const Options = struct {
             if (parent.len != 0 and (!std.mem.startsWith(u8, rel, parent) or rel.len <= parent.len or !std.fs.path.isSep(rel[parent.len]))) continue;
             if (!(try seen.getOrPut(a, rel)).found_existing) try p.source(rel, try p.read(dir, rel));
         }
-        return try p.finish(o, out, before, verify);
+        return try p.finish(o.*, out, before, verify);
     }
 };
 
@@ -429,7 +436,14 @@ test "main.check fix preview, edition hints, recheck and exact undo" {
     try testing.expect(std.mem.indexOf(u8, w.written(), "edition_upgrade") != null);
     w.writer.end = 0;
     try testing.expectEqual(0, try check(init, &.{ path, "--no-edition-hint", "--json" }, &w.writer));
-    try testing.expectEqualStrings("{\"errors\":0}\n", w.written());
+    const result = try std.json.parseFromSliceLeaky(struct {
+        errors: usize,
+        bodies: @import("../report/model.zig").BodySummary,
+    }, a, w.written(), .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(0, result.errors);
+    try testing.expectEqualStrings("ok", result.bodies.status);
+    try testing.expectEqual(1, result.bodies.total);
+    try testing.expectEqual(1, result.bodies.checked);
     if (@import("builtin").os.tag != .windows) {
         init.minimal.environ = .{ .block = .{ .slice = &.{"BLAZE_NO_EDITION_HINT=1"} } };
         try testing.expect(!Options.init(init.minimal.environ).hints);
@@ -452,7 +466,11 @@ test "main.check fix preview, edition hints, recheck and exact undo" {
         try testing.expectEqualStrings(rustText["#[blaze::pure]".len..], try p.read(tmp.dir, "src/lib.rs"));
         w.writer.end = 0;
         try testing.expectEqual(0, try check(init, &.{ path, "--json" }, &w.writer));
-        try testing.expectEqualStrings("{\"errors\":0}\n", w.written());
+        const after = try std.json.parseFromSliceLeaky(@TypeOf(result), a, w.written(), .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(0, after.errors);
+        try testing.expectEqualStrings("ok", after.bodies.status);
+        try testing.expectEqual(1, after.bodies.checked);
+        try testing.expectEqual(1, after.bodies.total);
         try testing.expectEqual(0, try check(init, &.{ path, "--undo", if (eq(ed, "blaze-1")) id else "--json" }, &w.writer));
         try testing.expectEqualStrings(cargoText, try p.read(tmp.dir, "Cargo.toml"));
         try testing.expectEqualStrings(rustText, try p.read(tmp.dir, "src/lib.rs"));

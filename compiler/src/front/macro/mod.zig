@@ -104,7 +104,44 @@ pub fn isAnyhowMacro(name: []const u8) bool {
 
 pub const virtual_out_dir = "/__blaze_ram_out__";
 
+pub const ExpansionDiagnostic = struct {
+    file: []const u8 = "",
+    line: u32 = 0,
+    col: u32 = 0,
+    message: []const u8 = "invalid cfg_select! invocation",
+
+    pub const Sink = struct {
+        arena: std.mem.Allocator,
+        result: *?*ExpansionDiagnostic,
+        source: []const u8,
+
+        pub fn record(self: Sink, name: []const u8, args: []const MToken) !void {
+            if (self.result.* != null) return;
+            const failure = try self.arena.create(ExpansionDiagnostic);
+            failure.* = .{};
+            const offset = @intFromPtr(name.ptr) -% @intFromPtr(self.source.ptr);
+            if (offset < self.source.len) {
+                const prefix = self.source[0..offset];
+                failure.line = @intCast(1 + std.mem.countScalar(u8, prefix, '\n'));
+                const start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |i| i + 1 else 0;
+                failure.col = @intCast(1 + (std.unicode.utf8CountCodepoints(prefix[start..]) catch prefix[start..].len));
+            }
+            if (std.mem.eql(u8, name, "compile_error")) {
+                failure.message = if (args.len > 0 and (args[0].tag == .str_lit or args[0].tag == .raw_str_lit))
+                    token.decodeStringToken(self.arena, args[0]) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.InvalidLiteral => try self.arena.dupe(u8, args[0].text),
+                    }
+                else
+                    try token.renderTokens(self.arena, args);
+            }
+            self.result.* = failure;
+        }
+    };
+};
+
 pub const ExpandOptions = struct {
+    diagnostic: ?ExpansionDiagnostic.Sink = null,
     out_dir: ?*const std.StringHashMapUnmanaged([]u8) = null,
     file_path: []const u8 = "",
     module_path: []const u8 = "",

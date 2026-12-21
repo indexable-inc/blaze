@@ -58,6 +58,9 @@ const ItemTypes = struct {
 };
 
 pub const TypeContext = struct {
+    bodies: struct { total: u32 = 0, checked: u32 = 0, errors: u32 = 0, reasons: std.array_hash_map.String(u32) = .empty } = .{},
+    checked_literals: std.AutoHashMapUnmanaged(struct { file: u32, node: u32 }, u32) = .empty,
+    is_lower_snapshot: bool = false,
     types: std.MultiArrayList(TypeRow) = .{},
     extra_types: std.ArrayListUnmanaged(TypeId) = .empty,
     /// Open-addressed hash-consing table storing `type_id + 1` (0 = empty).
@@ -337,6 +340,8 @@ pub const TypeContext = struct {
             @field(local, field) = try @field(self, field).clone(gpa);
         }
         local.diagnostics = .empty;
+        local.bodies = .{};
+        local.is_lower_snapshot = true;
         local.diag_strings = .{};
         local.owned_input_generics = .empty;
         return local;
@@ -352,6 +357,8 @@ pub const TypeContext = struct {
 
     pub fn deinit(self: *TypeContext, gpa: Allocator) void {
         self.diagnostics.deinit(gpa);
+        self.bodies.reasons.deinit(gpa);
+        if (!self.is_lower_snapshot) self.checked_literals.deinit(gpa);
         self.diag_strings.promote(gpa).deinit();
         self.types.deinit(gpa);
         self.extra_types.deinit(gpa);

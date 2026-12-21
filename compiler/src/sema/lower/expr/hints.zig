@@ -10,7 +10,6 @@ const TypeId = root.TypeId;
 const FnLowerer = root.FnLowerer;
 const PathSegs = FnLowerer.PathSegs;
 const pushNodeChildren = root.pushNodeChildren;
-const intLiteralSuffix = root.intLiteralSuffix;
 const inferIntLitType = root.inferIntLitType;
 const resolveLowerTypeInAst = root.resolveLowerTypeInAst;
 const inferUses = @import("infer_uses.zig").inferUses;
@@ -261,10 +260,10 @@ pub fn inferLocalInitHint(self: *FnLowerer, var_sym: SymId, init_node: NodeIndex
             if (tags[value] != .expr_literal) continue;
             const tok = a.nodes.items(.main_tok)[value];
             const raw = self.tokSlice(tok);
-            const unsuffixed = switch (self.lexed().tokens.items(.tag)[tok]) {
-                .int_lit => intLiteralSuffix(raw) == null,
-                .float_lit => !std.mem.endsWith(u8, raw, "f32") and !std.mem.endsWith(u8, raw, "f64"),
-                else => false,
+            if (self.macro_ast == null and self.tctx.checked_literals.contains(.{ .file = self.file_id, .node = value })) continue;
+            const unsuffixed = switch (@import("../../check/literal.zig").classifyToken(self.lexed().tokens.items(.tag)[tok], raw)) {
+                .integer, .float => true,
+                .string, .unknown, .concrete => false,
             };
             if (unsuffixed) return self.inferLocalUses(var_sym, .array, stmts, &.{});
         }
@@ -387,13 +386,14 @@ pub fn hintReceiverType(self: *FnLowerer, node: NodeIndex, stmts: []const NodeIn
             if (tag == .result_ty or tag == .option_ty) return self.tctx.types.items(.a)[ty];
             return null;
         },
-        .expr_literal => return switch (self.lexed().tokens.items(.tag)[main[node]]) {
-            .byte_lit => typeck.TY_U8,
-            .str_lit, .raw_str_lit => try self.tctx.internRef(self.gpa, typeck.TY_STR, false),
-            .int_lit => intLiteralSuffix(self.tokSlice(main[node])),
-            .kw_true, .kw_false => typeck.TY_BOOL,
-            .float_lit => if (std.mem.endsWith(u8, self.tokSlice(main[node]), "f32")) typeck.TY_F32 else typeck.TY_F64,
-            else => null,
+        .expr_literal => {
+            if (self.macro_ast == null) if (self.tctx.checked_literals.get(.{ .file = self.file_id, .node = node })) |t| return t;
+            return switch (@import("../../check/literal.zig").classifyToken(self.lexed().tokens.items(.tag)[main[node]], self.tokSlice(main[node]))) {
+                .concrete => |t| t,
+                .string => try self.tctx.internRef(self.gpa, typeck.TY_STR, false),
+                .float => typeck.TY_F64,
+                .integer, .unknown => null,
+            };
         },
         .expr_cast => {
             const target = a.nodes.items(.rhs)[node];
