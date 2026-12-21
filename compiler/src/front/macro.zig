@@ -138,31 +138,49 @@ const CfgParser = struct {
     }
 
     fn evalExpr(self: *CfgParser, depth: usize) error{InvalidCfg}!bool {
-        if (depth >= 128 or self.peek() == .eof or self.peek() == .r_paren or self.peek() == .comma)
+        if (depth >= 128 or self.peek() == .eof or self.peek() == .r_paren or self.peek() == .comma) {
+            @branchHint(.unlikely);
             return error.InvalidCfg;
+        }
         const name = self.slice(self.pos);
         self.pos += 1;
 
         if (self.peek() == .l_paren) {
             self.pos += 1;
-            const all = std.mem.eql(u8, name, "all");
-            const any = std.mem.eql(u8, name, "any");
-            const negate = std.mem.eql(u8, name, "not");
-            const wrapper = depth == 0 and std.mem.eql(u8, name, "cfg");
-            var acc = all;
+            const Operator = enum { all, any, not, cfg };
+            const operators = std.StaticStringMap(Operator).initComptime(.{
+                .{ "all", .all },
+                .{ "any", .any },
+                .{ "not", .not },
+                .{ "cfg", .cfg },
+            });
+            const op = operators.get(name);
+            var acc = op == .all;
+
             var count: usize = 0;
             while (self.peek() != .r_paren) {
                 const value = try self.evalExpr(depth + 1);
                 count += 1;
-                acc = if (all) acc and value else acc or value;
+                acc = if (op == .all) acc and value else acc or value;
                 if (self.peek() != .comma) break;
                 self.pos += 1;
             }
-            if (self.peek() != .r_paren) return error.InvalidCfg;
+            if (self.peek() != .r_paren) {
+                @branchHint(.unlikely);
+                return error.InvalidCfg;
+            }
             self.pos += 1;
-            if ((negate or wrapper) and count != 1) return error.InvalidCfg;
-            if (negate) return !acc;
-            return (all or any or wrapper) and acc;
+            return switch (op orelse return false) {
+                .all, .any => acc,
+                .not, .cfg => {
+                    if (op == .cfg and depth != 0) return false;
+                    if (count != 1) {
+                        @branchHint(.unlikely);
+                        return error.InvalidCfg;
+                    }
+                    return if (op == .not) !acc else acc;
+                },
+            };
         }
 
         // Key-value predicate: `target_os = "macos"`.
@@ -178,13 +196,23 @@ const CfgParser = struct {
         }
 
         // Bare flag predicate: `test`, `unix`, `windows`, `debug_assertions`, `true`, `false`.
-        if (std.mem.eql(u8, name, "test")) return self.env.is_test;
-        if (std.mem.eql(u8, name, "debug_assertions")) return self.env.debug_assertions;
-        if (std.mem.eql(u8, name, "unix")) return std.mem.eql(u8, self.env.target_family, "unix");
-        if (std.mem.eql(u8, name, "windows")) return std.mem.eql(u8, self.env.target_os, "windows") or std.mem.eql(u8, self.env.target_family, "windows");
-        if (std.mem.eql(u8, name, "true")) return true;
-        if (std.mem.eql(u8, name, "false")) return false;
-        return false;
+        const Flag = enum { @"test", debug_assertions, unix, windows, true, false };
+        const flags = std.StaticStringMap(Flag).initComptime(.{
+            .{ "test", .@"test" },
+            .{ "debug_assertions", .debug_assertions },
+            .{ "unix", .unix },
+            .{ "windows", .windows },
+            .{ "true", .true },
+            .{ "false", .false },
+        });
+        return switch (flags.get(name) orelse return false) {
+            .@"test" => self.env.is_test,
+            .debug_assertions => self.env.debug_assertions,
+            .unix => std.mem.eql(u8, self.env.target_family, "unix"),
+            .windows => std.mem.eql(u8, self.env.target_os, "windows") or std.mem.eql(u8, self.env.target_family, "windows"),
+            .true => true,
+            .false => false,
+        };
     }
 
     fn evalKeyValue(self: *const CfgParser, name: []const u8, tok_tag: TokenTag, tok_text: []const u8) error{InvalidCfg}!bool {
@@ -193,33 +221,60 @@ const CfgParser = struct {
         const val = decodeStringToken(fba.allocator(), .{
             .tag = tok_tag,
             .text = tok_text,
-        }) catch return error.InvalidCfg;
-        if (std.mem.eql(u8, name, "target_arch")) return std.mem.eql(u8, self.env.target_arch, val);
-        if (std.mem.eql(u8, name, "target_os")) return std.mem.eql(u8, self.env.target_os, val);
-        if (std.mem.eql(u8, name, "target_family")) return std.mem.eql(u8, self.env.target_family, val);
-        if (std.mem.eql(u8, name, "target_env")) return std.mem.eql(u8, self.env.target_env, val);
-        if (std.mem.eql(u8, name, "target_pointer_width")) return std.mem.eql(u8, self.env.target_pointer_width, val);
-        if (std.mem.eql(u8, name, "target_endian")) return std.mem.eql(u8, self.env.target_endian, val);
-        if (std.mem.eql(u8, name, "target_vendor")) return std.mem.eql(u8, self.env.target_vendor, val);
-        if (std.mem.eql(u8, name, "target_abi")) return std.mem.eql(u8, self.env.target_abi, val);
-        if (std.mem.eql(u8, name, "panic")) return std.mem.eql(u8, self.env.panic_strategy, val);
-        const arm = std.mem.eql(u8, self.env.target_arch, "aarch64");
-        const x86 = std.mem.eql(u8, self.env.target_arch, "x86_64");
-        if (std.mem.eql(u8, name, "target_has_atomic") or
-            std.mem.eql(u8, name, "target_has_atomic_load_store") or
-            std.mem.eql(u8, name, "target_has_atomic_equal_alignment"))
-        {
-            // Both supported 64-bit hosts have naturally aligned atomics through 64 bits.
-            if (!(arm or x86) or !std.mem.eql(u8, self.env.target_pointer_width, "64")) return false;
-            return std.mem.eql(u8, val, "8") or std.mem.eql(u8, val, "16") or
-                std.mem.eql(u8, val, "32") or std.mem.eql(u8, val, "64") or std.mem.eql(u8, val, "ptr");
+        }) catch {
+            @branchHint(.unlikely);
+            return error.InvalidCfg;
+        };
+        const Key = enum { target_arch, target_os, target_family, target_env, target_pointer_width, target_endian, target_vendor, target_abi, panic, atomic, target_feature, feature };
+        const keys = std.StaticStringMap(Key).initComptime(.{
+            .{ "target_arch", .target_arch },
+            .{ "target_os", .target_os },
+            .{ "target_family", .target_family },
+            .{ "target_env", .target_env },
+            .{ "target_pointer_width", .target_pointer_width },
+            .{ "target_endian", .target_endian },
+            .{ "target_vendor", .target_vendor },
+            .{ "target_abi", .target_abi },
+            .{ "panic", .panic },
+            .{ "target_has_atomic", .atomic },
+            .{ "target_has_atomic_load_store", .atomic },
+            .{ "target_has_atomic_equal_alignment", .atomic },
+            .{ "target_feature", .target_feature },
+            .{ "feature", .feature },
+        });
+        switch (keys.get(name) orelse return false) {
+            .target_arch => return std.mem.eql(u8, self.env.target_arch, val),
+            .target_os => return std.mem.eql(u8, self.env.target_os, val),
+            .target_family => return std.mem.eql(u8, self.env.target_family, val),
+            .target_env => return std.mem.eql(u8, self.env.target_env, val),
+            .target_pointer_width => return std.mem.eql(u8, self.env.target_pointer_width, val),
+            .target_endian => return std.mem.eql(u8, self.env.target_endian, val),
+            .target_vendor => return std.mem.eql(u8, self.env.target_vendor, val),
+            .target_abi => return std.mem.eql(u8, self.env.target_abi, val),
+            .panic => return std.mem.eql(u8, self.env.panic_strategy, val),
+            .feature => return self.env.hasFeature(val),
+            .atomic, .target_feature => |key| {
+                const arm = std.mem.eql(u8, self.env.target_arch, "aarch64");
+                const x86 = std.mem.eql(u8, self.env.target_arch, "x86_64");
+                if (key == .atomic) {
+                    // Both supported 64-bit hosts have naturally aligned atomics through 64 bits.
+                    if (!(arm or x86) or !std.mem.eql(u8, self.env.target_pointer_width, "64")) return false;
+                    const Width = enum { w8, w16, w32, w64, ptr };
+                    const widths = std.StaticStringMap(Width).initComptime(.{
+                        .{ "8", .w8 },
+                        .{ "16", .w16 },
+                        .{ "32", .w32 },
+                        .{ "64", .w64 },
+                        .{ "ptr", .ptr },
+                    });
+                    return switch (widths.get(val) orelse return false) {
+                        .w8, .w16, .w32, .w64, .ptr => true,
+                    };
+                }
+                if (arm) return std.mem.eql(u8, val, "neon");
+                return x86 and (std.mem.eql(u8, val, "fxsr") or std.mem.eql(u8, val, "sse") or std.mem.eql(u8, val, "sse2"));
+            },
         }
-        if (std.mem.eql(u8, name, "target_feature")) {
-            if (arm) return std.mem.eql(u8, val, "neon");
-            return x86 and (std.mem.eql(u8, val, "fxsr") or std.mem.eql(u8, val, "sse") or std.mem.eql(u8, val, "sse2"));
-        }
-        if (std.mem.eql(u8, name, "feature")) return self.env.hasFeature(val);
-        return false;
     }
 };
 
@@ -312,19 +367,34 @@ pub const MacroImport = struct {
         if (std.mem.eql(u8, package_name, "anyhow")) return isAnyhowMacro(name);
         if (std.mem.eql(u8, package_name, "log")) {
             // Keep the disabled logging path until Record and format_args are supported.
-            inline for (.{ "trace", "debug", "info", "warn", "error", "log" }) |level| {
-                if (std.mem.eql(u8, name, level)) return true;
-            }
+            const Kind = enum { trace, debug, info, warn, @"error", log };
+            const names = std.StaticStringMap(Kind).initComptime(.{
+                .{ "trace", .trace },
+                .{ "debug", .debug },
+                .{ "info", .info },
+                .{ "warn", .warn },
+                .{ "error", .@"error" },
+                .{ "log", .log },
+            });
+            return switch (names.get(name) orelse return false) {
+                .trace, .debug, .info, .warn, .@"error", .log => true,
+            };
         }
         return false;
     }
 };
 
 pub fn isAnyhowMacro(name: []const u8) bool {
-    inline for (.{ "anyhow", "bail", "ensure", "format_err" }) |candidate| {
-        if (std.mem.eql(u8, name, candidate)) return true;
-    }
-    return false;
+    const Kind = enum { anyhow, bail, ensure, format_err };
+    const names = std.StaticStringMap(Kind).initComptime(.{
+        .{ "anyhow", .anyhow },
+        .{ "bail", .bail },
+        .{ "ensure", .ensure },
+        .{ "format_err", .format_err },
+    });
+    return switch (names.get(name) orelse return false) {
+        .anyhow, .bail, .ensure, .format_err => true,
+    };
 }
 
 pub const ExpandOptions = struct {
@@ -655,121 +725,134 @@ pub const MacroEngine = struct {
         opts: ExpandOptions,
         depth: u32,
     ) ExpandError![]const MToken {
-        if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        if (depth >= opts.max_depth) {
+            @branchHint(.unlikely);
+            return error.MaxExpansionDepth;
+        }
         const a = self.alloc();
 
         // Built-in macros.
-        if (std.mem.eql(u8, name, "compile_error")) return error.CompileError;
-        if (isLocationBuiltin(name)) {
-            if (args.len != 0) return error.NoMatchingRule;
-            const numeric = std.mem.eql(u8, name, "line") or std.mem.eql(u8, name, "column");
-            const text = if (numeric)
-                try std.fmt.allocPrint(a, "{d}", .{location})
-            else
-                try quoteAsRustString(a, if (std.mem.eql(u8, name, "file")) opts.file_path else opts.module_path);
-            return a.dupe(MToken, &.{.{ .tag = if (numeric) .int_lit else .str_lit, .text = text, .hygiene = self.nextHygiene() }});
-        }
-        if (std.mem.eql(u8, name, "stringify")) {
-            const raw = try renderTokens(a, args);
-            const quoted = try quoteAsRustString(a, raw);
-            return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
-        }
-        if (std.mem.eql(u8, name, "concat")) {
-            return self.expandConcat(args, cfg_env, opts, depth);
-        }
-        if (std.mem.eql(u8, name, "cfg")) {
-            const ok = evalCfgMTokens(cfg_env, args);
-            return try a.dupe(MToken, &.{.{
-                .tag = if (ok) .kw_true else .kw_false,
-                .text = if (ok) "true" else "false",
-                .hygiene = self.nextHygiene(),
-            }});
-        }
-        if (std.mem.eql(u8, name, "option_env")) {
-            const key = try extractFirstStringArg(a, args);
-            const value: ?[]const u8 = for (opts.env_vars) |ev| {
-                if (std.mem.eql(u8, ev.key, key)) break ev.value;
-            } else if (std.mem.eql(u8, key, "CARGO_PKG_VERSION")) cfg_env.package_version else null;
-            const present = value orelse return lexToMTokens(a, "None", self.nextHygiene());
-            const quoted = try quoteAsRustString(a, present);
-            const s = try std.fmt.allocPrint(a, "Some({s})", .{quoted});
-            return lexToMTokens(a, s, self.nextHygiene());
-        }
-        if (std.mem.eql(u8, name, "include")) {
-            const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
-            if (expanded.len >= 2 and expanded[1].tag == .bang) return error.UnknownMacro;
-            const path = try extractFirstStringArg(a, expanded);
-            const content = for (opts.virtual_files) |vf| {
-                if (std.mem.eql(u8, vf.path, path)) break vf.content;
-            } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
-            var nested = opts;
-            nested.file_path = path;
-            if (std.fs.path.dirname(path)) |dir| {
-                nested.base_dir = if (std.fs.path.isAbsolute(dir) or opts.base_dir == null)
-                    dir
+        const builtin = builtins.get(name) orelse .other;
+        switch (builtin) {
+            .other => {},
+            .compile_error => {
+                @branchHint(.unlikely);
+                return error.CompileError;
+            },
+            .line, .column, .file, .module_path => {
+                if (args.len != 0) {
+                    @branchHint(.unlikely);
+                    return error.NoMatchingRule;
+                }
+                const numeric = builtin == .line or builtin == .column;
+                const text = if (numeric)
+                    try std.fmt.allocPrint(a, "{d}", .{location})
                 else
-                    try std.fs.path.join(a, &.{ opts.base_dir.?, dir });
-            }
-            const included = try lexToMTokens(a, content, 0);
-            return try self.expandItems(included, cfg_env, nested, depth + 1) orelse included;
-        }
-        if (std.mem.eql(u8, name, "include_str")) {
-            const path = try extractFirstStringArg(a, args);
-            for (opts.virtual_files) |vf| {
-                if (std.mem.eql(u8, vf.path, path)) {
-                    const quoted = try quoteAsRustString(a, vf.content);
+                    try quoteAsRustString(a, if (builtin == .file) opts.file_path else opts.module_path);
+                return a.dupe(MToken, &.{.{ .tag = if (numeric) .int_lit else .str_lit, .text = text, .hygiene = self.nextHygiene() }});
+            },
+            .stringify => {
+                const raw = try renderTokens(a, args);
+                const quoted = try quoteAsRustString(a, raw);
+                return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+            },
+            .concat => {
+                return self.expandConcat(args, cfg_env, opts, depth);
+            },
+            .cfg => {
+                const ok = evalCfgMTokens(cfg_env, args);
+                return try a.dupe(MToken, &.{.{
+                    .tag = if (ok) .kw_true else .kw_false,
+                    .text = if (ok) "true" else "false",
+                    .hygiene = self.nextHygiene(),
+                }});
+            },
+            .option_env => {
+                const key = try extractFirstStringArg(a, args);
+                const value: ?[]const u8 = for (opts.env_vars) |ev| {
+                    if (std.mem.eql(u8, ev.key, key)) break ev.value;
+                } else if (std.mem.eql(u8, key, "CARGO_PKG_VERSION")) cfg_env.package_version else null;
+                const present = value orelse return lexToMTokens(a, "None", self.nextHygiene());
+                const quoted = try quoteAsRustString(a, present);
+                const s = try std.fmt.allocPrint(a, "Some({s})", .{quoted});
+                return lexToMTokens(a, s, self.nextHygiene());
+            },
+            .include => {
+                const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
+                if (expanded.len >= 2 and expanded[1].tag == .bang) return error.UnknownMacro;
+                const path = try extractFirstStringArg(a, expanded);
+                const content = for (opts.virtual_files) |vf| {
+                    if (std.mem.eql(u8, vf.path, path)) break vf.content;
+                } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
+                var nested = opts;
+                nested.file_path = path;
+                if (std.fs.path.dirname(path)) |dir| {
+                    nested.base_dir = if (std.fs.path.isAbsolute(dir) or opts.base_dir == null)
+                        dir
+                    else
+                        try std.fs.path.join(a, &.{ opts.base_dir.?, dir });
+                }
+                const included = try lexToMTokens(a, content, 0);
+                return try self.expandItems(included, cfg_env, nested, depth + 1) orelse included;
+            },
+            .include_str => {
+                const path = try extractFirstStringArg(a, args);
+                for (opts.virtual_files) |vf| {
+                    if (std.mem.eql(u8, vf.path, path)) {
+                        const quoted = try quoteAsRustString(a, vf.content);
+                        return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+                    }
+                }
+                if (readIncludedFile(a, opts, path)) |content| {
+                    const quoted = try quoteAsRustString(a, content);
                     return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
                 }
-            }
-            if (readIncludedFile(a, opts, path)) |content| {
-                const quoted = try quoteAsRustString(a, content);
-                return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
-            }
-            return error.MissingVirtualFile;
-        }
-        if (std.mem.eql(u8, name, "include_bytes")) {
-            const path = try extractFirstStringArg(a, args);
-            for (opts.virtual_files) |vf| {
-                if (std.mem.eql(u8, vf.path, path)) {
-                    const quoted = try quoteAsRustByteString(a, vf.content);
+                return error.MissingVirtualFile;
+            },
+            .include_bytes => {
+                const path = try extractFirstStringArg(a, args);
+                for (opts.virtual_files) |vf| {
+                    if (std.mem.eql(u8, vf.path, path)) {
+                        const quoted = try quoteAsRustByteString(a, vf.content);
+                        return try a.dupe(MToken, &.{.{ .tag = .byte_str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
+                    }
+                }
+                if (readIncludedFile(a, opts, path)) |content| {
+                    const quoted = try quoteAsRustByteString(a, content);
                     return try a.dupe(MToken, &.{.{ .tag = .byte_str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
                 }
-            }
-            if (readIncludedFile(a, opts, path)) |content| {
-                const quoted = try quoteAsRustByteString(a, content);
-                return try a.dupe(MToken, &.{.{ .tag = .byte_str_lit, .text = quoted, .hygiene = self.nextHygiene() }});
-            }
-            return error.MissingVirtualFile;
-        }
+                return error.MissingVirtualFile;
+            },
 
-        // Keep the lazy payload layout but mark its per-thread constructor.
-        if (std.mem.eql(u8, name, "thread_local") and self.findDefIndex(name) == null) {
-            const wrapper = try lexToMTokens(a, "std::sync::LazyLock<", 0);
-            const ctor = try lexToMTokens(a, "> = std::thread::LocalKey::new(|| {", 0);
-            const end = try lexToMTokens(a, "});", 0);
-            var items: std.ArrayListUnmanaged(MToken) = .empty;
-            var i: usize = 0;
-            while (i < args.len) {
-                const start = i;
-                while (i + 1 < args.len and args[i].tag == .pound and args[i + 1].tag == .l_bracket)
-                    i = (findMatchingDelim(args, i + 1) orelse return error.NoMatchingRule) + 1;
-                i = captureFragment(args, i, "vis", null) orelse return error.NoMatchingRule;
-                if (i + 3 >= args.len or args[i].tag != .kw_static or !args[i + 1].tag.isIdentLike() or args[i + 2].tag != .colon)
-                    return error.NoMatchingRule;
-                i += 3;
-                const eq = captureFragment(args, i, "ty", .{ .tag = .eq, .text = "=" }) orelse return error.NoMatchingRule;
-                if (eq >= args.len or args[eq].tag != .eq) return error.NoMatchingRule;
-                const semi = captureFragment(args, eq + 1, "expr", .{ .tag = .semi, .text = ";" }) orelse return error.NoMatchingRule;
-                if (semi > args.len or args[eq + 1].tag == .semi) return error.NoMatchingRule;
-                try items.appendSlice(a, args[start..i]);
-                try items.appendSlice(a, wrapper);
-                try items.appendSlice(a, args[i..eq]);
-                try items.appendSlice(a, ctor);
-                try items.appendSlice(a, args[eq + 1 .. semi]);
-                try items.appendSlice(a, end);
-                i = semi + 1;
-            }
-            return items.items;
+            // Keep the lazy payload layout but mark its per-thread constructor.
+            .thread_local => if (self.findDefIndex(name) == null) {
+                const wrapper = try lexToMTokens(a, "std::sync::LazyLock<", 0);
+                const ctor = try lexToMTokens(a, "> = std::thread::LocalKey::new(|| {", 0);
+                const end = try lexToMTokens(a, "});", 0);
+                var items: std.ArrayListUnmanaged(MToken) = .empty;
+                var i: usize = 0;
+                while (i < args.len) {
+                    const start = i;
+                    while (i + 1 < args.len and args[i].tag == .pound and args[i + 1].tag == .l_bracket)
+                        i = (findMatchingDelim(args, i + 1) orelse return error.NoMatchingRule) + 1;
+                    i = captureFragment(args, i, "vis", null) orelse return error.NoMatchingRule;
+                    if (i + 3 >= args.len or args[i].tag != .kw_static or !args[i + 1].tag.isIdentLike() or args[i + 2].tag != .colon)
+                        return error.NoMatchingRule;
+                    i += 3;
+                    const eq = captureFragment(args, i, "ty", .{ .tag = .eq, .text = "=" }) orelse return error.NoMatchingRule;
+                    if (eq >= args.len or args[eq].tag != .eq) return error.NoMatchingRule;
+                    const semi = captureFragment(args, eq + 1, "expr", .{ .tag = .semi, .text = ";" }) orelse return error.NoMatchingRule;
+                    if (semi > args.len or args[eq + 1].tag == .semi) return error.NoMatchingRule;
+                    try items.appendSlice(a, args[start..i]);
+                    try items.appendSlice(a, wrapper);
+                    try items.appendSlice(a, args[i..eq]);
+                    try items.appendSlice(a, ctor);
+                    try items.appendSlice(a, args[eq + 1 .. semi]);
+                    try items.appendSlice(a, end);
+                    i = semi + 1;
+                }
+                return items.items;
+            },
         }
 
         // User-defined `macro_rules!`.
@@ -807,7 +890,10 @@ pub const MacroEngine = struct {
     }
 
     fn expandRules(self: *MacroEngine, def: MacroDef, qualifier: []const u8, args: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError![]const MToken {
-        if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        if (depth >= opts.max_depth) {
+            @branchHint(.unlikely);
+            return error.MaxExpansionDepth;
+        }
         var cur_def = def;
         var cur_args = args;
         var cur_depth = depth;
@@ -838,7 +924,7 @@ pub const MacroEngine = struct {
                         isOpenDelim(active_out[2].tag) and findMatchingDelim(active_out, 2) == active_out.len - 1)
                     {
                         const name = active_out[0].text;
-                        if (!isSourceBuiltin(name) and !std.mem.eql(u8, name, "cfg") and !std.mem.eql(u8, name, "option_env")) {
+                        if (!isQualifiedBuiltin(name)) {
                             if (self.findDefIndex(name)) |next_idx| {
                                 cur_def = self.defs.items[next_idx];
                                 cur_qualifier = "crate";
@@ -916,7 +1002,7 @@ pub const MacroEngine = struct {
         const root = toks[j].text;
         const name = toks[j + 2].text;
         if ((std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "core")) and
-            (isSourceBuiltin(name) or std.mem.eql(u8, name, "cfg") or std.mem.eql(u8, name, "option_env"))) return j + 2;
+            isQualifiedBuiltin(name)) return j + 2;
         return null;
     }
 
@@ -927,7 +1013,10 @@ pub const MacroEngine = struct {
         opts: ExpandOptions,
         depth: u32,
     ) ExpandError![]const MToken {
-        if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        if (depth >= opts.max_depth) {
+            @branchHint(.unlikely);
+            return error.MaxExpansionDepth;
+        }
         const toks = try self.filterCfgItems(input, cfg_env);
         const a = self.alloc();
         var out: std.ArrayListUnmanaged(MToken) = .empty;
@@ -1017,25 +1106,37 @@ pub const MacroEngine = struct {
     }
 
     fn isSourceMacro(self: *const MacroEngine, name: []const u8) bool {
-        return std.mem.eql(u8, name, "thread_local") or isSourceBuiltin(name) or self.findDefIndex(name) != null;
+        return switch (builtins.get(name) orelse .other) {
+            .other, .cfg, .option_env => self.findDefIndex(name) != null,
+            .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .thread_local => true,
+        };
     }
 
-    fn isLocationBuiltin(name: []const u8) bool {
-        return std.mem.eql(u8, name, "file") or std.mem.eql(u8, name, "line") or
-            std.mem.eql(u8, name, "column") or std.mem.eql(u8, name, "module_path");
-    }
-
-    fn isSourceBuiltin(name: []const u8) bool {
-        return isLocationBuiltin(name) or std.mem.eql(u8, name, "compile_error") or
-            std.mem.eql(u8, name, "stringify") or
-            std.mem.eql(u8, name, "concat") or
-            std.mem.eql(u8, name, "include") or
-            std.mem.eql(u8, name, "include_str") or
-            std.mem.eql(u8, name, "include_bytes");
+    const Builtin = enum { other, line, column, file, module_path, compile_error, stringify, concat, include, include_str, include_bytes, cfg, option_env, thread_local };
+    const builtins = std.StaticStringMap(Builtin).initComptime(.{
+        .{ "line", .line },
+        .{ "column", .column },
+        .{ "file", .file },
+        .{ "module_path", .module_path },
+        .{ "compile_error", .compile_error },
+        .{ "stringify", .stringify },
+        .{ "concat", .concat },
+        .{ "include", .include },
+        .{ "include_str", .include_str },
+        .{ "include_bytes", .include_bytes },
+        .{ "cfg", .cfg },
+        .{ "option_env", .option_env },
+        .{ "thread_local", .thread_local },
+    });
+    fn isQualifiedBuiltin(name: []const u8) bool {
+        return switch (builtins.get(name) orelse .other) {
+            .other, .thread_local => false,
+            .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .cfg, .option_env => true,
+        };
     }
 
     fn isExpandable(self: *const MacroEngine, name: []const u8) bool {
-        return std.mem.eql(u8, name, "cfg") or std.mem.eql(u8, name, "option_env") or self.isSourceMacro(name);
+        return builtins.has(name) or self.findDefIndex(name) != null;
     }
 
     /// Expand user macros and literal-producing builtins before parsing.
@@ -1563,100 +1664,119 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
 
 fn scanFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?MToken, repeated_type: bool) ?usize {
     if (start >= input.len) return null;
-    if (input[start].tag == .kw_mut and std.mem.eql(u8, frag, "expr")) return null;
-
-    if (std.mem.eql(u8, frag, "ident")) {
-        if (input[start].tag.isAnyKeywordOrIdent()) return start + 1;
-        return null;
-    }
-    if (std.mem.eql(u8, frag, "lifetime")) {
-        if (input[start].tag == .lifetime) return start + 1;
-        return null;
-    }
-    if (std.mem.eql(u8, frag, "literal")) {
-        var i = start;
-        if (input[i].tag == .minus and i + 1 < input.len) i += 1;
-        return switch (input[i].tag) {
-            .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => i + 1,
-            else => null,
-        };
-    }
-    if (std.mem.eql(u8, frag, "block")) {
-        if (input[start].tag != .l_brace) return null;
-        return (findMatchingDelim(input, start) orelse return null) + 1;
-    }
-    if (std.mem.eql(u8, frag, "tt")) {
-        if (isOpenDelim(input[start].tag)) {
-            return (findMatchingDelim(input, start) orelse return null) + 1;
-        }
+    const Fragment = enum { ident, lifetime, literal, block, tt, vis, item, meta, expr, ty, pat, path, stmt };
+    const fragments = std.StaticStringMap(Fragment).initComptime(.{
+        .{ "ident", .ident },
+        .{ "lifetime", .lifetime },
+        .{ "literal", .literal },
+        .{ "block", .block },
+        .{ "tt", .tt },
+        .{ "vis", .vis },
+        .{ "item", .item },
+        .{ "meta", .meta },
+        .{ "expr", .expr },
+        .{ "ty", .ty },
+        .{ "pat", .pat },
+        .{ "path", .path },
+        .{ "stmt", .stmt },
+    });
+    const kind = fragments.get(frag) orelse {
+        @branchHint(.unlikely);
         return start + 1;
-    }
-    if (std.mem.eql(u8, frag, "vis")) {
-        if (input[start].tag != .kw_pub) return start;
-        var i = start + 1;
-        if (i < input.len and input[i].tag == .l_paren) {
-            i = (findMatchingDelim(input, i) orelse return null) + 1;
-        }
-        return i;
-    }
-    if (std.mem.eql(u8, frag, "item")) {
-        const end = skipFollowingItem(input, start);
-        if (end == start) return null;
-        return end;
-    }
-    if (std.mem.eql(u8, frag, "meta") or std.mem.eql(u8, frag, "expr") or std.mem.eql(u8, frag, "ty") or std.mem.eql(u8, frag, "pat") or std.mem.eql(u8, frag, "path") or std.mem.eql(u8, frag, "stmt")) {
-        const is_ty_like = std.mem.eql(u8, frag, "ty") or std.mem.eql(u8, frag, "path");
-        var angle_depth: u32 = 0;
-        var i = start;
-        while (i < input.len) {
-            if (angle_depth == 0) {
-                if (follow) |f| {
-                    if (i > start and tokEql(input[i], f)) return i;
-                }
-                // In `$($t:ty)*` there is no separator. A new type after a
-                // completed path or group starts the next capture. Keep path
-                // continuations, generic arguments and bounds together.
-                if (repeated_type and i > start) {
-                    const prev = input[i - 1].tag;
-                    const next = input[i].tag;
-                    const complete = prev.isIdentLike() or prev == .kw_Self or prev == .gt or prev == .shr or isCloseDelim(prev);
-                    if (complete and (next.isIdentLike() or next == .kw_Self or next == .amp or next == .star or next == .l_bracket or
-                        (next == .l_paren and !prev.isIdentLike()))) return i;
-                }
+    };
+    if (input[start].tag == .kw_mut and kind == .expr) return null;
+    switch (kind) {
+        .ident => {
+            if (input[start].tag.isAnyKeywordOrIdent()) return start + 1;
+            return null;
+        },
+        .lifetime => {
+            if (input[start].tag == .lifetime) return start + 1;
+            return null;
+        },
+        .literal => {
+            var i = start;
+            if (input[i].tag == .minus and i + 1 < input.len) i += 1;
+            return switch (input[i].tag) {
+                .int_lit, .float_lit, .char_lit, .byte_lit, .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit, .kw_true, .kw_false => i + 1,
+                else => null,
+            };
+        },
+        .block => {
+            if (input[start].tag != .l_brace) return null;
+            return (findMatchingDelim(input, start) orelse return null) + 1;
+        },
+        .tt => {
+            if (isOpenDelim(input[start].tag)) {
+                return (findMatchingDelim(input, start) orelse return null) + 1;
             }
-            if (isOpenDelim(input[i].tag)) {
+            return start + 1;
+        },
+        .vis => {
+            if (input[start].tag != .kw_pub) return start;
+            var i = start + 1;
+            if (i < input.len and input[i].tag == .l_paren) {
                 i = (findMatchingDelim(input, i) orelse return null) + 1;
-                if (std.mem.eql(u8, frag, "meta") and follow == null) return i;
-                continue;
             }
-            if (isCloseDelim(input[i].tag)) break;
-            if (is_ty_like or (i > start and input[i - 1].tag == .colon_colon)) {
-                if (input[i].tag == .lt) {
-                    angle_depth += 1;
+            return i;
+        },
+        .item => {
+            const end = skipFollowingItem(input, start);
+            if (end == start) return null;
+            return end;
+        },
+        .meta, .expr, .ty, .pat, .path, .stmt => {
+            const is_ty_like = kind == .ty or kind == .path;
+            var angle_depth: u32 = 0;
+            var i = start;
+            while (i < input.len) {
+                if (angle_depth == 0) {
+                    if (follow) |f| {
+                        if (i > start and tokEql(input[i], f)) return i;
+                    }
+                    // In `$($t:ty)*` there is no separator. A new type after a
+                    // completed path or group starts the next capture. Keep path
+                    // continuations, generic arguments and bounds together.
+                    if (repeated_type and i > start) {
+                        const prev = input[i - 1].tag;
+                        const next = input[i].tag;
+                        const complete = prev.isIdentLike() or prev == .kw_Self or prev == .gt or prev == .shr or isCloseDelim(prev);
+                        if (complete and (next.isIdentLike() or next == .kw_Self or next == .amp or next == .star or next == .l_bracket or
+                            (next == .l_paren and !prev.isIdentLike()))) return i;
+                    }
+                }
+                if (isOpenDelim(input[i].tag)) {
+                    i = (findMatchingDelim(input, i) orelse return null) + 1;
+                    if (kind == .meta and follow == null) return i;
+                    continue;
+                }
+                if (isCloseDelim(input[i].tag)) break;
+                if (is_ty_like or (i > start and input[i - 1].tag == .colon_colon)) {
+                    if (input[i].tag == .lt) {
+                        angle_depth += 1;
+                        i += 1;
+                        continue;
+                    }
+                }
+                if (angle_depth > 0) {
+                    if (input[i].tag == .lt) {
+                        angle_depth += 1;
+                    } else if (input[i].tag == .gt) {
+                        angle_depth -= 1;
+                    } else if (input[i].tag == .shr) {
+                        angle_depth = if (angle_depth >= 2) angle_depth - 2 else 0;
+                    }
                     i += 1;
                     continue;
                 }
-            }
-            if (angle_depth > 0) {
-                if (input[i].tag == .lt) {
-                    angle_depth += 1;
-                } else if (input[i].tag == .gt) {
-                    angle_depth -= 1;
-                } else if (input[i].tag == .shr) {
-                    angle_depth = if (angle_depth >= 2) angle_depth - 2 else 0;
+                if (follow == null and (input[i].tag == .comma or input[i].tag == .semi or input[i].tag == .fat_arrow)) {
+                    if (i > start) return i;
                 }
                 i += 1;
-                continue;
             }
-            if (follow == null and (input[i].tag == .comma or input[i].tag == .semi or input[i].tag == .fat_arrow)) {
-                if (i > start) return i;
-            }
-            i += 1;
-        }
-        return if (i > start) i else null;
+            return if (i > start) i else null;
+        },
     }
-
-    return start + 1;
 }
 
 fn substituteTemplate(
@@ -2083,18 +2203,39 @@ fn appendUniqueStr(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), item
 }
 
 fn isKnownPureBuiltin(name: []const u8) bool {
-    const builtins = [_][]const u8{
-        "cfg",           "concat",        "stringify",   "option_env",  "env",
-        "include_str",   "include_bytes", "line",        "column",      "file",
-        "module_path",   "compile_error", "format_args", "assert",      "assert_eq",
-        "assert_ne",     "debug_assert",  "panic",       "unreachable", "todo",
-        "unimplemented", "vec",           "format",      "println",     "eprintln",
-        "write",         "writeln",
+    const Kind = enum { cfg, concat, stringify, option_env, env, include_str, include_bytes, line, column, file, module_path, compile_error, format_args, assert, assert_eq, assert_ne, debug_assert, panic, unreachable_macro, todo, unimplemented, vec, format, println, eprintln, write, writeln };
+    const names = std.StaticStringMap(Kind).initComptime(.{
+        .{ "cfg", .cfg },
+        .{ "concat", .concat },
+        .{ "stringify", .stringify },
+        .{ "option_env", .option_env },
+        .{ "env", .env },
+        .{ "include_str", .include_str },
+        .{ "include_bytes", .include_bytes },
+        .{ "line", .line },
+        .{ "column", .column },
+        .{ "file", .file },
+        .{ "module_path", .module_path },
+        .{ "compile_error", .compile_error },
+        .{ "format_args", .format_args },
+        .{ "assert", .assert },
+        .{ "assert_eq", .assert_eq },
+        .{ "assert_ne", .assert_ne },
+        .{ "debug_assert", .debug_assert },
+        .{ "panic", .panic },
+        .{ "unreachable", .unreachable_macro },
+        .{ "todo", .todo },
+        .{ "unimplemented", .unimplemented },
+        .{ "vec", .vec },
+        .{ "format", .format },
+        .{ "println", .println },
+        .{ "eprintln", .eprintln },
+        .{ "write", .write },
+        .{ "writeln", .writeln },
+    });
+    return switch (names.get(name) orelse return false) {
+        .cfg, .concat, .stringify, .option_env, .env, .include_str, .include_bytes, .line, .column, .file, .module_path, .compile_error, .format_args, .assert, .assert_eq, .assert_ne, .debug_assert, .panic, .unreachable_macro, .todo, .unimplemented, .vec, .format, .println, .eprintln, .write, .writeln => true,
     };
-    for (builtins) |b| {
-        if (std.mem.eql(u8, name, b)) return true;
-    }
-    return false;
 }
 
 test "pending include path preserves the invocation and sibling modules" {
