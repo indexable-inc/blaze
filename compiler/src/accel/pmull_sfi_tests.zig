@@ -88,10 +88,7 @@ fn report(label: []const u8, bytes: usize, ns: u64) void {
 }
 test "ripgrep parity and aggregate SIMD time" {
     const io = t.io;
-    const dir = std.Io.Dir.openDirAbsolute(io, "/Volumes/Projects/tmp/big-repos/ripgrep", .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
+    const dir = try std.Io.Dir.cwd().openDir(io, @import("fixtures").ripgrep_root, .{ .iterate = true });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();
@@ -109,7 +106,7 @@ test "ripgrep parity and aggregate SIMD time" {
         bytes += src.len;
         files += 1;
     }
-    if (files == 0) return error.SkipZigTest;
+    try t.expect(files > 0);
     print("{d} files ", .{files});
     report("ripgrep", bytes, ns);
 }

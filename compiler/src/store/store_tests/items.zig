@@ -156,7 +156,7 @@ test "item_slice: comments, nested blocks, raw strings, char literals, lifetimes
 }
 
 test "item_slice: live ripgrep 105-file 1-core vs 18-core LPT parallel benchmark and body-edit stability" {
-    const root = "/Volumes/Projects/tmp/big-repos/ripgrep";
+    const root = @import("fixtures").ripgrep_root;
     const files = try item_slice.discoverRsFiles(gpa, root);
     defer item_slice.freeDiscoveredFiles(gpa, files);
     try std.testing.expectEqual(105, files.len);

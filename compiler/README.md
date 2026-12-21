@@ -11,6 +11,8 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Goal | Command, run in `compiler/` |
 |---|---|
 | Does it typecheck? | `zig build check` |
+| Fetch and verify the pinned ripgrep tree and its locked crates | `zig build fixtures` |
+| Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
 | Run the paired body fixtures and snapshot checks | `zig build test -Dfilter=sema.check --summary all` |
 | Before a pull request | `zig build test && zig fmt --check .` |
@@ -21,6 +23,10 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_TEST_LIMIT` the seconds
 one test may take. Tests must not depend on order. Never assert on elapsed time in `test`: assert the
 cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs one test at a time.
+
+The first test build needs curl, tar and network access for the ripgrep fixture.
+Zig caches the verified tree and registry in its build cache. Test workers receive
+that registry as CARGO_HOME. The runner prints each skipped test by name.
 
 A filter that matches nothing still passes, because five unnamed tests always run. If the summary
 says 5 tests, yours did not run.

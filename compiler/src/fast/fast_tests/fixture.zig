@@ -19,7 +19,7 @@ pub const Corpus = struct {
     bytes: usize = 0,
 
     pub fn load() !Corpus {
-        var c = Corpus{ .paths = try wp.collectRsFiles(a, t.io, "/Volumes/Projects/tmp/big-repos/ripgrep") };
+        var c = Corpus{ .paths = try wp.collectRsFiles(a, t.io, @import("fixtures").ripgrep_root) };
         errdefer c.deinit();
         try t.expectEqual(n, c.paths.len);
         for (c.paths, &c.sizes) |path, *size| {

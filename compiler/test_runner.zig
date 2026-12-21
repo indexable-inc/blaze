@@ -20,6 +20,8 @@ const times_path = ".zig-cache/blaze-test-times";
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--worker")) return work(init);
+    if (args.len != 2) return error.ExpectedFixtureCargoHome;
+    try init.environ_map.put("CARGO_HOME", args[1]);
     return supervise(init);
 }
 
@@ -72,6 +74,7 @@ const Result = struct { outcome: Outcome = .not_run, ns: u64 = 0 };
 const Run = struct {
     io: Io,
     exe: []const u8,
+    environ: *const std.process.Environ.Map,
     order: []const u32,
     results: []Result,
     limit: Io.Duration,
@@ -102,6 +105,7 @@ const Run = struct {
     fn one(run: *Run, slot: *?std.process.Child, index: u32) !Outcome {
         if (slot.* == null) slot.* = try std.process.spawn(run.io, .{
             .argv = &.{ run.exe, "--worker" },
+            .environ_map = run.environ,
             .stdin = .pipe,
             .stdout = .pipe,
         });
@@ -167,6 +171,7 @@ fn supervise(init: std.process.Init) !u8 {
     var run: Run = .{
         .io = io,
         .exe = try std.process.executablePathAlloc(io, arena),
+        .environ = init.environ_map,
         .order = order,
         .results = results,
         .limit = .fromSeconds(limit),

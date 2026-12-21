@@ -12,11 +12,21 @@ const aarch64 = @import("codegen/aarch64.zig");
 const jit = @import("codegen/jit.zig");
 const macho = @import("codegen/macho.zig");
 
-pub const ripgrep_root = "/Volumes/Projects/tmp/big-repos/ripgrep";
+pub const ripgrep_root = @import("fixtures").ripgrep_root;
 
 /// The JIT executes AArch64 instructions directly on the test host.
 pub fn requireArmJit() error{SkipZigTest}!void {
     if (!jit.arm_host) return error.SkipZigTest;
+}
+
+/// Linux arm64 can execute native arithmetic, but SVC #0x80 in an
+/// emitted image uses Darwin's syscall numbers and register convention.
+pub fn requireArmImage(image: *const aarch64.CompiledModule) error{SkipZigTest}!void {
+    try requireArmJit();
+    if (comptime @import("builtin").os.tag == .linux) {
+        if (std.mem.indexOfScalar(u32, image.words.items[0..image.code_words], aarch64.enc.svc(0x80)) != null)
+            return error.SkipZigTest;
+    }
 }
 
 /// Signed ARM64 Mach-O execution and writable MAP_JIT slabs require Apple silicon.
@@ -68,6 +78,7 @@ pub fn compileRunAndVerifyMachO(
     var compiled_jit = try compileNative(gpa, &lowered_jit.module);
     defer compiled_jit.deinit(gpa);
 
+    try requireArmImage(&compiled_jit);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
@@ -138,7 +149,7 @@ pub fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct {
     defer lowered.deinit(gpa);
     var compiled = try compileNative(gpa, &lowered.module);
     defer compiled.deinit(gpa);
-    try requireArmJit();
+    try requireArmImage(&compiled);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
     var passed: usize = 0;
@@ -183,6 +194,7 @@ pub fn checkAndRunWorkspaceWith(ws: *workspace.Workspace, comptime run: anytype)
     var compiled_jit = try compileNative(gpa, &lowered_jit.module);
     defer compiled_jit.deinit(gpa);
 
+    try requireArmImage(&compiled_jit);
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     return run(&arena, lowered_jit.main_fn orelse return error.MissingMain);

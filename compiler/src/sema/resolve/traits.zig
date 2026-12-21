@@ -299,12 +299,7 @@ fn checkTraitParity(ws: *workspace.Workspace, synthetic: bool) !void {
 
 test "trait_index ripgrep workspace parity" {
     const a = std.testing.allocator;
-    const root = "/Volumes/Projects/tmp/big-repos/ripgrep";
-    var dir = std.Io.Dir.openDirAbsolute(std.testing.io, root, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
-    defer dir.close(std.testing.io);
+    const root = @import("fixtures").ripgrep_root;
     var ws = try workspace.Workspace.loadFromPath(a, std.testing.io, root);
     defer ws.deinit(a);
     try checkTraitParity(&ws, false);

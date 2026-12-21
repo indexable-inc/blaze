@@ -239,10 +239,6 @@ test "e2e 17: multi-crate upstream ripgrep recursive walker CLI (matcher+lines+f
     try @import("../e2e_tests.zig").requireAppleSilicon();
     const gpa = testing.allocator;
     const io = testing.io;
-    Io.Dir.cwd().access(io, ripgrep_root, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
-    };
 
     const driver_src =
         \\use std::borrow::Cow;
