@@ -1,0 +1,345 @@
+//! Scalar graph text. Header is argument count, return type, arguments and
+//! temporaries. Terminators delimit blocks, numbered from zero.
+const std = @import("std");
+const host = @import("builtin");
+const g = @import("../flow/graph.zig");
+const Origin = @import("../body/hir.zig").Origin;
+const ty = @import("../types/ty.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const jit = @import("../../codegen/jit.zig");
+const lower = @import("lower.zig").lower;
+const eval = @import("eval.zig").eval;
+const A = std.mem.Allocator;
+const t = std.testing;
+
+const Words = struct {
+    tokens: @TypeOf(std.mem.tokenizeScalar(u8, "", ' ')),
+
+    fn init(line: []const u8) Words {
+        return .{ .tokens = std.mem.tokenizeScalar(u8, line, ' ') };
+    }
+    fn next(self: *Words) ![]const u8 {
+        return self.tokens.next() orelse error.MissingOperand;
+    }
+    fn number(self: *Words) !u32 {
+        return std.fmt.parseInt(u32, try self.next(), 10);
+    }
+    fn block(self: *Words) !g.Block {
+        return @fromBackingInt(try self.number());
+    }
+    fn copy(self: *Words, n: usize) !g.Operand {
+        const id = try self.number();
+        if (id >= n) return error.BadLocal;
+        return .{ .copy = .of(@fromBackingInt(id)) };
+    }
+};
+
+fn parse(arena: A, input: []const u8) !g.Body {
+    const origin: Origin = .{ .token = @fromBackingInt(0), .place = .{ .buffer = @fromBackingInt(0), .node = .none } };
+    var lines = std.mem.splitScalar(u8, input, ';');
+    var head = Words.init(lines.next() orelse return error.NoHeader);
+    const args = try head.number();
+    var locals: std.ArrayList(g.LocalInfo) = .empty;
+    while (head.tokens.next()) |word| {
+        const p = std.meta.stringToEnum(ty.Prim, word) orelse return error.BadPrimitive;
+        try locals.append(arena, .{ .ty = .prim(p), .mutable = true, .origin = origin });
+    }
+    const n = locals.items.len;
+    if (n <= args) return error.MissingLocals;
+    var blocks: std.ArrayList(g.BlockInfo) = .empty;
+    var statements: std.ArrayList(g.Statement) = .empty;
+    var targets: std.ArrayList(g.Target) = .empty;
+    var start: u32 = 0;
+    while (lines.next()) |line| {
+        var words = Words.init(line);
+        const first = try words.next();
+        const term: g.Terminator = if (std.mem.eql(u8, first, "ret"))
+            .return_
+        else if (std.mem.eql(u8, first, "goto"))
+            .{ .goto = try words.block() }
+        else if (std.mem.eql(u8, first, "switch")) blk: {
+            const value = try words.copy(n);
+            const otherwise = try words.block();
+            const offset: u32 = @intCast(targets.items.len);
+            while (words.tokens.next()) |k| {
+                try targets.append(arena, .{ .value = try std.fmt.parseInt(u128, k, 10), .block = try words.block() });
+            }
+            break :blk .{ .switch_int = .{
+                .value = value,
+                .ty = locals.items[@backingInt(value.copy.local)].ty,
+                .targets = .{ .start = offset, .len = @intCast(targets.items.len - offset) },
+                .otherwise = otherwise,
+            } };
+        } else {
+            const id = try std.fmt.parseInt(u32, first, 10);
+            if (id >= n) return error.BadLocal;
+            const opname = try words.next();
+            const value: g.Rvalue = if (std.mem.eql(u8, opname, "copy"))
+                .{ .use = try words.copy(n) }
+            else if (std.mem.eql(u8, opname, "cast"))
+                .{ .cast = .{
+                    .kind = .int_to_int,
+                    .ty = locals.items[id].ty,
+                    .value = try words.copy(n),
+                } }
+            else if (std.mem.eql(u8, opname, "neg") or std.mem.eql(u8, opname, "not"))
+                .{ .unary = .{
+                    .op = if (std.mem.eql(u8, opname, "neg")) .neg else .not,
+                    .value = try words.copy(n),
+                } }
+            else
+                .{ .binary = .{
+                    .op = std.meta.stringToEnum(g.BinaryOp, opname) orelse return error.BadOperation,
+                    .lhs = try words.copy(n),
+                    .rhs = try words.copy(n),
+                } };
+            if (words.tokens.next() != null) return error.ExtraOperand;
+            try statements.append(arena, .{ .assign = .{ .place = .of(@fromBackingInt(id)), .value = value } });
+            continue;
+        };
+        if (words.tokens.next() != null) return error.ExtraOperand;
+        try blocks.append(arena, .{
+            .statements = .{ .start = start, .len = @intCast(statements.items.len - start) },
+            .terminator = term,
+            .origin = origin,
+        });
+        start = @intCast(statements.items.len);
+    }
+    if (blocks.items.len == 0 or start != statements.items.len) return error.MissingTerminator;
+    for (blocks.items) |b| switch (b.terminator) {
+        .goto => |dest| if (@backingInt(dest) >= blocks.items.len) return error.BadTarget,
+        .switch_int => |sw| if (@backingInt(sw.otherwise.?) >= blocks.items.len) return error.BadTarget,
+        .return_ => {},
+        else => return error.GapTerminator,
+    };
+    for (targets.items) |dest| if (@backingInt(dest.block) >= blocks.items.len) return error.BadTarget;
+    const origins = try arena.alloc(Origin, start);
+    @memset(origins, origin);
+    return .{
+        .phase = .lowered,
+        .owner = .fromRaw(0),
+        .args = args,
+        .locals = locals.items,
+        .blocks = blocks.items,
+        .statements = statements.items,
+        .statement_origins = origins,
+        .targets = targets.items,
+        .operands = &.{},
+        .projections = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+    };
+}
+
+fn local(p: g.Place) !u32 {
+    if (p.path.len != 0) return error.GapProjection;
+    return @backingInt(p.local);
+}
+
+fn operand(op: g.Operand) !u32 {
+    return switch (op) {
+        .copy => |p| local(p),
+        .move, .constant => error.GapOperand,
+    };
+}
+
+pub fn dump(w: *std.Io.Writer, ts: ty.Types, body: *const g.Body) !void {
+    if (body.phase != .lowered or body.spread) return error.GapBody;
+    try w.print("{d}", .{body.args});
+    for (body.locals) |info| {
+        if (ts.tag(info.ty) != .prim) return error.GapType;
+        try w.print(" {s}", .{@tagName(ts.get(info.ty).prim)});
+    }
+    for (body.blocks) |block| {
+        if (block.cleanup) return error.GapCleanup;
+        const r = block.statements;
+        for (body.statements[r.start..][0..r.len]) |stmt| {
+            if (stmt != .assign) return error.GapStatement;
+            const dest = try local(stmt.assign.place);
+            switch (stmt.assign.value) {
+                .use => |v| try w.print("; {d} copy {d}", .{ dest, try operand(v) }),
+                .cast => |c| {
+                    if (c.kind != .int_to_int) return error.GapCast;
+                    try w.print("; {d} cast {d}", .{ dest, try operand(c.value) });
+                },
+                .unary => |u| {
+                    if (u.op == .ptr_metadata) return error.GapMetadata;
+                    try w.print("; {d} {s} {d}", .{ dest, @tagName(u.op), try operand(u.value) });
+                },
+                .binary => |b| try w.print("; {d} {s} {d} {d}", .{ dest, @tagName(b.op), try operand(b.lhs), try operand(b.rhs) }),
+                else => return error.GapRvalue,
+            }
+        }
+        switch (block.terminator) {
+            .return_ => try w.writeAll("; ret"),
+            .goto => |dest| try w.print("; goto {d}", .{@backingInt(dest)}),
+            .switch_int => |sw| {
+                const other = sw.otherwise orelse return error.GapExhaustive;
+                try w.print("; switch {d} {d}", .{ try operand(sw.value), @backingInt(other) });
+                for (body.targets[sw.targets.start..][0..sw.targets.len]) |item| {
+                    try w.print(" {d} {d}", .{ item.value, @backingInt(item.block) });
+                }
+            },
+            else => return error.GapTerminator,
+        }
+    }
+}
+
+fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
+    if (comptime jit.arm_host) {
+        var image = try @import("../../codegen/aarch64.zig").compileForTest(a, module);
+        defer image.deinit(a);
+        return jit.JitArena.load(a, &image);
+    }
+    if (comptime host.cpu.arch == .x86_64) {
+        var image = try @import("../../codegen/x86_64.zig").compileModule(a, module, if (host.os.tag == .windows) .native_win64 else .native);
+        defer image.deinit(a);
+        return jit.JitArena.load(a, &image);
+    }
+    return error.SkipZigTest;
+}
+
+fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
+    errdefer std.debug.print("graph {s}\n", .{source});
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const body = try parse(storage.allocator(), source);
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try dump(&w, ts, &body);
+    try t.expectEqualStrings(source, w.buffered());
+    try runCases(ts, &body, division);
+}
+
+fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
+    var module: ssa.Module = .{};
+    defer module.deinit(t.allocator);
+    try module.functions.ensureUnusedCapacity(t.allocator, 1);
+    const id = try module.addFunction(t.allocator, try lower(t.allocator, ts, body));
+    var code = try publish(t.allocator, &module);
+    defer code.deinit();
+    var guard = code.installCrashBacktrace();
+    defer guard.deinit();
+    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    var prng = std.Random.DefaultPrng.init(923485);
+    const rng = prng.random();
+    const width = 8 * @import("../layout/mod.zig").primitive(ts.get(body.locals[1].ty).prim).size;
+    const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - width));
+    const high = @as(u64, 1) << @intCast(width - 1);
+    const edges = [_]u64{ 0, 1, 2, 63, 64, 65, high, high - 1, mask };
+    const boundary = edges.len * edges.len;
+    for (0..boundary + 2048) |i| {
+        defer _ = scratch.reset(.retain_capacity);
+        const x = if (i < boundary) edges[i / edges.len] else rng.int(u64);
+        var y = if (i < boundary) edges[i % edges.len] else rng.int(u64);
+        if (division and (y & mask == 0 or (x & mask == high and y & mask == mask))) y = 1;
+        errdefer std.debug.print("inputs {x}, {x}\n", .{ x, y });
+        const expected = try eval(scratch.allocator(), ts, body, &.{ x, y });
+        try t.expectEqual(expected, @as(u128, run(x, y)));
+    }
+}
+
+test "rust.code lowered scalar graphs agree with native code" {
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    for ([_][]const u8{ "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64" }) |kind| {
+        for (std.enums.values(g.BinaryOp)) |op| {
+            const out = switch (op) {
+                .cmp, .offset => continue,
+                .eq, .ne, .lt, .le, .gt, .ge => "bool",
+                .shl, .shr, .add, .sub, .mul, .div, .rem, .bit_and, .bit_xor, .bit_or => kind,
+            };
+            var buf: [128]u8 = undefined;
+            const text = try std.fmt.bufPrint(&buf, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{ out, kind, kind, @tagName(op) });
+            try compare(ts, text, op == .div or op == .rem);
+        }
+    }
+    for ([_][]const u8{ "i", "u" }) |sign| {
+        for ([_][]const u8{ "add", "sub", "mul", "shl", "shr", "bit_xor", "bit_or", "bit_and" }) |op| {
+            var buf: [180]u8 = undefined;
+            const text = try std.fmt.bufPrint(&buf, "2 u64 {s}64 {s}64 {s}128 {s}128; 3 cast 1; 4 cast 2; 3 {s} 3 4; 3 shr 3 2; 0 cast 3; ret", .{ sign, sign, sign, sign, op });
+            try compare(ts, text, false);
+        }
+    }
+    for ([_][]const u8{
+        "2 i64 i64 i64 i8; 3 cast 1; 0 cast 3; ret",
+        "2 u64 u64 u64 u16; 3 cast 1; 0 cast 3; ret",
+        "2 i64 i64 i64 i32; 3 cast 1; 0 cast 3; ret",
+        "2 i64 i64 i64; 0 neg 1; ret",
+        "2 u64 u64 u64; 0 not 1; ret",
+    }) |source| try compare(ts, source, false);
+    try compare(ts, "2 u64 u64 u64 bool; 3 lt 1 2; switch 3 2 0 1; 0 copy 1; goto 3; 0 copy 2; goto 3; ret", false);
+    try compare(ts, "2 u64 u64 u64 u64; 3 mul 1 2; 3 add 3 1; 0 bit_xor 3 2; ret", false);
+}
+
+test "rust.code graph text faults and lowering refusals" {
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const Case = struct { source: []const u8, fault: anyerror };
+    for ([_]Case{
+        .{ .source = "1 u64", .fault = error.MissingLocals },
+        .{ .source = "0 u64; goto 1", .fault = error.BadTarget },
+        .{ .source = "1 u64 u64; switch 1 0 1 2", .fault = error.BadTarget },
+        .{ .source = "1 u64 u64; 0 copy 2; ret", .fault = error.BadLocal },
+        .{ .source = "1 u64 u64; 0 copy 1", .fault = error.MissingTerminator },
+        .{ .source = "1 u64 u64; 0 mul 1; ret", .fault = error.MissingOperand },
+        .{ .source = "1 u64 u64; ret 1", .fault = error.ExtraOperand },
+    }) |c| try t.expectError(c.fault, parse(a, c.source));
+    for ([_]Case{
+        .{ .source = "1 f32 f32; 0 copy 1; ret", .fault = error.GapFloat },
+        .{ .source = "1 u128 u128; 0 copy 1; ret", .fault = error.GapWideInteger },
+    }) |c| {
+        const body = try parse(a, c.source);
+        try t.expectError(c.fault, lower(t.allocator, ts, &body));
+    }
+    var early = try parse(a, "1 u64 u64; 0 copy 1; ret");
+    for ([_]g.Phase{ .built, .checked }) |phase| {
+        early.phase = phase;
+        try t.expectError(error.GraphNotLowered, lower(t.allocator, ts, &early));
+        var buf: [64]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try t.expectError(error.GapBody, dump(&w, ts, &early));
+    }
+}
+
+test "rust.code checked integer overflow flags agree with native code" {
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]ty.Prim{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 }) |p| {
+        const int = ty.Ty.prim(p);
+        const pair = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, int), .of(.ty, .bool) }) } });
+        var body = try parse(a, "2 bool u64 u64 u64; 3 add 1 2; 0 copy 3; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        locals[1].ty = int;
+        locals[2].ty = int;
+        locals[3].ty = pair;
+        body.locals = locals;
+        const statements = try a.dupe(g.Statement, body.statements);
+        body.statements = statements;
+        body.projections = &.{.{ .field = .{ .index = 1, .ty = .bool } }};
+        statements[1].assign.value.use.copy.path.len = 1;
+        for ([_]g.BinaryOp{ .add, .sub, .mul, .shl, .shr }) |op| {
+            errdefer std.debug.print("checked {s} {s}\n", .{ @tagName(p), @tagName(op) });
+            statements[0].assign.value = .{ .checked = .{ .op = op, .lhs = .{ .copy = .of(@fromBackingInt(1)) }, .rhs = .{ .copy = .of(@fromBackingInt(2)) } } };
+            try runCases(ts, &body, false);
+        }
+    }
+}
