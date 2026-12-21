@@ -345,8 +345,8 @@ test "MachO Delta: multi-page (>= 128 KB, 32+ pages) signed ARM64 Mach-O + APFS 
     try expect(growth.dirty_pages_rehashed >= 1 and growth.dirty_pages_rehashed <= 2);
     try verifyImage(grown, 77);
     std.debug.print("\n[MACHO_DELTA] mode={s} total_bytes={d} total_pages={d} cold_us={d:.1} delta_us={d:.1} dirty_pages={d} growth_us={d:.1} growth_dirty_pages={d} clonefile={}\n", .{
-        @tagName(builtin.mode), emitted.total_bytes, cache.n_code_slots, cold_us, delta_us,
-        stats.dirty_pages_rehashed, growth_us, growth.dirty_pages_rehashed, stats.used_clonefile,
+        @tagName(builtin.mode),     emitted.total_bytes, cache.n_code_slots,          cold_us,              delta_us,
+        stats.dirty_pages_rehashed, growth_us,           growth.dirty_pages_rehashed, stats.used_clonefile,
     });
 }
 
@@ -356,10 +356,8 @@ test "LayoutDict: O(1) polymorphic MAP_JIT generic_swap, generic_slice_copy, gen
     defer rt.deinit();
     try equal(3, rt.routines_compiled);
     inline for (.{
-        u8, u32, u64,
-        extern struct { words: [2]u64 },
-        extern struct { words: [3]u64 },
-        extern struct { bytes: [13]u8 },
+        u8,                              u32,                             u64,
+        extern struct { words: [2]u64 }, extern struct { words: [3]u64 }, extern struct { bytes: [13]u8 },
     }) |T| {
         // Common prefixes force findEq to inspect even the last byte of odd strides.
         var src: [5]T = undefined;
@@ -390,4 +388,125 @@ test "LayoutDict: O(1) polymorphic MAP_JIT generic_swap, generic_slice_copy, gen
     std.debug.print("\n[LAYOUT_DICT] mode={s} routines_compiled={d} total_code_bytes={d} types_verified=6\n", .{
         @tagName(builtin.mode), rt.routines_compiled, rt.total_code_bytes,
     });
+}
+
+test "lazy native run promotes indirect recursive calls once and leaves untaken branch cold" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const ssa = @import("../ir/ssa.zig");
+    const jit = @import("../codegen/jit.zig");
+    const aarch64 = @import("../codegen/aarch64.zig");
+    var module: ssa.Module = .{};
+    defer module.deinit(allocator);
+
+    const triangular = module.functions.items.len;
+    {
+        var b = try ssa.SsaBuilder.init(allocator, "triangular", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const n = try b.param(0);
+        const recurse = try b.createBlock();
+        const base = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ne, n, try b.constU64(0)), recurse, base);
+        try b.sealBlock(base);
+        b.switchToBlock(base);
+        try b.ret(n);
+        try b.sealBlock(recurse);
+        b.switchToBlock(recurse);
+        const prev = try b.sub(n, try b.constU64(1));
+        try b.ret(try b.add(n, try b.call(@intCast(triangular), .u64, &.{prev})));
+        _ = try module.addFunction(allocator, try b.finish());
+    }
+    const cold = blk: {
+        var b = try ssa.SsaBuilder.init(allocator, "cold", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        try b.ret(try b.constU64(99));
+        break :blk try module.addFunction(allocator, try b.finish());
+    };
+    const entry = blk: {
+        var b = try ssa.SsaBuilder.init(allocator, "entry", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const empty = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const input = try b.param(0);
+        try b.writeVar(0, 0, input);
+        try b.writeVar(1, 0, zero);
+        try b.branch(try b.cmp(.cmp_ne, input, zero), head, empty);
+        try b.sealBlock(empty);
+        b.switchToBlock(empty);
+        try b.ret(try b.call(cold, .u64, &.{input}));
+        b.switchToBlock(head);
+        const n = try b.readVar(0, head);
+        const total = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ne, n, zero), body, done);
+        try b.sealBlock(body);
+        b.switchToBlock(body);
+        const term = try b.callIndirect(try b.fnPtr(@intCast(triangular)), .u64, &.{n});
+        try b.writeVar(0, body, try b.sub(n, one));
+        try b.writeVar(1, body, try b.add(total, term));
+        try b.jump(head);
+        try b.sealBlock(head);
+        try b.sealBlock(done);
+        b.switchToBlock(done);
+        try b.ret(total);
+        break :blk try module.addFunction(allocator, try b.finish());
+    };
+
+    var eager = try aarch64.compileModule(allocator, &module, .native);
+    defer eager.deinit(allocator);
+    var reference = try jit.JitArena.loadNamed(allocator, &eager, &module);
+    defer reference.deinit();
+    var lazy: jit.Lazy = undefined;
+    var image = try lazy.prepare(allocator, &module);
+    defer image.deinit(allocator);
+    defer lazy.deinit();
+    var arena = try lazy.load(allocator, &image);
+    defer arena.deinit();
+    try lazy.promote(entry);
+    try equal(@as(usize, 1), lazy.count);
+    for ([_]u64{ 5, 7, 1 }) |input| {
+        const expected = try reference.call1(entry, input);
+        try equal(input * (input + 1) * (input + 2) / 6, expected);
+        try equal(expected, try arena.call1(entry, input));
+        try equal(@as(usize, 2), lazy.count);
+    }
+    try equal(@as(u64, 99), try arena.call1(entry, 0));
+    try equal(@as(usize, 3), lazy.count);
+}
+
+test "lazy native run CLI executes loop, indirect calls and recursion" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data =
+        \\fn inc(x: i64) -> i64 { x + 1 }
+        \\fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+        \\fn fact(x: i64) -> i64 { if x < 2 { 1 } else { x * fact(x - 1) } }
+        \\fn cold(x: i64) -> i64 { x + 17 }
+        \\fn main() -> i64 {
+        \\    let mut x = 0i64;
+        \\    while x < 5 { x = apply(inc, x); }
+        \\    if x > 5 { return cold(x); }
+        \\    fact(x)
+        \\}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "main.rs", allocator);
+    defer allocator.free(path);
+    const res = try std.process.run(allocator, io, .{
+        .argv = &.{ "zig-out/bin/blaze", "run", "--no-cache", "--stats", path },
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } },
+    });
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    errdefer std.debug.print("{s}{s}", .{ res.stdout, res.stderr });
+    try expect(res.term == .exited and res.term.exited == 120);
+    try expect(std.mem.indexOf(u8, res.stderr, "result=120 ") != null);
 }
