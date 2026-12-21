@@ -269,6 +269,10 @@ test "attached sysroot resolves in a consumer test workspace" {
 
 const outlines = @import("outlines");
 const Member = enum {
+    is_some,
+    is_none,
+    is_ok,
+    is_err,
     from_le,
     from_be,
     to_le,

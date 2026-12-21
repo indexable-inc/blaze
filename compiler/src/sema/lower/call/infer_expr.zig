@@ -349,11 +349,9 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                 if (args.len == 0) {
                     if (eq(u8, method, "unwrap") or eq(u8, method, "unwrap_or_default")) return payload;
                     if (option) {
-                        if (eq(u8, method, "is_some") or eq(u8, method, "is_none")) return typeck.TY_BOOL;
                         if (eq(u8, method, "as_ref")) return self.tctx.internOption(self.gpa, try self.tctx.internRef(self.gpa, payload, false));
                         if (eq(u8, method, "copied") or eq(u8, method, "cloned")) return self.tctx.internOption(self.gpa, self.tctx.derefType(payload));
                     } else {
-                        if (eq(u8, method, "is_ok") or eq(u8, method, "is_err")) return typeck.TY_BOOL;
                         if (eq(u8, method, "ok")) return self.tctx.internOption(self.gpa, payload);
                         if (eq(u8, method, "err")) return self.tctx.internOption(self.gpa, second);
                     }

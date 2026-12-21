@@ -104,6 +104,22 @@ pub fn dispatch(self: *FnLowerer, context: Call) anyerror!Val {
     // A concrete iterator owns its methods. Local SSA cursor handles instead
     // need inline lowering because their state cannot cross the call ABI.
     const base = self.tctx.derefAll(recv.ty);
+    if (self.ws.library_file) |library| {
+        if (self.ws.interner.lookup(meth_name)) |name| {
+            if (self.res.lookupMethod(self.concreteOwner(base, .empty), name)) |method| {
+                if (self.res.items.items(.file_id)[method] == library and self.takesReceiver(method)) {
+                    const tree = &self.ws.files.items(.ast)[library];
+                    const info = tree.fnInfo(self.res.items.items(.ast_node)[method]);
+                    const param = tree.nodes.items(.main_tok)[info.params[0]];
+                    const borrowed = self.ws.files.items(.lexed)[library].tokens.items(.tag)[param] == .amp;
+                    const source = self.ast().nodes.items(.tag)[recv_node];
+                    if (borrowed and context.depth == 0 and initial.ty == base and (source == .expr_call or source == .expr_method_call) and @import("../traits.zig").needsScopeDrop(self, base))
+                        try @import("../core/memory_drops.zig").trackDrop(self, recv.val, null, base, 0, true);
+                    return emitGenericItemCallWithReceiver(self, method, base, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+                }
+            }
+        }
+    }
     if (FnLowerer.receiverItem(self.tctx, base) != root.NONE and !self.iterators.contains(recv.val) and
         operation != .into_iter and self.iteratorNextMethod(base) != null)
     {

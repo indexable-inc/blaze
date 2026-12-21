@@ -73,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
         const s = try Source.init(a, expanded);
         try emitMethods(w, s);
     }
-    for (args[5..9]) |file| {
+    for (args[5 .. args.len - 1]) |file| {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, file, a, .limited(8 << 20));
         try emitMethods(w, try Source.init(a, bytes));
     }
@@ -112,15 +112,27 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try w.writeAll("};\n");
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[9], .data = out.written() });
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[args.len - 1], .data = out.written() });
 }
 
 fn emitMethods(w: *std.Io.Writer, s: Source) !void {
     var count: usize = 0;
     for (s.tags(), 0..) |tag, i| {
-        if (tag != .kw_impl or s.tags()[i + 1] != .ident or s.tags()[i + 2] != .l_brace) continue;
-        const end = try s.close(i + 2);
-        var j = i + 3;
+        if (tag != .kw_impl) continue;
+        var owner = i + 1;
+        if (s.tags()[owner] == .lt) {
+            const close = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), owner, .gt) orelse return error.InvalidImpl;
+            owner = close + 1;
+        }
+        if (s.tags()[owner] != .ident) continue;
+        var brace = owner + 1;
+        if (s.tags()[brace] == .lt) {
+            const close = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), brace, .gt) orelse return error.InvalidImpl;
+            brace = close + 1;
+        }
+        if (s.tags()[brace] != .l_brace) continue;
+        const end = try s.close(brace);
+        var j = brace + 1;
         while (j < end) : (j += 1) {
             if (s.tags()[j] != .kw_fn) continue;
             const open = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), j, .l_brace) orelse return error.MissingBody;
@@ -130,7 +142,7 @@ fn emitMethods(w: *std.Io.Writer, s: Source) !void {
                 j = last;
                 continue;
             }
-            try w.print(".{{.owner=\"{s}\",.name=\"{s}\",.source=\"{f}\"}},\n", .{ s.text(i + 1), s.text(j + 1), std.zig.fmtString(s.span(first, last)) });
+            try w.print(".{{.owner=\"{f}\",.name=\"{s}\",.source=\"{f}\"}},\n", .{ std.zig.fmtString(s.span(i + 1, brace - 1)), s.text(j + 1), std.zig.fmtString(s.span(first, last)) });
             count += 1;
             j = last;
         }
