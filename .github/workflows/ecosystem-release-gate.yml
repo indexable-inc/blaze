@@ -88,8 +88,13 @@ jobs:
           esac
 
           zig_url="https://ziglang.org/download/${ZIG_VERSION}/${zig_pkg}.${zig_ext}"
-          zig_root="${RUNNER_TEMP}/zig-${ZIG_VERSION}"
-          archive="${RUNNER_TEMP}/${zig_pkg}.${zig_ext}"
+          if command -v cygpath >/dev/null 2>&1; then
+            runner_temp="$(cygpath -u "${RUNNER_TEMP}")"
+          else
+            runner_temp="${RUNNER_TEMP}"
+          fi
+          zig_root="${runner_temp}/zig-${ZIG_VERSION}"
+          archive="${runner_temp}/${zig_pkg}.${zig_ext}"
           mkdir -p "$zig_root"
 
           curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$zig_url"
@@ -105,10 +110,12 @@ jobs:
           fi
 
           if [ "$zig_ext" = "zip" ]; then
-            if command -v unzip >/dev/null 2>&1; then
+            if command -v 7z >/dev/null 2>&1; then
+              7z x -y "-o${zig_root}" "$archive" >/dev/null
+            elif command -v unzip >/dev/null 2>&1; then
               unzip -q "$archive" -d "$zig_root"
             else
-              tar -xf "$archive" -C "$zig_root"
+              powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$archive")' -DestinationPath '$(cygpath -w "$zig_root")' -Force"
             fi
           else
             tar -xJf "$archive" -C "$zig_root"
