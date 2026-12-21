@@ -324,3 +324,139 @@ test "swarm21f mutex recovery and poison display" {
         \\}
     );
 }
+
+test "swarm21f exact slice pattern binds both words of a slice" {
+    try run(
+        \\fn read(parts: &[&[u8]]) -> usize {
+        \\    if let [part] = parts { return part.len() + part[1] as usize; }
+        \\    0
+        \\}
+        \\#[test] fn check() {
+        \\    let a: &[u8] = &[3u8, 7];
+        \\    assert_eq!(read(&[a, a]), 0);
+        \\    assert_eq!(read(&[a]), 9);
+        \\}
+    );
+}
+
+test "swarm21f slice rest checks both ends and binds suffix" {
+    try run(
+        \\fn read(values: &[u8]) -> u8 {
+        \\    if let [2, .., x, 8] = values { return x; }
+        \\    0
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(read(&[2, 8]), 0);
+        \\    assert_eq!(read(&[2, 4, 8]), 4);
+        \\    assert_eq!(read(&[2, 4, 6, 8]), 6);
+        \\    assert_eq!(read(&[2, 4, 6, 9]), 0);
+        \\    assert_eq!(read(&[1, 4, 6, 8]), 0);
+        \\}
+    );
+}
+
+test "swarm21f range pattern evaluates named constants" {
+    try run(
+        \\const LOW: usize = 3;
+        \\const HIGH: usize = 4 * 3;
+        \\fn inside(n: usize) -> bool {
+        \\    match n { LOW..=HIGH => true, _ => false }
+        \\}
+        \\#[test] fn check() {
+        \\    assert!(!inside(2));
+        \\    assert!(inside(3));
+        \\    assert!(inside(12));
+        \\    assert!(!inside(13));
+        \\}
+    );
+}
+
+test "swarm21f reference operands use the integer value" {
+    try run(
+        \\fn split(value: &u8) {
+        \\    assert_eq!(value & 15, 11);
+        \\    assert_eq!(value >> 4, 10);
+        \\}
+        \\#[test] fn check() { split(&171u8); }
+    );
+}
+
+test "swarm21f qualified tuple constructor" {
+    try run(
+        \\mod items { pub mod units { pub struct Count(pub u32); } }
+        \\#[test] fn check() {
+        \\    let n = items::units::Count(37u32);
+        \\    assert_eq!(n.0, 37);
+        \\}
+    );
+}
+
+test "swarm21f imported unit and Self tuple constructors" {
+    try run(
+        \\enum State { Empty, Full(u32) }
+        \\use State::Empty;
+        \\impl State {
+        \\    fn make(n: u32) -> Self { Self::Full(n) }
+        \\}
+        \\fn read(s: State) -> u32 {
+        \\    match s { State::Empty => 0, State::Full(n) => n }
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(read(Empty), 0);
+        \\    assert_eq!(read(State::make(17)), 17);
+        \\}
+    );
+}
+
+test "swarm21f mutex default initializes inner value" {
+    try run(
+        \\use std::sync::Mutex;
+        \\#[test] fn check() {
+        \\    let m: Mutex<u32> = Mutex::default();
+        \\    let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        \\    assert_eq!(*guard, 0);
+        \\}
+    );
+}
+
+test "swarm21f env reads a process variable with or without a diagnostic" {
+    try run(
+        \\use std::env::consts;
+        \\use std::env::consts::{ARCH, OS};
+        \\#[test] fn check() {
+        \\    assert!(ARCH.len() > 0);
+        \\    assert!(OS.len() > 0);
+        \\    assert_eq!(ARCH, consts::ARCH);
+        \\    assert_eq!(OS, consts::OS);
+        \\    assert_eq!(ARCH, std::env::consts::ARCH);
+        \\    assert_eq!(OS, std::env::consts::OS);
+        \\    let value: &'static str = env!("PATH");
+        \\    assert!(value.len() > 0);
+        \\    assert_eq!(value, env!("PATH", "missing search path"));
+        \\}
+    );
+}
+
+test "swarm21f continued format captures a constant alongside thirteen arguments" {
+    try run(
+        \\const COUNT: usize = 13;
+        \\#[test] fn check() {
+        \\    let text = format!(
+        \\        "{COUNT}: {} {} {} {} {} {} \
+        \\         {} {} {} {} {} {} {}",
+        \\        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
+        \\    );
+        \\    assert_eq!(text, "13: 1 2 3 4 5 6 7 8 9 10 11 12 13");
+        \\}
+    );
+}
+
+test "swarm21f V6 constructor preserves the unspecified address" {
+    try run(
+        \\use std::net::{IpAddr, Ipv6Addr};
+        \\#[test] fn check() {
+        \\    let addr = IpAddr::V6(Ipv6Addr::from([0u8; 16]));
+        \\    assert!(addr.is_unspecified());
+        \\}
+    );
+}
