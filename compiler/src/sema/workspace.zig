@@ -105,6 +105,7 @@ pub const Workspace = struct {
     global_registry_hits: usize = 0,
     dep_pack_hits: usize = 0,
     dep_pack_misses: usize = 0,
+    dep_heaps: std.ArrayListUnmanaged(@import("../store/dep_universe.zig").Heap) = .empty,
     dep_packs: std.AutoHashMapUnmanaged(CrateId, @import("parallel_loader.zig").Interface) = .empty,
     interner: cas.StringInterner,
     crates: std.MultiArrayList(CrateRow) = .{},
@@ -169,6 +170,8 @@ pub const Workspace = struct {
     }
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
+        for (self.dep_heaps.items) |*heap| heap.deinit();
+        self.dep_heaps.deinit(gpa);
         var packs = self.dep_packs.valueIterator();
         while (packs.next()) |pack| pack.deinit();
         self.dep_packs.deinit(gpa);

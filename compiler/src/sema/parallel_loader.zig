@@ -39,6 +39,7 @@ pub fn ensureShards(gpa: Allocator, ws: *Workspace, count: usize) !void {
     ws.shards = next;
 }
 
+const universe = @import("../store/dep_universe.zig");
 const registry = @import("../store/registry_store.zig");
 const dep_pack = @import("../store/dep_pack.zig");
 
@@ -90,6 +91,10 @@ const Job = struct {
     tier: SysrootTier = undefined,
     pack: ?Interface = null,
     scope: ?registry.Registry = null,
+    mapped: ?universe.Pending = null,
+    heap: ?universe.Heap = null,
+    heap_key: cas.ContentId = undefined,
+    heap_path: ?[]const u8 = null,
     registry_key: registry.Key = undefined,
 
     fn probe(self: *Job, tmp: Allocator, opts: api.LoadOptions, shared: ?registry.Registry) !void {
@@ -168,7 +173,16 @@ const Job = struct {
         const name = try ws.interner.intern(gpa, self.spec.name);
         const edition = try ws.interner.intern(gpa, "2024");
         const start: u32 = @intCast(ws.files.len);
-        if (self.local) |*local| {
+        if (self.heap) |heap| {
+            for (heap.files, 0..) |file, i| {
+                var row = file.row;
+                row.path = try ws.interner.intern(gpa, file.path);
+                try ws.files.append(gpa, row);
+                for (file.edges) |edge| try ws.mod_files.put(gpa, (@as(u64, start + i) << 32) | edge.node, start + edge.child);
+            }
+            try ws.dep_heaps.append(gpa, heap);
+            self.heap = null;
+        } else if (self.local) |*local| {
             for (0..local.files.len) |i| {
                 var row = local.files.get(i);
                 row.path = try ws.interner.intern(gpa, local.interner.get(row.path));
@@ -182,8 +196,8 @@ const Job = struct {
         } else if (self.root) |root| {
             _ = try root.emit(gpa, ws, 0);
         }
-        if (self.root != null) self.tier = api.detectSysrootTier(&ws.files.items(.ast)[start].summary);
-        try ws.crates.append(gpa, .{ .name = name, .edition = edition, .sysroot_tier = self.tier, .root_file = if (self.root == null) api.NONE else start, .file_start = start, .file_len = @intCast(ws.files.len - start), .dep_start = 0, .dep_len = 0 });
+        if (ws.files.len != start) self.tier = api.detectSysrootTier(&ws.files.items(.ast)[start].summary);
+        try ws.crates.append(gpa, .{ .name = name, .edition = edition, .sysroot_tier = self.tier, .root_file = if (ws.files.len == start) api.NONE else start, .file_start = start, .file_len = @intCast(ws.files.len - start), .dep_start = 0, .dep_len = 0 });
         ws.recordSysrootTier(self.tier);
         if (self.pack != null) {
             try self.attach(gpa, ws);
@@ -335,6 +349,7 @@ const Tasks = struct {
     ws: *Workspace,
     opts: api.LoadOptions,
     jobs: []Job,
+    heap_dir: ?std.Io.Dir = null,
     selected: []*Job = &.{},
 
     fn probe(self: *Tasks, i: usize, w: *Worker) void {
@@ -344,11 +359,36 @@ const Tasks = struct {
             return;
         };
         if (job.pack != null and self.opts.dep_interface_only) return;
+        if (job.scope != null) if (self.heap_dir) |dir| {
+            const a = self.ws.shards[w.worker_id].allocator();
+            job.heap_key = universe.identity(job.key, job.spec.root_path);
+            job.heap_path = std.fmt.allocPrint(a, "{s}.heap", .{std.fmt.bytesToHex(job.heap_key, .lower)}) catch |err| {
+                job.failure = err;
+                return;
+            };
+            job.mapped = universe.mapPending(a, self.io, dir, job.heap_path.?, job.heap_key) catch |err| switch (err) {
+                error.FileNotFound, error.Corrupt, error.AccessDenied => null,
+                else => {
+                    job.failure = err;
+                    return;
+                },
+            };
+            if (job.mapped != null) return;
+        };
         const stat = std.Io.Dir.cwd().statFile(self.io, job.spec.root_path, .{}) catch |err| {
             job.failure = err;
             return;
         };
         job.root_size = stat.size;
+    }
+    fn persist(self: *Tasks, i: usize, _: *Worker) void {
+        const job = &self.jobs[i];
+        const path = job.heap_path orelse return;
+        if (job.root == null) return;
+        universe.write(std.heap.smp_allocator, self.io, self.heap_dir.?, path, job.heap_key, self.ws, job.spec.crate_id) catch |err| switch (err) {
+            error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => {},
+            else => job.failure = err,
+        };
     }
     fn write(self: *Tasks, i: usize, _: *Worker) void {
         const job = self.selected[i];
@@ -368,6 +408,8 @@ const WorkItem = struct {
     payload: union(enum) {
         parse: *Node,
         expand: *Job,
+        block: struct { job: *Job, index: usize },
+        decode: *Job,
     },
 
     fn heavier(_: void, a: WorkItem, b: WorkItem) std.math.Order {
@@ -382,6 +424,7 @@ const Scheduler = struct {
     queue: std.PriorityQueue(WorkItem, void, WorkItem.heavier) = .empty,
     // Counts queued plus executing items. Only completion can create work.
     in_flight: usize = 0,
+    populate: bool = false,
     failure: ?anyerror = null,
     mutex: std.Io.Mutex = .init,
     wake_epoch: std.atomic.Value(u32) = .init(0),
@@ -482,6 +525,15 @@ const Scheduler = struct {
         defer scratch.deinit();
         while (self.take()) |item| {
             switch (item.payload) {
+                .block => |block| block.job.mapped.?.hashBlock(block.index),
+                .decode => |job| {
+                    job.heap = job.mapped.?.finish(a, job.spec.crate_id, job.spec.cfg, self.ws.compute_content_hashes) catch |err| blk: {
+                        if (err != error.Corrupt) job.failure = err;
+                        job.mapped.?.deinit();
+                        break :blk null;
+                    };
+                    job.mapped = null;
+                },
                 .parse => |node| node.load(a, &scratch, self.io, self.ws) catch |err| {
                     node.failure = err;
                 },
@@ -498,6 +550,22 @@ const Scheduler = struct {
             if (self.failure == null) switch (item.payload) {
                 .parse => |node| self.finishParse(node) catch |err| {
                     self.failure = err;
+                },
+                .block => |block| {
+                    const job = block.job;
+                    job.pending -= 1;
+                    if (job.pending == 0) self.push(.{ .priority = .{ .expansion = true }, .payload = .{ .decode = job } }) catch |err| {
+                        self.failure = err;
+                    };
+                },
+                .decode => |job| {
+                    if (job.heap == null and job.failure == null) {
+                        self.populate = true;
+                        job.root = self.enqueue(job, job.spec.root_path, 0, 0) catch |err| blk: {
+                            self.failure = err;
+                            break :blk null;
+                        };
+                    }
                 },
                 .expand => {},
             };
@@ -521,18 +589,29 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     defer arena.deinit();
     const tmp = arena.allocator();
     const jobs = try tmp.alloc(Job, specs.len);
-    for (jobs, specs) |*job, spec| job.* = .{ .spec = spec };
+    for (jobs, specs) |*job, spec| {
+        job.* = .{ .spec = spec };
+        job.spec.cfg.is_test = ws.include_tests;
+    }
     defer for (jobs) |*job| {
+        if (job.mapped) |mapped| mapped.deinit();
+        if (job.heap) |*heap| heap.deinit();
         if (job.pack) |*pack| pack.deinit();
     };
     const probe_start = std.Io.Clock.awake.now(io);
     var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
+    defer if (tasks.heap_dir) |dir| dir.close(io);
     // Borrow one directory across workers. Each job owns its hit counter.
     for (specs) |spec| {
         const pkg = spec.locked orelse continue;
         if (!isCratesIo(pkg)) continue;
         const home = try std.Io.Dir.openDirAbsolute(io, api.lookupEnv(opts.environ, "HOME") orelse return error.MissingHome, .{});
         defer home.close(io);
+        if (!std.mem.eql(u8, api.lookupEnv(opts.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1"))
+            tasks.heap_dir = home.createDirPathOpen(io, ".blaze/store/dep-heaps", .{}) catch |err| switch (err) {
+                error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => null,
+                else => return err,
+            };
         tasks.scope = try registry.Registry.open(std.heap.smp_allocator, io, home);
         break;
     }
@@ -541,12 +620,18 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     const parse_start = std.Io.Clock.awake.now(io);
     ws.dep_probe_ns = probe_start.durationTo(parse_start).nanoseconds;
     var sched = Scheduler{ .tmp = tmp, .io = io, .ws = ws };
+
     var misses: std.ArrayListUnmanaged(*Job) = .empty;
     for (jobs) |*job| {
         if (job.failure) |err| return err;
         if (job.pack != null and opts.dep_interface_only) continue;
         if (job.path != null and job.pack == null) try misses.append(tmp, job);
-        job.spec.cfg.is_test = ws.include_tests;
+        if (job.mapped) |mapped| {
+            job.pending = mapped.leaves.len;
+            for (0..job.pending) |i| try sched.push(.{ .priority = .{ .bytes = universe.block_size }, .payload = .{ .block = .{ .job = job, .index = i } } });
+            continue;
+        }
+        if (job.heap_path != null) sched.populate = true;
         const path = job.spec.root_path;
         job.root = try sched.enqueue(job, path, job.root_size, 0);
     }
@@ -559,7 +644,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     if (sched.failure) |err| return err;
     var count: usize = 0;
     for (jobs) |*job| {
-        count += if (job.local) |*local| local.files.len else job.paths.count();
+        count += if (job.heap) |heap| heap.files.len else if (job.local) |*local| local.files.len else job.paths.count();
         if (job.root) |root| try root.check(tmp);
         if (job.failure) |err| return err;
     }
@@ -567,6 +652,10 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     try ws.mod_files.ensureUnusedCapacity(gpa, @intCast(count));
     for (jobs) |*job| try job.publish(gpa, ws);
 
+    if (sched.populate) {
+        pool.parallelFor(jobs.len, &tasks, Tasks.persist);
+        for (jobs) |job| if (job.failure) |err| return err;
+    }
     if (misses.items.len == 0) return;
     tasks.selected = misses.items;
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(tasks.selected[0].path.?).?);

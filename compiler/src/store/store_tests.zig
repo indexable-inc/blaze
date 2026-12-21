@@ -1663,3 +1663,136 @@ test "env.index project pin and shell delta" {
         try t.expectEqual(1, std.mem.count(u8, out.buffered(), "$(false)"));
     }
 }
+
+const dh = @import("dep_universe.zig");
+const Workspace = @import("../sema/workspace.zig").Workspace;
+
+test "dep_universe BZDH maps expanded source, token and AST columns across atomic replacement" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key: [32]u8 = @splat(12);
+    const path = "test.heap";
+    const src =
+        \\macro_rules! make { () => { pub fn generated() -> u32 { 42 } } }
+        \\make!();
+        \\#[repr(C)] #[derive(Clone, Copy)] pub struct Pair { a: u32, b: u32 }
+        \\#[cfg(test)] fn only_in_tests() {}
+    ;
+    var ws = try Workspace.loadFromSource(gpa, "dep", src);
+    defer ws.deinit(gpa);
+    const fresh = ws.files.get(0);
+    try t.expectEqual(0, fresh.ast.summary.error_count);
+    try t.expect(std.mem.find(u8, fresh.src, "make!()") == null);
+    try t.expect(fresh.ast.derive_flags.count() != 0);
+    try dh.write(a, t.io, tmp.dir, path, key, &ws, 0);
+    var heap = try dh.open(a, t.io, tmp.dir, path, key, 27, .{}, true);
+    defer heap.deinit();
+
+    // A reader keeps its original inode even after another writer publishes.
+    var next = try Workspace.loadFromSource(gpa, "dep", "fn replacement() {}");
+    defer next.deinit(gpa);
+    const next_key: [32]u8 = @splat(13);
+    try dh.write(a, t.io, tmp.dir, path, next_key, &next, 0);
+    var replacement = try dh.open(a, t.io, tmp.dir, path, next_key, 1, .{}, false);
+    defer replacement.deinit();
+    try t.expectEqualStrings(next.files.get(0).src, replacement.files[0].row.src);
+    try t.expectEqual(@import("../cas.zig").zero_id, replacement.files[0].row.content_id);
+    try t.expectEqual(1, heap.files.len);
+    try t.expectEqualStrings(ws.interner.get(fresh.path), heap.files[0].path);
+    const got = heap.files[0].row;
+    try t.expectEqual(27, got.crate_id);
+    try t.expectEqualStrings(fresh.src, got.src);
+    try t.expectEqual(fresh.content_id, got.content_id);
+    try t.expectEqual(fresh.lexed.invalid_count, got.lexed.invalid_count);
+    try t.expectEqual(fresh.lexed.doc_comment_count, got.lexed.doc_comment_count);
+    try t.expectEqual(fresh.lexed.tokens.len, got.lexed.tokens.len);
+    for (0..fresh.lexed.tokens.len) |i| try t.expectEqualDeep(fresh.lexed.tokens.get(i), got.lexed.tokens.get(i));
+    try t.expectEqualDeep(fresh.ast.summary, got.ast.summary);
+    try t.expectEqual(fresh.ast.nodes.len, got.ast.nodes.len);
+    for (0..fresh.ast.nodes.len) |i| try t.expectEqualDeep(fresh.ast.nodes.get(i), got.ast.nodes.get(i));
+    try t.expectEqualSlices(u32, fresh.ast.extra_data.items, got.ast.extra_data.items);
+    inline for (.{ "cfg_test_nodes", "reprs", "derive_flags" }) |field| {
+        const expected = @field(fresh.ast, field);
+        const actual = @field(got.ast, field);
+        try t.expectEqual(expected.count(), actual.count());
+        var it = expected.iterator();
+        while (it.next()) |entry| try t.expectEqualDeep(entry.value_ptr.*, actual.get(entry.key_ptr.*) orelse return error.MissingMetadata);
+    }
+}
+
+test "dep_universe BZDH rejects wrong identity, damaged magic, changed payload and truncation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const key: [32]u8 = @splat(5);
+    const path = "test.heap";
+    var ws = try Workspace.loadFromSource(gpa, "dep", "pub struct A;");
+    defer ws.deinit(gpa);
+    try dh.write(a, t.io, tmp.dir, path, key, &ws, 0);
+    try t.expectError(error.Corrupt, dh.open(a, t.io, tmp.dir, path, @splat(6), 0, .{}, true));
+    const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .limited(1024 * 1024));
+    try t.expectEqualStrings("BZDH", bytes[0..4]);
+    for ([_]usize{ 0, bytes.len / 2, bytes.len - 1 }) |pos| {
+        bytes[pos] ^= 1;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        try t.expectError(error.Corrupt, dh.open(a, t.io, tmp.dir, path, key, 0, .{}, true));
+        bytes[pos] ^= 1;
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = bytes[0..4] });
+    try t.expectError(error.Corrupt, dh.open(a, t.io, tmp.dir, path, key, 0, .{}, true));
+}
+
+test "dep_universe parallel loader shares a multi-block module tree and honors opt-out" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // HOME injection needs PosixBlock.
+    const t = std.testing;
+    const loader = @import("../sema/parallel_loader.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const home_env = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{home}, 0);
+    const root = try std.fs.path.join(a, &.{ home, "lib.rs" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "pub mod child;" });
+    const child = try a.alloc(u8, dh.block_size * 2);
+    @memset(child, ' ');
+    const body = "pub fn answer() -> u32 {42}";
+    @memcpy(child[0..body.len], body);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child.rs", .data = child });
+    const spec = loader.CrateLoadSpec{ .name = "test_dep", .root_path = root, .crate_id = 0, .cfg = .{}, .locked = &.{
+        .name = "test-dep",
+        .version = "1.0.0",
+        .checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .source = "sparse+https://index.crates.io/",
+    } };
+    for (0..4) |i| {
+        var ws = try Workspace.initEmpty(gpa, false);
+        defer ws.deinit(gpa);
+        const vars = [_:null]?[*:0]const u8{ home_env.ptr, if (i == 2) "BLAZE_NO_DEP_HEAP=1" else "BLAZE_NO_DEP_HEAP=0" };
+        const opts = @import("../sema/workspace.zig").LoadOptions{ .environ = .{ .block = .{ .slice = &vars } }, .jobs = 3 };
+        var input = spec;
+        if (i == 3) input.cfg.features = &.{"different"};
+        if (i >= 2) {
+            try t.expectError(error.FileNotFound, loader.loadCratesParallel(gpa, t.io, &ws, opts, &.{input}));
+            continue;
+        }
+        try loader.loadCratesParallel(gpa, t.io, &ws, opts, &.{input});
+        try t.expectEqual(i, ws.dep_heaps.items.len);
+        try t.expectEqual(2, ws.files.len);
+        const node = ws.files.get(0).ast.rootItems()[0];
+        try t.expectEqual(@as(?u32, 1), ws.lookupModFile(0, node));
+        try t.expectEqualStrings(child, ws.files.get(1).src);
+        if (i == 0) {
+            try tmp.dir.deleteFile(t.io, "lib.rs");
+            try tmp.dir.deleteFile(t.io, "child.rs");
+        }
+    }
+}
