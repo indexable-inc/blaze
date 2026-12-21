@@ -168,35 +168,11 @@ const CfgParser = struct {
         // Key-value predicate: `target_os = "macos"`.
         if (self.peek() == .eq) {
             self.pos += 1;
-            if (self.peek() == .str_lit or self.peek() == .raw_str_lit) {
-                const val = unquoteStr(self.slice(self.pos));
+            const tok_tag = self.peek();
+            if (tok_tag == .str_lit or tok_tag == .raw_str_lit) {
+                const tok_text = self.slice(self.pos);
                 self.pos += 1;
-                if (std.mem.eql(u8, name, "target_arch")) return std.mem.eql(u8, self.env.target_arch, val);
-                if (std.mem.eql(u8, name, "target_os")) return std.mem.eql(u8, self.env.target_os, val);
-                if (std.mem.eql(u8, name, "target_family")) return std.mem.eql(u8, self.env.target_family, val);
-                if (std.mem.eql(u8, name, "target_env")) return std.mem.eql(u8, self.env.target_env, val);
-                if (std.mem.eql(u8, name, "target_pointer_width")) return std.mem.eql(u8, self.env.target_pointer_width, val);
-                if (std.mem.eql(u8, name, "target_endian")) return std.mem.eql(u8, self.env.target_endian, val);
-                if (std.mem.eql(u8, name, "target_vendor")) return std.mem.eql(u8, self.env.target_vendor, val);
-                if (std.mem.eql(u8, name, "target_abi")) return std.mem.eql(u8, self.env.target_abi, val);
-                if (std.mem.eql(u8, name, "panic")) return std.mem.eql(u8, self.env.panic_strategy, val);
-                const arm = std.mem.eql(u8, self.env.target_arch, "aarch64");
-                const x86 = std.mem.eql(u8, self.env.target_arch, "x86_64");
-                if (std.mem.eql(u8, name, "target_has_atomic") or
-                    std.mem.eql(u8, name, "target_has_atomic_load_store") or
-                    std.mem.eql(u8, name, "target_has_atomic_equal_alignment"))
-                {
-                    // Both supported 64-bit hosts have naturally aligned atomics through 64 bits.
-                    if (!(arm or x86) or !std.mem.eql(u8, self.env.target_pointer_width, "64")) return false;
-                    return std.mem.eql(u8, val, "8") or std.mem.eql(u8, val, "16") or
-                        std.mem.eql(u8, val, "32") or std.mem.eql(u8, val, "64") or std.mem.eql(u8, val, "ptr");
-                }
-                if (std.mem.eql(u8, name, "target_feature")) {
-                    if (arm) return std.mem.eql(u8, val, "neon");
-                    return x86 and (std.mem.eql(u8, val, "fxsr") or std.mem.eql(u8, val, "sse") or std.mem.eql(u8, val, "sse2"));
-                }
-                if (std.mem.eql(u8, name, "feature")) return self.env.hasFeature(val);
-                return false;
+                return self.evalKeyValue(name, tok_tag, tok_text);
             }
             return error.InvalidCfg;
         }
@@ -210,8 +186,46 @@ const CfgParser = struct {
         if (std.mem.eql(u8, name, "false")) return false;
         return false;
     }
+
+    fn evalKeyValue(self: *const CfgParser, name: []const u8, tok_tag: TokenTag, tok_text: []const u8) error{InvalidCfg}!bool {
+        var stack_buf: [512]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        const val = decodeStringToken(fba.allocator(), .{
+            .tag = tok_tag,
+            .text = tok_text,
+        }) catch return error.InvalidCfg;
+        if (std.mem.eql(u8, name, "target_arch")) return std.mem.eql(u8, self.env.target_arch, val);
+        if (std.mem.eql(u8, name, "target_os")) return std.mem.eql(u8, self.env.target_os, val);
+        if (std.mem.eql(u8, name, "target_family")) return std.mem.eql(u8, self.env.target_family, val);
+        if (std.mem.eql(u8, name, "target_env")) return std.mem.eql(u8, self.env.target_env, val);
+        if (std.mem.eql(u8, name, "target_pointer_width")) return std.mem.eql(u8, self.env.target_pointer_width, val);
+        if (std.mem.eql(u8, name, "target_endian")) return std.mem.eql(u8, self.env.target_endian, val);
+        if (std.mem.eql(u8, name, "target_vendor")) return std.mem.eql(u8, self.env.target_vendor, val);
+        if (std.mem.eql(u8, name, "target_abi")) return std.mem.eql(u8, self.env.target_abi, val);
+        if (std.mem.eql(u8, name, "panic")) return std.mem.eql(u8, self.env.panic_strategy, val);
+        const arm = std.mem.eql(u8, self.env.target_arch, "aarch64");
+        const x86 = std.mem.eql(u8, self.env.target_arch, "x86_64");
+        if (std.mem.eql(u8, name, "target_has_atomic") or
+            std.mem.eql(u8, name, "target_has_atomic_load_store") or
+            std.mem.eql(u8, name, "target_has_atomic_equal_alignment"))
+        {
+            // Both supported 64-bit hosts have naturally aligned atomics through 64 bits.
+            if (!(arm or x86) or !std.mem.eql(u8, self.env.target_pointer_width, "64")) return false;
+            return std.mem.eql(u8, val, "8") or std.mem.eql(u8, val, "16") or
+                std.mem.eql(u8, val, "32") or std.mem.eql(u8, val, "64") or std.mem.eql(u8, val, "ptr");
+        }
+        if (std.mem.eql(u8, name, "target_feature")) {
+            if (arm) return std.mem.eql(u8, val, "neon");
+            return x86 and (std.mem.eql(u8, val, "fxsr") or std.mem.eql(u8, val, "sse") or std.mem.eql(u8, val, "sse2"));
+        }
+        if (std.mem.eql(u8, name, "feature")) return self.env.hasFeature(val);
+        return false;
+    }
 };
 
+/// Strips outer string-literal delimiters without processing escape sequences.
+/// Retained for raw/unescaped slice callers (e.g. parser `#[path]`); macro
+/// expansion must use `decodeStringToken` so `.str_lit` escapes are decoded.
 pub fn unquoteStr(s: []const u8) []const u8 {
     if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') return s[1 .. s.len - 1];
     if (s.len >= 3 and s[0] == 'r') {
@@ -224,6 +238,14 @@ pub fn unquoteStr(s: []const u8) []const u8 {
         }
     }
     return s;
+}
+
+/// Decodes a `.str_lit` or `.raw_str_lit` token into its logical UTF-8 bytes
+/// via `lexer.unescapeStringLit`, preventing escape-sequence corruption when
+/// macro outputs are re-quoted as Rust string literals.
+fn decodeStringToken(a: Allocator, tok: MToken) error{ OutOfMemory, InvalidLiteral }![]u8 {
+    std.debug.assert(tok.tag == .str_lit or tok.tag == .raw_str_lit);
+    return lexer.unescapeStringLit(a, tok.text, tok.tag);
 }
 
 // ============================================================================
@@ -275,6 +297,7 @@ pub const ExpandError = error{
     UnknownMacro,
     NoMatchingRule,
     MissingVirtualFile,
+    InvalidLiteral,
 };
 
 pub const MacroImport = struct {
@@ -634,7 +657,7 @@ pub const MacroEngine = struct {
             }});
         }
         if (std.mem.eql(u8, name, "option_env")) {
-            const key = extractFirstStringArg(args);
+            const key = try extractFirstStringArg(a, args);
             const value: ?[]const u8 = for (opts.env_vars) |ev| {
                 if (std.mem.eql(u8, ev.key, key)) break ev.value;
             } else if (std.mem.eql(u8, key, "CARGO_PKG_VERSION")) cfg_env.package_version else null;
@@ -646,7 +669,7 @@ pub const MacroEngine = struct {
         if (std.mem.eql(u8, name, "include")) {
             const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
             if (expanded.len >= 2 and expanded[1].tag == .bang) return error.UnknownMacro;
-            const path = extractFirstStringArg(expanded);
+            const path = try extractFirstStringArg(a, expanded);
             const content = for (opts.virtual_files) |vf| {
                 if (std.mem.eql(u8, vf.path, path)) break vf.content;
             } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
@@ -661,7 +684,7 @@ pub const MacroEngine = struct {
             return try self.expandItems(included, cfg_env, nested, depth + 1) orelse included;
         }
         if (std.mem.eql(u8, name, "include_str")) {
-            const path = extractFirstStringArg(args);
+            const path = try extractFirstStringArg(a, args);
             for (opts.virtual_files) |vf| {
                 if (std.mem.eql(u8, vf.path, path)) {
                     const quoted = try quoteAsRustString(a, vf.content);
@@ -675,7 +698,7 @@ pub const MacroEngine = struct {
             return error.MissingVirtualFile;
         }
         if (std.mem.eql(u8, name, "include_bytes")) {
-            const path = extractFirstStringArg(args);
+            const path = try extractFirstStringArg(a, args);
             for (opts.virtual_files) |vf| {
                 if (std.mem.eql(u8, vf.path, path)) {
                     const quoted = try quoteAsRustByteString(a, vf.content);
@@ -817,7 +840,7 @@ pub const MacroEngine = struct {
             if (tok.tag == .bang) return error.UnknownMacro;
             if (tok.tag == .comma) continue;
             if (tok.tag == .str_lit or tok.tag == .raw_str_lit) {
-                try buf.appendSlice(a, unquoteStr(tok.text));
+                try buf.appendSlice(a, try decodeStringToken(a, tok));
             } else {
                 try buf.appendSlice(a, tok.text);
             }
@@ -1717,7 +1740,9 @@ fn needsSpaceBetween(prev: TokenTag, next: TokenTag) bool {
 
 fn quoteAsRustString(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
     try out.append(a, '"');
+    const hex = "0123456789abcdef";
     for (raw) |c| {
         switch (c) {
             '"' => try out.appendSlice(a, "\\\""),
@@ -1725,7 +1750,13 @@ fn quoteAsRustString(a: Allocator, raw: []const u8) Allocator.Error![]u8 {
             '\n' => try out.appendSlice(a, "\\n"),
             '\r' => try out.appendSlice(a, "\\r"),
             '\t' => try out.appendSlice(a, "\\t"),
-            else => try out.append(a, c),
+            else => if (c < 0x20 or c == 0x7f) {
+                try out.appendSlice(a, "\\x");
+                try out.append(a, hex[c >> 4]);
+                try out.append(a, hex[c & 0xf]);
+            } else {
+                try out.append(a, c);
+            },
         }
     }
     try out.append(a, '"');
@@ -1770,10 +1801,10 @@ fn readIncludedFile(a: Allocator, opts: ExpandOptions, rel_path: []const u8) ?[]
     return std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(8 * 1024 * 1024)) catch null;
 }
 
-fn extractFirstStringArg(args: []const MToken) []const u8 {
+fn extractFirstStringArg(a: Allocator, args: []const MToken) ExpandError![]const u8 {
     for (args) |tok| {
         if (tok.tag == .str_lit or tok.tag == .raw_str_lit) {
-            return unquoteStr(tok.text);
+            return try decodeStringToken(a, tok);
         }
     }
     return "";

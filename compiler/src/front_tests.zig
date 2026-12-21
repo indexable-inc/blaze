@@ -1037,3 +1037,57 @@ test "include! reports missing files and limits recursive inclusion" {
         .max_depth = 4,
     }));
 }
+
+test "concat! decodes string escapes without double-escaping and round-trips control bytes" {
+    const gpa = testing.allocator;
+    var engine = macro.MacroEngine.init(gpa);
+    defer engine.deinit();
+
+    const env = macro.CfgEnv{ .features = &.{"foo-bar"} };
+    const opts = macro.ExpandOptions{
+        .env_vars = &.{.{ .key = "A_B", .value = "\x1b[31m" }},
+    };
+
+    // Mixed escaped string, plain strings, newline, raw string, and unicode escape.
+    const mixed = try engine.expandInvocation(
+        gpa,
+        "concat",
+        "\"\\x1B[3\", \"5\", \"m\", \"\\n\", r\"\\x1B\", \"\\u{2713}\"",
+        &env,
+        opts,
+    );
+    defer gpa.free(mixed);
+    try testing.expectEqualStrings("\"\\x1b[35m\\n\\\\x1B\xe2\x9c\x93\"", mixed);
+
+    var mixed_lexed = try lexer.lex(gpa, mixed);
+    defer mixed_lexed.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), mixed_lexed.tokens.len);
+    try testing.expectEqual(lexer.TokenTag.str_lit, mixed_lexed.tokens.items(.tag)[0]);
+    try testing.expectEqual(lexer.TokenTag.eof, mixed_lexed.tokens.items(.tag)[1]);
+    const mixed_bytes = try lexer.unescapeStringLit(gpa, mixed_lexed.slice(mixed, 0), .str_lit);
+    defer gpa.free(mixed_bytes);
+    try testing.expectEqualStrings("\x1b[35m\n\\x1B\xe2\x9c\x93", mixed_bytes);
+
+    // ASCII control bytes (NUL, ESC, DEL) round-trip cleanly as \xHH.
+    const ctrl = try engine.expandInvocation(gpa, "concat", "\"\\x00\\x1B\\x7f\"", &env, opts);
+    defer gpa.free(ctrl);
+    try testing.expectEqualStrings("\"\\x00\\x1b\\x7f\"", ctrl);
+
+    var ctrl_lexed = try lexer.lex(gpa, ctrl);
+    defer ctrl_lexed.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), ctrl_lexed.tokens.len);
+    try testing.expectEqual(lexer.TokenTag.str_lit, ctrl_lexed.tokens.items(.tag)[0]);
+    try testing.expectEqual(lexer.TokenTag.eof, ctrl_lexed.tokens.items(.tag)[1]);
+    const ctrl_bytes = try lexer.unescapeStringLit(gpa, ctrl_lexed.slice(ctrl, 0), .str_lit);
+    defer gpa.free(ctrl_bytes);
+    try testing.expectEqualStrings("\x00\x1b\x7f", ctrl_bytes);
+
+    // Other macro string decoders (option_env!, cfg!) also decode .str_lit escapes.
+    const env_val = try engine.expandInvocation(gpa, "option_env", "\"A\\x5fB\"", &env, opts);
+    defer gpa.free(env_val);
+    try testing.expectEqualStrings("Some(\"\\x1b[31m\")", env_val);
+
+    const cfg_val = try engine.expandInvocation(gpa, "cfg", "feature = \"foo\\x2dbar\"", &env, opts);
+    defer gpa.free(cfg_val);
+    try testing.expectEqualStrings("true", cfg_val);
+}
