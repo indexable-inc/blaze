@@ -53,6 +53,12 @@ install
 check "installs stable" '[ "$($blaze --version)" = "blaze 1.0" ] && [ -f ~/.blaze/toolchain/input-1.0 ]'
 check "adds PATH once" 'install && [ "$(grep -c blaze/bin ~/.zshrc)" = 1 ]'
 check "asks the network three times" ': > "$LOG"; install && [ "$(wc -l < "$LOG")" -eq 3 ]'
+sh ci/stamp-install.sh 1.0 "$www/v1.0/SHA256SUMS" > "$work/stamped.sh"; plain=$script; script=$work/stamped.sh
+check "stamped, asks the network once" ': > "$LOG"; rm -rf ~/.blaze; install && [ "$(wc -l < "$LOG")" -eq 1 ] && [ "$($blaze --version)" = "blaze 1.0" ]'
+check "stamped, still installs canary" ': > "$LOG"; install --channel canary && [ "$($blaze --version)" = "blaze 2.0" ]'
+echo "00 blaze.tar.xz" > "$work/bad"
+check "refuses to stamp bad checksums" '! sh ci/stamp-install.sh 1.0 "$work/bad" > /dev/null 2>&1'
+script=$plain; install
 echo 3 > "$BREAKS"; : > "$LOG"; install --channel canary
 check "resumes where it stopped" '[ "$($blaze --version)" = "blaze 2.0" ] && grep -q "^210000 " "$LOG"'
 check "keeps one version" '[ "$(ls ~/.blaze/bin | grep -c "^blaze-[0-9]")" = 1 ]'
