@@ -13,6 +13,11 @@ const Test = struct {
     // A register test uses EQ/NE against zero instead of NZCV.
     reg: ?u5 = null,
 
+    fn useFlags(self: *Test, a: Allocator, code: *Code) !void {
+        if (self.reg) |r| try code.append(a, enc.cmpImm(r, 0));
+        self.reg = null;
+    }
+
     fn patch(self: Test, on_true: bool, target: u32, pos: usize) types.BranchPatch {
         const cond = if (on_true) self.cond else self.cond.invert();
         return .{
@@ -49,7 +54,7 @@ fn jump(allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches
     try code.append(allocator, enc.NOP);
 }
 
-pub fn native(allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches, func: *const ssa.Function, locs: []const types.Loc, i: u32, next: u32, tm: []types.Move, fm: []types.Move, fused: ?u32) types.CodegenError!void {
+pub fn native(cold: []const bool, allocator: Allocator, code: *Code, scratch: Allocator, patches: *Patches, func: *const ssa.Function, locs: []const types.Loc, i: u32, next: u32, tm: []types.Move, fm: []types.Move, fused: ?u32) types.CodegenError!void {
     const t = func.insts.items(.rhs)[i];
     const f = func.insts.items(.aux)[i];
     const short = func.insts.len <= 16384;
@@ -58,11 +63,13 @@ pub fn native(allocator: Allocator, code: *Code, scratch: Allocator, patches: *P
         return;
     }
 
-    const pred = try condition(allocator, code, func, locs, i, fused);
+    var pred = try condition(allocator, code, func, locs, i, fused);
     if (short and (tm.len == 0 or fm.len == 0)) {
         // Branch directly to a move-free edge. Prefer the other edge
         // for fallthrough when it is physically next.
         const direct_true = tm.len == 0 and (fm.len != 0 or t != next);
+        const target = if (direct_true) t else f;
+        if (cold.len != 0 and cold[target]) try pred.useFlags(allocator, code);
         try patches.append(scratch, pred.patch(direct_true, if (direct_true) t else f, code.items.len));
         try code.append(allocator, enc.NOP);
         try emit.emitParallelMoves(allocator, code, func, .native, if (direct_true) fm else tm);
@@ -72,6 +79,8 @@ pub fn native(allocator: Allocator, code: *Code, scratch: Allocator, patches: *P
     }
 
     // Both edges need local moves or the targets may require full-range B.
+    const hint = cold.len != 0 and cold[f];
+    if (hint) try pred.useFlags(allocator, code);
     const skip = code.items.len;
     try code.append(allocator, enc.NOP);
     try emit.emitParallelMoves(allocator, code, func, .native, tm);
@@ -79,8 +88,24 @@ pub fn native(allocator: Allocator, code: *Code, scratch: Allocator, patches: *P
     const delta = std.math.cast(i19, code.items.len - skip) orelse return error.BranchOutOfRange;
     code.items[skip] = if (pred.reg) |r|
         (if (pred.cond == .ne) enc.cbz(r, delta) else enc.cbnz(r, delta))
-    else
-        enc.bCond(pred.cond.invert(), delta);
+    else if (hint) enc.bcCond(pred.cond.invert(), delta) else enc.bCond(pred.cond.invert(), delta);
     try emit.emitParallelMoves(allocator, code, func, .native, fm);
     if (!short or f != next) try jump(allocator, code, scratch, patches, f);
+}
+
+// frame.finish resolves the displacement first. Only change bit 4 of an
+// NZCV branch to a proven cold target, never a register test or SFI guard.
+pub fn hintCold(cold: []const bool, words: []u32, patches: []const types.BranchPatch) void {
+    for (patches) |p| {
+        if (p.kind != .b_cond or !cold[p.target_block]) continue;
+        words[p.word_idx] = enc.bcCond(p.cond, @bitCast(@as(u19, @truncate(words[p.word_idx] >> 5))));
+    }
+}
+
+// Classify once, even when many guards share the same exit.
+pub fn coldBlocks(scratch: Allocator, func: *const ssa.Function) ![]const bool {
+    if (!enc.hasHbc() or func.blocks.items.len < 2 or std.mem.indexOfScalar(ssa.Op, func.insts.items(.op), .syscall) == null) return &.{};
+    const cold = try scratch.alloc(bool, func.blocks.items.len);
+    for (cold, 0..) |*slot, i| slot.* = func.isColdBlock(@intCast(i), null);
+    return cold;
 }

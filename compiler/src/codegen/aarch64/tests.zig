@@ -836,3 +836,135 @@ test "peephole selects shifted arms only with dead flags and a single entry" {
     alias[7] = alias[4];
     try expectStream(&alias, &alias);
 }
+
+const Scalar = enum {
+    cnt,
+    ctz,
+    abs,
+    smin,
+    smax,
+    umin,
+    umax,
+
+    fn build(op: Scalar, b: *ssa.SsaBuilder) !ssa.ValueId {
+        const x = try b.param(0);
+        switch (op) {
+            .cnt, .ctz => {
+                // The portable countLimb lowering in sema/lower/methods/integer.zig.
+                const mask = try b.constU64(std.math.maxInt(u64));
+                var v = try b.bitAnd(x, mask);
+                if (op == .ctz) v = try b.bitAnd(try b.bitXor(v, mask), try b.sub(v, try b.constU64(1)));
+                v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
+                const pairs = try b.constU64(0x3333_3333_3333_3333);
+                v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
+                v = try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), try b.constU64(0x0f0f_0f0f_0f0f_0f0f));
+                return b.lsr(try b.mul(v, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56));
+            },
+            .abs => {
+                const zero = try b.constU64(0);
+                const neg = try b.sub(zero, x);
+                return b.select(.u64, try b.cmp(.cmp_lt, x, zero), neg, x);
+            },
+            .smin, .smax, .umin, .umax => {
+                const y = try b.param(1);
+                const less = try b.cmp(if (op == .smin or op == .smax) .cmp_lt else .cmp_ult, x, y);
+                const min = op == .smin or op == .umin;
+                return b.select(.u64, less, if (min) x else y, if (min) y else x);
+            },
+        }
+    }
+
+    fn expected(op: Scalar, x: u64, y: u64) u64 {
+        const sx: i64 = @bitCast(x);
+        const sy: i64 = @bitCast(y);
+        return switch (op) {
+            .cnt => @popCount(x),
+            .ctz => @ctz(x),
+            .abs => @abs(sx),
+            .smin => @bitCast(@min(sx, sy)),
+            .smax => @bitCast(@max(sx, sy)),
+            .umin => @min(x, y),
+            .umax => @max(x, y),
+        };
+    }
+};
+
+test "CSSC Apple Silicon scalar lowering beats portable code and matches edge cases" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos or !enc.hasCssc()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const cases = [_]u64{ 0, 1, 1 << 63, std.math.maxInt(i64), std.math.maxInt(u64), @bitCast(@as(i64, -42)) };
+    for ([_]Scalar{ .cnt, .ctz, .abs, .smin, .smax, .umin, .umax }, [_]u32{ enc.cnt(0, 0), enc.ctz(0, 0), enc.abs(0, 0), enc.smin(0, 0, 0), enc.smax(0, 0, 0), enc.umin(0, 0, 0), enc.umax(0, 0, 0) }) |op, opcode| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, @tagName(op), &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try op.build(&b));
+        _ = try module.addFunction(a, try b.finish());
+        var native = try compileModule(a, &module, .native);
+        defer native.deinit(a);
+        var portable = blk: {
+            enc.testDisableExtensions = true;
+            defer enc.testDisableExtensions = false;
+            break :blk try compileModule(a, &module, .native);
+        };
+        defer portable.deinit(a);
+        const mask: u32 = if (op == .cnt or op == .ctz or op == .abs) 0xffff_fc00 else 0xffe0_fc00;
+        for (native.words.items[0..native.code_words]) |word| {
+            if (word & mask == opcode) break;
+        } else return error.MissingScalarInstruction;
+        try std.testing.expect(native.code_words < portable.code_words);
+        for (cases, 0..) |x, i| {
+            const y = cases[cases.len - i - 1];
+            const expected = op.expected(x, y);
+            try std.testing.expectEqual(expected, try jit.runJitRaw(portable.words.items, x, y, 0));
+            try std.testing.expectEqual(expected, try jit.runJitRaw(native.words.items, x, y, 0));
+        }
+    }
+}
+
+test "HBC native bounds guard hints only the cold exit edge" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "guard", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const hot = try b.createBlock();
+    const cold = try b.createBlock();
+    const x = try b.param(0);
+    try b.branch(try b.cmp(.cmp_ult, x, try b.constU64(7)), hot, cold);
+    b.switchToBlock(hot);
+    try b.ret(x);
+    b.switchToBlock(cold);
+    try b.ret(try b.syscall(1, &.{x}));
+    _ = try module.addFunction(a, try b.finish());
+    var out = try compileModule(a, &module, .native);
+    defer out.deinit(a);
+    for (out.words.items[0..out.code_words]) |word| {
+        if (word & 0xff00_000f != enc.bCond(.cs, 0)) continue;
+        return std.testing.expectEqual(enc.hasHbc(), word & 16 != 0);
+    }
+    return error.MissingLocalBranch;
+}
+
+test "HBC Apple Silicon executes both arms of BC.cond" {
+    try std.testing.expectEqual(@as(u32, 0x5400_0072), enc.bcCond(.cs, 3));
+    try std.testing.expectEqual(@as(u32, 0x54ff_fff1), enc.bcCond(.ne, -1));
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos or !enc.hasHbc()) return error.SkipZigTest;
+    const words = [_]u32{ enc.cmpImm(0, 7), enc.bcCond(.cs, 3), enc.movReg(0, 1), enc.RET, enc.movReg(0, 2), enc.RET };
+    try std.testing.expectEqual(11, try jit.runJitRaw(&words, 6, 11, 22));
+    try std.testing.expectEqual(22, try jit.runJitRaw(&words, 7, 11, 22));
+}
+
+test "CSSC signed and unsigned immediate limits and W forms" {
+    try std.testing.expectEqual(@as(u32, 0x5ac01c41), enc.cntW(1, 2));
+    try std.testing.expectEqual(@as(u32, 0x5ac01841), enc.ctzW(1, 2));
+    try std.testing.expectEqual(@as(u32, 0x5ac02041), enc.absW(1, 2));
+    try std.testing.expectEqual(@as(u32, 0x11ca0041), enc.sminImmW(1, 2, -128));
+    try std.testing.expectEqual(@as(u32, 0x11cffc41), enc.uminImmW(1, 2, 255));
+    if (!enc.hasCssc()) return;
+    for ([_]u32{ enc.sminImm(0, 0, -128), enc.smaxImm(0, 0, 127), enc.uminImm(0, 0, 255), enc.umaxImm(0, 0, 255) }, [_]u64{ 0, 0, 256, 1 }, [_]u64{ @bitCast(@as(i64, -128)), 127, 255, 255 }) |word, x, want| {
+        try std.testing.expectEqual(want, try jit.runJitRaw(&.{ word, enc.RET }, x, 0, 0));
+    }
+}
