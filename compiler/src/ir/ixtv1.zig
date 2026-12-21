@@ -477,7 +477,7 @@ fn graph(w: *Writer, f: *const ssa.Function, frame: ?u16, vmap: ?[]const u32) !v
     if (frame) |size| try g.allocation(size);
 }
 
-pub fn emitFromSsa(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_words: []const u32, frame_size: u16) ![]u8 {
+pub fn emitFromSsa(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_words: []const u32, frame_size: u32) ![]u8 {
     if (frame_size > 65520) return error.FrameTooLarge;
     if (code_words.len > std.math.maxInt(u32) / 4) return error.PacketOverflow;
     var w = Writer{ .gpa = gpa };
@@ -491,7 +491,7 @@ pub fn emitFromSsa(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const 
     try graph(&w, pre_fn, null, null);
     const vmap = try buildPostVregMap(gpa, pre_fn, post_fn);
     defer gpa.free(vmap);
-    try graph(&w, post_fn, frame_size, vmap);
+    try graph(&w, post_fn, @intCast(frame_size), vmap);
     const shared = @min(pre_fn.blocks.items.len, post_fn.blocks.items.len);
     try w.put(u16, shared);
     for (0..shared) |b| {

@@ -983,3 +983,57 @@ test "workspace: inherited cfg_if discovers nested disk modules and resolves ree
     const file = out.items.items(.file_id)[item];
     try testing.expect(std.mem.endsWith(u8, ws.interner.get(ws.files.items(.path)[file]), "/a/b.rs"));
 }
+
+test "include! splices items at the root and inside a module without extra semicolons" {
+    const gpa = testing.allocator;
+    const items = "type Word = u32; const N: Word = 7; const fn get() -> Word { N }";
+    const src =
+        \\include!("sub.rs");
+        \\mod inner { include!("value.rs"); }
+    ;
+    try testing.expectEqual(macro.MacroEngine.Expansion.include, macro.MacroEngine.expansion(src));
+    const expanded = try macro.MacroEngine.expandSource(gpa, src, &.{}, .{ .virtual_files = &.{
+        .{ .path = "sub.rs", .content = items },
+        .{ .path = "value.rs", .content = "const VALUE: u32 = super::get();" },
+    } }) orelse return error.MissingExpansion;
+    defer gpa.free(expanded);
+    const expected = items ++ " mod inner { const VALUE: u32 = super::get(); }";
+    var want = try lexer.lex(gpa, expected);
+    defer want.deinit(gpa);
+    var got = try lexer.lex(gpa, expanded);
+    defer got.deinit(gpa);
+    try testing.expectEqual(want.tokens.len, got.tokens.len);
+    for (0..want.tokens.len) |i|
+        try testing.expectEqualStrings(want.slice(expected, i), got.slice(expanded, i));
+}
+
+test "include! resolves nested paths relative to the included file and skips disabled calls" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/items.rs", .data =
+        \\#[cfg(any())] include!("absent.rs");
+        \\include!("leaf.rs");
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/leaf.rs", .data = "const RESULT: bool = cfg!(all());" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const expanded = try macro.MacroEngine.expandSource(gpa,
+        \\include!(concat!("sub/", "items.rs"));
+    , &.{}, .{ .io = io, .base_dir = base }) orelse return error.MissingExpansion;
+    defer gpa.free(expanded);
+    try testing.expect(std.mem.indexOf(u8, expanded, "RESULT") != null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "true") != null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "absent") == null);
+}
+
+test "include! reports missing files and limits recursive inclusion" {
+    const src = "include!(\"self.rs\");";
+    try testing.expectError(error.MissingVirtualFile, macro.MacroEngine.expandSource(testing.allocator, src, &.{}, .{}));
+    try testing.expectError(error.MaxExpansionDepth, macro.MacroEngine.expandSource(testing.allocator, src, &.{}, .{
+        .virtual_files = &.{.{ .path = "self.rs", .content = src }},
+        .max_depth = 4,
+    }));
+}

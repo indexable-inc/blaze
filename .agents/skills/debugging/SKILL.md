@@ -343,3 +343,14 @@ combined with `O_NOFOLLOW`. Never replay a create or truncate call.
 Never report a cause you have not removed. Never report a speedup that has no before and after
 from the same lines of the same files. Where the profile cannot answer, give the gap a counter
 or a line in the profile (`slow-is-p0-traced`).
+
+### Symbolicate a stripped Zig Mach-O crash on macOS
+
+For a diagnostic build, after aarch64.compileModule in compiler/src/main.zig, emit a map with
+`for (compiled.fn_byte_offsets.items, lowered.module.functions.items) |off, fun| std.debug.print("MAP {d} {s}\\n", .{ off + 4096, fun.name });`
+when __text starts at image offset 4096 (check with otool). Capture build stderr in "$map" and use the same build's "$ips" report. Remove instrumentation after diagnosis.
+
+```sh
+tail -n +2 "$ips" | jq -r '.threads[.faultingThread].frames[] | select(.imageIndex == 0) | .imageOffset' |
+awk 'NR==FNR {if($1=="MAP"){off[++n]=$2;name[n]=$3}next} {for(i=n;i>0;i--) if(off[i]<=$1){print $1,name[i],$1-off[i];break}}' "$map" -
+```

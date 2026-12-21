@@ -5363,3 +5363,44 @@ test "JIT per-test watchdog kills infinite loop test and continues to next test"
     try std.testing.expect(elapsed.raw.toMilliseconds() < 1000);
     try std.testing.expect(try arena.callTestWithTimeout(tests[1 - hangs].fn_id, 1000) == .passed);
 }
+
+test "collect-errors preserves match control flow for inferred Result payloads" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "payload",
+        \\fn main() {
+        \\    let r: Result<_, u32> = Ok(42u32);
+        \\    let n = match r { Ok(value) => value, Err(_) => 0u32 };
+        \\    assert_eq!(n, 42u32);
+        \\}
+    , .{});
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var out = try lowerWorkspace(gpa, &ws, &res, &tc, .{ .collect_errors = 200 });
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(0, out.diagnostics.items.len);
+    try @import("../../ir/opt.zig").validateModule(gpa, &out.module);
+}
+
+test "qualified Ok and Err retain the user enum discriminants" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "variants",
+        \\enum Outcome { Special(u32), Ok(u32), Err(u32) }
+        \\struct Pair { a: u64, b: u64 }
+        \\enum Envelope<T> { Empty, Ok(T) }
+        \\fn make() -> Envelope<Pair> { Envelope::Ok(Pair { a: 17, b: 25 }) }
+        \\fn read(x: Outcome) -> u32 {
+        \\    match x { Outcome::Special(_) => 0, Outcome::Ok(n) => n, Outcome::Err(n) => n + 1 }
+        \\}
+        \\#[test] fn check_variants() {
+        \\    assert_eq!(read(Outcome::Ok(42)), 42);
+        \\    assert_eq!(read(Outcome::Err(41)), 42);
+        \\    let sum = match make() { Envelope::Ok(p) => p.a + p.b, Envelope::Empty => 0 };
+        \\    assert_eq!(sum, 42u64);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_variants", 1);
+}

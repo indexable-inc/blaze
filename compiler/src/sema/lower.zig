@@ -679,6 +679,9 @@ pub const FnLowerer = struct {
     tctx: *typeck.TypeContext,
     out: *LoweredModule,
     opts: LowerOptions,
+    // TY_ERROR also denotes an uninferred payload. Only propagate poison after
+    // this function has actually recovered a diagnostic.
+    recovering: bool = false,
 
     file_id: FileId,
     scope: resolve.ScopeId = 0,
@@ -758,6 +761,7 @@ pub const FnLowerer = struct {
         const diag = self.diagnostic(err, fallback_node);
         self.clearNotedError();
         try self.out.addDiagnostic(self.gpa, diag);
+        self.recovering = true;
         return true;
     }
 
@@ -973,7 +977,7 @@ pub const FnLowerer = struct {
     // Follow thin references until the target or a built-in unsizing step.
     // Each user-defined step can return a pointer unrelated to the receiver.
     pub fn coerceReference(self: *FnLowerer, input: Val, ty: TypeId) anyerror!Val {
-        if (self.opts.collect_errors > 1 and input.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and input.ty == typeck.TY_ERROR) return self.poisonVal();
         if (ty >= self.tctx.types.len or self.tctx.isFatDyn(ty)) return input;
         const target = self.tctx.types.items(.tag)[ty];
         const mutable = target == .ref_mut;
@@ -1044,7 +1048,7 @@ pub const FnLowerer = struct {
     }
 
     pub fn coercePair(self: *FnLowerer, original: Val, ty: TypeId) anyerror!Val {
-        if (self.opts.collect_errors > 1 and original.ty == typeck.TY_ERROR) return self.poisonVal();
+        if (self.recovering and original.ty == typeck.TY_ERROR) return self.poisonVal();
         const v = try self.coerceReference(original, ty);
         if (v.kind == .void_val or v.ty == ty and isPairKind(v.kind)) return v;
         // Consume local adapters while their closure bindings are still in scope.
@@ -1130,7 +1134,7 @@ pub const FnLowerer = struct {
     }
 
     pub fn bindVal(self: *FnLowerer, name: SymId, input: Val, declared_ty: TypeId) !void {
-        if (self.opts.collect_errors > 1 and input.ty == typeck.TY_ERROR) {
+        if (self.recovering and input.ty == typeck.TY_ERROR) {
             if (name == .empty) return;
             const vid = self.allocVarId();
             const z = try self.poisonVal();
