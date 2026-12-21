@@ -2,6 +2,7 @@ const std = @import("std");
 const os = @import("builtin").os.tag;
 const item_slice = @import("item_slice.zig");
 const item_store = @import("item_store.zig");
+const WorkspaceAstCache = @import("ast_splice.zig").WorkspaceAstCache;
 const c = std.c;
 const Alloc = std.mem.Allocator;
 const limit = 65536;
@@ -68,16 +69,13 @@ const File = struct {
     path: [:0]u8,
     rel_path: []const u8,
     fd: i32 = -1,
-    src: []u8 = &.{},
-    sliced: item_slice.SlicedFile = .{},
+    total_items: usize = 0,
     pending_sig_changed: u64 = 0,
     pending_body_only_changed: u64 = 0,
     retry: bool = false,
     fn deinit(f: *File, g: Alloc) void {
         if (f.fd >= 0) _ = c.close(f.fd);
         g.free(f.path);
-        g.free(f.src);
-        f.sliced.deinit(g);
     }
     fn source(f: *File, g: Alloc) ![]u8 {
         if (f.fd < 0) return &.{};
@@ -247,6 +245,8 @@ pub const Daemon = struct {
     }
     g: Alloc,
     store: item_store.ItemStore,
+    // Owned exclusively by the notification loop after startup.
+    ast: WorkspaceAstCache,
     addr: c.sockaddr.un,
     files: []File,
     kq: i32,
@@ -279,6 +279,7 @@ pub const Daemon = struct {
             .g = gpa,
             .addr = addr,
             .store = try item_store.ItemStore.init(gpa, cfg.store_dir),
+            .ast = WorkspaceAstCache.init(gpa),
             .files = undefined,
             .kq = undefined,
             .wake = undefined,
@@ -286,6 +287,7 @@ pub const Daemon = struct {
             .thread = undefined,
         };
         errdefer d.store.deinit(gpa);
+        errdefer d.ast.deinit();
         d.kq = c.kqueue();
         if (d.kq < 0) return error.KqueueFailed;
         errdefer _ = c.close(d.kq);
@@ -351,6 +353,7 @@ pub const Daemon = struct {
                 _ = c.close(d.kq);
                 for (d.files) |*f| f.deinit(d.g);
                 d.g.free(d.files);
+                d.ast.deinit();
                 d.store.deinit(d.g);
                 d.g.destroy(d);
                 return;
@@ -386,20 +389,18 @@ pub const Daemon = struct {
             }
         }
         const src = try f.source(d.g);
-        errdefer d.g.free(src);
-        const sliced = try item_slice.sliceSource(d.g, src);
+        defer d.g.free(src);
+        // Prime before listening, then re-splice on vnode notifications even
+        // without a client. Commit counters only after a successful refresh.
+        const edit = try d.ast.applyEdit(f.path, src);
         if (!initial) {
-            const diff = item_slice.diffSlicedFiles(f.src, f.sliced.items.items, src, sliced.items.items);
-            d.dirty_sig_changed += diff.sig_changed;
-            d.dirty_body_only_changed += diff.body_only_changed;
-            f.pending_sig_changed += diff.sig_changed;
-            f.pending_body_only_changed += diff.body_only_changed;
+            d.dirty_sig_changed += edit.diff.sig_changed;
+            d.dirty_body_only_changed += edit.diff.body_only_changed;
+            f.pending_sig_changed += edit.diff.sig_changed;
+            f.pending_body_only_changed += edit.diff.body_only_changed;
         }
-        d.total.store(d.totalTrackedItems() - f.sliced.items.items.len + sliced.items.items.len, .release);
-        f.sliced.deinit(d.g);
-        d.g.free(f.src);
-        f.src = src;
-        f.sliced = sliced;
+        d.total.store(d.totalTrackedItems() - f.total_items + edit.total_items, .release);
+        f.total_items = edit.total_items;
     }
     // Process every vnode in the returned batch before servicing the listener.
     fn events(d: *Daemon, drain: bool) !bool {
@@ -495,7 +496,7 @@ pub const Daemon = struct {
                     r.status = .not_found;
                     return;
                 };
-                r.total_items = try count(f.sliced.items.items.len);
+                r.total_items = try count(f.total_items);
                 r.sig_changed_count = try count(f.pending_sig_changed);
                 r.body_only_changed_count = try count(f.pending_body_only_changed);
                 d.dirty_sig_changed -|= f.pending_sig_changed;
@@ -598,6 +599,12 @@ test "resident daemon watches .bl and .rs replacements" {
     try source.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
     const edited = try Client.root(sock, index, roots) orelse return error.MissingDigest;
     try std.testing.expect(!std.mem.eql(u8, &changed, &edited));
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp", .data = "fn f(){ /* trivia */ 3 }" });
+    try tmp.dir.rename("tmp", tmp.dir, "a.rs", io);
+    // The preceding positional write is still pending. Trivia adds no work.
+    const pending = try Client.queryFile(sock, "a.rs");
+    try std.testing.expectEqual(1, pending.body_only_changed_count);
+    try std.testing.expectEqual(0, pending.sig_changed_count);
     try std.testing.expectEqual(Status.ok, (try Client.shutdown(sock)).status);
     d.stop();
     d.stop();
