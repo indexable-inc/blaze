@@ -911,3 +911,104 @@ test "function edges preserve order across SIMD boundaries and scalar tails" {
         }
     }
 }
+
+test "release bit identities preserve word boundaries after GVN and compaction" {
+    const a = std.testing.allocator;
+    const Case = enum { masks, shift, discard, rotate, sign, positive, quotient, remainder, signed };
+    for (std.enums.values(Case)) |case| {
+        var b = try ssa.SsaBuilder.init(a, "word", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const result = switch (case) {
+            .masks => try b.bitAnd(try b.bitAnd(x, try b.constU64(0xff0f)), try b.constU64(0x0fff)),
+            .shift, .discard => try b.shl(try b.shl(x, try b.constU64(31)), try b.constU64(if (case == .shift) 32 else 33)),
+            .rotate => blk: {
+                const k = try b.constU64(13);
+                const r = try b.constU64(51);
+                const rot = try b.bitOr(try b.shl(x, k), try b.lsr(x, r));
+                break :blk try b.bitOr(try b.lsr(rot, k), try b.shl(rot, r));
+            },
+            .sign, .positive => try b.cmp(if (case == .sign) .cmp_ne else .cmp_eq, try b.bitAnd(x, try b.constU64(1 << 63)), try b.constU64(0)),
+            .quotient => try b.udiv(x, try b.add(try b.constU64(3), try b.constU64(4))),
+            .remainder => try b.binop(.urem, .u64, x, try b.constU64(100)),
+            .signed => try b.sdiv(x, try b.constU64(0 -% @as(u64, 7))),
+        };
+        try b.ret(result);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try optimizeFunc(a, &f);
+        try validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expect(std.mem.countScalar(Op, ops, .bit_and) <= @as(usize, @intFromBool(case == .masks)));
+        try std.testing.expect(std.mem.countScalar(Op, ops, .shl) <= @as(usize, @intFromBool(case == .shift)));
+        for ([_]Op{ .sdiv, .udiv, .urem, .bit_or }) |op| try std.testing.expect(std.mem.findScalar(Op, ops, op) == null);
+        for ([_]u64{ 0, 1, 6, 7, 8, 99, 100, 101, 0x123456789abcdef0, 1 << 63, std.math.maxInt(u64) - 1, std.math.maxInt(u64) }) |word| {
+            const expected: u64 = switch (case) {
+                .masks => word & 0xf0f,
+                .shift => word << 63,
+                .discard => 0,
+                .rotate => word,
+                .sign => word >> 63,
+                .positive => 1 - (word >> 63),
+                .quotient => word / 7,
+                .remainder => word % 100,
+                .signed => @bitCast(@divTrunc(@as(i64, @bitCast(word)), -7)),
+            };
+            var values: [64]u64 = undefined;
+            for (ops, 0..) |op, i| {
+                const inst = f.insts.get(i);
+                values[i] = switch (op) {
+                    .block => continue,
+                    .param => word,
+                    .const_u64 => inst.constVal(),
+                    .ret => {
+                        try std.testing.expectEqual(expected, values[inst.lhs]);
+                        break;
+                    },
+                    else => @import("const_fold.zig").foldBinop(op, values[inst.lhs], values[inst.rhs]) orelse return error.UnexpectedInstruction,
+                };
+            }
+        }
+    }
+}
+
+test "release converts min max and wrapping abs diamonds to a select" {
+    const a = std.testing.allocator;
+    for (0..3) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "choose", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const yes = try b.createBlock();
+        const no = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = if (mode == 2) try b.constU64(0) else try b.param(1);
+        try b.branch(try b.cmp(.cmp_lt, x, y), yes, no);
+        b.switchToBlock(yes);
+        try b.writeVar(0, yes, if (mode == 2) try b.sub(y, x) else if (mode == 1) y else x);
+        try b.jump(join);
+        b.switchToBlock(no);
+        try b.writeVar(0, no, if (mode == 0) y else x);
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try optimizeFunc(a, &f);
+        try validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(0, std.mem.countScalar(Op, ops, .branch));
+        try std.testing.expectEqual(1, std.mem.countScalar(Op, ops, .select));
+        const select = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
+        const cmp = f.insts.get(select.lhs);
+        if (mode == 2) {
+            const neg = f.insts.get(select.rhs);
+            try std.testing.expectEqual(Op.sub, neg.op);
+            try std.testing.expectEqual(cmp.lhs, neg.rhs);
+            try std.testing.expectEqual(cmp.rhs, neg.lhs);
+        } else try std.testing.expectEqual(if (mode == 0) cmp.lhs else cmp.rhs, select.rhs);
+        try std.testing.expectEqual(if (mode == 0) cmp.rhs else cmp.lhs, select.aux);
+    }
+}

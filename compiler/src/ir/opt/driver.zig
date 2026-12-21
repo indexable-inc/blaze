@@ -60,12 +60,12 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     // rewrites exposed new copies, arithmetic or dead stores.
     mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
     slab.reset();
+    @import("fast_math.zig").selectDiamonds(func);
     const cfg_changed = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
     slab.reset();
     // Seven shift/OR pairs plus a block and terminator need at least
     // 16 ops. Smaller bodies can only benefit from stack forwarding.
     const candidate = func.insts.len >= 16 or std.mem.findScalar(ssa.Op, func.insts.items(.op), .stack_alloc) != null;
-    if (!candidate and !cfg_changed and func.blocks.items.len == 1 and func.predsOf(0).len == 0) return total;
     const promoted = candidate and try sroa.runSroaWithScratch(allocator, func, slab.allocator());
     slab.reset();
     if (cfg_changed or promoted) {
@@ -76,7 +76,18 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
         _ = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
         slab.reset();
     }
-    if (try licm.runLicmWithScratch(allocator, func, slab.allocator())) {
+    var changed = false;
+    if (func.blocks.items.len >= 4) {
+        changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator());
+        slab.reset();
+        const simplified = try @import("scev.zig").run(allocator, func, slab.allocator());
+        slab.reset();
+        changed = changed or simplified;
+    }
+    const reduced = try @import("fast_math.zig").run(allocator, func, slab.allocator());
+    total.strength_reduced += reduced;
+    slab.reset();
+    if (try licm.runLicmWithScratch(allocator, func, slab.allocator()) or changed or reduced != 0) {
         slab.reset();
         mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
     }

@@ -23,12 +23,16 @@ const Moves = struct { first: u32 = NONE, last: u32 = NONE };
 pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
     if (blocks.len < 2) return false;
-    // Every cycle contains a non-forward edge.
-    for (blocks, 0..) |_, b| {
+    // Cold-block layout creates backward edges even in acyclic functions.
+    // A movable loop also needs a jump preheader entering a join.
+    var backward = false;
+    var preheader = false;
+    for (blocks, 0..) |blk, b| {
         for (func.predsOf(@intCast(b))) |p| {
-            if (p >= b) break;
-        } else continue;
-        break;
+            backward = backward or p >= b;
+            if (blk.preds_len > 1 and func.insts.items(.op)[blocks[p].inst_end - 1] == .jump) preheader = true;
+        }
+        if (backward and preheader) break;
     } else return false;
 
     const tree = try dom.computeDominators(scratch, func);

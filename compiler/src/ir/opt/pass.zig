@@ -24,6 +24,23 @@ const compactAndDce = @import("dce_layout.zig").compactAndDce;
 const OptStats = @import("driver.zig").OptStats;
 const OptLevel = @import("driver.zig").OptLevel;
 
+const Rotate = struct { input: ValueId, left: u6 };
+
+// No rotate opcode in shared SSA. Recognize the two disjoint halves
+// without changing the shape consumed by shifted-register instruction selection.
+fn rotate(f: *const Function, a: ValueId, b: ValueId, known: l1.DenseBitset, values: []const u64) ?Rotate {
+    if (a >= f.insts.len or b >= f.insts.len) return null;
+    const x = f.insts.get(a);
+    const y = f.insts.get(b);
+    const l = if (x.op == .shl) x else y;
+    const r = if (x.op == .shl) y else x;
+    if (l.op != .shl or r.op != .lsr or l.ty != .u64 or r.ty != .u64 or l.lhs != r.lhs) return null;
+    if (!known.get(l.rhs) or !known.get(r.rhs)) return null;
+    const k = values[l.rhs];
+    if (k == 0 or k >= 64 or values[r.rhs] != 64 - k) return null;
+    return .{ .input = l.lhs, .left = @intCast(k) };
+}
+
 // ============================================================================
 // Dominator-Scoped Acyclic E-Graph (aegraph) + GVN / Fold / Strength-Red / DCE
 // ============================================================================
@@ -36,9 +53,11 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     if (orig_n == 0 or n_blocks == 0) return stats;
 
     // Invert Euler numbering for a linear walk with scoped GVN rollback.
-    const dom = if (release) try computeDominators(scratch, func) else {};
-    const order = if (release) try scratch.alloc(BlockId, dom.rpo_order.len) else {};
-    if (release) {
+    var entry_order = [_]u32{0};
+    const singleton = @import("dom.zig").DomInfo{ .idom = &entry_order, .tin = &entry_order, .tout = &entry_order, .rpo_order = &entry_order, .rpo_num = &entry_order };
+    const dom = if (release) (if (n_blocks == 1) singleton else try computeDominators(scratch, func)) else {};
+    const order = if (release) (if (n_blocks == 1) entry_order[0..] else try scratch.alloc(BlockId, dom.rpo_order.len)) else {};
+    if (release and n_blocks != 1) {
         for (dom.rpo_order) |block| order[dom.tin[block]] = block;
     }
 
@@ -63,15 +82,18 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
 
     // Power-of-two flat GVN table with LIFO rollback (sized to pure ops only so giant
     // store-heavy functions stay cache-resident).
-    var table_cap: usize = 64;
+    var table_cap: usize = 16;
     var has_stack_alloc = false;
+    var has_store = false;
     var pure_count: usize = 0;
     if (release) {
         for (ops) |op| {
             if (op == .stack_alloc) has_stack_alloc = true;
-            if (op.isPureValue()) pure_count += 1;
+            if (op == .store8 or op == .store32 or op == .store64) has_store = true;
+            // Forwarded scalar loads may become constants before GVN.
+            if (op.isPureValue() or op == .load8 or op == .load32 or op == .load64) pure_count += 1;
         }
-        while (table_cap < pure_count * 2 + 64) table_cap *= 2;
+        while (table_cap < pure_count * 2) table_cap *= 2;
     } else {
         // Pre-populate const metadata so out-of-order block layouts still fold constants.
         for (ops, lhss, rhss, 0..) |op, lo, hi, idx| {
@@ -84,7 +106,9 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     }
     const gvn_mask: usize = table_cap - 1;
     const gvn_slots = if (release) try scratch.alloc(GvnSlot, table_cap) else &[_]GvnSlot{};
-    if (release) @memset(gvn_slots, .{});
+    if (release) for (gvn_slots) |*slot| {
+        slot.val = NONE;
+    };
 
     var undo_slots: std.ArrayListUnmanaged(u32) = .empty;
     if (release) try undo_slots.ensureTotalCapacity(scratch, pure_count);
@@ -118,6 +142,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
             if (!candidate_gep.get(id)) local.clear(lhss[id]);
         }
     }
+    if (release and has_store) _ = @import("dse.zig").run(func, forwarding_local);
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = forwarding_local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = canonical, .is_const = is_const, .const_val = const_val };
     var narrow_masks: [2]ValueId = @splat(NONE);
@@ -303,6 +328,32 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     // 2. Predicate simplification and same-operand identities.
                     if (!release) continue;
                     if (op.isCompare() or op == .adds_c or op == .subs_b) is_bool.set(i);
+                    if (op == .bit_or and ty == .u64) {
+                        if (rotate(func, a, b, is_const, const_val)) |outer| {
+                            if (outer.input < orig_n and ops[outer.input] == .bit_or and tys[outer.input] == .u64) {
+                                if (rotate(func, lhss[outer.input], rhss[outer.input], is_const, const_val)) |inner| {
+                                    if (outer.left +% inner.left == 0) {
+                                        canonical[i] = inner.input;
+                                        stats.folded += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // A high-bit test is precisely a signed comparison with zero.
+                    if ((op == .cmp_ne or op == .cmp_eq) and is_const.get(b) and const_val[b] == 0 and
+                        a < orig_n and ops[a] == .bit_and and tys[a] == .u64 and
+                        is_const.get(rhss[a]) and const_val[rhss[a]] == 1 << 63)
+                    {
+                        a = lhss[a];
+                        if (op == .cmp_eq) std.mem.swap(ValueId, &a, &b);
+                        cur_op = if (op == .cmp_ne) .cmp_lt else .cmp_le;
+                        ops[i] = cur_op;
+                        lhss[i] = a;
+                        rhss[i] = b;
+                        stats.strength_reduced += 1;
+                    }
                     if (op == .cmp_ult or op == .cmp_ule) {
                         const lhs_zero = is_const.get(a) and const_val[a] == 0;
                         const rhs_zero = is_const.get(b) and const_val[b] == 0;
@@ -418,6 +469,42 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
 
                     // 3. Algebraic identities & strength reductions with constant RHS.
                     if (is_const.get(b)) {
+                        // Fold chains after GVN, including constants exposed by
+                        // forwarding. Shifting twice may discard all 64 bits.
+                        if (ty == .u64 and a < orig_n and tys[a] == ty and
+                            (cur_op == .bit_and or cur_op == .shl or cur_op == .lsr) and
+                            ops[a] == cur_op and is_const.get(rhss[a]))
+                        {
+                            const inner = const_val[rhss[a]];
+                            const outer = const_val[b];
+                            const mask = cur_op == .bit_and;
+                            if (mask or (inner < 64 and outer < 64)) {
+                                const combined = if (mask) inner & outer else inner + outer;
+                                if (!mask and combined >= 64) {
+                                    func.insts.set(i, Inst.makeConst(ty, 0));
+                                    is_const.set(i);
+                                    const_val[i] = 0;
+                                    stats.folded += 1;
+                                    continue;
+                                }
+                                var id = if (combined == outer) b else if (combined == inner) rhss[a] else NONE;
+                                if (id == NONE and combined < 64) {
+                                    id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, @intCast(combined));
+                                } else if (id == NONE and hoisted_consts.items.len < max_hoisted) {
+                                    id = @intCast(orig_n + hoisted_consts.items.len);
+                                    try hoisted_consts.append(scratch, Inst.makeConst(ty, combined));
+                                    is_const.set(id);
+                                    const_val[id] = combined;
+                                }
+                                if (id != NONE) {
+                                    a = lhss[a];
+                                    b = id;
+                                    lhss[i] = a;
+                                    rhss[i] = b;
+                                    stats.strength_reduced += 1;
+                                }
+                            }
+                        }
                         const c = const_val[b];
                         var simplified = false;
                         switch (cur_op) {
