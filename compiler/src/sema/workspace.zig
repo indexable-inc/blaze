@@ -921,6 +921,18 @@ const CargoGraph = struct {
             if (self.m.package.version.len != 0) self.cfg.package_version = self.m.package.version;
         }
 
+        fn forwardedFeature(feature: []const u8, alias: []const u8) ?[]const u8 {
+            const slash = std.mem.findScalar(u8, feature, '/') orelse return null;
+            if (!std.mem.eql(u8, std.mem.trimEnd(u8, feature[0..slash], "?"), alias)) return null;
+            return feature[slash + 1 ..];
+        }
+
+        fn configureForwarded(self: *Package, tmp: Allocator, alias: []const u8, features: []const []const u8) !void {
+            for (features) |feature| {
+                if (forwardedFeature(feature, alias)) |name| try self.configure(tmp, false, &.{name});
+            }
+        }
+
         fn optionalEnabled(self: Package, alias: []const u8) bool {
             if (self.cfg.hasFeature(alias)) return true;
             for (self.enabled.items) |name| {
@@ -1031,40 +1043,63 @@ const CargoGraph = struct {
             self.lock = try manifest.parseCargoLock(self.tmp, data);
             const root = &self.packages.items[0];
             if (!std.mem.eql(u8, base, self.root_dir orelse root.dir)) {
-                if (self.lock.?.findPackage(root.m.package.name, root.m.package.version)) |parent|
-                    try self.restrictDefaults(root, parent);
+                if (self.lock.?.findPackage(root.m.package.name, root.m.package.version) != null)
+                    try self.restrictDefaults(root);
             }
             break;
         }
     }
 
-    // An ancestor lock describes the consumer's feature selection. Keep whole
-    // default branches so cfg and dependency activation use the same closure.
-    fn restrictDefaults(self: *CargoGraph, root: *Package, parent: *const manifest.LockPackage) !void {
-        var missing: std.ArrayListUnmanaged([]const u8) = .empty;
-        deps: for (root.m.dependencies.items) |dep| {
-            if (!dep.optional or !root.optionalEnabled(dep.name) or dep.workspace or dep.path != null) continue;
-            const name = dep.package orelse dep.name;
-            if (self.patches.contains(name)) continue;
-            for (parent.dependencies.items) |ref| {
-                var parts = std.mem.tokenizeScalar(u8, ref, ' ');
-                if (std.mem.eql(u8, parts.next() orelse continue, name)) continue :deps;
-            }
-            try missing.append(self.tmp, dep.name);
+    // An ancestor lock may omit optional dependencies, including ones enabled
+    // by a forwarded feature (e.g. rand_core/os_rng). Keep each default atomic.
+    fn restrictDefaults(self: *CargoGraph, root: *Package) !void {
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (root.m.default_features.items) |feature| {
+            if (try self.availableDefault(root, feature)) try kept.append(self.tmp, feature);
         }
-        if (missing.items.len == 0) return;
-
+        if (kept.items.len == root.m.default_features.items.len) return;
         root.enabled.clearRetainingCapacity();
+        try root.configure(self.tmp, false, kept.items);
+    }
+
+    fn availableDefault(self: *CargoGraph, root: *const Package, feature: []const u8) !bool {
         var branch = Package{ .dir = root.dir, .m = root.m };
-        defaults: for (root.m.default_features.items) |feature| {
-            branch.enabled.clearRetainingCapacity();
-            try branch.configure(self.tmp, false, &.{feature});
-            for (missing.items) |alias| {
-                if (branch.optionalEnabled(alias)) continue :defaults;
+        try branch.configure(self.tmp, false, &.{feature});
+        var pending: std.ArrayList(Package) = .empty;
+        var children: std.StringHashMapUnmanaged(Package) = .empty;
+        try pending.append(self.tmp, branch);
+        while (pending.pop()) |pkg| {
+            for (pkg.m.dependencies.items) |dep| {
+                if (dep.workspace or dep.path != null or self.patches.contains(dep.package orelse dep.name)) continue;
+                // Required dependencies bring their own features independently
+                // of this branch. Only follow features forwarded to them.
+                if (dep.optional) {
+                    if (!pkg.optionalEnabled(dep.name)) continue;
+                } else {
+                    for (pkg.enabled.items) |name| {
+                        if (Package.forwardedFeature(name, dep.name) != null) break;
+                    } else continue;
+                }
+                const locked = try self.lockedDep(&pkg, dep) orelse {
+                    // Required edges are diagnosed by resolve, independent of defaults.
+                    if (dep.optional) return false;
+                    continue;
+                };
+                const dir = try self.vendorDir(dep, locked) orelse continue;
+                const entry = try children.getOrPut(self.tmp, dir);
+                const child = entry.value_ptr;
+                if (!entry.found_existing) child.* = .{
+                    .dir = dir,
+                    .m = try self.read(dir) orelse return error.MissingDependencyManifest,
+                    .locked = locked,
+                };
+                const before = child.enabled.items.len;
+                if (dep.optional) try child.configure(self.tmp, dep.default_features, dep.features.items);
+                try child.configureForwarded(self.tmp, dep.name, pkg.enabled.items);
+                if (child.enabled.items.len != before) try pending.append(self.tmp, child.*);
             }
-            try root.configure(self.tmp, false, &.{feature});
         }
-        root.cfg.features = root.enabled.items;
+        return true;
     }
 
     fn lockedDep(self: *CargoGraph, pkg: *const Package, dep: manifest.Dependency) !?*const manifest.LockPackage {
@@ -1364,11 +1399,7 @@ const CargoGraph = struct {
                             const child = &self.packages.items[entry.value_ptr.*];
                             const before = child.enabled.items.len;
                             try child.configure(self.tmp, dep.default_features, dep.features.items);
-                            for (self.packages.items[i].enabled.items) |feature| {
-                                const slash = std.mem.findScalar(u8, feature, '/') orelse continue;
-                                if (std.mem.eql(u8, std.mem.trimEnd(u8, feature[0..slash], "?"), dep.name))
-                                    try child.configure(self.tmp, false, &.{feature[slash + 1 ..]});
-                            }
+                            try child.configureForwarded(self.tmp, dep.name, self.packages.items[i].enabled.items);
                             const child_id = entry.value_ptr.*;
                             if (child_id <= i and before != child.enabled.items.len)
                                 restart = @min(restart orelse child_id, child_id);
@@ -2657,4 +2688,65 @@ test "workspace resolves .bl modules and later sibling macro imports without lea
             if (std.mem.eql(u8, name, "unrelated.bl")) try std.testing.expectEqualStrings("local!();", src);
         }
     }
+}
+
+test "vendored defaults keep local and locked branches but prune absent forwarded dependencies" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, ".cargo");
+    try tmp.dir.createDirPath(io, "vendor/root");
+    try tmp.dir.createDirPath(io, "vendor/helper");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".cargo/config.toml", .data =
+        \\[source.crates-io]
+        \\replace-with = "local"
+        \\[source.local]
+        \\directory = "vendor"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data =
+        \\[[package]]
+        \\name = "root"
+        \\version = "1.0.0"
+        \\[[package]]
+        \\name = "helper"
+        \\version = "1.0.0"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/helper/Cargo.toml", .data =
+        \\[package]
+        \\name = "helper"
+        \\version = "1.0.0"
+        \\[features]
+        \\extra = ["dep:missing"]
+        \\[dependencies]
+        \\missing = { version = "1", optional = true }
+    });
+    const m = try manifest.parse(a,
+        \\[package]
+        \\name = "root"
+        \\version = "1.0.0"
+        \\[features]
+        \\default = ["plain", "local", "direct", "nested"]
+        \\plain = ["absent?/std"]
+        \\local = ["dep:alias"]
+        \\direct = ["dep:absent"]
+        \\nested = ["alias/extra"]
+        \\[dependencies]
+        \\alias = { package = "helper", version = "1", optional = true }
+        \\absent = { version = "1", optional = true }
+    );
+    var graph = CargoGraph{ .tmp = a, .io = io };
+    try graph.register(try tmp.dir.realPathFileAlloc(io, "vendor/root", a), m);
+    const root = &graph.packages.items[0];
+    try t.expect(root.cfg.hasFeature("nested"));
+    try graph.prepareRoot(.{ .resolve_cargo_lock = true, .include_tests = true });
+    try t.expect(root.cfg.hasFeature("plain"));
+    try t.expect(root.cfg.hasFeature("local"));
+    try t.expect(root.optionalEnabled("alias"));
+    try t.expect(!root.cfg.hasFeature("direct"));
+    try t.expect(!root.cfg.hasFeature("nested"));
+    try t.expect(!root.optionalEnabled("absent"));
 }
