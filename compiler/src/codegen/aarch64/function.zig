@@ -9,8 +9,7 @@ const NONE = ssa.NONE;
 const types = @import("types.zig");
 const CodegenMode = types.CodegenMode;
 const CodegenError = types.CodegenError;
-const FP = types.FP;
-const LR = types.LR;
+const frame = @import("frame.zig");
 const SP = types.SP;
 const XZR = types.XZR;
 const SCR0 = types.SCR0;
@@ -29,8 +28,6 @@ const emit = @import("emit.zig");
 const dstRegOr = emit.dstRegOr;
 const emitFuelCheck = emit.emitFuelCheck;
 const emitImm64 = emit.emitImm64;
-const emitSubSp = emit.emitSubSp;
-const emitAddSp = emit.emitAddSp;
 const memoryOffset = emit.memoryOffset;
 const emitLoadFromLoc = emit.emitLoadFromLoc;
 const emitStoreToLoc = emit.emitStoreToLoc;
@@ -69,77 +66,12 @@ pub fn compileFunction(
     const use_count = allocation.use_count;
     const delayed = try scratch.alloc(u32, allocation.single_user.len);
     @memset(delayed, NONE);
-    const saved_callee = allocation.saved_callee;
-    const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
     const vectors: []const u5 = if (mode == .native and !has_calls) try regalloc.vectorSlots(scratch, func, use_count) else &.{};
-    const outgoing_bytes = allocation.outgoing_bytes;
     const locals_base = allocation.locals_base;
     const spills_base = allocation.spills_base;
     const frame_size = allocation.frame_size;
-    const lr_save_bytes = allocation.lr_save_bytes;
-    // ------------------------------------------------------------------------
-    // Step 3: Emit Prologue
-    // ------------------------------------------------------------------------
-    if (mode.isSfi()) {
-        // Strict SFI (IX-7 / SC-22): never write x18 (Darwin platform reg) or x29 (FP).
-        if (mode == .sfi_aarch64_v1) {
-            try code.append(allocator, enc.BTI_C);
-        }
-        if (frame_size > 0) {
-            try emitSubSp(allocator, code, frame_size);
-        }
-        if (has_calls) {
-            // `SAVE = str x30, [sp, #0]` (0xf900_03fe) must sit at pc == 1 for `sc-sfi-verify`.
-            try code.append(allocator, enc.str64Imm(LR, SP, 0));
-        }
-        for (0..saved_callee_len) |ci| {
-            const off_words: u12 = @intCast((lr_save_bytes + ci * 8) / 8);
-            try code.append(allocator, enc.str64Imm(saved_callee[ci], SP, off_words));
-        }
-    } else {
-        if (frame_size != 0) try emitSubSp(allocator, code, frame_size);
-        if (has_calls) {
-            try code.append(allocator, enc.stp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
-            try code.append(allocator, enc.addImm(FP, SP, @intCast(outgoing_bytes), false));
-        }
-
-        var p_idx: usize = 0;
-        while (p_idx < saved_callee_len) : (p_idx += 2) {
-            const r1 = saved_callee[p_idx];
-            const r2 = if (p_idx + 1 < saved_callee_len) saved_callee[p_idx + 1] else XZR;
-            const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (p_idx / 2) * 16) / 8);
-            try code.append(allocator, enc.stp64(r1, r2, SP, off_words));
-        }
-    }
-
-    var entry_moves: std.ArrayListUnmanaged(Move) = .empty;
-    // Move incoming AAPCS64 parameters (x0..x7, then caller SP + 8 * (index - 8)) into their allocated locations immediately
-    // at function entry before any instruction can clobber `x0..x7`.
-    for (0..n_insts) |i| {
-        if (ops[i] == .param) {
-            const index = auxs[i];
-            if (index >= ssa.MAX_PARAMS or (mode.isSfi() and index >= 8)) return error.TooManyCallArgs;
-            if (index >= 8) {
-                try entry_moves.append(scratch, .{
-                    .dst = locs[i],
-                    .src = .{ .tag = .spill, .val = frame_size + (index - 8) * 8 },
-                });
-                continue;
-            }
-            const p_reg: u5 = @intCast(index);
-            if (mode.isSfi()) {
-                try emitStoreToLoc(allocator, code, locs[i], p_reg);
-            } else if (locs[i].tag != .reg or locs[i].val != p_reg) {
-                try entry_moves.append(scratch, .{ .dst = locs[i], .src = .{ .tag = .reg, .val = p_reg } });
-            }
-        }
-    }
-    if (mode == .native) try emitParallelMoves(allocator, code, func, mode, entry_moves.items);
-
-    // ------------------------------------------------------------------------
-    // Step 4: Emit Blocks & Instructions
-    // ------------------------------------------------------------------------
+    try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     const block_word_off = try scratch.alloc(u32, n_blocks);
     @memset(block_word_off, 0);
 
@@ -674,85 +606,13 @@ pub fn compileFunction(
                         const rret = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], 0);
                         if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
                     }
-                    if (mode.isSfi()) {
-                        for (0..saved_callee_len) |ci| {
-                            const off_words: u12 = @intCast((lr_save_bytes + ci * 8) / 8);
-                            try code.append(allocator, enc.ldr64Imm(saved_callee[ci], SP, off_words));
-                        }
-                        if (has_calls) {
-                            try code.append(allocator, enc.ldr64Imm(LR, SP, 0));
-                        }
-                        if (frame_size > 0) {
-                            try emitAddSp(allocator, code, frame_size);
-                        }
-                        try code.append(allocator, enc.RET);
-                    } else {
-                        // Emit epilogue: restore callee-saved regs, restore FP/LR, deallocate frame, ret.
-                        var rp_idx: usize = 0;
-                        while (rp_idx < saved_callee_len) : (rp_idx += 2) {
-                            const r1 = saved_callee[rp_idx];
-                            const r2 = if (rp_idx + 1 < saved_callee_len) saved_callee[rp_idx + 1] else XZR;
-                            const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (rp_idx / 2) * 16) / 8);
-                            try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
-                        }
-                        if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
-                        if (frame_size != 0) try emitAddSp(allocator, code, frame_size);
-                        try code.append(allocator, enc.RET);
-                    }
+                    try frame.epilogue(allocator, code, mode, &allocation);
                 },
             }
         }
     }
 
-    // Guard4g division failures share the verifier-compatible fuel exit.
-    if (fuel_trap_patches.items.len > 0 or div_trap_patches.items.len > 0) {
-        const trap_word: u32 = @intCast(code.items.len);
-        if (mode == .sc_sfi_guard4g) {
-            // Clean `sc-sfi-verify` exit sequence: `[ldr x30, [sp, #0];] [add sp, sp, #frame;] ret`.
-            if (has_calls) {
-                try code.append(allocator, enc.ldr64Imm(LR, SP, 0));
-            }
-            if (frame_size > 0) {
-                try emitAddSp(allocator, code, frame_size);
-            }
-            try code.append(allocator, enc.RET);
-        } else {
-            try code.append(allocator, enc.brk(1));
-        }
-        for (div_trap_patches.items) |patch| {
-            const delta = std.math.cast(i26, trap_word - patch) orelse return error.BranchOutOfRange;
-            code.items[patch] = enc.b(delta);
-        }
-        for (fuel_trap_patches.items) |p_idx_w| {
-            const delta: i64 = @as(i64, trap_word) - @as(i64, p_idx_w);
-            if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
-            code.items[p_idx_w] = enc.bCond(.lt, @intCast(delta));
-        }
-    }
-
-    // Patch all intra-function block branches.
-    for (branch_patches.items) |bp| {
-        const target_word: i64 = block_word_off[bp.target_block];
-        const delta: i64 = target_word - @as(i64, bp.word_idx);
-        switch (bp.kind) {
-            .b => {
-                if (delta < std.math.minInt(i26) or delta > std.math.maxInt(i26)) return error.BranchOutOfRange;
-                code.items[bp.word_idx] = enc.b(@intCast(delta));
-            },
-            .b_cond => {
-                if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
-                code.items[bp.word_idx] = enc.bCond(bp.cond, @intCast(delta));
-            },
-            .cbz => {
-                if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
-                code.items[bp.word_idx] = enc.cbz(bp.rt, @intCast(delta));
-            },
-            .cbnz => {
-                if (delta < std.math.minInt(i19) or delta > std.math.maxInt(i19)) return error.BranchOutOfRange;
-                code.items[bp.word_idx] = enc.cbnz(bp.rt, @intCast(delta));
-            },
-        }
-    }
+    try frame.finish(allocator, code, mode, &allocation, div_trap_patches.items, fuel_trap_patches.items, branch_patches.items, block_word_off);
     return frame_size;
 }
 

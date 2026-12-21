@@ -399,3 +399,37 @@ test "REX, SIB, zero displacements and extended fuel immediates" {
         "\x49\x81\xee\xff\xff\x00\x00" ++
         "\x41\xff\x55\x10", buf.items);
 }
+
+test "parallel moves preserve register and spill aliases across cycles and fanout" {
+    const common = @import("common.zig");
+    const Loc = common.Loc;
+    const Model = struct {
+        regs: [4]u8 = .{ 11, 22, 33, 0 },
+        spill: u8 = 44,
+
+        fn slot(self: *@This(), loc: Loc) *u8 {
+            return switch (loc.tag) {
+                .reg => &self.regs[loc.val],
+                .spill => &self.spill,
+                .none, .remat, .stack_obj => unreachable,
+            };
+        }
+
+        pub fn emitMove(self: *@This(), dst: Loc, src: Loc) !void {
+            self.slot(dst).* = self.slot(src).*;
+        }
+    };
+    const first: Loc = .{ .tag = .reg, .val = 0 };
+    const b: Loc = .{ .tag = .reg, .val = 1 };
+    const c: Loc = .{ .tag = .reg, .val = 2 };
+    const spill: Loc = .{ .tag = .spill, .val = 0 };
+    var model = Model{};
+    try common.emitParallelMoves(std.testing.allocator, &.{
+        .{ .dst = first, .src = spill },
+        .{ .dst = spill, .src = b },
+        .{ .dst = b, .src = first },
+        .{ .dst = c, .src = first },
+    }, 3, &model);
+    try std.testing.expectEqualSlices(u8, &.{ 44, 11, 11 }, model.regs[0..3]);
+    try std.testing.expectEqual(@as(u8, 22), model.spill);
+}
