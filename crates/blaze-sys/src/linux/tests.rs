@@ -200,6 +200,7 @@ fn the_number_table_is_libcs() {
         ("SIGALTSTACK", libc::SYS_sigaltstack),
         ("RT_SIGRETURN", libc::SYS_rt_sigreturn),
         ("CLONE", libc::SYS_clone),
+        ("GETCWD", libc::SYS_getcwd),
         ("CHDIR", libc::SYS_chdir),
         ("UNSHARE", libc::SYS_unshare),
         ("PROCESS_VM_READV", libc::SYS_process_vm_readv),

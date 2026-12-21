@@ -746,6 +746,32 @@ unsafe impl FileInformation for FILE_DISPOSITION_INFO_EX {
 // pointers to the winternl.h records. Callers supply the storage for each request.
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// NtReadFile (winternl.h). Keep the buffer and status block live until completion.
+    pub fn NtReadFile(
+        file: Handle,
+        event: Handle,
+        apc: Option<unsafe extern "system" fn(*mut c_void, *mut super::foundation::IO_STATUS_BLOCK, u32)>,
+        context: *const c_void,
+        status: *mut super::foundation::IO_STATUS_BLOCK,
+        buffer: *mut c_void,
+        length: u32,
+        offset: *const i64,
+        key: *const u32,
+    ) -> super::NTSTATUS;
+
+    /// NtWriteFile (winternl.h). Keep the buffer and status block live until completion.
+    pub fn NtWriteFile(
+        file: Handle,
+        event: Handle,
+        apc: Option<unsafe extern "system" fn(*mut c_void, *mut super::foundation::IO_STATUS_BLOCK, u32)>,
+        context: *const c_void,
+        status: *mut super::foundation::IO_STATUS_BLOCK,
+        buffer: *const c_void,
+        length: u32,
+        offset: *const i64,
+        key: *const u32,
+    ) -> super::NTSTATUS;
+
     fn NtQueryInformationFile(
         filehandle: Handle,
         iostatusblock: *mut super::foundation::IO_STATUS_BLOCK,

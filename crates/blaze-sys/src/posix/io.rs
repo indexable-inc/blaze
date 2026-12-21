@@ -68,7 +68,7 @@ pub use event::{
 pub use fd::{
     CWD, FIONBIO, IoSlice, IoSliceMut, LockOp, O_ACCMODE, OpenFlags, OwnedFd, Whence, close,
     close_on_exec, dup, dup2, dup_at_least, fflush, fionbio, flock, fsync, ftruncate, ioctl, lseek,
-    mkdirat, open, openat, pipe, pread, pread_uninit, preadv, pwrite, pwritev, read, readlink,
+    mkdirat, open, openat, pipe, pread, pread_uninit, preadv, pwrite, pwritev, read, read_uninit, readlink,
     set_close_on_exec, set_nonblocking, set_status_flags, status_flags, write,
 };
 #[cfg(target_os = "linux")]

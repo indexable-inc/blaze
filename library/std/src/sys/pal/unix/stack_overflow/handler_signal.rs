@@ -1,18 +1,72 @@
 use libc::{
-    MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_ONSTACK,
-    SA_SIGINFO, SIG_DFL, SIGBUS, SIGSEGV, SS_DISABLE, sigaction, sigaltstack, sighandler_t,
+    SA_ONSTACK, SA_SIGINFO, SIG_DFL, SIGBUS, SIGSEGV, SS_DISABLE, sigaction, sigaltstack,
+    sighandler_t,
 };
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-use libc::{mmap as mmap64, mprotect, munmap};
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-use libc::{mmap64, mprotect, munmap};
+
+#[cfg(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+use crate::sys::blaze_sys_pal::memory::{map_stack, unmap_stack};
+#[cfg(not(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+)))]
+use libc::munmap as unmap_stack;
+
+#[cfg(not(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+)))]
+unsafe fn map_stack(at: *mut libc::c_void, len: usize, page: usize) -> *mut libc::c_void {
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    use libc::mmap as mmap64;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    use libc::mmap64;
+    use libc::{MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE};
+
+    // OpenBSD requires this flag for stack mapping
+    // otherwise the said mapping will fail as a no-op on most systems
+    // and has a different meaning on FreeBSD
+    #[cfg(any(
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "linux",
+        target_os = "dragonfly",
+    ))]
+    let flags = MAP_PRIVATE | MAP_ANON | libc::MAP_STACK;
+    #[cfg(not(any(
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "linux",
+        target_os = "dragonfly",
+    )))]
+    let flags = MAP_PRIVATE | MAP_ANON;
+    let flags = if at.is_null() { flags } else { MAP_PRIVATE | MAP_ANON | MAP_FIXED };
+    // SAFETY: only the caller's designated guard page can be replaced.
+    let base = unsafe { mmap64(at, len, PROT_READ | PROT_WRITE, flags, -1, 0) };
+    if base == MAP_FAILED || (!at.is_null() && base != at) {
+        panic!("failed to map stack: {}", crate::io::Error::last_os_error());
+    }
+    // SAFETY: the first page belongs to the new mapping.
+    if unsafe { libc::mprotect(base, page, PROT_NONE) } != 0 {
+        panic!("failed to protect stack guard: {}", crate::io::Error::last_os_error());
+    }
+    base
+}
 
 use super::Handler;
 use super::thread_info::{delete_current_info, set_current_info, with_current_info};
 use crate::ops::Range;
 use crate::sync::atomic::{Atomic, AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use crate::sys::pal::unix::conf;
-use crate::{io, mem, ptr};
+use crate::{mem, ptr};
 
 /// Signal handler for the SIGSEGV and SIGBUS handlers.
 ///
@@ -148,39 +202,11 @@ pub unsafe fn init() {
 }
 
 fn get_stack() -> libc::stack_t {
-    // OpenBSD requires this flag for stack mapping
-    // otherwise the said mapping will fail as a no-op on most systems
-    // and has a different meaning on FreeBSD
-    #[cfg(any(
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "linux",
-        target_os = "dragonfly",
-    ))]
-    let flags = MAP_PRIVATE | MAP_ANON | libc::MAP_STACK;
-    #[cfg(not(any(
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "linux",
-        target_os = "dragonfly",
-    )))]
-    let flags = MAP_PRIVATE | MAP_ANON;
-
     let sigstack_size = sigstack_size();
     let page_size = PAGE_SIZE.load(Ordering::Relaxed);
 
     // SAFETY: this does not unmap any existing pages.
-    let stackp = unsafe {
-        mmap64(ptr::null_mut(), sigstack_size + page_size, PROT_READ | PROT_WRITE, flags, -1, 0)
-    };
-    if stackp == MAP_FAILED {
-        panic!("failed to allocate an alternative stack: {}", io::Error::last_os_error());
-    }
-    // SAFETY: this only affects the memory we just allocated.
-    let guard_result = unsafe { libc::mprotect(stackp, page_size, PROT_NONE) };
-    if guard_result != 0 {
-        panic!("failed to set up alternative stack guard page: {}", io::Error::last_os_error());
-    }
+    let stackp = unsafe { map_stack(ptr::null_mut(), sigstack_size + page_size, page_size) };
     // SAFETY:
     // The region was allocated with a larger size than `page_size`, so this
     // addition is within bounds.
@@ -263,7 +289,7 @@ pub unsafe fn drop_handler(data: *mut libc::c_void) {
         // SAFETY:
         // This allocation was created by us in `get_stack` and, as the
         // alternate signal stack is now disabled, is no longer in use.
-        unsafe { munmap(data.sub(page_size), sigstack_size + page_size) };
+        unsafe { unmap_stack(data.sub(page_size), sigstack_size + page_size) };
     }
 
     delete_current_info();
@@ -521,29 +547,7 @@ unsafe fn install_main_guard_default(page_size: usize) -> Option<Range<usize>> {
     // the current thread's stack, and the caller has asserted that there
     // is sufficient stack space, which means that this will not overwrite
     // any existing allocations.
-    let result = unsafe {
-        mmap64(
-            stackptr,
-            page_size,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANON | MAP_FIXED,
-            -1,
-            0,
-        )
-    };
-    if result != stackptr || result == MAP_FAILED {
-        panic!("failed to allocate a guard page: {}", io::Error::last_os_error());
-    }
-
-    // SAFETY:
-    // Since this function is only called on the main thread, the stack will
-    // not be reused until program exit, so the runtime will never observe
-    // that part of the stack has been made unusable in this way.
-    let result = unsafe { mprotect(stackptr, page_size, PROT_NONE) };
-    if result != 0 {
-        panic!("failed to protect the guard page: {}", io::Error::last_os_error());
-    }
-
+    unsafe { map_stack(stackptr, page_size, page_size) };
     let guardaddr = stackptr.addr();
 
     Some(guardaddr..guardaddr + page_size)

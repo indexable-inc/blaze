@@ -50,7 +50,7 @@ pub use crate::linux::openat;
 pub use crate::linux::close;
 /// replaces libc::read. Linux: [`crate::linux::read`].
 #[cfg(target_os = "linux")]
-pub use crate::linux::read;
+pub use crate::linux::{read, read_uninit};
 /// replaces libc::write. Linux: [`crate::linux::write`].
 #[cfg(target_os = "linux")]
 pub use crate::linux::write;
@@ -135,7 +135,7 @@ pub use on_macos::{
     AllocateFlags, AllocateFlagsDomain, CWD, F_GETPATH, Fstore, IoPolicy, IoScope, IoSlice,
     IoSliceMut, OpenFlags, OpenFlagsDomain, OwnedFd, PosMode, Radvisory, Whence, barrier_fsync,
     close, fcntl_getpath, fsync, ftruncate, full_fsync, get_io_policy, lseek, openat, pread,
-    pread_uninit, preallocate, punch_hole, pwrite, read, read_advise, set_global_no_cache,
+    pread_uninit, preallocate, punch_hole, pwrite, read, read_uninit, read_advise, set_global_no_cache,
     set_io_policy, set_no_cache, set_read_ahead, write,
 };
 
@@ -321,6 +321,15 @@ mod on_macos {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
+        // SAFETY: MaybeUninit<u8> has the layout of u8 and read_uninit only writes bytes.
+        let dst = unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
+        read_uninit(fd, dst)
+    }
+
+    /// Read into spare capacity, returning the length of the initialized prefix.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn read_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>]) -> Result<usize, Errno> {
         // SAFETY: `into` is live memory of `into.len()` bytes the call writes at most that
         // many bytes of.
         counted(unsafe { cold::read(fd.raw(), into.as_mut_ptr().cast(), into.len()) })

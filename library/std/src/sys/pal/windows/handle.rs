@@ -257,16 +257,35 @@ impl Handle {
         // SAFETY: It's up to the caller to ensure `buf` is writeable up to
         // the provided `len`.
         let status = unsafe {
-            c::NtReadFile(
-                self.as_raw_handle(),
-                ptr::null_mut(),
-                None,
-                ptr::null_mut(),
-                &mut io_status,
-                buf.cast::<c_void>(),
-                len,
-                offset.as_ref().map(|n| ptr::from_ref(n).cast::<i64>()).unwrap_or(ptr::null()),
-                ptr::null(),
+            let offset =
+                offset.as_ref().map(|n| ptr::from_ref(n).cast::<i64>()).unwrap_or(ptr::null());
+            blaze_sys_call!(
+                {
+                    use crate::sys::blaze_sys_pal::win_fs::{NativeHandle, NtReadFile};
+                    // Both status blocks have the native IO_STATUS_BLOCK ABI.
+                    NtReadFile(
+                        NativeHandle::from_raw(self.as_raw_handle()),
+                        NativeHandle::NULL,
+                        None,
+                        ptr::null(),
+                        ptr::from_mut(&mut io_status).cast(),
+                        buf.cast::<c_void>(),
+                        len,
+                        offset,
+                        ptr::null(),
+                    )
+                },
+                c::NtReadFile(
+                    self.as_raw_handle(),
+                    ptr::null_mut(),
+                    None,
+                    ptr::null_mut(),
+                    &mut io_status,
+                    buf.cast::<c_void>(),
+                    len,
+                    offset,
+                    ptr::null(),
+                ),
             )
         };
 
@@ -307,16 +326,35 @@ impl Handle {
         // The length is clamped at u32::MAX.
         let len = cmp::min(buf.len(), u32::MAX as usize) as u32;
         let status = unsafe {
-            c::NtWriteFile(
-                self.as_raw_handle(),
-                ptr::null_mut(),
-                None,
-                ptr::null_mut(),
-                &mut io_status,
-                buf.as_ptr().cast::<c_void>(),
-                len,
-                offset.as_ref().map(|n| ptr::from_ref(n).cast::<i64>()).unwrap_or(ptr::null()),
-                ptr::null(),
+            let offset =
+                offset.as_ref().map(|n| ptr::from_ref(n).cast::<i64>()).unwrap_or(ptr::null());
+            blaze_sys_call!(
+                {
+                    use crate::sys::blaze_sys_pal::win_fs::{NativeHandle, NtWriteFile};
+                    // Both status blocks have the native IO_STATUS_BLOCK ABI.
+                    NtWriteFile(
+                        NativeHandle::from_raw(self.as_raw_handle()),
+                        NativeHandle::NULL,
+                        None,
+                        ptr::null(),
+                        ptr::from_mut(&mut io_status).cast(),
+                        buf.as_ptr().cast::<c_void>(),
+                        len,
+                        offset,
+                        ptr::null(),
+                    )
+                },
+                c::NtWriteFile(
+                    self.as_raw_handle(),
+                    ptr::null_mut(),
+                    None,
+                    ptr::null_mut(),
+                    &mut io_status,
+                    buf.as_ptr().cast::<c_void>(),
+                    len,
+                    offset,
+                    ptr::null(),
+                ),
             )
         };
         let status = if status == c::STATUS_PENDING {

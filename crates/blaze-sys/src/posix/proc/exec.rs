@@ -558,3 +558,23 @@ pub fn fork_atomic_swap(
     }
     Ok((usize::from_ne_bytes(prev_bytes), usize::from_ne_bytes(after_bytes)))
 }
+
+#[cfg(target_os = "linux")]
+pub use crate::linux::task::getcwd;
+
+/// Writes the absolute working directory and returns its byte length excluding NUL.
+#[cfg(target_os = "macos")]
+pub fn getcwd(buf: &mut [u8]) -> Result<usize, Errno> {
+    unsafe extern "C" {
+        #[link_name = "getcwd"]
+        fn darwin_getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
+    }
+    if buf.is_empty() {
+        return Err(Errno::Range);
+    }
+    // SAFETY: a non-null writable buffer prevents libSystem from allocating.
+    if unsafe { darwin_getcwd(buf.as_mut_ptr().cast(), buf.len()) }.is_null() {
+        return Err(crate::posix::signal::errno());
+    }
+    buf.iter().position(|&byte| byte == 0).ok_or(Errno::Io)
+}

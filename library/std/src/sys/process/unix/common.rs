@@ -689,7 +689,7 @@ pub fn read_output(
 }
 
 pub fn getpid() -> u32 {
-    unsafe { libc::getpid() as u32 }
+    blaze_sys_call!(crate::sys::blaze_sys_pal::process::getpid(), unsafe { libc::getpid() as u32 })
 }
 
 pub fn getppid() -> u32 {

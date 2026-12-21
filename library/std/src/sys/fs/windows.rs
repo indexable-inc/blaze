@@ -20,6 +20,9 @@ use crate::sys::time::SystemTime;
 use crate::sys::{Align8, AsInner, FromInner, IntoInner, c, cvt};
 use crate::{fmt, ptr, slice};
 
+#[cfg(all(feature = "blaze-sys", target_pointer_width = "64", any(target_arch = "aarch64", target_arch = "x86_64")))]
+use crate::sys::blaze_sys_pal::win_fs;
+
 #[cfg(test)]
 mod tests;
 
@@ -344,14 +347,24 @@ impl File {
             bInheritHandle: opts.inherit_handle as c::BOOL,
         };
         let handle = unsafe {
-            c::CreateFileW(
-                path.as_ptr(),
-                opts.get_access_mode()?,
-                opts.share_mode,
-                if opts.inherit_handle { &sa } else { ptr::null() },
-                creation,
-                opts.get_flags_and_attributes(),
-                ptr::null_mut(),
+            blaze_sys_call!(
+                win_fs::open(
+                    path.as_ptr(),
+                    opts.get_access_mode()?,
+                    opts.share_mode,
+                    if opts.inherit_handle { &sa } else { ptr::null() },
+                    creation,
+                    opts.get_flags_and_attributes(),
+                ),
+                c::CreateFileW(
+                    path.as_ptr(),
+                    opts.get_access_mode()?,
+                    opts.share_mode,
+                    if opts.inherit_handle { &sa } else { ptr::null() },
+                    creation,
+                    opts.get_flags_and_attributes(),
+                    ptr::null_mut(),
+                ),
             )
         };
         let handle = unsafe { HandleOrInvalid::from_raw_handle(handle) };
@@ -392,8 +405,13 @@ impl File {
     }
 
     pub fn fsync(&self) -> io::Result<()> {
-        cvt(unsafe { c::FlushFileBuffers(self.handle.as_raw_handle()) })?;
-        Ok(())
+        blaze_sys_call!(
+            win_fs::sync(self.handle.as_raw_handle()),
+            {
+                cvt(unsafe { c::FlushFileBuffers(self.handle.as_raw_handle()) })?;
+                Ok(())
+            },
+        )
     }
 
     pub fn datasync(&self) -> io::Result<()> {
@@ -509,8 +527,13 @@ impl File {
     }
 
     pub fn truncate(&self, size: u64) -> io::Result<()> {
-        let info = c::FILE_END_OF_FILE_INFO { EndOfFile: size as i64 };
-        api::set_file_information_by_handle(self.handle.as_raw_handle(), &info).io_result()
+        blaze_sys_call!(
+            win_fs::truncate(self.handle.as_raw_handle(), size),
+            {
+                let info = c::FILE_END_OF_FILE_INFO { EndOfFile: size as i64 };
+                api::set_file_information_by_handle(self.handle.as_raw_handle(), &info).io_result()
+            },
+        )
     }
 
     #[cfg(not(target_vendor = "uwp"))]
@@ -1235,7 +1258,10 @@ impl DirBuilder {
 
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
         let p = maybe_verbatim(p)?;
-        cvt(unsafe { c::CreateDirectoryW(p.as_ptr(), ptr::null_mut()) })?;
+        cvt(blaze_sys_call!(
+            unsafe { win_fs::mkdir(p.as_ptr()) },
+            unsafe { c::CreateDirectoryW(p.as_ptr(), ptr::null_mut()) },
+        ))?;
         Ok(())
     }
 }
@@ -1304,7 +1330,11 @@ pub fn readdir(p: &Path) -> io::Result<ReadDir> {
 }
 
 pub fn unlink(path: &WCStr) -> io::Result<()> {
-    if unsafe { c::DeleteFileW(path.as_ptr()) } == 0 {
+    let result = blaze_sys_call!(
+        unsafe { win_fs::unlink(path.as_ptr()) },
+        unsafe { c::DeleteFileW(path.as_ptr()) },
+    );
+    if result == 0 {
         let err = api::get_last_error();
         // if `DeleteFileW` fails with ERROR_ACCESS_DENIED then try to remove
         // the file while ignoring the readonly attribute.
@@ -1327,7 +1357,11 @@ pub fn unlink(path: &WCStr) -> io::Result<()> {
 }
 
 fn rename_inner(old: &WCStr, new: &WCStr, move_flags: u32, rename_flags: u32) -> io::Result<()> {
-    if unsafe { c::MoveFileExW(old.as_ptr(), new.as_ptr(), move_flags) } == 0 {
+    let result = blaze_sys_call!(
+        unsafe { win_fs::rename(old.as_ptr(), new.as_ptr(), move_flags) },
+        unsafe { c::MoveFileExW(old.as_ptr(), new.as_ptr(), move_flags) },
+    );
+    if result == 0 {
         let err = api::get_last_error();
         // if `MoveFileExW` fails with ERROR_ACCESS_DENIED then try to move
         // the file while ignoring the readonly attribute.

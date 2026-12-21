@@ -12,6 +12,7 @@ cfg_select! {
         target_os = "hurd",
         target_os = "l4re",
     )) => {
+        #[allow(unused_imports)] // open64 and ftruncate64 are legacy-only.
         use libc::{
             dirent as dirent64, fstat as fstat64, ftruncate as ftruncate64, lseek as lseek64,
             lstat as lstat64, off_t as off64_t, open as open64, stat as stat64,
@@ -33,6 +34,7 @@ cfg_select! {
         };
     }
     _ => {
+        #[allow(unused_imports)] // open64 and ftruncate64 are legacy-only.
         use libc::{dirent64, fstat64, ftruncate64, lseek64, lstat64, off64_t, open64, stat64};
     }
 }
@@ -1252,7 +1254,10 @@ impl File {
         // some platforms (like macOS, where `open64` is actually `open`), `mode_t` is `u16`.
         // However, since this is a variadic function, C integer promotion rules mean that on
         // the ABI level, this still gets passed as `c_int` (aka `u32` on Unix platforms).
-        let fd = cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode as c_int) })?;
+        let fd = blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::open(libc::AT_FDCWD, path, flags, u32::from(opts.mode)),
+            cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode as c_int) }),
+        )?;
         Ok(File(unsafe { FileDesc::from_raw_fd(fd) }))
     }
 
@@ -1276,60 +1281,64 @@ impl File {
     }
 
     pub fn fsync(&self) -> io::Result<()> {
-        cvt_r(|| unsafe { os_fsync(self.as_raw_fd()) })?;
-        return Ok(());
+        blaze_sys_call!(crate::sys::blaze_sys_pal::fs::sync(self.as_raw_fd(), false), {
+            cvt_r(|| unsafe { os_fsync(self.as_raw_fd()) })?;
+            return Ok(());
 
-        #[cfg(target_vendor = "apple")]
-        unsafe fn os_fsync(fd: c_int) -> c_int {
-            libc::fcntl(fd, libc::F_FULLFSYNC)
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        unsafe fn os_fsync(fd: c_int) -> c_int {
-            libc::fsync(fd)
-        }
+            #[cfg(target_vendor = "apple")]
+            unsafe fn os_fsync(fd: c_int) -> c_int {
+                libc::fcntl(fd, libc::F_FULLFSYNC)
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            unsafe fn os_fsync(fd: c_int) -> c_int {
+                libc::fsync(fd)
+            }
+        })
     }
 
     pub fn datasync(&self) -> io::Result<()> {
-        cvt_r(|| unsafe { os_datasync(self.as_raw_fd()) })?;
-        return Ok(());
+        blaze_sys_call!(crate::sys::blaze_sys_pal::fs::sync(self.as_raw_fd(), true), {
+            cvt_r(|| unsafe { os_datasync(self.as_raw_fd()) })?;
+            return Ok(());
 
-        #[cfg(target_vendor = "apple")]
-        unsafe fn os_datasync(fd: c_int) -> c_int {
-            libc::fcntl(fd, libc::F_FULLFSYNC)
-        }
-        #[cfg(any(
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "linux",
-            target_os = "cygwin",
-            target_os = "android",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "nto",
-            target_os = "qnx",
-            target_os = "hurd",
-            target_os = "l4re",
-        ))]
-        unsafe fn os_datasync(fd: c_int) -> c_int {
-            libc::fdatasync(fd)
-        }
-        #[cfg(not(any(
-            target_os = "android",
-            target_os = "fuchsia",
-            target_os = "freebsd",
-            target_os = "linux",
-            target_os = "cygwin",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "nto",
-            target_os = "qnx",
-            target_os = "hurd",
-            target_os = "l4re",
-            target_vendor = "apple",
-        )))]
-        unsafe fn os_datasync(fd: c_int) -> c_int {
-            libc::fsync(fd)
-        }
+            #[cfg(target_vendor = "apple")]
+            unsafe fn os_datasync(fd: c_int) -> c_int {
+                libc::fcntl(fd, libc::F_FULLFSYNC)
+            }
+            #[cfg(any(
+                target_os = "freebsd",
+                target_os = "fuchsia",
+                target_os = "linux",
+                target_os = "cygwin",
+                target_os = "android",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "nto",
+                target_os = "qnx",
+                target_os = "hurd",
+                target_os = "l4re",
+            ))]
+            unsafe fn os_datasync(fd: c_int) -> c_int {
+                libc::fdatasync(fd)
+            }
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "freebsd",
+                target_os = "linux",
+                target_os = "cygwin",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "nto",
+                target_os = "qnx",
+                target_os = "hurd",
+                target_os = "l4re",
+                target_vendor = "apple",
+            )))]
+            unsafe fn os_datasync(fd: c_int) -> c_int {
+                libc::fsync(fd)
+            }
+        })
     }
 
     pub fn lock(&self) -> io::Result<()> {
@@ -1479,7 +1488,10 @@ impl File {
     pub fn truncate(&self, size: u64) -> io::Result<()> {
         let size: off64_t =
             size.try_into().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        cvt_r(|| unsafe { ftruncate64(self.as_raw_fd(), size) }).map(drop)
+        blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::truncate(self.as_raw_fd(), size.cast_unsigned()),
+            cvt_r(|| unsafe { ftruncate64(self.as_raw_fd(), size) }).map(drop),
+        )
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1742,7 +1754,10 @@ impl DirBuilder {
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
         run_path_with_cstr(p, &|p| {
             crate::sys::provider::caps::check_fs_c(p, crate::sys::provider::caps::FsOp::Write)?;
-            cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ())
+            blaze_sys_call!(
+                crate::sys::blaze_sys_pal::fs::mkdir(libc::AT_FDCWD, p, u32::from(self.mode)),
+                cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()),
+            )
         })
     }
 
@@ -1902,13 +1917,19 @@ pub fn readdir(path: &Path) -> io::Result<ReadDir> {
 
 pub fn unlink(p: &CStr) -> io::Result<()> {
     crate::sys::provider::caps::check_fs_c(p, crate::sys::provider::caps::FsOp::Write)?;
-    cvt(unsafe { libc::unlink(p.as_ptr()) }).map(|_| ())
+    blaze_sys_call!(
+        crate::sys::blaze_sys_pal::fs::unlink(libc::AT_FDCWD, p, false),
+        cvt(unsafe { libc::unlink(p.as_ptr()) }).map(|_| ()),
+    )
 }
 
 pub fn rename(old: &CStr, new: &CStr) -> io::Result<()> {
     crate::sys::provider::caps::check_fs_c(old, crate::sys::provider::caps::FsOp::ReadWrite)?;
     crate::sys::provider::caps::check_fs_c(new, crate::sys::provider::caps::FsOp::Write)?;
-    cvt(unsafe { libc::rename(old.as_ptr(), new.as_ptr()) }).map(|_| ())
+    blaze_sys_call!(
+        crate::sys::blaze_sys_pal::fs::rename(libc::AT_FDCWD, old, libc::AT_FDCWD, new),
+        cvt(unsafe { libc::rename(old.as_ptr(), new.as_ptr()) }).map(|_| ()),
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2063,7 +2084,10 @@ pub fn set_perm_nofollow(p: &CStr, perm: FilePermissions) -> io::Result<()> {
 
 pub fn rmdir(p: &CStr) -> io::Result<()> {
     crate::sys::provider::caps::check_fs_c(p, crate::sys::provider::caps::FsOp::Write)?;
-    cvt(unsafe { libc::rmdir(p.as_ptr()) }).map(|_| ())
+    blaze_sys_call!(
+        crate::sys::blaze_sys_pal::fs::unlink(libc::AT_FDCWD, p, true),
+        cvt(unsafe { libc::rmdir(p.as_ptr()) }).map(|_| ()),
+    )
 }
 
 pub fn readlink(c_path: &CStr) -> io::Result<PathBuf> {

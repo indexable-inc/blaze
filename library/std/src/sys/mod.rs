@@ -7,6 +7,23 @@
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod blaze_sys_pal;
+
+// Select before name resolution so unsupported targets never require blaze-sys.
+#[allow(unused_macros)]
+macro_rules! blaze_sys_call {
+    ($native:expr, $legacy:expr $(,)?) => {{
+        cfg_select! {
+            all(
+                feature = "blaze-sys",
+                target_pointer_width = "64",
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                any(target_os = "macos", target_os = "windows", target_os = "linux")
+            ) => { $native }
+            _ => { $legacy }
+        }
+    }};
+}
+
 mod configure_builtins;
 mod helpers;
 mod pal;

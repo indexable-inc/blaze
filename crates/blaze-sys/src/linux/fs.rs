@@ -240,6 +240,15 @@ pub fn close(fd: OwnedFd) -> Result<(), Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
+    // SAFETY: MaybeUninit<u8> has the layout of u8 and read_uninit only writes bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
+    read_uninit(fd, dst)
+}
+
+/// Read into spare capacity, returning the length of the initialized prefix.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn read_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>]) -> Result<usize, Errno> {
     // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
     // many bytes of.
     raw::check(unsafe { raw::syscall3(nr::READ, arg(fd), into.as_mut_ptr().expose_provenance(), into.len()) })

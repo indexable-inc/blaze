@@ -101,6 +101,10 @@ const _: () = {
 // 64-bit LARGE_INTEGER counters and the checked SYSTEM_INFO layout above.
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Writes the directory or returns the required capacity including NUL.
+    pub fn GetCurrentDirectoryW(size: u32, buf: PWSTR) -> u32;
+    /// The path must be a live NUL-terminated UTF-16 string.
+    pub fn SetCurrentDirectoryW(path: PCWSTR) -> Bool;
     /// `GetSystemInfo` (sysinfoapi.h): fills `lpsysteminfo`; it cannot fail.
     ///
     /// replaces windows_sys::Win32::System::SystemInformation::GetSystemInfo

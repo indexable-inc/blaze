@@ -18,6 +18,20 @@ pub fn getcwd() -> io::Result<PathBuf> {
     Ok(PathBuf::from("/"))
 }
 
+#[cfg(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use crate::sys::blaze_sys_pal::process::getcwd;
+
+#[cfg(not(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos")
+)))]
 #[cfg(not(target_os = "espidf"))]
 pub fn getcwd() -> io::Result<PathBuf> {
     let mut buf = Vec::with_capacity(512);
@@ -52,8 +66,12 @@ pub fn chdir(_p: &path::Path) -> io::Result<()> {
 
 #[cfg(not(target_os = "espidf"))]
 pub fn chdir(p: &path::Path) -> io::Result<()> {
-    let result = run_path_with_cstr(p, &|p| unsafe { Ok(libc::chdir(p.as_ptr())) })?;
-    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    run_path_with_cstr(p, &|path| {
+        blaze_sys_call!(
+            crate::sys::blaze_sys_pal::process::chdir(path),
+            unsafe { cvt(libc::chdir(path.as_ptr())).map(drop) }
+        )
+    })
 }
 
 // This can't just be `impl Iterator` because that requires `'a` to be live on

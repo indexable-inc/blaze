@@ -3,7 +3,9 @@ mod tests;
 
 #[cfg(not(target_os = "espidf"))]
 pub fn page_size() -> usize {
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    blaze_sys_call!(crate::sys::blaze_sys_pal::memory::os_page_size(), unsafe {
+        libc::sysconf(libc::_SC_PAGESIZE) as usize
+    })
 }
 
 /// Returns the value for [`confstr(key, ...)`][posix_confstr]. Currently only
