@@ -1,0 +1,329 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../ssa.zig");
+const l1 = @import("../../l1_frontier.zig");
+const Op = ssa.Op;
+const Function = ssa.Function;
+const Module = ssa.Module;
+const ValueId = ssa.ValueId;
+const BlockId = ssa.BlockId;
+const NONE = ssa.NONE;
+const DomInfo = @import("dom.zig").DomInfo;
+const computeDominators = @import("dom.zig").computeDominators;
+const runBatch = @import("driver.zig").runBatch;
+
+pub const ValidateError = error{
+    EmptyFunction,
+    MissingBlockHeader,
+    BlockIdMismatch,
+    BlockBoundsInvalid,
+    MissingTerminator,
+    InstructionAfterTerminator,
+    PhiAfterNonPhi,
+    InvalidBlockTarget,
+    InvalidCallTarget,
+    CallArgCountMismatch,
+    InvalidParamIndex,
+    OperandOutOfBounds,
+    OperandProducesNoValue,
+    UseNotDominatedByDef,
+    TypeMismatch,
+    PhiPredInvalid,
+    OutOfMemory,
+};
+
+/// Rattle-style `O(n)` linear SSA validator.
+/// Proves block structure, terminator completeness, target bounds, type consistency,
+/// and strict def-before-use dominance across all instructions and phis.
+pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
+    var slab = try l1.L1ScratchSlab.init(allocator);
+    defer slab.deinit(allocator);
+    return validateFuncWithScratch(slab.allocator(), func, module_opt);
+}
+
+pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
+    const n_insts = func.insts.len;
+    const n_blocks = func.blocks.items.len;
+    if (n_blocks == 0 or n_insts == 0) return error.EmptyFunction;
+
+    const ops = func.insts.items(.op);
+    const tys = func.insts.items(.ty);
+    const lhss = func.insts.items(.lhs);
+    const rhss = func.insts.items(.rhs);
+    const auxs = func.insts.items(.aux);
+
+    const def_block = try scratch.alloc(BlockId, n_insts);
+    @memset(def_block, NONE);
+
+    // Pass 1: Verify block layout, headers, phi grouping, terminators, and record def_block.
+    var expected_start: u32 = 0;
+    for (func.blocks.items, 0..) |blk, b_idx| {
+        if (blk.inst_start != expected_start or blk.inst_end <= blk.inst_start or blk.inst_end > n_insts) {
+            return error.BlockBoundsInvalid;
+        }
+        expected_start = blk.inst_end;
+
+        if (ops[blk.inst_start] != .block) return error.MissingBlockHeader;
+        if (auxs[blk.inst_start] != b_idx) return error.BlockIdMismatch;
+        def_block[blk.inst_start] = @intCast(b_idx);
+
+        var seen_non_phi = false;
+        var seen_term = false;
+        var i: u32 = blk.inst_start + 1;
+        while (i < blk.inst_end) : (i += 1) {
+            if (seen_term) return error.InstructionAfterTerminator;
+            def_block[i] = @intCast(b_idx);
+            const op = ops[i];
+            if (op == .block) return error.BlockBoundsInvalid;
+            if (op == .phi) {
+                if (seen_non_phi) return error.PhiAfterNonPhi;
+            } else {
+                seen_non_phi = true;
+            }
+            if (op.isTerminator()) {
+                seen_term = true;
+            }
+        }
+        if (!seen_term) return error.MissingTerminator;
+    }
+    if (expected_start != n_insts) return error.BlockBoundsInvalid;
+
+    // Compute dominators for strict dominance verification.
+    var dom = try computeDominators(scratch, func);
+
+    const checkUse = struct {
+        inline fn f(
+            dom_info: *const DomInfo,
+            def_blk_map: []const BlockId,
+            op_col: []const Op,
+            use_idx: u32,
+            use_blk: BlockId,
+            val: ValueId,
+        ) ValidateError!void {
+            if (val >= op_col.len) return error.OperandOutOfBounds;
+            if (!op_col[val].producesValue()) return error.OperandProducesNoValue;
+            const d_blk = def_blk_map[val];
+            if (d_blk == NONE) return error.OperandOutOfBounds;
+            if (dom_info.rpo_num[use_blk] == NONE) return;
+            if (d_blk == use_blk) {
+                if (val >= use_idx) return error.UseNotDominatedByDef;
+            } else {
+                if (!dom_info.dominates(d_blk, use_blk)) return error.UseNotDominatedByDef;
+            }
+        }
+    }.f;
+
+    // Pass 2: Validate operands, dominance, branch/call targets, and types.
+    for (func.blocks.items, 0..) |blk, b_idx_usize| {
+        const b_idx: BlockId = @intCast(b_idx_usize);
+        // Unreachable blocks are still structurally checked, skip dominance on dead blocks.
+        const reachable = dom.rpo_num[b_idx] != NONE;
+
+        var i: u32 = blk.inst_start + 1;
+        while (i < blk.inst_end) : (i += 1) {
+            const op = ops[i];
+            const ty = tys[i];
+            switch (op) {
+                .block, .nop => {},
+                .atomic_fence => if (ty != .void) return error.TypeMismatch,
+                .const_u64, .str_ptr, .global_addr, .extern_addr, .stack_alloc => {},
+                .param => {
+                    if (auxs[i] >= func.param_count) return error.InvalidParamIndex;
+                },
+                .jump => {
+                    if (auxs[i] >= n_blocks) return error.InvalidBlockTarget;
+                },
+                .branch => {
+                    if (rhss[i] >= n_blocks or auxs[i] >= n_blocks) return error.InvalidBlockTarget;
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        if (!tys[lhss[i]].isInt()) return error.TypeMismatch;
+                    }
+                },
+                .ret => {
+                    if (func.ret_type == .void) {
+                        if (lhss[i] != NONE) return error.TypeMismatch;
+                    } else {
+                        if (lhss[i] == NONE) return error.TypeMismatch;
+                        if (reachable) {
+                            try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                            if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                        }
+                    }
+                },
+                .phi => {
+                    const start = lhss[i];
+                    const count = rhss[i];
+                    if (start + count > func.phi_incomings.items.len) return error.OperandOutOfBounds;
+                    const incs = func.phi_incomings.items[start .. start + count];
+                    for (incs) |inc| {
+                        if (inc.block >= n_blocks) return error.PhiPredInvalid;
+                        if (inc.value >= n_insts) return error.OperandOutOfBounds;
+                        if (!ops[inc.value].producesValue()) return error.OperandProducesNoValue;
+                        if (reachable and dom.rpo_num[inc.block] != NONE) {
+                            const d_blk = def_block[inc.value];
+                            if (!dom.dominates(d_blk, inc.block)) return error.UseNotDominatedByDef;
+                        }
+                    }
+                },
+                .add,
+                .sub,
+                .mul,
+                .umulh,
+                .adds_c,
+                .subs_b,
+                .udiv,
+                .sdiv,
+                .urem,
+                .bit_and,
+                .bit_or,
+                .bit_xor,
+                .shl,
+                .lsr,
+                .asr,
+                .cmp_eq,
+                .cmp_ne,
+                .cmp_lt,
+                .cmp_le,
+                .cmp_ult,
+                .cmp_ule,
+                .fadd,
+                .fsub,
+                .fmul,
+                .fdiv,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
+                => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                        if (!tys[lhss[i]].isIntOrPtr() or !tys[rhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                    }
+                    if (op.isCompare() and ty != .i1) return error.TypeMismatch;
+                },
+                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                    }
+                },
+                .select => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, auxs[i]);
+                        if (!tys[lhss[i]].isInt()) return error.TypeMismatch;
+                    }
+                },
+                .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
+                    if (ty != .u8 and ty != .u32 and ty != .u64) return error.TypeMismatch;
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                        if (op != .atomic_load) {
+                            try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                            if (!tys[rhss[i]].isInt() and !(ty == .u64 and tys[rhss[i]] == .ptr and (op == .atomic_store or op == .atomic_cas or op == .atomic_rmw_xchg))) return error.TypeMismatch;
+                        }
+                        if (op == .atomic_cas) {
+                            try checkUse(&dom, def_block, ops, i, b_idx, auxs[i]);
+                            if (!tys[auxs[i]].isInt() and !(ty == .u64 and tys[auxs[i]] == .ptr)) return error.TypeMismatch;
+                        }
+                    }
+                },
+                .load8, .load32, .load64 => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                    }
+                },
+                .store8, .store32, .store64 => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                        if (!tys[lhss[i]].isIntOrPtr() or !tys[rhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                    }
+                },
+                .gep => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                    }
+                },
+                .fn_ptr => {
+                    if (ty != .ptr) return error.TypeMismatch;
+                    if (module_opt) |m| {
+                        if (auxs[i] >= m.functions.items.len) return error.InvalidCallTarget;
+                    }
+                },
+                .call, .call_indirect => {
+                    const start = lhss[i];
+                    const argc = rhss[i];
+                    const callee = auxs[i];
+                    if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    if (op == .call_indirect) {
+                        if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
+                        try checkUse(&dom, def_block, ops, i, b_idx, callee);
+                    } else if (module_opt) |m| {
+                        if (callee >= m.functions.items.len) return error.InvalidCallTarget;
+                        if (argc != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
+                    }
+                    for (func.call_args.items[start .. start + argc]) |a| {
+                        try checkUse(&dom, def_block, ops, i, b_idx, a);
+                    }
+                },
+                .syscall => {
+                    const start = lhss[i];
+                    const argc = rhss[i];
+                    if (argc > 6 or start + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    if (reachable) {
+                        for (func.call_args.items[start .. start + argc]) |a| {
+                            try checkUse(&dom, def_block, ops, i, b_idx, a);
+                        }
+                    }
+                },
+                .memchr => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, auxs[i]);
+                    }
+                },
+                .sfi_load8, .sfi_load64 => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                    }
+                },
+                .sfi_store8, .sfi_store64 => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                    }
+                },
+                .copy => {
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                    }
+                },
+            }
+        }
+    }
+}
+
+pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError!void {
+    for (module.vtable_entries.items) |entry| {
+        if (entry.callee >= module.functions.items.len) return error.InvalidCallTarget;
+        if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) return error.OperandOutOfBounds;
+    }
+    if (module.functions.items.len >= 12) {
+        _ = try runBatch(null, allocator, module, null, 0, null, null, false);
+        return;
+    }
+    var slab = try l1.L1ScratchSlab.init(allocator);
+    defer slab.deinit(allocator);
+    for (module.functions.items) |*f| {
+        defer slab.reset();
+        try validateFuncWithScratch(slab.allocator(), f, module);
+    }
+}
