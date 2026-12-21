@@ -377,8 +377,8 @@ fn writeVersion(path: [:0]const u8, src: []const u8, create: bool) !void {
 
 test "vnode update publishes before the next Run" {
     if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
-    const path = "/tmp/blaze_ood_spec_main.rs";
-    const sock = "/tmp/blaze_ood_spec.sock";
+    const path = "/tmp/blaze_accel_spec_main.rs";
+    const sock = "/tmp/blaze_accel_spec.sock";
     try writeVersion(path, "fn main() -> u64 { return 1; }\n", true);
     defer _ = c.unlink(path);
     const daemon = try SpeculativeDaemon.start(std.testing.allocator, path, sock);

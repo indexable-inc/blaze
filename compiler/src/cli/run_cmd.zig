@@ -1,4 +1,4 @@
-const wire = @import("../cli_ood_wire.zig");
+const wire = @import("accel_wire.zig");
 const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -219,10 +219,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         const home = workspace.lookupEnv(load.environ, "HOME") orelse break :blk null;
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
-        break :blk try bz.DepCache.openDir(io, parent);
+        break :blk try artifact_cache.ArtifactCache.openDir(io, parent);
     } else null;
     defer if (dir) |d| if (cache_dir == null) d.close(io);
-    const probe = if (dir) |d| try bz.Probe.init(.{ .a = gpa, .io = io, .dir = d }, tmp, path, "jit", if (release_mode) "release" else "debug", load) else null;
+    const probe = if (dir) |d| try artifact_cache.Probe.init(.{ .a = gpa, .io = io, .dir = d }, tmp, path, "jit", if (release_mode) "release" else "debug", load) else null;
     if (probe) |p| if (try p.lookup()) |key| if (try p.fetch(key)) |found| {
         var hit = found;
         defer hit.deinit();
@@ -523,7 +523,7 @@ const ExecutionReport = struct {
     }
 };
 
-const bz = @import("../store/dep_cache.zig");
+const artifact_cache = @import("../store/artifact_cache.zig");
 const images = @import("../store/jit_image.zig");
 fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image) !u64 {
     var guard = arena.installCrashBacktrace();

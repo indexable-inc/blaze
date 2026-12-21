@@ -6,7 +6,7 @@ const A = std.mem.Allocator;
 const Id = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 pub const Change = extern struct { key: Id, id: Id };
-const log = "manifest.blpd";
+const log = "manifest.journal";
 const head = "manifest.head";
 const magic = "BLPD0200";
 const State = struct { torn: bool = false, end: u64 = 0, chain: Id = @splat(0) };
@@ -273,7 +273,7 @@ const Routing = struct {
     }
 };
 
-test "store BLPD batch routes duplicate and colliding prefixes" {
+test "store journal batch routes duplicate and colliding prefixes" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

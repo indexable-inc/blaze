@@ -4,7 +4,7 @@ const a = t.allocator;
 const print = std.debug.print;
 const l = @import("pmull_lexer.zig");
 const s = @import("in_daemon_sfi.zig");
-const now = @import("../ood/platform.zig").now;
+const now = @import("platform.zig").now;
 
 fn f(n: u64) f64 {
     return @floatFromInt(n);

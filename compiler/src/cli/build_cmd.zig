@@ -1,11 +1,11 @@
-const bz_cache = @import("../store/dep_cache.zig");
-const wire = @import("../cli_ood_wire.zig");
+const artifact_cache = @import("../store/artifact_cache.zig");
+const wire = @import("accel_wire.zig");
 const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const ixtb = @import("../ir/ixtb.zig");
-const ixtv1 = @import("../ir/ixtv1.zig");
+const verify_bundle = @import("../ir/verify_bundle.zig");
+const verify_packet = @import("../ir/verify_packet.zig");
 const valid_store = @import("../valid_store.zig");
 const workspace = @import("../sema/workspace.zig");
 const resolve = @import("../sema/resolve.zig");
@@ -191,7 +191,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
 
 pub const BuildOptions = struct {
     cache_dir: ?Io.Dir = null,
-    cache_stats: ?*bz_cache.Stats = null,
+    cache_stats: ?*artifact_cache.Stats = null,
     verify: bool = false,
     ix_bin: ?Bytes = null,
     super_path: ?Bytes = null,
@@ -217,7 +217,7 @@ pub fn absolute(tmp: Allocator, io: Io, path: Bytes) !Bytes {
 }
 
 fn writeBundle(gpa: Allocator, io: Io, dest: Bytes, bundle: Bytes, show_stats: bool) !void {
-    const summary = try ixtb.verifyBundle(gpa, bundle);
+    const summary = try verify_bundle.verifyBundle(gpa, bundle);
     const file = try Io.Dir.createFileAbsolute(io, dest, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, bundle);
@@ -264,7 +264,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         }
     }
     const t0 = Io.Clock.Timestamp.now(io, .boot);
-    var local_stats: bz_cache.Stats = .{};
+    var local_stats: artifact_cache.Stats = .{};
     const stats = options.cache_stats orelse &local_stats;
     stats.* = .{};
     const eligible = input.id == null and output != null and packet_path == null and bundle_path == null and options.super_path == null and !options.function_map and !options.exporting and !target.reporting() and !target.refresh;
@@ -274,19 +274,19 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         const home = workspace.lookupEnv(options.load.environ, "HOME") orelse return error.MissingHome;
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
-        break :blk try bz_cache.DepCache.openDir(io, parent);
+        break :blk try artifact_cache.ArtifactCache.openDir(io, parent);
     } else null;
     defer if (dir) |d| if (options.cache_dir == null) d.close(io);
-    const cache: ?bz_cache.DepCache = if (dir) |d| .{ .a = gpa, .io = io, .dir = d } else null;
+    const cache: ?artifact_cache.ArtifactCache = if (dir) |d| .{ .a = gpa, .io = io, .dir = d } else null;
     const executable = !sfi_mode and options.build_target != .x86_64_windows;
     const mode = try std.fmt.allocPrint(tmp, "build/{s}/{}/{}/{}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release });
-    const probe = if (cache) |c| try bz_cache.Probe.init(c, tmp, path, std.fs.path.basename(output.?), mode, options.load) else null;
+    const probe = if (cache) |c| try artifact_cache.Probe.init(c, tmp, path, std.fs.path.basename(output.?), mode, options.load) else null;
     if (probe) |p| if (try p.lookup()) |key| {
         const c = p.c;
-        if (try bz_cache.restore(c, key, output.?, executable, stats)) {
+        if (try artifact_cache.restore(c, key, output.?, executable, stats)) {
             stats.preparse_hits += 1;
             const end = Io.Clock.Timestamp.now(io, .boot);
-            if (show_stats) try stdout.print("blaze build: preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 bzex_hit_ns={d} reused={d} raw={d} disk={d} total_ms={d:.3}\n", .{ stats.hit_ns.?, stats.reused, stats.raw, stats.disk, elapsedMs(t0, end) });
+            if (show_stats) try stdout.print("blaze build: preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 cache_hit_ns={d} reused={d} raw={d} disk={d} total_ms={d:.3}\n", .{ stats.hit_ns.?, stats.reused, stats.raw, stats.disk, elapsedMs(t0, end) });
             if (unified) try emitReport(.{ .header = .{ .command = "build", .subject = std.fs.path.basename(output.?), .summary = "Restored cached binary", .status = .ok, .total_ms = elapsedMs(t0, end) } });
             return 0;
         }
@@ -300,7 +300,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
     if (show_stats) if (hint) |h| try legacyHint(h);
     const artifact = if (probe) |p| blk: {
-        try bz_cache.cacheExports(p.c, &ws, p.index.features_hash, stats);
+        try artifact_cache.cacheExports(p.c, &ws, p.index.features_hash, stats);
         break :blk try p.record(&ws);
     } else null;
 
@@ -339,9 +339,9 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
     try pruneBuild(gpa, &lowered, packet_id);
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
-    const pre_fns = if (bundle_path != null) try ixtb.cloneModuleFunctions(gpa, &lowered.module) else null;
-    defer if (pre_fns) |fns| ixtb.freeClonedFunctions(gpa, fns);
-    var pre = if (packet_path != null) try ixtv1.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
+    const pre_fns = if (bundle_path != null) try verify_bundle.cloneModuleFunctions(gpa, &lowered.module) else null;
+    defer if (pre_fns) |fns| verify_bundle.freeClonedFunctions(gpa, fns);
+    var pre = if (packet_path != null) try verify_packet.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
     defer if (pre) |*f| f.deinit(gpa);
     const opt_stats = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
         .level = if (options.release) .release else .dev,
@@ -380,7 +380,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     }
     if (options.build_target != .aarch64_macos) {
         if (bundle_path) |dest| {
-            const bundle = try ixtb.emitX86_64Bundle(gpa, pre_fns.?, &lowered.module);
+            const bundle = try verify_bundle.emitX86_64Bundle(gpa, pre_fns.?, &lowered.module);
             defer gpa.free(bundle);
             const generated_bundle = Io.Clock.Timestamp.now(io, .boot);
             try writeBundle(gpa, io, dest, bundle, show_stats);
@@ -448,7 +448,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
     if (bundle_path) |dest| {
-        const bundle = try ixtb.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled);
+        const bundle = try verify_bundle.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled);
         defer gpa.free(bundle);
         try writeBundle(gpa, io, dest, bundle, show_stats);
         if (sidecar) |json| try verifyContracts(tmp, io, dest, bundle, json, lowered_source.?.specs, options.ix_bin);
@@ -459,9 +459,9 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         const start_word = offsets[fn_idx] / 4;
         const end_word = if (fn_idx + 1 < offsets.len) offsets[fn_idx + 1] / 4 else compiled.code_words;
         if (start_word > end_word or end_word > compiled.words.items.len) return error.InvalidFunctionOffset;
-        const packet = try ixtv1.emitFromSsa(gpa, &pre.?, &lowered.module.functions.items[fn_idx], compiled.words.items[start_word..end_word], compiled.fn_frame_sizes.items[fn_idx]);
+        const packet = try verify_packet.emitFromSsa(gpa, &pre.?, &lowered.module.functions.items[fn_idx], compiled.words.items[start_word..end_word], compiled.fn_frame_sizes.items[fn_idx]);
         defer gpa.free(packet);
-        const summary = try ixtv1.verifyPacket(packet);
+        const summary = try verify_packet.verifyPacket(packet);
         const file = try Io.Dir.createFileAbsolute(io, dest, .{});
         defer file.close(io);
         try file.writeStreamingAll(io, packet);
@@ -479,7 +479,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             const ident = std.fs.path.basename(abs_out);
             const bytes = try macho.emitExecutable(gpa, &compiled, entry_id, ident);
             defer gpa.free(bytes);
-            try bz_cache.emit(io, abs_out, bytes, true);
+            try artifact_cache.emit(io, abs_out, bytes, true);
             if (artifact) |key| try cache.?.put(key, bytes, true);
         }
     }
@@ -561,8 +561,8 @@ const BuildView = struct {
     }
 };
 
-fn verifyContracts(tmp: Allocator, io: Io, dest: Bytes, bundle: Bytes, json: Bytes, specs: []const ixtb.ContractSpec, bin: ?Bytes) !void {
-    const data = try ixtb.emitContractSpecJson(tmp, bundle, specs);
+fn verifyContracts(tmp: Allocator, io: Io, dest: Bytes, bundle: Bytes, json: Bytes, specs: []const verify_bundle.ContractSpec, bin: ?Bytes) !void {
+    const data = try verify_bundle.emitContractSpecJson(tmp, bundle, specs);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = json, .data = data });
     if (bin) |exe| {
         const result = try std.process.run(tmp, io, .{ .argv = &.{ exe, dest } });

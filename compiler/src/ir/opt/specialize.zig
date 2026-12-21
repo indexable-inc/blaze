@@ -1,7 +1,7 @@
 //! Partial evaluation of direct calls left after the first inlining round.
 const std = @import("std");
 const ssa = @import("../ssa.zig");
-const cloneFunction = @import("../ixtv1.zig").cloneFunction;
+const cloneFunction = @import("../verify_packet.zig").cloneFunction;
 
 pub const max_clones = 16;
 const Key = struct { target: u32, mask: u32 = 0, values: [ssa.MAX_PARAMS]u64 = @splat(0) };

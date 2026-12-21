@@ -2,12 +2,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa.zig");
 /// IXTV1 structural checks do not establish translation equivalence.
-const ix = @import("../../ir/ixtv1.zig");
-pub const IXTV1_MAGIC = ix.MAGIC;
-pub const IXTV1_VERSION = ix.VERSION;
+const verify_packet = @import("../../ir/verify_packet.zig");
+pub const IXTV1_MAGIC = verify_packet.MAGIC;
+pub const IXTV1_VERSION = verify_packet.VERSION;
 pub const ISA_X86_64: u8 = 2;
-pub const FLAGS_STRICT_SFI = ix.FLAGS_STRICT_SFI;
-pub const Ixtv1Summary = ix.PacketSummary;
+pub const FLAGS_STRICT_SFI = verify_packet.FLAGS_STRICT_SFI;
+pub const Ixtv1Summary = verify_packet.PacketSummary;
 
 const Packet = struct {
     const regs = [_]u16{ 7, 6, 2, 1, 8, 9 };
@@ -87,7 +87,7 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
     // Reuse the canonical graph lowering and loop-expanded live intervals.
     // Only the prefix through the interval table survives. Reassign every
     // location before serializing x86 frame metadata and variable-width code.
-    const template = try ix.emitFromSsa(gpa, pre_fn, post_fn, &.{}, frame_size);
+    const template = try verify_packet.emitFromSsa(gpa, pre_fn, post_fn, &.{}, frame_size);
     defer gpa.free(template);
     var r = Packet.Reader{ .rest = template[12..] };
     _ = try r.graph();

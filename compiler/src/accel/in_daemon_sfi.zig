@@ -89,13 +89,13 @@ fn host(ctx: *Context, id: u64, offset: u64, length: u64) callconv(.c) u64 {
     }
 }
 
-extern fn blaze_ood2_sfi_enter(entry: usize, ctx: *Context, base: usize, callback: *const @TypeOf(host)) u64;
+extern fn blaze_accel_sfi_enter(entry: usize, ctx: *Context, base: usize, callback: *const @TypeOf(host)) u64;
 comptime {
     if (supported) asm (
         \\.text
         \\.p2align 2
-        \\.globl _blaze_ood2_sfi_enter
-        \\_blaze_ood2_sfi_enter:
+        \\.globl _blaze_accel_sfi_enter
+        \\_blaze_accel_sfi_enter:
         \\stp x19, x20, [sp, #-96]!
         \\stp x21, x22, [sp, #16]
         \\stp x23, x24, [sp, #32]
@@ -106,10 +106,10 @@ comptime {
         \\mov x28, x1
         \\mov x26, x2
         \\mov x27, x3
-        \\adrp x25, _blaze_ood2_sfi_cap_gate@PAGE
-        \\add x25, x25, _blaze_ood2_sfi_cap_gate@PAGEOFF
-        \\adrp x24, _blaze_ood2_sfi_exit@PAGE
-        \\add x24, x24, _blaze_ood2_sfi_exit@PAGEOFF
+        \\adrp x25, _blaze_accel_sfi_cap_gate@PAGE
+        \\add x25, x25, _blaze_accel_sfi_cap_gate@PAGEOFF
+        \\adrp x24, _blaze_accel_sfi_exit@PAGE
+        \\add x24, x24, _blaze_accel_sfi_exit@PAGEOFF
         \\mov x0, xzr
         \\mov x1, xzr
         \\mov x2, xzr
@@ -136,7 +136,7 @@ comptime {
         \\msr nzcv, xzr
         \\mov x29, xzr
         \\br x30
-        \\_blaze_ood2_sfi_cap_gate:
+        \\_blaze_accel_sfi_cap_gate:
         \\stp x1, x2, [sp, #-160]!
         \\stp x3, x4, [sp, #16]
         \\stp x5, x6, [sp, #32]
@@ -169,7 +169,7 @@ comptime {
         \\ret
         \\1:
         \\add sp, sp, #160
-        \\_blaze_ood2_sfi_exit:
+        \\_blaze_accel_sfi_exit:
         \\ldp x21, x22, [sp, #16]
         \\ldp x23, x24, [sp, #32]
         \\ldp x25, x26, [sp, #48]
@@ -225,7 +225,7 @@ pub fn invoke(handle: *GuestHandle, caps: u32, reset_bytes: usize) !Result {
     ctx.used = 0;
     ctx.exiting = 0;
     ctx.allowed_caps = caps;
-    const value = blaze_ood2_sfi_enter(@intFromPtr(handle.code.ptr), ctx, @intFromPtr(handle.slab.ptr), &host);
+    const value = blaze_accel_sfi_enter(@intFromPtr(handle.code.ptr), ctx, @intFromPtr(handle.slab.ptr), &host);
     return .{ .stdout = ctx.capture[0..ctx.used], .value = value, .exit_code = @bitCast(@as(u32, @truncate(value))) };
 }
 pub fn runOnce(words: []const u32, caps: u32) !i32 {

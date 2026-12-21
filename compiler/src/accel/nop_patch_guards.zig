@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-const now = @import("../ood/platform.zig").now;
+const now = @import("platform.zig").now;
 
 pub const NOP_INST: u32 = 0xD503_201F;
 

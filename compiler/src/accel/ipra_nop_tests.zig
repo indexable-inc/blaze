@@ -7,7 +7,7 @@ const eq = std.testing.expectEqual;
 const fails = std.testing.expectError;
 const print = std.debug.print;
 
-const now = @import("../ood/platform.zig").now;
+const now = @import("platform.zig").now;
 
 fn ratio(a: u64, b: u64) f64 {
     return @as(f64, @floatFromInt(a)) / @as(f64, @floatFromInt(b));

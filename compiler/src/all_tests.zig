@@ -11,10 +11,10 @@ comptime {
     _ = @import("tier0/tier0_tests.zig");
     _ = @import("fast/fast_tests.zig");
     _ = @import("x86_64_tests.zig");
-    _ = @import("ir/ixtv1.zig");
+    _ = @import("ir/verify_packet.zig");
     _ = @import("main.zig");
-    _ = @import("ir/ixtb.zig");
+    _ = @import("ir/verify_bundle.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("lang/lang_tests.zig");
-    _ = @import("cli_ood_wire.zig");
+    _ = @import("cli/accel_wire.zig");
 }

@@ -2,24 +2,24 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const reports = @import("report/mod.zig");
-const main = @import("main.zig");
+const reports = @import("../report/mod.zig");
+const main = @import("../main.zig");
 const ssa = main.ssa;
 const lower = main.lower;
 const aarch64 = main.aarch64;
 const jit = main.jit;
-const pe = @import("codegen/pe_coff.zig");
-const inc = @import("ood2/incremental_exec.zig");
-const eg = @import("ood/egraph_superopt.zig");
-const vc = @import("ood/val_superopt_cache.zig");
-const lazy = @import("ood/lazy_speculative.zig");
-const sfi = @import("ood2/in_daemon_sfi.zig");
+const pe = @import("../codegen/pe_coff.zig");
+const inc = @import("../accel/incremental_exec.zig");
+const eg = @import("../accel/egraph_superopt.zig");
+const vc = @import("../accel/val_superopt_cache.zig");
+const lazy = @import("../accel/lazy_speculative.zig");
+const sfi = @import("../accel/in_daemon_sfi.zig");
 const is_darwin_arm64 = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const is_posix = builtin.os.tag == .macos or builtin.os.tag == .linux;
 
-const x86 = @import("codegen/x86_64.zig");
+const x86 = @import("../codegen/x86_64.zig");
 pub fn linkX86(a: Allocator, x: *const x86.CompiledModule, entry: ssa.FnId, void_ret: bool, win: bool) ![]u8 {
-    const elf = @import("codegen/elf64.zig");
+    const elf = @import("../codegen/elf64.zig");
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -223,23 +223,23 @@ pub fn runSuperoptPass(gpa: Allocator, io: Io, module: *ssa.Module, cache_path: 
     stats.superopt_ms = @as(f64, @floatFromInt(ns)) / @as(f64, std.time.ns_per_ms);
     return stats;
 }
-const sme = @import("ood2/sme2_512bit.zig");
-pub fn cmdOodInfo(stdout: anytype) !void {
+const sme = @import("../accel/sme2_512bit.zig");
+pub fn cmdAccelInfo(stdout: anytype) !void {
     if (comptime !is_darwin_arm64) return stdout.print("blaze ood-info: cpus={d} os={s} arch={s} feat_sme=false feat_sme2=false sme_svl_bytes=0 sfi_supported=false metal=unavailable\n", .{ try std.Thread.getCpuCount(), @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) });
-    const hw = @import("ood/ldnp_branchless_sme2.zig").probeHwFeatures();
+    const hw = @import("../accel/ldnp_branchless_sme2.zig").probeHwFeatures();
     try stdout.print("blaze ood-info: cpus={d} l1d_bytes={d} l1i_bytes={d} cacheline_bytes={d} feat_sme={} feat_sme2={} feat_dotprod={} feat_i8mm={} sme_svl_bytes={d} sfi_supported={}\n", .{ try std.Thread.getCpuCount(), hw.l1d_bytes, hw.l1i_bytes, hw.cacheline_bytes, hw.feat_sme, hw.feat_sme2 and sme.hasSme2(), hw.feat_dotprod, hw.feat_i8mm, @max(hw.sme_svl_bytes, sme.probeSvlBytes()), sfi.supported });
-    const gpu = @import("ood2/metal_zerocopy.zig").MetalContext.init() catch |err| return if (err == error.MetalUnavailable) stdout.print("blaze ood-info: metal=unavailable\n", .{}) else err;
+    const gpu = @import("../accel/metal_zerocopy.zig").MetalContext.init() catch |err| return if (err == error.MetalUnavailable) stdout.print("blaze ood-info: metal=unavailable\n", .{}) else err;
     defer gpu.deinit();
     try stdout.print("blaze ood-info: metal_device=\"{s}\" unified_memory=true metal_compile_ms={d:.3}\n", .{ gpu.device_name, gpu.compile_ms });
 }
 /// Report strings and chip storage live in the caller's report arena.
-pub fn buildOodInfoReport(a: Allocator) !reports.Report {
-    const hw = if (is_darwin_arm64) @import("ood/ldnp_branchless_sme2.zig").probeHwFeatures() else {};
+pub fn buildAccelInfoReport(a: Allocator) !reports.Report {
+    const hw = if (is_darwin_arm64) @import("../accel/ldnp_branchless_sme2.zig").probeHwFeatures() else {};
     const sme2 = is_darwin_arm64 and hw.feat_sme2 and sme.hasSme2();
     const svl = if (is_darwin_arm64) @max(hw.sme_svl_bytes, sme.probeSvlBytes()) else 0;
     const supported = is_darwin_arm64 and sfi.supported;
     const device: ?[]const u8 = if (is_darwin_arm64) gpu: {
-        const ctx = @import("ood2/metal_zerocopy.zig").MetalContext.init() catch |err| {
+        const ctx = @import("../accel/metal_zerocopy.zig").MetalContext.init() catch |err| {
             if (err == error.MetalUnavailable) break :gpu null;
             return err;
         };
@@ -261,18 +261,18 @@ pub fn buildOodInfoReport(a: Allocator) !reports.Report {
     };
 }
 
-pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
+pub fn cmdBenchAccel(a: Allocator, io: Io, stdout: anytype) !void {
     if (comptime !is_darwin_arm64) return error.UnsupportedPlatform;
-    try stdout.print("Synthetic OOD microbenchmarks\n", .{});
+    try stdout.print("Synthetic acceleration microbenchmarks\n", .{});
     const specs = [_]lazy.FnSpec{ .{ .callees = &.{1} }, .{} };
     const j = try lazy.LazySpeculativeJit.init(a, &specs, .{ .max_workers = 1 });
     defer j.deinit();
     const r = try j.runEntry(0, 40, 0);
     if (r.result != lazy.evalReference(&specs, 0, 40, 0)) return error.SpecMismatch;
-    try stdout.print("OOD-1 speculative_ns={d}\n", .{r.total_ns});
+    try stdout.print("speculation speculative_ns={d}\n", .{r.total_ns});
     var nonce: u128 = undefined;
     io.random(std.mem.asBytes(&nonce));
-    const path = try std.fmt.allocPrintSentinel(a, "/tmp/blaze-ood-{x}", .{nonce}, 0);
+    const path = try std.fmt.allocPrintSentinel(a, "/tmp/blaze-accel-{x}", .{nonce}, 0);
     defer a.free(path);
     var cache = try vc.Cache.open(a, path.ptr);
     defer _ = std.c.unlink(path.ptr);
@@ -285,8 +285,8 @@ pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
     var warm = try vc.superoptCached(&cache, a, &dag, .{});
     defer warm.deinit();
     if (cold.cache_hit or !warm.cache_hit) return error.CacheMismatch;
-    try stdout.print("OOD-4 cold_ns={d} warm_ns={d}\n", .{ cold.elapsed_ns, warm.elapsed_ns });
-    try cmdOodInfo(stdout);
+    try stdout.print("superoptimizer cold_ns={d} warm_ns={d}\n", .{ cold.elapsed_ns, warm.elapsed_ns });
+    try cmdAccelInfo(stdout);
     var data: [1536]u8 = undefined;
     for (0..128) |i| @memcpy(data[i * 12 ..][0..12], "let x = 42;\n");
     const src = &data;
@@ -301,9 +301,9 @@ pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
         const dt = inc.now() - t;
         sme.scalarByteClassScan(src.ptr, src.len, &ref);
         if (pos != 10 or !std.mem.eql(u8, &out, &ref)) return error.ScanMismatch;
-        try stdout.print("OOD-5 scan_ns={d}\n", .{dt});
-    } else try stdout.print("OOD-5 requires 64-byte SVL\n", .{});
-    const lex = @import("ood2/pmull_lexer.zig");
+        try stdout.print("SME2 scan_ns={d}\n", .{dt});
+    } else try stdout.print("SME2 requires 64-byte SVL\n", .{});
+    const lex = @import("../accel/pmull_lexer.zig");
     const start = inc.now();
     const tokens = try lex.lexSimd(a, src);
     defer a.free(tokens);
@@ -316,7 +316,7 @@ pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
     defer h.deinit();
     const t = inc.now();
     if ((try sfi.invoke(&h, 0, 0)).value != 42) return error.SfiMismatch;
-    try stdout.print("OOD-7 invoke_ns={d} lexer_ns={d}\n", .{ inc.now() - t, elapsed });
+    try stdout.print("sandbox invoke_ns={d} lexer_ns={d}\n", .{ inc.now() - t, elapsed });
     var engine = inc.IncrementalExecEngine.init(a);
     defer engine.deinit();
     var inputs = inc.CapInputs.init(a);
@@ -331,7 +331,7 @@ pub fn cmdBenchOod(a: Allocator, io: Io, stdout: anytype) !void {
         const report = try engine.runSuite(graph, &inputs, &.{0}, &h, Exec.run);
         defer report.deinit(a);
         if (report.cache_hits != i) return error.CacheMismatch;
-        try stdout.print("OOD-8 hits={d} suite_ns={d}\n", .{ i, report.elapsed_ns });
+        try stdout.print("incremental hits={d} suite_ns={d}\n", .{ i, report.elapsed_ns });
     }
 }
 
@@ -623,12 +623,12 @@ test "SFI executes .bl returning 42" {
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
     try std.testing.expect(try runSfiFast(std.testing.allocator, std.testing.io, &out.writer, &l.module, l.main_fn.?, false) == 42);
 }
-test "OOD discovery and hardware report" {
+test "acceleration discovery and hardware report" {
     var f = Fixture.init();
     defer f.deinit();
     var out: Io.Writer.Allocating = .init(f.arena.allocator());
-    try cmdOodInfo(&out.writer);
-    const hardware = try buildOodInfoReport(f.arena.allocator());
+    try cmdAccelInfo(&out.writer);
+    const hardware = try buildAccelInfoReport(f.arena.allocator());
     try std.testing.expectEqual(8, hardware.metrics.len);
     try std.testing.expectEqualStrings("ood-info", hardware.header.command);
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "blaze ood-info: cpus="));

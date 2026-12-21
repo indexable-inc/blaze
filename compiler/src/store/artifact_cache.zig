@@ -1,8 +1,8 @@
 //! Immutable parsed/lowered dependency bundles. Each committed tuple names
 //! one content digest. Compression and physical placement never enter the key.
 const std = @import("std");
-const bzex = @import("bzex01.zig");
-const blpd = @import("blpd.zig");
+const extents = @import("extents.zig");
+const journal = @import("journal.zig");
 const ValId = @import("item_store.zig").Hash;
 
 pub const Key = struct {
@@ -29,7 +29,7 @@ pub const Key = struct {
 };
 
 pub const Hit = struct {
-    extent: bzex.Extent,
+    extent: extents.Extent,
     /// Borrowed until deinit. Raw shards point directly into the mapping.
     bytes: []const u8,
 
@@ -40,19 +40,19 @@ pub const Hit = struct {
 };
 
 /// Borrow the directory so callers can share a store across sessions.
-pub const DepCache = struct {
+pub const ArtifactCache = struct {
     a: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
 
     /// Pass the user's home directory. Caller closes the returned handle.
     pub fn openDir(io: std.Io, home: std.Io.Dir) !std.Io.Dir {
-        return home.createDirPathOpen(io, ".blaze/store/bzex", .{});
+        return home.createDirPathOpen(io, ".blaze/store/extents", .{});
     }
 
-    fn read(self: DepCache, id: ValId) !Hit {
+    fn read(self: ArtifactCache, id: ValId) !Hit {
         const path = std.fmt.bytesToHex(id, .lower);
-        var extent = try bzex.open(self.a, self.io, self.dir, &path);
+        var extent = try extents.open(self.a, self.io, self.dir, &path);
         errdefer extent.deinit();
         const bytes = extent.lookup(id) orelse return error.WrongShard;
         return .{ .extent = extent, .bytes = bytes };
@@ -60,25 +60,25 @@ pub const DepCache = struct {
 
     /// Only an absent manifest entry is a miss. A broken published
     /// reference must surface even if the underlying error is FileNotFound.
-    pub fn get(self: DepCache, key: Key) !?Hit {
-        const id = try blpd.lookup(self.a, self.io, self.dir, key.valId()) orelse return null;
+    pub fn get(self: ArtifactCache, key: Key) !?Hit {
+        const id = try journal.lookup(self.a, self.io, self.dir, key.valId()) orelse return null;
         return try self.read(id);
     }
 
     /// A crash before manifest publication can leave an unreferenced
     /// extent. Verify and reuse it (also deduplicates across crate keys).
-    pub fn put(self: DepCache, key: Key, bytes: []const u8, compress: bool) !void {
-        try blpd.insert(self.a, self.io, self.dir, .{ .key = key.valId(), .id = try self.stage(bytes, compress) });
+    pub fn put(self: ArtifactCache, key: Key, bytes: []const u8, compress: bool) !void {
+        try journal.insert(self.a, self.io, self.dir, .{ .key = key.valId(), .id = try self.stage(bytes, compress) });
     }
-    fn stage(self: DepCache, bytes: Bytes, compress: bool) !ValId {
-        const id = bzex.hash(bytes);
+    fn stage(self: ArtifactCache, bytes: Bytes, compress: bool) !ValId {
+        const id = extents.hash(bytes);
         if (self.read(id)) |existing| {
             var hit = existing;
             hit.deinit();
         } else |err| switch (err) {
             error.FileNotFound, error.Corrupt, error.WrongShard => {
                 const path = std.fmt.bytesToHex(id, .lower);
-                try bzex.write(self.a, self.io, self.dir, &path, &.{.{ .bytes = bytes, .compress = compress }});
+                try extents.write(self.a, self.io, self.dir, &path, &.{.{ .bytes = bytes, .compress = compress }});
             },
             else => return err,
         }
@@ -115,7 +115,7 @@ fn compilerId(io: Io) !ValId {
         const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(base));
         const commands: [*]const u8 = @as([*]const u8, @ptrCast(header)) + @sizeOf(std.macho.mach_header_64);
         var it = try std.macho.LoadCommandIterator.init(header, commands[0..header.sizeofcmds]);
-        while (try it.next()) |lc| if (lc.hdr.cmd == .UUID) return bzex.hash(&(lc.cast(std.macho.uuid_command) orelse return error.InvalidMachO).uuid);
+        while (try it.next()) |lc| if (lc.hdr.cmd == .UUID) return extents.hash(&(lc.cast(std.macho.uuid_command) orelse return error.InvalidMachO).uuid);
         return error.MissingCompilerId;
     }
     const file = try std.process.openExecutable(io, .{});
@@ -123,13 +123,13 @@ fn compilerId(io: Io) !ValId {
     const store = @import("item_store.zig");
     const mapping = try store.mapReadOnly(file, io, try file.length(io));
     defer store.releaseMapping(mapping);
-    return bzex.hash(mapping);
+    return extents.hash(mapping);
 }
 
-fn recover(cache: DepCache, id: ValId) !?Hit {
+fn recover(cache: ArtifactCache, id: ValId) !?Hit {
     return cache.read(id) catch |err| switch (err) {
         error.Corrupt, error.WrongShard, error.FileNotFound => {
-            std.log.warn("bzex/{s}: {s}, rebuilding", .{ std.fmt.bytesToHex(id, .lower), @errorName(err) });
+            std.log.warn("extents/{s}: {s}, rebuilding", .{ std.fmt.bytesToHex(id, .lower), @errorName(err) });
             return null;
         },
         else => return err,
@@ -138,7 +138,7 @@ fn recover(cache: DepCache, id: ValId) !?Hit {
 
 // The loader has already expanded macros. Cache the ordered export signatures
 // and body identities separately so an edit need only reslice changed files.
-pub fn cacheExports(cache: DepCache, ws: *const ws_api.Workspace, compiler: ValId, stats: *Stats) !void {
+pub fn cacheExports(cache: ArtifactCache, ws: *const ws_api.Workspace, compiler: ValId, stats: *Stats) !void {
     const keys = try cache.a.alloc(ValId, ws.files.len);
     defer cache.a.free(keys);
     const files = try cache.a.alloc(usize, ws.files.len);
@@ -155,7 +155,7 @@ pub fn cacheExports(cache: DepCache, ws: *const ws_api.Workspace, compiler: ValI
         for (cfg.features) |s| addField(&features, s);
         var config: ValId = undefined;
         features.final(&config);
-        const key = Key{ .crate_name = ws.interner.get(ws.crates.items(.name)[file.crate_id]), .ver = "exports-v2", .content_blake3 = bzex.hash(file.src), .features_hash = config };
+        const key = Key{ .crate_name = ws.interner.get(ws.crates.items(.name)[file.crate_id]), .ver = "exports-v2", .content_blake3 = extents.hash(file.src), .features_hash = config };
         const file_id = key.valId();
         keys[count] = file_id;
         files[count] = i;
@@ -163,10 +163,10 @@ pub fn cacheExports(cache: DepCache, ws: *const ws_api.Workspace, compiler: ValI
     }
     const results = try cache.a.alloc(?ValId, count);
     defer cache.a.free(results);
-    if (count != 0) try blpd.lookupMany(cache.a, cache.io, cache.dir, keys[0..count], results);
+    if (count != 0) try journal.lookupMany(cache.a, cache.io, cache.dir, keys[0..count], results);
     var dirty: std.AutoHashMapUnmanaged(ValId, ValId) = .empty;
     defer dirty.deinit(cache.a);
-    var changes: std.ArrayList(blpd.Change) = .empty;
+    var changes: std.ArrayList(journal.Change) = .empty;
     defer changes.deinit(cache.a);
     for (keys[0..count], files[0..count], results) |key, i, result| {
         if (result) |value| {
@@ -198,12 +198,12 @@ pub fn cacheExports(cache: DepCache, ws: *const ws_api.Workspace, compiler: ValI
             try changes.append(cache.a, .{ .key = key, .id = slot.value_ptr.* });
         }
     }
-    if (changes.items.len != 0) try blpd.insertMany(cache.a, cache.io, cache.dir, changes.items);
+    if (changes.items.len != 0) try journal.insertMany(cache.a, cache.io, cache.dir, changes.items);
 }
 
-pub fn restore(cache: DepCache, key: Key, path: Bytes, exec: bool, stats: *Stats) !bool {
+pub fn restore(cache: ArtifactCache, key: Key, path: Bytes, exec: bool, stats: *Stats) !bool {
     const start = Io.Clock.Timestamp.now(cache.io, .boot);
-    const id = try blpd.lookup(cache.a, cache.io, cache.dir, key.valId()) orelse return false;
+    const id = try journal.lookup(cache.a, cache.io, cache.dir, key.valId()) orelse return false;
     var hit = try recover(cache, id) orelse return false;
     defer hit.deinit();
     stats.hit_ns = start.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
@@ -228,11 +228,11 @@ const Paths = std.StringHashMapUnmanaged(void);
 /// The mutable index only tells us where to scan. Binary keys always
 /// require a fresh sorted inventory and a digest of every file.
 pub const Probe = struct {
-    c: DepCache,
+    c: ArtifactCache,
     a: std.mem.Allocator,
     index: Key,
     started: i96,
-    pub fn init(c: DepCache, a: std.mem.Allocator, path: Bytes, name: Bytes, mode: Bytes, o: ws_api.LoadOptions) !Probe {
+    pub fn init(c: ArtifactCache, a: std.mem.Allocator, path: Bytes, name: Bytes, mode: Bytes, o: ws_api.LoadOptions) !Probe {
         var h = Hash.init(.{});
         addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, ".", a));
         addField(&h, path);
@@ -253,7 +253,7 @@ pub const Probe = struct {
         return .{ .c = c, .a = a, .started = Io.Timestamp.now(c.io, .real).nanoseconds, .index = .{ .crate_name = name, .ver = "roots-v1", .features_hash = try compilerId(c.io), .content_blake3 = id } };
     }
     pub fn fetch(self: Probe, key: Key) !?Hit {
-        const id = try blpd.lookup(self.c.a, self.c.io, self.c.dir, key.valId()) orelse return null;
+        const id = try journal.lookup(self.c.a, self.c.io, self.c.dir, key.valId()) orelse return null;
         return recover(self.c, id);
     }
     pub fn lookup(self: Probe) !?Key {
@@ -295,7 +295,7 @@ pub const Probe = struct {
         }
         if (data.items.len == 0) return null;
         const key = try self.scan(data.items, &expected) orelse return null;
-        _ = try blpd.commit(self.c.a, self.c.io, self.c.dir, &.{.{ .key = self.index.valId(), .id = try self.c.stage(data.items, true) }});
+        _ = try journal.commit(self.c.a, self.c.io, self.c.dir, &.{.{ .key = self.index.valId(), .id = try self.c.stage(data.items, true) }});
         return key;
     }
     fn scan(self: Probe, data: Bytes, expected: ?*Paths) !?Key {
@@ -370,7 +370,7 @@ pub const Probe = struct {
     fn less(_: void, x: Bytes, y: Bytes) bool {
         return std.mem.lessThan(u8, x, y);
     }
-    fn digest(c: DepCache, names: []const Bytes, sums: []?ValId, start: usize, stride: usize) Io.Cancelable!void {
+    fn digest(c: ArtifactCache, names: []const Bytes, sums: []?ValId, start: usize, stride: usize) Io.Cancelable!void {
         var i = start;
         while (i < names.len) : (i += stride) {
             sums[i] = hashFile(c.io, names[i]) catch |err| {
