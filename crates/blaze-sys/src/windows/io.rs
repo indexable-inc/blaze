@@ -168,7 +168,48 @@ pub const FSCTL_READ_UNPRIVILEGED_USN_JOURNAL: u32 = 590763u32;
 /// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (winioctl.h): in `DUPLICATE_EXTENTS_DATA` (block clone,
 /// ReFS and Dev Drive).
 /// replaces windows_sys::Win32::System::Ioctl::FSCTL_DUPLICATE_EXTENTS_TO_FILE
-pub const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 623428u32;
+pub const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+
+/// ioringapi.h passes both flag words by value.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IORING_CREATE_FLAGS {
+    pub Required: u32,
+    pub Advisory: u32,
+}
+
+/// HIORING is opaque and must be closed with CloseIoRing, never CloseHandle.
+pub type HIORING = *mut c_void;
+pub type CreateIoRing = unsafe extern "system" fn(u32, IORING_CREATE_FLAGS, u32, u32, *mut HIORING) -> i32;
+pub type CloseIoRing = unsafe extern "system" fn(HIORING) -> i32;
+
+/// Resolve both operations together so an older host can still load the executable.
+pub struct IoRingApi {
+    pub create: CreateIoRing,
+    pub close: CloseIoRing,
+}
+
+impl IoRingApi {
+    /// Detect API presence. Creation can still fail for a requested version or queue size.
+    pub fn probe() -> Option<Self> {
+        let name = (*b"kernelbase.dll\0").map(u16::from);
+        // SAFETY: the name is terminated and KernelBase remains loaded for process lifetime.
+        let module = unsafe { super::system::GetModuleHandleW(name.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: the two terminated names select the exact ioringapi.h system ABI
+        // signatures above. Both calls return 32-bit HRESULT values.
+        unsafe {
+            let create = super::system::GetProcAddress(module, b"CreateIoRing\0".as_ptr())?;
+            let close = super::system::GetProcAddress(module, b"CloseIoRing\0".as_ptr())?;
+            Some(Self {
+                create: core::mem::transmute::<unsafe extern "system" fn() -> isize, CreateIoRing>(create),
+                close: core::mem::transmute::<unsafe extern "system" fn() -> isize, CloseIoRing>(close),
+            })
+        }
+    }
+}
 /// `FSCTL_SET_INTEGRITY_INFORMATION` (winioctl.h): in `FSCTL_SET_INTEGRITY_INFORMATION_BUFFER`.
 /// replaces windows_sys::Win32::System::Ioctl::FSCTL_SET_INTEGRITY_INFORMATION
 pub const FSCTL_SET_INTEGRITY_INFORMATION: u32 = 639616u32;

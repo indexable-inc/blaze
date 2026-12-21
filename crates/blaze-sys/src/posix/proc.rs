@@ -227,3 +227,8 @@ use super::returned;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+pub use darwin::{DarwinCaps, clonefile_at, directory_batch, ulock_wait2, ulock_wake};

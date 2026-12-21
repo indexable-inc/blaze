@@ -121,6 +121,41 @@ pub struct Watched<'a> {
     pub expected: u32,
 }
 
+/// Wait for any private 32-bit futex until an absolute monotonic deadline.
+/// Returns the index woken. Recheck all conditions after any wake.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn futex_waitv(words: &[Watched<'_>], at: Option<Timespec>) -> Result<usize, Errno> {
+    if words.is_empty() || words.len() > WAIT_MANY_MAX {
+        return Err(Errno::Inval);
+    }
+    let mut waiters = [FutexWaitv { val: 0, uaddr: 0, flags: 0, reserved: 0 }; WAIT_MANY_MAX];
+    let mut at_index = 0usize;
+    while let (Some(each), Some(to)) = (words.get(at_index), waiters.get_mut(at_index)) {
+        *to = FutexWaitv {
+            val: u64::from(each.expected),
+            uaddr: raw::wide(each.word.as_ptr().expose_provenance()),
+            flags: FUTEX2_U32_PRIVATE,
+            reserved: 0,
+        };
+        at_index = at_index.wrapping_add(1);
+    }
+    let timeout = at.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
+    // SAFETY: `waiters` is live, its first `words.len()` entries each name a live
+    // `u32` of this process the kernel only reads; the timespec (null for none) is
+    // a live local; the kernel keeps no pointer after the call.
+    raw::check(unsafe {
+        raw::syscall5(
+            nr::FUTEX_WAITV,
+            waiters.as_ptr().expose_provenance(),
+            words.len(),
+            0,
+            timeout,
+            CLOCK_MONOTONIC,
+        )
+    })
+}
+
 /// `struct futex_waitv` (linux/futex.h).
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -187,34 +222,7 @@ impl WaitMany {
             return Err(Errno::Inval);
         }
         match self {
-            WaitMany::Waitv => {
-                let mut waiters = [FutexWaitv { val: 0, uaddr: 0, flags: 0, reserved: 0 }; WAIT_MANY_MAX];
-                let mut at_index = 0usize;
-                while let (Some(each), Some(to)) = (words.get(at_index), waiters.get_mut(at_index)) {
-                    *to = FutexWaitv {
-                        val: u64::from(each.expected),
-                        uaddr: raw::wide(each.word.as_ptr().expose_provenance()),
-                        flags: FUTEX2_U32_PRIVATE,
-                        reserved: 0,
-                    };
-                    at_index = at_index.wrapping_add(1);
-                }
-                let timeout = at.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
-                // SAFETY: `waiters` is live, its first `words.len()` entries each name a live
-                // `u32` of this process the kernel only reads; the timespec (null for none) is
-                // a live local; the kernel keeps no pointer after the call.
-                raw::check(unsafe {
-                    raw::syscall5(
-                        nr::FUTEX_WAITV,
-                        waiters.as_ptr().expose_provenance(),
-                        words.len(),
-                        0,
-                        timeout,
-                        CLOCK_MONOTONIC,
-                    )
-                })
-                .map(|_| ())
-            }
+            WaitMany::Waitv => futex_waitv(words, at).map(|_| ()),
             WaitMany::WakeWord => {
                 let seen = wake.load(Ordering::Acquire);
                 for each in words {

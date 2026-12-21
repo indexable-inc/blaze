@@ -86,6 +86,8 @@ impl crate::flags::Domain for OpenFlagsDomain {
 pub type OpenFlags = crate::flags::Flags<u32, OpenFlagsDomain>;
 
 impl OpenFlags {
+    /// `O_EMPTYPATH`: allow an empty path to refer to the supplied descriptor.
+    pub const EMPTY_PATH: Self = Self::from_bits(1 << 26);
     /// `O_RDONLY`.
     pub const READ: Self = Self::from_bits(0);
     /// `O_WRONLY`.
@@ -1106,6 +1108,46 @@ pub fn window_size(fd: Fd) -> Result<crate::WindowSize, Errno> {
         )
     })?;
     Ok(crate::WindowSize { cols: size.cols, rows: size.rows })
+}
+
+/// How a whole-file copy completed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloneOrCopy {
+    /// The whole file was cloned.
+    Cloned,
+    /// The kernel copied all requested bytes in one or more ranges.
+    Copied(u64),
+}
+
+/// Clone a stable source of size `size` into an empty destination. On unsupported
+/// filesystems advance positional copies until complete. Premature EOF is EIO.
+/// Neither operation changes the file positions. Discard partial output on error.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn ficlone_or_copy(to: Fd, from: Fd, size: u64) -> Result<CloneOrCopy, Errno> {
+    match ficlone(to, from) {
+        Ok(()) => Ok(CloneOrCopy::Cloned),
+        Err(Errno::OpNotSupp | Errno::NoTty | Errno::XDev | Errno::Inval) => {
+            let mut at = 0u64;
+            while at < size {
+                let left = size.wrapping_sub(at);
+                match copy_file_range(from, at, to, at, left) {
+                    Err(Errno::Intr) => {}
+                    Err(error) => return Err(error),
+                    Ok(0) => return Err(Errno::Io),
+                    Ok(count) => {
+                        let advanced = raw::wide(count);
+                        if advanced > left {
+                            return Err(Errno::Io);
+                        }
+                        at = at.wrapping_add(advanced);
+                    }
+                }
+            }
+            Ok(CloneOrCopy::Copied(at))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `ioctl(FICLONE)`: `to` made to share all of `from`'s blocks (a reflink). [`Errno::XDev`]

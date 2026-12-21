@@ -742,10 +742,28 @@ unsafe impl FileInformation for FILE_DISPOSITION_INFO_EX {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileDispositionInfoEx;
 }
 
+/// NT FILE_INFORMATION_CLASS for FILE_ID_BOTH_DIR_INFO records.
+pub const FileIdBothDirectoryInformation: i32 = 37;
+
 // SAFETY: NTAPI uses the system ABI with 32-bit ULONG/NTSTATUS, HANDLE and
 // pointers to the winternl.h records. Callers supply the storage for each request.
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
+    /// Keep the aligned directory output, optional filter, APC context and status
+    /// block live through completion, including when the call returns STATUS_PENDING.
+    pub fn NtQueryDirectoryFileEx(
+        file: Handle,
+        event: Handle,
+        apc: Option<unsafe extern "system" fn(*mut c_void, *mut super::foundation::IO_STATUS_BLOCK, u32)>,
+        context: *mut c_void,
+        status: *mut super::foundation::IO_STATUS_BLOCK,
+        buffer: *mut c_void,
+        length: u32,
+        information_class: i32,
+        query_flags: u32,
+        filter: *const super::foundation::UNICODE_STRING,
+    ) -> super::NTSTATUS;
+
     /// NtReadFile (winternl.h). Keep the buffer and status block live until completion.
     pub fn NtReadFile(
         file: Handle,

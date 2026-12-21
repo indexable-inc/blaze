@@ -16,6 +16,8 @@
 compile_error!("blaze-sys Linux raw syscalls require a 64-bit pointer ABI");
 
 pub mod nr;
+pub mod frontier;
+pub use slot::futex_waitv;
 mod raw;
 
 /// The auxiliary vector, typed: the table the kernel hands a process at its start.
@@ -72,7 +74,7 @@ mod wait;
 pub use fs::{
     AtFlags, CWD, CloneRange, Entries, Entry, EntryKind, EventFlags, OpenFlags, OpenHow, OwnedFd,
     PipeFlags, RandomFlags, RenameFlags, Resolve, Statx, StatxMask, StatxTime, SyncRange, Unlink,
-    Whence, close, copy_file_range, eventfd2, fdatasync, ficlone, ficlonerange, fsync, ftruncate, getdents64, getrandom,
+    Whence, close, copy_file_range, eventfd2, fdatasync, CloneOrCopy, ficlone, ficlone_or_copy, ficlonerange, fsync, ftruncate, getdents64, getrandom,
     is_terminal, lseek, window_size, mkdirat, open_beneath, openat, openat2, pipe2, pread, pread_uninit, pwrite, read, read_uninit, renameat2, statx,
     sync_file_range, unlinkat, write,
 };

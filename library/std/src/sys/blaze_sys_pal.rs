@@ -154,3 +154,35 @@ pub(super) mod process {
         unsafe { Ok((Handle::from_raw_handle(read.raw()), Handle::from_raw_handle(write.raw()))) }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(super) mod darwin_frontier;
+
+pub(super) use blaze_sys::OsKernelCaps;
+static KERNEL_CAPS: crate::sync::OnceLock<OsKernelCaps> = crate::sync::OnceLock::new();
+
+/// Published before main. No file or volume capabilities are inferred from this snapshot.
+pub(super) fn kernel_caps() -> &'static OsKernelCaps {
+    KERNEL_CAPS.get_or_init(OsKernelCaps::probe)
+}
+
+extern "C" fn probe_kernel_at_startup() {
+    let _ = kernel_caps();
+}
+
+// SAFETY: each platform's initializer section holds a process-lifetime C function
+// pointer. The probe uses only kernel calls and resident system libraries.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+static PROBE_KERNEL: extern "C" fn() = probe_kernel_at_startup;
+
+#[cfg(target_os = "linux")]
+pub(super) mod linux {
+    #[allow(unused_imports)]
+    pub(in crate::sys) use blaze_sys::linux::{
+        CloneArgs, CloneFlags, CloneOrCopy, OpenFlags, OpenHow, Resolve, clone3_process,
+        ficlone_or_copy, frontier, futex_waitv, openat2, pidfd_open, slot::Watched,
+    };
+}
