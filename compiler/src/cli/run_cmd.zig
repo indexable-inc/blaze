@@ -11,6 +11,7 @@ const lower = @import("../sema/lower.zig");
 const ssa = @import("../ir/ssa.zig");
 const opt = @import("../ir/opt.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
+const LazyJitEngine = @import("../tier0/lazy_stub.zig").LazyJitEngine;
 const jit = @import("../codegen/jit.zig");
 const report = @import("../report/mod.zig");
 const common = @import("common.zig");
@@ -90,6 +91,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     var target: Target = .{};
     var jobs: u32 = 0;
     var show_stats = false;
+    var lazy_slots = false;
     var release_mode = false;
     var incremental = false;
     var no_cache = false;
@@ -163,6 +165,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         if (!test_mode and eq(arg, "--speculative")) {
             return diagnose("'--speculative' is a synthetic microbenchmark only; run 'blaze bench-ood' instead", .{});
         }
+        if (!test_mode and eq(arg, "--lazy")) {
+            lazy_slots = true;
+            continue;
+        }
         if (!test_mode and eq(arg, "--sfi-fast")) {
             sfi_fast = true;
             continue;
@@ -229,6 +235,8 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     argv[argc + 1 + env_slice.len] = null;
 
     const trace_exit = if (@import("builtin").os.tag != .windows and !sfi_fast) if (std.c.getenv("BLAZE_BACKTRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false else false;
+    if (lazy_slots and !jit.Lazy.supported_host) return diagnose("--lazy requires Apple Silicon macOS", .{});
+    if (lazy_slots and (release_mode or sfi_fast)) return diagnose("--lazy conflicts with --release and --sfi-fast", .{});
     const unified = common.cfg.unified() and (test_mode or show_stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
     const load: workspace.LoadOptions = .{
         .deps = deps.items,
@@ -238,7 +246,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .environ = environ,
         .resolve_cargo_lock = true,
     };
-    const dir = if (!patches.all and patches.len == 0 and !test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
+    const dir = if (!lazy_slots and !patches.all and patches.len == 0 and !test_mode and !trace_exit and !sfi_fast and !target.refresh and input.id == null and !target.reporting()) blk: {
         if (cache_dir) |d| break :blk d;
         if (builtin.is_test) break :blk null;
         const home = workspace.lookupEnv(load.environ, "HOME") orelse break :blk null;
@@ -258,7 +266,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
         std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
         const t6 = Io.Clock.Timestamp.now(io, .boot);
-        const result = try invoke(tmp, &arena, image);
+        const result = try invoke(tmp, &arena, image, null);
         const end = Io.Clock.Timestamp.now(io, .boot);
         if (unified) {
             const report_view = ExecutionReport{ .a = tmp, .subject = path, .files = 0, .parse_ms = 0, .incremental = false, .quiet = input.quiet };
@@ -330,7 +338,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .collect_errors = target.collect_errors,
         .json_errors = target.json_errors,
     };
-    const demand = probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and !sfi_fast;
+    const demand = !lazy_slots and probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and !sfi_fast;
     var state: @import("../tier0/demand.zig").Demand = .{ .ws = &ws, .res = res, .tc = &tctx, .opts = opts };
     defer state.deinit(gpa);
     var lowered = (if (demand) state.start(gpa) else if (test_mode) lowerTests(gpa, &ws, &res, &tctx, opts) else lower.lowerWorkspace(gpa, &ws, &res, &tctx, opts)) catch |err| {
@@ -367,7 +375,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     }
     // The ABI table is keyed by the original function IDs.
     const original_abi = if (!test_mode and lowered.main_fn != null) lowered.fn_abis.items[lowered.main_fn.?] else null;
-    if (!demand) {
+    if (!demand and !lazy_slots) {
         try pruneRun(gpa, &lowered, test_mode);
         if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
         _ = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
@@ -401,14 +409,24 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         return result;
     }
     var lazy: jit.Lazy = undefined;
-    var compiled = if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
+    var engine: LazyJitEngine = undefined;
+    var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
     defer if (demand) lazy.deinit();
     if (demand) state.attach(&lazy, &lowered);
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
-    var arena = if (demand) try lazy.load(gpa, &compiled) else try jit.JitArena.load(gpa, &compiled);
-    defer arena.deinit();
+    var loaded: jit.JitArena = undefined;
+    const arena = if (lazy_slots) blk: {
+        const entry = lowered.main_fn orelse return diagnose("no `fn main` found in {s}", .{path});
+        try engine.init(gpa, &lowered.module, entry);
+        jit.current_module = &engine.module;
+        break :blk &engine.arena;
+    } else blk: {
+        loaded = if (demand) try lazy.load(gpa, &compiled) else try jit.JitArena.load(gpa, &compiled);
+        break :blk &loaded;
+    };
+    defer if (lazy_slots) engine.deinit() else arena.deinit();
     if (demand) try lazy.promote(lowered.main_fn.?);
     const t6 = Io.Clock.Timestamp.now(io, .boot);
 
@@ -425,7 +443,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
                 continue;
             }
             const start = Io.Clock.Timestamp.now(io, .boot);
-            const outcome = try runTest(&arena, entry, timeout_ms);
+            const outcome = try runTest(arena, entry, timeout_ms);
             const ok = outcome == .pass;
             // Climb can hit its crate deadline before the buffered suite report.
             // Publish each completed failure while its test name is available.
@@ -467,7 +485,14 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     if (probe) |p| if (try p.record(&ws)) |key| {
         try p.c.put(key, try images.encode(tmp, image), true);
     };
-    const result = try invoke(tmp, &arena, image);
+    const result = try invoke(tmp, arena, image, if (lazy_slots) &engine else null);
+    if (lazy_slots) {
+        compiled.code_words = @intCast(engine.table.cursor / 4);
+        if (show_stats) {
+            const counts = try std.fmt.allocPrint(tmp, "lazy_compiled={d}/{d}", .{ engine.compiled_count, engine.table.slots.len });
+            if (unified) view.lazy_stats = counts else try stdout.print("blaze run: {s}\n", .{counts});
+        }
+    }
     if (demand) compiled.code_words += @intCast((lazy.cursor - compiled.asBytes().len) / 4);
     const t7 = Io.Clock.Timestamp.now(io, .boot);
 
@@ -528,12 +553,13 @@ const ExecutionReport = struct {
     quiet: bool = false,
     hits: usize = 0,
     executed: usize = 0,
+    lazy_stats: ?Bytes = null,
     cases: std.ArrayList(report.TestCase) = .empty,
     hint: ?report.Hint = null,
     extra_hint: ?report.Hint = null,
 
     fn run(self: *const ExecutionReport, result: u64, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
-        try self.emit(.{ .header = .{ .command = "run", .subject = self.subject, .summary = try std.fmt.allocPrint(self.a, "Program returned {d}", .{result}), .status = if (@as(u8, @truncate(result)) == 0) .ok else .err, .total_ms = elapsedMs(t[0], t[7]) } }, words, t);
+        try self.emit(.{ .header = .{ .command = "run", .subject = self.subject, .summary = if (self.lazy_stats) |stats| try std.fmt.allocPrint(self.a, "Program returned {d} {s}", .{ result, stats }) else try std.fmt.allocPrint(self.a, "Program returned {d}", .{result}), .status = if (@as(u8, @truncate(result)) == 0) .ok else .err, .total_ms = elapsedMs(t[0], t[7]) } }, words, t);
     }
 
     fn emit(self: *const ExecutionReport, base: report.Report, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
@@ -580,11 +606,11 @@ const ExecutionReport = struct {
 
 const artifact_cache = @import("../store/artifact_cache.zig");
 const images = @import("../store/jit_image.zig");
-fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image) !u64 {
+fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image, engine: ?*const LazyJitEngine) !u64 {
     var guard = arena.installCrashBacktrace();
     defer guard.deinit();
     switch (image.kind) {
-        .scalar => return arena.call0(image.main),
+        .scalar => return if (engine) |e| e.call(0) else arena.call0(image.main),
         .void_ret => {
             const f = try arena.getFn(*const fn () callconv(.c) void, image.main);
             f();

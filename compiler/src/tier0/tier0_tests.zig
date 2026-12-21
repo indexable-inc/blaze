@@ -888,3 +888,88 @@ test "neural backend poly dedup pins observable function identities" {
     const idx = std.mem.indexOfScalar(ir_ssa.Op, addr.insts.items(.op), .fn_ptr) orelse return error.MissingAddress;
     try equal(@as(u32, 1), addr.insts.items(.aux)[idx]);
 }
+
+const LazyEngine = @import("lazy_stub.zig").LazyJitEngine;
+const lazy_main = 499;
+const lazy_result = 12_345_678 + 1 + 2 + 3 + 4;
+
+/// main -> 400 -> 300 -> 200 -> 100 -> 0. The leaf folds x0..x7 as
+/// decimal digits so a register permutation changes the answer too.
+fn lazyModule(a: std.mem.Allocator) !ir_ssa.Module {
+    var module: ir_ssa.Module = .{};
+    errdefer module.deinit(a);
+    const params: [8]ir_ssa.IrType = @splat(.u64);
+    for (0..lazy_main + 1) |id| {
+        const main = id == lazy_main;
+        var b = try ir_ssa.SsaBuilder.init(a, if (main) "main" else "digits", if (main) &.{} else &params, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        var args: [8]ir_ssa.ValueId = undefined;
+        for (&args, 0..) |*arg, i| arg.* = if (main) try b.constU64(i + 1) else try b.param(@intCast(i));
+        if (main) {
+            try b.ret(try b.call(400, .u64, &args));
+        } else if (id != 0 and id % 100 == 0) {
+            const result = try b.call(@intCast(id - 100), .u64, &args);
+            try b.ret(try b.add(result, try b.constU64(id / 100)));
+        } else {
+            const ten = try b.constU64(10);
+            var value = args[0];
+            for (args[1..]) |arg| value = try b.add(try b.mul(value, ten), arg);
+            try b.ret(value);
+        }
+        _ = try module.addFunction(a, try b.finish());
+    }
+    return module;
+}
+
+test "lazy slot preserves eight arguments and patches only five callees out of 499" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    var module = try lazyModule(allocator);
+    defer module.deinit(allocator);
+    var engine: LazyEngine = undefined;
+    try engine.init(allocator, &module, lazy_main);
+    defer engine.deinit();
+    try equal(1, engine.compiled_count);
+    var addresses: [500]usize = undefined;
+    @memcpy(&addresses, engine.table.slots[0..500]);
+    try equal(lazy_result, try engine.call(0));
+    try equal(6, engine.compiled_count);
+    for (addresses, engine.table.slots[0..500], 0..) |before, after, i| {
+        try expect(before != 0);
+        try equal(i % 100 == 0, before != after);
+    }
+    @memcpy(&addresses, engine.table.slots[0..500]);
+    try equal(lazy_result, try engine.call(0));
+    try equal(6, engine.compiled_count);
+    try std.testing.expectEqualSlices(usize, &addresses, engine.table.slots[0..500]);
+}
+
+test "lazy slot cold SSA to exit vs eager compile and execute 500 functions" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    var module = try lazyModule(a);
+    defer module.deinit(a);
+    var engine: LazyEngine = undefined;
+    const start = Clock.now(io);
+    try engine.init(a, &module, lazy_main);
+    defer engine.deinit();
+    const result = try engine.call(0);
+    const middle = Clock.now(io);
+    var eager = try @import("../codegen/aarch64.zig").compileModule(a, &engine.module, .native);
+    defer eager.deinit(a);
+    var arena = try @import("../codegen/jit.zig").JitArena.loadNamed(a, &eager, &engine.module);
+    defer arena.deinit();
+    const reference = try arena.call0(lazy_main);
+    const end = Clock.now(io);
+    try equal(lazy_result, reference);
+    try equal(reference, result);
+    try equal(6, engine.compiled_count);
+    const lazy_ns: f64 = @floatFromInt(start.durationTo(middle).nanoseconds);
+    const eager_ns: f64 = @floatFromInt(middle.durationTo(end).nanoseconds);
+    std.debug.print("\n[lazy slot] mode={s} lazy_compiled=6/500 lazy_ms={d:.3} eager_ms={d:.3} speedup={d:.2}x\n", .{ @tagName(builtin.mode), lazy_ns / 1e6, eager_ns / 1e6, eager_ns / lazy_ns });
+    if (builtin.mode == .fast) {
+        try expect(lazy_ns < 5e6);
+        try expect(eager_ns >= lazy_ns * 5);
+    }
+}
