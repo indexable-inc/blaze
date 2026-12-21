@@ -185,6 +185,10 @@ test "workspace: ancestor lock prunes unavailable optional defaults but rejects 
     try packages.ancestorLock();
 }
 
+test "workspace: a git dependency is found by name in the checkout of its commit" {
+    try packages.gitDependencies();
+}
+
 test "front: foreign safety qualifiers and named C variadics" {
     try syntax.foreignQualifiers();
 }

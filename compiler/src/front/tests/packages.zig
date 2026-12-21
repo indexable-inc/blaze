@@ -361,3 +361,48 @@ pub fn publishedDependency() !void {
     try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname = \"app\"\nversion = \"0.4.0\"\n" ++ edge });
     try testing.expectError(error.FileNotFound, Workspace.loadFromPathWithOptions(gpa, io, path, opts));
 }
+
+/// Nothing in the project says which folder of the repository holds a crate.
+pub fn gitDependencies() !void {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const commit = "dc0f6a23a3fb6ae34ef117133ec43650450c4b32";
+    const repo = "cargo/git/checkouts/outer-1234/dc0f6a2";
+    inline for (.{ "app", repo, repo ++ "/impl", repo ++ "/tests/copy" }, .{ "app", "outer", "outer-impl", "outer-impl" }, .{ "[dependencies]\nouter = { git = \"https://example.org/outer\", tag = \"2.0.18\" }\n", "[dependencies]\nouter-impl = { path = \"impl\" }\n", "", "" }) |dir, name, deps| {
+        try tmp.dir.createDirPath(io, dir ++ "/src");
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname = \"" ++ name ++ "\"\nversion = \"2.0.18\"\n" ++ deps });
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "pub struct Item;" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = repo ++ "/tests/Cargo.toml", .data = "[package\nbroken" });
+    try tmp.dir.createDirPath(io, repo ++ "/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo ++ "/.git/HEAD", .data = commit ++ "\n" });
+    const source = "source = \"git+https://example.org/outer?tag=2.0.18#" ++ commit ++ "\"\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.lock", .data = "[[package]]\nname = \"app\"\nversion = \"2.0.18\"\ndependencies = [\"outer\"]\n" ++
+        "[[package]]\nname = \"outer\"\nversion = \"2.0.18\"\n" ++ source ++ "dependencies = [\"outer-impl\"]\n" ++
+        "[[package]]\nname = \"outer-impl\"\nversion = \"2.0.18\"\n" ++ source });
+    const path = try tmp.dir.realPathFileAlloc(io, "app/src/lib.rs", gpa);
+    defer gpa.free(path);
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // A block of strings is a POSIX environment.
+    const cargo = try tmp.dir.realPathFileAlloc(io, "cargo", gpa);
+    defer gpa.free(cargo);
+    const home = try std.fmt.allocPrintSentinel(gpa, "CARGO_HOME={s}", .{cargo}, 0);
+    defer gpa.free(home);
+    const opts = @import("../../sema/workspace/mod.zig").LoadOptions{ .resolve_cargo_lock = true, .environ = .{ .block = .{ .slice = &.{home.ptr} } } };
+    // Without the marker Cargo had not finished the checkout.
+    try testing.expectError(error.MissingGitCheckout, Workspace.loadFromPathWithOptions(gpa, io, path, opts));
+    try tmp.dir.writeFile(io, .{ .sub_path = repo ++ "/.cargo-ok", .data = "" });
+    const outer = "[dependencies]\nouter-impl = { git = \"https://example.org/outer\" }\n";
+    // `outer` reaches its sibling by path, then by the repository alone.
+    for ([_][]const u8{ "[dependencies]\nouter-impl = { path = \"impl\" }\n", outer }) |deps| {
+        const text = try std.mem.concat(gpa, u8, &.{ "[package]\nname = \"outer\"\nversion = \"2.0.18\"\n", deps });
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = repo ++ "/Cargo.toml", .data = text });
+        var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, opts);
+        defer ws.deinit(gpa);
+        try testing.expectEqual(3, ws.crates.len);
+        const file = ws.interner.get(ws.files.items(.path)[ws.crates.get(2).root_file]);
+        try testing.expect(std.mem.endsWith(u8, file, "dc0f6a2/impl/src/lib.rs"));
+    }
+}

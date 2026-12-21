@@ -227,7 +227,7 @@ fn runGuest(store: env.Store, e: env.Entry, args: []const Bytes, out: *std.Io.Wr
     var fds: [2]c_int = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     defer _ = std.c.close(fds[0]);
-    const pid = std.c.fork();
+    const pid = @import("../codegen/executable_memory.zig").fork();
     if (pid == 0) {
         _ = std.c.close(fds[0]);
         _ = std.c.alarm(5);

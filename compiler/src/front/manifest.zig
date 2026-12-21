@@ -11,6 +11,7 @@ const Strings = std.ArrayListUnmanaged([]const u8);
 const TomlCursor = @import("manifest_toml.zig").TomlCursor;
 const ParseError = @import("manifest_toml.zig").ParseError;
 const document = @import("manifest_document.zig");
+pub const Source = @import("package_source.zig").Source;
 
 pub const Dependency = struct {
     name: []const u8,

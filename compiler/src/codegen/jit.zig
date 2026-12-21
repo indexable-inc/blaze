@@ -238,6 +238,7 @@ pub const JitArena = struct {
         }
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
         if (@import("../store/os_fast.zig").linuxGuestSymbol(name)) |address| return address;
+        if (executable.live and std.mem.eql(u8, name, "fork")) return @intFromPtr(&executable.fork);
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
         const address = dlsym(rtld_default, c_name.ptr) orelse {

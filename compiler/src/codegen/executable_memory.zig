@@ -27,6 +27,35 @@ pub fn seal(image: Pages, populated: usize) !void {
 const pthread_jit_write_protect_np = @import("../store/os_fast.zig").pthread_jit_write_protect_np;
 const sys_icache_invalidate = @import("../store/os_fast.zig").sys_icache_invalidate;
 
+/// The only fork whose child may run generated code. The permission to run
+/// JIT pages belongs to a thread, and on Apple Silicon a forked child now and
+/// then starts without it: its first call then dies of SIGBUS.
+pub fn fork() callconv(.c) std.c.pid_t {
+    const pid = std.c.fork();
+    if (pid == 0 and live) pthread_jit_write_protect_np(1);
+    return pid;
+}
+
+test "codegen generated code runs in every forked child" {
+    if (!live) return error.SkipZigTest;
+    // The failure needs a new mapping, and is most frequent with many written pages.
+    for (0..400) |_| {
+        const image = try map(64 * std.heap.pageSize(), .image);
+        defer std.heap.PageAllocator.unmap(image);
+        beginWrite();
+        @memset(std.mem.bytesAsSlice(u32, image), 0xd65f03c0); // ret
+        @as(*u32, @ptrCast(image)).* = 0x52800540; // mov w0, 42
+        endWrite(image);
+        const answer: *const fn () callconv(.c) c_int = @ptrCast(image.ptr);
+        const pid = fork();
+        if (pid < 0) return error.ForkFailed;
+        if (pid == 0) std.c._exit(answer());
+        var status: c_int = 0;
+        while (std.c.waitpid(pid, &status, 0) < 0) if (std.c.errno(-1) != .INTR) return error.WaitFailed;
+        try std.testing.expectEqual(42 << 8, status);
+    }
+}
+
 /// Finish on the same thread before publishing an entry point.
 pub fn beginWrite() void {
     if (live) pthread_jit_write_protect_np(0);

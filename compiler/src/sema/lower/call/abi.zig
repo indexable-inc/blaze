@@ -33,7 +33,7 @@ pub fn externScalar(self: *FnLowerer, ty: TypeId, value: ValueId) !ValueId {
 // The Debug JIT inherits Zig's crash reporter, which turns synchronous
 // faults into SIGABRT. Drop only that handler in the forked test process.
 fn forkTestProcess(reporter: usize) callconv(.c) c_int {
-    const pid = std.c.fork();
+    const pid = @import("../../../codegen/executable_memory.zig").fork();
     if (pid != 0) return pid;
     const posix = std.posix;
     for ([_]posix.SIG{ .BUS, .SEGV, .ILL, .FPE }) |sig| {

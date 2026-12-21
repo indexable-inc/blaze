@@ -74,7 +74,11 @@ const Job = struct {
                 });
             return;
         };
-        const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
+        // What names the package's content.
+        const checksum = switch (try manifest.Source.parse(pkg.source) orelse return error.InvalidLockedPackage) {
+            .git => |git| git.commit,
+            .registry => pkg.checksum orelse return error.MissingRegistryChecksum,
+        };
         if (checksum.len == 0) return error.MissingRegistryChecksum;
         for (checksum) |c| if (!std.ascii.isHex(c)) return error.InvalidRegistryChecksum;
         for ([_][]const u8{ pkg.name, pkg.version }) |part| {
@@ -278,9 +282,8 @@ const Node = struct {
 };
 
 fn isCratesIo(pkg: *const manifest.LockPackage) bool {
-    const source = pkg.source orelse return false;
-    return std.mem.eql(u8, source, "registry+https://github.com/rust-lang/crates.io-index") or
-        std.mem.eql(u8, source, "sparse+https://index.crates.io/");
+    const source = (manifest.Source.parse(pkg.source) catch return false) orelse return false;
+    return source == .registry and source.registry.crates_io;
 }
 
 const Tasks = struct {

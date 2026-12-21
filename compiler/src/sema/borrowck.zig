@@ -52,7 +52,7 @@ const Place = struct {
         }
     }
 };
-const Op = enum { read, take, write, shared, exclusive, escape, escape_ref, activate, split, arm, join, backedge, break_to, continue_to, loop_start, unconditional_loop, diverge };
+const Op = enum { read, take, write, shared, exclusive, escape, escape_ref, activate, unknown, split, arm, join, backedge, break_to, continue_to, loop_start, unconditional_loop, diverge };
 // A structured graph needs only the enclosing fork index for a jump.
 // An edge can both repeat and exit when the next loop test can fail.
 const Edge = struct {
@@ -325,6 +325,18 @@ const Body = struct {
                     };
                     for ([_]S{ "println", "print", "eprintln", "eprint", "format", "format_args", "assert", "assert_eq", "assert_ne", "dbg" }) |name| if (b.is(j - 1, name)) return b.arguments(n, j + 2, r);
                 }
+                const reads_only = std.StaticStringMap(void).initComptime(.{
+                    .{"vec"},    .{"matches"},   .{"write"},   .{"writeln"},     .{"debug_assert"},  .{"debug_assert_eq"}, .{"debug_assert_ne"},
+                    .{"concat"}, .{"stringify"}, .{"include"}, .{"include_str"}, .{"include_bytes"}, .{"env"},             .{"option_env"},
+                    .{"cfg"},    .{"line"},      .{"column"},  .{"file"},        .{"module_path"},   .{"thread_local"},    .{"asm"},
+                });
+                if (j > t and !reads_only.has(b.text(j - 1))) {
+                    // Nobody expanded this macro, so it may assign or replace
+                    // every local it names. Claim nothing about them after it.
+                    for (j + 1..r) |k| if (b.lex.tokens.items(.tag)[k] == .ident) {
+                        if (b.names.get(b.text(@intCast(k)))) |id| try b.events.append(b.a, .{ .id = id, .op = .unknown, .node = n });
+                    };
+                }
                 if (j > t and b.is(j - 1, "asm")) {
                     while (j < r) : (j += 1) {
                         if (j < t + 4) continue;
@@ -505,7 +517,7 @@ const Body = struct {
                     }
                 },
                 .diverge => reachable = false,
-                .read, .take, .write, .shared, .exclusive, .escape, .escape_ref, .activate => {},
+                .read, .take, .write, .shared, .exclusive, .escape, .escape_ref, .activate, .unknown => {},
             }
         }
     }
@@ -578,7 +590,7 @@ const Body = struct {
         while (i > 0) {
             i -= 1;
             const e = b.events.items[i];
-            if (e.node == none or !e.edge.reachable) continue;
+            if (e.node == none or !e.edge.reachable or e.op == .unknown) continue;
             const v = &b.locals.items[e.id];
             v.last = @max(v.last, i);
             if (e.holder != none and e.op == .take) v.last = @max(v.last, b.locals.items[e.holder].last);
@@ -597,6 +609,10 @@ const Body = struct {
             if (!e.edge.reachable) continue;
             const v = &b.locals.items[e.id];
             const n = e.node;
+            if (e.op == .unknown) {
+                try b.set(e.id, .ready, n);
+                continue;
+            }
             const whole = b.tag[n] == .expr_path or b.tag[n] == .expr_struct_field or b.tag[n] == .expr_macro_call;
             const moving = whole and e.op == .take and v.kind == .owned;
             const writing = e.op == .write or e.op == .exclusive;
@@ -717,6 +733,9 @@ test "borrowck temporary places and definite assignment at labeled exits" {
         .{ .src = "fn f(b:bool){ let x:i32; if b { loop {} } else { x=1; } drop(x); }" },
         .{ .src = "fn f(b:bool){ let mut x; 'l: { loop { x=1; if b { return; } break 'l; } } drop(x); }" },
         .{ .src = "fn f(b:bool){ let mut x; 'l: loop { for i in 0..3 { x=i; if b { break 'l; } } } drop(x); }" },
+        .{ .src = "fn f(i:i32){ let c; let d=syn::parenthesized!(c in i); drop(c); drop(d); }" },
+        .{ .src = "fn f(b:bool,i:i32){ let c; if b { fill!(c in i); } drop(c); }", .uninitialized = true },
+        .{ .src = "fn f(i:i32){ let c:i32; let d:i32; fill!(c in i); drop(d); }", .uninitialized = true },
         .{ .src = "fn f(b:bool){ let mut x; 'l: { loop { if b { break 'l; } x=1; break 'l; } } drop(x); }", .uninitialized = true },
         .{ .src = "fn f(b:bool){ let mut x; loop { if b { x=1; break; } break; } drop(x); }", .uninitialized = true },
     };
