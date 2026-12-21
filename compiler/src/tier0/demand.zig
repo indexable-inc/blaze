@@ -158,6 +158,8 @@ pub const LazyJitEngine = struct {
     cache_hits: usize = 0,
     promotions: usize = 0,
     data_start: usize = 0,
+    speculative: @import("speculative_jit.zig").SpeculativeJit = .{},
+    active_calls: usize = 0,
     lock: std.atomic.Mutex = .unlocked,
 
     /// On success takes ownership of module (allocated with a). Do not move
@@ -225,6 +227,7 @@ pub const LazyJitEngine = struct {
     }
 
     pub fn deinit(self: *LazyJitEngine) void {
+        self.speculative.deinit();
         const a = self.table.allocator;
         self.records.deinit(a);
         a.free(self.table.spans);
@@ -274,7 +277,7 @@ pub const LazyJitEngine = struct {
         return key;
     }
 
-    fn promote(self: *LazyJitEngine, id: ssa.FnId) !usize {
+    pub fn promote(self: *LazyJitEngine, id: ssa.FnId) !usize {
         while (!self.lock.tryLock()) std.atomic.spinLoopHint();
         defer self.lock.unlock();
         const version = self.table.spans[id].version;
@@ -291,7 +294,9 @@ pub const LazyJitEngine = struct {
                 return addr;
             }
         }
-        return self.compile(id, false);
+        const addr = try self.compile(id, false);
+        if (self.active_calls != 0) self.frontier(id);
+        return addr;
     }
 
     pub fn promoteTier1(self: *LazyJitEngine, id: ssa.FnId) !void {
@@ -304,6 +309,20 @@ pub const LazyJitEngine = struct {
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();
         const a = scratch.allocator();
+        if (release) {
+            _ = try self.record(id);
+            self.records.getPtr(id).?.key = null;
+        }
+        const key = if (release) try self.compiledKey(a, id) else @as([32]u8, @splat(0));
+        const entry = try self.emit(a, id, release, key, if (release) (try self.record(id)).summary else .{});
+        if (release) if (self.cache) |store| try store.saveFn(a, entry);
+        const addr = try self.publish(a, id, entry, release);
+        if (release) self.promotions += 1 else self.backend.count += 1;
+        return addr;
+    }
+
+    // Only immutable module data and private scratch are used during emission.
+    fn emit(self: *const LazyJitEngine, a: Allocator, id: ssa.FnId, release: bool, key: [32]u8, initial: ipo.FnSummary) !images.FnEntry {
         const original = &self.module.functions.items[id];
         var optimized: ssa.Function = undefined;
         if (release) {
@@ -319,7 +338,7 @@ pub const LazyJitEngine = struct {
         const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
         var summary: ipo.FnSummary = .{};
         if (release) {
-            summary = (try self.record(id)).summary;
+            summary = initial;
             // The emitter reserves NOPs for relocation. Scan equivalent zero
             // displacements so the summary includes the eventual BL and Rd writes
             // without baking process addresses into the persistent record.
@@ -329,11 +348,8 @@ pub const LazyJitEngine = struct {
             }
             summary.clobber_mask = ipo.computeArm64ClobberMask(words.items);
         }
-        // A callee may have become direct since the cold lookup. Freeze the
-        // dependency key at compilation, then reuse it for the warm index.
-        if (release) self.records.getPtr(id).?.key = null;
-        const entry = images.FnEntry{
-            .compiled_key = if (release) try self.compiledKey(a, id) else @splat(0),
+        return images.FnEntry{
+            .compiled_key = key,
             .summary = summary,
             .frame_size = frame,
             .words = words.items,
@@ -344,10 +360,41 @@ pub const LazyJitEngine = struct {
             .extern_patches = externs.items,
             .extern_syms = self.module.extern_syms.items,
         };
-        if (release) if (self.cache) |store| try store.saveFn(a, entry);
-        const addr = try self.publish(a, id, entry, release);
-        if (release) self.promotions += 1 else self.backend.count += 1;
-        return addr;
+    }
+
+    // Snapshot metadata under the same lock as the resolver. Foreground
+    // compilation may win while the worker emits or persists its candidate.
+    pub fn speculate(self: *LazyJitEngine, id: ssa.FnId) !void {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        while (!self.lock.tryLock()) {
+            if (self.speculative.stop.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+        const snapshot = blk: {
+            defer self.lock.unlock();
+            if (self.active_calls == 0 or id >= self.table.slots.len or self.table.spans[id].version != 1) return;
+            const key = try self.compiledKey(a, id);
+            break :blk .{ .key = key, .summary = (try self.record(id)).summary };
+        };
+        const cached = if (self.cache) |store| try store.loadFn(a, snapshot.key) else null;
+        const entry = cached orelse blk: {
+            if (self.speculative.stop.load(.acquire)) return;
+            const result = try self.emit(a, id, true, snapshot.key, snapshot.summary);
+            if (self.speculative.stop.load(.acquire)) return;
+            if (self.cache) |store| try store.saveFn(a, result);
+            break :blk result;
+        };
+        while (!self.lock.tryLock()) {
+            if (self.speculative.stop.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+        defer self.lock.unlock();
+        if (self.active_calls == 0 or self.speculative.stop.load(.acquire) or self.table.spans[id].version != 1) return;
+        _ = try self.publish(a, id, entry, true);
+        if (cached != null) self.cache_hits += 1 else self.promotions += 1;
+        if (self.cache == null) self.backend.count += 1;
     }
 
     fn relative(words: []u32, base: usize, p: anytype, target: usize) void {
@@ -399,6 +446,15 @@ pub const LazyJitEngine = struct {
             if (p.sym_id >= self.backend.externs.len or !std.mem.eql(u8, entry.extern_syms[p.sym_id], self.module.extern_syms.items[p.sym_id])) return error.InvalidExtern;
             absolute(words, p, self.backend.externs[p.sym_id]);
         }
+        // Failed speculation must never leave a patch site pointing into
+        // an uncommitted range that the next publication will reuse.
+        var registered: usize = 0;
+        errdefer for (entry.calls[0..registered]) |p| {
+            const callers = &all[p.callee].callers;
+            while (callers.items.len != 0 and callers.items[callers.items.len - 1] >= base) {
+                _ = callers.pop();
+            }
+        };
         for (entry.calls) |p| {
             if (p.callee >= all.len) return error.InvalidSlot;
             const callee = all[p.callee];
@@ -407,6 +463,7 @@ pub const LazyJitEngine = struct {
                 try callee.callers.append(self.table.allocator, @intCast(site));
                 break :blk callee.stub;
             };
+            registered += 1;
             words[p.word_idx] = arm.bl(branch(site, target));
         }
         const change = try self.table.publishSlot(id, words);
@@ -431,7 +488,40 @@ pub const LazyJitEngine = struct {
         return change.new_addr;
     }
 
+    fn frontier(self: *LazyJitEngine, id: ssa.FnId) void {
+        const f = &self.module.functions.items[id];
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, callee| {
+            if (op != .call or callee >= self.table.spans.len or self.table.spans[callee].version != 1) continue;
+            if (self.speculative.thread == null) self.speculative.start(self) catch |err| {
+                std.log.warn("starting speculative JIT: {s}", .{@errorName(err)});
+                return;
+            };
+            self.speculative.enqueue(callee);
+        }
+    }
+
+    pub fn beginCall(self: *LazyJitEngine) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        self.active_calls += 1;
+        // Uncached engines compile the entry eagerly during init.
+        if (self.cache == null and self.active_calls == 1) self.frontier(self.entry);
+    }
+
+    pub fn endCall(self: *LazyJitEngine) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        // Close publication before run_cmd snapshots spans and the lazy
+        // index. Private emission may finish without delaying this return.
+        self.active_calls -= 1;
+    }
+
     pub fn call(self: *const LazyJitEngine, arg: u64) !u64 {
+        // init pins a mutable engine. CLI invoke borrows a const handle,
+        // just as the machine-code resolver does via its embedded pointer.
+        const engine = @constCast(self);
+        engine.beginCall();
+        defer engine.endCall();
         return self.table.call1(self.entry, arg);
     }
 };

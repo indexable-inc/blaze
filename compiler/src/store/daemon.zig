@@ -73,6 +73,7 @@ pub const DaemonConfig = struct { workspace_dir: []const u8, store_dir: []const 
 const File = struct {
     path: [:0]u8,
     rel_path: []const u8,
+    crate: []const u8,
     fd: i32 = -1,
     total_items: usize = 0,
     pending_sig_changed: u64 = 0,
@@ -216,6 +217,135 @@ pub const Client = struct {
         return request(socket_path, .shutdown, "");
     }
 };
+/// The daemon protocol exposes file queries, aggregate dirty queries and
+/// inventory indices. Learn the first target after an edit, excluding pings.
+/// Only the kqueue thread mutates history and deadlines. Paths are immutable
+/// until both threads have joined.
+const SpeculativePrewarm = struct {
+    const Target = union(enum) {
+        file: usize,
+        inventory: [32]u8,
+        dirty,
+    };
+    const Edge = struct {
+        crate: []const u8,
+        target: Target,
+        count: u32,
+    };
+    const debounce = 80 * std.time.ns_per_ms;
+    history: [64]Edge = undefined,
+    len: usize = 0,
+    last_edited_crate: ?[]const u8 = null,
+    pending: ?usize = null,
+    due: u64 = 0,
+
+    // Single latest-wins mailbox. A new generation also revokes work
+    // already claimed, even if a client finishes between two worker polls.
+    foreground_active: std.atomic.Value(bool) = .init(false),
+    mailbox: std.atomic.Value(u64) = .init(idle),
+    const idle = std.math.maxInt(u32);
+    const shutdown = idle - 1;
+    const workspace = idle - 2;
+
+    fn edit(p: *SpeculativePrewarm, crate: []const u8, file: usize, ns: u64) void {
+        p.last_edited_crate = crate;
+        p.pending = file;
+        p.due = ns + debounce;
+        p.cancel();
+    }
+    fn learn(p: *SpeculativePrewarm, target: Target) void {
+        const crate = p.last_edited_crate orelse return;
+        p.last_edited_crate = null;
+        var weakest: usize = 0;
+        for (p.history[0..p.len], 0..) |*edge, i| {
+            if (std.mem.eql(u8, crate, edge.crate) and std.meta.eql(target, edge.target)) {
+                edge.count +|= 1;
+                return;
+            }
+            if (edge.count < p.history[weakest].count) weakest = i;
+        }
+        if (p.len < p.history.len) {
+            weakest = p.len;
+            p.len += 1;
+        }
+        p.history[weakest] = .{ .crate = crate, .target = target, .count = 1 };
+    }
+    fn take(p: *SpeculativePrewarm, ns: u64) ?Target {
+        const file = p.pending orelse return null;
+        if (ns < p.due or p.foreground_active.load(.acquire)) return null;
+        p.pending = null;
+        var best: Target = .{ .file = file };
+        var hits: u32 = 0;
+        for (p.history[0..p.len]) |edge| {
+            if (hits < edge.count and std.mem.eql(u8, edge.crate, p.last_edited_crate.?)) {
+                best = edge.target;
+                hits = edge.count;
+            }
+        }
+        return best;
+    }
+    fn post(p: *SpeculativePrewarm, target: u32) void {
+        const generation = (p.mailbox.load(.monotonic) >> 32) + 1;
+        p.mailbox.store((generation << 32) | target, .release);
+    }
+    fn cancel(p: *SpeculativePrewarm) void {
+        p.post(idle);
+    }
+    fn foreground(p: *SpeculativePrewarm) void {
+        p.foreground_active.store(true, .release);
+        p.pending = null;
+        p.cancel();
+    }
+    fn current(p: *SpeculativePrewarm, ticket: u64) bool {
+        return !p.foreground_active.load(.acquire) and p.mailbox.load(.acquire) == ticket;
+    }
+    fn publish(p: *SpeculativePrewarm, target: u32) void {
+        p.post(target);
+        _ = c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT64, .NO_ERRNO = true }, &p.mailbox.raw, 0);
+    }
+
+    // Warm the kernel page cache for the predicted command. No shared
+    // allocator, AST, watch descriptors or dirty counters on this thread.
+    fn worker(d: *Daemon) void {
+        if (c.pthread_set_qos_class_self_np(.UTILITY, 0) != 0) {
+            std.log.warn("daemon prewarm: utility QoS unavailable", .{});
+            return;
+        }
+        const p = &d.prewarm;
+        var done: u64 = idle;
+        while (true) {
+            const ticket = p.mailbox.load(.acquire);
+            const target: u32 = @truncate(ticket);
+            if (target == shutdown) return;
+            if (target == idle or ticket == done) {
+                _ = c.__ulock_wait(.{ .op = .COMPARE_AND_WAIT64, .NO_ERRNO = true }, &p.mailbox.raw, ticket, 0);
+                continue;
+            }
+            if (!p.current(ticket)) continue;
+            const files = if (target == workspace) d.files else d.files[target..][0..1];
+            for (files) |*f| {
+                if (!p.current(ticket)) break;
+                p.warm(f.path, ticket) catch |err| std.log.warn("prewarm {s}: {t}", .{ f.path, err });
+            }
+            done = ticket;
+        }
+    }
+    fn warm(p: *SpeculativePrewarm, path: [:0]const u8, ticket: u64) !void {
+        const fd = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true });
+        if (fd < 0) {
+            if (std.posix.errno(fd) == .NOENT) return;
+            return error.OpenFailed;
+        }
+        defer _ = c.close(fd);
+        var buf: [16384]u8 = undefined;
+        while (p.current(ticket)) {
+            const n = c.read(fd, &buf, buf.len);
+            if (n == 0) return;
+            if (n < 0 and std.posix.errno(n) != .INTR) return error.ReadFailed;
+        }
+    }
+};
+
 pub const Daemon = struct {
     fn rootDigest(d: *Daemon, payload: []const u8) ![32]u8 {
         if (payload.len <= 32 or payload[payload.len - 1] != 0) return error.InvalidRoots;
@@ -262,6 +392,7 @@ pub const Daemon = struct {
     dirty_sig_changed: u64 = 0,
     dirty_body_only_changed: u64 = 0,
     retries: usize = 0,
+    prewarm: SpeculativePrewarm = .{},
     snapshot: ?Watcher = null,
 
     // Claim a live handle before dereferencing it. No allocation survives stop.
@@ -304,6 +435,7 @@ pub const Daemon = struct {
 
         const found = try item_slice.discoverRsFiles(gpa, cfg.workspace_dir);
         defer item_slice.freeDiscoveredFiles(gpa, found);
+        if (found.len > SpeculativePrewarm.workspace) return error.TooManyFiles;
         d.files = try gpa.alloc(File, found.len);
         var done: usize = 0;
         errdefer {
@@ -313,7 +445,18 @@ pub const Daemon = struct {
         const prefix = std.mem.trimEnd(u8, cfg.workspace_dir, "/").len;
         for (found, d.files, 0..) |entry, *f, i| {
             const path = try gpa.dupeSentinel(u8, entry.path, 0);
-            f.* = .{ .path = path, .rel_path = std.mem.trimStart(u8, path[prefix..], "/") };
+            var crate: []const u8 = path[0..prefix];
+            var parent = std.fs.path.dirname(path);
+            while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+                if (dir.len <= prefix) break;
+                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                const manifest = std.fmt.bufPrintSentinel(&buf, "{s}/Cargo.toml", .{dir}, 0) catch break;
+                if (c.faccessat(c.AT.FDCWD, manifest.ptr, 0, 0) == 0) {
+                    crate = dir;
+                    break;
+                }
+            }
+            f.* = .{ .path = path, .crate = crate, .rel_path = std.mem.trimStart(u8, path[prefix..], "/") };
             done += 1;
             try d.refresh(i, true);
         }
@@ -333,7 +476,12 @@ pub const Daemon = struct {
         errdefer _ = c.unlink(path);
         if (c.listen(d.listener, 64) != 0) return error.ListenFailed;
         try d.register(d.listener, 2);
-        d.thread = try std.Thread.spawn(.{}, run, .{d});
+        const utility = try std.Thread.spawn(.{}, SpeculativePrewarm.worker, .{d});
+        errdefer {
+            d.prewarm.publish(SpeculativePrewarm.shutdown);
+            utility.join();
+        }
+        d.thread = try std.Thread.spawn(.{}, run, .{ d, utility });
         lock();
         d.next = live;
         live = d;
@@ -412,22 +560,42 @@ pub const Daemon = struct {
         var batch: [64]c.Kevent = undefined;
         const zero = c.timespec{ .sec = 0, .nsec = 0 };
         while (true) {
-            const n = c.kevent(d.kq, &.{}, 0, &batch, batch.len, if (drain) &zero else null);
+            const p = &d.prewarm;
+            var wait = zero;
+            if (!drain and p.pending != null) wait.nsec = @intCast(p.due -| try now());
+            const n = c.kevent(d.kq, &.{}, 0, &batch, batch.len, if (drain or p.pending != null) &wait else null);
+            if (!drain and n == 0) {
+                if (p.take(try now())) |target| p.publish(switch (target) {
+                    .file => |i| @intCast(i),
+                    .inventory, .dirty => SpeculativePrewarm.workspace,
+                });
+                return false;
+            }
+
             if (n < 0) {
                 if (std.posix.errno(n) == .INTR) continue;
                 return error.KeventFailed;
             }
             var changed = false;
             var ready = false;
-            for (batch[0..@intCast(n)]) |ev| {
-                if (ev.udata == 1) return error.Stopping;
-                if (ev.udata == 2) {
+            const returned = batch[0..@intCast(n)];
+            // Revoke before any synchronous refresh in a mixed batch.
+            for (returned) |ev| {
+                if (ev.udata == 2 and !drain) {
+                    p.foreground();
                     ready = true;
-                    continue;
+                    break;
                 }
+            }
+            for (returned) |ev| {
+                if (ev.udata == 1) return error.Stopping;
+                if (ev.udata == 2) continue;
                 changed = true;
                 const i = ev.udata - 100;
                 const f = &d.files[i];
+                if (std.mem.endsWith(u8, f.path, ".rs")) {
+                    if (drain or ready) p.last_edited_crate = f.crate else p.edit(f.crate, i, try now());
+                }
                 if (ev.fflags & replaced != 0) {
                     _ = c.close(f.fd);
                     f.fd = -1;
@@ -445,13 +613,18 @@ pub const Daemon = struct {
             if (!drain or !changed) return ready;
         }
     }
-    fn run(d: *Daemon) void {
+    fn run(d: *Daemon, utility: std.Thread) void {
+        defer {
+            d.prewarm.publish(SpeculativePrewarm.shutdown);
+            utility.join();
+        }
         while (true) {
             const ready = d.events(false) catch |err| {
                 if (err != error.Stopping) std.log.err("daemon: {t}", .{err});
                 return;
             };
             if (!ready) continue;
+            defer d.prewarm.foreground_active.store(false, .release);
             const fd = c.accept(d.listener, null, null);
             if (fd < 0) {
                 std.log.warn("accept: {t}", .{std.posix.errno(fd)});
@@ -466,14 +639,14 @@ pub const Daemon = struct {
             if (quit) return;
         }
     }
-    fn lookup(d: *Daemon, path: []const u8) ?*File {
-        var match: ?*File = null;
+    fn lookup(d: *Daemon, path: []const u8) ?usize {
+        var match: ?usize = null;
         var ambiguous = false;
-        for (d.files) |*f| {
-            if (std.mem.eql(u8, path, f.path) or std.mem.eql(u8, path, f.rel_path)) return f;
+        for (d.files, 0..) |*f, i| {
+            if (std.mem.eql(u8, path, f.path) or std.mem.eql(u8, path, f.rel_path)) return i;
             if (std.mem.eql(u8, path, std.fs.path.basename(f.path))) {
                 ambiguous = match != null;
-                match = f;
+                match = i;
             }
         }
         return if (ambiguous) null else match;
@@ -497,10 +670,12 @@ pub const Daemon = struct {
         switch (op) {
             .ping, .shutdown => {},
             .query_file => {
-                const f = d.lookup(payload) orelse {
+                const index = d.lookup(payload) orelse {
                     r.status = .not_found;
                     return;
                 };
+                const f = &d.files[index];
+                d.prewarm.learn(.{ .file = index });
                 r.total_items = try count(f.total_items);
                 r.sig_changed_count = try count(f.pending_sig_changed);
                 r.body_only_changed_count = try count(f.pending_body_only_changed);
@@ -510,6 +685,7 @@ pub const Daemon = struct {
                 f.pending_body_only_changed = 0;
             },
             .dirty_items => {
+                d.prewarm.learn(.dirty);
                 r.sig_changed_count = try count(d.dirty_sig_changed);
                 r.body_only_changed_count = try count(d.dirty_body_only_changed);
                 if (payload.len > 0 and payload[0] == 0) return;
@@ -539,6 +715,7 @@ pub const Daemon = struct {
             var frame: [37]u8 = @splat(0);
             std.mem.writeInt(u32, frame[0..4], 33, .little);
             if (d.rootDigest(buf[1..len])) |id| {
+                d.prewarm.learn(.{ .inventory = buf[1..33].* });
                 frame[4] = @backingInt(Status.ok);
                 frame[5..37].* = id;
             } else |err| {
@@ -620,4 +797,38 @@ test "resident daemon watches .bl and .rs replacements" {
     if (c.connect(fd, @ptrCast(&second.addr), second.addr.len) != 0) return error.ConnectFailed;
     try send(fd, "x");
     second.stop();
+}
+
+test "daemon speculative prewarm learns per crate, coalesces and revokes claimed work" {
+    const ms = std.time.ns_per_ms;
+    var p: SpeculativePrewarm = .{};
+    for ([_]usize{ 7, 8, 7 }) |i| {
+        p.edit("a", 0, 0);
+        p.foreground();
+        p.learn(.{ .file = i });
+        p.foreground_active.store(false, .release);
+    }
+    p.edit("b", 3, 0);
+    p.foreground();
+    p.learn(.dirty);
+    p.foreground_active.store(false, .release);
+    p.edit("a", 0, 0);
+    p.edit("a", 1, 70 * ms);
+    try std.testing.expect(p.take(149 * ms) == null);
+    const target = p.take(150 * ms) orelse return error.MissingPrediction;
+    try std.testing.expectEqual(7, target.file);
+    try std.testing.expect(p.take(151 * ms) == null);
+    p.post(@intCast(target.file));
+    const ticket = p.mailbox.load(.acquire);
+    try std.testing.expect(p.current(ticket));
+    p.foreground();
+    try std.testing.expect(!p.current(ticket));
+    p.foreground_active.store(false, .release);
+    try std.testing.expect(!p.current(ticket));
+    p.edit("b", 3, 160 * ms);
+    try std.testing.expect((p.take(240 * ms) orelse return error.MissingPrediction) == .dirty);
+    p.edit("a", 0, 250 * ms);
+    p.foreground();
+    p.foreground_active.store(false, .release);
+    try std.testing.expect(p.take(350 * ms) == null);
 }
