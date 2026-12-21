@@ -236,6 +236,7 @@ pub const LoweredModule = struct {
 
     // Global word 24 points to a zero-filled arena shared by all statics.
     static_offsets: std.AutoHashMapUnmanaged(ItemId, StaticSlot) = .empty,
+    getter_names: std.ArrayListUnmanaged([]u8) = .empty,
     static_getter_fns: std.AutoHashMapUnmanaged(ItemId, FnId) = .empty,
     image_buf: std.ArrayListUnmanaged(u8) = .empty,
     const_rodata_cache: std.AutoHashMapUnmanaged(demand_lower.ConstRodataKey, demand_lower.ConstRodataVal) = .empty,
@@ -278,6 +279,8 @@ pub const LoweredModule = struct {
         self.diag_strings.deinit(gpa);
         self.diagnostics.deinit(gpa);
         self.static_offsets.deinit(gpa);
+        for (self.getter_names.items) |name| gpa.free(name);
+        self.getter_names.deinit(gpa);
         self.static_getter_fns.deinit(gpa);
         self.image_buf.deinit(gpa);
         self.const_rodata_cache.deinit(gpa);
