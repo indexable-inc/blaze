@@ -11,9 +11,11 @@ pub const query = @import("items/query.zig");
 pub const hir = @import("body/hir.zig");
 pub const typed = @import("body/typed.zig");
 pub const graph = @import("flow/graph.zig");
+pub const layout = @import("layout/mod.zig");
 
 test {
     _ = ids;
+    _ = layout;
     _ = tokens;
     _ = tree;
     _ = &entry.Parsed;
