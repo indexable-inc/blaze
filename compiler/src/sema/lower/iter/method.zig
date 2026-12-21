@@ -12,6 +12,7 @@ const FnLowerer = root.FnLowerer;
 const IterSpec = @import("state.zig").IterSpec;
 const Consumer = @import("state.zig").Consumer;
 const remainingItems = @import("adapters.zig").remainingItems;
+const exactLength = @import("adapters.zig").exactLength;
 const IterCmp = @import("adapters.zig").IterCmp;
 const chainRangeHint = @import("adapters.zig").chainRangeHint;
 
@@ -112,8 +113,8 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     }
     if (args.len == 0 and eql(u8, name, "size_hint") and iteratorToken(self, base_ty) != null) {
         if (previous) |spec| {
-            if (unitStride(self, spec) and spec.set_op == null) {
-                const n = Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try remainingItems(self, spec) };
+            if (try exactLength(self, spec)) |length| {
+                const n = Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = length };
                 return try self.tuplePair(n, try self.emitOptionSome(n, typeck.TY_ERROR));
             }
         }
@@ -136,11 +137,8 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     }
     if (args.len == 0 and eql(u8, name, "len")) {
         if (previous) |spec| {
-            if (spec.builtin == .none and spec.next_fn == null and spec.last == null and
-                (spec.mode == .elements or spec.mode == .chunks or spec.mode == .windows) and !spec.cycle and spec.flat_map == null and spec.set_op == null)
-            {
-                return Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try remainingItems(self, spec) };
-            }
+            if (try exactLength(self, spec)) |length|
+                return Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = length };
         } else if (base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .range_ty) {
             const range = (try self.iteratorSource(recv, false)) orelse return null;
             return Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = range.source.len };
@@ -456,7 +454,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     } else if (zip) {
         const other = try self.lowerExpr(args[0]);
         if (self.recovering and other.ty == typeck.TY_ERROR) return try self.poisonVal();
-        var rhs = self.iterators.get(other.val) orelse (try self.iteratorSource(other, false)) orelse return error.UnsupportedConstruct;
+        var rhs = try self.forIterator(other);
         rhs.zip_reverse = spec.reverse;
         if (unitStride(self, spec) and unitStride(self, rhs) and !spec.unbounded and !rhs.unbounded and spec.full_span == null and rhs.full_span == null) {
             const a = try remainingItems(self, spec);

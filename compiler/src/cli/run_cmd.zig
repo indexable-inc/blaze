@@ -444,6 +444,21 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             const start = Io.Clock.Timestamp.now(io, .boot);
             const outcome = try runTest(&arena, entry, timeout_ms);
             const ok = outcome == .pass;
+            // Climb can hit its crate deadline before the buffered suite report.
+            // Publish each completed failure while its test name is available.
+            if (!ok and target.json_errors) {
+                // A positional writer would overwrite earlier failures on redirection.
+                var buffer: [4096]u8 = undefined;
+                var stderr: Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
+                try typeck.writeJsonDiagnostic(&stderr.interface, .{
+                    .kind = if (outcome == .timeout) "TestTimeout" else "TestFailed",
+                    .file = path,
+                    .fn_name = entry.name,
+                    .symbol = entry.name,
+                    .message = if (outcome == .timeout) "test exceeded its execution deadline" else "JIT test failed",
+                });
+                try stderr.interface.flush();
+            }
             if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = outcome, .duration_ms = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot)) });
             if (outcome == .timeout) {
                 failed += 1;

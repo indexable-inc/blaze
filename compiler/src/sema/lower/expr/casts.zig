@@ -43,6 +43,16 @@ pub fn lowerCast(self: *FnLowerer, expr_node: NodeIndex, ty_node: NodeIndex, hin
         hint_ty
     else
         try resolveLowerTypeInAst(self.ast(), self.gpa, self.ws, self.res, self.tctx, self.file_id, ty_node, &self.localSubst());
+    // An inferred slice element can come from the enclosing tuple or binding.
+    // Supply it before lowering &[] so its dangling pointer has the right alignment.
+    const target_tag = self.tctx.types.items(.tag)[target_ty];
+    if ((target_tag == .ref_imm or target_tag == .ref_mut) and self.sliceElemHint(target_ty) == typeck.TY_ERROR and
+        self.tctx.isFatSlice(hint_ty) and self.tctx.derefType(hint_ty) != typeck.TY_STR)
+    {
+        const hint_tag = if (hint_ty == typeck.TY_SLICE_U8) .ref_imm else self.tctx.types.items(.tag)[hint_ty];
+        if (target_tag == hint_tag and self.arrayElemHint(hint_ty) != typeck.TY_ERROR)
+            return self.castValue(try self.lowerExprWithHint(expr_node, hint_ty), hint_ty);
+    }
     return self.castValue(try self.lowerExprWithHint(expr_node, target_ty), target_ty);
 }
 

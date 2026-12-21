@@ -2498,3 +2498,36 @@ test "workspace: inherited cfg_if keeps declaration order and macro_use scope ac
     }
     try testing.expectEqual(5, checked);
 }
+
+test "front: CPU feature macros use target baselines and allow trailing commas" {
+    const gpa = testing.allocator;
+    inline for (.{
+        .{ "aarch64", "is_aarch64_feature_detected!(\"neon\",)", "true" },
+        .{ "aarch64", "std::is_aarch64_feature_detected!(\"sve\")", "false" },
+        .{ "arm", "is_arm_feature_detected!(\"neon\")", "false" },
+        .{ "x86_64", "is_x86_feature_detected!(\"sse2\")", "true" },
+    }) |case| {
+        const result = try macro.MacroEngine.expandSource(gpa, case[1], &.{ .target_arch = case[0] }, .{}) orelse return error.ExpectedExpansion;
+        defer gpa.free(result);
+        try testing.expectEqualStrings(case[2], result);
+    }
+}
+
+test "front: cfg_select expands only the first matching arm and diagnoses no match" {
+    const gpa = testing.allocator;
+    const expand = macro.MacroEngine.expandSource;
+    const output = try expand(gpa,
+        \\core::cfg_select! {
+        \\    windows => call(1, 2),
+        \\    all(unix, target_arch = "aarch64") => { is_aarch64_feature_detected!("neon") }
+        \\    unix => { compile_error!("later match") }
+        \\    _ => false,
+        \\}
+    , &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer gpa.free(output);
+    try testing.expectEqualStrings("true", output);
+    const fallback = try expand(gpa, "cfg_select! { any() => { compile_error!(\"off\") } _ => chosen }", &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer gpa.free(fallback);
+    try testing.expectEqualStrings("chosen", fallback);
+    try testing.expectError(error.CompileError, expand(gpa, "cfg_select! { any() => {} }", &.{}, .{}));
+}

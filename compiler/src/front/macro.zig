@@ -789,12 +789,42 @@ pub const MacroEngine = struct {
             .concat => {
                 return self.expandConcat(args, cfg_env, opts, depth);
             },
-            .cfg, .x86_feature => {
+            .cfg_select => {
+                var parser = CfgParser{ .env = cfg_env, .mtokens = args, .pos = 0 };
+                var selected: ?[]const MToken = null;
+                while (parser.pos < args.len) {
+                    const wildcard = std.mem.eql(u8, args[parser.pos].text, "_");
+                    const active = parser.evalExpr(0) catch return error.CompileError;
+                    if (parser.peek() != .fat_arrow) return error.CompileError;
+                    parser.pos += 1;
+                    const start = parser.pos;
+                    const braced = parser.peek() == .l_brace;
+                    const end = captureFragment(args, start, if (braced) "block" else "expr", null) orelse return error.CompileError;
+                    if (selected == null and (active or wildcard))
+                        selected = if (braced) args[start + 1 .. end - 1] else args[start..end];
+                    parser.pos = end;
+                    if (parser.peek() == .comma) parser.pos += 1 else if (!braced and parser.peek() != .eof) return error.CompileError;
+                    if (wildcard and parser.peek() != .eof) return error.CompileError;
+                }
+                return self.expandStream(selected orelse return error.CompileError, cfg_env, opts, depth + 1);
+            },
+            .cfg, .x86_feature, .aarch64_feature, .arm_feature => {
                 const ok = if (builtin == .cfg) evalCfgMTokens(cfg_env, args) else blk: {
                     // Cross compilation can only assume features guaranteed by the target.
-                    if (!std.mem.eql(u8, cfg_env.target_arch, "x86_64") or
+                    const arch = cfg_env.target_arch;
+                    const compatible = switch (builtin) {
+                        .x86_feature => std.mem.eql(u8, arch, "x86_64") or std.mem.eql(u8, arch, "x86"),
+                        .arm_feature => std.mem.eql(u8, arch, "arm"),
+                        .aarch64_feature => std.mem.eql(u8, arch, "aarch64"),
+                        else => unreachable,
+                    };
+                    if (!compatible or
                         !(args.len == 1 or (args.len == 2 and args[1].tag == .comma)) or
                         (args[0].tag != .str_lit and args[0].tag != .raw_str_lit)) return error.NoMatchingRule;
+                    if (builtin == .aarch64_feature) {
+                        const feature = try decodeStringToken(a, args[0]);
+                        if (std.mem.eql(u8, feature, "asimd") or std.mem.eql(u8, feature, "fp")) break :blk true;
+                    }
                     const parser = CfgParser{ .env = cfg_env, .mtokens = args, .pos = 0 };
                     break :blk parser.evalKeyValue("target_feature", args[0].tag, args[0].text) catch return error.InvalidLiteral;
                 };
@@ -1242,13 +1272,16 @@ pub const MacroEngine = struct {
     fn isSourceMacro(self: *const MacroEngine, name: []const u8) bool {
         return switch (builtins.get(name) orelse .other) {
             .other, .cfg, .env, .option_env => self.findDefIndex(name) != null,
-            .x86_feature, .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .thread_local => true,
+            .x86_feature, .aarch64_feature, .arm_feature, .cfg_select, .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .thread_local => true,
         };
     }
 
-    const Builtin = enum { other, x86_feature, line, column, file, module_path, compile_error, stringify, concat, include, include_str, include_bytes, cfg, env, option_env, thread_local };
+    const Builtin = enum { other, x86_feature, aarch64_feature, arm_feature, cfg_select, line, column, file, module_path, compile_error, stringify, concat, include, include_str, include_bytes, cfg, env, option_env, thread_local };
     const builtins = std.StaticStringMap(Builtin).initComptime(.{
         .{ "is_x86_feature_detected", .x86_feature },
+        .{ "is_arm_feature_detected", .arm_feature },
+        .{ "is_aarch64_feature_detected", .aarch64_feature },
+        .{ "cfg_select", .cfg_select },
         .{ "line", .line },
         .{ "column", .column },
         .{ "file", .file },
@@ -1267,7 +1300,7 @@ pub const MacroEngine = struct {
     fn isQualifiedBuiltin(name: []const u8) bool {
         return switch (builtins.get(name) orelse .other) {
             .other, .thread_local => false,
-            .x86_feature, .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .cfg, .env, .option_env => true,
+            .x86_feature, .aarch64_feature, .arm_feature, .cfg_select, .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .cfg, .env, .option_env => true,
         };
     }
 
@@ -2391,9 +2424,11 @@ fn appendUniqueStr(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), item
 }
 
 fn isKnownPureBuiltin(name: []const u8) bool {
-    const Kind = enum { x86_feature, cfg, concat, stringify, option_env, env, include_str, include_bytes, line, column, file, module_path, compile_error, format_args, assert, assert_eq, assert_ne, debug_assert, panic, unreachable_macro, todo, unimplemented, vec, format, println, eprintln, write, writeln };
+    const Kind = enum { cpu_feature, cfg, concat, stringify, option_env, env, include_str, include_bytes, line, column, file, module_path, compile_error, format_args, assert, assert_eq, assert_ne, debug_assert, panic, unreachable_macro, todo, unimplemented, vec, format, println, eprintln, write, writeln };
     const names = std.StaticStringMap(Kind).initComptime(.{
-        .{ "is_x86_feature_detected", .x86_feature },
+        .{ "is_x86_feature_detected", .cpu_feature },
+        .{ "is_aarch64_feature_detected", .cpu_feature },
+        .{ "is_arm_feature_detected", .cpu_feature },
         .{ "cfg", .cfg },
         .{ "concat", .concat },
         .{ "stringify", .stringify },
@@ -2423,7 +2458,7 @@ fn isKnownPureBuiltin(name: []const u8) bool {
         .{ "writeln", .writeln },
     });
     return switch (names.get(name) orelse return false) {
-        .cfg, .concat, .stringify, .option_env, .env, .include_str, .include_bytes, .x86_feature, .line, .column, .file, .module_path, .compile_error, .format_args, .assert, .assert_eq, .assert_ne, .debug_assert, .panic, .unreachable_macro, .todo, .unimplemented, .vec, .format, .println, .eprintln, .write, .writeln => true,
+        .cpu_feature, .cfg, .concat, .stringify, .option_env, .env, .include_str, .include_bytes, .line, .column, .file, .module_path, .compile_error, .format_args, .assert, .assert_eq, .assert_ne, .debug_assert, .panic, .unreachable_macro, .todo, .unimplemented, .vec, .format, .println, .eprintln, .write, .writeln => true,
     };
 }
 

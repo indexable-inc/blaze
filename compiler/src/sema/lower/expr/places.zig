@@ -323,9 +323,7 @@ pub fn tupleField(self: *FnLowerer, ty: TypeId, idx: u32) ?typeck.FieldLoc {
     return null;
 }
 
-pub fn applyFieldOffset(self: *FnLowerer, base_in: LvalueAddr, field_tok: u32) !?LvalueAddr {
-    const ftag = self.lexed().tokens.items(.tag)[field_tok];
-    const ftxt = self.tokSlice(field_tok);
+fn fieldBase(self: *FnLowerer, base_in: LvalueAddr) !LvalueAddr {
     var cur = base_in;
     cur.ty = self.tctx.resolveType(cur.ty);
     while (isPtrType(self.tctx, cur.ty) or self.tctx.isManuallyDrop(cur.ty)) {
@@ -338,6 +336,13 @@ pub fn applyFieldOffset(self: *FnLowerer, base_in: LvalueAddr, field_tok: u32) !
     }
     if (self.tctx.isDstRef(cur.ty))
         cur = try self.derefPlace(try self.emitLoadTyped(cur.ptr, 0, cur.ty));
+    return cur;
+}
+
+pub fn applyFieldOffset(self: *FnLowerer, base_in: LvalueAddr, field_tok: u32) !?LvalueAddr {
+    const ftag = self.lexed().tokens.items(.tag)[field_tok];
+    const ftxt = self.tokSlice(field_tok);
+    var cur = try fieldBase(self, base_in);
     if (cur.ty < self.tctx.types.len and self.tctx.types.items(.tag)[cur.ty] == .range_ty) {
         const shape = self.tctx.rangeKind(cur.ty);
         if (std.mem.eql(u8, ftxt, "end") and shape.hasEnd()) {
@@ -349,7 +354,9 @@ pub fn applyFieldOffset(self: *FnLowerer, base_in: LvalueAddr, field_tok: u32) !
     if (ftag == .int_lit or ftag == .float_lit) {
         var it = std.mem.splitScalar(u8, ftxt, '.');
         while (it.next()) |part| {
-            const idx: u32 = @intCast(typeck.parseRustInt(part) orelse return null);
+            // The lexer packs adjacent tuple projections into one float token.
+            if (part.ptr != ftxt.ptr) cur = try fieldBase(self, cur);
+            const idx = std.math.cast(u32, typeck.parseRustInt(part) orelse return null) orelse return null;
             const floc = self.tupleField(cur.ty, idx) orelse (tuplePatternField(self, cur.ty, idx) catch null) orelse return null;
             if (self.tctx.types.items(.tag)[floc.ty] != .slice) cur.tail_len = null;
             if (floc.offset != 0) {

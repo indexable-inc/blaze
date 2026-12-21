@@ -634,3 +634,49 @@ test "lower wavefront relocates iterator item types and generated next functions
     }
     try @import("../../../ir/opt.zig").validateModule(gpa, &out.module);
 }
+
+test "zip tracks remaining exact chunks and shorter right input" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "zip_remaining",
+        \\#[test] fn check_zip() {
+        \\    let a = [1u8,2,3,4,5];
+        \\    let b = [6u8,7,8];
+        \\    let mut z = a.chunks_exact(2).zip(b.iter());
+        \\    assert_eq!(z.len(), 2usize);
+        \\    assert_eq!(z.size_hint(), (2usize, Some(2usize)));
+        \\    let _ = z.next();
+        \\    assert_eq!(z.len(), 1usize);
+        \\    assert_eq!(a.iter().zip(b.iter()).len(), 3usize);
+        \\    assert!((0..5).flat_map(|i| [2*i, 2*i+1].into_iter()).eq(0..10));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "adjacent tuple fields follow intermediate references" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "tuple_projection",
+        \\#[test] fn check_tuple() {
+        \\    let inner = (11usize, 22usize);
+        \\    let outer = (&inner, 44usize);
+        \\    assert_eq!(outer.0.1, 22usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "empty slice casts infer element alignment from tuple fields" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "slice_cast",
+        \\#[test] fn check_empty() {
+        \\    let pair: (&[u8], &[i32]) = (&[] as &[_], &[] as &[_]);
+        \\    assert_eq!(pair.0.len(), 0usize);
+        \\    assert_eq!(pair.1.len(), 0usize);
+        \\    assert_eq!(pair.1.as_ptr() as usize % 4, 0usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
