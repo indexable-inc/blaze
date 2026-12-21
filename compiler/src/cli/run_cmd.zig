@@ -269,9 +269,6 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .jobs = jobs,
         .compute_content_hashes = false,
         .include_tests = include_tests,
-        // An ancestor lock describes the consumer's optional dependencies.
-        // The package's own tests request its declared defaults directly.
-        .features = if (test_env.pending) |pkg| pkg.data.default_features.items else &.{},
         .environ = environ,
         .resolve_cargo_lock = true,
     };
