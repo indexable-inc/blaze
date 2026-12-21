@@ -693,3 +693,295 @@ test "swarm21f TCP listener operations lower with a typed descriptor parameter" 
     try std.testing.expectEqual(0, out.diagnostics.items.len);
     try @import("../../ir/opt.zig").validateModule(gpa, &out.module);
 }
+
+test "swarm21f local closures preserve annotated and chained return types" {
+    try run(
+        \\#[test] fn check() {
+        \\    let parse_opt = |b: u8| -> Option<u8> { if b == 0 { None } else { Some(b) } };
+        \\    assert_eq!(parse_opt(7).unwrap(), 7);
+        \\    assert!(parse_opt(0).is_none());
+        \\    let digit = |b: u8| (b as char).to_digit(16).ok_or(1u8);
+        \\    assert_eq!(digit(b'f').unwrap(), 15u32);
+        \\    assert_eq!(digit(b'g'), Err(1u8));
+        \\}
+    );
+}
+
+test "swarm21f local closure infers mapped array elements for iteration" {
+    try run(
+        \\#[test] fn check() {
+        \\    let sizes = || [1u32, 2u32].map(|x| Some(x * 10));
+        \\    let values = sizes();
+        \\    let mut it = values.iter();
+        \\    assert_eq!(*it.next().unwrap(), Some(10u32));
+        \\    assert_eq!(*it.next().unwrap(), Some(20u32));
+        \\}
+    );
+}
+
+test "swarm21f local closure infers struct variant and coerces borrowed fields in a tuple" {
+    try run(
+        \\enum Addr { V4 { ip: [u8; 4], port: u16 } }
+        \\#[test] fn check() {
+        \\    let mk = |p: u16| Addr::V4 { ip: [127, 0, 0, 1], port: p };
+        \\    let addr = mk(8080);
+        \\    let Addr::V4 { ip, port } = &addr;
+        \\    let parts: (u8, &[u8], u16) = (4, ip, *port);
+        \\    assert_eq!(parts.0, 4);
+        \\    assert_eq!(parts.1.len(), 4);
+        \\    assert_eq!(parts.1[0], 127);
+        \\    assert_eq!(parts.2, 8080);
+        \\}
+    );
+}
+
+test "swarm21f binding captures every nested or pattern alternative" {
+    try run(
+        \\fn escape(ch: char) -> char {
+        \\    match ch { c @ ('"' | '\\' | '/') => c, _ => 'x' }
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(escape('"'), '"');
+        \\    assert_eq!(escape('\\'), '\\');
+        \\    assert_eq!(escape('/'), '/');
+        \\    assert_eq!(escape('q'), 'x');
+        \\}
+    );
+}
+
+test "swarm21f channel infers String from send" {
+    try run(
+        \\use std::sync::mpsc;
+        \\#[test] fn check() {
+        \\    let (tx, rx) = mpsc::channel();
+        \\    tx.send(String::from("ping")).unwrap();
+        \\    assert_eq!(rx.recv().unwrap(), "ping");
+        \\}
+    );
+}
+
+test "swarm21f Reverse sorts descending and destructures by value and mutable reference" {
+    try run(
+        \\use std::cmp::Reverse;
+        \\#[test] fn check() {
+        \\    let mut items = Vec::new();
+        \\    items.push((Reverse(3u128), 1u8));
+        \\    items.push((Reverse(9u128), 2u8));
+        \\    items.sort();
+        \\    let mut order = 0u8;
+        \\    for (Reverse(mut v), id) in items {
+        \\        assert_eq!(v, if id == 2 { 9u128 } else { 3u128 });
+        \\        v += 1;
+        \\        assert!(v == 10 || v == 4);
+        \\        order = order * 10 + id;
+        \\    }
+        \\    assert_eq!(order, 21);
+        \\    let mut key = Reverse(7u128);
+        \\    let Reverse(r) = &mut key;
+        \\    *r += 2;
+        \\    assert_eq!(key.0, 9);
+        \\}
+    );
+}
+
+test "swarm21f BTreeMap equality compares entries directly and inside structs" {
+    try run(
+        \\use std::collections::BTreeMap;
+        \\#[derive(PartialEq)]
+        \\struct Table { entries: BTreeMap<u8, u16> }
+        \\#[test] fn check() {
+        \\    let mut a = BTreeMap::new();
+        \\    let mut b = BTreeMap::new();
+        \\    a.insert(1, 10);
+        \\    a.insert(2, 20);
+        \\    b.insert(2, 20);
+        \\    assert!(a != b);
+        \\    b.insert(1, 10);
+        \\    assert!(a == b);
+        \\    assert!(!(a != b));
+        \\    let left = Table { entries: a };
+        \\    let mut right = Table { entries: b };
+        \\    assert!(left == right);
+        \\    right.entries.insert(1, 11);
+        \\    assert!(left.entries != right.entries);
+        \\    assert!(left != right);
+        \\}
+    );
+}
+
+test "swarm21f BTreeSet equality ignores insertion order and checks membership" {
+    try run(
+        \\use std::collections::BTreeSet;
+        \\#[test] fn check() {
+        \\    let mut a = BTreeSet::new();
+        \\    let mut b = BTreeSet::new();
+        \\    a.insert(1u8);
+        \\    a.insert(2u8);
+        \\    b.insert(2u8);
+        \\    assert!(a != b);
+        \\    b.insert(1u8);
+        \\    assert!(a == b);
+        \\    assert!(!(a != b));
+        \\    a.insert(3u8);
+        \\    b.insert(4u8);
+        \\    assert!(a != b);
+        \\}
+    );
+}
+
+test "swarm21f HashMap equality compares entries directly and inside structs" {
+    try run(
+        \\use std::collections::HashMap;
+        \\#[derive(PartialEq)]
+        \\struct Table { entries: HashMap<u8, u16> }
+        \\#[test] fn check() {
+        \\    let mut a = HashMap::new();
+        \\    let mut b = HashMap::new();
+        \\    a.insert(1, 10);
+        \\    a.insert(2, 20);
+        \\    b.insert(2, 20);
+        \\    assert!(a != b);
+        \\    b.insert(1, 10);
+        \\    assert!(a == b);
+        \\    assert!(!(a != b));
+        \\    let left = Table { entries: a };
+        \\    let mut right = Table { entries: b };
+        \\    assert!(left == right);
+        \\    right.entries.insert(1, 11);
+        \\    assert!(left.entries != right.entries);
+        \\    assert!(left != right);
+        \\}
+    );
+}
+
+test "swarm21f HashSet equality ignores insertion order and checks membership" {
+    try run(
+        \\use std::collections::HashSet;
+        \\#[test] fn check() {
+        \\    let mut a = HashSet::new();
+        \\    let mut b = HashSet::new();
+        \\    a.insert(1u8);
+        \\    a.insert(2u8);
+        \\    b.insert(2u8);
+        \\    assert!(a != b);
+        \\    b.insert(1u8);
+        \\    assert!(a == b);
+        \\    assert!(!(a != b));
+        \\    a.insert(3u8);
+        \\    b.insert(4u8);
+        \\    assert!(a != b);
+        \\}
+    );
+}
+
+test "swarm21f IP constants agree with constructors" {
+    try run(
+        \\use std::net::{Ipv4Addr, Ipv6Addr};
+        \\#[test] fn check() {
+        \\    assert_eq!(Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 1));
+        \\    assert_eq!(Ipv4Addr::from([127, 0, 0, 1]), Ipv4Addr::LOCALHOST);
+        \\    assert_eq!(Ipv4Addr::UNSPECIFIED.octets(), [0u8; 4]);
+        \\    assert_eq!(Ipv6Addr::LOCALHOST.octets()[15], 1);
+        \\    assert_eq!(Ipv6Addr::LOCALHOST.octets()[0], 0);
+        \\}
+    );
+}
+
+test "swarm21f TCP connects to an ephemeral loopback listener" {
+    try run(
+        \\use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+        \\#[test] fn check() {
+        \\    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        \\    let addr = listener.local_addr().unwrap();
+        \\    assert_ne!(addr.port(), 0);
+        \\    let stream = TcpStream::connect(addr);
+        \\    assert!(stream.is_ok());
+        \\}
+    );
+}
+
+test "swarm21f Cursor advances between reads" {
+    try run(
+        \\use std::io::Read;
+        \\#[test] fn check() {
+        \\    let mut cur = std::io::Cursor::new(vec![10u8, 20, 30, 40]);
+        \\    let mut buf = [0u8; 2];
+        \\    assert_eq!(cur.read(&mut buf).unwrap(), 2);
+        \\    assert_eq!(buf, [10, 20]);
+        \\    assert_eq!(cur.read(&mut buf).unwrap(), 2);
+        \\    assert_eq!(buf, [30, 40]);
+        \\}
+    );
+}
+
+test "swarm21f offset_of includes padding and nested field offsets" {
+    try run(
+        \\use core::mem::offset_of;
+        \\#[repr(C)] struct Pair { first: u8, second: u64 }
+        \\#[repr(C)] struct Outer { tag: u32, inner: Pair }
+        \\#[test] fn check() {
+        \\    assert_eq!(core::mem::offset_of!(Pair, first), 0);
+        \\    assert_eq!(offset_of!(Pair, second), 8);
+        \\    assert_eq!(offset_of!(Outer, inner.second), 16);
+        \\}
+    );
+}
+
+test "swarm21f null pointers and cloned Arc pointer identity" {
+    try run(
+        \\use core::ptr::{null, null_mut};
+        \\use std::sync::Arc;
+        \\#[test] fn check() {
+        \\    assert!(null::<u8>().is_null());
+        \\    assert!(null_mut::<u32>().is_null());
+        \\    let a = Arc::new(7u32);
+        \\    let b = Arc::clone(&a);
+        \\    assert!(!Arc::as_ptr(&a).is_null());
+        \\    assert!(Arc::as_ptr(&a) == Arc::as_ptr(&b));
+        \\}
+    );
+}
+
+test "swarm21f catch_unwind returns the closure value" {
+    try run(
+        \\#[test] fn check() {
+        \\    assert_eq!(std::panic::catch_unwind(|| 42u32).unwrap(), 42);
+        \\}
+    );
+}
+
+test "swarm21f byte string pattern matches the full slice" {
+    try run(
+        \\fn hello(bytes: &[u8]) -> bool {
+        \\    match bytes { b"hello" => true, _ => false }
+        \\}
+        \\#[test] fn check() {
+        \\    assert!(hello(b"hello"));
+        \\    assert!(!hello(b"hellx"));
+        \\    assert!(!hello(b"hell"));
+        \\}
+    );
+}
+
+test "swarm21f alternate lowercase hex includes the prefix" {
+    try run(
+        \\#[test] fn check() {
+        \\    assert_eq!(format!("{:#x}", 42u32), "0x2a");
+        \\}
+    );
+}
+
+test "swarm21f downstream struct and call infer distinct const array lengths" {
+    try run(
+        \\struct Header { bytes: [u8; 4] }
+        \\fn field<const N: usize>(byte: u8) -> Result<[u8; N], ()> { Ok([byte; N]) }
+        \\fn pair(bytes: [u8; 2]) -> u8 { bytes[1] }
+        \\#[test] fn check() {
+        \\    let bytes = field(7).unwrap();
+        \\    let header = Header { bytes };
+        \\    assert_eq!(header.bytes[3], 7);
+        \\    let other = field(9).unwrap();
+        \\    assert_eq!(pair(other), 9);
+        \\}
+    );
+}

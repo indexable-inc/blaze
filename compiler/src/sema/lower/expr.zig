@@ -174,14 +174,7 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
         .expr_unary => return self.isEmptyArrayInit(node),
         .expr_array_repeat, .expr_array, .expr_macro_call => return true,
         .expr_literal => return self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[node]] == .int_lit,
-        .expr_try, .expr_paren => return self.needsLocalHint(a.nodes.items(.lhs)[node]),
-        .expr_method_call => blk: {
-            const method = self.tokSlice(a.nodes.items(.main_tok)[node]);
-            if (std.mem.eql(u8, method, "into_iter") or std.mem.eql(u8, method, "context") or std.mem.eql(u8, method, "with_context") or
-                std.mem.eql(u8, method, "map_err") or std.mem.eql(u8, method, "ok") or std.mem.eql(u8, method, "ok_or") or std.mem.eql(u8, method, "ok_or_else"))
-                return self.needsLocalHint(a.nodes.items(.lhs)[node]);
-            break :blk method;
-        },
+        .expr_try => return true,
         .expr_call => blk: {
             const callee = a.nodes.items(.lhs)[node];
             if (tags[callee] != .expr_path) return true; // A later field store can constrain a closure call result.
@@ -207,6 +200,14 @@ pub fn needsLocalHint(self: *FnLowerer, node: NodeIndex) Allocator.Error!bool {
                 }
             }
             break :blk self.tokSlice(path.toks[path.len - 1]);
+        },
+        .expr_paren => return self.needsLocalHint(a.nodes.items(.lhs)[node]),
+        .expr_method_call => blk: {
+            const method = self.tokSlice(a.nodes.items(.main_tok)[node]);
+            if (std.mem.eql(u8, method, "into_iter") or std.mem.eql(u8, method, "context") or std.mem.eql(u8, method, "with_context") or
+                std.mem.eql(u8, method, "map_err") or std.mem.eql(u8, method, "ok") or std.mem.eql(u8, method, "ok_or") or std.mem.eql(u8, method, "ok_or_else"))
+                return self.needsLocalHint(a.nodes.items(.lhs)[node]);
+            break :blk method;
         },
         else => return false,
     };
@@ -298,7 +299,12 @@ pub fn inferLocalInitHint(self: *FnLowerer, var_sym: SymId, init_node: NodeIndex
         break :blk std.mem.eql(u8, method, "new") or std.mem.eql(u8, method, "with_capacity");
     };
     const kind: LocalHintKind = if (vec_ctor) .vector else if (tags[init_node] == .expr_literal) .integer else .other;
-    return self.inferLocalUses(var_sym, kind, stmts, &.{});
+    const inferred = try self.inferLocalUses(var_sym, kind, stmts, &.{}) orelse return null;
+    // A borrowed view cannot determine an owned call/try initializer layout (e.g. Vec/String),
+    // though an array literal `[a, b]` can still inherit its element type from a slice view.
+    const is_array_init = tags[init_node] == .expr_array or tags[init_node] == .expr_array_repeat;
+    if (kind == .other and !is_array_init and (inferred == typeck.TY_STR or inferred == typeck.TY_SLICE_U8 or self.tctx.types.items(.tag)[inferred] == .slice)) return null;
+    return inferred;
 }
 
 pub const LocalHintKind = enum { vector, set, map, integer, array, empty_array, once, push_arg, other };
@@ -447,19 +453,7 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
     const rhss = a.nodes.items(.rhs);
     const target_name = self.ws.interner.get(var_sym);
     var elem_ty: ?TypeId = null;
-
-    // 1. Check if `abi.ret_ty` (or its Ok/Some payload) is `[T; N]` and `var` is returned.
-    var ret_arr_ty: ?TypeId = null;
-    if (self.abi.ret_ty < self.tctx.types.len) {
-        const rtag = self.tctx.types.items(.tag)[self.abi.ret_ty];
-        if (rtag == .array) {
-            ret_arr_ty = self.abi.ret_ty;
-        } else if (rtag == .result_ty or rtag == .option_ty) {
-            const ok_t = self.tctx.types.items(.a)[self.abi.ret_ty];
-            if (ok_t < self.tctx.types.len and (self.tctx.types.items(.tag)[ok_t] == .array or
-                (kind == .empty_array and self.arrayElemHint(ok_t) != typeck.TY_ERROR))) ret_arr_ty = ok_t;
-        }
-    }
+    var view_fallback: ?TypeId = null;
 
     var stack: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer stack.deinit(self.gpa);
@@ -512,6 +506,10 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                         for (fields, pats) |field, pat| {
                             if (try self.localPathSym(field) != var_sym) continue;
                             const ty = try self.loopBindingHint(pat, parts[2]);
+                            if (ty == typeck.TY_STR or (ty < self.tctx.types.len and self.tctx.types.items(.tag)[ty] == .slice)) {
+                                if (view_fallback == null) view_fallback = ty;
+                                continue;
+                            }
                             if (ty != typeck.TY_ERROR) return ty;
                         }
                     }
@@ -548,7 +546,24 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                         return try self.tctx.internVec(self.gpa, self.tctx.types.items(.a)[ty]);
                 }
             },
-            .expr_return => if (try self.localPathSym(lhss[n]) == var_sym) return self.abi.ret_ty,
+            .expr_return => {
+                const value = lhss[n];
+                if (value == parser.null_node) continue;
+                if (try self.localPathSym(value) == var_sym) return self.abi.ret_ty;
+                // Only a returned constructor inherits the function's payload type.
+                // Implicit returns are handled by the block's tail bindings.
+                if (tags[value] == .expr_call and self.abi.ret_ty < self.tctx.types.len) {
+                    const args = a.callArgs(value);
+                    const ctor = try self.localPathSym(lhss[value]);
+                    if (args.len == 1 and ctor != .empty and try self.localPathSym(args[0]) == var_sym) {
+                        const tag = self.tctx.types.items(.tag)[self.abi.ret_ty];
+                        const name = self.ws.interner.get(ctor);
+                        if ((tag == .result_ty and std.mem.eql(u8, name, "Ok")) or
+                            (tag == .option_ty and std.mem.eql(u8, name, "Some")))
+                            return self.tctx.types.items(.a)[self.abi.ret_ty];
+                    }
+                }
+            },
             .expr_assign => {
                 if (kind == .array and tags[lhss[n]] == .expr_index and try self.localPathSym(lhss[lhss[n]]) == var_sym) {
                     if (try self.hintReceiverType(rhss[n], stmts, n)) |ty| {
@@ -600,11 +615,6 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                             }
                         }
                         if (kind == .integer) break :call_hint;
-                        if ((std.mem.eql(u8, fn_nm, "Ok") or std.mem.eql(u8, fn_nm, "Some")) and cargs.len == 1) {
-                            if (tags[cargs[0]] == .expr_path and rhss[cargs[0]] > lhss[cargs[0]] and std.mem.eql(u8, self.tokSlice(rhss[cargs[0]] - 1), target_name)) {
-                                if (ret_arr_ty) |rt| return rt;
-                            }
-                        }
                         if ((std.mem.eql(u8, fn_nm, "from_le_bytes") or std.mem.eql(u8, fn_nm, "from_be_bytes") or std.mem.eql(u8, fn_nm, "from_ne_bytes") or
                             (segs.len >= 2 and ((std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "OsString") and std.mem.eql(u8, fn_nm, "from_vec")) or
                                 (std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "String") and (std.mem.eql(u8, fn_nm, "from_utf8") or std.mem.eql(u8, fn_nm, "from_utf8_unchecked")))))) and cargs.len == 1)
@@ -645,15 +655,20 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                             // doesn't constrain value until its parameter is bound.
                             if (ty == typeck.TY_ERROR or ty >= self.tctx.types.len or self.tctx.types.items(.tag)[ty] == .generic_param or
                                 self.tctx.types.items(.tag)[ty] == .type_var) continue;
-                            if (!borrowed) return ty;
-                            const target = self.tctx.derefAll(ty);
-                            if (target < self.tctx.types.len) switch (self.tctx.types.items(.tag)[target]) {
-                                .array, .struct_ty => return target,
-                                else => {},
-                            };
-                            if (self.tctx.sliceElemType(ty)) |elem| {
-                                elem_ty = elem;
-                                break;
+                            const target = if (borrowed) self.tctx.derefAll(ty) else ty;
+                            if (target == typeck.TY_ERROR or target >= self.tctx.types.len) continue;
+                            const tag = self.tctx.types.items(.tag)[target];
+                            if (tag == .generic_param or tag == .type_var) continue;
+                            // A view constrains the element type but loses the array length.
+                            if (target == typeck.TY_STR or target == typeck.TY_SLICE_U8 or tag == .slice) {
+                                if (kind == .vector) {
+                                    if (self.tctx.sliceElemType(target)) |selem| {
+                                        elem_ty = selem;
+                                        break;
+                                    }
+                                }
+                                if (view_fallback == null) view_fallback = target;
+                                continue;
                             }
                             return target;
                         }
@@ -725,6 +740,10 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                             const tag = self.tctx.types.items(.tag)[ty];
                             if (tag == .array or tag == .vec_ty) elem_ty = self.tctx.types.items(.a)[ty];
                         }
+                        if (kind == .other and elem_ty != null) {
+                            if (view_fallback == null) view_fallback = try self.tctx.internSlice(self.gpa, elem_ty.?);
+                            elem_ty = null;
+                        }
                     }
                 } else {
                     for (args, 1..) |arg, ai| {
@@ -763,7 +782,25 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
                                 if (tag == .generic_param or tag == .type_var) continue;
                             }
                         }
-                        return if (borrowed) self.tctx.derefAll(ty) else ty;
+                        const target = if (borrowed) self.tctx.derefAll(ty) else ty;
+                        if (target == typeck.TY_ERROR or target >= self.tctx.types.len) continue;
+                        const target_tag = self.tctx.types.items(.tag)[target];
+                        if (target == typeck.TY_STR or target == typeck.TY_SLICE_U8 or target_tag == .slice) {
+                            if (kind == .vector) {
+                                if (self.tctx.sliceElemType(target)) |selem| {
+                                    elem_ty = selem;
+                                    break;
+                                }
+                            }
+                            if (kind == .other) {
+                                if (view_fallback == null) view_fallback = target;
+                                continue;
+                            }
+                        }
+                        switch (self.tctx.types.items(.tag)[target]) {
+                            .generic_param, .type_var => continue,
+                            else => return target,
+                        }
                     }
                 }
             },
@@ -824,7 +861,7 @@ pub fn inferLocalUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stm
         if (kind == .vector) return try self.tctx.internVec(self.gpa, et);
         return try self.tctx.internSlice(self.gpa, et);
     }
-    return null;
+    return view_fallback;
 }
 
 // Iterator lowering pushes the loop context just before entering its body.
@@ -1200,6 +1237,34 @@ pub fn lowerExprWithHint(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
     };
 }
 
+// Tuple constructors have a field type but no function signature for mapInputHint.
+fn mapConstructorInput(self: *FnLowerer, node: NodeIndex, recv: NodeIndex, hint: TypeId) !?TypeId {
+    const a = self.ast();
+    const tags = a.nodes.items(.tag);
+    if (tags[recv] != .expr_call and tags[recv] != .expr_method_call) return null;
+    const args = a.methodCallArgs(node);
+    if (args.len != 1 or tags[args[0]] != .expr_path) return null;
+    const path = self.collectPathSegments(a.nodes.items(.lhs)[args[0]], a.nodes.items(.rhs)[args[0]]);
+    if (path.len == 0) return null;
+    const tc = self.tctx;
+    const output = if (hint < tc.types.len and tc.types.items(.tag)[hint] == .result_ty) tc.types.items(.a)[hint] else typeck.TY_ERROR;
+    const leaf = self.tokSlice(path.toks[path.len - 1]);
+    const ty = if (path.len == 1) blk: {
+        if (self.lookupLocal(try self.ws.interner.intern(self.gpa, leaf)) != null) return null;
+        break :blk try self.tupleConstructorType(leaf, output);
+    } else blk: {
+        const scope = try self.moduleScope(path.toks[0 .. path.len - 1]) orelse return null;
+        const item = self.res.scopedType(scope, try self.ws.interner.intern(self.gpa, leaf)) orelse return null;
+        break :blk self.constructorType(item, output);
+    };
+    if (ty >= tc.types.len or tc.types.items(.tag)[ty] != .struct_ty) return null;
+    const sid = tc.types.items(.a)[ty];
+    if (!tc.structs.items(.is_tuple)[sid] or tc.structs.items(.field_len)[sid] != 1) return null;
+    const field = tc.lookupStructFieldByIndex(ty, 0) orelse return null;
+    if (field.ty == typeck.TY_ERROR or field.ty >= tc.types.len or tc.types.items(.tag)[field.ty] != .array) return null;
+    return field.ty;
+}
+
 fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) anyerror!Val {
     errdefer self.reportLocation(node);
     if (node == parser.null_node or self.isTerminated()) {
@@ -1278,6 +1343,17 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
                     }
                 }
             }
+            if (std.mem.eql(u8, self.tokSlice(main_tok), "map")) {
+                if (try mapConstructorInput(self, node, lhs, hint_ty)) |input| {
+                    const recv_hint = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty)
+                        try self.tctx.internOption(self.gpa, input)
+                    else
+                        try self.tctx.internResult(self.gpa, input, typeck.TY_ERROR);
+                    const recv = try self.lowerExprWithHint(lhs, recv_hint);
+                    if (self.recovering and recv.ty == typeck.TY_ERROR) return self.poisonVal();
+                    return self.dispatchMethod(node, lhs, "map", hint_ty, recv, null, 0);
+                }
+            }
             const res = try self.lowerMethodCall(node, main_tok, lhs, hint_ty);
             if (a.methodCallArgs(node).len == 0 and std.mem.eql(u8, self.tokSlice(main_tok), "borrow"))
                 return lowerBorrowDeref(self, res, hint_ty);
@@ -1291,14 +1367,17 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
         .expr_tuple => {
             if (lhs == rhs) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
             const elems = a.extra_data.items[lhs..rhs];
+            const hinted = hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .tuple and
+                self.tctx.types.items(.b)[hint_ty] == elems.len;
             const vals = try self.gpa.alloc(Val, elems.len);
             defer self.gpa.free(vals);
             const tys = try self.gpa.alloc(TypeId, elems.len);
             defer self.gpa.free(tys);
             for (elems, 0..) |node_idx, i| {
-                const field = self.tupleField(hint_ty, @intCast(i));
+                const field = if (hinted) self.tupleField(hint_ty, @intCast(i)) else null;
                 vals[i] = try self.lowerExprWithHint(node_idx, if (field) |f| f.ty else typeck.TY_ERROR);
                 if (field) |f| {
+                    if (isPairType(self.tctx, f.ty) and !typeHasUnknown(self.tctx, f.ty)) vals[i] = try self.coercePair(vals[i], f.ty);
                     if (self.tctx.isInt(f.ty) and self.tctx.isInt(vals[i].ty) and f.ty != vals[i].ty) {
                         const s = try self.toScalar(vals[i]);
                         vals[i] = .{
@@ -1851,6 +1930,31 @@ pub fn lowerPathExpr(self: *FnLowerer, path_node: NodeIndex, start_tok: u32, end
     if (segs.len == 0) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
 
     const last_str = self.tokSlice(segs.toks[segs.len - 1]);
+
+    if (segs.len >= 2) {
+        const family_name = self.tokSlice(segs.toks[segs.len - 2]);
+        const loopback = std.mem.eql(u8, last_str, "LOCALHOST");
+        if (loopback or std.mem.eql(u8, last_str, "UNSPECIFIED")) {
+            if (std.mem.eql(u8, family_name, "Ipv4Addr")) {
+                const sym = try self.ws.interner.intern(self.gpa, "$net::Ipv4Addr");
+                const ip_ty = blk: {
+                    for (self.tctx.types.items(.tag), 0..) |tag, i| {
+                        if (tag == .struct_ty and self.tctx.structNameSym(@intCast(i)) == sym) break :blk @as(TypeId, @intCast(i));
+                    }
+                    break :blk try self.tctx.createAnonStruct(self.gpa, sym, &.{try self.ws.interner.intern(self.gpa, "ip")}, &.{typeck.TY_U32});
+                };
+                const ip_slot = try self.emitEntryAlloca(4, 4);
+                try self.b.store32(ip_slot, try self.b.constU64(if (loopback) 0x0100007f else 0), 0);
+                return .{ .kind = .agg_ptr, .ty = ip_ty, .val = ip_slot };
+            }
+            if (std.mem.eql(u8, family_name, "Ipv6Addr")) {
+                const ip_ty = try self.tctx.internIpv6Addr(self.gpa, self.ws);
+                const ip_slot = try self.zeroedSlot(ip_ty);
+                if (loopback) try self.b.store8(ip_slot, try self.b.constU64(1), 15);
+                return .{ .kind = .agg_ptr, .ty = ip_ty, .val = ip_slot };
+            }
+        }
+    }
 
     const imported_consts = if (self.importedOwner(segs)) |alias|
         std.mem.eql(u8, self.ws.interner.get(alias.namespace), "env") and std.mem.eql(u8, self.ws.interner.get(alias.name), "consts")
@@ -2686,7 +2790,19 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
                 if (self.tctx.isFatDyn(ref_ty) or self.tctx.isFatSlice(ref_ty)) return self.emitLoadTyped(lv.ptr, 0, ref_ty);
                 return .{ .kind = .scalar, .ty = ref_ty, .val = lv.ptr };
             }
-            const inner_hint: TypeId = if (self.tctx.sliceElemType(hint_ty)) |elem|
+            // Apply slice coercion after a local closure call produces its owned result.
+            const is_closure_call = rtag == .expr_call and blk: {
+                const callee = self.ast().nodes.items(.lhs)[rhs_node];
+                const sym = try self.localPathSym(callee);
+                if (sym == .empty) break :blk false;
+                const loc = self.lookupLocal(sym) orelse break :blk false;
+                const cty = self.tctx.derefAll(loc.ty);
+                break :blk cty < self.tctx.types.len and self.tctx.types.items(.tag)[cty] == .closure_ty;
+            };
+            const inner_hint: TypeId = if (is_closure_call and
+                (self.tctx.sliceElemType(hint_ty) != null or self.tctx.derefType(hint_ty) == typeck.TY_STR))
+                typeck.TY_ERROR
+            else if (self.tctx.sliceElemType(hint_ty)) |elem|
                 try self.tctx.internSlice(self.gpa, elem)
             else if (hint_ty != typeck.TY_ERROR)
                 self.tctx.derefType(hint_ty)
@@ -2705,6 +2821,8 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
                 return v;
             }
             if (v.kind == .agg_ptr) {
+                if (!is_mut and self.tctx.types.items(.tag)[v.ty] == .string_ty and self.tctx.derefType(hint_ty) == typeck.TY_STR)
+                    return self.coercePair(v, hint_ty);
                 if (try self.borrowBuffer(v.ty, v.val, hint_ty, is_mut)) |view| return view;
             }
             // Promote borrowed aggregates in static initializers so references outlive the init frame.
@@ -3566,7 +3684,7 @@ pub fn applyFieldOffset(self: *FnLowerer, base_in: LvalueAddr, field_tok: u32) !
         var it = std.mem.splitScalar(u8, ftxt, '.');
         while (it.next()) |part| {
             const idx: u32 = @intCast(typeck.parseRustInt(part) orelse return null);
-            const floc = self.tupleField(cur.ty, idx) orelse self.tctx.lookupStructFieldByIndex(cur.ty, idx) orelse return null;
+            const floc = self.tupleField(cur.ty, idx) orelse (tuplePatternField(self, cur.ty, idx) catch null) orelse return null;
             if (self.tctx.types.items(.tag)[floc.ty] != .slice) cur.tail_len = null;
             if (floc.offset != 0) {
                 const off_v = try self.b.constU64(floc.offset);
@@ -3858,7 +3976,41 @@ pub fn castValue(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Val {
     return self.convertPrimitive(v, target_ty);
 }
 
+// Normalize both limbs, then round once at the destination precision.
+// Going through a rounded f64 first can change halfway cases for f32.
+fn wideFloat(self: *FnLowerer, v: Val, target: TypeId) !Val {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const sign = if (self.tctx.isSigned(v.ty)) try b.cmp(.cmp_lt, v.len, zero) else zero;
+    const mag = try self.select128(sign, try self.negate128(v), v);
+    const small = try b.cmp(.cmp_eq, mag.len, zero);
+    var hi = try b.select(.u64, small, mag.val, mag.len);
+    var lo = try b.select(.u64, small, zero, mag.val);
+    var exponent = try b.select(.u64, small, try b.constU64(1085), try b.constU64(1149));
+    inline for (.{ 32, 16, 8, 4, 2, 1 }) |n| {
+        const shift = try b.constU64(n);
+        const carry = try b.lsr(lo, try b.constU64(64 - n));
+        const move = try b.cmp(.cmp_ult, hi, try b.constU64(1 << (64 - n)));
+        hi = try b.select(.u64, move, try b.bitOr(try b.shl(hi, shift), carry), hi);
+        lo = try b.select(.u64, move, try b.shl(lo, shift), lo);
+        exponent = try b.sub(exponent, try b.select(.u64, move, shift, zero));
+    }
+    const discard: u6 = if (target == typeck.TY_F32) 40 else 11;
+    const kept = try b.lsr(hi, try b.constU64(discard));
+    const guard = try b.lsr(hi, try b.constU64(discard - 1));
+    const tail = try b.bitOr(lo, try b.bitAnd(hi, try b.constU64((@as(u64, 1) << (discard - 1)) - 1)));
+    const up = try b.bitAnd(try b.bitAnd(guard, one), try b.bitOr(kept, try b.cmp(.cmp_ne, tail, zero)));
+    // The leading significand bit supplies the last unit of the exponent.
+    const rounded = try b.shl(try b.add(kept, up), try b.constU64(discard - 11));
+    const magnitude = try b.add(try b.shl(exponent, try b.constU64(52)), rounded);
+    const signed_bits = try b.bitOr(magnitude, try b.shl(sign, try b.constU64(63)));
+    const bits = try b.select(.u64, try b.cmp(.cmp_ne, hi, zero), signed_bits, zero);
+    return .{ .kind = .scalar, .ty = target, .val = if (target == typeck.TY_F32) try self.expandF32(try self.packF32(bits)) else bits };
+}
+
 pub fn convertPrimitive(self: *FnLowerer, source: Val, target_ty: TypeId) !Val {
+    if (source.kind == .int128 and self.tctx.isFloat(target_ty)) return wideFloat(self, source, target_ty);
     var v = source;
     if (self.tctx.isInt(target_ty) and v.ty < self.tctx.types.len) {
         const tags = self.tctx.types.items(.tag);
@@ -4141,6 +4293,7 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
                     } else return error.UnsupportedConstruct;
                     if (values[idx].ty != typeck.TY_ERROR) return error.UnsupportedConstruct;
                     const formal = loc.payload_tys[idx];
+                    const field_ty = if (params.len == 0 or !typeHasUnknown(self.tctx, formal)) formal else typeck.TY_ERROR;
                     const init = a.nodes.items(.rhs)[field];
                     values[idx] = if (init == parser.null_node)
                         try self.readLocal(self.lookupLocal(name) orelse {
@@ -4148,7 +4301,7 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
                             return error.UnknownVariable;
                         })
                     else
-                        try self.lowerExprWithHint(init, if (params.len == 0) formal else typeck.TY_ERROR);
+                        try self.lowerExprWithHint(init, field_ty);
                     if (values[idx].ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
                     if (params.len != 0) inferCallType(self.tctx, params, &key.type_args, formal, values[idx].ty, false);
                 }
@@ -4218,7 +4371,7 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
 
     for (field_nodes) |fnode| {
         if (a.nodes.items(.tag)[fnode] != .expr_struct_field) {
-            const base_val = try self.lowerExpr(fnode);
+            const base_val = try self.lowerExprWithHint(fnode, struct_ty);
             try self.emitStoreTyped(slot, 0, struct_ty, base_val);
         }
     }
@@ -4285,11 +4438,21 @@ pub fn lowerArrayLit(self: *FnLowerer, span_s: u32, span_e: u32, hint_ty: TypeId
             if (ntags[en] == .expr_path and nrhss[en] == nlhss[en] + 1) {
                 if (self.ws.interner.lookup(self.tokSlice(nlhss[en]))) |sym| {
                     if (self.lookupLocal(sym)) |loc| {
-                        if (loc.ty != typeck.TY_ERROR and loc.ty != typeck.TY_U64) {
+                        if (loc.ty != typeck.TY_ERROR) {
                             elem_ty = loc.ty;
                             has_hint = true;
                             break;
                         }
+                    } else if (self.subst.lookupConst(sym) == null) {
+                        const item = self.lookupScopedConst(sym) orelse continue;
+                        const row = self.res.items.get(item);
+                        if (row.kind != .const_def) continue;
+                        const annotation = self.ws.files.items(.ast)[row.file_id].nodes.items(.lhs)[row.ast_node];
+                        const ty = try self.resolveTypeNodeIn(row, annotation);
+                        if (!self.tctx.isInt(ty)) continue;
+                        elem_ty = ty;
+                        has_hint = true;
+                        break;
                     }
                 }
             } else if (ntags[en] == .expr_literal) {
@@ -4299,8 +4462,8 @@ pub fn lowerArrayLit(self: *FnLowerer, span_s: u32, span_e: u32, hint_ty: TypeId
                     has_hint = true;
                     break;
                 } else if (lt == .int_lit) {
-                    const it = inferIntLitType(self.tokSlice(nmains[en]), typeck.TY_ERROR);
-                    if (it != typeck.TY_U64) {
+                    // An unsuffixed literal can take its type from a later element.
+                    if (intLiteralSuffix(self.tokSlice(nmains[en]))) |it| {
                         elem_ty = it;
                         has_hint = true;
                         break;
@@ -4541,6 +4704,65 @@ fn sliceRestIndex(self: *FnLowerer, pats: []const NodeIndex) ?usize {
     return null;
 }
 
+// The parser represents both (p) and (p,) as singleton tuples.
+fn groupedPattern(self: *FnLowerer, pat: NodeIndex) ?NodeIndex {
+    const a = self.ast();
+    const start = a.nodes.items(.lhs)[pat];
+    if (a.nodes.items(.rhs)[pat] != start + 1) return null;
+    const tags = self.lexed().tokens.items(.tag);
+    var depth: usize = 1;
+    var i = a.nodes.items(.main_tok)[pat] + 1;
+    while (i < tags.len) : (i += 1) {
+        switch (tags[i]) {
+            .l_paren => depth += 1,
+            .r_paren => {
+                depth -= 1;
+                if (depth == 0) return if (tags[i - 1] == .comma) null else a.extra_data.items[start];
+            },
+            .eof => return null,
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn tuplePatternField(self: *FnLowerer, sty: TypeId, idx: usize) !typeck.FieldLoc {
+    const name = self.tctx.structNameSym(sty) orelse return error.UnsupportedConstruct;
+    if (std.mem.startsWith(u8, self.ws.interner.get(name), "$cmp::Reverse")) {
+        if (idx != 0) return error.UnsupportedConstruct;
+        const inner = try self.ws.interner.intern(self.gpa, "0");
+        return self.tctx.lookupStructField(sty, inner) orelse return error.UnsupportedConstruct;
+    }
+    return self.tctx.lookupStructFieldByIndex(sty, @intCast(idx)) orelse return error.UnsupportedConstruct;
+}
+
+// The built-in address constructors return the payload directly. Its type
+// selects the family, so the first bytes are address data, never a tag.
+fn addressPattern(self: *FnLowerer, pat: NodeIndex, ty: TypeId) ?bool {
+    const a = self.ast();
+    if (pat == parser.null_node or a.nodes.items(.tag)[pat] != .pat_tuple_struct) return null;
+    const leaf = self.patternLeafToken(pat);
+    const variant = self.tokSlice(leaf);
+    const v6 = std.mem.eql(u8, variant, "V6");
+    if (!v6 and !std.mem.eql(u8, variant, "V4")) return null;
+    const path = self.collectPathSegments(a.nodes.items(.main_tok)[pat], leaf + 1);
+    if (path.len < 2) return null;
+    const name = self.tokSlice(path.toks[path.len - 2]);
+    const base = self.tctx.derefAll(self.tctx.resolveType(ty));
+    const owner = @import("stdlib.zig").netOwner(self, base);
+    if (std.mem.eql(u8, name, "IpAddr")) {
+        if (owner == .Ipv6Addr) return v6;
+        if (owner == .Ipv4Addr or owner == .IpAddr or base == typeck.TY_U32) return !v6;
+    } else if (std.mem.eql(u8, name, "SocketAddr")) {
+        if (owner == .SocketAddr or owner == .SocketAddrV4) return !v6;
+        if (base < self.tctx.types.len and self.tctx.types.items(.tag)[base] == .generic_param) {
+            const sym: SymId = @fromBackingInt(@intCast(self.tctx.types.items(.a)[base]));
+            if (std.mem.eql(u8, self.ws.interner.get(sym), "SocketAddrV6")) return v6;
+        }
+    }
+    return null;
+}
+
 /// Returns `null` if pattern always matches (irrefutable), or boolean `ValueId` condition otherwise.
 pub fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyerror!?ValueId {
     if (pat_node == parser.null_node) return null;
@@ -4550,7 +4772,7 @@ pub fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyer
     const rhs = a.nodes.items(.rhs)[pat_node];
     const main_tok = a.nodes.items(.main_tok)[pat_node];
 
-    const sty = self.tctx.derefAll(scrut.ty);
+    const sty = self.tctx.resolveType(self.tctx.derefAll(self.tctx.resolveType(scrut.ty)));
     const sty_tag = if (sty < self.tctx.types.len) self.tctx.types.items(.tag)[sty] else typeck.TypeTag.prim;
 
     switch (ptag) {
@@ -4562,7 +4784,8 @@ pub fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyer
         },
         .pat_lit => {
             const literal_tag = self.lexed().tokens.items(.tag)[main_tok];
-            if (literal_tag == .str_lit or literal_tag == .raw_str_lit)
+            if (literal_tag == .str_lit or literal_tag == .raw_str_lit or
+                literal_tag == .byte_str_lit or literal_tag == .raw_byte_str_lit)
                 return try self.emitGenericEq(try self.coerceToByteSlice(scrut), try self.lowerLiteral(main_tok, scrut.ty));
             const lv = try self.lowerPatLitVal(pat_node, scrut.ty);
             return try self.b.cmp(.cmp_eq, try self.toScalar(scrut), lv);
@@ -4636,6 +4859,7 @@ pub fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyer
             return self.emitPatCondition(lhs, derefed);
         },
         .pat_tuple => {
+            if (groupedPattern(self, pat_node)) |inner| return self.emitPatCondition(inner, scrut);
             if (sty_tag != .tuple) return null;
             const inner_pats = a.extra_data.items[lhs..rhs];
             var cond: ?ValueId = null;
@@ -4650,6 +4874,7 @@ pub fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyer
             return cond;
         },
         .pat_path, .pat_ident => {
+            if (ptag == .pat_ident and lhs != parser.null_node) return self.emitPatCondition(lhs, scrut);
             const txt = if (ptag == .pat_path and rhs > lhs) self.tokSlice(rhs - 1) else self.tokSlice(main_tok);
             if (ptag == .pat_path and rhs >= lhs + 3) {
                 if (receiveError(self, sty)) |kind| {
@@ -4714,15 +4939,28 @@ pub fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyer
                     }
                 }
             }
-            // `x @ subpat` binding with sub-pattern condition!
-            if (ptag == .pat_ident and lhs != parser.null_node) {
-                return self.emitPatCondition(lhs, scrut);
-            }
             return null;
         },
         .pat_tuple_struct => {
             const vname = self.tokSlice(self.patternLeafToken(pat_node));
             const inner_pats = a.extra_data.items[lhs..rhs];
+            if (addressPattern(self, pat_node, sty)) |matches| {
+                if (inner_pats.len != 1) return error.UnsupportedConstruct;
+                if (!matches) return try self.b.constU64(0);
+                return self.emitPatCondition(inner_pats[0], scrut);
+            }
+            if (sty_tag == .struct_ty) {
+                const base = try self.loadThroughRefs(scrut);
+                var matched: ?ValueId = null;
+                for (inner_pats, 0..) |ip, idx| {
+                    if (a.nodes.items(.tag)[ip] == .pat_rest) break;
+                    const field = try tuplePatternField(self, sty, idx);
+                    const value = try self.emitLoadTyped(base.val, field.offset, field.ty);
+                    if (try self.emitPatCondition(ip, value)) |cond|
+                        matched = if (matched) |prev| try self.b.bitAnd(prev, cond) else cond;
+                }
+                return matched;
+            }
             if (sty_tag == .cow_ty) {
                 const owned = std.mem.eql(u8, vname, "Owned");
                 if (!owned and !std.mem.eql(u8, vname, "Borrowed")) return error.UnsupportedConstruct;
@@ -4741,7 +4979,7 @@ pub fn emitPatCondition(self: *FnLowerer, pat_node: NodeIndex, scrut: Val) anyer
                 try self.b.branch(present, payload_blk, done_blk);
                 self.b.switchToBlock(payload_blk);
                 try self.b.sealBlock(payload_blk);
-                const in_ty = self.tctx.types.items(.a)[sty];
+                const in_ty = self.tctx.resolveType(self.tctx.types.items(.a)[sty]);
                 const in_v = try self.emitLoadTyped(try self.toScalar(scrut), 8, in_ty);
                 if (try self.emitPatCondition(inner_pats[0], in_v)) |inner| {
                     try self.b.writeVar(matched, self.b.current_block, inner);
@@ -4915,7 +5153,7 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
         return;
     }
 
-    const sty = self.tctx.derefAll(val.ty);
+    const sty = self.tctx.resolveType(self.tctx.derefAll(self.tctx.resolveType(val.ty)));
     const sty_tag = if (sty < self.tctx.types.len) self.tctx.types.items(.tag)[sty] else typeck.TypeTag.prim;
 
     switch (ptag) {
@@ -4986,19 +5224,27 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
             }
             for (pats, 0..) |pat, i| {
                 if (rest == i) continue;
+                // Load bare scalars and slice descriptors by value. Constructors
+                // retain the slice borrow for their nested field bindings.
+                const is_bare_binding = (a.nodes.items(.tag)[pat] == .pat_ident and a.nodes.items(.lhs)[pat] == parser.null_node) or
+                    a.nodes.items(.tag)[pat] == .pat_path;
+                const by_value = is_bare_binding and
+                    (self.tctx.isFatSlice(elem) or !self.tctx.isAggregate(elem));
+                const parent = if (by_value) base_ty else val.ty;
                 if (i < (rest orelse pats.len)) {
-                    try self.bindPayloadPattern(pat, sl.val, @intCast(i * elem_stride), elem);
+                    try self.bindProjectedPattern(pat, parent, sl.val, @intCast(i * elem_stride), elem);
                 } else if (statically_ok) {
                     const idx = fixed_len - (pats.len - i);
-                    try self.bindPayloadPattern(pat, sl.val, @intCast(idx * elem_stride), elem);
+                    try self.bindProjectedPattern(pat, parent, sl.val, @intCast(idx * elem_stride), elem);
                 } else {
                     const index = try self.b.sub(sl.len, try self.b.constU64(pats.len - i));
                     const ptr = try self.b.gep(sl.val, index, elem_stride);
-                    try self.bindPayloadPattern(pat, ptr, 0, elem);
+                    try self.bindProjectedPattern(pat, parent, ptr, 0, elem);
                 }
             }
         },
         .pat_tuple => {
+            if (groupedPattern(self, pat_node)) |inner| return self.bindPattern(inner, val, declared_ty);
             // Unit has no fields to project, including inside a variant.
             if (sty == typeck.TY_VOID and lhs == rhs) return;
             if (sty_tag != .tuple) return error.UnsupportedConstruct;
@@ -5039,6 +5285,10 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
         .pat_tuple_struct => {
             const vname = self.tokSlice(self.patternLeafToken(pat_node));
             const inner_pats = a.extra_data.items[lhs..rhs];
+            if (addressPattern(self, pat_node, sty)) |_| {
+                if (inner_pats.len != 1) return error.UnsupportedConstruct;
+                return self.bindPattern(inner_pats[0], val, val.ty);
+            }
             if (inner_pats.len == 0) return;
 
             if (sty_tag == .cow_ty) {
@@ -5046,7 +5296,7 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
                 return self.bindPayloadPattern(inner_pats[0], val.val, 8, payload_ty);
             }
             if (sty_tag == .option_ty and std.mem.eql(u8, vname, "Some")) {
-                const inner_ty = self.tctx.types.items(.a)[sty];
+                const inner_ty = self.tctx.resolveType(self.tctx.types.items(.a)[sty]);
                 try self.bindProjectedPattern(inner_pats[0], val.ty, try self.toScalar(val), 8, inner_ty);
                 return;
             }
@@ -5086,10 +5336,11 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
                 }
             }
             if (sty_tag == .struct_ty) {
+                const base = try self.loadThroughRefs(val);
                 for (inner_pats, 0..) |ip, idx| {
                     if (a.nodes.items(.tag)[ip] == .pat_rest) break;
-                    const floc = self.tctx.lookupStructFieldByIndex(sty, @intCast(idx)) orelse break;
-                    try self.bindProjectedPattern(ip, val.ty, try self.toScalar(val), floc.offset, floc.ty);
+                    const floc = try tuplePatternField(self, sty, idx);
+                    try self.bindProjectedPattern(ip, val.ty, base.val, floc.offset, floc.ty);
                 }
             }
         },
@@ -5162,7 +5413,7 @@ pub fn patHasBindings(self: *const FnLowerer, pat_node: NodeIndex) bool {
 }
 
 pub fn bindProjectedPattern(self: *FnLowerer, pat: NodeIndex, parent: TypeId, base: ValueId, offset: u32, ty: TypeId) anyerror!void {
-    const tag = self.tctx.types.items(.tag)[parent];
+    const tag = self.tctx.types.items(.tag)[self.tctx.resolveType(parent)];
     if (tag != .ref_imm and tag != .ref_mut) return self.bindPayloadPattern(pat, base, offset, ty);
 
     // Carry the borrow through nested constructors such as Some(Filter(f)).
@@ -5406,6 +5657,7 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
     for (arms, 0..) |arm_node, arm_idx| {
         if (a.cfg_disabled_nodes.contains(arm_node)) continue;
         const pat_node = a.nodes.items(.lhs)[arm_node];
+        if (addressPattern(self, pat_node, scrut.ty) == false) continue;
         const body_node = a.nodes.items(.rhs)[arm_node];
         const guard_opt = a.match_arm_guards.get(arm_node);
         const is_last = (arm_idx + 1 == arms.len);
@@ -5591,14 +5843,17 @@ pub fn formatLiteral(self: *FnLowerer, dest: Val, bytes: []const u8) !void {
 pub fn formatInteger(self: *FnLowerer, dest: Val, value: Val, spec: []const u8) !void {
     const suffix = if (spec.len == 0) 0 else spec[spec.len - 1];
     const hex = suffix == 'x' or suffix == 'X';
+    const alt = hex and spec.len >= 2 and spec[0] == '#';
+    const hex_width_str = if (alt) spec[1 .. spec.len - 1] else if (hex) spec[0 .. spec.len - 1] else "";
     const decimal_pad = spec.len > 1 and spec[0] == '0' and !hex;
     if (!hex and !decimal_pad and spec.len != 0 and !std.mem.eql(u8, spec, "?")) return error.UnsupportedConstruct;
-    const width = if (hex and spec.len > 1)
-        try std.fmt.parseInt(u16, spec[0 .. spec.len - 1], 10)
+    const width = if (hex and hex_width_str.len > 0)
+        try std.fmt.parseInt(u16, hex_width_str, 10)
     else if (decimal_pad)
         try std.fmt.parseInt(u16, spec[1..], 10)
     else
         1;
+    if (alt) try self.formatLiteral(dest, if (suffix == 'X') "0X" else "0x");
     const b = &self.b;
     const zero = try b.constU64(0);
     const radix = try b.constU64(if (hex) 16 else 10);
@@ -5796,8 +6051,8 @@ pub fn debugSequence(self: *FnLowerer, dest: Val, value: Val, comptime style: en
 // Scale the binary significand exactly before rounding to nearest-even.
 // A floating multiply can turn a value just below a tie into a tie.
 pub fn formatFixed(self: *FnLowerer, dest: Val, bits: ValueId, spec: []const u8) anyerror!void {
-    const prefix: usize = if (std.mem.startsWith(u8, spec, "0.")) 2 else if (std.mem.startsWith(u8, spec, ".")) 1 else return error.UnsupportedConstruct;
-    const precision = try std.fmt.parseInt(u8, spec[prefix..], 10);
+    const prefix: usize = if (spec.len == 0) 0 else if (std.mem.startsWith(u8, spec, "0.")) 2 else if (std.mem.startsWith(u8, spec, ".")) 1 else return error.UnsupportedConstruct;
+    const precision: u8 = if (spec.len == 0) 9 else try std.fmt.parseInt(u8, spec[prefix..], 10);
     if (precision > 9) return error.UnsupportedConstruct;
     const b = &self.b;
     const zero = try b.constU64(0);
@@ -5828,7 +6083,18 @@ pub fn formatFixed(self: *FnLowerer, dest: Val, bits: ValueId, spec: []const u8)
     if (precision == 0) return;
     try self.formatLiteral(dest, ".");
     const pad = [_]u8{ '0', '0' + precision };
-    try self.formatInteger(dest, .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try b.urem(rounded, scale) }, &pad);
+    var fraction = try b.urem(rounded, scale);
+    try self.formatInteger(dest, .{ .kind = .scalar, .ty = typeck.TY_U64, .val = fraction }, &pad);
+    if (spec.len == 0) {
+        const ten = try b.constU64(10);
+        var len = try b.load64(dest.val, 8);
+        for (0..precision) |_| {
+            const trim = try b.cmp(.cmp_eq, try b.urem(fraction, ten), zero);
+            len = try b.sub(len, trim);
+            fraction = try b.select(.u64, trim, try b.udiv(fraction, ten), fraction);
+        }
+        try b.store64(dest.val, try b.sub(len, try b.cmp(.cmp_eq, fraction, zero)), 8);
+    }
 }
 
 pub fn formatValue(self: *FnLowerer, dest: Val, arg: Val, spec: []const u8) anyerror!void {
@@ -6053,6 +6319,35 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
     const first = bang + 2;
     const limit = end - 1;
     const eql = std.mem.eql;
+    if (eql(u8, name, "offset_of")) {
+        const tags = self.lexed().tokens.items(.tag);
+        const stop = if (limit > first and tags[limit - 1] == .comma) limit - 1 else limit;
+        // Only the type can contain nested commas. The field path cannot.
+        var field_tok = stop;
+        while (field_tok > first and tags[field_tok - 1] != .comma) field_tok -= 1;
+        if (field_tok <= first + 1 or field_tok == stop) return error.UnsupportedConstruct;
+        var ty = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, self.file_id, first, field_tok - 1, &self.localSubst());
+        var offset: u64 = 0;
+        while (true) {
+            var parts = std.mem.splitScalar(u8, self.tokSlice(field_tok), '.');
+            while (parts.next()) |part| {
+                ty = self.tctx.resolveType(ty);
+                if (ty == typeck.TY_ERROR or ty >= self.tctx.types.len or self.tctx.derefType(ty) != ty)
+                    return error.UnsupportedConstruct;
+                _ = self.tctx.layoutOf(ty);
+                const field = if (tags[field_tok] == .int_lit or tags[field_tok] == .float_lit) blk: {
+                    const idx = std.fmt.parseInt(u32, part, 10) catch return error.UnsupportedConstruct;
+                    break :blk self.tupleField(ty, idx) orelse self.tctx.lookupStructFieldByIndex(ty, idx) orelse return error.UnsupportedConstruct;
+                } else self.tctx.lookupStructField(ty, try self.ws.interner.intern(self.gpa, part)) orelse return error.UnsupportedConstruct;
+                offset += field.offset;
+                ty = field.ty;
+            }
+            if (field_tok + 1 == stop) break;
+            if (field_tok + 2 >= stop or tags[field_tok + 1] != .dot) return error.UnsupportedConstruct;
+            field_tok += 2;
+        }
+        return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(offset) };
+    }
     if (eql(u8, name, "env")) {
         const tags = self.lexed().tokens.items(.tag);
         const stop = if (limit > first and tags[limit - 1] == .comma) limit - 1 else limit;
