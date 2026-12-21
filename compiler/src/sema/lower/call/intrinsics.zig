@@ -550,6 +550,7 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
         .cold_path => 0,
         .fabs, .exp, .bswap, .bitreverse => 1,
         .unchecked_shl, .unchecked_shr, .unchecked_div, .unchecked_rem => 2,
+        .minimum_number_nsz_f32, .minimum_number_nsz_f64, .maximum_number_nsz_f32, .maximum_number_nsz_f64 => 2,
         .copysignf32, .copysignf64, .saturating_add, .saturating_sub => 2,
         .rotate_left, .rotate_right, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .wrapping_add, .wrapping_sub, .wrapping_mul, .unchecked_add, .unchecked_sub, .unchecked_mul => 2,
         .transmute, .ctpop, .ctlz, .cttz => 1,
@@ -573,6 +574,13 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
         };
         return .{ .kind = .scalar, .ty = input.ty, .val = bits };
     }
+    if (op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64 or op == .maximum_number_nsz_f32 or op == .maximum_number_nsz_f64) {
+        const ty = if (op == .minimum_number_nsz_f32 or op == .maximum_number_nsz_f32) typeck.TY_F32 else typeck.TY_F64;
+        const rhs = try self.lowerExprWithHint(args[1], ty);
+        if (input.ty != ty or rhs.ty != ty) return error.UnsupportedConstruct;
+        const minimum = op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64;
+        return .{ .kind = .scalar, .ty = ty, .val = try self.floatExtrema(input.val, rhs.val, minimum) };
+    }
     if (!self.tctx.isInt(input.ty)) return error.UnsupportedConstruct;
     return switch (op) {
         .unchecked_shl, .unchecked_shr => integer.arithmetic(self, input, try self.lowerExprWithHint(args[1], typeck.TY_U32), if (op == .unchecked_shl) .shl else .shr, false),
@@ -587,6 +595,7 @@ pub fn lowerDeclaration(self: *FnLowerer, op: resolve.Intrinsic, item: root.Item
         .sub_with_overflow, .wrapping_sub, .unchecked_sub => integer.arithmetic(self, input, try self.lowerExprWithHint(args[1], input.ty), .minus, op == .sub_with_overflow),
         .mul_with_overflow, .wrapping_mul, .unchecked_mul => integer.arithmetic(self, input, try self.lowerExprWithHint(args[1], input.ty), .star, op == .mul_with_overflow),
         .saturating_add, .saturating_sub => integer.boundedArithmetic(self, input, try self.lowerExprWithHint(args[1], input.ty), if (op == .saturating_add) .plus else .minus, .saturate),
+        .minimum_number_nsz_f32, .minimum_number_nsz_f64, .maximum_number_nsz_f32, .maximum_number_nsz_f64 => unreachable,
         .fabs, .exp, .copysignf32, .copysignf64, .transmute, .cold_path, .unsupported => unreachable,
     };
 }

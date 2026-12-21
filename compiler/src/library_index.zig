@@ -221,6 +221,8 @@ const Member = enum {
     overflowing_add_signed,
     overflowing_sub_signed,
     abs,
+    min,
+    max,
     is_nan,
     is_infinite,
     is_finite,

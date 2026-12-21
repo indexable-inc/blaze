@@ -54,12 +54,11 @@ pub fn floatBitsType(ty: TypeId) TypeId {
     return if (ty == typeck.TY_F32) typeck.TY_U32 else typeck.TY_U64;
 }
 
-pub const FloatMethod = enum { sqrt, min, max, clamp, floor, ceil, round };
+pub const FloatMethod = enum { sqrt, clamp, floor, ceil, round };
 
 pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex) anyerror!?Val {
     const op = std.meta.stringToEnum(FloatMethod, name) orelse return null;
     const arity: usize = switch (op) {
-        .min, .max => 1,
         .clamp => 2,
         .sqrt, .floor, .ceil, .round => 0,
     };
@@ -73,10 +72,9 @@ pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, ar
             const result_value = try b.fsqrt(x);
             break :blk if (ty == typeck.TY_F32) try self.expandF32(try self.packF32(result_value)) else result_value;
         },
-        .min, .max, .clamp => blk: {
+        .clamp => blk: {
             const y = try self.lowerExprWithHint(args[0], ty);
-            const best = try self.floatExtrema(x, y.val, op == .min);
-            if (op != .clamp) break :blk best;
+            const best = try self.floatExtrema(x, y.val, false);
             const hi = try self.lowerExprWithHint(args[1], ty);
             break :blk try self.floatExtrema(best, hi.val, true);
         },
