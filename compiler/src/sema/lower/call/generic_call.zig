@@ -449,7 +449,7 @@ pub fn emitGenericItemCallWithReceiver(
     }
 
     if (gparams.len != 0)
-        try self.inferWhereOutputs(item_id, owner_ty, eval_args[0..n_args], hint_ty, gparams, &type_args);
+        try self.inferWhereOutputs(item_id, owner_ty, eval_args[0..n_args], hint_ty, gparams, &type_args, if (owner_params.len == 0) null else .{ .params = owner_params, .slots = &owner_slots });
 
     // A callback's output can be constrained only by the expected result,
     // e.g. a function taking F: FnOnce() -> T and returning Result<T, E>.
@@ -496,7 +496,7 @@ fn bindArrayElement(self: *FnLowerer, declared: typeck.GenericParamList, sym: ro
     if (type_args[slot] == typeck.TY_ERROR) type_args[slot] = self.tctx.types.items(.a)[array];
 }
 
-fn bindArrayLength(self: *FnLowerer, declared: typeck.GenericParamList, length_name: []const u8, length: u64, const_args: *[4]u64, has_const_arg: *[4]bool) void {
+pub fn bindArrayLength(self: *FnLowerer, declared: typeck.GenericParamList, length_name: []const u8, length: u64, const_args: *[4]u64, has_const_arg: *[4]bool) void {
     var slot: usize = 0;
     for (0..declared.len) |gi| {
         if (!declared.is_const[gi]) continue;

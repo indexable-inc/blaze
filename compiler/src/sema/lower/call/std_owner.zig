@@ -16,6 +16,30 @@ const lowerThreadScope = @import("threads.zig").lowerThreadScope;
 const ipv4Call = @import("filesystem_net.zig").ipv4Call;
 const tcpCall = @import("filesystem_net.zig").tcpCall;
 
+// Builtin imports retain the namespace and symbol, but lose the nominal
+// item. Recover it from core so CStr validation and errors use its Rust body.
+fn coreFfiCall(self: *FnLowerer, site: *const CallSite) !?Val {
+    const segs = site.segs;
+    const alias = self.importedOwner(segs);
+    if (alias) |binding| {
+        if (!std.mem.eql(u8, self.ws.interner.get(binding.namespace), "ffi")) return null;
+    } else {
+        if (segs.len != 4 or !std.mem.eql(u8, self.tokSlice(segs.toks[1]), "ffi")) return null;
+        const crate = self.tokSlice(segs.toks[0]);
+        if (!std.mem.eql(u8, crate, "std") and !std.mem.eql(u8, crate, "core")) return null;
+    }
+    const symbols = &self.ws.interner;
+    const core = self.res.externalScope(self.ws, self.file_id, symbols.lookup("core") orelse return null) orelse return null;
+    const ffi = self.res.moduleSegment(self.ws, self.file_id, core, symbols.lookup("ffi") orelse return null, false, null) orelse return null;
+    const owner = if (alias) |binding| binding.name else symbols.lookup(self.tokSlice(segs.toks[2])) orelse return null;
+    const item = self.res.scopedType(ffi, owner) orelse return null;
+    const ty = self.tctx.item_to_type.get(item) orelse return null;
+    const method = symbols.lookup(site.last_str) orelse return null;
+    const head = self.res.inherent_methods.get(.{ .owner = item, .name = method }) orelse return null;
+    const target = self.selectMethod(ty, head, null, .{ .len = site.args.len, .first_node = site.args[0] }) orelse return null;
+    return try self.emitGenericItemCall(target, ty, null, site.args, self.pathTurbofish(segs, site.path_end), site.hint_ty);
+}
+
 pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
     if (try envCall(self, site)) |value| return value;
     const a = site.a;
@@ -29,9 +53,30 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
     const builtin_alias = site.builtin_alias;
     const scoped_owner = site.scoped_owner;
 
+    if (args.len == 0 and segs.len >= 2 and (std.mem.eql(u8, last_str, "min_value") or std.mem.eql(u8, last_str, "max_value"))) {
+        const spelling = self.tokSlice(segs.toks[segs.len - 2]);
+        const ty = if (alias_ty != typeck.TY_ERROR) alias_ty else try self.associatedOwner(segs, try self.ws.interner.intern(self.gpa, spelling));
+        if (self.tctx.isInt(ty)) {
+            const signed = self.tctx.isSigned(ty);
+            const magnitude: u7 = @intCast(self.tctx.layoutOf(ty).size * 8 - 1);
+            const high = @as(u128, 1) << magnitude;
+            const bits: u128 = if (std.mem.eql(u8, last_str, "min_value"))
+                if (signed) 0 -% high else 0
+            else if (signed)
+                high - 1
+            else
+                high | (high - 1);
+            if (self.tctx.isInt128(ty)) return try self.const128(ty, bits);
+            return .{ .kind = .scalar, .ty = ty, .val = try self.b.constU64(@truncate(bits)) };
+        }
+    }
+
     if (segs.len >= 2 and scoped_owner == null) {
         const owner_tok = segs.toks[segs.len - 2];
         const owner = builtin_alias orelse if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(owner_tok);
+        if (args.len == 1 and std.mem.eql(u8, owner, "CStr")) {
+            if (try coreFfiCall(self, site)) |value| return value;
+        }
         if (args.len == 1 and std.mem.eql(u8, owner, "CString") and std.mem.eql(u8, last_str, "new")) {
             const value = try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal();
             return try @import("../stdlib/fmt_str.zig").newCString(self, value);

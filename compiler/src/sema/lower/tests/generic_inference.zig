@@ -549,3 +549,45 @@ test "generic From infers the target from an Option payload" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_option", 1);
 }
+
+test "memory and numeric calls use the concrete layout and bit width" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "memory_numeric",
+        \\use core::mem;
+        \\fn bytes<T>(value: &T) -> usize { mem::size_of_val(value) }
+        \\#[test] fn check_memory_numeric() {
+        \\    let words = [3u32, 4, 5];
+        \\    let part: &[u32] = &words[1..];
+        \\    assert_eq!(bytes(&words), 12usize);
+        \\    assert_eq!(core::mem::size_of_val(part), 8usize);
+        \\    assert_eq!(mem::size_of_val(&part), 16usize);
+        \\    assert_eq!(usize::max_value(), usize::MAX);
+        \\    assert_eq!(i16::min_value(), i16::MIN);
+        \\    assert_eq!(u128::max_value(), u128::MAX);
+        \\    assert_eq!(<f32>::from_bits(0x3f800000u32), 1.0f32);
+        \\    assert_eq!(f64::from_bits(0x8000000000000000u64).to_bits(), 0x8000000000000000u64);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "ffi imports dispatch to the nominal core impl and respect local owners" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "core",
+        \\pub mod ffi {
+        \\    pub struct CStr;
+        \\    impl CStr { pub fn from_ptr(n: i32) -> i32 { n + 1 } }
+        \\}
+        \\use std::ffi::CStr as Borrowed;
+        \\struct CStr;
+        \\impl CStr { fn from_ptr(n: i32) -> i32 { n + 2 } }
+        \\#[test] fn check_ffi() {
+        \\    assert_eq!(Borrowed::from_ptr(41), 42);
+        \\    assert_eq!(std::ffi::CStr::from_ptr(41), 42);
+        \\    assert_eq!(CStr::from_ptr(41), 43);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

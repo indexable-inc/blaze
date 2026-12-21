@@ -25,6 +25,42 @@ pub fn genericIndex(params: typeck.GenericParamList, sym: SymId) ?usize {
     return null;
 }
 
+/// A predicate B: BorrowLike<X> can determine an omitted impl parameter X
+/// when the indexed impl is BorrowLike<T> for T (or for &T).
+fn boundArgument(self: *FnLowerer, trait: SymId, actual: TypeId) ?TypeId {
+    if (actual == typeck.TY_ERROR) return null;
+    var selected: ?TypeId = null;
+    for (self.res.trait_index.blankets.items) |id| {
+        const row = self.res.trait_impls.items[id];
+        if (row.trait_name != trait) continue;
+        const ast = &self.ws.files.items(.ast)[row.file_id];
+        const info = ast.implInfo(row.impl_node);
+        if (info.is_negative or info.trait_ty == parser.null_node) continue;
+        const path = ast.nodes.get(info.trait_ty);
+        if (path.tag != .ty_path or path.rhs < path.lhs + 4) continue;
+        const lex = &self.ws.files.items(.lexed)[row.file_id];
+        const tags = lex.tokens.items(.tag);
+        if (tags[path.rhs - 3] != .lt or tags[path.rhs - 1] != .gt) continue;
+        const src = self.ws.files.items(.src)[row.file_id];
+        const param = self.ws.interner.get(row.self_type);
+        if (!std.mem.eql(u8, resolve.tokText(src, lex, path.rhs - 2), param)) continue;
+        var head = ast.nodes.get(info.self_ty);
+        var ty = actual;
+        if (head.tag == .ty_ref) {
+            if (self.tctx.types.items(.tag)[ty] != .ref_imm or head.rhs != 0) continue;
+            ty = self.tctx.derefType(ty);
+            head = ast.nodes.get(head.lhs);
+        } else if (self.tctx.derefType(ty) != ty) continue;
+        if (head.tag != .ty_path or head.rhs != head.lhs + 1 or !std.mem.eql(u8, resolve.tokText(src, lex, head.lhs), param)) continue;
+        if (row.blanket_bound) |bound| {
+            if (bound != .empty and !self.matchesBlanketBound(ty, self.concreteOwner(ty, .empty), bound, false)) continue;
+        }
+        if (selected != null and selected != ty) return null;
+        selected = ty;
+    }
+    return selected;
+}
+
 // Resolve associated outputs before fixing the monomorphized ABI.
 pub fn inferWhereOutputs(
     self: *FnLowerer,
@@ -34,6 +70,7 @@ pub fn inferWhereOutputs(
     hint_ty: TypeId,
     params: typeck.GenericParamList,
     types: *[4]TypeId,
+    owner: ?struct { params: typeck.GenericParamList, slots: *[4]TypeId },
 ) !void {
     const fi = self.res.items.items(.file_id)[item];
     const node = self.res.items.items(.ast_node)[item];
@@ -46,7 +83,7 @@ pub fn inferWhereOutputs(
     const lex = &self.ws.files.items(.lexed)[fi];
     const tags = lex.tokens.items(.tag);
     const target_src = self.ws.files.items(.src)[fi];
-    var subst: typeck.TypeSubst = if (self.tctx.nominalSubst(self_ty)) |owner| owner.* else .{};
+    var subst: typeck.TypeSubst = if (self.tctx.nominalSubst(self_ty)) |bindings| bindings.* else .{};
     subst.self_ty = self_ty;
     subst.setItemScope(self.res, item);
 
@@ -69,16 +106,31 @@ pub fn inferWhereOutputs(
     }
 
     // Visit inline bounds and the where clause, skipping value parameters.
-    while (i + 6 < end) : (i += 1) {
+    while (i + 5 < end) : (i += 1) {
         if (i == first_param) {
             while (i < end and tags[i] != .kw_where) i += 1;
             continue;
+        }
+        if (owner != null and tags[i + 1] == .colon_colon and tags[i + 3] == .colon and i + 7 < end and tags[i + 5] == .lt and tags[i + 7] == .gt and std.mem.eql(u8, resolve.tokText(target_src, lex, i + 2), "Item")) {
+            const idx = genericIndex(params, self.ws.interner.lookup(resolve.tokText(target_src, lex, i)) orelse continue) orelse continue;
+            const slot = genericIndex(owner.?.params, self.ws.interner.lookup(resolve.tokText(target_src, lex, i + 6)) orelse continue) orelse continue;
+            const trait = self.ws.interner.lookup(resolve.tokText(target_src, lex, i + 4)) orelse continue;
+            const base = self.tctx.derefAll(types[idx]);
+            const element = switch (self.tctx.types.items(.tag)[base]) {
+                .array, .slice, .vec_ty => self.tctx.types.items(.a)[base],
+                else => try @import("../../typeck/projection.zig").iteratorItem(self.gpa, self.ws, self.res, self.tctx, base),
+            };
+            if (owner.?.slots[slot] == typeck.TY_ERROR) owner.?.slots[slot] = boundArgument(self, trait, element) orelse continue;
         }
         if (tags[i + 1] != .colon) continue;
         const trait = resolve.tokText(target_src, lex, i + 2);
         const idx = genericIndex(params, self.ws.interner.lookup(resolve.tokText(target_src, lex, i)) orelse continue) orelse continue;
         const callable = types[idx];
         const kind = self.tctx.types.items(.tag)[callable];
+        if (owner != null and tags[i + 3] == .lt and tags[i + 5] == .gt) {
+            const slot = genericIndex(owner.?.params, self.ws.interner.lookup(resolve.tokText(target_src, lex, i + 4)) orelse continue) orelse continue;
+            if (owner.?.slots[slot] == typeck.TY_ERROR) owner.?.slots[slot] = boundArgument(self, self.ws.interner.lookup(trait) orelse continue, callable) orelse continue;
+        }
         if (i + 7 < end and tags[i + 3] == .lt and tags[i + 5] == .eq and tags[i + 7] == .gt and
             (std.mem.eql(u8, trait, "IntoIterator") or std.mem.eql(u8, trait, "Iterator")) and
             std.mem.eql(u8, resolve.tokText(target_src, lex, i + 4), "Item"))

@@ -78,7 +78,14 @@ pub fn resolveFnSpec(
         std.mem.eql(u8, ws.interner.get(res.items.items(.name)[item_id]), "from"))
     {
         const generics = try typeck.extractImplGenericParams(gpa, ws, fi, implementation);
-        for (generics.syms[0..generics.len]) |sym| {
+        for (generics.syms[0..generics.len], 0..) |sym, i| {
+            if (generics.is_const[i]) {
+                if (subst.lookupConst(sym) != null) continue;
+                if (c_idx >= const_args_in.len) return error.TooManyParams;
+                subst.addConst(sym, const_args_in[c_idx]);
+                c_idx += 1;
+                continue;
+            }
             const slot = FnLowerer.genericIndex(generics, sym) orelse continue;
             if (slot < type_args_in.len and type_args_in[slot] != typeck.TY_ERROR and subst.lookup(sym) == null)
                 subst.add(sym, type_args_in[slot]);
@@ -368,17 +375,66 @@ pub fn ensureClosureFn(
     return fn_id;
 }
 
+/// Project only type-rooted paths. Module and alias lookup belongs to associatedOwner.
+pub fn projectedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
+    if (segs.len >= 3 and segs.start == segs.toks[0]) {
+        const root_name = self.tokSlice(segs.start);
+        const base = if (std.mem.eql(u8, root_name, "Self")) self.self_ty else self.localSubst().lookup(try self.ws.interner.intern(self.gpa, root_name)) orelse typeck.TY_ERROR;
+        if (base != typeck.TY_ERROR) {
+            var ty = base;
+            for (segs.toks[1 .. segs.len - 1]) |tok| {
+                const name = self.tokSlice(tok);
+                const local = if (tok == segs.toks[1] and std.mem.eql(u8, root_name, "Self"))
+                    try @import("selection.zig").projectSelf(self, ty, name)
+                else
+                    null;
+                ty = local orelse try @import("../../typeck/projection.zig").projectAssociatedType(self.gpa, self.ws, self.res, self.tctx, ty, .empty, name);
+                if (ty == typeck.TY_ERROR) break;
+            }
+            if (ty != typeck.TY_ERROR) return ty;
+        }
+    }
+    return self.associatedOwner(segs, owner);
+}
+
+fn defaultConstant(self: *FnLowerer, trait: SymId, name: SymId, fuel: *usize) !?ItemId {
+    if (fuel.* == 0) return error.UnsupportedConstruct;
+    fuel.* -= 1;
+    if (self.res.lookupAssocConst(trait, name)) |item| {
+        const ast = &self.ws.files.items(.ast)[self.res.items.items(.file_id)[item]];
+        if (ast.nodes.items(.rhs)[self.res.items.items(.ast_node)[item]] != parser.null_node) return item;
+    }
+    const decl = self.res.lookupType(trait) orelse return null;
+    const parents = self.res.trait_supertraits.get(decl) orelse return null;
+    for (parents.items) |parent| {
+        if (try defaultConstant(self, self.res.items.items(.name)[parent], name, fuel)) |item| return item;
+    }
+    return null;
+}
+
 pub fn lowerAssociatedConst(self: *FnLowerer, segs: PathSegs, owner: SymId, name: SymId) anyerror!?Val {
-    const ty = try self.associatedOwner(segs, owner);
+    const ty = try projectedOwner(self, segs, owner);
     const concrete = self.concreteOwner(ty, owner);
     const owner_item_raw = receiverItem(self.tctx, ty);
     const owner_item: ?ItemId = if (owner_item_raw != NONE) owner_item_raw else null;
     if (self.res.lookupAssocConstWithTraits(self.ws, owner_item, concrete, name)) |item|
         return try self.lowerItemAccess(item, .value, ty);
     if (ty == typeck.TY_ERROR) return null;
-    const item = self.res.lookupBlanket(name, null) orelse return null;
-    if (self.res.items.items(.kind)[item] != .const_def) return null;
-    return try self.lowerItemAccess(item, .value, ty);
+    if (self.res.lookupBlanket(name, null)) |item| {
+        if (self.res.items.items(.kind)[item] == .const_def) return try self.lowerItemAccess(item, .value, ty);
+    }
+    var selected: ?ItemId = null;
+    for (self.res.trait_index.blankets.items) |id| {
+        const row = self.res.trait_impls.items[id];
+        if (row.is_ref_blanket) continue;
+        const bound = row.blanket_bound orelse continue;
+        var fuel: usize = 64;
+        const item = try defaultConstant(self, row.trait_name, name, &fuel) orelse continue;
+        if (bound != .empty and !self.matchesBlanketBound(ty, concrete, bound, false)) continue;
+        if (selected != null and selected != item) return error.UnresolvedPath;
+        selected = item;
+    }
+    return if (selected) |item| try self.lowerItemAccess(item, .value, ty) else null;
 }
 
 pub fn lowerConstItem(self: *FnLowerer, item_id: ItemId) anyerror!Val {

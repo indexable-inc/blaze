@@ -232,6 +232,30 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         }
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
+    const size_of_val = if (imported_fn) |alias|
+        std.mem.eql(u8, self.ws.interner.get(alias.namespace), "mem") and std.mem.eql(u8, self.ws.interner.get(alias.name), "size_of_val")
+    else if (scoped_owner == null and segs.len >= 2 and std.mem.eql(u8, last_str, "size_of_val"))
+        std.mem.eql(u8, if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]), "mem") and
+            (self.explicitStdOwner(segs) or try self.resolveFreeFnItem(segs) == null)
+    else
+        false;
+    if (args.len == 1 and size_of_val) {
+        const tc = self.tctx;
+        const expected = if (path_turbofish) |span| try tc.internRef(self.gpa, try self.resolveTypeSpan(span[0], span[1]), false) else typeck.TY_ERROR;
+        // Evaluate even sized operands exactly once, and peel just the outer borrow.
+        const ref = try lowerArgument(self, args[0], expected) orelse return try self.poisonVal();
+        if (ref.ty != typeck.TY_SLICE_U8) switch (tc.types.items(.tag)[ref.ty]) {
+            .ref_imm, .ref_mut => {},
+            else => return error.UnsupportedConstruct,
+        };
+        const target = tc.derefType(ref.ty);
+        if (tc.isFatDyn(ref.ty) or tc.isDstRef(ref.ty) or FnLowerer.typeHasParam(tc, target)) return error.UnsupportedConstruct;
+        const bytes = if (tc.sliceElemType(ref.ty)) |elem|
+            try self.b.mul(ref.len, try self.b.constU64(tc.layoutOf(elem).size))
+        else
+            try self.b.constU64(tc.layoutOf(target).size);
+        return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = bytes };
+    }
     if (args.len == 0 and (size_of or align_of or needs_drop)) {
         if (path_turbofish) |span| {
             if (span[1] == span[0] + 1) {
