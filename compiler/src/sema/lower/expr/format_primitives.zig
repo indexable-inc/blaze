@@ -207,11 +207,16 @@ pub fn debugString(self: *FnLowerer, dest: Val, value: Val) !void {
     try self.formatLiteral(dest, "\"");
 }
 
-pub fn debugSequence(self: *FnLowerer, dest: Val, value: Val, comptime style: enum { list, command }) anyerror!void {
-    const slice = try self.coerceToByteSlice(value);
-    const elem = self.tctx.sliceElemType(slice.ty) orelse return error.UnsupportedConstruct;
-    const stride = @max(1, self.tctx.layoutOf(elem).size);
-    if (style == .list) try self.formatLiteral(dest, "[");
+pub fn debugSequence(self: *FnLowerer, dest: Val, value: Val, comptime style: enum { list, map, command }) anyerror!void {
+    const ty = self.tctx.derefAll(value.ty);
+    const slice = if (style == .map)
+        (try self.iteratorSource(value, true) orelse return error.UnsupportedConstruct).source
+    else
+        try self.coerceToByteSlice(value);
+    const elem = if (style == .map) self.tctx.types.items(.a)[ty] else self.tctx.sliceElemType(slice.ty) orelse return error.UnsupportedConstruct;
+    const layout = if (style == .map) try self.collectionLayout(ty) else null;
+    const stride = if (style == .map) layout.stride else @max(1, self.tctx.layoutOf(elem).size);
+    if (style != .command) try self.formatLiteral(dest, if (style == .map) "{" else "[");
     const b = &self.b;
     const index = self.allocVarId();
     const zero = try b.constU64(0);
@@ -225,17 +230,22 @@ pub fn debugSequence(self: *FnLowerer, dest: Val, value: Val, comptime style: en
     try b.branch(try b.cmp(.cmp_ult, i, slice.len), body, done);
     b.switchToBlock(body);
     try b.sealBlock(body);
-    var separator = try self.literalBytes(if (style == .list) ", " else " ", typeck.TY_SLICE_U8);
+    var separator = try self.literalBytes(if (style == .command) " " else ", ", typeck.TY_SLICE_U8);
     separator.len = try b.select(.u64, try b.cmp(.cmp_eq, i, zero), zero, separator.len);
     try self.extendVec(dest, separator);
-    const item = try self.emitLoadTyped(try b.gep(slice.val, i, stride), 0, elem);
-    try self.formatValue(dest, item, "?");
+    const entry = try b.gep(slice.val, i, stride);
+    try self.formatValue(dest, try self.emitLoadTyped(entry, 0, elem), "?");
+    if (style == .map) {
+        try self.formatLiteral(dest, ": ");
+        const payload = self.tctx.types.items(.b)[ty];
+        try self.formatValue(dest, try self.emitLoadTyped(entry, layout.value_offset, payload), "?");
+    }
     try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
     try b.jump(head);
     try b.sealBlock(head);
     b.switchToBlock(done);
     try b.sealBlock(done);
-    if (style == .list) try self.formatLiteral(dest, "]");
+    if (style != .command) try self.formatLiteral(dest, if (style == .map) "}" else "]");
 }
 
 // Scale the binary significand exactly before rounding to nearest-even.
