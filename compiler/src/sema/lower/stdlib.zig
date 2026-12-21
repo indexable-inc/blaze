@@ -471,32 +471,52 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
     const vt = self.tctx.types.items(.b)[ty];
     const layout = try self.collectionLayout(ty);
     const b = &self.b;
-    const data = try b.load64(recv.val, 0);
     const len = try b.load64(recv.val, 8);
     const one = try b.constU64(1);
     const offset = try b.constU64(layout.value_offset);
-    const cursor = try self.iteratorCounter();
+    const lookup = try b.createBlock();
+    const done = try b.createBlock();
+    const result_idx = try self.iteratorCounter();
+    const result_slot = try self.iteratorCounter();
+    try b.branch(len, lookup, done);
+    try enterHashBlock(self, lookup);
+    try prepareIndex(self, recv.val, len, kt, layout.stride, false);
+    const table = try hashTable(self, recv.val, layout.stride);
+    const hash = try keyHash32(self, key, kt);
+    const cursor = self.allocVarId();
+    try b.writeVar(cursor, b.current_block, try b.bitAnd(hash, table.mask));
     const head = try b.createBlock();
     const check = try b.createBlock();
+    const compare = try b.createBlock();
+    const matched = try b.createBlock();
     const advance = try b.createBlock();
-    const done = try b.createBlock();
     try b.jump(head);
     b.switchToBlock(head);
-    const i = try b.readVar(cursor, head);
-    const found = try b.cmp(.cmp_ult, i, len);
-    const record = try b.gep(data, i, layout.stride);
-    try b.branch(found, check, done);
-    b.switchToBlock(check);
-    try b.sealBlock(check);
-    const equal = try self.emitGenericEq(try self.emitLoadTyped(record, 0, kt), key);
-    try b.branch(equal, done, advance);
-    b.switchToBlock(advance);
-    try b.sealBlock(advance);
-    try b.writeVar(cursor, advance, try b.add(i, one));
+    const pos = try b.readVar(cursor, head);
+    const packed_entry = try b.load64(try b.gep(table.buckets, pos, 8), 0);
+    const p1 = try b.lsr(packed_entry, try b.constU64(32));
+    try b.branch(p1, check, done);
+    try enterHashBlock(self, check);
+    const low = try b.bitAnd(packed_entry, try b.constU64(0xffff_ffff));
+    try b.branch(try b.cmp(.cmp_eq, low, hash), compare, advance);
+    try enterHashBlock(self, compare);
+    const candidate = try b.gep(table.data, try b.sub(p1, one), layout.stride);
+    const equal = try self.emitGenericEq(try self.emitLoadTyped(candidate, 0, kt), key);
+    try b.branch(equal, matched, advance);
+    try enterHashBlock(self, matched);
+    try b.writeVar(result_idx, matched, p1);
+    try b.writeVar(result_slot, matched, pos);
+    try b.jump(done);
+    try enterHashBlock(self, advance);
+    try b.writeVar(cursor, advance, try b.bitAnd(try b.add(pos, one), table.mask));
     try b.jump(head);
     try b.sealBlock(head);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enterHashBlock(self, done);
+    const hit_p1 = try b.readVar(result_idx, done);
+    const hit_slot = try b.readVar(result_slot, done);
+    const found = try b.cmp(.cmp_ne, hit_p1, try b.constU64(0));
+    const data = try b.load64(recv.val, 0);
+    const record = try b.gep(data, try b.sub(hit_p1, one), layout.stride);
     if (op == .entry) {
         const enum_ty = try entryType(self, ty);
         const variant = self.tctx.lookupEnumVariant(enum_ty, try self.ws.interner.intern(self.gpa, "Occupied")) orelse return error.UnsupportedConstruct;
@@ -552,14 +572,25 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
     if (op == .insert and map) try self.emitStoreTyped(slot, 0, vt, value orelse return error.UnsupportedConstruct);
     if (op == .remove) {
         const last = try b.sub(len, one);
+        const current = try hashTable(self, recv.val, layout.stride);
+        _ = try hashCall(self, "__blaze_hash_delete_slot", &.{ current.buckets, current.mask, hit_slot });
+        const move = try b.createBlock();
+        const removed = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, hit_p1, len), removed, move);
+        try enterHashBlock(self, move);
         try self.emitCopyBytes(record, try b.gep(data, last, layout.stride), layout.stride);
+        const moved = try keyHash32(self, try self.emitLoadTyped(record, 0, kt), kt);
+        _ = try hashCall(self, "__blaze_hash_repoint_slot", &.{ current.buckets, current.mask, moved, len, hit_p1 });
+        try b.jump(removed);
+        try enterHashBlock(self, removed);
         try b.store64(recv.val, last, 8);
+        try b.store64(current.meta, last, 8);
     }
     try b.jump(merge);
     b.switchToBlock(miss);
     try b.sealBlock(miss);
     if (entry or op == .insert) {
-        // Stage the record before reserve can move the backing allocation.
+        // Stage the record before growth can move the backing allocation.
         const temp = try self.emitEntryAlloca(layout.stride, @max(8, self.tctx.layoutOf(kt).@"align", if (map) self.tctx.layoutOf(vt).@"align" else 1));
         try self.emitStoreTyped(temp, 0, kt, key);
         if (map) {
@@ -571,10 +602,14 @@ pub fn collectionAccess(self: *FnLowerer, recv: Val, key: Val, op: CollectionOp,
             };
             try self.emitStoreTyped(temp, layout.value_offset, vt, init);
         }
-        _ = try b.call(try self.helper(.vec_reserve_elem), .void, &.{ recv.val, try b.constU64(layout.stride), one });
-        const dst = try b.gep(try b.load64(recv.val, 0), len, layout.stride);
+        try prepareIndex(self, recv.val, len, kt, layout.stride, true);
+        const current = try hashTable(self, recv.val, layout.stride);
+        const dst = try b.gep(current.data, len, layout.stride);
         try self.emitCopyBytes(dst, temp, layout.stride);
-        try b.store64(recv.val, try b.add(len, one), 8);
+        const next = try b.add(len, one);
+        try indexRecord(self, current, dst, kt, next);
+        try b.store64(recv.val, next, 8);
+        try b.store64(current.meta, next, 8);
         if (entry) try b.writeVar(ptr_var, b.current_block, try b.gep(dst, offset, 1));
     }
     try b.jump(merge);
@@ -1012,6 +1047,195 @@ pub const ChannelState = struct {
     pub const disconnected = std.math.maxInt(u64) - 1;
 };
 
+// Darwin pthread mutex and condition occupy the first 64 and 48 bytes.
+const ChannelCtrl = struct {
+    const cond = 64;
+    const data = 112;
+    const head = 120;
+    const len = 128;
+    const cap = 136;
+
+    fn invoke(self: *FnLowerer, name: []const u8, args: []const ValueId) !void {
+        const b = &self.b;
+        const sym = try self.out.module.internExternSym(self.gpa, name);
+        const unfair = std.mem.startsWith(u8, name, "os_unfair_lock_");
+        const rc = try b.callIndirect(try b.externAddr(sym), if (unfair) .void else .u32, args);
+        if (unfair) return;
+        const ok = try b.cmp(.cmp_eq, rc, try b.constU64(0));
+        if (std.mem.eql(u8, name, "pthread_cond_timedwait")) {
+            const expired = try b.cmp(.cmp_eq, rc, try b.constU64(60)); // Darwin ETIMEDOUT
+            try self.emitBoundsCheck(try b.bitOr(ok, expired));
+        } else try self.emitBoundsCheck(ok);
+    }
+
+    fn lock(self: *FnLowerer, queue: ValueId) !ValueId {
+        const b = &self.b;
+        const slow = try b.createBlock();
+        const init = try b.createBlock();
+        const release = try b.createBlock();
+        const ready = try b.createBlock();
+        try b.branch(try b.load64(queue, 0), ready, slow);
+        b.switchToBlock(slow);
+        try b.sealBlock(slow);
+        const guard = try b.globalAddr(runtime_helpers.MPSC_INIT_LOCK_OFF);
+        try invoke(self, "os_unfair_lock_lock", &.{guard});
+        try b.branch(try b.load64(queue, 0), release, init);
+        b.switchToBlock(init);
+        try b.sealBlock(init);
+        const ptr = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(160)});
+        const zero = try b.constU64(0);
+        try invoke(self, "pthread_mutex_init", &.{ ptr, zero });
+        try invoke(self, "pthread_cond_init", &.{ try b.gep(ptr, try b.constU64(cond), 1), zero });
+        inline for (.{ data, head, len, cap }) |off| try b.store64(ptr, zero, off);
+        // Publish the initialized mutex before another thread can observe its address.
+        _ = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier")), .void, &.{});
+        try b.store64(queue, ptr, 0);
+        try b.jump(release);
+        b.switchToBlock(release);
+        try b.sealBlock(release);
+        try invoke(self, "os_unfair_lock_unlock", &.{guard});
+        try b.jump(ready);
+        b.switchToBlock(ready);
+        try b.sealBlock(ready);
+        const ctrl = try b.load64(queue, 0);
+        try invoke(self, "pthread_mutex_lock", &.{ctrl});
+        return ctrl;
+    }
+
+    fn unlock(self: *FnLowerer, ctrl: ValueId) !void {
+        try invoke(self, "pthread_mutex_unlock", &.{ctrl});
+    }
+
+    fn push(self: *FnLowerer, ctrl: ValueId, value: Val) !void {
+        const b = &self.b;
+        const count = try b.load64(ctrl, len);
+        const one = try b.constU64(1);
+        const stride = self.tctx.layoutOf(value.ty).size;
+        if (stride != 0) {
+            const grow = try b.createBlock();
+            const put = try b.createBlock();
+            const capacity = try b.load64(ctrl, cap);
+            try b.branch(try b.cmp(.cmp_eq, count, capacity), grow, put);
+            b.switchToBlock(grow);
+            try b.sealBlock(grow);
+            const width = try b.constU64(stride);
+            try self.emitBoundsCheck(try b.cmp(.cmp_ule, capacity, try b.constU64(@as(u64, std.math.maxInt(i64)) / 2 / stride)));
+            const size = try b.select(.u64, capacity, try b.add(capacity, capacity), try b.constU64(16));
+            const buf = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.mul(size, width)});
+            const old = try b.load64(ctrl, data);
+            const start = try b.load64(ctrl, head);
+            const first = try b.sub(count, start);
+            try self.moveBytes(buf, try b.gep(old, start, stride), try b.mul(first, width), null);
+            try self.moveBytes(try b.gep(buf, first, stride), old, try b.mul(start, width), null);
+            _ = try b.call(try self.helper(.box_free), .void, &.{old});
+            try b.store64(ctrl, buf, data);
+            try b.store64(ctrl, try b.constU64(0), head);
+            try b.store64(ctrl, size, cap);
+            try b.jump(put);
+            b.switchToBlock(put);
+            try b.sealBlock(put);
+            const mask = try b.sub(try b.load64(ctrl, cap), one);
+            const tail = try b.bitAnd(try b.add(try b.load64(ctrl, head), count), mask);
+            try self.emitStoreTyped(try b.gep(try b.load64(ctrl, data), tail, stride), 0, value.ty, value);
+        }
+        try b.store64(ctrl, try b.add(count, one), len);
+        try invoke(self, "pthread_cond_signal", &.{try b.gep(ctrl, try b.constU64(cond), 1)});
+    }
+
+    fn realtime(self: *FnLowerer, ts: ValueId) !ValueId {
+        const b = &self.b;
+        try invoke(self, "clock_gettime", &.{ try b.constU64(0), ts });
+        return b.add(try b.mul(try b.load64(ts, 0), try b.constU64(std.time.ns_per_s)), try b.load64(ts, 8));
+    }
+
+    const Mode = enum { poll, blocking, timed, iterator };
+
+    fn receive(self: *FnLowerer, queue: ValueId, slot: ValueId, elem: TypeId, mode: Mode, duration: ?ValueId) !void {
+        const b = &self.b;
+        const ctrl = try lock(self, queue);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const ts = if (mode == .poll) NONE else try self.emitEntryAlloca(16, 8);
+        const deadline = if (duration) |ns| blk: {
+            const now = try realtime(self, ts);
+            const sum = try b.add(now, ns);
+            break :blk try b.select(.u64, try b.cmp(.cmp_ult, sum, now), try b.constU64(std.math.maxInt(u64)), sum);
+        } else null;
+        const check = try b.createBlock();
+        const take = try b.createBlock();
+        const empty = try b.createBlock();
+        const failed = try b.createBlock();
+        const done = try b.createBlock();
+        try b.jump(check);
+        b.switchToBlock(check);
+        const count = try b.load64(ctrl, len);
+        try b.branch(count, take, empty);
+        b.switchToBlock(empty);
+        try b.sealBlock(empty);
+        const disconnected = try b.cmp(.cmp_eq, try b.load64(queue, ChannelState.offset), try b.constU64(ChannelState.disconnected));
+        if (mode == .poll) {
+            try b.jump(failed);
+        } else {
+            const wait = try b.createBlock();
+            try b.branch(disconnected, failed, wait);
+            b.switchToBlock(wait);
+            try b.sealBlock(wait);
+            const now = try realtime(self, ts);
+            // Drop updates the sender count without signaling the condition.
+            var until = try b.add(now, try b.constU64(2 * std.time.ns_per_ms));
+            if (deadline) |limit| {
+                const pending = try b.createBlock();
+                try b.branch(try b.cmp(.cmp_ult, now, limit), pending, failed);
+                b.switchToBlock(pending);
+                try b.sealBlock(pending);
+                until = try b.select(.u64, try b.cmp(.cmp_ult, limit, until), limit, until);
+            }
+            const second = try b.constU64(std.time.ns_per_s);
+            try b.store64(ts, try b.udiv(until, second), 0);
+            try b.store64(ts, try b.urem(until, second), 8);
+            try invoke(self, "pthread_cond_timedwait", &.{ try b.gep(ctrl, try b.constU64(cond), 1), ctrl, ts });
+            try b.jump(check);
+        }
+        try b.sealBlock(check);
+        b.switchToBlock(failed);
+        try b.sealBlock(failed);
+        try b.store64(slot, if (mode == .iterator) zero else one, 0);
+        if (mode == .poll or mode == .timed) try b.store64(slot, disconnected, 8);
+        try b.jump(done);
+        b.switchToBlock(take);
+        try b.sealBlock(take);
+        try b.store64(slot, if (mode == .iterator) one else zero, 0);
+        const stride = self.tctx.layoutOf(elem).size;
+        if (stride != 0) {
+            const start = try b.load64(ctrl, head);
+            const src = try b.gep(try b.load64(ctrl, data), start, stride);
+            try self.emitStoreTyped(slot, 8, elem, try self.emitLoadTyped(src, 0, elem));
+            const mask = try b.sub(try b.load64(ctrl, cap), one);
+            try b.store64(ctrl, try b.bitAnd(try b.add(start, one), mask), head);
+        }
+        try b.store64(ctrl, try b.sub(count, one), len);
+        try b.jump(done);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        try unlock(self, ctrl);
+    }
+
+    fn iterator(self: *FnLowerer, queue: ValueId, elem: TypeId) !Val {
+        const name = "__blaze_channel_next";
+        const id = try appendRuntimeHelper(self.gpa, self.out, .{ .name = name }, 2, .void);
+        var child = try self.helperBody(id, self.self_ty, name, &.{ .ptr, .ptr });
+        defer child.deinit();
+        const dest = try child.b.param(0);
+        const source = try child.b.param(1);
+        child.b.switchToBlock(child.body_entry);
+        try receive(&child, source, dest, elem, .iterator, null);
+        _ = try child.finishHelperBody(id, null);
+        const offset = try self.out.module.addVtable(self.gpa, &.{id});
+        const trait = try self.tctx.internDynTrait(self.gpa, try self.ws.interner.intern(self.gpa, "Iterator"), elem);
+        return .{ .kind = .dyn_obj, .ty = try self.tctx.internBox(self.gpa, trait), .val = queue, .len = try self.b.strPtr(offset, 4) };
+    }
+};
+
 pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex, hint_ty: TypeId, recv_node: NodeIndex) anyerror!?Val {
     if (ty >= self.tctx.types.len) return null;
     const sym: SymId = if (self.tctx.types.items(.tag)[ty] == .generic_param)
@@ -1059,10 +1283,11 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
     const b = &self.b;
     const end = try self.loadThroughRefs(recv);
     const queue = if (end.kind == .scalar) end.val else try b.load64(end.val, 0);
-    const vec = Val{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, elem), .val = queue };
     if (sender and args.len == 0) {
+        const ctrl = try ChannelCtrl.lock(self, queue);
         const state = try b.load64(queue, ChannelState.offset);
         try b.store64(queue, try b.add(state, try b.constU64(ChannelState.sender_step)), ChannelState.offset);
+        try ChannelCtrl.unlock(self, ctrl);
         if (end.kind == .scalar) return end;
         const copy = try self.emitEntryAlloca(8, 8);
         try b.store64(copy, queue, 0);
@@ -1074,6 +1299,7 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
         const err = try self.tctx.createAnonStruct(self.gpa, try self.ws.interner.intern(self.gpa, "$mpsc::SendError"), &.{.empty}, &.{elem});
         const result_ty = try self.tctx.internResult(self.gpa, typeck.TY_VOID, err);
         const result = try self.emitResultOk(.{ .kind = .void_val, .ty = typeck.TY_VOID }, result_ty);
+        const ctrl = try ChannelCtrl.lock(self, queue);
         const push = try b.createBlock();
         const closed = try b.createBlock();
         const done = try b.createBlock();
@@ -1086,25 +1312,19 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
         try b.jump(done);
         b.switchToBlock(push);
         try b.sealBlock(push);
-        try self.pushVec(vec, value);
+        try ChannelCtrl.push(self, ctrl, value);
         try b.jump(done);
         b.switchToBlock(done);
         try b.sealBlock(done);
+        try ChannelCtrl.unlock(self, ctrl);
         return result;
     }
-    if (std.mem.eql(u8, name, "iter")) {
-        const iter = try self.vecIntoIter(vec, elem);
-        const zero = try b.constU64(0);
-        for (0..3) |i| try b.store64(queue, zero, @intCast(i * 8));
-        return iter;
-    }
-    if (timeout) {
+    if (std.mem.eql(u8, name, "iter")) return try ChannelCtrl.iterator(self, queue, elem);
+    const ns = if (timeout) blk: {
         const duration = try lowerArgument(self, args[0], typeck.TY_DURATION) orelse return try self.poisonVal();
         if (duration.ty != typeck.TY_DURATION) return error.UnsupportedConstruct;
-    }
-
-    // The deferred queue is drained before reporting a disconnect. For
-    // try_recv and recv_timeout, Empty/Timeout = 0 and Disconnected = 1.
+        break :blk duration.val;
+    } else null;
     const err_name: []const u8 = if (timeout) "RecvTimeoutError" else if (poll) "TryRecvError" else "RecvError";
     const err_sym = try self.ws.interner.intern(self.gpa, err_name);
     const err_ty = if (poll or timeout)
@@ -1114,36 +1334,7 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
     const result_ty = try self.tctx.internResult(self.gpa, elem, err_ty);
     const layout = self.tctx.layoutOf(result_ty);
     const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
-    const len = try b.load64(queue, 8);
-    const zero = try b.constU64(0);
-    const one = try b.constU64(1);
-    const take = try b.createBlock();
-    const empty = try b.createBlock();
-    const done = try b.createBlock();
-    try b.branch(len, take, empty);
-    b.switchToBlock(empty);
-    try b.sealBlock(empty);
-    try b.store64(slot, one, 0);
-    if (poll or timeout) {
-        const state = try b.load64(queue, ChannelState.offset);
-        try b.store64(slot, try b.cmp(.cmp_eq, state, try b.constU64(ChannelState.disconnected)), 8);
-    }
-    try b.jump(done);
-
-    b.switchToBlock(take);
-    try b.sealBlock(take);
-    try b.store64(slot, zero, 0);
-    const data = try b.load64(queue, 0);
-    const remaining = try b.sub(len, one);
-    const stride = self.tctx.layoutOf(elem).size;
-    if (stride != 0) {
-        try self.emitStoreTyped(slot, 8, elem, try self.emitLoadTyped(data, 0, elem));
-        try self.moveBytes(data, try b.gep(data, one, stride), try b.mul(remaining, try b.constU64(stride)), null);
-    }
-    try b.store64(queue, remaining, 8);
-    try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try ChannelCtrl.receive(self, queue, slot, elem, if (timeout) .timed else if (poll) .poll else .blocking, ns);
     return .{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
 }
 
@@ -2563,7 +2754,20 @@ pub fn parseInteger(self: *FnLowerer, ty: TypeId, input: Val, radix: ValueId) an
     try b.writeVar(failure, start, one);
     try b.writeVar(pos, start, first);
     try b.writeVar(acc, start, zero);
-    if (wide) try b.writeVar(high, start, zero);
+    var lo: ValueId = undefined;
+    var hi: ValueId = undefined;
+    var tail: ValueId = undefined;
+    if (wide) {
+        try b.writeVar(high, start, zero);
+        // Divide the exact magnitude limit once, including |i128::MIN|.
+        const max_lo = try b.add(try b.constU64(std.math.maxInt(u64)), minus);
+        const max_hi = try b.add(try b.constU64(if (signed) std.math.maxInt(i64) else std.math.maxInt(u64)), minus);
+        const div = try self.emitEntryAlloca(32, 8);
+        _ = try b.call(try self.helper(.udiv128), .void, &.{ div, max_lo, max_hi, radix, zero });
+        lo = try b.load64(div, 0);
+        hi = try b.load64(div, 8);
+        tail = try b.load64(div, 16);
+    }
     try b.branch(try b.cmp(.cmp_ult, first, input.len), head, fail);
 
     b.switchToBlock(head);
@@ -2574,12 +2778,6 @@ pub fn parseInteger(self: *FnLowerer, ty: TypeId, input: Val, radix: ValueId) an
     const upper = if (wide) try b.readVar(high, head) else zero;
     // Accumulate magnitudes so the most negative signed value is legal.
     const fits = if (wide) blk: {
-        // Only decimal FromStr calls use the two-limb accumulator.
-        const bound: u128 = if (signed) std.math.maxInt(i128) else std.math.maxInt(u128);
-        const cutoff = bound / 10;
-        const lo = try b.constU64(@truncate(cutoff));
-        const hi = try b.constU64(@truncate(cutoff >> 64));
-        const tail = try b.add(try b.constU64(@intCast(bound % 10)), minus);
         const low_ok = try b.select(.u64, try b.cmp(.cmp_eq, prev, lo), try b.cmp(.cmp_ule, digit, tail), try b.cmp(.cmp_ult, prev, lo));
         break :blk try b.select(.u64, try b.cmp(.cmp_eq, upper, hi), low_ok, try b.cmp(.cmp_ult, upper, hi));
     } else blk: {
@@ -2877,9 +3075,17 @@ pub fn boxValue(self: *FnLowerer, owner: []const u8, value: Val, hint_ty: TypeId
     const unsize = self.tctx.types.items(.tag)[inner_hint] == .dyn_trait;
     const inner_ty = if (unsize or self.tctx.types.items(.tag)[iv.ty] == .closure_ty or inner_hint == typeck.TY_ERROR) iv.ty else inner_hint;
     const layout = self.tctx.layoutOf(inner_ty);
-    const heap_ptr = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(@max(layout.size, 8))});
+    const shared = !std.mem.eql(u8, owner, "Box");
+    const header: u64 = if (shared) 16 else 0;
+    const raw = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(header + @max(layout.size, 8))});
+    const heap_ptr = if (shared) blk: {
+        const one = try self.b.constU64(1);
+        try self.b.store64(raw, one, 0);
+        try self.b.store64(raw, one, 8);
+        break :blk try self.b.gep(raw, try self.b.constU64(header), 1);
+    } else raw;
     try self.emitStoreTyped(heap_ptr, 0, inner_ty, iv);
-    const boxed_ty = if (!std.mem.eql(u8, owner, "Box")) try self.tctx.internArc(self.gpa, inner_ty) else try self.tctx.internBox(self.gpa, inner_ty);
+    const boxed_ty = if (shared) try self.tctx.internArc(self.gpa, inner_ty) else try self.tctx.internBox(self.gpa, inner_ty);
     const boxed = Val{ .kind = .scalar, .ty = boxed_ty, .val = heap_ptr };
     if (unsize or self.tctx.types.items(.tag)[inner_hint] == .dyn_callable) return self.coercePair(boxed, hint_ty);
     return boxed;
@@ -3181,19 +3387,118 @@ pub fn charFromCodePoint(self: *FnLowerer, cp: Val, unchecked_char: bool, try_ch
     return self.scalarOption(typeck.TY_CHAR, cp_val, valid);
 }
 
+// JoinHandle passes the first word back to its erased call target. Keep the
+// block alive through pthread_join, including the worker's return storage.
+const ThreadBlock = struct {
+    const finished = 8;
+    const thread = 16;
+    const environment = 24;
+    const code = 32;
+    const result = 40;
+
+    fn worker(self: *FnLowerer, abi: root.FnAbi) !FnId {
+        var b = try ssa.SsaBuilder.init(self.gpa, "__blaze_thread_worker", &.{.ptr}, .ptr);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const tb = try b.param(0);
+        const env = try b.load64(tb, environment);
+        const target = try b.load64(tb, code);
+        if (abi.has_sret) {
+            const dst = try b.gep(tb, try b.constU64(result), 1);
+            _ = try b.callIndirect(target, .void, &.{ dst, env });
+        } else {
+            const value = try b.callIndirect(target, abi.ssa_ret_type, &.{env});
+            if (abi.ssa_ret_type != .void) try b.store64(tb, value, result);
+        }
+        const barrier = try b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier"));
+        _ = try b.callIndirect(barrier, .void, &.{});
+        try b.store64(tb, try b.constU64(1), finished);
+        try b.ret(try b.constTyped(.ptr, 0));
+        return appendRuntimeHelper(self.gpa, self.out, try b.finish(), 1, .ptr);
+    }
+
+    fn join(self: *FnLowerer, abi: root.FnAbi, size: u64) !FnId {
+        const params: []const IrType = if (abi.has_sret) &.{ .ptr, .ptr } else &.{.ptr};
+        var b = try ssa.SsaBuilder.init(self.gpa, "__blaze_thread_join", params, abi.ssa_ret_type);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const failed = try b.createBlock();
+        const joined = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const dst = if (abi.has_sret) try b.param(0) else null;
+        const tb = try b.param(@intFromBool(abi.has_sret));
+        const target = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_join"));
+        const zero = try b.constU64(0);
+        const rc = try b.callIndirect(target, .u64, &.{ try b.load64(tb, thread), zero });
+        try b.branch(try b.cmp(.cmp_eq, rc, zero), joined, failed);
+        b.switchToBlock(failed);
+        try b.sealBlock(failed);
+        try root.emitExit(&b, self.opts, abi.ssa_ret_type, try b.constU64(101));
+        b.switchToBlock(joined);
+        try b.sealBlock(joined);
+        if (abi.has_sret and size != 0) {
+            const src = try b.gep(tb, try b.constU64(result), 1);
+            const copy = try b.externAddr(try self.out.module.internExternSym(self.gpa, "memcpy"));
+            _ = try b.callIndirect(copy, .ptr, &.{ dst.?, src, try b.constU64(size) });
+        }
+        try b.ret(if (abi.ssa_ret_type == .void) null else try b.load64(tb, result));
+        return appendRuntimeHelper(self.gpa, self.out, try b.finish(), @intCast(params.len), abi.ssa_ret_type);
+    }
+};
+
 pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
     const task = try self.lowerExpr(node);
     if (self.tctx.types.items(.tag)[task.ty] != .closure_ty) return error.UnsupportedConstruct;
     const closure_id = self.tctx.types.items(.a)[task.ty];
     const ret_ty = try self.inferClosureRetType(closure_id, &.{}, typeck.TY_ERROR);
     const handle = try self.tctx.internJoinHandle(self.gpa, self.ws, ret_ty);
-    // Move the concrete environment to the heap before erasing its layout.
-    var boxed = try self.boxValue("Box", task, handle, self.tctx.derefType(handle));
-    const state = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(16)});
-    try self.b.store64(state, boxed.val, 0);
-    try self.b.store64(state, try self.b.constU64(0), 8);
-    boxed.val = state;
-    return boxed;
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const get = try b.globalAddr(runtime_helpers.ALLOC_TLS_GET_FN_OFF);
+    const init = try b.createBlock();
+    const ready = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(get, 0), zero), init, ready);
+    b.switchToBlock(init);
+    try b.sealBlock(init);
+    const key_create = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_key_create"));
+    const key_rc = try b.callIndirect(key_create, .u64, &.{ try b.globalAddr(runtime_helpers.ALLOC_TLS_KEY_OFF), zero });
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, key_rc, zero));
+    const set = try b.globalAddr(runtime_helpers.ALLOC_TLS_SET_FN_OFF);
+    try b.store64(set, try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_setspecific")), 0);
+    try b.store64(get, try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_getspecific")), 0);
+    try b.jump(ready);
+    b.switchToBlock(ready);
+    try b.sealBlock(ready);
+
+    const boxed = try self.boxValue("Box", task, handle, self.tctx.derefType(handle));
+    const env_ty = try self.tctx.internRef(self.gpa, typeck.TY_U8, true);
+    var spec: root.MonoFnSpec = .{
+        .kind = .fn_item,
+        .item_id = NONE,
+        .file_id = self.file_id,
+        .self_ty = typeck.TY_ERROR,
+        .ret_ty = ret_ty,
+        .param_len = 1,
+    };
+    spec.params[0] = .{ .name = .empty, .ty = env_ty, .is_self = true, .self_is_ref = true };
+    const abi = try root.computeFnAbiFromSpec(self.tctx, NONE, NONE, &spec);
+    const size: u64 = if (ret_ty == typeck.TY_VOID) 0 else self.tctx.layoutOf(ret_ty).size;
+    const bytes = ThreadBlock.result + std.mem.alignForward(u64, size, 8);
+    const tb = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(bytes)});
+    try b.store64(tb, tb, 0);
+    try b.store64(tb, zero, ThreadBlock.finished);
+    try b.store64(tb, boxed.val, ThreadBlock.environment);
+    try b.store64(tb, boxed.len, ThreadBlock.code);
+    const worker = try ThreadBlock.worker(self, abi);
+    const join = try ThreadBlock.join(self, abi, size);
+    const create = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_create"));
+    const tid = try b.gep(tb, try b.constU64(ThreadBlock.thread), 1);
+    const rc = try b.callIndirect(create, .u64, &.{ tid, zero, try b.fnPtr(worker), tb });
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, rc, zero));
+    return .{ .kind = .dyn_obj, .ty = handle, .val = tb, .len = try b.fnPtr(join) };
 }
 
 pub fn isAnyhowError(self: *FnLowerer, ty: TypeId) bool {
@@ -3222,7 +3527,14 @@ pub fn errorWithCause(self: *FnLowerer, input: Val, ty: TypeId, context: union(e
     const cause_offset = std.mem.alignForward(u64, @as(u64, layout.size) + 16, 8);
     // Coallocate the escaping io::Error header and its concrete payload.
     const prefix: u64 = if (context == .io_kind) 32 else 0;
-    const bytes = try self.b.constU64(prefix + cause_offset + (if (cause != null) @as(u64, 24) else 0));
+    const b = &self.b;
+    const msg_ptr = try b.load64(message.val, 0);
+    const msg_len = try b.load64(message.val, 8);
+    const msg_cap = try b.load64(message.val, 16);
+    // Keep the interior string off the allocator's 16-byte pointer alignment.
+    const end = prefix + cause_offset + (if (cause != null) @as(u64, 24) else 0);
+    const msg_offset = try b.constU64(end | 8);
+    const bytes = try b.add(msg_offset, msg_len);
     const base = try self.b.call(try self.helper(.box_alloc), .ptr, &.{bytes});
     const payload = if (prefix == 0) base else try self.b.gep(base, try self.b.constU64(prefix), 1);
     try self.b.store64(payload, try self.b.constU64(input.ty), 0);
@@ -3233,7 +3545,20 @@ pub fn errorWithCause(self: *FnLowerer, input: Val, ty: TypeId, context: union(e
     } else try self.b.constU64(0);
     try self.b.store64(payload, next, 8);
     try self.emitStoreTyped(payload, 16, input.ty, input);
-    try self.b.store64(message.val, payload, 16);
+    const text = try b.gep(base, msg_offset, 1);
+    try self.moveBytes(text, msg_ptr, msg_len, null);
+    const release = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ne, msg_cap, try b.constU64(0)), release, done);
+    b.switchToBlock(release);
+    try b.sealBlock(release);
+    _ = try b.call(try self.helper(.box_free), .void, &.{msg_ptr});
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    try b.store64(message.val, text, 0);
+    try b.store64(message.val, msg_len, 8);
+    try b.store64(message.val, payload, 16);
     if (context == .io_kind) {
         try self.emitStoreTyped(base, 0, ty, message);
         try self.b.store64(base, context.io_kind, 24);
@@ -3261,11 +3586,12 @@ pub fn nextCause(self: *FnLowerer, spec: IterSpec) !Val {
     return result;
 }
 
-// Darwin SYS_gettimeofday writes a 16-byte timeval. Realtime can move
-// backwards, so Instant subtraction must check ordering before use.
 pub fn nowNanos(self: *FnLowerer) !ValueId {
-    const tv = try wallClock(self);
     const b = &self.b;
+    const tv = try self.emitEntryAlloca(16, 8);
+    const sym = try self.out.module.internExternSym(self.gpa, "clock_gettime");
+    const rc = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.constU64(6), tv });
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, rc, try b.constU64(0)));
     const secs = try b.mul(try b.load64(tv, 0), try b.constU64(std.time.ns_per_s));
     return b.add(secs, try b.load64(tv, 8));
 }
@@ -3506,7 +3832,6 @@ pub fn durationConstructor(self: *FnLowerer, name: []const u8, args: []const Nod
     return Val{ .kind = .scalar, .ty = typeck.TY_DURATION, .val = nanos };
 }
 
-// Like Mutex, standalone execution is single threaded and panic aborts.
 // State 0 is empty, 1 published, 2 initializing. A reentrant get sees None.
 pub fn onceLockMethod(self: *FnLowerer, cell: Val, name: []const u8, args: []const NodeIndex) anyerror!Val {
     if (args.len == 0) {
@@ -3515,6 +3840,7 @@ pub fn onceLockMethod(self: *FnLowerer, cell: Val, name: []const u8, args: []con
         const ready = try self.b.constU64(1);
         const mutable = std.mem.eql(u8, name, "get_mut");
         if (mutable or std.mem.eql(u8, name, "get")) {
+            _ = try self.b.callIndirect(try self.b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier")), .void, &.{});
             const ref = try self.tctx.internRef(self.gpa, inner, mutable);
             const ptr = try self.b.gep(cell.val, try self.b.constU64(8), 1);
             const result = try self.emitOptionSome(.{ .kind = .scalar, .ty = ref, .val = ptr }, typeck.TY_ERROR);
@@ -3544,15 +3870,56 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     const value = Val{ .kind = .scalar, .ty = ref, .val = ptr };
     const ready = try self.b.constU64(1);
 
-    const state = try self.b.load64(cell.val, 0);
-    try self.emitBoundsCheck(try self.b.cmp(.cmp_ule, state, ready));
     const result = if (set) try self.emitResultErr(arg, try self.tctx.internResult(self.gpa, typeck.TY_VOID, inner)) else value;
-    const init = try self.b.createBlock();
-    const done = try self.b.createBlock();
-    try self.b.branch(state, done, init);
-    self.b.switchToBlock(init);
-    try self.b.sealBlock(init);
-    try self.b.store64(cell.val, try self.b.constU64(2), 0);
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const busy = try b.constU64(2);
+    const barrier = try b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier"));
+    const slow = try b.createBlock();
+    const retry = try b.createBlock();
+    const published = try b.createBlock();
+    const check = try b.createBlock();
+    const wait = try b.createBlock();
+    const init = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(cell.val, 0), ready), done, slow);
+    b.switchToBlock(slow);
+    try b.sealBlock(slow);
+    const lock = try b.externAddr(try self.out.module.internExternSym(self.gpa, "os_unfair_lock_lock"));
+    const unlock = try b.externAddr(try self.out.module.internExternSym(self.gpa, "os_unfair_lock_unlock"));
+    const mutex = try b.globalAddr(runtime_helpers.ONCE_LOCK_OFF);
+    const owner = try b.globalAddr(runtime_helpers.ONCE_OWNER_OFF);
+    const owner_cell = try b.globalAddr(runtime_helpers.ONCE_OWNER_OFF + 8);
+    const tid = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_self")), .ptr, &.{});
+    try b.jump(retry);
+    b.switchToBlock(retry);
+    _ = try b.callIndirect(lock, .void, &.{mutex});
+    const state = try b.load64(cell.val, 0);
+    try b.branch(try b.cmp(.cmp_eq, state, ready), published, check);
+    b.switchToBlock(published);
+    try b.sealBlock(published);
+    _ = try b.callIndirect(unlock, .void, &.{mutex});
+    try b.jump(done);
+    b.switchToBlock(check);
+    try b.sealBlock(check);
+    try b.branch(try b.cmp(.cmp_eq, state, busy), wait, init);
+    b.switchToBlock(wait);
+    try b.sealBlock(wait);
+    const other = try b.bitOr(
+        try b.cmp(.cmp_ne, try b.load64(owner, 0), tid),
+        try b.cmp(.cmp_ne, try b.load64(owner_cell, 0), cell.val),
+    );
+    _ = try b.callIndirect(unlock, .void, &.{mutex});
+    try self.emitBoundsCheck(other);
+    _ = try b.callIndirect(try b.externAddr(try self.out.module.internExternSym(self.gpa, "sched_yield")), .u64, &.{});
+    try b.jump(retry);
+    try b.sealBlock(retry);
+    b.switchToBlock(init);
+    try b.sealBlock(init);
+    try b.store64(cell.val, busy, 0);
+    try b.store64(owner, tid, 0);
+    try b.store64(owner_cell, cell.val, 0);
+    _ = try b.callIndirect(unlock, .void, &.{mutex});
     const payload = if (set) arg else switch (self.tctx.types.items(.tag)[arg.ty]) {
         .closure_ty => try self.emitClosureCall(arg.ty, arg, &.{}, inner),
         .fn_ptr => try self.emitFnPointerCall(arg, &.{}),
@@ -3560,15 +3927,21 @@ pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {
     };
     if (!set and payload.ty != inner) return error.UnsupportedConstruct;
     try self.emitStoreTyped(ptr, 0, inner, payload);
+    _ = try b.callIndirect(lock, .void, &.{mutex});
+    try b.store64(owner, zero, 0);
+    try b.store64(owner_cell, zero, 0);
+    _ = try b.callIndirect(barrier, .void, &.{});
     try self.b.store64(cell.val, ready, 0);
+    _ = try b.callIndirect(unlock, .void, &.{mutex});
     if (set) try self.b.store64(result.val, try self.b.constU64(0), 0);
     try self.b.jump(done);
     self.b.switchToBlock(done);
     try self.b.sealBlock(done);
+    _ = try b.callIndirect(barrier, .void, &.{});
     return result;
 }
 
-// The standalone target has one execution thread. Evaluate operands before
+// Evaluate operands before
 // the read/modify/write sequence, with no calls or suspension inside it.
 pub const AtomicOrdering = enum(u8) { Relaxed, Release, Acquire, AcqRel, SeqCst };
 
@@ -4044,7 +4417,7 @@ fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIn
     const tiny = try b.bitAnd(some, try b.cmp(.cmp_ult, ns, try b.constU64(1000)));
     try b.store64(tv, try b.select(.u64, tiny, try b.constU64(1), us), 8);
     const invalid = try b.bitAnd(some, try b.cmp(.cmp_eq, ns, zero));
-    const rc = try netCall(self, try b.cmp(.cmp_eq, invalid, zero), try b.sub(zero, try b.constU64(22)), 105, &.{ fd, try b.constU64(0xffff), try b.constU64(if (read) 0x1006 else 0x1005), tv, size });
+    const rc = try netCall(self, try b.cmp(.cmp_eq, invalid, zero), try b.sub(zero, try b.constU64(22)), 105, &.{ fd, try b.constU64(0xffff), try b.constU64(if (read) 0x1006 else 0x1005), tv, try b.constU64(16) });
     return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
 }
 
@@ -4320,6 +4693,7 @@ pub fn dropCommand(self: *FnLowerer, ptr: ValueId) !void {
     inline for (.{ 24, 32, 40 }) |off| try runtime_helpers.closeOwned(b, ptr, off);
     const argv = try b.load64(ptr, 0);
     const len = try b.load64(ptr, 8);
+    try disposeEnvironment(self, try b.add(try b.load64(argv, 0), try b.load64(argv, 8)));
     const stride = try b.constU64(24);
     const index = self.allocVarId();
     try b.writeVar(index, b.current_block, try b.constU64(0));
@@ -4353,15 +4727,17 @@ pub fn commandFd(self: *FnLowerer, stream: Val) !ValueId {
 
 // The program allocation owns the optional directory after its terminating
 // NUL. Its trailer stores the directory byte count including its terminator,
-// or zero when unset. This keeps argv, Debug and Command moves unchanged.
+// or zero when unset, then the environment pointer and directory bytes.
+// This keeps argv, Debug and Command moves unchanged.
 pub fn commandProgram(self: *FnLowerer, cmd: Val, program: Val) !void {
     try self.commandArg(cmd, program);
     const b = &self.b;
     const arg = Val{ .kind = .agg_ptr, .val = try b.load64(cmd.val, 0), .ty = try self.tctx.internString(self.gpa) };
-    _ = try self.reserveVec(arg, typeck.TY_U8, try b.constU64(9));
+    _ = try self.reserveVec(arg, typeck.TY_U8, try b.constU64(17));
     const end = try b.add(try b.load64(arg.val, 0), try b.load64(arg.val, 8));
     try b.store8(end, try b.constU64(0), 0);
     try b.store64(end, try b.constU64(0), 1);
+    try b.store64(end, try b.constU64(0), 9);
 }
 
 pub fn commandArg(self: *FnLowerer, cmd: Val, arg: Val) !void {
@@ -4380,14 +4756,15 @@ pub fn spawnCommand(self: *FnLowerer, cmd: Val, comptime defaults: enum { inheri
     const ty = try self.tctx.internResult(self.gpa, child_ty, try self.tctx.internIoError(self.gpa));
     const slot = try self.emitEntryAlloca(self.tctx.layoutOf(ty).size, 8);
     const child = try b.gep(slot, try b.constU64(8), 1);
-    const copy = try self.emitEntryAlloca(64, 8);
+    const copy = try self.emitEntryAlloca(72, 8);
     try self.emitCopyBytes(copy, cmd.val, 24);
     const program = try b.load64(cmd.val, 0);
     const end = try b.add(try b.load64(program, 0), try b.load64(program, 8));
     const count = try b.load64(end, 1);
+    try b.store64(copy, try b.load64(end, 9), 64);
     const zero = try b.constU64(0);
     const unset = try b.cmp(.cmp_eq, count, zero);
-    try b.store64(copy, try b.select(.u64, unset, zero, try b.add(end, try b.constU64(9))), 48);
+    try b.store64(copy, try b.select(.u64, unset, zero, try b.add(end, try b.constU64(17))), 48);
     try b.store64(copy, try b.select(.u64, unset, zero, try b.sub(count, try b.constU64(1))), 56);
     inline for (.{ 24, 32, 40 }) |off| {
         const config = try b.load64(cmd.val, off);
@@ -4493,6 +4870,120 @@ fn tryWaitChild(self: *FnLowerer, child: ValueId) !Val {
     return .{ .kind = .agg_ptr, .val = slot, .ty = ty };
 }
 
+// The program trailer owns EnvOps { cleared, Vec<EnvOp> }. Each operation
+// owns its byte slices independently of the arguments' lifetimes.
+fn disposeEnvironment(self: *FnLowerer, end: ValueId) !void {
+    const b = &self.b;
+    const ops = try b.load64(end, 9);
+    const zero = try b.constU64(0);
+    const release = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ne, ops, zero), release, done);
+    b.switchToBlock(release);
+    try b.sealBlock(release);
+    const data = try b.load64(ops, 8);
+    const len = try b.load64(ops, 16);
+    const index = self.allocVarId();
+    try b.writeVar(index, release, zero);
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const finish = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(index, head);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, finish);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const op = try b.gep(data, try b.mul(i, try b.constU64(40)), 1);
+    const free = try self.helper(.box_free);
+    inline for (.{ 8, 24 }) |off| _ = try b.call(free, .void, &.{try b.load64(op, off)});
+    try b.writeVar(index, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(finish);
+    try b.sealBlock(finish);
+    _ = try b.call(free, .void, &.{data});
+    _ = try b.call(free, .void, &.{ops});
+    try b.store64(end, zero, 9);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+}
+
+fn commandEnvironment(self: *FnLowerer, cmd: Val, clear: bool) !ValueId {
+    const b = &self.b;
+    const program = try b.load64(cmd.val, 0);
+    const end = try b.add(try b.load64(program, 0), try b.load64(program, 8));
+    if (clear) try disposeEnvironment(self, end);
+    const init = try b.createBlock();
+    const done = try b.createBlock();
+    const zero = try b.constU64(0);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(end, 9), zero), init, done);
+    b.switchToBlock(init);
+    try b.sealBlock(init);
+    const ops = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(32)});
+    try b.store64(ops, try b.constU64(@intFromBool(clear)), 0);
+    inline for (.{ 8, 16, 24 }) |off| try b.store64(ops, zero, off);
+    try b.store64(end, ops, 9);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return b.load64(end, 9);
+}
+
+fn appendEnvironment(self: *FnLowerer, ops: ValueId, key: Val, value: ?Val) !void {
+    const b = &self.b;
+    const one = try b.constU64(1);
+    const stride = try b.constU64(40);
+    _ = try b.call(try self.helper(.vec_reserve_elem), .void, &.{ try b.gep(ops, try b.constU64(8), 1), stride, one });
+    const len = try b.load64(ops, 16);
+    const op = try b.gep(try b.load64(ops, 8), try b.mul(len, stride), 1);
+    try b.store64(op, try b.constU64(@intFromBool(value == null)), 0);
+    inline for (.{ @as(?Val, key), value }, .{ 8, 24 }) |input, off| {
+        if (input) |arg| {
+            const bytes = try self.coerceToByteSlice(try self.loadThroughRefs(arg));
+            const copy = try b.call(try self.helper(.box_alloc), .ptr, &.{bytes.len});
+            try self.moveBytes(copy, bytes.val, bytes.len, null);
+            try b.store64(op, copy, off);
+            try b.store64(op, bytes.len, off + 8);
+        } else {
+            try b.store64(op, try b.constU64(0), off);
+            try b.store64(op, try b.constU64(0), off + 8);
+        }
+    }
+    try b.store64(ops, try b.add(len, one), 16);
+}
+
+fn commandEnvs(self: *FnLowerer, ops: ValueId, input: Val) anyerror!void {
+    const b = &self.b;
+    const pairs = try self.consumeIterator(try self.forIterator(input), .collect, typeck.TY_ERROR);
+    const elem = self.bufferElem(pairs.ty);
+    const data = try b.load64(pairs.val, 0);
+    const len = try b.load64(pairs.val, 8);
+    const index = self.allocVarId();
+    try b.writeVar(index, b.current_block, try b.constU64(0));
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(index, head);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const addr = try b.gep(data, try b.mul(i, try b.constU64(self.tctx.layoutOf(elem).size)), 1);
+    const pair = try self.loadThroughRefs(try self.emitLoadTyped(addr, 0, elem));
+    const k = self.tupleField(pair.ty, 0) orelse return error.UnsupportedConstruct;
+    const v = self.tupleField(pair.ty, 1) orelse return error.UnsupportedConstruct;
+    try appendEnvironment(self, ops, try self.emitLoadTyped(pair.val, k.offset, k.ty), try self.emitLoadTyped(pair.val, v.offset, v.ty));
+    try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    _ = try b.call(try self.helper(.box_free), .void, &.{data});
+}
+
 pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
     const eql = std.mem.eql;
     const b = &self.b;
@@ -4549,12 +5040,25 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
         if (eql(u8, name, "status")) return try self.commandStatus(recv);
         if (eql(u8, name, "output")) return try self.commandOutput(recv);
     }
-    if (args.len != 1) return null;
-    if (eql(u8, name, "current_dir")) {
+    if (args.len == 0 and eql(u8, name, "env_clear")) {
+        _ = try commandEnvironment(self, recv, true);
+    } else if (args.len == 2 and eql(u8, name, "env")) {
+        const key = try self.lowerExpr(args[0]);
+        const value = try self.lowerExpr(args[1]);
+        try appendEnvironment(self, try commandEnvironment(self, recv, false), key, value);
+    } else if (args.len != 1) {
+        return null;
+    } else if (eql(u8, name, "env_remove")) {
+        const key = try self.lowerExpr(args[0]);
+        try appendEnvironment(self, try commandEnvironment(self, recv, false), key, null);
+    } else if (eql(u8, name, "envs")) {
+        const input = try self.lowerExpr(args[0]);
+        try commandEnvs(self, try commandEnvironment(self, recv, false), input);
+    } else if (eql(u8, name, "current_dir")) {
         const path = try self.coerceToByteSlice(try self.loadThroughRefs(try self.lowerExpr(args[0])));
         const arg = Val{ .kind = .agg_ptr, .val = try b.load64(recv.val, 0), .ty = try self.tctx.internString(self.gpa) };
         const len = try b.load64(arg.val, 8);
-        try b.store64(arg.val, try b.add(len, try b.constU64(9)), 8);
+        try b.store64(arg.val, try b.add(len, try b.constU64(17)), 8);
         try self.extendVec(arg, path);
         try self.pushVec(arg, .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try b.constU64(0) });
         try b.store64(arg.val, len, 8);
@@ -4852,4 +5356,271 @@ fn reachesDestructor(self: *FnLowerer, ty: TypeId, seen: *std.AutoHashMapUnmanag
 }
 test {
     _ = @import("swarm1_tests.zig");
+    _ = @import("sk1_tests.zig");
+}
+
+fn keyHash32(self: *FnLowerer, val: Val, ty: TypeId) anyerror!ValueId {
+    const b = &self.b;
+    const hash = try emitKeyHash(self, val, ty, 0);
+    const folded = try b.bitXor(hash, try b.lsr(hash, try b.constU64(32)));
+    return b.bitAnd(folded, try b.constU64(0xffff_ffff));
+}
+
+fn combineKeyHash(self: *FnLowerer, seed: ValueId, part: ValueId) !ValueId {
+    const b = &self.b;
+    return b.bitXor(try b.mul(seed, try b.constU64(0x517cc1b727220a95)), part);
+}
+
+fn emitKeyHash(self: *FnLowerer, val: Val, stored_ty: TypeId, depth: usize) anyerror!ValueId {
+    const b = &self.b;
+    const ctx = self.tctx;
+    // Bound code generation for recursive keys such as a tree with Vec<Self>.
+    if (depth == 32) return b.constU64(0);
+    var v = val;
+    while (v.kind == .scalar and v.ty < ctx.types.len) {
+        switch (ctx.types.items(.tag)[v.ty]) {
+            .ref_imm, .ref_mut, .box_ty => {
+                if (ctx.isFatSlice(v.ty) or ctx.isFatDyn(v.ty)) return b.constU64(0);
+                v = try self.emitLoadTyped(v.val, 0, ctx.derefType(v.ty));
+            },
+            else => break,
+        }
+    }
+    if (v.ty >= ctx.types.len) return b.constU64(0);
+    const tag = ctx.types.items(.tag)[v.ty];
+    if (v.kind == .slice or tag == .vec_ty or tag == .array or tag == .string_ty or tag == .cow_ty) {
+        const slice = try self.coerceToByteSlice(v);
+        const elem = ctx.sliceElemType(slice.ty) orelse typeck.TY_U8;
+        if (elem == typeck.TY_U8) return hashCall(self, "__blaze_hash_bytes", &.{ slice.val, slice.len });
+        const index = try self.iteratorCounter();
+        const acc = try self.iteratorCounter();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(index, head);
+        const h = try b.readVar(acc, head);
+        try b.branch(try b.cmp(.cmp_ult, i, slice.len), body, done);
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        const ptr = try b.gep(slice.val, i, @max(1, ctx.layoutOf(elem).size));
+        const part = try emitKeyHash(self, try self.emitLoadTyped(ptr, 0, elem), elem, depth + 1);
+        try b.writeVar(acc, b.current_block, try combineKeyHash(self, h, part));
+        try b.writeVar(index, b.current_block, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        return h;
+    }
+    if (v.kind == .int128) return combineKeyHash(self, try runtime_helpers.emitSplitMix64(b, v.val), try runtime_helpers.emitSplitMix64(b, v.len));
+    if (tag == .struct_ty or tag == .enum_ty) {
+        // A user-defined PartialEq can ignore fields or equate distinct variants.
+        if (ctx.structNameSym(v.ty)) |owner| {
+            if (self.ws.interner.lookup("PartialEq")) |trait_sym| {
+                if (self.ws.interner.lookup("eq")) |method| {
+                    if (self.lookupTraitMethod(v.ty, owner, trait_sym, method) != null) return b.constU64(0);
+                }
+            }
+        }
+    }
+    switch (tag) {
+        .tuple, .struct_ty => {
+            _ = ctx.layoutOf(v.ty);
+            const sid = ctx.types.items(.a)[v.ty];
+            const count = if (tag == .tuple) ctx.types.items(.b)[v.ty] else ctx.structs.items(.field_len)[sid];
+            var h = try b.constU64(0);
+            for (0..count) |i| {
+                const field: typeck.FieldLoc = if (tag == .tuple)
+                    self.tupleField(v.ty, @intCast(i)) orelse return error.UnsupportedConstruct
+                else blk: {
+                    const fi = ctx.structs.items(.field_start)[sid] + i;
+                    break :blk .{ .index = @intCast(i), .ty = ctx.fields.items(.ty)[fi], .offset = ctx.fields.items(.offset)[fi] };
+                };
+                const part = try self.emitLoadTyped(v.val, field.offset, field.ty);
+                h = try combineKeyHash(self, h, try emitKeyHash(self, part, field.ty, depth + 1));
+            }
+            return h;
+        },
+        .option_ty, .result_ty, .enum_ty => {
+            const disc = if (tag == .enum_ty and !ctx.enumHasPayload(v.ty)) v.val else try b.load64(v.val, 0);
+            return runtime_helpers.emitSplitMix64(b, disc);
+        },
+        .ptr_const, .ptr_mut => return runtime_helpers.emitSplitMix64(b, v.val),
+        else => {},
+    }
+    const width = switch (ctx.derefAll(stored_ty)) {
+        typeck.TY_BOOL => typeck.TY_BOOL,
+        typeck.TY_U8, typeck.TY_I8 => typeck.TY_U8,
+        typeck.TY_U16, typeck.TY_I16 => typeck.TY_U16,
+        typeck.TY_U32, typeck.TY_I32, typeck.TY_CHAR => typeck.TY_U32,
+        typeck.TY_U64, typeck.TY_I64, typeck.TY_USIZE, typeck.TY_ISIZE => typeck.TY_U64,
+        else => return b.constU64(0),
+    };
+    return runtime_helpers.emitSplitMix64(b, try self.maskToWidth(v.val, width));
+}
+
+fn hashCall(self: *FnLowerer, comptime name: []const u8, args: []const ValueId) anyerror!ValueId {
+    for (self.out.module.functions.items, 0..) |*func, i| {
+        if (std.mem.eql(u8, func.name, name)) return self.b.call(@intCast(i), func.ret_type, args);
+    }
+    const emit = comptime if (std.mem.eql(u8, name, "__blaze_hash_bytes"))
+        runtime_helpers.emitHashBytes
+    else if (std.mem.eql(u8, name, "__blaze_hash_insert_slot"))
+        runtime_helpers.emitHashInsertSlot
+    else if (std.mem.eql(u8, name, "__blaze_hash_delete_slot"))
+        runtime_helpers.emitHashDeleteSlot
+    else if (std.mem.eql(u8, name, "__blaze_hash_repoint_slot"))
+        runtime_helpers.emitHashRepointSlot
+    else
+        @compileError("unknown hash helper " ++ name);
+    const func = try emit(self.gpa);
+    const id = try appendRuntimeHelper(self.gpa, self.out, func, func.param_count, func.ret_type);
+    if (func.ret_type == .u64) self.out.fn_abis.items[id].ret_ty = typeck.TY_U64;
+    return self.b.call(id, func.ret_type, args);
+}
+
+fn enterHashBlock(self: *FnLowerer, block: ssa.BlockId) !void {
+    self.b.switchToBlock(block);
+    try self.b.sealBlock(block);
+}
+
+const HASH_CAP_TAG: u64 = 1 << 63;
+const HASH_INDEX_MAGIC: u64 = 0x424C_5A48_4153_4831;
+const HashTable = struct { data: ValueId, meta: ValueId, buckets: ValueId, mask: ValueId };
+
+fn metaOffset(self: *FnLowerer, cap: ValueId, stride: u32) !ValueId {
+    const b = &self.b;
+    const bytes = try b.mul(cap, try b.constU64(stride));
+    return b.bitAnd(try b.add(bytes, try b.constU64(7)), try b.constU64(~@as(u64, 7)));
+}
+
+fn hashTable(self: *FnLowerer, recv: ValueId, stride: u32) !HashTable {
+    const b = &self.b;
+    const data = try b.load64(recv, 0);
+    const cap = try b.bitAnd(try b.load64(recv, 16), try b.constU64(~HASH_CAP_TAG));
+    const meta = try b.gep(data, try metaOffset(self, cap, stride), 1);
+    return .{ .data = data, .meta = meta, .buckets = try b.gep(meta, try b.constU64(32), 1), .mask = try b.sub(try b.add(cap, cap), try b.constU64(1)) };
+}
+
+fn indexRecord(self: *FnLowerer, table: HashTable, record: ValueId, kt: TypeId, p1: ValueId) anyerror!void {
+    const hash = try keyHash32(self, try self.emitLoadTyped(record, 0, kt), kt);
+    _ = try hashCall(self, "__blaze_hash_insert_slot", &.{ table.buckets, table.mask, hash, p1 });
+}
+
+// Only the capacity tag grants access to the trailer. A clone or reserve
+// owns a plain dense buffer. Dense-only mutations invalidate indexed_len.
+fn prepareIndex(self: *FnLowerer, recv: ValueId, len: ValueId, kt: TypeId, stride: u32, comptime inserting: bool) anyerror!void {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const tag = try b.constU64(HASH_CAP_TAG);
+    const raw = try b.load64(recv, 16);
+    const cap = try b.bitAnd(raw, try b.constU64(~HASH_CAP_TAG));
+    const old = try b.load64(recv, 0);
+    const allocate = try b.createBlock();
+    const check = try b.createBlock();
+    const rebuild = try b.createBlock();
+    const done = try b.createBlock();
+    const tagged = try b.cmp(.cmp_ne, try b.bitAnd(raw, tag), zero);
+    const fits = if (inserting) try b.bitAnd(tagged, try b.cmp(.cmp_ult, len, cap)) else tagged;
+    try b.branch(fits, check, allocate);
+    const target_data = self.allocVarId();
+    const target_cap = self.allocVarId();
+    const target_meta = self.allocVarId();
+    const target_buckets = self.allocVarId();
+    const target_mask = self.allocVarId();
+    try enterHashBlock(self, check);
+    const current = try hashTable(self, recv, stride);
+    try b.writeVar(target_data, b.current_block, current.data);
+    try b.writeVar(target_cap, b.current_block, raw);
+    try b.writeVar(target_meta, b.current_block, current.meta);
+    try b.writeVar(target_buckets, b.current_block, current.buckets);
+    try b.writeVar(target_mask, b.current_block, current.mask);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(current.meta, 8), len), done, rebuild);
+
+    try enterHashBlock(self, allocate);
+    const needed = try b.add(len, one);
+    const limit = try b.select(.u64, try b.cmp(.cmp_ult, cap, needed), needed, cap);
+    try self.emitBoundsCheck(try b.cmp(.cmp_ule, limit, try b.constU64(1 << 31)));
+    const capacity = self.allocVarId();
+    try b.writeVar(capacity, b.current_block, try b.constU64(8));
+    const round = try b.createBlock();
+    const grow = try b.createBlock();
+    const reserve = try b.createBlock();
+    try b.jump(round);
+    b.switchToBlock(round);
+    const next = try b.readVar(capacity, round);
+    const count = try b.add(next, next);
+    try b.branch(try b.cmp(.cmp_ult, next, limit), grow, reserve);
+    try enterHashBlock(self, grow);
+    try b.writeVar(capacity, grow, count);
+    try b.jump(round);
+    try b.sealBlock(round);
+    try enterHashBlock(self, reserve);
+    const off = try metaOffset(self, next, stride);
+    const bytes = try b.add(off, try b.add(try b.constU64(32), try b.mul(count, try b.constU64(8))));
+    const fresh = try b.call(try self.helper(.box_alloc), .ptr, &.{bytes});
+    const meta = try b.gep(fresh, off, 1);
+    try b.store64(meta, try b.constU64(HASH_INDEX_MAGIC), 0);
+    try b.store64(meta, count, 16);
+    try b.store64(meta, zero, 24);
+    try b.writeVar(target_data, b.current_block, fresh);
+    try b.writeVar(target_cap, b.current_block, try b.bitOr(next, tag));
+    try b.writeVar(target_meta, b.current_block, meta);
+    try b.writeVar(target_buckets, b.current_block, try b.gep(meta, try b.constU64(32), 1));
+    try b.writeVar(target_mask, b.current_block, try b.sub(count, one));
+    try b.jump(rebuild);
+    try enterHashBlock(self, rebuild);
+    const table = HashTable{
+        .data = try b.readVar(target_data, rebuild),
+        .meta = try b.readVar(target_meta, rebuild),
+        .buckets = try b.readVar(target_buckets, rebuild),
+        .mask = try b.readVar(target_mask, rebuild),
+    };
+    const next_cap = try b.readVar(target_cap, rebuild);
+    const slots = try b.load64(table.meta, 16);
+    const relocating = try b.cmp(.cmp_ne, old, table.data);
+    inline for (.{ true, false }) |clear| {
+        const cursor = try self.iteratorCounter();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const end = try b.createBlock();
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(cursor, head);
+        try b.branch(try b.cmp(.cmp_ult, i, if (clear) slots else len), body, end);
+        try enterHashBlock(self, body);
+        const p1 = try b.add(i, one);
+        if (clear) {
+            try b.store64(try b.gep(table.buckets, i, 8), zero, 0);
+        } else {
+            const dst = try b.gep(table.data, i, stride);
+            const copy = try b.createBlock();
+            const index = try b.createBlock();
+            try b.branch(relocating, copy, index);
+            try enterHashBlock(self, copy);
+            try self.emitCopyBytes(dst, try b.gep(old, i, stride), stride);
+            try b.jump(index);
+            try enterHashBlock(self, index);
+            try indexRecord(self, table, dst, kt, p1);
+        }
+        try b.writeVar(cursor, b.current_block, p1);
+        try b.jump(head);
+        try b.sealBlock(head);
+        try enterHashBlock(self, end);
+    }
+    try b.store64(table.meta, len, 8);
+    const publish = try b.createBlock();
+    const release = try b.createBlock();
+    try b.branch(relocating, publish, done);
+    try enterHashBlock(self, publish);
+    try b.store64(recv, table.data, 0);
+    try b.store64(recv, next_cap, 16);
+    try b.branch(try b.cmp(.cmp_ne, old, zero), release, done);
+    try enterHashBlock(self, release);
+    _ = try b.call(try self.helper(.box_free), .void, &.{old});
+    try b.jump(done);
+    try enterHashBlock(self, done);
 }
