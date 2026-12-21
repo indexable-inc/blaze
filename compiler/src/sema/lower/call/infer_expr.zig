@@ -357,7 +357,7 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                     }
                 }
                 if (args.len == 1) {
-                    if (eq(u8, method, "expect") or eq(u8, method, "unwrap_or") or eq(u8, method, "unwrap_or_else")) return payload;
+                    if (eq(u8, method, "expect") or eq(u8, method, "unwrap_or_else")) return payload;
                     if (option and eq(u8, method, "ok_or"))
                         return self.tctx.internResult(self.gpa, payload, try self.inferAstExprType(fi, args[0], ctx, bindings));
                 }

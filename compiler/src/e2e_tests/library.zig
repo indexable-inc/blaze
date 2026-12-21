@@ -584,3 +584,17 @@ test "library bodies slice windows and chunks" {
         \\fn main() { let s = &[1, 2, 3, 4, 5]; for w in s.windows(3) { println!("{}", w[2]); } for c in s.chunks(2) { println!("{}", c.len()); } }
     , "3\n4\n5\n2\n2\n1\n");
 }
+
+test "library bodies unwrap_or drops discarded operands" {
+    try expectProgramOutput(
+        \\static mut DROPS: u32 = 0;
+        \\struct Guard(u32);
+        \\impl Drop for Guard { fn drop(&mut self) { unsafe { DROPS += self.0; } } }
+        \\fn main() {
+        \\    let val = Some(Guard(3)).unwrap_or(Guard(7));
+        \\    let n: Result<u128, Guard> = Err(Guard(5));
+        \\    let x = n.unwrap_or(1u128 << 70);
+        \\    println!("{} {} {}", val.0, x >> 70 == 1, unsafe { DROPS });
+        \\}
+    , "3 true 12\n");
+}

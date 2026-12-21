@@ -31,7 +31,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("../dispatch.zig").Call, 
         }
     }
 
-    // 5. Built-in `Option<T>` methods & combinators: `.unwrap()`, `.expect()`, `.unwrap_or()`, `.map()`, `.map_or()`, `.and_then()`.
+    // 5. Built-in `Option<T>` methods & combinators: `.unwrap()`, `.expect()`, `.map()`, `.map_or()`, `.and_then()`.
     if (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .option_ty) {
         const inner_ty = self.tctx.types.items(.a)[deref_ty];
         const opt_ptr = (try self.loadThroughRefs(recv)).val;

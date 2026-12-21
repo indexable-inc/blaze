@@ -536,10 +536,6 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
                 try self.b.sealBlock(done);
                 return value;
             }
-            if (args.len == 1 and context.op == .unwrap_or) {
-                try self.consumeLocal(recv_node, .move);
-                return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .{ .eager = args[0] });
-            }
             if (args.len == 1 and context.op == .unwrap_or_else) {
                 try self.consumeLocal(recv_node, .move);
                 return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .{ .lazy = args[0] });

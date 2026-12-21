@@ -200,6 +200,7 @@ const Member = enum {
     is_ascii_control,
     is_ascii_graphic,
     is_ascii_punctuation,
+    unwrap_or,
     is_some,
     is_none,
     ok,
