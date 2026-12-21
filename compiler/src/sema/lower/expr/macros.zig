@@ -73,6 +73,7 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
         const key = try lexer.unescapeStringLit(self.gpa, self.tokSlice(first), tags[first]);
         defer self.gpa.free(key);
         if (std.mem.indexOfScalar(u8, key, 0) != null) return error.UnsupportedConstruct;
+        if (self.opts.guest_env) |env| return self.literalBytes(env.get(key) orelse "", try self.tctx.internRef(self.gpa, typeck.TY_STR, false));
         const terminated = try self.gpa.dupeSentinel(u8, key, 0);
         defer self.gpa.free(terminated);
         return self.literalBytes(root.workspace.envVar(terminated.ptr) orelse "", try self.tctx.internRef(self.gpa, typeck.TY_STR, false));

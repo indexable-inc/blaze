@@ -19,14 +19,9 @@ const absolute = @import("build_cmd.zig").absolute;
 const emitBuild = @import("build_cmd.zig").emitBuild;
 
 // Cargo metadata must agree between compile-time env! and the guest's envp.
-// Keep copies of the old values since setenv can invalidate getenv pointers.
 pub const TestEnv = struct {
-    const Variable = struct { key: [:0]const u8, value: [:0]const u8, old: ?[:0]const u8 };
-    const EnvPtr = ?[*:0]const u8;
+    const Variable = struct { key: Bytes, value: Bytes };
     const windows = builtin.os.tag == .windows;
-    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    extern "c" fn _putenv_s(name: [*:0]const u8, value: [*:0]const u8) c_int;
 
     storage: std.heap.ArenaAllocator.State = .init,
     variables: std.ArrayList(Variable) = .empty,
@@ -37,28 +32,14 @@ pub const TestEnv = struct {
     environ: std.process.Environ = .empty,
     io: Io,
 
-    fn change(key: [:0]const u8, value: ?[:0]const u8) !void {
-        const rc = if (windows)
-            _putenv_s(key.ptr, if (value) |v| v.ptr else "")
-        else if (value) |v| setenv(key.ptr, v.ptr, 1) else unsetenv(key.ptr);
-        if (rc != 0) return error.CargoEnvironmentFailed;
-    }
-
     fn put(self: *TestEnv, tmp: Allocator, name: Bytes, value: Bytes) !void {
         if (value.len == 0) return;
         if (std.mem.findAny(u8, name, "=\x00") != null or std.mem.findScalar(u8, value, 0) != null)
             return error.InvalidCargoEnvironment;
-        const key = try tmp.dupeSentinel(u8, name, 0);
-        const v = try tmp.dupeSentinel(u8, value, 0);
-        const old = if (std.c.getenv(key.ptr)) |p| try tmp.dupeSentinel(u8, std.mem.span(p), 0) else null;
-        try self.variables.ensureUnusedCapacity(tmp, 1);
-        try change(key, v);
-        self.variables.appendAssumeCapacity(.{ .key = key, .value = v, .old = old });
+        try self.variables.append(tmp, .{ .key = name, .value = value });
     }
 
     pub fn deinit(self: *TestEnv, gpa: Allocator) void {
-        while (self.variables.pop()) |v| change(v.key, v.old) catch |err|
-            std.log.err("cannot restore {s}: {s}", .{ v.key, @errorName(err) });
         for (self.outputs.items) |output| Io.Dir.deleteFileAbsolute(self.io, output) catch |err| {
             if (err != error.FileNotFound) std.log.err("cannot remove {s}: {s}", .{ output, @errorName(err) });
         };
@@ -67,12 +48,11 @@ pub const TestEnv = struct {
         self.storage.promote(gpa).deinit();
     }
 
-    pub fn merged(self: TestEnv, tmp: Allocator, original: []const EnvPtr) ![]const EnvPtr {
-        if (!windows and self.variables.items.len == 0) return original;
+    pub fn merged(self: TestEnv, tmp: Allocator) !std.process.Environ.Map {
         var env = try self.environ.createMap(tmp);
-        defer env.deinit();
+        errdefer env.deinit();
         for (self.variables.items) |v| try env.put(v.key, v.value);
-        return (try env.createPosixBlock(tmp, .{})).slice;
+        return env;
     }
 
     pub fn init(gpa: Allocator, io: Io, path: Bytes, environ: std.process.Environ, list: bool) !TestEnv {
@@ -253,3 +233,22 @@ pub const TestEnv = struct {
         try self.put(tmp, key, output);
     }
 };
+
+test "main.test Cargo metadata and discovered binaries are private to one guest" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    var first: TestEnv = .{ .io = std.testing.io };
+    try first.put(tmp, "CARGO_PKG_NAME", "one");
+    try first.put(tmp, "CARGO_BIN_EXE_tool", "guest-tool");
+    const second: TestEnv = .{ .io = std.testing.io };
+    const other = try second.merged(tmp);
+    try std.testing.expect(other.get("CARGO_PKG_NAME") == null);
+    const env = try first.merged(tmp);
+    try std.testing.expectEqualStrings("one", env.get("CARGO_PKG_NAME").?);
+    const block = try env.createPosixBlock(tmp, .{});
+    for (block.slice) |entry| {
+        if (eq(std.mem.span(entry.?), "CARGO_BIN_EXE_tool=guest-tool")) return;
+    }
+    return error.MissingTestBinary;
+}
