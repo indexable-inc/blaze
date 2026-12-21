@@ -46,13 +46,19 @@ pub fn durationConstructor(self: *FnLowerer, name: []const u8, args: []const Nod
     const count = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_U64));
     const extra = if (new) try self.toScalar(try self.lowerExprWithHint(args[1], typeck.TY_U32)) else try b.constU64(0);
     if (scale > 1) {
-        const limit = try b.constU64(std.math.maxInt(u64) / scale);
-        try self.emitBoundsCheck(try b.cmp(.cmp_ule, count, limit));
+        // Duration uses one nanosecond word. Match saturating_add at the
+        // representation limit so long timeouts cannot wrap or trap.
+        const max = try b.constU64(std.math.maxInt(u64));
+        if (new) {
+            const carry = try b.udiv(extra, try b.constU64(std.time.ns_per_s));
+            try self.emitBoundsCheck(try b.cmp(.cmp_ule, count, try b.sub(max, carry)));
+        }
+        const unit = try b.constU64(scale);
+        const limit = try b.udiv(try b.sub(max, extra), unit);
+        const nanos = try b.add(try b.mul(count, unit), extra);
+        return Val{ .kind = .scalar, .ty = typeck.TY_DURATION, .val = try b.select(.u64, try b.cmp(.cmp_ule, count, limit), nanos, max) };
     }
-    const base = try b.mul(count, try b.constU64(scale));
-    const nanos = try b.add(base, extra);
-    if (new) try self.emitBoundsCheck(try b.cmp(.cmp_ule, base, nanos));
-    return Val{ .kind = .scalar, .ty = typeck.TY_DURATION, .val = nanos };
+    return Val{ .kind = .scalar, .ty = typeck.TY_DURATION, .val = count };
 }
 
 pub fn timeMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex) anyerror!?Val {
@@ -83,6 +89,13 @@ pub fn timeMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
         return opt;
     }
     const ns = v.val;
+    if (args.len == 2 and std.mem.eql(u8, name, "clamp")) {
+        const lo = try self.toScalar(try self.lowerExprWithHint(args[0], ty));
+        const hi = try self.toScalar(try self.lowerExprWithHint(args[1], ty));
+        try self.emitBoundsCheck(try b.cmp(.cmp_ule, lo, hi));
+        const bounded = try b.select(.u64, try b.cmp(.cmp_ult, ns, lo), lo, ns);
+        return Val{ .kind = .scalar, .ty = ty, .val = try b.select(.u64, try b.cmp(.cmp_ult, hi, bounded), hi, bounded) };
+    }
     if (args.len == 1) {
         const Arithmetic = enum { checked_add, checked_sub, saturating_add, saturating_sub };
         const op = std.meta.stringToEnum(Arithmetic, name) orelse return null;

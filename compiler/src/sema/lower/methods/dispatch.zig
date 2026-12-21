@@ -1,3 +1,4 @@
+const emitGenericItemCallWithReceiver = @import("../call/generic_call.zig").emitGenericItemCallWithReceiver;
 const lowerArgument = @import("../call.zig").lowerArgument;
 const root = @import("../../lower.zig");
 const std = root.std;
@@ -34,6 +35,9 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     const unwrap_unchecked = args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_unchecked");
     const cloning = args.len == 0 and std.mem.eql(u8, meth_name, "clone");
     var recv = initial;
+    // Autoderef would discard the owned message representation of Box<dyn Error>.
+    if (args.len == 0 and self.isBoxedError(recv.ty) and std.mem.eql(u8, meth_name, "to_string"))
+        return displayString(self, recv);
     if (args.len == 1 and std.mem.eql(u8, meth_name, "read_exact"))
         return readExact(self, recv_node, recv, recv_lv, args[0]);
     const manual_ty = self.tctx.derefAll(recv.ty);
@@ -133,7 +137,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             if (self.ws.interner.lookup(owner_name)) |owner| {
                 const method = try self.ws.interner.intern(self.gpa, meth_name);
                 if (self.res.lookupMethodOrTraitDefault(owner, method)) |item|
-                    return self.emitGenericItemCall(item, recv.ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+                    return emitGenericItemCallWithReceiver(self, item, recv.ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
             }
         }
     }
@@ -300,7 +304,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         }
         const method = try self.ws.interner.intern(self.gpa, meth_name);
         if (self.res.lookupMethodOrTraitDefault(owner, method)) |item|
-            return self.emitGenericItemCall(item, buffer_ty, recv, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            return emitGenericItemCallWithReceiver(self, item, buffer_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
         if (args.len == 0 and std.mem.eql(u8, self.ws.interner.get(owner), "OsString")) {
             if (std.mem.eql(u8, meth_name, "as_encoded_bytes")) return self.coerceToByteSlice(try self.loadThroughRefs(recv));
             if (std.mem.eql(u8, meth_name, "into_vec")) return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = recv.val };
@@ -348,4 +352,10 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         .unwrap_unchecked = unwrap_unchecked,
     };
     return @import("cells_iter.zig").dispatch(self, context, recv);
+}
+
+pub fn displayString(self: *FnLowerer, recv: Val) anyerror!Val {
+    const dest = try self.newBuffer(try self.tctx.internString(self.gpa));
+    try self.formatValue(dest, recv, "");
+    return dest;
 }

@@ -125,6 +125,24 @@ pub fn emitGenericItemCall(
     turbofish: ?[2]u32,
     hint_ty: TypeId,
 ) anyerror!Val {
+    return emitGenericItemCallWithReceiver(self, item_id, self_ty, self_recv, parser.null_node, arg_nodes, turbofish, hint_ty);
+}
+
+fn consumeReceiver(self: *FnLowerer, node: NodeIndex, spec: anytype) !void {
+    if (node != parser.null_node and spec.param_len != 0 and spec.params[0].is_self and !isPtrType(self.tctx, spec.params[0].ty))
+        try self.consumeLocal(node, .move);
+}
+
+pub fn emitGenericItemCallWithReceiver(
+    self: *FnLowerer,
+    item_id: ItemId,
+    self_ty: TypeId,
+    self_recv: ?Val,
+    recv_node: NodeIndex,
+    arg_nodes: []const NodeIndex,
+    turbofish: ?[2]u32,
+    hint_ty: TypeId,
+) anyerror!Val {
     const fi = self.res.items.items(.file_id)[item_id];
     const node = self.res.items.items(.ast_node)[item_id];
     const target_ast = &self.ws.files.items(.ast)[fi];
@@ -139,6 +157,7 @@ pub fn emitGenericItemCall(
     // A constructor can depend on impl generics even when the function declares none.
     var owner_ty = self_ty;
     var effective_recv = self_recv;
+    var receiver_node = recv_node;
     var effective_args = arg_nodes;
     if (effective_recv == null and finfo.params.len != 0 and
         target_ast.nodes.items(.lhs)[finfo.params[0]] == parser.null_node and effective_args.len != 0)
@@ -146,6 +165,7 @@ pub fn emitGenericItemCall(
         const recv_val = try self.lowerExpr(effective_args[0]);
         if (self.recovering and recv_val.ty == typeck.TY_ERROR) return self.poisonVal();
         effective_recv = recv_val;
+        receiver_node = effective_args[0];
         effective_args = effective_args[1..];
         const recv_owner = receiverItem(self.tctx, owner_ty);
         if (recv_owner != NONE and self.instantiatedOwner(recv_owner, owner_ty) == null) {
@@ -171,6 +191,7 @@ pub fn emitGenericItemCall(
     }
     if (gparams.len == 0 and owner_params.len == 0) {
         const callee_id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item_id, owner_ty, @splat(typeck.TY_ERROR));
+        try consumeReceiver(self, receiver_node, &self.out.fn_specs.items[callee_id]);
         return self.emitDirectCall(callee_id, effective_recv, effective_args);
     }
 
@@ -408,9 +429,11 @@ pub fn emitGenericItemCall(
     for (eval_args[0..n_args]) |arg| {
         if (self.tctx.types.items(.tag)[arg.ty] == .ref_mut and self.iterators.contains(arg.val)) {
             const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item_id, owner_ty, type_args, const_args, true);
+            try consumeReceiver(self, receiver_node, &spec);
             return self.inlineIteratorCall(&spec, effective_recv, eval_args[0..n_args]);
         }
     }
     const callee_id = try ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tctx, self.out, item_id, owner_ty, type_args, const_args);
+    try consumeReceiver(self, receiver_node, &self.out.fn_specs.items[callee_id]);
     return self.emitPreEvaluatedCall(callee_id, effective_recv, eval_args[0..n_args]);
 }

@@ -7,6 +7,7 @@ const isPairType = root.isPairType;
 const FnLowerer = root.FnLowerer;
 const pointerOp = FnLowerer.pointerOp;
 const CallSite = @import("dispatch.zig").CallSite;
+const lowerOwnedArgument = @import("construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("construct.zig").lowerArgument;
 const inferChannelElement = @import("threads.zig").inferChannelElement;
 const typeHasUnknown = @import("inference.zig").typeHasUnknown;
@@ -46,11 +47,11 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
             return try self.iteratorHandle(try self.iteratorSource(none, false) orelse return error.UnsupportedConstruct);
         }
         if (args.len == 1 and std.mem.eql(u8, name, "once")) {
-            const single = try self.emitOptionSome((try lowerArgument(self, args[0], item_hint) orelse return try self.poisonVal()), typeck.TY_ERROR);
+            const single = try self.emitOptionSome((try lowerOwnedArgument(self, args[0], item_hint) orelse return try self.poisonVal()), typeck.TY_ERROR);
             return try self.iteratorHandle(try self.iteratorSource(single, false) orelse return error.UnsupportedConstruct);
         }
         if (args.len == 1 and std.mem.eql(u8, name, "repeat")) {
-            const value = (try lowerArgument(self, args[0], item_hint) orelse return try self.poisonVal());
+            const value = (try lowerOwnedArgument(self, args[0], item_hint) orelse return try self.poisonVal());
             return try self.iteratorHandle(.{
                 .source = value,
                 .builtin = .repeat,
@@ -101,7 +102,8 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
             return try self.parseValue(target, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
         }
     }
-    if (args.len == 0 and segs.len >= 2 and std.mem.eql(u8, last_str, "channel") and
+    const bounded = args.len == 1 and std.mem.eql(u8, last_str, "sync_channel");
+    if ((bounded or (args.len == 0 and std.mem.eql(u8, last_str, "channel"))) and segs.len >= 2 and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mpsc"))
     {
         const elem = if (path_turbofish) |span|
@@ -118,11 +120,15 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         };
         const concrete = if (typeHasUnknown(self.tctx, elem)) try inferChannelElement(self, call_node) else elem;
         if (typeHasUnknown(self.tctx, concrete)) return error.UnsupportedConstruct;
-        // The deferred consumer sees the shared Vec header even after reserve
-        // relocates its backing storage. The fourth word records receiver drop.
+        const capacity = if (bounded)
+            try self.toScalar(try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal())
+        else
+            try self.b.constU64(std.math.maxInt(u64));
+        // Shared control pointer, capacity, rendezvous state and endpoint counts.
         const queue = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(32)});
         const zero = try self.b.constU64(0);
         for (0..4) |i| try self.b.store64(queue, zero, @intCast(i * 8));
+        try self.b.store64(queue, capacity, 8);
         var ends: [2]Val = undefined;
         for (&ends, [_][]const u8{ "Sender", "Receiver" }) |*end, name| {
             const ty = try self.tctx.channelEndpoint(self.gpa, self.ws, name, concrete);
@@ -138,18 +144,25 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         if (!self.isTerminated()) {
             // Guard ownership lives in the binding, not its borrowed reference.
             const sym = try self.localPathSym(arg);
-            var dropped_guard = false;
             if (sym != .empty) {
                 if (self.localIndex(sym)) |index| {
                     for (self.held_locks.items, 0..) |held, i| {
                         if (held.binding == index) {
-                            if (held.drop_item != null) dropped_guard = true;
+                            if (held.file_offset != null and held.drop_ty == value.ty) {
+                                try self.releaseGuard(i);
+                                return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+                            }
+                            if (held.drop_ty != typeck.TY_VOID) {
+                                try self.consumeLocal(arg, .move);
+                                break;
+                            }
                             try self.releaseGuard(i);
                         }
                     }
                 }
             }
-            if (!dropped_guard) try self.dropValue(value);
+            try self.consumeLocal(arg, .move);
+            try self.dropValue(value);
         }
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }

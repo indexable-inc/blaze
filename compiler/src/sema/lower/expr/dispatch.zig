@@ -189,6 +189,7 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
             for (vals, 0..) |v, i| {
                 const field = self.tupleField(ty, @intCast(i)) orelse return error.UnsupportedConstruct;
                 try self.emitStoreTyped(ptr, field.offset, field.ty, v);
+                try self.consumeLocal(elems[i], .move);
             }
             return .{ .kind = .agg_ptr, .ty = ty, .val = ptr };
         },
@@ -220,6 +221,8 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
                         try self.emitStoreTyped(ptr, offset, elem, v);
                 } else try self.b.store64(ptr, try self.b.constU64(0), offset);
             }
+            if (lo != null) try self.consumeLocal(lhs, .move);
+            if (hi != null) try self.consumeLocal(rhs, .move);
             return .{ .kind = .agg_ptr, .ty = range, .val = ptr };
         },
         .expr_if => return self.lowerIfExpr(lhs, rhs, hint_ty),

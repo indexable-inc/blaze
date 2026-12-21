@@ -40,7 +40,7 @@ pub const FnLowerer = struct {
     // Only accept locks whose lexical release point is known.
     lock_binding: NodeIndex = parser.null_node,
     lock_probe: NodeIndex = parser.null_node,
-    held_locks: std.ArrayListUnmanaged(struct { slot: ValueId, delta: ValueId = NONE, atomic: bool = false, depth: usize, binding: ?usize, file_offset: ?u32 = null, drop_item: ?ItemId = null, drop_ty: TypeId = typeck.TY_VOID }) = .empty,
+    held_locks: std.ArrayListUnmanaged(struct { slot: ValueId, delta: ValueId = NONE, atomic: bool = false, depth: usize, binding: ?usize, guard_ty: TypeId = typeck.TY_VOID, file_offset: ?u32 = null, drop_offset: u32 = 0, drop_item: ?ItemId = null, drop_ty: TypeId = typeck.TY_VOID }) = .empty,
     reported_location: bool = false,
     iterators: std.AutoHashMapUnmanaged(ValueId, IterSpec) = .empty,
     adapters: std.ArrayListUnmanaged(Adapter) = .empty,
@@ -90,7 +90,6 @@ pub const FnLowerer = struct {
         toks: [8]u32 = undefined,
         len: usize = 0,
     };
-
     const core_locals = @import("locals.zig");
     pub const noteError = core_locals.noteError;
     pub const clearNotedError = core_locals.clearNotedError;
@@ -131,6 +130,7 @@ pub const FnLowerer = struct {
     pub const emitTrap = core_memory_drops.emitTrap;
     pub const emitBoundsCheck = core_memory_drops.emitBoundsCheck;
     pub const consumeLocal = core_memory_drops.consumeLocal;
+    pub const consumeBinding = core_memory_drops.consumeBinding;
     pub const trackBindings = core_memory_drops.trackBindings;
     pub const moveFileTail = core_memory_drops.moveFileTail;
     pub const releaseGuard = core_memory_drops.releaseGuard;
@@ -172,7 +172,6 @@ pub const FnLowerer = struct {
     pub const formatDerivedDebug = lower_traits.formatDerivedDebug;
     pub const emitDebugBody = lower_traits.emitDebugBody;
     pub const debugField = lower_traits.debugField;
-
     pub const commandOutput = lower_stdlib.commandOutput;
     pub const newBuffer = lower_stdlib.newBuffer;
     pub const bufferElem = lower_stdlib.bufferElem;
@@ -300,7 +299,6 @@ pub const FnLowerer = struct {
     pub const pointerMath = lower_stdlib.pointerMath;
     pub const pointerOp = lower_stdlib.pointerOp;
     pub const pointerOperation = lower_stdlib.pointerOperation;
-
     pub const inferNoneOptionHint = lower_expr.inferNoneOptionHint;
     pub const localPathSym = lower_expr.localPathSym;
     pub const isEmptyArrayInit = lower_expr.isEmptyArrayInit;

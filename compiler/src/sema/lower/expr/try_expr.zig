@@ -23,6 +23,7 @@ pub fn lowerTryExpr(self: *FnLowerer, inner_node: NodeIndex, hint_ty: TypeId) an
     const inner = try self.lowerExprWithHint(inner_node, inner_hint);
     if (inner.ty >= self.tctx.types.len) return inner;
     const tag = self.tctx.types.items(.tag)[inner.ty];
+    if (tag == .result_ty or tag == .option_ty) try self.consumeLocal(inner_node, .move);
 
     if (tag == .result_ty) {
         const ok_ty = self.tctx.types.items(.a)[inner.ty];

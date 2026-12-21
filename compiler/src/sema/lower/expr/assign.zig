@@ -98,6 +98,7 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
             const layout = self.tctx.layoutOf(tuple.ty);
             slot = try self.emitEntryAlloca(layout.size, layout.@"align");
             try self.emitCopyBytes(slot, tuple.val, layout.size);
+            try self.consumeLocal(source.expr, .move);
         }
         for (targets, 0..) |target, i| {
             const field = self.tupleField(tuple.ty, @intCast(i)) orelse return error.UnsupportedConstruct;
@@ -211,6 +212,14 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
                     },
                     .agg_slot => {
+                        if (op_tag == .eq and !self.isTerminated()) {
+                            if (source == .expr) try self.consumeLocal(source.expr, .move);
+                            for (self.held_locks.items, 0..) |held, index| {
+                                if (held.binding != li or held.drop_ty == typeck.TY_VOID) continue;
+                                try self.releaseGuard(index);
+                                try self.b.store64(held.delta, try self.b.constU64(1), 0);
+                            }
+                        }
                         try self.emitStoreTyped(loc.slot_a, 0, loc.ty, rv);
                         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
                     },
@@ -239,6 +248,7 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
         }
         if (op_tag == .eq) {
             try self.emitStoreTyped(lv.ptr, 0, lv.ty, rv);
+            if (source == .expr) try self.consumeLocal(source.expr, .move);
         } else {
             const old_val = try self.emitLoadTyped(lv.ptr, 0, lv.ty);
             if (self.tctx.isInt128(lv.ty)) {

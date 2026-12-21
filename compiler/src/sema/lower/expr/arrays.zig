@@ -126,6 +126,7 @@ pub fn lowerArrayLit(self: *FnLowerer, span_s: u32, span_e: u32, hint_ty: TypeId
     const slot = try self.emitEntryAlloca(@max(total, 8), @max(elem_l.@"align", 8));
     for (lowered_vals.items, 0..) |v, i| {
         try self.emitStoreTyped(slot, @intCast(i * stride), elem_ty, v);
+        try self.consumeLocal(elems[i], .move);
     }
     const arr_ty = try self.tctx.internArray(self.gpa, elem_ty, @intCast(elems.len));
     return .{ .kind = .agg_ptr, .ty = arr_ty, .val = slot };
@@ -248,6 +249,7 @@ pub fn lowerArrayRepeat(self: *FnLowerer, val_node: NodeIndex, count_node: NodeI
         self.b.switchToBlock(done);
         try self.b.sealBlock(done);
     }
+    if (count == 1) try self.consumeLocal(val_node, .move);
     const arr_ty = try self.tctx.internArray(self.gpa, elem_ty, count);
     return .{ .kind = .agg_ptr, .ty = arr_ty, .val = slot };
 }

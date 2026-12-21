@@ -291,7 +291,11 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
             }
         } else {
             try self.pushVec(vec, value);
-            for (args[1..]) |arg| try self.pushVec(vec, try self.lowerExprWithHint(arg, elem));
+            try self.consumeLocal(args[0], .move);
+            for (args[1..]) |arg| {
+                try self.pushVec(vec, try self.lowerExprWithHint(arg, elem));
+                try self.consumeLocal(arg, .move);
+            }
         }
         return vec;
     }

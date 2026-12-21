@@ -11,6 +11,7 @@ const other_code = FnLowerer.other_code;
 const io_custom_tag = FnLowerer.io_custom_tag;
 const io_kind_tag = FnLowerer.io_kind_tag;
 const CallSite = @import("dispatch.zig").CallSite;
+const lowerOwnedArgument = @import("construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("construct.zig").lowerArgument;
 const segmentTurbofish = @import("generic_call.zig").segmentTurbofish;
 
@@ -164,7 +165,7 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
                 try self.tctx.internPtr(self.gpa, self.tctx.derefType(hint_ty), true)
             else
                 typeck.TY_ERROR;
-            var input = (try lowerArgument(self, args[0], input_hint) orelse return try self.poisonVal());
+            var input = (try lowerOwnedArgument(self, args[0], input_hint) orelse return try self.poisonVal());
             const required: typeck.TypeTag = if (into) .box_ty else .ptr_mut;
             if (self.tctx.types.items(.tag)[input.ty] != required) return error.UnsupportedConstruct;
             if (input.kind != .slice and input.kind != .scalar) return error.UnsupportedConstruct;
@@ -180,7 +181,7 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
                     self.tctx.types.items(.a)[hint_ty]
                 else
                     typeck.TY_ERROR;
-                const payload = (try lowerArgument(self, args[0], inner) orelse return try self.poisonVal());
+                const payload = (try lowerOwnedArgument(self, args[0], inner) orelse return try self.poisonVal());
                 return try self.newLock(payload, if (std.mem.eql(u8, namespace, "RefCell"))
                     try self.tctx.internRefCell(self.gpa, payload.ty)
                 else
@@ -232,11 +233,11 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
             const hinted = hinted_inner != typeck.TY_ERROR and hinted_inner < self.tctx.types.len and
                 self.tctx.types.items(.tag)[hinted_inner] != .generic_param and
                 self.tctx.types.items(.tag)[hinted_inner] != .type_var;
-            const value = (try lowerArgument(self, args[0], if (hinted) hinted_inner else typeck.TY_ERROR) orelse return try self.poisonVal());
+            const value = (try lowerOwnedArgument(self, args[0], if (hinted) hinted_inner else typeck.TY_ERROR) orelse return try self.poisonVal());
             return try self.cellValue(value, try self.tctx.internCell(self.gpa, if (hinted) hinted_inner else value.ty, std.mem.eql(u8, namespace, "UnsafeCell")));
         }
         if (std.mem.eql(u8, last_str, "black_box") and (segs.len == 1 or std.mem.eql(u8, namespace, "hint")))
-            return try self.lowerExprWithHint(args[0], hint_ty);
+            return try lowerOwnedArgument(self, args[0], hint_ty) orelse return try self.poisonVal();
     }
 
     if (scoped_owner == null and segs.len >= 2 and args.len == 1 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "Cow")) {
@@ -244,7 +245,7 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
         const from = std.mem.eql(u8, last_str, "from");
         if (from or owned or std.mem.eql(u8, last_str, "Borrowed")) {
             const hinted = hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .cow_ty;
-            const source = (try lowerArgument(self, args[0], if (owned and hinted) try self.cowOwnedType(hint_ty) else typeck.TY_ERROR) orelse return try self.poisonVal());
+            const source = (try lowerOwnedArgument(self, args[0], if (owned and hinted) try self.cowOwnedType(hint_ty) else typeck.TY_ERROR) orelse return try self.poisonVal());
             if (from) return try self.cowFrom(source, hint_ty);
             return try self.makeCow(source, owned, hint_ty);
         }
@@ -306,7 +307,7 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
             self.tctx.types.items(.a)[opt_hint]
         else
             typeck.TY_ERROR;
-        const iv = (try lowerArgument(self, args[0], inner_hint) orelse return try self.poisonVal());
+        const iv = (try lowerOwnedArgument(self, args[0], inner_hint) orelse return try self.poisonVal());
         return try self.emitOptionSome(iv, opt_hint);
     }
     const is_ok = std.mem.eql(u8, last_str, "Ok");
@@ -316,7 +317,7 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
             (if (is_ok) self.tctx.types.items(.a)[result_hint] else self.tctx.types.items(.b)[result_hint])
         else
             typeck.TY_ERROR;
-        const payload = (try lowerArgument(self, args[0], payload_hint) orelse return try self.poisonVal());
+        const payload = (try lowerOwnedArgument(self, args[0], payload_hint) orelse return try self.poisonVal());
         return if (is_ok) try self.emitResultOk(payload, result_hint) else try self.emitResultErr(payload, result_hint);
     }
 

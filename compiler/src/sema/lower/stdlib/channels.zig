@@ -119,7 +119,23 @@ fn receiverAnnotation(self: *FnLowerer, recv_node: NodeIndex) !?TypeId {
 // Bit zero marks receiver drop. The upper bits count extra senders,
 // wrapping to all ones when the final sender drops.
 pub const ChannelState = struct {
+    const bound = 8;
+    const received = 16;
     pub const offset = 24;
+
+    pub fn drop(self: *FnLowerer, queue: ValueId, receiver: bool) anyerror!void {
+        const b = &self.b;
+        const ctrl = try ChannelCtrl.lock(self, queue);
+        const state = try b.load64(queue, offset);
+        const next = if (receiver)
+            try b.bitOr(state, try b.constU64(receiver_closed))
+        else
+            try b.sub(state, try b.constU64(sender_step));
+        try b.store64(queue, next, offset);
+        try ChannelCtrl.wake(self, ctrl);
+        try ChannelCtrl.unlock(self, ctrl);
+    }
+
     pub const receiver_closed = 1;
     pub const sender_step = 2;
     pub const disconnected = std.math.maxInt(u64) - 1;
@@ -217,7 +233,14 @@ const ChannelCtrl = struct {
             try self.emitStoreTyped(try b.gep(try b.load64(ctrl, data), tail, stride), 0, value.ty, value);
         }
         try b.store64(ctrl, try b.add(count, one), len);
-        try invoke(self, "pthread_cond_signal", &.{try b.gep(ctrl, try b.constU64(cond), 1)});
+        try wake(self, ctrl);
+    }
+
+    // Producers and the consumer share one condition. Waking a single
+    // producer can leave the receiver asleep with a full queue.
+    fn wake(self: *FnLowerer, ctrl: ValueId) !void {
+        const b = &self.b;
+        try invoke(self, "pthread_cond_broadcast", &.{try b.gep(ctrl, try b.constU64(cond), 1)});
     }
 
     fn realtime(self: *FnLowerer, ts: ValueId) !ValueId {
@@ -259,7 +282,6 @@ const ChannelCtrl = struct {
             b.switchToBlock(wait);
             try b.sealBlock(wait);
             const now = try realtime(self, ts);
-            // Drop updates the sender count without signaling the condition.
             var until = try b.add(now, try b.constU64(2 * std.time.ns_per_ms));
             if (deadline) |limit| {
                 const pending = try b.createBlock();
@@ -292,6 +314,8 @@ const ChannelCtrl = struct {
             try b.store64(ctrl, try b.bitAnd(try b.add(start, one), mask), head);
         }
         try b.store64(ctrl, try b.sub(count, one), len);
+        try b.store64(queue, try b.add(try b.load64(queue, ChannelState.received), one), ChannelState.received);
+        try wake(self, ctrl);
         try b.jump(done);
         b.switchToBlock(done);
         try b.sealBlock(done);
@@ -373,25 +397,59 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
     }
     if (sender) {
         const value = sent orelse (try lowerArgument(self, args[0], elem) orelse return try self.poisonVal());
+        try self.consumeLocal(args[0], .move);
         if (value.ty != elem) return error.UnsupportedConstruct;
-        const err = try self.tctx.createAnonStruct(self.gpa, try self.ws.interner.intern(self.gpa, "$mpsc::SendError"), &.{.empty}, &.{elem});
-        const result_ty = try self.tctx.internResult(self.gpa, typeck.TY_VOID, err);
+        const result_ty = try sendResult(self, elem);
         const result = try self.emitResultOk(.{ .kind = .void_val, .ty = typeck.TY_VOID }, result_ty);
         const ctrl = try ChannelCtrl.lock(self, queue);
+        const bound = try b.load64(queue, ChannelState.bound);
+        const zero = try b.constU64(0);
+        const rendezvous = try b.cmp(.cmp_eq, bound, zero);
+        const capacity = try b.select(.u64, rendezvous, try b.constU64(1), bound);
+        const condition = try b.gep(ctrl, try b.constU64(ChannelCtrl.cond), 1);
+        const check = try b.createBlock();
+        const space = try b.createBlock();
+        const wait = try b.createBlock();
+        const ack = try b.createBlock();
+        const pending = try b.createBlock();
+        const wait_ack = try b.createBlock();
         const push = try b.createBlock();
         const closed = try b.createBlock();
         const done = try b.createBlock();
+        try b.jump(check);
+        b.switchToBlock(check);
         const state = try b.load64(queue, ChannelState.offset);
-        try b.branch(try b.bitAnd(state, try b.constU64(ChannelState.receiver_closed)), closed, push);
+        try b.branch(try b.bitAnd(state, try b.constU64(ChannelState.receiver_closed)), closed, space);
+        b.switchToBlock(space);
+        try b.sealBlock(space);
+        try b.branch(try b.cmp(.cmp_ult, try b.load64(ctrl, ChannelCtrl.len), capacity), push, wait);
+        b.switchToBlock(wait);
+        try b.sealBlock(wait);
+        try ChannelCtrl.invoke(self, "pthread_cond_wait", &.{ condition, ctrl });
+        try b.jump(check);
+        try b.sealBlock(check);
         b.switchToBlock(closed);
-        try b.sealBlock(closed);
         try b.store64(result.val, try b.constU64(1), 0);
         try self.emitStoreTyped(result.val, 8, elem, value);
         try b.jump(done);
         b.switchToBlock(push);
         try b.sealBlock(push);
+        // A zero bound permits one outstanding offer. Its sender waits
+        // for a dequeue, even if another sender refills the slot first.
+        const before = try b.load64(queue, ChannelState.received);
         try ChannelCtrl.push(self, ctrl, value);
-        try b.jump(done);
+        try b.branch(rendezvous, ack, done);
+        b.switchToBlock(ack);
+        try b.branch(try b.cmp(.cmp_eq, before, try b.load64(queue, ChannelState.received)), pending, done);
+        b.switchToBlock(pending);
+        try b.sealBlock(pending);
+        try b.branch(try b.bitAnd(try b.load64(queue, ChannelState.offset), try b.constU64(ChannelState.receiver_closed)), closed, wait_ack);
+        try b.sealBlock(closed);
+        b.switchToBlock(wait_ack);
+        try b.sealBlock(wait_ack);
+        try ChannelCtrl.invoke(self, "pthread_cond_wait", &.{ condition, ctrl });
+        try b.jump(ack);
+        try b.sealBlock(ack);
         b.switchToBlock(done);
         try b.sealBlock(done);
         try ChannelCtrl.unlock(self, ctrl);
@@ -414,4 +472,9 @@ pub fn mpscMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, arg
     const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
     try ChannelCtrl.receive(self, queue, slot, elem, if (timeout) .timed else if (poll) .poll else .blocking, ns);
     return .{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
+}
+
+pub fn sendResult(self: *FnLowerer, elem: TypeId) !TypeId {
+    const err = try self.tctx.createAnonStruct(self.gpa, try self.ws.interner.intern(self.gpa, "$mpsc::SendError"), &.{.empty}, &.{elem});
+    return self.tctx.internResult(self.gpa, typeck.TY_VOID, err);
 }

@@ -66,11 +66,23 @@ pub fn invokeInlineCallableZero(self: *FnLowerer, fn_node: NodeIndex, hint_ty: T
     }
     if (tag == .expr_path) {
         const segs = self.collectPathSegments(a.nodes.items(.lhs)[fn_node], a.nodes.items(.rhs)[fn_node]);
-        if (segs.len >= 2 and self.tctx.types.items(.tag)[hint_ty] == .vec_ty and
-            std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), if (self.isDeque(hint_ty)) "VecDeque" else "Vec") and
-            std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 1]), "new") and
-            (try self.scopedOwner(segs)) == null)
-            return self.emitDefaultValue(hint_ty);
+        if (segs.len >= 2 and (try self.scopedOwner(segs)) == null) {
+            const owner = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+            const method = self.tokSlice(segs.toks[segs.len - 1]);
+            if (std.mem.eql(u8, method, "new")) {
+                if (std.mem.eql(u8, owner, "String"))
+                    return self.newBuffer(try self.tctx.internString(self.gpa));
+                if (std.mem.eql(u8, owner, "PathBuf"))
+                    return self.newBuffer(try self.pathBufType());
+                if (hint_ty != typeck.TY_ERROR and ((self.tctx.types.items(.tag)[hint_ty] == .vec_ty and
+                    std.mem.eql(u8, owner, if (self.isDeque(hint_ty)) "VecDeque" else "Vec")) or
+                    std.mem.eql(u8, owner, "HashMap") or std.mem.eql(u8, owner, "BTreeMap") or
+                    std.mem.eql(u8, owner, "HashSet") or std.mem.eql(u8, owner, "BTreeSet")))
+                    return self.emitDefaultValue(hint_ty);
+            }
+            if (std.mem.eql(u8, owner, "Default") and std.mem.eql(u8, method, "default") and hint_ty != typeck.TY_ERROR)
+                return self.emitDefaultValue(hint_ty);
+        }
         if (segs.len == 1) {
             const sym = try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[0]));
             if (self.lookupLocal(sym)) |loc| {

@@ -139,19 +139,20 @@ pub fn mayNeedDrop(self: *FnLowerer, ty: TypeId) bool {
     return mayNeedDropDepth(self, ty, &visited, &len, false);
 }
 
-pub fn ownsWriter(self: *FnLowerer, ty: TypeId) bool {
+pub fn needsScopeDrop(self: *FnLowerer, ty: TypeId) bool {
     var visited: [64]TypeId = undefined;
     var len: usize = 0;
     return mayNeedDropDepth(self, ty, &visited, &len, true);
 }
 
-fn mayNeedDropDepth(self: *FnLowerer, ty: TypeId, visited: *[64]TypeId, visited_len: *usize, comptime writers: bool) bool {
+fn mayNeedDropDepth(self: *FnLowerer, ty: TypeId, visited: *[64]TypeId, visited_len: *usize, comptime scoped: bool) bool {
     const tc = self.tctx;
     if (ty >= tc.types.len or std.mem.indexOfScalar(TypeId, visited[0..visited_len.*], ty) != null) return false;
     if (self.bufWriterInner(ty) != null) return true;
+    if (scoped and tc.types.items(.tag)[ty] == .struct_ty and tc.layoutOf(ty).size != 0 and hasDestructor(self, ty)) return true;
     const tag = tc.types.items(.tag)[ty];
-    if (writers) switch (tag) {
-        .option_ty, .mutex_ty, .cell_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
+    if (scoped) switch (tag) {
+        .array, .option_ty, .mutex_ty, .cell_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
         else => return false,
     };
     const inner = tc.types.items(.a)[ty];
@@ -165,20 +166,20 @@ fn mayNeedDropDepth(self: *FnLowerer, ty: TypeId, visited: *[64]TypeId, visited_
         else => return false,
     }
     // Track the active path only. At the depth limit conservatively retain drop glue.
-    if (visited_len.* == visited.len) return !writers;
+    if (visited_len.* == visited.len) return !scoped;
     visited[visited_len.*] = ty;
     visited_len.* += 1;
     defer visited_len.* -= 1;
     if (tag == .tuple) {
         for (tc.extra_types.items[inner..][0..extra]) |elem|
-            if (mayNeedDropDepth(self, elem, visited, visited_len, writers)) return true;
+            if (mayNeedDropDepth(self, elem, visited, visited_len, scoped)) return true;
         return false;
     }
     if (tag != .struct_ty and tag != .enum_ty)
-        return mayNeedDropDepth(self, inner, visited, visited_len, writers) or
-            (tag == .result_ty and mayNeedDropDepth(self, extra, visited, visited_len, writers));
+        return mayNeedDropDepth(self, inner, visited, visited_len, scoped) or
+            (tag == .result_ty and mayNeedDropDepth(self, extra, visited, visited_len, scoped));
 
-    if (!writers) {
+    if (!scoped) {
         inline for (standard_streams) |stream| {
             if (tc.hostType(stream.guard) == ty) return false;
         }
@@ -188,17 +189,13 @@ fn mayNeedDropDepth(self: *FnLowerer, ty: TypeId, visited: *[64]TypeId, visited_
         if (tc.structNameSym(ty)) |owner| {
             const name = self.ws.interner.get(owner);
             if (std.mem.eql(u8, name, "$mpsc::Sender") or std.mem.eql(u8, name, "$mpsc::Receiver")) return true;
-            if (self.ws.interner.lookup("Drop")) |ts| {
-                if (self.ws.interner.lookup("drop")) |ms| {
-                    if (self.lookupTraitMethod(ty, owner, ts, ms) != null) return true;
-                }
-            }
+            if (hasDestructor(self, ty)) return true;
         }
     }
     if (tag == .struct_ty) {
         const start = tc.structs.items(.field_start)[inner];
         for (tc.fields.items(.ty)[start..][0..tc.structs.items(.field_len)[inner]]) |field_ty|
-            if (mayNeedDropDepth(self, field_ty, visited, visited_len, writers)) return true;
+            if (mayNeedDropDepth(self, field_ty, visited, visited_len, scoped)) return true;
         return false;
     }
     if (!tc.enumHasPayload(ty)) return false;
@@ -207,7 +204,7 @@ fn mayNeedDropDepth(self: *FnLowerer, ty: TypeId, visited: *[64]TypeId, visited_
         const start = tc.enum_variants.items(.payload_start)[first + i];
         const len = tc.enum_variants.items(.payload_len)[first + i];
         for (tc.enum_payload_tys.items[start..][0..len]) |payload|
-            if (mayNeedDropDepth(self, payload, visited, visited_len, writers)) return true;
+            if (mayNeedDropDepth(self, payload, visited, visited_len, scoped)) return true;
     }
     return false;
 }
@@ -340,12 +337,7 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
         if (std.mem.eql(u8, name, "$mpsc::Receiver") or std.mem.eql(u8, name, "$mpsc::Sender")) {
             const ChannelState = @import("../stdlib.zig").ChannelState;
             const queue = if (value.kind == .scalar) value.val else try b.load64(value.val, 0);
-            const state = try b.load64(queue, ChannelState.offset);
-            const next = if (std.mem.eql(u8, name, "$mpsc::Receiver"))
-                try b.bitOr(state, try b.constU64(ChannelState.receiver_closed))
-            else
-                try b.sub(state, try b.constU64(ChannelState.sender_step));
-            try b.store64(queue, next, ChannelState.offset);
+            try ChannelState.drop(self, queue, std.mem.eql(u8, name, "$mpsc::Receiver"));
             if (value.kind != .scalar) try b.store64(value.val, try b.constU64(0), 0);
             return;
         }
@@ -414,15 +406,23 @@ pub fn visitFields(self: *FnLowerer, dest: ?ValueId, source: ValueId, ty: TypeId
     return walkFields(self, if (dest) |out| .{ .clone = out } else .drop, source, ty);
 }
 
-pub fn dropWriters(self: *FnLowerer, value: Val) anyerror!void {
-    if (self.bufWriterInner(value.ty) != null) return self.dropValue(value);
+pub fn hasDestructor(self: *FnLowerer, ty: TypeId) bool {
+    const owner = self.tctx.structNameSym(ty) orelse return false;
+    const trait_sym = self.ws.interner.lookup("Drop") orelse return false;
+    const method = self.ws.interner.lookup("drop") orelse return false;
+    return self.lookupTraitMethod(ty, owner, trait_sym, method) != null;
+}
+
+pub fn dropScopedFields(self: *FnLowerer, value: Val) anyerror!void {
+    if (self.bufWriterInner(value.ty) != null or hasDestructor(self, value.ty)) return self.dropValue(value);
     const tag = self.tctx.types.items(.tag)[value.ty];
-    if (tag == .mutex_ty or tag == .cell_ty) return @as(FieldAction, .writers).field(self, value.val, if (tag == .mutex_ty) 8 else 0, self.tctx.types.items(.a)[value.ty]);
-    try walkFields(self, .writers, value.val, value.ty);
+    if (tag == .array) return self.dropValue(value);
+    if (tag == .mutex_ty or tag == .cell_ty) return @as(FieldAction, .scoped).field(self, value.val, if (tag == .mutex_ty) 8 else 0, self.tctx.types.items(.a)[value.ty]);
+    try walkFields(self, .scoped, value.val, value.ty);
 }
 
 const FieldAction = union(enum) {
-    writers,
+    scoped,
     clone: ValueId,
     drop,
     hash: struct { hasher: Val, helpers: *HashHelpers },
@@ -432,7 +432,7 @@ const FieldAction = union(enum) {
         switch (action) {
             .clone => |out| try self.visitField(out, source, offset, ty),
             .drop => try self.visitField(null, source, offset, ty),
-            .writers => if (ownsWriter(self, ty)) try dropWriters(self, try self.emitLoadTyped(source, offset, ty)),
+            .scoped => if (needsScopeDrop(self, ty)) try dropScopedFields(self, try self.emitLoadTyped(source, offset, ty)),
             .hash => |h| try hashValue(self, try self.emitLoadTyped(source, offset, ty), h.hasher, ty, h.helpers),
         }
     }
@@ -446,7 +446,7 @@ pub fn walkFields(self: *FnLowerer, action: FieldAction, source: ValueId, ty: Ty
         const discr = try self.b.load64(source, 0);
         switch (action) {
             .clone => |out| try self.b.store64(out, discr, 0),
-            .drop, .writers => {},
+            .drop, .scoped => {},
             .hash => |h| try hashScalar(self, h.hasher, .{ .kind = .scalar, .ty = typeck.TY_U64, .val = discr }),
         }
         const count: u32 = switch (tag) {

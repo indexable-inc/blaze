@@ -60,7 +60,7 @@ pub const MonoKey = struct {
     const_args: [4]u64 = @splat(0),
 };
 
-pub const ClosureAbi = enum { environment, function_pointer };
+pub const ClosureAbi = enum { environment, owned_environment, function_pointer };
 
 pub const ClosureCallKey = struct {
     abi: ClosureAbi,
@@ -90,6 +90,7 @@ pub const MonoFnSpec = struct {
     self_ty: TypeId,
     subst: typeck.TypeSubst = .{},
     closure_id: u32 = NONE,
+    closure_abi: ClosureAbi = .environment,
     params: [max_params]MonoParamSpec = undefined,
     param_len: u8 = 0,
     ret_ty: TypeId = typeck.TY_VOID,

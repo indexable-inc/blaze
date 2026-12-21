@@ -1,3 +1,4 @@
+const lowerOwnedArgument = @import("../call/construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("../call.zig").lowerArgument;
 const root = @import("../../lower.zig");
 const std = root.std;
@@ -102,9 +103,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         if (replacing or resetting or (args.len == 0 and (reading or writing or direct))) {
             const cell = try self.loadThroughRefs(recv);
             const inner = self.tctx.types.items(.a)[cell_ty];
+            if (taking) try self.consumeLocal(recv_node, .move);
             const ptr = try self.b.gep(cell.val, try self.b.constU64(8), 1);
             if (replacing or resetting) {
-                const replacement = if (replacing) (try lowerArgument(self, args[0], inner) orelse return self.poisonVal()) else try self.emitDefaultValue(inner);
+                const replacement = if (replacing) (try lowerOwnedArgument(self, args[0], inner) orelse return self.poisonVal()) else try self.emitDefaultValue(inner);
                 try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, try self.b.load64(cell.val, 0), try self.b.constU64(0)));
                 var old = try self.emitLoadTyped(ptr, 0, inner);
                 if (old.kind == .agg_ptr) {
@@ -148,6 +150,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                 const payload = try self.emitLoadTyped(ptr, 0, inner);
                 return if (ref_cell) payload else self.emitResultOk(payload, try self.tctx.internResult(self.gpa, inner, try poisonErrorType(self, inner)));
             }
+            const guard = try self.tctx.internRef(self.gpa, inner, !reading);
             const change = try self.b.select(.u64, available, increment, zero);
             if (atomic and self.lock_probe == call_node) {
                 _ = try self.b.atomicRmwSub(.u64, cell.val, change);
@@ -162,9 +165,9 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                     .delta = delta,
                     .depth = self.loops.items.len,
                     .binding = if (bound) self.locals.items.len else null,
+                    .guard_ty = guard,
                 });
             }
-            const guard = try self.tctx.internRef(self.gpa, inner, !reading);
             const reference = Val{ .kind = .scalar, .ty = guard, .val = ptr };
             if (ref_cell and !nonblocking) return reference;
             // A failed try-lock has no guard to recover.
@@ -221,6 +224,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         return self.atomicMethod(try self.loadThroughRefs(recv), meth_name, args);
     if (self.tctx.types.items(.tag)[cell_ty] == .cell_ty) {
         const cell = try self.loadThroughRefs(recv);
+        if (args.len == 0 and std.mem.eql(u8, meth_name, "into_inner")) try self.consumeLocal(recv_node, .move);
         const inner = self.tctx.types.items(.a)[cell_ty];
         if (self.tctx.isMaybeUninit(cell_ty)) {
             if (args.len == 0 and (std.mem.eql(u8, meth_name, "assume_init") or std.mem.eql(u8, meth_name, "assume_init_read"))) {
@@ -240,7 +244,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             if (args.len == 0 and (mutable or std.mem.eql(u8, meth_name, "as_ptr")))
                 return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, inner, mutable), .val = cell.val };
             if (args.len == 1 and std.mem.eql(u8, meth_name, "write")) {
-                try self.emitStoreTyped(cell.val, 0, inner, (try lowerArgument(self, args[0], inner) orelse return self.poisonVal()));
+                try self.emitStoreTyped(cell.val, 0, inner, (try lowerOwnedArgument(self, args[0], inner) orelse return self.poisonVal()));
                 return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, inner, true), .val = cell.val };
             }
             return error.UnsupportedConstruct;
@@ -264,7 +268,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         }
         if (set or replace or take) {
             // Evaluate first, since the argument can itself mutate this Cell.
-            const next = if (take) try self.emitDefaultValue(inner) else (try lowerArgument(self, args[0], inner) orelse return self.poisonVal());
+            const next = if (take) try self.emitDefaultValue(inner) else (try lowerOwnedArgument(self, args[0], inner) orelse return self.poisonVal());
             // set is replace followed by dropping the displaced value. A
             // destructor observing this Cell must see the new payload.
             const old = if (set and try self.isCopyPayload(inner)) null else try self.emitSnapshot(cell.val, inner);

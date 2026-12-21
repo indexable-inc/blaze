@@ -195,7 +195,13 @@ pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, re
         try self.traitBoundTarget(recv_node, recv.ty, if (as_mut) .AsMut else .AsRef)
     else
         hint_ty;
-    return self.dispatchMethod(call_node, recv_node, meth_name, target, recv, recv_lv, 0);
+    const result = try self.dispatchMethod(call_node, recv_node, meth_name, target, recv, recv_lv, 0);
+    // A borrowed write on an owned temporary must release the pipe before
+    // the next statement can wait for the child to read EOF.
+    if (recv_lv == null and self.tctx.hostType(.ChildStdin) == recv.ty and
+        (std.mem.eql(u8, meth_name, "write_all") or std.mem.eql(u8, meth_name, "write") or std.mem.eql(u8, meth_name, "flush")))
+        try self.dropValue(recv);
+    return result;
 }
 
 pub fn derefMethod(self: *FnLowerer, ty: TypeId, mutable: bool) !?ItemId {

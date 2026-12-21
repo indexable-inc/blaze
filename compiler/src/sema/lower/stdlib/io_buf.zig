@@ -34,6 +34,7 @@ pub fn newBufReader(self: *FnLowerer, args: []const NodeIndex) anyerror!Val {
     try self.b.store64(slot, zero, 16);
     try self.b.store64(slot, capacity, 24);
     try self.emitStoreTyped(slot, 32, inner.ty, inner);
+    try self.consumeLocal(args[args.len - 1], .move);
     return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
 }
 

@@ -143,6 +143,7 @@ fn lowerStatement(self: *FnLowerer, block_node: NodeIndex, hint_ty: TypeId, stmt
                     }
                 }
             }
+            const let_locks = self.held_locks.items.len;
             const saved_binding = self.lock_binding;
             defer self.lock_binding = saved_binding;
             self.lock_binding = info.init_expr;
@@ -207,6 +208,15 @@ fn lowerStatement(self: *FnLowerer, block_node: NodeIndex, hint_ty: TypeId, stmt
                     if (flags == parser.null_node or flags & 2 == 0) try self.consumeLocal(info.init_expr, .move);
                 } else if (a.nodes.items(.tag)[info.pat] == .pat_path) try self.consumeLocal(info.init_expr, .move);
                 try self.bindPattern(info.pat, init_val, binding_ty);
+                for (self.held_locks.items[let_locks..]) |*held| {
+                    if (held.binding != null or held.guard_ty == typeck.TY_VOID) continue;
+                    for (self.locals.items[first_local..], first_local..) |loc, loc_idx| {
+                        if (carriesLockGuard(self.tctx, loc.ty, held.guard_ty)) {
+                            held.binding = loc_idx;
+                            break;
+                        }
+                    }
+                }
                 try self.trackBindings(first_local, info.init_expr != parser.null_node, .local);
             }
             last_val = .{ .kind = .void_val, .ty = typeck.TY_VOID };
@@ -389,4 +399,15 @@ pub fn lowerBlockWithHint(self: *FnLowerer, block_node: NodeIndex, hint_ty: Type
         try self.releaseLocks(lock_start, 0);
     }
     return self.coercePair(last_val, hint_ty);
+}
+
+fn carriesLockGuard(tctx: *const typeck.TypeContext, ty: TypeId, guard_ty: TypeId) bool {
+    if (guard_ty == typeck.TY_VOID or ty == typeck.TY_ERROR or ty >= tctx.types.len) return false;
+    if (ty == guard_ty) return true;
+    const tag = tctx.types.items(.tag)[ty];
+    if (tag == .ref_imm and tctx.types.items(.tag)[guard_ty] == .ref_mut and
+        tctx.types.items(.a)[ty] == tctx.types.items(.a)[guard_ty]) return true;
+    if (tag == .result_ty or tag == .option_ty)
+        return carriesLockGuard(tctx, tctx.types.items(.a)[ty], guard_ty);
+    return false;
 }

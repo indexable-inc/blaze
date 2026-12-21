@@ -1,3 +1,4 @@
+const lowerOwnedArgument = @import("../call/construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("../call.zig").lowerArgument;
 const root = @import("../../lower.zig");
 const std = root.std;
@@ -217,7 +218,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             (std.mem.eql(u8, meth_name, "resize") or std.mem.eql(u8, meth_name, "resize_with")))
         {
             const n = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
-            const seed: ?Val = if (std.mem.eql(u8, meth_name, "resize")) (try lowerArgument(self, args[1], elem) orelse return self.poisonVal()) else null;
+            const seed: ?Val = if (std.mem.eql(u8, meth_name, "resize")) (try lowerOwnedArgument(self, args[1], elem) orelse return self.poisonVal()) else null;
             const inferred = if (seed) |value| value.ty else elem;
             const dest = if (self.refinesVecElem(elem, inferred)) try self.inferVecReceiver(recv_node, recv, inferred) else recv;
             const item_ty = self.bufferElem(self.tctx.derefAll(dest.ty));
@@ -227,7 +228,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         }
         if (!string and args.len == 2 and std.mem.eql(u8, meth_name, "insert")) {
             const idx = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
-            const input = (try lowerArgument(self, args[1], elem) orelse return self.poisonVal());
+            const input = (try lowerOwnedArgument(self, args[1], elem) orelse return self.poisonVal());
             const vec = if (self.refinesVecElem(elem, input.ty)) try self.inferVecReceiver(recv_node, recv, input.ty) else recv;
             const item_ty = self.bufferElem(self.tctx.derefAll(vec.ty));
             if (item_ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
@@ -246,6 +247,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         }
         if (std.mem.eql(u8, meth_name, "push") and args.len == 1) {
             const value = (try lowerArgument(self, args[0], elem) orelse return self.poisonVal());
+            if (!string) try self.consumeLocal(args[0], .move);
             if (!string and self.refinesVecElem(elem, value.ty)) {
                 try self.pushVec(try self.inferVecReceiver(recv_node, recv, value.ty), value);
             } else if (string and (value.kind == .slice or self.tctx.derefAll(value.ty) == deref_ty)) {
@@ -274,7 +276,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             (args.len == 0 and std.mem.eql(u8, meth_name, "shrink_to_fit")))
         {
             const amount = if (args.len == 0) try self.b.constU64(0) else try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal()));
-            if (elem == typeck.TY_ERROR) {
+            if (FnLowerer.typeHasUnknown(self.tctx, elem)) {
                 if (reserve or exact) {
                     const i = self.localIndex(try self.localPathSym(recv_node)) orelse return error.UnsupportedConstruct;
                     if (self.locals.items[i].pending_stride != null) return error.UnsupportedConstruct;
@@ -466,6 +468,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         if (tag == .option_ty or tag == .result_ty) {
             const inspect_err = tag == .result_ty and std.mem.eql(u8, meth_name, "inspect_err");
             if (args.len == 1 and (inspect_err or std.mem.eql(u8, meth_name, "inspect"))) {
+                try self.consumeLocal(recv_node, .move);
                 const value = try self.emitSnapshot((try self.loadThroughRefs(recv)).val, deref_ty);
                 const payload = if (inspect_err) self.tctx.types.items(.b)[deref_ty] else self.tctx.types.items(.a)[deref_ty];
                 const active = try self.b.cmp(if (inspect_err or tag == .option_ty) .cmp_ne else .cmp_eq, try self.b.load64(value.val, 0), try self.b.constU64(0));
@@ -484,12 +487,18 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
                 try self.b.sealBlock(done);
                 return value;
             }
-            if (args.len == 1 and std.mem.eql(u8, meth_name, "unwrap_or"))
+            if (args.len == 1 and std.mem.eql(u8, meth_name, "unwrap_or")) {
+                try self.consumeLocal(recv_node, .move);
                 return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .{ .eager = args[0] });
-            if (args.len == 1 and std.mem.eql(u8, meth_name, "unwrap_or_else"))
+            }
+            if (args.len == 1 and std.mem.eql(u8, meth_name, "unwrap_or_else")) {
+                try self.consumeLocal(recv_node, .move);
                 return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .{ .lazy = args[0] });
-            if (args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_or_default"))
+            }
+            if (args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_or_default")) {
+                try self.consumeLocal(recv_node, .move);
                 return self.lowerUnwrapOr((try self.loadThroughRefs(recv)).val, deref_ty, .default);
+            }
         }
     }
     return @import("variants_lookup.zig").dispatch(self, context, recv, deref_ty, string);

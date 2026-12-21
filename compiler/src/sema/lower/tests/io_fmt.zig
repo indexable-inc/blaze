@@ -449,3 +449,30 @@ test "Display and Debug distinguish same-named Error types from std::io::Error" 
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "sync_channel backpressure and rendezvous" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "sync_channel",
+        \\use std::sync::mpsc;
+        \\use std::thread;
+        \\#[test] fn check_full() {
+        \\    let (tx, rx) = mpsc::sync_channel::<u32>(1);
+        \\    tx.send(7u32).unwrap();
+        \\    let worker = thread::spawn(move || tx.send(9u32).is_err());
+        \\    drop(rx);
+        \\    assert!(worker.join().unwrap());
+        \\}
+        \\#[test] fn check_handoff() {
+        \\    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+        \\    let worker = thread::spawn(move || {
+        \\        tx.send(3u32).unwrap();
+        \\        tx.send(5u32).unwrap();
+        \\    });
+        \\    assert_eq!(rx.recv().unwrap(), 3u32);
+        \\    assert_eq!(rx.recv().unwrap(), 5u32);
+        \\    worker.join().unwrap();
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 2);
+}

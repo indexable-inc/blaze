@@ -116,7 +116,8 @@ pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
     b.switchToBlock(ready);
     try b.sealBlock(ready);
 
-    const boxed = try self.boxValue("Box", task, handle, self.tctx.derefType(handle));
+    const boxed = try self.boxValue("Box", task, typeck.TY_ERROR, task.ty);
+    const target = try root.ensureClosureFn(self.gpa, self.ws, self.res, self.tctx, self.out, closure_id, &.{}, ret_ty, .owned_environment);
     const env_ty = try self.tctx.internRef(self.gpa, typeck.TY_U8, true);
     var spec: root.MonoFnSpec = .{
         .kind = .fn_item,
@@ -135,12 +136,21 @@ pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
     try b.store64(tb, zero, ThreadBlock.finished);
     try b.store64(tb, zero, ThreadBlock.joined_off);
     try b.store64(tb, boxed.val, ThreadBlock.environment);
-    try b.store64(tb, boxed.len, ThreadBlock.code);
+    try b.store64(tb, try b.fnPtr(target), ThreadBlock.code);
     const worker = try ThreadBlock.worker(self, abi);
     const join = try ThreadBlock.join(self, abi, size);
     const create = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_create"));
     const tid = try b.gep(tb, try b.constU64(ThreadBlock.thread), 1);
-    const rc = try b.callIndirect(create, .u64, &.{ tid, zero, try b.fnPtr(worker), tb });
+    // Darwin defaults to a 512 KiB secondary stack. Match Rust’s 2 MiB
+    // worker stack so nested calls with large by-value arrays fit.
+    const attr = try self.emitEntryAlloca(@sizeOf(std.c.pthread_attr_t), @alignOf(std.c.pthread_attr_t));
+    const attr_init = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_attr_init"));
+    const set_stack = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_attr_setstacksize"));
+    const destroy = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_attr_destroy"));
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, try b.callIndirect(attr_init, .u32, &.{attr}), zero));
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, try b.callIndirect(set_stack, .u32, &.{ attr, try b.constU64(2 * 1024 * 1024) }), zero));
+    const rc = try b.callIndirect(create, .u32, &.{ tid, attr, try b.fnPtr(worker), tb });
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, try b.callIndirect(destroy, .u32, &.{attr}), zero));
     try self.emitBoundsCheck(try b.cmp(.cmp_eq, rc, zero));
     return .{ .kind = .dyn_obj, .ty = handle, .val = tb, .len = try b.fnPtr(join) };
 }

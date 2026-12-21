@@ -8,6 +8,7 @@ const ensureValidateUtf8Fn = root.ensureValidateUtf8Fn;
 const FnLowerer = root.FnLowerer;
 const isBorrowedPathConstructor = FnLowerer.isBorrowedPathConstructor;
 const CallSite = @import("dispatch.zig").CallSite;
+const lowerOwnedArgument = @import("construct.zig").lowerOwnedArgument;
 const lowerArgument = @import("construct.zig").lowerArgument;
 const unknownFunction = @import("construct.zig").unknownFunction;
 const isConversion = @import("construct.zig").isConversion;
@@ -43,7 +44,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
                 const inner = if (end > owner_tok + 3)
                     try self.resolveTypeSpan(owner_tok + 3, if (self.lexed().tokens.items(.tag)[end - 1] == .shr) end else end - 1)
                 else if (self.tctx.isManuallyDrop(expected)) self.tctx.types.items(.a)[expected] else typeck.TY_ERROR;
-                const value = (try lowerArgument(self, args[0], inner) orelse return try self.poisonVal());
+                const value = (try lowerOwnedArgument(self, args[0], inner) orelse return try self.poisonVal());
                 return try self.cellValue(value, try self.tctx.internManuallyDrop(self.gpa, if (inner == typeck.TY_ERROR) value.ty else inner));
             }
             const consume = std.mem.eql(u8, last_str, "into_inner");
@@ -73,7 +74,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
                 expected;
             if (args.len == 1 and std.mem.eql(u8, last_str, "new")) {
                 const inner = if (self.tctx.isMaybeUninit(ty)) self.tctx.types.items(.a)[ty] else typeck.TY_ERROR;
-                const value = (try lowerArgument(self, args[0], inner) orelse return try self.poisonVal());
+                const value = (try lowerOwnedArgument(self, args[0], inner) orelse return try self.poisonVal());
                 const payload = if (inner == typeck.TY_ERROR) value.ty else inner;
                 return try self.cellValue(value, try self.tctx.internMaybeUninit(self.gpa, payload));
             }
@@ -92,7 +93,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
             return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
         }
         if (args.len == 1 and isConversion(owner, last_str))
-            return try self.convertInto((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), hint_ty);
+            return try self.convertInto((try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), hint_ty);
         if (args.len == 1 and std.mem.eql(u8, owner, "thread")) {
             if (std.mem.eql(u8, last_str, "spawn")) return try @import("../stdlib.zig").spawnThread(self, args[0]);
             if (std.mem.eql(u8, last_str, "scope")) {
@@ -266,7 +267,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
             var vec = if (deque_ctor) try self.newDeque(elem) else try self.newVec(elem);
             if (args.len == 1) {
                 const stride = try self.reserveVec(vec, elem, try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())));
-                if (elem == typeck.TY_ERROR) vec.pending_stride = .{ .reserve = stride };
+                if (FnLowerer.typeHasUnknown(self.tctx, elem)) vec.pending_stride = .{ .reserve = stride };
             }
             return vec;
         }
@@ -350,9 +351,9 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
                     try self.tctx.internVec(self.gpa, self.tctx.types.items(.a)[inner_hint])
                 else
                     typeck.TY_ERROR;
-                return try self.boxSlice((try lowerArgument(self, args[0], source_hint) orelse return try self.poisonVal()), owner, inner_hint);
+                return try self.boxSlice((try lowerOwnedArgument(self, args[0], source_hint) orelse return try self.poisonVal()), owner, inner_hint);
             }
-            const iv = (try lowerArgument(self, args[0], if (self.tctx.types.items(.tag)[inner_hint] == .dyn_trait) typeck.TY_ERROR else inner_hint) orelse return try self.poisonVal());
+            const iv = (try lowerOwnedArgument(self, args[0], if (self.tctx.types.items(.tag)[inner_hint] == .dyn_trait) typeck.TY_ERROR else inner_hint) orelse return try self.poisonVal());
             return try self.boxValue(owner, iv, hint_ty, inner_hint);
         }
         if (args.len == 1 and std.mem.eql(u8, owner, "Ipv6Addr") and from_source) {

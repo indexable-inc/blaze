@@ -182,3 +182,234 @@ test "Rung 9: structural Debug, Option/Result as_deref, char/str/Vec/Iterator/Pa
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 23);
 }
+
+test "Duration clamp bounds a saturating timeout" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "duration_clamp",
+        \\use std::time::Duration;
+        \\#[test] fn check_timeout() {
+        \\    let lo = Duration::from_millis(1);
+        \\    let hi = Duration::from_millis(20);
+        \\    let mid = Duration::from_millis(7);
+        \\    let long = Duration::from_millis(u64::MAX);
+        \\    assert_eq!(long.saturating_sub(mid).clamp(lo, hi), hi);
+        \\    assert_eq!(mid.saturating_sub(hi).clamp(lo, hi), lo);
+        \\    assert_eq!(mid.clamp(lo, hi), mid);
+        \\    assert_eq!(Duration::from_secs(1).clamp(lo, hi), hi);
+        \\    assert_eq!(mid.clamp(lo, lo), lo);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "sync_channel infers mapped locked reader output" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "channel_read",
+        \\use std::sync::mpsc;
+        \\use std::io::{self, Read};
+        \\#[test] fn check_message() {
+        \\    let (tx, rx) = mpsc::sync_channel(1);
+        \\    let mut input = io::stdin().lock();
+        \\    let mut bytes = vec![0; 0];
+        \\    let result = input.read(&mut bytes).map(|n| {
+        \\        bytes.truncate(n);
+        \\        bytes
+        \\    });
+        \\    tx.send(result).unwrap();
+        \\    assert!(rx.recv().unwrap().unwrap().is_empty());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "boxed error to_string inside map_err" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "boxed_display",
+        \\fn fail() -> Result<(), Box<dyn std::error::Error>> { Err("offline".into()) }
+        \\#[test] fn check_display() {
+        \\    let message = fail().map_err(|e| e.to_string()).unwrap_err();
+        \\    assert_eq!(message, "offline");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "Option tuple refines branch local aggregate before String" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "option_tuple",
+        \\struct Id([u8; 32]);
+        \\#[test] fn check_tuple() {
+        \\    let mut saved = None;
+        \\    if true {
+        \\        let id = Id([7; 32]);
+        \\        let addr = String::from("localhost");
+        \\        saved = Some((id, addr.clone()));
+        \\    }
+        \\    let (id, addr) = saved.unwrap();
+        \\    assert_eq!(id.0[31], 7u8);
+        \\    assert_eq!(addr, "localhost");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "temporary child stdin closes after write_all" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "temporary_pipe",
+        \\use std::io::{Read, Write};
+        \\use std::process::{Command, Stdio};
+        \\#[test] fn check_wait() {
+        \\    let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        \\    child.stdin.take().unwrap().write_all(b"hello").unwrap();
+        \\    assert!(child.wait().unwrap().success());
+        \\    let mut bytes = Vec::new();
+        \\    child.stdout.take().unwrap().read_to_end(&mut bytes).unwrap();
+        \\    assert_eq!(bytes.as_slice(), b"hello");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "nested destructor follows moves through tuple and result" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "nested_drop",
+        \\use std::cell::Cell;
+        \\thread_local! { static DROPS: Cell<u32> = const { Cell::new(0) }; }
+        \\struct Guard(u32);
+        \\impl Drop for Guard {
+        \\    fn drop(&mut self) { DROPS.with(|c| c.set(c.get() + self.0)); }
+        \\}
+        \\struct Owner(Option<Guard>);
+        \\fn make() -> Result<(Owner, Owner), u32> {
+        \\    let a = Owner(Some(Guard(1)));
+        \\    let b = Owner(Some(Guard(2)));
+        \\    Ok((a, b))
+        \\}
+        \\#[test] fn check_cleanup() {
+        \\    {
+        \\        let (a, b) = make().unwrap();
+        \\        DROPS.with(|c| assert_eq!(c.get(), 0));
+        \\        drop(b);
+        \\        DROPS.with(|c| assert_eq!(c.get(), 2));
+        \\    }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 3));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "mutable tuple iteration constrains Vec option payload before push" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "tuple_vec",
+        \\struct State([u64; 8]);
+        \\fn start(key: u64) -> Result<State, u32> { Ok(State([key; 8])) }
+        \\fn run() -> Result<u64, u32> {
+        \\    let mut rows = Vec::with_capacity(2);
+        \\    rows.push((7u64, None));
+        \\    rows.push((11u64, None));
+        \\    let mut update = move || -> Result<u64, u32> {
+        \\        let mut sum = 0u64;
+        \\        for (key, state) in &mut rows {
+        \\            match state {
+        \\                Some(s) => sum += s.0[7],
+        \\                None => *state = Some(start(*key)?),
+        \\            }
+        \\        }
+        \\        Ok(sum)
+        \\    };
+        \\    update()?;
+        \\    update()
+        \\}
+        \\#[test] fn check_rows() { assert_eq!(run().unwrap(), 18u64); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "Drop moves into ManuallyDrop and MaybeUninit disarm the source" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "drop_storage",
+        \\use core::mem::{ManuallyDrop, MaybeUninit};
+        \\struct Guard { drops: *mut usize }
+        \\impl Drop for Guard {
+        \\    fn drop(&mut self) { unsafe { *self.drops += 1usize; } }
+        \\}
+        \\#[test] fn check_storage() {
+        \\    let mut drops = 0usize;
+        \\    {
+        \\        let a = Guard { drops: &mut drops };
+        \\        let b = Guard { drops: &mut drops };
+        \\        let _manual = ManuallyDrop::new(a);
+        \\        let _slot = MaybeUninit::new(b);
+        \\    }
+        \\    assert_eq!(drops, 0usize);
+        \\    {
+        \\        let guard = Guard { drops: &mut drops };
+        \\        let mut owner = ManuallyDrop::new(guard);
+        \\        unsafe { ManuallyDrop::drop(&mut owner); }
+        \\        assert_eq!(drops, 1usize);
+        \\    }
+        \\    assert_eq!(drops, 1usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "Drop moves into fields run custom destructor then owned field exactly once" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "drop_fields",
+        \\use core::mem::ManuallyDrop;
+        \\struct Guard { log: *mut usize, digit: usize }
+        \\impl Drop for Guard {
+        \\    fn drop(&mut self) { unsafe { *self.log = *self.log * 10usize + self.digit; } }
+        \\}
+        \\struct Owner { live: Guard, held: ManuallyDrop<Guard> }
+        \\impl Drop for Owner {
+        \\    fn drop(&mut self) { unsafe { *self.live.log += 1usize; } }
+        \\}
+        \\#[test] fn check_fields() {
+        \\    let mut log = 0usize;
+        \\    {
+        \\        let live = Guard { log: &mut log, digit: 2usize };
+        \\        let held = Guard { log: &mut log, digit: 3usize };
+        \\        let _owner = Owner { live, held: ManuallyDrop::new(held) };
+        \\        assert_eq!(log, 0usize);
+        \\    }
+        \\    assert_eq!(log, 12usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "Drop moves through a tuple wrapper preserve sibling cleanup" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "drop_projection",
+        \\use core::mem::ManuallyDrop;
+        \\struct Guard { drops: *mut usize }
+        \\impl Drop for Guard {
+        \\    fn drop(&mut self) { unsafe { *self.drops += 1usize; } }
+        \\}
+        \\struct Pair(Guard, Guard);
+        \\fn put(pair: Pair) { let _taken = ManuallyDrop::new(pair.0); }
+        \\#[test] fn check_projection() {
+        \\    let mut a = 0usize;
+        \\    let mut b = 0usize;
+        \\    {
+        \\        let pair = Pair(Guard { drops: &mut a }, Guard { drops: &mut b });
+        \\        put(pair);
+        \\    }
+        \\    assert_eq!(a, 0usize);
+        \\    assert_eq!(b, 1usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

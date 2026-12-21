@@ -44,7 +44,9 @@ pub fn onceLockMethod(self: *FnLowerer, cell: Val, name: []const u8, args: []con
     const set = std.mem.eql(u8, name, "set");
     if (args.len != 1 or (!set and !std.mem.eql(u8, name, "get_or_init"))) return error.UnsupportedConstruct;
     const hint = if (set) self.tctx.types.items(.a)[cell.ty] else typeck.TY_ERROR;
-    return self.initOnce(cell, try self.lowerExprWithHint(args[0], hint), set);
+    const value = try self.lowerExprWithHint(args[0], hint);
+    try self.consumeLocal(args[0], .move);
+    return self.initOnce(cell, value, set);
 }
 
 pub fn initOnce(self: *FnLowerer, cell: Val, arg: Val, set: bool) anyerror!Val {

@@ -82,6 +82,21 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
             .expr_for => {
                 // A named array element needs its binding's hint before the loop.
                 const parts = a.extra_data.items[lhss[n]..rhss[n]];
+                // Writes through tuple bindings constrain a vector before the first push.
+                if (kind == .vector and tags[parts[0]] == .pat_tuple and tags[parts[1]] == .expr_unary and
+                    self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[parts[1]]] == .amp and
+                    try self.localPathSym(lhss[parts[1]]) == var_sym)
+                {
+                    const pats = a.extra_data.items[lhss[parts[0]]..rhss[parts[0]]];
+                    const fields = try self.gpa.alloc(TypeId, pats.len);
+                    defer self.gpa.free(fields);
+                    var constrained = false;
+                    for (pats, fields) |pat, *field| {
+                        field.* = try self.loopBindingHint(pat, parts[2]);
+                        if (field.* != typeck.TY_ERROR and self.tctx.types.items(.tag)[field.*] == .option_ty) constrained = true else field.* = typeck.TY_ERROR;
+                    }
+                    if (constrained) return try self.tctx.internVec(self.gpa, try self.tctx.internTuple(self.gpa, fields));
+                }
                 if (tags[parts[0]] == .pat_tuple and tags[parts[1]] == .expr_array) {
                     const pats = a.extra_data.items[lhss[parts[0]]..rhss[parts[0]]];
                     for (a.extra_data.items[lhss[parts[1]]..rhss[parts[1]]]) |row| {
@@ -150,6 +165,12 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                 }
             },
             .expr_assign => {
+                if (kind == .other and tags[lhss[n]] == .expr_unary and
+                    self.lexed().tokens.items(.tag)[a.nodes.items(.main_tok)[lhss[n]]] == .star and
+                    try self.localPathSym(lhss[lhss[n]]) == var_sym)
+                {
+                    if (try self.hintReceiverType(rhss[n], stmts, n)) |ty| return ty;
+                }
                 if (kind == .array and tags[lhss[n]] == .expr_index and try self.localPathSym(lhss[lhss[n]]) == var_sym) {
                     if (try self.hintReceiverType(rhss[n], stmts, n)) |ty| {
                         if (self.tctx.isInt(ty) or self.tctx.isFloat(ty)) elem_ty = ty;
@@ -377,6 +398,9 @@ pub fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: [
                             self.lookupReceiverMethod(cell, owner, try self.ws.interner.intern(self.gpa, mname))
                         else
                             null;
+                        if (kind == .vector and borrowed and resolved_item == null and ai == 1 and args.len == 1 and
+                            (std.mem.eql(u8, mname, "read") or std.mem.eql(u8, mname, "read_exact")))
+                            return try self.tctx.internVec(self.gpa, typeck.TY_U8);
                         if (kind == .array or kind == .empty_array) {
                             if (self.arrayArgumentHint(kind, resolved_item, mname, ai, 1)) |hint| return hint;
                             continue;

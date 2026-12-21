@@ -306,15 +306,48 @@ pub fn emitBoundsCheck(self: *FnLowerer, cond_ok: ValueId) !void {
 
 // Cleanup flags live in memory so a conditional move affects only the
 // executed edge. Forget also relinquishes descriptor and lock ownership.
-pub fn consumeLocal(self: *FnLowerer, node: NodeIndex, action: enum { move, forget }) !void {
+pub fn consumeLocal(self: *FnLowerer, node: NodeIndex, action: Consumption) !void {
     if (self.held_locks.items.len == 0 or node == parser.null_node or self.isTerminated()) return;
     const a = self.ast();
     var place = node;
-    while (a.nodes.items(.tag)[place] == .expr_paren) place = a.nodes.items(.lhs)[place];
+    var fields: [64]u32 = undefined;
+    var depth: usize = 0;
+    while (a.nodes.items(.tag)[place] == .expr_field or a.nodes.items(.tag)[place] == .expr_paren) : (place = a.nodes.items(.lhs)[place]) {
+        if (a.nodes.items(.tag)[place] == .expr_paren) continue;
+        if (depth == fields.len) return error.UnsupportedConstruct;
+        fields[depth] = a.nodes.items(.main_tok)[place];
+        depth += 1;
+    }
     const sym = try self.localPathSym(place);
     if (sym == .empty) return;
     const index = self.localIndex(sym) orelse return;
+    if (depth == 0) return consume(self, index, action, null);
+    var ty = self.locals.items[index].ty;
+    var offset: u32 = 0;
+    while (depth != 0) {
+        depth -= 1;
+        const name = self.tokSlice(fields[depth]);
+        const field = if (typeck.parseRustInt(name)) |n|
+            self.tupleField(ty, @intCast(n)) orelse self.tctx.lookupStructFieldByIndex(ty, @intCast(n)) orelse return
+        else
+            self.tctx.lookupStructField(ty, try self.ws.interner.intern(self.gpa, name)) orelse return;
+        offset += field.offset;
+        ty = field.ty;
+    }
+    try consume(self, index, action, .{ .start = offset, .end = offset + self.tctx.layoutOf(ty).size });
+}
+
+const Consumption = enum { move, forget };
+
+pub fn consumeBinding(self: *FnLowerer, index: usize) !void {
+    if (!self.isTerminated()) try consume(self, index, .move, null);
+}
+
+fn consume(self: *FnLowerer, index: usize, action: Consumption, range: ?struct { start: u32, end: u32 }) !void {
     for (self.held_locks.items) |held| {
+        if (range) |r| {
+            if (held.drop_ty == typeck.TY_VOID or held.drop_offset < r.start or held.drop_offset + self.tctx.layoutOf(held.drop_ty).size > r.end) continue;
+        }
         if (held.binding != index or (action == .move and held.drop_ty == typeck.TY_VOID)) continue;
         if (held.file_offset) |off| {
             try self.b.store64(held.slot, try self.b.constU64(std.math.maxInt(u64)), off);
@@ -329,10 +362,8 @@ pub fn trackBindings(self: *FnLowerer, first: usize, initialized: bool, source: 
     const drop_trait = self.ws.interner.lookup("Drop");
     const drop_method = if (drop_trait != null) self.ws.interner.lookup("drop") else null;
     for (self.locals.items[first..], first..) |loc, index| {
-        if (loc.kind == .agg_slot and lower_traits.ownsWriter(self, loc.ty)) {
-            const alive = try self.emitEntryAlloca(8, 8);
-            try self.b.store64(alive, try self.b.constU64(if (initialized) 1 else 0), 0);
-            try self.held_locks.append(self.gpa, .{ .slot = loc.slot_a, .delta = alive, .depth = self.loops.items.len, .binding = index, .drop_ty = loc.ty });
+        if (loc.kind == .agg_slot and lower_traits.needsScopeDrop(self, loc.ty)) {
+            try trackOwned(self, index, loc.ty, 0, initialized);
             continue;
         }
         if (file) |file_ty| {
@@ -363,6 +394,26 @@ pub fn trackBindings(self: *FnLowerer, first: usize, initialized: bool, source: 
             }
         }
     }
+}
+
+// Register in reverse declaration order because scope exit unwinds the stack.
+fn trackOwned(self: *FnLowerer, index: usize, ty: TypeId, offset: u32, initialized: bool) anyerror!void {
+    const tc = self.tctx;
+    const tag = tc.types.items(.tag)[ty];
+    if (tag == .tuple or (tag == .struct_ty and self.bufWriterInner(ty) == null and !@import("../traits/ownership.zig").hasDestructor(self, ty))) {
+        var count = if (tag == .tuple) tc.types.items(.b)[ty] else tc.structs.items(.field_len)[tc.types.items(.a)[ty]];
+        while (count != 0) {
+            count -= 1;
+            const field = self.tupleField(ty, count) orelse tc.lookupStructFieldByIndex(ty, count) orelse return error.UnsupportedConstruct;
+            if (lower_traits.needsScopeDrop(self, field.ty)) try trackOwned(self, index, field.ty, offset + field.offset, initialized);
+        }
+        return;
+    }
+    const alive = try self.emitEntryAlloca(8, 8);
+    try self.b.store64(alive, try self.b.constU64(@intFromBool(initialized)), 0);
+    const base = self.locals.items[index].slot_a;
+    const slot = if (offset == 0) base else try self.b.gep(base, try self.b.constU64(offset), 1);
+    try self.held_locks.append(self.gpa, .{ .slot = slot, .delta = alive, .depth = self.loops.items.len, .binding = index, .drop_ty = ty, .drop_offset = offset });
 }
 
 fn trackFileFields(self: *FnLowerer, index: usize, file: TypeId, ty: TypeId, offset: u32, initialized: bool) !void {
@@ -418,7 +469,7 @@ pub fn releaseGuard(self: *FnLowerer, index: usize) !void {
         const owned = Val{ .kind = .agg_ptr, .ty = held.drop_ty, .val = held.slot };
         if (held.drop_item) |item| {
             _ = try self.emitGenericItemCall(item, held.drop_ty, owned, &.{}, null, typeck.TY_VOID);
-        } else try lower_traits.dropWriters(self, owned);
+        } else try lower_traits.dropScopedFields(self, owned);
         if (!self.isTerminated()) try self.b.jump(done_blk);
         self.b.switchToBlock(done_blk);
         try self.b.sealBlock(done_blk);

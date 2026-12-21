@@ -15,7 +15,6 @@ const IrType = lower.IrType;
 const NONE = lower.NONE;
 const LowerOptions = lower.LowerOptions;
 const MonoFnSpec = lower.MonoFnSpec;
-const max_params = lower.max_params;
 const max_ssa_params = lower.max_ssa_params;
 const pack_index = lower.pack_index;
 const FnAbi = lower.FnAbi;
@@ -462,49 +461,7 @@ pub fn lowerClosureBody(
     lowerer.b.switchToBlock(alloca_blk);
     try lowerer.b.sealBlock(alloca_blk);
 
-    // Materialize ALL incoming SSA params first (contiguous at entry before any env loads).
-    const incoming = try abi.incoming(&lowerer.b);
-    var ssa_p: u8 = 0;
-    if (abi.has_sret) {
-        lowerer.sret_ptr = incoming[ssa_p];
-        ssa_p += 1;
-    }
-
-    const first_arg: usize = @intFromBool(spec.param_len != 0 and spec.params[0].is_self);
-    const env_ptr = if (first_arg != 0) incoming[ssa_p] else NONE;
-    ssa_p += @intCast(first_arg);
-
-    var explicit_p_a: [max_params]ValueId = @splat(NONE);
-    var explicit_p_b: [max_params]ValueId = @splat(NONE);
-    for (spec.params[first_arg..spec.param_len], 0..) |p, pi| {
-        if (p.ty == typeck.TY_VOID) continue;
-        if (isPairType(tctx, p.ty)) {
-            explicit_p_a[pi] = incoming[ssa_p];
-            explicit_p_b[pi] = incoming[ssa_p + 1];
-            ssa_p += 2;
-        } else {
-            explicit_p_a[pi] = incoming[ssa_p];
-            ssa_p += 1;
-        }
-    }
-
-    lowerer.b.switchToBlock(body_entry);
-    try lowerer.bindCaptures(env_ptr, crec.captures.items);
-
-    // Bind the argument as a pattern even when its ABI is a scalar (&tuple).
-    for (spec.params[first_arg..spec.param_len], 0..) |p, pi| {
-        if (p.ty == typeck.TY_VOID) {
-            try lowerer.bindClosureArgument(p.pat_node, .{ .kind = .void_val, .ty = p.ty }, p.ty);
-            continue;
-        }
-        const arg = Val{
-            .ty = p.ty,
-            .kind = if (isPairType(tctx, p.ty)) pairKind(tctx, p.ty) else if (tctx.isAggregate(p.ty)) .agg_ptr else .scalar,
-            .val = explicit_p_a[pi],
-            .len = explicit_p_b[pi],
-        };
-        try lowerer.bindClosureArgument(p.pat_node, arg, p.ty);
-    }
+    try @import("../expr/closures.zig").bindEnvironment(&lowerer, spec, crec.captures.items);
 
     const body_val = try lowerer.lowerExprWithHint(cinfo.body, abi.ret_ty);
     try lowerer.consumeLocal(cinfo.body, .move);

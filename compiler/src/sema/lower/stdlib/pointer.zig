@@ -211,6 +211,7 @@ pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const
             return unit;
         }
         const value = try self.lowerExprWithHint(args[0], elem);
+        try self.consumeLocal(args[0], .move);
         if (op == .write_volatile) {
             const layout = self.tctx.layoutOf(elem);
             if (layout.size == 0) return unit;
