@@ -1,0 +1,65 @@
+# Points a release channel at a version, after installing that version the way users do on a
+# clean machine of every system it was built for, and running a program with it.
+#   gh workflow run channel.yml -f channel=stable -f version=0.20261202.1
+name: channel
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [stable, canary]
+      version:
+        description: A published version, such as 0.20261202.1
+        required: true
+
+permissions: {}
+
+concurrency: channel
+
+env:
+  CHANNEL: ${{ inputs.channel }}
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  install:
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Install it and run a program
+        run: |
+          curl -fsSL --retry 3 https://ix.dev/blaze | sh -s -- --version "$VERSION"
+          export PATH="$HOME/.blaze/bin:$PATH"
+          test "$(blaze --version | awk '{print $2; exit}')" = "$VERSION"
+          mkdir -p hello/src && cd hello
+          printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n' > Cargo.toml
+          printf 'fn main() { println!("hello from blaze"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n' > src/main.rs
+          blaze check
+          test "$(blaze run)" = "hello from blaze"
+          blaze test
+
+  point:
+    needs: install
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+    steps:
+      - name: Move the pointer
+        run: |
+          printf '%s\n' "$VERSION" > "$CHANNEL"
+          aws s3 cp "$CHANNEL" "s3://blaze-releases/channels/$CHANNEL" --endpoint-url "$R2_ENDPOINT" \
+            --content-type text/plain --cache-control 'public,max-age=60' --only-show-errors
+          gh release upload channels --clobber "$CHANNEL"
+          if [ "$CHANNEL" = stable ]; then gh release edit "v$VERSION" --prerelease=false --latest; fi
+          test "$(curl -fsS "https://blaze-releases.ix.dev/channels/$CHANNEL?$GITHUB_RUN_ID")" = "$VERSION"
