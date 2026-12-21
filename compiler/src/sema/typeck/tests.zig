@@ -311,3 +311,23 @@ test "full substitutions and independently assembled generic keys preserve high 
     try std.testing.expectEqual(TY_U16, map.get(other_type).?);
     try std.testing.expectEqual(types_mod.TY_U32, map.get(other_const).?);
 }
+
+test "typeck impl Iterator keeps array item before trailing bounds" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\fn fixed() -> Result<impl Iterator<Item = [u8; 4]> + 'static, u8> { loop {} }
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(0, ctx.error_count);
+    const item = try ctx.internArray(gpa, TY_U8, 4);
+    const result = try ctx.internResult(gpa, try ctx.internVecIter(gpa, item), TY_U8);
+    for (ctx.fn_sigs.rows) |row| {
+        if (row) |sig| return std.testing.expectEqual(result, sig.ret_ty);
+    }
+    return error.MissingSignature;
+}

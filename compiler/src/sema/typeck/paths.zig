@@ -321,7 +321,7 @@ pub fn resolveTypeTokensUncached(
                 angle = if (angle >= 2) angle - 2 else 0;
             },
             // Auto traits and lifetime bounds do not replace the principal trait.
-            .plus => if (angle == 0 and tok_tags[start_tok] == .kw_dyn) break,
+            .plus => if (angle == 0 and (tok_tags[start_tok] == .kw_dyn or tok_tags[start_tok] == .kw_impl)) break,
             else => {
                 if (angle == 0 and (tok_tags[t].isIdentLike() or tok_tags[t] == .kw_Self)) {
                     head_tok = t;
@@ -334,7 +334,7 @@ pub fn resolveTypeTokensUncached(
     // In e.g. Arc<BTreeMap<K, Vec<V>>> the caller may already have
     // consumed both closing angles in one >> token. Keep the last argument
     // intact when this span ends inside the generic list.
-    const args_end = if (angle == 0) end_tok - 1 else end_tok;
+    const args_end = if (angle == 0) t - 1 else t;
     const htok = head_tok orelse {
         @branchHint(.unlikely);
         return TY_ERROR;
@@ -402,9 +402,8 @@ pub fn resolveTypeTokensUncached(
         // Keep the associated item across erasure, excluding trailing lifetime bounds.
         if (std.mem.eql(u8, name, "Iterator")) {
             if (gen_open) |go| {
-                const item_end = if (angle == 0) t - 1 else t;
-                if (go + 3 < item_end and std.mem.eql(u8, resolve.tokText(src, lexed, go + 1), "Item") and tok_tags[go + 2] == .eq) {
-                    const item = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 3, item_end, subst);
+                if (go + 3 < args_end and std.mem.eql(u8, resolve.tokText(src, lexed, go + 1), "Item") and tok_tags[go + 2] == .eq) {
+                    const item = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 3, args_end, subst);
                     if (item == TY_ERROR) {
                         @branchHint(.unlikely);
                         return TY_ERROR;
