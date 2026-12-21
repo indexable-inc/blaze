@@ -256,7 +256,7 @@ pub fn parseDepSpec(arg: []const u8) ?workspace.DepSpec {
     };
 }
 
-fn missingSource(path: Bytes) anyerror {
+pub fn missingSource(path: Bytes) anyerror {
     return diagnose("source file or manifest not found: '{s}'", .{path});
 }
 

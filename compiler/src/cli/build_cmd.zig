@@ -200,6 +200,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const mode = try std.fmt.allocPrint(tmp, "build/patches-v1/{s}/{}/{}/{}/{x}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release, options.load.featureKey() });
     var load = options.load;
     load.target = options.build_target.triple();
+    if (!input.json_errors) load.missing_path = @import("target.zig").missingSource;
     // The emitter consumes ASTs only. Avoid initializing Metal solely to
     // compute an unused digest and structural count after parsing.
     load.auto_lex_telemetry = false;
@@ -219,7 +220,11 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         }
     };
     const contracts = @import("../lang/contracts.zig");
-    const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
+    const lowered_source = if (options.verify) blk: {
+        const src = Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024)) catch |err|
+            return diagnose("cannot read '{s}' ({t})", .{ path, err });
+        break :blk try contracts.lower(tmp, src);
+    } else null;
     var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, load, options.patch_policy, if (lowered_source) |unit| unit.source else options.cert_source);
     defer ws.deinit(gpa);
     if (show_stats) {
@@ -554,7 +559,8 @@ pub fn cmdDebugInfo(init: std.process.Init, args: []const Bytes, stdout: anytype
     if (!emit and !(args.len == 3 and eq(args[1], "--pc"))) return diagnose("expected debug-info <bin> (--pc <hex> | --emit-dsym)", .{});
     const a = init.arena.allocator();
     const io = init.io;
-    const img = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30));
+    const img = Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30)) catch |err|
+        return diagnose("cannot read '{s}' ({t})", .{ args[0], err });
     const layout = try macho.debugLayout(img);
     const index = try build_output.readDebug(a, io, init.minimal.environ, args[0], img, layout);
     if (emit) try build_output.writeDsym(a, io, args[0], layout.uuid, index) else {

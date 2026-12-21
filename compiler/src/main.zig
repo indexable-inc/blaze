@@ -135,7 +135,8 @@ fn verifyShallow(init: std.process.Init, args: []const Bytes, stdout: *Io.Writer
         } else return diagnose(verify_usage, .{});
     }
     if (output == null and (store or target != null)) return diagnose(verify_usage, .{});
-    const source = try workspace.readSource(.cwd(), io, a, args[1]);
+    const source = workspace.readSource(.cwd(), io, a, args[1]) catch |err|
+        return diagnose("cannot read '{s}' ({t})", .{ args[1], err });
     if (output) |path| {
         const model = try bridge.translate(a, source);
         const dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
