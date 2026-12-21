@@ -8,7 +8,7 @@ fn instruction(w: u32) E!void {
     const d: u5 = @truncate(w);
     const n: u5 = @truncate(w >> 5);
     const m: u5 = @truncate(w >> 16);
-    if (w == 0xd503201f or w == 0xd503245f) return;
+    if (w == 0x91408356 or w == 0xd503201f or w == 0xd503245f) return;
     if (w == 0xd63f0320 or w == 0xd61f02e0 or w & 0xffc003ff == 0xf100037b) return error.ReservedGate;
     if (w & 0x0a000000 == 0x08000000) {
         if (w & 0x3fa0ffe0 != 0x38204b40 or !reg(m)) return error.UnconfinedMemoryAccess;

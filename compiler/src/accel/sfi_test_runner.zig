@@ -82,7 +82,7 @@ fn ticks() u64 {
     );
 }
 
-fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32) !Outcome {
+fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32, compiled: bool) !Outcome {
     const len = try engine.prepareBatch(words);
     const guest = &engine.guest;
     const heap = guest.heap();
@@ -95,7 +95,7 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32) !Outcome {
     );
     const deadline = ticks() + hz * ms / 1000;
     var result: u64 = undefined;
-    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr), deadline, &result) != 0) return .trapped;
+    if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr) - (if (compiled) @as(usize, 65536) else 0), deadline, &result) != 0) return .trapped;
     if (guest.ctx.fuel_exhausted != 0 or ticks() >= deadline) return .timeout;
     return if (result == 0) .passed else .failed;
 }
@@ -116,6 +116,7 @@ const Worker = struct {
     failure: ?anyerror = null,
     index: usize,
     stride: usize,
+    compiled: bool = false,
 
     fn start(self: *Worker, index: usize, stride: usize) !void {
         self.* = .{ .engine = try sfi.SfiEngine.init(.batch), .index = index, .stride = stride };
@@ -150,7 +151,7 @@ const Worker = struct {
             }
             var i = self.index;
             while (i < self.tests.len) : (i += self.stride) {
-                self.outcomes[i] = execute(&self.engine, self.tests[i], self.ms) catch |err| {
+                self.outcomes[i] = execute(&self.engine, self.tests[i], self.ms, self.compiled) catch |err| {
                     self.failure = err;
                     break;
                 };
@@ -214,3 +215,60 @@ pub const SfiTestPool = struct {
         return .{ .allocator = self.allocator, .outcomes = outcomes, .total_ns = now() - begin };
     }
 };
+
+pub const GuestOutcome = union(enum) { passed, failed, timeout, ignored, worker: anyerror };
+pub const GuestReport = struct {
+    allocator: std.mem.Allocator,
+    outcomes: []GuestOutcome,
+    pub fn deinit(self: GuestReport) void {
+        self.allocator.free(self.outcomes);
+    }
+};
+pub fn runGuestTests(a: std.mem.Allocator, compiled: *const @import("../codegen/aarch64.zig").CompiledModule, tests: []const @import("../sema/lower.zig").LoweredTest, timeout_ms: u32) !GuestReport {
+    const outcomes = try a.alloc(GuestOutcome, tests.len);
+    errdefer a.free(outcomes);
+    const report = GuestReport{ .allocator = a, .outcomes = outcomes };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    var entries: std.ArrayList(TestEntry) = .empty;
+    for (tests, outcomes) |t, *out| {
+        if (t.ignored) {
+            out.* = .ignored;
+            continue;
+        }
+        if (!supported) {
+            out.* = .{ .worker = error.UnsupportedPlatform };
+            continue;
+        }
+        const words = @import("guest/translate.zig").translate(tmp, compiled, t.fn_id) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            out.* = .{ .worker = err };
+            continue;
+        };
+        try entries.append(tmp, words);
+        out.* = .passed;
+    }
+    if (entries.items.len == 0) return report;
+    var pool = try SfiTestPool.init(a);
+    defer pool.deinit();
+    for (pool.workers) |*w| w.compiled = true;
+    const batch = try pool.runBatch(entries.items, timeout_ms);
+    defer batch.deinit();
+    var i: usize = 0;
+    for (tests, outcomes) |t, *out| {
+        if (out.* != .passed) continue;
+        out.* = switch (batch.outcomes[i]) {
+            .passed => if (t.should_panic) .failed else .passed,
+            .failed => if (t.should_panic) .passed else .failed,
+            .timeout => .timeout,
+            .trapped => .failed,
+        };
+        i += 1;
+    }
+    return report;
+}
+test {
+    _ = @import("guest/fixtures.zig");
+    _ = @import("guest/inventory.zig");
+}

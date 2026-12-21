@@ -157,12 +157,48 @@ comptime {
         \\.p2align 2
         \\.globl _blaze_sfi_enter
         \\_blaze_sfi_enter:
-        \\stp x19, x20, [sp, #-96]!
+        \\stp x19, x20, [sp, #-160]!
         \\stp x21, x22, [sp, #16]
         \\stp x23, x24, [sp, #32]
         \\stp x25, x26, [sp, #48]
         \\stp x27, x28, [sp, #64]
         \\stp x29, x30, [sp, #80]
+        \\stp d8, d9, [sp, #96]
+        \\stp d10, d11, [sp, #112]
+        \\stp d12, d13, [sp, #128]
+        \\stp d14, d15, [sp, #144]
+        \\movi v0.16b, #0
+        \\movi v1.16b, #0
+        \\movi v2.16b, #0
+        \\movi v3.16b, #0
+        \\movi v4.16b, #0
+        \\movi v5.16b, #0
+        \\movi v6.16b, #0
+        \\movi v7.16b, #0
+        \\movi v8.16b, #0
+        \\movi v9.16b, #0
+        \\movi v10.16b, #0
+        \\movi v11.16b, #0
+        \\movi v12.16b, #0
+        \\movi v13.16b, #0
+        \\movi v14.16b, #0
+        \\movi v15.16b, #0
+        \\movi v16.16b, #0
+        \\movi v17.16b, #0
+        \\movi v18.16b, #0
+        \\movi v19.16b, #0
+        \\movi v20.16b, #0
+        \\movi v21.16b, #0
+        \\movi v22.16b, #0
+        \\movi v23.16b, #0
+        \\movi v24.16b, #0
+        \\movi v25.16b, #0
+        \\movi v26.16b, #0
+        \\movi v27.16b, #0
+        \\movi v28.16b, #0
+        \\movi v29.16b, #0
+        \\movi v30.16b, #0
+        \\movi v31.16b, #0
         \\mov x30, x0
         \\mov x28, x1
         \\mov x26, x2
@@ -245,12 +281,16 @@ comptime {
         \\1:
         \\add sp, sp, #160
         \\_blaze_sfi_exit:
+        \\ldp d8, d9, [sp, #96]
+        \\ldp d10, d11, [sp, #112]
+        \\ldp d12, d13, [sp, #128]
+        \\ldp d14, d15, [sp, #144]
         \\ldp x21, x22, [sp, #16]
         \\ldp x23, x24, [sp, #32]
         \\ldp x25, x26, [sp, #48]
         \\ldp x27, x28, [sp, #64]
         \\ldp x29, x30, [sp, #80]
-        \\ldp x19, x20, [sp], #96
+        \\ldp x19, x20, [sp], #160
         \\ret
     );
 }
@@ -263,10 +303,10 @@ pub const GuestHandle = struct {
 
     fn init(comptime policy: Policy) !GuestHandle {
         if (!supported) return error.UnsupportedPlatform;
-        const guard = if (policy == .batch) std.heap.pageSize() else 0;
-        const slab = try @import("../store/os_fast.zig").mmap(null, (1 << 32) + active + guard, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        const guard = if (policy == .batch) active else 0;
+        const slab = try @import("../store/os_fast.zig").mmap(null, (1 << 32) + active + guard + (if (policy == .batch) (1 << 32) else 0), .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         errdefer @import("../store/os_fast.zig").munmap(slab);
-        const base = slab.ptr + guard;
+        const base = if (policy == .batch) slab.ptr + (std.mem.alignForward(usize, @intFromPtr(slab.ptr) + active, 1 << 32) - @intFromPtr(slab.ptr)) + guard else slab.ptr;
         if (@import("../store/os_fast.zig").mprotect(@ptrCast(@alignCast(base)), active, .{ .READ = true, .WRITE = true }) != 0) return error.GuestCommitFailed;
         const code = try jit.mapJitSlab(active);
         return .{ .slab = slab, .code = code, .ctx = .{ .guest_base = base, .committed_len = active, .strict = @intFromBool(policy != .capabilities) } };
