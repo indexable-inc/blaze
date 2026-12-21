@@ -63,6 +63,14 @@ const Parser = struct {
         const start = p.c.pos;
         const s = try p.c.readStringValue(p.a);
         if (p.c.pos - start < 2 or p.c.src[p.c.pos - 1] != quote) return error.ManifestUnclosedString;
+        // TOML permits one or two literal quotes immediately before the closing triple.
+        const delimiter = [_]u8{ quote, quote, quote };
+        if (std.mem.startsWith(u8, p.c.src[start..], &delimiter)) {
+            if (p.c.pos - start < 6 or !std.mem.endsWith(u8, p.c.src[start..p.c.pos], &delimiter)) return error.ManifestUnclosedString;
+            const end = p.c.pos;
+            while (p.c.pos - end < 2 and p.eat(quote)) {}
+            if (p.c.pos > end) return std.mem.concat(p.a, u8, &.{ s, p.c.src[end..p.c.pos] });
+        }
         return s;
     }
     fn pathParts(p: *Parser, base: []const S, buf: *[48]S) ![]const S {
@@ -169,4 +177,14 @@ pub fn parse(a: A, src: S) ![]const Table {
     const out = try a.alloc(Table, p.rows.items.len);
     for (out, p.rows.items) |*t, row| t.* = .{ .path = row.path, .fields = row.fields.items };
     return out;
+}
+
+test "rust.package multiline values ending in quotes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tables = try parse(arena.allocator(),
+        \\description = """
+        \\a "word""""
+    );
+    try std.testing.expectEqualStrings("a \"word\"", tables[0].get("description").?);
 }
