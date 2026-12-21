@@ -60,7 +60,11 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     slab.reset();
     const cfg_changed = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
     slab.reset();
-    const promoted = try sroa.runSroaWithScratch(allocator, func, slab.allocator());
+    // Seven shift/OR pairs plus a block and terminator need at least
+    // 16 ops. Smaller bodies can only benefit from stack forwarding.
+    const candidate = func.insts.len >= 16 or std.mem.findScalar(ssa.Op, func.insts.items(.op), .stack_alloc) != null;
+    if (!candidate and !cfg_changed and func.blocks.items.len == 1 and func.predsOf(0).len == 0) return total;
+    const promoted = candidate and try sroa.runSroaWithScratch(allocator, func, slab.allocator());
     slab.reset();
     if (cfg_changed or promoted) {
         mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
@@ -101,6 +105,10 @@ const OutputAllocator = struct {
     }
 
     fn allocator(self: *@This()) Allocator {
+        // Release CLI allocations already synchronize inside libc. Avoid
+        // serializing every worker on one mutex for durable SSA buffers.
+        if (@import("builtin").link_libc and self.child.vtable == std.heap.c_allocator.vtable) return self.child;
+        if (self.child.vtable == std.heap.smp_allocator.vtable) return self.child;
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
     }
 };
