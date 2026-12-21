@@ -79,6 +79,8 @@ const Job = struct {
     paths: std.StringHashMapUnmanaged(*Node) = .empty,
     root: ?*Node = null,
     local: ?Workspace = null,
+    root_size: u64 = 0,
+    imports_macros: bool = false,
     pending: usize = 0,
     failed: bool = false,
     defs: bool = false,
@@ -155,6 +157,7 @@ const Job = struct {
         self.local = try Workspace.initEmpty(a, ws.include_tests);
         const local = &self.local.?;
         local.compute_content_hashes = ws.compute_content_hashes;
+        try local.files.ensureTotalCapacity(a, self.paths.count());
         _ = try self.root.?.emit(a, local, 0);
         try api.expandModuleTree(local, a, .{ .disk = io }, 0, self.spec.cfg);
     }
@@ -195,13 +198,22 @@ const Job = struct {
 
 /// All retained data belongs to a workspace arena, including generated modules.
 pub fn parseDisk(a: Allocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv) !api.SourceFileRow {
+    return parseFile(a, null, io, ws, id, path, cfg);
+}
+
+fn parseFile(a: Allocator, scratch: ?*std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace, id: u32, path: []const u8, cfg: *const macro.CfgEnv) !api.SourceFileRow {
     var data = try api.readSource(std.Io.Dir.cwd(), io, a, path);
     var lexed = try lexer.lex(a, data);
     const dir = std.fs.path.dirname(path) orelse ".";
     if (macro.MacroEngine.expansion(data) != .none or std.mem.find(u8, data, "macro_use") != null) {
-        if (try macro.MacroEngine.expandLexed(a, data, &lexed.tokens, cfg, .{ .io = io, .base_dir = dir })) |expanded| {
+        // Expansion tokens die here. Only rendered source survives the next file.
+        const tmp = if (scratch) |arena| arena.allocator() else a;
+        defer if (scratch) |arena| {
+            _ = arena.reset(.retain_capacity);
+        };
+        if (try macro.MacroEngine.expandLexed(tmp, data, &lexed.tokens, cfg, .{ .io = io, .base_dir = dir })) |expanded| {
             lexed.deinit(a);
-            data = expanded;
+            data = if (scratch != null) try a.dupe(u8, expanded) else expanded;
             lexed = try lexer.lex(a, data);
         }
     }
@@ -247,9 +259,12 @@ const Node = struct {
         }
     }
 
-    fn load(self: *Node, a: Allocator, io: std.Io, ws: *const Workspace) !void {
+    fn load(self: *Node, a: Allocator, scratch: *std.heap.ArenaAllocator, io: std.Io, ws: *const Workspace) !void {
         if (!self.parsed) {
-            self.row = try parseDisk(a, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg);
+            self.row = try parseFile(a, scratch, io, ws, self.job.spec.crate_id, self.path, &self.job.spec.cfg);
+            // Only the root is running until finishParse publishes its children.
+            // A textual hint affects scheduling only, never macro visibility.
+            if (self.depth == 0) self.job.imports_macros = std.mem.find(u8, self.row.src, "macro_use") != null;
             self.parsed = true;
         }
         const ast = &self.row.ast;
@@ -324,7 +339,14 @@ const Tasks = struct {
         const job = &self.jobs[i];
         job.probe(self.ws.shards[w.worker_id].allocator(), self.opts, self.scope) catch |err| {
             job.failure = err;
+            return;
         };
+        if (job.pack != null and self.opts.dep_interface_only) return;
+        const stat = std.Io.Dir.cwd().statFile(self.io, job.spec.root_path, .{}) catch |err| {
+            job.failure = err;
+            return;
+        };
+        job.root_size = stat.size;
     }
     fn write(self: *Tasks, i: usize, _: *Worker) void {
         const job = self.selected[i];
@@ -335,14 +357,19 @@ const Tasks = struct {
 };
 
 const WorkItem = struct {
-    priority: u64,
+    priority: packed struct(u64) {
+        bytes: u61 = 0,
+        imports_macros: bool = false,
+        discovery: bool = false,
+        expansion: bool = false,
+    },
     payload: union(enum) {
         parse: *Node,
         expand: *Job,
     },
 
     fn heavier(_: void, a: WorkItem, b: WorkItem) std.math.Order {
-        return std.math.order(b.priority, a.priority);
+        return std.math.order(@as(u64, @bitCast(b.priority)), @as(u64, @bitCast(a.priority)));
     }
 };
 
@@ -364,8 +391,14 @@ const Scheduler = struct {
     }
 
     fn schedule(self: *Scheduler, node: *Node) !void {
+        // Directory roots unlock more files. Finish crates with inherited
+        // macros early so their serial expansion overlaps other parses.
         try self.push(.{
-            .priority = if (node.depth == 0) std.math.maxInt(u64) - 1 else node.size,
+            .priority = .{
+                .discovery = node.depth == 0 or api.isDirRoot(std.fs.path.basename(node.path)),
+                .imports_macros = node.job.imports_macros,
+                .bytes = @intCast(@min(node.size, std.math.maxInt(u61))),
+            },
             .payload = .{ .parse = node },
         });
         node.job.pending += 1;
@@ -422,7 +455,7 @@ const Scheduler = struct {
             child.target = try self.enqueue(job, child.path, child.size, node.best_depth + 1);
         }
         if (job.pending == 0 and job.defs and !job.failed) {
-            try self.push(.{ .priority = std.math.maxInt(u64), .payload = .{ .expand = job } });
+            try self.push(.{ .priority = .{ .expansion = true }, .payload = .{ .expand = job } });
         }
     }
 
@@ -443,9 +476,11 @@ const Scheduler = struct {
 
     fn worker(self: *Scheduler, _: usize, w: *Worker) void {
         const a = self.ws.shards[w.worker_id].allocator();
+        var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer scratch.deinit();
         while (self.take()) |item| {
             switch (item.payload) {
-                .parse => |node| node.load(a, self.io, self.ws) catch |err| {
+                .parse => |node| node.load(a, &scratch, self.io, self.ws) catch |err| {
                     node.failure = err;
                 },
                 .expand => |job| job.expand(a, self.io, self.ws) catch |err| {
@@ -511,7 +546,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
         if (job.path != null and job.pack == null) try misses.append(tmp, job);
         job.spec.cfg.is_test = ws.include_tests;
         const path = job.spec.root_path;
-        job.root = try sched.enqueue(job, path, 0, 0);
+        job.root = try sched.enqueue(job, path, job.root_size, 0);
     }
 
     if (sched.in_flight != 0) {
@@ -520,10 +555,13 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     }
     ws.parse_expand_ns = parse_start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
     if (sched.failure) |err| return err;
+    var count: usize = 0;
     for (jobs) |*job| {
+        count += if (job.local) |*local| local.files.len else job.paths.count();
         if (job.root) |root| try root.check(tmp);
         if (job.failure) |err| return err;
     }
+    try ws.files.ensureUnusedCapacity(gpa, count);
     for (jobs) |*job| try job.publish(gpa, ws);
 
     if (misses.items.len == 0) return;

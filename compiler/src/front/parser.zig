@@ -401,10 +401,11 @@ pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, c
     errdefer ast.deinit(gpa);
 
     const tok_count = tokens.len;
-    // Literal tables use one node per two tokens. Reserve exactly that
-    // rather than adding MultiArrayList's geometric growth margin.
-    try ast.nodes.setCapacity(gpa, tok_count / 2 + 16);
-    try ast.extra_data.ensureTotalCapacity(gpa, tok_count / 2 + 16);
+    // Dense literal tables use one node per two tokens. Leave room for
+    // surrounding expressions so the final items do not copy all four columns.
+    const reserve = tok_count / 2 + tok_count / 64 + 16;
+    try ast.nodes.setCapacity(gpa, reserve);
+    try ast.extra_data.ensureTotalCapacityPrecise(gpa, reserve);
 
     // Reserve node 0 as `.root`.
     try ast.nodes.append(gpa, .{
@@ -796,14 +797,16 @@ const Parser = struct {
         if (self.peek() != open) return self.pos;
         _ = self.advance();
         var depth: u32 = 1;
-        while (self.peek() != .eof and depth > 0) {
-            const t = self.peek();
-            if (t == open) {
-                depth += 1;
-            } else if (t == close) {
+        // Consuming the opener cleared any pending angle suffix. Scan the
+        // compact tags directly, stopping at EOF even in truncated streams.
+        for (self.tags[self.pos..]) |tag| {
+            if (tag == .eof) break;
+            self.pos += 1;
+            if (tag == open) depth += 1;
+            if (tag == close) {
                 depth -= 1;
+                if (depth == 0) break;
             }
-            _ = self.advance();
         }
         return self.pos;
     }

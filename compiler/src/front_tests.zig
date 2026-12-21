@@ -2352,3 +2352,79 @@ test "front: recursive macro carries nested token trees across buffer reuse" {
     defer gpa.free(out);
     try testing.expectEqualStrings("[a, (b, c), [d], e, f, g,]", out);
 }
+
+test "front: dense table and expression tail stay in the initial node allocation" {
+    const gpa = testing.allocator;
+    const rows: [2048][6]u8 = @splat("[1,2],".*);
+    const terms: [64][2]u8 = @splat("x+".*);
+    const src = "const DATA: T = [" ++ @as([2048 * 6]u8, @bitCast(rows)) ++
+        "]; fn tail() { " ++ @as([128]u8, @bitCast(terms)) ++ "x }";
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    try testing.expectEqual(0, ast.summary.error_count);
+    try testing.expectEqual(2, ast.rootItems().len);
+    try testing.expectEqual(64, std.mem.countScalar(parser.NodeTag, ast.nodes.items(.tag), .expr_binary));
+    try testing.expect(ast.nodes.len > lexed.tokens.len / 2 + 16);
+    try testing.expect(ast.nodes.capacity < lexed.tokens.len * 3 / 5);
+}
+
+test "front: module discovery priority preserves declaration order and cfg edges" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data = "mod small; mod nested; #[cfg(test)] mod absent; mod large;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "small.rs", .data = "struct S;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/mod.rs", .data = "mod child;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/child.rs", .data = "struct C;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "large.rs", .data = "fn big() { let x = [1,2,3,4,5,6,7,8]; }" });
+    const path = try tmp.dir.realPathFileAlloc(io, "lib.rs", gpa);
+    defer gpa.free(path);
+    for ([_]u32{ 1, 4 }) |jobs| {
+        var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .jobs = jobs });
+        defer ws.deinit(gpa);
+        const expected = [_][]const u8{ "lib.rs", "small.rs", "mod.rs", "child.rs", "large.rs" };
+        try testing.expectEqual(expected.len, ws.files.len);
+        for (expected, ws.files.items(.path)) |name, sym| try testing.expectEqualStrings(name, std.fs.path.basename(ws.interner.get(sym)));
+        const roots = ws.files.items(.ast)[0].rootItems();
+        try testing.expectEqual(@as(?u32, null), ws.lookupModFile(0, roots[2]));
+        try testing.expectEqual(@as(?u32, 4), ws.lookupModFile(0, roots[3]));
+    }
+}
+
+test "front: balanced macro spans stop at the matching close or EOF" {
+    const gpa = testing.allocator;
+    const src = "outer!{ { a } { b } } fn next() {} tail![[x]";
+    var lexed = try lexer.lex(gpa, src);
+    defer lexed.deinit(gpa);
+    var ast = try parser.parse(gpa, src, &lexed.tokens);
+    defer ast.deinit(gpa);
+    const items = ast.rootItems();
+    try testing.expectEqual(3, items.len);
+    try testing.expectEqual(1, ast.summary.fn_count);
+    try testing.expectEqual(ast.nodes.items(.main_tok)[items[1]], ast.nodes.items(.rhs)[items[0]]);
+    try testing.expectEqual(lexed.tokens.len - 1, ast.nodes.items(.rhs)[items[2]]);
+}
+
+test "front: worker scratch reuse keeps earlier expanded modules alive" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data = "mod one; mod two;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.rs", .data = "macro_rules! make { () => { struct First; } } make!();" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two.rs", .data = "macro_rules! make { () => { struct Other; } } make!();" });
+    const path = try tmp.dir.realPathFileAlloc(io, "lib.rs", gpa);
+    defer gpa.free(path);
+    var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, .{ .jobs = 1 });
+    defer ws.deinit(gpa);
+    try testing.expectEqual(3, ws.files.len);
+    for ([_][]const u8{ "First", "Other" }, 1..) |name, i| {
+        const row = ws.files.get(i);
+        const node = std.mem.findScalar(parser.NodeTag, row.ast.nodes.items(.tag), .item_struct) orelse return error.MissingExpansion;
+        try testing.expectEqualStrings(name, row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1));
+    }
+}
