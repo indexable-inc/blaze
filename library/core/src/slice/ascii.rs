@@ -63,6 +63,7 @@ impl [u8] {
     #[rustc_const_stable(feature = "const_eq_ignore_ascii_case", since = "1.89.0")]
     #[must_use]
     #[inline]
+    #[rustc_allow_const_fn_unstable(const_eval_select)]
     pub const fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool {
         if self.len() != other.len() {
             return false;
@@ -79,6 +80,16 @@ impl [u8] {
             // 2. The slice lengths must greater than or equal to N, which this
             //    if-statement is checking.
             if self.len() >= CHUNK_SIZE {
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                return const_eval_select!(
+                    @capture { a: &[u8] = self, b: &[u8] = other } -> bool:
+                    if const {
+                        a.eq_ignore_ascii_case_chunks::<CHUNK_SIZE>(b)
+                    } else {
+                        ascii_case_neon::eq(a, b)
+                    }
+                );
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 return self.eq_ignore_ascii_case_chunks::<CHUNK_SIZE>(other);
             }
         }
@@ -183,13 +194,7 @@ impl [u8] {
     #[rustc_const_stable(feature = "const_make_ascii", since = "1.84.0")]
     #[inline]
     pub const fn make_ascii_uppercase(&mut self) {
-        // FIXME(const-hack): We would like to simply iterate using `for` loops but this isn't currently allowed in constant expressions.
-        let mut i = 0;
-        while i < self.len() {
-            let byte = &mut self[i];
-            byte.make_ascii_uppercase();
-            i += 1;
-        }
+        make_ascii_case(self, false);
     }
 
     /// Converts this slice to its ASCII lower case equivalent in-place.
@@ -205,13 +210,7 @@ impl [u8] {
     #[rustc_const_stable(feature = "const_make_ascii", since = "1.84.0")]
     #[inline]
     pub const fn make_ascii_lowercase(&mut self) {
-        // FIXME(const-hack): We would like to simply iterate using `for` loops but this isn't currently allowed in constant expressions.
-        let mut i = 0;
-        while i < self.len() {
-            let byte = &mut self[i];
-            byte.make_ascii_lowercase();
-            i += 1;
-        }
+        make_ascii_case(self, true);
     }
 
     /// Returns an iterator that produces an escaped version of this slice,
@@ -731,6 +730,121 @@ fn is_ascii_sse2(bytes: &[u8]) -> bool {
     rest.iter().all(|b| b.is_ascii())
 }
 
+#[inline]
+#[rustc_allow_const_fn_unstable(const_eval_select)]
+const fn make_ascii_case(bytes: &mut [u8], lower: bool) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if bytes.len() >= NEON_VECTOR_SIZE {
+        return const_eval_select!(
+            @capture { bytes: &mut [u8], lower: bool }:
+            if const {
+                make_ascii_case_simple(bytes, lower)
+            } else {
+                ascii_case_neon::make(bytes, lower)
+            }
+        );
+    }
+    make_ascii_case_simple(bytes, lower)
+}
+
+#[inline]
+const fn make_ascii_case_simple(bytes: &mut [u8], lower: bool) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if lower {
+            bytes[i].make_ascii_lowercase();
+        } else {
+            bytes[i].make_ascii_uppercase();
+        }
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod ascii_case_neon {
+    use crate::arch::aarch64::{
+        uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, veorq_u8, vld1q_u8,
+        vminvq_u8, vst1q_u8,
+    };
+
+    #[inline]
+    fn fold(v: uint8x16_t, lower: bool) -> uint8x16_t {
+        let (lo, hi) = if lower { (b'A', b'Z') } else { (b'a', b'z') };
+        // SAFETY: This module is compiled only with NEON enabled.
+        unsafe {
+            let letters = vandq_u8(vcgeq_u8(v, vdupq_n_u8(lo)), vcleq_u8(v, vdupq_n_u8(hi)));
+            veorq_u8(v, vandq_u8(letters, vdupq_n_u8(0x20)))
+        }
+    }
+
+    #[inline]
+    fn convert(chunk: &mut [u8; 16], lower: bool) {
+        let ptr = chunk.as_mut_ptr();
+        // SAFETY: the chunk contains 16 writable bytes. NEON allows unaligned access.
+        unsafe { vst1q_u8(ptr, fold(vld1q_u8(ptr), lower)) }
+    }
+
+    #[inline]
+    pub(super) fn make(bytes: &mut [u8], lower: bool) {
+        let (blocks, tail) = bytes.as_chunks_mut::<64>();
+        for block in blocks {
+            for chunk in block.as_chunks_mut::<16>().0 {
+                convert(chunk, lower);
+            }
+        }
+        let (vectors, rest) = tail.as_chunks_mut::<16>();
+        for chunk in vectors {
+            convert(chunk, lower);
+        }
+        super::make_ascii_case_simple(rest, lower);
+    }
+
+    #[inline]
+    fn equal_mask(a: &[u8; 16], b: &[u8; 16]) -> uint8x16_t {
+        // SAFETY: both arrays provide 16 readable bytes, with no alignment requirement.
+        let (x, y) = unsafe { (vld1q_u8(a.as_ptr()), vld1q_u8(b.as_ptr())) };
+        // SAFETY: This module is compiled only with NEON enabled.
+        unsafe { vceqq_u8(fold(x, true), fold(y, true)) }
+    }
+
+    #[inline]
+    fn all_equal(mask: uint8x16_t) -> bool {
+        // SAFETY: This module is compiled only with NEON enabled.
+        unsafe { vminvq_u8(mask) == 0xff }
+    }
+
+    // The caller checked that both lengths match and are at least 16.
+    #[inline]
+    pub(super) fn eq(a: &[u8], b: &[u8]) -> bool {
+        let (left, rest) = a.as_chunks::<16>();
+        let (right, _) = b.as_chunks::<16>();
+        let (blocks, tail) = left.as_chunks::<4>();
+        let (other_blocks, other_tail) = right.as_chunks::<4>();
+        for (x, y) in blocks.iter().zip(other_blocks) {
+            // SAFETY: NEON is enabled. Reduce just once per 64 bytes.
+            let mask = unsafe {
+                let lo = vandq_u8(equal_mask(&x[0], &y[0]), equal_mask(&x[1], &y[1]));
+                let hi = vandq_u8(equal_mask(&x[2], &y[2]), equal_mask(&x[3], &y[3]));
+                vandq_u8(lo, hi)
+            };
+            if !all_equal(mask) {
+                return false;
+            }
+        }
+        for (x, y) in tail.iter().zip(other_tail) {
+            if !all_equal(equal_mask(x, y)) {
+                return false;
+            }
+        }
+        // Overlap the final vector to avoid a scalar tail.
+        rest.is_empty()
+            || match (a.last_chunk(), b.last_chunk()) {
+                (Some(x), Some(y)) => all_equal(equal_mask(x, y)),
+                _ => false,
+            }
+    }
+}
+
 /// Chunk size for NEON vectorized ASCII checking (4x 16-byte loads).
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 const NEON_CHUNK_SIZE: usize = 64;
@@ -743,43 +857,51 @@ const NEON_VECTOR_SIZE: usize = 16;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
 fn is_ascii_neon(bytes: &[u8]) -> bool {
-    use crate::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let rest = &bytes[bytes.ascii_prefix_neon()..];
+    rest.len() < NEON_VECTOR_SIZE && rest.iter().all(|b| b.is_ascii())
+}
 
-    let (chunks, rest) = bytes.as_chunks::<NEON_CHUNK_SIZE>();
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+impl [u8] {
+    /// Number of complete ASCII blocks before the first mixed block or short tail.
+    #[inline]
+    pub(crate) fn ascii_prefix_neon(&self) -> usize {
+        use crate::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8};
 
-    for chunk in chunks {
-        let ptr = chunk.as_ptr();
-        // SAFETY: chunk is 64 bytes, and `vld1q_u8` has no alignment requirement.
-        let max = unsafe {
-            let a1 = vld1q_u8(ptr);
-            let a2 = vld1q_u8(ptr.add(16));
-            let b1 = vld1q_u8(ptr.add(32));
-            let b2 = vld1q_u8(ptr.add(48));
-            // OR all chunks - if any byte has high bit set, combined will too.
-            let combined = vorrq_u8(vorrq_u8(a1, a2), vorrq_u8(b1, b2));
-            // `vmaxvq_u8` is a horizontal reduction with a longer latency than
-            // `vorrq_u8`, so it runs once per 64 bytes rather than once per load.
-            vmaxvq_u8(combined)
-        };
-        if max >= 128 {
-            return false;
+        let (chunks, rest) = self.as_chunks::<NEON_CHUNK_SIZE>();
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            let ptr = chunk.as_ptr();
+            // SAFETY: chunk is 64 bytes, and `vld1q_u8` has no alignment requirement.
+            let max = unsafe {
+                let a1 = vld1q_u8(ptr);
+                let a2 = vld1q_u8(ptr.add(16));
+                let b1 = vld1q_u8(ptr.add(32));
+                let b2 = vld1q_u8(ptr.add(48));
+                // OR all chunks - if any byte has high bit set, combined will too.
+                let combined = vorrq_u8(vorrq_u8(a1, a2), vorrq_u8(b1, b2));
+                // `vmaxvq_u8` is a horizontal reduction with a longer latency than
+                // `vorrq_u8`, so it runs once per 64 bytes rather than once per load.
+                vmaxvq_u8(combined)
+            };
+            if max >= 128 {
+                return i * NEON_CHUNK_SIZE;
+            }
         }
-    }
 
-    // The unrolled loop above leaves up to 63 bytes, so sweep those a vector at
-    // a time before falling back to a byte-at-a-time check.
-    let (vectors, rest) = rest.as_chunks::<NEON_VECTOR_SIZE>();
+        // The unrolled loop above leaves up to 63 bytes, so sweep those a vector at
+        // a time before falling back to a byte-at-a-time check.
+        let (vectors, rest) = rest.as_chunks::<NEON_VECTOR_SIZE>();
 
-    for vector in vectors {
-        // SAFETY: vector is 16 bytes, and `vld1q_u8` has no alignment requirement.
-        let max = unsafe { vmaxvq_u8(vld1q_u8(vector.as_ptr())) };
-        if max >= 128 {
-            return false;
+        for (i, vector) in vectors.iter().enumerate() {
+            // SAFETY: vector is 16 bytes, and `vld1q_u8` has no alignment requirement.
+            let max = unsafe { vmaxvq_u8(vld1q_u8(vector.as_ptr())) };
+            if max >= 128 {
+                return chunks.len() * NEON_CHUNK_SIZE + i * NEON_VECTOR_SIZE;
+            }
         }
+        self.len() - rest.len()
     }
-
-    // Handle remaining bytes
-    rest.iter().all(|b| b.is_ascii())
 }
 
 /// Uses explicit SIMD intrinsics to prevent LLVM from auto-vectorizing with

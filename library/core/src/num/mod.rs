@@ -1608,6 +1608,39 @@ const fn from_ascii_bytes_radix_panic(radix: u32) -> ! {
     )
 }
 
+/// Decode eight decimal or hexadecimal digits in parallel.
+#[inline]
+const fn parse_eight(bytes: &[u8; 8], radix: u32) -> Option<u32> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let word = u64::from_be_bytes(*bytes);
+    let mut digits = word & 0x0f0f_0f0f_0f0f_0f0f;
+    if radix == 10 {
+        // At the least significant invalid byte there is no incoming carry or borrow.
+        if (word.wrapping_add(0x4646_4646_4646_4646)
+            | word.wrapping_sub(0x3030_3030_3030_3030)) & HIGH != 0
+        {
+            return None;
+        }
+    } else {
+        // Mask off high bits before adding, so no carry crosses byte lanes.
+        let x = word & !HIGH;
+        let folded = x | 0x2020_2020_2020_2020;
+        let decimal = (x + 0x5050_5050_5050_5050) & !(x + 0x4646_4646_4646_4646);
+        let letters = (folded + 0x1f1f_1f1f_1f1f_1f1f) & !(folded + 0x1919_1919_1919_1919);
+        if (word | !(decimal | letters)) & HIGH != 0 {
+            return None;
+        }
+        digits += ((letters & HIGH) >> 7) * 9;
+    }
+
+    // Multiply adjacent lanes by the place value and add, then discard
+    // the low half of each pair. Each result fits in the retained half.
+    let r = radix as u64;
+    let pairs = (digits.wrapping_mul(0x100 + r) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let quads = (pairs.wrapping_mul(0x1_0000 + r * r) >> 16) & 0x0000_ffff_0000_ffff;
+    Some((quads.wrapping_mul(0x1_0000_0000 + r * r * r * r) >> 32) as u32)
+}
+
 macro_rules! from_str_int_impl {
     ($signedness:ident $($int_ty:ty)+) => {$(
         #[stable(feature = "rust1", since = "1.0.0")]
@@ -1816,7 +1849,7 @@ macro_rules! from_str_int_impl {
                     _ => (true, src),
                 };
 
-                let mut result = 0;
+                let mut result: $int_ty = 0;
 
                 macro_rules! unwrap_or_PIE {
                     ($option:expr, $kind:ident) => {
@@ -1827,7 +1860,30 @@ macro_rules! from_str_int_impl {
                     };
                 }
 
-                if can_not_overflow::<$int_ty>(radix, is_signed_ty, digits) {
+                if size_of::<$int_ty>() >= 4 && (radix == 10 || radix == 16) {
+                    let scale = if radix == 10 { 100_000_000u64 } else { 1u64 << 32 };
+                    while let Some((chunk, rest)) = digits.split_first_chunk::<8>() {
+                        // Replay a mixed chunk bytewise: overflow can precede an invalid digit.
+                        let Some(value) = parse_eight(chunk, radix) else { break };
+                        if size_of::<$int_ty>() == 4 && radix == 16 {
+                            // 16^8 itself doesn't fit, and -0x80000000 is valid for i32.
+                            let limit = <$int_ty>::MAX as u32 + (!is_positive as u32);
+                            if result != 0 || value > limit {
+                                return Err(PIE { kind: if is_positive { PosOverflow } else { NegOverflow } });
+                            }
+                            result = if is_positive { value as $int_ty } else { value.wrapping_neg() as $int_ty };
+                        } else if is_positive {
+                            let scaled = unwrap_or_PIE!(result.checked_mul(scale as $int_ty), PosOverflow);
+                            result = unwrap_or_PIE!(scaled.checked_add(value as $int_ty), PosOverflow);
+                        } else {
+                            let scaled = unwrap_or_PIE!(result.checked_mul(scale as $int_ty), NegOverflow);
+                            result = unwrap_or_PIE!(scaled.checked_sub(value as $int_ty), NegOverflow);
+                        }
+                        digits = rest;
+                    }
+                }
+
+                if result == 0 && can_not_overflow::<$int_ty>(radix, is_signed_ty, digits) {
                     // If the len of the str is short compared to the range of the type
                     // we are parsing into, then we can be certain that an overflow will not occur.
                     // This bound is when `radix.pow(digits.len()) - 1 <= T::MAX` but the condition

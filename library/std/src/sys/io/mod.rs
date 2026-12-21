@@ -29,6 +29,10 @@ mod is_terminal {
 
 mod kernel_copy;
 
+// Keep the macOS stdin buffer at one Apple Silicon VM page.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_BUF_SIZE: usize = 16 * 1024;
+#[cfg(not(target_os = "macos"))]
 #[allow(unused_imports, reason = "only used by certain target configurations")]
 pub use alloc_crate::io::DEFAULT_BUF_SIZE;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
