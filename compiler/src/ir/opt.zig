@@ -318,6 +318,7 @@ fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt
             const ty = tys[i];
             switch (op) {
                 .block, .nop => {},
+                .atomic_fence => if (ty != .void) return error.TypeMismatch,
                 .const_u64, .str_ptr, .global_addr, .extern_addr, .stack_alloc => {},
                 .param => {
                     if (auxs[i] >= func.param_count) return error.InvalidParamIndex;
@@ -409,6 +410,21 @@ fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt
                         if (!tys[lhss[i]].isInt()) return error.TypeMismatch;
                     }
                 },
+                .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
+                    if (ty != .u8 and ty != .u32 and ty != .u64) return error.TypeMismatch;
+                    if (reachable) {
+                        try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
+                        if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
+                        if (op != .atomic_load) {
+                            try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
+                            if (!tys[rhss[i]].isInt()) return error.TypeMismatch;
+                        }
+                        if (op == .atomic_cas) {
+                            try checkUse(&dom, def_block, ops, i, b_idx, auxs[i]);
+                            if (!tys[auxs[i]].isInt()) return error.TypeMismatch;
+                        }
+                    }
+                },
                 .load8, .load32, .load64 => {
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
@@ -440,7 +456,7 @@ fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt
                     const callee = auxs[i];
                     if (@as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
                     if (op == .call_indirect) {
-                        if (argc > 8) return error.CallArgCountMismatch;
+                        if (argc > ssa.MAX_PARAMS) return error.CallArgCountMismatch;
                         try checkUse(&dom, def_block, ops, i, b_idx, callee);
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
@@ -537,7 +553,18 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     const Slot = struct {
         off: u32,
         index: usize,
-        skip: usize = 0,
+
+        fn find(next_unvisited: []usize, from: usize) usize {
+            var root = from;
+            while (next_unvisited[root] != root) root = next_unvisited[root];
+            var i = from;
+            while (i != root) {
+                const next = next_unvisited[i];
+                next_unvisited[i] = root;
+                i = next;
+            }
+            return root;
+        }
 
         fn less(_: void, a: @This(), b: @This()) bool {
             return a.off < b.off;
@@ -554,35 +581,83 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     defer referenced.deinit(allocator);
     for (entries, slots, 0..) |entry, *slot, i| slot.* = .{ .off = entry.rodata_offset, .index = i };
     std.mem.sortUnstable(Slot, slots, {}, Slot.less);
+    const next_unvisited = try allocator.alloc(usize, slots.len + 1);
+    defer allocator.free(next_unvisited);
+    for (next_unvisited, 0..) |*next, i| next.* = i;
 
+    const Address = struct { resolved: bool = false, offset: ?u64 = null };
+    var addresses: std.ArrayListUnmanaged(Address) = .empty;
+    defer addresses.deinit(allocator);
+    var path: std.ArrayListUnmanaged(usize) = .empty;
+    defer path.deinit(allocator);
     var head: usize = 0;
     while (head < queue.len) : (head += 1) {
         l1.FrontierPrefetch.prefetchBfsAhead(functions, queue.ids, head, queue.len);
-        const insts = functions[queue.ids[head]].insts.slice();
+        const func = &functions[queue.ids[head]];
+        const insts = func.insts.slice();
+        addresses.clearRetainingCapacity();
         for (insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try queue.visit(insts.items(.aux)[i]),
-            .str_ptr => {
-                const off = insts.items(.lhs)[i];
-                const end = @as(u64, off) + @max(insts.items(.rhs)[i], 1);
-                const start = std.sort.lowerBound(Slot, slots, off, Slot.compare);
-                // Skip intervals covered by earlier references to the same table.
-                var cursor = start;
+            .str_ptr, .gep, .load8, .load32, .load64 => {
+                if (slots.len == 0) continue;
+                const ops = insts.items(.op);
+                const lhs = insts.items(.lhs);
+                const rhs = insts.items(.rhs);
+                const width: u64 = switch (op) {
+                    .str_ptr => @max(rhs[i], 1),
+                    .load32 => 4,
+                    .load64 => 8,
+                    else => 1,
+                };
+                // Track the actual byte address even beyond the literal's declared range.
+                const is_load = op != .str_ptr and op != .gep;
+                const base = if (is_load) lhs[i] else i;
+                if (base >= ops.len) continue;
+                var addr: u64 = if (is_load) rhs[i] else 0;
+                if (ops[base] == .str_ptr) {
+                    addr +%= lhs[base];
+                } else {
+                    if (ops[base] != .gep and ops[base] != .copy) continue;
+                    // Memoize chains including non-rodata bases, independent of block order.
+                    if (addresses.items.len == 0) {
+                        try addresses.resize(allocator, ops.len);
+                        @memset(addresses.items, .{});
+                    }
+                    var ptr = base;
+                    while (ptr < ops.len and !addresses.items[ptr].resolved) {
+                        addresses.items[ptr].resolved = true;
+                        if (ops[ptr] == .str_ptr) {
+                            addresses.items[ptr].offset = lhs[ptr];
+                            break;
+                        }
+                        if (ops[ptr] == .gep) {
+                            if (rhs[ptr] >= ops.len or ops[rhs[ptr]] != .const_u64) break;
+                        } else if (ops[ptr] != .copy) break;
+                        try path.append(allocator, ptr);
+                        ptr = lhs[ptr];
+                    }
+                    var offset = if (ptr < ops.len) addresses.items[ptr].offset else null;
+                    while (path.pop()) |node| {
+                        if (offset) |*value| {
+                            if (ops[node] == .gep) value.* +%= func.constValueAt(rhs[node]) *% insts.items(.aux)[node];
+                        }
+                        addresses.items[node].offset = offset;
+                    }
+                    addr +%= offset orelse continue;
+                }
+                if (addr > std.math.maxInt(u32)) continue;
+                const off: u32 = @intCast(addr);
+                const end = addr + width;
+                // A four-byte slot starting up to three bytes earlier also overlaps.
+                const start = std.sort.lowerBound(Slot, slots, off -| 3, Slot.compare);
+                var cursor = Slot.find(next_unvisited, start);
                 while (cursor < slots.len and slots[cursor].off < end) {
                     const slot = slots[cursor];
-                    if (slot.skip != 0) {
-                        // Halve paths through previously visited slots.
-                        const next = slot.skip;
-                        if (next < slots.len and slots[next].skip != 0)
-                            slots[cursor].skip = slots[next].skip;
-                        cursor = slots[cursor].skip;
-                        continue;
-                    }
-                    slots[cursor].skip = cursor + 1;
                     referenced.set(slot.index);
                     try queue.visit(entries[slot.index].callee);
-                    cursor += 1;
+                    next_unvisited[cursor] = Slot.find(next_unvisited, cursor + 1);
+                    cursor = next_unvisited[cursor];
                 }
-                if (cursor > start) slots[start].skip = cursor;
             },
             else => {},
         };
@@ -798,7 +873,7 @@ fn optimizeStandalone(comptime level: OptLevel, allocator: Allocator, func: *Fun
 
 fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: *l1.L1ScratchSlab, module: ?*const Module, layout: bool) !OptStats {
     // Giant functions benefit from a linear prepass followed by dominator GVN.
-    if (func.insts.len <= 32768) return optimizePass(level, allocator, func, slab.allocator(), module, layout);
+    if (level == .dev or func.insts.len <= 32768) return optimizePass(level, allocator, func, slab.allocator(), module, layout);
     var total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false);
     slab.reset();
     mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
@@ -946,7 +1021,7 @@ fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function,
         fn scan(self: @This(), comptime final: bool) void {
             for (self.f.insts.items(.op), self.base, self.f.insts.items(.rhs), self.f.insts.items(.aux), 0..) |op, a, b, c, id| {
                 switch (op) {
-                    .param, .stack_alloc, .block, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
+                    .param, .stack_alloc, .block, .atomic_fence, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
 
                     .load8, .load32, .load64 => if (final) self.use(a),
                     .store8, .store32, .store64 => {
@@ -964,15 +1039,15 @@ fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function,
                         if (op == .call_indirect) self.use(c);
                         for (self.f.call_args.items[a .. a + b]) |arg| self.use(arg);
                     },
-                    .memchr, .select => {
+                    .atomic_cas, .memchr, .select => {
                         self.use(a);
                         self.use(b);
                         self.use(c);
                     },
-                    .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy, .sfi_load8, .sfi_load64 => {
+                    .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy, .atomic_load, .sfi_load8, .sfi_load64 => {
                         if (a != NONE) self.use(a);
                     },
-                    .add, .sub, .mul, .umulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .sfi_store8, .sfi_store64 => {
+                    .add, .sub, .mul, .umulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .sfi_store8, .sfi_store64 => {
                         self.use(a);
                         self.use(b);
                     },
@@ -1028,7 +1103,11 @@ fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function,
                 }
             }
             switch (op) {
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .jump, .ret => try stores.flush(),
+                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .udiv, .sdiv, .urem, .branch, .jump, .ret => try stores.flush(),
+                .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .atomic_fence => {
+                    try stores.flush();
+                    stores.clear();
+                },
                 .call, .call_indirect, .syscall, .memchr, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
                     stores.invalidate();
@@ -1495,17 +1574,17 @@ fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function,
                     lhss[i] = ptr;
                     if (is_store) rhss[i] = canonical[rhss[i]];
                 },
-                .sfi_load8, .sfi_load64, .branch => {
+                .atomic_load, .sfi_load8, .sfi_load64, .branch => {
                     lhss[i] = canonical[lhss[i]];
                 },
                 .ret => {
                     if (lhss[i] != NONE) lhss[i] = canonical[lhss[i]];
                 },
-                .sfi_store8, .sfi_store64 => {
+                .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .sfi_store8, .sfi_store64 => {
                     lhss[i] = canonical[lhss[i]];
                     rhss[i] = canonical[rhss[i]];
                 },
-                .memchr => {
+                .atomic_cas, .memchr => {
                     lhss[i] = canonical[lhss[i]];
                     rhss[i] = canonical[rhss[i]];
                     auxs[i] = canonical[auxs[i]];
@@ -1518,7 +1597,7 @@ fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function,
                         a.* = canonical[a.*];
                     }
                 },
-                .param, .stack_alloc, .block, .jump, .nop => {},
+                .param, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
             }
 
             const width: u8 = switch (op) {
@@ -1530,7 +1609,7 @@ fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function,
             const ptr = lhss[i];
             if (op == .store8 or op == .store32 or op == .store64) {
                 try stores.store(i, width);
-            } else if (width != 0 and ptr < orig_n and ops[ptr] == .stack_alloc) {
+            } else if (width != 0 and ptr < orig_n and ops[ptr] == .stack_alloc and @as(u64, rhss[i]) + width <= lhss[ptr]) {
                 if (stores.get(ptr, rhss[i], width)) |v| {
                     const mask: u64 = if (width == 1) 0xff else 0xffffffff;
                     if (width == 8 or (is_const.get(v) and const_val[v] <= mask)) {
@@ -1566,22 +1645,23 @@ fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function,
     // Reuse the dead constant flags as traversal marks.
     const visited = is_const;
     visited.clearAll();
+    var path: std.ArrayListUnmanaged(ValueId) = .empty;
     // Forward block references can leave chains. Flatten once before DCE.
     for (canonical[0..orig_n], 0..) |parent, id| {
         if (parent == id) continue;
-        var root = parent;
+        var root: ValueId = @intCast(id);
         // Unreachable cycles of trivial phis may have no external value.
         while (canonical[root] != root and !visited.get(root)) {
             visited.set(root);
+            try path.append(scratch, root);
             root = canonical[root];
         }
-        canonical[root] = root;
-        var cur: ValueId = @intCast(id);
-        while (cur != root) {
-            const next = canonical[cur];
-            canonical[cur] = root;
-            cur = next;
+        if (visited.get(root)) canonical[root] = root;
+        for (path.items) |v| {
+            canonical[v] = root;
+            visited.clear(v);
         }
+        path.clearRetainingCapacity();
     }
     for (func.phi_incomings.items) |*inc| inc.value = canonical[inc.value];
 
@@ -1780,13 +1860,36 @@ fn compactAndDce(
     // Slot ids and store ids are disjoint, so heads and links share one array.
     const links: []ValueId = if (has_stack_alloc) try scratch.alloc(ValueId, total_n) else &.{};
     @memset(links, NONE);
-    // Seed with all side-effecting roots and params (preserve params for ABI clarity).
+    // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
-        if ((op == .store8 or op == .store32 or op == .store64) and has_stack_alloc and local.get(lhss[i])) {
+        const store_width: u32 = switch (op) {
+            .store8 => 1,
+            .store32 => 4,
+            .store64 => 8,
+            else => 0,
+        };
+        if (store_width != 0 and has_stack_alloc and local.get(lhss[i]) and @as(u64, auxs[i]) + store_width <= lhss[lhss[i]]) {
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
-        } else if (op.isSideEffecting()) {
+        } else if (op.isSideEffecting() or switch (op) {
+            .sfi_load8, .sfi_load64 => true,
+            .load8, .load32, .load64 => blk: {
+                const ptr = canonical[lhss[i]];
+                const width: u32 = if (op == .load8) 1 else if (op == .load32) 4 else 8;
+                break :blk ptr >= orig_n or ops[ptr] != .stack_alloc or @as(u64, rhss[i]) + width > lhss[ptr];
+            },
+            .udiv, .urem, .sdiv => blk: {
+                const rhs = canonical[rhss[i]];
+                const divisor = if (rhs < orig_n) func.insts.get(rhs) else hoisted_consts[rhs - orig_n];
+                if (divisor.op != .const_u64 or divisor.constVal() == 0) break :blk true;
+                if (op != .sdiv or divisor.constVal() != std.math.maxInt(u64)) break :blk false;
+                const lhs = canonical[lhss[i]];
+                const dividend = if (lhs < orig_n) func.insts.get(lhs) else hoisted_consts[lhs - orig_n];
+                break :blk dividend.op != .const_u64 or dividend.constVal() == 1 << 63;
+            },
+            else => false,
+        }) {
             live.set(i);
             worklist.appendAssumeCapacity(@intCast(i));
         }
@@ -1807,7 +1910,7 @@ fn compactAndDce(
             }
         }
         switch (ops[id]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
             .add,
             .sub,
             .mul,
@@ -1843,16 +1946,23 @@ fn compactAndDce(
             .gep,
             .sfi_store8,
             .sfi_store64,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
             => {
                 mark(live, &worklist, canonical, lhss[id]);
                 mark(live, &worklist, canonical, rhss[id]);
             },
-            .select, .memchr => {
+            .select, .atomic_cas, .memchr => {
                 mark(live, &worklist, canonical, lhss[id]);
                 mark(live, &worklist, canonical, rhss[id]);
                 mark(live, &worklist, canonical, auxs[id]);
             },
-            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 mark(live, &worklist, canonical, lhss[id]);
             },
             .phi => {
@@ -1975,7 +2085,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
             else => {},
         }
         switch (n_ops[idx]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
+            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
             .add,
             .sub,
             .mul,
@@ -2011,16 +2121,23 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
             .gep,
             .sfi_store8,
             .sfi_store64,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
             => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
             },
-            .select, .memchr => {
+            .select, .atomic_cas, .memchr => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
                 n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
             },
-            .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
             },
             .phi => {
@@ -2075,6 +2192,11 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
     return inlineSmallFunctionsTracked(allocator, module, max_insts, null);
 }
 
+const CalleeMapEntry = struct {
+    kind: enum(u8) { none, local, caller } = .none,
+    val: ValueId = NONE,
+};
+
 fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool) !u32 {
     if (modified) |mask| @memset(mask, false);
     const n_fns = module.functions.items.len;
@@ -2088,17 +2210,17 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
     var eligible = try l1.DenseBitset.init(scratch, n_fns);
     defer eligible.deinit(scratch);
     for (module.functions.items, 0..) |*f, fi| {
-        var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 8 and f.insts.len <= max_insts and f.insts.len >= 2;
+        var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 64 and f.insts.len <= max_insts and f.insts.len >= 2;
         if (ok) {
             const ops = f.insts.items(.op);
             const lhs = f.insts.items(.lhs);
             const aux = f.insts.items(.aux);
-            var visited: u8 = 0;
+            var visited: u64 = 0;
             var cur: BlockId = 0;
             var steps: usize = 0;
             var reached_ret = false;
             while (steps < f.blocks.items.len) : (steps += 1) {
-                const bit: u8 = @as(u8, 1) << @intCast(cur);
+                const bit: u64 = @as(u64, 1) << @intCast(cur);
                 if ((visited & bit) != 0) {
                     ok = false;
                     break;
@@ -2199,9 +2321,6 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
         const c_lhss = caller.insts.items(.lhs);
         const c_rhss = caller.insts.items(.rhs);
 
-        // Sentinel high bit marks a callee value that refers to an unresolved old caller ValueId.
-        const CALLER_REF_BIT: u32 = 0x8000_0000;
-
         // Pass 1: Clone caller blocks, splicing eligible callees inline at call sites.
         for (caller.blocks.items) |*blk| {
             const old_start = blk.inst_start;
@@ -2214,10 +2333,10 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
                 if (inst.op == .call and inst.aux != caller_idx and inst.aux < n_fns and eligible.get(inst.aux)) {
                     const callee = &module.functions.items[inst.aux];
                     const call_args = caller.callArgsOf(i);
-                    const callee_map = try scratch.alloc(ValueId, callee.insts.len);
-                    @memset(callee_map, NONE);
+                    const callee_map = try scratch.alloc(CalleeMapEntry, callee.insts.len);
+                    @memset(callee_map, .{});
 
-                    var ret_val: ValueId = NONE;
+                    var ret_val: CalleeMapEntry = .{};
                     var cur_cblk: BlockId = 0;
                     while (true) {
                         const cb = callee.blocks.items[cur_cblk];
@@ -2229,7 +2348,7 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
                                 .jump => next_cblk = cinst.aux,
                                 .param => {
                                     // Defer caller-value lookup to Pass 2 so non-topological block order is 100% sound.
-                                    callee_map[ci] = CALLER_REF_BIT | call_args[cinst.aux];
+                                    callee_map[ci] = .{ .kind = .caller, .val = call_args[cinst.aux] };
                                 },
                                 .ret => {
                                     if (cinst.lhs != NONE) ret_val = callee_map[cinst.lhs];
@@ -2237,8 +2356,8 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
                                 else => {
                                     var cloned = cinst;
                                     const nid: ValueId = @intCast(new_insts.len);
-                                    try remapSingleInstOperandsWithFixups(scratch, &cloned, callee_map, nid, CALLER_REF_BIT, &param_fixups);
-                                    callee_map[ci] = nid;
+                                    try remapSingleInstOperandsWithFixups(scratch, &cloned, callee_map, nid, &param_fixups);
+                                    callee_map[ci] = .{ .kind = .local, .val = nid };
                                     try new_insts.append(allocator, cloned);
                                 },
                             }
@@ -2247,11 +2366,11 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
                             cur_cblk = nb;
                         } else break;
                     }
-                    if (ret_val != NONE and (ret_val & CALLER_REF_BIT) != 0) {
-                        try ret_param_fixups.append(scratch, .{ .old_call_id = i, .old_caller_val = ret_val & ~CALLER_REF_BIT });
+                    if (ret_val.kind == .caller) {
+                        try ret_param_fixups.append(scratch, .{ .old_call_id = i, .old_caller_val = ret_val.val });
                         remap[i] = NONE;
                     } else {
-                        remap[i] = ret_val;
+                        remap[i] = ret_val.val;
                     }
                     if (modified) |mask| mask[caller_idx] = true;
                     inlined_count += 1;
@@ -2314,7 +2433,7 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
             const ni = remap[old_i];
             if (ni == NONE) continue;
             switch (n_ops[ni]) {
-                .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
+                .atomic_fence, .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
                 .add,
                 .sub,
                 .mul,
@@ -2344,6 +2463,13 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
                 .fcmp_ne,
                 .fcmp_lt,
                 .fcmp_le,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
                 .store8,
                 .store32,
                 .store64,
@@ -2354,12 +2480,12 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
                     n_lhss[ni] = remap[c_lhss[old_i]];
                     n_rhss[ni] = remap[c_rhss[old_i]];
                 },
-                .select, .memchr => {
+                .atomic_cas, .select, .memchr => {
                     n_lhss[ni] = remap[c_lhss[old_i]];
                     n_rhss[ni] = remap[c_rhss[old_i]];
                     n_auxs[ni] = remap[c_auxs[old_i]];
                 },
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
+                .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
                     n_lhss[ni] = remap[c_lhss[old_i]];
                 },
                 .ret => {
@@ -2397,25 +2523,24 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
 fn remapSingleInstOperandsWithFixups(
     scratch: Allocator,
     inst: *Inst,
-    map: []const ValueId,
+    map: []const CalleeMapEntry,
     new_inst_id: u32,
-    caller_ref_bit: u32,
     fixups: anytype,
 ) !void {
     const apply = struct {
-        fn f(sc: Allocator, slot: *u32, m: []const ValueId, nid: u32, bit: u32, fld: anytype, fx: anytype) !void {
+        fn f(sc: Allocator, slot: *u32, m: []const CalleeMapEntry, nid: u32, fld: anytype, fx: anytype) !void {
             const mapped = m[slot.*];
-            if ((mapped & bit) != 0) {
-                try fx.append(sc, .{ .new_inst = nid, .field = fld, .old_caller_val = mapped & ~bit });
+            if (mapped.kind == .caller) {
+                try fx.append(sc, .{ .new_inst = nid, .field = fld, .old_caller_val = mapped.val });
                 slot.* = NONE;
             } else {
-                slot.* = mapped;
+                slot.* = mapped.val;
             }
         }
     }.f;
 
     switch (inst.op) {
-        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop, .phi, .call, .call_indirect, .syscall => {},
+        .atomic_fence, .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop, .phi, .call, .call_indirect, .syscall => {},
         .add,
         .sub,
         .mul,
@@ -2445,6 +2570,13 @@ fn remapSingleInstOperandsWithFixups(
         .fcmp_ne,
         .fcmp_lt,
         .fcmp_le,
+        .atomic_store,
+        .atomic_rmw_add,
+        .atomic_rmw_sub,
+        .atomic_rmw_xchg,
+        .atomic_rmw_and,
+        .atomic_rmw_or,
+        .atomic_rmw_xor,
         .store8,
         .store32,
         .store64,
@@ -2452,20 +2584,20 @@ fn remapSingleInstOperandsWithFixups(
         .sfi_store8,
         .sfi_store64,
         => {
-            try apply(scratch, &inst.lhs, map, new_inst_id, caller_ref_bit, .lhs, fixups);
-            try apply(scratch, &inst.rhs, map, new_inst_id, caller_ref_bit, .rhs, fixups);
+            try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
+            try apply(scratch, &inst.rhs, map, new_inst_id, .rhs, fixups);
         },
-        .select, .memchr => {
-            try apply(scratch, &inst.lhs, map, new_inst_id, caller_ref_bit, .lhs, fixups);
-            try apply(scratch, &inst.rhs, map, new_inst_id, caller_ref_bit, .rhs, fixups);
-            try apply(scratch, &inst.aux, map, new_inst_id, caller_ref_bit, .aux, fixups);
+        .atomic_cas, .select, .memchr => {
+            try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
+            try apply(scratch, &inst.rhs, map, new_inst_id, .rhs, fixups);
+            try apply(scratch, &inst.aux, map, new_inst_id, .aux, fixups);
         },
-        .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
-            try apply(scratch, &inst.lhs, map, new_inst_id, caller_ref_bit, .lhs, fixups);
+        .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
+            try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
         },
         .ret => {
             if (inst.lhs != NONE) {
-                try apply(scratch, &inst.lhs, map, new_inst_id, caller_ref_bit, .lhs, fixups);
+                try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
             }
         },
     }
@@ -2535,8 +2667,8 @@ fn runBatch(
         output: OutputAllocator,
         slabs: *l1.L1SlabPool,
         layout_enabled: bool,
-        errors: [64]?Failure = @splat(null),
-        stats: [64]OptStats = @splat(.{}),
+        errors: []?Failure,
+        stats: []OptStats,
 
         fn heavier(mod: *const Module, a: usize, b: usize) bool {
             return mod.functions.items[a].insts.len > mod.functions.items[b].insts.len;
@@ -2594,7 +2726,15 @@ fn runBatch(
     const pool = pool_opt orelse lease.?.pool;
     var local_slabs = if (slabs_opt == null) try l1.L1SlabPool.init(std.heap.smp_allocator, std.heap.smp_allocator, pool.threadCount()) else null;
     defer if (local_slabs) |*owned| owned.deinit();
+    const errors = try allocator.alloc(?Failure, pool.threadCount());
+    defer allocator.free(errors);
+    @memset(errors, null);
+    const worker_stats = try allocator.alloc(OptStats, pool.threadCount());
+    defer allocator.free(worker_stats);
+    @memset(worker_stats, .{});
     var batch = Batch{
+        .errors = errors,
+        .stats = worker_stats,
         .order = order,
         .claimed = claimed,
         .mod = module,

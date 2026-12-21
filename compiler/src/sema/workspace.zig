@@ -218,7 +218,7 @@ pub const Workspace = struct {
         var committed = false;
         var owned = try lang.expandBlazeSource(gpa, crate_name, src_in);
         errdefer if (!committed) if (owned) |buf| gpa.free(buf);
-        if (try macro.MacroEngine.expandSource(gpa, owned orelse src_in, &cfg_env, .{})) |expanded| {
+        if (try macro.MacroEngine.expandSource(gpa, owned orelse src_in, &cfg_env, .{ .file_path = crate_name, .module_path = crate_name })) |expanded| {
             if (owned) |buf| gpa.free(buf);
             owned = expanded;
         }
@@ -615,7 +615,7 @@ pub fn envVar(name: [*:0]const u8) ?[]const u8 {
 }
 
 const CargoGraph = struct {
-    batch_paths: []const FileId = &.{},
+    batch_paths: []FileId = &.{},
     memory_root: bool = false,
     lock: ?manifest.CargoLock = null,
     registry_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -687,14 +687,18 @@ const CargoGraph = struct {
         }
     }
 
-    fn lockedDep(self: *CargoGraph, pkg: Package, dep: manifest.Dependency) !?*const manifest.LockPackage {
+    fn lockedDep(self: *CargoGraph, pkg: *const Package, dep: manifest.Dependency) !?*const manifest.LockPackage {
         const lock = self.lock orelse return null;
         const name = dep.package orelse dep.name;
         const parent = pkg.locked orelse lock.findPackage(pkg.m.package.name, pkg.m.package.version);
+        var requirement = dep.version;
         if (parent) |p| {
             for (p.dependencies.items) |ref| {
                 var parts = std.mem.tokenizeScalar(u8, ref, ' ');
                 if (!std.mem.eql(u8, parts.next() orelse continue, name)) continue;
+                // A lock edge already records Cargo’s resolved version, which
+                // may be newer than the manifest’s minimum requirement.
+                requirement = null;
                 const version = parts.next() orelse break;
                 for (lock.packages.items) |*candidate| {
                     if (std.mem.eql(u8, candidate.name, name) and std.mem.eql(u8, candidate.version, version))
@@ -706,6 +710,9 @@ const CargoGraph = struct {
         var found: ?*const manifest.LockPackage = null;
         for (lock.packages.items) |*candidate| {
             if (!std.mem.eql(u8, candidate.name, name)) continue;
+            if (requirement) |req| {
+                if (!manifest.matchesVersionPrefix(candidate.version, req)) continue;
+            }
             if (found != null) return error.AmbiguousLockedPackage;
             found = candidate;
         }
@@ -738,6 +745,20 @@ const CargoGraph = struct {
     }
 
     fn read(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {
+        var m = try self.readRaw(dir) orelse return null;
+        if (m.package.version_workspace) {
+            var root = m;
+            var base = dir;
+            while (!root.has_workspace) {
+                base = std.fs.path.dirname(base) orelse return error.MissingWorkspaceVersion;
+                root = try self.readRaw(base) orelse continue;
+            }
+            m.package.version = root.workspace_version orelse return error.MissingWorkspaceVersion;
+        }
+        return m;
+    }
+
+    fn readRaw(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {
         const entry = try self.manifests.getOrPut(self.tmp, dir);
         if (entry.found_existing) return entry.value_ptr.*;
         entry.value_ptr.* = null;
@@ -760,7 +781,7 @@ const CargoGraph = struct {
         return std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.tmp);
     }
 
-    fn depDir(self: *CargoGraph, pkg: Package, dep: *manifest.Dependency) !?[]const u8 {
+    fn depDir(self: *CargoGraph, pkg: *const Package, dep: *manifest.Dependency) !?[]const u8 {
         var base = pkg.dir;
         var path = dep.path;
         if (dep.workspace) {
@@ -769,6 +790,7 @@ const CargoGraph = struct {
                     if (m.findWorkspaceDependency(dep.name)) |inherited| {
                         path = inherited.path;
                         dep.package = inherited.package;
+                        dep.version = inherited.version;
                         dep.default_features = inherited.default_features and dep.default_features;
                         dep.optional = inherited.optional or dep.optional;
                         var features = try inherited.features.clone(self.tmp);
@@ -778,6 +800,7 @@ const CargoGraph = struct {
                     }
                     if (m.has_workspace) {
                         for (m.workspace_members.items) |member| {
+                            if (excluded(&m, member)) continue;
                             const sub = try std.fs.path.join(self.tmp, &.{ base, member });
                             if (try self.read(sub)) |candidate| {
                                 if (std.mem.eql(u8, candidate.package.name, dep.package orelse dep.name)) return try self.canonical(sub);
@@ -815,13 +838,20 @@ const CargoGraph = struct {
             var i = first;
             ws.crate_dep_edges.shrinkRetainingCapacity(if (first == 0) explicit_edges else self.packages.items[first].edge_start);
             while (i < self.packages.items.len) : (i += 1) {
-                var pkg = self.packages.items[i];
-                pkg.cfg.is_test = opts.include_tests;
-                const start: u32 = if (i == 0) 0 else @intCast(ws.crate_dep_edges.items.len);
-                self.packages.items[i].edge_start = start;
-                for ([_][]const manifest.Dependency{ pkg.m.dependencies.items, if (i == 0 and opts.include_tests) pkg.m.dev_dependencies.items else &.{} }, 0..) |deps, group| {
+                // Only retain manifest slices across package appends.
+                const groups = blk: {
+                    const pkg = &self.packages.items[i];
+                    pkg.cfg.is_test = opts.include_tests;
+                    pkg.edge_start = if (i == 0) 0 else @intCast(ws.crate_dep_edges.items.len);
+                    break :blk [_][]const manifest.Dependency{
+                        pkg.m.dependencies.items,
+                        if (i == 0 and opts.include_tests) pkg.m.dev_dependencies.items else &.{},
+                    };
+                };
+                for (groups, 0..) |deps, group| {
                     const is_dev = group == 1;
                     for (deps) |raw_dep| {
+                        const pkg = &self.packages.items[i];
                         var dep = raw_dep;
                         if (opts.resolve_cargo_lock) {
                             if (dep.optional and !pkg.optionalEnabled(dep.name)) continue;
@@ -852,8 +882,8 @@ const CargoGraph = struct {
                             }
                             const child = &self.packages.items[entry.value_ptr.*];
                             const before = child.enabled.items.len;
-                            try child.configure(self.tmp, !opts.resolve_cargo_lock or dep.default_features, dep.features.items);
-                            for (pkg.enabled.items) |feature| {
+                            try child.configure(self.tmp, dep.default_features, dep.features.items);
+                            for (self.packages.items[i].enabled.items) |feature| {
                                 const slash = std.mem.findScalar(u8, feature, '/') orelse continue;
                                 if (std.mem.eql(u8, std.mem.trimEnd(u8, feature[0..slash], "?"), dep.name))
                                     try child.configure(self.tmp, false, &.{feature[slash + 1 ..]});
@@ -910,12 +940,61 @@ const CargoGraph = struct {
             }
         }
         if (n != ws.crates.len) return error.CrateDependencyCycle;
+        const initial_len = ws.files.len;
         var first: usize = 0;
         while (first < ws.files.len) {
             const end = ws.files.len;
             try self.expandImports(ws, gpa, first, opts.jobs);
             first = end;
         }
+        // Preserve IDs until the append-only import frontier is exhausted.
+        // Batch inputs are sorted by path, so nested members can interleave too.
+        if (ws.files.len != initial_len or !std.sort.isSorted(CrateId, ws.files.items(.crate_id), {}, std.sort.asc(CrateId)))
+            try self.groupFiles(ws, gpa);
+    }
+
+    fn groupFiles(self: *CargoGraph, ws: *Workspace, gpa: Allocator) !void {
+        const next = try gpa.alloc(FileId, ws.crates.len);
+        defer gpa.free(next);
+        const remap = try gpa.alloc(FileId, ws.files.len);
+        defer gpa.free(remap);
+        var grouped: @TypeOf(ws.files) = .{};
+        defer grouped.deinit(gpa);
+        try grouped.resize(gpa, ws.files.len);
+        var links: @TypeOf(ws.mod_files) = .empty;
+        defer links.deinit(gpa);
+        try links.ensureTotalCapacity(gpa, ws.mod_files.count());
+
+        // All allocations succeeded. Scatter in discovery order, moving row
+        // ownership without copying the underlying source, tokens or AST.
+        const lengths = ws.crates.items(.file_len);
+        @memset(lengths, 0);
+        for (ws.files.items(.crate_id)) |owner| lengths[owner] += 1;
+        var start: FileId = 0;
+        for (ws.crates.items(.file_start), lengths, next) |*offset, len, *cursor| {
+            offset.* = start;
+            cursor.* = start;
+            start += len;
+        }
+        for (ws.files.items(.crate_id), remap, 0..) |owner, *dest, old| {
+            dest.* = next[owner];
+            next[owner] += 1;
+            grouped.set(dest.*, ws.files.get(old));
+        }
+        for (ws.crates.items(.root_file)) |*root| {
+            if (root.* != NONE) root.* = remap[root.*];
+        }
+        for (self.batch_paths) |*id| {
+            if (id.* != NONE) id.* = remap[id.*];
+        }
+        var it = ws.mod_files.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const parent = remap[@as(FileId, @truncate(key >> 32))];
+            links.putAssumeCapacity((@as(u64, parent) << 32) | (key & 0xffff_ffff), remap[entry.value_ptr.*]);
+        }
+        std.mem.swap(@TypeOf(ws.files), &ws.files, &grouped);
+        std.mem.swap(@TypeOf(ws.mod_files), &ws.mod_files, &links);
     }
 
     fn expandImports(self: *CargoGraph, ws: *Workspace, gpa: Allocator, first: usize, jobs: u32) !void {
@@ -1016,12 +1095,33 @@ const CargoGraph = struct {
                 .{ .batch = self.batch_paths }
             else
                 .{ .disk = self.io };
-            const before = ws.files.len;
             try source.discover(ws, gpa, self.tmp, @intCast(i), ws.crates.items(.root_file)[row.crate_id] == i, 0, cfg);
-            ws.crates.items(.file_len)[row.crate_id] += @intCast(ws.files.len - before);
         }
     }
 };
+
+test "late module discovery preserves sibling roots and module links" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.initEmpty(gpa, false);
+    defer ws.deinit(gpa);
+    for ([_][]const u8{ "a", "b", "a_child", "b_child" }) |name|
+        try ws.addInMemoryCrate(gpa, name, "");
+    ws.crates.len = 2;
+    ws.files.items(.crate_id)[2] = 0;
+    ws.files.items(.crate_id)[3] = 1;
+    try ws.mod_files.put(gpa, 7, 2);
+    try ws.mod_files.put(gpa, (@as(u64, 1) << 32) | 8, 3);
+    var paths = [_]FileId{ 0, 1, 2, 3, NONE };
+    var graph = CargoGraph{ .tmp = gpa, .io = std.testing.io, .batch_paths = &paths };
+    try graph.groupFiles(&ws, gpa);
+    try std.testing.expectEqualSlices(CrateId, &.{ 0, 0, 1, 1 }, ws.files.items(.crate_id));
+    try std.testing.expectEqualSlices(FileId, &.{ 0, 2 }, ws.crates.items(.root_file));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, ws.crates.items(.file_start));
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2 }, ws.crates.items(.file_len));
+    try std.testing.expectEqualSlices(FileId, &.{ 0, 2, 1, 3, NONE }, &paths);
+    try std.testing.expectEqual(@as(?FileId, 1), ws.lookupModFile(0, 7));
+    try std.testing.expectEqual(@as(?FileId, 3), ws.lookupModFile(2, 8));
+}
 
 const ImportTasks = struct {
     graph: *const CargoGraph,
@@ -1044,7 +1144,7 @@ const ImportTasks = struct {
             if (dep.engine.defs.items.len != 0) break;
         } else return null;
         const cfg = self.graph.packages.items[row.crate_id].cfg;
-        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps }) orelse return null;
+        const src = try macro.MacroEngine.expandLexed(alloc, row.src, &row.lexed.tokens, &cfg, .{ .imports = deps, .file_path = self.ws.interner.get(row.path) }) orelse return null;
         return try parseExpanded(alloc, row, src, cfg, self.ws.compute_content_hashes);
     }
 };
@@ -1133,7 +1233,7 @@ fn expandModule(ws: *Workspace, gpa: Allocator, source: ModuleSource, id: FileId
             .batch => ws.shards[0].allocator(),
             .disk => gpa, // Crate-local workspace backed by the worker arena.
         };
-        if (try macro.MacroEngine.expandLexed(alloc, original.src, &original.lexed.tokens, &cfg, .{ .inherited = scope.defs.items })) |src| {
+        if (try macro.MacroEngine.expandLexed(alloc, original.src, &original.lexed.tokens, &cfg, .{ .inherited = scope.defs.items, .file_path = ws.interner.get(original.path) })) |src| {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
             const next = try parseExpanded(alloc, original, src, cfg, ws.compute_content_hashes);
@@ -1188,6 +1288,30 @@ pub fn readSource(dir: std.Io.Dir, io: std.Io, alloc: Allocator, path: []const u
     return raw;
 }
 
+fn excluded(root: *const manifest.Manifest, path: []const u8) bool {
+    entries: for (root.workspace_exclude.items) |entry| {
+        var parts = std.mem.tokenizeAny(u8, path, "/\\");
+        var excluded_parts = std.mem.tokenizeAny(u8, entry, "/\\");
+        while (excluded_parts.next()) |expected| {
+            if (std.mem.eql(u8, expected, ".")) continue;
+            var actual = parts.next() orelse continue :entries;
+            while (std.mem.eql(u8, actual, ".")) actual = parts.next() orelse continue :entries;
+            if (!std.mem.eql(u8, actual, expected)) continue :entries;
+        }
+        if (entry.len != 0) return true;
+    }
+    return false;
+}
+
+test "workspace exclusions respect directory boundaries" {
+    const gpa = std.testing.allocator;
+    var root = try manifest.parse(gpa, "[workspace]\nexclude = ['./crates/a/']");
+    defer root.deinit(gpa);
+    try std.testing.expect(excluded(&root, "crates/a"));
+    try std.testing.expect(excluded(&root, "crates/a/src"));
+    try std.testing.expect(!excluded(&root, "crates/ab"));
+}
+
 const Batch = struct {
     dir: std.Io.Dir,
     io: std.Io,
@@ -1220,7 +1344,7 @@ const Batch = struct {
             const rel = std.fs.path.dirname(path) orelse "";
             const base = if (rel.len == 0) self.base_dir else try std.fs.path.join(alloc, &.{ self.base_dir, rel });
             defer if (rel.len != 0) alloc.free(base);
-            if (try macro.MacroEngine.expandLexed(alloc, data, &lexed.tokens, &cfg_env, .{ .io = self.io, .base_dir = base })) |expanded| {
+            if (try macro.MacroEngine.expandLexed(alloc, data, &lexed.tokens, &cfg_env, .{ .io = self.io, .base_dir = base, .file_path = path })) |expanded| {
                 const replacement = try lexer.lex(alloc, expanded);
                 lexed.deinit(alloc);
                 lexed = replacement;
@@ -1235,14 +1359,14 @@ const Batch = struct {
         const graph = self.graph;
         const base = self.base_dir;
         const tmp = graph.tmp;
-        const root = (try graph.read(base)) orelse manifest.Manifest{};
+        const root = self.root;
         if (root.package.name.len > 0 or root.workspace_members.items.len == 0) try graph.register(base, root);
         for (root.workspace_members.items) |rel| {
+            if (excluded(&root, rel)) continue;
             const sub = try graph.canonical(try std.fs.path.join(tmp, &.{ base, rel }));
             if (graph.dirs.contains(sub)) continue;
             try graph.register(sub, try graph.read(sub) orelse return error.MissingMemberManifest);
         }
-        self.root = root;
     }
     fn list(self: *Batch, parent: []const u8, alloc: Allocator, pending: *std.ArrayListUnmanaged(Entry)) !void {
         const root = parent.len == 0;
@@ -1255,6 +1379,7 @@ const Batch = struct {
                 if (isIgnoredDir(entry.name)) continue;
             } else if (entry.kind != .file or !isSource(entry.name)) continue;
             const path = if (root) try alloc.dupe(u8, entry.name) else try std.fs.path.join(alloc, &.{ parent, entry.name });
+            if (directory and excluded(&self.root, path)) continue;
             try pending.append(alloc, .{ .path = path, .directory = directory });
         }
     }
@@ -1298,6 +1423,7 @@ const Batch = struct {
         }
     };
     fn collect(self: *Batch, tmp: Allocator, pool: *pool_api.WorkPool) !void {
+        self.root = try self.graph.read(self.base_dir) orelse .{};
         var entries: std.ArrayListUnmanaged(Entry) = .empty;
         try self.list("", tmp, &entries);
         // Expose sibling packages and source modules before assigning subtrees.
@@ -1321,7 +1447,7 @@ const Batch = struct {
         }
         var inputs = try std.ArrayListUnmanaged(Input).initCapacity(tmp, count);
         for (self.tasks) |task| inputs.appendSliceAssumeCapacity(task.inputs.items);
-        self.files = inputs.items;
+        self.files = if (self.graph.packages.items.len == 0) &.{} else inputs.items;
         std.mem.sortUnstable(Input, self.files, {}, struct {
             fn less(_: void, a: Input, b: Input) bool {
                 return std.mem.lessThan(u8, a.path, b.path);

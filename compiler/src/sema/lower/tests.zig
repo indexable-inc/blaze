@@ -5,6 +5,58 @@ const resolve = root.resolve;
 const typeck = root.typeck;
 const lowerWorkspace = root.lowerWorkspace;
 
+test "exit lowering maps Mach-O Result main to Darwin status" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "fn main() -> Result<(), i32> { Err(7) }", "fn main() -> Result<(), i32> { Ok(()) }" }) |source| {
+        var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "entry", source, .{});
+        defer ws.deinit(gpa);
+        try std.testing.expectEqual(0, ws.totalParseErrors());
+        var res = try resolve.resolveWorkspace(gpa, &ws);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(0, res.error_count);
+        var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+        defer tctx.deinit(gpa);
+        try std.testing.expectEqual(0, tctx.error_count);
+        var out = try lowerWorkspace(gpa, &ws, &res, &tctx, .{ .emit_macho_entry = true });
+        defer out.deinit(gpa);
+        const entry = out.module.functions.items[out.entry_fn.?];
+        const insts = entry.insts;
+        const syscall = insts.get(std.mem.indexOfScalar(root.ssa.Op, insts.items(.op), .syscall) orelse return error.MissingExit);
+        const status = insts.get(entry.call_args.items[syscall.lhs]);
+        try std.testing.expectEqual(.select, status.op);
+        try std.testing.expectEqual(1, insts.get(status.rhs).constVal());
+        try std.testing.expectEqual(0, insts.get(status.aux).constVal());
+        const failed = insts.get(status.lhs);
+        try std.testing.expectEqual(.cmp_ne, failed.op);
+        try std.testing.expectEqual(0, insts.get(failed.rhs).constVal());
+        const tag = insts.get(failed.lhs);
+        try std.testing.expectEqual(.load64, tag.op);
+        try std.testing.expectEqual(entry.call_args.items[0], tag.lhs);
+        try std.testing.expectEqual(0, tag.rhs);
+    }
+}
+
+test "exit lowering faults in the SFI guard and returns a nonzero trap status" {
+    const gpa = std.testing.allocator;
+    var b = try root.ssa.SsaBuilder.init(gpa, "trap", &.{}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    try root.emitExit(&b, .{ .mode = .sfi }, .u64, try b.constU64(101));
+    var func = try b.finish();
+    defer func.deinit(gpa);
+    const insts = func.insts;
+    const guard = insts.get(std.mem.indexOfScalar(root.ssa.Op, insts.items(.op), .sfi_load64) orelse return error.MissingGuard);
+    try std.testing.expectEqual(0xffff_fff8, insts.get(guard.lhs).constVal());
+    const ret = insts.get(insts.len - 1);
+    try std.testing.expectEqual(.ret, ret.op);
+    const status = insts.get(ret.lhs);
+    try std.testing.expectEqual(.bit_or, status.op);
+    try std.testing.expectEqual(101, insts.get(status.lhs).constVal());
+    try std.testing.expectEqual(0xdead_0000_0000_0000, insts.get(status.rhs).constVal());
+}
+
 test "filtered tests run through the panic boundary and preserve pair values" {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "pairs",
@@ -2424,6 +2476,165 @@ test "Read take clamps reads, shares a borrowed cursor and charges only bytes re
     try runLoweredTests(&ws, "check_", 1);
 }
 
+test "lower regression patterns" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "patterns",
+        \\use std::borrow::Cow;
+        \\fn classify(c: Cow<'_, str>) -> usize {
+        \\    match c {
+        \\        Cow::Borrowed("") => 0,
+        \\        Cow::Borrowed(_) => 1,
+        \\        Cow::Owned(s) => s.len(),
+        \\    }
+        \\}
+        \\#[test] fn check_cow() {
+        \\    assert_eq!(classify(Cow::Borrowed("")), 0);
+        \\    assert_eq!(classify(Cow::Borrowed("hi")), 1);
+        \\    assert_eq!(classify(Cow::Owned(String::from("hi"))), 2);
+        \\    let mut lines: Vec<Cow<'_, str>> = Vec::new();
+        \\    let line = "hello world";
+        \\    let mut result = if line.is_empty() { Cow::Owned(String::new()) } else { Cow::from("") };
+        \\    result += &line[0..5];
+        \\    result += &line[5..];
+        \\    lines.push(result);
+        \\    let mut out = String::new();
+        \\    for part in lines.iter() { out.push_str(part); }
+        \\    assert_eq!(out, line);
+        \\}
+        \\#[test] fn check_result() {
+        \\    let e: Result<&u32, usize> = Err(0);
+        \\    assert_eq!(match e { Ok(&7) => 1, Err(1) => 2, Err(0) => 3, _ => 4 }, 3);
+        \\    let v: Result<usize, &u32> = Ok(0);
+        \\    assert_eq!(match v { Err(&7) => 1, Ok(1) => 2, Ok(0) => 3, _ => 4 }, 3);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 2);
+}
+
+test "lower regression ip" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "ip",
+        \\use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        \\#[test] fn check_ip() {
+        \\    let a = IpAddr::V4(Ipv4Addr::new(127,0,0,1));
+        \\    let b = IpAddr::V6(Ipv6Addr::from([0u8;16]));
+        \\    match a { IpAddr::V4(Ipv4Addr::UNSPECIFIED) => assert!(false), IpAddr::V4(v4) => assert!(v4.is_loopback()), _ => assert!(false) }
+        \\    match b { IpAddr::V6(Ipv6Addr::LOCALHOST) => assert!(false), IpAddr::V6(v6) => assert!(v6.is_unspecified()), _ => assert!(false) }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lower regression padding" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "padding",
+        \\#[test] fn check_padding() {
+        \\    assert_eq!(format!("{:>8}", "hi"), "      hi");
+        \\    assert_eq!(format!("{:<8}", "hi"), "hi      ");
+        \\    assert_eq!(format!("{:^8}", "hi"), "   hi   ");
+        \\    assert_eq!(format!("{:.3}", "hello"), "hel");
+        \\    assert_eq!(format!("{:->6}", "hi"), "----hi");
+        \\    assert_eq!(format!("{:>5.3}", "é猫abc"), "  é猫a");
+        \\    assert_eq!(format!("{:0>5}", 42), "00042");
+        \\    assert_eq!(format!("{:>5}", true), " true");
+        \\    assert_eq!(format!("{:<2}", 'x'), "x ");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lower regression floats" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "floats",
+        \\#[test] fn check_floats() {
+        \\    assert_eq!(format!("{:.2}", f64::NAN), "NaN");
+        \\    assert_eq!(format!("{:.2}", f64::INFINITY), "inf");
+        \\    assert_eq!(format!("{:.2}", f64::NEG_INFINITY), "-inf");
+        \\    assert_eq!(format!("{:.2}", -0.0f64), "-0.00");
+        \\    assert_eq!(format!("{:.2}", 1000000000000.0f64), "1000000000000.00");
+        \\    assert_eq!(format!("{:.2}", 100000000000000000000.0f64), "100000000000000000000.00");
+        \\    assert_eq!(format!("{:>6.2}", 1.5f32), "  1.50");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lower regression parallelism" {
+    const gpa = std.testing.allocator;
+    const expected = try std.fmt.allocPrint(gpa, "{d}usize", .{try std.Thread.getCpuCount()});
+    defer gpa.free(expected);
+    const source = try std.mem.replaceOwned(u8, gpa,
+        \\#[test] fn check_parallelism() {
+        \\    let count = std::thread::available_parallelism().map_or(0, |n| n.get());
+        \\    assert!(count >= 1usize);
+        \\    assert_eq!(count, EXPECTED);
+        \\}
+    , "EXPECTED", expected);
+    defer gpa.free(source);
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "parallelism", source, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lower regression scope" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "scope",
+        \\#[test] fn check_scope() {
+        \\    let mut a = 0usize;
+        \\    let mut b = 0usize;
+        \\    std::thread::scope(|s| {
+        \\        s.spawn(|| { a += 1; });
+        \\        let h = s.spawn(|| { b += 1; });
+        \\        h.join().unwrap();
+        \\    });
+        \\    assert_eq!(a, 1usize);
+        \\    assert_eq!(b, 1usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lower regression unwind" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "unwind",
+        \\#[test] fn check_unwind() {
+        \\    assert_eq!(std::panic::catch_unwind(|| 42usize).unwrap(), 42);
+        \\    assert!(std::panic::catch_unwind(|| panic!("first")).is_err());
+        \\    let recovered = std::panic::catch_unwind(|| {
+        \\        std::panic::catch_unwind(|| panic!("nested")).is_err()
+        \\    });
+        \\    assert!(recovered.unwrap());
+        \\    let outer = std::panic::catch_unwind(|| {
+        \\        let inner = std::panic::catch_unwind(|| panic!("inner"));
+        \\        if inner.is_err() { panic!("outer"); }
+        \\        0usize
+        \\    });
+        \\    assert!(outer.is_err());
+        \\    assert_eq!(std::panic::catch_unwind(|| 7usize).unwrap(), 7);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lower regression utf8" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "utf8",
+        \\#[test] fn check_utf8() {
+        \\    assert!(fast_utf8_valid_up_to(b"abc").is_none());
+        \\    assert_eq!(fast_utf8_valid_up_to(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(), 64usize);
+        \\    assert_eq!(fast_utf8_valid_up_to(b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\xc3x").unwrap(), 62usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
 test "Rung 9: IsTerminal, mem::swap/take, cmp::min/max, thread::scope, JoinHandle<T>, and static mut dyn Trait" {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "rung9_thread",
@@ -2459,7 +2670,7 @@ test "Rung 9: IsTerminal, mem::swap/take, cmp::min/max, thread::scope, JoinHandl
         \\    assert!(items.next().is_none());
         \\    assert_eq!(empty.next().unwrap(), 1usize);
         \\    assert_eq!(empty.next().unwrap(), 2usize);
-        \\    assert_eq!(std::thread::available_parallelism().map_or(0, |n| n.get()), 1usize);
+        \\    assert!(std::thread::available_parallelism().map_or(0, |n| n.get()) >= 1usize);
         \\    let result = std::thread::scope(|s| {
         \\        let h = s.spawn(|| 41usize + 1);
         \\        h.join().unwrap()
@@ -5526,6 +5737,131 @@ test "AddAssign dispatches by-ref vs by-value rhs without self-recursion" {
         \\    a += Tally { total: 7usize, count: 3usize };
         \\    assert_eq!(a.total, 22usize);
         \\    assert_eq!(a.count, 6usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lowered semantics range from" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "range_from",
+        \\#[test] fn check_range_from() {
+        \\    let mut sum = 0usize;
+        \\    for n in 0usize.. { sum += n; if n == 4 { break; } }
+        \\    assert_eq!(sum, 10usize);
+        \\    assert_eq!((0usize..).take(5).sum::<usize>(), 10usize);
+        \\    assert_eq!((0usize..).map(|x| x + 1).take(3).sum::<usize>(), 6usize);
+        \\    assert_eq!((10usize..).zip(0usize..3).count(), 3usize);
+        \\    let mut it = 7usize..;
+        \\    assert_eq!(it.next(), Some(7usize));
+        \\    assert_eq!(it.next(), Some(8usize));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lowered semantics inclusive max" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "inclusive_max",
+        \\#[test] fn check_inclusive_max() {
+        \\    assert_eq!((0u64..=u64::MAX).take(3).sum::<u64>(), 3u64);
+        \\    assert_eq!((u64::MAX..=u64::MAX).count(), 1usize);
+        \\    assert_eq!((0u64..=u64::MAX).rev().next(), Some(u64::MAX));
+        \\    let mut it = u64::MAX..=u64::MAX;
+        \\    assert_eq!(it.next(), Some(u64::MAX));
+        \\    assert!(it.next().is_none());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lowered semantics float reduce" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "float_reduce",
+        \\#[test] fn check_float_reduce() {
+        \\    let a0 = [1.5f32, 2.0f32];
+        \\    assert_eq!(a0.iter().copied().sum::<f32>(), 3.5f32);
+        \\    assert_eq!(a0.iter().copied().product::<f32>(), 3.0f32);
+        \\    assert_eq!(a0.iter().copied().take(0).product::<f32>(), 1.0f32);
+        \\    let a1 = [1.5f64, 2.0f64];
+        \\    assert_eq!(a1.iter().copied().sum::<f64>(), 3.5f64);
+        \\    assert_eq!(a1.iter().copied().product::<f64>(), 3.0f64);
+        \\    assert_eq!(a1.iter().copied().take(0).product::<f64>(), 1.0f64);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lowered semantics inclusive slice" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "inclusive_slice",
+        \\#[test] fn check_inclusive_slice() {
+        \\    let a = [3u8, 4u8, 5u8, 6u8];
+        \\    let s = &a[..];
+        \\    assert_eq!(a[0..=2].len(), 3usize);
+        \\    assert_eq!(s[0..=2].len(), 3usize);
+        \\    assert_eq!(s[..=2].len(), 3usize);
+        \\    let r = 0..=2;
+        \\    let part = &s[r];
+        \\    assert_eq!(part.len(), 3usize);
+        \\    let to = ..=2;
+        \\    assert_eq!(s[to].len(), 3usize);
+        \\    let v = vec![1u8, 2u8, 3u8, 4u8];
+        \\    assert_eq!(v[0..=2].len(), 3usize);
+        \\    assert_eq!(&"abcd"[0..=2], "abc");
+        \\    assert_eq!(s.get(0..=2).unwrap().len(), 3usize);
+        \\    assert!(s.get(..=usize::MAX).is_none());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lowered semantics break pair" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "break_pair",
+        \\#[test] fn check_break_pair() {
+        \\    let text = loop { break "hello"; };
+        \\    assert_eq!(text, "hello");
+        \\    let a = [1u8, 2u8, 3u8];
+        \\    let part = loop { break &a[1..]; };
+        \\    assert_eq!(part.len(), 2usize);
+        \\    let wide = loop { break 0x1_0000_0000_0000_0000u128; };
+        \\    assert_eq!(wide >> 64, 1u128);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lowered semantics drop move" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "drop_move",
+        \\use std::cell::Cell;
+        \\thread_local! { static DROPS: Cell<u32> = const { Cell::new(0) }; }
+        \\struct Marker;
+        \\impl Drop for Marker {
+        \\    fn drop(&mut self) { DROPS.with(|c| c.set(c.get() + 1)); }
+        \\}
+        \\fn take_marker(x: Marker) {}
+        \\fn return_marker() -> Marker { let x = Marker; return x; }
+        \\#[test] fn check_drop_move() {
+        \\    { let a = Marker; std::mem::forget(a); }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 0));
+        \\    { let a = Marker; let b = a; }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 1));
+        \\    { let a = Marker; std::mem::drop(a); }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 2));
+        \\    { let a = return_marker(); take_marker(a); }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 3));
+        \\    { let b = loop { let a = Marker; break a; }; }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 4));
+        \\    { let a = Marker; let take = |x: Marker| {}; take(a); }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 5));
         \\}
     , .{ .include_tests = true });
     defer ws.deinit(gpa);

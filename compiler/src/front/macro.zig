@@ -258,6 +258,7 @@ pub const MToken = struct {
     tag: TokenTag,
     text: []const u8,
     hygiene: HygieneId = 0,
+    location: u32 = 1,
 };
 
 pub const TextualEffect = enum(u8) {
@@ -296,6 +297,7 @@ pub const ExpandError = error{
     MaxExpansionDepth,
     UnknownMacro,
     NoMatchingRule,
+    CompileError,
     MissingVirtualFile,
     InvalidLiteral,
 };
@@ -326,6 +328,8 @@ pub fn isAnyhowMacro(name: []const u8) bool {
 }
 
 pub const ExpandOptions = struct {
+    file_path: []const u8 = "",
+    module_path: []const u8 = "",
     inherited: []const MacroDef = &.{},
     imports: []const MacroImport = &.{},
     env_vars: []const EnvVar = &.{},
@@ -342,7 +346,7 @@ pub const MacroEngine = struct {
         var pos: usize = 0;
         while (std.mem.indexOfScalarPos(u8, data, pos, '!')) |bang| {
             const prefix = std.mem.trimEnd(u8, data[0..bang], " \t\r\n");
-            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include", "include_str", "include_bytes", "option_env", "cfg" }) |name| {
+            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include", "include_str", "include_bytes", "option_env", "cfg", "file", "line", "column", "module_path", "compile_error" }) |name| {
                 if (std.mem.endsWith(u8, prefix, name)) {
                     if (comptime std.mem.startsWith(u8, name, "include")) {
                         const start = prefix.len - name.len;
@@ -463,7 +467,7 @@ pub const MacroEngine = struct {
                 const name = toks[i + 2].text;
                 const body_open = i + 3;
                 if (isOpenDelim(toks[body_open].tag)) {
-                    const body_close = findMatchingDelim(toks, body_open);
+                    const body_close = findMatchingDelim(toks, body_open) orelse break;
                     if (body_close > body_open) {
                         const body_toks = toks[body_open + 1 .. body_close];
                         try self.registerMacroBody(name, body_toks);
@@ -505,7 +509,7 @@ pub const MacroEngine = struct {
                 i += 1;
                 continue;
             }
-            const pat_close = findMatchingDelim(body, i);
+            const pat_close = findMatchingDelim(body, i) orelse break;
             if (pat_close <= i or pat_close + 2 >= body.len or body[pat_close + 1].tag != .fat_arrow) {
                 i += 1;
                 continue;
@@ -515,7 +519,7 @@ pub const MacroEngine = struct {
                 i = tmpl_open;
                 continue;
             }
-            const tmpl_close = findMatchingDelim(body, tmpl_open);
+            const tmpl_close = findMatchingDelim(body, tmpl_open) orelse break;
             const pat = body[i + 1 .. pat_close];
             const tmpl = body[tmpl_open + 1 .. tmpl_close];
 
@@ -623,7 +627,7 @@ pub const MacroEngine = struct {
         const a = self.alloc();
         const owned_args = try a.dupe(u8, args_src);
         const arg_toks = try lexToMTokens(a, owned_args, 0);
-        const expanded = try self.expandCallTokens(name, arg_toks, cfg_env, opts, 0);
+        const expanded = try self.expandCallTokens(name, 1, arg_toks, cfg_env, opts, 0);
         const filtered = try self.filterCfgItems(expanded, cfg_env);
         return renderTokens(out_gpa, filtered);
     }
@@ -631,6 +635,7 @@ pub const MacroEngine = struct {
     fn expandCallTokens(
         self: *MacroEngine,
         name: []const u8,
+        location: u32,
         args: []const MToken,
         cfg_env: *const CfgEnv,
         opts: ExpandOptions,
@@ -640,6 +645,16 @@ pub const MacroEngine = struct {
         const a = self.alloc();
 
         // Built-in macros.
+        if (std.mem.eql(u8, name, "compile_error")) return error.CompileError;
+        if (isLocationBuiltin(name)) {
+            if (args.len != 0) return error.NoMatchingRule;
+            const numeric = std.mem.eql(u8, name, "line") or std.mem.eql(u8, name, "column");
+            const text = if (numeric)
+                try std.fmt.allocPrint(a, "{d}", .{location})
+            else
+                try quoteAsRustString(a, if (std.mem.eql(u8, name, "file")) opts.file_path else opts.module_path);
+            return a.dupe(MToken, &.{.{ .tag = if (numeric) .int_lit else .str_lit, .text = text, .hygiene = self.nextHygiene() }});
+        }
         if (std.mem.eql(u8, name, "stringify")) {
             const raw = try renderTokens(a, args);
             const quoted = try quoteAsRustString(a, raw);
@@ -674,6 +689,7 @@ pub const MacroEngine = struct {
                 if (std.mem.eql(u8, vf.path, path)) break vf.content;
             } else readIncludedFile(a, opts, path) orelse return error.MissingVirtualFile;
             var nested = opts;
+            nested.file_path = path;
             if (std.fs.path.dirname(path)) |dir| {
                 nested.base_dir = if (std.fs.path.isAbsolute(dir) or opts.base_dir == null)
                     dir
@@ -722,7 +738,7 @@ pub const MacroEngine = struct {
             while (i < args.len) {
                 const start = i;
                 while (i + 1 < args.len and args[i].tag == .pound and args[i + 1].tag == .l_bracket)
-                    i = findMatchingDelim(args, i + 1) + 1;
+                    i = (findMatchingDelim(args, i + 1) orelse return error.NoMatchingRule) + 1;
                 i = captureFragment(args, i, "vis", null) orelse return error.NoMatchingRule;
                 if (i + 3 >= args.len or args[i].tag != .kw_static or !args[i + 1].tag.isIdentLike() or args[i + 2].tag != .colon)
                     return error.NoMatchingRule;
@@ -755,10 +771,10 @@ pub const MacroEngine = struct {
             if (rest.len < 9 or rest[0].tag != .kw_if or rest[1].tag != .pound or
                 rest[2].tag != .l_bracket or !std.mem.eql(u8, rest[3].text, "cfg") or
                 rest[4].tag != .l_paren) return null;
-            const pred_end = findMatchingDelim(rest, 4);
+            const pred_end = findMatchingDelim(rest, 4) orelse return error.NoMatchingRule;
             const open = pred_end + 2;
             if (open >= rest.len or rest[pred_end + 1].tag != .r_bracket or rest[open].tag != .l_brace) return null;
-            const close = findMatchingDelim(rest, open);
+            const close = findMatchingDelim(rest, open) orelse return error.NoMatchingRule;
             if (rest[close].tag != .r_brace) return null;
             const tail = rest[close + 1 ..];
             if (tail.len != 0 and (tail.len < 2 or tail[0].tag != .kw_else or
@@ -769,7 +785,7 @@ pub const MacroEngine = struct {
             if (tail.len == 0) return &.{};
             rest = tail[1..];
             if (rest[0].tag == .l_brace) {
-                const end = findMatchingDelim(rest, 0);
+                const end = findMatchingDelim(rest, 0) orelse return error.NoMatchingRule;
                 if (end + 1 != rest.len or rest[end].tag != .r_brace) return null;
                 return try self.expandStream(rest[1..end], cfg_env, opts, depth + 1);
             }
@@ -874,22 +890,43 @@ pub const MacroEngine = struct {
         return null;
     }
 
+    // Return the name token so a replacement consumes the entire path while
+    // line! and column! still refer to the identifier in the original input.
+    fn localCall(toks: []const MToken, i: usize) ?usize {
+        if (i > 0 and toks[i - 1].tag == .colon_colon) return null;
+        const j = i + @as(usize, @intFromBool(toks[i].tag == .colon_colon));
+        if (j + 2 >= toks.len) return null;
+        if (j == i and toks[j].tag.isIdentLike() and toks[j + 1].tag == .bang and isOpenDelim(toks[j + 2].tag)) return j;
+        if (j + 4 >= toks.len or toks[j + 1].tag != .colon_colon or toks[j + 3].tag != .bang or !isOpenDelim(toks[j + 4].tag)) return null;
+        if (j != i and i > 0 and toks[i - 1].tag.isIdentLike()) return null;
+        const root = toks[j].text;
+        const name = toks[j + 2].text;
+        if ((std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "core")) and
+            (isSourceBuiltin(name) or std.mem.eql(u8, name, "cfg") or std.mem.eql(u8, name, "option_env"))) return j + 2;
+        return null;
+    }
+
     fn expandStream(
         self: *MacroEngine,
-        toks: []const MToken,
+        input: []const MToken,
         cfg_env: *const CfgEnv,
         opts: ExpandOptions,
         depth: u32,
     ) ExpandError![]const MToken {
         if (depth >= opts.max_depth) return error.MaxExpansionDepth;
+        const toks = try self.filterCfgItems(input, cfg_env);
         const a = self.alloc();
         var out: std.ArrayListUnmanaged(MToken) = .empty;
 
         var pending: usize = 0;
         var i: usize = 0;
         while (i < toks.len) {
+            if (toks[i].tag == .kw_macro_rules and i + 3 < toks.len and isOpenDelim(toks[i + 3].tag)) {
+                i = (findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule) + 1;
+                continue;
+            }
             if (self.qualified(toks, i, opts)) |call| {
-                const close = findMatchingDelim(toks, call.open);
+                const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
                 if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
                 try out.appendSlice(a, toks[pending..i]);
                 try out.appendSlice(a, try self.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, depth));
@@ -897,12 +934,12 @@ pub const MacroEngine = struct {
                 pending = i;
                 continue;
             }
-            if ((i == 0 or toks[i - 1].tag != .colon_colon) and toks[i].tag.isIdentLike() and i + 2 < toks.len and toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag)) {
-                const name = toks[i].text;
-                const close = findMatchingDelim(toks, i + 2);
+            if (localCall(toks, i)) |id| {
+                const name = toks[id].text;
+                const close = findMatchingDelim(toks, id + 2) orelse return error.NoMatchingRule;
                 if (self.isExpandable(name)) {
-                    const inner = toks[i + 3 .. close];
-                    const repl = self.expandCallTokens(name, inner, cfg_env, opts, depth) catch |err| {
+                    const inner = toks[id + 3 .. close];
+                    const repl = self.expandCallTokens(name, toks[id].location, inner, cfg_env, opts, depth) catch |err| {
                         if (err != error.UnknownMacro or !std.mem.eql(u8, name, "include")) return err;
                         i = close + 1;
                         continue;
@@ -925,17 +962,27 @@ pub const MacroEngine = struct {
 
     /// Evaluates top-level `#[cfg(...)]` attributes on emitted items/blocks and drops
     /// disabled branches (so `cfg_if!` expansions leave only the active branch!).
-    fn filterCfgItems(self: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv) Allocator.Error![]const MToken {
+    fn filterCfgItems(self: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv) ExpandError![]const MToken {
         const a = self.alloc();
         var out: std.ArrayListUnmanaged(MToken) = .empty;
         var pending: usize = 0;
         var i: usize = 0;
         while (i < toks.len) {
+            // Macro arguments are token trees. In particular the attributes in
+            // cfg_if! belong to its branch grammar, not the surrounding items.
+            if (toks[i].tag == .bang and i + 1 < toks.len and isOpenDelim(toks[i + 1].tag)) {
+                i = (findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule) + 1;
+                continue;
+            }
+            if (toks[i].tag == .kw_macro_rules and i + 3 < toks.len and isOpenDelim(toks[i + 3].tag)) {
+                i = (findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule) + 1;
+                continue;
+            }
             if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
                 std.mem.eql(u8, toks[i + 2].text, "cfg") and toks[i + 3].tag == .l_paren)
             {
-                const attr_close = findMatchingDelim(toks, i + 1);
-                const pred_close = findMatchingDelim(toks, i + 3);
+                const attr_close = findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule;
+                const pred_close = findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule;
                 try out.appendSlice(a, toks[pending..i]);
                 i = if (evalCfgMTokens(cfg_env, toks[i + 4 .. pred_close]))
                     attr_close + 1
@@ -955,8 +1002,14 @@ pub const MacroEngine = struct {
         return std.mem.eql(u8, name, "thread_local") or isSourceBuiltin(name) or self.findDefIndex(name) != null;
     }
 
+    fn isLocationBuiltin(name: []const u8) bool {
+        return std.mem.eql(u8, name, "file") or std.mem.eql(u8, name, "line") or
+            std.mem.eql(u8, name, "column") or std.mem.eql(u8, name, "module_path");
+    }
+
     fn isSourceBuiltin(name: []const u8) bool {
-        return std.mem.eql(u8, name, "stringify") or
+        return isLocationBuiltin(name) or std.mem.eql(u8, name, "compile_error") or
+            std.mem.eql(u8, name, "stringify") or
             std.mem.eql(u8, name, "concat") or
             std.mem.eql(u8, name, "include") or
             std.mem.eql(u8, name, "include_str") or
@@ -1003,9 +1056,9 @@ pub const MacroEngine = struct {
             var pos: usize = 0;
             while (pos < toks.len) {
                 if (toks[pos].tag == .kw_macro_rules and pos + 3 < toks.len and isOpenDelim(toks[pos + 3].tag)) {
-                    pos = findMatchingDelim(toks, pos + 3) + 1;
+                    pos = (findMatchingDelim(toks, pos + 3) orelse return error.NoMatchingRule) + 1;
                 } else if (engine.qualified(toks, pos, opts)) |call| {
-                    const close = findMatchingDelim(toks, call.open);
+                    const close = findMatchingDelim(toks, call.open) orelse return error.NoMatchingRule;
                     if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
                     const repl = try engine.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, 0);
                     try bytes.appendSlice(gpa, src[cursor..starts[pos]]);
@@ -1049,8 +1102,8 @@ pub const MacroEngine = struct {
             if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
                 std.mem.eql(u8, toks[i + 2].text, "cfg") and toks[i + 3].tag == .l_paren)
             {
-                const attr_close = findMatchingDelim(toks, i + 1);
-                const pred_close = findMatchingDelim(toks, i + 3);
+                const attr_close = findMatchingDelim(toks, i + 1) orelse return error.NoMatchingRule;
+                const pred_close = findMatchingDelim(toks, i + 3) orelse return error.NoMatchingRule;
                 const pred = toks[i + 4 .. pred_close];
                 const active = evalCfgMTokens(cfg_env, pred);
                 const after_attr = attr_close + 1;
@@ -1079,9 +1132,9 @@ pub const MacroEngine = struct {
                             engine.isSourceMacro(toks[after_attr].text))))
                 {
                     var skip_end = if (toks[after_attr].tag == .kw_macro_rules and after_attr + 3 < toks.len and isOpenDelim(toks[after_attr + 3].tag))
-                        findMatchingDelim(toks, after_attr + 3) + 1
+                        (findMatchingDelim(toks, after_attr + 3) orelse return error.NoMatchingRule) + 1
                     else
-                        findMatchingDelim(toks, after_attr + 2) + 1;
+                        (findMatchingDelim(toks, after_attr + 2) orelse return error.NoMatchingRule) + 1;
                     if (skip_end < toks.len and toks[skip_end].tag == .semi) skip_end += 1;
                     try out.appendSlice(a, toks[pending..i]);
                     pending = skip_end;
@@ -1101,7 +1154,7 @@ pub const MacroEngine = struct {
             {
                 const name = toks[i + 2].text;
                 const body_open = i + 3;
-                const body_close = findMatchingDelim(toks, body_open);
+                const body_close = findMatchingDelim(toks, body_open) orelse return error.NoMatchingRule;
                 if (body_close > body_open) {
                     try engine.registerMacroBody(name, toks[body_open + 1 .. body_close]);
                     i = body_close + 1;
@@ -1127,15 +1180,13 @@ pub const MacroEngine = struct {
                 continue;
             }
 
-            if ((i == 0 or toks[i - 1].tag != .colon_colon) and toks[i].tag.isIdentLike() and i + 2 < toks.len and
-                toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag))
-            {
-                const name = toks[i].text;
+            if (localCall(toks, i)) |id| {
+                const name = toks[id].text;
                 if (engine.isExpandable(name)) {
-                    const open_tag = toks[i + 2].tag;
-                    const close = findMatchingDelim(toks, i + 2);
-                    const inner = toks[i + 3 .. close];
-                    if (engine.expandCallTokens(name, inner, cfg_env, opts, depth)) |repl| {
+                    const open_tag = toks[id + 2].tag;
+                    const close = findMatchingDelim(toks, id + 2) orelse return error.NoMatchingRule;
+                    const inner = toks[id + 3 .. close];
+                    if (engine.expandCallTokens(name, toks[id].location, inner, cfg_env, opts, depth)) |repl| {
                         const filtered = try engine.filterCfgItems(repl, cfg_env);
                         try out.appendSlice(a, toks[pending..i]);
                         try out.appendSlice(a, filtered);
@@ -1150,11 +1201,10 @@ pub const MacroEngine = struct {
                         pending = i;
                         continue;
                     } else |err| {
-                        if (std.mem.eql(u8, name, "include")) {
-                            if (err != error.UnknownMacro) return err;
-                            i = close + 1;
-                            continue;
-                        }
+                        if (err == error.CompileError or err == error.OutOfMemory) return err;
+                        if (std.mem.eql(u8, name, "include") and err != error.UnknownMacro) return err;
+                        i = close + 1;
+                        continue;
                     }
                 }
             }
@@ -1187,20 +1237,35 @@ fn skipFollowingItem(toks: []const MToken, start: usize) usize {
     var i = start;
     // Skip any chained outer attributes `#[...]`.
     while (i + 1 < toks.len and toks[i].tag == .pound and toks[i + 1].tag == .l_bracket) {
-        i = findMatchingDelim(toks, i + 1) + 1;
+        i = (findMatchingDelim(toks, i + 1) orelse return toks.len) + 1;
     }
-    while (i < toks.len) {
-        if (toks[i].tag == .l_brace) {
-            return findMatchingDelim(toks, i) + 1;
-        }
-        if (toks[i].tag == .semi or toks[i].tag == .comma) {
-            return i + 1;
-        }
-        if (toks[i].tag == .l_paren or toks[i].tag == .l_bracket) {
-            i = findMatchingDelim(toks, i) + 1;
+    // Only type contexts and turbofish introduce angle groups. A plain
+    // comparison in a gated expression must not hide the next argument.
+    var signature = false;
+    var in_where = false;
+    var angles: usize = 0;
+    while (i < toks.len) : (i += 1) {
+        const tag = toks[i].tag;
+        if (isCloseDelim(tag)) return i;
+        if (tag == .semi) return i + 1;
+        if (isOpenDelim(tag)) {
+            const close = findMatchingDelim(toks, i) orelse return toks.len;
+            if (tag == .l_brace and angles == 0) return close + 1;
+            i = close;
             continue;
         }
-        i += 1;
+        switch (tag) {
+            .kw_fn, .kw_struct, .kw_enum, .kw_union, .kw_impl, .kw_trait, .kw_type => signature = true,
+            .kw_where => in_where = true,
+            .lt, .shl => {
+                if (signature or in_where or angles != 0 or (i > start and toks[i - 1].tag == .colon_colon))
+                    angles += if (tag == .shl) @as(usize, 2) else 1;
+            },
+            .gt => angles -|= 1,
+            .shr => angles -|= 2,
+            .comma => if (angles == 0 and !in_where) return i + 1,
+            else => {},
+        }
     }
     return toks.len;
 }
@@ -1306,7 +1371,7 @@ fn matchRange(
     while (pi < pat.len) {
         // Repetition `$( ... ) sep? (* | + | ?)`
         if (pat[pi].tag == .dollar and pi + 1 < pat.len and pat[pi + 1].tag == .l_paren) {
-            const grp_close = findMatchingDelim(pat, pi + 1);
+            const grp_close = findMatchingDelim(pat, pi + 1) orelse return null;
             const sub_pat = pat[pi + 2 .. grp_close];
             var next_pi = grp_close + 1;
             var sep: ?MToken = null;
@@ -1390,8 +1455,8 @@ fn matchRange(
         // Nested delimiter group `( ... )`, `[ ... ]`, `{ ... }` in pattern: match matching delimited group in input!
         if (isOpenDelim(pat[pi].tag)) {
             if (ii >= input.len or input[ii].tag != pat[pi].tag) return null;
-            const pat_close = findMatchingDelim(pat, pi);
-            const inp_close = findMatchingDelim(input, ii);
+            const pat_close = findMatchingDelim(pat, pi) orelse return null;
+            const inp_close = findMatchingDelim(input, ii) orelse return null;
             const sub_end = try matchRange(a, pat[pi + 1 .. pat_close], 0, input[ii + 1 .. inp_close], 0, bindings);
             if (sub_end == null or sub_end.? != (inp_close - (ii + 1))) return null;
             pi = pat_close + 1;
@@ -1459,11 +1524,11 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
     }
     if (std.mem.eql(u8, frag, "block")) {
         if (input[start].tag != .l_brace) return null;
-        return findMatchingDelim(input, start) + 1;
+        return (findMatchingDelim(input, start) orelse return null) + 1;
     }
     if (std.mem.eql(u8, frag, "tt")) {
         if (isOpenDelim(input[start].tag)) {
-            return findMatchingDelim(input, start) + 1;
+            return (findMatchingDelim(input, start) orelse return null) + 1;
         }
         return start + 1;
     }
@@ -1471,7 +1536,7 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
         if (input[start].tag != .kw_pub) return start;
         var i = start + 1;
         if (i < input.len and input[i].tag == .l_paren) {
-            i = findMatchingDelim(input, i) + 1;
+            i = (findMatchingDelim(input, i) orelse return null) + 1;
         }
         return i;
     }
@@ -1491,7 +1556,7 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
                 }
             }
             if (isOpenDelim(input[i].tag)) {
-                i = findMatchingDelim(input, i) + 1;
+                i = (findMatchingDelim(input, i) orelse return null) + 1;
                 if (std.mem.eql(u8, frag, "meta") and follow == null) return i;
                 continue;
             }
@@ -1530,7 +1595,7 @@ fn substituteTemplate(
     tmpl: []const MToken,
     bindings: *Bindings,
     hygiene: HygieneId,
-) Allocator.Error![]const MToken {
+) ExpandError![]const MToken {
     var out: std.ArrayListUnmanaged(MToken) = .empty;
     var rep_stack: [16]usize = undefined;
     try substInto(a, tmpl, bindings, rep_stack[0..0], &rep_stack, hygiene, &out);
@@ -1561,12 +1626,12 @@ fn substInto(
     rep_stack: *[16]usize,
     hygiene: HygieneId,
     out: *std.ArrayListUnmanaged(MToken),
-) Allocator.Error!void {
+) ExpandError!void {
     var i: usize = 0;
     while (i < tmpl.len) {
         // Repetition `$( ... ) sep? (* | + | ?)`
         if (tmpl[i].tag == .dollar and i + 1 < tmpl.len and tmpl[i + 1].tag == .l_paren) {
-            const grp_close = findMatchingDelim(tmpl, i + 1);
+            const grp_close = findMatchingDelim(tmpl, i + 1) orelse return error.NoMatchingRule;
             const sub = tmpl[i + 2 .. grp_close];
             var next_i = grp_close + 1;
             var sep: ?MToken = null;
@@ -1703,10 +1768,26 @@ fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hyg
     const tags = tokens.items(.tag);
     const starts = tokens.items(.start);
     const lens = tokens.items(.len);
+    var scanned: usize = 0;
+    var line: u32 = 1;
+    var column: u32 = 1;
     for (start..end) |i| {
+        const word = src[starts[i] .. starts[i] + lens[i]];
+        const is_line = std.mem.eql(u8, word, "line");
+        if (is_line or std.mem.eql(u8, word, "column")) {
+            // Count Unicode scalars in the original source, including trivia.
+            for (src[scanned..starts[i]]) |byte| {
+                if (byte == '\n') {
+                    line += 1;
+                    column = 1;
+                } else if (byte & 0xc0 != 0x80) column += 1;
+            }
+            scanned = starts[i];
+        }
         out[i - start] = .{
             .tag = tags[i],
-            .text = src[starts[i] .. starts[i] + lens[i]],
+            .text = word,
+            .location = if (is_line) line else column,
             .hygiene = hygiene,
         };
     }
@@ -1827,12 +1908,14 @@ inline fn matchingClose(open: TokenTag) TokenTag {
     };
 }
 
-fn findMatchingDelim(toks: []const MToken, open_idx: usize) usize {
+fn findMatchingDelim(toks: []const MToken, open_idx: usize) ?usize {
+    if (open_idx >= toks.len or !isOpenDelim(toks[open_idx].tag)) return null;
     const open = toks[open_idx].tag;
     const close = matchingClose(open);
     var depth: u32 = 1;
     var i = open_idx + 1;
     while (i < toks.len and depth > 0) : (i += 1) {
+        if (toks[i].tag == .eof) return null;
         if (toks[i].tag == open) {
             depth += 1;
         } else if (toks[i].tag == close) {
@@ -1840,7 +1923,7 @@ fn findMatchingDelim(toks: []const MToken, open_idx: usize) usize {
             if (depth == 0) return i;
         }
     }
-    return toks.len - 1;
+    return null;
 }
 
 inline fn isRepOp(tag: TokenTag) bool {
@@ -1897,4 +1980,47 @@ test "pending include path preserves the invocation and sibling modules" {
     try std.testing.expect(std.mem.indexOf(u8, expanded, "pub mod generated;") != null);
     try std.testing.expect(std.mem.indexOf(u8, expanded, "include") != null);
     try std.testing.expect(std.mem.indexOf(u8, expanded, "OUT_DIR") != null);
+}
+
+test "source builtins preserve original positions and quote paths" {
+    const gpa = std.testing.allocator;
+    const src = "core::file!(); std::module_path!();\n/*é*/ column!(); line!();";
+    const result = try MacroEngine.expandSource(gpa, src, &.{}, .{
+        .file_path = "a\\b.rs",
+        .module_path = "a::b",
+    }) orelse return error.ExpectedExpansion;
+    defer gpa.free(result);
+    try std.testing.expectEqualStrings("\"a\\\\b.rs\"; \"a::b\"; 7; 2;", result);
+}
+
+test "compile_error is reached only in active expansions" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\macro_rules! cfg_if { ($($t:tt)*) => {}; }
+        \\macro_rules! fail { () => { compile_error!("unused") } }
+        \\#[cfg(false)] fn f<T: Into<Vec<u8>>>() -> Result<T, ()> where T: A, T: B { fail!(); }
+        \\cfg_if! { if #[cfg(any())] { compile_error!("off"); } else { line!() } }
+    ;
+    const result = try MacroEngine.expandSource(gpa, src, &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer gpa.free(result);
+    try std.testing.expect(std.mem.endsWith(u8, result, "4"));
+    inline for (.{ "compile_error!(\"msg\")", "core::compile_error!(concat!(\"a\", \"b\"))", src ++ "\nfail!();" }) |active|
+        try std.testing.expectError(error.CompileError, MacroEngine.expandSource(gpa, active, &.{}, .{}));
+}
+
+test "generic item boundaries and missing delimiters" {
+    var engine = MacroEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    inline for (.{
+        "struct Foo<A, B> { x: A, y: B }",
+        "struct Bar<A, B>(A, B);",
+        "impl<A, B> Trait<A> for Foo<A, B> {}",
+        "type T<A, B> = Result<Vec<A>, B>;",
+        "fn f<T: Into<Vec<u8>>>() -> Result<T, ()> where T: A, T: B {}",
+    }) |item| {
+        const tokens = try lexToMTokens(engine.alloc(), item ++ " next", 0);
+        try std.testing.expectEqual(tokens.len - 1, skipFollowingItem(tokens, 0));
+    }
+    try std.testing.expect(findMatchingDelim(&.{}, 0) == null);
+    try std.testing.expectError(error.NoMatchingRule, MacroEngine.expandSource(std.testing.allocator, "line!(", &.{}, .{}));
 }

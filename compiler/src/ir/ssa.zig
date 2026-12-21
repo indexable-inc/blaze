@@ -117,6 +117,17 @@ pub const Op = enum(u8) {
     f64_to_i64 = 63,
     extern_addr = 64, // lhs indexes Module.extern_syms.
 
+    atomic_load = 65,
+    atomic_store = 66,
+    atomic_rmw_add = 67,
+    atomic_rmw_sub = 68,
+    atomic_rmw_xchg = 69,
+    atomic_rmw_and = 70,
+    atomic_rmw_or = 71,
+    atomic_rmw_xor = 72,
+    atomic_cas = 73,
+    atomic_fence = 74,
+
     pub fn isTerminator(self: Op) bool {
         return switch (self) {
             .jump, .branch, .ret => true,
@@ -133,6 +144,16 @@ pub const Op = enum(u8) {
             .store8,
             .store32,
             .store64,
+            .atomic_load,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_cas,
+            .atomic_fence,
             .call,
             .call_indirect,
             .syscall,
@@ -253,6 +274,8 @@ pub const Op = enum(u8) {
             .store64,
             .sfi_store8,
             .sfi_store64,
+            .atomic_store,
+            .atomic_fence,
             .nop,
             => false,
             else => true,
@@ -281,6 +304,8 @@ pub const Op = enum(u8) {
 /// - `call`: `lhs` = start in `call_args`, `rhs` = arg count (`0..8`), `aux` = callee FnId
 /// - `ret`: `lhs` = return ValueId (or `NONE` for void)
 /// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number
+/// - Pointer atomics use lhs for the address, rhs for the input (CAS expected),
+///   aux for CAS desired and ty for the access width. RMW and CAS return the old value.
 /// - `memchr`: `lhs` = ptr ValueId, `rhs` = needle byte ValueId, `aux` = length ValueId
 /// - `sfi_load8/64`: `lhs` = 32-bit offset ValueId into 4 GiB `x26` slice
 /// - `sfi_store8/64`: `lhs` = 32-bit offset ValueId, `rhs` = value ValueId
@@ -329,9 +354,11 @@ pub fn isColdFunctionName(name: []const u8) bool {
     return false;
 }
 
+pub const MAX_PARAMS: usize = 32;
+
 pub const Function = struct {
     name: []const u8,
-    param_types: [8]IrType = @splat(.void),
+    param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
 
@@ -518,7 +545,7 @@ pub const SsaBuilder = struct {
     const PendingStore8 = struct { ptr: ValueId = NONE, base_off: u32 = 0, len: u8 = 0, bytes: [8]u8 = undefined };
     allocator: Allocator,
     name: []const u8,
-    param_types: [8]IrType = @splat(.void),
+    param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
 
@@ -537,7 +564,7 @@ pub const SsaBuilder = struct {
     has_redirects: bool = false,
 
     pub fn init(allocator: Allocator, name: []const u8, params: []const IrType, ret_type: IrType) !SsaBuilder {
-        std.debug.assert(params.len <= 8);
+        std.debug.assert(params.len <= MAX_PARAMS);
         var b: SsaBuilder = .{
             .allocator = allocator,
             .name = name,
@@ -781,6 +808,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn binop(self: *SsaBuilder, op: Op, ty: IrType, lhs: ValueId, rhs: ValueId) !ValueId {
+        if (op == .udiv or op == .sdiv or op == .urem) self.flushPendingStores();
         return self.emitBody(.{
             .op = op,
             .ty = ty,
@@ -922,6 +950,73 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn atomicLoad(self: *SsaBuilder, ty: IrType, ptr: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{
+            .op = .atomic_load,
+            .ty = ty,
+            .lhs = self.resolve(ptr),
+        });
+    }
+
+    pub fn atomicStore(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{
+            .op = .atomic_store,
+            .ty = ty,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(val),
+        });
+    }
+
+    fn atomicRmw(self: *SsaBuilder, comptime op: Op, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.binop(op, ty, ptr, val);
+    }
+
+    pub fn atomicRmwAdd(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_add, ty, ptr, val);
+    }
+
+    pub fn atomicRmwSub(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_sub, ty, ptr, val);
+    }
+
+    pub fn atomicRmwXchg(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_xchg, ty, ptr, val);
+    }
+
+    pub fn atomicRmwAnd(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_and, ty, ptr, val);
+    }
+
+    pub fn atomicRmwOr(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_or, ty, ptr, val);
+    }
+
+    pub fn atomicRmwXor(self: *SsaBuilder, ty: IrType, ptr: ValueId, val: ValueId) !ValueId {
+        return self.atomicRmw(.atomic_rmw_xor, ty, ptr, val);
+    }
+
+    pub fn atomicCas(self: *SsaBuilder, ty: IrType, ptr: ValueId, expected: ValueId, desired: ValueId) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{
+            .op = .atomic_cas,
+            .ty = ty,
+            .lhs = self.resolve(ptr),
+            .rhs = self.resolve(expected),
+            .aux = self.resolve(desired),
+        });
+    }
+
+    pub fn atomicFence(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{
+            .op = .atomic_fence,
+            .ty = .void,
+        });
+    }
+
     pub fn load8(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
         self.flushPendingStores();
         return self.emitBody(.{ .op = .load8, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });
@@ -1031,7 +1126,7 @@ pub const SsaBuilder = struct {
 
     fn emitCall(self: *SsaBuilder, op: Op, callee: u32, ret_type: IrType, args: []const ValueId) !ValueId {
         self.flushPendingStores();
-        std.debug.assert(args.len <= 8);
+        std.debug.assert(args.len <= MAX_PARAMS);
         const start: u32 = @intCast(self.call_args.items.len);
         for (args) |a| {
             try self.call_args.append(self.allocator, self.resolve(a));
@@ -1181,7 +1276,7 @@ pub const SsaBuilder = struct {
                 for (b.body.items) |old_id| {
                     switch (old_ops[old_id]) {
                         .const_u64 => dead_consts += 1,
-                        .param, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .phi, .nop, .copy => {},
+                        .param, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .phi, .atomic_fence, .nop, .copy => {},
                         .add,
                         .sub,
                         .mul,
@@ -1211,6 +1306,13 @@ pub const SsaBuilder = struct {
                         .fcmp_ne,
                         .fcmp_lt,
                         .fcmp_le,
+                        .atomic_store,
+                        .atomic_rmw_add,
+                        .atomic_rmw_sub,
+                        .atomic_rmw_xchg,
+                        .atomic_rmw_and,
+                        .atomic_rmw_or,
+                        .atomic_rmw_xor,
                         .sfi_store8,
                         .sfi_store64,
                         .store8,
@@ -1221,12 +1323,12 @@ pub const SsaBuilder = struct {
                             mark(self, used, old_lhss[old_id]);
                             mark(self, used, old_rhss[old_id]);
                         },
-                        .select, .memchr => {
+                        .select, .memchr, .atomic_cas => {
                             mark(self, used, old_lhss[old_id]);
                             mark(self, used, old_rhss[old_id]);
                             mark(self, used, old_auxs[old_id]);
                         },
-                        .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret => {
+                        .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret => {
                             mark(self, used, old_lhss[old_id]);
                         },
                         .call, .call_indirect, .syscall => {
@@ -1345,7 +1447,7 @@ pub const SsaBuilder = struct {
         // Remap operands of every non-phi instruction.
         for (0..out.insts.len) |i| {
             switch (ops[i]) {
-                .const_u64, .param, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .phi, .nop => {},
+                .const_u64, .param, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .phi, .atomic_fence, .nop => {},
                 .add,
                 .sub,
                 .mul,
@@ -1375,18 +1477,25 @@ pub const SsaBuilder = struct {
                 .fcmp_ne,
                 .fcmp_lt,
                 .fcmp_le,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
                 .sfi_store8,
                 .sfi_store64,
                 => {
                     lhss[i] = mapVal(self, remap, lhss[i]);
                     rhss[i] = mapVal(self, remap, rhss[i]);
                 },
-                .select, .memchr => {
+                .select, .memchr, .atomic_cas => {
                     lhss[i] = mapVal(self, remap, lhss[i]);
                     rhss[i] = mapVal(self, remap, rhss[i]);
                     auxs[i] = mapVal(self, remap, auxs[i]);
                 },
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+                .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                     lhss[i] = mapVal(self, remap, lhss[i]);
                 },
                 .store8, .store32, .store64, .gep => {

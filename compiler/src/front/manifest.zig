@@ -7,6 +7,8 @@ const Allocator = std.mem.Allocator;
 
 const Strings = std.ArrayListUnmanaged([]const u8);
 
+const ParseError = Allocator.Error || error{InvalidEscape};
+
 pub const Dependency = struct {
     name: []const u8,
     version: ?[]const u8 = null,
@@ -28,6 +30,7 @@ pub const PackageInfo = struct {
     name: []const u8 = "",
     version: []const u8 = "",
     edition: []const u8 = "",
+    version_workspace: bool = false,
     edition_workspace: bool = false,
     rust_version: ?[]const u8 = null,
     rust_version_workspace: bool = false,
@@ -37,6 +40,7 @@ pub const PackageInfo = struct {
 };
 
 pub const Manifest = struct {
+    decoded: std.heap.ArenaAllocator.State = .init,
     feature_names: Strings = .empty,
     default_features: Strings = .empty,
     feature_values: std.ArrayListUnmanaged(Strings) = .empty,
@@ -46,6 +50,8 @@ pub const Manifest = struct {
     lib_name: ?[]const u8 = null,
     has_workspace: bool = false,
     workspace_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
+    workspace_version: ?[]const u8 = null,
+    workspace_exclude: Strings = .empty,
     workspace_edition: ?[]const u8 = null,
     workspace_rust_version: ?[]const u8 = null,
     workspace_members: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -56,6 +62,7 @@ pub const Manifest = struct {
     build_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
 
     pub fn deinit(self: *Manifest, gpa: Allocator) void {
+        self.decoded.promote(gpa).deinit();
         self.feature_names.deinit(gpa);
         self.default_features.deinit(gpa);
         for (self.feature_values.items) |*values| values.deinit(gpa);
@@ -63,6 +70,7 @@ pub const Manifest = struct {
         for ([_][]Dependency{ self.dependencies.items, self.workspace_dependencies.items, self.dev_dependencies.items, self.build_dependencies.items }) |deps| {
             for (deps) |*dep| dep.features.deinit(gpa);
         }
+        self.workspace_exclude.deinit(gpa);
         self.workspace_members.deinit(gpa);
         self.workspace_dependencies.deinit(gpa);
         self.bins.deinit(gpa);
@@ -123,11 +131,11 @@ const SectionKind = enum {
 
 const DepBucket = enum { normal, dev, build, workspace };
 
-pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
+pub fn parse(gpa: Allocator, src: []const u8) ParseError!Manifest {
     var m = Manifest{};
     errdefer m.deinit(gpa);
 
-    var cur = TomlCursor{ .src = src, .pos = 0 };
+    var cur = TomlCursor{ .decoded = &m.decoded, .src = src, .pos = 0 };
     var section: SectionKind = .none;
     var active_target_cfg: ?[]const u8 = null;
     var active_dep_bucket: DepBucket = .normal;
@@ -252,32 +260,34 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
             },
             .package => {
                 if (std.mem.eql(u8, key, "name")) {
-                    m.package.name = cur.readStringValue();
+                    m.package.name = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "version")) {
-                    m.package.version = cur.readStringValue();
+                    m.package.version = try cur.readStringValue(gpa);
+                } else if (std.mem.eql(u8, key, "version.workspace")) {
+                    m.package.version_workspace = cur.readBoolValue();
                 } else if (std.mem.eql(u8, key, "edition")) {
-                    m.package.edition = cur.readStringValue();
+                    m.package.edition = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "edition.workspace")) {
                     m.package.edition_workspace = cur.readBoolValue();
                 } else if (std.mem.eql(u8, key, "rust-version")) {
-                    m.package.rust_version = cur.readStringValue();
+                    m.package.rust_version = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "rust-version.workspace")) {
                     m.package.rust_version_workspace = cur.readBoolValue();
                 } else if (std.mem.eql(u8, key, "build")) {
-                    m.package.build = cur.readStringValue();
+                    m.package.build = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "license")) {
-                    m.package.license = cur.readStringValue();
+                    m.package.license = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "description")) {
-                    m.package.description = cur.readStringValue();
+                    m.package.description = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
                 }
             },
             .lib => {
                 if (std.mem.eql(u8, key, "name")) {
-                    m.lib_name = cur.readStringValue();
+                    m.lib_name = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "path")) {
-                    m.lib_path = cur.readStringValue();
+                    m.lib_path = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
                 }
@@ -285,15 +295,19 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
             .workspace => {
                 if (std.mem.eql(u8, key, "members")) {
                     try cur.readStringArray(gpa, &m.workspace_members);
+                } else if (std.mem.eql(u8, key, "exclude")) {
+                    try cur.readStringArray(gpa, &m.workspace_exclude);
                 } else {
                     cur.skipValue();
                 }
             },
             .workspace_package => {
                 if (std.mem.eql(u8, key, "edition")) {
-                    m.workspace_edition = cur.readStringValue();
+                    m.workspace_edition = try cur.readStringValue(gpa);
+                } else if (std.mem.eql(u8, key, "version")) {
+                    m.workspace_version = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "rust-version")) {
-                    m.workspace_rust_version = cur.readStringValue();
+                    m.workspace_rust_version = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
                 }
@@ -301,9 +315,9 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
             .bin => {
                 const entry = &m.bins.items[m.bins.items.len - 1];
                 if (std.mem.eql(u8, key, "name")) {
-                    entry.name = cur.readStringValue();
+                    entry.name = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "path")) {
-                    entry.path = cur.readStringValue();
+                    entry.path = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
                 }
@@ -311,9 +325,9 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
             .test_target => {
                 const entry = &m.tests.items[m.tests.items.len - 1];
                 if (std.mem.eql(u8, key, "name")) {
-                    entry.name = cur.readStringValue();
+                    entry.name = try cur.readStringValue(gpa);
                 } else if (std.mem.eql(u8, key, "path")) {
-                    entry.path = cur.readStringValue();
+                    entry.path = try cur.readStringValue(gpa);
                 } else {
                     cur.skipValue();
                 }
@@ -338,7 +352,7 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
                     if (cur.peek() == '{') {
                         try cur.parseInlineDepTable(gpa, &dep);
                     } else if (cur.peek() == '"' or cur.peek() == '\'') {
-                        dep.version = cur.readStringValue();
+                        dep.version = try cur.readStringValue(gpa);
                     } else {
                         cur.skipValue();
                     }
@@ -365,19 +379,19 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Manifest {
     return m;
 }
 
-fn applyDepField(gpa: Allocator, dep: *Dependency, key: []const u8, cur: *TomlCursor) Allocator.Error!void {
+fn applyDepField(gpa: Allocator, dep: *Dependency, key: []const u8, cur: *TomlCursor) ParseError!void {
     if (std.mem.eql(u8, key, "features")) return cur.readStringArray(gpa, &dep.features);
     if (std.mem.eql(u8, key, "version")) {
-        dep.version = cur.readStringValue();
+        dep.version = try cur.readStringValue(gpa);
     } else if (std.mem.eql(u8, key, "path")) {
-        dep.path = cur.readStringValue();
+        dep.path = try cur.readStringValue(gpa);
     } else if (std.mem.eql(u8, key, "package")) {
-        dep.package = cur.readStringValue();
+        dep.package = try cur.readStringValue(gpa);
     } else if (std.mem.eql(u8, key, "optional")) {
         dep.optional = cur.readBoolValue();
     } else if (std.mem.eql(u8, key, "workspace")) {
         dep.workspace = cur.readBoolValue();
-    } else if (std.mem.eql(u8, key, "default-features")) {
+    } else if (std.mem.eql(u8, key, "default-features") or std.mem.eql(u8, key, "default_features")) {
         dep.default_features = cur.readBoolValue();
     } else {
         cur.skipValue();
@@ -432,6 +446,7 @@ fn findOrCreateDep(
 }
 
 const TomlCursor = struct {
+    decoded: *std.heap.ArenaAllocator.State,
     src: []const u8,
     pos: usize,
 
@@ -510,13 +525,71 @@ const TomlCursor = struct {
         return self.src[start..self.pos];
     }
 
-    fn readStringValue(self: *TomlCursor) []const u8 {
+    fn readStringValue(self: *TomlCursor, gpa: Allocator) ParseError![]const u8 {
+        const basic = self.peek() == '"';
+        const multiline = self.startsWith("\"\"\"");
+        const raw = self.readRawValue();
+        if (!basic or std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+
+        // Every escape shrinks or preserves the byte count.
+        var arena = self.decoded.promote(gpa);
+        defer self.decoded.* = arena.state;
+        const out = try arena.allocator().alloc(u8, raw.len);
+        var i: usize = 0;
+        var n: usize = 0;
+        while (i < raw.len) {
+            const byte = raw[i];
+            i += 1;
+            if (byte != '\\') {
+                out[n] = byte;
+                n += 1;
+                continue;
+            }
+            if (i == raw.len) return error.InvalidEscape;
+            const escape = raw[i];
+            i += 1;
+            out[n] = switch (escape) {
+                '"', '\\' => escape,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'b' => 8,
+                'f' => 12,
+                'u', 'U' => {
+                    const digits: usize = if (escape == 'u') 4 else 8;
+                    if (raw.len - i < digits) return error.InvalidEscape;
+                    const hex = raw[i..][0..digits];
+                    for (hex) |c| if (!std.ascii.isHex(c)) return error.InvalidEscape;
+                    const cp = std.fmt.parseInt(u21, hex, 16) catch return error.InvalidEscape;
+                    n += std.unicode.utf8Encode(cp, out[n..]) catch return error.InvalidEscape;
+                    i += digits;
+                    continue;
+                },
+                ' ', '\t', '\n', '\r' => {
+                    if (!multiline) return error.InvalidEscape;
+                    i -= 1;
+                    while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) i += 1;
+                    if (i < raw.len and raw[i] == '\r') i += 1;
+                    if (i == raw.len or raw[i] != '\n') return error.InvalidEscape;
+                    while (i < raw.len and std.ascii.isWhitespace(raw[i])) i += 1;
+                    continue;
+                },
+                else => return error.InvalidEscape,
+            };
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn readRawValue(self: *TomlCursor) []const u8 {
         if (self.startsWith("\"\"\"")) {
             self.pos += 3;
             if (self.peek() == '\r') self.pos += 1;
             if (self.peek() == '\n') self.pos += 1;
             const start = self.pos;
-            while (!self.eof() and !self.startsWith("\"\"\"")) : (self.pos += 1) {}
+            while (!self.eof() and !self.startsWith("\"\"\"")) : (self.pos += 1) {
+                if (self.peek() == '\\' and self.peekAt(1) != 0) self.pos += 1;
+            }
             const end = self.pos;
             if (self.startsWith("\"\"\"")) self.pos += 3;
             return self.src[start..end];
@@ -563,11 +636,11 @@ const TomlCursor = struct {
     }
 
     fn readBoolValue(self: *TomlCursor) bool {
-        const s = self.readStringValue();
+        const s = self.readRawValue();
         return std.mem.eql(u8, s, "true");
     }
 
-    fn readStringArray(self: *TomlCursor, gpa: Allocator, out: *std.ArrayListUnmanaged([]const u8)) Allocator.Error!void {
+    fn readStringArray(self: *TomlCursor, gpa: Allocator, out: *std.ArrayListUnmanaged([]const u8)) ParseError!void {
         if (self.peek() != '[') {
             self.skipValue();
             return;
@@ -584,13 +657,14 @@ const TomlCursor = struct {
                 continue;
             }
             const before = self.pos;
-            const item = self.readStringValue();
+            if (self.eof()) break;
+            const item = try self.readStringValue(gpa);
             if (item.len > 0) try out.append(gpa, item);
             if (self.pos == before) self.pos += 1;
         }
     }
 
-    fn parseInlineDepTable(self: *TomlCursor, gpa: Allocator, dep: *Dependency) Allocator.Error!void {
+    fn parseInlineDepTable(self: *TomlCursor, gpa: Allocator, dep: *Dependency) ParseError!void {
         if (self.peek() != '{') return;
         self.pos += 1;
         while (!self.eof()) {
@@ -624,7 +698,7 @@ const TomlCursor = struct {
 
     fn skipValue(self: *TomlCursor) void {
         if (self.startsWith("\"\"\"") or self.startsWith("'''") or self.peek() == '"' or self.peek() == '\'') {
-            _ = self.readStringValue();
+            _ = self.readRawValue();
             return;
         }
         if (self.peek() == '[' or self.peek() == '{') {
@@ -635,7 +709,7 @@ const TomlCursor = struct {
             while (!self.eof() and depth > 0) {
                 const c = self.peek();
                 if (c == '"' or c == '\'') {
-                    _ = self.readStringValue();
+                    _ = self.readRawValue();
                     continue;
                 }
                 if (c == '#') {
@@ -663,10 +737,24 @@ pub const LockPackage = struct {
     dependencies: Strings = .empty,
 };
 
+/// Match a component prefix, without interpreting it as a full Cargo range.
+pub fn matchesVersionPrefix(version: []const u8, requirement: []const u8) bool {
+    const req = std.mem.trimStart(u8, requirement, " \t^~<>=");
+    const prefix = std.mem.trimEnd(u8, req, " \t.");
+    if (std.mem.eql(u8, prefix, "*")) return true;
+    if (prefix.len == 0 or !std.mem.startsWith(u8, version, prefix)) return false;
+    return version.len == prefix.len or switch (version[prefix.len]) {
+        '.', '-', '+' => true,
+        else => false,
+    };
+}
+
 pub const CargoLock = struct {
+    decoded: std.heap.ArenaAllocator.State = .init,
     packages: std.ArrayListUnmanaged(LockPackage) = .empty,
 
     pub fn deinit(self: *CargoLock, gpa: Allocator) void {
+        self.decoded.promote(gpa).deinit();
         for (self.packages.items) |*pkg| pkg.dependencies.deinit(gpa);
         self.packages.deinit(gpa);
         self.* = .{};
@@ -676,7 +764,7 @@ pub const CargoLock = struct {
         for (self.packages.items) |*pkg| {
             if (!std.mem.eql(u8, pkg.name, name)) continue;
             if (version_prefix) |prefix| {
-                if (!std.mem.startsWith(u8, pkg.version, prefix)) continue;
+                if (!matchesVersionPrefix(pkg.version, prefix)) continue;
             }
             return pkg;
         }
@@ -684,11 +772,11 @@ pub const CargoLock = struct {
     }
 };
 
-/// Package strings borrow src, just as in parse.
+/// Unescaped strings borrow src. The lock owns decoded strings.
 pub fn parseCargoLock(gpa: Allocator, src: []const u8) !CargoLock {
     var lock = CargoLock{};
     errdefer lock.deinit(gpa);
-    var cur = TomlCursor{ .src = src, .pos = 0 };
+    var cur = TomlCursor{ .decoded = &lock.decoded, .src = src, .pos = 0 };
     var active: ?*LockPackage = null;
     while (true) {
         cur.skipWsAndComments();
@@ -709,13 +797,13 @@ pub fn parseCargoLock(gpa: Allocator, src: []const u8) !CargoLock {
         cur.skipHorizWs();
         if (active) |pkg| {
             if (std.mem.eql(u8, key, "name")) {
-                pkg.name = cur.readStringValue();
+                pkg.name = try cur.readStringValue(gpa);
             } else if (std.mem.eql(u8, key, "version")) {
-                pkg.version = cur.readStringValue();
+                pkg.version = try cur.readStringValue(gpa);
             } else if (std.mem.eql(u8, key, "source")) {
-                pkg.source = cur.readStringValue();
+                pkg.source = try cur.readStringValue(gpa);
             } else if (std.mem.eql(u8, key, "checksum")) {
-                pkg.checksum = cur.readStringValue();
+                pkg.checksum = try cur.readStringValue(gpa);
             } else if (std.mem.eql(u8, key, "dependencies")) {
                 try cur.readStringArray(gpa, &pkg.dependencies);
             } else cur.skipValue();
@@ -790,4 +878,53 @@ test "Cargo.lock package versions and multiline dependency edges" {
     try std.testing.expectEqualStrings("foo 1.0.2", pkg.dependencies.items[0]);
     try std.testing.expectEqualStrings("bar", pkg.dependencies.items[1]);
     try std.testing.expect(lock.findPackage("foo", "3") == null);
+}
+
+test "manifest workspace inheritance, escapes and dependency defaults" {
+    const gpa = std.testing.allocator;
+    var m = try parse(gpa,
+        \\[package]
+        \\version.workspace = true
+        \\description = "\"\\\n\r\t\b\f\u00E9\U0001F600"
+        \\[workspace]
+        \\exclude = ["a\u002fb", 'a\n']
+        \\[workspace.package]
+        \\version = "1.2"
+        \\[dependencies]
+        \\foo = { version = "1", default-features = false }
+        \\bar = { default_features = false }
+        \\[dependencies.baz]
+        \\default-features = false
+    );
+    defer m.deinit(gpa);
+    try std.testing.expect(m.package.version_workspace);
+    try std.testing.expectEqualStrings("1.2", m.workspace_version.?);
+    try std.testing.expectEqualStrings("\"\\\n\r\t\x08\x0cé😀", m.package.description.?);
+    try std.testing.expectEqualStrings("a/b", m.workspace_exclude.items[0]);
+    try std.testing.expectEqualStrings("a\\n", m.workspace_exclude.items[1]);
+    for ([_][]const u8{ "foo", "bar", "baz" }) |name| {
+        try std.testing.expect(!m.findDependency(name).?.default_features);
+    }
+    try std.testing.expectError(error.InvalidEscape, parse(gpa, "[package]\nname = \"\\uD800\""));
+}
+
+test "lock lookup respects version component boundaries and decoded values" {
+    const gpa = std.testing.allocator;
+    var lock = try parseCargoLock(gpa,
+        \\[[package]]
+        \\name = "a"
+        \\version = "10.0.0"
+        \\[[package]]
+        \\name = "a"
+        \\version = "1.20.0"
+        \\[[package]]
+        \\name = "\u0061"
+        \\version = "1.2.9"
+    );
+    defer lock.deinit(gpa);
+    try std.testing.expectEqualStrings("1.20.0", lock.findPackage("a", "1").?.version);
+    try std.testing.expectEqualStrings("1.2.9", lock.findPackage("a", "^ 1.2").?.version);
+    try std.testing.expect(!matchesVersionPrefix("20.0.0", "2."));
+    try std.testing.expect(!matchesVersionPrefix("1.0.20", "1.0.2"));
+    try std.testing.expect(matchesVersionPrefix("1.0.2+build", "=1.0.2"));
 }

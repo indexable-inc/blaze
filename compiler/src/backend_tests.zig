@@ -13,6 +13,104 @@ const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 const IrType = ssa.IrType;
 
+test "JIT acquire/release, atomic RMW and CAS under contention" {
+    const allocator = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(allocator);
+    {
+        var b = try SsaBuilder.init(allocator, "increment", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const ptr = try b.param(0);
+        try b.ret(try b.atomicRmwAdd(.u64, ptr, try b.constU64(1)));
+        _ = try mod.addFunction(allocator, try b.finish());
+    }
+    {
+        var b = try SsaBuilder.init(allocator, "compare_increment", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const ptr = try b.param(0);
+        const expected = try b.param(1);
+        const desired = try b.add(expected, try b.constU64(1));
+        try b.ret(try b.atomicCas(.u64, ptr, expected, desired));
+        _ = try mod.addFunction(allocator, try b.finish());
+    }
+    for ([_]IrType{ .u8, .u32, .u64 }, [_][]const u8{ "byte", "word", "doubleword" }) |ty, name| {
+        var b = try SsaBuilder.init(allocator, name, &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const ptr = try b.param(0);
+        try b.atomicStore(ty, ptr, try b.constU64(91));
+        const before = try b.atomicLoad(ty, ptr);
+        _ = try b.atomicRmwXchg(ty, ptr, try b.constU64(0xf7));
+        _ = try b.atomicRmwSub(ty, ptr, try b.constU64(4));
+        try b.atomicFence();
+        _ = try b.atomicRmwAnd(ty, ptr, try b.constU64(0x3f));
+        _ = try b.atomicRmwOr(ty, ptr, try b.constU64(8));
+        _ = try b.atomicRmwXor(ty, ptr, try b.constU64(1));
+        try b.ret(try b.add(before, try b.atomicLoad(ty, ptr)));
+        _ = try mod.addFunction(allocator, try b.finish());
+    }
+    _ = try opt.optimizeModule(allocator, &mod);
+    try opt.validateModule(allocator, &mod);
+    const order = [_]ssa.Op{ .atomic_store, .atomic_load, .atomic_rmw_xchg, .atomic_rmw_sub, .atomic_fence, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_load };
+    for (mod.functions.items[2..]) |*func| {
+        var next: usize = 0;
+        for (func.insts.items(.op)) |op| {
+            if (@backingInt(op) < @backingInt(ssa.Op.atomic_load)) continue;
+            try testing.expect(next < order.len);
+            try testing.expectEqual(order[next], op);
+            next += 1;
+        }
+        try testing.expectEqual(order.len, next);
+    }
+    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    defer compiled.deinit(allocator);
+    var arena = try jit.JitArena.load(allocator, &compiled);
+    defer arena.deinit();
+
+    const Worker = struct {
+        const Add = *const fn (u64) callconv(.c) u64;
+        const Cas = *const fn (u64, u64) callconv(.c) u64;
+        fn run(add: Add, cas: Cas, addr: u64) void {
+            for (0..10000) |_| {
+                var expected = add(addr) + 1;
+                while (true) {
+                    const observed = cas(addr, expected);
+                    if (observed == expected) break;
+                    expected = observed;
+                }
+            }
+        }
+    };
+    const add = try arena.getFn(Worker.Add, 0);
+    const cas = try arena.getFn(Worker.Cas, 1);
+    var counter: u64 = 0;
+    const addr = @intFromPtr(&counter);
+    try testing.expectEqual(@as(u64, 0), cas(addr, 1));
+    {
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ add, cas, addr });
+            started += 1;
+        }
+    }
+    try testing.expectEqual(@as(u64, 80000), counter);
+    for ([_]u64{ 0xff, 0xffff_ffff, std.math.maxInt(u64) }, 2..) |mask, id| {
+        counter = std.math.maxInt(u64);
+        try testing.expectEqual(@as(u64, 91 + 0x3a), try arena.call1(@intCast(id), addr));
+        try testing.expectEqual(~mask | 0x3a, counter);
+    }
+}
+
 // ============================================================================
 // Proof 1: Braun SSA + `aegraph` Optimizer (GVN/Fold/Strength-Red/DCE) + Validator
 // ============================================================================
@@ -120,6 +218,140 @@ test "1. Braun SSA + aegraph opt + linear validator reduces redundant IR and pre
     try malformed.insts.append(allocator, .{ .op = .ret, .ty = .void, .lhs = 1 });
     try malformed.blocks.append(allocator, .{ .inst_start = 0, .inst_end = 3 });
     try testing.expectError(error.OperandOutOfBounds, opt.validateFunc(allocator, &malformed, null));
+}
+
+test "dev flattens both users of a forward select chain to their dominating root" {
+    const a = testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try SsaBuilder.init(a, "chain", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const uses = try b.createBlock();
+    const middle = try b.createBlock();
+    b.switchToBlock(entry);
+    const root = try b.param(0);
+    const cond = try b.cmp(.cmp_eq, root, try b.constU64(11));
+    try b.jump(middle);
+    b.switchToBlock(middle);
+    const mid = try b.select(.u64, cond, root, root);
+    try b.jump(uses);
+    b.switchToBlock(uses);
+    const left = try b.select(.u64, cond, mid, mid);
+    const right = try b.select(.u64, cond, mid, mid);
+    try b.ret(try b.add(left, right));
+
+    const id = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[id];
+    _ = try opt.optimizeFuncDev(a, f);
+    try opt.validateModule(a, &m);
+    try testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .select) == null);
+    var code = try aarch64.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    var arena = try jit.JitArena.load(a, &code);
+    defer arena.deinit();
+    try testing.expectEqual(22, try arena.call1(id, 11));
+    try testing.expectEqual(34, try arena.call1(id, 17));
+}
+
+test "optimizer keeps faulting operations and stores on both sides of division and fence" {
+    const a = testing.allocator;
+    var b = try SsaBuilder.init(a, "ordered", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const exit = try b.createBlock();
+    const p = try b.param(0);
+    const n = try b.param(1);
+    const slot = try b.stackAlloc(8, 8);
+    const one = try b.constU64(1);
+    try b.store64(slot, one, 0);
+    _ = try b.udiv(one, n);
+    try b.store64(slot, n, 0);
+    try b.atomicFence();
+    try b.store64(slot, one, 0);
+    _ = try b.sdiv(n, try b.constU64(std.math.maxInt(u64)));
+    _ = try b.urem(one, n);
+    _ = try b.load64(p, 0);
+    try b.jump(exit);
+    b.switchToBlock(exit);
+    try b.ret(try b.load64(slot, 0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    var rest: []const ssa.Op = f.insts.items(.op);
+    for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .load64, .jump }) |op| {
+        const pos = std.mem.findScalar(ssa.Op, rest, op) orelse return error.MissingOrderedOperation;
+        rest = rest[pos + 1 ..];
+    }
+}
+
+test "large dev functions skip release-only algebraic identities" {
+    const a = testing.allocator;
+    var b = try SsaBuilder.init(a, "large_dev", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    for (0..32769) |_| _ = try b.add(x, x);
+    try b.ret(try b.bitXor(x, x));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try testing.expect(f.instCount() > 32768);
+    _ = try opt.optimizeFuncDev(a, &f);
+    try testing.expectEqualSlices(ssa.Op, &.{ .block, .param, .bit_xor, .ret }, f.insts.items(.op));
+}
+
+test "pruning follows str_ptr left overlap, out-of-range load and scaled gep" {
+    const a = testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const table = try m.addVtable(a, &.{ 1, 2, 3, 4, 5 });
+    for (0..6) |i| {
+        var b = try SsaBuilder.init(a, "slot", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        if (i == 0) {
+            _ = try b.strPtr(table + 3, 1);
+            const base = try b.strPtr(table + 4, 1);
+            _ = try b.load32(base, 4);
+            _ = try b.load8(try b.gep(base, try b.constU64(2), 4), 0);
+        }
+        try b.ret(try b.constU64(i));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    const map = try opt.pruneUnreachableFunctions(a, &m, &.{0});
+    defer a.free(map);
+    try testing.expectEqualSlices(ssa.FnId, &.{ 0, 1, 2, 3, 4, ssa.NONE }, map);
+}
+
+test "native ten argument call preserves register and stack argument order" {
+    const a = testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const types: [10]IrType = @splat(.u64);
+    var callee = try SsaBuilder.init(a, "digits", &types, .u64);
+    defer callee.deinit();
+    callee.switchToBlock(try callee.createBlock());
+    var params: [10]ssa.ValueId = undefined;
+    for (&params, 0..) |*p, i| p.* = try callee.param(@intCast(i));
+    const ten = try callee.constU64(10);
+    var result = params[0];
+    for (params[1..]) |digit| result = try callee.add(try callee.mul(result, ten), digit);
+    try callee.ret(result);
+    const id = try m.addFunction(a, try callee.finish());
+    var caller = try SsaBuilder.init(a, "invoke", &.{}, .u64);
+    defer caller.deinit();
+    caller.switchToBlock(try caller.createBlock());
+    var args: [10]ssa.ValueId = undefined;
+    for (&args, 0..) |*p, i| p.* = try caller.constU64(i + 1);
+    try caller.ret(try caller.call(id, .u64, &args));
+    const entry = try m.addFunction(a, try caller.finish());
+    try opt.validateModule(a, &m);
+    var code = try aarch64.compileModule(a, &m, .native);
+    defer code.deinit(a);
+    var arena = try jit.JitArena.load(a, &code);
+    defer arena.deinit();
+    try testing.expectEqual(1234567900, try arena.call0(entry));
 }
 
 // ============================================================================
@@ -494,6 +726,154 @@ fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptim
 // ============================================================================
 // Proof 5: `SfiAArch64_v1` 4 GiB `uxtw` Codegen + Fuel Guard + Syscall Refusal
 // ============================================================================
+
+test "SFI rejects stack access outside the allocation and wrapping offsets" {
+    const a = testing.allocator;
+    for ([_]ssa.Op{ .load8, .load32, .load64, .store8, .store32, .store64 }) |op| {
+        const boundary: u32 = if (op == .load8 or op == .store8) 8 else 7;
+        for ([_]u32{ boundary, std.math.maxInt(u32) }) |off| {
+            var mod: Module = .{};
+            defer mod.deinit(a);
+            var b = try SsaBuilder.init(a, "bounds", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            b.switchToBlock(entry);
+            try b.sealBlock(entry);
+            const x = try b.param(0);
+            _ = try b.stackAlloc(8, 8); // Give p a nonzero frame offset for checked addition.
+            const p = try b.stackAlloc(8, 8);
+            switch (op) {
+                .load8 => try b.ret(try b.load8(p, off)),
+                .load32 => try b.ret(try b.load32(p, off)),
+                .load64 => try b.ret(try b.load64(p, off)),
+                else => {
+                    switch (op) {
+                        .store8 => try b.store8(p, x, off),
+                        .store32 => try b.store32(p, x, off),
+                        .store64 => try b.store64(p, x, off),
+                        else => unreachable,
+                    }
+                    try b.ret(x);
+                },
+            }
+            _ = try mod.addFunction(a, try b.finish());
+            for ([_]aarch64.CodegenMode{ .sfi_aarch64_v1, .sc_sfi_guard4g }) |mode| {
+                try testing.expectError(error.UnconfinedMemForbiddenInSfi, aarch64.compileModule(a, &mod, mode));
+            }
+        }
+    }
+}
+
+test "native refuses a return operand with no allocated value" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try SsaBuilder.init(a, "bad_return", &.{}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    try b.ret(try b.constU64(1));
+    _ = try mod.addFunction(a, try b.finish());
+    const f = &mod.functions.items[0];
+    f.insts.items(.lhs)[f.insts.len - 1] = 0; // Block marker, never a value.
+    try testing.expectError(error.UnallocatedValue, aarch64.compileModule(a, &mod, .native));
+}
+
+test "non-RPO fallthrough to dominating header consumes fuel and preserves live values under pressure" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try SsaBuilder.init(a, "pressure", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const body = try b.createBlock();
+    const header = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const x = try b.param(0);
+    const one = try b.constU64(1);
+    var live: [32]ssa.ValueId = undefined;
+    for (&live, 1..) |*v, k| v.* = try b.add(x, try b.constU64(k));
+    try b.writeVar(0, entry, x);
+    try b.writeVar(1, entry, try b.constU64(0));
+    try b.jump(header);
+    b.switchToBlock(header);
+    const n = try b.readVar(0, header);
+    const sum = try b.readVar(1, header);
+    try b.branch(try b.cmp(.cmp_ult, try b.constU64(0), n), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    var next = sum;
+    for (live) |v| next = try b.add(next, v);
+    try b.writeVar(0, body, try b.sub(n, one));
+    try b.writeVar(1, body, next);
+    try b.jump(header);
+    try b.sealBlock(header);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    try b.ret(sum);
+    const id = try mod.addFunction(a, try b.finish());
+    try opt.validateModule(a, &mod);
+    var native = try aarch64.compileModule(a, &mod, .native);
+    defer native.deinit(a);
+    var arena = try jit.JitArena.load(a, &native);
+    defer arena.deinit();
+    for ([_]u64{ 0, 1, 7, 35 }) |x0| {
+        try testing.expectEqual(x0 * (32 * x0 + 528), try arena.call1(id, x0));
+    }
+    var sfi = try aarch64.compileModule(a, &mod, .sfi_aarch64_v1);
+    defer sfi.deinit(a);
+    var checks: usize = 0;
+    for (sfi.words.items, 0..) |w, i| {
+        if (w != aarch64.enc.subsImm(aarch64.SFI_FUEL_REG, aarch64.SFI_FUEL_REG, 1)) continue;
+        try testing.expectEqual(aarch64.enc.movz(0, 0, 0), sfi.words.items[i - 1]);
+        checks += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), checks);
+}
+
+test "division guards trap only for potentially zero divisors" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |known_nonzero| {
+        var mod: Module = .{};
+        defer mod.deinit(a);
+        var b = try SsaBuilder.init(a, "divide", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        b.switchToBlock(entry);
+        try b.sealBlock(entry);
+        const x = try b.param(0);
+        const y = if (known_nonzero) try b.constU64(3) else try b.param(1);
+        const q = try b.add(try b.udiv(x, y), try b.sdiv(x, y));
+        try b.ret(try b.add(q, try b.urem(x, y)));
+        const id = try mod.addFunction(a, try b.finish());
+        for ([_]aarch64.CodegenMode{ .native, .sfi_aarch64_v1, .sc_sfi_guard4g }) |mode| {
+            // Only native mode rematerializes integer constants.
+            var compiled = try aarch64.compileModule(a, &mod, mode);
+            defer compiled.deinit(a);
+            const words = compiled.words.items;
+            var guards: usize = 0;
+            for (words, 0..) |w, i| {
+                if (w & 0xff00_0000 != 0xb500_0000) continue;
+                const sc = mode == .sc_sfi_guard4g;
+                try testing.expectEqual(aarch64.enc.cbnz(@truncate(w), if (sc) 3 else 2), w);
+                if (sc) {
+                    try testing.expectEqual(aarch64.enc.movz(0, 0, 0), words[i + 1]);
+                    try testing.expectEqual(@as(u32, 0x1400_0000), words[i + 2] & 0xfc00_0000);
+                } else try testing.expectEqual(aarch64.enc.brk(2), words[i + 1]);
+                guards += 1;
+            }
+            try testing.expectEqual(@as(usize, if (known_nonzero) 0 else 3), guards);
+            if (mode == .native) {
+                var arena = try jit.JitArena.load(a, &compiled);
+                defer arena.deinit();
+                try testing.expectEqual(@as(u64, 8), try arena.call2(id, 11, 3));
+            }
+        }
+    }
+}
 
 test "5. SfiAArch64_v1 emits BTI c, [x26, wN, uxtw], x27 fuel guard, and refuses SVC" {
     const allocator = testing.allocator;
@@ -880,4 +1260,55 @@ test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
     try testing.expectEqual(jit.TestOutcome{ .timed_out = 150 }, try arena.callTestWithTimeout(inf_fn, 150));
     try testing.expect(start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() < 1000);
     try testing.expectEqual(@as(jit.TestOutcome, .passed), try arena.callTestWithTimeout(ok_fn, 1000));
+}
+
+test "MAP_JIT memchr masks the needle and finds the first match across NEON and scalar tails" {
+    const allocator = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(allocator);
+    var b = try SsaBuilder.init(allocator, "scan", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const ptr = try b.param(0);
+    const needle = try b.param(1);
+    const len = try b.param(2);
+    try b.ret(try b.memchr(ptr, needle, len));
+    _ = try mod.addFunction(allocator, try b.finish());
+
+    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    defer compiled.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2), std.mem.countScalar(u32, compiled.words.items, 0x6e24_8c00));
+    var arena = try jit.JitArena.load(allocator, &compiled);
+    defer arena.deinit();
+    const scan = try arena.getFn(*const fn ([*]const u8, u64, usize) callconv(.c) usize, 0);
+    const storage = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(storage);
+    @memset(storage, 'a');
+    const bytes = storage[1..];
+    const key = 0xDEAD_BEEF_0000_0100 | 'z';
+    const absent = std.math.maxInt(usize);
+    for (0..4097) |n| {
+        bytes[n] = 'z';
+        try testing.expectEqual(@as(usize, absent), scan(bytes.ptr, key, n));
+        bytes[n] = 'a';
+        if (n == 0) continue;
+        bytes[n - 1] = 'z';
+        try testing.expectEqual(n - 1, scan(bytes.ptr, key, n));
+        bytes[n - 1] = 'a';
+    }
+    for (0..64) |lane| {
+        @memset(bytes[lane..64], 'z');
+        try testing.expectEqual(lane, scan(bytes.ptr, key, 64));
+        if (lane < 16) try testing.expectEqual(lane, scan(bytes.ptr, key, 16));
+        bytes[lane] = 'a';
+    }
+
+    const rounds = 512;
+    const start = std.Io.Clock.awake.now(testing.io);
+    for (0..rounds) |_| try testing.expectEqual(@as(usize, absent), scan(storage.ptr, key, storage.len));
+    const ns = start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+    const rate = @as(f64, @floatFromInt(storage.len * rounds)) / @as(f64, @floatFromInt(ns));
+    std.debug.print("NEON memchr, 256 KiB miss: {d:.2} GB/s\n", .{rate});
 }
