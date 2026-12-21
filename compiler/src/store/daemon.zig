@@ -17,6 +17,7 @@ pub const Watcher = struct {
     key: [32]u8,
     value: [32]u8 = undefined,
     fds: std.ArrayList(i32) = .empty,
+    collector: ?*@import("exec.zig").Collector = null,
 
     fn deinit(w: *Watcher) void {
         _ = c.close(w.kq);
@@ -31,6 +32,7 @@ pub const Watcher = struct {
     }
     fn register(w: *Watcher, path: []const u8, ancestor: bool) !void {
         if (os != .macos) return error.UnsupportedPlatform;
+        if (w.collector) |col| return col.register(path, ancestor);
         if (!std.fs.path.isAbsolute(path)) return error.InvalidRoots;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{path}, 0);
@@ -42,19 +44,22 @@ pub const Watcher = struct {
         try w.fds.append(w.g, fd);
     }
     fn clean(w: *Watcher) bool {
-        var event: [1]c.Kevent = undefined;
+        // EV_CLEAR coalesces the dirty set by vnode. One relevant event
+        // invalidates the entire root, including newly added directory entries.
+        var events: [16]c.Kevent = undefined;
         const zero = c.timespec{ .sec = 0, .nsec = 0 };
         // An unrelated sibling rename (notably -o in /tmp) only matters
         // if it can change ancestor configuration. Recheck absence on a
         // directory event, never on a clean query.
-        for (0..64) |_| {
-            const n = c.kevent(w.kq, &.{}, 0, &event, 1, &zero);
+        for (0..4) |_| {
+            const n = c.kevent(w.kq, &.{}, 0, &events, events.len, &zero);
             if (n == 0) return true;
             if (n < 0) return false;
-            const e = event[0];
-            if (e.udata == 0 or e.flags & c.EV.ERROR != 0 or e.fflags & ~@as(u32, c.NOTE.WRITE | c.NOTE.EXTEND | c.NOTE.LINK) != 0) return false;
-            for ([_][:0]const u8{ "Cargo.toml", "Cargo.lock", ".cargo" }) |leaf| {
-                if (c.faccessat(@intCast(e.ident), leaf.ptr, 0, 0) == 0 or std.posix.errno(-1) != .NOENT) return false;
+            for (events[0..@intCast(n)]) |e| {
+                if (e.udata == 0 or e.flags & c.EV.ERROR != 0 or e.fflags & ~@as(u32, c.NOTE.WRITE | c.NOTE.EXTEND | c.NOTE.LINK) != 0) return false;
+                for ([_][:0]const u8{ "Cargo.toml", "Cargo.lock", ".cargo" }) |leaf| {
+                    if (c.faccessat(@intCast(e.ident), leaf.ptr, 0, 0) == 0 or std.posix.errno(-1) != .NOENT) return false;
+                }
             }
         }
         return false;
@@ -161,7 +166,7 @@ pub const Client = struct {
         defer _ = c.close(fd);
         try protect(fd);
         if (c.connect(fd, @ptrCast(&addr), addr.len) != 0) return switch (std.posix.errno(-1)) {
-            .NOENT, .CONNREFUSED => null,
+            .NOENT, .CONNREFUSED => try @import("exec.zig").localRoot(socket_path, index, data),
             else => error.ConnectFailed,
         };
         var b: [limit + 4]u8 = undefined;

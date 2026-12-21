@@ -1059,3 +1059,144 @@ test "registry dep pack survives workspace GC and serves a cold second workspace
     changed.target_triple = "x86_64-unknown-linux-gnu";
     try t.expect(try deps.lookup(&scope, changed, other) == null);
 }
+
+fn median(samples: []u64) u64 {
+    std.mem.sortUnstable(u64, samples, {}, std.sort.asc(u64));
+    return samples[samples.len / 2];
+}
+
+test "hardware floor signed Mach-O 4.4 MB" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const macho = @import("../codegen/macho.zig");
+    const io = std.testing.io;
+    var module: @import("../codegen/aarch64.zig").CompiledModule = .{ .code_words = 1_100_000 };
+    defer module.deinit(gpa);
+    try module.fn_byte_offsets.append(gpa, 0);
+    try module.words.resize(gpa, module.code_words);
+    for (module.words.items, 0..) |*word, i| word.* = 0x52800000 | (@as(u32, @intCast(i % 65536)) << 5);
+    module.words.items[module.code_words - 1] = 0xd65f03c0;
+    const a = std.heap.smp_allocator;
+    const reference = try macho.emitExecutable(a, &module, 0, "bench");
+    defer a.free(reference);
+    // Digest of the entire fixture emitted by the original eight-worker signer.
+    try std.testing.expectEqualStrings("381ab9098bc2d04348e77df57dfb3b5ba495170e382edcb445a745f4ba857d32", &std.fmt.bytesToHex(@import("extents.zig").hash(reference), .lower));
+    var samples: [if (builtin.mode == .fast) 31 else 1]u64 = undefined;
+    for (&samples) |*ns| {
+        const start = now();
+        const image = try macho.emitExecutable(a, &module, 0, "bench");
+        ns.* = elapsed(start);
+        defer a.free(image);
+        try std.testing.expectEqualSlices(u8, reference, image);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bench", .data = reference });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const path = try tmp.dir.realPathFileAlloc(io, "bench", arena.allocator());
+    const result = try std.process.run(arena.allocator(), io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", path } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    if (builtin.mode == .fast) {
+        const ns: f64 = @floatFromInt(median(&samples));
+        std.debug.print("Mach-O {d} bytes median {d:.4} ms {d:.3} GB/s\n", .{ reference.len, ns / 1e6, @as(f64, @floatFromInt(reference.len)) / ns });
+        try std.testing.expect(ns < 2_500_000);
+    }
+}
+
+test "hardware floor parallel manifest stats and kqueue invalidation" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const fp = @import("exec.zig").Fingerprints;
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const sock = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/sock", .{tmp.sub_path});
+    const names = try a.alloc([]const u8, 1000);
+    for (names, 0..) |*name, i| {
+        const leaf = try std.fmt.allocPrint(a, "f{d}.rs", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = "fn f(){1}" });
+        name.* = try std.fs.path.join(a, &.{ dir, leaf });
+    }
+    const server = try daemon.Daemon.start(std.heap.smp_allocator, .{ .workspace_dir = dir, .store_dir = dir, .socket_path = sock });
+    defer server.stop();
+    const started = std.Io.Timestamp.now(io, .real).nanoseconds;
+    const manifest = try fp.capture(a, io, names, &.{dir}, &.{}, started) orelse return error.UnstableInput;
+    // Advance only the age cutoff. All filesystem metadata and syscall
+    // timings come from the live fixture, including the same-second miss.
+    const mature = started + 2 * std.time.ns_per_s;
+    const file = try tmp.dir.openFile(io, "f999.rs", .{ .mode = .read_write });
+    defer file.close(io);
+    const stamp = (try file.stat(io)).mtime;
+    try t.expect(!try fp.valid(a, io, manifest, stamp.nanoseconds));
+    try t.expect(!try fp.valid(a, io, manifest[0 .. manifest.len - 1], mature));
+    var samples: [if (builtin.mode == .fast) 31 else 1]u64 = undefined;
+    for (&samples) |*ns| {
+        const start = now();
+        const valid = try fp.valid(std.heap.smp_allocator, io, manifest, mature);
+        ns.* = elapsed(start);
+        try t.expect(valid);
+    }
+    const stat_ns = median(&samples);
+    const roots = try std.fmt.allocPrint(a, "{s}\x00", .{dir});
+    const index: [32]u8 = @splat(1);
+    const baseline = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
+    for (&samples) |*ns| {
+        const start = now();
+        const digest = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
+        ns.* = elapsed(start);
+        try t.expectEqual(baseline, digest);
+    }
+    const socket_ns = median(&samples);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = stamp.nanoseconds - std.time.ns_per_s } } });
+    try t.expect(!try fp.valid(a, io, manifest, mature));
+    try file.writePositionalAll(io, "2", "fn f(){".len);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    try t.expect(!try fp.valid(a, io, manifest, mature));
+    const edited = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
+    try t.expect(!std.mem.eql(u8, &baseline, &edited));
+    try tmp.dir.writeFile(io, .{ .sub_path = "new.rs", .data = "fn added(){}" });
+    const added = try daemon.Client.root(sock, index, roots) orelse return error.MissingDigest;
+    try t.expect(!std.mem.eql(u8, &edited, &added));
+    if (builtin.mode == .fast) {
+        std.debug.print("1000 files median {d} ns, clean root socket median {d} ns\n", .{ stat_ns, socket_ns });
+        try t.expect(stat_ns < 1_500_000);
+        try t.expect(socket_ns < 250_000);
+    }
+}
+
+test "hardware floor disconnected CLI and watched inventories agree" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDir(io, "src", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.rs", .data = "fn a(){1}" });
+    const src = try tmp.dir.realPathFileAlloc(io, "src", a);
+    const socket = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/daemon.sock", .{tmp.sub_path});
+    const roots = try std.fmt.allocPrint(a, "{s}\x00", .{src});
+    const index: [32]u8 = @splat(3);
+    const base = try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest;
+    const file = try tmp.dir.openFile(io, "src/a.rs", .{ .mode = .read_write });
+    defer file.close(io);
+    const stamp = (try file.stat(io)).mtime;
+    try file.writePositionalAll(io, "2", "fn a(){".len);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    const edit = try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest;
+    try t.expect(!std.mem.eql(u8, &base, &edit));
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/new.rs", .data = "fn b(){}" });
+    const added = try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest;
+    try t.expect(!std.mem.eql(u8, &edit, &added));
+    const server = try daemon.Daemon.start(gpa, .{ .workspace_dir = src, .store_dir = src, .socket_path = socket });
+    defer server.stop();
+    try t.expectEqual(added, try daemon.Client.root(socket, index, roots) orelse return error.MissingDigest);
+}
