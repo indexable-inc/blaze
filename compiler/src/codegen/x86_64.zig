@@ -1,3 +1,14 @@
+pub const enc = @import("x86_64/enc.zig");
+pub const Reg = enc.Reg;
+pub const Cond = enc.Cond;
+const sfi = @import("x86_64/sfi.zig");
+pub const IXTV1_MAGIC = sfi.IXTV1_MAGIC;
+pub const IXTV1_VERSION = sfi.IXTV1_VERSION;
+pub const ISA_X86_64 = sfi.ISA_X86_64;
+pub const FLAGS_STRICT_SFI = sfi.FLAGS_STRICT_SFI;
+pub const Ixtv1Summary = sfi.Ixtv1Summary;
+pub const emitIxtv1Packet = sfi.emitIxtv1Packet;
+pub const verifyIxtv1Packet = sfi.verifyIxtv1Packet;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa.zig");
@@ -10,8 +21,6 @@ pub const CodegenMode = enum {
     }
 };
 pub const CodegenError = error{ SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, OutOfMemory };
-pub const Reg = enum(u4) { rax = 0, rcx = 1, rdx = 2, rbx = 3, rsp = 4, rbp = 5, rsi = 6, rdi = 7, r8 = 8, r9 = 9, r10 = 10, r11 = 11, r12 = 12, r13 = 13, r14 = 14, r15 = 15 };
-pub const Cond = enum(u4) { o = 0x0, no = 0x1, b = 0x2, ae = 0x3, e = 0x4, ne = 0x5, be = 0x6, a = 0x7, s = 0x8, ns = 0x9, p = 0xA, np = 0xB, l = 0xC, ge = 0xD, le = 0xE, g = 0xF };
 
 pub const CompiledModule = struct {
     bytes: std.ArrayListUnmanaged(u8) = .empty,
@@ -33,507 +42,6 @@ pub const CompiledModule = struct {
         return self.bytes.items[self.fn_byte_offsets.items[id]..][0..self.fn_byte_lens.items[id]];
     }
 };
-
-pub const enc = struct {
-    const Buf = *std.ArrayListUnmanaged(u8);
-    fn num(r: Reg) u8 {
-        return @backingInt(r);
-    }
-    fn low(r: Reg) u8 {
-        return num(r) & 7;
-    }
-    fn rex(b: Buf, a: Allocator, w: bool, r: u8, x: u8, m: u8, force: bool) !void {
-        const p: u8 = 0x40 | (if (w) @as(u8, 8) else 0) | ((r >> 3) << 2) | ((x >> 3) << 1) | (m >> 3);
-        if (force or p != 0x40) try b.append(a, p);
-    }
-    fn imm(b: Buf, a: Allocator, v: anytype) !void {
-        var bytes: [@sizeOf(@TypeOf(v))]u8 = undefined;
-        std.mem.writeInt(@TypeOf(v), &bytes, v, .little);
-        try b.appendSlice(a, &bytes);
-    }
-    fn rr(b: Buf, a: Allocator, w: bool, op: u8, r: u8, m: Reg) !void {
-        try rex(b, a, w, r, 0, num(m), false);
-        if (op == 0xaf) try b.append(a, 0x0f);
-        try b.appendSlice(a, &.{ op, 0xc0 | ((r & 7) << 3) | low(m) });
-    }
-    fn fits8(d: i32) bool {
-        return d >= -128 and d <= 127;
-    }
-    fn alu(b: Buf, a: Allocator, ext: u8, dst: Reg, v: i32) !void {
-        if (fits8(v)) {
-            try rr(b, a, true, 0x83, ext, dst);
-            try imm(b, a, @as(i8, @intCast(v)));
-        } else {
-            try rr(b, a, true, 0x81, ext, dst);
-            try imm(b, a, v);
-        }
-    }
-    fn shift(b: Buf, a: Allocator, ext: u8, dst: Reg, count: u8) !void {
-        std.debug.assert(count >= 1 and count <= 63);
-        try rr(b, a, true, 0xc1, ext, dst);
-        try b.append(a, count);
-    }
-    // mod=00 with base 5 would be RIP-relative. Force a zero disp8 there.
-    fn mem(b: Buf, a: Allocator, width: u8, op: u8, r: Reg, base: Reg, d: i32) !void {
-        const mode: u8 = if (d == 0 and low(base) != 5) 0 else if (fits8(d)) 1 else 2;
-        try rex(b, a, width == 64, num(r), 0, num(base), width == 8 and num(r) >= 4);
-        try b.appendSlice(a, &.{ op, (mode << 6) | (low(r) << 3) | low(base) });
-        if (low(base) == 4) try b.append(a, 0x24);
-        if (mode == 1) try imm(b, a, @as(i8, @intCast(d)));
-        if (mode == 2) try imm(b, a, d);
-    }
-    fn gp(r: Reg) bool {
-        return num(r) <= 3 or (num(r) >= 6 and num(r) <= 12);
-    }
-    fn indexed(b: Buf, a: Allocator, w: bool, op: u8, r: Reg, idx: Reg) !void {
-        std.debug.assert(gp(r) and gp(idx));
-        try movReg32(b, a, idx, idx);
-        try rex(b, a, w, num(r), num(idx), 15, false);
-        try b.appendSlice(a, &.{ op, (low(r) << 3) | 4, (low(idx) << 3) | 7 });
-    }
-    pub fn nop(b: Buf, a: Allocator) !void {
-        try b.appendSlice(a, &.{0x90});
-    }
-    pub fn ret(b: Buf, a: Allocator) !void {
-        try b.appendSlice(a, &.{0xc3});
-    }
-    pub fn syscall(b: Buf, a: Allocator) !void {
-        try b.appendSlice(a, &.{ 0xf, 0x05 });
-    }
-    pub fn cqo(b: Buf, a: Allocator) !void {
-        try b.appendSlice(a, &.{ 0x48, 0x99 });
-    }
-    pub fn pushReg(b: Buf, a: Allocator, r: Reg) !void {
-        try rex(b, a, false, 0, 0, num(r), false);
-        try b.append(a, 0x50 | low(r));
-    }
-    pub fn popReg(b: Buf, a: Allocator, r: Reg) !void {
-        try rex(b, a, false, 0, 0, num(r), false);
-        try b.append(a, 0x58 | low(r));
-    }
-    pub fn movReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x89, num(src), dst);
-    }
-    pub fn movReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, false, 0x89, num(src), dst);
-    }
-    pub fn addReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x01, num(src), dst);
-    }
-    pub fn subReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x29, num(src), dst);
-    }
-    pub fn andReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x21, num(src), dst);
-    }
-    pub fn orReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x09, num(src), dst);
-    }
-    pub fn xorReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x31, num(src), dst);
-    }
-    pub fn xorReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, false, 0x31, num(src), dst);
-    }
-    pub fn cmpReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x39, num(src), dst);
-    }
-    pub fn testReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0x85, num(src), dst);
-    }
-    pub fn imulReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
-        try rr(b, a, true, 0xaf, num(dst), src);
-    }
-    pub fn movImm32(b: Buf, a: Allocator, dst: Reg, v: u32) !void {
-        try rex(b, a, false, 0, 0, num(dst), false);
-        try b.append(a, 0xb8 | low(dst));
-        try imm(b, a, v);
-    }
-    pub fn movImm64(b: Buf, a: Allocator, dst: Reg, v: u64) !void {
-        try rex(b, a, true, 0, 0, num(dst), false);
-        try b.append(a, 0xb8 | low(dst));
-        try imm(b, a, v);
-    }
-    pub fn movImmAuto(b: Buf, a: Allocator, dst: Reg, v: u64) !void {
-        if (v <= 0xffff_ffff) try movImm32(b, a, dst, @intCast(v)) else try movImm64(b, a, dst, v);
-    }
-    pub fn addImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
-        try alu(b, a, 0, dst, v);
-    }
-    pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
-        try alu(b, a, 5, dst, v);
-    }
-    pub fn andImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
-        try alu(b, a, 4, dst, v);
-    }
-    pub fn orImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
-        try alu(b, a, 1, dst, v);
-    }
-    pub fn xorImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
-        try alu(b, a, 6, dst, v);
-    }
-    pub fn cmpImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
-        try alu(b, a, 7, dst, v);
-    }
-    pub fn shlImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
-        try shift(b, a, 4, dst, count);
-    }
-    pub fn shlCl64(b: Buf, a: Allocator, dst: Reg) !void {
-        try rr(b, a, true, 0xd3, 4, dst);
-    }
-    pub fn shrImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
-        try shift(b, a, 5, dst, count);
-    }
-    pub fn shrCl64(b: Buf, a: Allocator, dst: Reg) !void {
-        try rr(b, a, true, 0xd3, 5, dst);
-    }
-    pub fn sarImm64(b: Buf, a: Allocator, dst: Reg, count: u8) !void {
-        try shift(b, a, 7, dst, count);
-    }
-    pub fn sarCl64(b: Buf, a: Allocator, dst: Reg) !void {
-        try rr(b, a, true, 0xd3, 7, dst);
-    }
-    pub fn mulReg64(b: Buf, a: Allocator, r: Reg) !void {
-        try rr(b, a, true, 0xf7, 4, r);
-    }
-    pub fn divReg64(b: Buf, a: Allocator, r: Reg) !void {
-        try rr(b, a, true, 0xf7, 6, r);
-    }
-    pub fn idivReg64(b: Buf, a: Allocator, r: Reg) !void {
-        try rr(b, a, true, 0xf7, 7, r);
-    }
-    pub fn callReg64(b: Buf, a: Allocator, r: Reg) !void {
-        try rr(b, a, false, 0xff, 2, r);
-    }
-    pub fn jmpRel8(b: Buf, a: Allocator, rel: i8) !void {
-        try b.appendSlice(a, &.{0xeb});
-        try imm(b, a, rel);
-    }
-    pub fn jmpRel32(b: Buf, a: Allocator, rel: i32) !void {
-        try b.appendSlice(a, &.{0xe9});
-        try imm(b, a, rel);
-    }
-    pub fn callRel32(b: Buf, a: Allocator, rel: i32) !void {
-        try b.appendSlice(a, &.{0xe8});
-        try imm(b, a, rel);
-    }
-    pub fn jccRel8(b: Buf, a: Allocator, cc: Cond, rel: i8) !void {
-        try b.appendSlice(a, &.{0x70 | @as(u8, @backingInt(cc))});
-        try imm(b, a, rel);
-    }
-    pub fn jccRel32(b: Buf, a: Allocator, cc: Cond, rel: i32) !void {
-        try b.appendSlice(a, &.{ 0x0f, 0x80 | @as(u8, @backingInt(cc)) });
-        try imm(b, a, rel);
-    }
-    pub fn leaRipRel32(b: Buf, a: Allocator, dst: Reg, rel: i32) !void {
-        try rex(b, a, true, num(dst), 0, 0, false);
-        try b.appendSlice(a, &.{ 0x8d, (low(dst) << 3) | 5 });
-        try imm(b, a, rel);
-    }
-    pub fn leaRspDisp(b: Buf, a: Allocator, dst: Reg, d: i32) !void {
-        try mem(b, a, 64, 0x8d, dst, .rsp, d);
-    }
-    pub fn loadBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
-        try mem(b, a, 64, 0x8b, r, base, d);
-    }
-    pub fn loadRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        try mem(b, a, 64, 0x8b, r, .rsp, d);
-    }
-    pub fn sfiLoad64(b: Buf, a: Allocator, r: Reg, idx: Reg) !void {
-        try indexed(b, a, true, 0x8b, r, idx);
-    }
-    pub fn sfiLoad64Disp(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        std.debug.assert(gp(r) and d >= 0 and d <= 32760);
-        try mem(b, a, 64, 0x8b, r, .r15, d);
-    }
-    pub fn loadBase32(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
-        try mem(b, a, 32, 0x8b, r, base, d);
-    }
-    pub fn loadRsp32(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        try mem(b, a, 32, 0x8b, r, .rsp, d);
-    }
-    pub fn loadBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
-        try mem(b, a, 8, 0x8a, r, base, d);
-    }
-    pub fn loadRsp8(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        try mem(b, a, 8, 0x8a, r, .rsp, d);
-    }
-    pub fn sfiLoad8(b: Buf, a: Allocator, r: Reg, idx: Reg) !void {
-        std.debug.assert(r != idx);
-        try xorReg32(b, a, r, r);
-        try indexed(b, a, false, 0x8a, r, idx);
-    }
-    pub fn storeBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
-        try mem(b, a, 64, 0x89, r, base, d);
-    }
-    pub fn storeRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        try mem(b, a, 64, 0x89, r, .rsp, d);
-    }
-    pub fn sfiStore64(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {
-        try indexed(b, a, true, 0x89, r, idx);
-    }
-    pub fn sfiStore64Disp(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        std.debug.assert(gp(r) and d >= 0 and d <= 32760);
-        try mem(b, a, 64, 0x89, r, .r15, d);
-    }
-    pub fn storeBase32(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
-        try mem(b, a, 32, 0x89, r, base, d);
-    }
-    pub fn storeRsp32(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        try mem(b, a, 32, 0x89, r, .rsp, d);
-    }
-    pub fn storeBase8(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
-        try mem(b, a, 8, 0x88, r, base, d);
-    }
-    pub fn storeRsp8(b: Buf, a: Allocator, r: Reg, d: i32) !void {
-        try mem(b, a, 8, 0x88, r, .rsp, d);
-    }
-    pub fn sfiStore8(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {
-        try indexed(b, a, false, 0x88, r, idx);
-    }
-    pub fn sfiSubFuel(b: Buf, a: Allocator, units: u16) !void {
-        std.debug.assert(units != 0);
-        try subImm64(b, a, .r14, units);
-    }
-    pub fn sfiHostcall(b: Buf, a: Allocator, slot: u8) !void {
-        std.debug.assert(slot == 0 or slot == 8 or slot == 16);
-        try b.appendSlice(a, &.{ 0x41, 0xff, 0x55, slot });
-    }
-};
-/// IXTV1 structural checks do not establish translation equivalence.
-const ix = @import("../ir/ixtv1.zig");
-pub const IXTV1_MAGIC = ix.MAGIC;
-pub const IXTV1_VERSION = ix.VERSION;
-pub const ISA_X86_64: u8 = 2;
-pub const FLAGS_STRICT_SFI = ix.FLAGS_STRICT_SFI;
-pub const Ixtv1Summary = ix.PacketSummary;
-
-const Packet = struct {
-    const regs = [_]u16{ 7, 6, 2, 1, 8, 9 };
-    const Reader = struct {
-        rest: []const u8,
-        fn take(r: *Reader, n: usize) ![]const u8 {
-            if (n > r.rest.len) return error.Truncated;
-            const bytes = r.rest[0..n];
-            r.rest = r.rest[n..];
-            return bytes;
-        }
-        fn get(r: *Reader, comptime T: type) !T {
-            const n = @sizeOf(T);
-            return std.mem.readInt(T, (try r.take(n))[0..n], .little);
-        }
-        fn args(r: *Reader) !void {
-            _ = try r.take(2 * @as(usize, try r.get(u8)));
-        }
-        fn graph(r: *Reader) !u16 {
-            const count = try r.get(u16);
-            if (count == 0) return error.MissingEntry;
-            for (0..count) |b| {
-                const header = try r.take(5);
-                if (std.mem.readInt(u16, header[0..2], .little) != b) return error.BadBlock;
-                if (header[2] > 1) return error.BadLoopMarker;
-                const n = try r.get(u16);
-                for (0..n) |_| {
-                    const inst = try r.take(16);
-                    if (inst[0] > 16) return error.BadOpcode;
-                    if (inst[0] == 9 and (inst[7] & 14) > 10) return error.BadComparison;
-                }
-                switch (try r.get(u8)) {
-                    0 => _ = try r.take(2),
-                    1 => {
-                        if (try r.get(u16) >= count) return error.BadTarget;
-                        try r.args();
-                    },
-                    2 => {
-                        _ = try r.take(2);
-                        if (try r.get(u16) >= count or try r.get(u16) >= count) return error.BadTarget;
-                        try r.args();
-                        try r.args();
-                    },
-                    3 => {
-                        _ = try r.take(4);
-                        _ = try r.take(10 * @as(usize, try r.get(u16)));
-                    },
-                    else => return error.BadTerminator,
-                }
-            }
-            return count;
-        }
-    };
-
-    const Interval = struct {
-        id: u16,
-        start: u16,
-        end: u16,
-        slot: ?u16 = null,
-        fn before(_: void, a: Interval, b: Interval) bool {
-            return if (a.start == b.start) a.id < b.id else a.start < b.start;
-        }
-    };
-    fn put(list: *std.ArrayListUnmanaged(u8), gpa: Allocator, value: u16) !void {
-        var buf: [2]u8 = undefined;
-        std.mem.writeInt(u16, &buf, value, .little);
-        try list.appendSlice(gpa, &buf);
-    }
-    fn field(bytes: []const u8, offset: usize) u16 {
-        return std.mem.readInt(u16, bytes[offset..][0..2], .little);
-    }
-};
-
-pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_bytes: []const u8, frame_size: u16) ![]u8 {
-    if (frame_size > 65520 or frame_size % 16 != 0) return error.BadFrame;
-    const len = std.math.cast(u32, code_bytes.len) orelse return error.PacketOverflow;
-    // Reuse the canonical graph lowering and loop-expanded live intervals.
-    // Only the prefix through the interval table survives. Reassign every
-    // location before serializing x86 frame metadata and variable-width code.
-    const template = try ix.emitFromSsa(gpa, pre_fn, post_fn, &.{}, frame_size);
-    defer gpa.free(template);
-    var r = Packet.Reader{ .rest = template[12..] };
-    _ = try r.graph();
-    _ = try r.graph();
-    const n = try r.get(u16);
-    const table = template.len - r.rest.len;
-    const live = try gpa.alloc(Packet.Interval, n);
-    defer gpa.free(live);
-    for (live) |*v| {
-        const record = try r.take(9);
-        v.* = .{ .id = Packet.field(record, 0), .start = Packet.field(record, 5), .end = Packet.field(record, 7) };
-    }
-    const prefix = template.len - r.rest.len;
-    _ = try r.take(3);
-    const old_spills = try r.get(u16);
-    _ = try r.take(@as(usize, old_spills) * 8);
-    const perms = try r.take(r.rest.len - 4);
-    const order = try gpa.alloc(u16, n);
-    defer gpa.free(order);
-    for (order, 0..) |*index, i| index.* = @intCast(i);
-    const Compare = struct {
-        fn less(values: []Packet.Interval, i: u16, j: u16) bool {
-            return Packet.Interval.before({}, values[i], values[j]);
-        }
-        fn byWireId(_: void, a: [9]u8, b: [9]u8) bool {
-            return Packet.field(&a, 0) < Packet.field(&b, 0);
-        }
-    };
-    std.mem.sort(u16, order, live, Compare.less);
-    var free: [Packet.regs.len]u32 = @splat(0);
-    var spills: u16 = 0;
-    template[6] = ISA_X86_64;
-    for (order) |i| {
-        const v = &live[i];
-        const at = table + 9 * @as(usize, i);
-        const location: u16 = for (&free, Packet.regs) |*next, reg| {
-            if (next.* > v.start) continue;
-            next.* = @as(u32, v.end) + 1;
-            break reg;
-        } else blk: {
-            if (spills >= 8190) return error.FrameTooLarge;
-            v.slot = spills;
-            spills += 1;
-            break :blk v.slot.?;
-        };
-        template[at + 2] = @intFromBool(v.slot != null);
-        std.mem.writeInt(u16, template[at + 3 ..][0..2], location, .little);
-    }
-    // Block arguments can reorder wire IDs. Keep spill slots in allocation order.
-    const records = std.mem.bytesAsSlice([9]u8, template[table..prefix]);
-    std.mem.sort([9]u8, records, {}, Compare.byWireId);
-    for (records, 0..) |*record, i| {
-        if (i > 0 and Packet.field(&records[i - 1], 0) == Packet.field(record, 0)) return error.BadValue;
-    }
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, template[0..prefix]);
-    try out.append(gpa, 0);
-    try Packet.put(&out, gpa, @max(frame_size, std.mem.alignForward(u16, spills * 8, 16)));
-    try Packet.put(&out, gpa, spills);
-    for (order) |i| {
-        const v = live[i];
-        if (v.slot) |slot| {
-            try Packet.put(&out, gpa, slot);
-            try Packet.put(&out, gpa, v.id);
-            try Packet.put(&out, gpa, v.start);
-            try Packet.put(&out, gpa, v.end);
-        }
-    }
-    try out.appendSlice(gpa, perms);
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, len, .little);
-    try out.appendSlice(gpa, &buf);
-    try out.appendSlice(gpa, code_bytes);
-    return out.toOwnedSlice(gpa);
-}
-
-pub fn verifyIxtv1Packet(bytes: []const u8) !Ixtv1Summary {
-    var r = Packet.Reader{ .rest = bytes };
-    if (!std.mem.eql(u8, try r.take(IXTV1_MAGIC.len), IXTV1_MAGIC)) return error.BadMagic;
-    if (try r.get(u8) != IXTV1_VERSION) return error.BadVersion;
-    if (try r.get(u8) != ISA_X86_64) return error.BadIsa;
-    if (try r.get(u8) != FLAGS_STRICT_SFI) return error.BadFlags;
-    var s = Ixtv1Summary{
-        .version = IXTV1_VERSION,
-        .isa = ISA_X86_64,
-        .flags = FLAGS_STRICT_SFI,
-        .pre_entry = try r.get(u16),
-        .post_entry = try r.get(u16),
-        .pre_blocks = try r.graph(),
-        .post_blocks = try r.graph(),
-        .alloc_count = try r.get(u16),
-        .saved_count = 0,
-        .frame_size = 0,
-        .spill_count = 0,
-        .perm_count = 0,
-        .code_len = 0,
-    };
-    if (s.pre_entry >= s.pre_blocks or s.post_entry >= s.post_blocks) return error.BadEntry;
-    const allocs = try r.take(9 * @as(usize, s.alloc_count));
-    var spilled: usize = 0;
-    for (0..s.alloc_count) |i| {
-        const v = allocs[i * 9 ..];
-        if (i > 0 and Packet.field(allocs, (i - 1) * 9) >= Packet.field(v, 0)) return error.BadValue;
-        if (Packet.field(v, 5) > Packet.field(v, 7)) return error.BadInterval;
-        switch (v[2]) {
-            0 => if (std.mem.indexOfScalar(u16, &Packet.regs, Packet.field(v, 3)) == null) return error.BadRegister,
-            1 => spilled += 1,
-            else => return error.BadLocation,
-        }
-    }
-    s.saved_count = try r.get(u8);
-    if (s.saved_count != 0) return error.BadSavedCount;
-    s.frame_size = try r.get(u16);
-    if (s.frame_size > 65520 or s.frame_size % 16 != 0) return error.BadFrame;
-    s.spill_count = try r.get(u16);
-    if (s.spill_count != spilled or spilled > s.frame_size / 8) return error.BadSpill;
-    for (0..spilled) |slot| {
-        const record = try r.take(8);
-        if (Packet.field(record, 0) != slot) return error.BadSpill;
-        const id = Packet.field(record, 2);
-        var lo: usize = 0;
-        var hi: usize = s.alloc_count;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (Packet.field(allocs, mid * 9) < id) lo = mid + 1 else hi = mid;
-        }
-        if (lo == s.alloc_count) return error.BadSpill;
-        const v = allocs[lo * 9 ..];
-        if (Packet.field(v, 0) != id or v[2] != 1 or Packet.field(v, 3) != slot or !std.mem.eql(u8, v[5..9], record[4..])) return error.BadSpill;
-    }
-    s.perm_count = try r.get(u16);
-    if (s.perm_count > @min(s.pre_blocks, s.post_blocks)) return error.BadPermutation;
-    var seen_pre = std.StaticBitSet(65536).empty;
-    var seen_post = std.StaticBitSet(65536).empty;
-    for (0..s.perm_count) |_| {
-        const pre = try r.get(u16);
-        const post = try r.get(u16);
-        if (pre >= s.pre_blocks or post >= s.post_blocks or seen_pre.isSet(pre) or seen_post.isSet(post)) return error.BadPermutation;
-        seen_pre.set(pre);
-        seen_post.set(post);
-    }
-    s.code_len = try r.get(u32);
-    _ = try r.take(s.code_len);
-    if (r.rest.len != 0) return error.TrailingData;
-    return s;
-}
 
 fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
     const b = c.b;
@@ -559,10 +67,8 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
     var base: Reg = .r10;
     var disp: i32 = 0;
     if (c.strict) {
-        const obj = switch (c.loc[x.lhs]) {
-            .object => |start| start,
-            else => return error.UnconfinedMemForbiddenInSfi,
-        };
+        if (c.loc[x.lhs].tag != .stack_obj) return error.UnconfinedMemForbiddenInSfi;
+        const obj: i32 = @intCast(c.loc[x.lhs].val);
         const width: u32 = switch (x.op) {
             .load8, .store8 => 1,
             .load32, .store32 => 4,
@@ -689,7 +195,6 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
             try enc.movImm32(b, a, .rax, 0);
         },
         .select => {
-            try c.read(x.aux, .r11);
             try enc.testReg64(b, a, .rax, .rax);
             try enc.jccRel8(b, a, .ne, 5);
             try enc.movReg64(b, a, .rax, .r11);
@@ -701,7 +206,9 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
 }
 
 const Bytes = std.ArrayListUnmanaged(u8);
-const Relocation = struct { end: usize, target: u32, data: bool };
+// The patch index counts output elements (bytes here, u32 words on Arm).
+// For rel32 it names the first byte of the displacement.
+const Relocation = union(enum) { call: common.CallPatch, function: common.FnAddrPatch, data: common.RodataPatch };
 
 // x86 measures rel32 from the end of the instruction, including its displacement.
 fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
@@ -732,7 +239,6 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
             .f = f,
             .strict = mode.isSfi(),
             .refs = &refs,
-            .loc = try tmp.alloc(Location, f.insts.len),
         };
         const start = out.code_len;
         try c.run();
@@ -747,20 +253,20 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
     out.code_len = std.math.cast(u32, data_start) orelse return error.BranchOutOfRange;
     if (m.rodata.items.len > std.math.maxInt(usize) - out.bytes.items.len) return error.RipOutOfRange;
     try out.bytes.appendSlice(a, m.rodata.items);
-    for (refs.items) |ref| {
-        const target: usize = if (ref.data) blk: {
-            if (ref.target > m.rodata.items.len) return error.RipOutOfRange;
-            break :blk @as(usize, out.code_len) + ref.target;
-        } else blk: {
-            if (ref.target >= count) return error.UnsupportedOp;
-            break :blk out.fn_byte_offsets.items[ref.target];
-        };
-        patch(&out.bytes, ref.end, target) catch |err| {
-            // CALL ends in E8 rel32. LEA ends in ModRM(r/m=5) rel32.
-            if (ref.end >= 5 and out.bytes.items[ref.end - 5] == 0xe8) return err;
-            return error.RipOutOfRange;
-        };
-    }
+    for (refs.items) |ref| switch (ref) {
+        .call => |p| {
+            if (p.callee >= count) return error.UnsupportedOp;
+            try patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[p.callee]);
+        },
+        .function => |p| {
+            if (p.target_fn >= count) return error.UnsupportedOp;
+            patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[p.target_fn]) catch return error.RipOutOfRange;
+        },
+        .data => |p| {
+            if (p.rodata_offset > m.rodata.items.len) return error.RipOutOfRange;
+            patch(&out.bytes, p.word_idx + 4, @as(usize, out.code_len) + p.rodata_offset) catch return error.RipOutOfRange;
+        },
+    };
 
     // Vtable entries hold signed offsets relative to the slot itself.
     const rodata = out.bytes.items[out.code_len..];
@@ -772,9 +278,43 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
     return out;
 }
 
-const abi = [_]Reg{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
-const preserved = [_]Reg{ .rbx, .r12, .r13, .r14, .r15 };
-const Location = union(enum) { reg: Reg, spill: i32, object: i32 };
+const common = @import("common.zig");
+const Loc = common.Loc;
+const Config = struct {
+    pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+    pub const CodegenError = @import("x86_64.zig").CodegenError;
+    pub const MAX_PARAMS = ARG_REGS.len;
+    pub const ABI_GPR = 0xfc7;
+    pub const ABI_FPR = 0xffff;
+    pub const LINK_REGISTER = false;
+    pub const REMAT_CONSTANTS = false;
+    pub const NATIVE_CALLER_REGS = CALLER_REGS;
+    pub const MAX_FRAME = std.math.maxInt(u16);
+    pub fn guardedFrame(_: @This().CodegenMode) bool {
+        return false;
+    }
+    pub fn validAlignment(al: u32) bool {
+        return al <= 16 and std.math.isPowerOfTwo(al);
+    }
+
+    pub const MAX_REGS = 16;
+    pub const ARG_REGS: []const u5 = &.{ 7, 6, 2, 1, 8, 9 };
+    // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
+    pub const CALLER_REGS: []const u5 = &.{ 7, 6, 8, 9 };
+    // Indexed sandbox accesses use r15 even in native mode.
+    pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+    pub const CALLEE_REGS_SFI: []const u5 = &.{};
+};
+const ra = @import("regalloc.zig").For(Config);
+fn register(r: Reg) Loc {
+    return .{ .tag = .reg, .val = @backingInt(r) };
+}
+fn reg(loc: Loc) Reg {
+    return @fromBackingInt(@intCast(loc.val));
+}
+fn argument(index: usize) Loc {
+    return .{ .tag = .reg, .val = Config.ARG_REGS[index] };
+}
 const Edge = struct { end: usize, block: ?u32 };
 const Lower = struct {
     a: Allocator,
@@ -783,147 +323,56 @@ const Lower = struct {
     f: *const ssa.Function,
     strict: bool,
     refs: *std.ArrayListUnmanaged(Relocation),
-    loc: []Location,
+    loc: []const Loc = &.{},
     edges: std.ArrayListUnmanaged(Edge) = .empty,
     frame: i32 = 0,
-    saves: [5]?i32 = @splat(null),
+    saves: []const u5 = &.{},
     fuel: bool = false,
-    fn reserve(c: *Lower, size: u32, alignment: u32) !i32 {
-        if (size > 65520 or alignment > 16 or !std.math.isPowerOfTwo(alignment)) return error.FrameTooLarge;
-        const off = std.mem.alignForward(u32, @intCast(c.frame), alignment);
-        if (off + size > 65520) return error.FrameTooLarge;
-        c.frame = @intCast(off + size);
-        return @intCast(off);
-    }
     fn plan(c: *Lower) !void {
-        const ops = c.f.insts.items(.op);
-        var calls = false;
-        var sandbox = false;
-        for (ops) |op| switch (op) {
-            .call, .call_indirect => {
-                if (c.strict) return error.DirectCallForbiddenInSfi;
-                calls = true;
-            },
-            .syscall => {
-                if (c.strict) return error.SyscallForbiddenInSfi;
-                calls = true;
-            },
+        for (c.f.insts.items(.op), 0..) |op, i| switch (op) {
+            .param => if (c.f.insts.items(.aux)[i] >= Config.ARG_REGS.len) return error.TooManyCallArgs,
+            .call, .call_indirect => if (c.strict) return error.DirectCallForbiddenInSfi,
+            .syscall => if (c.strict) return error.SyscallForbiddenInSfi,
             .global_addr, .extern_addr => return if (c.strict) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
-            .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => sandbox = true,
             else => {},
         };
-        const leaf = [_]Reg{ .rdi, .rsi, .r8, .r9 } ++ preserved;
-        const pool: []const Reg = if (c.strict) &abi else leaf[@as(usize, if (calls) 4 else 0) .. leaf.len - @as(usize, @intFromBool(sandbox))];
-        // Keep stable homes across CFG edges (including parallel phi moves).
-        // Straight-line code can recycle a register after its final read.
-        const last = try c.tmp.alloc(usize, ops.len);
-        @memset(last, ops.len);
-        if (c.f.blocks.items.len == 1 and ops.len != 0 and ops[ops.len - 1] == .ret) {
-            for (ops, 0..) |op, i| {
-                const x = c.f.insts.get(i);
-                last[i] = i;
-                switch (op) {
-                    .copy, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .ret => if (x.lhs != ssa.NONE) {
-                        last[x.lhs] = i;
-                    },
-                    .call, .call_indirect, .syscall => {
-                        for (c.f.callArgsOf(i)) |v| last[v] = i;
-                        if (op == .call_indirect) last[x.aux] = i;
-                    },
-                    .select => {
-                        last[x.lhs] = i;
-                        last[x.rhs] = i;
-                        last[x.aux] = i;
-                    },
-                    .store8, .store32, .store64, .sfi_store8, .sfi_store64, .gep => {
-                        last[x.lhs] = i;
-                        last[x.rhs] = i;
-                    },
-                    else => if (op.isBinary()) {
-                        last[x.lhs] = i;
-                        last[x.rhs] = i;
-                    },
-                }
-            }
-        }
-        var busy: [16]usize = @splat(0);
-        // Bind parameters first so no incoming argument can be overwritten.
-        for ([_]bool{ true, false }) |params| for (ops, 0..) |op, i| {
-            if ((op == .param) != params or !op.producesValue()) continue;
-            const x = c.f.insts.get(i);
-            if (op == .stack_alloc) {
-                c.loc[i] = .{ .object = try c.reserve(@max(8, x.lhs), @max(8, x.rhs)) };
-                continue;
-            }
-            if (params and x.aux >= abi.len) return error.TooManyCallArgs;
-            for (pool) |r| {
-                if (params and !calls and r != abi[x.aux] and r != .rbx and @backingInt(r) < 12) continue;
-                const k = @backingInt(r);
-                if (busy[k] > (if (params) @as(usize, 0) else i)) continue;
-                busy[k] = @max(1, last[i]);
-                c.loc[i] = .{ .reg = r };
-                for (preserved, 0..) |p, j| if (p == r and c.saves[j] == null) {
-                    c.saves[j] = try c.reserve(8, 8);
-                };
-                break;
-            } else c.loc[i] = .{ .spill = try c.reserve(8, 8) };
-        };
-        c.frame = @intCast(std.mem.alignForward(u32, @intCast(c.frame), 16));
+        const allocation = try c.tmp.create(ra.Allocation);
+        allocation.* = try ra.allocate(c.tmp, c.f, if (c.strict) .sfi_x86_64_v1_strict else .native, &.{});
+        c.loc = allocation.locs;
+        c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
+        c.frame = @intCast(allocation.frame_size);
     }
-
     fn read(c: *Lower, v: u32, r: Reg) !void {
-        switch (c.loc[v]) {
-            .reg => |s| if (s != r) try enc.movReg64(c.b, c.a, r, s),
-            .spill => |d| try enc.loadRsp64(c.b, c.a, r, d),
-            .object => |d| {
-                if (c.strict) return error.UnconfinedMemForbiddenInSfi;
-                try enc.leaRspDisp(c.b, c.a, r, d);
-            },
-        }
+        try c.emitMove(register(r), c.loc[v]);
     }
-    fn put(c: *Lower, i: usize, r: Reg) !void {
-        switch (c.loc[i]) {
-            .reg => |d| if (d != r) try enc.movReg64(c.b, c.a, d, r),
-            .spill => |d| try enc.storeRsp64(c.b, c.a, r, d),
-            .object => return error.UnsupportedOp,
+    pub fn emitMove(c: *Lower, dst: Loc, src: Loc) CodegenError!void {
+        if (dst.tag == src.tag and dst.val == src.val) return;
+        const r: Reg = if (dst.tag == .reg) reg(dst) else if (src.tag == .reg) reg(src) else .r10;
+        switch (src.tag) {
+            .reg => if (reg(src) != r) try enc.movReg64(c.b, c.a, r, reg(src)),
+            .spill => try enc.loadRsp64(c.b, c.a, r, @intCast(src.val)),
+            .stack_obj => {
+                if (c.strict) return error.UnconfinedMemForbiddenInSfi;
+                try enc.leaRspDisp(c.b, c.a, r, @intCast(src.val));
+            },
+            .remat, .none => return error.UnsupportedOp,
         }
+        if (dst.tag == .spill) try enc.storeRsp64(c.b, c.a, r, @intCast(dst.val));
+    }
+    fn parallel(c: *Lower, moves: []const common.Move) !void {
+        // r11 may hold an indirect target throughout argument shuffling.
+        try common.emitParallelMoves(c.tmp, moves, @backingInt(Reg.rax), c);
     }
     fn finish(c: *Lower) !void {
-        for (c.saves, 0..) |off, j| if (off) |d| try enc.loadRsp64(c.b, c.a, preserved[j], d);
+        for (c.saves, 0..) |r, j| try enc.loadRsp64(c.b, c.a, @fromBackingInt(@intCast(r)), @intCast(j * 8));
         if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
         try enc.ret(c.b, c.a);
     }
     fn edge(c: *Lower, from: usize, to: u32) !void {
-        const block = c.f.blocks.items[to];
-        const Move = struct { dst: usize, src: ?u32 };
-        var moves: std.ArrayListUnmanaged(Move) = .empty;
-        for (block.inst_start..block.inst_end) |i| {
-            if (c.f.insts.items(.op)[i] != .phi) continue;
-            for (c.f.phiArgsOf(i)) |inc| if (inc.block == from) {
-                if (inc.value != i) try moves.append(c.tmp, .{ .dst = i, .src = inc.value });
-                break;
-            };
-        }
-        // Break cycles by redirecting every use of one source to r11.
-        while (moves.items.len != 0) {
-            for (moves.items, 0..) |m, j| {
-                for (moves.items) |other| {
-                    if (other.src != null and other.src.? == m.dst) break;
-                } else {
-                    if (m.src) |v| try c.read(v, .rax);
-                    try c.put(m.dst, if (m.src == null) .r11 else .rax);
-                    _ = moves.swapRemove(j);
-                    break;
-                }
-            } else {
-                const v = moves.items[0].src.?;
-                try c.read(v, .r11);
-                for (moves.items) |*m| if (m.src == v) {
-                    m.src = null;
-                };
-            }
-        }
+        var moves: std.ArrayListUnmanaged(common.Move) = .empty;
+        try common.collectPhiMoves(c.tmp, c.f, @intCast(from), to, c.loc, &moves);
+        try c.parallel(moves.items);
         if (c.strict and to <= from) {
             c.fuel = true;
             try enc.sfiSubFuel(c.b, c.a, 1);
@@ -943,8 +392,12 @@ const Lower = struct {
             try enc.movReg64(b, a, .rbp, .rsp);
         }
         if (c.frame != 0) try enc.subImm64(b, a, .rsp, c.frame);
-        for (c.saves, 0..) |off, j| if (off) |d| try enc.storeRsp64(b, a, preserved[j], d);
-        for (c.f.insts.items(.op), 0..) |op, i| if (op == .param) try c.put(i, abi[c.f.insts.items(.aux)[i]]);
+        for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(j * 8));
+        var params: std.ArrayListUnmanaged(common.Move) = .empty;
+        for (c.f.insts.items(.op), 0..) |op, i| if (op == .param and c.loc[i].tag != .none) {
+            try params.append(c.tmp, .{ .dst = c.loc[i], .src = argument(c.f.insts.items(.aux)[i]) });
+        };
+        try c.parallel(params.items);
         const starts = try c.tmp.alloc(usize, c.f.blocks.items.len);
         for (c.f.blocks.items, 0..) |blk, id| {
             starts[id] = b.items.len;
@@ -970,12 +423,16 @@ const Lower = struct {
                     .fn_ptr, .str_ptr => {
                         if (c.strict) return error.UnsupportedOp;
                         try enc.leaRipRel32(b, a, .rax, 0);
-                        try c.refs.append(a, .{ .end = b.items.len, .target = if (x.op == .str_ptr) x.lhs else x.aux, .data = x.op == .str_ptr });
+                        const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
+                        try c.refs.append(a, if (x.op == .str_ptr) .{ .data = .{ .word_idx = at - 4, .rodata_offset = x.lhs, .rd = @backingInt(Reg.rax) } } else .{ .function = .{ .word_idx = at - 4, .target_fn = x.aux, .rd = @backingInt(Reg.rax) } });
                     },
                     .call, .call_indirect, .syscall => {
                         const args = c.f.callArgsOf(i);
                         if (args.len > 6) return error.TooManyCallArgs;
-                        for (args, 0..) |v, j| try c.read(v, if (x.op == .syscall and j == 3) .r10 else abi[j]);
+                        if (x.op == .call_indirect) try c.read(x.aux, .r11);
+                        var moves: [Config.ARG_REGS.len]common.Move = undefined;
+                        for (args, 0..) |v, j| moves[j] = .{ .dst = if (x.op == .syscall and j == 3) register(.r10) else argument(j), .src = c.loc[v] };
+                        try c.parallel(moves[0..args.len]);
                         if (x.op == .syscall) {
                             try enc.movImm32(b, a, .rax, x.aux);
                             try enc.syscall(b, a);
@@ -984,12 +441,13 @@ const Lower = struct {
                             try enc.callReg64(b, a, .r11);
                         } else {
                             try enc.callRel32(b, a, 0);
-                            try c.refs.append(a, .{ .end = b.items.len, .target = x.aux, .data = false });
+                            const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
+                            try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
                         }
                     },
                     else => try instruction(c, i, x),
                 }
-                if (x.op.producesValue()) try c.put(i, .rax);
+                if (x.op.producesValue()) try c.emitMove(c.loc[i], register(.rax));
             }
         }
         const exit = b.items.len;

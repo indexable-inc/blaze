@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa.zig");
 const BlockId = ssa.BlockId;
-const FnId = ssa.FnId;
+const common = @import("../common.zig");
 
 pub const CodegenMode = enum {
     native,
@@ -68,17 +68,9 @@ pub const SFI_FUEL_REG: u5 = 27;
 // Compiled Artifact (Flat AArch64 Machine Words + Rodata + Entry Offsets)
 // ============================================================================
 
-pub const GlobalPatch = struct {
-    word_idx: u32,
-    offset: u32,
-    rd: u5,
-};
+pub const GlobalPatch = common.GlobalPatch;
 
-pub const ExternPatch = struct {
-    word_idx: u32,
-    sym_id: u32,
-    rd: u5,
-};
+pub const ExternPatch = common.ExternPatch;
 
 pub const CompiledModule = struct {
     /// Machine code words followed by aligned embedded rodata words.
@@ -112,36 +104,15 @@ pub const CompiledModule = struct {
 // Linear-Scan Register Allocation & Frame Layout
 // ============================================================================
 
-pub const LocTag = enum(u8) {
-    none = 0,
-    reg = 1,
-    spill = 2,
-    stack_obj = 3,
-    remat = 4,
-};
+pub const LocTag = common.LocTag;
 
-pub const Loc = struct {
-    tag: LocTag = .none,
-    /// Register number, byte offset from SP, or constant instruction index (.remat).
-    val: u32 = 0,
-};
+pub const Loc = common.Loc;
 
-pub const CallPatch = struct {
-    word_idx: u32,
-    callee: FnId,
-};
+pub const CallPatch = common.CallPatch;
 
-pub const FnAddrPatch = struct {
-    word_idx: u32,
-    target_fn: FnId,
-    rd: u5,
-};
+pub const FnAddrPatch = common.FnAddrPatch;
 
-pub const RodataPatch = struct {
-    word_idx: u32,
-    rodata_offset: u32,
-    rd: u5,
-};
+pub const RodataPatch = common.RodataPatch;
 
 pub const BranchPatchKind = enum { b, b_cond, cbz, cbnz };
 
@@ -153,7 +124,4 @@ pub const BranchPatch = struct {
     rt: u5 = 0,
 };
 
-pub const Move = struct {
-    dst: Loc,
-    src: Loc,
-};
+pub const Move = common.Move;

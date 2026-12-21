@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa.zig");
 const Op = ssa.Op;
 const Function = ssa.Function;
-const BlockId = ssa.BlockId;
+const common = @import("../common.zig");
 const types = @import("types.zig");
 const CodegenMode = types.CodegenMode;
 const CodegenError = types.CodegenError;
@@ -20,9 +20,7 @@ const enc = @import("enc.zig");
 // Emission Helpers
 // ============================================================================
 
-pub inline fn alignUp(val: u32, alignment: u32) u32 {
-    return (val + alignment - 1) & ~(alignment - 1);
-}
+pub const alignUp = common.alignUp;
 
 pub inline fn dstRegOr(loc: Loc, fallback: u5) u5 {
     return if (loc.tag == .reg) @intCast(loc.val) else fallback;
@@ -222,80 +220,32 @@ pub fn emitStoreMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op
     }
 }
 
-pub fn collectPhiMoves(
+pub const collectPhiMoves = common.collectPhiMoves;
+
+const MoveEmitter = struct {
     allocator: Allocator,
+    code: *std.ArrayListUnmanaged(u32),
     func: *const Function,
-    pred_blk: BlockId,
-    target_blk: BlockId,
-    locs: []const Loc,
-    out: *std.ArrayListUnmanaged(Move),
-) !void {
-    out.clearRetainingCapacity();
-    const blk = func.blocks.items[target_blk];
-    const ops = func.insts.items(.op);
-    var i: u32 = blk.inst_start + 1;
-    while (i < blk.inst_end and ops[i] == .phi) : (i += 1) {
-        const dst = locs[i];
-        if (dst.tag == .none) continue;
-        for (func.phiArgsOf(i)) |inc| {
-            if (inc.block == pred_blk) {
-                const src = locs[inc.value];
-                if (dst.tag != src.tag or dst.val != src.val) {
-                    try out.append(allocator, .{ .dst = dst, .src = src });
-                }
-                break;
-            }
-        }
+    mode: CodegenMode,
+
+    pub fn emitMove(self: @This(), dst: Loc, src: Loc) !void {
+        const r = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, src, dstRegOr(dst, SCR0));
+        try emitStoreToLoc(self.allocator, self.code, dst, r);
     }
-}
+};
 
-/// Resolves simultaneous register/stack parallel moves (including cycles like `(a, b) = (b, a)`).
 pub fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, moves_in: []const Move) !void {
-    if (moves_in.len == 0) return;
-
-    var pending: std.ArrayListUnmanaged(Move) = .empty;
-    defer pending.deinit(allocator);
-    try pending.appendSlice(allocator, moves_in);
-
     // Register-only destinations can load spills directly. Keep x17 intact
     // for BLR even when a later argument cycle needs a temporary.
     const cycle_reg: u5 = for (moves_in) |m| {
         if (m.dst.tag != .reg) break SCR1;
     } else SCR0;
-
-    while (pending.items.len > 0) {
-        // Find a move whose `dst` is not read as `src` by any remaining pending move.
-        var ready_idx: ?usize = null;
-        for (pending.items, 0..) |m, idx| {
-            var blocked = false;
-            for (pending.items) |other| {
-                if (other.src.tag == m.dst.tag and other.src.val == m.dst.val) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (!blocked) {
-                ready_idx = idx;
-                break;
-            }
-        }
-
-        if (ready_idx) |idx| {
-            const m = pending.swapRemove(idx);
-            const r = try emitLoadFromLoc(allocator, code, func, mode, m.src, dstRegOr(m.dst, SCR0));
-            try emitStoreToLoc(allocator, code, m.dst, r);
-        } else {
-            // Save one source and redirect all reads of it.
-            const saved_src = pending.items[0].src;
-            const r = try emitLoadFromLoc(allocator, code, func, mode, saved_src, cycle_reg);
-            if (r != cycle_reg) try code.append(allocator, enc.movReg(cycle_reg, r));
-            for (pending.items) |*m| {
-                if (m.src.tag == saved_src.tag and m.src.val == saved_src.val) {
-                    m.src = .{ .tag = .reg, .val = cycle_reg };
-                }
-            }
-        }
-    }
+    try common.emitParallelMoves(allocator, moves_in, cycle_reg, MoveEmitter{
+        .allocator = allocator,
+        .code = code,
+        .func = func,
+        .mode = mode,
+    });
 }
 
 pub fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32)) !void {

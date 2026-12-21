@@ -1,0 +1,128 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../ir/ssa.zig");
+const Function = ssa.Function;
+const BlockId = ssa.BlockId;
+const FnId = ssa.FnId;
+
+pub const GlobalPatch = struct {
+    word_idx: u32,
+    offset: u32,
+    rd: u5,
+};
+
+pub const ExternPatch = struct {
+    word_idx: u32,
+    sym_id: u32,
+    rd: u5,
+};
+
+pub const LocTag = enum(u8) {
+    none = 0,
+    reg = 1,
+    spill = 2,
+    stack_obj = 3,
+    remat = 4,
+};
+
+pub const Loc = struct {
+    tag: LocTag = .none,
+    /// Register number, byte offset from SP, or constant instruction index (.remat).
+    val: u32 = 0,
+};
+
+pub const CallPatch = struct {
+    word_idx: u32,
+    callee: FnId,
+};
+
+pub const FnAddrPatch = struct {
+    word_idx: u32,
+    target_fn: FnId,
+    rd: u5,
+};
+
+pub const RodataPatch = struct {
+    word_idx: u32,
+    rodata_offset: u32,
+    rd: u5,
+};
+
+pub const Move = struct {
+    dst: Loc,
+    src: Loc,
+};
+
+pub inline fn alignUp(val: u32, alignment: u32) u32 {
+    return (val + alignment - 1) & ~(alignment - 1);
+}
+
+pub fn collectPhiMoves(
+    allocator: Allocator,
+    func: *const Function,
+    pred_blk: BlockId,
+    target_blk: BlockId,
+    locs: []const Loc,
+    out: *std.ArrayListUnmanaged(Move),
+) !void {
+    out.clearRetainingCapacity();
+    const blk = func.blocks.items[target_blk];
+    const ops = func.insts.items(.op);
+    var i: u32 = blk.inst_start + 1;
+    while (i < blk.inst_end and ops[i] == .phi) : (i += 1) {
+        const dst = locs[i];
+        if (dst.tag == .none) continue;
+        for (func.phiArgsOf(i)) |inc| {
+            if (inc.block == pred_blk) {
+                const src = locs[inc.value];
+                if (dst.tag != src.tag or dst.val != src.val) {
+                    try out.append(allocator, .{ .dst = dst, .src = src });
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Resolves simultaneous register/stack parallel moves (including cycles like `(a, b) = (b, a)`).
+/// The emitter implements pub fn emitMove(self, dst: Loc, src: Loc) !void.
+/// Its normal moves must preserve cycle_reg, which is outside the move set.
+pub fn emitParallelMoves(allocator: Allocator, moves_in: []const Move, cycle_reg: u5, emitter: anytype) !void {
+    if (moves_in.len == 0) return;
+
+    var pending: std.ArrayListUnmanaged(Move) = .empty;
+    defer pending.deinit(allocator);
+    try pending.appendSlice(allocator, moves_in);
+
+    while (pending.items.len > 0) {
+        // Find a move whose `dst` is not read as `src` by any remaining pending move.
+        var ready_idx: ?usize = null;
+        for (pending.items, 0..) |m, idx| {
+            var blocked = false;
+            for (pending.items) |other| {
+                if (other.src.tag == m.dst.tag and other.src.val == m.dst.val) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) {
+                ready_idx = idx;
+                break;
+            }
+        }
+
+        if (ready_idx) |idx| {
+            const m = pending.swapRemove(idx);
+            try emitter.emitMove(m.dst, m.src);
+        } else {
+            // Save one source and redirect all reads of it.
+            const saved_src = pending.items[0].src;
+            try emitter.emitMove(.{ .tag = .reg, .val = cycle_reg }, saved_src);
+            for (pending.items) |*m| {
+                if (m.src.tag == saved_src.tag and m.src.val == saved_src.val) {
+                    m.src = .{ .tag = .reg, .val = cycle_reg };
+                }
+            }
+        }
+    }
+}
