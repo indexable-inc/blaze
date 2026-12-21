@@ -57,7 +57,7 @@ pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytyp
     const gpa = init.gpa;
     const io = init.io;
     var target: Target = .{};
-    var patches = try patchOptions(init);
+    var patches = try @import("check_cmd.zig").PatchOptions.init(init.minimal.environ);
     var superopt = false;
     var super_path: ?Bytes = null;
     var build_target: BuildTarget = .aarch64_macos;
@@ -272,7 +272,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     var local_stats: artifact_cache.Stats = .{};
     const stats = options.cache_stats orelse &local_stats;
     stats.* = .{};
-    const eligible = input.id == null and output != null and packet_path == null and bundle_path == null and options.super_path == null and !options.function_map and !options.exporting and !target.reporting() and !target.refresh;
+    const eligible = !options.patch_policy.disable_all and options.patch_policy.disabled_crates.len == 0 and input.id == null and output != null and packet_path == null and bundle_path == null and options.super_path == null and !options.function_map and !options.exporting and !target.reporting() and !target.refresh;
     const dir = if (eligible) blk: {
         if (options.cache_dir) |d| break :blk d;
         if (builtin.is_test) break :blk null;
@@ -284,7 +284,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     defer if (dir) |d| if (options.cache_dir == null) d.close(io);
     const cache: ?artifact_cache.ArtifactCache = if (dir) |d| .{ .a = gpa, .io = io, .dir = d } else null;
     const executable = !sfi_mode;
-    const mode = try std.fmt.allocPrint(tmp, "build/{s}/{}/{}/{}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release });
+    const mode = try std.fmt.allocPrint(tmp, "build/patches-v1/{s}/{}/{}/{}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release });
     var probe = if (cache) |c| try artifact_cache.Probe.init(c, tmp, path, std.fs.path.basename(output.?), mode, options.load) else null;
     if (probe) |*p| {
         p.timings = stats;
@@ -302,7 +302,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     };
     const contracts = @import("../lang/contracts.zig");
     const lowered_source = if (options.verify) try contracts.lower(tmp, try Io.Dir.cwd().readFileAlloc(io, path, tmp, .limited(32 * 1024 * 1024))) else null;
-    var ws = if (lowered_source) |unit| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(path), unit.source, options.load) else try input.load(gpa, io, options.load);
+    var ws = try @import("check_cmd.zig").loadPatched(input, gpa, io, options.load, options.patch_policy, if (lowered_source) |unit| unit.source else null);
     defer ws.deinit(gpa);
     if (show_stats) try reportPatchMatches(tmp, io, stdout, &ws, options);
     const t1 = Io.Clock.Timestamp.now(io, .boot);
@@ -354,12 +354,13 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     defer if (pre_fns) |fns| verify_bundle.freeClonedFunctions(gpa, fns);
     var pre = if (packet_path != null) try verify_packet.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
     defer if (pre) |*f| f.deinit(gpa);
-    const opt_stats = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+    const fused = options.release and options.build_target == .aarch64_macos and packet_path == null and bundle_path == null and options.super_path == null and options.load.jobs == 0;
+    const opt_stats: opt.OptStats = if (fused) .{} else try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
         .level = if (options.release) .release else .dev,
         .hot_cold_layout = packet_path == null and bundle_path == null,
         .jobs = options.load.jobs,
     });
-    if (options.release and packet_path == null and bundle_path == null) try pruneBuild(gpa, &lowered, null);
+    if (!fused and options.release and packet_path == null and bundle_path == null) try pruneBuild(gpa, &lowered, null);
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
     const build_view: BuildView = .{
@@ -453,8 +454,21 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         .sfi_aarch64_v1
     else
         .sc_sfi_guard4g;
-    var compiled = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
+    var compiled = if (fused) try @import("../codegen/aarch64/module.zig").compileOptimizedModuleFused(gpa, &lowered.module, cg_mode) else try aarch64.compileModule(gpa, &lowered.module, cg_mode);
     defer compiled.deinit(gpa);
+    if (fused) {
+        // Inlining can remove the last reference to a function. The fused API
+        // returns linked words, so a changed FnId layout needs fresh relocations.
+        const before = lowered.module.functions.items.len;
+        try pruneBuild(gpa, &lowered, null);
+        if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+        if (before != lowered.module.functions.items.len) {
+            const compact = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
+            compiled.deinit(gpa);
+            compiled = compact;
+        }
+        if (show_stats) try stdout.print("fused=true files={d} functions_before_prune={d} functions_after_prune={d}\n", .{ ws.files.len, before, lowered.module.functions.items.len });
+    }
     if (options.function_map) for (lowered.module.functions.items, compiled.fn_byte_offsets.items) |func, off| std.debug.print("fn {x} {s}\n", .{ off, func.name });
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
@@ -590,15 +604,18 @@ fn verifyContracts(tmp: Allocator, io: Io, dest: Bytes, bundle: Bytes, json: Byt
     } else std.debug.print("verified locally (contracts + IXTB1 emitted; set BLAZE_IX_BIN for external kernel SCVE)\n", .{});
 }
 
-fn patchOptions(init: std.process.Init) !common.PatchOptions {
-    return common.PatchOptions.init(workspace.lookupEnv(init.minimal.environ, "BLAZE_DISABLE_PATCHES"));
-}
-
 pub fn cmdPatches(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
-    var options = try patchOptions(init);
+    var options = try @import("check_cmd.zig").PatchOptions.init(init.minimal.environ);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (!try options.consume(args, &i)) return diagnose("unexpected patches argument '{s}'", .{args[i]});
+    }
+    const registry = @import("../lang/mod.zig").registry;
+    const policy = options.policy();
+    for (registry.PatchRegistry.entries, 0..) |entry, index| {
+        if (index != 0 and eq(entry.crate_name, registry.PatchRegistry.entries[index - 1].crate_name)) continue;
+        const active = registry.enabled(.{ .disable_all = policy.disable_all, .disabled_crates = policy.disabled_crates }, entry.crate_name);
+        try stdout.print("{s}\t{s} comptime\n", .{ entry.crate_name, if (active) "active" else "disabled" });
     }
     for (manifest.patches.entries) |entry| {
         try stdout.print("{s}\t{s}", .{ entry.name, if (options.policy().disabled(entry.name)) "disabled" else "active" });

@@ -33,8 +33,10 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     defer deps.deinit(gpa);
 
     var i: usize = 0;
+    var patches = try PatchOptions.init(init.minimal.environ);
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (try patches.consume(args, &i)) continue;
         if (try target.option(args, &i)) continue;
         if (try tryJobs(args, &i, &jobs)) continue;
 
@@ -66,7 +68,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
     const path = input.path;
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
-    var ws = try input.load(gpa, io, .{
+    var ws = try loadPatched(input, gpa, io, .{
         .deps = deps.items,
         .jobs = jobs,
         .include_tests = include_tests,
@@ -74,7 +76,7 @@ pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytyp
         .resolve_cargo_lock = resolve_cargo_lock,
         .compute_content_hashes = false,
         .dep_interface_only = resolve_cargo_lock,
-    });
+    }, patches.policy(), null);
     defer ws.deinit(gpa);
     const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t_start, t_lex_parse);
@@ -264,4 +266,110 @@ pub fn checkDiagnostics(a: Allocator, ws: *const workspace.Workspace, errors: []
         }
     }
     return diagnostics;
+}
+
+const lang = @import("../lang/mod.zig");
+const scripts = @import("../front/build_script_patches.zig");
+const entries = lang.registry.PatchRegistry.entries;
+
+pub const PatchOptions = struct {
+    names: [entries.len + scripts.entries.len]Bytes = undefined,
+    len: usize = 0,
+    all: bool = false,
+
+    pub fn init(env: std.process.Environ) !PatchOptions {
+        var result: PatchOptions = .{};
+        var names = std.mem.tokenizeScalar(u8, workspace.lookupEnv(env, "BLAZE_DISABLE_PATCHES") orelse "", ',');
+        while (names.next()) |part| {
+            const name = std.mem.trim(u8, part, " \t\r\n");
+            if (name.len != 0) try result.disable(name);
+        }
+        return result;
+    }
+
+    fn disable(self: *PatchOptions, name: Bytes) !void {
+        const one: scripts.PatchPolicy = .{ .disabled_crates = &.{name} };
+        const canonical = for (entries) |entry| {
+            if (!lang.registry.enabled(.{ .disabled_crates = &.{name} }, entry.crate_name)) break entry.crate_name;
+        } else for (scripts.entries) |entry| {
+            if (one.disabled(entry.name)) break entry.name;
+        } else return diagnose("unknown patch '{s}', see blaze patches", .{name});
+        if (!self.policy().disabled(canonical)) {
+            self.names[self.len] = canonical;
+            self.len += 1;
+        }
+    }
+    pub fn consume(self: *PatchOptions, args: []const Bytes, i: *usize) !bool {
+        const arg = args[i.*];
+        if (eq(arg, "--no-patches")) {
+            self.all = true;
+        } else if (eq(arg, "--disable-patch")) {
+            try self.disable(try common.nextValue(args, i));
+        } else if (std.mem.startsWith(u8, arg, "--disable-patch=")) {
+            try self.disable(arg["--disable-patch=".len..]);
+        } else return false;
+        return true;
+    }
+
+    pub fn policy(self: *const PatchOptions) scripts.PatchPolicy {
+        return .{ .disable_all = self.all, .disabled_crates = self.names[0..self.len] };
+    }
+};
+
+var load_mutex: Io.Mutex = .init;
+
+pub fn loadPatched(input: Input, gpa: Allocator, io: Io, opts: workspace.LoadOptions, policy: scripts.PatchPolicy, source: ?Bytes) !workspace.Workspace {
+    const config: lang.PatchConfig = .{ .disable_all = policy.disable_all, .disabled_crates = policy.disabled_crates };
+    var ws = blk: {
+        load_mutex.lockUncancelable(io);
+        defer load_mutex.unlock(io);
+        const previous = lang.setDisabled(config);
+        defer lang.restoreDisabled(previous);
+        break :blk if (source) |src| try workspace.Workspace.loadFromSourceWithOptions(gpa, io, std.fs.path.stem(input.path), src, opts) else try input.load(gpa, io, opts);
+    };
+    errdefer ws.deinit(gpa);
+    if (config.disable_all) return ws;
+    // Preserve native Rust derives. Generated ordering methods rely on
+    // qualified trait calls that Rust lowering cannot resolve yet.
+    const names = try gpa.alloc(Bytes, config.disabled_crates.len + 1);
+    defer gpa.free(names);
+    names[0] = "std";
+    @memcpy(names[1..], config.disabled_crates);
+    // readSource already handles .bl files. Only replace changed Rust rows.
+    for (0..ws.files.len) |i| {
+        var row = ws.files.get(i);
+        if (!std.mem.endsWith(u8, ws.interner.get(row.path), ".rs")) continue;
+        const src = try lang.patchRust(gpa, row.src, &row.lexed, .{ .disabled_crates = names }) orelse continue;
+        errdefer gpa.free(src);
+        var lexed = try @import("../front/lexer.zig").lex(gpa, src);
+        errdefer lexed.deinit(gpa);
+        const parser = @import("../front/parser.zig");
+        var cfg = row.ast.cfg_env;
+        cfg.is_test = opts.include_tests;
+        if (cfg.features.len == 0) cfg.features = opts.features;
+        var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg);
+        errdefer ast.deinit(gpa);
+        // Added impls can move out-of-line module node indices.
+        var children: std.StringHashMapUnmanaged(workspace.FileId) = .empty;
+        defer children.deinit(gpa);
+        const prefix = @as(u64, i) << 32;
+        for (row.ast.rootItems()) |node| {
+            const child = ws.lookupModFile(@intCast(i), node) orelse continue;
+            try children.put(gpa, row.lexed.slice(row.src, row.ast.nodes.items(.main_tok)[node] + 1), child);
+            _ = ws.mod_files.remove(prefix | node);
+        }
+        if (children.count() != 0) for (ast.rootItems()) |node| {
+            if (ast.nodes.items(.tag)[node] != .item_mod or ast.nodes.items(.rhs)[node] != parser.null_node or ast.cfg_disabled_nodes.contains(node)) continue;
+            const name = lexed.slice(src, ast.nodes.items(.main_tok)[node] + 1);
+            if (children.get(name)) |child| try ws.mod_files.put(gpa, prefix | node, child);
+        };
+        if (!row.batch_owned) {
+            row.ast.deinit(gpa);
+            row.lexed.deinit(gpa);
+            if (row.owns_src) gpa.free(row.src);
+        }
+        const cas = @import("../cas.zig");
+        ws.files.set(i, .{ .path = row.path, .crate_id = row.crate_id, .src = src, .lexed = lexed, .ast = ast, .owns_src = true, .content_id = if (ws.compute_content_hashes) cas.hashDomain("blaze.src.v1", src) else cas.zero_id });
+    }
+    return ws;
 }
