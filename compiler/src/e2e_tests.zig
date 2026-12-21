@@ -3442,3 +3442,61 @@ test "e2e 16: build accepts GNU target triples and emits ELF and PE" {
         try testing.expect(std.mem.startsWith(u8, bytes, magic));
     }
 }
+
+test "reachable test lowering across files preserves filtered roots and panic metadata" {
+    @import("cli/common.zig").cli_io = testing.io;
+    if (@import("builtin").cpu.arch != .aarch64 or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
+        \\mod math;
+        \\fn double(x: u32) -> u32 { math::twice(x) }
+        \\fn unused() { absent_macro!(); }
+        \\#[test] fn excluded() { unused(); }
+        \\#[test] #[ignore] fn selected_ignored() { unused(); }
+        \\#[test] #[should_panic] fn selected_panic() { panic!("expected"); }
+    });
+    var source = Io.Writer.Allocating.init(a);
+    defer source.deinit();
+    try source.writer.writeAll("pub fn twice(x: u32) -> u32 { x + x }\n");
+    // A full lowering wave shares one callee across independently queued roots.
+    for (0..16) |n| try source.writer.print(
+        "#[test] fn selected_{d}() {{ assert_eq!(crate::double({d}u32), {d}u32); }}\n",
+        .{ n, n, 2 * n },
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "math.rs", .data = source.written() });
+    const root = try tmp.dir.realPathFileAlloc(io, "lib.rs", a);
+    defer a.free(root);
+    for ([_][]const u8{ "--jobs=1", "--jobs=2" }) |jobs| {
+        var sink = Io.Writer.Allocating.init(a);
+        defer sink.deinit();
+        const code = try @import("cli/run_cmd.zig").execute(std.heap.smp_allocator, io, testing.environ, &.{ root, jobs, "--filter=selected_", "--collect-errors=20" }, &sink.writer, true, null);
+        try testing.expectEqual(0, code);
+        try testing.expect(std.mem.find(u8, sink.written(), "17 passed; 0 failed; 1 ignored") != null);
+        try testing.expect(std.mem.find(u8, sink.written(), "selected_panic ... ok") != null);
+        try testing.expect(std.mem.find(u8, sink.written(), "selected_ignored ... ignored") != null);
+        try testing.expect(std.mem.find(u8, sink.written(), "excluded") == null);
+    }
+}
+
+test "test watchdog reports timeout even for should_panic and continues" {
+    if (@import("builtin").cpu.arch != .aarch64 or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    @import("cli/common.zig").cli_io = io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.rs", .data =
+        \\#[test] #[should_panic] fn a_spin() { loop {} }
+        \\#[test] fn b_after() { assert!(true); }
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, "lib.rs", testing.allocator);
+    defer testing.allocator.free(root);
+    var sink = Io.Writer.Allocating.init(testing.allocator);
+    defer sink.deinit();
+    const code = try @import("cli/run_cmd.zig").execute(testing.allocator, io, testing.environ, &.{ root, "--timeout-ms=25" }, &sink.writer, true, null);
+    try testing.expectEqual(1, code);
+    const timeout = std.mem.find(u8, sink.written(), "a_spin ... TIMEOUT (25 ms)") orelse return error.MissingTimeout;
+    try testing.expect(std.mem.find(u8, sink.written()[timeout..], "b_after ... ok") != null);
+}
