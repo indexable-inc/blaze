@@ -165,19 +165,16 @@ pub const DenseBitset = struct {
 };
 
 pub const FrontierPrefetch = struct {
-    pub inline fn prefetchL1Keep(ptr: anytype) void {
-        @prefetch(ptr, .{ .rw = .read, .locality = 3, .cache = .data });
-    }
     pub inline fn prefetchL1Stream(ptr: anytype) void {
         @prefetch(ptr, .{ .rw = .read, .locality = 0, .cache = .data });
     }
     pub inline fn prefetchFunction(func: *const ssa.Function) void {
-        prefetchL1Keep(func);
+        prefetchRead(func);
         if (func.insts.len > 0) {
             const cols = func.insts.slice();
-            inline for (.{ .op, .lhs, .rhs, .aux }) |field| prefetchL1Keep(cols.items(field).ptr);
+            inline for (.{ .op, .lhs, .rhs, .aux }) |field| prefetchRead(cols.items(field).ptr);
         }
-        if (func.blocks.items.len > 0) prefetchL1Keep(func.blocks.items.ptr);
+        if (func.blocks.items.len > 0) prefetchRead(func.blocks.items.ptr);
     }
     pub inline fn prefetchFunctionAhead(functions: []const ssa.Function, order: []const usize, cur_idx: usize) void {
         if (order.len -| cur_idx > PREFETCH_DISTANCE) prefetchFunction(&functions[order[cur_idx + PREFETCH_DISTANCE]]);
@@ -213,7 +210,7 @@ pub const BatchLookup8 = struct {
     pub inline fn prepare(slots: []const HashSlot, mask: usize, keys: [8]u64) BatchLookup8 {
         var idxs: [8]usize = undefined;
         inline for (keys, 0..) |key, i| idxs[i] = @intCast(mixHash64(key) & mask);
-        inline for (idxs) |idx| FrontierPrefetch.prefetchL1Keep(&slots[idx]);
+        inline for (idxs) |idx| prefetchRead(&slots[idx]);
         return .{ .keys = keys, .idxs = idxs };
     }
     pub inline fn lookup(self: BatchLookup8, slots: []const HashSlot, mask: usize) [8]?u64 {
@@ -335,5 +332,35 @@ test "serial and pipelined hash probe throughput and parity" {
         const s: f64 = @floatFromInt(begin.durationTo(middle).raw.nanoseconds);
         const b: f64 = @floatFromInt(middle.durationTo(end).raw.nanoseconds);
         std.debug.print("serial {d:.2} ns/op, batch-8 {d:.2} ns/op, speedup {d:.2}x\n", .{ s / count, b / count, s / b });
+    }
+}
+
+pub const APPLE_CACHE_LINE_BYTES = 128;
+pub inline fn prefetchRead(ptr: anytype) void {
+    @prefetch(ptr, .{ .rw = .read, .locality = 3, .cache = .data });
+}
+
+/// Retain indices across table growth. Push nulls to drain.
+pub fn Batch8Prefetch(comptime T: type) type {
+    return struct {
+        slots: [8]?T = @splat(null),
+        head: u3 = 0,
+
+        pub inline fn push(self: *@This(), value: ?T) ?T {
+            const ready = self.slots[self.head];
+            self.slots[self.head] = value;
+            self.head +%= 1;
+            return ready;
+        }
+    };
+}
+
+test "Batch8Prefetch delays eight indices and drains partial tails" {
+    for (0..26) |len| {
+        var ring: Batch8Prefetch(usize) = .{};
+        for (0..len + 8) |i| {
+            const ready = ring.push(if (i < len) i else null);
+            try std.testing.expectEqual(if (i < 8) null else @as(?usize, i - 8), ready);
+        }
     }
 }

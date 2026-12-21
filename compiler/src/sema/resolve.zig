@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const frontier = @import("../l1_frontier.zig");
 const cas = @import("../cas.zig");
 const lexer = @import("../front/lexer.zig");
 const parser = @import("../front/parser.zig");
@@ -661,7 +662,12 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
         var progress = false;
         var pending: usize = 0;
 
-        for (dirty_imports.items) |imp| {
+        for (dirty_imports.items, 0..) |imp, i| {
+            if (dirty_imports.items.len - i > 8) {
+                const future = dirty_imports.items[i + 8].item;
+                frontier.prefetchRead(&ws.files.items(.lexed)[file_ids[future]]);
+                frontier.prefetchRead(&out.scope_tail.items[scopes[future]]);
+            }
             const item_id = imp.item;
             const kind = kinds[item_id];
             const scope = scopes[item_id];
@@ -789,6 +795,8 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
     var last_file: FileId = workspace.NONE;
     var receiver: ImplOwner = undefined;
     for (kinds, 0..) |kind, id| {
+        if (kinds.len - id > 8 and (kinds[id + 8] == .method_def or kinds[id + 8] == .const_def))
+            frontier.prefetchRead(&ws.files.items(.ast)[file_ids[id + 8]]);
         if ((kind != .method_def and kind != .const_def) or out.items.items(.flags)[id].is_blanket) continue;
         const node = out.items.items(.impl_node)[id];
         if (node == parser.null_node) continue;
@@ -1827,10 +1835,24 @@ fn resolveUseTree(
         const stop = cursor.head;
         var idx = out.scope_tail.items[source];
         cursor.head = idx;
-        while (idx != stop) {
-            const entry = out.scope_entries.get(idx);
-            if (try bindScope(gpa, module.out, dest_scope, entry.name, entry.item)) status.added_any = true;
-            idx = entry.previous;
+        // Follow the sparse chain once. bindScope may relocate all columns.
+        var pending: frontier.Batch8Prefetch(u32) = .{};
+        var drain: usize = if (idx == stop) 0 else 8;
+        while (drain != 0) {
+            const incoming: ?u32 = if (idx != stop) blk: {
+                frontier.prefetchRead(&out.scope_entries.items(.name)[idx]);
+                frontier.prefetchRead(&out.scope_entries.items(.item)[idx]);
+                const current = idx;
+                idx = out.scope_entries.items(.previous)[idx];
+                break :blk current;
+            } else blk: {
+                drain -= 1;
+                break :blk null;
+            };
+            const ready = pending.push(incoming) orelse continue;
+            const name = out.scope_entries.items(.name)[ready];
+            const item = out.scope_entries.items(.item)[ready];
+            if (try bindScope(gpa, module.out, dest_scope, name, item)) status.added_any = true;
         }
         // Also propagate enum globs from `source` into `dest_scope` (e.g. `use super::*;` in nested tests).
         const src_eglobs_len = out.enumGlobsInScope(source).len;
