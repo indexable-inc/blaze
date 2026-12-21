@@ -6,6 +6,7 @@ const WorkspaceAstCache = @import("ast_splice.zig").WorkspaceAstCache;
 const c = std.c;
 const Alloc = std.mem.Allocator;
 const limit = 65536;
+const VirtualRing = @import("vring.zig").VirtualRing;
 const root_op: u8 = 5;
 
 /// Separate invalidation queue. Item queries consume change counts
@@ -381,6 +382,8 @@ pub const Daemon = struct {
     g: Alloc,
     store: item_store.ItemStore,
     // Owned exclusively by the notification loop after startup.
+    requests: VirtualRing,
+    cursor: usize = 0,
     ast: WorkspaceAstCache,
     addr: c.sockaddr.un,
     files: []File,
@@ -414,6 +417,7 @@ pub const Daemon = struct {
         d.* = .{
             .g = gpa,
             .addr = addr,
+            .requests = undefined,
             .store = try item_store.ItemStore.init(gpa, cfg.store_dir),
             .ast = WorkspaceAstCache.init(gpa),
             .files = undefined,
@@ -424,6 +428,8 @@ pub const Daemon = struct {
         };
         errdefer d.store.deinit(gpa);
         errdefer d.ast.deinit();
+        d.requests = try VirtualRing.init(gpa, limit);
+        errdefer d.requests.deinit();
         d.kq = c.kqueue();
         if (d.kq < 0) return error.KqueueFailed;
         errdefer _ = c.close(d.kq);
@@ -499,6 +505,7 @@ pub const Daemon = struct {
                 unlock();
                 send(d.wake[1], "x") catch |err| std.log.err("daemon wake: {t}", .{err});
                 d.thread.join();
+                d.requests.deinit();
                 if (d.snapshot) |*s| s.deinit();
                 _ = c.close(d.listener);
                 _ = c.unlink(@ptrCast(&d.addr.path));
@@ -708,13 +715,18 @@ pub const Daemon = struct {
         var header: [4]u8 = undefined;
         try read(fd, &header, d.wake[0]);
         const len = std.mem.readInt(u32, &header, .little);
-        var buf: [limit]u8 = undefined;
         const valid = len >= 1 and len <= limit;
-        if (valid) try read(fd, buf[0..len], d.wake[0]);
+        // Only one request is borrowed at a time. A linear backing always
+        // starts at zero. Aliased pages admit a full frame at any cursor.
+        const buf = d.requests.bytes[d.cursor..][0..if (valid) len else 0];
+        if (valid) {
+            try read(fd, buf, d.wake[0]);
+            if (d.requests.aliased) d.cursor = (d.cursor + len) & (limit - 1);
+        }
         if (valid and buf[0] == root_op) {
             var frame: [37]u8 = @splat(0);
             std.mem.writeInt(u32, frame[0..4], 33, .little);
-            if (d.rootDigest(buf[1..len])) |id| {
+            if (d.rootDigest(buf[1..])) |id| {
                 d.prewarm.learn(.{ .inventory = buf[1..33].* });
                 frame[4] = @backingInt(Status.ok);
                 frame[5..37].* = id;
@@ -731,7 +743,7 @@ pub const Daemon = struct {
         if (valid and buf[0] >= 1 and buf[0] <= 4) {
             const op: Op = @fromBackingInt(@intCast(buf[0]));
             quit = op == .shutdown;
-            d.process(op, buf[1..len], &r) catch |err| {
+            d.process(op, buf[1..], &r) catch |err| {
                 if (err == error.Stopping) return err;
                 std.log.warn("request: {t}", .{err});
                 r.status = .internal_error;
@@ -756,7 +768,10 @@ test "resident daemon watches .bl and .rs replacements" {
     const cfg = DaemonConfig{ .workspace_dir = dir, .store_dir = dir, .socket_path = sock };
     const d = try Daemon.start(std.testing.allocator, cfg);
     defer d.stop();
-    try std.testing.expectEqual(2, (try Client.ping(sock)).total_items);
+    // Leave three bytes before the alias boundary so the path straddles it.
+    const padding: [limit - 4]u8 = @splat(0);
+    try std.testing.expectEqual(2, (try Client.request(sock, .ping, &padding)).total_items);
+    try std.testing.expectEqual(Status.ok, (try Client.queryFile(sock, "a.rs")).status);
     const root_dir = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root_dir);
     const roots = try std.fmt.allocPrint(std.testing.allocator, "{s}\x00", .{root_dir});

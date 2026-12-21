@@ -301,10 +301,26 @@ pub const Store = struct {
         return s.inspect(name, active);
     }
     fn switchActive(s: Store, e: Entry, key: S) !void {
+        const active = try s.join(&.{ s.bin, key });
         const next = try s.join(&.{ s.bin, try fmt(s.a, ".{s}.next.{d}", .{ key, pid() }) });
         try cwd().symLink(s.io, try s.binary(e.name), next, .{});
-        errdefer cwd().deleteFile(s.io, next) catch {};
-        try cwd().rename(next, cwd(), try s.join(&.{ s.bin, key }), s.io);
+        {
+            errdefer cwd().deleteFile(s.io, next) catch |err| std.log.warn("removing staged toolchain link {s}: {t}", .{ next, err });
+            if (builtin.os.tag != .macos and builtin.os.tag != .linux) return cwd().rename(next, cwd(), active, s.io);
+            // Activation and rollback both select an immutable version. Only
+            // exchange links: EXCHANGE can displace even a directory.
+            const st = cwd().statFile(s.io, active, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return cwd().rename(next, cwd(), active, s.io),
+                else => return err,
+            };
+            if (st.kind != .sym_link) return cwd().rename(next, cwd(), active, s.io);
+            atomicSwapPaths(next, active) catch |err| switch (err) {
+                error.OperationUnsupported => return cwd().rename(next, cwd(), active, s.io),
+                else => return err,
+            };
+        }
+        // Publication succeeded. Only the displaced link remains at next.
+        try cwd().deleteFile(s.io, next);
     }
     pub fn use(s: Store, version: S, also_zig: bool) !void {
         const guard = try s.acquire();
@@ -464,4 +480,57 @@ fn parsePin(raw: S, cargo: bool) !?S {
         return v[1 .. v.len - 1];
     }
     return null;
+}
+
+extern "c" fn renamex_np(a: [*:0]const u8, b: [*:0]const u8, flags: c_uint) c_int;
+
+/// Success means the kernel exchanged both names at one linearization point.
+/// Never emulate exchange with three renames, which temporarily loses a name.
+pub fn atomicSwapPaths(a: S, b: S) !void {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.OperationUnsupported;
+    if (std.mem.findScalar(u8, a, 0) != null or std.mem.findScalar(u8, b, 0) != null) return error.BadPathName;
+    const from = try std.posix.toPosixPath(a);
+    const to = try std.posix.toPosixPath(b);
+    const linux = std.os.linux;
+    const RENAME_SWAP = 0x00000002;
+    const result = if (builtin.os.tag == .macos)
+        std.c.errno(renamex_np(&from, &to, RENAME_SWAP))
+    else
+        linux.errno(linux.renameat2(linux.AT.FDCWD, &from, linux.AT.FDCWD, &to, .{ .EXCHANGE = true }));
+    switch (result) {
+        .SUCCESS => return,
+        .NOSYS, .OPNOTSUPP, .INVAL => return error.OperationUnsupported,
+        .NOENT => return error.FileNotFound,
+        .ACCES, .PERM => return error.AccessDenied,
+        .ROFS => return error.ReadOnlyFileSystem,
+        .XDEV => return error.CrossDevice,
+        .NOTDIR => return error.NotDir,
+        .NOSPC => return error.NoSpaceLeft,
+        .IO => return error.HardwareFailure,
+        .NAMETOOLONG => return error.NameTooLong,
+        else => return error.ExchangeFailed,
+    }
+}
+
+test "store.store_tests.toolchain: RENAME_SWAP exchanges sibling directory identities and rolls back" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "active", .default_dir);
+    try tmp.dir.createDir(io, "stage", .default_dir);
+    const a = try tmp.dir.realPathFileAlloc(io, "active", t.allocator);
+    defer t.allocator.free(a);
+    const b = try tmp.dir.realPathFileAlloc(io, "stage", t.allocator);
+    defer t.allocator.free(b);
+    const old = (try cwd().statFile(io, a, .{})).inode;
+    const new = (try cwd().statFile(io, b, .{})).inode;
+    try t.expect(old != new);
+    try atomicSwapPaths(a, b);
+    try t.expectEqual(new, (try cwd().statFile(io, a, .{})).inode);
+    try t.expectEqual(old, (try cwd().statFile(io, b, .{})).inode);
+    try atomicSwapPaths(a, b);
+    try t.expectEqual(old, (try cwd().statFile(io, a, .{})).inode);
+    try t.expectEqual(new, (try cwd().statFile(io, b, .{})).inode);
 }
