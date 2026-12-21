@@ -291,7 +291,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         }
         try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
     }
-    var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+    const opts: lower.LowerOptions = .{
         .mode = .native,
         .emit_macho_entry = false,
         .test_mode = test_mode,
@@ -300,7 +300,12 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         .print_error = !target.reporting() and !unified,
         .collect_errors = target.collect_errors,
         .json_errors = target.json_errors,
-    }) catch |err| {
+    };
+    const demand = probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and !sfi_fast;
+    var state: @import("../tier0/demand.zig").Demand = .{ .ws = &ws, .res = res, .tc = &tctx, .opts = opts };
+    defer state.deinit(gpa);
+    var lowered = (if (demand) state.start(gpa) else lower.lowerWorkspace(gpa, &ws, &res, &tctx, opts)) catch |err| {
+        if (err == error.NoMain) return diagnose("no `fn main` found in {s}", .{path});
         if (target.json_errors and err != error.OutOfMemory) return 1;
         return err;
     };
@@ -329,15 +334,17 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     }
     // The ABI table is keyed by the original function IDs.
     const original_abi = if (!test_mode and lowered.main_fn != null) lowered.fn_abis.items[lowered.main_fn.?] else null;
-    try pruneRun(gpa, &lowered, test_mode);
-    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
-    _ = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
-        .level = if (release_mode) .release else .dev,
-        .hot_cold_layout = true,
-        .jobs = jobs,
-    });
-    if (release_mode) try pruneRun(gpa, &lowered, test_mode);
-    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    if (!demand) {
+        try pruneRun(gpa, &lowered, test_mode);
+        if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+        _ = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+            .level = if (release_mode) .release else .dev,
+            .hot_cold_layout = true,
+            .jobs = jobs,
+        });
+        if (release_mode) try pruneRun(gpa, &lowered, test_mode);
+        if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    }
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
     const previous_module = jit.current_module;
@@ -360,10 +367,10 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
         if (unified) try view.run(result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
         return result;
     }
-    const demand = probe == null and jit.Lazy.supported_host and !trace_exit and !release_mode and !test_mode and lowered.main_fn != null;
     var lazy: jit.Lazy = undefined;
     var compiled = if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, .native);
     defer if (demand) lazy.deinit();
+    if (demand) state.attach(&lazy, &lowered);
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
