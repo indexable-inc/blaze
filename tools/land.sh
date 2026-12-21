@@ -7,6 +7,8 @@ set -euo pipefail
 title=$1
 body=$(cat "$2")
 cd "$(git rev-parse --show-toplevel)"
+# The shared Mac keeps the pinned Zig beside another version.
+[ -x "$HOME/.local/zig/zig" ] && export PATH="$HOME/.local/zig:$PATH"
 branch=$(git branch --show-current)
 [ -n "$branch" ] && [ "$branch" != main ] || { echo "land: check out a branch first" >&2; exit 2; }
 [ -z "$(git status --porcelain)" ] || { echo "land: commit or remove these first:" >&2; git status --short >&2; exit 2; }
@@ -18,7 +20,7 @@ retry git fetch -q origin main
 git rebase -q origin/main
 if ! git diff --quiet origin/main HEAD -- compiler; then
     log=$(mktemp)
-    if ! (cd compiler && zig fmt --check . && zig build test -j6 --summary all) > "$log" 2>&1; then
+    if ! (cd compiler && zig build gate --summary all) > "$log" 2>&1; then
         grep -E '^FAIL|error:|passed,' "$log" | head -40 >&2 || true
         echo "land: the gate failed; full log: $log" >&2
         exit 1
