@@ -1,6 +1,7 @@
 //! Apple Silicon adaptive JIT. Chain steps forward the iteration argument.
 const std = @import("std");
 const builtin = @import("builtin");
+pub const devirt = @import("pgo_devirt.zig");
 const supported = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
 const page = std.heap.page_size_min;
 const max_slot_words: usize = 512;

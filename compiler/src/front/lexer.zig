@@ -236,141 +236,138 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
             if (i == n) break :token .eof;
             const c = src[i];
 
-            // Fast-path whitespace skipping.
-            if (c <= ' ') {
-                if (c == ' ' or c == '\n' or c == '\r' or c == '\t' or c == 0x0B or c == 0x0C) {
+            switch (c) {
+                ' ', 0x09...0x0d => {
                     i += 1;
                     if (i < n and src[i] <= ' ') i = scanRun(fast, .space, src, i + 1);
                     continue;
-                }
-            }
+                },
 
-            // Comments (`//`, `/* ... */` with nesting) vs `/` and `/=`.
-            if (c == '/') {
-                if (i + 1 < n) {
-                    const next = src[i + 1];
-                    if (next == '/') {
-                        if (i + 2 < n and (src[i + 2] == '/' or src[i + 2] == '!')) {
-                            doc_comment_count += 1;
-                        }
-                        i += 2;
-                        i = scanRun(fast, .comment, src, i);
-                        if (i < n) i += 1;
-                        continue;
-                    } else if (next == '*') {
-                        if (i + 2 < n and (src[i + 2] == '*' or src[i + 2] == '!')) {
-                            doc_comment_count += 1;
-                        }
-                        i += 2;
-                        var depth: u32 = 1;
-                        while (i < n and depth > 0) {
-                            i = scanRun(fast, .block, src, i);
-                            if (i == n) break;
-                            if (i + 1 < n and src[i] == '/' and src[i + 1] == '*') {
-                                depth += 1;
-                                i += 2;
-                            } else if (i + 1 < n and src[i] == '*' and src[i + 1] == '/') {
-                                depth -= 1;
-                                i += 2;
-                            } else {
-                                i += 1;
+                // Comments (`//`, `/* ... */` with nesting) vs `/` and `/=`.
+                '/' => {
+                    if (i + 1 < n) {
+                        const next = src[i + 1];
+                        if (next == '/') {
+                            if (i + 2 < n and (src[i + 2] == '/' or src[i + 2] == '!')) {
+                                doc_comment_count += 1;
                             }
+                            i += 2;
+                            i = scanRun(fast, .comment, src, i);
+                            if (i < n) i += 1;
+                            continue;
+                        } else if (next == '*') {
+                            if (i + 2 < n and (src[i + 2] == '*' or src[i + 2] == '!')) {
+                                doc_comment_count += 1;
+                            }
+                            i += 2;
+                            var depth: u32 = 1;
+                            while (i < n and depth > 0) {
+                                i = scanRun(fast, .block, src, i);
+                                if (i == n) break;
+                                if (i + 1 < n and src[i] == '/' and src[i + 1] == '*') {
+                                    depth += 1;
+                                    i += 2;
+                                } else if (i + 1 < n and src[i] == '*' and src[i + 1] == '/') {
+                                    depth -= 1;
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            continue;
+                        } else if (next == '=') {
+                            i += 2;
+                            break :token .slash_eq;
                         }
-                        continue;
-                    } else if (next == '=') {
-                        i += 2;
-                        break :token .slash_eq;
                     }
-                }
-                i += 1;
-                break :token .slash;
-            }
+                    i += 1;
+                    break :token .slash;
+                },
 
-            // Identifiers, keywords, raw idents (`r#ident`), raw/byte/C strings (`r#"..."#`, `b"..."`, `br#"..."#`, `c"..."`, `cr#"..."#`, `b'a'`).
-            if (isIdentStartAscii(c)) {
-                // Check raw/byte/C literal prefixes before falling back to identifier.
-                if (c == 'r') {
-                    if (i + 1 < n and src[i + 1] == '"') {
-                        i = scanRawString(fast, src, i + 1, 0);
-                        break :token .raw_str_lit;
-                    } else if (i + 1 < n and src[i + 1] == '#') {
-                        // Could be raw string `r#"..."#` OR raw identifier `r#ident`.
-                        var hashes: usize = 0;
-                        var k = i + 1;
-                        while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                        if (k < n and src[k] == '"') {
-                            i = scanRawString(fast, src, k, hashes);
+                // Identifiers, keywords, raw idents (`r#ident`), raw/byte/C strings (`r#"..."#`, `b"..."`, `br#"..."#`, `c"..."`, `cr#"..."#`, `b'a'`).
+                'a'...'z', 'A'...'Z', '_' => {
+                    // Check raw/byte/C literal prefixes before falling back to identifier.
+                    if (c == 'r') {
+                        if (i + 1 < n and src[i + 1] == '"') {
+                            i = scanRawString(fast, src, i + 1, 0);
                             break :token .raw_str_lit;
-                        } else if (hashes == 1 and k < n and isIdentStartByte(src[k])) {
-                            i = scanIdentTail(fast, src, k);
-                            break :token .raw_ident;
-                        }
-                    }
-                } else if (c == 'b') {
-                    if (i + 1 < n) {
-                        const next = src[i + 1];
-                        if (next == '"') {
-                            i = scanQuotedString(fast, src, i + 2);
-                            break :token .byte_str_lit;
-                        } else if (next == '\'') {
-                            i = scanCharLit(src, i + 2);
-                            break :token .byte_lit;
-                        } else if (next == 'r') {
+                        } else if (i + 1 < n and src[i + 1] == '#') {
+                            // Could be raw string `r#"..."#` OR raw identifier `r#ident`.
                             var hashes: usize = 0;
-                            var k = i + 2;
+                            var k = i + 1;
                             while (k < n and src[k] == '#') : (k += 1) hashes += 1;
                             if (k < n and src[k] == '"') {
                                 i = scanRawString(fast, src, k, hashes);
-                                break :token .raw_byte_str_lit;
+                                break :token .raw_str_lit;
+                            } else if (hashes == 1 and k < n and isIdentStartByte(src[k])) {
+                                i = scanIdentTail(fast, src, k);
+                                break :token .raw_ident;
+                            }
+                        }
+                    } else if (c == 'b') {
+                        if (i + 1 < n) {
+                            const next = src[i + 1];
+                            if (next == '"') {
+                                i = scanQuotedString(fast, src, i + 2);
+                                break :token .byte_str_lit;
+                            } else if (next == '\'') {
+                                i = scanCharLit(src, i + 2);
+                                break :token .byte_lit;
+                            } else if (next == 'r') {
+                                var hashes: usize = 0;
+                                var k = i + 2;
+                                while (k < n and src[k] == '#') : (k += 1) hashes += 1;
+                                if (k < n and src[k] == '"') {
+                                    i = scanRawString(fast, src, k, hashes);
+                                    break :token .raw_byte_str_lit;
+                                }
+                            }
+                        }
+                    } else if (c == 'c') {
+                        if (i + 1 < n) {
+                            const next = src[i + 1];
+                            if (next == '"') {
+                                i = scanQuotedString(fast, src, i + 2);
+                                break :token .c_str_lit;
+                            } else if (next == 'r') {
+                                var hashes: usize = 0;
+                                var k = i + 2;
+                                while (k < n and src[k] == '#') : (k += 1) hashes += 1;
+                                if (k < n and src[k] == '"') {
+                                    i = scanRawString(fast, src, k, hashes);
+                                    break :token .raw_c_str_lit;
+                                }
                             }
                         }
                     }
-                } else if (c == 'c') {
-                    if (i + 1 < n) {
-                        const next = src[i + 1];
-                        if (next == '"') {
-                            i = scanQuotedString(fast, src, i + 2);
-                            break :token .c_str_lit;
-                        } else if (next == 'r') {
-                            var hashes: usize = 0;
-                            var k = i + 2;
-                            while (k < n and src[k] == '#') : (k += 1) hashes += 1;
-                            if (k < n and src[k] == '"') {
-                                i = scanRawString(fast, src, k, hashes);
-                                break :token .raw_c_str_lit;
-                            }
-                        }
-                    }
-                }
 
-                i = scanIdentTail(fast, src, i + 1);
-                const word = src[start..i];
-                const tag = classifyKeyword(word);
-                break :token tag;
-            }
+                    i = scanIdentTail(fast, src, i + 1);
+                    const word = src[start..i];
+                    const tag = classifyKeyword(word);
+                    break :token tag;
+                },
 
-            // Numeric literals (decimal, 0x, 0o, 0b, float, exponent, suffixes).
-            if (c >= '0' and c <= '9') {
-                const res = scanNumber(fast, src, i);
-                i = res.end;
-                break :token res.tag;
-            }
+                // Numeric literals (decimal, 0x, 0o, 0b, float, exponent, suffixes).
+                '0'...'9' => {
+                    const res = scanNumber(fast, src, i);
+                    i = res.end;
+                    break :token res.tag;
+                },
 
-            // Quoted string literal `"..."`.
-            if (c == '"') {
-                i = scanQuotedString(fast, src, i + 1);
-                break :token .str_lit;
-            }
+                // Quoted string literal `"..."`.
+                '"' => {
+                    i = scanQuotedString(fast, src, i + 1);
+                    break :token .str_lit;
+                },
 
-            // Char literal `'a'`, `'\n'`, `'\u{...}'` vs Lifetime `'a`, `'static`, `'_`.
-            if (c == '\'') {
-                const res = scanTick(fast, src, i);
-                i = res.end;
-                break :token res.tag;
-            }
+                // Char literal `'a'`, `'\n'`, `'\u{...}'` vs Lifetime `'a`, `'static`, `'_`.
+                '\'' => {
+                    const res = scanTick(fast, src, i);
+                    i = res.end;
+                    break :token res.tag;
+                },
 
-            // Punctuation & operators.
-            switch (c) {
+                // Punctuation & operators.
                 '(' => {
                     i += 1;
                     break :token .l_paren;
@@ -820,7 +817,18 @@ fn scanNumber(comptime fast: bool, src: []const u8, start: usize) ScanOutcome {
         const prefix = src[i + 1];
         if (prefix == 'x' or prefix == 'X') {
             i += 2;
-            i = scanRun(fast, .hex, src, i);
+            // Short byte and word literals rarely need a vector load.
+            if (fast) {
+                const digits_start = i;
+                while (i < n and (isHexDigit(src[i]) or src[i] == '_')) : (i += 1) {
+                    if (i - digits_start == 8) {
+                        i = scanRun(fast, .hex, src, i);
+                        break;
+                    }
+                }
+            } else {
+                i = scanRun(fast, .hex, src, i);
+            }
             i = scanLiteralSuffix(fast, src, i);
             return .{ .tag = .int_lit, .end = i };
         } else if (prefix == 'o' or prefix == 'O') {

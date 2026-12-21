@@ -1,6 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pgo = @import("pgo_tier_up.zig");
+comptime {
+    _ = @import("pgo_devirt_tests.zig");
+}
 const Engine = pgo.AdaptiveJitEngine;
 const Spec = pgo.FnSpec;
 const expect = std.testing.expect;

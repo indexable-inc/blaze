@@ -64,6 +64,15 @@ pub fn evalCfgTokens(
         .lens = lens[start_tok..end_tok],
         .pos = 0,
     };
+    return evaluateCfg(&p);
+}
+
+fn evalCfgMTokens(env: *const CfgEnv, toks: []const MToken) bool {
+    var p = CfgParser{ .env = env, .mtokens = toks, .pos = 0 };
+    return evaluateCfg(&p);
+}
+
+fn evaluateCfg(p: *CfgParser) bool {
     const value = p.evalExpr(0) catch return false;
     if (p.peek() == .comma) p.pos += 1;
     return p.peek() == .eof and value;
@@ -110,17 +119,20 @@ pub fn evalCfgAttr(gpa: Allocator, env: *const CfgEnv, inner_src: []const u8) Al
 
 const CfgParser = struct {
     env: *const CfgEnv,
-    src: []const u8,
-    tags: []const TokenTag,
-    starts: []const u32,
-    lens: []const u32,
+    src: []const u8 = &.{},
+    tags: []const TokenTag = &.{},
+    starts: []const u32 = &.{},
+    lens: []const u32 = &.{},
+    mtokens: ?[]const MToken = null,
     pos: usize,
 
     fn peek(self: *const CfgParser) TokenTag {
+        if (self.mtokens) |ts| return if (self.pos < ts.len) ts[self.pos].tag else .eof;
         return if (self.pos < self.tags.len) self.tags[self.pos] else .eof;
     }
 
     fn slice(self: *const CfgParser, idx: usize) []const u8 {
+        if (self.mtokens) |ts| return ts[idx].text;
         const s = self.starts[idx];
         return self.src[s .. s + self.lens[idx]];
     }
@@ -321,6 +333,8 @@ pub const MacroEngine = struct {
     }
     arena: std.heap.ArenaAllocator,
     defs: std.ArrayListUnmanaged(MacroDef) = .empty,
+    latest: std.StringHashMapUnmanaged(usize) = .empty,
+    shadows: std.ArrayListUnmanaged(struct { name: []const u8, previous: ?usize }) = .empty,
     effects: std.ArrayListUnmanaged(TextualEffect) = .empty,
     next_hygiene: HygieneId = 1,
 
@@ -337,14 +351,38 @@ pub const MacroEngine = struct {
         return self.arena.allocator();
     }
 
-    pub fn findDefIndex(self: *const MacroEngine, name: []const u8) ?usize {
-        // Later definitions shadow earlier ones in textual order.
-        var i = self.defs.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, self.defs.items[i].name, name)) return i;
+    fn pushDef(self: *MacroEngine, def: MacroDef) Allocator.Error!void {
+        // Workspace scopes can truncate defs directly. Unwind before reusing slots.
+        if (self.shadows.items.len > self.defs.items.len) self.shrinkDefs(self.defs.items.len);
+        const a = self.alloc();
+        try self.defs.ensureUnusedCapacity(a, 1);
+        try self.shadows.ensureUnusedCapacity(a, 1);
+        const entry = try self.latest.getOrPut(a, def.name);
+        self.shadows.appendAssumeCapacity(.{
+            .name = def.name,
+            .previous = if (entry.found_existing) entry.value_ptr.* else null,
+        });
+        entry.value_ptr.* = self.defs.items.len;
+        self.defs.appendAssumeCapacity(def);
+    }
+
+    fn shrinkDefs(self: *MacroEngine, mark: usize) void {
+        while (self.shadows.items.len > mark) {
+            const shadow = self.shadows.pop().?;
+            if (shadow.previous) |prev| {
+                self.latest.getPtr(shadow.name).?.* = prev;
+            } else {
+                _ = self.latest.remove(shadow.name);
+            }
         }
-        return null;
+        self.defs.shrinkRetainingCapacity(mark);
+    }
+
+    pub fn findDefIndex(self: *const MacroEngine, name: []const u8) ?usize {
+        var idx = self.latest.get(name) orelse return null;
+        // Const readers may see a truncated scope before the next push.
+        while (idx >= self.defs.items.len) idx = self.shadows.items[idx].previous orelse return null;
+        return idx;
     }
 
     pub fn effectOf(self: *const MacroEngine, name: []const u8) ?TextualEffect {
@@ -497,7 +535,7 @@ pub const MacroEngine = struct {
             if (i < body.len and body[i].tag == .semi) i += 1;
         }
 
-        try self.defs.append(a, .{
+        try self.pushDef(.{
             .name = name,
             .rules = try rules.toOwnedSlice(a),
             .direct_effect = direct_effect,
@@ -588,8 +626,7 @@ pub const MacroEngine = struct {
             return self.expandConcat(args, cfg_env, opts, depth);
         }
         if (std.mem.eql(u8, name, "cfg")) {
-            const pred = try renderTokens(a, args);
-            const ok = try evalCfg(a, cfg_env, pred);
+            const ok = evalCfgMTokens(cfg_env, args);
             return try a.dupe(MToken, &.{.{
                 .tag = if (ok) .kw_true else .kw_false,
                 .text = if (ok) "true" else "false",
@@ -690,7 +727,6 @@ pub const MacroEngine = struct {
     /// Borrow each branch once. Null delegates other forms (e.g. @__items)
     /// to the declared rules, while an empty slice is a successful expansion.
     fn expandCfgIf(self: *MacroEngine, args: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError!?[]const MToken {
-        const a = self.alloc();
         var rest = args;
         while (true) {
             if (rest.len < 9 or rest[0].tag != .kw_if or rest[1].tag != .pound or
@@ -705,8 +741,7 @@ pub const MacroEngine = struct {
             if (tail.len != 0 and (tail.len < 2 or tail[0].tag != .kw_else or
                 (tail[1].tag != .kw_if and tail[1].tag != .l_brace))) return null;
 
-            const pred = try renderTokens(a, rest[5..pred_end]);
-            if (try evalCfg(a, cfg_env, pred))
+            if (evalCfgMTokens(cfg_env, rest[5..pred_end]))
                 return try self.expandStream(rest[open + 1 .. close], cfg_env, opts, depth + 1);
             if (tail.len == 0) return &.{};
             rest = tail[1..];
@@ -720,26 +755,51 @@ pub const MacroEngine = struct {
 
     fn expandRules(self: *MacroEngine, def: MacroDef, qualifier: []const u8, args: []const MToken, cfg_env: *const CfgEnv, opts: ExpandOptions, depth: u32) ExpandError![]const MToken {
         if (depth >= opts.max_depth) return error.MaxExpansionDepth;
-        // Both expandCallTokens and qualified dependency calls arrive here.
-        if (std.mem.eql(u8, def.name, "cfg_if")) {
-            if (try self.expandCfgIf(args, cfg_env, opts, depth)) |body| return body;
-        }
-        const a = self.alloc();
-        const call_hygiene = self.nextHygiene();
-
-        for (def.rules) |rule| {
-            var bindings = Bindings{};
-            if (try matchPattern(a, rule.pattern, args, &bindings)) {
-                const root = try a.alloc(MToken, 1);
-                root[0] = .{ .tag = if (std.mem.eql(u8, qualifier, "crate")) .kw_crate else .ident, .text = qualifier };
-                try bindings.setSingle(a, "crate", root, false);
-                const raw_out = try substituteTemplate(a, rule.template, &bindings, call_hygiene);
-                // Filter disabled `#[cfg(...)]` branches BEFORE expanding nested macros inside them!
-                const active_out = try self.filterCfgItems(raw_out, cfg_env);
-                return self.expandStream(active_out, cfg_env, opts, depth + 1);
+        var cur_def = def;
+        var cur_args = args;
+        var cur_depth = depth;
+        var cur_qualifier = qualifier;
+        expand: while (true) {
+            // Both expandCallTokens and qualified dependency calls arrive here.
+            if (std.mem.eql(u8, cur_def.name, "cfg_if")) {
+                if (try self.expandCfgIf(cur_args, cfg_env, opts, cur_depth)) |body| return body;
             }
+            const a = self.alloc();
+            const call_hygiene = self.nextHygiene();
+
+            rules: for (cur_def.rules) |rule| {
+                for (rule.pattern, 0..) |lit, k| {
+                    if (lit.tag == .dollar or isOpenDelim(lit.tag)) break;
+                    if (k >= cur_args.len or !tokEql(lit, cur_args[k])) continue :rules;
+                }
+                var bindings = Bindings{};
+                if (try matchPattern(a, rule.pattern, cur_args, &bindings)) {
+                    var root: [1]MToken = undefined;
+                    root[0] = .{ .tag = if (std.mem.eql(u8, cur_qualifier, "crate")) .kw_crate else .ident, .text = cur_qualifier };
+                    try bindings.setSingle(a, "crate", &root, false);
+                    const raw_out = try substituteTemplate(a, rule.template, &bindings, call_hygiene);
+                    // Filter disabled `#[cfg(...)]` branches BEFORE expanding nested macros inside them!
+                    const active_out = try self.filterCfgItems(raw_out, cfg_env);
+                    if (cur_depth + 1 < opts.max_depth and active_out.len >= 4 and
+                        active_out[0].tag.isIdentLike() and active_out[1].tag == .bang and
+                        isOpenDelim(active_out[2].tag) and findMatchingDelim(active_out, 2) == active_out.len - 1)
+                    {
+                        const name = active_out[0].text;
+                        if (!isSourceBuiltin(name) and !std.mem.eql(u8, name, "cfg") and !std.mem.eql(u8, name, "option_env")) {
+                            if (self.findDefIndex(name)) |next_idx| {
+                                cur_def = self.defs.items[next_idx];
+                                cur_qualifier = "crate";
+                                cur_args = active_out[3 .. active_out.len - 1];
+                                cur_depth += 1;
+                                continue :expand;
+                            }
+                        }
+                    }
+                    return self.expandStream(active_out, cfg_env, opts, cur_depth + 1);
+                }
+            }
+            return error.NoMatchingRule;
         }
-        return error.NoMatchingRule;
     }
 
     fn expandConcat(
@@ -802,13 +862,16 @@ pub const MacroEngine = struct {
         const a = self.alloc();
         var out: std.ArrayListUnmanaged(MToken) = .empty;
 
+        var pending: usize = 0;
         var i: usize = 0;
         while (i < toks.len) {
             if (self.qualified(toks, i, opts)) |call| {
                 const close = findMatchingDelim(toks, call.open);
                 if (close <= call.open or toks[close].tag != matchingClose(toks[call.open].tag)) return error.NoMatchingRule;
+                try out.appendSlice(a, toks[pending..i]);
                 try out.appendSlice(a, try self.expandRules(call.def, call.qualifier, toks[call.open + 1 .. close], cfg_env, opts, depth));
                 i = close + 1;
+                pending = i;
                 continue;
             }
             if ((i == 0 or toks[i - 1].tag != .colon_colon) and toks[i].tag.isIdentLike() and i + 2 < toks.len and toks[i + 1].tag == .bang and isOpenDelim(toks[i + 2].tag)) {
@@ -818,21 +881,23 @@ pub const MacroEngine = struct {
                     const inner = toks[i + 3 .. close];
                     const repl = self.expandCallTokens(name, inner, cfg_env, opts, depth) catch |err| {
                         if (err != error.UnknownMacro or !std.mem.eql(u8, name, "include")) return err;
-                        try out.appendSlice(a, toks[i .. close + 1]);
                         i = close + 1;
                         continue;
                     };
+                    try out.appendSlice(a, toks[pending..i]);
                     try out.appendSlice(a, repl);
                     i = close + 1;
+                    pending = i;
                     // Consume trailing `;` after brace-less item macro call if followed by stmt boundary?
                     // Leave `;` intact if present inside expressions; only strip standalone `;` after `{}` macro if needed.
                     continue;
                 }
             }
-            try out.append(a, toks[i]);
             i += 1;
         }
-        return try out.toOwnedSlice(a);
+        if (pending == 0) return toks;
+        try out.appendSlice(a, toks[pending..]);
+        return out.items;
     }
 
     /// Evaluates top-level `#[cfg(...)]` attributes on emitted items/blocks and drops
@@ -840,6 +905,7 @@ pub const MacroEngine = struct {
     fn filterCfgItems(self: *MacroEngine, toks: []const MToken, cfg_env: *const CfgEnv) Allocator.Error![]const MToken {
         const a = self.alloc();
         var out: std.ArrayListUnmanaged(MToken) = .empty;
+        var pending: usize = 0;
         var i: usize = 0;
         while (i < toks.len) {
             if (toks[i].tag == .pound and i + 4 < toks.len and toks[i + 1].tag == .l_bracket and
@@ -847,32 +913,31 @@ pub const MacroEngine = struct {
             {
                 const attr_close = findMatchingDelim(toks, i + 1);
                 const pred_close = findMatchingDelim(toks, i + 3);
-                const pred_src = try renderTokens(a, toks[i + 4 .. pred_close]);
-                const active = try evalCfg(a, cfg_env, pred_src);
-                if (!active) {
-                    // Skip attribute + the immediately following item/block.
-                    i = skipFollowingItem(toks, attr_close + 1);
-                    continue;
-                } else {
-                    // Active branch: strip the satisfied `#[cfg(...)]` and keep the item!
-                    i = attr_close + 1;
-                    continue;
-                }
+                try out.appendSlice(a, toks[pending..i]);
+                i = if (evalCfgMTokens(cfg_env, toks[i + 4 .. pred_close]))
+                    attr_close + 1
+                else
+                    skipFollowingItem(toks, attr_close + 1);
+                pending = i;
+                continue;
             }
-            try out.append(a, toks[i]);
             i += 1;
         }
-        return try out.toOwnedSlice(a);
+        if (pending == 0) return toks;
+        try out.appendSlice(a, toks[pending..]);
+        return out.items;
     }
 
     fn isSourceMacro(self: *const MacroEngine, name: []const u8) bool {
-        return std.mem.eql(u8, name, "thread_local") or
-            std.mem.eql(u8, name, "stringify") or
+        return std.mem.eql(u8, name, "thread_local") or isSourceBuiltin(name) or self.findDefIndex(name) != null;
+    }
+
+    fn isSourceBuiltin(name: []const u8) bool {
+        return std.mem.eql(u8, name, "stringify") or
             std.mem.eql(u8, name, "concat") or
             std.mem.eql(u8, name, "include") or
             std.mem.eql(u8, name, "include_str") or
-            std.mem.eql(u8, name, "include_bytes") or
-            self.findDefIndex(name) != null;
+            std.mem.eql(u8, name, "include_bytes");
     }
 
     fn isExpandable(self: *const MacroEngine, name: []const u8) bool {
@@ -930,7 +995,7 @@ pub const MacroEngine = struct {
             try bytes.appendSlice(gpa, src[cursor..]);
             return try bytes.toOwnedSlice(gpa);
         }
-        try engine.defs.appendSlice(a, opts.inherited);
+        for (opts.inherited) |def| try engine.pushDef(def);
         const expanded = try engine.expandItems(toks, cfg_env, opts, 0) orelse return null;
         return try renderTokens(gpa, expanded);
     }
@@ -954,7 +1019,7 @@ pub const MacroEngine = struct {
             } else if (toks[i].tag == .r_brace) {
                 if (scopes.pop()) |scope| {
                     const mark = scope.mark;
-                    if (mark < engine.defs.items.len) engine.defs.shrinkRetainingCapacity(mark);
+                    if (mark < engine.defs.items.len) engine.shrinkDefs(mark);
                 }
             }
             // Handle `#[cfg(...)]` attributes before `mod`/items/macro invocations.
@@ -963,8 +1028,8 @@ pub const MacroEngine = struct {
             {
                 const attr_close = findMatchingDelim(toks, i + 1);
                 const pred_close = findMatchingDelim(toks, i + 3);
-                const pred_src = try renderTokens(a, toks[i + 4 .. pred_close]);
-                const active = try evalCfg(a, cfg_env, pred_src);
+                const pred = toks[i + 4 .. pred_close];
+                const active = evalCfgMTokens(cfg_env, pred);
                 const after_attr = attr_close + 1;
 
                 if (!active and after_attr + 2 < toks.len and toks[after_attr].tag == .pound and
@@ -976,7 +1041,7 @@ pub const MacroEngine = struct {
 
                 // If `#[cfg(test)]` is disabled, copy the entire gated item verbatim so the
                 // parser records it in `cfg_test_nodes` without expanding macros inside it.
-                if (!active and std.mem.eql(u8, std.mem.trim(u8, pred_src, " \t\r\n"), "test")) {
+                if (!active and pred.len == 1 and pred[0].tag == .ident and std.mem.eql(u8, pred[0].text, "test")) {
                     const item_end = skipFollowingItem(toks, after_attr);
                     i = item_end;
                     continue;
@@ -1122,11 +1187,26 @@ fn skipFollowingItem(toks: []const MToken, start: usize) usize {
 // ============================================================================
 
 const BindingValue = union(enum) {
+    raw_tt_slice: []const MToken,
+
     tokens: struct {
         slice: []const MToken,
         group_expr: bool = false,
     },
     list: std.ArrayListUnmanaged(BindingValue),
+
+    fn materialize(self: *BindingValue, a: Allocator) Allocator.Error!void {
+        if (self.* != .raw_tt_slice) return;
+        const raw = self.raw_tt_slice;
+        var list: std.ArrayListUnmanaged(BindingValue) = .empty;
+        var pos: usize = 0;
+        while (pos < raw.len) {
+            const end = captureFragment(raw, pos, "tt", null).?;
+            try list.append(a, .{ .tokens = .{ .slice = raw[pos..end] } });
+            pos = end;
+        }
+        self.* = .{ .list = list };
+    }
 };
 
 const Binding = struct {
@@ -1135,50 +1215,52 @@ const Binding = struct {
 };
 
 const Bindings = struct {
-    entries: std.ArrayListUnmanaged(Binding) = .empty,
+    inline_entries: [16]Binding = undefined,
+    inline_len: u8 = 0,
+    overflow: std.ArrayListUnmanaged(Binding) = .empty,
 
-    fn setSingle(self: *Bindings, a: Allocator, name: []const u8, val: []const MToken, group_expr: bool) Allocator.Error!void {
-        const bv: BindingValue = .{ .tokens = .{ .slice = val, .group_expr = group_expr } };
-        for (self.entries.items) |*e| {
-            if (std.mem.eql(u8, e.name, name)) {
-                e.val = bv;
-                return;
-            }
+    fn get(self: *Bindings, name: []const u8) ?*BindingValue {
+        for (self.inline_entries[0..self.inline_len]) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return &e.val;
         }
-        try self.entries.append(a, .{ .name = name, .val = bv });
-    }
-
-    fn appendRepeatedValue(self: *Bindings, a: Allocator, name: []const u8, val: BindingValue) Allocator.Error!void {
-        for (self.entries.items) |*e| {
-            if (std.mem.eql(u8, e.name, name)) {
-                switch (e.val) {
-                    .list => |*lst| try lst.append(a, val),
-                    .tokens => {
-                        var lst: std.ArrayListUnmanaged(BindingValue) = .empty;
-                        try lst.append(a, val);
-                        e.val = .{ .list = lst };
-                    },
-                }
-                return;
-            }
-        }
-        var lst: std.ArrayListUnmanaged(BindingValue) = .empty;
-        try lst.append(a, val);
-        try self.entries.append(a, .{ .name = name, .val = .{ .list = lst } });
-    }
-
-    fn ensureRepeatedExists(self: *Bindings, a: Allocator, name: []const u8) Allocator.Error!void {
-        for (self.entries.items) |e| {
-            if (std.mem.eql(u8, e.name, name)) return;
-        }
-        try self.entries.append(a, .{ .name = name, .val = .{ .list = .empty } });
-    }
-
-    fn get(self: *const Bindings, name: []const u8) ?*const BindingValue {
-        for (self.entries.items) |*e| {
+        for (self.overflow.items) |*e| {
             if (std.mem.eql(u8, e.name, name)) return &e.val;
         }
         return null;
+    }
+
+    fn insert(self: *Bindings, a: Allocator, entry: Binding) Allocator.Error!void {
+        if (self.inline_len == self.inline_entries.len) return self.overflow.append(a, entry);
+        self.inline_entries[self.inline_len] = entry;
+        self.inline_len += 1;
+    }
+
+    fn setSingle(self: *Bindings, a: Allocator, name: []const u8, val: []const MToken, group_expr: bool) Allocator.Error!void {
+        const bv: BindingValue = .{ .tokens = .{ .slice = val, .group_expr = group_expr } };
+        if (self.get(name)) |slot| {
+            slot.* = bv;
+            return;
+        }
+        try self.insert(a, .{ .name = name, .val = bv });
+    }
+
+    fn setRawTtSlice(self: *Bindings, a: Allocator, name: []const u8, raw: []const MToken) Allocator.Error!void {
+        try self.insert(a, .{ .name = name, .val = .{ .raw_tt_slice = raw } });
+    }
+
+    fn appendRepeatedValue(self: *Bindings, a: Allocator, name: []const u8, val: BindingValue) Allocator.Error!void {
+        if (self.get(name)) |slot| {
+            try slot.materialize(a);
+            if (slot.* == .tokens) slot.* = .{ .list = .empty };
+            return slot.list.append(a, val);
+        }
+        var list: std.ArrayListUnmanaged(BindingValue) = .empty;
+        try list.append(a, val);
+        try self.insert(a, .{ .name = name, .val = .{ .list = list } });
+    }
+
+    fn ensureRepeatedExists(self: *Bindings, a: Allocator, name: []const u8) Allocator.Error!void {
+        if (self.get(name) == null) try self.insert(a, .{ .name = name, .val = .{ .list = .empty } });
     }
 };
 
@@ -1213,6 +1295,18 @@ fn matchRange(
             const rep_op = pat[next_pi].tag;
             next_pi += 1;
 
+            // Keep a fresh trailing tt repetition borrowed until indexed.
+            if (sep == null and next_pi == pat.len and rep_op != .question and
+                sub_pat.len == 4 and sub_pat[0].tag == .dollar and sub_pat[2].tag == .colon and
+                std.mem.eql(u8, sub_pat[3].text, "tt") and bindings.get(sub_pat[1].text) == null)
+            {
+                if (rep_op == .plus and ii >= input.len) return null;
+                try bindings.setRawTtSlice(a, sub_pat[1].text, input[ii..]);
+                ii = input.len;
+                pi = next_pi;
+                continue;
+            }
+
             // Register empty repeated vars for zero-match `*` / `?`.
             try registerPatternVars(a, sub_pat, bindings);
 
@@ -1224,7 +1318,7 @@ fn matchRange(
                 // If `*` or `?` or already >= 1 for `+`, check if remaining pattern matches right here
                 // when next token clearly starts the rest_pat (non-greedy fallback for ambiguous tails like `$( $t:tt )* else { ... }`).
                 if (rest_pat.len > 0 and (rep_op != .plus or count >= 1)) {
-                    if (isNextLiteralMatch(rest_pat[0], input, ii)) {
+                    if (isNextLiteralMatch(rest_pat, input, ii)) {
                         var probe_bindings = try cloneBindings(a, bindings);
                         if (try matchRange(a, rest_pat, 0, input, ii, &probe_bindings)) |final_end| {
                             if (final_end == input.len) {
@@ -1244,16 +1338,7 @@ fn matchRange(
                 }
                 if (iter_start >= input.len) break;
 
-                var iter_bindings = Bindings{};
-                const matched_end = try matchRepItem(a, sub_pat, input, iter_start, sep, rest_pat, &iter_bindings);
-                if (matched_end == null) break;
-                if (matched_end.? == iter_start and sub_pat.len > 0) break;
-
-                // Commit iteration captures into repeated bindings (preserving nesting depth!).
-                for (iter_bindings.entries.items) |entry| {
-                    try bindings.appendRepeatedValue(a, entry.name, entry.val);
-                }
-                ii = matched_end.?;
+                ii = try matchRepItem(a, sub_pat, input, iter_start, sep, rest_pat, bindings) orelse break;
                 count += 1;
             }
 
@@ -1313,10 +1398,21 @@ fn matchRepItem(
     if (sub_pat.len == 4 and sub_pat[0].tag == .dollar and sub_pat[2].tag == .colon) {
         const follow: ?MToken = sep orelse (if (rest_pat.len > 0 and rest_pat[0].tag != .dollar) rest_pat[0] else null);
         const cap_end = captureFragment(input, i_start, sub_pat[3].text, follow) orelse return null;
-        try bindings.setSingle(a, sub_pat[1].text, input[i_start..cap_end], std.mem.eql(u8, sub_pat[3].text, "expr"));
+        if (cap_end == i_start) return null;
+        try bindings.appendRepeatedValue(a, sub_pat[1].text, .{ .tokens = .{
+            .slice = input[i_start..cap_end],
+            .group_expr = std.mem.eql(u8, sub_pat[3].text, "expr"),
+        } });
         return cap_end;
     }
-    return matchRange(a, sub_pat, 0, input, i_start, bindings);
+    // Composite patterns must finish matching before committing nested captures.
+    var iter_bindings = Bindings{};
+    const end = try matchRange(a, sub_pat, 0, input, i_start, &iter_bindings) orelse return null;
+    if (end == i_start and sub_pat.len > 0) return null;
+    for ([_][]const Binding{ iter_bindings.inline_entries[0..iter_bindings.inline_len], iter_bindings.overflow.items }) |entries| for (entries) |entry| {
+        try bindings.appendRepeatedValue(a, entry.name, entry.val);
+    };
+    return end;
 }
 
 fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?MToken) ?usize {
@@ -1409,19 +1505,21 @@ fn captureFragment(input: []const MToken, start: usize, frag: []const u8, follow
 fn substituteTemplate(
     a: Allocator,
     tmpl: []const MToken,
-    bindings: *const Bindings,
+    bindings: *Bindings,
     hygiene: HygieneId,
 ) Allocator.Error![]const MToken {
     var out: std.ArrayListUnmanaged(MToken) = .empty;
     var rep_stack: [16]usize = undefined;
     try substInto(a, tmpl, bindings, rep_stack[0..0], &rep_stack, hygiene, &out);
-    return try out.toOwnedSlice(a);
+    return out.items;
 }
 
-fn resolveBinding(val: *const BindingValue, indices: []const usize) ?*const BindingValue {
+fn resolveBinding(a: Allocator, val: *BindingValue, indices: []const usize) Allocator.Error!?*BindingValue {
     var cur = val;
     for (indices) |idx| {
+        try cur.materialize(a);
         switch (cur.*) {
+            .raw_tt_slice => unreachable,
             .tokens => return cur, // outer non-repeated capture remains accessible inside repetition
             .list => |*lst| {
                 if (idx >= lst.items.len) return null;
@@ -1435,7 +1533,7 @@ fn resolveBinding(val: *const BindingValue, indices: []const usize) ?*const Bind
 fn substInto(
     a: Allocator,
     tmpl: []const MToken,
-    bindings: *const Bindings,
+    bindings: *Bindings,
     indices: []const usize,
     rep_stack: *[16]usize,
     hygiene: HygieneId,
@@ -1455,7 +1553,20 @@ fn substInto(
             }
             if (next_i < tmpl.len and isRepOp(tmpl[next_i].tag)) next_i += 1;
 
-            const rep_count = findRepCount(sub, bindings, indices);
+            if (indices.len < rep_stack.len and sep == null and sub.len == 2 and
+                sub[0].tag == .dollar and sub[1].tag.isAnyKeywordOrIdent())
+            {
+                if (bindings.get(sub[1].text)) |root| {
+                    if (try resolveBinding(a, root, indices)) |value| {
+                        if (value.* == .raw_tt_slice) {
+                            try out.appendSlice(a, value.raw_tt_slice);
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                }
+            }
+            const rep_count = try findRepCount(a, sub, bindings, indices);
             const depth = indices.len;
             if (depth < rep_stack.len) {
                 for (0..rep_count) |idx| {
@@ -1474,7 +1585,7 @@ fn substInto(
         if (tmpl[i].tag == .dollar and i + 1 < tmpl.len and tmpl[i + 1].tag.isAnyKeywordOrIdent()) {
             const var_name = tmpl[i + 1].text;
             if (bindings.get(var_name)) |root_val| {
-                if (resolveBinding(root_val, indices)) |resolved| {
+                if (try resolveBinding(a, root_val, indices)) |resolved| {
                     switch (resolved.*) {
                         .tokens => |t| {
                             const wrap = t.group_expr and t.slice.len > 1 and
@@ -1483,7 +1594,7 @@ fn substInto(
                             try out.appendSlice(a, t.slice);
                             if (wrap) try out.append(a, .{ .tag = .r_paren, .text = ")", .hygiene = hygiene });
                         },
-                        .list => {},
+                        .list, .raw_tt_slice => {},
                     }
                 }
                 i += 2;
@@ -1499,16 +1610,14 @@ fn substInto(
     }
 }
 
-fn findRepCount(sub: []const MToken, bindings: *const Bindings, indices: []const usize) usize {
+fn findRepCount(a: Allocator, sub: []const MToken, bindings: *Bindings, indices: []const usize) Allocator.Error!usize {
     var i: usize = 0;
     while (i < sub.len) : (i += 1) {
         if (sub[i].tag == .dollar and i + 1 < sub.len and sub[i + 1].tag.isAnyKeywordOrIdent()) {
             if (bindings.get(sub[i + 1].text)) |root_val| {
-                if (resolveBinding(root_val, indices)) |resolved| {
-                    switch (resolved.*) {
-                        .list => |lst| return lst.items.len,
-                        .tokens => {},
-                    }
+                if (try resolveBinding(a, root_val, indices)) |resolved| {
+                    try resolved.materialize(a);
+                    if (resolved.* == .list) return resolved.list.items.len;
                 }
             }
         }
@@ -1528,7 +1637,7 @@ fn registerPatternVars(a: Allocator, pat: []const MToken, bindings: *Bindings) A
 
 fn cloneBindingValue(a: Allocator, v: BindingValue) Allocator.Error!BindingValue {
     return switch (v) {
-        .tokens => |t| .{ .tokens = t },
+        .tokens, .raw_tt_slice => v,
         .list => |lst| blk: {
             var copy: std.ArrayListUnmanaged(BindingValue) = .empty;
             try copy.ensureTotalCapacity(a, lst.items.len);
@@ -1542,12 +1651,12 @@ fn cloneBindingValue(a: Allocator, v: BindingValue) Allocator.Error!BindingValue
 
 fn cloneBindings(a: Allocator, src: *const Bindings) Allocator.Error!Bindings {
     var dst = Bindings{};
-    for (src.entries.items) |e| {
-        try dst.entries.append(a, .{
+    for ([_][]const Binding{ src.inline_entries[0..src.inline_len], src.overflow.items }) |entries| for (entries) |e| {
+        try dst.insert(a, .{
             .name = e.name,
             .val = try cloneBindingValue(a, e.val),
         });
-    }
+    };
     return dst;
 }
 
@@ -1582,15 +1691,21 @@ fn tokenRange(a: Allocator, src: []const u8, tokens: *const lexer.TokenList, hyg
 }
 
 fn renderTokens(gpa: Allocator, toks: []const MToken) Allocator.Error![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(gpa);
+    var total: usize = 0;
+    for (toks, 0..) |tok, i| {
+        total += tok.text.len + @intFromBool(i > 0 and needsSpaceBetween(toks[i - 1].tag, tok.tag));
+    }
+    const buf = try gpa.alloc(u8, total);
+    var pos: usize = 0;
     for (toks, 0..) |tok, i| {
         if (i > 0 and needsSpaceBetween(toks[i - 1].tag, tok.tag)) {
-            try out.append(gpa, ' ');
+            buf[pos] = ' ';
+            pos += 1;
         }
-        try out.appendSlice(gpa, tok.text);
+        @memcpy(buf[pos..][0..tok.text.len], tok.text);
+        pos += tok.text.len;
     }
-    return try out.toOwnedSlice(gpa);
+    return buf;
 }
 
 fn needsSpaceBetween(prev: TokenTag, next: TokenTag) bool {
@@ -1705,10 +1820,14 @@ inline fn tokEql(a: MToken, b: MToken) bool {
     return a.tag == b.tag and std.mem.eql(u8, a.text, b.text);
 }
 
-inline fn isNextLiteralMatch(pat_tok: MToken, input: []const MToken, ii: usize) bool {
-    if (pat_tok.tag == .dollar) return false;
-    if (ii >= input.len) return false;
-    return tokEql(pat_tok, input[ii]);
+inline fn isNextLiteralMatch(rest: []const MToken, input: []const MToken, ii: usize) bool {
+    if (rest[0].tag == .dollar or ii >= input.len or !tokEql(rest[0], input[ii])) return false;
+    if (isOpenDelim(rest[0].tag)) return true;
+    for (rest[1..], 1..) |tok, offset| {
+        if (tok.tag == .dollar or isOpenDelim(tok.tag)) break;
+        if (offset >= input.len - ii or !tokEql(tok, input[ii + offset])) return false;
+    }
+    return true;
 }
 
 fn appendUniqueStr(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), item: []const u8) Allocator.Error!void {

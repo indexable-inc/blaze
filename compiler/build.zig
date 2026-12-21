@@ -152,6 +152,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_valid_store_tests = b.addRunArtifact(valid_store_tests);
 
+    const neon_kernels_tests = b.addTest(.{
+        .name = "neon_kernels_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/codegen/neon_kernels.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_neon_kernels_tests = b.addRunArtifact(neon_kernels_tests);
+
     const test_step = b.step("test", "Run all blaze unit & live Apple Silicon E2E tests");
     test_step.dependOn(&run_front_tests.step);
     test_step.dependOn(&run_climb_tests.step);
@@ -165,4 +176,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_x86_64_tests.step);
     test_step.dependOn(&run_ixtv1_tests.step);
     test_step.dependOn(&run_valid_store_tests.step);
+    test_step.dependOn(&run_neon_kernels_tests.step);
 }

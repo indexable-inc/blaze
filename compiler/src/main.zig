@@ -1,5 +1,6 @@
 //! `blaze` — Sub-20ms Cold Rust-to-Apple-Silicon Native Compiler CLI.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -25,6 +26,7 @@ pub const resolve = @import("sema/resolve.zig");
 pub const typeck = @import("sema/typeck.zig");
 pub const lower = @import("sema/lower.zig");
 pub const ssa = @import("ir/ssa.zig");
+pub const l1_frontier = @import("l1_frontier.zig");
 pub const opt = @import("ir/opt.zig");
 pub const aarch64 = @import("codegen/aarch64.zig");
 pub const climb = @import("climb.zig");
@@ -94,14 +96,14 @@ fn printUsage(w: anytype) !void {
         \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
         \\
         \\  ValIds use b3: followed by 64 hex digits. Export requires --bl, --rs or --macho. Both source flags preserve filenames.
-        \\  blaze climb <workspace> [--json] [--timeout-ms <N>]
+        \\  blaze climb <workspace> [--json] [--timeout-ms <N>] [--emit-repros <dir>]
         \\  check, run, test and build accept --collect-errors=<N> and --json-errors (JSONL on stderr).
         \\  Build requires -o or --emit-ixtv unless N > 1 or --json-errors is set. Both outputs may be requested together.
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats] [-- <args>...]
-        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
+        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
         \\
     , .{});
 }
@@ -431,6 +433,42 @@ fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     return 0;
 }
 
+fn pruneRun(gpa: Allocator, lowered: *lower.LoweredModule, tests: bool) !void {
+    var main_root: [1]ssa.FnId = undefined;
+    const roots = if (tests) try gpa.alloc(ssa.FnId, lowered.test_fns.items.len) else main_root[0..];
+    defer if (tests) gpa.free(roots);
+    if (tests) {
+        for (lowered.test_fns.items, roots) |entry, *id| id.* = entry.fn_id;
+    } else {
+        main_root[0] = lowered.main_fn orelse return;
+    }
+    if (roots.len == 0) return;
+    const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, roots);
+    defer gpa.free(remap);
+    if (tests) {
+        for (lowered.test_fns.items) |*entry| entry.fn_id = remap[entry.fn_id];
+    } else {
+        lowered.main_fn = remap[main_root[0]];
+    }
+}
+
+fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId) !void {
+    var roots: [3]ssa.FnId = undefined;
+    var count: usize = 0;
+    for ([_]?ssa.FnId{ lowered.entry_fn, lowered.main_fn, if (packet) |id| id.* else null }) |root| {
+        if (root) |id| {
+            roots[count] = id;
+            count += 1;
+        }
+    }
+    if (count == 0) return;
+    const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, roots[0..count]);
+    defer gpa.free(remap);
+    if (lowered.entry_fn) |id| lowered.entry_fn = remap[id];
+    if (lowered.main_fn) |id| lowered.main_fn = remap[id];
+    if (packet) |id| id.* = remap[id.*];
+}
+
 fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -441,6 +479,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     var target: Target = .{};
     var jobs: u32 = 0;
     var show_stats = false;
+    var release_mode = false;
     var timeout_ms: u32 = 5000;
     var include_tests = test_mode;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
@@ -464,6 +503,8 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
 
         if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
+        } else if (eq(arg, "--release")) {
+            release_mode = true;
         } else if (std.mem.eql(u8, arg, "--test")) {
             include_tests = true;
         } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
@@ -503,6 +544,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     var ws = try input.load(gpa, io, .{
         .deps = deps.items,
         .jobs = jobs,
+        .compute_content_hashes = false,
         .include_tests = include_tests,
         .environ = init.minimal.environ,
         .resolve_cargo_lock = true,
@@ -567,9 +609,17 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
             return testReport(stdout, show_stats, parse_ms, 0, 0, ignored, 0, .{ t0, t1, t2, t3, t3, t3, t3, end });
         }
     }
-    try opt.validateModule(gpa, &lowered.module);
-    _ = try opt.optimizeModule(gpa, &lowered.module);
-    try opt.validateModule(gpa, &lowered.module);
+    // The ABI table is keyed by the original function IDs.
+    const original_abi = if (!test_mode and lowered.main_fn != null) lowered.fn_abis.items[lowered.main_fn.?] else null;
+    try pruneRun(gpa, &lowered, test_mode);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    _ = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+        .level = if (release_mode) .release else .dev,
+        .hot_cold_layout = true,
+        .jobs = jobs,
+    });
+    if (release_mode) try pruneRun(gpa, &lowered, test_mode);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
     var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
@@ -617,7 +667,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
         return 1;
     };
 
-    const main_abi = lowered.fn_abis.items[main_id];
+    const main_abi = original_abi.?;
     const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
     if (main_abi.ssa_param_count != expected_params) {
         std.debug.print("blaze: error: `fn main` must take 0 parameters\n", .{});
@@ -681,6 +731,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     var sfi_bti = false;
     var jobs: u32 = 0;
     var show_stats = false;
+    var release_mode = false;
     var include_tests = false;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
     defer deps.deinit(gpa);
@@ -711,6 +762,8 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
             sfi_bti = true;
         } else if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
+        } else if (eq(arg, "--release")) {
+            release_mode = true;
         } else if (std.mem.eql(u8, arg, "--test")) {
             include_tests = true;
         } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
@@ -749,9 +802,11 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
         .sfi = sfi_mode,
         .bti = sfi_bti,
         .stats = show_stats,
+        .release = release_mode,
         .load = .{
             .deps = deps.items,
             .jobs = jobs,
+            .compute_content_hashes = false,
             .include_tests = include_tests,
             .resolve_cargo_lock = true,
             .environ = init.minimal.environ,
@@ -760,6 +815,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
 }
 
 const BuildOptions = struct {
+    release: bool = false,
     build_target: BuildTarget = .aarch64_macos,
     target: Target,
     out: ?Bytes,
@@ -826,13 +882,20 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     if (output == null and packet_path == null) return 0;
     const t3 = Io.Clock.Timestamp.now(io, .boot);
 
-    try opt.validateModule(gpa, &lowered.module);
-    const fn_idx = lowered.main_fn orelse lowered.entry_fn orelse 0;
+    var fn_idx = lowered.main_fn orelse lowered.entry_fn orelse 0;
     if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
+    const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
+    try pruneBuild(gpa, &lowered, packet_id);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     var pre = if (packet_path != null) try ixtv1.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
     defer if (pre) |*f| f.deinit(gpa);
-    _ = try opt.optimizeModule(gpa, &lowered.module);
-    try opt.validateModule(gpa, &lowered.module);
+    const opt_stats = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+        .level = if (options.release) .release else .dev,
+        .hot_cold_layout = packet_path == null,
+        .jobs = options.load.jobs,
+    });
+    if (options.release and packet_path == null) try pruneBuild(gpa, &lowered, null);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
     if (options.build_target != .aarch64_macos) {
@@ -867,12 +930,13 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
         if (show_stats) {
             const emitted = Io.Clock.Timestamp.now(io, .boot);
             try stdout.print(
-                "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_bytes={d}\n",
+                "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_bytes={d} l1_hits={d}/{d} hot_cold={d}\n",
                 .{
-                    @tagName(options.build_target), output orelse packet_path.?,   parse_ms,
-                    elapsedMs(t1, t2),              elapsedMs(t2, t3),             elapsedMs(t3, t4),
-                    elapsedMs(t4, generated),       elapsedMs(generated, emitted), elapsedMs(t0, emitted),
-                    ws.sysrootCrateCount(),         x86.asBytes().len,
+                    @tagName(options.build_target),                        output orelse packet_path.?,   parse_ms,
+                    elapsedMs(t1, t2),                                     elapsedMs(t2, t3),             elapsedMs(t3, t4),
+                    elapsedMs(t4, generated),                              elapsedMs(generated, emitted), elapsedMs(t0, emitted),
+                    ws.sysrootCrateCount(),                                x86.asBytes().len,             opt_stats.l1_slab_hits,
+                    opt_stats.l1_slab_hits + opt_stats.l1_overflow_allocs, opt_stats.blocks_reordered,
                 },
             );
         }
@@ -923,7 +987,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
 
     if (show_stats) {
         try stdout.print(
-            "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d}\n",
+            "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d} l1_hits={d}/{d} hot_cold={d}\n",
             .{
                 if (!sfi_mode) "macho_arm64" else if (sfi_bti) "sfi_aarch64_v1" else "sc_sfi_guard4g",
                 output orelse packet_path.?,
@@ -936,6 +1000,9 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
                 elapsedMs(t0, t6),
                 ws.sysrootCrateCount(),
                 compiled.code_words,
+                opt_stats.l1_slab_hits,
+                opt_stats.l1_slab_hits + opt_stats.l1_overflow_allocs,
+                opt_stats.blocks_reordered,
             },
         );
     }

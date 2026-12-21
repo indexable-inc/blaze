@@ -5,6 +5,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("ssa.zig");
+const l1 = @import("../l1_frontier.zig");
+
+test {
+    std.testing.refAllDecls(l1);
+}
 
 const Op = ssa.Op;
 const IrType = ssa.IrType;
@@ -41,28 +46,82 @@ pub const DomInfo = struct {
     idom: []u32,
     rpo_order: []u32,
     rpo_num: []u32,
+    tin: []u32,
+    tout: []u32,
 
     pub fn deinit(self: *DomInfo, allocator: Allocator) void {
         allocator.free(self.idom);
-        allocator.free(self.rpo_order);
+        // The public RPO slice excludes the unreachable tail.
+        allocator.free(self.rpo_order.ptr[0..self.rpo_num.len]);
         allocator.free(self.rpo_num);
+        allocator.free(self.tin);
+        allocator.free(self.tout);
     }
 
     /// Returns true iff block `a` dominates block `b`.
     pub inline fn dominates(self: *const DomInfo, a: BlockId, b: BlockId) bool {
         if (a == b) return true;
-        const rpo_a = self.rpo_num[a];
-        if (rpo_a == NONE) return false;
-        var cur = b;
-        if (self.rpo_num[cur] == NONE) return false;
-        while (self.rpo_num[cur] > rpo_a) {
-            const parent = self.idom[cur];
-            if (parent == cur or parent == NONE) return false;
-            cur = parent;
-        }
-        return cur == a;
+        const ta = self.tin[a];
+        const tb = self.tin[b];
+        return ta != NONE and tb != NONE and ta <= tb and tb <= self.tout[a];
     }
 };
+
+fn computeRpo(allocator: Allocator, func: *const Function, rpo_order: []u32, rpo_num: []u32) !usize {
+    const n_blocks = func.blocks.items.len;
+    @memset(rpo_num, NONE);
+    if (n_blocks == 0) return 0;
+    var visited = try l1.DenseBitset.init(allocator, n_blocks);
+    defer visited.deinit(allocator);
+    const Frame = struct { block: u32, edge: u2 = 0 };
+    const stack = try allocator.alloc(Frame, n_blocks);
+    defer allocator.free(stack);
+    stack[0] = .{ .block = 0 };
+    visited.set(0);
+    var depth: usize = 1;
+    var count: usize = 0;
+    const ops = func.insts.items(.op);
+    const rhss = func.insts.items(.rhs);
+    const auxs = func.insts.items(.aux);
+    while (depth != 0) {
+        const frame = &stack[depth - 1];
+        const info = func.blocks.items[frame.block];
+        if (info.inst_end > info.inst_start) {
+            const term = info.inst_end - 1;
+            const target = switch (ops[term]) {
+                .jump => if (frame.edge == 0) auxs[term] else NONE,
+                .branch => switch (frame.edge) {
+                    0 => rhss[term],
+                    1 => auxs[term],
+                    else => NONE,
+                },
+                else => NONE,
+            };
+            if (target != NONE) {
+                frame.edge += 1;
+                if (target < n_blocks and !visited.get(target)) {
+                    visited.set(target);
+                    stack[depth] = .{ .block = target };
+                    depth += 1;
+                }
+                continue;
+            }
+        }
+        depth -= 1;
+        rpo_order[count] = frame.block;
+        count += 1;
+    }
+    std.mem.reverse(u32, rpo_order[0..count]);
+    for (rpo_order[0..count], 0..) |block, i| rpo_num[block] = @intCast(i);
+    var tail = count;
+    for (rpo_num, 0..) |num, block| {
+        if (num == NONE) {
+            rpo_order[tail] = @intCast(block);
+            tail += 1;
+        }
+    }
+    return count;
+}
 
 /// Computes RPO traversal and Cooper-Harvey-Kennedy immediate dominators in flat arrays.
 pub fn computeDominators(allocator: Allocator, func: *const Function) !DomInfo {
@@ -73,86 +132,20 @@ pub fn computeDominators(allocator: Allocator, func: *const Function) !DomInfo {
     errdefer allocator.free(rpo_order);
     const rpo_num = try allocator.alloc(u32, n_blocks);
     errdefer allocator.free(rpo_num);
+    const tin = try allocator.alloc(u32, n_blocks);
+    errdefer allocator.free(tin);
+    const tout = try allocator.alloc(u32, n_blocks);
+    errdefer allocator.free(tout);
 
+    @memset(tin, NONE);
+    @memset(tout, NONE);
     @memset(idom, NONE);
-    @memset(rpo_num, NONE);
 
     if (n_blocks == 0) {
-        return .{ .idom = idom, .rpo_order = rpo_order, .rpo_num = rpo_num };
+        return .{ .idom = idom, .rpo_order = rpo_order, .rpo_num = rpo_num, .tin = tin, .tout = tout };
     }
 
-    // Iterative DFS for postorder -> reverse postorder.
-    const visited = try allocator.alloc(u8, n_blocks);
-    defer allocator.free(visited);
-    @memset(visited, 0);
-
-    const StackItem = struct { blk: u32, state: u8 };
-    var stack: std.ArrayListUnmanaged(StackItem) = .empty;
-    defer stack.deinit(allocator);
-    var postorder: std.ArrayListUnmanaged(u32) = .empty;
-    defer postorder.deinit(allocator);
-
-    try stack.ensureTotalCapacity(allocator, n_blocks * 2);
-    try postorder.ensureTotalCapacity(allocator, n_blocks);
-
-    const ops = func.insts.items(.op);
-    const rhss = func.insts.items(.rhs);
-    const auxs = func.insts.items(.aux);
-
-    visited[0] = 1;
-    stack.appendAssumeCapacity(.{ .blk = 0, .state = 0 });
-
-    while (stack.items.len > 0) {
-        const top = &stack.items[stack.items.len - 1];
-        const b = top.blk;
-        if (top.state == 0) {
-            top.state = 1;
-            const info = func.blocks.items[b];
-            if (info.inst_end > info.inst_start) {
-                const term = info.inst_end - 1;
-                switch (ops[term]) {
-                    .jump => {
-                        const tgt = auxs[term];
-                        if (tgt < n_blocks and visited[tgt] == 0) {
-                            visited[tgt] = 1;
-                            try stack.append(allocator, .{ .blk = tgt, .state = 0 });
-                        }
-                    },
-                    .branch => {
-                        const f_tgt = auxs[term];
-                        const t_tgt = rhss[term];
-                        if (f_tgt < n_blocks and visited[f_tgt] == 0) {
-                            visited[f_tgt] = 1;
-                            try stack.append(allocator, .{ .blk = f_tgt, .state = 0 });
-                        }
-                        if (t_tgt < n_blocks and visited[t_tgt] == 0) {
-                            visited[t_tgt] = 1;
-                            try stack.append(allocator, .{ .blk = t_tgt, .state = 0 });
-                        }
-                    },
-                    else => {},
-                }
-            }
-        } else {
-            _ = stack.pop();
-            postorder.appendAssumeCapacity(b);
-        }
-    }
-
-    const rpo_len = postorder.items.len;
-    for (0..rpo_len) |i| {
-        const b = postorder.items[rpo_len - 1 - i];
-        rpo_order[i] = b;
-        rpo_num[b] = @intCast(i);
-    }
-    // Fill any unreachable blocks at the tail of rpo_order with NONE in rpo_num.
-    var tail = rpo_len;
-    for (0..n_blocks) |b| {
-        if (rpo_num[b] == NONE) {
-            rpo_order[tail] = @intCast(b);
-            tail += 1;
-        }
-    }
+    const rpo_len = try computeRpo(allocator, func, rpo_order, rpo_num);
 
     // Cooper-Harvey-Kennedy iterative dominator algorithm.
     idom[0] = 0;
@@ -179,8 +172,40 @@ pub fn computeDominators(allocator: Allocator, func: *const Function) !DomInfo {
         }
     }
 
+    const first_child = try allocator.alloc(u32, n_blocks);
+    defer allocator.free(first_child);
+    @memset(first_child, NONE);
+    const next_sibling = try allocator.alloc(u32, n_blocks);
+    defer allocator.free(next_sibling);
+    for (rpo_order[1..rpo_len]) |b| {
+        const parent = idom[b];
+        if (parent == NONE) continue;
+        next_sibling[b] = first_child[parent];
+        first_child[parent] = b;
+    }
+
+    // Consume each child list in DFS order, ascending via idom on exit.
+    var cur: u32 = 0;
+    var stamp: u32 = 0;
+    tin[0] = stamp;
+    while (true) {
+        const child = first_child[cur];
+        if (child != NONE) {
+            first_child[cur] = next_sibling[child];
+            cur = child;
+            stamp += 1;
+            tin[cur] = stamp;
+        } else {
+            tout[cur] = stamp;
+            if (cur == 0) break;
+            cur = idom[cur];
+        }
+    }
+
     return .{
         .idom = idom,
+        .tin = tin,
+        .tout = tout,
         .rpo_order = rpo_order[0..rpo_len],
         .rpo_num = rpo_num,
     };
@@ -204,13 +229,15 @@ inline fn intersect(idom: []const u32, rpo_num: []const u32, b1_in: u32, b2_in: 
 /// Proves block structure, terminator completeness, target bounds, type consistency,
 /// and strict def-before-use dominance across all instructions and phis.
 pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
+    var slab = try l1.L1ScratchSlab.init(allocator);
+    defer slab.deinit(allocator);
+    return validateFuncWithScratch(slab.allocator(), func, module_opt);
+}
+
+fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     if (n_blocks == 0 or n_insts == 0) return error.EmptyFunction;
-
-    var scratch_arena = std.heap.ArenaAllocator.init(allocator);
-    defer scratch_arena.deinit();
-    const scratch = scratch_arena.allocator();
 
     const ops = func.insts.items(.op);
     const tys = func.insts.items(.ty);
@@ -467,12 +494,126 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
         if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) return error.OperandOutOfBounds;
     }
     if (module.functions.items.len >= 12) {
-        _ = try runBatch(false, allocator, module, null);
+        _ = try runBatch(null, allocator, module, null, 0, null, null, false);
         return;
     }
+    var slab = try l1.L1ScratchSlab.init(allocator);
+    defer slab.deinit(allocator);
     for (module.functions.items) |*f| {
-        try validateFunc(allocator, f, module);
+        defer slab.reset();
+        try validateFuncWithScratch(slab.allocator(), f, module);
     }
+}
+
+/// Returns a caller-owned old-to-new function map. NONE denotes a removed function.
+/// Roots must include all external entry points. An empty list disables pruning.
+pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: []const ssa.FnId) ![]ssa.FnId {
+    const functions = module.functions.items;
+    const remap = try allocator.alloc(ssa.FnId, functions.len);
+    errdefer allocator.free(remap);
+    if (roots.len == 0) {
+        for (remap, 0..) |*id, i| id.* = @intCast(i);
+        return remap;
+    }
+    @memset(remap, NONE);
+
+    const Queue = struct {
+        ids: []ssa.FnId,
+        marks: []ssa.FnId,
+        len: usize = 0,
+
+        fn visit(self: *@This(), id: ssa.FnId) !void {
+            if (id >= self.marks.len) return error.InvalidCallTarget;
+            if (self.marks[id] != NONE) return;
+            self.marks[id] = 0;
+            self.ids[self.len] = id;
+            self.len += 1;
+        }
+    };
+    var queue = Queue{ .ids = try allocator.alloc(ssa.FnId, functions.len), .marks = remap };
+    defer allocator.free(queue.ids);
+    for (roots) |root| try queue.visit(root);
+
+    const Slot = struct {
+        off: u32,
+        index: usize,
+        skip: usize = 0,
+
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return a.off < b.off;
+        }
+
+        fn compare(off: u32, slot: @This()) std.math.Order {
+            return std.math.order(off, slot.off);
+        }
+    };
+    const entries = module.vtable_entries.items;
+    const slots = try allocator.alloc(Slot, entries.len);
+    defer allocator.free(slots);
+    var referenced = try l1.DenseBitset.init(allocator, entries.len);
+    defer referenced.deinit(allocator);
+    for (entries, slots, 0..) |entry, *slot, i| slot.* = .{ .off = entry.rodata_offset, .index = i };
+    std.mem.sortUnstable(Slot, slots, {}, Slot.less);
+
+    var head: usize = 0;
+    while (head < queue.len) : (head += 1) {
+        l1.FrontierPrefetch.prefetchBfsAhead(functions, queue.ids, head, queue.len);
+        const insts = functions[queue.ids[head]].insts.slice();
+        for (insts.items(.op), 0..) |op, i| switch (op) {
+            .call, .fn_ptr => try queue.visit(insts.items(.aux)[i]),
+            .str_ptr => {
+                const off = insts.items(.lhs)[i];
+                const end = @as(u64, off) + @max(insts.items(.rhs)[i], 1);
+                const start = std.sort.lowerBound(Slot, slots, off, Slot.compare);
+                // Skip intervals covered by earlier references to the same table.
+                var cursor = start;
+                while (cursor < slots.len and slots[cursor].off < end) {
+                    const slot = slots[cursor];
+                    if (slot.skip != 0) {
+                        // Halve paths through previously visited slots.
+                        const next = slot.skip;
+                        if (next < slots.len and slots[next].skip != 0)
+                            slots[cursor].skip = slots[next].skip;
+                        cursor = slots[cursor].skip;
+                        continue;
+                    }
+                    slots[cursor].skip = cursor + 1;
+                    referenced.set(slot.index);
+                    try queue.visit(entries[slot.index].callee);
+                    cursor += 1;
+                }
+                if (cursor > start) slots[start].skip = cursor;
+            },
+            else => {},
+        };
+    }
+
+    // Finish all fallible work before moving ownership or rewriting edges.
+    var live: ssa.FnId = 0;
+    for (remap) |*id| {
+        if (id.* == NONE) continue;
+        id.* = live;
+        live += 1;
+    }
+    for (functions, remap) |*func, id| {
+        if (id == NONE) {
+            func.deinit(allocator);
+            continue;
+        }
+        for (func.insts.items(.op), func.insts.items(.aux)) |op, *aux| {
+            if (op == .call or op == .fn_ptr) aux.* = remap[aux.*];
+        }
+        functions[id] = func.*;
+    }
+    module.functions.items.len = live;
+    var kept: usize = 0;
+    for (entries, 0..) |entry, index| {
+        if (!referenced.get(index)) continue;
+        entries[kept] = .{ .rodata_offset = entry.rodata_offset, .callee = remap[entry.callee] };
+        kept += 1;
+    }
+    module.vtable_entries.items.len = kept;
+    return remap;
 }
 
 // ============================================================================
@@ -507,75 +648,226 @@ const GvnSlot = struct {
     val: ValueId = NONE,
 };
 
+const StoreKey = struct { slot: ValueId, off: u32 };
+const StoreVal = struct { width: u8, val: ValueId, gen: u32 };
+
+const StoreTable = struct {
+    allocator: Allocator,
+    local: l1.DenseBitset,
+    slot_has_narrow: l1.DenseBitset,
+    func: *Function,
+    is_const: l1.DenseBitset,
+    const_val: []u64,
+    canonical: []ValueId,
+    entries: std.AutoHashMapUnmanaged(StoreKey, StoreVal) = .empty,
+    escaping_gen: u32 = 1,
+    pending: [8]ValueId = undefined,
+    count: u8 = 0,
+
+    fn clear(self: *StoreTable) void {
+        std.debug.assert(self.count == 0);
+        // Avoid clearing a giant block's backing array for every tiny successor.
+        if (self.entries.capacity() > 256) {
+            self.entries.deinit(self.allocator);
+            self.entries = .empty;
+        } else {
+            self.entries.clearRetainingCapacity();
+        }
+        self.escaping_gen = 1;
+    }
+
+    fn invalidate(self: *StoreTable) void {
+        // Each invalidation consumes at least one instruction in this u32 block.
+        self.escaping_gen += 1;
+    }
+
+    fn get(self: *const StoreTable, slot: ValueId, off: u32, width: u8) ?ValueId {
+        const e = self.entries.get(.{ .slot = slot, .off = off }) orelse return null;
+        if (e.width != width or (e.gen != NONE and e.gen != self.escaping_gen)) return null;
+        return e.val;
+    }
+
+    fn record(self: *StoreTable, i: ValueId, width: u8) !void {
+        const inst = self.func.insts.get(i);
+        const slot = inst.lhs;
+        if (slot >= self.func.insts.len or self.func.insts.items(.op)[slot] != .stack_alloc)
+            return self.invalidate();
+
+        const off = inst.aux;
+        if (width != 8 or off & 7 != 0 or self.slot_has_narrow.get(slot)) {
+            self.slot_has_narrow.set(slot);
+            // Inclusive endpoints keep the last representable offset in range.
+            var start = off -| 7;
+            const last = off +| (width - 1);
+            while (true) : (start += 1) {
+                const key = StoreKey{ .slot = slot, .off = start };
+                if (self.entries.get(key)) |old| {
+                    if (@as(u64, start) + old.width > off) _ = self.entries.remove(key);
+                }
+                if (start == last) break;
+            }
+        }
+        try self.entries.put(self.allocator, .{ .slot = slot, .off = off }, .{
+            .width = width,
+            .val = inst.rhs,
+            .gen = if (self.local.get(slot)) NONE else self.escaping_gen,
+        });
+    }
+
+    fn store(self: *StoreTable, i: ValueId, width: u8) !void {
+        const inst = self.func.insts.get(i);
+        if (width != 1 or !self.is_const.get(inst.rhs)) {
+            try self.flush();
+            return self.record(i, width);
+        }
+        if (self.count != 0) {
+            const first = self.func.insts.get(self.pending[0]);
+            if (inst.lhs != first.lhs or inst.aux != @as(u64, first.aux) + self.count)
+                try self.flush();
+        }
+        self.pending[self.count] = i;
+        self.count += 1;
+        if (self.count == 8) try self.flush();
+    }
+
+    fn flush(self: *StoreTable) !void {
+        if (self.count == 0) return;
+        const ids = self.pending[0..self.count];
+        const width: u8 = if (self.count == 8) 8 else if (self.count >= 4) 4 else 0;
+        if (width != 0) {
+            const insts = &self.func.insts;
+            const first = insts.get(ids[0]);
+            var bits: u64 = 0;
+            for (ids[0..width], 0..) |id, k| {
+                const byte = self.const_val[insts.items(.rhs)[id]] & 0xff;
+                bits |= byte << @intCast(k * 8);
+            }
+            for (ids[0 .. width - 2]) |id| insts.set(id, .{ .op = .nop, .ty = .void });
+            const value = ids[width - 2];
+            const dest = ids[width - 1];
+            insts.set(value, Inst.makeConst(.u64, bits));
+            self.canonical[value] = value;
+            self.is_const.set(value);
+            self.const_val[value] = bits;
+            insts.set(dest, .{
+                .op = if (width == 8) .store64 else .store32,
+                .ty = .void,
+                .lhs = first.lhs,
+                .rhs = value,
+                .aux = first.aux,
+            });
+            try self.record(dest, width);
+        }
+        for (ids[width..]) |id| try self.record(id, 1);
+        self.count = 0;
+    }
+};
+
 pub const OptStats = struct {
     folded: u32 = 0,
     cse_hits: u32 = 0,
     strength_reduced: u32 = 0,
     dce_removed: u32 = 0,
+    blocks_reordered: u32 = 0,
+    l1_slab_hits: u64 = 0,
+    l1_overflow_allocs: u64 = 0,
+
+    fn recordSlab(self: *OptStats, stats: l1.SlabStats) void {
+        self.l1_slab_hits += stats.slab_hits;
+        self.l1_overflow_allocs += stats.overflow_allocs;
+    }
 };
 
 /// Runs dominator-scoped `aegraph` (constant folding, algebraic identities,
 /// strength reduction, GVN/CSE) followed by `O(n)` dead-code elimination & compaction.
 pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
+    return optimizeStandalone(.release, allocator, func);
+}
+
+pub fn optimizeFuncDev(allocator: Allocator, func: *Function) !OptStats {
+    return optimizeStandalone(.dev, allocator, func);
+}
+
+fn optimizeStandalone(comptime level: OptLevel, allocator: Allocator, func: *Function) !OptStats {
+    var slab = try l1.L1ScratchSlab.init(allocator);
+    defer slab.deinit(allocator);
+    var total = try optimizeFuncWithSlab(level, allocator, func, &slab, null, true);
+    total.recordSlab(slab.stats);
+    return total;
+}
+
+fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: *l1.L1ScratchSlab, module: ?*const Module, layout: bool) !OptStats {
+    // Giant functions benefit from a linear prepass followed by dominator GVN.
+    if (func.insts.len <= 32768) return optimizePass(level, allocator, func, slab.allocator(), module, layout);
+    var total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false);
+    slab.reset();
+    mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+    return total;
+}
+
+fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, module_opt: ?*const Module, hot_cold_layout: bool) !OptStats {
+    const release = level == .release;
     var stats: OptStats = .{};
     const orig_n = func.insts.len;
     const n_blocks = func.blocks.items.len;
     if (orig_n == 0 or n_blocks == 0) return stats;
 
-    var scratch_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    defer scratch_arena.deinit();
-    const scratch = scratch_arena.allocator();
-
-    const dom = try computeDominators(scratch, func);
-
-    // Build dominator tree children adjacency lists in flat arrays.
-    const first_child = try scratch.alloc(u32, n_blocks);
-    const next_sibling = try scratch.alloc(u32, n_blocks);
-    @memset(first_child, NONE);
-    @memset(next_sibling, NONE);
-
-    for (1..dom.rpo_order.len) |i| {
-        const b = dom.rpo_order[i];
-        const p = dom.idom[b];
-        if (p != NONE and p != b) {
-            next_sibling[b] = first_child[p];
-            first_child[p] = b;
-        }
+    // Invert Euler numbering for a linear walk with scoped GVN rollback.
+    const dom = if (release) try computeDominators(scratch, func) else {};
+    const order = if (release) try scratch.alloc(BlockId, dom.rpo_order.len) else {};
+    if (release) {
+        for (dom.rpo_order) |block| order[dom.tin[block]] = block;
     }
 
     // Flat per-value metadata (indexed by ValueId; hoisted constants get ids >= orig_n).
     const max_hoisted = 128;
     const cap_vals = orig_n + max_hoisted;
     const canonical = try scratch.alloc(ValueId, cap_vals);
-    const is_const = try scratch.alloc(u8, cap_vals);
+    const is_const = try l1.DenseBitset.init(scratch, cap_vals);
     const const_val = try scratch.alloc(u64, cap_vals);
 
     for (0..cap_vals) |i| {
         canonical[i] = @intCast(i);
     }
-    @memset(is_const, 0);
-    @memset(const_val, 0);
 
     var hoisted_consts: std.ArrayListUnmanaged(Inst) = .empty;
-
-    // Power-of-two flat GVN table with LIFO rollback (zero tombstones, zero per-inst allocs).
-    var table_cap: usize = 64;
-    while (table_cap < orig_n * 2 + 64) table_cap *= 2;
-    const gvn_mask: usize = table_cap - 1;
-    const gvn_slots = try scratch.alloc(GvnSlot, table_cap);
-    @memset(gvn_slots, .{});
-
-    var undo_slots: std.ArrayListUnmanaged(u32) = .empty;
-    try undo_slots.ensureTotalCapacity(scratch, orig_n);
-
-    // Cache small shift/constant hoisted ids for O(1) lookup.
-    var small_const_ids: [64]ValueId = @splat(NONE);
 
     const ops = func.insts.items(.op);
     const tys = func.insts.items(.ty);
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
+
+    // Power-of-two flat GVN table with LIFO rollback (sized to pure ops only so giant
+    // store-heavy functions stay cache-resident).
+    var table_cap: usize = 64;
+    var has_stack_alloc = false;
+    var pure_count: usize = 0;
+    if (release) {
+        for (ops) |op| {
+            if (op == .stack_alloc) has_stack_alloc = true;
+            if (op.isPureValue()) pure_count += 1;
+        }
+        while (table_cap < pure_count * 2 + 64) table_cap *= 2;
+    } else {
+        // Pre-populate const metadata so out-of-order block layouts still fold constants.
+        for (ops, lhss, rhss, 0..) |op, lo, hi, idx| {
+            if (op == .stack_alloc) has_stack_alloc = true;
+            if (op == .const_u64) {
+                is_const.set(idx);
+                const_val[idx] = (@as(u64, hi) << 32) | @as(u64, lo);
+            }
+        }
+    }
+    const gvn_mask: usize = table_cap - 1;
+    const gvn_slots = if (release) try scratch.alloc(GvnSlot, table_cap) else &[_]GvnSlot{};
+    if (release) @memset(gvn_slots, .{});
+
+    var undo_slots: std.ArrayListUnmanaged(u32) = .empty;
+    if (release) try undo_slots.ensureTotalCapacity(scratch, pure_count);
+
+    // Cache small shift/constant hoisted ids for O(1) lookup.
+    var small_const_ids: [64]ValueId = @splat(NONE);
 
     const gvnLookup = struct {
         inline fn f(slots: []const GvnSlot, mask: usize, key: GvnKey) ValueId {
@@ -607,7 +899,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
             base: usize,
             hoisted: *std.ArrayListUnmanaged(Inst),
             cache: *[64]ValueId,
-            ic: []u8,
+            ic: l1.DenseBitset,
             cv: []u64,
             k: u6,
         ) !ValueId {
@@ -615,7 +907,7 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
             if (hoisted.items.len >= max_hoisted) return NONE;
             const id: ValueId = @intCast(base + hoisted.items.len);
             try hoisted.append(alloc, Inst.makeConst(.u64, k));
-            ic[id] = 1;
+            ic.set(id);
             cv[id] = k;
             cache[k] = id;
             return id;
@@ -623,615 +915,682 @@ pub fn optimizeFunc(allocator: Allocator, func: *Function) !OptStats {
     }.f;
 
     // Compute escapes before copies and derived addresses disappear.
-    const local = try scratch.alloc(bool, cap_vals);
-    @memset(local, false);
-    for (ops, 0..) |op, id| local[id] = op == .stack_alloc;
-    for (ops, lhss, rhss, auxs) |op, a, b, c| {
-        switch (op) {
-            .load8, .load32, .load64, .param, .stack_alloc, .block, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
-            .store8, .store32, .store64 => local[b] = false,
-            .phi => {
-                for (func.phi_incomings.items[a .. a + b]) |inc| local[inc.value] = false;
-            },
-            .call, .call_indirect, .syscall => {
-                if (op == .call_indirect) local[c] = false;
-                for (func.call_args.items[a .. a + b]) |arg| local[arg] = false;
-            },
-            .memchr, .select => {
-                local[a] = false;
-                local[b] = false;
-                local[c] = false;
-            },
-            .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy, .sfi_load8, .sfi_load64 => {
-                if (a != NONE) local[a] = false;
-            },
-            .add, .sub, .mul, .umulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .gep, .sfi_store8, .sfi_store64 => {
-                local[a] = false;
-                local[b] = false;
-            },
+    const empty: l1.DenseBitset = .{ .words = &.{}, .bit_len = 0 };
+    const local = if (has_stack_alloc) try l1.DenseBitset.init(scratch, cap_vals) else empty;
+    const candidate_gep = if (has_stack_alloc) try l1.DenseBitset.init(scratch, cap_vals) else empty;
+    var has_candidate = false;
+    if (has_stack_alloc) {
+        for (ops, 0..) |op, id| {
+            if (op == .stack_alloc) local.set(id);
+            if (op == .gep and ops[lhss[id]] == .stack_alloc and ops[rhss[id]] == .const_u64) {
+                candidate_gep.set(id);
+                has_candidate = true;
+            }
         }
     }
-    const Store = struct { slot: ValueId, off: u32, width: u8, val: ValueId };
-    var stores: [128]Store = undefined;
-    var narrow_masks: [2]ValueId = @splat(NONE);
-
-    // Iterative dominator-tree DFS walk.
-    const Frame = struct {
-        blk: u32,
-        undo_mark: u32,
-        next_child: u32,
-        entered: bool,
-    };
-    var dfs: std.ArrayListUnmanaged(Frame) = .empty;
-    try dfs.ensureTotalCapacity(scratch, n_blocks);
-    dfs.appendAssumeCapacity(.{ .blk = 0, .undo_mark = 0, .next_child = first_child[0], .entered = false });
-
-    while (dfs.items.len > 0) {
-        const frame = &dfs.items[dfs.items.len - 1];
-        if (!frame.entered) {
-            frame.entered = true;
-            frame.undo_mark = @intCast(undo_slots.items.len);
-
-            var stored: usize = 0;
-            const blk = func.blocks.items[frame.blk];
-            var i: u32 = blk.inst_start + 1;
-            while (i < blk.inst_end) : (i += 1) {
-                const op = ops[i];
-                const ty = tys[i];
-
-                // First resolve operands through `canonical`.
+    const EscapeScan = struct {
+        f: @TypeOf(func),
+        slots: l1.DenseBitset,
+        candidate: l1.DenseBitset,
+        base: []const ValueId,
+        canon: ?[]const ValueId,
+        inline fn use(self: @This(), v: ValueId) void {
+            if (self.canon) |map| {
+                if (self.candidate.get(v)) self.slots.clear(self.base[v]);
+                if (self.candidate.get(map[v])) self.slots.clear(self.base[map[v]]);
+            } else {
+                self.slots.clear(v);
+                self.candidate.clear(v);
+            }
+        }
+        fn scan(self: @This(), comptime final: bool) void {
+            for (self.f.insts.items(.op), self.base, self.f.insts.items(.rhs), self.f.insts.items(.aux), 0..) |op, a, b, c, id| {
                 switch (op) {
-                    .const_u64 => {
-                        const c = (@as(u64, rhss[i]) << 32) | @as(u64, lhss[i]);
-                        is_const[i] = 1;
-                        const_val[i] = c;
-                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
-                        const existing = gvnLookup(gvn_slots, gvn_mask, key);
-                        if (existing != NONE) {
-                            canonical[i] = existing;
-                            stats.cse_hits += 1;
-                        } else {
-                            try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
-                            if (c < 64 and ty == .u64 and frame.blk == 0 and small_const_ids[c] == NONE) {
-                                small_const_ids[c] = i;
-                            }
-                        }
+                    .param, .stack_alloc, .block, .nop, .jump, .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => {},
+
+                    .load8, .load32, .load64 => if (final) self.use(a),
+                    .store8, .store32, .store64 => {
+                        if (final) self.use(a);
+                        self.use(b);
                     },
-                    .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
-                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
-                        const existing = gvnLookup(gvn_slots, gvn_mask, key);
-                        if (existing != NONE) {
-                            canonical[i] = existing;
-                            stats.cse_hits += 1;
-                        } else {
-                            try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
-                        }
-                    },
-                    .copy => {
-                        const src = canonical[lhss[i]];
-                        canonical[i] = src;
-                        is_const[i] = is_const[src];
-                        const_val[i] = const_val[src];
+                    .gep => {
+                        if (final or !self.candidate.get(id)) self.use(a);
+                        self.use(b);
                     },
                     .phi => {
-                        const start = lhss[i];
-                        const count = rhss[i];
-                        const incs = func.phi_incomings.items[start .. start + count];
-                        var same: ValueId = NONE;
-                        var trivial = true;
-                        for (incs) |*inc| {
-                            // Only canonicalize values that are already strictly dominated/processed;
-                            // back-edge values have canonical[v] == v initially so this is always safe.
-                            inc.value = canonical[inc.value];
-                            if (inc.value == i or inc.value == same) continue;
-                            if (same == NONE) {
-                                same = inc.value;
-                            } else {
-                                trivial = false;
-                            }
-                        }
-                        if (trivial and same != NONE) {
-                            canonical[i] = same;
-                            is_const[i] = is_const[same];
-                            const_val[i] = const_val[same];
-                            stats.folded += 1;
-                        }
+                        for (self.f.phi_incomings.items[a .. a + b]) |inc| self.use(inc.value);
                     },
-                    .add,
-                    .sub,
-                    .mul,
-                    .umulh,
-                    .adds_c,
-                    .subs_b,
-                    .udiv,
-                    .sdiv,
-                    .urem,
-                    .bit_and,
-                    .bit_or,
-                    .bit_xor,
-                    .shl,
-                    .lsr,
-                    .asr,
-                    .cmp_eq,
-                    .cmp_ne,
-                    .cmp_lt,
-                    .cmp_le,
-                    .cmp_ult,
-                    .cmp_ule,
-                    .fadd,
-                    .fsub,
-                    .fmul,
-                    .fdiv,
-                    .fcmp_eq,
-                    .fcmp_ne,
-                    .fcmp_lt,
-                    .fcmp_le,
-                    => {
-                        var a = canonical[lhss[i]];
-                        var b = canonical[rhss[i]];
-                        var cur_op = op;
+                    .call, .call_indirect, .syscall => {
+                        if (op == .call_indirect) self.use(c);
+                        for (self.f.call_args.items[a .. a + b]) |arg| self.use(arg);
+                    },
+                    .memchr, .select => {
+                        self.use(a);
+                        self.use(b);
+                        self.use(c);
+                    },
+                    .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy, .sfi_load8, .sfi_load64 => {
+                        if (a != NONE) self.use(a);
+                    },
+                    .add, .sub, .mul, .umulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .sfi_store8, .sfi_store64 => {
+                        self.use(a);
+                        self.use(b);
+                    },
+                }
+            }
+        }
+    };
+    var escapes = EscapeScan{ .f = func, .slots = local, .candidate = candidate_gep, .base = lhss, .canon = null };
+    if (has_stack_alloc) escapes.scan(false);
+    // Until folding completes, an indirect store may still alias a direct load.
+    const forwarding_local = if (has_candidate) try l1.DenseBitset.init(scratch, cap_vals) else local;
+    if (has_candidate) {
+        forwarding_local.copyFrom(local);
+        for (ops, 0..) |op, id| {
+            if (op != .gep) continue;
+            forwarding_local.clear(lhss[id]);
+            if (!candidate_gep.get(id)) local.clear(lhss[id]);
+        }
+    }
+    const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
+    var stores: StoreTable = .{ .allocator = scratch, .local = forwarding_local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = canonical, .is_const = is_const, .const_val = const_val };
+    var narrow_masks: [2]ValueId = @splat(NONE);
 
-                        // Commutative canonicalization: place constants on RHS, otherwise smaller id on LHS.
-                        if (cur_op.isCommutative()) {
-                            const a_is_c = is_const[a] != 0;
-                            const b_is_c = is_const[b] != 0;
-                            if ((a_is_c and !b_is_c) or (a_is_c == b_is_c and a > b)) {
-                                const tmp = a;
-                                a = b;
-                                b = tmp;
-                            }
+    const Scope = struct { last: u32, mark: usize };
+    var scopes: std.ArrayListUnmanaged(Scope) = .empty;
+    for (0..if (release) order.len else n_blocks) |pos| {
+        const block: BlockId = if (release) order[pos] else @intCast(pos);
+        if (release) {
+            while (scopes.items.len != 0 and scopes.items[scopes.items.len - 1].last < pos) {
+                const scope = scopes.pop().?;
+                while (undo_slots.items.len > scope.mark) gvn_slots[undo_slots.pop().?].val = NONE;
+            }
+            try scopes.append(scratch, .{ .last = dom.tout[block], .mark = undo_slots.items.len });
+        }
+
+        const DevConst = struct { val: u64 = 0, ty: IrType = .void, id: ValueId = NONE };
+        var dev_consts: [64]DevConst = if (release) undefined else @splat(.{});
+        stores.clear();
+        const blk = func.blocks.items[block];
+        var i: u32 = blk.inst_start + 1;
+        while (i < blk.inst_end) : (i += 1) {
+            const op = ops[i];
+            const ty = tys[i];
+            defer {
+                if (!release and ops[i] == .const_u64) {
+                    const c = const_val[i];
+                    const slot = @as(usize, @truncate(c ^ (c >> 17) ^ @as(u64, @backingInt(ty)) *% 0x9e3779b9)) & 63;
+                    const entry = &dev_consts[slot];
+                    if (entry.id != NONE and entry.ty == ty and entry.val == c) {
+                        canonical[i] = entry.id;
+                        stats.cse_hits += 1;
+                    } else entry.* = .{ .val = c, .ty = ty, .id = i };
+                }
+            }
+            switch (op) {
+                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .branch, .jump, .ret => try stores.flush(),
+                .call, .call_indirect, .syscall, .memchr, .sfi_store8, .sfi_store64 => {
+                    try stores.flush();
+                    stores.invalidate();
+                },
+                else => {},
+            }
+
+            // First resolve operands through `canonical`.
+            switch (op) {
+                .const_u64 => {
+                    const c = (@as(u64, rhss[i]) << 32) | @as(u64, lhss[i]);
+                    is_const.set(i);
+                    const_val[i] = c;
+                    if (!release) continue;
+                    const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                    const existing = gvnLookup(gvn_slots, gvn_mask, key);
+                    if (existing != NONE) {
+                        canonical[i] = existing;
+                        stats.cse_hits += 1;
+                    } else {
+                        try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
+                        if (c < 64 and ty == .u64 and block == 0 and small_const_ids[c] == NONE) {
+                            small_const_ids[c] = i;
                         }
-                        lhss[i] = a;
-                        rhss[i] = b;
+                    }
+                },
+                .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
+                    if (!release) continue;
+                    const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
+                    const existing = gvnLookup(gvn_slots, gvn_mask, key);
+                    if (existing != NONE) {
+                        canonical[i] = existing;
+                        stats.cse_hits += 1;
+                    } else {
+                        try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
+                    }
+                },
+                .copy => {
+                    const src = canonical[lhss[i]];
+                    canonical[i] = src;
+                    if (is_const.get(src)) {
+                        is_const.set(i);
+                        const_val[i] = const_val[src];
+                    }
+                },
+                .phi => {
+                    const start = lhss[i];
+                    const count = rhss[i];
+                    const incs = func.phi_incomings.items[start .. start + count];
+                    var same: ValueId = NONE;
+                    var trivial = true;
+                    for (incs) |*inc| {
+                        // Only canonicalize values that are already strictly dominated/processed;
+                        // back-edge values have canonical[v] == v initially so this is always safe.
+                        inc.value = canonical[inc.value];
+                        if (inc.value == i or inc.value == same) continue;
+                        if (same == NONE) {
+                            same = inc.value;
+                        } else {
+                            trivial = false;
+                        }
+                    }
+                    if (trivial and same != NONE) {
+                        canonical[i] = same;
+                        if (is_const.get(same)) {
+                            is_const.set(i);
+                            const_val[i] = const_val[same];
+                        }
+                        stats.folded += 1;
+                    }
+                },
+                .add,
+                .sub,
+                .mul,
+                .umulh,
+                .adds_c,
+                .subs_b,
+                .udiv,
+                .sdiv,
+                .urem,
+                .bit_and,
+                .bit_or,
+                .bit_xor,
+                .shl,
+                .lsr,
+                .asr,
+                .cmp_eq,
+                .cmp_ne,
+                .cmp_lt,
+                .cmp_le,
+                .cmp_ult,
+                .cmp_ule,
+                .fadd,
+                .fsub,
+                .fmul,
+                .fdiv,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
+                => {
+                    var a = canonical[lhss[i]];
+                    var b = canonical[rhss[i]];
+                    var cur_op = op;
 
-                        // 1. Constant folding when both operands are constants.
-                        if (is_const[a] != 0 and is_const[b] != 0) {
-                            if (foldBinop(cur_op, const_val[a], const_val[b])) |folded_val| {
+                    // Commutative canonicalization: place constants on RHS, otherwise smaller id on LHS.
+                    if (cur_op.isCommutative()) {
+                        const a_is_c = is_const.get(a);
+                        const b_is_c = is_const.get(b);
+                        if ((a_is_c and !b_is_c) or (a_is_c == b_is_c and a > b)) {
+                            const tmp = a;
+                            a = b;
+                            b = tmp;
+                        }
+                    }
+                    lhss[i] = a;
+                    rhss[i] = b;
+
+                    // 1. Constant folding when both operands are constants.
+                    if (is_const.get(a) and is_const.get(b)) {
+                        if (foldBinop(cur_op, const_val[a], const_val[b])) |folded_val| {
+                            ops[i] = .const_u64;
+                            lhss[i] = @truncate(folded_val);
+                            rhss[i] = @truncate(folded_val >> 32);
+                            auxs[i] = NONE;
+                            is_const.set(i);
+                            const_val[i] = folded_val;
+                            stats.folded += 1;
+                            if (!release) continue;
+                            const ckey: GvnKey = .{ .op = @backingInt(Op.const_u64), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                            const ex = gvnLookup(gvn_slots, gvn_mask, ckey);
+                            if (ex != NONE) {
+                                canonical[i] = ex;
+                                stats.cse_hits += 1;
+                            } else {
+                                try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, ckey, i);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // 2. Same-operand identities (x - x, x ^ x, x & x, x | x, x + x, cmp(x, x)).
+                    if (!release) continue;
+                    if (a == b) {
+                        switch (cur_op) {
+                            .sub, .subs_b, .bit_xor, .cmp_ne, .cmp_lt, .cmp_ult => {
                                 ops[i] = .const_u64;
-                                lhss[i] = @truncate(folded_val);
-                                rhss[i] = @truncate(folded_val >> 32);
+                                lhss[i] = 0;
+                                rhss[i] = 0;
                                 auxs[i] = NONE;
-                                is_const[i] = 1;
-                                const_val[i] = folded_val;
+                                is_const.set(i);
+                                const_val[i] = 0;
                                 stats.folded += 1;
-                                const ckey: GvnKey = .{ .op = @backingInt(Op.const_u64), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
-                                const ex = gvnLookup(gvn_slots, gvn_mask, ckey);
-                                if (ex != NONE) {
-                                    canonical[i] = ex;
-                                    stats.cse_hits += 1;
-                                } else {
-                                    try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, ckey, i);
-                                }
                                 continue;
-                            }
-                        }
-
-                        // 2. Same-operand identities (x - x, x ^ x, x & x, x | x, x + x, cmp(x, x)).
-                        if (a == b) {
-                            switch (cur_op) {
-                                .sub, .subs_b, .bit_xor, .cmp_ne, .cmp_lt, .cmp_ult => {
-                                    ops[i] = .const_u64;
-                                    lhss[i] = 0;
-                                    rhss[i] = 0;
-                                    auxs[i] = NONE;
-                                    is_const[i] = 1;
-                                    const_val[i] = 0;
-                                    stats.folded += 1;
-                                    continue;
-                                },
-                                .cmp_eq, .cmp_le, .cmp_ule => {
-                                    ops[i] = .const_u64;
-                                    lhss[i] = 1;
-                                    rhss[i] = 0;
-                                    auxs[i] = NONE;
-                                    is_const[i] = 1;
-                                    const_val[i] = 1;
-                                    stats.folded += 1;
-                                    continue;
-                                },
-                                .bit_and, .bit_or => {
-                                    canonical[i] = a;
-                                    is_const[i] = is_const[a];
+                            },
+                            .cmp_eq, .cmp_le, .cmp_ule => {
+                                ops[i] = .const_u64;
+                                lhss[i] = 1;
+                                rhss[i] = 0;
+                                auxs[i] = NONE;
+                                is_const.set(i);
+                                const_val[i] = 1;
+                                stats.folded += 1;
+                                continue;
+                            },
+                            .bit_and, .bit_or => {
+                                canonical[i] = a;
+                                if (is_const.get(a)) {
+                                    is_const.set(i);
                                     const_val[i] = const_val[a];
-                                    stats.folded += 1;
-                                    continue;
-                                },
-                                .add => {
-                                    // E-graph equivalence: x + x -> x << 1; and (y << k) + (y << k) -> y << (k + 1)!
-                                    if (a < orig_n and ops[a] == .shl and is_const[rhss[a]] != 0) {
-                                        const k = const_val[rhss[a]];
-                                        if (k < 63) {
-                                            const k1_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, @intCast(k + 1));
-                                            if (k1_id != NONE) {
-                                                cur_op = .shl;
-                                                a = lhss[a];
-                                                b = k1_id;
-                                                ops[i] = cur_op;
-                                                lhss[i] = a;
-                                                rhss[i] = b;
-                                                stats.strength_reduced += 1;
-                                            }
-                                        }
-                                    } else {
-                                        const one_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, 1);
-                                        if (one_id != NONE) {
+                                }
+                                stats.folded += 1;
+                                continue;
+                            },
+                            .add => {
+                                // E-graph equivalence: x + x -> x << 1; and (y << k) + (y << k) -> y << (k + 1)!
+                                if (a < orig_n and ops[a] == .shl and is_const.get(rhss[a])) {
+                                    const k = const_val[rhss[a]];
+                                    if (k < 63) {
+                                        const k1_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, @intCast(k + 1));
+                                        if (k1_id != NONE) {
                                             cur_op = .shl;
-                                            b = one_id;
+                                            a = lhss[a];
+                                            b = k1_id;
                                             ops[i] = cur_op;
                                             lhss[i] = a;
                                             rhss[i] = b;
                                             stats.strength_reduced += 1;
                                         }
                                     }
-                                },
-                                else => {},
-                            }
-                        }
-
-                        // 3. Algebraic identities & strength reductions with constant RHS.
-                        if (is_const[b] != 0) {
-                            const c = const_val[b];
-                            var simplified = false;
-                            switch (cur_op) {
-                                .add, .sub, .bit_or, .bit_xor, .shl, .lsr, .asr => {
-                                    if (c == 0) {
-                                        canonical[i] = a;
-                                        is_const[i] = is_const[a];
-                                        const_val[i] = const_val[a];
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    }
-                                },
-                                .mul => {
-                                    if (c == 0) {
-                                        ops[i] = .const_u64;
-                                        lhss[i] = 0;
-                                        rhss[i] = 0;
-                                        is_const[i] = 1;
-                                        const_val[i] = 0;
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    } else if (c == 1) {
-                                        canonical[i] = a;
-                                        is_const[i] = is_const[a];
-                                        const_val[i] = const_val[a];
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    } else if (c > 1 and (c & (c - 1)) == 0) {
-                                        const shift: u6 = @intCast(@ctz(c));
-                                        const shift_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, shift);
-                                        if (shift_id != NONE) {
-                                            cur_op = .shl;
-                                            b = shift_id;
-                                            ops[i] = .shl;
-                                            lhss[i] = a;
-                                            rhss[i] = b;
-                                            stats.strength_reduced += 1;
-                                        }
-                                    }
-                                },
-                                .udiv => {
-                                    if (c == 1) {
-                                        canonical[i] = a;
-                                        is_const[i] = is_const[a];
-                                        const_val[i] = const_val[a];
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    } else if (c > 1 and (c & (c - 1)) == 0) {
-                                        const shift: u6 = @intCast(@ctz(c));
-                                        const shift_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, shift);
-                                        if (shift_id != NONE) {
-                                            cur_op = .lsr;
-                                            b = shift_id;
-                                            ops[i] = .lsr;
-                                            lhss[i] = a;
-                                            rhss[i] = b;
-                                            stats.strength_reduced += 1;
-                                        }
-                                    }
-                                },
-                                .sdiv => {
-                                    if (c == 1) {
-                                        canonical[i] = a;
-                                        is_const[i] = is_const[a];
-                                        const_val[i] = const_val[a];
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    }
-                                },
-                                .urem => {
-                                    if (c == 1) {
-                                        ops[i] = .const_u64;
-                                        lhss[i] = 0;
-                                        rhss[i] = 0;
-                                        is_const[i] = 1;
-                                        const_val[i] = 0;
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    } else if (c > 1 and (c & (c - 1)) == 0 and (c - 1) < 64) {
-                                        const mask_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, @intCast(c - 1));
-                                        if (mask_id != NONE) {
-                                            cur_op = .bit_and;
-                                            b = mask_id;
-                                            ops[i] = .bit_and;
-                                            lhss[i] = a;
-                                            rhss[i] = b;
-                                            stats.strength_reduced += 1;
-                                        }
-                                    }
-                                },
-                                .bit_and => {
-                                    if (c == 0) {
-                                        ops[i] = .const_u64;
-                                        lhss[i] = 0;
-                                        rhss[i] = 0;
-                                        is_const[i] = 1;
-                                        const_val[i] = 0;
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    } else if (c == std.math.maxInt(u64)) {
-                                        canonical[i] = a;
-                                        is_const[i] = is_const[a];
-                                        const_val[i] = const_val[a];
-                                        stats.folded += 1;
-                                        simplified = true;
-                                    }
-                                },
-                                else => {},
-                            }
-                            if (simplified) continue;
-                        }
-
-                        // 4. Dominator-scoped GVN / CSE lookup.
-                        const key: GvnKey = .{ .op = @backingInt(cur_op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = NONE };
-                        const existing = gvnLookup(gvn_slots, gvn_mask, key);
-                        if (existing != NONE) {
-                            canonical[i] = existing;
-                            stats.cse_hits += 1;
-                        } else {
-                            try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
-                        }
-                    },
-                    .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
-                        const a = canonical[lhss[i]];
-                        lhss[i] = a;
-                        if (is_const[a] != 0) {
-                            const cv = const_val[a];
-                            const folded: ?u64 = switch (op) {
-                                .fneg => @bitCast(-@as(f64, @bitCast(cv))),
-                                .fsqrt => blk: {
-                                    const fv: f64 = @bitCast(cv);
-                                    break :blk if (fv >= 0.0) @bitCast(@sqrt(fv)) else null;
-                                },
-                                .u64_to_f64 => @bitCast(@as(f64, @floatFromInt(cv))),
-                                .i64_to_f64 => @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(cv))))),
-                                .f64_to_u64 => blk: {
-                                    const fv: f64 = @bitCast(cv);
-                                    break :blk if (std.math.isFinite(fv) and fv >= 0.0 and fv < 18446744073709551616.0) @as(u64, @intFromFloat(fv)) else null;
-                                },
-                                .f64_to_i64 => blk: {
-                                    const fv: f64 = @bitCast(cv);
-                                    break :blk if (std.math.isFinite(fv) and fv >= -9223372036854775808.0 and fv < 9223372036854775808.0) @bitCast(@as(i64, @intFromFloat(fv))) else null;
-                                },
-                                else => null,
-                            };
-                            if (folded) |folded_val| {
-                                ops[i] = .const_u64;
-                                lhss[i] = @truncate(folded_val);
-                                rhss[i] = @truncate(folded_val >> 32);
-                                auxs[i] = NONE;
-                                is_const[i] = 1;
-                                const_val[i] = folded_val;
-                                stats.folded += 1;
-                                const ckey: GvnKey = .{ .op = @backingInt(Op.const_u64), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
-                                const ex = gvnLookup(gvn_slots, gvn_mask, ckey);
-                                if (ex != NONE) {
-                                    canonical[i] = ex;
-                                    stats.cse_hits += 1;
                                 } else {
-                                    try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, ckey, i);
+                                    const one_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, 1);
+                                    if (one_id != NONE) {
+                                        cur_op = .shl;
+                                        b = one_id;
+                                        ops[i] = cur_op;
+                                        lhss[i] = a;
+                                        rhss[i] = b;
+                                        stats.strength_reduced += 1;
+                                    }
                                 }
-                                continue;
-                            }
+                            },
+                            else => {},
                         }
-                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = a, .rhs = NONE, .aux = NONE };
-                        const existing = gvnLookup(gvn_slots, gvn_mask, key);
-                        if (existing != NONE) {
-                            canonical[i] = existing;
-                            stats.cse_hits += 1;
-                        } else {
-                            try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
-                        }
-                    },
-                    .select => {
-                        const c = canonical[lhss[i]];
-                        const t = canonical[rhss[i]];
-                        const f = canonical[auxs[i]];
-                        lhss[i] = c;
-                        rhss[i] = t;
-                        auxs[i] = f;
-                        if (is_const[c] != 0) {
-                            const chosen = if (const_val[c] != 0) t else f;
-                            canonical[i] = chosen;
-                            is_const[i] = is_const[chosen];
-                            const_val[i] = const_val[chosen];
-                            stats.folded += 1;
-                        } else if (t == f) {
-                            canonical[i] = t;
-                            is_const[i] = is_const[t];
-                            const_val[i] = const_val[t];
-                            stats.folded += 1;
-                        } else {
-                            const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = c, .rhs = t, .aux = f };
-                            const existing = gvnLookup(gvn_slots, gvn_mask, key);
-                            if (existing != NONE) {
-                                canonical[i] = existing;
-                                stats.cse_hits += 1;
-                            } else {
-                                try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
-                            }
-                        }
-                    },
-                    .gep => {
-                        const base = canonical[lhss[i]];
-                        const idx_v = canonical[rhss[i]];
-                        lhss[i] = base;
-                        rhss[i] = idx_v;
-                        if (is_const[idx_v] != 0 and const_val[idx_v] == 0) {
-                            canonical[i] = base;
-                            stats.folded += 1;
-                        } else {
-                            const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = base, .rhs = idx_v, .aux = auxs[i] };
-                            const existing = gvnLookup(gvn_slots, gvn_mask, key);
-                            if (existing != NONE) {
-                                canonical[i] = existing;
-                                stats.cse_hits += 1;
-                            } else {
-                                try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
-                            }
-                        }
-                    },
-                    .load8, .load32, .load64, .store8, .store32, .store64 => {
-                        const is_store = op == .store8 or op == .store32 or op == .store64;
-                        const offset = if (is_store) &auxs[i] else &rhss[i];
-                        var ptr = canonical[lhss[i]];
-                        if (ptr < orig_n and ops[ptr] == .gep) {
-                            const g_idx = rhss[ptr];
-                            if (is_const[g_idx] != 0) {
-                                // Widen before scaling so negative index bit patterns and
-                                // oversized displacements cannot wrap into a u32 offset.
-                                const new_off = @as(u128, const_val[g_idx]) * auxs[ptr] + offset.*;
-                                if (new_off <= std.math.maxInt(u32)) {
-                                    ptr = lhss[ptr];
-                                    offset.* = @intCast(new_off);
-                                    stats.folded += 1;
-                                }
-                            }
-                        }
-                        lhss[i] = ptr;
-                        if (is_store) rhss[i] = canonical[rhss[i]];
-                    },
-                    .sfi_load8, .sfi_load64, .branch => {
-                        lhss[i] = canonical[lhss[i]];
-                    },
-                    .ret => {
-                        if (lhss[i] != NONE) lhss[i] = canonical[lhss[i]];
-                    },
-                    .sfi_store8, .sfi_store64 => {
-                        lhss[i] = canonical[lhss[i]];
-                        rhss[i] = canonical[rhss[i]];
-                    },
-                    .memchr => {
-                        lhss[i] = canonical[lhss[i]];
-                        rhss[i] = canonical[rhss[i]];
-                        auxs[i] = canonical[auxs[i]];
-                    },
-                    .call, .call_indirect, .syscall => {
-                        if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
-                        const start = lhss[i];
-                        const argc = rhss[i];
-                        for (func.call_args.items[start .. start + argc]) |*a| {
-                            a.* = canonical[a.*];
-                        }
-                    },
-                    .param, .stack_alloc, .block, .jump, .nop => {},
-                }
+                    }
 
-                const width: u8 = switch (op) {
-                    .load8, .store8 => 1,
-                    .load32, .store32 => 4,
-                    .load64, .store64 => 8,
-                    else => 0,
-                };
-                const ptr = lhss[i];
-                const direct = width != 0 and ptr < orig_n and ops[ptr] == .stack_alloc;
-                if (op == .load8 or op == .load32 or op == .load64) {
-                    if (!direct) continue;
-                    for (stores[0..stored]) |e| {
-                        if (e.slot != ptr or e.off != rhss[i] or e.width != width) continue;
-                        const v = e.val;
-                        // Narrow loads zero-extend even when both SSA types are u64.
-                        const mask: u64 = if (width == 1) 0xff else 0xffffffff;
-                        if (width == 8 or (is_const[v] != 0 and const_val[v] <= mask)) {
-                            canonical[i] = v;
-                            is_const[i] = is_const[v];
-                            const_val[i] = const_val[v];
-                        } else if (is_const[v] != 0) {
-                            const_val[i] = const_val[v] & mask;
-                            is_const[i] = 1;
-                            func.insts.set(i, Inst.makeConst(ty, const_val[i]));
-                        } else {
-                            const m = &narrow_masks[@intFromBool(width == 4)];
-                            if (m.* == NONE) {
-                                if (hoisted_consts.items.len == max_hoisted) break;
-                                m.* = @intCast(orig_n + hoisted_consts.items.len);
-                                try hoisted_consts.append(scratch, Inst.makeConst(.u64, mask));
-                                is_const[m.*] = 1;
-                                const_val[m.*] = mask;
+                    // 3. Algebraic identities & strength reductions with constant RHS.
+                    if (is_const.get(b)) {
+                        const c = const_val[b];
+                        var simplified = false;
+                        switch (cur_op) {
+                            .add, .sub, .bit_or, .bit_xor, .shl, .lsr, .asr => {
+                                if (c == 0) {
+                                    canonical[i] = a;
+                                    if (is_const.get(a)) {
+                                        is_const.set(i);
+                                        const_val[i] = const_val[a];
+                                    }
+                                    stats.folded += 1;
+                                    simplified = true;
+                                }
+                            },
+                            .mul => {
+                                if (c == 0) {
+                                    ops[i] = .const_u64;
+                                    lhss[i] = 0;
+                                    rhss[i] = 0;
+                                    is_const.set(i);
+                                    const_val[i] = 0;
+                                    stats.folded += 1;
+                                    simplified = true;
+                                } else if (c == 1) {
+                                    canonical[i] = a;
+                                    if (is_const.get(a)) {
+                                        is_const.set(i);
+                                        const_val[i] = const_val[a];
+                                    }
+                                    stats.folded += 1;
+                                    simplified = true;
+                                } else if (c > 1 and (c & (c - 1)) == 0) {
+                                    const shift: u6 = @intCast(@ctz(c));
+                                    const shift_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, shift);
+                                    if (shift_id != NONE) {
+                                        cur_op = .shl;
+                                        b = shift_id;
+                                        ops[i] = .shl;
+                                        lhss[i] = a;
+                                        rhss[i] = b;
+                                        stats.strength_reduced += 1;
+                                    }
+                                }
+                            },
+                            .udiv => {
+                                if (c == 1) {
+                                    canonical[i] = a;
+                                    if (is_const.get(a)) {
+                                        is_const.set(i);
+                                        const_val[i] = const_val[a];
+                                    }
+                                    stats.folded += 1;
+                                    simplified = true;
+                                } else if (c > 1 and (c & (c - 1)) == 0) {
+                                    const shift: u6 = @intCast(@ctz(c));
+                                    const shift_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, shift);
+                                    if (shift_id != NONE) {
+                                        cur_op = .lsr;
+                                        b = shift_id;
+                                        ops[i] = .lsr;
+                                        lhss[i] = a;
+                                        rhss[i] = b;
+                                        stats.strength_reduced += 1;
+                                    }
+                                }
+                            },
+                            .sdiv => {
+                                if (c == 1) {
+                                    canonical[i] = a;
+                                    if (is_const.get(a)) {
+                                        is_const.set(i);
+                                        const_val[i] = const_val[a];
+                                    }
+                                    stats.folded += 1;
+                                    simplified = true;
+                                }
+                            },
+                            .urem => {
+                                if (c == 1) {
+                                    ops[i] = .const_u64;
+                                    lhss[i] = 0;
+                                    rhss[i] = 0;
+                                    is_const.set(i);
+                                    const_val[i] = 0;
+                                    stats.folded += 1;
+                                    simplified = true;
+                                } else if (c > 1 and (c & (c - 1)) == 0 and (c - 1) < 64) {
+                                    const mask_id = try getSmallConst(scratch, orig_n, &hoisted_consts, &small_const_ids, is_const, const_val, @intCast(c - 1));
+                                    if (mask_id != NONE) {
+                                        cur_op = .bit_and;
+                                        b = mask_id;
+                                        ops[i] = .bit_and;
+                                        lhss[i] = a;
+                                        rhss[i] = b;
+                                        stats.strength_reduced += 1;
+                                    }
+                                }
+                            },
+                            .bit_and => {
+                                if (c == 0) {
+                                    ops[i] = .const_u64;
+                                    lhss[i] = 0;
+                                    rhss[i] = 0;
+                                    is_const.set(i);
+                                    const_val[i] = 0;
+                                    stats.folded += 1;
+                                    simplified = true;
+                                } else if (c == std.math.maxInt(u64)) {
+                                    canonical[i] = a;
+                                    if (is_const.get(a)) {
+                                        is_const.set(i);
+                                        const_val[i] = const_val[a];
+                                    }
+                                    stats.folded += 1;
+                                    simplified = true;
+                                }
+                            },
+                            else => {},
+                        }
+                        if (simplified) continue;
+                    }
+
+                    // 4. Dominator-scoped GVN / CSE lookup.
+                    const key: GvnKey = .{ .op = @backingInt(cur_op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = NONE };
+                    const existing = gvnLookup(gvn_slots, gvn_mask, key);
+                    if (existing != NONE) {
+                        canonical[i] = existing;
+                        stats.cse_hits += 1;
+                    } else {
+                        try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
+                    }
+                },
+                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
+                    const a = canonical[lhss[i]];
+                    lhss[i] = a;
+                    if (is_const.get(a)) {
+                        const cv = const_val[a];
+                        const folded: ?u64 = switch (op) {
+                            .fneg => @bitCast(-@as(f64, @bitCast(cv))),
+                            .fsqrt => blk: {
+                                const fv: f64 = @bitCast(cv);
+                                break :blk if (fv >= 0.0) @bitCast(@sqrt(fv)) else null;
+                            },
+                            .u64_to_f64 => @bitCast(@as(f64, @floatFromInt(cv))),
+                            .i64_to_f64 => @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(cv))))),
+                            .f64_to_u64 => blk: {
+                                const fv: f64 = @bitCast(cv);
+                                break :blk if (std.math.isFinite(fv) and fv >= 0.0 and fv < 18446744073709551616.0) @as(u64, @intFromFloat(fv)) else null;
+                            },
+                            .f64_to_i64 => blk: {
+                                const fv: f64 = @bitCast(cv);
+                                break :blk if (std.math.isFinite(fv) and fv >= -9223372036854775808.0 and fv < 9223372036854775808.0) @bitCast(@as(i64, @intFromFloat(fv))) else null;
+                            },
+                            else => null,
+                        };
+                        if (folded) |folded_val| {
+                            ops[i] = .const_u64;
+                            lhss[i] = @truncate(folded_val);
+                            rhss[i] = @truncate(folded_val >> 32);
+                            auxs[i] = NONE;
+                            is_const.set(i);
+                            const_val[i] = folded_val;
+                            stats.folded += 1;
+                            if (!release) continue;
+                            const ckey: GvnKey = .{ .op = @backingInt(Op.const_u64), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
+                            const ex = gvnLookup(gvn_slots, gvn_mask, ckey);
+                            if (ex != NONE) {
+                                canonical[i] = ex;
+                                stats.cse_hits += 1;
+                            } else {
+                                try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, ckey, i);
                             }
-                            ops[i] = .bit_and;
-                            lhss[i] = v;
-                            rhss[i] = m.*;
+                            continue;
+                        }
+                    }
+                    if (!release) continue;
+                    const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = a, .rhs = NONE, .aux = NONE };
+                    const existing = gvnLookup(gvn_slots, gvn_mask, key);
+                    if (existing != NONE) {
+                        canonical[i] = existing;
+                        stats.cse_hits += 1;
+                    } else {
+                        try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
+                    }
+                },
+                .select => {
+                    const c = canonical[lhss[i]];
+                    const t = canonical[rhss[i]];
+                    const f = canonical[auxs[i]];
+                    lhss[i] = c;
+                    rhss[i] = t;
+                    auxs[i] = f;
+                    if (is_const.get(c)) {
+                        const chosen = if (const_val[c] != 0) t else f;
+                        canonical[i] = chosen;
+                        if (is_const.get(chosen)) {
+                            is_const.set(i);
+                            const_val[i] = const_val[chosen];
                         }
                         stats.folded += 1;
-                        break;
+                    } else if (t == f) {
+                        canonical[i] = t;
+                        if (is_const.get(t)) {
+                            is_const.set(i);
+                            const_val[i] = const_val[t];
+                        }
+                        stats.folded += 1;
+                    } else {
+                        if (!release) continue;
+                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = c, .rhs = t, .aux = f };
+                        const existing = gvnLookup(gvn_slots, gvn_mask, key);
+                        if (existing != NONE) {
+                            canonical[i] = existing;
+                            stats.cse_hits += 1;
+                        } else {
+                            try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
+                        }
                     }
-                } else if (direct or op == .store8 or op == .store32 or op == .store64 or
-                    op == .sfi_store8 or op == .sfi_store64 or op == .call or
-                    op == .call_indirect or op == .syscall or op == .memchr)
-                {
-                    const off = auxs[i];
-                    var kept: usize = 0;
-                    for (stores[0..stored]) |e| {
-                        const kill = if (direct)
-                            e.slot == ptr and @as(u64, e.off) + e.width > off and @as(u64, off) + width > e.off
-                        else
-                            !local[e.slot];
-                        if (kill) continue;
-                        stores[kept] = e;
-                        kept += 1;
+                },
+                .gep => {
+                    const base = canonical[lhss[i]];
+                    const idx_v = canonical[rhss[i]];
+                    lhss[i] = base;
+                    rhss[i] = idx_v;
+                    if (is_const.get(idx_v) and const_val[idx_v] == 0) {
+                        canonical[i] = base;
+                        stats.folded += 1;
+                    } else {
+                        if (!release) continue;
+                        const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = base, .rhs = idx_v, .aux = auxs[i] };
+                        const existing = gvnLookup(gvn_slots, gvn_mask, key);
+                        if (existing != NONE) {
+                            canonical[i] = existing;
+                            stats.cse_hits += 1;
+                        } else {
+                            try gvnInsert(gvn_slots, gvn_mask, &undo_slots, scratch, key, i);
+                        }
                     }
-                    stored = kept;
-                    if (direct) {
-                        // Forgetting an old fact on overflow is conservative.
-                        if (stored == stores.len) stored -= 1;
-                        stores[stored] = .{ .slot = ptr, .off = off, .width = width, .val = rhss[i] };
-                        stored += 1;
+                },
+                .load8, .load32, .load64, .store8, .store32, .store64 => {
+                    const is_store = op == .store8 or op == .store32 or op == .store64;
+                    const offset = if (is_store) &auxs[i] else &rhss[i];
+                    var ptr = canonical[lhss[i]];
+                    var hops: usize = 0;
+                    while (hops < 4 and ptr < orig_n and ops[ptr] == .gep) : (hops += 1) {
+                        const g_idx = rhss[ptr];
+                        if (!is_const.get(g_idx)) break;
+                        // Widen before scaling so negative index bit patterns and
+                        // oversized displacements cannot wrap into a u32 offset.
+                        const new_off = @as(u128, const_val[g_idx]) * auxs[ptr] + offset.*;
+                        if (new_off > std.math.maxInt(u32)) break;
+                        ptr = canonical[lhss[ptr]];
+                        offset.* = @intCast(new_off);
+                        stats.folded += 1;
                     }
+                    lhss[i] = ptr;
+                    if (is_store) rhss[i] = canonical[rhss[i]];
+                },
+                .sfi_load8, .sfi_load64, .branch => {
+                    lhss[i] = canonical[lhss[i]];
+                },
+                .ret => {
+                    if (lhss[i] != NONE) lhss[i] = canonical[lhss[i]];
+                },
+                .sfi_store8, .sfi_store64 => {
+                    lhss[i] = canonical[lhss[i]];
+                    rhss[i] = canonical[rhss[i]];
+                },
+                .memchr => {
+                    lhss[i] = canonical[lhss[i]];
+                    rhss[i] = canonical[rhss[i]];
+                    auxs[i] = canonical[auxs[i]];
+                },
+                .call, .call_indirect, .syscall => {
+                    if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
+                    const start = lhss[i];
+                    const argc = rhss[i];
+                    for (func.call_args.items[start .. start + argc]) |*a| {
+                        a.* = canonical[a.*];
+                    }
+                },
+                .param, .stack_alloc, .block, .jump, .nop => {},
+            }
+
+            const width: u8 = switch (op) {
+                .load8, .store8 => 1,
+                .load32, .store32 => 4,
+                .load64, .store64 => 8,
+                else => 0,
+            };
+            const ptr = lhss[i];
+            if (op == .store8 or op == .store32 or op == .store64) {
+                try stores.store(i, width);
+            } else if (width != 0 and ptr < orig_n and ops[ptr] == .stack_alloc) {
+                if (stores.get(ptr, rhss[i], width)) |v| {
+                    const mask: u64 = if (width == 1) 0xff else 0xffffffff;
+                    if (width == 8 or (is_const.get(v) and const_val[v] <= mask)) {
+                        canonical[i] = v;
+                        if (is_const.get(v)) {
+                            is_const.set(i);
+                            const_val[i] = const_val[v];
+                        }
+                    } else if (is_const.get(v)) {
+                        const_val[i] = const_val[v] & mask;
+                        is_const.set(i);
+                        func.insts.set(i, Inst.makeConst(ty, const_val[i]));
+                    } else {
+                        const m = &narrow_masks[@intFromBool(width == 4)];
+                        if (m.* == NONE) {
+                            if (hoisted_consts.items.len == max_hoisted) continue;
+                            m.* = @intCast(orig_n + hoisted_consts.items.len);
+                            try hoisted_consts.append(scratch, Inst.makeConst(.u64, mask));
+                            is_const.set(m.*);
+                            const_val[m.*] = mask;
+                        }
+                        ops[i] = .bit_and;
+                        lhss[i] = v;
+                        rhss[i] = m.*;
+                    }
+                    stats.folded += 1;
                 }
             }
         }
-
-        if (frame.next_child != NONE) {
-            const child = frame.next_child;
-            frame.next_child = next_sibling[child];
-            dfs.appendAssumeCapacity(.{
-                .blk = child,
-                .undo_mark = 0,
-                .next_child = first_child[child],
-                .entered = false,
-            });
-        } else {
-            // LIFO rollback of dominator-scoped GVN insertions.
-            while (undo_slots.items.len > frame.undo_mark) {
-                const slot_idx = undo_slots.pop().?;
-                gvn_slots[slot_idx].val = NONE;
-            }
-            _ = dfs.pop();
-        }
+        try stores.flush();
     }
 
-    // Resolve back-edge phi incoming operands now that all blocks have been canonicalized.
-    for (func.phi_incomings.items) |*inc| {
-        if (inc.value < cap_vals) {
-            var cur = inc.value;
-            while (canonical[cur] != cur) cur = canonical[cur];
-            inc.value = cur;
+    // Reuse the dead constant flags as traversal marks.
+    const visited = is_const;
+    visited.clearAll();
+    // Forward block references can leave chains. Flatten once before DCE.
+    for (canonical[0..orig_n], 0..) |parent, id| {
+        if (parent == id) continue;
+        var root = parent;
+        // Unreachable cycles of trivial phis may have no external value.
+        while (canonical[root] != root and !visited.get(root)) {
+            visited.set(root);
+            root = canonical[root];
+        }
+        canonical[root] = root;
+        var cur: ValueId = @intCast(id);
+        while (cur != root) {
+            const next = canonical[cur];
+            canonical[cur] = root;
+            cur = next;
         }
     }
+    for (func.phi_incomings.items) |*inc| inc.value = canonical[inc.value];
 
+    if (has_candidate) {
+        escapes.canon = canonical;
+        escapes.scan(true);
+    }
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
-    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len]);
+    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, module_opt, if (release) dom else null, hot_cold_layout, &stats);
     stats.dce_removed = removed;
     return stats;
 }
@@ -1279,20 +1638,125 @@ fn foldBinop(op: Op, a: u64, b: u64) ?u64 {
     };
 }
 
+const BlockOrder = struct {
+    order: []BlockId = &.{},
+    inverse: []BlockId = &.{},
+
+    fn map(self: BlockOrder, id: BlockId) BlockId {
+        return if (self.inverse.len == 0) id else self.inverse[id];
+    }
+
+    // Consume the permutation one cycle at a time without copying the block table.
+    fn apply(self: BlockOrder, func: *Function) void {
+        for (self.order, 0..) |src, dst| {
+            if (src == dst) continue;
+            const first = func.blocks.items[dst];
+            var i = dst;
+            while (self.order[i] != dst) {
+                const next = self.order[i];
+                func.blocks.items[i] = func.blocks.items[next];
+                self.order[i] = @intCast(i);
+                i = next;
+            }
+            func.blocks.items[i] = first;
+            self.order[i] = @intCast(i);
+        }
+        for (func.block_preds.items) |*pred| pred.* = self.map(pred.*);
+    }
+};
+
+fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, module_opt: ?*const Module, dom_opt: ?DomInfo) !BlockOrder {
+    const n = func.blocks.items.len;
+    if (n < 2) return .{};
+    const order = try scratch.alloc(BlockId, n);
+    const inverse = try scratch.alloc(BlockId, n);
+    const nums = if (dom_opt) |dom| dom.rpo_num else inverse;
+    const rpo = if (dom_opt) |dom| dom.rpo_order else blk: {
+        const ids = try scratch.alloc(BlockId, n);
+        const len = try computeRpo(scratch, func, ids, nums);
+        break :blk ids[0..len];
+    };
+    const cold = try l1.DenseBitset.init(scratch, n);
+    for (nums, 0..) |num, b| {
+        if (num == NONE) cold.set(b);
+    }
+    // Grow a successor-closed set. Entry is never cold, even on a back-edge.
+    const ops = func.insts.items(.op);
+    const rhs = func.insts.items(.rhs);
+    const aux = func.insts.items(.aux);
+    for (0..2) |_| {
+        var i = rpo.len;
+        while (i > 1) {
+            i -= 1;
+            const b = rpo[i];
+            const block = func.blocks.items[b];
+            if (cold.get(b) or block.inst_end <= block.inst_start) continue;
+            const end = block.inst_end - 1;
+            const f = aux[end];
+            const t = rhs[end];
+            if (switch (ops[end]) {
+                .ret => func.isColdBlock(b, module_opt),
+                .jump => f < n and f != 0 and cold.get(f),
+                .branch => t < n and f < n and t != 0 and f != 0 and cold.get(t) and cold.get(f),
+                else => false,
+            }) cold.set(b);
+        }
+    }
+    var cursor: usize = 0;
+    for ([_]bool{ false, true }) |tail| {
+        for (rpo) |b| {
+            if (cold.get(b) != tail) continue;
+            order[cursor] = b;
+            cursor += 1;
+        }
+    }
+    for (nums, 0..) |num, b| {
+        if (num != NONE) continue;
+        order[cursor] = @intCast(b);
+        cursor += 1;
+    }
+    var changed = false;
+    for (order, 0..) |b, i| {
+        inverse[b] = @intCast(i);
+        changed = changed or b != i;
+    }
+    return if (changed) .{ .order = order, .inverse = inverse } else .{};
+}
+
+pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, module_opt: ?*const Module) !bool {
+    var slab = try l1.L1ScratchSlab.init(allocator);
+    defer slab.deinit(allocator);
+    const scratch = slab.allocator();
+    const layout = try computeHotColdBlockOrder(scratch, func, module_opt, null);
+    if (layout.order.len == 0) return false;
+    const canonical = try scratch.alloc(ValueId, func.insts.len);
+    const live = try l1.DenseBitset.init(scratch, func.insts.len);
+    for (canonical, 0..) |*v, i| {
+        v.* = @intCast(i);
+        live.set(i);
+    }
+    _ = try emitCompact(allocator, scratch, func, &.{}, canonical, live, layout);
+    return true;
+}
+
 /// O(n) backward liveness DCE & dense compaction into a clean `std.MultiArrayList(Inst)`.
 fn compactAndDce(
     allocator: Allocator,
     scratch: Allocator,
     func: *Function,
-    local: []const bool,
+    local: l1.DenseBitset,
     hoisted_consts: []const Inst,
     canonical: []const ValueId,
+    has_stack_alloc: bool,
+    module_opt: ?*const Module,
+    dom_opt: ?DomInfo,
+    hot_cold_layout: bool,
+    stats: *OptStats,
 ) !u32 {
     const orig_n = func.insts.len;
     const total_n = orig_n + hoisted_consts.len;
 
-    const live = try scratch.alloc(u8, total_n);
-    @memset(live, 0);
+    const live = try l1.DenseBitset.init(scratch, total_n);
 
     var worklist: std.ArrayListUnmanaged(ValueId) = .empty;
     try worklist.ensureTotalCapacity(scratch, total_n);
@@ -1303,28 +1767,27 @@ fn compactAndDce(
     const auxs = func.insts.items(.aux);
 
     const mark = struct {
-        inline fn f(lv: []u8, wl: *std.ArrayListUnmanaged(ValueId), canon: []const ValueId, v_in: ValueId) void {
-            if (v_in == NONE or v_in >= lv.len) return;
+        inline fn f(lv: l1.DenseBitset, wl: *std.ArrayListUnmanaged(ValueId), canon: []const ValueId, v_in: ValueId) void {
+            if (v_in == NONE or v_in >= lv.bit_len) return;
             var v = v_in;
             while (canon[v] != v) v = canon[v];
-            if (lv[v] == 0) {
-                lv[v] = 1;
+            if (!lv.testAndSet(v)) {
                 wl.appendAssumeCapacity(v);
             }
         }
     }.f;
 
     // Slot ids and store ids are disjoint, so heads and links share one array.
-    const links = try scratch.alloc(ValueId, total_n);
+    const links: []ValueId = if (has_stack_alloc) try scratch.alloc(ValueId, total_n) else &.{};
     @memset(links, NONE);
     // Seed with all side-effecting roots and params (preserve params for ABI clarity).
     for (0..orig_n) |i| {
         const op = ops[i];
-        if ((op == .store8 or op == .store32 or op == .store64) and local[lhss[i]]) {
+        if ((op == .store8 or op == .store32 or op == .store64) and has_stack_alloc and local.get(lhss[i])) {
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting()) {
-            live[i] = 1;
+            live.set(i);
             worklist.appendAssumeCapacity(@intCast(i));
         }
     }
@@ -1335,7 +1798,7 @@ fn compactAndDce(
         if (id >= orig_n) continue; // Hoisted const has no operands.
         if (ops[id] == .load8 or ops[id] == .load32 or ops[id] == .load64) {
             const slot = lhss[id];
-            if (local[slot]) {
+            if (has_stack_alloc and local.get(slot)) {
                 var store = links[slot];
                 links[slot] = NONE;
                 while (store != NONE) : (store = links[store]) {
@@ -1410,66 +1873,90 @@ fn compactAndDce(
         }
     }
 
-    // Compact live instructions into a fresh MultiArrayList(Inst).
-    const remap = try scratch.alloc(ValueId, total_n);
+    const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, module_opt, dom_opt) else .{};
+    if (layout.order.len != 0) stats.blocks_reordered += 1;
+    return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout);
+}
+
+fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: l1.DenseBitset, layout: BlockOrder) !u32 {
+    const orig_n = func.insts.len;
+    const total_n = canonical.len;
+    const ops = func.insts.items(.op);
+    const live_count = live.popCount();
+    const in_place = live_count == orig_n and hoisted_consts.len == 0 and layout.order.len == 0;
+    if (in_place) {
+        for (canonical, 0..) |v, i| {
+            if (v != i) break;
+        } else return 0;
+    }
+
+    const remap: []ValueId = if (in_place) &.{} else try scratch.alloc(ValueId, total_n);
     @memset(remap, NONE);
 
     var new_insts: std.MultiArrayList(Inst) = .{};
-    errdefer new_insts.deinit(allocator);
-    try new_insts.ensureTotalCapacity(allocator, total_n);
+    errdefer if (!in_place) new_insts.deinit(allocator);
 
     var new_phi_incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty;
     errdefer new_phi_incomings.deinit(allocator);
     var new_call_args: std.ArrayListUnmanaged(ValueId) = .empty;
     errdefer new_call_args.deinit(allocator);
+    if (in_place) {
+        new_insts = func.insts;
+    } else {
+        try new_insts.setCapacity(allocator, live_count);
+        if (func.phi_incomings.items.len > 0)
+            try new_phi_incomings.ensureTotalCapacity(allocator, func.phi_incomings.items.len);
+        if (func.call_args.items.len > 0)
+            try new_call_args.ensureTotalCapacity(allocator, func.call_args.items.len);
 
-    for (func.blocks.items, 0..) |*blk, b_idx| {
-        const old_start = blk.inst_start;
-        const old_end = blk.inst_end;
-        const new_start: u32 = @intCast(new_insts.len);
+        if (layout.order.len != 0) layout.apply(func);
+        for (func.blocks.items, 0..) |*blk, b_idx| {
+            const old_start = blk.inst_start;
+            const old_end = blk.inst_end;
+            const new_start: u32 = @intCast(new_insts.len);
 
-        // Emit block header.
-        new_insts.appendAssumeCapacity(func.insts.get(old_start));
+            // Emit block header.
+            new_insts.appendAssumeCapacity(func.insts.get(old_start));
 
-        // Emit any live phis first (must immediately follow block header).
-        var i: u32 = old_start + 1;
-        while (i < old_end and ops[i] == .phi) : (i += 1) {
-            if (live[i] == 0) continue;
-            const new_id: ValueId = @intCast(new_insts.len);
-            remap[i] = new_id;
-            new_insts.appendAssumeCapacity(func.insts.get(i));
-        }
-
-        // In block 0, emit any live hoisted constants right after phis so they dominate all blocks.
-        if (b_idx == 0) {
-            for (hoisted_consts, 0..) |h_inst, h_idx| {
-                const old_h_id = orig_n + h_idx;
-                if (live[old_h_id] == 0) continue;
+            // Emit any live phis first (must immediately follow block header).
+            var i: u32 = old_start + 1;
+            while (i < old_end and ops[i] == .phi) : (i += 1) {
+                if (!live.get(i)) continue;
                 const new_id: ValueId = @intCast(new_insts.len);
-                remap[old_h_id] = new_id;
-                new_insts.appendAssumeCapacity(h_inst);
+                remap[i] = new_id;
+                new_insts.appendAssumeCapacity(func.insts.get(i));
             }
-        }
 
-        // Emit remaining live body instructions.
-        while (i < old_end) : (i += 1) {
-            if (live[i] == 0) continue;
-            const new_id: ValueId = @intCast(new_insts.len);
-            remap[i] = new_id;
-            new_insts.appendAssumeCapacity(func.insts.get(i));
-        }
+            // In block 0, emit any live hoisted constants right after phis so they dominate all blocks.
+            if (b_idx == 0) {
+                for (hoisted_consts, 0..) |h_inst, h_idx| {
+                    const old_h_id = orig_n + h_idx;
+                    if (!live.get(old_h_id)) continue;
+                    const new_id: ValueId = @intCast(new_insts.len);
+                    remap[old_h_id] = new_id;
+                    new_insts.appendAssumeCapacity(h_inst);
+                }
+            }
 
-        blk.inst_start = new_start;
-        blk.inst_end = @intCast(new_insts.len);
+            // Emit remaining live body instructions.
+            while (i < old_end) : (i += 1) {
+                if (!live.get(i)) continue;
+                const new_id: ValueId = @intCast(new_insts.len);
+                remap[i] = new_id;
+                new_insts.appendAssumeCapacity(func.insts.get(i));
+            }
+
+            blk.inst_start = new_start;
+            blk.inst_end = @intCast(new_insts.len);
+        }
     }
-
     // Remap all operand references in the compacted instruction stream.
     const resolveNew = struct {
         inline fn f(canon: []const ValueId, map: []const ValueId, v_in: ValueId) ValueId {
             if (v_in == NONE) return NONE;
             var v = v_in;
             while (canon[v] != v) v = canon[v];
-            return map[v];
+            return if (map.len == 0) v else map[v];
         }
     }.f;
 
@@ -1479,6 +1966,14 @@ fn compactAndDce(
     const n_auxs = new_insts.items(.aux);
 
     for (0..new_insts.len) |idx| {
+        switch (n_ops[idx]) {
+            .block, .phi, .jump => n_auxs[idx] = layout.map(n_auxs[idx]),
+            .branch => {
+                n_auxs[idx] = layout.map(n_auxs[idx]);
+                n_rhss[idx] = layout.map(n_rhss[idx]);
+            },
+            else => {},
+        }
         switch (n_ops[idx]) {
             .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
             .add,
@@ -1531,10 +2026,14 @@ fn compactAndDce(
             .phi => {
                 const old_start = n_lhss[idx];
                 const count = n_rhss[idx];
+                if (in_place) {
+                    for (func.phi_incomings.items[old_start .. old_start + count]) |*inc| inc.value = resolveNew(canonical, remap, inc.value);
+                    continue;
+                }
                 const new_start: u32 = @intCast(new_phi_incomings.items.len);
                 for (func.phi_incomings.items[old_start .. old_start + count]) |inc| {
                     try new_phi_incomings.append(allocator, .{
-                        .block = inc.block,
+                        .block = layout.map(inc.block),
                         .value = resolveNew(canonical, remap, inc.value),
                     });
                 }
@@ -1544,6 +2043,10 @@ fn compactAndDce(
                 if (n_ops[idx] == .call_indirect) n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
                 const old_start = n_lhss[idx];
                 const argc = n_rhss[idx];
+                if (in_place) {
+                    for (func.call_args.items[old_start .. old_start + argc]) |*arg| arg.* = resolveNew(canonical, remap, arg.*);
+                    continue;
+                }
                 const new_start: u32 = @intCast(new_call_args.items.len);
                 for (func.call_args.items[old_start .. old_start + argc]) |a| {
                     try new_call_args.append(allocator, resolveNew(canonical, remap, a));
@@ -1553,6 +2056,7 @@ fn compactAndDce(
         }
     }
 
+    if (in_place) return 0;
     const removed: u32 = if (orig_n > new_insts.len) @intCast(orig_n - new_insts.len) else 0;
 
     func.insts.deinit(allocator);
@@ -1581,7 +2085,8 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
     const scratch = scratch_arena.allocator();
 
     // Classify eligible straight-line pure/leaf callees (`bb0 -> jump* -> ret`, no branches/loops/calls).
-    const eligible = try scratch.alloc(bool, n_fns);
+    var eligible = try l1.DenseBitset.init(scratch, n_fns);
+    defer eligible.deinit(scratch);
     for (module.functions.items, 0..) |*f, fi| {
         var ok = f.blocks.items.len >= 1 and f.blocks.items.len <= 8 and f.insts.len <= max_insts and f.insts.len >= 2;
         if (ok) {
@@ -1644,19 +2149,21 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
             }
             if (!reached_ret) ok = false;
         }
-        eligible[fi] = ok;
+        if (ok) eligible.set(fi);
     }
 
     var inlined_count: u32 = 0;
 
     for (module.functions.items, 0..) |*caller, caller_idx| {
+        const ahead = caller_idx + l1.PREFETCH_DISTANCE;
+        if (ahead < n_fns) l1.FrontierPrefetch.prefetchFunction(&module.functions.items[ahead]);
         if (caller.insts.len > 8192) continue;
         const c_ops = caller.insts.items(.op);
         const c_auxs = caller.insts.items(.aux);
         var added: usize = 0;
         var has_inlineable = false;
         for (0..caller.insts.len) |i| {
-            if (c_ops[i] == .call and c_auxs[i] != caller_idx and c_auxs[i] < n_fns and eligible[c_auxs[i]]) {
+            if (c_ops[i] == .call and c_auxs[i] != caller_idx and c_auxs[i] < n_fns and eligible.get(c_auxs[i])) {
                 has_inlineable = true;
                 added += module.functions.items[c_auxs[i]].insts.len - 2;
                 if (added > 4096) break;
@@ -1704,7 +2211,7 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
             var i: u32 = old_start;
             while (i < old_end) : (i += 1) {
                 const inst = caller.insts.get(i);
-                if (inst.op == .call and inst.aux != caller_idx and inst.aux < n_fns and eligible[inst.aux]) {
+                if (inst.op == .call and inst.aux != caller_idx and inst.aux < n_fns and eligible.get(inst.aux)) {
                     const callee = &module.functions.items[inst.aux];
                     const call_args = caller.callArgsOf(i);
                     const callee_map = try scratch.alloc(ValueId, callee.insts.len);
@@ -1801,7 +2308,7 @@ fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts:
 
         for (0..orig_n) |old_i| {
             const old_op = c_ops[old_i];
-            if (old_op == .call and c_auxs[old_i] != caller_idx and c_auxs[old_i] < n_fns and eligible[c_auxs[old_i]]) {
+            if (old_op == .call and c_auxs[old_i] != caller_idx and c_auxs[old_i] < n_fns and eligible.get(c_auxs[old_i])) {
                 continue; // Already spliced and remapped!
             }
             const ni = remap[old_i];
@@ -1997,14 +2504,37 @@ fn mergeStats(total: *OptStats, s: OptStats) void {
     total.cse_hits += s.cse_hits;
     total.strength_reduced += s.strength_reduced;
     total.dce_removed += s.dce_removed;
+    total.blocks_reordered += s.blocks_reordered;
+    total.l1_slab_hits += s.l1_slab_hits;
+    total.l1_overflow_allocs += s.l1_overflow_allocs;
 }
 
-fn runBatch(comptime optimize: bool, allocator: Allocator, module: if (optimize) *Module else *const Module, modified: ?[]const bool) (if (optimize) anyerror else ValidateError)!OptStats {
-    const Failure = if (optimize) anyerror else ValidateError;
+pub const OptLevel = enum { dev, release };
+pub const OptimizeOptions = struct {
+    level: OptLevel = .release,
+    jobs: u32 = 0,
+    hot_cold_layout: bool = true,
+};
+
+// A null level selects read-only validation.
+fn runBatch(
+    comptime level: ?OptLevel,
+    allocator: Allocator,
+    module: if (level != null) *Module else *const Module,
+    modified: ?[]const bool,
+    jobs: u32,
+    pool_opt: ?*work_pool.WorkPool,
+    slabs_opt: ?*l1.L1SlabPool,
+    layout: bool,
+) (if (level != null) anyerror else ValidateError)!OptStats {
+    const Failure = if (level != null) anyerror else ValidateError;
     const Batch = struct {
         order: []usize,
+        claimed: []std.atomic.Value(bool),
         mod: @TypeOf(module),
         output: OutputAllocator,
+        slabs: *l1.L1SlabPool,
+        layout_enabled: bool,
         errors: [64]?Failure = @splat(null),
         stats: [64]OptStats = @splat(.{}),
 
@@ -2015,15 +2545,29 @@ fn runBatch(comptime optimize: bool, allocator: Allocator, module: if (optimize)
         fn run(self: *@This(), index: usize, worker: *work_pool.WorkerCtx) void {
             const id = worker.worker_id;
             if (self.errors[id] != null) return;
+            // An optimizer permanently claims its index before replacing buffers.
+            // The one lookahead reader can borrow an unclaimed index briefly.
+            if (level == null) {
+                l1.FrontierPrefetch.prefetchFunctionAhead(self.mod.functions.items, self.order, index);
+            } else {
+                const ahead = index + l1.PREFETCH_DISTANCE;
+                if (ahead < self.order.len and !self.claimed[ahead].swap(true, .acquire)) {
+                    l1.FrontierPrefetch.prefetchFunctionAhead(self.mod.functions.items, self.order, index);
+                    self.claimed[ahead].store(false, .release);
+                }
+                while (self.claimed[index].swap(true, .acquire)) std.atomic.spinLoopHint();
+            }
+            const slab = self.slabs.slabFor(id);
+            defer slab.reset();
             const f = &self.mod.functions.items[self.order[index]];
-            if (optimize) {
-                const stats = optimizeFunc(self.output.allocator(), f) catch |err| {
+            if (level) |mode| {
+                const stats = optimizeFuncWithSlab(mode, self.output.allocator(), f, slab, self.mod, self.layout_enabled) catch |err| {
                     self.errors[id] = err;
                     return;
                 };
                 mergeStats(&self.stats[id], stats);
             } else {
-                validateFunc(std.heap.smp_allocator, f, self.mod) catch |err| {
+                validateFuncWithScratch(slab.allocator(), f, self.mod) catch |err| {
                     self.errors[id] = err;
                 };
             }
@@ -2038,37 +2582,66 @@ fn runBatch(comptime optimize: bool, allocator: Allocator, module: if (optimize)
         count += 1;
     }
     const order = indices[0..count];
+    const claimed = try allocator.alloc(std.atomic.Value(bool), if (level == null) 0 else count);
+    defer allocator.free(claimed);
+    @memset(claimed, .init(false));
     std.mem.sortUnstable(usize, order, module, Batch.heavier);
-    const lease = work_pool.acquireSharedPool() catch |err| {
-        if (optimize) return err;
+    const lease = if (pool_opt == null) work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), jobs) catch |err| {
+        if (level != null) return err;
         return error.OutOfMemory;
+    } else null;
+    defer if (lease) |owned| owned.release();
+    const pool = pool_opt orelse lease.?.pool;
+    var local_slabs = if (slabs_opt == null) try l1.L1SlabPool.init(std.heap.smp_allocator, std.heap.smp_allocator, pool.threadCount()) else null;
+    defer if (local_slabs) |*owned| owned.deinit();
+    var batch = Batch{
+        .order = order,
+        .claimed = claimed,
+        .mod = module,
+        .output = .{ .child = allocator },
+        .slabs = slabs_opt orelse &local_slabs.?,
+        .layout_enabled = layout,
     };
-    defer lease.release();
-    var batch = Batch{ .order = order, .mod = module, .output = .{ .child = allocator } };
-    lease.pool.parallelForLpt(order.len, &batch, Batch.run);
+    pool.parallelForLpt(order.len, &batch, Batch.run);
     var total: OptStats = .{};
     for (batch.errors, batch.stats) |failure, stats| {
         if (failure) |err| return err;
         mergeStats(&total, stats);
     }
+    if (local_slabs) |*owned| total.recordSlab(owned.collectStats());
     return total;
 }
 
 pub fn optimizeModule(allocator: Allocator, module: *Module) !OptStats {
+    return optimizeModuleWithOptions(allocator, module, .{ .level = .release });
+}
+
+pub fn optimizeModuleWithOptions(allocator: Allocator, module: *Module, opts: OptimizeOptions) !OptStats {
+    if (opts.level == .dev) return runBatch(.dev, allocator, module, null, opts.jobs, null, null, opts.hot_cold_layout);
+    const parallel = opts.jobs != 0 or module.functions.items.len >= 12;
+    const lease = if (parallel) try work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), opts.jobs) else null;
+    defer if (lease) |owned| owned.release();
+    const workers = if (lease) |owned| owned.pool.threadCount() else 1;
+    var slab_pool = try l1.L1SlabPool.init(std.heap.smp_allocator, std.heap.smp_allocator, workers);
+    defer slab_pool.deinit();
     var total: OptStats = .{};
     const modified = try allocator.alloc(bool, module.functions.items.len);
     defer allocator.free(modified);
     @memset(modified, true);
     for (0..4) |round| {
         if (round != 0 and try inlineSmallFunctionsTracked(allocator, module, 155, modified) == 0) break;
-        if (module.functions.items.len >= 12) {
-            mergeStats(&total, try runBatch(true, allocator, module, modified));
+        if (lease) |owned| {
+            mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, owned.pool, &slab_pool, opts.hot_cold_layout));
         } else {
             for (module.functions.items, modified) |*f, changed| {
-                if (changed) mergeStats(&total, try optimizeFunc(allocator, f));
+                if (!changed) continue;
+                const slab = slab_pool.slabFor(0);
+                defer slab.reset();
+                mergeStats(&total, try optimizeFuncWithSlab(.release, allocator, f, slab, module, opts.hot_cold_layout));
             }
         }
     }
+    total.recordSlab(slab_pool.collectStats());
     return total;
 }
 
@@ -2105,4 +2678,232 @@ test "parallel optimization eliminates forwarded slots but respects overlap and 
             try std.testing.expect(ops[result] != .param);
         }
     }
+}
+
+test "dominator intervals separate siblings and exclude unreachable blocks" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "diamond", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const join = try b.createBlock();
+    const dead = try b.createBlock();
+    b.switchToBlock(entry);
+    const cond = try b.param(0);
+    try b.branch(cond, left, right);
+    b.switchToBlock(left);
+    try b.jump(join);
+    b.switchToBlock(right);
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.ret(cond);
+    b.switchToBlock(dead);
+    try b.ret(try b.constU64(0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    var dom = try computeDominators(a, &f);
+    defer dom.deinit(a);
+    try std.testing.expect(dom.dominates(entry, join));
+    try std.testing.expect(!dom.dominates(left, right));
+    try std.testing.expect(!dom.dominates(right, join));
+    try std.testing.expect(!dom.dominates(entry, dead));
+    try std.testing.expect(dom.dominates(dead, dead));
+    try std.testing.expectEqual(NONE, dom.tin[dead]);
+    try std.testing.expectEqual(NONE, dom.tout[dead]);
+}
+
+test "packed local stores forward little-endian values until an overlapping write" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |overlap| {
+        var b = try ssa.SsaBuilder.init(a, "pack", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(16, 8);
+        for (0..8) |k| try b.store8(slot, try b.constU64(k + 1), @intCast(k));
+        try b.store8(slot, input, if (overlap) 7 else 8);
+        try b.ret(try b.load64(slot, 0));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try optimizeFunc(a, &f);
+        try validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        const result = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
+        if (overlap) {
+            try std.testing.expectEqual(Op.load64, result.op);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .store64) != null);
+        } else {
+            try std.testing.expectEqual(Op.const_u64, result.op);
+            try std.testing.expectEqual(@as(u64, 0x0807060504030201), result.constVal());
+        }
+    }
+}
+
+test "pruning walks calls, function pointers and only referenced vtable ranges" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const table = try m.addVtable(a, &.{ 0, 4, 5 });
+    for (0..6) |i| {
+        var b = try ssa.SsaBuilder.init(a, "node", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        if (i == 1) _ = try b.call(2, .u64, &.{});
+        if (i == 2) _ = try b.fnPtr(3);
+        if (i == 3) _ = try b.strPtr(table + 4, 4);
+        try b.ret(try b.constU64(i));
+        var finished = try b.finish();
+        errdefer finished.deinit(a);
+        _ = try m.addFunction(a, finished);
+    }
+    const identity = try pruneUnreachableFunctions(a, &m, &.{});
+    defer a.free(identity);
+    try std.testing.expectEqualSlices(ssa.FnId, &.{ 0, 1, 2, 3, 4, 5 }, identity);
+    const map = try pruneUnreachableFunctions(a, &m, &.{1});
+    defer a.free(map);
+    try std.testing.expectEqualSlices(ssa.FnId, &.{ NONE, 0, 1, 2, 3, NONE }, map);
+    try std.testing.expectEqual(4, m.functions.items.len);
+    try std.testing.expectEqual(1, m.functions.items[0].insts.items(.aux)[1]);
+    try std.testing.expectEqual(2, m.functions.items[1].insts.items(.aux)[1]);
+    try std.testing.expectEqual(1, m.vtable_entries.items.len);
+    try std.testing.expectEqual(3, m.vtable_entries.items[0].callee);
+    try std.testing.expectEqual(table + 4, m.vtable_entries.items[0].rodata_offset);
+}
+
+test "dev batch folds arithmetic without inlining" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    for (0..2) |i| {
+        var b = try ssa.SsaBuilder.init(a, "dev", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const result = if (i == 0) try b.add(try b.constU64(40), try b.constU64(2)) else try b.call(0, .u64, &.{});
+        try b.ret(result);
+        var finished = try b.finish();
+        errdefer finished.deinit(a);
+        _ = try m.addFunction(a, finished);
+    }
+    _ = try optimizeModuleWithOptions(a, &m, .{ .level = .dev, .jobs = 2 });
+    try validateModule(a, &m);
+    const callee = m.functions.items[0].insts;
+    try std.testing.expectEqualSlices(Op, &.{ .block, .const_u64, .ret }, callee.items(.op));
+    try std.testing.expectEqual(42, callee.get(1).constVal());
+    try std.testing.expectEqualSlices(Op, &.{ .block, .call, .ret }, m.functions.items[1].insts.items(.op));
+}
+
+test "large release prepass forwards packed four-byte prefix beyond 128 stores" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "large", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const slot = try b.stackAlloc(8 * 16385, 8);
+    for (0..7) |k| try b.store8(slot, try b.constU64(k + 1), @intCast(k));
+    for (1..16385) |k| try b.store64(slot, try b.constU64(k), @intCast(k * 8));
+    try b.ret(try b.load32(slot, 0));
+    var f = try b.finish();
+    defer f.deinit(a);
+    const stats = try optimizeFunc(a, &f);
+    try validateFunc(a, &f, null);
+    try std.testing.expect(stats.dce_removed > 32768);
+    try std.testing.expectEqualSlices(Op, &.{ .block, .const_u64, .ret }, f.insts.items(.op));
+    try std.testing.expectEqual(0x04030201, f.insts.get(1).constVal());
+}
+
+test "one dev pass removes a folded stack copy but preserves a gep passed to a call" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "stack_copy", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const input = try b.param(0);
+    const index = try b.constU64(1);
+    const local_ptr = try b.gep(try b.stackAlloc(16, 8), index, 8);
+    try b.store64(local_ptr, input, 0);
+    const escaped = try b.gep(try b.stackAlloc(16, 8), index, 8);
+    try b.store64(escaped, try b.load64(local_ptr, 0), 0);
+    try b.ret(try b.call(0, .u64, &.{escaped}));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try optimizeFuncDev(a, &f);
+    try validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try std.testing.expectEqualSlices(Op, &.{ .block, .param, .const_u64, .stack_alloc, .gep, .store64, .call, .ret }, ops);
+    const store = f.insts.get(5);
+    try std.testing.expectEqual(3, store.lhs);
+    try std.testing.expectEqual(1, store.rhs);
+    try std.testing.expectEqual(8, store.aux);
+    try std.testing.expectEqual(4, f.call_args.items[0]);
+}
+
+test "hot RPO preserves phi edges before panic, exit and unreachable blocks" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const panic_id = try m.addFunction(a, .{ .name = "runtime_panic" });
+    var b = try ssa.SsaBuilder.init(a, "layout", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const dead = try b.createBlock();
+    const fail = try b.createBlock();
+    const exit = try b.createBlock();
+    const check = try b.createBlock();
+    const split = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const cond = try b.param(0);
+    try b.branch(cond, fail, check);
+    b.switchToBlock(dead);
+    try b.ret(try b.constU64(99));
+    b.switchToBlock(fail);
+    try b.ret(try b.call(panic_id, .u64, &.{}));
+    b.switchToBlock(exit);
+    _ = try b.syscall(1, &.{cond});
+    try b.ret(cond);
+    b.switchToBlock(check);
+    try b.branch(cond, exit, split);
+    b.switchToBlock(split);
+    try b.branch(cond, left, right);
+    for ([_]BlockId{ left, right }, 0..) |arm, i| {
+        b.switchToBlock(arm);
+        try b.writeVar(0, arm, try b.constU64(40 + i));
+        try b.jump(join);
+    }
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(try orderHotColdBlocks(a, &f, &m));
+    try validateFunc(a, &f, &m);
+    for (0..9) |i| try std.testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), &m));
+    try std.testing.expectEqual(99, f.insts.get(f.blocks.items[8].inst_start + 1).constVal());
+    const phi = f.blocks.items[5].inst_start + 1;
+    try std.testing.expectEqual(Op.phi, f.insts.items(.op)[phi]);
+    const args = f.phiArgsOf(phi);
+    try std.testing.expectEqual(2, args.len);
+    for (args, f.predsOf(5), 0..) |arg, pred, i| {
+        try std.testing.expectEqual(pred, arg.block);
+        try std.testing.expectEqual(40 + i, f.insts.get(arg.value).constVal());
+        try std.testing.expectEqual(5, f.insts.items(.aux)[f.blocks.items[pred].inst_end - 1]);
+    }
+}
+
+test "module optimization reports scratch slab hits" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "main", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.add(try b.param(0), try b.constU64(1)));
+    {
+        var f = try b.finish();
+        errdefer f.deinit(a);
+        _ = try m.addFunction(a, f);
+    }
+    const stats = try optimizeModule(a, &m);
+    try std.testing.expect(stats.l1_slab_hits > 0);
+    try validateModule(a, &m);
 }
