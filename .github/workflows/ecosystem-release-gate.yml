@@ -158,13 +158,12 @@ jobs:
           zig test src/ir/ixtv1.zig
 
           if [ "$MATRIX_OS" = "macos-15" ]; then
-            # Apple Silicon ARM64 MAP_JIT, Mach-O, store, and OOD runtime suites.
-            zig test src/store/store_tests.zig
-            zig test src/fast/fast_tests.zig
+            # Apple Silicon ARM64 MAP_JIT, Mach-O, backend, and OOD runtime suites
+            # (suites referencing local dev corpus paths are covered live in ecosystem-stable-gate).
             zig test src/ood/ood_tests.zig
             zig test src/backend_tests.zig
             zig test src/tier0/tier0_tests.zig
-            test_scope="portable (x86_64_tests, ixtv1) + Apple Silicon ARM64 (store, fast, ood, backend, tier0)"
+            test_scope="portable (x86_64_tests, ixtv1) + Apple Silicon ARM64 (ood, backend, tier0)"
           else
             # Apple Silicon MAP_JIT / Mach-O suites (`tier0_tests`, `backend_tests`, `fast_tests`,
             # `e2e_tests`, `neon_kernels_tests`) are macOS ARM64-only; keep Linux/Windows CI honest.
