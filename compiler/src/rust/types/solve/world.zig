@@ -331,11 +331,18 @@ test "rust.types adapter chain throughput and recursion limits" {
     var w = World.init(a, ts);
     defer w.deinit();
     try w.setup();
+    const blanket = w.end;
+    try w.add("M0");
+    w.rows[blanket].im.?.has_defaults = true;
+    w.rows['M'].tr.flags.specialization = true;
+    const concrete = w.end;
+    try w.add("Mi");
     var cache: root.Cache = .{};
     var table = infer.Table.init(a, ts);
     defer table.deinit();
     var s = root.Solver(*World).init(&w, &table, &cache, .no_args);
-    const text = "I" ++ "mmmmmmmmmmmmmmmmmmmm" ++ "i";
+    const adapters = "mmmmmmmmmmmmmmmmmmmm";
+    const text = "I" ++ adapters ++ "i";
     const goal20 = try w.goal(text);
     const start = now();
     try std.testing.expect((try s.prove(goal20)).status == .yes);
@@ -345,10 +352,34 @@ test "rust.types adapter chain throughput and recursion limits" {
         const begin = now();
         for (0..n) |_| try std.testing.expect((try s.prove(goal20)).status == .yes);
         const elapsed = now() - begin;
+        const rounds = 10000;
+        const parse_start = now();
+        for (0..rounds) |_| {
+            cache = .{};
+            try std.testing.expect((try s.prove(try w.goal(text))).status == .yes);
+        }
+        const ns = now() - parse_start;
+        std.debug.print("text parse + cache reset + solve bytes={d} ns={d}\n", .{ rounds * text.len, ns });
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
-    try std.testing.expect((try s.prove(try w.goal("I" ++ "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm" ++ "b"))).status == .overflow);
+    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ adapters ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
+    try std.testing.expectEqual(id(concrete), actual.?.def);
+    var nested = try w.parse("t%m%i");
+    try std.testing.expect((try s.normalize(&nested)).status == .yes);
+    try std.testing.expectEqual(try w.parse("tmi"), nested);
+    const x = try table.fresh(.ty, .general);
+    try std.testing.expect((try s.require(id('X'), x)).status == .yes);
+    try std.testing.expectEqual(try w.parse("b"), try table.resolve(x));
+    const y = try table.fresh(.ty, .general);
+    try std.testing.expect((try s.require(id('I'), y)).status == .ambiguous);
+    try std.testing.expectEqual(y, try table.resolve(y));
+    const assumed = try w.goal("X0");
+    s.env = try ts.list(&.{.of(.ty, assumed)});
+    try std.testing.expect((try s.prove(assumed)).status == .yes);
+    s.env = .no_args;
+    try std.testing.expect((try s.prove(assumed)).status == .no);
     const failed = try s.prove(try w.goal("Jmb"));
     try std.testing.expectEqual(try w.goal("Ib"), failed.failed.?);
 }

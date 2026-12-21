@@ -5,7 +5,8 @@ const Def = @import("../../ids.zig").Def;
 const query = @import("../../items/query.zig");
 const infer = @import("../infer.zig");
 const fold = @import("../fold.zig");
-const eq = @import("../relate.zig").eq;
+const relate = @import("../relate.zig");
+const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
 const Term = ty.Term;
@@ -60,19 +61,22 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 const Frame = struct { key: Term, co: bool };
 const Canonical = struct {
     ts: ty.Types,
-    ids: std.AutoHashMapUnmanaged(Term, u32) = .empty,
+    ids: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    count: u32 = 0,
     pub fn visit(c: *Canonical, t: Term) anyerror!Term {
         if (!t.isLocal()) return t;
+        if (c.ids.get(t)) |v| return v;
         var k = c.ts.get(t);
-        switch (k) {
-            inline .infer, .re_infer, .ct_infer => |*v| {
-                const entry = try c.ids.getOrPut(c.ts.allocator(), t);
-                if (!entry.found_existing) entry.value_ptr.* = c.ids.count() - 1;
-                v.id = entry.value_ptr.*;
-                return c.ts.make(k);
+        const value = switch (k) {
+            inline .infer, .re_infer, .ct_infer => |*v| blk: {
+                v.id = c.count;
+                c.count += 1;
+                break :blk try c.ts.make(k);
             },
-            else => return fold.mapChildren(c.ts, t, c),
-        }
+            else => try fold.mapChildren(c.ts, t, c),
+        };
+        try c.ids.put(c.ts.allocator(), t, value);
+        return value;
     }
 };
 pub fn Solver(comptime Q: type) type {
@@ -168,23 +172,14 @@ pub fn Solver(comptime Q: type) type {
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
             if (try bounds.search(s, g, t)) |r| return r;
-            if (ts.tag(t) == .infer) return ambiguous;
-            if (ts.tag(t) == .alias) {
-                const a = ts.get(t).alias;
-                const normalized = switch (a.kind) {
-                    .free => try fold.subst(ts, try s.q.typeOf(a.def), a.args),
-                    .projection => blk: {
-                        const v = try s.table.fresh(.ty, .general);
-                        const r = try s.prove(try ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, v) } }));
-                        if (r.status != .yes) return r;
-                        break :blk try s.table.resolve(v);
-                    },
-                    .opaque_ => return ambiguous,
-                    .inherent => return error.InherentProjection,
-                };
-                const new = try concat(ts, &.{.of(.ty, normalized)}, items[1..]);
+            if (ts.tag(t) == .infer and kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null)
+                return (try builtin.evaluate(s, g)) orelse ambiguous;
+            if (ts.flags(args).has_alias) {
+                var normalized = args;
+                const answer = try s.normalize(&normalized);
+                if (answer.status != .yes) return answer;
                 switch (kind) {
-                    inline .is_trait, .is_projection => |*p| p.args = new,
+                    inline .is_trait, .is_projection => |*p| p.args = normalized,
                     else => unreachable,
                 }
                 return s.prove(try ts.make(kind));
@@ -203,15 +198,16 @@ pub fn Solver(comptime Q: type) type {
             const r = try s.choose(tr, trait_args, neg, constness, &chosen);
             if (chosen) |inst| {
                 if (kind == .is_trait) return yes;
+                if (inst.args.isLocal() and !args.isLocal()) return ambiguous;
                 const p = kind.is_projection;
                 const imp = try s.q.impl(inst.def);
                 const item = imp.provides(s.q, p.def);
+                if (item == null and (try s.q.trait(tr)).flags.specialization) return error.InheritedSpecializedItem;
+                if (imp.has_defaults and ts.flags(args).has_param) return ambiguous;
                 const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
-                const value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst);
-                if (ts.tag(value) == .alias) {
-                    const a = ts.get(value).alias;
-                    if (a.kind == .projection) return s.prove(try ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = p.term } }));
-                }
+                var value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst);
+                const answer = try s.normalize(&value);
+                if (answer.status != .yes) return answer;
                 return if (try eq(s.table, value, p.term.term())) yes else no(g);
             }
             if (r) |answer| return answer;
@@ -219,6 +215,40 @@ pub fn Solver(comptime Q: type) type {
             if (constness != .not) return error.ConstBuiltinGoal;
             if (try builtin.evaluate(s, g)) |answer| return answer;
             return if (g.isLocal()) ambiguous else no(g);
+        }
+        /// Commits the rewritten term only when every nested alias resolves.
+        pub fn normalize(s: *Self, t: *Term) anyerror!Result {
+            if (!s.ts.flags(t.*).has_alias) return yes;
+            const snap = s.table.snapshot();
+            var success = false;
+            defer if (success) s.table.commit(snap) else s.table.rollback(snap);
+            var obligations: std.ArrayList(relate.Deferred) = .empty;
+            defer obligations.deinit(s.table.a);
+            var value = t.*;
+            for (0..96) |_| {
+                obligations.clearRetainingCapacity();
+                value = try relate.generalize(s.table, value, &obligations);
+                for (obligations.items) |o| {
+                    if (s.ts.tag(o.alias) == .ct_unevaluated) return error.UnevaluatedConstant;
+                    const a = s.ts.get(o.alias).alias;
+                    switch (a.kind) {
+                        .free => try s.table.bind(o.target, try fold.subst(s.ts, try s.q.typeOf(a.def), a.args)),
+                        .projection => {
+                            const r = try s.prove(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
+                            if (r.status != .yes) return r;
+                        },
+                        .opaque_ => return ambiguous,
+                        .inherent => return error.InherentProjection,
+                    }
+                }
+                value = try s.table.resolve(value);
+                if (!s.ts.flags(value).has_alias) {
+                    success = true;
+                    t.* = value;
+                    return yes;
+                }
+            }
+            return overflow(t.*);
         }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
@@ -255,9 +285,10 @@ pub fn Solver(comptime Q: type) type {
                     },
                     .yes => {},
                 }
-                if ((header.polarity == .negative) != neg) return no(try s.traitGoal(tr, args));
+                if ((header.polarity == .negative) != neg) return if (args.isLocal()) ambiguous else no(try s.traitGoal(tr, args));
                 if (best) |old| {
                     const prev = try s.q.impl(old.def);
+                    if (args.isLocal()) return ambiguous;
                     if (prev.has_defaults == imp.has_defaults) {
                         if (!(try s.q.trait(tr)).flags.marker) return ambiguous;
                         continue;
@@ -291,16 +322,29 @@ pub fn Solver(comptime Q: type) type {
             const pattern = try fold.subst(s.ts, imp.trait.?.args, vars);
             if (!try eq(s.table, pattern, args)) return .{ .result = .{ .status = .no } };
             const predicates = try s.q.predicates(id);
-            var pending: ?Result = null;
-            for (predicates) |p| {
-                const r = try s.prove(try fold.subst(s.ts, p, try s.table.resolve(vars)));
-                switch (r.status) {
-                    .yes => {},
-                    .ambiguous => pending = r,
-                    .no, .overflow => return .{ .result = r },
+            // A later projection can constrain an earlier obligation. Revisit
+            // only stalled predicates while the set of answers grows.
+            var inline_goals: [16]Term = undefined;
+            const pending = if (predicates.len <= inline_goals.len) inline_goals[0..predicates.len] else try s.table.a.alloc(Term, predicates.len);
+            defer if (predicates.len > inline_goals.len) s.table.a.free(pending);
+            var goals: []const Term = predicates;
+            while (goals.len != 0) {
+                var stalled: usize = 0;
+                for (goals) |p| {
+                    const r = try s.prove(try fold.subst(s.ts, p, try s.table.resolve(vars)));
+                    switch (r.status) {
+                        .yes => {},
+                        .ambiguous => {
+                            pending[stalled] = p;
+                            stalled += 1;
+                        },
+                        .no, .overflow => return .{ .result = r },
+                    }
                 }
+                if (stalled == goals.len) return .{ .result = ambiguous };
+                goals = pending[0..stalled];
             }
-            return .{ .result = pending orelse yes, .args = try s.table.resolve(vars) };
+            return .{ .result = yes, .args = try s.table.resolve(vars) };
         }
     };
 }
