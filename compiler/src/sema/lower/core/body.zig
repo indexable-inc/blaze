@@ -322,8 +322,8 @@ pub fn lowerFunctionBody(
     var private: parser.Ast = .{};
     defer private.deinit(gpa);
     const body = if (if (ws.library_file == fi) ws.deferred_bodies.get(node) else null) |opening| blk: {
-        const block = try parser.parseBody(gpa, ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi].tokens, opening, &private);
-        lowerer.macro_ast = &private;
+        const block = try parser.parseBody(gpa, ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi].tokens, opening, outline.fnInfo(node).name_tok, &private);
+        lowerer.macro_ast = try @import("../expr/macros.zig").retainMacroAst(&lowerer, &private);
         break :blk block;
     } else outline.fnInfo(node).body;
     defer lowerer.macro_ast = null;

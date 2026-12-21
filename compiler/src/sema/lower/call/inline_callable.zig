@@ -69,12 +69,8 @@ pub fn associatedCallback(self: *FnLowerer, node: NodeIndex, arg: Val) anyerror!
     const base = tc.derefAll(arg.ty);
     if (tc.builtinOwner(base)) |builtin| {
         if (eq(u8, owner, builtin)) {
-            if (self.ws.interner.lookup(name)) |symbol| {
-                if (self.res.lookupMethod(self.concreteOwner(base, .empty), symbol)) |method| {
-                    if (self.ws.library_file == self.res.items.items(.file_id)[method] and self.takesReceiver(method))
-                        return try self.emitGenericItemCall(method, base, arg, &.{}, null, typeck.TY_ERROR);
-                }
-            }
+            if (self.libraryMethod(base, name)) |method|
+                return try self.emitGenericItemCall(method, base, arg, &.{}, null, typeck.TY_ERROR);
         }
     }
     if (eq(u8, owner, "PathBuf") and eq(u8, name, "as_path") and tc.derefAll(arg.ty) == try self.pathBufType())

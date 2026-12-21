@@ -11,6 +11,7 @@ pub const concreteOwner = @import("methods/resolve_method/mod.zig").concreteOwne
 pub const blanketMethod = @import("methods/resolve_method/mod.zig").blanketMethod;
 pub const selectMethod = @import("methods/resolve_method/mod.zig").selectMethod;
 pub const lookupReceiverMethod = @import("methods/resolve_method/mod.zig").lookupReceiverMethod;
+pub const libraryMethod = @import("methods/resolve_method/mod.zig").libraryMethod;
 pub const lookupRefBlanketMethod = @import("methods/resolve_method/mod.zig").lookupRefBlanketMethod;
 pub const matchesBlanketBound = @import("methods/resolve_method/mod.zig").matchesBlanketBound;
 pub const lookupBlanketDefault = @import("methods/resolve_method/mod.zig").lookupBlanketDefault;

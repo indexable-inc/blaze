@@ -66,9 +66,9 @@ pub fn parseItems(gpa: Allocator, src: []const u8, tokens: *const TokenList, cfg
 
 /// The shared outline stays immutable even when different workers
 /// instantiate methods from the same impl concurrently.
-pub fn parseBody(gpa: Allocator, src: []const u8, tokens: *const TokenList, opening: u32, ast: *Ast) !NodeIndex {
+pub fn parseBody(gpa: Allocator, src: []const u8, tokens: *const TokenList, opening: u32, function_name: u32, ast: *Ast) !NodeIndex {
     try ast.nodes.append(gpa, .{ .tag = .root, .main_tok = 0, .lhs = 0, .rhs = 0 });
-    var p = Parser{ .gpa = gpa, .src = src, .tags = tokens.items(.tag), .starts = tokens.items(.start), .lens = tokens.items(.len), .pos = opening, .ast = ast };
+    var p = Parser{ .gpa = gpa, .src = src, .tags = tokens.items(.tag), .starts = tokens.items(.start), .lens = tokens.items(.len), .pos = opening, .function_name = function_name, .ast = ast };
     defer p.scratch.deinit(gpa);
     const block = try @import("blocks.zig").parseBlock(&p);
     if (ast.summary.error_count != 0) return error.InvalidLibraryBody;

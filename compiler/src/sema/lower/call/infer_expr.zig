@@ -265,15 +265,9 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                 }
             }
             const base_recv = self.tctx.derefAll(raw_receiver);
-            if (self.ws.library_file) |library| {
-                if (self.ws.interner.lookup(method)) |symbol| {
-                    if (self.res.lookupMethod(self.concreteOwner(base_recv, .empty), symbol)) |item| {
-                        if (self.res.items.items(.file_id)[item] == library and self.takesReceiver(item)) {
-                            const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, base_recv, @splat(typeck.TY_ERROR), @splat(0), false);
-                            if (spec.param_len == args.len + 1) return spec.ret_ty;
-                        }
-                    }
-                }
+            if (self.libraryMethod(base_recv, method)) |item| {
+                const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, base_recv, @splat(typeck.TY_ERROR), @splat(0), false);
+                if (spec.param_len == args.len + 1) return spec.ret_ty;
             }
             if (self.tctx.hostType(.Command) == base_recv) {
                 if (args.len == 1) {

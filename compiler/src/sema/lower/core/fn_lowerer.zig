@@ -444,6 +444,7 @@ pub const FnLowerer = struct {
     pub const blanketMethod = lower_methods.blanketMethod;
     pub const selectMethod = lower_methods.selectMethod;
     pub const lookupReceiverMethod = lower_methods.lookupReceiverMethod;
+    pub const libraryMethod = lower_methods.libraryMethod;
     pub const lookupRefBlanketMethod = lower_methods.lookupRefBlanketMethod;
     pub const matchesBlanketBound = lower_methods.matchesBlanketBound;
     pub const lookupBlanketDefault = lower_methods.lookupBlanketDefault;

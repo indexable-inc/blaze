@@ -21,6 +21,7 @@ const lookup = @import("lookup.zig");
 pub const blanketMethod = lookup.blanketMethod;
 pub const selectMethod = lookup.selectMethod;
 pub const lookupReceiverMethod = lookup.lookupReceiverMethod;
+pub const libraryMethod = lookup.libraryMethod;
 pub const lookupRefBlanketMethod = lookup.lookupRefBlanketMethod;
 pub const matchesBlanketBound = lookup.matchesBlanketBound;
 pub const lookupBlanketDefault = lookup.lookupBlanketDefault;
