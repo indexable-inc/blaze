@@ -54,6 +54,9 @@ fn instruction(w: u32) E!void {
 }
 
 pub fn verify(words: []const u32, body: usize, final: bool) E!void {
+    return check(words, body, final, false);
+}
+pub fn check(words: []const u32, body: usize, final: bool, compiled: bool) E!void {
     if (body == 0) return error.EmptyCode;
     if (body > words.len or (words.len - body) % 7 != 0) return error.BranchOutOfBounds;
     for (words[0..body], 0..) |w, pc| {
@@ -66,13 +69,13 @@ pub fn verify(words: []const u32, body: usize, final: bool) E!void {
             const target = @as(i64, @intCast(pc)) + delta;
             if ((final and delta <= 0) or target < 0 or target >= words.len or (target >= body and @rem(target - @as(i64, @intCast(body)), 7) != 0)) return error.BranchOutOfBounds;
             if (jump) continue;
-        } else try instruction(w);
+        } else if (!(compiled and w == 0xd63f0320)) try instruction(w);
         if (pc + 1 == body) return error.BranchOutOfBounds;
     }
     var i = body;
     while (i < words.len) : (i += 7) {
         const t = words[i..][0..7];
-        if (t[0] != 0xd53b421e or t[1] != 0xd53be059 or t[2] != 0xeb1b033f or t[3] != 0x54000043 or t[4] != 0xd61f02e0 or t[5] != 0xd51b421e or t[6] & 0xfc000000 != 0x14000000) return error.ForbiddenInstruction;
+        if (t[0] != 0xd53b421e or t[1] != (if (compiled) @as(u32, 0xd53be054) else 0xd53be059) or t[2] != (if (compiled) @as(u32, 0xeb1b029f) else 0xeb1b033f) or t[3] != 0x54000043 or t[4] != 0xd61f02e0 or t[5] != 0xd51b421e or t[6] & 0xfc000000 != 0x14000000) return error.ForbiddenInstruction;
         const target = @as(i64, @intCast(i + 6)) + @as(i26, @bitCast(@as(u26, @truncate(t[6]))));
         if (target < 0 or target >= body) return error.BranchOutOfBounds;
     }

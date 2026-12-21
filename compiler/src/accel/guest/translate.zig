@@ -78,6 +78,13 @@ fn block(b: *Builder, m: *const Module, start: usize) !void {
         const d: u5 = @truncate(w);
         const n: u5 = @truncate(w >> 5);
         const rm: u5 = @truncate(w >> 16);
+        if (pc * 4 == (m.guest_alloc orelse 0xffffffff) or pc * 4 == (m.guest_free orelse 0xffffffff)) {
+            const call: @import("heap.zig").Call = if (pc * 4 == (m.guest_alloc orelse 0xffffffff)) .allocate else .free;
+            try b.emit(enc.movz(1, @backingInt(call), 0));
+            try b.emit(@import("../inproc_sfi_exec.zig").gate);
+            try b.returns.append(b.a, b.words.items.len);
+            return b.emit(enc.b(0));
+        }
         if (w == enc.RET) {
             try b.returns.append(b.a, b.words.items.len);
             return b.emit(enc.b(0));
@@ -173,6 +180,21 @@ fn block(b: *Builder, m: *const Module, start: usize) !void {
             continue;
         }
         if (w & 0xffe0001f == 0xd4000001) return error.RawSyscall;
+        if (w == 0xd63f0220) {
+            if (m.guest_targets.items.len == 0) return error.IndirectCall;
+            if (b.calls.items.len >= 4095) return error.TooManyCalls;
+            const token = b.calls.items.len + 1;
+            try b.emit(enc.movz(lr, @intCast(token), 0));
+            for (m.guest_targets.items) |off| {
+                if (off / 4 >= code.len or off > 0xffffffff - region.image) return error.BadEntry;
+                try b.pointer(16, region.image + off);
+                try b.emit(enc.cmpReg(17, 16));
+                try b.branch(enc.bCond(.eq, 0), off / 4);
+            }
+            try b.emit(0xd4200000);
+            try b.calls.append(b.a, b.words.items.len);
+            continue;
+        }
         if (w & 0xfffffc1f == 0xd63f0000) return error.IndirectCall;
         if (w & 0xffe0001f == 0xd4200000) return b.emit(0xd4200000);
         if (w & 0xfffffc00 == 0x4e183c00) {
@@ -216,7 +238,7 @@ pub fn translate(a: std.mem.Allocator, m: *const Module, id: u32) ![]const u32 {
     try b.emit(enc.movz(0, 0, 0));
     try b.emit(leave);
     const words = b.words.items;
-    try @import("verify.zig").verify(words, words.len, false);
+    try @import("verify.zig").check(words, words.len, false, true);
     var size = words.len;
     for (words) |w| {
         if ((w & 0xfc000000 == 0x14000000 and (w & 0x2000000 != 0 or w == enc.b(0))) or ((w & 0x7e000000 == 0x34000000 or w & 0xff000010 == 0x54000000) and (w & 0x800000 != 0 or w & 0xffffe0 == 0))) size += 7;

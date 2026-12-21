@@ -93,3 +93,20 @@ test "e2e_tests. Guest fixtures crashtest" {
 test "e2e_tests. Guest fixtures manytests" {
     try external("manytests", 500, &.{});
 }
+
+test "e2e_tests. Guest fixtures heap, floats and trait dispatch" {
+    if (comptime !supported) return error.SkipZigTest;
+    const a = testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(a, testing.io, "values",
+        \\trait Score { fn score(&self) -> u64; }
+        \\struct Player { value: u64 }
+        \\impl Score for Player { fn score(&self) -> u64 { self.value } }
+        \\#[inline(never)] fn apply(p: &dyn Score) -> u64 { p.score() }
+        \\#[test] fn dynamic() { let p = Player { value: 42 }; assert_eq!(apply(&p), 42); }
+        \\#[test] fn heap() { let p = Box::new(std::hint::black_box(41u64)); assert_eq!(*p + 1, 42); }
+        \\#[test] fn floats() { let x = std::hint::black_box(21.0f64); assert_eq!(x * 2.0, 42.0); }
+        \\#[test] fn bytes() { let x = std::hint::black_box(b"hello"); assert_eq!(x[2], b'l'); }
+    , .{ .include_tests = true });
+    defer ws.deinit(a);
+    try check(a, &ws, "values", 4, &.{});
+}

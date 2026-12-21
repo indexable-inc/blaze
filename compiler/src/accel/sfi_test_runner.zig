@@ -4,6 +4,7 @@ const std = @import("std");
 const p = std.posix;
 const c = std.c;
 const sfi = @import("in_daemon_sfi.zig");
+const memory = @import("guest/heap.zig");
 const region = @import("guest/region.zig");
 const supported = sfi.supported;
 const now = @import("platform.zig").now;
@@ -88,6 +89,11 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32, compiled: bool) !O
     const guest = &engine.guest;
     const heap = guest.heap();
     if (compiled) @memset((heap.ptr + (region.globals - region.stack))[0..region.stack], 0);
+    if (guest.ctx.allocator) |allocator| {
+        // The full mapping is addressable even beyond allocated blocks.
+        // Replace it with zero-fill pages before another test can observe it.
+        allocator.* = .{ .bytes = try @import("../store/os_fast.zig").mmap(@alignCast(heap.ptr + (memory.offset - region.stack)), memory.capacity, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .FIXED = true, .ANONYMOUS = true }, -1, 0) };
+    }
     var frame = Recovery{ .start = @intFromPtr(guest.code.ptr), .len = len };
     const slot: *volatile ?*Recovery = &current;
     slot.* = &frame;
@@ -98,6 +104,7 @@ fn execute(engine: *sfi.SfiEngine, words: TestEntry, ms: u32, compiled: bool) !O
     const deadline = ticks() + hz * ms / 1000;
     var result: u64 = undefined;
     if (blaze_batch_call(&frame.jump, frame.start, &guest.ctx, @intFromPtr(heap.ptr) - (if (compiled) @as(usize, region.stack) else 0), deadline, &result) != 0) return .trapped;
+    if (compiled and guest.ctx.exiting != 0) return .trapped;
     if (guest.ctx.fuel_exhausted != 0 or ticks() >= deadline) return .timeout;
     return if (result == 0) .passed else .failed;
 }
@@ -119,6 +126,7 @@ const Worker = struct {
     index: usize,
     stride: usize,
     compiled: bool = false,
+    allocator: memory.Heap = undefined,
 
     fn start(self: *Worker, index: usize, stride: usize) !void {
         self.* = .{ .engine = try sfi.SfiEngine.init(.batch), .index = index, .stride = stride };
@@ -256,6 +264,8 @@ pub fn runGuestTests(a: std.mem.Allocator, compiled: *const @import("../codegen/
     defer pool.deinit();
     for (pool.workers) |*w| {
         w.compiled = true;
+        w.engine.guest.ctx.strict = 2;
+        if (compiled.guest_alloc != null or compiled.guest_free != null) w.engine.guest.ctx.allocator = &w.allocator;
         try region.bind(w.engine.guest.heap().ptr - region.stack, compiled);
     }
     const batch = try pool.runBatch(entries.items, timeout_ms);

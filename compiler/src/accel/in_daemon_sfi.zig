@@ -100,6 +100,7 @@ pub const SfiHostCtx = extern struct {
     allowed_caps: u32 = 0,
     guest_base: [*]u8,
     committed_len: usize,
+    allocator: ?*@import("guest/heap.zig").Heap = null,
     stdout_buf: RingBuf.Storage = undefined,
     stdout_len: usize = 0,
     stderr_buf: RingBuf.Storage = undefined,
@@ -124,6 +125,11 @@ fn hostWrite(ctx: *SfiHostCtx, fd: u64, ptr_off: u64, len: u64) callconv(.c) i64
 const denied = std.math.maxInt(u64);
 export fn blaze_sfi_host(ctx: *SfiHostCtx, id: u64, offset: u64, length: u64) callconv(.c) u64 {
     if (!supported) return denied;
+    if (ctx.strict == 2) {
+        if (ctx.allocator) |heap| if (heap.invoke(offset, id, length)) |value| return value;
+        ctx.exiting = 1;
+        return denied;
+    }
     if (ctx.strict != 0) return @bitCast(hostWrite(ctx, id, offset, length));
     if (id > 2 or ctx.allowed_caps & (@as(u32, 1) << @intCast(id)) == 0) return denied;
     switch (@as(encoding.CapId, @fromBackingInt(@intCast(id)))) {
@@ -253,7 +259,41 @@ comptime {
         \\mov x2, x1
         \\mov x1, x0
         \\mov x0, x28
+        \\sub sp, sp, #512
+        \\stp q0, q1, [sp, #0]
+        \\stp q2, q3, [sp, #32]
+        \\stp q4, q5, [sp, #64]
+        \\stp q6, q7, [sp, #96]
+        \\stp q8, q9, [sp, #128]
+        \\stp q10, q11, [sp, #160]
+        \\stp q12, q13, [sp, #192]
+        \\stp q14, q15, [sp, #224]
+        \\stp q16, q17, [sp, #256]
+        \\stp q18, q19, [sp, #288]
+        \\stp q20, q21, [sp, #320]
+        \\stp q22, q23, [sp, #352]
+        \\stp q24, q25, [sp, #384]
+        \\stp q26, q27, [sp, #416]
+        \\stp q28, q29, [sp, #448]
+        \\stp q30, q31, [sp, #480]
         \\bl _blaze_sfi_host
+        \\ldp q0, q1, [sp, #0]
+        \\ldp q2, q3, [sp, #32]
+        \\ldp q4, q5, [sp, #64]
+        \\ldp q6, q7, [sp, #96]
+        \\ldp q8, q9, [sp, #128]
+        \\ldp q10, q11, [sp, #160]
+        \\ldp q12, q13, [sp, #192]
+        \\ldp q14, q15, [sp, #224]
+        \\ldp q16, q17, [sp, #256]
+        \\ldp q18, q19, [sp, #288]
+        \\ldp q20, q21, [sp, #320]
+        \\ldp q22, q23, [sp, #352]
+        \\ldp q24, q25, [sp, #384]
+        \\ldp q26, q27, [sp, #416]
+        \\ldp q28, q29, [sp, #448]
+        \\ldp q30, q31, [sp, #480]
+        \\add sp, sp, #512
         \\ldr x9, [sp, #144]
         \\msr nzcv, x9
         \\ldr x9, [x28]
@@ -393,11 +433,14 @@ pub const SfiEngine = struct {
         const result = g.enter(fuel);
         return .{ .exit_code = result, .stdout = g.ctx.out().slice(), .stderr = g.ctx.err().slice(), .fuel_exhausted = g.ctx.fuel_exhausted != 0 };
     }
-    // Instrument only verified back edges. The batch policy forbids guest
-    // host calls and fuel writes because x25 and x27 belong to the watchdog.
+    // Compiled images reserve x20 for address and watchdog scratch.
+    // Keep x25 immutable across back edges for the typed host gate.
     pub fn prepareBatch(self: *SfiEngine, words: []const u32) !usize {
         const buf = &self.staging;
-        _ = try snapshot(.batch, buf, words);
+        const compiled = self.guest.ctx.strict == 2;
+        if (words.len > buf.len) return error.ImageTooLarge;
+        @memmove(buf[0..words.len], words);
+        try @import("guest/verify.zig").check(buf[0..words.len], words.len, false, compiled);
         var end = words.len;
         for (0..words.len) |i| {
             const w = buf[i];
@@ -411,8 +454,8 @@ pub const SfiEngine = struct {
             const back: u32 = @bitCast(delta - @as(i32, @intCast(forward)) - 6);
             buf[end..][0..7].* = .{
                 0xd53b421e, // mrs x30, nzcv
-                0xd53be059, // mrs x25, cntvct_el0
-                0xeb1b033f, // cmp x25, x27
+                if (compiled) 0xd53be054 else 0xd53be059,
+                if (compiled) 0xeb1b029f else 0xeb1b033f,
                 0x54000043, // b.lo +8
                 0xd61f02e0, // br x23 (timeout)
                 0xd51b421e, // msr nzcv, x30
@@ -420,7 +463,7 @@ pub const SfiEngine = struct {
             };
             end += 7;
         }
-        try @import("guest/verify.zig").verify(buf[0..end], words.len, true);
+        try @import("guest/verify.zig").check(buf[0..end], words.len, true, compiled);
         const bytes = std.mem.sliceAsBytes(buf[0..end]);
         jit.publishJitBytes(self.guest.code, bytes);
         self.guest.reset(active);

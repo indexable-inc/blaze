@@ -77,6 +77,9 @@ pub const GlobalPatch = common.GlobalPatch;
 pub const ExternPatch = common.ExternPatch;
 
 pub const CompiledModule = struct {
+    guest_targets: std.ArrayList(u32) = .empty,
+    guest_alloc: ?u32 = null,
+    guest_free: ?u32 = null,
     /// Machine code words followed by aligned embedded rodata words.
     words: std.ArrayListUnmanaged(u32) = .empty,
     /// Word count strictly belonging to executable code (rodata starts at `code_words * 4`).
@@ -90,6 +93,7 @@ pub const CompiledModule = struct {
     extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
 
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
+        self.guest_targets.deinit(allocator);
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
         self.fn_frame_sizes.deinit(allocator);

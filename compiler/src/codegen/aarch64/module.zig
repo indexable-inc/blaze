@@ -303,6 +303,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
         for (failures) |failure| if (failure) |err| return @errorCast(err);
         for (results) |*result| {
+            if (mode == .guest) for (result.addresses.items) |fp| try out.guest_targets.append(allocator, out.fn_byte_offsets.items[fp.target_fn]);
             try out.global_patches.appendSlice(allocator, result.globals.items);
             try out.extern_patches.appendSlice(allocator, result.externs.items);
         }
@@ -324,12 +325,20 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         @memset(dst_bytes, 0);
         @memcpy(dst_bytes[0..module.rodata.items.len], module.rodata.items);
         for (module.vtable_entries.items) |ve| {
+            if (mode == .guest) try out.guest_targets.append(allocator, out.fn_byte_offsets.items[ve.callee]);
             const target: i64 = out.fn_byte_offsets.items[ve.callee];
             const delta = target - (rodata_base_byte + ve.rodata_offset);
             std.mem.writeInt(i32, dst_bytes[ve.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.AdrOutOfRange, .little);
         }
     }
 
+    if (mode == .guest) {
+        for (module.functions.items, out.fn_byte_offsets.items) |*f, off| {
+            if (f.param_count != 1) continue;
+            if (f.param_types[0] == .u64 and f.ret_type == .ptr and std.mem.eql(u8, f.name, "__blaze_box_alloc")) out.guest_alloc = off;
+            if (f.param_types[0] == .ptr and f.ret_type == .void and std.mem.eql(u8, f.name, "__blaze_box_free")) out.guest_free = off;
+        }
+    }
     return out;
 }
 
