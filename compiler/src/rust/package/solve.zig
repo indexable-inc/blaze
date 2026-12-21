@@ -1,0 +1,257 @@
+const std = @import("std");
+const m = @import("model.zig");
+const A = std.mem.Allocator;
+const S = m.S;
+const sv = @import("semver.zig");
+const Record = @import("index.zig").Record;
+const Lock = @import("lock.zig").Lock;
+pub const Inputs = struct {
+    roots: []const m.Package,
+    patches: []const m.Dep = &.{},
+    opts: m.Options = .{},
+    lock: Lock = .{},
+    cutoff: ?S = null,
+};
+const State = struct {
+    p: m.Package,
+    host: bool,
+    root: bool = false,
+    peer: ?usize = null,
+    defaults: bool = false,
+    queued: bool = false,
+    requested: std.StringArrayHashMapUnmanaged(void) = .empty,
+    enabled: []const S = &.{},
+    edges: std.ArrayList(m.Edge) = .empty,
+    choice: ?usize = null,
+};
+const Selection = struct { v: sv.Version, id: usize };
+const Decision = struct { skip: usize = 0, more: bool = false };
+fn eq(x: S, y: S) bool {
+    return std.mem.eql(u8, x, y);
+}
+fn newer(x: S, y: S) !bool {
+    var a = std.mem.splitScalar(u8, x, '.');
+    var b = std.mem.splitScalar(u8, y, '.');
+    for (0..3) |_| {
+        const l = try std.fmt.parseInt(u64, a.next() orelse "0", 10);
+        const r = try std.fmt.parseInt(u64, b.next() orelse "0", 10);
+        if (l != r) return l > r;
+    }
+    return false;
+}
+const Solver = struct {
+    a: A,
+    in: Inputs,
+    decisions: *std.ArrayList(Decision),
+    next: usize = 0,
+    nodes: std.ArrayList(State) = .empty,
+    queue: std.ArrayList(usize) = .empty,
+    locals: std.StringHashMapUnmanaged(usize) = .empty,
+    registry: std.StringHashMapUnmanaged(std.ArrayList(Selection)) = .empty,
+    links: std.StringHashMapUnmanaged(usize) = .empty,
+    conflict: std.ArrayList(usize) = .empty,
+    fn enqueue(s: *Solver, id: usize) !void {
+        if (s.nodes.items[id].queued) return;
+        s.nodes.items[id].queued = true;
+        try s.queue.append(s.a, id);
+    }
+    fn request(s: *Solver, id: usize, fs: []const S, defaults: bool) !void {
+        const n = &s.nodes.items[id];
+        var changed = defaults and !n.defaults;
+        n.defaults = n.defaults or defaults;
+        for (fs) |f| if (!(try n.requested.getOrPut(s.a, f)).found_existing) {
+            changed = true;
+        };
+        if (changed) try s.enqueue(id);
+    }
+    fn proc(p: m.Package) bool {
+        for (p.targets) |t| if (t.kind == .proc_macro) return true;
+        return false;
+    }
+    fn add(s: *Solver, p: m.Package, host: bool, root: bool, choice: ?usize) !usize {
+        const id = s.nodes.items.len;
+        try s.nodes.append(s.a, .{ .p = p, .host = host or proc(p), .root = root, .choice = choice });
+        if (p.links) |link| {
+            const e = try s.links.getOrPut(s.a, link);
+            if (e.found_existing) {
+                try s.conflict.appendSlice(s.a, &.{ id, e.value_ptr.* });
+                return error.LinksConflict;
+            }
+            e.value_ptr.* = id;
+        }
+        try s.enqueue(id);
+        return id;
+    }
+    fn domain(s: *Solver, id: usize, host: bool) !usize {
+        const n = s.nodes.items[id];
+        if (n.host == host or proc(n.p)) return id;
+        if (n.peer) |i| return i;
+        const other = s.nodes.items.len;
+        s.nodes.items[id].peer = other;
+        try s.nodes.append(s.a, .{ .p = n.p, .host = host, .peer = id, .choice = n.choice });
+        try s.enqueue(other);
+        if (s.in.roots[0].resolver == 1) try s.request(other, n.requested.keys(), n.defaults);
+        return other;
+    }
+    fn choose(s: *Solver, provider: anytype, parent: usize, d: m.Dep, host: bool) !usize {
+        const req = try sv.Req.parse(d.req);
+        var path = d.path;
+        if (path == null) for (s.in.patches) |patch| {
+            if (eq(patch.package, d.package)) {
+                const p = try provider.local(patch.path orelse return error.UnsupportedPatch);
+                if (req.matches(try sv.Version.parse(p.version))) path = p.dir;
+                break;
+            }
+        };
+        if (path) |dir| {
+            const id = s.locals.get(dir) orelse blk: {
+                const i = try s.add(try provider.local(dir), host, false, null);
+                try s.locals.put(s.a, dir, i);
+                break :blk i;
+            };
+            const p = s.nodes.items[id].p;
+            if (!eq(p.name, d.package) or (!eq(d.req, "*") and !req.matches(try sv.Version.parse(p.version)))) return error.PathVersionMismatch;
+            return s.domain(id, host);
+        }
+        const entry = try s.registry.getOrPut(s.a, d.package);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        const selected = entry.value_ptr;
+        const from = s.nodes.items[parent].p;
+        var reuse: ?usize = null;
+        for (selected.items) |prev| if (req.matches(prev.v)) {
+            reuse = prev.id;
+            if (s.in.lock.edge(from.name, from.version, d.package, s.nodes.items[prev.id].p.version)) return s.domain(prev.id, host);
+        };
+        if (reuse != null and s.in.lock.registry.count() == 0) return s.domain(reuse.?, host);
+        const records = try provider.records(d.package);
+        const idx = s.next;
+        if (idx == s.decisions.items.len) try s.decisions.append(s.a, .{});
+        const decision = &s.decisions.items[idx];
+        var skip = decision.skip;
+        var best: ?Record = null;
+        const root = s.in.roots[0];
+        const msrv = if (root.resolver == 3) root.rust_version else null;
+        const start: usize = if (s.in.lock.registry.count() == 0) 2 else 0;
+        decision.more = false;
+        passes: for (start..4) |pass| {
+            if (pass == 3 and msrv == null) break;
+            if (pass > 0 and reuse != null) break;
+            candidates: for (records) |r| {
+                if (s.in.cutoff) |date| if (std.mem.order(u8, r.pubtime orelse return error.UnknownPublication, date) == .gt) continue;
+                if (!req.matches(r.version)) continue;
+                const locked = s.in.lock.contains(d.package, r.text);
+                if (r.yanked and !locked) continue;
+                const score: usize = if (locked) (if (s.in.lock.edge(from.name, from.version, d.package, r.text)) @as(usize, 0) else @as(usize, 1)) else if (msrv != null and r.rust_version != null and try newer(r.rust_version.?, msrv.?)) @as(usize, 3) else 2;
+                if (score != pass) continue;
+                for (selected.items) |prev| if (prev.v.compatible(r.version)) continue :candidates;
+                if (skip != 0) {
+                    skip -= 1;
+                    continue;
+                }
+                if (best != null) {
+                    decision.more = true;
+                    break :passes;
+                }
+                best = r;
+            }
+        }
+        const r = best orelse {
+            if (reuse) |id| return s.domain(id, host);
+            for (selected.items) |prev| try s.conflict.append(s.a, prev.id);
+            return error.VersionConflict;
+        };
+        s.next += 1;
+        const p = try provider.registry(d.package, r);
+        if (!eq(p.name, d.package) or !eq(p.version, r.text)) return error.RegistryMismatch;
+        const id = try s.add(p, host, false, idx);
+        try selected.append(s.a, .{ .v = r.version, .id = id });
+        return id;
+    }
+    fn run(s: *Solver, provider: anytype) ![]const m.Node {
+        const opts = s.in.opts;
+        for (s.in.roots) |root| {
+            const id = try s.add(root, false, true, null);
+            try s.locals.put(s.a, root.dir, id);
+            try s.request(id, opts.features, opts.default_features);
+        }
+        var at: usize = 0;
+        while (at < s.queue.items.len) : (at += 1) {
+            const id = s.queue.items[at];
+            s.nodes.items[id].queued = false;
+            const n = s.nodes.items[id];
+            const exp = @import("features.zig").expand(s.a, n.p, n.requested.keys(), n.defaults, n.root and opts.testing) catch |err| {
+                try s.conflict.append(s.a, id);
+                return err;
+            };
+            s.nodes.items[id].enabled = exp.features;
+            var edges: std.ArrayList(m.Edge) = .empty;
+            try edges.ensureTotalCapacity(s.a, exp.requests.len);
+            var active: std.ArrayList(m.Request) = .empty;
+            try active.ensureTotalCapacity(s.a, exp.requests.len);
+            for (exp.requests) |r| {
+                const d = n.p.deps[r.dep];
+                const host = n.host or d.kind == .build;
+                if (d.target) |expr| if (!try @import("cfg.zig").matches(expr, if (host) opts.host else opts.target)) continue;
+                active.appendAssumeCapacity(r);
+            }
+            try provider.prepare(s.a, n.p.deps, active.items, s.in.patches);
+            for (active.items) |r| {
+                const d = n.p.deps[r.dep];
+                const host = n.host or d.kind == .build;
+                const child = s.choose(provider, id, d, host) catch |err| {
+                    try s.conflict.append(s.a, id);
+                    return err;
+                };
+                edges.appendAssumeCapacity(.{ .dep = r.dep, .node = child });
+                s.nodes.items[id].edges = edges;
+                try s.request(child, r.features, d.default_features);
+                if (s.in.roots[0].resolver == 1) if (s.nodes.items[child].peer) |peer| try s.request(peer, r.features, d.default_features);
+            }
+        }
+        const out = try s.a.alloc(m.Node, s.nodes.items.len);
+        for (out, s.nodes.items) |*o, n| o.* = .{ .pkg = n.p, .root = n.root, .host = n.host, .features = n.enabled, .edges = n.edges.items };
+        return out;
+    }
+
+    // Only decisions feeding the conflicting packages can change their requirements.
+    // Learn the exhausted prefix and jump past unrelated branches.
+    fn retry(s: *Solver) !bool {
+        const parents = try s.a.alloc(std.ArrayList(usize), s.nodes.items.len);
+        @memset(parents, .empty);
+        for (s.nodes.items, 0..) |n, i| {
+            for (n.edges.items) |e| try parents[e.node].append(s.a, i);
+            if (n.peer) |j| try parents[j].append(s.a, i);
+        }
+        const seen = try s.a.alloc(bool, parents.len);
+        @memset(seen, false);
+        var end: usize = 0;
+        while (s.conflict.pop()) |id| {
+            if (seen[id]) continue;
+            seen[id] = true;
+            if (s.nodes.items[id].choice) |k| if (s.decisions.items[k].more) {
+                end = @max(end, k + 1);
+            };
+            try s.conflict.appendSlice(s.a, parents[id].items);
+        }
+        if (end == 0) return false;
+        s.decisions.shrinkRetainingCapacity(end);
+        s.decisions.items[end - 1].skip += 1;
+        return true;
+    }
+};
+
+pub fn resolve(a: A, provider: anytype, in: Inputs) ![]const m.Node {
+    if (in.roots.len == 0) return error.EmptyWorkspace;
+    var decisions: std.ArrayList(Decision) = .empty;
+    for (0..256) |_| {
+        var s: Solver = .{ .a = a, .in = in, .decisions = &decisions };
+        return s.run(provider) catch |err| switch (err) {
+            error.UnknownFeature, error.VersionConflict, error.LinksConflict => {
+                if (try s.retry()) continue;
+                return err;
+            },
+            else => return err,
+        };
+    }
+    return error.ResolutionBudget;
+}
