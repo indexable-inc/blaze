@@ -73,7 +73,6 @@ blaze-sim	38
 blaze-solve	24
 blaze-sort	3
 blaze-sql	3
-blaze-state	76
 blaze-std	447
 blaze-swiss	3
 blaze-tar	13

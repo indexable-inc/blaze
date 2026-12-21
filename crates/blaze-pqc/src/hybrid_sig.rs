@@ -16,7 +16,6 @@
 //!     `b"blaze-hybrid-sig-v1"`.
 //! - **Strict AND verification:** BOTH classical Ed25519 (`blaze-ed25519` strict RFC 8032 §5.1.7)
 //!   AND FIPS 204 `ML-DSA-65` MUST verify; failure of either component returns a typed error loudly.
-//!   Designed for drop-in use in `tlog.rs`, `hop_chain.rs`, `blaze-p2p`, and `ActorCapToken`.
 
 #![blaze::sans_io]
 

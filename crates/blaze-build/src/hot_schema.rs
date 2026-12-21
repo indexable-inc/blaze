@@ -2,7 +2,7 @@
 //! structural migration diffs, sharing [`crate::schema_hash::hash_type_schema`] as the single home
 //! for structural type digests (Rule 30).
 //!
-//! # Comptime Reflection & `blaze-state` Synergy
+//! # Comptime reflection
 //!
 //! - `HotTypeSchema::schema_digest` is computed by [`hash_type_schema`] (the exact same function
 //!   that backs the `blaze_type_schema_hash::<T>()` intrinsic and `bstd::reflect::type_schema_hash`
@@ -12,9 +12,8 @@
 //!   own ground type (independent of its parent struct offset), so reordering fields preserves
 //!   every field's `(name, field_type_hash, field_id)` while updating `offset` and struct
 //!   `schema_hash`; changing a field's type changes `field_type_hash` deterministically.
-//! - [`HotFieldSchema::field_id`] uses the exact same BLAKE3 formula as
-//!   `blaze_state::schema::FieldId::const_from_name` (`SCHEMA_DOMAIN = "blaze v2 schema 1"` with
-//!   length-framed parts `["blaze state field 1", name]`).
+//! - [`HotFieldSchema::field_id`] is BLAKE3 under [`STATE_SCHEMA_DOMAIN`] of the length-framed parts
+//!   `[STATE_FIELD_ID_DOMAIN, name]`.
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
@@ -31,11 +30,11 @@ use crate::schema_hash::{SchemaFacts, SchemaHashError, hash_type_schema};
 /// BLAKE3 derive-key domain for canonical module-qualified type path hashes.
 pub const HOT_TYPE_PATH_DOMAIN: &str = "blaze hot type path 1";
 
-/// Exact `blaze-format-core` / `blaze-state` schema domain (single source of truth from
+/// Exact `blaze-format-core` schema domain (single source of truth from
 /// `blaze_format_core::SCHEMA_DOMAIN` for bit-identical `FieldId` and state struct hashing).
 pub use blaze_format_core::SCHEMA_DOMAIN as STATE_SCHEMA_DOMAIN;
 
-/// Exact `blaze-format-core` / `blaze-state` field-id domain (single source of truth from
+/// Exact `blaze-format-core` field-id domain (single source of truth from
 /// `blaze_format_core::FIELD_ID_DOMAIN`).
 pub use blaze_format_core::FIELD_ID_DOMAIN as STATE_FIELD_ID_DOMAIN;
 
@@ -57,8 +56,7 @@ pub fn hash_type_path(canonical_path: &str) -> u128 {
     digest_to_u128(h.finish().0)
 }
 
-/// Computes the deterministic 32-bit `blaze-state` [`FieldId`] from a field's declared name,
-/// bit-for-bit identical to `blaze_state::schema::FieldId::const_from_name(name)`.
+/// Computes the deterministic 32-bit field id from a field's declared name.
 pub fn state_field_id(name: &str) -> u32 {
     let mut h = Hasher::new(STATE_SCHEMA_DOMAIN);
     h.part(STATE_FIELD_ID_DOMAIN.as_bytes());
@@ -81,7 +79,7 @@ pub struct HotFieldFlags {
 pub struct HotFieldSchema {
     /// Declared identifier of the field (`"0"`, `"1"`, ... for tuple structs).
     name: String,
-    /// Stable `blaze-state` field identity derived from `name` via [`state_field_id`].
+    /// Stable field identity derived from `name` via [`state_field_id`].
     pub field_id: u32,
     /// Deterministic 128-bit structural type hash of this field's ground type (offset-independent).
     pub field_type_hash: u128,
@@ -142,8 +140,7 @@ pub struct HotTypeSchema<'a> {
     /// Full 32-byte structural schema digest from [`hash_type_schema`], matching
     /// `bstd::reflect::type_schema_hash::<T>()` bit-for-bit.
     pub schema_digest: [u8; 32],
-    /// State-schema digest under [`STATE_SCHEMA_DOMAIN`] (`"blaze v2 schema 1"`) compatible with
-    /// `blaze_state::schema::SchemaDesc`.
+    /// State-schema digest under [`STATE_SCHEMA_DOMAIN`] (`"blaze v2 schema 1"`).
     pub state_schema_hash: [u8; 32],
     /// Struct size in bytes.
     pub size: u32,

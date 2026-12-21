@@ -45,7 +45,6 @@ blaze-script	7
 blaze-sh	19
 blaze-shell	8
 blaze-sql	4
-blaze-state	2
 blaze-std	6
 blaze-verify	17
 gpu	31

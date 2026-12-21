@@ -119,7 +119,6 @@ blaze-solve	17
 blaze-spawn	27
 blaze-sqlite	1
 blaze-ssh	1
-blaze-state	72
 blaze-std	494
 blaze-surface	12
 blaze-swiss	1
@@ -154,7 +153,6 @@ harness/harness-chat-library	27
 harness/harness-ghostty-config	8
 harness/harness-learn	1
 harness/harness-native	140
-harness/harness-native-ecs	1
 harness/harness-native-flecs	17
 harness/harness-native-flecs-derive	4
 harness/harness-native-kip	2

@@ -1050,7 +1050,6 @@ A checked attribute and an obligation are counted, not listed.
 | harness-browser | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-mach | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | harness-native-api | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| harness-native-ecs | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | harness-native-flecs | 0 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
 | hyperion-ecs | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | intern | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |

@@ -22,8 +22,6 @@
 /crates/blaze-pqc/ @andrewgazelka
 /crates/blaze-ed25519/ @andrewgazelka
 /crates/blaze-sha256/ @andrewgazelka
-/crates/blaze-security/ @andrewgazelka
-/crates/blaze-ifc/ @andrewgazelka
 /crates/blaze-sfi-verify/ @andrewgazelka
 /crates/blaze-spawn/ @andrewgazelka
 /crates/blaze-sys/ @andrewgazelka

@@ -45,7 +45,6 @@ members = [
     "../crates/harness/harness-native",
     "../crates/harness/harness-native-api",
     "../crates/harness/harness-native-blaze",
-    "../crates/harness/harness-native-ecs",
     "../crates/harness/harness-native-flecs",
     "../crates/harness/harness-native-flecs-derive",
     "../crates/harness/harness-native-kip",
@@ -113,7 +112,6 @@ std-allow-rust = [
     "harness-native",
     "harness-native-api",
     "harness-native-blaze",
-    "harness-native-ecs",
     "harness-native-flecs",
     "harness-native-kip",
     "harness-native-model",
@@ -363,7 +361,6 @@ harness-mach = { path = "../crates/harness/harness-mach" }
 harness-native = { path = "../crates/harness/harness-native" }
 harness-native-api = { path = "../crates/harness/harness-native-api" }
 harness-native-blaze = { path = "../crates/harness/harness-native-blaze" }
-harness-native-ecs = { path = "../crates/harness/harness-native-ecs" }
 harness-native-flecs = { path = "../crates/harness/harness-native-flecs" }
 harness-native-flecs-derive = { path = "../crates/harness/harness-native-flecs-derive" }
 harness-native-kip = { path = "../crates/harness/harness-native-kip" }

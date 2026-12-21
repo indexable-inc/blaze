@@ -308,7 +308,7 @@ theorem capsFrame_eraseZeroCaps (cs : List BoundaryCap) :
         ↓reduceIte, capsFrame, capFrame]
       rw [ih]
 
-/-- Flat integer-indexed graph IR operations matching `blaze-kernel` + all 4 safety games. -/
+/-- Flat integer-indexed graph IR operations for all 4 safety games. -/
 inductive Op where
   | Alloc        (dst : NodeId) (addr : Addr) (len : Nat) (initVal : Val) (rid : RegionId) (qty : Qty)
   | Read         (src : NodeId) (addr : Addr)

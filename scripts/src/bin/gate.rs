@@ -1854,7 +1854,7 @@ fn main_with(it: &Args) {
     }
     let rows = checked(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     if it.command == "check" {
-        println!("{SCRIPT}: {} rows; the `{JOB}` job runs them and no unlisted check", rows.len());
+        println!("{SCRIPT}: {} rows, each one parses and exists", rows.len());
         return;
     }
     let Some(scripts) = it.scripts.as_deref() else {
