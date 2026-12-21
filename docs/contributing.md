@@ -183,7 +183,7 @@ one file; everything else reads it or is written from it:
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
   `pins/`, [pins/README.md](../pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
   `pins/rust.txt`; no copy of a pinned value is kept anywhere else.
-- `site/install.sh` (which names `pins/toolchain` and lets blaze fetch it), the flake (`rust-bin.nightly.<date>`, for the dev shells and the
+- The flake (`rust-bin.nightly.<date>`, for the dev shells and the
   bench nightly alike) and `Cargo.toml`'s `rust-version`.
 
 ### Moving to a newer nightly

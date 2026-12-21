@@ -53,24 +53,19 @@ with blaze's error.
 
 ## The installer
 
-The installer downloads the build for your machine from blaze's releases
-(`https://blaze-releases.ix.dev`, an R2 bucket at Cloudflare's edge, [release.md](release.md#where-the-bytes-are);
-the [GitHub releases](https://github.com/indexable-inc/blaze/releases) list the same ones with
-their notes), checks it against the checksums
-published with it, puts `blaze` in `~/.blaze/bin` (or `$BLAZE_HOME/bin`, printing the `PATH` line for zsh, bash, fish, and nushell if it is not already on `PATH`), and runs `blaze toolchain`, which on v2
-prints the pinned nightly and downloads nothing. It asks nothing. Run it again to upgrade. Public
-releases use `MAJOR.MINOR[.PATCH]` milestones (`0.1`, `0.2`, `1.0`), while daily `canary` builds
-stay dated (`0.YYYYMMDD.N`); releases come in two channels ([release.md](release.md)): **stable**,
-the default, and **canary**, the newest release. End the line with
-`| sh -s -- --channel canary` (or set `BLAZE_CHANNEL=canary`) for canary, or with
-`| sh -s -- --version 0.2` (or a dated canary `0.YYYYMMDD.N`) for a given release;
-`--help` says what else it takes.
-Over a blaze from before 2026-10-28 it removes the programs with their old names and says so.
+The installer downloads the archive for your machine from `https://blaze-releases.ix.dev`
+([release.md](release.md#where-the-bytes-are)), unpacks it while it arrives, and installs nothing
+until it matches the release's checksum. A download that stalls resumes where it stopped. It puts
+`blaze` in `~/.blaze/bin`, adds that folder to `PATH` in your login shell's startup file (zsh,
+bash, fish or nushell), and installs completions and manual pages. Then it compiles the standard
+library in the background, so your first build is quick; you do not have to wait for it.
 
-## The old names
+It asks nothing. Run it again to upgrade. To uninstall, delete `~/.blaze`.
 
-blaze had another name and another command before 2026-10-28, and no longer answers to either:
-The historical rename record (`#270`) mapped them to the new ones; the installer replaces any older blaze
-from before.
+| After `sh -s --` | |
+|---|---|
+| `--minimal` | only the programs: no `PATH` line, completions, manual or background work |
+| `--channel canary` | the newest release instead of the tested one ([release.md](release.md)) |
+| `--version 0.20261202.1` | that release |
 
 Building blaze itself from a checkout: [contributing.md](contributing.md).
