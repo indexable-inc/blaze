@@ -8,6 +8,7 @@ pub const in_daemon_sfi = @import("in_daemon_sfi.zig");
 pub const incremental_exec = @import("incremental_exec.zig");
 pub const binary_ast = @import("binary_ast.zig");
 pub const inproc_sfi_exec = @import("inproc_sfi_exec.zig");
+pub const sfi_test_runner = @import("sfi_test_runner.zig");
 pub const lazy_trampoline = @import("lazy_trampoline.zig");
 pub const pgo_devirt = @import("pgo_devirt.zig");
 pub const pgo_tier_up = @import("pgo_tier_up.zig");
@@ -25,6 +26,7 @@ test "accel exports all acceleration modules" {
     inline for (.{
         binary_ast,
         inproc_sfi_exec,
+        sfi_test_runner,
         lazy_trampoline,
         pgo_devirt,
         pgo_tier_up,
