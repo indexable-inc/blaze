@@ -121,6 +121,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         if (eq(cmd, "ood-info") and cfg.unified()) try emitReport(try wire.buildOodInfoReport(init.arena.allocator())) else if (eq(cmd, "ood-info")) try wire.cmdOodInfo(stdout) else try wire.cmdBenchOod(gpa, io, stdout);
         return 0;
     }
+    if (eq(cmd, "explain")) return cmdExplain(args, stdout);
     if (eq(cmd, "import")) return cmdImport(gpa, io, args, stdout);
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
     if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
@@ -147,6 +148,7 @@ fn printUsage(w: anytype) !void {
         \\Usage:
         \\  blaze ood-info                    Probe host acceleration and sandbox support
         \\  blaze bench-ood                   Run verified OOD microbenchmarks
+        \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
         \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
         \\  blaze patch <b3:val_id> <delta_file> [--stats]
         \\  blaze export <b3:val_id> [--bl <out_dir> | --rs <out_dir>] [--macho <out_bin>] [--stats]
@@ -163,6 +165,15 @@ fn printUsage(w: anytype) !void {
         \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--speculative] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
         \\
     , .{});
+}
+
+fn cmdExplain(args: []const Bytes, stdout: *Io.Writer) !u8 {
+    if (args.len > 1) return diagnose("explain takes at most one topic (fast-run, inc-test, superopt, or all)", .{});
+    const topic = if (args.len == 0) "all" else args[0];
+    const rep = report.explainReport(topic) orelse return diagnose("unknown explain topic '{s}' (expected fast-run, inc-test, superopt, or all)", .{topic});
+    if (cfg.report_html) |path| try report.writeHtmlReport(cli_io, path, rep);
+    try report.render(rep, cfg.format, stdout);
+    return 0;
 }
 
 fn printError(message: Bytes) void {
@@ -722,7 +733,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     const t1 = Io.Clock.Timestamp.now(io, .boot);
     const parse_ms = input.parseMs(t0, t1);
     const unified = cfg.unified() and (test_mode or show_stats or cfg.explicit_format != null or cfg.report_html != null);
-    var view = ExecutionReport{ .a = scratch.allocator(), .subject = path, .files = ws.files.len, .parse_ms = parse_ms, .incremental = incremental and !no_cache };
+    var view = ExecutionReport{ .a = scratch.allocator(), .subject = path, .files = ws.files.len, .parse_ms = parse_ms, .incremental = incremental and !no_cache, .quiet = input.quiet };
     defer view.cases.deinit(gpa);
     if (!input.quiet and input.id == null and (show_stats or cfg.format == .tty or cfg.explicit_format != null or (test_mode and unified))) {
         const h = try input.hint(view.a, ws.files.len, parse_ms);
@@ -919,6 +930,12 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
 
 fn testReport(view: *ExecutionReport, stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
     const total = elapsedMs(t[0], t[7]);
+    if (!view.incremental and !view.quiet and total > 50.0) {
+        view.extra_hint = .{
+            .text = try std.fmt.allocPrint(view.a, "Save ~{d:.0} ms/run {s} run `blaze explain inc-test` or add `--inc`", .{ total, if (cfg.format == .plain) "--" else "—" }),
+            .command = "blaze explain inc-test",
+        };
+    }
     if (cfg.unified()) {
         var timeouts: u32 = 0;
         for (view.cases.items) |case| {
@@ -927,6 +944,7 @@ fn testReport(view: *ExecutionReport, stdout: anytype, show_stats: bool, parse_m
         try view.emit(report.testReport(view.subject, .{ .passed = @intCast(passed), .failed = @intCast(failed - timeouts), .ignored = @intCast(ignored), .timed_out = timeouts, .total_ms = total, .cases = view.cases.items }), code_words, t);
         return if (failed == 0) 0 else 1;
     }
+    if (show_stats) if (view.extra_hint) |h| try legacyHint(h);
     try stdout.print("test result: {s}. {d} passed; {d} failed", .{ if (failed == 0) "ok" else "FAILED", passed, failed });
     if (ignored != 0) try stdout.print("; {d} ignored", .{ignored});
     try stdout.print(" ({d:.2} ms)\n", .{total});
@@ -940,10 +958,12 @@ const ExecutionReport = struct {
     files: usize,
     parse_ms: f64,
     incremental: bool,
+    quiet: bool = false,
     hits: usize = 0,
     executed: usize = 0,
     cases: std.ArrayList(report.TestCase) = .empty,
     hint: ?report.Hint = null,
+    extra_hint: ?report.Hint = null,
 
     fn run(self: *const ExecutionReport, result: u64, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
         try self.emit(.{ .header = .{ .command = "run", .subject = self.subject, .summary = try std.fmt.allocPrint(self.a, "Program returned {d}", .{result}), .status = if (@as(u8, @truncate(result)) == 0) .ok else .err, .total_ms = elapsedMs(t[0], t[7]) } }, words, t);
@@ -976,11 +996,17 @@ const ExecutionReport = struct {
             count += 1;
         }
         rep.metrics = metrics[0..count];
-        var hints: [1]report.Hint = undefined;
+        var hints: [2]report.Hint = undefined;
+        var hint_count: usize = 0;
         if (self.hint) |h| {
-            hints[0] = h;
-            rep.hints = &hints;
+            hints[hint_count] = h;
+            hint_count += 1;
         }
+        if (self.extra_hint) |h| {
+            hints[hint_count] = h;
+            hint_count += 1;
+        }
+        rep.hints = hints[0..hint_count];
         try emitReport(rep);
     }
 };
@@ -1485,9 +1511,8 @@ const Input = struct {
 
     fn hint(_: Input, a: Allocator, files: usize, ms: f64) !report.Hint {
         return .{
-            .text = try std.fmt.allocPrint(a, "Imported {d} source files {s} use `blaze import .` + `blaze run b3:...` or `blaze daemon` for 0.00 ms parse", .{ files, if (cfg.format == .plain) "--" else "—" }),
-            .command = "blaze import .",
-            .metric = try std.fmt.allocPrint(a, "{d:.2} ms", .{ms}),
+            .text = try std.fmt.allocPrint(a, "Save ~{d:.1} ms/run ({d} files) {s} run `blaze explain fast-run` for details", .{ ms, files, if (cfg.format == .plain) "--" else "—" }),
+            .command = "blaze explain fast-run",
         };
     }
 };

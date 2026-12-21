@@ -119,7 +119,7 @@ test "each projection contains the build and remedy" {
         const text = out.written();
         try has(text, "ripgrep");
         try has(text, "271.4");
-        try has(text, "blaze import .");
+        try has(text, "blaze explain fast-run");
         try has(text, "blaze check . --test");
         switch (format) {
             .tty => {
@@ -351,4 +351,24 @@ test "writeHtmlReport succeeds through an existing symlinked parent directory" {
     defer t.allocator.free(written);
     try has(written, "<!DOCTYPE html>");
     try has(written, "ripgrep 16.0.0");
+}
+
+test "explain topics render cleanly across all five projections" {
+    for ([_][]const u8{ "fast-run", "inc-test", "superopt", "all" }) |topic| {
+        const rep = r.explainReport(topic) orelse return error.MissingTopic;
+        try t.expectEqualStrings("explain", rep.header.command);
+        for (formats) |fmt| {
+            var out = Buffer.init(t.allocator);
+            defer out.deinit();
+            try r.render(rep, fmt, &out.writer);
+            try t.expect(out.written().len > 0);
+            if (fmt == .tty) {
+                try has(out.written(), "╭─ fix:");
+                try absent(out.written(), "`");
+            } else if (fmt == .plain) {
+                try linesOnly(out.written());
+            }
+        }
+    }
+    try t.expectEqual(@as(?r.Report, null), r.explainReport("unknown-topic"));
 }

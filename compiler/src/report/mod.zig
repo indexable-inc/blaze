@@ -202,10 +202,122 @@ pub fn errorReport(
 
 pub fn importHint(metric: ?[]const u8) Hint {
     return .{
-        .text = "Imported 429 source files — use `blaze import .` + `blaze run b3:...` or `blaze daemon` for 0.00 ms parse.",
-        .command = "blaze import .",
+        .text = "Save ~26.4 ms/run (429 files) — run `blaze explain fast-run` for details",
+        .command = "blaze explain fast-run",
         .metric = metric,
     };
+}
+
+const fast_run_fixes = [_]FixBox{
+    .{
+        .title = "Snapshot workspace once (content-addressed ValId)",
+        .summary = "Imports and validates source files once into the local CAS store, then runs from the `b3:` digest with 0.00 ms parse.",
+        .options = &.{
+            .{ .title = "Import workspace and capture ValId", .command = "ID=$(blaze import .)" },
+            .{ .title = "Run directly from ValId", .command = "blaze run \"$ID\" -- <args>" },
+        },
+    },
+    .{
+        .title = "Keep a hot workspace daemon running",
+        .summary = "Tracks item-level dirty sets in memory over a local socket for sub-millisecond incremental runs.",
+        .options = &.{
+            .{ .title = "Start background daemon", .command = "blaze daemon start" },
+            .{ .title = "Check daemon status", .command = "blaze daemon status" },
+        },
+    },
+};
+
+const inc_test_fixes = [_]FixBox{.{
+    .title = "Enable incremental test execution",
+    .summary = "Hashes each test's transitive SSA call graph and capability mask; unchanged passing tests skip codegen and execution.",
+    .options = &.{
+        .{ .title = "Run tests with incremental cache", .command = "blaze test --inc ." },
+        .{ .title = "Emit machine-readable JSON results", .command = "blaze test --inc --format=json ." },
+        .{ .title = "Force a clean uncached run", .command = "blaze test --no-cache ." },
+    },
+}};
+
+const superopt_fixes = [_]FixBox{.{
+    .title = "Enable persistent e-graph superoptimization",
+    .summary = "Saturates integer expression DAGs to eliminate redundant instructions and persists verified rewrites by DAG hash.",
+    .options = &.{
+        .{ .title = "Build with default superopt cache", .command = "blaze build --superopt -o app ." },
+        .{ .title = "Build with custom cache path", .command = "blaze build --superopt-cache ./superopt.cache -o app ." },
+    },
+}};
+
+const all_explain_fixes = [_]FixBox{
+    fast_run_fixes[0],
+    fast_run_fixes[1],
+    inc_test_fixes[0],
+    superopt_fixes[0],
+};
+
+pub fn explainReport(topic: []const u8) ?Report {
+    if (std.mem.eql(u8, topic, "fast-run")) {
+        return .{
+            .header = .{
+                .command = "explain",
+                .subject = "fast-run",
+                .status = .hint,
+                .summary = "Skip repeated source lex/parse with content-addressed ValIds or the live daemon",
+            },
+            .metrics = &.{
+                .{ .label = "Parse Cost", .value = "0.00", .unit = "ms", .tone = .ok, .detail = "with `b3:` ValId or daemon" },
+                .{ .label = "Workflow", .value = "ValId / Daemon", .tone = .info },
+            },
+            .fixes = &fast_run_fixes,
+            .footer = "See also `blaze explain inc-test` and `blaze explain superopt`.",
+        };
+    }
+    if (std.mem.eql(u8, topic, "inc-test")) {
+        return .{
+            .header = .{
+                .command = "explain",
+                .subject = "inc-test",
+                .status = .hint,
+                .summary = "Re-run only tests affected by edited functions or capability inputs",
+            },
+            .metrics = &.{
+                .{ .label = "Warm Replay", .value = "sub-ms", .tone = .ok, .detail = "cached passing tests skipped" },
+                .{ .label = "Cache", .value = "inc_exec.bxec", .tone = .info },
+            },
+            .fixes = &inc_test_fixes,
+            .footer = "See also `blaze explain fast-run` and `blaze explain superopt`.",
+        };
+    }
+    if (std.mem.eql(u8, topic, "superopt")) {
+        return .{
+            .header = .{
+                .command = "explain",
+                .subject = "superopt",
+                .status = .hint,
+                .summary = "Cache verified e-graph algebraic simplifications across builds by DAG hash",
+            },
+            .metrics = &.{
+                .{ .label = "Lookup", .value = "O(1) mmap", .tone = .ok, .detail = "content-addressed by SSA DAG" },
+                .{ .label = "Cache", .value = "superopt.cache", .tone = .info },
+            },
+            .fixes = &superopt_fixes,
+            .footer = "See also `blaze explain fast-run` and `blaze explain inc-test`.",
+        };
+    }
+    if (std.mem.eql(u8, topic, "all")) {
+        return .{
+            .header = .{
+                .command = "explain",
+                .subject = "workflows",
+                .status = .hint,
+                .summary = "High-leverage workflows for 0.00 ms parse, incremental tests, and superoptimization",
+            },
+            .metrics = &.{
+                .{ .label = "Topics", .value = "3", .tone = .info, .detail = "`fast-run` `inc-test` `superopt`" },
+            },
+            .fixes = &all_explain_fixes,
+            .footer = "Run `blaze explain fast-run`, `blaze explain inc-test`, or `blaze explain superopt` for focused details.",
+        };
+    }
+    return null;
 }
 
 /// All preview slices have static lifetime.
