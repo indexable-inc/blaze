@@ -29,6 +29,15 @@ milestone numbers so users know *when* to re-try blaze and what unlocked.
 
 ## Cutting a release
 
+### Mandatory Stable-Release Gate (3-OS Zig Compiler + Open-Source Ecosystem)
+
+Every stable release (`0.x`, `0.x.y`, `1.0`) **MUST** pass `.github/workflows/ecosystem-release-gate.yml` before tagging or publishing:
+
+1. **3-OS Zig `0.17.1` compiler build (`zig-compiler-3os`):** `compiler/` builds cleanly with Zig `0.17.1` and passes CLI smoke + host-supported tests on all three platforms — **`macOS ARM64` (`macos-15`)**, **`Linux x86_64` (`ubuntu-latest`)**, and **`Windows x86_64` (`windows-latest`)**.
+2. **Open-source ecosystem registry (`ecosystem-stable-gate`):** every `tier = "stable-required"` project in `ci/ecosystem.json` (`BurntSushi/ripgrep`, `indexable-inc/hello`, `crates/blaze-std/bl`, plus any promoted OSS projects) builds and passes all smoke checks fail-closed. (`tier = "climbing"` projects report non-blocking progress in `$GITHUB_STEP_SUMMARY`.)
+
+Daily dated canaries (`0.YYYYMMDD.N`) are excluded from the blocking tag gate so engineering ships continuously without waiting on stable-gate climbs; `workflow_dispatch` with `release_gate=true` lets maintainers run the exact fail-closed gate pre-tag.
+
 Local Mac self-upgrades and dev builds must use lazy-JIT `blaze build -p blaze-cli` (~60s cold,
 seconds incremental), and self-contained portable binaries / daily canaries (`0.YYYYMMDD.N`) must
 use `--bundle` + PGO hot tier. Never use `--aot-experimental` on `blaze-cli` for these builds —
@@ -36,8 +45,9 @@ it spends 20–56 minutes compiling ~18k mostly-cold functions. Reserve `--aot-e
 for fast ~10s `blaze-fact-shim` backend/linker smokes and explicit public milestone static drops
 (`0.x`, `1.0`).
 
-1. **Smoke the exact tree** (`landing` skill, rule 68) on the Mac and verify the real-project smoke
-   corpus (`docs/release.md#the-smoke-corpus`).
+1. **Pass the 3-OS + OSS ecosystem stable gate** (`.github/workflows/ecosystem-release-gate.yml`,
+   `ci/ecosystem.json` `tier = "stable-required"`), smoke the exact tree (`landing` skill, rule 68)
+   on the Mac, and verify the real-project smoke corpus (`docs/release.md#the-smoke-corpus`).
 2. **Bump the dev default** in `crates/blaze-cli/RELEASE` (read by `BLAZE_VERSION` in
    `crates/blaze-cli/src/main.rs`, e.g. `0.2-dev` → `0.3-dev`) at the start of the next `0.x` cycle
    so local builds always name the upcoming drop; `release.yaml` stamps `crates/blaze-cli/RELEASE`

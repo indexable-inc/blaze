@@ -1,0 +1,429 @@
+# 3-OS Zig 0.17.1 compiler CI + public open-source ecosystem stable-release gate (zero Python).
+#
+# Every stable release (v0.x, v1.0, release/*, or workflow_dispatch with release_gate=true) MUST pass:
+#   1. `zig-compiler-3os` across macOS ARM64 (`macos-15`), Linux x86_64 (`ubuntu-latest`), and Windows x86_64 (`windows-latest`)
+#   2. `ecosystem-stable-gate` for every `tier == "stable-required"` project in `ci/ecosystem.json`
+# Daily canary tags (`v0.YYYYMMDD.N`) are excluded from the tag push trigger; `tier == "climbing"` projects report non-blocking status.
+name: ecosystem-release-gate
+
+on:
+  push:
+    branches:
+      - 'release/*'
+    tags:
+      - 'v[0-9]*.[0-9]*'
+      - '!v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*'
+  pull_request:
+    paths:
+      - 'compiler/**'
+      - 'ci/ecosystem.json'
+      - '.github/workflows/ecosystem-release-gate.yml'
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+    inputs:
+      release_gate:
+        description: 'Enforce fail-closed stable release gate on all tier=stable-required ecosystem projects'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ecosystem-release-gate-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  ZIG_VERSION: '0.17.1'
+
+jobs:
+  zig-compiler-3os:
+    name: zig-compiler (${{ matrix.os }})
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-15
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install Zig 0.17.1 (SHA-256 verified)
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          case "$MATRIX_OS" in
+            macos-15)
+              zig_pkg="zig-aarch64-macos-${ZIG_VERSION}"
+              zig_ext="tar.xz"
+              zig_sha="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+              ;;
+            ubuntu-latest)
+              zig_pkg="zig-x86_64-linux-${ZIG_VERSION}"
+              zig_ext="tar.xz"
+              zig_sha="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+              ;;
+            windows-latest)
+              zig_pkg="zig-x86_64-windows-${ZIG_VERSION}"
+              zig_ext="zip"
+              zig_sha="b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"
+              ;;
+            *)
+              echo "::error::Unsupported matrix.os: $MATRIX_OS" >&2
+              exit 1
+              ;;
+          esac
+
+          zig_url="https://ziglang.org/download/${ZIG_VERSION}/${zig_pkg}.${zig_ext}"
+          zig_root="${RUNNER_TEMP}/zig-${ZIG_VERSION}"
+          archive="${RUNNER_TEMP}/${zig_pkg}.${zig_ext}"
+          mkdir -p "$zig_root"
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$zig_url"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+          else
+            actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          fi
+          if [ "$actual_sha" != "$zig_sha" ]; then
+            echo "::error::Zig ${ZIG_VERSION} SHA-256 mismatch: expected ${zig_sha}, got ${actual_sha}" >&2
+            exit 1
+          fi
+
+          if [ "$zig_ext" = "zip" ]; then
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q "$archive" -d "$zig_root"
+            else
+              tar -xf "$archive" -C "$zig_root"
+            fi
+          else
+            tar -xJf "$archive" -C "$zig_root"
+          fi
+          rm -f "$archive"
+
+          zig_dir="${zig_root}/${zig_pkg}"
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$zig_dir" >> "$GITHUB_PATH"
+          else
+            printf '%s\n' "$zig_dir" >> "$GITHUB_PATH"
+          fi
+          "${zig_dir}/zig" version
+
+      - name: Build Blaze compiler and run host-supported tests
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          cd compiler
+
+          zig build -Doptimize=ReleaseFast
+
+          if [ "$MATRIX_OS" = "windows-latest" ]; then
+            blaze_bin="./zig-out/bin/blaze.exe"
+          else
+            blaze_bin="./zig-out/bin/blaze"
+          fi
+          test -f "$blaze_bin"
+
+          # Verify built binary boots cleanly (`--version` when present, `--help` fallback).
+          if ! "$blaze_bin" --version >/dev/null 2>&1; then
+            "$blaze_bin" --help | head -n 5
+          else
+            "$blaze_bin" --version
+          fi
+
+          # Portable cross-OS compiler unit tests run on all 3 operating systems.
+          zig test src/x86_64_tests.zig
+          zig test src/ir/ixtv1.zig
+
+          if [ "$MATRIX_OS" = "macos-15" ]; then
+            # Apple Silicon ARM64 MAP_JIT, Mach-O, store, and OOD runtime suites.
+            zig test src/store/store_tests.zig
+            zig test src/fast/fast_tests.zig
+            zig test src/ood/ood_tests.zig
+            zig test src/backend_tests.zig
+            zig test src/tier0/tier0_tests.zig
+            test_scope="portable (x86_64_tests, ixtv1) + Apple Silicon ARM64 (store, fast, ood, backend, tier0)"
+          else
+            # Apple Silicon MAP_JIT / Mach-O suites (`tier0_tests`, `backend_tests`, `fast_tests`,
+            # `e2e_tests`, `neon_kernels_tests`) are macOS ARM64-only; keep Linux/Windows CI honest.
+            test_scope="portable (x86_64_tests, ixtv1); Apple Silicon MAP_JIT/Mach-O suites are macOS ARM64-only"
+          fi
+
+          {
+            printf '### zig-compiler (%s)\n\n' "$MATRIX_OS"
+            printf -- '- **Zig:** `%s`\n' "$(zig version)"
+            printf -- '- **Artifact:** `%s`\n' "$blaze_bin"
+            printf -- '- **Tests:** %s\n' "$test_scope"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+  ecosystem-stable-gate:
+    name: ecosystem-stable-gate
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Determine stable release gate mode and validate ci/ecosystem.json
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          INPUT_RELEASE_GATE: ${{ inputs.release_gate }}
+        run: |
+          set -euo pipefail
+          jq -e '
+            .schema_version == 1
+            and (.projects | type == "array" and length > 0)
+            and all(.projects[];
+              (.name | type == "string" and length > 0)
+              and (.tier == "stable-required" or .tier == "climbing")
+              and (.smoke | type == "array" and length > 0)
+              and (((.repo | type == "string") and (.ref | type == "string")) or (.path | type == "string"))
+            )
+          ' ci/ecosystem.json >/dev/null
+
+          stable_gate="false"
+          reason="informational (${EVENT_NAME})"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_RELEASE_GATE:-false}" = "true" ]; then
+            stable_gate="true"
+            reason="workflow_dispatch release_gate=true"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            case "${REF_NAME}" in
+              refs/heads/release/*)
+                stable_gate="true"
+                reason="release branch (${REF_NAME#refs/heads/})"
+                ;;
+              refs/tags/v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*)
+                stable_gate="false"
+                reason="daily canary tag (${REF_NAME#refs/tags/})"
+                ;;
+              refs/tags/v*)
+                tag="${REF_NAME#refs/tags/}"
+                if [[ "$tag" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+                  stable_gate="true"
+                  reason="stable release tag (${tag})"
+                fi
+                ;;
+            esac
+          fi
+
+          printf 'stable_gate=%s\n' "$stable_gate" >> "$GITHUB_OUTPUT"
+          printf 'reason=%s\n' "$reason" >> "$GITHUB_OUTPUT"
+          echo "Gate mode: stable_gate=${stable_gate} (${reason})"
+
+      - name: Install Zig 0.17.1 and build Blaze compiler
+        run: |
+          set -euo pipefail
+          zig_pkg="zig-aarch64-macos-${ZIG_VERSION}"
+          zig_sha="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+          zig_url="https://ziglang.org/download/${ZIG_VERSION}/${zig_pkg}.tar.xz"
+          zig_root="${RUNNER_TEMP}/zig-${ZIG_VERSION}"
+          archive="${RUNNER_TEMP}/${zig_pkg}.tar.xz"
+          mkdir -p "$zig_root"
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$zig_url"
+          actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          if [ "$actual_sha" != "$zig_sha" ]; then
+            echo "::error::Zig ${ZIG_VERSION} SHA-256 mismatch: expected ${zig_sha}, got ${actual_sha}" >&2
+            exit 1
+          fi
+          tar -xJf "$archive" -C "$zig_root"
+          rm -f "$archive"
+
+          export PATH="${zig_root}/${zig_pkg}:$PATH"
+          zig version
+
+          (cd compiler && zig build -Doptimize=ReleaseFast)
+          printf '%s\n' "${PWD}/compiler/zig-out/bin" >> "$GITHUB_PATH"
+          test -x "${PWD}/compiler/zig-out/bin/blaze"
+
+      - name: Run tier=stable-required ecosystem projects
+        id: stable
+        run: |
+          set -euo pipefail
+          results_file="${RUNNER_TEMP}/ecosystem-results.tsv"
+          : > "$results_file"
+          work_root="${RUNNER_TEMP}/ecosystem-work"
+          mkdir -p "$work_root"
+
+          total=0
+          passed=0
+          failed=0
+
+          count="$(jq '[.projects[] | select(.tier == "stable-required")] | length' ci/ecosystem.json)"
+          i=0
+          while [ "$i" -lt "$count" ]; do
+            total=$((total + 1))
+            name="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "stable-required")][$i].name' ci/ecosystem.json)"
+            repo="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "stable-required")][$i].repo // ""' ci/ecosystem.json)"
+            ref="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "stable-required")][$i].ref // ""' ci/ecosystem.json)"
+            rel_path="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "stable-required")][$i].path // ""' ci/ecosystem.json)"
+
+            echo "::group::[stable-required] ${name}"
+            SECONDS=0
+            status="PASS"
+            note="all smoke checks passed"
+            source_label=""
+
+            if [ -n "$rel_path" ]; then
+              proj_dir="${PWD}/${rel_path}"
+              source_label="in-repo:${rel_path}"
+            else
+              proj_dir="${work_root}/${name}"
+              rm -rf "$proj_dir"
+              source_label="${repo#https://github.com/}@${ref}"
+              if ! git clone --depth 1 --branch "$ref" "$repo" "$proj_dir" 2>/dev/null; then
+                mkdir -p "$proj_dir"
+                if ! (cd "$proj_dir" && git init -q && git remote add origin "$repo" && git fetch --depth 1 origin "$ref" && git checkout -q FETCH_HEAD); then
+                  status="FAIL"
+                  note="git checkout failed (${ref})"
+                fi
+              fi
+            fi
+
+            if [ "$status" = "PASS" ]; then
+              cmd_count="$(jq --argjson i "$i" '[.projects[] | select(.tier == "stable-required")][$i].smoke | length' ci/ecosystem.json)"
+              c=0
+              while [ "$c" -lt "$cmd_count" ]; do
+                cmd="$(jq -r --argjson i "$i" --argjson c "$c" '[.projects[] | select(.tier == "stable-required")][$i].smoke[$c]' ci/ecosystem.json)"
+                echo "+ (${proj_dir}) ${cmd}"
+                if ! (cd "$proj_dir" && bash -euo pipefail -c "$cmd"); then
+                  status="FAIL"
+                  note="failed step $((c + 1))/${cmd_count}: ${cmd}"
+                  break
+                fi
+                c=$((c + 1))
+              done
+            fi
+
+            elapsed="${SECONDS}s"
+            echo "::endgroup::"
+
+            if [ "$status" = "PASS" ]; then
+              passed=$((passed + 1))
+            else
+              failed=$((failed + 1))
+              echo "::warning::[stable-required] ${name} failed (${note})"
+            fi
+
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "stable-required" "$source_label" "$status" "$elapsed" "$note" >> "$results_file"
+            i=$((i + 1))
+          done
+
+          printf 'total=%d\npassed=%d\nfailed=%d\n' "$total" "$passed" "$failed" >> "$GITHUB_OUTPUT"
+
+      - name: Run tier=climbing ecosystem projects (non-blocking)
+        id: climbing
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          results_file="${RUNNER_TEMP}/ecosystem-results.tsv"
+          work_root="${RUNNER_TEMP}/ecosystem-work"
+          mkdir -p "$work_root"
+
+          count="$(jq '[.projects[] | select(.tier == "climbing")] | length' ci/ecosystem.json)"
+          i=0
+          while [ "$i" -lt "$count" ]; do
+            name="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "climbing")][$i].name' ci/ecosystem.json)"
+            repo="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "climbing")][$i].repo // ""' ci/ecosystem.json)"
+            ref="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "climbing")][$i].ref // ""' ci/ecosystem.json)"
+            rel_path="$(jq -r --argjson i "$i" '[.projects[] | select(.tier == "climbing")][$i].path // ""' ci/ecosystem.json)"
+
+            echo "::group::[climbing] ${name}"
+            SECONDS=0
+            status="PASS"
+            note="all smoke checks passed"
+            source_label=""
+
+            if [ -n "$rel_path" ]; then
+              proj_dir="${PWD}/${rel_path}"
+              source_label="in-repo:${rel_path}"
+            else
+              proj_dir="${work_root}/${name}"
+              rm -rf "$proj_dir"
+              source_label="${repo#https://github.com/}@${ref}"
+              if ! git clone --depth 1 --branch "$ref" "$repo" "$proj_dir" 2>/dev/null; then
+                mkdir -p "$proj_dir"
+                if ! (cd "$proj_dir" && git init -q && git remote add origin "$repo" && git fetch --depth 1 origin "$ref" && git checkout -q FETCH_HEAD); then
+                  status="FAIL"
+                  note="git checkout failed (${ref})"
+                fi
+              fi
+            fi
+
+            if [ "$status" = "PASS" ]; then
+              cmd_count="$(jq --argjson i "$i" '[.projects[] | select(.tier == "climbing")][$i].smoke | length' ci/ecosystem.json)"
+              c=0
+              while [ "$c" -lt "$cmd_count" ]; do
+                cmd="$(jq -r --argjson i "$i" --argjson c "$c" '[.projects[] | select(.tier == "climbing")][$i].smoke[$c]' ci/ecosystem.json)"
+                echo "+ (${proj_dir}) ${cmd}"
+                if ! (cd "$proj_dir" && bash -euo pipefail -c "$cmd"); then
+                  status="FAIL"
+                  note="failed step $((c + 1))/${cmd_count}: ${cmd}"
+                  break
+                fi
+                c=$((c + 1))
+              done
+            fi
+
+            elapsed="${SECONDS}s"
+            echo "::endgroup::"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "climbing" "$source_label" "$status" "$elapsed" "$note" >> "$results_file"
+            i=$((i + 1))
+          done
+
+      - name: Publish ecosystem summary and enforce stable release gate
+        if: always()
+        env:
+          STABLE_GATE: ${{ steps.gate.outputs.stable_gate }}
+          GATE_REASON: ${{ steps.gate.outputs.reason }}
+          STABLE_TOTAL: ${{ steps.stable.outputs.total }}
+          STABLE_PASSED: ${{ steps.stable.outputs.passed }}
+          STABLE_FAILED: ${{ steps.stable.outputs.failed }}
+        run: |
+          set -euo pipefail
+          results_file="${RUNNER_TEMP}/ecosystem-results.tsv"
+          summary_file="${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          {
+            printf '## Blaze Open-Source Ecosystem Release Gate\n\n'
+            printf -- '- **Gate Enforcement:** `%s` (%s)\n' "${STABLE_GATE:-false}" "${GATE_REASON:-unknown}"
+            printf -- '- **Stable-Required Score:** `%s/%s` passing\n\n' "${STABLE_PASSED:-0}" "${STABLE_TOTAL:-0}"
+            printf '| Project | Tier | Source | Status | Duration | Notes |\n'
+            printf '|---|---|---|---|---|---|\n'
+            if [ -f "$results_file" ]; then
+              while IFS=$'\t' read -r name tier src status elapsed note; do
+                safe_note="${note//|/\\|}"
+                printf '| `%s` | `%s` | `%s` | **%s** | %s | %s |\n' "$name" "$tier" "$src" "$status" "$elapsed" "$safe_note"
+              done < "$results_file"
+            fi
+            printf '\n'
+            printf 'Add your open-source project via a 5-line PR to `ci/ecosystem.json`.\n'
+          } | tee -a "$summary_file"
+
+          if [ "${STABLE_GATE:-false}" = "true" ] && [ "${STABLE_FAILED:-1}" -ne 0 ]; then
+            echo "::error::Stable release gate blocked: ${STABLE_FAILED:-1}/${STABLE_TOTAL:-0} tier=stable-required ecosystem project(s) failed." >&2
+            exit 1
+          fi
