@@ -277,7 +277,7 @@ failure class so agents never repeat dead ends), and `agents/kb/baselines.jsonl`
 hardware-floor and Amdahl decompositions per machine/workload/commit). Before working in an area,
 query the knowledge base by target paths, crates, symbols, or keywords: `blaze run -q -p scripts
 --bin kb -- '{"command":"query","paths":[...],"crates":[...]}'` (ranked by exact path > prefix >
-crate > symbol > text). Every returned `facts` entry is checked against current file SHA-256
+crate > symbol > text). For a quick look, `rg -i <topic> agents/kb/` answers at once without compiling the tool. Every returned `facts` entry is checked against current file SHA-256
 `path_hashes` on disk; if a file changed or disappeared, `kb` flags `[STALE: ...]`. When you verify
 or update a stale fact against the current tree, refresh its hashes with `blaze run -q -p scripts
 --bin kb -- '{"command":"refresh","id":"<id>","commit":"<sha>","date":"YYYY-MM-DD"}'`. Record new

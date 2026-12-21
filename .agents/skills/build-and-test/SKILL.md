@@ -16,7 +16,7 @@ cross-checks on newly green leaf crates. Reject unbuilt stubs loudly by default 
 
 ## Zig 0.17.1 development
 
-Check `zig version` first. In `compiler/`, run `zig build check` (~0.1–6 s, no LLVM codegen or linking), then `zig build test -Dfilter=<topic>` in Debug.
+[`compiler/README.md`](../../../compiler/README.md) maps symptoms to source directories. In `compiler/`, run `zig build check` (~0.1–6 s, no LLVM codegen or linking), then `zig build test -Dfilter=<topic>` in Debug.
 Explicit `-Dfilter` values replace the default namespace filters and match any supplied substring, including transitive imports. When adding a suite, check its namespace in `compiler/build.zig`. The check step always analyzes the executable and both test roots.
 Keep lowering directly imported in `compiler/src/all_tests.zig`. A narrow filter can skip the tests that transitively import it. Use `zig build test -Dfilter=<topic> --summary all` and verify the test count increases over an unmatched filter.
 On Zig 0.17.1 aarch64-macos, never use `-fno-llvm` (runaway OOM leak) or `-fincremental` (panic at `TODO(MachO2): load archive`).
