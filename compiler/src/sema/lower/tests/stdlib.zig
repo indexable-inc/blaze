@@ -112,6 +112,12 @@ test "Rung 9: structural Debug, Option/Result as_deref, char/str/Vec/Iterator/Pa
         \\    assert_eq!('é'.encode_utf8(&mut buf), "é");
         \\}
         \\#[test] fn check_split() {
+        \\    assert_eq!("a=b".splitn(0, '=').count(), 0usize);
+        \\    assert_eq!("é::b".splitn(1, "::").next().unwrap(), "é::b");
+        \\    let mut parts = "a=b=c".splitn(2, '=');
+        \\    assert_eq!(parts.next().unwrap(), "a");
+        \\    assert_eq!(parts.next().unwrap(), "b=c");
+        \\    assert!(parts.next().is_none());
         \\    assert_eq!("a,b,".split_terminator(',').count(), 2usize);
         \\    assert_eq!("a,b".split_inclusive(',').next().unwrap(), "a,");
         \\    let (left, right) = "abc".split_at(1);
@@ -124,6 +130,8 @@ test "Rung 9: structural Debug, Option/Result as_deref, char/str/Vec/Iterator/Pa
         \\    assert_eq!(ch, 'x');
         \\}
         \\#[test] fn check_vec() {
+        \\    let wide = &[1, 2usize, 3, 4, 5, 6, 256, 4096];
+        \\    assert_eq!(wide[7], 4096usize);
         \\    let mut v = vec![1usize, 8, 2, 2, 9, 3];
         \\    assert!(v.capacity() >= 6usize);
         \\    assert_eq!(v.remove(1), 8usize);
