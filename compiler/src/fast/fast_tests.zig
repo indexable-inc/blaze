@@ -726,3 +726,12 @@ test "metal_prefix_parse: live Metal parity on 105 ripgrep files and warm 16/64 
         try comparePrefix(batch.items, size);
     }
 }
+
+test "metal_prefix_parse: empty files preserve the reset between incomplete sources" {
+    if (!lex.metal_supported) return error.SkipZigTest;
+    const files = [_][]const u8{ "{{ /* }", "", "}", "fn ok() {}" };
+    const result = try prefix_parse.index(a, &files, .metal);
+    defer result.deinit();
+    try t.expectEqualSlices(i32, &.{ 2, -1, 0 }, result.depths);
+    try t.expectEqualSlices(prefix_parse.ItemSpan, &.{.{ .file_idx = 3, .start_byte = 0, .end_byte = 10, .body_start = 8, .body_end = 10 }}, result.items);
+}
