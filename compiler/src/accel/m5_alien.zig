@@ -54,7 +54,7 @@ pub fn pmullPrefixXor64(mask: u64) u64 {
 }
 
 inline fn round(state: V, key: V, hardware: bool) V {
-    if (builtin.cpu.has(.aarch64, .aes) and hardware) return asm (
+    if ((comptime builtin.cpu.has(.aarch64, .aes)) and hardware) return asm (
         \\ aese %[out].16b, %[key].16b
         \\ aesmc %[out].16b, %[out].16b
         : [out] "=x" (-> V),
