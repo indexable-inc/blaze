@@ -224,6 +224,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         }
         t.checkUpdateHint(gpa, io, init.minimal.environ, t.current_version, machine);
     }
+    if (eq(cmd, "env")) return @import("cli/env_cmd.zig").command(init, args, stdout);
     if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "import")) return cmdImport(init, args, stdout);
     if (eq(cmd, "patches")) return @import("cli/build_cmd.zig").cmdPatches(init, args, stdout);

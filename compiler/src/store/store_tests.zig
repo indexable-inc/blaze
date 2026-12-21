@@ -1566,3 +1566,100 @@ test "toolchain: warm update hint and rollback cost" {
     }
     std.debug.print("[bench:toolchain] median hint {d} ns, use {d} ns\n", .{ hint_ns, median(&samples) });
 }
+
+const env_index = @import("env_index.zig");
+const fn_delta = @import("fn_delta.zig");
+
+test "env.index sorted mapped lookup and checksum" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entries = try a.alloc(env_index.Entry, 4096);
+    for (entries, 0..) |*e, i| e.* = .{ .tool_name = try std.fmt.allocPrint(a, "tool-{d}", .{entries.len - i}), .store_path = "/store/bin/tool", .blake3 = @splat(9), .exec_mode = .sfi_hostcall, .cap_flags = 7 };
+    const bytes = try env_index.encode(a, entries);
+    try env_index.verify(bytes);
+    try t.expect(try env_index.lookup(bytes, "missing") == null);
+    const start = now();
+    var total: usize = 0;
+    for (0..16384) |i| {
+        const entry = try env_index.lookup(bytes, entries[i % entries.len].tool_name) orelse return error.MissingTool;
+        total += entry.cap_flags;
+    }
+    const ns = elapsed(start) / 16384;
+    try t.expectEqual(7 * 16384, total);
+    std.debug.print("env.index lookup {d} ns\n", .{ns});
+    try t.expect(ns < 5000);
+    bytes[bytes.len - 1] ^= 1;
+    try t.expectError(error.DigestMismatch, env_index.verify(bytes));
+}
+test "env.index generations branch rollback and integrity" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const store: env_index.Store = .{ .arena = arena.allocator(), .io = t.io, .root = ".zig-cache/tmp/" ++ tmp.sub_path };
+    var tools = [_]env_index.Entry{.{ .tool_name = "demo", .store_path = "/store/bin/demo", .blake3 = @splat(7) }};
+    const bytes = try env_index.encode(store.arena, &tools);
+    const first = try store.switchGeneration(bytes, "first");
+    const empty = try env_index.encode(store.arena, &.{});
+    _ = try store.switchGeneration(empty, "second");
+    const start = now();
+    const back = try store.rollback();
+    std.debug.print("env.index rollback {d} ns\n", .{elapsed(start)});
+    try t.expectEqual(first.id, back.id);
+    try t.expectError(error.NoPreviousGeneration, store.rollback());
+    const third = try store.switchGeneration(empty, "third");
+    try t.expectEqual(first.id, third.parent);
+    try t.expectEqual(3, (try store.generations()).len);
+    var times: [21]u64 = undefined;
+    for (&times) |_| _ = try store.switchGeneration(bytes, "revision");
+    for (&times) |*time| {
+        const tick = now();
+        _ = try store.rollback();
+        time.* = elapsed(tick);
+    }
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    std.debug.print("env.index warm median rollback {d} ns\n", .{times[times.len / 2]});
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = try store.indexPath(first), .data = empty });
+    try t.expectError(error.DigestMismatch, store.rollback());
+    try t.expectEqual(third.id, (try store.current()).?.id);
+}
+test "env.index shell hooks" {
+    try env_index.testHooks();
+}
+test "env.index FnValId patch and digest" {
+    try fn_delta.testFunctions();
+}
+test "env.index foreign chunks" {
+    try fn_delta.testChunks();
+}
+test "env.index directory deltas" {
+    try fn_delta.testDirectories();
+}
+
+test "env.index project pin and shell delta" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const store: env_index.Store = .{ .arena = arena.allocator(), .io = t.io, .root = ".zig-cache/tmp/" ++ tmp.sub_path };
+    var tools = [_]env_index.Entry{
+        .{ .tool_name = "one", .store_path = "/a'b $(false)/one", .blake3 = @splat(1) },
+        .{ .tool_name = "two", .store_path = "/a'b $(false)/two", .blake3 = @splat(2) },
+    };
+    _ = try store.switchGeneration(try env_index.encode(store.arena, &tools), "stable");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = "[blaze]\ngeneration='stable'\n" });
+    for ([_]env_index.Shell{ .zsh, .bash, .fish }) |shell| {
+        var buffer: [1024]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        const start = now();
+        try env_index.computeEnvDelta(store.root, store, shell, &out);
+        std.debug.print("{s} delta {d} ns\n", .{ @tagName(shell), elapsed(start) });
+        const expected = if (shell == .fish) "'/a\\'b $(false)' $PATH\nset -gx BLAZE_ENV_GENERATION 1\n" else "'/a'\\''b $(false)':\"$PATH\"\nexport BLAZE_ENV_GENERATION=1\n";
+        try t.expect(std.mem.endsWith(u8, out.buffered(), expected));
+        try t.expectEqual(1, std.mem.count(u8, out.buffered(), "$(false)"));
+    }
+}
