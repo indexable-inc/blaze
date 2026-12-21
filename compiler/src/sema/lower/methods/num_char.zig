@@ -60,18 +60,18 @@ pub fn floatQueryType(ty: TypeId, name: []const u8) ?TypeId {
         .classify => typeck.TY_FP_CATEGORY,
         .to_bits => floatBitsType(ty),
         .is_nan, .is_finite, .is_infinite, .is_normal, .is_subnormal => typeck.TY_BOOL,
-        .abs, .sqrt, .exp, .min, .max, .clamp, .floor, .ceil, .round => null,
+        .sqrt, .min, .max, .clamp, .floor, .ceil, .round => null,
     };
 }
 
-pub const FloatMethod = enum { classify, to_bits, is_infinite, is_normal, is_subnormal, is_finite, is_nan, abs, sqrt, exp, min, max, clamp, floor, ceil, round };
+pub const FloatMethod = enum { classify, to_bits, is_infinite, is_normal, is_subnormal, is_finite, is_nan, sqrt, min, max, clamp, floor, ceil, round };
 
 pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex) anyerror!?Val {
     const op = std.meta.stringToEnum(FloatMethod, name) orelse return null;
     const arity: usize = switch (op) {
         .min, .max => 1,
         .clamp => 2,
-        .classify, .to_bits, .is_infinite, .is_normal, .is_subnormal, .is_finite, .is_nan, .abs, .sqrt, .exp, .floor, .ceil, .round => 0,
+        .classify, .to_bits, .is_infinite, .is_normal, .is_subnormal, .is_finite, .is_nan, .sqrt, .floor, .ceil, .round => 0,
     };
     if (args.len != arity) return null;
     var value = recv;
@@ -103,9 +103,8 @@ pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, ar
             };
             return Val{ .kind = .scalar, .ty = if (op == .classify) typeck.TY_FP_CATEGORY else typeck.TY_BOOL, .val = answer };
         },
-        .abs => try b.bitAnd(x, try b.constU64(0x7fff_ffff_ffff_ffff)),
-        .sqrt, .exp => blk: {
-            const result_value = if (op == .sqrt) try b.fsqrt(x) else try b.call(try self.helper(.f64_exp), .u64, &.{x});
+        .sqrt => blk: {
+            const result_value = try b.fsqrt(x);
             break :blk if (ty == typeck.TY_F32) try self.expandF32(try self.packF32(result_value)) else result_value;
         },
         .min, .max, .clamp => blk: {

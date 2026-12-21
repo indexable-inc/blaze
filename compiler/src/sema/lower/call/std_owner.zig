@@ -17,30 +17,6 @@ const lowerThreadScope = @import("threads.zig").lowerThreadScope;
 const ipv4Call = @import("filesystem_net.zig").ipv4Call;
 const tcpCall = @import("filesystem_net.zig").tcpCall;
 
-// Builtin imports retain the namespace and symbol, but lose the nominal
-// item. Recover it from core so CStr validation and errors use its Rust body.
-fn coreFfiCall(self: *FnLowerer, site: *const CallSite) !?Val {
-    const segs = site.segs;
-    const alias = self.importedOwner(segs);
-    if (alias) |binding| {
-        if (!std.mem.eql(u8, self.ws.interner.get(binding.namespace), "ffi")) return null;
-    } else {
-        if (segs.len != 4 or !std.mem.eql(u8, self.tokSlice(segs.toks[1]), "ffi")) return null;
-        const crate = self.tokSlice(segs.toks[0]);
-        if (!std.mem.eql(u8, crate, "std") and !std.mem.eql(u8, crate, "core")) return null;
-    }
-    const symbols = &self.ws.interner;
-    const core = self.res.externalScope(self.ws, self.file_id, symbols.lookup("core") orelse return null) orelse return null;
-    const ffi = self.res.moduleSegment(self.ws, self.file_id, core, symbols.lookup("ffi") orelse return null, false, null) orelse return null;
-    const owner = if (alias) |binding| binding.name else symbols.lookup(self.tokSlice(segs.toks[2])) orelse return null;
-    const item = self.res.scopedType(ffi, owner) orelse return null;
-    const ty = self.tctx.item_to_type.get(item) orelse return null;
-    const method = symbols.lookup(site.last_str) orelse return null;
-    const head = self.res.inherent_methods.get(.{ .owner = item, .name = method }) orelse return null;
-    const target = self.selectMethod(ty, head, null, .{ .len = site.args.len, .first_node = site.args[0] }) orelse return null;
-    return try self.emitGenericItemCall(target, ty, null, site.args, self.pathTurbofish(segs, site.path_end), site.hint_ty);
-}
-
 pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
     if (try envCall(self, site)) |value| return value;
     const a = site.a;
@@ -80,9 +56,6 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
         const explicit = span != null;
         // Keep the inner closing angle when the lexer joins nested brackets.
         const arg_end = if (span) |tf| if (self.lexed().tokens.items(.tag)[tf[1]] == .shr) owner_end else tf[1] else owner_end;
-        if (args.len == 1 and site.owner == .CStr) {
-            if (try coreFfiCall(self, site)) |value| return value;
-        }
         if (args.len == 1 and site.owner == .CString and site.op == .new) {
             const value = try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal();
             return try @import("../stdlib/fmt_str.zig").newCString(self, value);

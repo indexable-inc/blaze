@@ -36,16 +36,16 @@ pub fn integerLog(self: *FnLowerer, x: Val, method: typeck.IntegerLog, args: []c
     // After k divisions n = floor(x / base^k). Never divide on the None path.
     const lo = self.allocVarId();
     const hi = self.allocVarId();
-    const count = self.allocVarId();
+    const iterations = self.allocVarId();
     try b.writeVar(lo, b.current_block, value.val);
     if (wide) try b.writeVar(hi, b.current_block, value.len);
-    try b.writeVar(count, b.current_block, zero.val);
+    try b.writeVar(iterations, b.current_block, zero.val);
     const head = try b.createBlock();
     const body = try b.createBlock();
     const done = try b.createBlock();
     try b.jump(head);
     b.switchToBlock(head);
-    const k = try b.readVar(count, head);
+    const k = try b.readVar(iterations, head);
     const n = pair128(typeck.TY_U128, try b.readVar(lo, head), if (wide) try b.readVar(hi, head) else zero.val);
     const more = if (wide) (try self.wideBinary(.gt_eq, n, base)).val else try b.cmp(.cmp_ule, base.val, n.val);
     try b.branch(try b.bitAnd(valid, more), body, done);
@@ -58,7 +58,7 @@ pub fn integerLog(self: *FnLowerer, x: Val, method: typeck.IntegerLog, args: []c
     } else {
         try b.writeVar(lo, b.current_block, try b.udiv(n.val, base.val));
     }
-    try b.writeVar(count, b.current_block, try b.add(k, one.val));
+    try b.writeVar(iterations, b.current_block, try b.add(k, one.val));
     try b.jump(head);
     try b.sealBlock(head);
     b.switchToBlock(done);
@@ -85,23 +85,57 @@ pub fn swapLimb(self: *FnLowerer, value: ValueId, bits: u8, op: IntEndian) !Valu
     return v;
 }
 
-const BitCount = enum { count_ones, count_zeros, leading_zeros, leading_ones, trailing_zeros, trailing_ones };
+pub const Count = enum { ctlz, cttz, ctpop };
 
-fn countLimb(self: *FnLowerer, raw: ValueId, bits: u8, op: BitCount) !ValueId {
+pub fn rotate(self: *FnLowerer, x: Val, shift: Val, left: bool) anyerror!Val {
     const b = &self.b;
-    // Mask signed narrow values too, since their high bits may be sign extended.
+    const bits = self.tctx.layoutOf(x.ty).size * 8;
+    const mask = try b.constU64(bits - 1);
+    const n = try b.bitAnd(try self.toScalar(shift), mask);
+    const back = try b.bitAnd(try b.sub(try b.constU64(bits), n), mask);
+    const l = if (left) n else back;
+    const r = if (left) back else n;
+    if (x.kind == .int128) {
+        // Both shifts are logical even for a signed input.
+        const raw = pair128(typeck.TY_U128, x.val, x.len);
+        const lo = try self.wideBinary(.shl, raw, .{ .kind = .scalar, .ty = typeck.TY_U32, .val = l });
+        const hi = try self.wideBinary(.shr, raw, .{ .kind = .scalar, .ty = typeck.TY_U32, .val = r });
+        const result = try self.wideBinary(.pipe, lo, hi);
+        return pair128(x.ty, result.val, result.len);
+    }
+    const raw = try self.maskToWidth(try self.toScalar(x), x.ty);
+    const rotated = try b.bitOr(try b.shl(raw, l), try b.lsr(raw, r));
+    const masked = try self.maskToWidth(rotated, x.ty);
+    return .{ .kind = .scalar, .ty = x.ty, .val = if (self.tctx.isSigned(x.ty)) try self.signExtendFromType(masked, x.ty) else masked };
+}
+
+pub fn count(self: *FnLowerer, x: Val, op: Count) anyerror!Val {
+    const b = &self.b;
+    const bits: u8 = @intCast(self.tctx.layoutOf(x.ty).size * 8);
+    const result = if (x.kind == .int128) blk: {
+        const low = try countLimb(self, x.val, 64, op);
+        const high = try countLimb(self, x.len, 64, op);
+        const total = try b.add(low, high);
+        const first = switch (op) {
+            .ctpop => break :blk total,
+            .ctlz => high,
+            .cttz => low,
+        };
+        break :blk try b.select(.u64, try b.cmp(.cmp_eq, first, try b.constU64(64)), total, first);
+    } else try countLimb(self, try self.toScalar(x), bits, op);
+    return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = result };
+}
+
+fn countLimb(self: *FnLowerer, raw: ValueId, bits: u8, op: Count) !ValueId {
+    const b = &self.b;
     const mask = try b.constU64(@as(u64, std.math.maxInt(u64)) >> @intCast(64 - bits));
-    const x = try b.bitAnd(raw, mask);
-    const value = switch (op) {
-        .leading_ones, .trailing_ones => try b.bitXor(x, mask),
-        .leading_zeros, .trailing_zeros, .count_ones, .count_zeros => x,
-    };
+    const value = try b.bitAnd(raw, mask);
     // Invert the filled prefix below the highest bit, or isolate the run
     // below the lowest bit. Both masks cover the whole limb for zero.
     var v = switch (op) {
-        .leading_zeros, .leading_ones => try b.bitXor(mask, try self.spreadHighBit(value, bits)),
-        .trailing_zeros, .trailing_ones => try b.bitAnd(try b.bitXor(value, mask), try b.sub(value, try b.constU64(1))),
-        .count_ones, .count_zeros => value,
+        .ctlz => try b.bitXor(mask, try self.spreadHighBit(value, bits)),
+        .cttz => try b.bitAnd(try b.bitXor(value, mask), try b.sub(value, try b.constU64(1))),
+        .ctpop => value,
     };
     // Portable SWAR popcount for native and SFI.
     v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
@@ -109,7 +143,7 @@ fn countLimb(self: *FnLowerer, raw: ValueId, bits: u8, op: BitCount) !ValueId {
     v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
     v = try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), try b.constU64(0x0F0F_0F0F_0F0F_0F0F));
     v = try b.lsr(try b.mul(v, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56));
-    return if (op == .count_zeros) try b.sub(try b.constU64(bits), v) else v;
+    return v;
 }
 
 pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const NodeIndex) anyerror!?Val {
@@ -119,11 +153,6 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
     const signed = self.tctx.isSigned(x.ty);
 
     if (typeck.IntegerLog.parse(name, args.len)) |method| return try self.integerLog(x, method, args);
-    if (args.len == 0 and eq(u8, name, "wrapping_neg")) {
-        if (x.kind == .int128) return try self.negate128(x);
-        const masked = try self.maskToWidth(try b.sub(try b.constU64(0), try self.toScalar(x)), x.ty);
-        return .{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(masked, x.ty) else masked };
-    }
     const diff = args.len == 1 and eq(u8, name, "abs_diff");
     if (diff or (signed and args.len == 0 and eq(u8, name, "unsigned_abs"))) {
         const target: TypeId = if (!signed) x.ty else switch (x.ty) {
@@ -190,34 +219,6 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
             const arr_ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, n_bytes);
             return .{ .kind = .agg_ptr, .ty = arr_ty, .val = slot };
         }
-        if (!signed and eq(u8, name, "is_power_of_two")) {
-            const zero = try b.constU64(0);
-            const one = try b.constU64(1);
-            const lo = if (x.kind == .int128) x.val else try self.maskToWidth(try self.toScalar(x), x.ty);
-            var any = lo;
-            var rest = try b.bitAnd(lo, try b.sub(lo, one));
-            if (x.kind == .int128) {
-                const borrow = try b.subsB(lo, one);
-                rest = try b.bitOr(rest, try b.bitAnd(x.len, try b.sub(x.len, borrow)));
-                any = try b.bitOr(lo, x.len);
-            }
-            const power = try b.bitAnd(try b.cmp(.cmp_ne, any, zero), try b.cmp(.cmp_eq, rest, zero));
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = power };
-        }
-        if (std.meta.stringToEnum(BitCount, name)) |op| {
-            const result = if (x.kind == .int128) blk: {
-                const low = try countLimb(self, x.val, 64, op);
-                const high = try countLimb(self, x.len, 64, op);
-                const total = try b.add(low, high);
-                const first = switch (op) {
-                    .count_ones, .count_zeros => break :blk total,
-                    .leading_zeros, .leading_ones => high,
-                    .trailing_zeros, .trailing_ones => low,
-                };
-                break :blk try b.select(.u64, try b.cmp(.cmp_eq, first, try b.constU64(64)), total, first);
-            } else try countLimb(self, try self.toScalar(x), bits, op);
-            return .{ .kind = .scalar, .ty = typeck.TY_U32, .val = result };
-        }
         return null;
     }
 
@@ -263,19 +264,6 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
             const r = try b.urem(av, bv);
             const has_rem = try b.cmp(.cmp_ne, r, zero);
             return .{ .kind = .scalar, .ty = x.ty, .val = try b.add(q, try b.select(.u64, has_rem, one, zero)) };
-        }
-        if (eq(u8, name, "rotate_left") or eq(u8, name, "rotate_right")) {
-            const sv = try self.maskToWidth(try self.toScalar(x), x.ty);
-            const n_raw = try self.toScalar(try self.lowerExprWithHint(arg, typeck.TY_U32));
-            const w_mask = try b.constU64(@as(u64, bits) - 1);
-            const sh = try b.bitAnd(n_raw, w_mask);
-            const inv = try b.bitAnd(try b.sub(try b.constU64(bits), sh), w_mask);
-            const rotated = if (eq(u8, name, "rotate_left"))
-                try b.bitOr(try b.shl(sv, sh), try b.lsr(sv, inv))
-            else
-                try b.bitOr(try b.lsr(sv, sh), try b.shl(sv, inv));
-            const masked = try self.maskToWidth(rotated, x.ty);
-            return .{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(masked, x.ty) else masked };
         }
         if (eq(u8, name, "wrapping_shl") or eq(u8, name, "wrapping_shr")) {
             const sv = try self.toScalar(x);
@@ -346,51 +334,24 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
             try b.store64(slot, try self.maskToWidth(sum.val, x.ty), 8);
             return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
         }
-        if (eq(u8, name, "wrapping_add") or eq(u8, name, "wrapping_sub") or eq(u8, name, "wrapping_mul")) {
-            const av = try self.toScalar(x);
-            const bv = try self.toScalar(try self.lowerExprWithHint(arg, x.ty));
-            const raw = if (eq(u8, name, "wrapping_add"))
-                try b.add(av, bv)
-            else if (eq(u8, name, "wrapping_sub"))
-                try b.sub(av, bv)
-            else
-                try b.mul(av, bv);
-            const masked = try self.maskToWidth(raw, x.ty);
-            return .{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(masked, x.ty) else masked };
-        }
-        if (eq(u8, name, "checked_add") or eq(u8, name, "checked_sub") or eq(u8, name, "checked_mul")) {
-            const op_c: lexer.TokenTag = if (eq(u8, name, "checked_add")) .plus else if (eq(u8, name, "checked_sub")) .minus else .star;
-            const rhs_v = try self.lowerExprWithHint(arg, x.ty);
-            const wide_ty = if (!signed and op_c == .star) typeck.TY_U128 else typeck.TY_I128;
-            const bound = @as(u128, 1) << (@as(u7, @intCast(bits)) - @as(u7, @intFromBool(signed)));
-            const min_b = try self.const128(wide_ty, if (signed) 0 -% bound else 0);
-            const max_b = try self.const128(wide_ty, bound - 1);
-            const res128 = try self.wideBinary(op_c, try self.widen(x, wide_ty), try self.widen(rhs_v, wide_ty));
-            const below = if (!signed and op_c == .star) try b.constU64(0) else (try self.wideBinary(.lt, res128, min_b)).val;
-            const above = (try self.wideBinary(.gt, res128, max_b)).val;
-            const ok = try b.cmp(.cmp_eq, try b.bitOr(below, above), try b.constU64(0));
-            const val = if (signed) try self.signExtendFromType(res128.val, x.ty) else try self.maskToWidth(res128.val, x.ty);
-            const opt_ty = try self.tctx.internOption(self.gpa, x.ty);
-            const slot = try self.emitEntryAlloca(16, 8);
-            try b.store64(slot, ok, 0);
-            try b.store64(slot, val, 8);
-            return .{ .kind = .agg_ptr, .ty = opt_ty, .val = slot };
-        }
     }
+    if (x.kind == .int128 and eq(u8, name, "pow")) return try self.pow128(x, try self.toScalar(try self.lowerExpr(arg)));
+    if (!eq(u8, name, "saturating_mul")) return null;
+    return try boundedArithmetic(self, x, try self.lowerExprWithHint(arg, x.ty), .star, .saturate);
+}
 
-    const sat = eq(u8, name, "saturating_add") or eq(u8, name, "saturating_sub") or eq(u8, name, "saturating_mul");
-    const ovf = eq(u8, name, "overflowing_add") or eq(u8, name, "overflowing_sub") or eq(u8, name, "overflowing_mul");
-    if (x.kind != .int128 and !sat and !ovf) return null;
-    if (eq(u8, name, "pow")) return try self.pow128(x, try self.toScalar(try self.lowerExpr(arg)));
-    const op: lexer.TokenTag = if (eq(u8, name, "checked_add") or eq(u8, name, "wrapping_add") or eq(u8, name, "saturating_add") or eq(u8, name, "overflowing_add"))
-        .plus
-    else if (eq(u8, name, "checked_sub") or eq(u8, name, "wrapping_sub") or eq(u8, name, "saturating_sub") or eq(u8, name, "overflowing_sub"))
-        .minus
-    else if (eq(u8, name, "checked_mul") or eq(u8, name, "wrapping_mul") or eq(u8, name, "saturating_mul") or eq(u8, name, "overflowing_mul"))
-        .star
-    else
-        return null;
-    const rhs = try self.lowerExprWithHint(arg, x.ty);
+pub fn arithmetic(self: *FnLowerer, x: Val, y: Val, op: lexer.TokenTag, overflow: bool) anyerror!Val {
+    if (overflow) return boundedArithmetic(self, x, y, op, .report);
+    if (x.kind == .int128) return self.wideBinary(op, x, y);
+    const raw = try self.integerBinary(op, x.ty, try self.toScalar(x), try self.toScalar(y));
+    const masked = try self.maskToWidth(raw.val, x.ty);
+    return .{ .kind = .scalar, .ty = x.ty, .val = if (self.tctx.isSigned(x.ty)) try self.signExtendFromType(masked, x.ty) else masked };
+}
+
+pub fn boundedArithmetic(self: *FnLowerer, x: Val, rhs: Val, op: lexer.TokenTag, mode: enum { report, saturate }) anyerror!Val {
+    const b = &self.b;
+    const signed = self.tctx.isSigned(x.ty);
+    const bits: u8 = @intCast(self.tctx.layoutOf(x.ty).size * 8);
     if (x.kind != .int128) {
         const wide_ty = if (!signed and op == .star) typeck.TY_U128 else typeck.TY_I128;
         const bound = @as(u128, 1) << (@as(u7, @intCast(bits)) - @as(u7, @intFromBool(signed)));
@@ -399,7 +360,7 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
         const res = try self.wideBinary(op, try self.widen(x, wide_ty), try self.widen(rhs, wide_ty));
         const below = if (!signed and op == .star) try b.constU64(0) else (try self.wideBinary(.lt, res, min)).val;
         const above = (try self.wideBinary(.gt, res, max)).val;
-        if (ovf) {
+        if (mode == .report) {
             const wrapped = if (signed) try self.signExtendFromType(res.val, x.ty) else try self.maskToWidth(res.val, x.ty);
             return try self.tuplePair(.{ .kind = .scalar, .ty = x.ty, .val = wrapped }, .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try b.bitOr(below, above) });
         }
@@ -407,7 +368,6 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
         return Val{ .kind = .scalar, .ty = x.ty, .val = if (signed) try self.signExtendFromType(clamped, x.ty) else try self.maskToWidth(clamped, x.ty) };
     }
     const y = try self.widen(rhs, x.ty);
-    if (std.mem.startsWith(u8, name, "wrapping_")) return try self.wideBinary(op, x, y);
     var carry: ValueId = undefined;
     const r = if (op == .star or signed)
         try self.wideBinary(op, x, y)
@@ -419,16 +379,11 @@ pub fn integerMethod(self: *FnLowerer, x: Val, name: []const u8, args: []const N
         const other = try b.bitXor(y.len, if (op == .plus) r.len else x.len);
         break :blk try b.cmp(.cmp_lt, try b.bitAnd(changed, other), z);
     } else carry;
-    if (std.mem.startsWith(u8, name, "overflowing_"))
+    if (mode == .report)
         return try self.tuplePair(r, .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = overflow });
-    if (sat) {
-        const neg_sign = if (op == .star) try b.bitXor(x.len, y.len) else x.len;
-        const limit = if (signed) try self.select128(try b.cmp(.cmp_lt, neg_sign, z), try self.const128(x.ty, 1 << 127), try self.const128(x.ty, (1 << 127) - 1)) else try self.const128(x.ty, if (op == .plus or op == .star) std.math.maxInt(u128) else 0);
-        return try self.select128(overflow, limit, r);
-    }
-    const option = try self.emitOptionSome(r, typeck.TY_ERROR);
-    try b.store64(option.val, try b.cmp(.cmp_eq, overflow, z), 0);
-    return option;
+    const neg_sign = if (op == .star) try b.bitXor(x.len, y.len) else x.len;
+    const limit = if (signed) try self.select128(try b.cmp(.cmp_lt, neg_sign, z), try self.const128(x.ty, 1 << 127), try self.const128(x.ty, (1 << 127) - 1)) else try self.const128(x.ty, if (op == .plus or op == .star) std.math.maxInt(u128) else 0);
+    return try self.select128(overflow, limit, r);
 }
 
 fn checkedNextMultiple(self: *FnLowerer, x: Val, rhs: Val) anyerror!Val {

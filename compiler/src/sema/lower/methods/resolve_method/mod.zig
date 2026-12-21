@@ -86,10 +86,16 @@ pub fn explicitStdOwner(self: *FnLowerer, segs: PathSegs) bool {
 }
 
 pub fn scopedOwner(self: *FnLowerer, segs: PathSegs) !?ItemId {
-    if (segs.len < 2 or self.explicitStdOwner(segs)) return null;
+    if (segs.len < 2) return null;
+    if (self.importedOwner(segs)) |binding|
+        return self.res.libraryType(self.ws, self.file_id, binding.namespace, binding.name);
     const owner = self.ws.interner.lookup(self.tokSlice(segs.toks[segs.len - 2])) orelse return null;
     if (segs.len == 2) return self.lookupBlockUse(owner) orelse self.res.scopedType(self.scope, owner);
-    const scope = try self.moduleScope(segs.toks[0 .. segs.len - 2]) orelse return null;
+    const scope = try self.moduleScope(segs.toks[0 .. segs.len - 2]) orelse {
+        if (segs.len != 4 or !self.explicitStdOwner(segs)) return null;
+        const namespace = self.ws.interner.lookup(self.tokSlice(segs.toks[1])) orelse return null;
+        return self.res.libraryType(self.ws, self.file_id, namespace, owner);
+    };
     return self.res.scopedType(scope, owner);
 }
 
@@ -164,6 +170,11 @@ pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
     if (try @import("../../call/simd.zig").vectorType(self, owner_name)) |ty| return ty;
     if (try self.tctx.neonType(self.gpa, self.ws, owner_name)) |ty| return ty;
     if (segs.len > 2 or segs.start != segs.toks[0] or segs.toks[1] > segs.toks[0] + 2 or self.explicitStdOwner(segs)) {
+        if (self.explicitStdOwner(segs)) {
+            if (try self.scopedOwner(segs)) |item| {
+                if (self.tctx.item_to_type.get(item)) |ty| return ty;
+            }
+        }
         const ty = try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1);
         if (self.explicitStdOwner(segs) and !self.tctx.isIoError(ty)) return typeck.TY_ERROR;
         return ty;

@@ -336,8 +336,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         // operations can inherit the expected result width (never counts).
         if (recv.ty == typeck.TY_U64 and self.loops.items.len != 0 and self.tctx.isInt(hint_ty) and hint_ty != recv.ty and
             self.ast().nodes.items(.tag)[recv_node] == .expr_path and
-            (registry.narrow(FnLowerer.IntEndian, context.op) != null or
-                context.op == .rotate_left or context.op == .rotate_right))
+            registry.narrow(FnLowerer.IntEndian, context.op) != null)
             input = try self.convertPrimitive(input, hint_ty);
         if (try self.integerMethod(input, meth_name, args)) |result| return result;
     }

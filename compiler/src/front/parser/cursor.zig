@@ -18,6 +18,7 @@ starts: []const u32,
 lens: []const u32,
 pos: u32,
 ast: *Ast,
+deferred_bodies: ?*std.AutoHashMapUnmanaged(NodeIndex, u32) = null,
 // Unconsumed suffix of the angle closer at pos - 1.
 pending: ?TokenTag = null,
 depth: u32 = 0,

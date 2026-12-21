@@ -401,8 +401,6 @@ pub const Op = enum {
     reverse_bits,
     rfind,
     rfind_byte,
-    rotate_left,
-    rotate_right,
     rposition,
     rsplit_once,
     scope,

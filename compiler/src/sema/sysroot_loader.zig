@@ -266,3 +266,107 @@ test "attached sysroot resolves in a consumer test workspace" {
     try std.testing.expect(findSysrootType(&ws, &res, "io/cursor.bl", "BlazeSeekFrom") != null);
     try std.testing.expect(findSysrootType(&ws, &res, "sort.bl", "sort_slice") == null);
 }
+
+const outlines = @import("outlines");
+const Member = enum {
+    abs,
+    copysign,
+    exp,
+    is_positive,
+    is_negative,
+    wrapping_abs,
+    saturating_add,
+    saturating_sub,
+    rotate_left,
+    rotate_right,
+    count_ones,
+    count_zeros,
+    leading_zeros,
+    leading_ones,
+    trailing_zeros,
+    trailing_ones,
+    cast_unsigned,
+    cast_signed,
+    is_power_of_two,
+    bit_width,
+    isolate_lowest_one,
+    wrapping_neg,
+    wrapping_add,
+    wrapping_sub,
+    wrapping_mul,
+    checked_add,
+    checked_sub,
+    checked_mul,
+    overflowing_add,
+    overflowing_sub,
+    overflowing_mul,
+};
+
+pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
+    if (!ws.sysroot_present[0] or ws.library_file != null) return;
+    var requested: std.EnumSet(Member) = .empty;
+    for (ws.files.items(.lexed), ws.files.items(.src)) |*lex, src| {
+        for (lex.tokens.items(.tag), 0..) |tag, i| {
+            if (tag != .ident or i == 0) continue;
+            const prev = lex.tokens.items(.tag)[i - 1];
+            if (prev != .dot and prev != .colon_colon) continue;
+            const member = std.meta.stringToEnum(Member, lex.slice(src, i)) orelse continue;
+            requested.insert(member);
+        }
+    }
+    if (requested.count() == 0) return;
+    var source = Io.Writer.Allocating.init(gpa);
+    defer source.deinit();
+    const w = &source.writer;
+    var emitted: std.EnumSet(Member) = .empty;
+    var functions = std.StringHashMapUnmanaged(void).empty;
+    defer functions.deinit(gpa);
+    while (requested.count() != emitted.count()) {
+        const batch = requested.differenceWith(emitted);
+        emitted = requested;
+        for (&outlines.methods) |*method| {
+            const member = std.meta.stringToEnum(Member, method.name) orelse continue;
+            if (!batch.contains(member)) continue;
+            try w.print("impl {s} {{ {s} }}\n", .{ method.owner, method.source });
+            try collectCalls(gpa, method.source, &requested, &functions, false);
+        }
+    }
+    try w.writeAll("pub mod intrinsics {\n");
+    var included = std.StringHashMapUnmanaged(void).empty;
+    defer included.deinit(gpa);
+    while (included.count() != functions.count()) {
+        const before = included.count();
+        for (&outlines.declarations) |*decl| {
+            if (!functions.contains(decl.name) or included.contains(decl.name)) continue;
+            try included.put(gpa, decl.name, {});
+            try w.print("{s}\n", .{decl.source});
+            try collectCalls(gpa, decl.source, &requested, &functions, true);
+        }
+        if (before == included.count()) return error.MissingIntrinsicDeclaration;
+    }
+    try w.writeAll("}\n");
+    const file: u32 = @intCast(ws.files.len);
+    const id: u32 = @intCast(ws.crates.len);
+    const bytes = try source.toOwnedSlice();
+    errdefer if (ws.files.len == file) gpa.free(bytes);
+    try ws.addSource(gpa, "blaze_core", bytes, true);
+    if (ws.files.items(.owns_src)[file]) gpa.free(bytes) else ws.files.items(.owns_src)[file] = true;
+    ws.library_file = file;
+    ws.files.items(.path)[file] = try ws.interner.intern(gpa, "<core>");
+    try ws.crate_dag_order.insert(gpa, 0, id);
+}
+
+fn collectCalls(gpa: Allocator, src: []const u8, methods: *std.EnumSet(Member), functions: *std.StringHashMapUnmanaged(void), local: bool) !void {
+    var lex = try @import("../front/lexer.zig").lex(gpa, src);
+    defer lex.deinit(gpa);
+    const tags = lex.tokens.items(.tag);
+    for (tags, 0..) |tag, i| {
+        if (tag != .ident or i < 2 or tags[i + 1] != .l_paren) continue;
+        const name = lex.slice(src, i);
+        if (tags[i - 1] == .dot) {
+            if (std.meta.stringToEnum(Member, name)) |member| methods.insert(member);
+        } else if ((tags[i - 1] == .colon_colon and std.mem.eql(u8, lex.slice(src, i - 2), "intrinsics")) or (local and tags[i - 1] == .l_brace)) {
+            try functions.put(gpa, name, {});
+        }
+    }
+}

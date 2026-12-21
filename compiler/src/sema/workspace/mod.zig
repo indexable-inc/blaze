@@ -192,6 +192,8 @@ pub fn lexMode(opts: LoadOptions) LexBatch.Mode {
 }
 
 pub const Workspace = struct {
+    library_file: ?u32 = null,
+    deferred_bodies: std.AutoHashMapUnmanaged(parser.NodeIndex, u32) = .empty,
     /// Directory members before macro expansion, or resolved files for single-root loads.
     lex_telemetry: ?LexBatch.Telemetry = null,
 
@@ -288,6 +290,7 @@ pub const Workspace = struct {
             gpa.destroy(shard);
         }
         gpa.free(self.shards);
+        self.deferred_bodies.deinit(gpa);
         self.files.deinit(gpa);
         self.crates.deinit(gpa);
         self.crate_dep_edges.deinit(gpa);
@@ -389,6 +392,10 @@ pub const Workspace = struct {
     }
 
     fn addInMemoryCrate(self: *Workspace, gpa: Allocator, crate_name: []const u8, src_in: []const u8) !void {
+        return self.addSource(gpa, crate_name, src_in, false);
+    }
+
+    pub fn addSource(self: *Workspace, gpa: Allocator, crate_name: []const u8, src_in: []const u8, outline_only: bool) !void {
         const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
         var committed = false;
         var owned = try lang.expandBlazeSource(gpa, crate_name, src_in);
@@ -401,7 +408,7 @@ pub const Workspace = struct {
         const owns_src = owned != null;
         var lexed = try lexer.lex(gpa, src);
         errdefer if (!committed) lexed.deinit(gpa);
-        var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg_env);
+        var ast = try parser.parseItems(gpa, src, &lexed.tokens, &cfg_env, if (outline_only) &self.deferred_bodies else null);
         errdefer if (!committed) ast.deinit(gpa);
 
         const tier = detectSysrootTier(&ast.summary);

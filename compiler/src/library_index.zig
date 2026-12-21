@@ -1,0 +1,139 @@
+//! Build the primitive impl index once, when the vendored sources change.
+//! Keep Rust tokens (including bodies) opaque until a consumer needs them.
+const std = @import("std");
+const lexer = @import("front/lexer.zig");
+const engine = @import("front/macro/mod.zig").MacroEngine;
+const Source = struct {
+    bytes: []const u8,
+    lex: lexer.LexResult,
+
+    fn init(a: std.mem.Allocator, bytes: []const u8) !Source {
+        return .{ .bytes = bytes, .lex = try lexer.lex(a, bytes) };
+    }
+
+    fn tags(s: Source) []const lexer.TokenTag {
+        return s.lex.tokens.items(.tag);
+    }
+
+    fn text(s: Source, i: usize) []const u8 {
+        return s.lex.slice(s.bytes, i);
+    }
+
+    fn span(s: Source, first: usize, last: usize) []const u8 {
+        const starts = s.lex.tokens.items(.start);
+        return s.bytes[starts[first] .. starts[last] + s.lex.tokens.items(.len)[last]];
+    }
+
+    fn close(s: Source, open: usize) !usize {
+        var depth: usize = 0;
+        for (s.tags()[open..], open..) |tag, i| switch (tag) {
+            .l_brace => depth += 1,
+            .r_brace => {
+                depth -= 1;
+                if (depth == 0) return i;
+            },
+            else => {},
+        };
+        return error.UnclosedBody;
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    var sources: [4]Source = undefined;
+    for (&sources, args[1..5]) |*s, file| s.* = try Source.init(a, try std.Io.Dir.cwd().readFileAlloc(init.io, file, a, .limited(8 << 20)));
+    var out = std.Io.Writer.Allocating.init(a);
+    const w = &out.writer;
+    try w.writeAll("pub const Method = struct { owner: []const u8, name: []const u8, source: []const u8 };\npub const methods = [_]Method{\n");
+    const module = sources[0];
+    for (sources[1..3]) |definition| {
+        var input = std.Io.Writer.Allocating.init(a);
+        const writer = &input.writer;
+        const name = definition.text(2);
+        const start = std.mem.indexOf(u8, definition.bytes, ") => {") orelse return error.InvalidPattern;
+        try writer.writeAll(definition.bytes[0 .. start + 6]);
+        for (definition.tags(), 0..) |tag, i| {
+            if (tag != .kw_fn or i < 2 or definition.tags()[i - 1] != .kw_const or definition.tags()[i - 2] != .kw_pub) continue;
+            const open = std.mem.indexOfScalarPos(lexer.TokenTag, definition.tags(), i, .l_brace) orelse return error.MissingBody;
+            const end = try definition.close(open);
+            const body = definition.span(i - 2, end);
+
+            try writer.print("\n{s}\n", .{body});
+        }
+        try writer.writeAll("}; }\n");
+        for (module.tags(), 0..) |tag, i| {
+            if (tag != .kw_impl or !std.mem.eql(u8, module.text(i + 3), name)) continue;
+            const end = try module.close(i + 5);
+            const invocation = module.span(i, end);
+            if (std.mem.endsWith(u8, module.text(i + 1), "size") and std.mem.indexOf(u8, invocation, "BITS = 64,") == null) continue;
+            try writer.print("{s} }}\n", .{invocation});
+        }
+        const expanded = try engine.expandSource(a, input.written(), &.{ .is_test = false }, .{ .file_path = "num/mod.rs", .module_path = "core::num" }) orelse return error.MissingExpansion;
+        const s = try Source.init(a, expanded);
+        try emitMethods(w, s);
+    }
+    for (args[5..9]) |file| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, file, a, .limited(8 << 20));
+        try emitMethods(w, try Source.init(a, bytes));
+    }
+    try w.writeAll("};\npub const declarations = [_]Method{\n");
+    const intr = sources[3];
+    for (intr.tags(), 0..) |tag, i| {
+        if (tag != .kw_fn or i < 2) continue;
+        var first = i;
+        if (intr.tags()[first - 1] == .kw_unsafe) first -= 1;
+        if (intr.tags()[first - 1] == .kw_const) first -= 1;
+        if (first == 0 or intr.tags()[first - 1] != .kw_pub) continue;
+        first -= 1;
+        var j = first;
+        while (j > 0 and intr.tags()[j - 1] == .r_bracket) {
+            j -= 1;
+            while (j > 0 and intr.tags()[j] != .l_bracket) j -= 1;
+            if (j == 0) break;
+            j -= 1;
+        }
+        const intrinsic = std.mem.indexOf(u8, intr.span(j, i), "#[rustc_intrinsic]") != null;
+        var end = i;
+        var depth: usize = 0;
+        while (end < intr.tags().len) : (end += 1) {
+            switch (intr.tags()[end]) {
+                .l_paren, .l_bracket => depth += 1,
+                .r_paren, .r_bracket => depth -= 1,
+                .semi, .l_brace => if (depth == 0) break,
+                else => {},
+            }
+        }
+        if (end == intr.tags().len) return error.InvalidDeclaration;
+        if (intrinsic) {
+            try w.print(".{{.owner=\"intrinsics\",.name=\"{s}\",.source=\"#[rustc_intrinsic] {f};\"}},\n", .{ intr.text(i + 1), std.zig.fmtString(intr.span(first, end - 1)) });
+        } else if (intr.tags()[end] == .l_brace) {
+            try w.print(".{{.owner=\"intrinsics\",.name=\"{s}\",.source=\"{f}\"}},\n", .{ intr.text(i + 1), std.zig.fmtString(intr.span(first, try intr.close(end))) });
+        }
+    }
+    try w.writeAll("};\n");
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[9], .data = out.written() });
+}
+
+fn emitMethods(w: *std.Io.Writer, s: Source) !void {
+    var count: usize = 0;
+    for (s.tags(), 0..) |tag, i| {
+        if (tag != .kw_impl or s.tags()[i + 1] != .ident or s.tags()[i + 2] != .l_brace) continue;
+        const end = try s.close(i + 2);
+        var j = i + 3;
+        while (j < end) : (j += 1) {
+            if (s.tags()[j] != .kw_fn) continue;
+            const open = std.mem.indexOfScalarPos(lexer.TokenTag, s.tags(), j, .l_brace) orelse return error.MissingBody;
+            const last = try s.close(open);
+            const first = if (s.tags()[j - 1] == .kw_const) j - 2 else j - 1;
+            if (s.tags()[first] != .kw_pub) {
+                j = last;
+                continue;
+            }
+            try w.print(".{{.owner=\"{s}\",.name=\"{s}\",.source=\"{f}\"}},\n", .{ s.text(i + 1), s.text(j + 1), std.zig.fmtString(s.span(first, last)) });
+            count += 1;
+            j = last;
+        }
+    }
+    if (count == 0) return error.EmptyImpl;
+}

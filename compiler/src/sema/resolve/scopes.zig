@@ -142,9 +142,35 @@ pub const ScopeHash = struct {
 };
 const ScopeMap = std.HashMapUnmanaged(u64, u32, ScopeHash, std.hash_map.default_max_load_percentage);
 
+pub const Intrinsic = enum {
+    fabs,
+    exp,
+    copysignf32,
+    copysignf64,
+    saturating_add,
+    saturating_sub,
+    unsupported,
+    transmute,
+    rotate_left,
+    rotate_right,
+    ctpop,
+    ctlz,
+    cttz,
+    cold_path,
+    add_with_overflow,
+    sub_with_overflow,
+    mul_with_overflow,
+    wrapping_add,
+    wrapping_sub,
+    wrapping_mul,
+    unchecked_add,
+    unchecked_sub,
+    unchecked_mul,
+};
 pub const ResolveResult = struct {
     pub const BuiltinAlias = struct { name: SymId, namespace: SymId };
 
+    intrinsics: std.AutoHashMapUnmanaged(ItemId, Intrinsic) = .empty,
     item_by_node: std.AutoHashMapUnmanaged(BlockNode, ItemId) = .empty,
     declaring_block: std.AutoHashMapUnmanaged(ItemId, NodeIndex) = .empty,
     block_parents: std.AutoHashMapUnmanaged(BlockNode, NodeIndex) = .empty,
@@ -235,6 +261,7 @@ pub const ResolveResult = struct {
     }
 
     pub fn deinit(self: *ResolveResult, gpa: Allocator) void {
+        self.intrinsics.deinit(gpa);
         var names = self.link_names.valueIterator();
         while (names.next()) |name| gpa.free(name.*);
         self.link_names.deinit(gpa);
@@ -431,6 +458,18 @@ pub const ResolveResult = struct {
         if (self.dependency_roots.get(packScopeKey(cid, name))) |root|
             return if (root < self.file_scopes.items.len) self.file_scopes.items[root] else null;
         return self.crate_scopes.get(name);
+    }
+
+    // Builtin imports retain their namespace even when the facade crate
+    // is absent. Recover the nominal item before looking up impls.
+    pub fn libraryType(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, namespace: SymId, owner: SymId) ?ItemId {
+        for ([_][]const u8{ "std", "alloc", "core" }) |crate| {
+            const symbol = ws.interner.lookup(crate) orelse continue;
+            const root = self.externalScope(ws, file, symbol) orelse continue;
+            const scope = self.moduleSegment(ws, file, root, namespace, false, null) orelse continue;
+            if (self.scopedType(scope, owner)) |item| return item;
+        }
+        return null;
     }
 
     pub fn moduleSegment(self: *const ResolveResult, ws: *const workspace.Workspace, file: FileId, scope: ScopeId, name: SymId, first: bool, block_root: ?ItemId) ?ScopeId {

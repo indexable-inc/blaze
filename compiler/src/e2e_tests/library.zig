@@ -1,4 +1,5 @@
 const std = @import("std");
+const build = @import("../cli/build_cmd.zig");
 const testing = std.testing;
 const Io = std.Io;
 const workspace = @import("../sema/workspace/mod.zig");
@@ -499,7 +500,6 @@ test "live patches serde opt-out preserves independent Error expansion" {
 }
 
 test "live patches fused release matches separate release after inlining" {
-    const build = @import("../cli/build_cmd.zig");
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -528,4 +528,72 @@ test "live patches fused release matches separate release after inlining" {
     const separate = try tmp.dir.readFileAlloc(io, "point", a, .limited(1024 * 1024));
     defer a.free(separate);
     try testing.expectEqualSlices(u8, separate, fused);
+}
+
+fn expectProgramOutput(src: []const u8, expected: []const u8) !void {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = src });
+    const root = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
+    defer a.free(root);
+    const out = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "program" });
+    defer a.free(out);
+    var sink = Io.Writer.Allocating.init(a);
+    defer sink.deinit();
+    errdefer std.debug.print("{s}", .{sink.written()});
+    try testing.expectEqual(0, try build.emitBuild(a, io, &sink.writer, .{ .silent = true, .target = .{ .positional = root }, .out = out, .stats = false }));
+    const run = try std.process.run(a, io, .{ .argv = &.{out} });
+    defer a.free(run.stdout);
+    defer a.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings(expected, run.stdout);
+}
+
+test "library bodies u128 rotation and checked arithmetic" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let n = (1u128 << 127) | 3;
+        \\    println!("{} {}", n.rotate_left(129) as u64, n.rotate_right(127).leading_zeros());
+        \\    println!("{} {}", n.checked_mul(2).is_none(), n.checked_add(4).unwrap() as u64);
+        \\}
+    , "7 125\ntrue 7\n");
+}
+
+test "library bodies parse error Display" {
+    try expectProgramOutput(
+        \\fn main() { match "12x".parse::<i32>() { Ok(_) => (), Err(e) => println!("bad: {e}") } }
+    , "bad: invalid digit found in string\n");
+}
+
+test "library bodies nested Debug" {
+    try expectProgramOutput(
+        \\use std::collections::HashMap;
+        \\fn main() { let mut m = HashMap::new(); m.insert(1, Some(vec![(2, (3, 4))])); println!("{:?}", m); }
+    , "{1: Some([(2, (3, 4))])}\n");
+}
+
+test "library bodies stable sort_by_key" {
+    try expectProgramOutput(
+        \\fn main() { let mut v = vec![21, 12, 11]; v.sort_by_key(|n| n % 10); println!("{} {} {}", v[0], v[1], v[2]); }
+    , "21 11 12\n");
+}
+
+test "library bodies chained iterators" {
+    try expectProgramOutput(
+        \\fn main() { let n: i32 = (1..9).filter(|x| x % 2 == 0).map(|x| x * x).take(3).sum(); println!("{}", n); }
+    , "56\n");
+}
+
+test "library bodies char methods" {
+    try expectProgramOutput(
+        \\fn main() { println!("{} {} {}", 'λ'.is_alphabetic(), 'λ'.len_utf8(), 'f'.to_digit(16).unwrap()); }
+    , "true 2 15\n");
+}
+
+test "library bodies slice windows and chunks" {
+    try expectProgramOutput(
+        \\fn main() { let s = &[1, 2, 3, 4, 5]; for w in s.windows(3) { println!("{}", w[2]); } for c in s.chunks(2) { println!("{}", c.len()); } }
+    , "3\n4\n5\n2\n2\n1\n");
 }

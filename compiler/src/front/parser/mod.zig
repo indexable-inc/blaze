@@ -24,6 +24,10 @@ pub fn parse(gpa: Allocator, src: []const u8, tokens: *const TokenList) Allocato
 }
 
 pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, cfg_env: *const macro.CfgEnv) Allocator.Error!Ast {
+    return parseItems(gpa, src, tokens, cfg_env, null);
+}
+
+pub fn parseItems(gpa: Allocator, src: []const u8, tokens: *const TokenList, cfg_env: *const macro.CfgEnv, deferred_bodies: ?*std.AutoHashMapUnmanaged(NodeIndex, u32)) Allocator.Error!Ast {
     var ast = Ast{};
     errdefer ast.deinit(gpa);
 
@@ -50,6 +54,7 @@ pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, c
         .starts = tokens.items(.start),
         .lens = tokens.items(.len),
         .pos = 0,
+        .deferred_bodies = deferred_bodies,
         .ast = &ast,
     };
     defer p.scratch.deinit(gpa);
@@ -57,6 +62,17 @@ pub fn parseWithCfg(gpa: Allocator, src: []const u8, tokens: *const TokenList, c
     try decls.parseFile(&p);
     if (ast.summary.macro_call_count != 0) try ast.retainCfg(gpa, cfg_env);
     return ast;
+}
+
+/// The shared outline stays immutable even when different workers
+/// instantiate methods from the same impl concurrently.
+pub fn parseBody(gpa: Allocator, src: []const u8, tokens: *const TokenList, opening: u32, ast: *Ast) !NodeIndex {
+    try ast.nodes.append(gpa, .{ .tag = .root, .main_tok = 0, .lhs = 0, .rhs = 0 });
+    var p = Parser{ .gpa = gpa, .src = src, .tags = tokens.items(.tag), .starts = tokens.items(.start), .lens = tokens.items(.len), .pos = opening, .ast = ast };
+    defer p.scratch.deinit(gpa);
+    const block = try @import("blocks.zig").parseBlock(&p);
+    if (ast.summary.error_count != 0) return error.InvalidLibraryBody;
+    return block;
 }
 
 pub const ParsedMacroArgs = struct {
