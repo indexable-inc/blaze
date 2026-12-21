@@ -187,6 +187,8 @@ fn mayNeedDropDepth(self: *FnLowerer, ty: TypeId, visited: *[64]TypeId, visited_
     if (scoped and tc.types.items(.tag)[ty] == .struct_ty and tc.layoutOf(ty).size != 0 and hasDestructor(self, ty)) return true;
     const tag = tc.types.items(.tag)[ty];
     if (scoped) switch (tag) {
+        .vec_ty, .string_ty, .map_ty, .set_ty, .cow_ty => return true,
+        .box_ty => return tc.types.items(.b)[ty] == 0,
         .array, .option_ty, .mutex_ty, .cell_ty, .result_ty, .tuple, .struct_ty, .enum_ty => {},
         else => return false,
     };
@@ -310,11 +312,24 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
     }
     if (tag == .box_ty and extra == 0) {
         if (value.kind == .slice) {
+            if (self.tctx.sliceTail(inner)) |tail| {
+                const elem = self.tctx.sliceElemType(tail.ty) orelse return error.UnsupportedConstruct;
+                const sid = self.tctx.types.items(.a)[inner];
+                for (0..self.tctx.structs.items(.field_len)[sid] - 1) |i| {
+                    const field = self.tctx.lookupStructFieldByIndex(inner, @intCast(i)) orelse return error.UnsupportedConstruct;
+                    try self.visitField(null, value.val, field.offset, field.ty);
+                }
+                const data = try b.gep(value.val, try b.constU64(tail.offset), 1);
+                try self.dropSequence(data, value.len, null, elem);
+                return freeSequenceStorage(self, value.val, if (tail.offset == 0) value.len else try b.constU64(1), 1);
+            }
             const elem = self.tctx.sliceElemType(ty) orelse return error.UnsupportedConstruct;
             return self.dropSequence(value.val, value.len, value.len, elem);
         }
         // An erased box stores its vtable separately from the allocation.
-        if (value.kind == .dyn_obj)
+        if (self.isBoxedError(ty))
+            try self.visitField(null, value.val, 0, try self.tctx.internAnyhowError(self.gpa, self.ws))
+        else if (value.kind == .dyn_obj)
             try dropDynObject(self, value)
         else
             try self.visitField(null, value.val, 0, inner);
@@ -451,7 +466,12 @@ pub fn hasDestructor(self: *FnLowerer, ty: TypeId) bool {
 pub fn dropScopedFields(self: *FnLowerer, value: Val) anyerror!void {
     if (self.bufWriterInner(value.ty) != null or hasDestructor(self, value.ty)) return self.dropValue(value);
     const tag = self.tctx.types.items(.tag)[value.ty];
-    if (tag == .array) return self.dropValue(value);
+    // Scope guards store the address of a field, including scalar and fat boxes.
+    if (tag == .box_ty and value.kind == .agg_ptr) return self.visitField(null, value.val, 0, value.ty);
+    switch (tag) {
+        .array, .vec_ty, .string_ty, .map_ty, .set_ty, .cow_ty, .box_ty => return self.dropValue(value),
+        else => {},
+    }
     if (tag == .mutex_ty or tag == .cell_ty) return @as(FieldAction, .scoped).field(self, value.val, if (tag == .mutex_ty) 8 else 0, self.tctx.types.items(.a)[value.ty]);
     try walkFields(self, .scoped, value.val, value.ty);
 }
@@ -547,4 +567,13 @@ fn canCopyArrayElement(self: *FnLowerer, ty: TypeId) bool {
     const owner = tc.structNameSym(ty) orelse return true;
     const sym = self.ws.interner.lookup("clone") orelse return true;
     return self.lookupReceiverMethod(ty, owner, sym) == null;
+}
+
+/// Passing a Box transfers ownership even when its ABI is a single pointer.
+pub fn movesByValue(tc: *const typeck.TypeContext, ty: typeck.TypeId) bool {
+    if (ty >= tc.types.len) return false;
+    return switch (tc.types.items(.tag)[ty]) {
+        .ref_imm, .ref_mut, .ptr_const, .ptr_mut => false,
+        else => true,
+    };
 }

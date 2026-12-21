@@ -49,7 +49,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                         if (recv_lv) |lv| lv.ptr else (try self.referenceValue(recv, mutable)).val
                     else
                         (try self.loadThroughRefs(recv)).val;
-                    if (taking) return self.emitLoadTyped(base, field.offset, field.ty);
+                    if (taking) {
+                        try self.consumeLocal(recv_node, .move);
+                        return self.emitLoadTyped(base, field.offset, field.ty);
+                    }
                     return .{
                         .kind = .scalar,
                         .ty = try self.tctx.internRef(self.gpa, field.ty, mutable),
@@ -423,6 +426,25 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     if (self.isDeque(recv.ty)) {
         if (try self.dequeMethod(recv_node, recv, meth_name, args)) |result| return result;
     }
+    // A computed receiver can reach dispatch with an already materialized Entry.
+    const eager = args.len == 1 and std.mem.eql(u8, meth_name, "or_insert");
+    if ((eager or (args.len == 0 and std.mem.eql(u8, meth_name, "or_default"))) and self.tctx.types.items(.tag)[recv.ty] == .enum_ty) {
+        if (self.tctx.lookupEnumVariant(recv.ty, try self.ws.interner.intern(self.gpa, "Occupied"))) |variant| {
+            if (variant.payload_tys.len == 1) {
+                const slot = variant.payload_tys[0];
+                if (self.tctx.structNameSym(slot) == self.ws.interner.lookup("$map::EntrySlot") and self.tctx.structNameSym(slot) != null) {
+                    const reference = self.tctx.lookupStructFieldByIndex(slot, 0) orelse return error.UnsupportedConstruct;
+                    const field = self.tctx.lookupStructFieldByIndex(slot, 1) orelse return error.UnsupportedConstruct;
+                    const off = @max(8, self.tctx.layoutOf(slot).@"align");
+                    const map = Val{ .kind = .agg_ptr, .ty = self.tctx.derefType(reference.ty), .val = try self.b.load64(recv.val, off) };
+                    const key = try self.emitLoadTyped(recv.val, off + field.offset, field.ty);
+                    try self.consumeLocal(recv_node, .move);
+                    const value = if (eager) try lowerOwnedArgument(self, args[0], self.tctx.types.items(.b)[map.ty]) orelse return self.poisonVal() else null;
+                    return self.collectionAccess(map, key, if (eager) .or_insert else .or_default, value, .{});
+                }
+            }
+        }
+    }
     if (try self.collectionMethod(recv_node, recv, meth_name, args)) |result| return result;
     var iterator_hint = hint_ty;
     if (std.mem.eql(u8, meth_name, "collect") or std.mem.eql(u8, meth_name, "sum") or std.mem.eql(u8, meth_name, "product")) {
@@ -435,7 +457,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     if (std.meta.stringToEnum(ReaderAdapterOp, meth_name) != null) {
         if (try self.readerMethod(recv, recv_lv, meth_name, args)) |value| return value;
     }
-    if (try self.iteratorMethod(recv, meth_name, args, iterator_hint)) |result| return result;
+    if (try self.iteratorMethod(recv, meth_name, args, iterator_hint)) |result| {
+        if (std.mem.eql(u8, meth_name, "into_iter") or std.mem.eql(u8, meth_name, "into_values")) try self.consumeLocal(recv_node, .move);
+        return result;
+    }
     if (args.len == 0 and std.mem.eql(u8, meth_name, "by_ref")) {
         const ty = self.tctx.derefAll(recv.ty);
         if (self.tctx.structNameSym(ty)) |owner| {

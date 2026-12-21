@@ -1,3 +1,4 @@
+const movesByValue = @import("../traits/ownership.zig").movesByValue;
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -122,7 +123,7 @@ pub fn emitFnPointerCall(self: *FnLowerer, callee: Val, args: []const NodeIndex)
         const ty = self.tctx.extra_types.items[start + 1 + i];
         spec.params[i + skip] = .{ .name = .empty, .ty = ty, .is_self = false, .self_is_ref = false };
         values[i] = try lowerArgument(self, arg, ty) orelse return self.poisonVal();
-        if (!isPtrType(self.tctx, ty)) try self.consumeLocal(arg, .move);
+        if (movesByValue(self.tctx, ty)) try self.consumeLocal(arg, .move);
     }
     const abi = try computeFnAbiFromSpec(self.tctx, NONE, NONE, &spec);
     if (erased and self.tctx.types.items(.tag)[ptr.ty] == .ref_imm) {
@@ -158,7 +159,7 @@ pub fn emitDirectCall(self: *FnLowerer, callee_id: FnId, self_recv: ?Val, arg_no
         if (p.is_self) continue;
         if (arg_idx >= arg_nodes.len) break;
         eval_args[n_eval] = try lowerArgument(self, arg_nodes[arg_idx], p.ty) orelse return self.poisonVal();
-        if (!isPtrType(self.tctx, p.ty)) try self.consumeLocal(arg_nodes[arg_idx], .move);
+        if (movesByValue(self.tctx, p.ty)) try self.consumeLocal(arg_nodes[arg_idx], .move);
         if (p.ty < self.tctx.types.len and self.tctx.types.items(.tag)[p.ty] == .vec_ty and self.tctx.types.items(.b)[p.ty] == 1)
             eval_args[n_eval] = try self.iteratorArgument(eval_args[n_eval], self.bufferElem(p.ty));
         n_eval += 1;

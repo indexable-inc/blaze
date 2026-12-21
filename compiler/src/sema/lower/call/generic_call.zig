@@ -15,7 +15,7 @@ const Val = root.Val;
 const resolveFnSpec = root.resolveFnSpec;
 const ensureMonoFn = root.ensureMonoFn;
 const ensureMonoFnWithConsts = root.ensureMonoFnWithConsts;
-const isPtrType = root.isPtrType;
+const movesByValue = @import("../traits/ownership.zig").movesByValue;
 const FnLowerer = root.FnLowerer;
 const receiverItem = FnLowerer.receiverItem;
 const PathSegs = FnLowerer.PathSegs;
@@ -129,7 +129,7 @@ pub fn emitGenericItemCall(
 }
 
 fn consumeReceiver(self: *FnLowerer, node: NodeIndex, spec: anytype) !void {
-    if (node != parser.null_node and spec.param_len != 0 and spec.params[0].is_self and !isPtrType(self.tctx, spec.params[0].ty))
+    if (node != parser.null_node and spec.param_len != 0 and spec.params[0].is_self and movesByValue(self.tctx, spec.params[0].ty))
         try self.consumeLocal(node, .move);
 }
 
@@ -221,7 +221,7 @@ pub fn emitGenericItemCallWithReceiver(
             break :blk typeck.TY_ERROR;
         } else typeck.TY_ERROR;
         eval_args[ai] = try self.lowerExprWithHint(effective_args[ai], arg_hint);
-        if (!isPtrType(self.tctx, arg_hint)) try self.consumeLocal(effective_args[ai], .move);
+        if (movesByValue(self.tctx, arg_hint)) try self.consumeLocal(effective_args[ai], .move);
         if (self.recovering and eval_args[ai].ty == typeck.TY_ERROR) return self.poisonVal();
         if (pi < finfo.params.len and self.iterators.contains(eval_args[ai].val)) {
             const param = target_ast.nodes.items(.rhs)[finfo.params[pi]];

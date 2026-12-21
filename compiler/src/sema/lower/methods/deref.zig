@@ -213,6 +213,7 @@ pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, re
     else
         hint_ty;
     const result = try self.dispatchMethod(call_node, recv_node, meth_name, target, recv, recv_lv, 0);
+    if (into) try self.consumeLocal(recv_node, .move);
     // A borrowed write on an owned temporary must release the pipe before
     // the next statement can wait for the child to read EOF.
     if (recv_lv == null and self.tctx.hostType(.ChildStdin) == recv.ty and

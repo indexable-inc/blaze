@@ -272,6 +272,7 @@ pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) a
         }
         const source = try self.lowerExprWithHint(iter_node, iter_hint);
         if (self.recovering and source.ty == typeck.TY_ERROR) return try self.poisonVal();
+        try self.consumeLocal(iter_node, .move);
         const iter = self.forIterator(source) catch |err| {
             if (err == error.UnsupportedConstruct) {
                 const tok = a.nodes.items(.main_tok)[iter_node];

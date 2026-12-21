@@ -747,3 +747,93 @@ test "match and if-let moving out of owned Drop enum do not double-drop or UAF" 
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "owned for loop transfers strings out of the vector" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "owned_for",
+        \\#[test] fn check_transfer() {
+        \\    let mut kept = Vec::new();
+        \\    {
+        \\        let mut words = Vec::new();
+        \\        words.push(String::from("alpha"));
+        \\        words.push(String::from("beta"));
+        \\        for word in words { kept.push(word); }
+        \\    }
+        \\    assert_eq!(kept[0].as_str(), "alpha");
+        \\    assert_eq!(kept[1].as_str(), "beta");
+        \\    drop(kept);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "implicit Vec String and Box drops bound allocation spans independently" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "scope_churn",
+        \\#[test] fn check_churn() {
+        \\    let mut low = [usize::MAX; 3];
+        \\    let mut high = [0usize; 3];
+        \\    for _ in 0..4096 {
+        \\        let bytes = vec![7u8; 4096];
+        \\        let mut text = String::with_capacity(4096);
+        \\        text.push_str("churn");
+        \\        let block = Box::new([9u8; 4096]);
+        \\        let addresses = [bytes.as_ptr() as usize, text.as_ptr() as usize, &*block as *const _ as usize];
+        \\        for i in 0..3 {
+        \\            let p = addresses[i];
+        \\            if p < low[i] { low[i] = p; }
+        \\            if p > high[i] { high[i] = p; }
+        \\        }
+        \\    }
+        \\    for i in 0..3 { assert!(high[i] - low[i] < 2 * 1024 * 1024); }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "shadowing match binding moves the original enum before rebinding" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "shadow_move",
+        \\enum Kind { Empty, Data(Box<u64>) }
+        \\fn transfer(kind: Kind) -> Kind {
+        \\    match kind {
+        \\        Kind::Empty => Kind::Empty,
+        \\        kind => kind,
+        \\    }
+        \\}
+        \\#[test] fn check_transfer() {
+        \\    let kept = transfer(Kind::Data(Box::new(42u64)));
+        \\    let other = Box::new(99u64);
+        \\    match kept {
+        \\        Kind::Data(value) => assert_eq!(*value, 42),
+        \\        Kind::Empty => assert!(false),
+        \\    }
+        \\    assert_eq!(*other, 99);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "extend moves boxed elements through a by-value call" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "extend_move",
+        \\fn identity(value: Box<u64>) -> Box<u64> { value }
+        \\#[test] fn check_extend() {
+        \\    let mut kept = Vec::new();
+        \\    {
+        \\        let item = Box::new(42u64);
+        \\        let mut source = Vec::new();
+        \\        source.push(identity(item));
+        \\        kept.extend(source);
+        \\    }
+        \\    let other = Box::new(99u64);
+        \\    assert_eq!(*kept[0], 42);
+        \\    assert_eq!(*other, 99);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

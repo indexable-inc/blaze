@@ -234,8 +234,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
     }
     if (string or (deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .vec_ty and !self.isDeque(deref_ty))) {
         const elem = self.bufferElem(deref_ty);
-        if (args.len == 0 and std.mem.eql(u8, meth_name, if (string) "into_boxed_str" else "into_boxed_slice"))
+        if (args.len == 0 and std.mem.eql(u8, meth_name, if (string) "into_boxed_str" else "into_boxed_slice")) {
+            try self.consumeLocal(recv_node, .move);
             return self.boxSlice(recv, "Box", typeck.TY_ERROR);
+        }
         if (!string and args.len == 2 and self.tctx.types.items(.b)[deref_ty] == 0 and
             (std.mem.eql(u8, meth_name, "resize") or std.mem.eql(u8, meth_name, "resize_with")))
         {
@@ -419,6 +421,7 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             return bytes;
         }
         if (string and args.len == 0 and std.mem.eql(u8, meth_name, "into_bytes")) {
+            try self.consumeLocal(recv_node, .move);
             return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = recv.val };
         }
         if (string and args.len == 0 and std.mem.eql(u8, meth_name, "as_mut_vec")) {
