@@ -383,8 +383,10 @@ pub fn checkWorkspace(
             }
         }
 
-        const inputs = ctx.collecting_inputs.?;
+        const collected_inputs = ctx.collecting_inputs.?;
         ctx.collecting_inputs = null;
+        if (collected_inputs.len > collected_inputs.syms.len) return error.TooManyParams;
+        const inputs = try ctx.saveInputGenerics(gpa, collected_inputs.slice());
         const ret_ty: TypeId = if (finfo.ret_ty != parser.null_node)
             try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, finfo.ret_ty, &subst)
         else
@@ -407,7 +409,7 @@ pub fn checkWorkspace(
 
 const ImplBindings = struct { subst: TypeSubst = .{}, fixed_alias: bool = false };
 
-fn implSubst(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, item: ItemId) Allocator.Error!ImplBindings {
+fn implSubst(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, item: ItemId) error{ OutOfMemory, TooManyParams }!ImplBindings {
     const owner = res.items.items(.owner_type)[item];
     var subst = TypeSubst{ .self_owner_sym = owner };
     subst.setItemScope(res, item);
@@ -423,7 +425,9 @@ fn implSubst(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.Resol
     const fi = res.items.items(.file_id)[item];
     const params = try extractImplGenericParams(gpa, ws, fi, impl_node);
     for (0..params.len) |i| {
-        if (!params.is_const[i]) subst.add(params.syms[i], try ctx.internGenericParam(gpa, params.syms[i]));
+        if (params.is_const[i]) continue;
+        if (subst.len == subst.params.len) return error.TooManyParams;
+        subst.add(params.syms[i], try ctx.internGenericParam(gpa, params.syms[i]));
     }
     const target = ws.files.items(.ast)[fi].implInfo(impl_node).self_ty;
     subst.self_ty = try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, target, &subst);

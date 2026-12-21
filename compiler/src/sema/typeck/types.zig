@@ -205,10 +205,14 @@ pub const EnumRow = struct {
 };
 
 pub const GenericTypeKey = struct {
+    pub const inline_type_args = 4;
+    pub const max_type_args = 32;
+    pub const max_const_args = 8;
+
     item_id: ItemId,
-    type_args: [4]TypeId = @splat(TY_ERROR),
-    extra_type_args: [4]TypeId = @splat(TY_ERROR),
-    const_args: [4]u64 = @splat(0),
+    type_args: [inline_type_args]TypeId = @splat(TY_ERROR),
+    extra_type_args: [max_type_args - inline_type_args]TypeId = @splat(TY_ERROR),
+    const_args: [max_const_args]u64 = @splat(0),
 
     pub fn setTypeArg(self: *GenericTypeKey, idx: usize, ty: TypeId) void {
         if (idx < self.type_args.len) {
@@ -223,6 +227,14 @@ pub const GenericTypeKey = struct {
         if (idx < self.type_args.len + self.extra_type_args.len) return self.extra_type_args[idx - self.type_args.len];
         return TY_ERROR;
     }
+
+    pub fn setConstArg(self: *GenericTypeKey, idx: usize, val: u64) void {
+        if (idx < self.const_args.len) self.const_args[idx] = val;
+    }
+
+    pub fn getConstArg(self: *const GenericTypeKey, idx: usize) u64 {
+        return if (idx < self.const_args.len) self.const_args[idx] else 0;
+    }
 };
 
 pub const EnumVariantLoc = struct {
@@ -234,17 +246,20 @@ pub const EnumVariantLoc = struct {
 };
 
 pub const TypeSubst = struct {
+    pub const max_type_params = 32;
+    pub const max_const_params = 8;
+
     aliases: ?*const resolve.UseAliases = null,
     scope: ?resolve.ScopeId = null,
     block: NodeIndex = parser.null_node,
     self_ty: TypeId = TY_ERROR,
     self_owner_sym: SymId = .empty,
     impl_item: ?ItemId = null,
-    params: [8]SymId = @splat(.empty),
-    args: [8]TypeId = @splat(TY_ERROR),
+    params: [max_type_params]SymId = @splat(.empty),
+    args: [max_type_params]TypeId = @splat(TY_ERROR),
     len: u8 = 0,
-    const_params: [4]SymId = @splat(.empty),
-    const_args: [4]u64 = @splat(0),
+    const_params: [max_const_params]SymId = @splat(.empty),
+    const_args: [max_const_params]u64 = @splat(0),
     const_len: u8 = 0,
 
     fn blockTarget(self: *const TypeSubst, sym: SymId) ?resolve.UseTarget {
@@ -283,7 +298,7 @@ pub const TypeSubst = struct {
     }
 
     pub fn add(self: *TypeSubst, sym: SymId, ty: TypeId) void {
-        if (self.len < 8 and sym != .empty) {
+        if (self.len < self.params.len and sym != .empty) {
             self.params[self.len] = sym;
             self.args[self.len] = ty;
             self.len += 1;
@@ -298,7 +313,7 @@ pub const TypeSubst = struct {
     }
 
     pub fn addConst(self: *TypeSubst, sym: SymId, val: u64) void {
-        if (self.const_len < 4 and sym != .empty) {
+        if (self.const_len < self.const_params.len and sym != .empty) {
             self.const_params[self.const_len] = sym;
             self.const_args[self.const_len] = val;
             self.const_len += 1;
@@ -310,11 +325,15 @@ pub const TypeSubst = struct {
 // Type paths resolve their arguments from token spans, so both AST and path
 // resolution use the same token identity.
 pub const InputGenerics = struct {
-    syms: [4]SymId = @splat(.empty),
+    syms: [TypeSubst.max_type_params]SymId = @splat(.empty),
     len: u8 = 0,
 
+    pub fn slice(self: *const InputGenerics) []const SymId {
+        return self.syms[0..@min(self.len, self.syms.len)];
+    }
+
     pub fn record(self: *InputGenerics, sym: SymId) void {
-        // One past capacity marks overflow until lowering can report TooManyParams.
+        // One past capacity marks overflow until signature collection can report TooManyParams.
         if (self.len > self.syms.len) return;
         for (self.syms[0..self.len]) |seen| if (seen == sym) return;
         if (self.len < self.syms.len) self.syms[self.len] = sym;
@@ -338,7 +357,7 @@ pub const FnSig = struct {
     ret_ty: TypeId,
     owner_type_id: TypeId,
     fixed_alias: bool = false,
-    inputs: InputGenerics = .{},
+    inputs: []const SymId = &.{},
 
     pub fn withInputs(self: FnSig, declared: GenericParamList) error{TooManyParams}!GenericParamList {
         if (self.inputs.len == 0) return declared;
@@ -347,8 +366,8 @@ pub const FnSig = struct {
         for (declared.is_const[0..declared.len]) |is_const| {
             if (!is_const) count += 1;
         }
-        if (count > 4 or all.len + self.inputs.len > all.syms.len) return error.TooManyParams;
-        for (self.inputs.syms[0..self.inputs.len]) |sym| {
+        if (count > TypeSubst.max_type_params or all.len + self.inputs.len > all.syms.len) return error.TooManyParams;
+        for (self.inputs) |sym| {
             all.syms[all.len] = sym;
             all.len += 1;
         }

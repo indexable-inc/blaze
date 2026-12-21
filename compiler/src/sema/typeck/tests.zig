@@ -166,3 +166,148 @@ test "array length diagnostic survives source teardown and emits JSONL" {
     defer parsed.deinit();
     try std.testing.expectEqualDeep(diag, parsed.value);
 }
+
+test "Of12 widening keeps all impl bindings, tuple elements and const arguments" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\enum Of12<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> { V0(T0), V1(T1), V2(T2), V3(T3), V4(T4), V5(T5), V6(T6), V7(T7), V8(T8), V9(T9), V10(T10), V11(T11) }
+        \\struct Bits<const A: usize, const B: usize, const C: usize, const D: usize, const E: usize> { bytes: [u8; E] }
+        \\impl<U, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11> Of12<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> {
+        \\    fn widen(x: (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11), last: P11, a: Bits<1,2,3,4,5>, b: Bits<1,2,3,4,6>) -> Of12<u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u16> { loop {} }
+        \\}
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(4, ctx.fn_params.items.len);
+    const params = ctx.fn_params.items;
+    const last = try ctx.internGenericParam(gpa, ws.interner.lookup("P11").?);
+    try std.testing.expectEqual(last, params[1].ty);
+    try std.testing.expect(params[2].ty != params[3].ty);
+    for (params[2..], 5..) |param, value| {
+        const bindings = ctx.nominalSubst(param.ty).?;
+        try std.testing.expectEqual(5, bindings.const_len);
+        try std.testing.expectEqual(value, bindings.lookupConst(ws.interner.lookup("E").?).?);
+    }
+    for (ctx.fn_sigs.rows) |row| {
+        const sig = row orelse continue;
+        const bindings = ctx.nominalSubst(sig.ret_ty).?.*;
+        try std.testing.expectEqual(12, bindings.len);
+        const concrete = try ctx.substituteType(gpa, params[0].ty, &bindings);
+        var expected: [12]TypeId = @splat(TY_U8);
+        expected[11] = TY_U16;
+        try std.testing.expectEqual(TypeTag.tuple, ctx.types.items(.tag)[concrete]);
+        try std.testing.expectEqual(12, ctx.types.items(.b)[concrete]);
+        try std.testing.expect(ctx.unify(concrete, try ctx.internTuple(gpa, &expected)));
+
+        const wide = try ctx.internTuple(gpa, &@as([17]TypeId, @splat(last)));
+        var subst: types_mod.TypeSubst = .{};
+        subst.add(ws.interner.lookup("P11").?, TY_U16);
+        const replaced = try ctx.substituteType(gpa, wide, &subst);
+        try std.testing.expectEqual(try ctx.internTuple(gpa, &@as([17]TypeId, @splat(TY_U16))), replaced);
+        return;
+    }
+    return error.MissingSignature;
+}
+
+test "ordinary parameters and anonymous input generics have separate limits" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\trait Marker {}
+        \\fn ordinary(a0: u8, a1: u8, a2: u8, a3: u8, a4: u8, a5: u8, a6: u8, a7: u8, a8: u8, a9: u8, a10: u8, a11: u8, a12: u8, a13: u8, a14: u8, a15: u8, a16: u8, a17: u8, a18: u8, a19: u8) {}
+        \\fn combined<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15>(a0: impl Marker, a1: impl Marker, a2: impl Marker, a3: impl Marker, a4: impl Marker, a5: impl Marker, a6: impl Marker, a7: impl Marker, a8: impl Marker, a9: impl Marker, a10: impl Marker, a11: impl Marker, a12: impl Marker, a13: impl Marker, a14: impl Marker, a15: impl Marker) {}
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    var seen: usize = 0;
+    for (ctx.fn_sigs.rows) |row| {
+        const sig = row orelse continue;
+        seen += 1;
+        const params = ctx.fnSigParams(sig);
+        if (params.len == 20) {
+            try std.testing.expectEqual(0, sig.inputs.len);
+            for (params) |param| try std.testing.expectEqual(TY_U8, param.ty);
+            continue;
+        }
+        try std.testing.expectEqual(16, params.len);
+        try std.testing.expectEqual(16, sig.inputs.len);
+        const generics = @import("generics.zig");
+        var declared = try generics.extractFnGenericParams(gpa, &ws, res.items.items(.file_id)[sig.item_id], res.items.items(.ast_node)[sig.item_id]);
+        const all = try sig.withInputs(declared);
+        try std.testing.expectEqual(32, all.len);
+        for (params, all.syms[16..32]) |param, sym| {
+            try std.testing.expectEqual(try ctx.internGenericParam(gpa, sym), param.ty);
+        }
+        declared.len += 1;
+        try std.testing.expectError(error.TooManyParams, sig.withInputs(declared));
+    }
+    try std.testing.expectEqual(2, seen);
+}
+
+test "33 anonymous inputs or impl type parameters fail during signature collection" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        "trait Marker {} fn overflow(a0: impl Marker, a1: impl Marker, a2: impl Marker, a3: impl Marker, a4: impl Marker, a5: impl Marker, a6: impl Marker, a7: impl Marker, a8: impl Marker, a9: impl Marker, a10: impl Marker, a11: impl Marker, a12: impl Marker, a13: impl Marker, a14: impl Marker, a15: impl Marker, a16: impl Marker, a17: impl Marker, a18: impl Marker, a19: impl Marker, a20: impl Marker, a21: impl Marker, a22: impl Marker, a23: impl Marker, a24: impl Marker, a25: impl Marker, a26: impl Marker, a27: impl Marker, a28: impl Marker, a29: impl Marker, a30: impl Marker, a31: impl Marker, a32: impl Marker) {}",
+        "struct S {} impl<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19, T20, T21, T22, T23, T24, T25, T26, T27, T28, T29, T30, T31, T32> S { fn overflow() {} }",
+    }) |source| {
+        var ws = try workspace.Workspace.loadFromSource(gpa, "example", source);
+        defer ws.deinit(gpa);
+        try std.testing.expectEqual(0, ws.totalParseErrors());
+        var res = try resolve.resolveWorkspace(gpa, &ws);
+        defer res.deinit(gpa);
+        try std.testing.expectError(error.TooManyParams, checkWorkspace(gpa, &ws, &res));
+    }
+}
+
+test "full substitutions and independently assembled generic keys preserve high arguments" {
+    const gpa = std.testing.allocator;
+    const Key = types_mod.GenericTypeKey;
+    var map: std.AutoHashMapUnmanaged(Key, TypeId) = .empty;
+    defer map.deinit(gpa);
+    var subst: types_mod.TypeSubst = .{};
+    var key = Key{ .item_id = 1 };
+    for (0..32) |i| {
+        const ty: TypeId = @intCast(i + 1);
+        subst.add(@fromBackingInt(ty), ty);
+        key.setTypeArg(i, ty);
+    }
+    for (0..8) |i| {
+        subst.addConst(@fromBackingInt(@intCast(i + 33)), i + 100);
+        key.setConstArg(i, i + 100);
+    }
+    try std.testing.expectEqual(32, subst.len);
+    try std.testing.expectEqual(8, subst.const_len);
+    var rebuilt = Key{ .item_id = 1 };
+    for (0..32) |offset| {
+        const i = 31 - offset;
+        const ty = subst.lookup(@fromBackingInt(@intCast(i + 1))).?;
+        try std.testing.expectEqual(i + 1, ty);
+        try std.testing.expectEqual(ty, key.getTypeArg(i));
+        rebuilt.setTypeArg(i, ty);
+    }
+    for (0..8) |offset| {
+        const i = 7 - offset;
+        const val = subst.lookupConst(@fromBackingInt(@intCast(i + 33))).?;
+        try std.testing.expectEqual(i + 100, val);
+        try std.testing.expectEqual(val, key.getConstArg(i));
+        rebuilt.setConstArg(i, val);
+    }
+    try map.put(gpa, key, TY_U8);
+    var other_type = rebuilt;
+    other_type.setTypeArg(24, 99);
+    var other_const = rebuilt;
+    other_const.setConstArg(6, 999);
+    try map.put(gpa, other_type, TY_U16);
+    try map.put(gpa, other_const, types_mod.TY_U32);
+    try std.testing.expectEqual(3, map.count());
+    try std.testing.expectEqual(TY_U8, map.get(rebuilt).?);
+    try std.testing.expectEqual(TY_U16, map.get(other_type).?);
+    try std.testing.expectEqual(types_mod.TY_U32, map.get(other_const).?);
+}
