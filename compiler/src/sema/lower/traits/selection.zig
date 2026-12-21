@@ -1,0 +1,368 @@
+const root = @import("../../lower.zig");
+const std = root.std;
+const Allocator = root.Allocator;
+const lexer = root.lexer;
+const parser = root.parser;
+const workspace = root.workspace;
+const resolve = root.resolve;
+const typeck = root.typeck;
+const SymId = root.SymId;
+const ItemId = root.ItemId;
+const NodeIndex = root.NodeIndex;
+const TypeId = root.TypeId;
+const NONE = root.NONE;
+const MonoKey = root.MonoKey;
+const FnLowerer = root.FnLowerer;
+const isRawPointer = @import("mono.zig").isRawPointer;
+
+pub fn lookupIndexImpl(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    tctx: *typeck.TypeContext,
+    indexed_ty: TypeId,
+    idx_ty: TypeId,
+    mutable: bool,
+) Allocator.Error!?ItemId {
+    const trait_name = ws.interner.lookup(if (mutable) "IndexMut" else "Index") orelse return null;
+    const method_name = ws.interner.lookup(if (mutable) "index_mut" else "index") orelse return null;
+    const Owner = struct { head: ?usize = null, ty: TypeId = typeck.TY_ERROR };
+    var owners: [3]Owner = @splat(.{});
+    const tag = tctx.types.items(.tag)[indexed_ty];
+    switch (tag) {
+        .struct_ty, .enum_ty => owners[0] = .{ .head = res.first_impl.get(FnLowerer.receiverItem(tctx, indexed_ty)), .ty = indexed_ty },
+        .vec_ty, .array, .slice, .prim => {
+            const elem = if (tag == .vec_ty or tag == .array) tctx.types.items(.a)[indexed_ty] else tctx.sliceElemType(indexed_ty) orelse return null;
+            if (tag == .vec_ty) {
+                if (ws.interner.lookup("Vec")) |sym| owners[0] = .{ .head = res.first_builtin_impl.get(sym), .ty = indexed_ty };
+            }
+            const slice = try tctx.internSlice(gpa, elem);
+            if (elem == typeck.TY_U8) {
+                if (ws.interner.lookup("[u8]")) |sym| owners[1] = .{ .head = res.first_builtin_impl.get(sym), .ty = slice };
+            }
+            if (ws.interner.lookup("slice")) |sym| owners[2] = .{ .head = res.first_builtin_impl.get(sym), .ty = slice };
+        },
+        else => return null,
+    }
+    for (owners) |owner| {
+        var cursor = owner.head;
+        while (cursor) |index| {
+            const row = res.trait_impls.items[index];
+            cursor = row.next_for_owner;
+            if (row.trait_name != trait_name) continue;
+            const ast = &ws.files.items(.ast)[row.file_id];
+            const info = ast.implInfo(row.impl_node);
+            const method = for (info.members) |member| {
+                const item = res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
+                if (res.items.items(.name)[item] == method_name) break item;
+            } else continue;
+            const subst = try implReceiverSubst(gpa, ws, res, tctx, method, owner.ty);
+            const target = try typeck.resolveTypeNodeWithSubst(gpa, ws, res, tctx, row.file_id, info.self_ty, &subst);
+            if (target != owner.ty) continue;
+
+            // Trait paths store their generic arguments as a token span.
+            const tags = ws.files.items(.lexed)[row.file_id].tokens.items(.tag);
+            var open = ast.nodes.items(.lhs)[info.trait_ty];
+            const end = ast.nodes.items(.rhs)[info.trait_ty];
+            while (open < end and tags[open] != .lt) open += 1;
+            if (open + 2 >= end) continue;
+            const close = if (tags[end - 1] == .shr) end else end - 1;
+            const arg_end = if (tags[close - 1] == .comma) close - 1 else close;
+            const arg = try typeck.resolveTypePathTokens(gpa, ws, res, tctx, row.file_id, open + 1, arg_end, &subst);
+            if (arg != typeck.TY_ERROR and arg == idx_ty) return method;
+        }
+    }
+    return null;
+}
+
+pub fn fixedAliasSelf(tctx: *const typeck.TypeContext, item: ItemId) ?TypeId {
+    const sig = tctx.fn_sigs.get(item) orelse return null;
+    return if (sig.fixed_alias) sig.owner_type_id else null;
+}
+
+// Impl slots follow declaration order, including gaps for const parameters.
+// Only explicit call arguments use the four-slot MonoKey.
+fn inferImplTypes(tc: *const typeck.TypeContext, params: typeck.GenericParamList, slots: *[8]TypeId, formal: TypeId, actual: TypeId) void {
+    if (formal >= tc.types.len or actual >= tc.types.len or actual == typeck.TY_ERROR) return;
+    const tags = tc.types.items(.tag);
+    const left = tc.types.items(.a);
+    const right = tc.types.items(.b);
+    const ft = tags[formal];
+    const at = tags[actual];
+    if (ft == .generic_param) {
+        const sym: SymId = @fromBackingInt(@intCast(left[formal]));
+        for (params.syms[0..params.len], 0..) |name, index| {
+            if (name != sym or params.is_const[index]) continue;
+            if (index < slots.len and slots[index] == typeck.TY_ERROR) slots[index] = actual;
+            break;
+        }
+        return;
+    }
+    // The canonical &[u8] has no reference or slice nodes to descend.
+    if (actual == typeck.TY_SLICE_U8 and ft == .ref_imm and tags[left[formal]] == .slice) {
+        inferImplTypes(tc, params, slots, left[left[formal]], typeck.TY_U8);
+        return;
+    }
+    if (ft != at and !(ft == .ref_imm and at == .ref_mut)) return;
+    if (tc.channelElem(formal)) |inner| {
+        if (tc.structNameSym(formal) != tc.structNameSym(actual)) return;
+        return inferImplTypes(tc, params, slots, inner, tc.channelElem(actual) orelse return);
+    }
+    if (tc.wrappingInner(formal)) |inner| {
+        const concrete = tc.wrappingInner(actual) orelse return;
+        return inferImplTypes(tc, params, slots, inner, concrete);
+    }
+    switch (ft) {
+        .ptr_const, .ptr_mut, .ref_imm, .ref_mut, .slice, .atomic_ty, .option_ty, .set_ty, .cow_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty => inferImplTypes(tc, params, slots, left[formal], left[actual]),
+        .array, .box_ty, .vec_ty, .mutex_ty, .cell_ty, .range_ty => {
+            if (right[formal] == right[actual])
+                inferImplTypes(tc, params, slots, left[formal], left[actual]);
+        },
+        .result_ty, .map_ty => {
+            inferImplTypes(tc, params, slots, left[formal], left[actual]);
+            inferImplTypes(tc, params, slots, right[formal], right[actual]);
+        },
+        .tuple => {
+            if (right[formal] != right[actual]) return;
+            const elems = tc.extra_types.items;
+            for (0..right[formal]) |i|
+                inferImplTypes(tc, params, slots, elems[left[formal] + i], elems[left[actual] + i]);
+        },
+        .struct_ty, .enum_ty => {
+            if (tc.boundElem(formal)) |elem| {
+                inferImplTypes(tc, params, slots, elem, tc.boundElem(actual) orelse return);
+                return;
+            }
+            if (FnLowerer.receiverItem(tc, formal) != FnLowerer.receiverItem(tc, actual)) return;
+            const pattern = tc.nominalSubst(formal) orelse return;
+            const instance = tc.nominalSubst(actual) orelse return;
+            for (pattern.args[0..pattern.len], 0..) |inner, i| {
+                const concrete = instance.lookup(pattern.params[i]) orelse continue;
+                inferImplTypes(tc, params, slots, inner, concrete);
+            }
+        },
+        else => {},
+    }
+}
+
+/// Match the declared Self pattern (including [T] and Vec<T>) against the
+/// same concrete owner during trait selection and monomorphization.
+pub fn implReceiverSubst(
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    tctx: *typeck.TypeContext,
+    item_id: ItemId,
+    receiver_ty: TypeId,
+) !typeck.TypeSubst {
+    const concrete_self = fixedAliasSelf(tctx, item_id) orelse receiver_ty;
+    const fi = res.items.items(.file_id)[item_id];
+    const ast = &ws.files.items(.ast)[fi];
+    // Pointer impls own their generic bindings independently of the pointee.
+    const pointer_self = isRawPointer(tctx, concrete_self);
+    var subst = if (pointer_self) typeck.TypeSubst{} else if (tctx.nominalSubst(tctx.derefAll(concrete_self))) |bindings| bindings.* else typeck.TypeSubst{};
+    subst.setItemScope(res, item_id);
+    // Match the impl's parameter names, which can differ from the nominal slots.
+    const impl_node = res.items.items(.impl_node)[item_id];
+    var impl_self = concrete_self;
+    if (res.items.items(.is_blanket)[item_id]) {
+        // Only T loses a reference in impl<T> Trait for &T. Self stays &T.
+        const param = if (res.items.items(.is_ref_blanket)[item_id]) tctx.derefType(concrete_self) else concrete_self;
+        subst = typeck.blanketSubst(res, tctx, item_id, param);
+    } else if (impl_node != parser.null_node) {
+        if (concrete_self < tctx.types.len and tctx.types.items(.tag)[concrete_self] == .array and ast.nodes.items(.tag)[ast.implInfo(impl_node).self_ty] == .ty_array) {
+            const params = try typeck.extractImplGenericParams(gpa, ws, fi, impl_node);
+            const array = ast.nodes.get(ast.implInfo(impl_node).self_ty);
+            const src = ws.files.items(.src)[fi];
+            const lex = &ws.files.items(.lexed)[fi];
+            for (params.syms[0..params.len], 0..) |sym, i| {
+                const part = ast.nodes.get(if (params.is_const[i]) array.rhs else array.lhs);
+                if (if (params.is_const[i]) part.tag != .expr_path else part.tag != .ty_path) continue;
+                if (part.rhs != part.lhs + 1) continue;
+                if (!std.mem.eql(u8, resolve.tokText(src, lex, part.lhs), ws.interner.get(sym))) continue;
+                if (params.is_const[i]) subst.addConst(sym, tctx.types.items(.b)[concrete_self]) else subst.add(sym, tctx.types.items(.a)[concrete_self]);
+            }
+        }
+        if (tctx.fn_sigs.get(item_id)) |sig| {
+            const pattern = sig.owner_type_id;
+            const base = if (isRawPointer(tctx, pattern)) pattern else tctx.derefAll(pattern);
+            const generics = try typeck.extractImplGenericParams(gpa, ws, fi, impl_node);
+            var slots: [8]TypeId = @splat(typeck.TY_ERROR);
+            inferImplTypes(tctx, generics, &slots, base, concrete_self);
+            // Renamed impl parameters can consume all eight bindings. Retire
+            // nominal aliases first if they would crowd out the impl's names.
+            var needed: usize = subst.len;
+            for (generics.syms[0..generics.len], 0..) |sym, index| {
+                if (index < slots.len and slots[index] != typeck.TY_ERROR and subst.lookup(sym) == null) needed += 1;
+            }
+            if (needed > subst.params.len) {
+                var kept: u8 = 0;
+                for (subst.params[0..subst.len], 0..) |name, i| {
+                    if (std.mem.indexOfScalar(SymId, generics.syms[0..generics.len], name) == null) continue;
+                    subst.params[kept] = name;
+                    subst.args[kept] = subst.args[i];
+                    kept += 1;
+                }
+                subst.len = kept;
+            }
+            for (generics.syms[0..generics.len], 0..) |sym, index| {
+                if (index >= slots.len or slots[index] == typeck.TY_ERROR) continue;
+                for (subst.params[0..subst.len], 0..) |name, i| {
+                    if (name == sym) {
+                        subst.args[i] = slots[index];
+                        break;
+                    }
+                } else subst.add(sym, slots[index]);
+            }
+            if (pattern != base)
+                impl_self = try typeck.resolveTypeNodeWithSubst(gpa, ws, res, tctx, fi, ast.implInfo(impl_node).self_ty, &subst);
+        }
+    }
+    subst.self_ty = impl_self;
+    subst.self_owner_sym = if (pointer_self) res.items.items(.owner_type)[item_id] else tctx.structNameSym(concrete_self) orelse .empty;
+    return subst;
+}
+
+pub const TargetTrait = enum { Into, AsRef, AsMut, RangeBounds };
+
+// RangeFull has no element field. Recover T from the receiver's declared
+// R: RangeBounds<T> before constructing either Bound<&T>, even for '..'.
+pub fn rangeBoundsTarget(self: *FnLowerer, receiver_node: NodeIndex, receiver_ty: TypeId) !TypeId {
+    return self.traitBoundTarget(receiver_node, receiver_ty, .RangeBounds);
+}
+
+pub fn traitBoundTarget(self: *FnLowerer, receiver: NodeIndex, recv_ty: TypeId, trait: TargetTrait) !TypeId {
+    const a = self.ast();
+    const tags = a.nodes.items(.tag);
+    const lhs = a.nodes.items(.lhs);
+    const rhs = a.nodes.items(.rhs);
+    var node = receiver;
+    while (node != parser.null_node and tags[node] == .expr_paren) node = lhs[node];
+    const name = try self.localPathSym(node);
+    const item_kind = if (self.item_id != NONE) self.res.items.items(.kind)[self.item_id] else .fn_def;
+    if ((name == .empty and trait == .Into) or self.macro_ast != null or self.item_id == NONE or
+        (item_kind != .fn_def and item_kind != .method_def) or
+        self.res.items.items(.file_id)[self.item_id] != self.file_id) return typeck.TY_ERROR;
+    const function = self.res.items.items(.ast_node)[self.item_id];
+    const info = a.fnInfo(function);
+    if (info.body == parser.null_node) return typeck.TY_ERROR;
+    const implementation = self.res.items.items(.impl_node)[self.item_id];
+    const local = try typeck.extractFnGenericParams(self.gpa, self.ws, self.file_id, function);
+    const outer: typeck.GenericParamList = if (implementation == parser.null_node) .{} else try typeck.extractImplGenericParams(self.gpa, self.ws, self.file_id, implementation);
+    if (local.len == 0 and outer.len == 0) return typeck.TY_ERROR;
+
+    // Prefer the declared parameter when two generics instantiate to the same type.
+    var declared: SymId = .empty;
+    for (info.params) |p| {
+        if (name == .empty or lhs[p] == parser.null_node or try typeck.extractPatNameSym(self.gpa, self.ws, self.file_id, lhs[p]) != name) continue;
+        var ty = rhs[p];
+        while (ty != parser.null_node and tags[ty] == .ty_ref) ty = lhs[ty];
+        if (ty == parser.null_node or tags[ty] != .ty_path or rhs[ty] != lhs[ty] + 1) return typeck.TY_ERROR;
+        declared = self.ws.interner.lookup(self.tokSlice(lhs[ty])) orelse return typeck.TY_ERROR;
+        break;
+    }
+    if (trait == .Into and declared == .empty) return typeck.TY_ERROR;
+
+    const main = a.nodes.items(.main_tok);
+    var target = typeck.TY_ERROR;
+    for ([_]typeck.GenericParamList{ local, outer }, 0..) |params, scope_idx| {
+        for (params.syms[0..params.len], 0..) |sym, idx| {
+            if (params.is_const[idx] or (declared != .empty and declared != sym)) continue;
+            // Associated Item bindings can leave the loop variable's parameter
+            // unsubstituted. Accept only an unambiguous target across candidates.
+            if (trait != .Into) {
+                if (self.subst.lookup(sym)) |concrete| {
+                    const base = self.tctx.derefAll(concrete);
+                    const tag = self.tctx.types.items(.tag)[base];
+                    if (base != typeck.TY_ERROR and base != typeck.TY_VOID and tag != .generic_param and tag != .type_var and base != self.tctx.derefAll(recv_ty)) continue;
+                }
+            }
+            const generic = self.ws.interner.get(sym);
+            try self.scanTraitBounds(trait, generic, info.name_tok + 1, main[info.body], &target);
+            if (scope_idx == 1) try self.scanTraitBounds(trait, generic, main[implementation] + 1, main[function], &target);
+        }
+    }
+    return target;
+}
+
+// Only inspect top-level predicates in the generic list and where clause.
+pub const Bounds = struct {
+    start: u32,
+    end: u32,
+    i: u32,
+    depth: u32 = 0,
+    in_where: bool = false,
+    matching: bool = false,
+    bound_start: u32 = 0,
+
+    pub fn advance(b: *Bounds, tag: lexer.TokenTag) void {
+        switch (tag) {
+            .lt, .l_paren, .l_bracket, .l_brace => b.depth += 1,
+            .gt, .r_paren, .r_bracket, .r_brace => b.depth -|= 1,
+            .shr => b.depth -|= 2,
+            else => {},
+        }
+    }
+
+    pub fn next(b: *Bounds, lower: *FnLowerer, generic: []const u8) ?u32 {
+        const tags = lower.lexed().tokens.items(.tag);
+        while (b.i < b.end) {
+            const i = b.i;
+            b.i += 1;
+            if (b.depth == 0 and tags[i] == .l_brace) return null;
+            if (b.depth == 0 and tags[i] == .kw_where) b.in_where = true;
+            const level: u32 = if (b.in_where) 0 else 1;
+            if (b.depth == level and (b.in_where or tags[b.start] == .lt)) {
+                if (tags[i] == .comma) b.matching = false;
+                if (i + 1 < b.end and tags[i + 1] == .colon and i > b.start and
+                    (tags[i - 1] == .lt or tags[i - 1] == .comma or tags[i - 1] == .kw_where))
+                {
+                    b.matching = std.mem.eql(u8, lower.tokSlice(i), generic);
+                    b.bound_start = i + 2;
+                }
+                if (b.matching and tags[i] == .plus) b.bound_start = i + 1;
+            }
+            const found = b.matching and i == b.bound_start;
+            b.advance(tags[i]);
+            if (!b.in_where and b.depth == 0) b.matching = false;
+            if (found) return i;
+        }
+        return null;
+    }
+};
+
+pub fn scanTraitBounds(self: *FnLowerer, trait: TargetTrait, generic: []const u8, start: u32, end: u32, target: *TypeId) !void {
+    const tags = self.lexed().tokens.items(.tag);
+    const module: []const u8 = if (trait == .RangeBounds) "ops" else "convert";
+    var bounds = Bounds{ .start = start, .end = end, .i = start };
+    while (bounds.next(self, generic)) |bound| {
+        var path = bound;
+        if (std.mem.eql(u8, self.tokSlice(path), "::")) path += 1;
+        if (path + 5 < end and (std.mem.eql(u8, self.tokSlice(path), "core") or std.mem.eql(u8, self.tokSlice(path), "std")) and
+            std.mem.eql(u8, self.tokSlice(path + 1), "::") and std.mem.eql(u8, self.tokSlice(path + 2), module) and
+            std.mem.eql(u8, self.tokSlice(path + 3), "::")) path += 4;
+        if (path + 1 >= end or !std.mem.eql(u8, self.tokSlice(path), @tagName(trait)) or tags[path + 1] != .lt) continue;
+        const first = path + 2;
+        const level = bounds.depth;
+        // Skip the qualified prefix so the first advance opens '<'.
+        bounds.i = path + 1;
+        while (bounds.i < end) {
+            const i = bounds.i;
+            const depth = bounds.depth;
+            bounds.advance(tags[i]);
+            bounds.i += 1;
+            if (bounds.depth > level) continue;
+            // Include a shared >> only when it also closes the target.
+            if (i == first) return error.UnsupportedConstruct;
+            const stop = if (depth > level + 1) i + 1 else if (tags[i - 1] == .comma) i - 1 else i;
+            const inner = try self.resolveTypeSpan(first, stop);
+            const ty = if (trait == .Into or trait == .RangeBounds or inner == typeck.TY_ERROR) inner else if (inner == typeck.TY_STR and std.mem.eql(u8, self.tokSlice(stop - 1), "Path"))
+                try self.tctx.internPathRef(self.gpa, trait == .AsMut)
+            else
+                try self.tctx.internRef(self.gpa, inner, trait == .AsMut);
+            if (target.* != typeck.TY_ERROR and target.* != ty) return error.UnsupportedConstruct;
+            target.* = ty;
+            break;
+        }
+    }
+}
