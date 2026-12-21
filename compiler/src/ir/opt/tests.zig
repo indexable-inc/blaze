@@ -1019,3 +1019,135 @@ test "release converts min max and wrapping abs diamonds to a select" {
         try std.testing.expectEqual(if (mode == 0) cmp.rhs else cmp.lhs, select.aux);
     }
 }
+
+test "loop egraph extracts shifts, xor cancellation and fused masks before GVN" {
+    const a = std.testing.allocator;
+    const Case = enum { scale, cancel, mask };
+    for ([_]Case{ .scale, .cancel, .mask }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "small", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const y = try b.param(1);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const x = try b.load64(ptr, 0);
+        const partial = switch (case) {
+            .scale => try b.add(try b.mul(x, try b.constU64(2)), x),
+            .cancel => try b.bitXor(x, y),
+            .mask => try b.bitAnd(x, try b.constU64(0xff33)),
+        };
+        try b.jump(latch);
+        b.switchToBlock(latch);
+        const result = switch (case) {
+            .scale => try b.add(partial, x),
+            .cancel => try b.bitXor(partial, y),
+            .mask => try b.bitAnd(partial, try b.constU64(0x33ff)),
+        };
+        try b.store64(ptr, result, 0);
+        try b.branch(y, head, exit);
+        b.switchToBlock(exit);
+        try b.ret(result);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const stats = try optimizeFunc(a, &f);
+        try validateFunc(a, &f, null);
+        try std.testing.expectEqual(0, stats.l1_overflow_allocs);
+        const ops = f.insts.items(.op);
+        const ret = std.mem.findScalar(Op, ops, .ret) orelse return error.MissingReturn;
+        const root = f.insts.get(f.insts.items(.lhs)[ret]);
+        try std.testing.expectEqual(switch (case) {
+            .scale => Op.shl,
+            .cancel => Op.load64,
+            .mask => Op.bit_and,
+        }, root.op);
+        if (case != .cancel) {
+            try std.testing.expectEqual(Op.load64, ops[root.lhs]);
+            try std.testing.expectEqual(Op.const_u64, ops[root.rhs]);
+            try std.testing.expectEqual(@as(u64, if (case == .scale) 2 else 0x3333), f.constValueAt(root.rhs));
+        }
+    }
+}
+
+test "loop egraph bounds hot self loops at 64 instructions" {
+    const a = std.testing.allocator;
+    var slab = try @import("../../l1_frontier.zig").L1ScratchSlab.init(a);
+    defer slab.deinit(a);
+    for ([_]usize{ 64, 65, 64 }, 0..) |size, case| {
+        var b = try ssa.SsaBuilder.init(a, if (case == 2) "panic_path" else "hot", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.jump(head);
+        b.switchToBlock(head);
+        var v = x;
+        for (0..size - 2) |_| v = try b.bitXor(v, y);
+        try b.branch(y, head, exit);
+        b.switchToBlock(exit);
+        try b.ret(v);
+        var f = try b.finish();
+        defer f.deinit(a);
+        const blk = f.blocks.items[head];
+        try std.testing.expectEqual(size, blk.inst_end - blk.inst_start);
+        slab.reset();
+        const start = std.Io.Clock.Timestamp.now(std.testing.io, .boot);
+        const edits = try @import("loop_egraph.zig").run(slab.allocator(), &f, null);
+        const ns = start.durationTo(.now(std.testing.io, .boot)).raw.toNanoseconds();
+        if (case == 0) std.debug.print("loop egraph 64 instructions {d} ns\n", .{ns});
+        try std.testing.expectEqual(case == 0, edits != 0);
+        try std.testing.expectEqual(0, slab.stats.overflow_allocs);
+    }
+}
+
+test "loop egraph skips outer loops and preserves an intermediate used after exit" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "nested", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const outer = try b.createBlock();
+    const inner = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    try b.jump(outer);
+    b.switchToBlock(outer);
+    const outside = try b.bitXor(try b.bitXor(x, y), y);
+    try b.jump(inner);
+    b.switchToBlock(inner);
+    const inside = try b.bitXor(y, try b.bitXor(y, outside));
+    const shared = try b.bitAnd(inside, try b.constU64(0xff33));
+    const masked = try b.bitAnd(shared, try b.constU64(0x33ff));
+    try b.branch(masked, inner, latch);
+    b.switchToBlock(latch);
+    try b.branch(y, outer, exit);
+    b.switchToBlock(exit);
+    try b.ret(shared);
+    var f = try b.finish();
+    defer f.deinit(a);
+    var slab = try @import("../../l1_frontier.zig").L1ScratchSlab.init(a);
+    defer slab.deinit(a);
+    try std.testing.expectEqual(1, try @import("loop_egraph.zig").run(slab.allocator(), &f, null));
+    try validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    // finish() renumbers builder values when it emits block markers.
+    const lhs = f.insts.items(.lhs);
+    const saved = lhs[f.blocks.items[exit].inst_end - 1];
+    const result = lhs[f.blocks.items[inner].inst_end - 1];
+    const alias = lhs[saved];
+    const original = f.blocks.items[outer].inst_end - 2;
+    try std.testing.expectEqual(Op.bit_xor, ops[original]);
+    try std.testing.expectEqual(Op.copy, ops[alias]);
+    try std.testing.expectEqual(original, lhs[alias]);
+    try std.testing.expectEqual(Op.bit_and, ops[saved]);
+    try std.testing.expectEqual(saved, lhs[result]);
+}
