@@ -31,6 +31,7 @@ pub const ssa = @import("ir/ssa.zig");
 pub const l1_frontier = @import("l1_frontier.zig");
 pub const opt = @import("ir/opt.zig");
 pub const aarch64 = @import("codegen/aarch64.zig");
+pub const gh_fetch = @import("store/gh_fetch.zig");
 pub const climb = @import("climb.zig");
 pub const jit = @import("codegen/jit.zig");
 pub const macho = @import("codegen/macho.zig");
@@ -122,13 +123,34 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return 0;
     }
     if (eq(cmd, "explain")) return cmdExplain(args, stdout);
-    if (eq(cmd, "import")) return cmdImport(gpa, io, args, stdout);
+    if (eq(cmd, "import")) return cmdImport(init, args, stdout);
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
     if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
     if (eq(cmd, "daemon")) return cmdDaemon(init, args, stdout);
     if (eq(cmd, "climb")) {
         if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
-        return climb.runCliWithOutput(gpa, io, args, stdout, stderr, cfg.explicit_format, cfg.report_html);
+        const tmp = init.arena.allocator();
+        const filtered = try tmp.alloc(Bytes, args.len);
+        var count: usize = 0;
+        var refresh = false;
+        var root: ?usize = null;
+        var value = false;
+        for (args) |arg| {
+            if (value) {
+                value = false;
+            } else if (refreshFlag(arg)) {
+                refresh = true;
+                continue;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                value = !eq(arg, "--json") and !eq(arg, "--diff-rustc") and std.mem.findScalar(u8, arg, '=') == null;
+            } else if (root == null) root = count else return error.MultipleRoots;
+            filtered[count] = arg;
+            count += 1;
+        }
+        if (root) |index| {
+            if (try remoteInput(tmp, io, init.minimal.environ, filtered[index], refresh)) |remote| filtered[index] = remote.path;
+        }
+        return climb.runCliWithOutput(gpa, io, filtered[0..count], stdout, stderr, cfg.explicit_format, cfg.report_html);
     }
     if (eq(cmd, "check")) return cmdCheck(init, args, stdout);
     if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
@@ -144,6 +166,7 @@ fn printUsage(w: anytype) !void {
     try w.print(
         \\blaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
         \\
+        \\Remote paths: gh:owner/repo[@ref][/sub]  --refresh (fetch again)
         \\Global options: --format=tty|plain|json|agent|html  --report-html <path>
         \\Usage:
         \\  blaze ood-info                    Probe host acceleration and sandbox support
@@ -185,7 +208,20 @@ fn printError(message: Bytes) void {
         else
             .{ .title = "Review available commands and options", .command = "blaze --help" };
         var rep = report.errorReport(command, "", message, &.{});
-        rep.fixes = &.{.{ .title = "Next step", .options = &.{fix} }};
+        const options: []const report.FixOption = if (std.mem.find(u8, message, "remote spec") != null)
+            &.{
+                .{ .title = "Use the default branch", .command = "blaze run gh:burntsushi/ripgrep" },
+                .{ .title = "Choose a release", .command = "blaze run gh:BurntSushi/ripgrep@14.1.1" },
+            }
+        else if (std.mem.find(u8, message, "does not exist") != null or std.mem.find(u8, message, "not found") != null or std.mem.find(u8, message, "no '") != null)
+            &.{
+                .{ .title = "Run directly from GitHub", .command = "blaze run gh:burntsushi/ripgrep -- --version" },
+                .{ .title = "Initialize a project", .command = "blaze init" },
+                .{ .title = "Check the path", .command = "blaze check <path>" },
+            }
+        else
+            &.{fix};
+        rep.fixes = &.{.{ .title = "Next step", .options = options }};
         emitReport(rep) catch |err| {
             std.debug.print("blaze: error: {s} (report: {s})\n", .{ message, @errorName(err) });
         };
@@ -230,7 +266,20 @@ fn emitDiagnostics(io: Io, diags: []const typeck.Diagnostic, json_errors: bool) 
     try w.flush();
 }
 
+fn refreshFlag(arg: Bytes) bool {
+    return eq(arg, "--refresh") or eq(arg, "--no-cache");
+}
+
+fn remoteInput(tmp: Allocator, io: Io, environ: std.process.Environ, arg: Bytes, refresh: bool) !?gh_fetch.ResolvedRemote {
+    const spec = (gh_fetch.parseRemoteSpec(arg) catch return diagnose("invalid remote spec '{s}'", .{arg})) orelse return null;
+    return gh_fetch.resolve(tmp, io, environ, spec, .{ .refresh = refresh }) catch |err| {
+        if (err == error.MissingSubpath) return diagnose("path '{s}' does not exist in the repository", .{arg});
+        return diagnose("could not fetch '{s}': {s}", .{ arg, @errorName(err) });
+    };
+}
+
 const Target = struct {
+    refresh: bool = false,
     collect_errors: u32 = 1,
     json_errors: bool = false,
 
@@ -245,6 +294,10 @@ const Target = struct {
 
     fn option(self: *Target, args: []const []const u8, i: *usize) !bool {
         const arg = args[i.*];
+        if (refreshFlag(arg)) {
+            self.refresh = true;
+            return true;
+        }
         if (eq(arg, "--json-errors")) {
             self.json_errors = true;
             self.quiet = true;
@@ -457,7 +510,8 @@ fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !
             target.positional = arg;
         }
     }
-    const input = try Input.select(target, scratch.allocator(), io, false);
+    const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, false);
+    if (input.has_cargo_lock) resolve_cargo_lock = true;
     const path = input.path;
 
     const t_start = Io.Clock.Timestamp.now(io, .boot);
@@ -662,6 +716,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
         }
         if (test_mode and eq(arg, "--no-cache")) {
             no_cache = true;
+            target.refresh = true;
             continue;
         }
         if (test_mode and (eq(arg, "--inc-cache") or std.mem.startsWith(u8, arg, "--inc-cache="))) {
@@ -717,7 +772,7 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
             target.positional = arg;
         }
     }
-    const input = try Input.select(target, scratch.allocator(), io, !test_mode);
+    const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, !test_mode);
     const path = input.path;
 
     const t0 = Io.Clock.Timestamp.now(io, .boot);
@@ -1185,7 +1240,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     const sfi_bti = options.bti;
     const unified = cfg.unified() and !target.json_errors;
     const show_stats = options.stats and !unified;
-    const input = try Input.select(target, scratch.allocator(), io, true);
+    const input = try Input.select(target, scratch.allocator(), io, options.load.environ, true);
     const path = input.path;
     const output = if (options.out) |out| try absolute(scratch.allocator(), io, out) else null;
     const packet_path = if (options.packet) |out| try absolute(scratch.allocator(), io, out) else null;
@@ -1481,16 +1536,23 @@ fn eq(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
 }
 const Input = struct {
+    has_cargo_lock: bool = false,
     json_errors: bool = false,
     path: Bytes,
     id: ?valid_store.ValId = null,
     quiet: bool = false,
 
-    fn select(target: Target, tmp: Allocator, io: Io, executable: bool) !Input {
+    fn select(target: Target, tmp: Allocator, io: Io, environ: std.process.Environ, executable: bool) !Input {
+        var local = target;
+        var locked = false;
         if (target.positional) |arg| {
             if (valid_store.parseValId(arg)) |id| return .{ .path = arg, .id = id, .json_errors = target.json_errors };
+            if (try remoteInput(tmp, io, environ, arg, target.refresh)) |remote| {
+                local.positional = remote.path;
+                locked = remote.has_cargo_lock;
+            }
         }
-        return .{ .path = try target.selectPath(tmp, io, executable), .quiet = target.quiet, .json_errors = target.json_errors };
+        return .{ .has_cargo_lock = locked, .path = try local.selectPath(tmp, io, executable), .quiet = target.quiet, .json_errors = target.json_errors };
     }
 
     fn load(self: Input, gpa: Allocator, io: Io, options: workspace.LoadOptions) !workspace.Workspace {
@@ -1524,7 +1586,10 @@ fn nextValue(args: []const Bytes, i: *usize) !Bytes {
     return args[i.*];
 }
 
-fn cmdImport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
+fn cmdImport(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    var refresh = false;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
     defer deps.deinit(gpa);
     var jobs: u32 = 0;
@@ -1535,12 +1600,13 @@ fn cmdImport(gpa: Allocator, io: Io, args: []const Bytes, stdout: anytype) !u8 {
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (try tryJobs(args, &i, &jobs)) continue;
-        if (eq(arg, "--test")) tests = true else if (eq(arg, "--stats")) stats = true else if (eq(arg, "--dep") or std.mem.startsWith(u8, arg, "--dep=")) {
+        if (refreshFlag(arg)) refresh = true else if (eq(arg, "--test")) tests = true else if (eq(arg, "--stats")) stats = true else if (eq(arg, "--dep") or std.mem.startsWith(u8, arg, "--dep=")) {
             const value = if (eq(arg, "--dep")) try nextValue(args, &i) else arg[6..];
             try deps.append(gpa, parseDepSpec(value) orelse return diagnose("expected name=path, got '{s}'", .{value}));
         } else if (source == null and !std.mem.startsWith(u8, arg, "-")) source = arg else return diagnose("unexpected argument '{s}'", .{arg});
     }
-    const path = source orelse return diagnose("import requires a source path", .{});
+    const raw = source orelse return diagnose("import requires a source path", .{});
+    const path = if (try remoteInput(init.arena.allocator(), io, init.minimal.environ, raw, refresh)) |remote| remote.path else raw;
     const res = try valid_store.importPath(gpa, io, path, .{ .jobs = jobs, .deps = deps.items, .include_tests = tests });
     defer gpa.free(res.cache_path);
     const id = valid_store.formatValId(res.val_id);
