@@ -57,15 +57,15 @@ The installer downloads the archive for your machine from `https://blaze-release
 ([release.md](release.md#where-the-bytes-are)), unpacks it while it arrives, and installs nothing
 until it matches the release's checksum. A download that stalls resumes where it stopped. It puts
 `blaze` in `~/.blaze/bin`, adds that folder to `PATH` in your login shell's startup file (zsh,
-bash, fish or nushell), and installs completions and manual pages. Then it compiles the standard
-library in the background, so your first build is quick; you do not have to wait for it.
+bash, fish or nushell), and installs completions and manual pages. Your first build
+also compiles the parts of the standard library it uses, which takes a few seconds, once.
 
 It asks nothing. Run it again to upgrade. To uninstall, delete `~/.blaze`.
 
 | After `sh -s --` | |
 |---|---|
-| `--minimal` | only the programs: no `PATH` line, completions, manual or background work |
+| `--minimal` | only the programs: no `PATH` line, completions or manual |
 | `--channel canary` | the newest release instead of the tested one ([release.md](release.md)) |
-| `--version 0.20261202.1` | that release |
+| `--version 0.20261202.0` | that release |
 
 Building blaze itself from a checkout: [contributing.md](contributing.md).

@@ -4,14 +4,13 @@
 #   curl -fsSL https://ix.dev/blaze | sh
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
 #
-#   --version V    this release, such as 0.20261202.1 (or BLAZE_VERSION)
+#   --version V    this release, such as 0.20261202.0 (or BLAZE_VERSION)
 #   --channel C    stable (the default) or canary, the newest release (or BLAZE_CHANNEL)
-#   --minimal      only the programs: no PATH line, completions, manual or warm-up (or BLAZE_MINIMAL=1)
+#   --minimal      only the programs: no PATH line, completions or manual (or BLAZE_MINIMAL=1)
 #
 # It needs curl and tar, asks nothing, and replaces an older blaze. The archive is unpacked while
 # it downloads, a stalled download resumes where it stopped, and nothing is installed until the
 # bytes match the release's checksum. Everything goes in ~/.blaze; to uninstall, delete that folder.
-# When it is done, blaze compiles its standard library in the background so the first build is quick.
 #
 # BLAZE_HOME names another folder. BLAZE_RELEASES names another https:// place laid out like blaze's.
 
@@ -173,8 +172,6 @@ finish() {
     "$bin/blaze" completions --install >/dev/null 2>&1 || say "note: shell completions were not installed"
     "$bin/blaze" man --install >/dev/null 2>&1 || say "note: manual pages were not installed"
     case ":${PATH:-}:" in *":$bin:"*) ;; *) add_to_path ;; esac
-    # Detached, so closing the terminal does not stop it.
-    nohup "$bin/blaze" warm-toolchain > "$home/warm.log" 2>&1 < /dev/null &
 }
 
 # One line in the login shell's own startup file, added once.

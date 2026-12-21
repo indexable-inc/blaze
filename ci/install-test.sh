@@ -13,7 +13,7 @@ for v in 1.0 2.0; do
     dir=$www/v$v; mkdir -p "$dir"; top=$work/blaze-$v; mkdir -p "$top/toolchain"
     cat > "$top/blaze" <<P
 #!/bin/sh
-case "\$1" in --version) echo "blaze $v" ;; warm-toolchain) echo warmed ;; esac
+case "\$1" in --version) echo "blaze $v" ;; esac
 P
     printf '#!/bin/sh\n' > "$top/blaze-launcher"; chmod +x "$top/blaze" "$top/blaze-launcher"
     head -c 300000 /dev/urandom > "$top/toolchain/input-$v"
@@ -64,5 +64,5 @@ check "a wrong checksum changes nothing" '[ "$($blaze --version)" = "blaze 2.0" 
 refused --version 9.9
 check "names a missing release" 'grep -q "no blaze release 9.9" "$work/out"'
 rm -rf ~/.blaze ~/.zshrc; install --version 2.0 --minimal
-check "--minimal installs only programs" '[ -x $blaze ] && [ ! -e ~/.zshrc ] && [ ! -e ~/.blaze/warm.log ]'
+check "--minimal installs only programs" '[ -x $blaze ] && [ ! -e ~/.zshrc ]'
 check "leaves no temporary files" '[ -z "$(ls -d ~/.blaze/.install.* 2>/dev/null)" ]'
