@@ -99,19 +99,39 @@ const table_headers = std.StaticStringMap(enum { package, features, lib, workspa
     .{ "workspace.package", .workspace_package },
 });
 
-const package_keys = std.StaticStringMap(enum { name, version, version_workspace, edition, edition_workspace, rust_version, rust_version_workspace, build, autoexamples, license, description }).initComptime(.{
-    .{ "name", .name },
+const package_text = std.StaticStringMap(model.PackageInfo.Inherited).initComptime(.{
     .{ "version", .version },
-    .{ "version.workspace", .version_workspace },
     .{ "edition", .edition },
-    .{ "edition.workspace", .edition_workspace },
     .{ "rust-version", .rust_version },
-    .{ "rust-version.workspace", .rust_version_workspace },
-    .{ "build", .build },
-    .{ "autoexamples", .autoexamples },
-    .{ "license", .license },
+    .{ "authors", .authors },
     .{ "description", .description },
+    .{ "homepage", .homepage },
+    .{ "repository", .repository },
+    .{ "license", .license },
+    .{ "license-file", .license_file },
 });
+
+fn readPackageText(cur: *TomlCursor, gpa: Allocator, m: *Manifest, package: *model.PackageInfo, field: model.PackageInfo.Inherited) ParseError!void {
+    // `field = { workspace = true }`
+    if (cur.peek() == '{') {
+        var table = Dependency{ .name = "" };
+        defer table.features.deinit(gpa);
+        try parseInlineDepTable(cur, gpa, &table);
+        if (table.workspace) package.inherits.insert(field);
+        return;
+    }
+    const value = if (field == .authors) blk: {
+        var authors: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer authors.deinit(gpa);
+        try cur.readStringArray(gpa, &authors);
+        var arena = m.decoded.promote(gpa);
+        defer m.decoded = arena.state;
+        break :blk try std.mem.join(arena.allocator(), ":", authors.items);
+    } else try cur.readStringValue(gpa);
+    switch (field) {
+        inline else => |f| @field(package, @tagName(f)) = value,
+    }
+}
 
 const dependency_keys = std.StaticStringMap(enum { features, version, path, package, optional, workspace, default_features }).initComptime(.{
     .{ "features", .features },
@@ -193,20 +213,21 @@ pub fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) Par
                 try cur.readStringArray(gpa, if (std.mem.eql(u8, name, "default")) &m.default_features else values);
             },
             .package => {
-                if (package_keys.get(key)) |field| switch (field) {
-                    .name => m.package.name = try cur.readStringValue(gpa),
-                    .version => m.package.version = try cur.readStringValue(gpa),
-                    .version_workspace => m.package.version_workspace = cur.readBoolValue(),
-                    .edition => m.package.edition = try cur.readStringValue(gpa),
-                    .edition_workspace => m.package.edition_workspace = cur.readBoolValue(),
-                    .rust_version => m.package.rust_version = try cur.readStringValue(gpa),
-                    .rust_version_workspace => m.package.rust_version_workspace = cur.readBoolValue(),
-                    .autoexamples => m.package.autoexamples = cur.readBoolValue(),
-                    .build => m.package.build = try cur.readStringValue(gpa),
-                    .license => m.package.license = try cur.readStringValue(gpa),
-                    .description => m.package.description = try cur.readStringValue(gpa),
+                const inherited = ".workspace";
+                if (std.mem.endsWith(u8, key, inherited)) {
+                    const on = cur.readBoolValue();
+                    if (package_text.get(key[0 .. key.len - inherited.len])) |field| if (on) m.package.inherits.insert(field);
+                } else if (package_text.get(key)) |field| {
+                    try readPackageText(&cur, gpa, &m, &m.package, field);
+                } else if (std.mem.eql(u8, key, "name")) {
+                    m.package.name = try cur.readStringValue(gpa);
+                } else if (std.mem.eql(u8, key, "autoexamples")) {
+                    m.package.autoexamples = cur.readBoolValue();
+                } else if (std.mem.eql(u8, key, "build")) {
+                    if (cur.peek() == '"' or cur.peek() == '\'') {
+                        m.package.build = try cur.readStringValue(gpa);
+                    } else if (!cur.readBoolValue()) m.package.build = "";
                 } else {
-                    @branchHint(.unlikely);
                     cur.skipValue();
                 }
             },
@@ -232,15 +253,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) Par
                 }
             },
             .workspace_package => {
-                if (std.mem.eql(u8, key, "edition")) {
-                    m.workspace_edition = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "version")) {
-                    m.workspace_version = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "rust-version")) {
-                    m.workspace_rust_version = try cur.readStringValue(gpa);
-                } else {
-                    cur.skipValue();
-                }
+                if (package_text.get(key)) |field| try readPackageText(&cur, gpa, &m, &m.workspace_package, field) else cur.skipValue();
             },
             .target => |entry| {
                 if (std.mem.eql(u8, key, "name")) {

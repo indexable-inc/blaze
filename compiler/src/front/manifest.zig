@@ -38,13 +38,35 @@ pub const PackageInfo = struct {
     version: []const u8 = "",
     edition: []const u8 = "",
     autoexamples: bool = true,
-    version_workspace: bool = false,
-    edition_workspace: bool = false,
-    rust_version: ?[]const u8 = null,
-    rust_version_workspace: bool = false,
+    rust_version: []const u8 = "",
+    /// Joined with `:`, as Cargo passes them on.
+    authors: []const u8 = "",
+    description: []const u8 = "",
+    homepage: []const u8 = "",
+    repository: []const u8 = "",
+    license: []const u8 = "",
+    license_file: []const u8 = "",
+    /// Null finds `build.rs`. Empty is `build = false`: no script.
     build: ?[]const u8 = null,
-    license: ?[]const u8 = null,
-    description: ?[]const u8 = null,
+    /// Written as `field.workspace = true`, and empty until `inherit`.
+    inherits: std.EnumSet(Inherited) = .empty,
+
+    /// Text that a member may take from `[workspace.package]`.
+    pub const Inherited = enum { version, edition, rust_version, authors, description, homepage, repository, license, license_file };
+
+    /// False leaves in `inherits` what the workspace does not have.
+    pub fn inherit(self: *PackageInfo, workspace: PackageInfo) bool {
+        var fields = self.inherits.iterator();
+        while (fields.next()) |field| switch (field) {
+            inline else => |f| {
+                const value = @field(workspace, @tagName(f));
+                if (value.len == 0) continue;
+                @field(self, @tagName(f)) = value;
+                self.inherits.remove(f);
+            },
+        };
+        return self.inherits.count() == 0;
+    }
 };
 
 pub const PatchSpec = struct {
@@ -139,11 +161,9 @@ pub const Manifest = struct {
     lib_name: ?[]const u8 = null,
     has_workspace: bool = false,
     workspace_dependencies: std.ArrayListUnmanaged(Dependency) = .empty,
-    workspace_version: ?[]const u8 = null,
+    workspace_package: PackageInfo = .{},
     workspace_defaults: ?Strings = null,
     workspace_exclude: Strings = .empty,
-    workspace_edition: ?[]const u8 = null,
-    workspace_rust_version: ?[]const u8 = null,
     workspace_members: std.ArrayListUnmanaged([]const u8) = .empty,
     examples: std.ArrayListUnmanaged(TargetEntry) = .empty,
     bins: std.ArrayListUnmanaged(TargetEntry) = .empty,
@@ -388,9 +408,9 @@ test "manifest workspace inheritance, escapes and dependency defaults" {
         \\default-features = false
     );
     defer m.deinit(gpa);
-    try std.testing.expect(m.package.version_workspace);
-    try std.testing.expectEqualStrings("1.2", m.workspace_version.?);
-    try std.testing.expectEqualStrings("\"\\\n\r\t\x08\x0cé😀", m.package.description.?);
+    try std.testing.expect(m.package.inherits.contains(.version));
+    try std.testing.expectEqualStrings("1.2", m.workspace_package.version);
+    try std.testing.expectEqualStrings("\"\\\n\r\t\x08\x0cé😀", m.package.description);
     try std.testing.expectEqualStrings("a/b", m.workspace_exclude.items[0]);
     try std.testing.expectEqualStrings("a\\n", m.workspace_exclude.items[1]);
     for ([_][]const u8{ "foo", "bar", "baz" }) |name| {

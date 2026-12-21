@@ -491,10 +491,22 @@ fn guestMemoryBarrier() callconv(.c) void {
     asm volatile ("dmb ish" ::: .{ .memory = true });
 }
 
+// ChannelCtrl stores a Darwin ABI mutex and condition in the guest image.
+// Only ETIMEDOUT is a nonzero success case in its timed wait protocol.
+fn guestTimedWait(cond: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t, until: *const std.c.timespec) callconv(.c) c_int {
+    comptime {
+        if (@sizeOf(std.c.pthread_mutex_t) > 64 or @sizeOf(std.c.pthread_cond_t) > 48)
+            @compileError("guest channel synchronization layout mismatch");
+    }
+    const rc = std.c.pthread_cond_timedwait(cond, mutex, until);
+    return if (rc == .TIMEDOUT) 60 else if (rc == .SUCCESS) 0 else -1;
+}
+
 /// Darwin synchronization primitives in the AArch64 guest ABI. Linux libc
 /// provides the remaining guest imports, including the pthread TLS calls.
 pub fn linuxGuestSymbol(name: Bytes) ?usize {
     if (os != .linux or @import("builtin").cpu.arch != .aarch64) return null;
+    if (std.mem.eql(u8, name, "pthread_cond_timedwait")) return @intFromPtr(&guestTimedWait);
     if (std.mem.eql(u8, name, "OSMemoryBarrier")) return @intFromPtr(&guestMemoryBarrier);
     if (std.mem.eql(u8, name, "os_unfair_lock_lock")) return @intFromPtr(&GuestLock.acquire);
     if (std.mem.eql(u8, name, "os_unfair_lock_unlock")) return @intFromPtr(&GuestLock.release);

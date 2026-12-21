@@ -14,3 +14,7 @@ comptime {
     _ = @import("accel/pmull_sfi_tests.zig");
     _ = @import("accel/incremental_exec_tests.zig");
 }
+
+test "store benchmark warm extent lookup" {
+    try @import("store/store_tests/cache.zig").checkExtents(true);
+}

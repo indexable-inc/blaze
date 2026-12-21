@@ -31,12 +31,14 @@ comptime {
     _ = @import("store/store_tests/registry.zig");
     _ = @import("store/store_tests/system.zig");
     _ = @import("store/history.zig");
+    _ = @import("store/vring.zig");
     if (@import("builtin").os.tag != .windows) _ = @import("store/history_tests.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/cert_store.zig");
     _ = @import("store/gh_fetch.zig");
     _ = @import("store/git_checkout.zig");
     _ = @import("front/package_source.zig");
+    _ = @import("front/package_env.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("tier0/tier0_tests/aarch64.zig");
     _ = @import("tier0/tier0_tests/lazy.zig");

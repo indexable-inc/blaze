@@ -7,6 +7,10 @@ const journal = @import("../journal.zig");
 const artifact_cache = @import("../artifact_cache.zig");
 
 test "store extents sorted ValId directory, mapped code and compressed metadata" {
+    try checkExtents(false);
+}
+
+pub fn checkExtents(comptime benchmark: bool) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -30,6 +34,7 @@ test "store extents sorted ValId directory, mapped code and compressed metadata"
         try t.expect(@intFromPtr(hit.ptr) >= @intFromPtr(pack.mapping.ptr));
         try t.expect(@intFromPtr(hit.ptr) + hit.len <= @intFromPtr(pack.mapping.ptr) + pack.mapping.len);
     }
+    if (!benchmark) return;
     var best: u64 = std.math.maxInt(u64);
     for (0..3) |_| {
         const start = support.now();

@@ -84,7 +84,7 @@ fn buildBlaze(b: *std.Build) void {
             "store.store_tests.", "tier0.",           "fast.",                  "x86_64_tests.",        "ir.",
             "main.",              "codegen.aarch64.", "codegen.pe_coff_tests.", "lang.",                "cli.accel_wire.",
             "sema.",              "l1_frontier.",     "know.",
-        } else &.{ "accel.", "codegen.neon_kernels", "valid_store." };
+        } else &.{ "accel.", "codegen.neon_kernels", "valid_store.", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
             .root_module = tests,
