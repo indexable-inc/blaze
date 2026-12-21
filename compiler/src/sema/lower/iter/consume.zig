@@ -13,6 +13,19 @@ const remainingItems = @import("adapters.zig").remainingItems;
 
 pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, hint: TypeId) anyerror!Val {
     var spec = spec_in;
+    // A user FromIterator may consume just a prefix. Keep the iterator lazy
+    // and bind its local handle to the generic argument in the same frame.
+    if (consumer == .collect and self.tctx.nominalSubst(hint) != null) {
+        const owner = self.tctx.structNameSym(hint) orelse return error.UnsupportedConstruct;
+        const trait = self.ws.interner.lookup("FromIterator") orelse return error.UnsupportedConstruct;
+        const name = self.ws.interner.lookup("from_iter") orelse return error.UnsupportedConstruct;
+        const method = self.lookupTraitMethod(hint, owner, trait, name) orelse return error.UnsupportedConstruct;
+        const handle = try self.iteratorHandle(spec);
+        var args: [4]TypeId = @splat(typeck.TY_ERROR);
+        args[0] = handle.ty;
+        const call = try root.resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, hint, args, @splat(0), true);
+        return self.inlineIteratorCall(&call, null, &.{handle});
+    }
     if (consumer == .count and spec.full_span != null and spec.last == null and !spec.cycle) {
         // A complete u64 domain cannot be counted in usize. Reject that
         // overflow immediately, without walking 2^64 elements.

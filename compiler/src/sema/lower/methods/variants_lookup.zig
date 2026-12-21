@@ -466,6 +466,9 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         if (try self.lookupDotMethod(deref_ty, owner_sym, meth_sym)) |meth_item| {
             return emitGenericItemCallWithReceiver(self, meth_item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
         }
+        if (args.len == 1 and std.mem.eql(u8, meth_name, "hash_one")) {
+            if (try @import("hash_format.zig").hashOne(self, recv, args[0])) |value| return value;
+        }
         if (try self.derefMethod(deref_ty, false)) |shared| {
             if (depth == 8) return error.UnsupportedConstruct;
             var method = shared;
@@ -498,6 +501,13 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             return self.emitWriterAll(recv, try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal())), .bytes);
     } else {
         const method = try self.ws.interner.intern(self.gpa, meth_name);
+        if (self.tctx.types.items(.tag)[deref_ty] == .generic_param) {
+            const generic: SymId = @fromBackingInt(@intCast(self.tctx.types.items(.a)[deref_ty]));
+            if (self.boundPathMethod(generic, deref_ty, receiver_owner, method)) |item| {
+                if (self.takesReceiver(item))
+                    return emitGenericItemCallWithReceiver(self, item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            }
+        }
         const local_iterator = self.iterators.contains(recv.val);
         if (self.lookupBlanketDefault(deref_ty, receiver_owner, method, local_iterator) orelse self.blanketMethod(deref_ty, method, null)) |item| {
             if (self.takesReceiver(item)) {
@@ -523,6 +533,14 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
                         base_val = .{ .kind = .scalar, .ty = loc.ty, .val = base_val.val };
                     }
                 }
+            }
+        }
+        // An impl for &T may take self by value, borrowing a T place.
+        if (base_val.ty == deref_ty and self.res.first_ref_impl[0] != null) {
+            const borrowed = try self.tctx.internRef(self.gpa, deref_ty, false);
+            if (self.lookupRefBlanketMethod(borrowed, name)) |item| {
+                const view: Val = if (method_call.recv_lv) |place| .{ .kind = .scalar, .ty = borrowed, .val = place.ptr } else try self.referenceValue(base_val, false);
+                return self.callRefBlanket(item, view, call_node, hint_ty);
             }
         }
         var ty = base_val.ty;

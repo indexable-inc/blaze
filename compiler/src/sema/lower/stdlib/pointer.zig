@@ -46,6 +46,7 @@ pub const PointerMath = enum {
     wrapping_byte_add,
     wrapping_byte_sub,
     wrapping_byte_offset,
+    align_offset,
     offset_from,
     offset_from_unsigned,
     byte_offset_from,
@@ -54,7 +55,7 @@ pub const PointerMath = enum {
     pub fn result(op: PointerMath, ptr: TypeId) TypeId {
         return switch (op) {
             .offset_from, .byte_offset_from => typeck.TY_ISIZE,
-            .offset_from_unsigned, .byte_offset_from_unsigned => typeck.TY_USIZE,
+            .align_offset, .offset_from_unsigned, .byte_offset_from_unsigned => typeck.TY_USIZE,
             else => ptr,
         };
     }
@@ -69,6 +70,7 @@ pub fn pointerMath(self: *FnLowerer, ptr: Val, op: PointerMath, arg: NodeIndex) 
     if (!bytes and ptr.kind != .scalar) return error.UnsupportedConstruct;
     const stride = if (bytes) 1 else self.tctx.layoutOf(elem).size;
     const ty = op.result(ptr.ty);
+    if (op == .align_offset) return alignmentOffset(self, ptr.val, stride, arg);
     if (ty != ptr.ty) {
         if (stride == 0) return error.UnsupportedConstruct;
         const origin = try self.lowerExprWithHint(arg, try self.tctx.internPtr(self.gpa, elem, false));
@@ -137,12 +139,7 @@ pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const
     const unit: Val = .{ .kind = .void_val, .ty = typeck.TY_VOID };
     if (op == .eq or op == .addr_eq) {
         const other = try self.lowerExprWithHint(args[0], ptr.ty);
-        const wide = isPairType(self.tctx, ptr.ty);
-        if (wide != isPairType(self.tctx, other.ty)) return error.UnsupportedConstruct;
-        var equal = try b.cmp(.cmp_eq, ptr.val, other.val);
-        if (wide and op == .eq)
-            equal = try b.bitAnd(equal, try b.cmp(.cmp_eq, ptr.len, other.len));
-        return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = equal };
+        return pointerEqual(self, ptr, other, op == .eq);
     }
     if (op == .drop_in_place) {
         if (!mutable) return error.UnsupportedConstruct;
@@ -226,4 +223,72 @@ pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const
         return result;
     }
     return unit;
+}
+
+// Receiver adjustment must stop at the raw address. loadThroughRefs would
+// read the pointee, which may be null, dangling, or uninitialized.
+pub fn rawReceiver(self: *FnLowerer, recv: Val, name: []const u8) !Val {
+    var ty = recv.ty;
+    while (true) switch (self.tctx.types.items(.tag)[ty]) {
+        .ref_imm, .ref_mut, .box_ty => ty = self.tctx.derefType(ty),
+        .ptr_const, .ptr_mut => break,
+        else => return recv,
+    };
+    if (ty == recv.ty) return recv;
+    const Method = enum { cast, cast_const, cast_mut, is_null, as_ref, as_mut };
+    if (std.meta.stringToEnum(Method, name) == null and std.meta.stringToEnum(PointerMath, name) == null and std.meta.stringToEnum(PointerOp, name) == null) return recv;
+    var ptr = recv;
+    while (ptr.ty != ty) ptr = try self.emitLoadTyped(ptr.val, 0, self.tctx.derefType(ptr.ty));
+    return ptr;
+}
+
+pub fn nonNullEqual(self: *FnLowerer, recv: Val, arg: NodeIndex) anyerror!Val {
+    const lhs = try self.loadThroughRefs(recv);
+    const rhs = try self.loadThroughRefs(try self.lowerExprWithHint(arg, try self.tctx.internRef(self.gpa, lhs.ty, false)));
+    const name = self.tctx.structNameSym(lhs.ty) orelse return error.UnsupportedConstruct;
+    if (name != self.tctx.structNameSym(rhs.ty)) return error.UnsupportedConstruct;
+    const field = self.tctx.lookupStructFieldByIndex(lhs.ty, 0) orelse return error.UnsupportedConstruct;
+    const tag = self.tctx.types.items(.tag)[field.ty];
+    if (tag != .ptr_mut and tag != .ptr_const) return error.UnsupportedConstruct;
+    // Separate constructors create distinct anonymous wrapper IDs. Match
+    // the pointer fields, including the pointee, before comparing addresses.
+    const other = self.tctx.lookupStructFieldByIndex(rhs.ty, 0) orelse return error.UnsupportedConstruct;
+    if (field.ty != other.ty or field.offset != other.offset) return error.UnsupportedConstruct;
+    const a = try self.emitLoadTyped(lhs.val, field.offset, field.ty);
+    const b = try self.emitLoadTyped(rhs.val, field.offset, field.ty);
+    return pointerEqual(self, a, b, true);
+}
+
+fn pointerEqual(self: *FnLowerer, ptr: Val, other: Val, metadata: bool) !Val {
+    const b = &self.b;
+    const wide = isPairType(self.tctx, ptr.ty);
+    if (wide != isPairType(self.tctx, other.ty)) return error.UnsupportedConstruct;
+    var equal = try b.cmp(.cmp_eq, ptr.val, other.val);
+    if (wide and metadata)
+        equal = try b.bitAnd(equal, try b.cmp(.cmp_eq, ptr.len, other.len));
+    return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = equal };
+}
+
+fn alignmentOffset(self: *FnLowerer, address: ValueId, stride: u64, arg: NodeIndex) anyerror!Val {
+    const b = &self.b;
+    const alignment = try self.toScalar(try self.lowerExprWithHint(arg, typeck.TY_USIZE));
+    const zero = try b.constU64(0);
+    const mask = try b.sub(alignment, try b.constU64(1));
+    try self.emitBoundsCheck(try b.bitAnd(try b.cmp(.cmp_ne, alignment, zero), try b.cmp(.cmp_eq, try b.bitAnd(alignment, mask), zero)));
+
+    // Solve stride * n == -address (mod alignment). Remove the power of
+    // two from stride and invert the odd factor once during lowering.
+    const delta = try b.bitAnd(try b.sub(zero, address), mask);
+    const impossible = try b.constU64(std.math.maxInt(u64));
+    if (stride == 0) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try b.select(.u64, try b.cmp(.cmp_eq, delta, zero), zero, impossible) };
+    const shift: u6 = @intCast(@ctz(stride));
+    const odd = stride >> shift;
+    var inverse: u64 = 1;
+    for (0..6) |_| inverse *%= 2 -% (odd *% inverse);
+    const bits = try b.constU64(shift);
+    const units = if (shift == 0) delta else try b.lsr(delta, bits);
+    const steps = if (odd == 1) units else try b.bitAnd(try b.mul(units, try b.constU64(inverse)), try b.lsr(mask, bits));
+    if (shift == 0) return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = steps };
+    const low = try b.bitAnd(delta, try b.constU64((@as(u64, 1) << shift) - 1));
+    return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try b.select(.u64, try b.cmp(.cmp_eq, low, zero), steps, impossible) };
 }

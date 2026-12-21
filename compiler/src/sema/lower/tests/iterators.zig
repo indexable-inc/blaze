@@ -546,3 +546,35 @@ test "boxed returned iterator captures locals in its producer" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "borrowed IntoIterator and lazy FromIterator share the caller cursor" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "borrowed",
+        \\struct Batch<T> { data: [T; 3] }
+        \\impl<'a, U> IntoIterator for &'a Batch<U> {
+        \\    type Item = &'a U;
+        \\    type IntoIter = std::slice::Iter<'a, U>;
+        \\    fn into_iter(self) -> Self::IntoIter { self.data.iter() }
+        \\}
+        \\struct First { value: usize }
+        \\impl FromIterator<usize> for First {
+        \\    fn from_iter<I: IntoIterator<Item = usize>>(input: I) -> Self {
+        \\        for item in input { return First { value: item }; }
+        \\        First { value: 0usize }
+        \\    }
+        \\}
+        \\#[test] fn check_borrow() {
+        \\    let batch: Batch<usize> = Batch { data: [4usize, 5usize, 6usize] };
+        \\    let (lo, hi) = (1usize..5usize).size_hint();
+        \\    assert_eq!(lo, 4usize);
+        \\    assert_eq!(hi, Some(4usize));
+        \\    let mut total = 0usize;
+        \\    for x in &batch { total += *x; }
+        \\    assert_eq!(total, 15usize);
+        \\    let first: First = (&batch).into_iter().copied().collect();
+        \\    assert_eq!(first.value, 4usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}

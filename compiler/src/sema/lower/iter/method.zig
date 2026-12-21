@@ -113,13 +113,18 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     if (previous == null and args.len == 0 and base_ty < self.tctx.types.len) {
         if (try returnedIterator(self, recv, base_ty, name)) |result| return result;
     }
-    if (args.len == 0 and eql(u8, name, "size_hint") and iteratorToken(self, base_ty) != null) {
-        if (previous) |spec| {
+    if (args.len == 0 and eql(u8, name, "size_hint") and (previous != null or iteratorToken(self, base_ty) != null or self.tctx.types.items(.tag)[base_ty] == .range_ty)) {
+        const cursor = previous orelse if (self.tctx.types.items(.tag)[base_ty] == .range_ty and self.tctx.rangeKind(base_ty) == .exclusive)
+            try self.iteratorSource(recv, false)
+        else
+            null;
+        if (cursor) |spec| {
             if (try exactLength(self, spec)) |length| {
                 const n = Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = length };
                 return try self.tuplePair(n, try self.emitOptionSome(n, typeck.TY_ERROR));
             }
         }
+        if (iteratorToken(self, base_ty) == null) return null;
         // Iterator's default bounds when the adapter has no known exact length.
         return try self.tuplePair(.{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.constU64(0) }, try self.emitOptionNone(try self.tctx.internOption(self.gpa, typeck.TY_USIZE)));
     }
@@ -289,6 +294,9 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     const into_values = eql(u8, name, "into_values");
     if ((keys or values or into_values) and self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] != .map_ty) return null;
     const borrowed = keys or values or eql(u8, name, "iter") or eql(u8, name, "iter_mut");
+    if (previous == null and args.len == 0 and eql(u8, name, "into_iter")) {
+        if (try @import("loops.zig").customIntoIterator(self, recv)) |cursor| return try self.iteratorHandle(cursor);
+    }
     const start = borrowed or into_values or eql(u8, name, "into_iter");
     const cycle = eql(u8, name, "cycle") and args.len == 0;
     const zip = eql(u8, name, "zip") and args.len == 1;

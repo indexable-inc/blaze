@@ -195,9 +195,76 @@ pub fn concreteOwner(self: *FnLowerer, ty: TypeId, fallback: SymId) SymId {
     return self.ws.interner.lookup(builtin) orelse fallback;
 }
 
+// The index includes where-bound self parameters in its unconstrained
+// constructor bucket, but only inline bounds populate blanket_defaults.
+// Accept a single parameter and require every predicate to hold.
+fn whereDefault(self: *FnLowerer, row: resolve.TraitImplRow, ty: TypeId, owner: SymId, name: SymId, local_iterator: bool) ?ItemId {
+    const method = defaultBody(self, row.trait_name, name) orelse return null;
+    const tree = &self.ws.files.items(.ast)[row.file_id];
+    const info = tree.implInfo(row.impl_node);
+    if (info.is_negative or info.members.len != 0) return null;
+    const lex = &self.ws.files.items(.lexed)[row.file_id];
+    const src = self.ws.files.items(.src)[row.file_id];
+    const tags = lex.tokens.items(.tag);
+    const first = tree.nodes.items(.main_tok)[row.impl_node] + 1;
+    var i = tree.nodes.items(.rhs)[info.self_ty];
+    if (first + 2 >= tags.len or tags[first] != .lt or tags[first + 1] != .ident or tags[first + 2] != .gt) return null;
+    if (i + 4 >= tags.len or tags[i] != .kw_where or tags[i + 2] != .colon) return null;
+    const param = self.ws.interner.get(row.self_type);
+    if (!std.mem.eql(u8, resolve.tokText(src, lex, first + 1), param) or !std.mem.eql(u8, resolve.tokText(src, lex, i + 1), param)) return null;
+    i += 3;
+    while (i + 1 < tags.len and tags[i] == .ident) {
+        const text = resolve.tokText(src, lex, i);
+        if (std.mem.eql(u8, text, "Sized")) {
+            if (ty == typeck.TY_STR or self.tctx.types.items(.tag)[ty] == .slice) return null;
+        } else {
+            const bound = self.ws.interner.lookup(text) orelse return null;
+            if (!self.matchesBlanketBound(ty, owner, bound, local_iterator)) return null;
+        }
+        i += 1;
+        if (tags[i] == .l_brace or (tags[i] == .comma and i + 1 < tags.len and tags[i + 1] == .l_brace)) return method;
+        if (tags[i] != .plus) return null;
+        i += 1;
+    }
+    return null;
+}
+
+// Bounded impl members are deliberately absent from lookupBlanket. A
+// declaration without a body is not callable, and an override wins over
+// the trait default even when the latter is present in blanket_defaults.
+fn boundedOverride(self: *FnLowerer, ty: TypeId, name: SymId, required: ?SymId, local_iterator: bool) ?ItemId {
+    const res = self.res;
+    const owner = self.concreteOwner(ty, .empty);
+    var selected: ?ItemId = null;
+    for (res.trait_index.blankets.items, res.trait_index.masks.items) |index, mask| {
+        if (mask != @import("../../trait_index.zig").signature(res.trait_impls.items[index].trait_name, .any, .empty)) continue;
+        const row = res.trait_impls.items[index];
+        if (required) |trait| if (row.trait_name != trait) continue;
+        const bound = row.blanket_bound orelse {
+            const method = whereDefault(self, row, ty, owner, name, local_iterator) orelse continue;
+            if (selected != null and selected.? != method) return null;
+            selected = method;
+            continue;
+        };
+        if (bound == .empty or row.is_ref_blanket) continue;
+        if (!res.trait_methods.contains(.{ .owner_type = row.trait_name, .method_name = name })) continue;
+        const tree = &self.ws.files.items(.ast)[row.file_id];
+        for (tree.implInfo(row.impl_node).members) |member| {
+            if (tree.nodes.items(.tag)[member] != .item_fn) continue;
+            const item = res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
+            if (res.items.items(.name)[item] != name) continue;
+            if (!self.matchesBlanketBound(ty, owner, bound, local_iterator)) continue;
+            if (selected != null and selected.? != item) return null;
+            selected = item;
+        }
+    }
+    return selected;
+}
+
 pub fn blanketMethod(self: *FnLowerer, ty: TypeId, name: SymId, trait: ?SymId) ?ItemId {
     if (ty == typeck.TY_ERROR) return null;
-    const item = self.res.lookupBlanket(name, trait) orelse return null;
+    const item = self.res.lookupBlanket(name, trait) orelse return boundedOverride(self, ty, name, trait, false);
+
     return if (self.res.items.items(.kind)[item] == .method_def) item else null;
 }
 
@@ -338,7 +405,7 @@ pub fn matchesBlanketBound(self: *FnLowerer, ty: TypeId, owner: SymId, bound: Sy
 }
 
 pub fn lookupBlanketDefault(self: *FnLowerer, ty: TypeId, owner: SymId, name: SymId, local_iterator: bool) ?ItemId {
-    const candidates = self.res.blanket_defaults.get(name) orelse return null;
+    const candidates = self.res.blanket_defaults.get(name) orelse return if (local_iterator) boundedOverride(self, ty, name, null, true) else null;
     var selected: ?ItemId = null;
     var scoped = false;
     var ambiguous = false;
@@ -346,6 +413,7 @@ pub fn lookupBlanketDefault(self: *FnLowerer, ty: TypeId, owner: SymId, name: Sy
         const bound = candidate.bound;
         if (bound != .empty and !self.matchesBlanketBound(ty, owner, bound, local_iterator)) continue;
         const trait = self.res.items.items(.trait_name)[candidate.method];
+        const method = boundedOverride(self, ty, name, trait, local_iterator) orelse candidate.method;
         var visible = self.res.lookupInScope(self.scope, trait) != null;
         for (self.use_aliases.items) |alias| {
             if (alias.target != .item) continue;
@@ -357,8 +425,8 @@ pub fn lookupBlanketDefault(self: *FnLowerer, ty: TypeId, owner: SymId, name: Sy
             ambiguous = false;
             scoped = true;
         }
-        if (selected != null and selected.? != candidate.method) ambiguous = true;
-        selected = candidate.method;
+        if (selected != null and selected.? != method) ambiguous = true;
+        selected = method;
     }
     return if (ambiguous) null else selected;
 }
@@ -513,6 +581,14 @@ pub fn boundPathMethod(self: *FnLowerer, generic: SymId, ty: TypeId, symbol: Sym
             while (path + 2 < end and std.mem.eql(u8, self.tokSlice(path + 1), "::")) path += 2;
             const trait = self.ws.interner.lookup(self.tokSlice(path)) orelse continue;
             if (self.traitMethodOrDefault(ty, symbol, trait, name)) |method| return method;
+            if (self.tctx.types.items(.tag)[ty] == .generic_param) {
+                if (defaultBody(self, trait, name)) |method| return method;
+                const declaration = self.res.scopedType(self.scope, trait) orelse self.res.lookupType(trait) orelse continue;
+                var fuel: usize = 64;
+                if (inheritedMethod(self, ty, symbol, declaration, name, &fuel)) |method| {
+                    if (fuel != 0) return method;
+                }
+            }
         }
     }
     return null;
