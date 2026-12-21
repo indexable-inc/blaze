@@ -491,3 +491,62 @@ test "AddAssign dispatches by-ref vs by-value rhs without self-recursion" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "frontier dispatch selects nominal, Vec, byte slice, generic slice and blanket impls" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "frontier",
+        \\use alloc::sync::Arc;
+        \\struct Id(u32);
+        \\struct Byte(u32);
+        \\struct Table { values: [u32; 2] }
+        \\impl core::ops::Index<Id> for Table {
+        \\    type Output = u32;
+        \\    fn index(&self, id: Id) -> &u32 { &self.values[1 - id.0 as usize] }
+        \\}
+        \\impl<T> core::ops::Index<Id> for Vec<T> {
+        \\    type Output = T;
+        \\    fn index(&self, id: Id) -> &T { &self[id.0 as usize + 1] }
+        \\}
+        \\impl core::ops::Index<Byte> for [u8] {
+        \\    type Output = u8;
+        \\    fn index(&self, id: Byte) -> &u8 { &self[id.0 as usize + 1] }
+        \\}
+        \\impl<T> core::ops::Index<Id> for [T] {
+        \\    type Output = T;
+        \\    fn index(&self, id: Id) -> &T { &self[id.0 as usize + 2] }
+        \\}
+        \\trait Marker {}
+        \\impl Marker for Table {}
+        \\trait Score { fn score(&self) -> usize; fn bonus(&self) -> usize; }
+        \\impl<T: Marker> Score for T { fn score(&self) -> usize { 53 } fn bonus(&self) -> usize { 71 } }
+        \\fn make_score() -> Arc<dyn Score> { Arc::new(Table { values: [2, 3] }) }
+        \\#[test] fn check_frontier() {
+        \\    let table = Table { values: [3, 11] };
+        \\    let v: Vec<usize> = vec![5usize, 17, 19];
+        \\    let bytes: &[u8] = &[7u8, 23, 29];
+        \\    let score = make_score();
+        \\    assert_eq!(table[Id(0)], 11u32);
+        \\    assert_eq!(v[Id(0)], 17usize);
+        \\    assert_eq!(bytes[Byte(0)], 23u8);
+        \\    assert_eq!(bytes[Id(0)], 29u8);
+        \\    assert_eq!(score.score() + score.bonus(), 124usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    const selection = @import("../traits/selection.zig");
+    const before = selection.hits;
+    try runLoweredTests(&ws, "check_frontier", 1);
+    try std.testing.expect(selection.hits.concrete >= before.concrete + 4);
+    try std.testing.expect(selection.hits.blanket > before.blanket);
+
+    // Error collection materializes every vtable slot eagerly. Both slots
+    // share the same trait goal, so the second must reuse its answer.
+    var res = try root.resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try root.typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var out = try root.lowerWorkspace(gpa, &ws, &res, &tc, .{ .test_mode = true, .collect_errors = 2 });
+    defer out.deinit(gpa);
+    try std.testing.expectEqual(1, out.test_fns.items.len);
+    try std.testing.expect(selection.hits.cached > before.cached);
+}

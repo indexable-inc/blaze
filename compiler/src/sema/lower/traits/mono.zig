@@ -155,20 +155,13 @@ pub fn resolveFnSpec(
         if (ast.nodes.items(.rhs)[ret] == start + 3 and tok_tags[start] == .kw_Self and
             std.mem.eql(u8, resolve.tokText(ws.files.items(.src)[fi], lexed, start + 2), "IntoIter"))
         {
-            if (res.scopedType(res.items.items(.scope)[item_id], subst.self_owner_sym)) |owner| {
-                var cursor = res.first_impl.get(owner);
-                while (cursor) |index| {
-                    const row = res.trait_impls.items[index];
-                    cursor = row.next_for_owner;
-                    if (row.file_id != fi or row.trait_name != res.items.items(.trait_name)[item_id]) continue;
-                    const members = ast.implInfo(row.impl_node).members;
-                    if (std.mem.indexOfScalar(NodeIndex, members, node) == null) continue;
-                    for (members) |member| {
-                        if (ast.nodes.items(.tag)[member] == .item_type_alias and
-                            std.mem.eql(u8, resolve.tokText(ws.files.items(.src)[fi], lexed, ast.nodes.items(.lhs)[member]), "IntoIter"))
-                            ret = ast.nodes.items(.rhs)[member];
-                    }
-                    break;
+            // The method records its declaring impl, including local impls.
+            const impl_node = res.items.items(.impl_node)[item_id];
+            if (impl_node != parser.null_node) {
+                for (ast.implInfo(impl_node).members) |member| {
+                    if (ast.nodes.items(.tag)[member] == .item_type_alias and
+                        std.mem.eql(u8, resolve.tokText(ws.files.items(.src)[fi], lexed, ast.nodes.items(.lhs)[member]), "IntoIter"))
+                        ret = ast.nodes.items(.rhs)[member];
                 }
             }
         }
