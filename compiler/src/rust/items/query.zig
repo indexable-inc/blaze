@@ -17,10 +17,12 @@
 //!   itemBounds(alias) Error![]const ty.Pred    bounds of an associated or opaque type
 //!   typeOf(def) Error!ty.Ty                    alias, field, const, static, self type of an impl
 //!   signature(def) Error!Signature
+//!   callable(def) Error!Callable
+//!   coroutine(def) Error!Coroutine
 //!   adt(def) Error!*const Adt
 //!   trait(def) Error!*const Trait
 //!   impl(def) Error!*const Impl
-//!   implsOf(trait, SelfKey) ImplIterator       every impl that may match, blanket ones included
+//!   implsOf(trait, SelfKey) ImplIterator       next() ?Def, every impl that may match, blanket ones included
 //!   inherentImpls(SelfKey) []const Def
 //!   traitsWithMember(Symbol) []const Def       to rule out a method name early
 //!   traitsInScope(names.Place) []const Def
@@ -61,6 +63,9 @@ pub const Generics = struct {
 
 /// `sig` is a `ty.sig` under a binder of `regions`.
 pub const Signature = struct { regions: u32, sig: ty.Sig, constness: ty.Constness, has_self: bool, is_async: bool = false };
+
+pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
+pub const Coroutine = struct { kind: enum { future, gen, async_gen, plain }, resume_ty: ty.Term, yield_ty: ty.Term, output: ty.Term, fields: ty.List };
 
 pub const Adt = struct {
     kind: enum { struct_, union_, enum_ },
@@ -232,6 +237,10 @@ pub const LangItem = enum {
     future_output,
     coroutine,
     coroutine_state,
+    coroutine_yield,
+    coroutine_return,
+    call_ref_future,
+    call_once_future,
     async_iterator,
     Option,
     Some,
