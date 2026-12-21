@@ -1,4 +1,5 @@
 const std = @import("std");
+const darwin = @import("builtin").os.tag.isDarwin();
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
 pub const DEFAULT_ARENA_BYTES: usize = 4 * 1024 * 1024;
@@ -336,13 +337,12 @@ pub fn acquireSharedPool() !SharedPoolLease {
 
 pub const MappedFile = struct {
     data: []const u8,
-    mapped_ptr: ?[*]align(std.heap.page_size_min) const u8 = null,
-    mapped_len: usize = 0,
+    mapping: if (darwin) []align(std.heap.page_size_min) const u8 else std.Io.File.MemoryMap = undefined,
     backing: Backing = .empty,
     pub const Backing = enum { empty, mmap, arena, heap };
     pub fn deinit(self: *MappedFile, allocator: A) void {
         switch (self.backing) {
-            .mmap => std.posix.munmap(self.mapped_ptr.?[0..self.mapped_len]),
+            .mmap => if (darwin) std.posix.munmap(self.mapping) else self.mapping.destroy(std.Io.Threaded.global_single_threaded.io()),
             .heap => allocator.free(self.data),
             .empty, .arena => {},
         }
@@ -359,19 +359,35 @@ pub fn readFilePreadArena(path: []const u8, arena: *BumpArena, fallback_alloc: A
 }
 
 fn readFile(path: []const u8, mode: ReadMode, arena: ?*BumpArena, allocator: ?A) !MappedFile {
-    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    defer _ = std.c.close(fd);
-    var st: std.c.Stat = undefined;
-    while (std.c.fstat(fd, &st) != 0) {
-        if (std.c.errno(-1) != .INTR) return error.StatFailed;
-    }
-    if (!std.c.S.ISREG(st.mode)) return error.NotRegularFile;
-    const len = std.math.cast(usize, st.size) orelse return error.FileTooBig;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = if (darwin)
+        try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)
+    else
+        try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer if (darwin) {
+        _ = std.c.close(file);
+    } else file.close(io);
+    const size = if (darwin) blk: {
+        var st: std.c.Stat = undefined;
+        while (std.c.fstat(file, &st) != 0) {
+            if (std.c.errno(-1) != .INTR) return error.StatFailed;
+        }
+        if (!std.c.S.ISREG(st.mode)) return error.NotRegularFile;
+        break :blk st.size;
+    } else blk: {
+        const st = try file.stat(io);
+        if (st.kind != .file) return error.NotRegularFile;
+        break :blk st.size;
+    };
+    const len = std.math.cast(usize, size) orelse return error.FileTooBig;
     if (len == 0) return .{ .data = "" };
     // Auto avoids mappings for small files while bounding arena consumption.
     if (mode == .mmap or (mode == .auto and (len >= 64 * 1024 or len > arena.?.remaining()))) {
-        const map = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-        return .{ .data = map, .mapped_ptr = map.ptr, .mapped_len = len, .backing = .mmap };
+        const map = if (darwin)
+            try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file, 0)
+        else
+            try file.createMemoryMap(io, .{ .len = len, .protection = .{ .read = true, .write = false } });
+        return .{ .data = if (darwin) map else map.memory, .mapping = map, .backing = .mmap };
     }
     const scratch = arena.?;
     const mark = scratch.used();
@@ -382,16 +398,18 @@ fn readFile(path: []const u8, mode: ReadMode, arena: ?*BumpArena, allocator: ?A)
     } else {
         scratch.offset = mark;
     };
-    var off: usize = 0;
-    while (off < len) {
-        const rc = std.c.pread(fd, buf.ptr + off, @min(len - off, 1 << 30), @intCast(off));
-        if (rc < 0) {
-            if (std.c.errno(rc) == .INTR) continue;
-            return error.ReadFailed;
+    if (darwin) {
+        var off: usize = 0;
+        while (off < len) {
+            const rc = std.c.pread(file, buf.ptr + off, @min(len - off, 1 << 30), @intCast(off));
+            if (rc < 0) {
+                if (std.c.errno(rc) == .INTR) continue;
+                return error.ReadFailed;
+            }
+            if (rc == 0) return error.UnexpectedEndOfFile;
+            off += @intCast(rc);
         }
-        if (rc == 0) return error.UnexpectedEndOfFile;
-        off += @intCast(rc);
-    }
+    } else if (try file.readPositionalAll(io, buf, 0) != len) return error.UnexpectedEndOfFile;
     return .{ .data = buf, .backing = if (heap) .heap else .arena };
 }
 

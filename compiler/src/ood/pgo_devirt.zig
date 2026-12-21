@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const now = @import("platform.zig").now;
 
 pub const VTableFn = *const fn (acc: u64, state: u64) callconv(.c) u64;
 pub const DynVTable = extern struct { call: VTableFn };
@@ -124,9 +124,9 @@ pub const DevirtEngine = struct {
         try code.loop(slot, .{ .target = target, .kind = chosen, .local = kind != .none }, dest);
         const tier1_addr = code.publish(dest);
         slot.tier = if (chosen == .none) 1 else 2;
-        const start = clock_gettime_nsec_np(.UPTIME_RAW);
+        const start = now();
         @atomicStore(usize, &self.slot_table[callsite_id], tier1_addr, .release);
-        self.swap_ns[callsite_id] = clock_gettime_nsec_np(.UPTIME_RAW) - start;
+        self.swap_ns[callsite_id] = now() - start;
         return true;
     }
 };

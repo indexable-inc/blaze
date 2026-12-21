@@ -7,7 +7,7 @@ const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 const allocator = std.testing.allocator;
 
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const now = @import("platform.zig").now;
 
 fn mix(acc: u64, state: u64, iters: u64) u64 {
     var result = acc;
@@ -134,9 +134,9 @@ test "live dispatch throughput across all three tiers" {
     for (0..6) |round| {
         for (0..3) |i| {
             const id: u32 = @intCast((round + i) % 3);
-            const start = clock_gettime_nsec_np(.UPTIME_RAW);
+            const start = now();
             const result = try engine.call(id, &obj, 1, n);
-            const elapsed = clock_gettime_nsec_np(.UPTIME_RAW) - start;
+            const elapsed = now() - start;
             try equal(1 + n * 19, result);
             best[id] = @min(best[id], elapsed);
         }

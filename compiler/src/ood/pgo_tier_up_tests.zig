@@ -10,7 +10,7 @@ const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 const allocator = std.testing.allocator;
 
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const now = @import("platform.zig").now;
 
 fn micros(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1_000;
@@ -31,6 +31,7 @@ test "ARM64 arithmetic and slot dispatch encodings" {
 }
 
 test "cold dispatch compiles only the requested slot of 512" {
+    if (!pgo.supported) return error.SkipZigTest;
     const specs: [512]Spec = @splat(.{ .chain_step = .{ .add_const = 7 } });
     const engine = try Engine.init(allocator, &specs, .{});
     defer engine.deinit();
@@ -45,6 +46,7 @@ test "cold dispatch compiles only the requested slot of 512" {
 }
 
 test "invocation 64 publishes exactly one optimized entry" {
+    if (!pgo.supported) return error.SkipZigTest;
     const specs = [_]Spec{.{ .chain_step = .{ .add_const = 0xffff_ffff_ffff_ffff } }};
     const engine = try Engine.init(allocator, &specs, .{ .call_threshold = 64 });
     defer engine.deinit();
@@ -60,6 +62,7 @@ test "invocation 64 publishes exactly one optimized entry" {
 }
 
 test "long baseline chain forwards the count without growing the stack" {
+    if (!pgo.supported) return error.SkipZigTest;
     const specs = try allocator.alloc(Spec, 12_000);
     defer allocator.free(specs);
     for (specs[0 .. specs.len - 1], 1..) |*spec, next| {
@@ -73,6 +76,7 @@ test "long baseline chain forwards the count without growing the stack" {
 }
 
 test "backedges cannot skip the call threshold" {
+    if (!pgo.supported) return error.SkipZigTest;
     const specs = [_]Spec{.{ .hash_loop = .{} }};
     const engine = try Engine.init(allocator, &specs, .{ .call_threshold = 3, .loop_threshold = 0 });
     defer engine.deinit();
@@ -83,6 +87,7 @@ test "backedges cannot skip the call threshold" {
 }
 
 test "both tiers agree with reference across carry and unroll boundaries" {
+    if (!pgo.supported) return error.SkipZigTest;
     const specs = [_]Spec{
         .{ .field_mul_u128_loop = .{} },
         .{ .hash_loop = .{} },
@@ -119,13 +124,13 @@ fn benchmark(specs: []const Spec) !void {
     // Compile separately so the baseline interval measures execution.
     try equal(seed, try engine.call(0, seed, 0));
     try equal(pgo.SlotTier.tier0, engine.slotTier(0));
-    const start = clock_gettime_nsec_np(.UPTIME_RAW);
+    const start = now();
     const baseline = try engine.call(0, seed, count);
-    const slow = clock_gettime_nsec_np(.UPTIME_RAW) - start;
+    const slow = now() - start;
     try promoted(engine, 0);
-    const restart = clock_gettime_nsec_np(.UPTIME_RAW);
+    const restart = now();
     const optimized = try engine.call(0, seed, count);
-    const fast = clock_gettime_nsec_np(.UPTIME_RAW) - restart;
+    const fast = now() - restart;
     const m = engine.slotMetrics(0);
     std.debug.print("{s} cold Tier-0 {d:.3} µs, slot flip {d:.3} µs, Tier-0 {d:.3} ms, Tier-1 {d:.3} ms, speedup {d:.2}x\n", .{
         @tagName(specs[0]),  micros(m.tier0_compile_ns), micros(m.hot_swap_ns),
@@ -140,14 +145,17 @@ fn benchmark(specs: []const Spec) !void {
 }
 
 test "million field multiplies promote on backedge" {
+    if (!pgo.supported) return error.SkipZigTest;
     try benchmark(&.{.{ .field_mul_u128_loop = .{} }});
 }
 
 test "million hash rounds promote on backedge" {
+    if (!pgo.supported) return error.SkipZigTest;
     try benchmark(&.{.{ .hash_loop = .{} }});
 }
 
 test "million indirect chain calls reduce to a multiply-add" {
+    if (!pgo.supported) return error.SkipZigTest;
     try benchmark(&.{
         .{ .call_loop = .{ .callee_slot = 1 } },
         .{ .chain_step = .{ .add_const = 13, .next_slot = 2 } },
@@ -178,6 +186,7 @@ const Stress = struct {
 };
 
 test "six callers race cold resolution and live publication across sixteen slots" {
+    if (!pgo.supported) return error.SkipZigTest;
     var specs: [16]Spec = undefined;
     for (&specs, 0..) |*spec, i| spec.* = switch (i % 4) {
         0 => .{ .field_mul_u128_loop = .{} },
@@ -209,6 +218,7 @@ test "six callers race cold resolution and live publication across sixteen slots
 }
 
 test "initialization releases partial allocations and rejects invalid edges" {
+    if (!pgo.supported) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             const engine = try Engine.init(a, &.{.{ .hash_loop = .{} }}, .{});

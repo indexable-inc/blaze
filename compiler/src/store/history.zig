@@ -78,7 +78,8 @@ pub const SymbolHistoryStore = struct {
         if (std.mem.findScalar(u8, root_dir, 0) != null) return error.InvalidKey;
         const path = try std.fmt.allocPrintSentinel(gpa, "{s}/symbol_history.bzh", .{root_dir}, 0);
         defer gpa.free(path);
-        var flags = std.c.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .EXLOCK = true, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true };
+        var flags = std.c.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true };
+        if (@hasField(std.c.O, "EXLOCK")) flags.EXLOCK = true;
         var fd = std.c.open(path.ptr, flags, @as(c_uint, 0o600));
         const fresh = fd >= 0;
         if (!fresh) {
@@ -89,11 +90,13 @@ pub const SymbolHistoryStore = struct {
             if (fd < 0) return error.IoError;
         }
         errdefer _ = std.c.close(fd);
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.IoError;
-        const init_fresh = fresh or st.size == 0;
-        if (!init_fresh and st.size < 64) return error.CorruptBounds;
-        const m = try map(fd, if (init_fresh) 65536 else @intCast(st.size), init_fresh);
+        if (!@hasField(std.c.O, "EXLOCK") and std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) != 0) return error.IoError;
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        const size = file.length(std.Io.Threaded.global_single_threaded.io()) catch return error.IoError;
+        // Another writer can initialize the file between open and flock.
+        const init_fresh = size == 0;
+        if (!init_fresh and size < 64) return error.CorruptBounds;
+        const m = try map(fd, if (init_fresh) 65536 else @intCast(size), init_fresh);
         errdefer std.posix.munmap(m);
         var self = SymbolHistoryStore{ .fd = fd, .mapping = m };
         errdefer self.heads.deinit(gpa);
@@ -128,7 +131,7 @@ pub const SymbolHistoryStore = struct {
     }
 
     pub fn sync(self: *SymbolHistoryStore) StoreError!void {
-        const ms_sync = 0x10; // Darwin MS_SYNC
+        const ms_sync = if (@import("builtin").os.tag == .linux) 0x04 else 0x10;
         if (std.c.msync(self.mapping.ptr, self.mapping.len, ms_sync) != 0) return error.IoError;
     }
 

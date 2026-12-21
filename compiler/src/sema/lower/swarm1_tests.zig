@@ -178,6 +178,7 @@ test "swarm1 SystemTime epoch, elapsed and reversed duration" {
 }
 
 test "Darwin pid and filesystem mutations" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const pid = std.c.getpid();
     var buf: [96]u8 = undefined;

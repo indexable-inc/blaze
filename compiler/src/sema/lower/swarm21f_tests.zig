@@ -1106,6 +1106,7 @@ test "swarm21f returning a file inside a record preserves its descriptor" {
 }
 
 test "swarm21f file cleanup releases locks on scope exits and replacement" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var buf: [96]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "/tmp/blaze_scope_lock_{d}", .{std.c.getpid()});

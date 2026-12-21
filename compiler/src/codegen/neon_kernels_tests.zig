@@ -15,6 +15,7 @@ test "NEON immediate encodings" {
 }
 
 test "first match at every position and alignment" {
+    if (!K.supports_jit) return error.SkipZigTest;
     var words: [K.MEMCHR64_MIN_WORDS]u32 = undefined;
     const jit = try JitCode.init(K.emitNeonMemchr64(&words));
     defer jit.deinit();
@@ -69,6 +70,7 @@ fn reference(state: *[16]u32, rounds: usize) void {
 
 const seed = [16]u32{ 0, 1, 0xffffffff, 0x80000000, 3, 0xfffffffe, 4, 0x12345678, 6, 7, 8, 9, 10, 11, 12, 13 };
 test "parallel quarter rounds match wrapping scalar arithmetic" {
+    if (!K.supports_jit) return error.SkipZigTest;
     var words: [32]u32 = undefined;
     const jit = try JitCode.init(K.emitNeonVecAddXor4x32(&words));
     defer jit.deinit();
@@ -95,6 +97,7 @@ fn report(comptime tag: []const u8, bytes: usize, neon: u64, scalar: u64) !void 
 }
 
 test "quarter round throughput in state bytes per round" {
+    if (!K.supports_jit) return error.SkipZigTest;
     var words: [32]u32 = undefined;
     const jit = try JitCode.init(K.emitNeonVecAddXor4x32(&words));
     defer jit.deinit();
@@ -136,6 +139,7 @@ test "prefetch and transfer instructions" {
 }
 
 test "memchr2 returns earliest match across blocks and tails" {
+    if (!K.supports_jit) return error.SkipZigTest;
     var words: [K.MEMCHR2_64_MIN_WORDS]u32 = undefined;
     const jit = try JitCode.init(K.emitNeonMemchr2_64(&words));
     defer jit.deinit();
@@ -166,6 +170,7 @@ test "memchr2 returns earliest match across blocks and tails" {
 }
 
 test "streaming copy preserves destination guards and returns base" {
+    if (!K.supports_jit) return error.SkipZigTest;
     var words: [K.MEMCPY_STRM64_MIN_WORDS]u32 = undefined;
     const jit = try JitCode.init(K.emitNeonMemcpyStrm64(&words));
     defer jit.deinit();
@@ -253,6 +258,7 @@ fn throughput(case: Case, pref: K.Prefetch, dst: []u8, src: []const u8) !f64 {
 }
 
 test "streaming throughput" {
+    if (!K.supports_jit) return error.SkipZigTest;
     const sizes = if (fast) [_]usize{ 4 * mib, 32 * mib } else [_]usize{mib / 4};
     for (sizes) |size| {
         const src = try alloc.alloc(u8, size);
@@ -308,6 +314,7 @@ noinline fn chase(table: *const volatile Table) usize {
 }
 
 test "L1D first reprobe" {
+    if (!K.supports_jit) return error.SkipZigTest;
     const size = if (fast) 16 * mib else mib / 2;
     const rounds = if (fast) 16 else 2;
     const src = try alloc.alloc(u8, size);
