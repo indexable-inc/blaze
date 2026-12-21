@@ -164,13 +164,24 @@ pub const LoadOptions = struct {
         }
     };
 
+    /// What a loader can say beyond an error's name. An error that the
+    /// callback returns replaces the loader's own.
+    pub const Report = union(enum) {
+        missing_source: []const u8,
+        missing_workspace_field: struct { manifest: []const u8, field: []const u8 },
+        /// Packages whose build scripts did not run.
+        skipped_build_scripts: []const []const u8,
+    };
+
     pub fn missingManifest(self: LoadOptions, tmp: Allocator, dir: []const u8) anyerror {
-        const report = self.missing_path orelse return error.MissingDependencyManifest;
-        return report(std.fs.path.join(tmp, &.{ dir, "Cargo.toml" }) catch |err| return err);
+        const report = self.report orelse return error.MissingDependencyManifest;
+        report(.{ .missing_source = std.fs.path.join(tmp, &.{ dir, "Cargo.toml" }) catch |err| return err }) catch |err| return err;
+        return error.MissingDependencyManifest;
     }
 
     pub fn missing(self: LoadOptions, path: []const u8) anyerror {
-        return if (self.missing_path) |report| report(path) else error.FileNotFound;
+        if (self.report) |report| report(.{ .missing_source = path }) catch |err| return err;
+        return error.FileNotFound;
     }
 
     pub fn registryHome(self: LoadOptions) ?[]const u8 {
@@ -210,7 +221,7 @@ pub const LoadOptions = struct {
 
     // Only CLI callers grant permission to fetch an absent registry.
     fetch_locked: ?FetchLocked = null,
-    missing_path: ?*const fn ([]const u8) anyerror = null,
+    report: ?*const fn (Report) anyerror!void = null,
 
     /// Indexing tools request every member. Commands at a workspace root
     /// without a package argument use Cargo's default selection.
@@ -462,7 +473,7 @@ pub const Workspace = struct {
         try ws.addInMemoryCrate(gpa, crate_name, src);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
+        var graph = CargoGraph{ .tmp = arena.allocator(), .io = io, .report = opts.report };
         graph.memory_root = true;
         try register(&graph, "", .{});
         try graph.resolve(&ws, gpa, opts, null);
@@ -544,7 +555,7 @@ pub const Workspace = struct {
         const stem = sourceStem(base);
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
+        var graph = CargoGraph{ .tmp = arena.allocator(), .io = io, .report = opts.report };
         var base_dir = try canonical(&graph, opts.example_dir orelse std.fs.path.dirname(path) orelse ".");
         var m = try read(&graph, base_dir);
         if (opts.example_dir != null and m == null) return opts.missingManifest(graph.tmp, base_dir);

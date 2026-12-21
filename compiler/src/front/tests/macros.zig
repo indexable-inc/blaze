@@ -161,7 +161,9 @@ pub fn macroExpansion() !void {
     defer gpa.free(env_miss);
     try testing.expectEqualStrings("None", env_miss);
 
-    const package_cfg = macro.CfgEnv{ .package_version = "1.2.3" };
+    const facts = try @import("../package_env.zig").values(testing.allocator, "/w/app/Cargo.toml", @import("../manifest.zig").PackageInfo{ .version = "1.2.3" });
+    defer testing.allocator.free(facts);
+    const package_cfg = macro.CfgEnv{ .package = facts };
     const version_src = try macro.MacroEngine.expandSource(gpa,
         \\option_env!("CARGO_PKG_VERSION")
     , &package_cfg, .{}) orelse return error.TestUnexpectedResult;

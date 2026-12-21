@@ -212,7 +212,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const mode = try std.fmt.allocPrint(tmp, "build/patches-v1/{s}/{}/{}/{}/{x}", .{ @tagName(options.build_target), sfi_mode, sfi_bti, options.release, options.load.featureKey() });
     var load = options.load;
     load.target = options.build_target.triple();
-    if (!input.json_errors) load.missing_path = @import("target.zig").missingSource;
+    if (!input.json_errors) load.report = @import("target.zig").loadReport;
     // The emitter consumes ASTs only. Avoid initializing Metal solely to
     // compute an unused digest and structural count after parsing.
     load.auto_lex_telemetry = false;
@@ -557,7 +557,7 @@ fn reportPatchMatches(tmp: Allocator, io: Io, stdout: anytype, ws: *const worksp
             break :blk (try manifest.parse(tmp, src)).package;
         } else .{
             .name = ws.interner.get(name),
-            .version = ws.files.items(.ast)[root].cfg_env.package_version orelse continue,
+            .version = ws.files.items(.ast)[root].cfg_env.version() orelse continue,
         };
         const cfgs = pkg.buildScriptCfgs(triple, options.patch_policy) orelse continue;
         try stdout.print("patch_candidate={s}@{s}", .{ pkg.name, pkg.version });

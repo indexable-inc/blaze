@@ -78,7 +78,6 @@ pub const Package = struct {
             }
         }
         self.cfg.features = self.enabled.items;
-        if (self.m.package.version.len != 0) self.cfg.package_version = self.m.package.version;
     }
 
     pub fn forwardedFeature(feature: []const u8, alias: []const u8) ?[]const u8 {
@@ -408,17 +407,24 @@ pub fn sourceEdition(m: manifest.Manifest) []const u8 {
 
 pub fn read(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {
     var m = try readRaw(self, dir) orelse return null;
-    if (m.package.version_workspace or m.package.edition_workspace) {
+    if (m.package.inherits.count() != 0) {
         var root = m;
         var base = dir;
         while (!root.has_workspace) {
-            base = std.fs.path.dirname(base) orelse return if (m.package.edition_workspace) error.MissingWorkspaceEdition else error.MissingWorkspaceVersion;
+            base = std.fs.path.dirname(base) orelse return missingField(self, dir, m.package);
             root = try readRaw(self, base) orelse continue;
         }
-        if (m.package.version_workspace) m.package.version = root.workspace_version orelse return error.MissingWorkspaceVersion;
-        if (m.package.edition_workspace) m.package.edition = root.workspace_edition orelse return error.MissingWorkspaceEdition;
+        if (!m.package.inherit(root.workspace_package)) return missingField(self, dir, m.package);
     }
     return m;
+}
+
+fn missingField(self: *CargoGraph, dir: []const u8, package: manifest.PackageInfo) anyerror {
+    var fields = package.inherits.iterator();
+    const field = try self.tmp.dupe(u8, @tagName(fields.next().?));
+    std.mem.replaceScalar(u8, field, '_', '-');
+    if (self.report) |report| try report(.{ .missing_workspace_field = .{ .manifest = try std.fs.path.join(self.tmp, &.{ dir, "Cargo.toml" }), .field = field } });
+    return error.MissingWorkspaceField;
 }
 
 fn readRaw(self: *CargoGraph, dir: []const u8) !?manifest.Manifest {

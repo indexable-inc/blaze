@@ -16,9 +16,10 @@ fn lookup(pairs: []const Pair, k: Str) ?Str {
     for (pairs) |p| if (eq(p.key, k)) return p.value;
     return null;
 }
+const package_env = @import("package_env.zig");
+
 pub const Inputs = struct {
-    name: Str = "",
-    version: Str = "",
+    package: package_env.Values = &.{},
     target: Str = "",
     profile: Str = "debug",
     opt_level: Str = "0",
@@ -26,21 +27,9 @@ pub const Inputs = struct {
     vars: []const Pair = &.{},
     files: []const Pair = &.{},
     pub fn variable(s: Inputs, k: Str) ?Str {
-        if (std.mem.startsWith(u8, k, "CARGO_PKG_VERSION_")) {
-            const suffix = k["CARGO_PKG_VERSION_".len..];
-            const version = s.version[0 .. std.mem.indexOfScalar(u8, s.version, '+') orelse s.version.len];
-            const dash = std.mem.indexOfScalar(u8, version, '-');
-            if (eq(suffix, "PRE")) return if (dash) |i| version[i + 1 ..] else "";
-            var components = std.mem.splitScalar(u8, version[0 .. dash orelse version.len], '.');
-            inline for (.{ "MAJOR", "MINOR", "PATCH" }) |part| {
-                const component = components.next() orelse return null;
-                if (eq(suffix, part)) return component;
-            }
-        }
-        const keys = std.StaticStringMap(enum { pkg, version, target, profile, opt, out, rustc }).initComptime(.{ .{ "CARGO_PKG_NAME", .pkg }, .{ "CARGO_PKG_VERSION", .version }, .{ "TARGET", .target }, .{ "PROFILE", .profile }, .{ "OPT_LEVEL", .opt }, .{ "OUT_DIR", .out }, .{ "RUSTC", .rustc } });
+        if (package_env.get(s.package, k)) |value| return value;
+        const keys = std.StaticStringMap(enum { target, profile, opt, out, rustc }).initComptime(.{ .{ "TARGET", .target }, .{ "PROFILE", .profile }, .{ "OPT_LEVEL", .opt }, .{ "OUT_DIR", .out }, .{ "RUSTC", .rustc } });
         return switch (keys.get(k) orelse return lookup(s.vars, k)) {
-            .pkg => s.name,
-            .version => s.version,
             .target => s.target,
             .profile => s.profile,
             .opt => s.opt_level,

@@ -25,7 +25,11 @@ pub const CfgEnv = struct {
     // Alternating names and values, retained alongside features by the parser.
     out_files: []const []const u8 = &.{},
     build_env: []const []const u8 = &.{},
-    package_version: ?[]const u8 = null,
+    package: @import("../package_env.zig").Values = &.{},
+
+    pub fn version(self: *const CfgEnv) ?[]const u8 {
+        return @import("../package_env.zig").get(self.package, "CARGO_PKG_VERSION");
+    }
 
     fn hasBuildCfg(self: *const CfgEnv, name: []const u8, value: ?[]const u8) bool {
         for (self.build_cfgs) |cfg| {

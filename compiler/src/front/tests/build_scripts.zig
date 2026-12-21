@@ -131,6 +131,10 @@ const build_source =
     \\    fs::write(Path::new(&out_dir).join("foo.rs"), "pub const ANSWER: usize = 42;").unwrap();
     \\}
 ;
+fn packageEnv(a: std.mem.Allocator, version: []const u8) ![]const []const u8 {
+    return @import("../package_env.zig").values(a, "/w/producer/Cargo.toml", @import("../manifest.zig").PackageInfo{ .name = "producer", .version = version });
+}
+
 const include_source =
     \\include!(concat!(env!("OUT_DIR"), "/foo.rs"));
 ;
@@ -146,9 +150,9 @@ pub fn environmentReads() !void {
         \\    println!("cargo::rustc-env=MINOR={minor}");
         \\}
     ;
-    const first = try cache.run(a, source, .{ .version = "1.2.3" });
-    const same = try cache.run(a, source, .{ .version = "1.2.4" });
-    const changed = try cache.run(a, source, .{ .version = "1.3.0-pre+build" });
+    const first = try cache.run(a, source, .{ .package = try packageEnv(a, "1.2.3") });
+    const same = try cache.run(a, source, .{ .package = try packageEnv(a, "1.2.4") });
+    const changed = try cache.run(a, source, .{ .package = try packageEnv(a, "1.3.0-pre+build") });
     try testing.expect(same.hit and !changed.hit);
     try testing.expectEqualStrings("2", first.env.rustc_env.get("MINOR").?);
     try testing.expectEqualStrings("3", changed.env.rustc_env.get("MINOR").?);
@@ -162,11 +166,12 @@ pub fn observedInputs() !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
+    const producer = try packageEnv(alloc, "1.0.0");
     var cache: runner.Cache = .{};
     const t0 = std.Io.Clock.Timestamp.now(testing.io, .boot);
-    const cold = try cache.run(alloc, build_source, .{ .name = "producer", .version = "1.0.0", .target = "x86_64-unknown-linux-gnu", .vars = &.{.{ .key = "CARGO_CFG_TARGET_OS", .value = "linux" }}, .files = &.{.{ .key = "input.txt", .value = "a" }} });
+    const cold = try cache.run(alloc, build_source, .{ .package = producer, .target = "x86_64-unknown-linux-gnu", .vars = &.{.{ .key = "CARGO_CFG_TARGET_OS", .value = "linux" }}, .files = &.{.{ .key = "input.txt", .value = "a" }} });
     const t1 = std.Io.Clock.Timestamp.now(testing.io, .boot);
-    const warm = try cache.run(alloc, build_source, .{ .name = "producer", .version = "1.0.0", .target = "x86_64-unknown-linux-gnu", .vars = &.{ .{ .key = "CARGO_CFG_TARGET_OS", .value = "linux" }, .{ .key = "UNREAD", .value = "ignored" } }, .files = &.{.{ .key = "input.txt", .value = "a" }} });
+    const warm = try cache.run(alloc, build_source, .{ .package = producer, .target = "x86_64-unknown-linux-gnu", .vars = &.{ .{ .key = "CARGO_CFG_TARGET_OS", .value = "linux" }, .{ .key = "UNREAD", .value = "ignored" } }, .files = &.{.{ .key = "input.txt", .value = "a" }} });
     const t2 = std.Io.Clock.Timestamp.now(testing.io, .boot);
     const cold_ns: f64 = @floatFromInt(t0.durationTo(t1).raw.nanoseconds);
     const warm_ns: f64 = @floatFromInt(t1.durationTo(t2).raw.nanoseconds);
@@ -187,10 +192,10 @@ pub fn observedInputs() !void {
     const got = try lexer.lex(alloc, expanded);
     try testing.expectEqual(want.tokens.len, got.tokens.len);
     for (0..want.tokens.len) |i| try testing.expectEqualStrings(want.slice(generated, i), got.slice(expanded, i));
-    const changed = try cache.run(alloc, build_source, .{ .name = "producer", .version = "1.0.0", .target = "x86_64-unknown-linux-gnu", .vars = &.{.{ .key = "CARGO_CFG_TARGET_OS", .value = "linux" }}, .files = &.{.{ .key = "input.txt", .value = "b" }} });
+    const changed = try cache.run(alloc, build_source, .{ .package = producer, .target = "x86_64-unknown-linux-gnu", .vars = &.{.{ .key = "CARGO_CFG_TARGET_OS", .value = "linux" }}, .files = &.{.{ .key = "input.txt", .value = "b" }} });
     try testing.expect(!changed.hit);
     try testing.expect(!std.meta.eql(env.key, changed.env.key));
-    try testing.expectError(error.UnsupportedBuildScript, cache.run(alloc, "fn main() { unknown(); }", .{ .name = "producer", .version = "1.0.0", .target = "x86_64-unknown-linux-gnu" }));
+    try testing.expectError(error.UnsupportedBuildScript, cache.run(alloc, "fn main() { unknown(); }", .{ .package = producer, .target = "x86_64-unknown-linux-gnu" }));
 }
 
 pub fn generatedItems() !void {

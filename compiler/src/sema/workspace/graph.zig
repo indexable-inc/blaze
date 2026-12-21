@@ -33,6 +33,8 @@ const ParsedFileSlot = @import("expansion.zig").ParsedFileSlot;
 const appendMacroExports = @import("cache.zig").appendMacroExports;
 
 pub const CargoGraph = struct {
+    report: @FieldType(LoadOptions, "report") = null,
+    skipped_scripts: std.ArrayList([]const u8) = .empty,
     batch_paths: []FileId = &.{},
     memory_root: bool = false,
     lock: ?manifest.CargoLock = null,
@@ -87,19 +89,24 @@ pub const CargoGraph = struct {
         const cfg = &pkg.cfg;
         configureTarget(cfg, opts);
         const info = pkg.m.package;
+        if (pkg.dir.len != 0 and info.name.len != 0) {
+            const dir = if (std.fs.path.isAbsolute(pkg.dir)) pkg.dir else try std.Io.Dir.cwd().realPathFileAlloc(self.io, pkg.dir, self.tmp);
+            cfg.package = try @import("../../front/package_env.zig").values(self.tmp, try std.fs.path.join(self.tmp, &.{ dir, "Cargo.toml" }), info);
+        }
         if (dependency) {
             if (info.buildScriptCfgs(opts.target, opts.patch_policy)) |flags| {
                 cfg.build_cfgs = flags;
                 return;
             }
         }
-        const scripts = opts.build_scripts orelse return;
         if (pkg.dir.len == 0 or info.name.len == 0) return;
+        if (info.build) |explicit| if (explicit.len == 0) return;
         const path = if (info.build) |explicit| try std.fs.path.join(self.tmp, &.{ pkg.dir, explicit }) else (try implicitSource(self.tmp, self.io, pkg.dir, "build")) orelse return;
         const source = readFileAnyPath(self.tmp, self.io, path) catch |err| switch (err) {
             error.FileNotFound => if (info.build == null) return else return opts.missing(path),
             else => return err,
         };
+        const scripts = opts.build_scripts orelse return self.skipped_scripts.append(self.tmp, info.name);
         var vars: std.ArrayList(runner.Pair) = .empty;
         inline for (.{ "arch", "os", "env", "family", "vendor", "pointer_width", "endian", "abi" }) |field| {
             const key = try self.tmp.dupe(u8, "CARGO_CFG_TARGET_" ++ field);
@@ -112,8 +119,7 @@ pub const CargoGraph = struct {
             try vars.append(self.tmp, .{ .key = key, .value = "1" });
         }
         const result = try scripts.cache.run(scripts.allocator, source, .{
-            .name = info.name,
-            .version = info.version,
+            .package = cfg.package,
             .target = opts.target,
             .vars = vars.items,
             .files = scripts.files,
@@ -286,6 +292,7 @@ pub const CargoGraph = struct {
             };
             spec.* = .{ .crate_id = @intCast(idx), .name = source.name, .root_path = source.path, .edition = @import("packages.zig").sourceEdition(pkg.m), .cfg = pkg.cfg, .locked = pkg.locked };
         }
+        if (self.skipped_scripts.items.len != 0) if (self.report) |report| try report(.{ .skipped_build_scripts = self.skipped_scripts.items });
         if (specs.len != 0) try loader.loadCratesParallel(gpa, self.io, ws, opts, specs);
         for (self.packages.items, 0..) |pkg, idx| {
             const i: CrateId = @intCast(idx);

@@ -138,7 +138,7 @@ pub fn expand(
             const key = try extractFirstStringArg(a, args);
             const value: ?[]const u8 = if ((opts.out_dir != null or cfg_env.out_files.len != 0) and std.mem.eql(u8, key, "OUT_DIR")) virtual_out_dir else lookupPair(cfg_env.build_env, key) orelse for (opts.env_vars) |ev| {
                 if (std.mem.eql(u8, ev.key, key)) break ev.value;
-            } else if (std.mem.eql(u8, key, "CARGO_PKG_VERSION")) cfg_env.package_version else null;
+            } else @import("../package_env.zig").get(cfg_env.package, key);
             if (builtin == .env) {
                 const quoted = try quoteLiteral(self.budget.text, .string, value orelse return error.UnknownMacro);
                 return try a.dupe(MToken, &.{.{ .tag = .str_lit, .text = quoted, .edition = site.edition, .hygiene = self.nextHygiene() }});

@@ -162,7 +162,7 @@ pub const Target = struct {
         if (name == null and self.pkg == null and self.bin == null and self.example == null and !executable) return .{ .path = base };
 
         const root = try readManifest(tmp, io, base);
-        var graph = @import("../sema/workspace/graph.zig").CargoGraph{ .tmp = tmp, .io = io };
+        var graph = @import("../sema/workspace/graph.zig").CargoGraph{ .tmp = tmp, .io = io, .report = loadReport };
         const members = try @import("../sema/workspace/membership.zig").collect(&graph, base, root);
         var candidates: std.ArrayList(Package) = .empty;
         for (members.entries.items) |member| {
@@ -256,8 +256,16 @@ pub fn parseDepSpec(arg: []const u8) ?workspace.DepSpec {
     };
 }
 
-pub fn missingSource(path: Bytes) anyerror {
-    return diagnose("source file or manifest not found: '{s}'", .{path});
+pub fn loadReport(what: workspace.LoadOptions.Report) anyerror!void {
+    switch (what) {
+        .missing_source => |path| return diagnose("source file or manifest not found: '{s}'", .{path}),
+        .missing_workspace_field => |at| return diagnose("{s}: `{s}.workspace = true`, but the workspace manifest has no `{s}` in [workspace.package]", .{ at.manifest, at.field, at.field }),
+        .skipped_build_scripts => |names| {
+            std.debug.print("warn: build scripts are not run yet, so cfgs, variables and files they provide are missing:", .{});
+            for (names, 0..) |name, i| std.debug.print("{s}{s}", .{ if (i == 0) " " else ", ", name });
+            std.debug.print("\n", .{});
+        },
+    }
 }
 
 fn fetchLocked(tmp: Allocator, io: Io, cargo: Bytes, bytes: Bytes, pkg: *const manifest.LockPackage) !void {
@@ -304,7 +312,7 @@ pub const Input = struct {
         var load_options = options;
         load_options.workspace_selection = .defaults;
         if (options.resolve_cargo_lock) load_options.fetch_locked = fetchLocked;
-        if (!self.json_errors) load_options.missing_path = missingSource;
+        if (!self.json_errors) load_options.report = loadReport;
         const result = if (self.id) |id| blk: {
             const cache_root = try valid_store.resolveCacheDir(gpa, options.environ);
             defer gpa.free(cache_root);
@@ -312,7 +320,8 @@ pub const Input = struct {
         } else workspace.Workspace.loadFromPathWithOptions(gpa, io, self.path, load_options);
         return result catch |err| {
             if (err == error.Diagnosed) return err;
-            if (!self.json_errors) return if (err == error.FileNotFound) missingSource(self.path) else err;
+            if (!self.json_errors and err == error.FileNotFound) try loadReport(.{ .missing_source = self.path });
+            if (!self.json_errors) return err;
             try emitDiagnostics(io, &.{.{ .kind = @errorName(err), .file = self.path }}, true);
             return error.Diagnosed;
         };
