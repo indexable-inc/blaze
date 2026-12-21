@@ -233,6 +233,7 @@ pub const AsciiMethod = enum {
     is_ascii,
     is_ascii_alphabetic,
     is_ascii_digit,
+    is_ascii_octdigit,
     is_ascii_alphanumeric,
     is_ascii_hexdigit,
     is_ascii_lowercase,
@@ -358,6 +359,7 @@ pub fn charOrByteMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []c
     const b = &self.b;
     const result = switch (op) {
         .is_ascii => try b.cmp(.cmp_ule, v, try b.constU64(0x7f)),
+        .is_ascii_octdigit => try self.scalarRange(v, '0', '7'),
         .is_ascii_digit => try self.scalarRange(v, '0', '9'),
         .is_ascii_lowercase => try self.scalarRange(v, 'a', 'z'),
         .is_ascii_uppercase => try self.scalarRange(v, 'A', 'Z'),

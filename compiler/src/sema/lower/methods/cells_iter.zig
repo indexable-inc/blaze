@@ -445,6 +445,11 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
             }
         }
     }
+    if (args.len == 0 and self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] == .map_ty) {
+        const first = std.mem.eql(u8, meth_name, "first_key_value");
+        if (first or std.mem.eql(u8, meth_name, "last_key_value"))
+            return mapEndpoint(self, try self.loadThroughRefs(recv), first);
+    }
     if (try self.collectionMethod(recv_node, recv, meth_name, args)) |result| return result;
     var iterator_hint = hint_ty;
     if (std.mem.eql(u8, meth_name, "collect") or std.mem.eql(u8, meth_name, "sum") or std.mem.eql(u8, meth_name, "product")) {
@@ -525,4 +530,53 @@ fn nonZeroParam(self: *FnLowerer, node: root.NodeIndex) !?typeck.TypeId {
         return primitive;
     }
     return null;
+}
+
+// The dense collection is unsorted. Keep a pointer to the extremal record
+// so both returned borrows refer to the original entry, even for large keys.
+fn mapEndpoint(self: *FnLowerer, map: Val, first: bool) !Val {
+    const tc = self.tctx;
+    const key = tc.types.items(.a)[map.ty];
+    const value = tc.types.items(.b)[map.ty];
+    const kr = try tc.internRef(self.gpa, key, false);
+    const vr = try tc.internRef(self.gpa, value, false);
+    const pair = try tc.internTuple(self.gpa, &.{ kr, vr });
+    const result = try self.emitOptionNone(try tc.internOption(self.gpa, pair));
+    const layout = try self.collectionLayout(map.ty);
+    const b = &self.b;
+    const data = try b.load64(map.val, 0);
+    const len = try b.load64(map.val, 8);
+    const one = try b.constU64(1);
+    const head = try b.createBlock();
+    const scan = try b.createBlock();
+    const found = try b.createBlock();
+    const done = try b.createBlock();
+    const cursor = self.allocVarId();
+    const best = self.allocVarId();
+    try b.writeVar(cursor, b.current_block, one);
+    try b.writeVar(best, b.current_block, data);
+    try b.branch(try b.cmp(.cmp_eq, len, try b.constU64(0)), done, head);
+    b.switchToBlock(head);
+    const i = try b.readVar(cursor, head);
+    const ptr = try b.readVar(best, head);
+    try b.branch(try b.cmp(.cmp_ult, i, len), scan, found);
+    b.switchToBlock(scan);
+    try b.sealBlock(scan);
+    const next = try b.gep(data, i, layout.stride);
+    const candidate = try self.emitLoadTyped(next, 0, key);
+    const current = try self.emitLoadTyped(ptr, 0, key);
+    const order = if (first) try self.compareKeys(candidate, current) else try self.compareKeys(current, candidate);
+    try b.writeVar(best, b.current_block, try b.select(.u64, order.less, next, ptr));
+    try b.writeVar(cursor, b.current_block, try b.add(i, one));
+    try b.jump(head);
+    try b.sealBlock(head);
+    b.switchToBlock(found);
+    try b.sealBlock(found);
+    const refs = try self.tuplePair(.{ .kind = .scalar, .ty = kr, .val = ptr }, .{ .kind = .scalar, .ty = vr, .val = try b.gep(ptr, try b.constU64(layout.value_offset), 1) });
+    try b.store64(result.val, one, 0);
+    try self.emitStoreTyped(result.val, 8, pair, refs);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return result;
 }
