@@ -3,6 +3,101 @@ const builtin = @import("builtin");
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const cpu_features = @import("../cpu_features.zig");
 
+/// False leaves rows untouched. Deinterleave groups of 16 rows
+/// once so SME2 can load/store four consecutive vectors per group. Each
+/// vector holds one word from every row, so one predicate covers all four.
+/// Pivot k cannot change during its own pass (x | x == x).
+pub fn closure128Sme2(rows: *[128]u128) bool {
+    if (comptime !supported) return false;
+    if (!hasTile()) return false;
+    @setEvalBranchQuota(100000);
+    // Keep multi-vector accesses aligned. The matrix itself only
+    // guarantees 16-byte alignment.
+    var scratch: [128]u128 align(64) = undefined;
+    asm volatile (
+        \\.arch_extension sme2
+        \\mov x9,%[base]
+        \\smstart sm
+        \\ptrue p0.s
+        \\ptrue pn8.s
+        \\mov x10,%[rows]
+        \\mov x12,%[base]
+        \\mov w14,#8
+        \\3:
+        \\ld4w {z4.s-z7.s},p0/z,[x10]
+        \\st1w {z4.s-z7.s},pn8,[x12]
+        \\add x10,x10,#256
+        \\add x12,x12,#256
+        \\subs w14,w14,#1
+        \\b.ne 3b
+    ++ pivotWord(4) ++ pivotWord(5) ++ pivotWord(6) ++ pivotWord(7) ++
+        \\mov x10,%[rows]
+        \\mov x12,%[base]
+        \\mov w14,#8
+        \\3:
+        \\ld1w {z4.s-z7.s},pn8/z,[x12]
+        \\st4w {z4.s-z7.s},p0,[x10]
+        \\add x10,x10,#256
+        \\add x12,x12,#256
+        \\subs w14,w14,#1
+        \\b.ne 3b
+        \\smstop sm
+        :
+        : [base] "r" (&scratch),
+          [rows] "r" (rows),
+        : streaming_clobbers);
+    return true;
+}
+
+// Walk 32 pivots per word. After 16 lanes, skip the other three
+// vectors to reach word zero of the next group. W11 wraps after bit 31.
+fn pivotWord(comptime word: usize) []const u8 {
+    return "\n" ++
+        \\mov w11,#1
+        \\mov w10,#16
+        \\1:
+        \\ld1rw {z0.s},p0/z,[x9]
+        \\add x13,x9,#64
+        \\ld1rw {z1.s},p0/z,[x13]
+        \\add x13,x9,#128
+        \\ld1rw {z2.s},p0/z,[x13]
+        \\add x13,x9,#192
+        \\ld1rw {z3.s},p0/z,[x13]
+        \\dup z24.s,w11
+        \\mov x12,%[base]
+        \\mov w14,#2
+        \\2:
+    ++ group(word, 0) ++ group(word, 1) ++ group(word, 2) ++ group(word, 3) ++
+        \\add x12,x12,#1024
+        \\subs w14,w14,#1
+        \\b.ne 2b
+        \\add x9,x9,#4
+        \\subs w10,w10,#1
+        \\b.ne 3f
+        \\add x9,x9,#192
+        \\mov w10,#16
+        \\3:
+        \\adds w11,w11,w11
+        \\b.ne 1b
+    ++ "\n";
+}
+
+fn group(comptime word: usize, comptime i: usize) []const u8 {
+    const z = 4 + 4 * i;
+    return std.fmt.comptimePrint(
+        \\
+        \\ld1w {{z{0d}.s-z{3d}.s}},pn8/z,[x12,#{4d},mul vl]
+        \\and z{5d}.d,z{6d}.d,z24.d
+        \\cmpne p{7d}.s,p0/z,z{5d}.s,#0
+        \\orr z{0d}.s,p{7d}/m,z{0d}.s,z0.s
+        \\orr z{1d}.s,p{7d}/m,z{1d}.s,z1.s
+        \\orr z{2d}.s,p{7d}/m,z{2d}.s,z2.s
+        \\orr z{3d}.s,p{7d}/m,z{3d}.s,z3.s
+        \\st1w {{z{0d}.s-z{3d}.s}},pn8,[x12,#{4d},mul vl]
+        \\
+    , .{ z, z + 1, z + 2, z + 3, i * 4, 20 + i, word + 4 * i, i + 1 });
+}
+
 pub fn hasSme2() bool {
     return supported and cpu_features.native().sme2;
 }
@@ -469,4 +564,175 @@ test "fast.simd_lex SME2p1 512-bit streaming SVE ASCII byte scan benchmark" {
     std.debug.print("\nSME2p1 512-bit ASCII scan {d:.2} GB/s\n", .{
         @as(f64, input.len * iterations) / @as(f64, @floatFromInt(ns)),
     });
+}
+
+pub const Tile = [64][64]u8;
+
+/// RDSVL reads the current thread's streaming length without changing mode.
+pub fn hasTile() bool {
+    if (comptime !supported) return false;
+    if (!hasSme2()) return false;
+    return asm volatile (".inst 0x04bf5829"
+        : [bytes] "={x9}" (-> usize),
+    ) == 64;
+}
+
+pub fn transposeScalar(dst: *Tile, src: *const Tile) void {
+    for (0..64) |i| for (i..64) |j| {
+        const a = src[i][j];
+        dst[i][j] = src[j][i];
+        dst[j][i] = a;
+    };
+}
+
+// SMSTART and SMSTOP clear every vector register, including ABI-preserved D8..15.
+const streaming_clobbers: std.lang.assembly.Clobbers = .{
+    .v0 = true,
+    .v1 = true,
+    .v2 = true,
+    .v3 = true,
+    .v4 = true,
+    .v5 = true,
+    .v6 = true,
+    .v7 = true,
+    .v8 = true,
+    .v9 = true,
+    .v10 = true,
+    .v11 = true,
+    .v12 = true,
+    .v13 = true,
+    .v14 = true,
+    .v15 = true,
+    .v16 = true,
+    .v17 = true,
+    .v18 = true,
+    .v19 = true,
+    .v20 = true,
+    .v21 = true,
+    .v22 = true,
+    .v23 = true,
+    .v24 = true,
+    .v25 = true,
+    .v26 = true,
+    .v27 = true,
+    .v28 = true,
+    .v29 = true,
+    .v30 = true,
+    .v31 = true,
+    .x9 = true,
+    .x10 = true,
+    .x11 = true,
+    .x12 = true,
+    .x13 = true,
+    .x14 = true,
+    .nzcv = true,
+    .memory = true,
+};
+
+/// Supports disjoint tiles or a single in-place tile.
+pub fn transpose64x64Za(dst: *Tile, src: *const Tile) void {
+    if (comptime !supported) return transposeScalar(dst, src);
+    if (!hasTile()) return transposeScalar(dst, src);
+    asm volatile (
+        \\mov x9, %[src]
+        \\mov x10, %[dst]
+        \\.inst 0xd503477f // smstart
+        \\.inst 0x2518e3e0 // ptrue p0.b
+        \\mov w12, #0
+        \\1:
+        \\.inst 0xe01f0120 // ld1b {za0h.b[w12,0]}, p0/z, [x9]
+        \\add x9,x9,#64
+        \\add w12,w12,#1
+        \\cmp w12,#64
+        \\b.ne 1b
+        \\mov w12, #0
+        \\2:
+        \\.inst 0xc0028000 // mova z0.b,p0/m,za0v.b[w12,0]
+        \\.inst 0xe400e140 // st1b {z0.b},p0,[x10]
+        \\add x10,x10,#64
+        \\add w12,w12,#1
+        \\cmp w12,#64
+        \\b.ne 2b
+        \\.inst 0xd503467f // smstop
+        :
+        : [src] "r" (src),
+          [dst] "r" (dst),
+        : streaming_clobbers);
+}
+
+pub const GState = [4][4]u32;
+pub const GMessage = [2][4]u32;
+
+pub fn scalarG4x(s: *GState, msg: *const GMessage) void {
+    for (0..4) |i| {
+        inline for (.{ 16, 8 }, .{ 12, 7 }, 0..) |r, t, j| {
+            s[0][i] +%= s[1][i] +% msg[j][i];
+            s[3][i] = std.math.rotr(u32, s[3][i] ^ s[0][i], r);
+            s[2][i] +%= s[3][i];
+            s[1][i] = std.math.rotr(u32, s[1][i] ^ s[2][i], t);
+        }
+    }
+}
+
+/// Four independent Gs in columns. XAR rotates pairs of words as u64.
+/// Only the bottom 32-r bits per word are correct. SLI inserts the top r
+/// bits from that word's own XOR (EOR3 with a zero third operand).
+pub fn blake3G4xSha3(s: *GState, msg: *const GMessage) void {
+    if (comptime builtin.cpu.arch != .aarch64) return scalarG4x(s, msg);
+    if (!cpu_features.native().sha3) return scalarG4x(s, msg);
+    asm volatile (
+        \\ldp q0,q1,[%[s]]
+        \\ldp q2,q3,[%[s],#32]
+        \\ldp q4,q5,[%[msg]]
+        \\movi v7.16b,#0
+        \\add v0.4s,v0.4s,v1.4s
+        \\add v0.4s,v0.4s,v4.4s
+        \\.inst 0xce001c66 // eor3 v6.16b,v3.16b,v0.16b,v7.16b
+        \\.inst 0xce804063 // xar v3.2d,v3.2d,v0.2d,#16
+        \\sli v3.4s,v6.4s,#16
+        \\add v2.4s,v2.4s,v3.4s
+        \\.inst 0xce021c26 // eor3 v6.16b,v1.16b,v2.16b,v7.16b
+        \\.inst 0xce823021 // xar v1.2d,v1.2d,v2.2d,#12
+        \\sli v1.4s,v6.4s,#20
+        \\add v0.4s,v0.4s,v1.4s
+        \\add v0.4s,v0.4s,v5.4s
+        \\.inst 0xce001c66 // eor3 v6.16b,v3.16b,v0.16b,v7.16b
+        \\.inst 0xce802063 // xar v3.2d,v3.2d,v0.2d,#8
+        \\sli v3.4s,v6.4s,#24
+        \\add v2.4s,v2.4s,v3.4s
+        \\.inst 0xce021c26 // eor3 v6.16b,v1.16b,v2.16b,v7.16b
+        \\.inst 0xce821c21 // xar v1.2d,v1.2d,v2.2d,#7
+        \\sli v1.4s,v6.4s,#25
+        \\stp q0,q1,[%[s]]
+        \\stp q2,q3,[%[s],#32]
+        :
+        : [s] "r" (s),
+          [msg] "r" (msg),
+        : .{ .v0 = true, .v1 = true, .v2 = true, .v3 = true, .v4 = true, .v5 = true, .v6 = true, .v7 = true, .memory = true });
+}
+
+test "fast.M5 tile transpose and SHA3 G parity" {
+    var rng = std.Random.DefaultPrng.init(0x512);
+    if (hasSme2() and probeSvlBytes() == 64) try std.testing.expect(hasTile());
+    var src: Tile = undefined;
+    var dst: Tile = undefined;
+    var expected: Tile = undefined;
+    for (0..8) |_| {
+        rng.random().bytes(std.mem.asBytes(&src));
+        transposeScalar(&expected, &src);
+        transpose64x64Za(&dst, &src);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&dst));
+        transpose64x64Za(&dst, &dst);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&src), std.mem.asBytes(&dst));
+    }
+    for (0..1024) |_| {
+        var state: GState = undefined;
+        var msg: GMessage = undefined;
+        rng.random().bytes(std.mem.asBytes(&state));
+        rng.random().bytes(std.mem.asBytes(&msg));
+        var ref = state;
+        scalarG4x(&ref, &msg);
+        blake3G4xSha3(&state, &msg);
+        try std.testing.expectEqualDeep(ref, state);
+    }
 }

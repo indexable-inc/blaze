@@ -244,6 +244,11 @@ pub const SupertraitMatrix = struct {
     }
 
     pub fn close(self: *SupertraitMatrix) void {
+        if (self.len == 128 and @import("../accel/sme2_512bit.zig").closure128Sme2(&self.rows)) return;
+        self.closeScalar();
+    }
+
+    pub fn closeScalar(self: *SupertraitMatrix) void {
         const rows = self.rows[0..self.len];
         for (0..rows.len) |k| {
             const pivot = rows[k];
@@ -484,4 +489,36 @@ test "trait_index lookupBatch8 vs scalar" {
         }
     }
     std.debug.print("\nTrait index (2 MiB): scalar {d:.2} ns/lookup, batch8 {d:.2} ns/lookup\n", .{ scalar / 4, batched / 4 });
+}
+
+// Share the benchmark distribution with the parity tests. XOR permutes
+// the topological order so pivots have both higher and lower successors.
+pub fn testMatrix(random: std.Random, shape: enum { sparse, dense, cyclic }) SupertraitMatrix {
+    var m: SupertraitMatrix = .{ .len = 128 };
+    const threshold: u8 = switch (shape) {
+        .sparse => 6,
+        .dense => 192,
+        .cyclic => 4,
+    };
+    for (&m.rows, 0..) |*row, i| {
+        row.* = SupertraitMatrix.bit(@intCast(i));
+        for (0..128) |j| {
+            if ((shape == .cyclic or (i ^ 85) < (j ^ 85)) and random.int(u8) < threshold)
+                row.* |= SupertraitMatrix.bit(@intCast(j));
+        }
+    }
+    return m;
+}
+
+test "M5 tile closure matches scalar on sparse and dense DAGs and cycles" {
+    var rng = std.Random.DefaultPrng.init(128);
+    inline for (.{ .sparse, .dense, .cyclic }) |shape| {
+        for (0..16) |_| {
+            var m = testMatrix(rng.random(), shape);
+            var ref = m;
+            ref.closeScalar();
+            m.close();
+            try std.testing.expectEqualSlices(u128, &ref.rows, &m.rows);
+        }
+    }
 }

@@ -82,7 +82,7 @@ test "byte classes across all values, alignments and tails" {
 
 // One warm-up then median latency. The memory barrier keeps repeated
 // read-only searches and repeated writes observable to the optimizer.
-fn rate(comptime func: anytype, args: anytype) f64 {
+fn medianNs(comptime func: anytype, args: anytype) f64 {
     const samples = if (@import("builtin").mode == .fast) 11 else 5;
     var times: [samples]u64 = undefined;
     for (0..times.len + 1) |i| {
@@ -95,7 +95,11 @@ fn rate(comptime func: anytype, args: anytype) f64 {
         if (i != 0) times[i - 1] = elapsed;
     }
     std.mem.sort(u64, &times, {}, std.sort.asc(u64));
-    return @as(f64, @floatFromInt(args[args.len - 2])) / @as(f64, @floatFromInt(times[times.len / 2]));
+    return @floatFromInt(times[times.len / 2]);
+}
+
+fn rate(comptime func: anytype, args: anytype) f64 {
+    return @as(f64, @floatFromInt(args[args.len - 2])) / medianNs(func, args);
 }
 
 fn report(name: []const u8, len: usize, scalar: f64, neon: f64, stream: f64) void {
@@ -212,4 +216,45 @@ test "bulk workspace masks and BLAKE3 warm median GB/s" {
         }
         print("\n", .{});
     }
+}
+
+const Matrix = @import("../sema/trait_index.zig").SupertraitMatrix;
+
+fn batch(comptime func: anytype, args: anytype, count: usize) void {
+    for (0..count) |_| {
+        @call(.auto, func, args);
+        asm volatile ("" ::: .{ .memory = true });
+    }
+}
+
+fn closeBatch(comptime func: anytype, seed: *const Matrix, count: usize) void {
+    for (0..count) |_| {
+        var m = seed.*;
+        func(&m);
+        std.mem.doNotOptimizeAway(&m);
+    }
+}
+
+// zig build test-bench -Dfilter="M5 tile" -Doptimize=ReleaseFast
+test "M5 tile warm throughput and closure latency" {
+    if (!sme.hasTile() or !@import("../cpu_features.zig").native().sha3) return error.SkipZigTest;
+    var rng = std.Random.DefaultPrng.init(42);
+    var src: sme.Tile = undefined;
+    var dst: sme.Tile = undefined;
+    rng.random().bytes(std.mem.asBytes(&src));
+    const scalar = medianNs(batch, .{ sme.transposeScalar, .{ &dst, &src }, 256 });
+    const za = medianNs(batch, .{ sme.transpose64x64Za, .{ &dst, &src }, 256 });
+    print("\n64x64 input GB/s scalar {d:.2} ZA {d:.2}\n", .{ mib / scalar, mib / za });
+    inline for (.{ .sparse, .dense }) |shape| {
+        const seed = @import("../sema/trait_index.zig").testMatrix(rng.random(), shape);
+        const before = medianNs(closeBatch, .{ Matrix.closeScalar, &seed, 32 }) / 32;
+        const after = medianNs(closeBatch, .{ Matrix.close, &seed, 32 }) / 32;
+        print("128 traits {s} ns incl reset scalar {d:.1} SME2 {d:.1}\n", .{ @tagName(shape), before, after });
+    }
+    var state: sme.GState = undefined;
+    var msg: sme.GMessage = undefined;
+    rng.random().bytes(std.mem.asBytes(&state));
+    rng.random().bytes(std.mem.asBytes(&msg));
+    const ns = medianNs(batch, .{ sme.blake3G4xSha3, .{ &state, &msg }, 32768 });
+    print("SHA3 G4x message GB/s {d:.2}\n", .{mib / ns});
 }
