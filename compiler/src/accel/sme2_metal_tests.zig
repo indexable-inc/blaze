@@ -148,3 +148,68 @@ test "Metal shared buffers vs CPU, partial groups and 64 MiB" {
     }
     print("\n", .{});
 }
+
+test "bulk workspace masks and BLAKE3 warm median GB/s" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64 or builtin.mode != .fast) return error.SkipZigTest;
+    if (!sme.hasSme2() or sme.probeSvlBytes() != 64) return error.SkipZigTest;
+
+    var stream = try sme.Structural.init();
+    defer stream.deinit();
+    var ctx = try metal.MetalContext.init();
+    defer ctx.deinit();
+    const alloc = std.heap.page_allocator;
+    const input = try alloc.alloc(u8, 64 * mib);
+    defer alloc.free(input);
+    const reference = try alloc.alloc(sme.Masks, input.len / 64);
+    defer alloc.free(reference);
+    const scratch = try alloc.alloc(sme.Masks, reference.len);
+    defer alloc.free(scratch);
+
+    // Vary line lengths and chunk contents so reordering blocks is observable.
+    var offset: usize = 0;
+    while (input.len - offset >= 128) {
+        const line = try std.fmt.bufPrint(input[offset..], "fn f{d}() {{ /* range */ log(\"item {x}\"); }} // generated\n", .{ offset, offset });
+        offset += line.len;
+    }
+    @memset(input[offset..], ' ');
+
+    const Path = enum { scalar, neon, sme2, metal_scan, cpu_blake3, metal_blake3 };
+    print("\n{s} warm median wall GB/s (5 samples, including dispatch and completion)\n", .{ctx.device_name});
+    for ([_]usize{ 1, 16, 64 }) |size| {
+        const src = input[0 .. size * mib];
+        const expected = reference[0 .. src.len / 64];
+        const actual = scratch[0..expected.len];
+        var digest: [32]u8 = undefined;
+        var gpu_digest: [32]u8 = undefined;
+        print("{d} MiB", .{size});
+        inline for (comptime std.meta.tags(Path)) |path| {
+            @memset(std.mem.sliceAsBytes(actual), 0xab);
+            var times: [5]u64 = undefined;
+            for (0..times.len + 1) |i| {
+                asm volatile ("" ::: .{ .memory = true });
+                const start = now();
+                switch (path) {
+                    .scalar => sme.scalarScan(src, expected),
+                    .neon => sme.neonScan(src, actual),
+                    .sme2 => stream.scan(src, actual),
+                    .metal_scan => try ctx.scan(src, actual),
+                    .cpu_blake3 => std.crypto.hash.Blake3.hash(src, &digest, .{}),
+                    .metal_blake3 => gpu_digest = try ctx.blake3(src),
+                }
+                asm volatile ("" ::: .{ .memory = true });
+                const elapsed = now() - start;
+                if (i != 0) times[i - 1] = elapsed;
+                switch (path) {
+                    .scalar, .cpu_blake3 => {},
+                    .neon, .sme2, .metal_scan => try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual)),
+                    .metal_blake3 => try testing.expectEqualSlices(u8, &digest, &gpu_digest),
+                }
+            }
+            std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+            const gbps = @as(f64, @floatFromInt(src.len)) / @as(f64, @floatFromInt(times[times.len / 2]));
+            print("  {s} {d:.3}", .{ @tagName(path), gbps });
+        }
+        print("\n", .{});
+    }
+}

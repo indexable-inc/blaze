@@ -321,3 +321,110 @@ test "ZT0 LUTI4 and NEON classify every nibble" {
     neonByteClassScan(&input, input.len, &output);
     try std.testing.expectEqualSlices(u8, &expected, &output);
 }
+
+/// One bit per source byte, low bit first. Candidates only, independent
+/// of quote escapes, comment nesting and lexical state across blocks.
+pub const Masks = extern struct { newline: u64, quote: u64, brace: u64, comment: u64 };
+
+pub fn scalarScan(src: []const u8, out: []Masks) void {
+    for (out[0 .. std.math.divCeil(usize, src.len, 64) catch unreachable], 0..) |*mask, i| {
+        mask.* = .{ .newline = 0, .quote = 0, .brace = 0, .comment = 0 };
+        const rest = src[i * 64 ..];
+        for (rest[0..@min(64, rest.len)], 0..) |b, j| {
+            const bit = @as(u64, 1) << @intCast(j);
+            switch (b) {
+                '\n' => mask.newline |= bit,
+                '"' => mask.quote |= bit,
+                '{', '}' => mask.brace |= bit,
+                '/', '*' => mask.comment |= bit,
+                else => {},
+            }
+        }
+    }
+}
+
+inline fn bits(v: V, comptime b: u8) u16 {
+    return @bitCast(v == @as(V, @splat(b)));
+}
+
+pub fn neonScan(src: []const u8, out: []Masks) void {
+    if (comptime builtin.cpu.arch.endian() != .little) return scalarScan(src, out);
+    for (out[0 .. src.len / 64], 0..) |*mask, i| {
+        var m = Masks{ .newline = 0, .quote = 0, .brace = 0, .comment = 0 };
+        inline for (0..4) |j| {
+            const v: V = src[i * 64 + j * 16 ..][0..16].*;
+            m.newline |= @as(u64, bits(v, '\n')) << (j * 16);
+            m.quote |= @as(u64, bits(v, '"')) << (j * 16);
+            m.brace |= @as(u64, bits(v, '{') | bits(v, '}')) << (j * 16);
+            m.comment |= @as(u64, bits(v, '/') | bits(v, '*')) << (j * 16);
+        }
+        mask.* = m;
+    }
+    scalarScan(src[src.len / 64 * 64 ..], out[src.len / 64 ..]);
+}
+
+pub const Structural = struct {
+    page: JitPage,
+    pub fn init() !Structural {
+        if (try streamingLength() != 64) return error.UnsupportedSvl;
+        return .{ .page = try JitPage.init(&structural) };
+    }
+    pub fn deinit(self: Structural) void {
+        self.page.deinit();
+    }
+    pub fn scan(self: Structural, src: []const u8, out: []Masks) void {
+        if (src.len == 0) return;
+        const dst = out[0 .. 1 + (src.len - 1) / 64];
+        const call: *const fn ([*]const u8, usize, [*]Masks) callconv(.c) void = @ptrCast(self.page.bytes.ptr);
+        call(src.ptr, src.len, dst.ptr);
+    }
+};
+
+// Reuse the ABI save/restore around streaming mode. SVL=64 makes each
+// predicate store exactly one u64. WHILELO masks the final partial load.
+const structural = probe[0..5].* ++ [_]u32{
+    0x2538c441, // mov z1.b,#34
+    0x2538cf62, // mov z2.b,#123
+    0x2538cfa3, // mov z3.b,#125
+    0x2538c5e4, // mov z4.b,#47
+    0x2538c545, // mov z5.b,#42
+    0xd2800003, // mov x3,#0
+    0x25211c60, // loop: whilelo p0.b,x3,x1
+    0xa4034000, // ld1b {z0.b},p0/z,[x0,x3]
+    0x250a8001, // cmpeq p1.b,p0/z,z0.b,#10
+    0x2401a002, // cmpeq p2.b,p0/z,z0.b,z1.b
+    0x2402a003, // cmpeq p3.b,p0/z,z0.b,z2.b
+    0x2403a004, // cmpeq p4.b,p0/z,z0.b,z3.b
+    0x2404a005, // cmpeq p5.b,p0/z,z0.b,z4.b
+    0x2405a006, // cmpeq p6.b,p0/z,z0.b,z5.b
+    0x25844063, // orr p3.b,p0/z,p3.b,p4.b
+    0x258640a5, // orr p5.b,p0/z,p5.b,p6.b
+    0xe5800041, // str p1,[x2]
+    0xe5800442, // str p2,[x2,#1,mul vl]
+    0xe5800843, // str p3,[x2,#2,mul vl]
+    0xe5800c45, // str p5,[x2,#3,mul vl]
+    0x91008042, // add x2,x2,#32
+    0x91010063, // add x3,x3,#64
+    0xeb01007f, // cmp x3,x1
+    0x54fffde3, // b.lo loop
+} ++ probe[6..].*;
+
+test "structural candidates all tail lengths" {
+    var s: [210]u8 = undefined;
+    for (&s, 0..) |*b, i| b.* = "\n{}\"/*x"[i % 7];
+    const kernel = if (hasSme2()) try Structural.init() else null;
+    defer if (kernel) |k| k.deinit();
+    for (0..s.len + 1) |n| {
+        var expected: [4]Masks = undefined;
+        var actual: [4]Masks = undefined;
+        const blocks = (n + 63) / 64;
+        scalarScan(s[0..n], &expected);
+        neonScan(s[0..n], &actual);
+        try std.testing.expectEqualSlices(Masks, expected[0..blocks], actual[0..blocks]);
+        if (kernel) |k| {
+            @memset(std.mem.asBytes(&actual), 255);
+            k.scan(s[0..n], &actual);
+            try std.testing.expectEqualSlices(Masks, expected[0..blocks], actual[0..blocks]);
+        }
+    }
+}
