@@ -307,14 +307,12 @@ pub fn lowerFunctionBody(
         .self_ty = spec.self_ty,
         .subst = spec.subst,
         .abi = abi,
-        .b = .{ .allocator = gpa, .name = "" },
+        .b = try ssa.SsaBuilder.init(scratch.arena.allocator(), ws.interner.get(name_sym), param_ir_types[0..abi.physicalCount()], abi.ssa_ret_type),
         .alloca_blk = 0,
         .body_entry = 1,
     };
-    defer lowerer.deinit();
-    scratch.builder = try ssa.SsaBuilder.init(scratch.arena.allocator(), ws.interner.get(name_sym), param_ir_types[0..abi.physicalCount()], abi.ssa_ret_type);
-    scratch.exchange(&lowerer);
-    defer scratch.exchange(&lowerer);
+    try scratch.begin(&lowerer);
+    defer scratch.end(&lowerer);
     errdefer lowerer.reportLocation(node);
 
     if (res.declaring_block.get(spec.item_id)) |block| try lowerer.bindEnclosingItems(block);
@@ -437,14 +435,12 @@ pub fn lowerClosureBody(
         .self_ty = spec.self_ty,
         .subst = spec.subst,
         .abi = abi,
-        .b = .{ .allocator = gpa, .name = "" },
+        .b = try ssa.SsaBuilder.init(scratch.arena.allocator(), "__blaze_closure", param_ir_types[0..abi.physicalCount()], abi.ssa_ret_type),
         .alloca_blk = 0,
         .body_entry = 1,
     };
-    defer lowerer.deinit();
-    scratch.builder = try ssa.SsaBuilder.init(scratch.arena.allocator(), "__blaze_closure", param_ir_types[0..abi.physicalCount()], abi.ssa_ret_type);
-    scratch.exchange(&lowerer);
-    defer scratch.exchange(&lowerer);
+    try scratch.begin(&lowerer);
+    defer scratch.end(&lowerer);
 
     lowerer.macro_ast = crec.macro_ast;
     errdefer lowerer.reportLocation(crec.node);

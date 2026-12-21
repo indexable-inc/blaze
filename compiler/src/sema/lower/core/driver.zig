@@ -133,6 +133,7 @@ fn lowerWorkspaceImpl(
     // 2. Drain demand-driven work queue (FIFO) until transitive closure of reachable items is lowered!
     if (kinds.len >= 1024) {
         const capacity: u32 = @intCast(@min(kinds.len / 8, 4096));
+        try out.fn_specs.ensureTotalCapacity(gpa, capacity);
         try out.fn_by_item.ensureTotalCapacity(gpa, capacity);
         try out.fn_by_name.ensureTotalCapacity(gpa, capacity);
     }
@@ -140,7 +141,13 @@ fn lowerWorkspaceImpl(
     while (q_idx < out.work_queue.items.len) : (q_idx += 1) {
         defer arena.reset();
         const fn_id = out.work_queue.items[q_idx];
-        const spec = out.fn_specs.items[fn_id];
+        // Lowering can grow fn_specs. Snapshot only the live parameters before it moves.
+        const queued = &out.fn_specs.items[fn_id];
+        var spec: MonoFnSpec = undefined;
+        inline for (comptime std.meta.fieldNames(MonoFnSpec)) |field| {
+            if (comptime !std.mem.eql(u8, field, "params")) @field(spec, field) = @field(queued, field);
+        }
+        @memcpy(spec.params[0..spec.param_len], queued.params[0..spec.param_len]);
         const abi = out.fn_abis.items[fn_id];
         const result = switch (spec.kind) {
             .fn_item => lowerFunctionBody(gpa, ws, res, tctx, &out, spec, abi, opts, &scratch),
@@ -400,8 +407,18 @@ pub const FnScratch = struct {
     builder: ssa.SsaBuilder = undefined,
     lists: FnLists = .{},
 
-    pub fn exchange(self: *FnScratch, lowerer: *FnLowerer) void {
-        std.mem.swap(ssa.SsaBuilder, &self.builder, &lowerer.b);
+    pub fn begin(self: *FnScratch, lowerer: *FnLowerer) !void {
+        // Reserve in the resettable slab before interleaved allocations
+        // force the instruction columns to move on every growth step.
+        const b = &lowerer.b;
+        try b.insts.ensureTotalCapacity(b.allocator, 256);
+        try b.blocks.ensureTotalCapacity(b.allocator, 16);
+        self.lists.exchange(lowerer);
+    }
+
+    pub fn end(self: *FnScratch, lowerer: *FnLowerer) void {
+        // The arena owns every builder allocation until the queue iteration ends.
+        self.builder = lowerer.b;
         self.lists.exchange(lowerer);
     }
 
