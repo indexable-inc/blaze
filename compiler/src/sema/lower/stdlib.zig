@@ -2165,9 +2165,7 @@ pub fn readDestination(self: *FnLowerer, buffer_node: NodeIndex, to_end: bool) a
 // Only its first use can refine it: every byte is still zero, the slot
 // already covers N bytes and no earlier code can depend on its stride.
 fn refineZeroBuffer(self: *FnLowerer, node: NodeIndex, view: Val) !bool {
-    if (self.macro_ast != null or self.item_id == NONE or self.res.items.items(.file_id)[self.item_id] != self.file_id) return false;
-    const kind = self.res.items.items(.kind)[self.item_id];
-    if (kind != .fn_def and kind != .method_def) return false;
+    if (self.macro_ast != null) return false;
     const a = self.ast();
     const tags = a.nodes.items(.tag);
     const lhs = a.nodes.items(.lhs);
@@ -2180,7 +2178,12 @@ fn refineZeroBuffer(self: *FnLowerer, node: NodeIndex, view: Val) !bool {
     const local = &self.locals.items[index];
     if (local.kind != .agg_slot or local.slot_a != view.val or self.tctx.types.items(.tag)[local.ty] != .array or
         self.bufferElem(local.ty) != typeck.TY_U64) return false;
-    const body = a.fnInfo(self.res.items.items(.ast_node)[self.item_id]).body;
+    const body = if (self.closure_body != parser.null_node) self.closure_body else blk: {
+        if (self.item_id == NONE or self.res.items.items(.file_id)[self.item_id] != self.file_id) return false;
+        const kind = self.res.items.items(.kind)[self.item_id];
+        if (kind != .fn_def and kind != .method_def) return false;
+        break :blk a.fnInfo(self.res.items.items(.ast_node)[self.item_id]).body;
+    };
     if (body == parser.null_node or tags[body] != .expr_block) return false;
     // Statements inside loops also precede their uses in parser allocation
     // order. Stop at the function boundary, and reject out-of-scope shadows.
@@ -2339,7 +2342,7 @@ fn parseAddress(self: *FnLowerer, target: TypeId, input: Val, with_port: bool) !
     const zero = try b.constU64(0);
     const addr = try self.emitEntryAlloca(16, 8);
     try b.store64(addr, zero, 0);
-    const valid = try parseSockaddrBytes(self, input, addr, !with_port, zero);
+    const valid = try parseSockaddrBytes(self, input, addr, !with_port, zero, false);
     const slot = try self.emitEntryAlloca(16, 8);
     try b.store64(slot, try b.cmp(.cmp_eq, valid, zero), 0);
     try b.store64(slot, zero, 8);
@@ -3162,7 +3165,12 @@ pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
     const ret_ty = try self.inferClosureRetType(closure_id, &.{}, typeck.TY_ERROR);
     const handle = try self.tctx.internJoinHandle(self.gpa, self.ws, ret_ty);
     // Move the concrete environment to the heap before erasing its layout.
-    return self.boxValue("Box", task, handle, self.tctx.derefType(handle));
+    var boxed = try self.boxValue("Box", task, handle, self.tctx.derefType(handle));
+    const state = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(16)});
+    try self.b.store64(state, boxed.val, 0);
+    try self.b.store64(state, try self.b.constU64(0), 8);
+    boxed.val = state;
+    return boxed;
 }
 
 pub fn isAnyhowError(self: *FnLowerer, ty: TypeId) bool {
@@ -3266,11 +3274,11 @@ fn netStruct(self: *FnLowerer, name: []const u8, fields: []const []const u8, typ
 }
 
 fn udpSocketType(self: *FnLowerer) !TypeId {
-    return netStruct(self, "$net::UdpSocket", &.{"fd"}, &.{typeck.TY_I32});
+    return self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, "UdpSocket"));
 }
 
 fn socketAddrType(self: *FnLowerer) !TypeId {
-    return netStruct(self, "$net::SocketAddr", &.{ "ip", "port" }, &.{ typeck.TY_U32, typeck.TY_U16 });
+    return self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, "SocketAddr"));
 }
 
 fn netSwapPort(self: *FnLowerer, port: ValueId) !ValueId {
@@ -3286,11 +3294,27 @@ fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror
     const ty = self.tctx.derefAll(addr_val.ty);
     try b.store64(sa_buf, try b.constU64(0x0210), 0);
     try b.store64(sa_buf, zero, 8);
+    try b.store64(sa_buf, zero, 16);
+    try b.store64(sa_buf, zero, 24);
     if (netOwner(self, ty) == .SocketAddr or netOwner(self, ty) == .SocketAddrV4) {
         const addr = try netAddress(self, addr_val);
         const port = try netSwapPort(self, try b.load32(addr, 4));
         try b.store32(sa_buf, try b.bitOr(try b.constU64(0x0210), try b.shl(port, try b.constU64(16))), 0);
         try b.store32(sa_buf, try b.load32(addr, 0), 4);
+        const value = try self.loadThroughRefs(addr_val);
+        if (value.kind == .scalar) {
+            const wide = try b.createBlock();
+            const done = try b.createBlock();
+            try b.branch(try b.lsr(value.val, try b.constU64(63)), wide, done);
+            b.switchToBlock(wide);
+            try b.sealBlock(wide);
+            try b.store32(sa_buf, try b.bitOr(try b.constU64(0x1e1c), try b.shl(port, try b.constU64(16))), 0);
+            try b.store32(sa_buf, zero, 4);
+            inline for (.{ 8, 16 }) |off| try b.store64(sa_buf, try b.load64(addr, off), off);
+            try b.jump(done);
+            b.switchToBlock(done);
+            try b.sealBlock(done);
+        }
         return one;
     }
 
@@ -3313,10 +3337,10 @@ fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror
     }
     const bytes = try self.coerceToByteSlice(input);
 
-    return parseSockaddrBytes(self, bytes, sa_buf, tuple, tuple_port);
+    return parseSockaddrBytes(self, bytes, sa_buf, tuple, tuple_port, true);
 }
 
-fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: bool, tuple_port: ValueId) !ValueId {
+fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: bool, tuple_port: ValueId, comptime dual_stack: bool) !ValueId {
     const b = &self.b;
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
@@ -3334,7 +3358,48 @@ fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: bool
     const three = try b.constU64(3);
     const four = try b.constU64(4);
     const port_max = try b.constU64(65535);
-    try b.jump(head);
+    // Bracketed IPv6 shares the decimal port parser with IPv4. Copy only
+    // the host into a bounded C string for the platform numeric parser.
+    if (dual_stack and !tuple) {
+        const inspect = try b.createBlock();
+        const scan = try b.createBlock();
+        const step = try b.createBlock();
+        const copy = try b.createBlock();
+        const close = try b.createBlock();
+        const host = try self.emitEntryAlloca(46, 1);
+        try b.branch(try b.cmp(.cmp_ule, try b.constU64(6), bytes.len), inspect, head);
+        b.switchToBlock(inspect);
+        try b.sealBlock(inspect);
+        try b.branch(try b.cmp(.cmp_eq, try b.load8(bytes.val, 0), try b.constU64('[')), scan, head);
+        b.switchToBlock(scan);
+        const n = try b.load64(state, 0);
+        const suffix = try b.add(n, three);
+        try b.branch(try b.bitAnd(try b.cmp(.cmp_ult, suffix, bytes.len), try b.cmp(.cmp_ule, n, try b.constU64(45))), step, invalid);
+        b.switchToBlock(step);
+        try b.sealBlock(step);
+        const current = try b.gep(bytes.val, n, 1);
+        const byte = try b.load8(current, 1);
+        const dst = try b.gep(host, n, 1);
+        try b.branch(try b.cmp(.cmp_eq, byte, try b.constU64(']')), close, copy);
+        b.switchToBlock(copy);
+        try b.sealBlock(copy);
+        try b.store8(dst, byte, 0);
+        try b.store64(state, try b.add(n, one), 0);
+        try b.branch(byte, scan, invalid);
+        try b.sealBlock(scan);
+        b.switchToBlock(close);
+        try b.sealBlock(close);
+        try b.store8(dst, zero, 0);
+        const sym = try self.out.module.internExternSym(self.gpa, "inet_pton");
+        const rc = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.constU64(30), host, try b.gep(sa_buf, one, 8) });
+        const colon = try b.cmp(.cmp_eq, try b.load8(current, 2), try b.constU64(':'));
+        try b.store32(sa_buf, try b.constU64(0x1e1c), 0);
+        try b.store64(state, suffix, 0);
+        try b.store64(state, four, 8);
+        try b.branch(try b.bitAnd(colon, try b.cmp(.cmp_eq, rc, one)), head, invalid);
+    } else {
+        try b.jump(head);
+    }
     b.switchToBlock(head);
     const pos = try b.load64(state, 0);
     const field = try b.load64(state, 8);
@@ -3379,7 +3444,7 @@ fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: bool
     if (tuple) try b.store8(sa_buf, acc, 7);
     const port = if (tuple) tuple_port else acc;
     const swapped = try netSwapPort(self, port);
-    try b.store32(sa_buf, try b.bitOr(try b.constU64(0x0210), try b.shl(swapped, try b.constU64(16))), 0);
+    try b.store32(sa_buf, try b.bitOr(if (dual_stack) try b.load32(sa_buf, 0) else try b.constU64(0x0210), try b.shl(swapped, try b.constU64(16))), 0);
     const complete = try b.bitAnd(nonempty, try b.cmp(.cmp_eq, field, if (tuple) three else four));
     try b.store64(state, try b.bitAnd(complete, try b.cmp(.cmp_ule, port, port_max)), 0);
     try b.jump(done);
@@ -3601,13 +3666,13 @@ fn netResult(self: *FnLowerer, payload: TypeId) !TypeId {
 pub fn udpBind(self: *FnLowerer, args: []const NodeIndex) anyerror!Val {
     if (args.len != 1) return error.UnsupportedConstruct;
     const b = &self.b;
-    const sa = try self.emitEntryAlloca(16, 8);
+    const sa = try self.emitEntryAlloca(32, 8);
     const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[0]), sa);
     const zero = try b.constU64(0);
     const two = try b.constU64(2);
-    const fd = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 97, &.{ two, two, zero });
+    const fd = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 97, &.{ try b.load8(sa, 1), two, zero });
     const opened = try b.cmp(.cmp_le, zero, fd);
-    const rc = try netCall(self, opened, fd, 104, &.{ fd, sa, try b.constU64(16) });
+    const rc = try netCall(self, opened, fd, 104, &.{ fd, sa, try b.load8(sa, 0) });
     const failed = try b.cmp(.cmp_lt, rc, zero);
     _ = try netCall(self, try b.bitAnd(opened, failed), zero, 6, &.{fd});
     return self.fdSyscallResult(try netResult(self, try udpSocketType(self)), try b.select(.u64, failed, rc, fd));
@@ -3627,20 +3692,72 @@ pub fn netOwner(self: *FnLowerer, ty: TypeId) ?NetOwner {
     return std.meta.stringToEnum(NetOwner, name[prefix.len..]);
 }
 
-// A by-value generic SocketAddr packs its two fields into one ABI word.
+// Keep the generic SocketAddr ABI one word wide. IPv4 stores network
+// octets and port directly. Bit 63 tags a pointer to an immutable IPv6
+// record with the same port offset followed by its sixteen network bytes.
+fn packSocketV6(self: *FnLowerer, ip: ValueId, port: ValueId) !ValueId {
+    const b = &self.b;
+    const ptr = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(24)});
+    try b.store64(ptr, try b.shl(port, try b.constU64(32)), 0);
+    try b.store64(ptr, try b.load64(ip, 0), 8);
+    try b.store64(ptr, try b.load64(ip, 8), 16);
+    return b.bitOr(ptr, try b.constU64(1 << 63));
+}
+
+pub fn socketFromPair(self: *FnLowerer, host: NodeIndex, service: NodeIndex) anyerror!Val {
+    const octets = try self.tctx.internArray(self.gpa, typeck.TY_U8, 4);
+    const ip = try self.lowerExprWithHint(host, octets);
+    const port = try self.toScalar(try self.lowerExprWithHint(service, typeck.TY_U16));
+    const ty = try socketAddrType(self);
+    const b = &self.b;
+    if (netOwner(self, ip.ty) == .Ipv6Addr or ip.ty == try self.tctx.internArray(self.gpa, typeck.TY_U8, 16)) {
+        if (ip.kind != .agg_ptr) return error.UnsupportedConstruct;
+        return .{ .kind = .scalar, .ty = ty, .val = try packSocketV6(self, ip.val, port) };
+    }
+    if (ip.ty != octets and !isIpv4Word(self, ip.ty)) return error.UnsupportedConstruct;
+    const high = try b.shl(try b.bitAnd(port, try b.constU64(65535)), try b.constU64(32));
+    return .{ .kind = .scalar, .ty = ty, .val = try b.bitOr(try netWord(self, ip, ip.ty), high) };
+}
+
+pub fn socketEqual(self: *FnLowerer, left: Val, right: Val) !ValueId {
+    const b = &self.b;
+    const lhs = try self.loadThroughRefs(left);
+    const rhs = try self.loadThroughRefs(right);
+    if (lhs.kind != .scalar or rhs.kind != .scalar) return error.UnsupportedConstruct;
+    const same = self.allocVarId();
+    try b.writeVar(same, b.current_block, try b.cmp(.cmp_eq, lhs.val, rhs.val));
+    const wide = try b.createBlock();
+    const done = try b.createBlock();
+    try b.branch(try b.lsr(try b.bitAnd(lhs.val, rhs.val), try b.constU64(63)), wide, done);
+    b.switchToBlock(wide);
+    try b.sealBlock(wide);
+    const mask = try b.constU64(0x7fff_ffff_ffff_ffff);
+    const a = try b.bitAnd(lhs.val, mask);
+    const c = try b.bitAnd(rhs.val, mask);
+    var equal = try b.cmp(.cmp_eq, try b.load64(a, 0), try b.load64(c, 0));
+    inline for (.{ 8, 16 }) |off| equal = try b.bitAnd(equal, try b.cmp(.cmp_eq, try b.load64(a, off), try b.load64(c, off)));
+    try b.writeVar(same, wide, equal);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return b.readVar(same, done);
+}
+
 fn netAddress(self: *FnLowerer, recv: Val) !ValueId {
     const addr = try self.loadThroughRefs(recv);
     if (addr.kind == .agg_ptr) return addr.val;
     const slot = try self.emitEntryAlloca(8, 8);
-    try self.b.store64(slot, addr.val, 0);
-    return slot;
+    const b = &self.b;
+    try b.store64(slot, addr.val, 0);
+    const wide = try b.lsr(addr.val, try b.constU64(63));
+    return b.select(.u64, wide, try b.bitAnd(addr.val, try b.constU64(0x7fff_ffff_ffff_ffff)), slot);
 }
 
 pub fn netWord(self: *FnLowerer, recv: Val, base: TypeId) !ValueId {
     var v = recv;
     while (v.kind == .scalar and v.ty != base) {
         const inner = self.tctx.derefType(v.ty);
-        if (inner == base) return self.b.load32(v.val, 0);
+        if (inner == base) return if (netOwner(self, base) == .IpAddr) self.b.load64(v.val, 0) else self.b.load32(v.val, 0);
         v = try self.emitLoadTyped(v.val, 0, inner);
     }
     if (v.kind == .agg_ptr) return self.b.load32(v.val, 0);
@@ -3716,12 +3833,36 @@ fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIn
     const b = &self.b;
     if (isIpv4Word(self, ty) and args.len == 0) {
         const raw = try netWord(self, recv, ty);
+        if (std.mem.eql(u8, name, "to_ipv6_mapped")) {
+            const slot = try self.emitEntryAlloca(16, 8);
+            try b.store64(slot, try b.constU64(0), 0);
+            try b.store32(slot, try b.constU64(0xffff0000), 8);
+            try b.store32(slot, raw, 12);
+            return Val{ .kind = .agg_ptr, .ty = try self.tctx.internIpv6Addr(self.gpa, self.ws), .val = slot };
+        }
         if (std.mem.eql(u8, name, "octets")) {
             const slot = try self.emitEntryAlloca(4, 4);
             try b.store32(slot, raw, 0);
             return Val{ .kind = .agg_ptr, .ty = try self.tctx.internArray(self.gpa, typeck.TY_U8, 4), .val = slot };
         }
-        if (try ipv4Predicate(b, raw, name)) |pred| return pred;
+        if (try ipv4Predicate(b, raw, name)) |pred| {
+            if (netOwner(self, ty) != .IpAddr) return pred;
+            const v6 = try b.cmp(.cmp_ult, try b.constU64((1 << 63) - 1), raw);
+            const addr = try b.bitAnd(raw, try b.constU64((1 << 63) - 1));
+            const empty = try self.emitEntryAlloca(16, 8);
+            const zero = try b.constU64(0);
+            try b.store64(empty, zero, 0);
+            try b.store64(empty, zero, 8);
+            const ptr = try b.select(.ptr, v6, addr, empty);
+            const first = try b.load64(ptr, 0);
+            const matches = if (std.mem.eql(u8, name, "is_multicast"))
+                try b.cmp(.cmp_eq, try b.bitAnd(first, try b.constU64(255)), try b.constU64(255))
+            else blk: {
+                const end = try b.constU64(if (std.mem.eql(u8, name, "is_loopback")) 1 << 56 else 0);
+                break :blk try b.bitAnd(try b.cmp(.cmp_eq, first, zero), try b.cmp(.cmp_eq, try b.load64(ptr, 8), end));
+            };
+            return Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try b.select(.u64, v6, matches, pred.val) };
+        }
         return null;
     }
     const owner = netOwner(self, ty) orelse return null;
@@ -3766,22 +3907,25 @@ fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIn
         if (std.mem.eql(u8, name, "port")) return Val{ .kind = .scalar, .ty = typeck.TY_U16, .val = try b.bitAnd(try b.load32(addr, 4), try b.constU64(65535)) };
         if (std.mem.eql(u8, name, "ip")) return try self.emitLoadTyped(addr, 0, typeck.TY_U32);
         const ipv4 = std.mem.eql(u8, name, "is_ipv4");
-        if (ipv4 or std.mem.eql(u8, name, "is_ipv6"))
-            return Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try b.constU64(@intFromBool(ipv4)) };
+        if (ipv4 or std.mem.eql(u8, name, "is_ipv6")) {
+            const value = try self.loadThroughRefs(recv);
+            const wide = if (value.kind == .scalar) try b.lsr(value.val, try b.constU64(63)) else try b.constU64(0);
+            return Val{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try b.cmp(.cmp_eq, wide, try b.constU64(@intFromBool(!ipv4))) };
+        }
         return null;
     }
     if (owner != .UdpSocket and owner != .TcpStream and owner != .TcpListener) return null;
     const fd = try netWord(self, recv, ty);
     const zero = try b.constU64(0);
-    const size = try b.constU64(16);
+    const size = try b.constU64(28);
     if (args.len == 0 and std.mem.eql(u8, name, "try_clone")) {
         const socket = if (owner == .UdpSocket) try udpSocketType(self) else try netStruct(self, if (owner == .TcpListener) "$net::TcpListener" else "$net::TcpStream", &.{"fd"}, &.{typeck.TY_I32});
         return try self.fdSyscallResult(try netResult(self, socket), try runtime_helpers.cloneFd(b, fd));
     }
     if (args.len == 1 and owner == .UdpSocket and std.mem.eql(u8, name, "connect")) {
-        const sa = try self.emitEntryAlloca(16, 8);
+        const sa = try self.emitEntryAlloca(32, 8);
         const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[0]), sa);
-        const rc = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 98, &.{ fd, sa, size });
+        const rc = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 98, &.{ fd, sa, try b.load8(sa, 0) });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_VOID), rc);
     }
     if (args.len == 1 and owner == .TcpStream and std.mem.eql(u8, name, "shutdown")) {
@@ -3811,15 +3955,15 @@ fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIn
             const n = try b.syscall(133, &.{ fd, buf.val, buf.len, zero, zero, zero });
             return try self.fdSyscallResult(try netResult(self, typeck.TY_USIZE), n);
         }
-        const sa = try self.emitEntryAlloca(16, 8);
+        const sa = try self.emitEntryAlloca(32, 8);
         const valid = try emitFillSockaddrIn(self, try self.lowerExpr(args[1]), sa);
-        const n = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 133, &.{ fd, buf.val, buf.len, zero, sa, size });
+        const n = try netCall(self, valid, try b.sub(zero, try b.constU64(22)), 133, &.{ fd, buf.val, buf.len, zero, sa, try b.load8(sa, 0) });
         return try self.fdSyscallResult(try netResult(self, typeck.TY_USIZE), n);
     }
     const peek = std.mem.eql(u8, name, "peek_from");
     const receive = owner == .UdpSocket and args.len == 1 and (peek or std.mem.eql(u8, name, "recv_from"));
     if (receive or accept or local_addr) {
-        const sa = try self.emitEntryAlloca(16, 8);
+        const sa = try self.emitEntryAlloca(32, 8);
         const len = try self.emitEntryAlloca(4, 4);
         try b.store32(len, size, 0);
         const n = if (receive) blk: {
@@ -3843,7 +3987,14 @@ fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIn
         if (accept) try b.store32(slot, n, 8);
         try b.store32(slot, try b.load32(sa, 4), addr_offset);
         const port = try b.udiv(try b.load32(sa, 0), try b.constU64(65536));
-        try b.store32(slot, try netSwapPort(self, port), addr_offset + 4);
+        const host_port = try netSwapPort(self, port);
+        try b.store32(slot, host_port, addr_offset + 4);
+        const wide = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, try b.load8(sa, 1), try b.constU64(30)), wide, done);
+        b.switchToBlock(wide);
+        try b.sealBlock(wide);
+        const ip = try b.gep(sa, try b.constU64(8), 1);
+        try b.store64(slot, try packSocketV6(self, ip, host_port), addr_offset);
         try b.jump(done);
         b.switchToBlock(done);
         try b.sealBlock(done);
@@ -4177,6 +4328,19 @@ pub fn commandFd(self: *FnLowerer, stream: Val) !ValueId {
     return error.UnsupportedConstruct;
 }
 
+// The program allocation owns the optional directory after its terminating
+// NUL. Its trailer stores the directory byte count including its terminator,
+// or zero when unset. This keeps argv, Debug and Command moves unchanged.
+pub fn commandProgram(self: *FnLowerer, cmd: Val, program: Val) !void {
+    try self.commandArg(cmd, program);
+    const b = &self.b;
+    const arg = Val{ .kind = .agg_ptr, .val = try b.load64(cmd.val, 0), .ty = try self.tctx.internString(self.gpa) };
+    _ = try self.reserveVec(arg, typeck.TY_U8, try b.constU64(9));
+    const end = try b.add(try b.load64(arg.val, 0), try b.load64(arg.val, 8));
+    try b.store8(end, try b.constU64(0), 0);
+    try b.store64(end, try b.constU64(0), 1);
+}
+
 pub fn commandArg(self: *FnLowerer, cmd: Val, arg: Val) !void {
     const string = try self.tctx.internString(self.gpa);
     const owned = try self.copyBuffer(string, try self.loadThroughRefs(arg));
@@ -4193,8 +4357,15 @@ pub fn spawnCommand(self: *FnLowerer, cmd: Val, comptime defaults: enum { inheri
     const ty = try self.tctx.internResult(self.gpa, child_ty, try self.tctx.internIoError(self.gpa));
     const slot = try self.emitEntryAlloca(self.tctx.layoutOf(ty).size, 8);
     const child = try b.gep(slot, try b.constU64(8), 1);
-    const copy = try self.emitEntryAlloca(48, 8);
+    const copy = try self.emitEntryAlloca(64, 8);
     try self.emitCopyBytes(copy, cmd.val, 24);
+    const program = try b.load64(cmd.val, 0);
+    const end = try b.add(try b.load64(program, 0), try b.load64(program, 8));
+    const count = try b.load64(end, 1);
+    const zero = try b.constU64(0);
+    const unset = try b.cmp(.cmp_eq, count, zero);
+    try b.store64(copy, try b.select(.u64, unset, zero, try b.add(end, try b.constU64(9))), 48);
+    try b.store64(copy, try b.select(.u64, unset, zero, try b.sub(count, try b.constU64(1))), 56);
     inline for (.{ 24, 32, 40 }) |off| {
         const config = try b.load64(cmd.val, off);
         const unspecified = try b.cmp(.cmp_eq, config, try b.constU64(std.math.maxInt(u64) - 3));
@@ -4356,7 +4527,16 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
         if (eql(u8, name, "output")) return try self.commandOutput(recv);
     }
     if (args.len != 1) return null;
-    if (eql(u8, name, "arg")) {
+    if (eql(u8, name, "current_dir")) {
+        const path = try self.coerceToByteSlice(try self.loadThroughRefs(try self.lowerExpr(args[0])));
+        const arg = Val{ .kind = .agg_ptr, .val = try b.load64(recv.val, 0), .ty = try self.tctx.internString(self.gpa) };
+        const len = try b.load64(arg.val, 8);
+        try b.store64(arg.val, try b.add(len, try b.constU64(9)), 8);
+        try self.extendVec(arg, path);
+        try self.pushVec(arg, .{ .kind = .scalar, .ty = typeck.TY_U8, .val = try b.constU64(0) });
+        try b.store64(arg.val, len, 8);
+        try b.store64(try b.add(try b.load64(arg.val, 0), len), try b.add(path.len, try b.constU64(1)), 1);
+    } else if (eql(u8, name, "arg")) {
         try self.commandArg(recv, try self.lowerExpr(args[0]));
     } else if (eql(u8, name, "args")) {
         const input = try self.lowerExpr(args[0]);
@@ -4474,6 +4654,19 @@ pub fn pointerOp(name: []const u8, count: usize, method: bool) ?PointerOp {
     return if (valid) op else null;
 }
 
+fn volatileCopy(self: *FnLowerer, dst: ValueId, src: ValueId, size: u32) !void {
+    const b = &self.b;
+    var offset: u32 = 0;
+    while (offset < size) {
+        const remaining = size - offset;
+        const width: u32 = if (remaining >= 8) 8 else if (remaining >= 4) 4 else 1;
+        const target = try b.fnPtr(try self.helper(if (width == 8) .volatile64 else if (width == 4) .volatile32 else .volatile8));
+        const index = try b.constU64(offset);
+        _ = try b.callIndirect(target, .void, &.{ try b.gep(dst, index, 1), try b.gep(src, index, 1) });
+        offset += width;
+    }
+}
+
 pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const NodeIndex) anyerror!Val {
     const mutable = switch (self.tctx.types.items(.tag)[ptr.ty]) {
         .ptr_mut, .ref_mut => true,
@@ -4502,6 +4695,11 @@ pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const
         }
     } else if (isPairType(self.tctx, ptr.ty)) {
         return error.UnsupportedConstruct;
+    } else if (op == .read_volatile) {
+        const layout = self.tctx.layoutOf(elem);
+        const slot = try self.emitEntryAlloca(@max(layout.size, 1), layout.@"align");
+        try volatileCopy(self, slot, ptr.val, layout.size);
+        return self.emitLoadTyped(slot, 0, elem);
     } else if (args.len == 0) {
         return self.emitSnapshot(ptr.val, elem);
     } else if (op == .slice_from_raw_parts or op == .slice_from_raw_parts_mut) {
@@ -4530,6 +4728,11 @@ pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const
             const tag = self.tctx.types.items(.tag)[dst.ty];
             if ((tag != .ptr_mut and tag != .ref_mut) or !isPtrType(self.tctx, other.ty) or
                 self.tctx.derefType(other.ty) != elem) return error.UnsupportedConstruct;
+            if (runtime_helpers.NestedJit.supported and self.opts.test_panic_addr != 0) {
+                const target = try b.constTyped(.ptr, @intFromPtr(&runtime_helpers.NestedJit.copy));
+                _ = try b.callIndirect(target, .void, &.{ dst.val, src_ptr.val, bytes });
+                return unit;
+            }
             const overlap = op == .copy or op == .copy_to or op == .copy_from;
             try self.moveBytes(dst.val, src_ptr.val, bytes, if (overlap) try b.cmp(.cmp_ult, src_ptr.val, dst.val) else null);
         }
@@ -4549,6 +4752,14 @@ pub fn pointerOperation(self: *FnLowerer, ptr: Val, op: PointerOp, args: []const
             return unit;
         }
         const value = try self.lowerExprWithHint(args[0], elem);
+        if (op == .write_volatile) {
+            const layout = self.tctx.layoutOf(elem);
+            if (layout.size == 0) return unit;
+            const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+            try self.emitStoreTyped(slot, 0, elem, value);
+            try volatileCopy(self, ptr.val, slot, layout.size);
+            return unit;
+        }
         if (op == .replace and value.ty != elem) return error.UnsupportedConstruct;
         const result = if (op == .replace) try self.emitSnapshot(ptr.val, elem) else unit;
         if (self.tctx.layoutOf(elem).size != 0) try self.emitStoreTyped(ptr.val, 0, elem, value);
@@ -4591,7 +4802,7 @@ fn reachesDestructor(self: *FnLowerer, ty: TypeId, seen: *std.AutoHashMapUnmanag
         if (row.tag == .struct_ty) {
             const record = ctx.structs.get(row.a);
             const name = self.ws.interner.get(record.name);
-            if (std.mem.eql(u8, name, "$net::UdpSocket") or std.mem.eql(u8, name, "$net::TcpStream") or std.mem.eql(u8, name, "$net::TcpListener")) return true;
+            if (std.mem.eql(u8, name, "$net::TcpStream") or std.mem.eql(u8, name, "$net::TcpListener")) return true;
             for (ctx.fields.items(.ty)[record.field_start..][0..record.field_len]) |field| {
                 if (try reachesDestructor(self, field, seen)) return true;
             }

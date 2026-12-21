@@ -126,6 +126,19 @@ pub fn implReceiverSubst(
         const param = if (res.items.items(.is_ref_blanket)[item_id]) tctx.derefType(concrete_self) else concrete_self;
         subst = typeck.blanketSubst(res, tctx, item_id, param);
     } else if (impl_node != parser.null_node) {
+        if (concrete_self < tctx.types.len and tctx.types.items(.tag)[concrete_self] == .array and ast.nodes.items(.tag)[ast.implInfo(impl_node).self_ty] == .ty_array) {
+            const params = try typeck.extractImplGenericParams(gpa, ws, fi, impl_node);
+            const array = ast.nodes.get(ast.implInfo(impl_node).self_ty);
+            const src = ws.files.items(.src)[fi];
+            const lex = &ws.files.items(.lexed)[fi];
+            for (params.syms[0..params.len], 0..) |sym, i| {
+                const part = ast.nodes.get(if (params.is_const[i]) array.rhs else array.lhs);
+                if (if (params.is_const[i]) part.tag != .expr_path else part.tag != .ty_path) continue;
+                if (part.rhs != part.lhs + 1) continue;
+                if (!std.mem.eql(u8, resolve.tokText(src, lex, part.lhs), ws.interner.get(sym))) continue;
+                if (params.is_const[i]) subst.addConst(sym, tctx.types.items(.b)[concrete_self]) else subst.add(sym, tctx.types.items(.a)[concrete_self]);
+            }
+        }
         if (tctx.fn_sigs.get(item_id)) |sig| {
             const pattern = sig.owner_type_id;
             const base = if (isRawPointer(tctx, pattern)) pattern else tctx.derefAll(pattern);
@@ -535,10 +548,44 @@ pub fn emitGenericEq(self: *FnLowerer, lv_in: Val, rv_in: Val) anyerror!ValueId 
 }
 
 pub fn emitEqBody(self: *FnLowerer, lv: Val, rv: Val) anyerror!ValueId {
+    const net = @import("stdlib.zig");
+    if (lv.kind == .scalar and rv.kind == .scalar and net.netOwner(self, lv.ty) == .SocketAddr and net.netOwner(self, rv.ty) == .SocketAddr)
+        return net.socketEqual(self, lv, rv);
+    if (lv.kind == .scalar and rv.kind == .scalar and net.netOwner(self, lv.ty) == .IpAddr and net.netOwner(self, rv.ty) == .IpAddr) {
+        const builder = &self.b;
+        const mask = try builder.constU64((1 << 63) - 1);
+        const both = try builder.cmp(.cmp_ult, mask, try builder.bitAnd(lv.val, rv.val));
+        const compare = try builder.createBlock();
+        const done = try builder.createBlock();
+        const result = self.allocVarId();
+        try builder.writeVar(result, builder.current_block, try builder.cmp(.cmp_eq, lv.val, rv.val));
+        try builder.branch(both, compare, done);
+        builder.switchToBlock(compare);
+        try builder.sealBlock(compare);
+        const len = try builder.constU64(16);
+        const eq = try builder.call(try net.ensureBytesEqFn(self.gpa, self.out), .u64, &.{ try builder.bitAnd(lv.val, mask), len, try builder.bitAnd(rv.val, mask), len });
+        try builder.writeVar(result, compare, eq);
+        try builder.jump(done);
+        builder.switchToBlock(done);
+        try builder.sealBlock(done);
+        return builder.readVar(result, done);
+    }
     if (lv.kind == .int128 or rv.kind == .int128) return (try self.wideBinary(.eq_eq, lv, rv)).val;
     const ty = self.tctx.derefAll(lv.ty);
     if (ty >= self.tctx.types.len) return self.b.cmp(.cmp_eq, try self.toScalar(lv), try self.toScalar(rv));
     const tag = self.tctx.types.items(.tag)[ty];
+    if (lv.ty == rv.ty and (tag == .struct_ty or tag == .enum_ty)) dispatch: {
+        const owner = self.tctx.structNameSym(ty) orelse break :dispatch;
+        const trait_sym = self.ws.interner.lookup("PartialEq") orelse break :dispatch;
+        const method = self.ws.interner.lookup("eq") orelse break :dispatch;
+        const item = self.lookupTraitMethod(ty, owner, trait_sym, method) orelse break :dispatch;
+        const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, ty, @splat(typeck.TY_ERROR), @splat(0), true);
+        if (spec.param_len != 2 or !spec.params[0].self_is_ref or spec.ret_ty != typeck.TY_BOOL or
+            self.tctx.derefType(spec.params[1].ty) != ty) break :dispatch;
+        const id = try ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
+        const rhs = try self.referenceValue(rv, false);
+        return (try self.emitPreEvaluatedCall(id, lv, &.{rhs})).val;
+    }
     if (lv.kind == .slice or rv.kind == .slice or tag == .vec_ty or tag == .string_ty or tag == .array or tag == .cow_ty) {
         return self.sequenceEq(try self.coerceToByteSlice(lv), try self.coerceToByteSlice(rv));
     }
@@ -1749,4 +1796,44 @@ pub fn debugField(self: *FnLowerer, dest: Val, index: usize, name: SymId, base: 
         try self.formatLiteral(dest, ": ");
     }
     try self.formatValue(dest, try self.emitLoadTyped(base, offset, ty), "?");
+}
+
+// The resolver records the impl but arrays have no nominal owner for its members.
+pub fn registerArrays(gpa: Allocator, ws: *workspace.Workspace, res: *resolve.ResolveResult) !void {
+    var cloned = false;
+    errdefer if (cloned) res.items.deinit(gpa);
+    for (res.trait_impls.items) |row| {
+        if (row.self_type != .empty) continue;
+        const fi = row.file_id;
+        const ast = &ws.files.items(.ast)[fi];
+        const info = ast.implInfo(row.impl_node);
+        if (info.self_ty == parser.null_node or ast.nodes.items(.tag)[info.self_ty] != .ty_array) continue;
+        for (info.members) |member| {
+            if (ast.nodes.items(.tag)[member] != .item_fn) continue;
+            const name = resolve.tokText(ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi], ast.fnInfo(member).name_tok);
+            if (!cloned) {
+                res.items = try res.items.clone(gpa);
+                cloned = true;
+            }
+            try res.items.append(gpa, .{ .kind = .method_def, .name = try ws.interner.intern(gpa, name), .scope = row.scope, .owner_type = .empty, .trait_name = row.trait_name, .file_id = fi, .ast_node = member, .impl_node = row.impl_node, .resolved = true });
+        }
+    }
+}
+
+pub fn arrayMethod(self: *FnLowerer, ty: TypeId, trait: ?SymId, name: SymId) !?ItemId {
+    if (ty >= self.tctx.types.len or self.tctx.types.items(.tag)[ty] != .array) return null;
+    var selected: ?ItemId = null;
+    for (self.out.array_methods_start..self.res.items.len) |i| {
+        const row = self.res.items.get(i);
+        if (row.name != name or (trait != null and trait.? != row.trait_name)) continue;
+        const id: ItemId = @intCast(i);
+        if (trait == null and !self.takesReceiver(id)) continue;
+        const subst = try implReceiverSubst(self.gpa, self.ws, self.res, self.tctx, id, ty);
+        const ast = &self.ws.files.items(.ast)[row.file_id];
+        const pattern = ast.implInfo(row.impl_node).self_ty;
+        if (try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, row.file_id, pattern, &subst) != ty) continue;
+        if (selected != null) return error.UnsupportedConstruct;
+        selected = id;
+    }
+    return selected;
 }

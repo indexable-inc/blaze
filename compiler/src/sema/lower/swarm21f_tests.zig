@@ -31,7 +31,7 @@ fn run(src: []const u8) !void {
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
     for (out.test_fns.items) |entry| {
-        const result = try arena.callTest(entry.fn_id);
+        const result = try arena.callTestWithTimeout(entry.fn_id, 5000);
         errdefer std.debug.print("failed {s}\n", .{entry.name});
         try std.testing.expect(result == .passed);
     }
@@ -982,6 +982,516 @@ test "swarm21f downstream struct and call infer distinct const array lengths" {
         \\    assert_eq!(header.bytes[3], 7);
         \\    let other = field(9).unwrap();
         \\    assert_eq!(pair(other), 9);
+        \\}
+    );
+}
+
+test "swarm21f mapped address preserves both octet order and port" {
+    try run(
+        \\use std::net::{Ipv4Addr, SocketAddr};
+        \\#[test] fn check() {
+        \\    let v4 = Ipv4Addr::LOCALHOST;
+        \\    let mapped = v4.to_ipv6_mapped();
+        \\    let bytes = mapped.octets();
+        \\    assert_eq!(bytes[9], 0);
+        \\    assert_eq!(bytes[10], 255);
+        \\    assert_eq!(bytes[11], 255);
+        \\    assert_eq!(bytes[12], v4.octets()[0]);
+        \\    assert_eq!(bytes[15], v4.octets()[3]);
+        \\    let addr = SocketAddr::from((mapped, 42u16));
+        \\    assert_eq!(addr.port(), 42);
+        \\    assert_eq!(SocketAddr::from((bytes, 42u16)), addr);
+        \\}
+    );
+}
+
+test "swarm21f entry field writes update the stored value" {
+    try run(
+        \\use std::collections::HashMap;
+        \\struct Pair { first: u32, second: u32 }
+        \\#[test] fn check() {
+        \\    let mut map: HashMap<u32, Pair> = HashMap::new();
+        \\    let pair = map.entry(1).or_insert(Pair { first: 3, second: 4 });
+        \\    pair.second = 11;
+        \\    pair.second -= pair.first;
+        \\    let again = map.entry(1).or_insert(Pair { first: 0, second: 0 });
+        \\    assert_eq!(again.second, 8);
+        \\    assert_eq!(again.first, 3);
+        \\}
+    );
+}
+
+test "swarm21f nested struct variant checks the inner discriminant" {
+    try run(
+        \\enum Event { Skip, Change { old: u32, new: u32 } }
+        \\fn delta(event: Option<Event>) -> u32 {
+        \\    if let Some(Event::Change { old, new }) = event { return new - old; }
+        \\    0
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(delta(Some(Event::Change { old: 4, new: 9 })), 5);
+        \\    assert_eq!(delta(Some(Event::Skip)), 0);
+        \\    assert_eq!(delta(None), 0);
+        \\}
+    );
+}
+
+test "swarm21f mutable stream suffix leaves the prefix intact" {
+    try run(
+        \\use std::io::{Read, Write};
+        \\use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+        \\#[test] fn check() {
+        \\    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        \\    let mut tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        \\    let (mut rx, _) = listener.accept().unwrap();
+        \\    tx.write_all(&[7u8, 8]).unwrap();
+        \\    drop(tx);
+        \\    let mut buf = [3u8; 3];
+        \\    let start = 1usize;
+        \\    rx.read_exact(&mut buf[start..]).unwrap();
+        \\    assert_eq!(buf, [3u8, 7, 8]);
+        \\}
+    );
+}
+
+test "swarm21f child working directory is local to the command" {
+    try run(
+        \\use std::process::Command;
+        \\#[test] fn check() {
+        \\    let before = std::env::current_dir().unwrap();
+        \\    let mut cmd = Command::new("/bin/sh");
+        \\    cmd.current_dir("/").arg("-c").arg("test \"$PWD\" = /");
+        \\    let mut child = cmd.spawn().unwrap();
+        \\    assert!(child.wait().unwrap().success());
+        \\    assert_eq!(std::env::current_dir().unwrap(), before);
+        \\}
+    );
+}
+
+test "swarm21f producer determines mutable closure argument and iteration type" {
+    try run(
+        \\fn apply<T>(mut make: impl FnMut() -> T, mut visit: impl FnMut(&mut T)) {
+        \\    let mut data = make();
+        \\    visit(&mut data);
+        \\}
+        \\fn each<T>(make: impl FnMut() -> Vec<T>, mut visit: impl FnMut(&mut T)) {
+        \\    apply(make, |values| {
+        \\        assert_eq!(values.len(), 2);
+        \\        for value in values { visit(value); }
+        \\    });
+        \\}
+        \\fn check_value(value: &mut u32) { assert_eq!(*value, 7); }
+        \\#[test] fn check() {
+        \\    each(|| vec![7u32, 7], &check_value);
+        \\}
+    );
+}
+
+test "swarm21f returning a file inside a record preserves its descriptor" {
+    try run(
+        \\use std::fs::File;
+        \\use std::io::Read;
+        \\struct Reader { file: File }
+        \\fn reader() -> Reader {
+        \\    let file = File::open("/dev/null").unwrap();
+        \\    let owner = Reader { file };
+        \\    return owner;
+        \\}
+        \\#[test] fn check() {
+        \\    let mut owner = reader();
+        \\    let mut buf = [0u8; 1];
+        \\    assert_eq!(owner.file.read(&mut buf).unwrap(), 0);
+        \\}
+    );
+}
+
+test "swarm21f file cleanup releases locks on scope exits and replacement" {
+    const io = std.testing.io;
+    var buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "/tmp/blaze_scope_lock_{d}", .{std.c.getpid()});
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
+    file.close(io);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch |err| std.debug.panic("cleanup {s}: {s}", .{ path, @errorName(err) });
+    const src = try std.fmt.allocPrint(std.testing.allocator,
+        \\use std::fs::File;
+        \\fn open_file() -> File {{ File::open("{s}").unwrap() }}
+        \\fn fail() -> Result<(), u32> {{ Err(9) }}
+        \\fn leave(early: bool) -> Result<(), u32> {{
+        \\    let file = open_file();
+        \\    file.try_lock().unwrap();
+        \\    if early {{ return Ok(()); }}
+        \\    fail()?;
+        \\    Ok(())
+        \\}}
+        \\#[test] fn check() {{
+        \\    {{
+        \\        let file = open_file();
+        \\        file.try_lock().unwrap();
+        \\    }}
+        \\    assert!(leave(true).is_ok());
+        \\    assert_eq!(leave(false).unwrap_err(), 9);
+        \\    let mut count = 0;
+        \\    loop {{
+        \\        let file = open_file();
+        \\        file.try_lock().unwrap();
+        \\        count += 1;
+        \\        if count < 2 {{ continue; }}
+        \\        break;
+        \\    }}
+        \\    let mut slot = open_file();
+        \\    slot.try_lock().unwrap();
+        \\    slot = open_file();
+        \\    slot.try_lock().unwrap();
+        \\}}
+    , .{path});
+    defer std.testing.allocator.free(src);
+    try run(src);
+}
+
+test "swarm21f expected success type selects associated trait function" {
+    try run(
+        \\trait Make { fn make() -> Result<Self, u8>; }
+        \\impl Make for u16 { fn make() -> Result<Self, u8> { Ok(7) } }
+        \\fn build() -> Result<u16, u8> {
+        \\    let value: u16 = Make::make()?;
+        \\    Ok(value)
+        \\}
+        \\#[test] fn check() { assert_eq!(build().unwrap(), 7); }
+    );
+}
+
+test "swarm21f references compare record values across allocations" {
+    try run(
+        \\#[derive(PartialEq)] struct Key([u8; 2]);
+        \\#[test] fn check() {
+        \\    let a = Key([1, 2]);
+        \\    let b = Key([1, 2]);
+        \\    assert!(&a == &b);
+        \\    assert!(&a != &Key([1, 3]));
+        \\}
+    );
+}
+
+test "swarm21f chained bitwise operators call record trait implementations" {
+    try run(
+        \\use std::ops::{BitOr, BitAnd};
+        \\#[derive(Clone, Copy)] struct Bits(u8);
+        \\impl BitOr for Bits {
+        \\    type Output = Self;
+        \\    fn bitor(self, rhs: Self) -> Self { Bits(self.0 | rhs.0) }
+        \\}
+        \\impl BitAnd for Bits {
+        \\    type Output = Self;
+        \\    fn bitand(self, rhs: Self) -> Self { Bits(self.0 & rhs.0) }
+        \\}
+        \\#[test] fn check() { assert_eq!(((Bits(3) | Bits(4)) & Bits(6)).0, 6); }
+    );
+}
+
+test "swarm21f datagram descriptors survive record construction and IPv6 round trips" {
+    try run(
+        \\use std::net::UdpSocket;
+        \\struct Endpoint { socket: UdpSocket }
+        \\fn wrap(socket: UdpSocket) -> Endpoint { Endpoint { socket } }
+        \\#[test] fn check() {
+        \\    assert!(UdpSocket::bind("[::1]:65536").is_err());
+        \\    let a = UdpSocket::bind("[::1]:0").map(wrap).unwrap();
+        \\    let addr = a.socket.local_addr().unwrap();
+        \\    assert!(addr.is_ipv6());
+        \\    assert_eq!(a.socket.send_to(b"z", addr).unwrap(), 1);
+        \\    let mut buf = [0u8; 1];
+        \\    let (n, from) = a.socket.recv_from(&mut buf).unwrap();
+        \\    assert_eq!(n, 1);
+        \\    assert_eq!(from, addr);
+        \\    assert_eq!(buf[0], b'z');
+        \\}
+    );
+}
+
+test "scalar patterns inspect borrowed option payloads in tuples" {
+    try run(
+        \\fn classify(data: &[u8]) -> u8 {
+        \\    match (data.get(0), data.len()) {
+        \\        (Some(4), 1) => 1,
+        \\        (Some(5..=8), 1) => 2,
+        \\        _ => 0,
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(classify(&[4]), 1);
+        \\    assert_eq!(classify(&[7]), 2);
+        \\    assert_eq!(classify(&[9]), 0);
+        \\    assert_eq!(classify(&[]), 0);
+        \\}
+    );
+}
+
+test "swarm21f mixed address families preserve predicates across array storage" {
+    try run(
+        \\use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        \\#[test] fn check() {
+        \\    let ips = [IpAddr::V4(Ipv4Addr::new(127,0,0,1)), IpAddr::V6(Ipv6Addr::from([0u8;16]))];
+        \\    assert!(ips[0].is_loopback());
+        \\    assert!(ips[1].is_unspecified());
+        \\    assert_eq!(ips[1], IpAddr::V6(Ipv6Addr::from([0u8;16])));
+        \\    assert!(!ips[1].is_loopback());
+        \\}
+    );
+}
+
+test "swarm21f empty leading variant keeps subsequent integer width" {
+    try run(
+        \\#[test] fn check() {
+        \\    let values = [None, Some(5u16)];
+        \\    assert_eq!(values[1].unwrap().to_be_bytes().len(), 2);
+        \\}
+    );
+}
+
+test "array trait methods bind receiver width" {
+    try run(
+        \\trait Width { fn width(&self) -> usize; fn zeros() -> Self; }
+        \\impl<const N: usize> Width for [u8; N] {
+        \\    fn width(&self) -> usize { N }
+        \\    fn zeros() -> Self { [0u8; N] }
+        \\}
+        \\#[test] fn check() {
+        \\    let x: [u8; 3] = Width::zeros();
+        \\    let y: [u8; 5] = Width::zeros();
+        \\    assert_eq!(x.width(), 3);
+        \\    assert_eq!(y.width(), 5);
+        \\}
+    );
+}
+
+test "swarm21f initially empty option retains a later vector payload" {
+    try run(
+        \\#[test] fn check() {
+        \\    let mut opt = None;
+        \\    for n in [7u8] { opt = Some(vec![n, 2]); }
+        \\    assert_eq!(opt, Some(vec![7u8, 2]));
+        \\}
+    );
+}
+
+test "swarm21f keyed extrema keep first minimum and last maximum" {
+    try run(
+        \\#[test] fn check() {
+        \\    let values = [(3u8,1u8), (3u8,2u8)];
+        \\    assert_eq!(values.iter().min_by_key(|row| row.0).unwrap().1, 1);
+        \\    assert_eq!(values.iter().max_by_key(|row| row.0).unwrap().1, 2);
+        \\}
+    );
+}
+
+test "swarm21f slice extension constrains later unsuffixed pushes" {
+    try run(
+        \\fn encode(input: &[u8]) -> Vec<u8> {
+        \\    let mut data = Vec::new();
+        \\    data.extend_from_slice(input);
+        \\    data.push(0);
+        \\    data
+        \\}
+        \\#[test] fn check() { assert_eq!(encode(b"abc"), b"abc\0"); }
+    );
+}
+
+test "nested flatten and integer distances" {
+    try run(
+        \\#[test] fn check() {
+        \\    let mut parts: Vec<Option<Vec<u8>>> = vec![Some(vec![3u8]), None, Some(vec![4u8, 5u8])];
+        \\    let bytes: Vec<u8> = parts.drain(..).flatten().flatten().collect();
+        \\    assert_eq!(bytes, vec![3u8, 4u8, 5u8]);
+        \\    assert_eq!(3u8.wrapping_neg(), 253u8);
+        \\    assert_eq!((-128i8).abs_diff(127i8), 255u8);
+        \\    assert_eq!(3u128.abs_diff(8u128), 5u128);
+        \\}
+    );
+}
+
+test "swarm21f array loop preserves record stride when a closure shadows a function" {
+    try run(
+        \\struct Record { first: u64, last: u64 }
+        \\fn accept(x: u8) -> bool { x == 1 }
+        \\#[test] fn check() {
+        \\    let a = Record { first: 1, last: 2 };
+        \\    let b = Record { first: 3, last: 4 };
+        \\    let accept = |r: Record| r.last == r.first + 1;
+        \\    for record in [a, b] { assert!(accept(record)); }
+        \\}
+    );
+}
+
+test "swarm21f iterator predicates infer a closure boolean result" {
+    try run(
+        \\#[test] fn check() {
+        \\    let items = [2u8, 4];
+        \\    let contains = |id| items.iter().any(|x| *x == id);
+        \\    assert!(contains(4u8));
+        \\    assert!(!contains(3u8));
+        \\}
+    );
+}
+
+test "array pattern and returned fields constrain sequential generic reads" {
+    try run(
+        \\struct Packet { left: Option<[u8; 2]>, right: Option<[u8; 3]> }
+        \\fn read<const N: usize>(s: &mut &[u8]) -> Result<[u8; N], u8> {
+        \\    let mut bytes = [0u8; N];
+        \\    std::io::Read::read_exact(s, &mut bytes).map_err(|_| 1u8)?;
+        \\    Ok(bytes)
+        \\}
+        \\fn parse(mut s: &[u8]) -> Result<Packet, u8> {
+        \\    let present = match read(&mut s)? { [1] => true, [0] => false, _ => return Err(2) };
+        \\    let (left, right) = if present {
+        \\        (Some(read(&mut s)?), Some(read(&mut s)?))
+        \\    } else { (None, None) };
+        \\    if !s.is_empty() { return Err(3); }
+        \\    Ok(Packet { left, right })
+        \\}
+        \\#[test] fn check() {
+        \\    let p = parse(&[1u8, 2, 3, 4, 5, 6]).unwrap();
+        \\    assert_eq!(p.left.unwrap(), [2u8, 3]);
+        \\    assert_eq!(p.right.unwrap(), [4u8, 5, 6]);
+        \\}
+    );
+}
+
+test "swarm21f constant enum slices outlive the producing call" {
+    try run(
+        \\enum E { A, B(u8), C }
+        \\fn values() -> &'static [E] { &[E::A, E::C] }
+        \\#[test] fn check() {
+        \\    let items = values();
+        \\    assert!(matches!(items[1], E::C));
+        \\}
+    );
+}
+
+test "swarm21f window predicate constrains unsuffixed array literals" {
+    try run(
+        \\#[test] fn check() {
+        \\    let bytes = vec![0u8, 7, 9, 11];
+        \\    let needle = [7, 9];
+        \\    assert!(bytes.windows(needle.len()).any(|part| part == needle));
+        \\}
+    );
+}
+
+test "nested option equality honors user-defined equality" {
+    try run(
+        \\struct Entry { id: u32, cached: u32 }
+        \\impl PartialEq for Entry {
+        \\    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+        \\}
+        \\#[test] fn check() {
+        \\    let a = Some(Entry { id: 1, cached: 2 });
+        \\    assert!(a == Some(Entry { id: 1, cached: 3 }));
+        \\    assert!(a != Some(Entry { id: 2, cached: 2 }));
+        \\}
+    );
+}
+
+test "swarm21f wide range iterator carries through the low word" {
+    try run(
+        \\#[test] fn check() {
+        \\    let start = 18446744073709551615u128;
+        \\    let ids = (start..=start + 2).map(|id| id).collect::<Vec<_>>();
+        \\    assert_eq!(ids.len(), 3);
+        \\    assert_eq!(ids[1], 18446744073709551616u128);
+        \\}
+    );
+}
+
+test "swarm21f idle datagram and stream reads honor short timeouts" {
+    try run(
+        \\use std::io::Read;
+        \\use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+        \\use std::time::Duration;
+        \\#[test] fn check() {
+        \\    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        \\    let mut buf = [0u8; 1];
+        \\    let udp = UdpSocket::bind(addr).unwrap();
+        \\    udp.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+        \\    assert!(udp.recv_from(&mut buf).is_err());
+        \\    let listener = TcpListener::bind(addr).unwrap();
+        \\    let tx = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        \\    let (mut rx, _) = listener.accept().unwrap();
+        \\    rx.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+        \\    assert!(rx.read(&mut buf).is_err());
+        \\    drop(tx);
+        \\}
+    );
+}
+
+test "projected array arguments constrain captured tuple layout" {
+    try run(
+        \\fn check_parts(a: &[u8; 3], b: &[u8; 2]) {
+        \\    assert_eq!(a[2], 3);
+        \\    assert_eq!(b[0], 4);
+        \\}
+        \\#[test] fn check() {
+        \\    let mut pair = ([0; 3], [0; 2]);
+        \\    let mut update = || { pair = ([1u8, 2, 3], [4u8, 5]); };
+        \\    update();
+        \\    check_parts(&pair.0, &pair.1);
+        \\}
+    );
+}
+
+test "volatile pointer operations preserve neighboring bytes" {
+    try run(
+        \\#[test] fn check() {
+        \\    let mut bytes = [1u8, 2, 3];
+        \\    let ptr = &mut bytes[1] as *mut u8;
+        \\    unsafe {
+        \\        ptr.write_volatile(9);
+        \\        assert_eq!(ptr.read_volatile(), 9);
+        \\    }
+        \\    assert_eq!(bytes, [1u8, 9, 3]);
+        \\}
+    );
+}
+
+test "zero-sized drop guards run once on scope exit and early drop" {
+    try run(
+        \\use std::cell::Cell;
+        \\thread_local! {
+        \\    static DROPS: Cell<u32> = const { Cell::new(0) };
+        \\}
+        \\struct Guard;
+        \\impl Drop for Guard {
+        \\    fn drop(&mut self) {
+        \\        DROPS.with(|c| c.set(c.get() + 1));
+        \\    }
+        \\}
+        \\fn enter(early: bool) {
+        \\    let _g = Guard;
+        \\    if early {
+        \\        return;
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    enter(false);
+        \\    enter(true);
+        \\    {
+        \\        let g = Guard;
+        \\        std::mem::drop(g);
+        \\    }
+        \\    DROPS.with(|c| assert_eq!(c.get(), 3));
+        \\}
+    );
+}
+
+test "absent environment value can be formatted in a match arm" {
+    try run(
+        \\#[test] fn check() {
+        \\    let label = "version";
+        \\    let text = match option_env!("OPTIONAL_REVISION") {
+        \\        None => label.to_string(),
+        \\        Some(rev) => format!("{label} ({rev})"),
+        \\    };
+        \\    assert_eq!(text, label);
         \\}
     );
 }

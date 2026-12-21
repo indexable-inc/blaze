@@ -291,7 +291,7 @@ pub const IterSpec = struct {
     } = .none,
     last: ?usize = null,
     mode: IterMode = .elements,
-    flat_map: ?struct { mapper: IterCallable, data: VarId } = null,
+    flat_map: ?struct { mapper: ?IterCallable, data: VarId } = null,
 };
 
 pub const Adapter = struct {
@@ -304,6 +304,8 @@ pub const Consumer = union(enum) {
     extend: Val,
     min,
     max,
+    min_by_key: NodeIndex,
+    max_by_key: NodeIndex,
     fold: struct { init: ?NodeIndex, callable: NodeIndex, fallible: bool },
     next,
     nth: NodeIndex,
@@ -433,9 +435,24 @@ pub fn iteratorSource(self: *FnLowerer, recv: Val, borrow: bool) !?IterSpec {
     if (recv.kind != .slice) {
         switch (self.tctx.types.items(.tag)[ty]) {
             .read_dir_ty => return .{ .source = recv, .builtin = .directory, .index = try self.iteratorCounter(), .end = try self.iteratorCounter() },
-            .range_ty => {
+            .range_ty => range: {
                 const shape = self.tctx.rangeKind(ty);
                 if (!shape.hasStart() or !shape.hasEnd()) return null;
+                const elem = self.tctx.types.items(.a)[ty];
+                if (elem == typeck.TY_U128 or elem == typeck.TY_I128) {
+                    const lo = try self.emitLoadTyped(recv.val, 0, elem);
+                    const hi = try self.emitLoadTyped(recv.val, 16, elem);
+                    const ordered = (try self.wideBinary(.lt_eq, lo, hi)).val;
+                    const distance = try self.wideBinary(.minus, hi, lo);
+                    const length = if (shape.isInclusive()) try self.wideBinary(.plus, distance, try self.const128(elem, 1)) else distance;
+                    // The iteration cursor measures a machine-word offset from the full base.
+                    const zero = try self.b.constU64(0);
+                    const fits = try self.b.cmp(.cmp_eq, length.len, zero);
+                    const valid = if (shape.isInclusive()) try self.b.bitAnd(fits, try self.b.cmp(.cmp_ne, length.val, zero)) else fits;
+                    try self.emitBoundsCheck(try self.b.bitOr(valid, try self.b.cmp(.cmp_eq, ordered, zero)));
+                    source.len = try self.b.select(.u64, ordered, length.val, zero);
+                    break :range;
+                }
                 const lo = try self.b.load64(recv.val, 0);
                 const hi = try self.b.load64(recv.val, 8);
                 const signed = self.tctx.isSigned(self.tctx.types.items(.a)[ty]);
@@ -888,6 +905,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     const is_split = is_matches or is_lines or inclusive or terminator or is_match_indices or (eql(u8, name, "split") and args.len == 1);
     if (previous == null and is_text and !is_split) return null;
     const is_flat_map = eql(u8, name, "flat_map") and args.len == 1;
+    const flatten = eql(u8, name, "flatten") and args.len == 0 and (previous != null or self.tctx.types.items(.tag)[base_ty] == .vec_ty);
     const fallible = eql(u8, name, "try_fold");
     // Plain collections retain their inherent last() returning a reference.
     const iterator_receiver = previous != null or (recv.kind != .slice and base_ty < self.tctx.types.len and switch (self.tctx.types.items(.tag)[base_ty]) {
@@ -905,6 +923,10 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         .{ .any = args[0] }
     else if (args.len == 1 and eql(u8, name, "all"))
         .{ .all = args[0] }
+    else if (args.len == 1 and eql(u8, name, "min_by_key"))
+        .{ .min_by_key = args[0] }
+    else if (args.len == 1 and eql(u8, name, "max_by_key"))
+        .{ .max_by_key = args[0] }
     else if (args.len == 1 and eql(u8, name, "find"))
         .{ .find = args[0] }
     else if (args.len == 1 and eql(u8, name, "for_each"))
@@ -947,7 +969,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     const skip_while = args.len == 1 and eql(u8, name, "skip_while");
     // Keep argv's concrete cursor for constant-time skips and forwarding.
     if (previous == null and self.isArgs(base_ty) and (skip or eql(u8, name, "count"))) return null;
-    if (!step and !is_chain and !cycle and !zip and !start and !is_chunks and !is_windows and !is_split and !is_flat_map and consumer == null and !enumerate and !reverse and !copy and !map and !filter and !filter_map and !take and !skip and !take_while and !skip_while) return null;
+    if (!step and !is_chain and !cycle and !zip and !start and !is_chunks and !is_windows and !is_split and !flatten and !is_flat_map and consumer == null and !enumerate and !reverse and !copy and !map and !filter and !filter_map and !take and !skip and !take_while and !skip_while) return null;
     var source = recv;
     // An untyped lower bound defaults to u64 before the upper bound is
     // visited. Recover the explicit endpoint type before building the cursor.
@@ -1096,13 +1118,13 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         const width = try self.b.select(.u64, try self.b.cmp(.cmp_ult, n, len), n, len);
         const limit = if (spec.reverse) try self.b.sub(hi, width) else try self.b.add(lo, width);
         try self.b.writeVar(if (take != spec.reverse) spec.end else spec.index, self.b.current_block, limit);
-    } else if (is_flat_map) {
+    } else if (is_flat_map or flatten) {
         // Keep a cursor over the current inner buffer across successive next calls.
         spec = .{
             .source = try self.iteratorHandle(spec),
             .index = try self.iteratorCounter(),
             .end = try self.iteratorCounter(),
-            .flat_map = .{ .mapper = self.iterCallable(args[0]), .data = try self.iteratorCounter() },
+            .flat_map = .{ .mapper = if (flatten) null else self.iterCallable(args[0]), .data = try self.iteratorCounter() },
         };
     } else if (reverse) {
         try checkReverse(self, spec);
@@ -1671,7 +1693,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         self.b.switchToBlock(mapped);
         try self.b.sealBlock(mapped);
         const outer = try self.emitLoadTyped(opt.val, 8, self.tctx.types.items(.a)[opt.ty]);
-        const inner = try flat.mapper.invoke(self, outer, typeck.TY_ERROR);
+        const inner = if (flat.mapper) |mapper| try mapper.invoke(self, outer, typeck.TY_ERROR) else outer;
         if (self.iterators.get(inner.val)) |generator| {
             if (generator.builtin != .from_fn or generator.last != null) return error.UnsupportedConstruct;
             // end indicates an active generator. Keep its environment across next calls.
@@ -1796,7 +1818,10 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                 else
                     try self.b.gep(sequence.val, pos, elem_stride);
                 if (source_tag == .range_ty) {
-                    item = .{ .kind = .scalar, .ty = elem, .val = ptr };
+                    item = if (elem == typeck.TY_U128 or elem == typeck.TY_I128)
+                        try self.wideBinary(.plus, try self.emitLoadTyped(sequence.val, 0, elem), .{ .kind = .int128, .ty = elem, .val = pos, .len = try self.b.constU64(0) })
+                    else
+                        .{ .kind = .scalar, .ty = elem, .val = ptr };
                 } else if (map_layout) |layout| {
                     const val_ty = self.tctx.types.items(.b)[source_ty];
                     const val_ptr = try self.b.gep(ptr, try self.b.constU64(layout.value_offset), 1);
@@ -1951,23 +1976,36 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
     }
     item = try self.applyAdapters(spec, spec.last, item, header, done);
     switch (consumer) {
-        .min, .max, .last => {
+        .min, .max, .min_by_key, .max_by_key, .last => {
             // The first yielded item initializes the payload, even after filtering.
             const opt_ty = try self.tctx.internOption(self.gpa, item.ty);
             const layout = self.tctx.layoutOf(opt_ty);
             result = .{ .kind = .agg_ptr, .ty = opt_ty, .val = try self.emitEntryAlloca(layout.size, layout.@"align") };
             if (consumer != .last) {
+                // Evaluate the key once per yielded item, including the first.
+                const keyed = consumer == .min_by_key or consumer == .max_by_key;
+                const key = if (keyed) blk: {
+                    const input = self.tctx.layoutOf(item.ty);
+                    const slot = try self.emitEntryAlloca(input.size, input.@"align");
+                    try self.emitStoreTyped(slot, 0, item.ty, item);
+                    const callable = if (consumer == .min_by_key) consumer.min_by_key else consumer.max_by_key;
+                    break :blk try self.iterCallable(callable).invoke(self, .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, item.ty, false), .val = slot }, typeck.TY_ERROR);
+                } else item;
+                const key_layout = self.tctx.layoutOf(key.ty);
+                const saved = if (keyed) try self.emitEntryAlloca(key_layout.size, key_layout.@"align") else result.val;
+                const offset: u32 = if (keyed) 0 else 8;
                 const compare = try self.b.createBlock();
                 const replace = try self.b.createBlock();
                 try self.b.branch(try self.b.readVar(acc, self.b.current_block), compare, replace);
                 self.b.switchToBlock(compare);
                 try self.b.sealBlock(compare);
-                const best = try self.emitLoadTyped(result.val, 8, item.ty);
-                const less = try self.emitGenericLt(item, best);
+                const best = try self.emitLoadTyped(saved, offset, key.ty);
+                const less = try self.emitGenericLt(key, best);
                 // min keeps the first equal item, max keeps the last.
-                if (consumer == .min) try self.b.branch(less, replace, header) else try self.b.branch(less, header, replace);
+                if (consumer == .min or consumer == .min_by_key) try self.b.branch(less, replace, header) else try self.b.branch(less, header, replace);
                 self.b.switchToBlock(replace);
                 try self.b.sealBlock(replace);
+                if (keyed) try self.emitStoreTyped(saved, offset, key.ty, key);
             }
             try self.emitStoreTyped(result.val, 8, item.ty, item);
             try self.b.writeVar(acc, self.b.current_block, try self.b.constU64(1));
@@ -2144,7 +2182,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
     self.b.switchToBlock(done);
     try self.b.sealBlock(done);
     if (self.ownsDeque(spec) and switch (consumer) {
-        .body, .collect, .count, .sum, .product, .min, .max, .last, .for_each, .extend, .command_args => true,
+        .body, .collect, .count, .sum, .product, .min, .max, .min_by_key, .max_by_key, .last, .for_each, .extend, .command_args => true,
         .fold => |fold| !fold.fallible,
         .next, .nth, .find, .any, .all, .position, .rposition => false,
     }) try self.dropDequeIterator(spec);
@@ -2167,7 +2205,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         try self.b.sealBlock(join);
         return result;
     }
-    if (consumer == .min or consumer == .max or consumer == .last) try self.b.store64(result.val, try self.b.readVar(acc, done), 0);
+    if (consumer == .min or consumer == .max or consumer == .min_by_key or consumer == .max_by_key or consumer == .last) try self.b.store64(result.val, try self.b.readVar(acc, done), 0);
     if (consumer == .any or consumer == .all) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.readVar(acc, done) };
     if (consumer == .count or consumer == .sum or consumer == .product) {
         const ty = if (consumer == .count) typeck.TY_USIZE else if (hint == typeck.TY_F64 or self.tctx.isInt(hint)) hint else self.tctx.derefType(item.ty);
