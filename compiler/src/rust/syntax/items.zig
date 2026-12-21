@@ -31,7 +31,7 @@ pub fn starts(p: *P) bool {
         .kw_unsafe => p.peek(1) != .l_brace,
         .kw_macro_rules => p.peek(1) == .bang and @import("tokens.zig").isIdentLike(p.peek(2)),
         .kw_union => @import("tokens.zig").isIdentLike(p.peek(1)),
-        else => p.word("macro") or (p.word("safe") and (p.peek(1) == .kw_fn or p.peek(1) == .kw_static)) or (p.word("reuse") and @import("tokens.zig").isIdentLike(p.peek(1))),
+        else => (p.word("final") and p.peek(1) == .kw_fn) or p.word("macro") or (p.word("safe") and (p.peek(1) == .kw_fn or p.peek(1) == .kw_static)) or (p.word("reuse") and @import("tokens.zig").isIdentLike(p.peek(1))),
     };
 }
 
@@ -89,7 +89,9 @@ pub fn item(p: *P, outer: L) E!I {
                 }
                 continue;
             },
-            else => if (p.word("safe") and starts(p)) {
+            else => if (p.word("final") and starts(p)) {
+                ff.is_final = true;
+            } else if (p.word("safe") and starts(p)) {
                 f.is_safe = true;
             } else break,
         }
