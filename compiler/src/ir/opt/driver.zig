@@ -46,7 +46,7 @@ fn optimizeStandalone(comptime level: OptLevel, allocator: Allocator, func: *Fun
     return total;
 }
 
-fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: *l1.L1ScratchSlab, module: ?*const Module, layout: bool) !OptStats {
+fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: anytype, module: ?*const Module, layout: bool) !OptStats {
     if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), module, layout);
     var total: OptStats = .{};
     if (func.insts.len == 0 or func.blocks.items.len == 0) return total;
@@ -86,7 +86,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
 const work_pool = @import("../../fast/work_pool.zig");
 
 // Only durable output buffers use the potentially single-threaded module allocator.
-const OutputAllocator = struct {
+pub const OutputAllocator = struct {
     child: Allocator,
     mutex: std.Io.Mutex = .init,
 
@@ -106,7 +106,7 @@ const OutputAllocator = struct {
         self.child.rawFree(bytes, alignment, ra);
     }
 
-    fn allocator(self: *@This()) Allocator {
+    pub fn allocator(self: *@This()) Allocator {
         // Release CLI allocations already synchronize inside libc. Avoid
         // serializing every worker on one mutex for durable SSA buffers.
         if (@import("builtin").link_libc and self.child.vtable == std.heap.c_allocator.vtable) return self.child;
@@ -132,6 +132,79 @@ pub const OptimizeOptions = struct {
     hot_cold_layout: bool = true,
 };
 
+pub const chase = @import("../../fast/chase_lev.zig");
+// Closed frontier: all jobs are published before dispatch, so no pending
+// counter or idle spin is needed. A thief takes the opposite end. Reserve
+// lookahead by popping it before reading mutable instruction storage.
+pub fn dispatch(team: *work_pool.WorkPool, mod: *const Module, order: []usize, ctx: anytype, comptime run: anytype) !void {
+    const Queue = chase.Deque(usize, 1024);
+    const Batch = struct {
+        queues: []Queue,
+        jobs: []const usize,
+        width: usize,
+        module: *const Module,
+        context: @TypeOf(ctx),
+        fn take(self: *@This(), id: usize) ?usize {
+            if (self.queues[id].pop()) |i| return i;
+            for (1..self.queues.len) |d| if (self.queues[(id + d) % self.queues.len].steal()) |i| return i;
+            return null;
+        }
+        fn drive(self: *@This(), id: usize, _: *work_pool.WorkerCtx) void {
+            var core: chase.CoreScratch = undefined;
+            core.init(std.heap.smp_allocator);
+            defer core.deinit();
+            var next = self.take(id);
+            while (next) |start| {
+                const stop = @min(start + self.width, self.jobs.len);
+                next = self.take(id);
+                for (start..stop) |k| {
+                    const ahead = if (k + 1 < stop) k + 1 else next;
+                    if (ahead) |j| prefetch(&self.module.functions.items[self.jobs[j]]);
+                    run(self.context, self.jobs[k], id, &core);
+                    core.reset();
+                }
+            }
+        }
+    };
+    const n = team.threadCount();
+    const a = std.heap.smp_allocator;
+    const queues = try a.alloc(Queue, n);
+    defer a.free(queues);
+    for (queues) |*q| q.reset();
+    const width = 1 + (order.len - 1) / (n * 1024);
+    var batch = Batch{ .queues = queues, .jobs = order, .module = mod, .width = width, .context = ctx };
+    var start: usize = 0;
+    while (start < order.len) : (start += width) try queues[(start / width) % n].push(start);
+    team.parallelFor(n, &batch, Batch.drive);
+}
+
+// Keep the existing per-allocation stats when borrowing a scheduler lane.
+const Meter = struct {
+    core: *chase.CoreScratch,
+    stats: *OptStats,
+    fn reset(self: *Meter) void {
+        self.core.reset();
+    }
+    fn allocator(self: *Meter) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = Allocator.noFree } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Meter = @ptrCast(@alignCast(ctx));
+        const ptr = self.core.allocator().rawAlloc(len, alignment, ra) orelse return null;
+        if (@intFromPtr(ptr) -% @intFromPtr(&self.core.buf) < self.core.buf.len) self.stats.l1_slab_hits += 1 else self.stats.l1_overflow_allocs += 1;
+        return ptr;
+    }
+};
+
+pub fn prefetch(f: *const Function) void {
+    if (f.insts.len != 0) @prefetch(f.insts.items(.op).ptr, .{ .locality = 3, .rw = .read });
+}
+
+pub fn finish(allocator: Allocator, module: *Module, i: usize, core: *chase.CoreScratch) !void {
+    _ = try optimizeFuncWithSlab(.release, allocator, &module.functions.items[i], core, module, true);
+    core.reset();
+}
+
 // A null level selects read-only validation.
 pub fn runBatch(
     comptime level: ?OptLevel,
@@ -144,95 +217,78 @@ pub fn runBatch(
     layout: bool,
 ) (if (level != null) anyerror else ValidateError)!OptStats {
     const Failure = if (level != null) anyerror else ValidateError;
+
+    _ = slabs_opt;
     const Batch = struct {
-        order: []usize,
-        claimed: []std.atomic.Value(bool),
         mod: @TypeOf(module),
         output: OutputAllocator,
-        slabs: *l1.L1SlabPool,
-        layout_enabled: bool,
-        errors: []?Failure,
         stats: []OptStats,
+        errors: []?Failure,
 
-        fn heavier(mod: *const Module, a: usize, b: usize) bool {
-            return mod.functions.items[a].insts.len > mod.functions.items[b].insts.len;
+        layout_enabled: bool,
+        fn lighter(mod: *const Module, a: usize, b: usize) bool {
+            return mod.functions.items[a].insts.len < mod.functions.items[b].insts.len;
         }
-
-        fn run(self: *@This(), index: usize, worker: *work_pool.WorkerCtx) void {
-            const id = worker.worker_id;
+        fn one(self: *@This(), i: usize, id: usize, core: *chase.CoreScratch) void {
             if (self.errors[id] != null) return;
-            // An optimizer permanently claims its index before replacing buffers.
-            // The one lookahead reader can borrow an unclaimed index briefly.
-            if (level == null) {
-                l1.FrontierPrefetch.prefetchFunctionAhead(self.mod.functions.items, self.order, index);
-            } else {
-                const ahead = index + l1.PREFETCH_DISTANCE;
-                if (ahead < self.order.len and !self.claimed[ahead].swap(true, .acquire)) {
-                    l1.FrontierPrefetch.prefetchFunctionAhead(self.mod.functions.items, self.order, index);
-                    self.claimed[ahead].store(false, .release);
-                }
-                while (self.claimed[index].swap(true, .acquire)) std.atomic.spinLoopHint();
-            }
-            const slab = self.slabs.slabFor(id);
-            defer slab.reset();
-            const f = &self.mod.functions.items[self.order[index]];
+            const f = &self.mod.functions.items[i];
             if (level) |mode| {
-                const stats = optimizeFuncWithSlab(mode, self.output.allocator(), f, slab, self.mod, self.layout_enabled) catch |err| {
+                var meter = Meter{ .core = core, .stats = &self.stats[id] };
+                const stats = optimizeFuncWithSlab(mode, self.output.allocator(), f, &meter, self.mod, self.layout_enabled) catch |err| {
                     self.errors[id] = err;
                     return;
                 };
                 mergeStats(&self.stats[id], stats);
-            } else {
-                validateFuncWithScratch(slab.allocator(), f, self.mod) catch |err| {
-                    self.errors[id] = err;
-                };
-            }
+            } else validateFuncWithScratch(core.allocator(), f, self.mod) catch |err| {
+                self.errors[id] = err;
+            };
         }
     };
     const indices = try allocator.alloc(usize, module.functions.items.len);
     defer allocator.free(indices);
-    var count: usize = 0;
+    var n: usize = 0;
     for (0..indices.len) |i| {
         if (modified) |mask| if (!mask[i]) continue;
-        indices[count] = i;
-        count += 1;
+        indices[n] = i;
+        n += 1;
     }
-    const order = indices[0..count];
-    const claimed = try allocator.alloc(std.atomic.Value(bool), if (level == null) 0 else count);
-    defer allocator.free(claimed);
-    @memset(claimed, .init(false));
-    std.mem.sortUnstable(usize, order, module, Batch.heavier);
-    const lease = if (pool_opt == null) work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), jobs) catch |err| {
+    const order = indices[0..n];
+    if (n == 0) return .{};
+    const lease = if (n >= 16 and pool_opt == null) work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), jobs) catch |err| {
         if (level != null) return err;
         return error.OutOfMemory;
     } else null;
     defer if (lease) |owned| owned.release();
-    const pool = pool_opt orelse lease.?.pool;
-    var local_slabs = if (slabs_opt == null) try l1.L1SlabPool.init(std.heap.smp_allocator, std.heap.smp_allocator, pool.threadCount()) else null;
-    defer if (local_slabs) |*owned| owned.deinit();
-    const errors = try allocator.alloc(?Failure, pool.threadCount());
+    const team = if (lease) |owned| owned.pool else pool_opt;
+    const lanes = if (n < 16) 1 else team.?.threadCount();
+    const errors = try allocator.alloc(?Failure, lanes);
     defer allocator.free(errors);
     @memset(errors, null);
-    const worker_stats = try allocator.alloc(OptStats, pool.threadCount());
-    defer allocator.free(worker_stats);
-    @memset(worker_stats, .{});
-    var batch = Batch{
-        .errors = errors,
-        .stats = worker_stats,
-        .order = order,
-        .claimed = claimed,
-        .mod = module,
-        .output = .{ .child = allocator },
-        .slabs = slabs_opt orelse &local_slabs.?,
-        .layout_enabled = layout,
-    };
-    pool.parallelForLpt(order.len, &batch, Batch.run);
-    var total: OptStats = .{};
-    for (batch.errors, batch.stats) |failure, stats| {
-        if (failure) |err| return err;
-        mergeStats(&total, stats);
+    const stats = try allocator.alloc(OptStats, lanes);
+    defer allocator.free(stats);
+    @memset(stats, .{});
+    var batch = Batch{ .mod = module, .output = .{ .child = allocator }, .stats = stats, .errors = errors, .layout_enabled = layout };
+    if (lanes == 1) {
+        var core: chase.CoreScratch = undefined;
+        core.init(std.heap.smp_allocator);
+        defer core.deinit();
+        for (order, 0..) |i, k| {
+            if (k + 1 < n) prefetch(&module.functions.items[order[k + 1]]);
+            batch.one(i, 0, &core);
+            core.reset();
+        }
+    } else {
+        std.mem.sortUnstable(usize, order, module, Batch.lighter);
+        dispatch(team.?, module, order, &batch, Batch.one) catch |err| {
+            if (level != null) return err;
+            return error.OutOfMemory;
+        };
     }
-    if (local_slabs) |*owned| total.recordSlab(owned.collectStats());
+    var total: OptStats = .{};
+    for (errors, stats) |failure, st| {
+        if (failure) |err| return err;
+        mergeStats(&total, st);
+    }
     return total;
 }
 
@@ -242,15 +298,17 @@ pub fn optimizeModule(allocator: Allocator, module: *Module) !OptStats {
 
 pub fn optimizeModuleWithOptions(allocator: Allocator, module: *Module, opts: OptimizeOptions) !OptStats {
     if (opts.level == .dev) return runBatch(.dev, allocator, module, null, opts.jobs, null, null, opts.hot_cold_layout);
-    const parallel = opts.jobs != 0 or module.functions.items.len >= 12;
-    const lease = if (parallel) try work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), opts.jobs) else null;
+    return rounds(allocator, module, opts, null);
+}
+
+pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pending: ?*[]bool) !OptStats {
+    const lease = if (module.functions.items.len >= 16) try work_pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), opts.jobs) else null;
     defer if (lease) |owned| owned.release();
-    const workers = if (lease) |owned| owned.pool.threadCount() else 1;
-    var slab_pool = try l1.L1SlabPool.init(std.heap.smp_allocator, std.heap.smp_allocator, workers);
-    defer slab_pool.deinit();
     var total: OptStats = .{};
     const changes = try allocator.alloc(bool, module.functions.items.len + spec.max_clones);
-    defer allocator.free(changes);
+    errdefer if (pending != null) allocator.free(changes);
+    defer if (pending == null) allocator.free(changes);
+    if (pending) |p| p.* = changes;
     @memset(changes, true);
     for (0..4) |round| {
         if (round != 0) {
@@ -260,17 +318,18 @@ pub fn optimizeModuleWithOptions(allocator: Allocator, module: *Module, opts: Op
             if (inlined == 0 and module.functions.items.len == before) break;
         }
         const modified = changes[0..module.functions.items.len];
-        if (lease) |owned| {
-            mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, owned.pool, &slab_pool, opts.hot_cold_layout));
-        } else {
-            for (module.functions.items, modified) |*f, changed| {
-                if (!changed) continue;
-                const slab = slab_pool.slabFor(0);
-                defer slab.reset();
-                mergeStats(&total, try optimizeFuncWithSlab(.release, allocator, f, slab, module, opts.hot_cold_layout));
+        // A call-free module cannot inline or specialize. Otherwise leave
+        // only the last tracked cleanup for the emitting worker.
+        if (pending != null) {
+            if (round == 3) break;
+            if (round == 0) {
+                for (module.functions.items) |*f| {
+                    const ops = f.insts.items(.op);
+                    if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
+                } else break;
             }
         }
+        mergeStats(&total, try runBatch(.release, allocator, module, modified, opts.jobs, if (lease) |owned| owned.pool else null, null, opts.hot_cold_layout));
     }
-    total.recordSlab(slab_pool.collectStats());
     return total;
 }
