@@ -43,7 +43,8 @@ pub const FnFlags = packed struct(u32) {
     is_extern: bool = false,
     is_default: bool = false,
     variadic: bool = false,
-    _: u24 = 0,
+    is_final: bool = false,
+    _: u23 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,
