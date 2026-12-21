@@ -54,6 +54,7 @@ pub fn expansionFailure(tmp: Allocator, io: Io, path: Bytes, pkg: ?Target.Packag
 }
 
 pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
+    if (builtin.os.tag == .windows and !test_mode and args.len == 1 and eq(args[0], @import("worker/windows.zig").marker)) return @import("worker/windows.zig").entry(init.io);
     if (!test_mode and args.len != 0 and eq(args[0], "--gpu=metal")) {
         if (args.len != 2) return diagnose("usage: blaze run --gpu=metal FILE", .{});
         return @import("gpu_cmd.zig").execute(init.gpa, init.io, args[1], null, stdout);
@@ -421,6 +422,7 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
             .module = &lowered.module,
             .tests = lowered.test_fns.items,
             .cache_path = cache_path,
+            .jobs = shared.jobs,
             .timeout_ms = timeout_ms,
             .panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
             .ignored = &ignored,
@@ -445,11 +447,53 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
     }
     var lazy: jit.Lazy = undefined;
     var engine: demand_jit.LazyJitEngine = undefined;
-    var compiled = if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, if (linux_jit) .linux_jit else .native);
+    var compiled = if (test_mode) try execution.compileTests(gpa, &lowered.module) else if (lazy_slots) aarch64.CompiledModule{} else if (demand) try lazy.prepare(gpa, &lowered.module) else try aarch64.compileModule(gpa, &lowered.module, if (linux_jit) .linux_jit else .native);
     defer if (demand) lazy.deinit();
     if (demand) state.attach(&lazy, &lowered);
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
+
+    if (test_mode) {
+        const t6_tests = Io.Clock.Timestamp.now(io, .boot);
+        const pool = try execution.startTests(tmp, &compiled, lowered.test_fns.items, .{ .io = io, .jobs = shared.jobs, .timeout_ms = timeout_ms, .argc = argc, .argv_ptr = @intFromPtr(argv.ptr), .climb_progress = climb_progress });
+        defer pool.stop();
+        var passed: usize = 0;
+        var failed: usize = 0;
+        for (lowered.test_fns.items, 0..) |entry, index| {
+            if (entry.ignored) {
+                ignored += 1;
+                if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.name});
+                continue;
+            }
+            const measured = try pool.get(index);
+            const outcome = measured.status;
+            const ok = outcome == .pass;
+            // Climb can hit its crate deadline before the buffered suite report.
+            // Publish each completed failure while its test name is available.
+            if (!ok and target.json_errors) {
+                // A positional writer would overwrite earlier failures on redirection.
+                var buffer: [4096]u8 = undefined;
+                var stderr: Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
+                try typeck.writeJsonDiagnostic(&stderr.interface, .{
+                    .kind = if (outcome == .timeout) "TestTimeout" else "TestFailed",
+                    .file = path,
+                    .fn_name = entry.name,
+                    .symbol = entry.name,
+                    .message = if (outcome == .timeout) "test exceeded its execution deadline" else "JIT test failed",
+                });
+                try stderr.interface.flush();
+            }
+            if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = outcome, .duration_ms = measured.duration_ms });
+            if (outcome == .timeout) {
+                failed += 1;
+                if (!unified) try stdout.print("test {s} ... TIMEOUT ({d} ms)\n", .{ entry.name, timeout_ms });
+                continue;
+            }
+            if (ok) passed += 1 else failed += 1;
+            if (!unified) try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
+        }
+        return execution.testReport(io, &view, stdout, shared.stats, parse_ms, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6_tests, Io.Clock.Timestamp.now(io, .boot) });
+    }
 
     var loaded: jit.JitArena = undefined;
     const arena = if (lazy_slots) blk: {
@@ -467,46 +511,6 @@ pub fn execute(gpa: Allocator, io: Io, environ: std.process.Environ, args: []con
 
     std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
     std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
-
-    if (test_mode) {
-        var passed: usize = 0;
-        var failed: usize = 0;
-        for (lowered.test_fns.items) |entry| {
-            if (entry.ignored) {
-                ignored += 1;
-                if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.name});
-                continue;
-            }
-            if (climb_progress) try Io.File.stderr().writeStreamingAll(io, @import("../climb/mod.zig").test_start);
-            const start = Io.Clock.Timestamp.now(io, .boot);
-            const outcome = try execution.runTest(arena, entry, timeout_ms);
-            const ok = outcome == .pass;
-            // Climb can hit its crate deadline before the buffered suite report.
-            // Publish each completed failure while its test name is available.
-            if (!ok and target.json_errors) {
-                // A positional writer would overwrite earlier failures on redirection.
-                var buffer: [4096]u8 = undefined;
-                var stderr: Io.File.Writer = .initStreaming(.stderr(), io, &buffer);
-                try typeck.writeJsonDiagnostic(&stderr.interface, .{
-                    .kind = if (outcome == .timeout) "TestTimeout" else "TestFailed",
-                    .file = path,
-                    .fn_name = entry.name,
-                    .symbol = entry.name,
-                    .message = if (outcome == .timeout) "test exceeded its execution deadline" else "JIT test failed",
-                });
-                try stderr.interface.flush();
-            }
-            if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = outcome, .duration_ms = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot)) });
-            if (outcome == .timeout) {
-                failed += 1;
-                if (!unified) try stdout.print("test {s} ... TIMEOUT ({d} ms)\n", .{ entry.name, timeout_ms });
-                continue;
-            }
-            if (ok) passed += 1 else failed += 1;
-            if (!unified) try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
-        }
-        return execution.testReport(io, &view, stdout, shared.stats, parse_ms, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
-    }
 
     const main_id = lowered.main_fn orelse {
         return diagnose("no `fn main` found in {s}", .{path});

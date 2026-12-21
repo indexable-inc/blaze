@@ -202,7 +202,7 @@ fn runOs(store: env.Store, e: env.Entry, args: []const Bytes) !u8 {
 }
 
 const sfi = @import("../accel/in_daemon_sfi.zig");
-const sandbox_init = @import("../store/os_fast.zig").sandbox_init;
+const worker = @import("worker/client.zig");
 
 // The guest ABI receives only a bounded argv and capability environment at
 // heap offset zero: argc (u32 LE), NUL-terminated argv, then BLAZE_CAP_FLAGS.
@@ -222,39 +222,14 @@ fn runGuest(store: env.Store, e: env.Entry, args: []const Bytes, out: *std.Io.Wr
     for (args) |arg| try w.print("{s}\x00", .{arg});
     try w.print("BLAZE_CAP_FLAGS={d}\x00\x00", .{e.cap_flags});
 
-    // Guard faults and unbounded loops are confined to the child. The
-    // hostcall ring caps output at 4096 bytes, plus a one-byte exit trailer.
-    var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
-    defer _ = std.c.close(fds[0]);
-    const pid = @import("../codegen/executable_memory.zig").fork();
-    if (pid == 0) {
-        _ = std.c.close(fds[0]);
-        _ = std.c.alarm(5);
-        var guest = sfi.loadGuest(words) catch std.c._exit(1);
-        if (sandbox_init("(version 1)(deny default)", 0, null) != 0) std.c._exit(2);
-        @memcpy(guest.heap(), &input);
-        const result = sfi.invoke(&guest, e.cap_flags, 0) catch std.c._exit(3);
-        const code: u8 = @truncate(result.value);
-        if (std.c.write(fds[1], result.stdout.ptr, result.stdout.len) != result.stdout.len or std.c.write(fds[1], std.mem.asBytes(&code), 1) != 1) std.c._exit(4);
-        std.c._exit(0);
-    }
-    _ = std.c.close(fds[1]);
-    if (pid < 0) return error.ForkFailed;
-    var buf: [4097]u8 = undefined;
-    var len: usize = 0;
-    while (len < buf.len) {
-        const n = std.c.read(fds[0], buf[len..].ptr, buf.len - len);
-        if (n < 0 and std.c.errno(n) == .INTR) continue;
-        if (n <= 0) break;
-        len += @intCast(n);
-    }
-    var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0) if (std.c.errno(-1) != .INTR) return error.WaitFailed;
-    if (status & 0x7f == @backingInt(std.c.SIG.ALRM)) return error.GuestTimeout;
-    if (status != 0 or len == 0) return error.GuestFailed;
-    try out.writeAll(buf[0 .. len - 1]);
-    return buf[len - 1];
+    const result = worker.sandbox(store.arena, .{ .env = .{ .image = image, .input = &input, .caps = e.cap_flags } }) catch |err| switch (err) {
+        error.Timeout => return error.GuestTimeout,
+        error.Disconnected => return error.GuestFailed,
+        else => return err,
+    };
+    const code = std.math.cast(u8, result.value) orelse return error.GuestFailed;
+    try out.writeAll(result.stdout);
+    return code;
 }
 
 test "e2e_tests. env exec preserves child flags after separator" {

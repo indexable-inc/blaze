@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -225,31 +224,15 @@ pub fn invoke(a: Allocator, arena: *jit.JitArena, image: images.Image, engine: ?
     }
 }
 
-const TestExit = enum(u8) { invocation_failed = 101, timeout, pass, fail };
+const pool = @import("worker/pool.zig");
+pub const compileTests = @import("worker/image.zig").compile;
 
-// A native fault must not take down the harness or count as an expected
-// panic. The child inherits the compiled image, argv and descriptors. Its
-// timer can only interrupt the JIT thread, never a parked compiler worker.
-pub fn runTest(arena: *const jit.JitArena, entry: lower.LoweredTest, timeout_ms: u32) !report.TestStatus {
-    if (comptime builtin.cpu.arch != .aarch64 or (!builtin.os.tag.isDarwin() and builtin.os.tag != .linux))
-        return error.UnsupportedPlatform;
-    const pid = @import("../codegen/executable_memory.zig").fork();
-    if (pid < 0) return error.ForkFailed;
-    if (pid == 0) {
-        const outcome = arena.callTestWithTimeout(entry.fn_id, timeout_ms) catch std.c._exit(@backingInt(TestExit.invocation_failed));
-        if (outcome == .timed_out) std.c._exit(@backingInt(TestExit.timeout));
-        const ok = if (entry.should_panic) outcome == .panicked else outcome == .passed;
-        std.c._exit(@backingInt(if (ok) TestExit.pass else TestExit.fail));
-    }
-    var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0) {
-        if (std.c.errno(-1) != .INTR) return error.WaitFailed;
-    }
-    if (status & 0x7f != 0) return .fail;
-    return switch (status >> 8) {
-        @backingInt(TestExit.invocation_failed) => error.TestInvocationFailed,
-        @backingInt(TestExit.timeout) => .timeout,
-        @backingInt(TestExit.pass) => .pass,
-        else => .fail,
+pub const TestLocation = enum { guest, worker };
+
+pub fn startTests(a: Allocator, code: *const aarch64.CompiledModule, tests: []const lower.LoweredTest, options: pool.Options) !*pool.Pool {
+    const location: TestLocation = .worker;
+    return switch (location) {
+        .worker => pool.Pool.start(a, code, tests, options),
+        .guest => error.GuestConfinementUnavailable,
     };
 }

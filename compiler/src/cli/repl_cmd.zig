@@ -14,7 +14,7 @@ const workspace = @import("../sema/workspace/mod.zig");
 const resolve = @import("../sema/resolve/mod.zig");
 const typeck = @import("../sema/typeck.zig");
 const lower = @import("../sema/lower.zig");
-const jit = @import("../codegen/jit.zig");
+const worker = @import("worker/client.zig");
 const arm = @import("../codegen/aarch64.zig");
 const opt = @import("../ir/opt.zig");
 const images = @import("../store/jit_image.zig");
@@ -45,57 +45,16 @@ const Result = struct {
     }
 };
 
-const sandbox_init = @import("../store/os_fast.zig").sandbox_init;
-
-// Drain stdout concurrently with execution. A successful child appends its
-// scalar return register as a fixed-size trailer, outside the text protocol.
 fn execute(a: A, image: images.Image, hit: bool) !Result {
     if (comptime !supported) return error.UnsupportedPlatform;
     if (image.kind != .scalar and image.kind != .void_ret) return error.InvalidReplImage;
-    var fds: [2]c_int = undefined;
-    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
-    defer _ = std.c.close(fds[0]);
-    const pid = @import("../codegen/executable_memory.zig").fork();
-    if (pid == 0) {
-        _ = std.c.close(fds[0]);
-        if (std.c.dup2(fds[1], 1) < 0) std.c._exit(1);
-        _ = std.c.close(fds[1]);
-        _ = std.c.close(0);
-        _ = std.c.alarm(5);
-        // MAP_JIT mappings and their write protection belong to the executing process.
-        const loaded = jit.JitArena.loadNamed(std.heap.page_allocator, &image.compiled, null) catch std.c._exit(5);
-        if (sandbox_init("(version 1)(deny default)", 0, null) != 0) std.c._exit(4);
-        const word = loaded.call0(image.main) catch std.c._exit(2);
-        if (std.c.write(1, std.mem.asBytes(&word), 8) != 8) std.c._exit(3);
-        std.c._exit(0);
-    }
-    _ = std.c.close(fds[1]);
-    if (pid < 0) return error.ForkFailed;
-    var output: std.ArrayList(u8) = .empty;
-    var buf: [8192]u8 = undefined;
-    var failed = false;
-    while (true) {
-        const n = std.c.read(fds[0], &buf, buf.len);
-        if (n < 0 and std.c.errno(n) == .INTR) continue;
-        if (n <= 0) {
-            failed = failed or n < 0;
-            break;
-        }
-        if (output.items.len + @as(usize, @intCast(n)) > max_size + 8) failed = true;
-        if (!failed) output.appendSlice(a, buf[0..@intCast(n)]) catch {
-            failed = true;
-        };
-    }
-    var status: c_int = 0;
-    while (std.c.waitpid(pid, &status, 0) < 0) if (std.c.errno(-1) != .INTR) return error.WaitFailed;
-    if (failed) return error.OutputCaptureFailed;
-    if (status == 5 << 8) return error.JitLoadFailed;
-    if (status == 4 << 8) return error.SandboxFailed;
-    if (status & 0x7f == @backingInt(std.c.SIG.ALRM)) return error.JitTimeout;
-    if (status != 0 or output.items.len < 8) return error.JitExecutionFailed;
-    const end = output.items.len - 8;
-    const value = std.mem.readInt(i64, output.items[end..][0..8], .little);
-    return .{ .stdout = output.items[0..end], .jit_cache_hit = hit, .value = if (image.kind == .void_ret) .null else if (image.size == 1) .{ .bool = value != 0 } else .{ .integer = value } };
+    const result = worker.sandbox(a, .{ .repl = image }) catch |err| switch (err) {
+        error.Timeout => return error.JitTimeout,
+        error.Disconnected => return error.JitExecutionFailed,
+        else => return err,
+    };
+    const value: i64 = @bitCast(result.value);
+    return .{ .stdout = result.stdout, .jit_cache_hit = hit, .value = if (image.kind == .void_ret) .null else if (image.size == 1) .{ .bool = value != 0 } else .{ .integer = value } };
 }
 
 fn rejected(a: A, diagnostics: []const typeck.Diagnostic) !Result {
