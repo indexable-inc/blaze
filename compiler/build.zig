@@ -219,6 +219,71 @@ pub fn build(b: *std.Build) void {
     });
     const run_neon_kernels_tests = b.addRunArtifact(neon_kernels_tests);
 
+    const ood2_mod_tests = b.addTest(.{
+        .name = "ood2_mod_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood2/mod.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_ood2_mod_tests = b.addRunArtifact(ood2_mod_tests);
+
+    const ood2_sme2_metal_tests = b.addTest(.{
+        .name = "ood2_sme2_metal_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood2/sme2_metal_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_ood2_sme2_metal_tests = b.addRunArtifact(ood2_sme2_metal_tests);
+
+    const ood2_ipra_nop_tests = b.addTest(.{
+        .name = "ood2_ipra_nop_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood2/ipra_nop_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_ood2_ipra_nop_tests = b.addRunArtifact(ood2_ipra_nop_tests);
+
+    const ood2_pmull_sfi_tests = b.addTest(.{
+        .name = "ood2_pmull_sfi_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood2/pmull_sfi_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_ood2_pmull_sfi_tests = b.addRunArtifact(ood2_pmull_sfi_tests);
+
+    const ood2_incremental_exec_tests = b.addTest(.{
+        .name = "ood2_incremental_exec_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ood2/incremental_exec_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_ood2_incremental_exec_tests = b.addRunArtifact(ood2_incremental_exec_tests);
+
+    const win64_pe_coff_tests = b.addTest(.{
+        .name = "win64_pe_coff_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/codegen/pe_coff_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_win64_pe_coff_tests = b.addRunArtifact(win64_pe_coff_tests);
+
     const test_step = b.step("test", "Run all blaze unit & live Apple Silicon E2E tests");
     test_step.dependOn(&run_front_tests.step);
     test_step.dependOn(&run_climb_tests.step);
@@ -238,4 +303,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ixtb_tests.step);
     test_step.dependOn(&run_valid_store_tests.step);
     test_step.dependOn(&run_neon_kernels_tests.step);
+    test_step.dependOn(&run_ood2_mod_tests.step);
+    test_step.dependOn(&run_ood2_sme2_metal_tests.step);
+    test_step.dependOn(&run_ood2_ipra_nop_tests.step);
+    test_step.dependOn(&run_ood2_pmull_sfi_tests.step);
+    test_step.dependOn(&run_ood2_incremental_exec_tests.step);
+    test_step.dependOn(&run_win64_pe_coff_tests.step);
 }
