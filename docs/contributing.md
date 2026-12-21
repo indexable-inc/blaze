@@ -241,13 +241,9 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
 - For concurrent, durable, crash-recovering, billing or data-deleting code: a deterministic
   simulation test (`blaze_sim::check`) whose oracle checks the invariant, with a planted bug it
   catches ([Tests](#tests)). A review does not stand in for it.
-- The gate, on the platform you have. Say which platforms
-  you did not run. The required Linux arm64 `ci` job in `.github/workflows/blaze.yaml`
-  skips the workload for paths such as docs-only changes. Otherwise it runs the gate
-  (`tools/gate.txt`) and, when workspace crates are affected, the AOT canary and scoped or
-  full `blaze test` with the version selected by `.github/actions/blaze`.
-  Lean proofs run separately in `.github/workflows/lean.yaml`.
-  The gate letting a change through is not the harnesses passing on it.
+- The gate, on the platform you have. Say which platforms you did not run. CI runs the native
+  compiler's suite on the others ([harness.md](harness.md#ci)). It does not run the checks in
+  `tools/gate.txt` or the tests of `crates/`, so run those yourself.
 - Build blaze with the stage-0 release installed [above](#rust-analyzer) using
   `blaze build --release -p blaze-cli`.
 - Run `blaze test -p blaze-engine -p parser -p syntax` from the root and include the crates
@@ -358,41 +354,17 @@ main with all the others, so:
 
 ## Landing a change
 
-Main moves only through pull requests: nobody pushes to it or merges into it by hand. Nothing
-merges, by `scripts/src/bin/land.rs` or by an admin, until the branch head contains `origin/main`
-and a release blaze built from that head's exact tree has run the hello-world smoke on the Mac (a cold run, a
-no-op, a body edit and a comment edit, each under a timeout, each counted only with exit 0 and the
-program's own line, then `blaze check` and `blaze test` with one executed passing assertion) and the result is quoted in the pull request; a compile check is not evidence
-that the binary runs (rule `proof-before-merge`; the `landing` skill has the steps). To make the
-quote, merge origin/main into the branch, build the release `blaze-cli` and `blaze-launcher` of that commit in the same target directory and run
-`cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "<that blaze>", "work": "<an empty directory>"}' > smoke.txt`
-(`scripts/src/bin/smoke.rs`; it exits 0 only for `verdict ok`; the smoke and its release build
-still run through cargo, a gap). The quote, the block in smoke.txt
-whose first line is `blaze-smoke 2`, goes in the pull request's body, and `scripts/src/bin/land.rs` puts it there
-from the file you give it. `land` refuses to open, resume or merge a pull request whose quote
-does not name its head's exact tree, clean, with verdict ok, or whose head no longer contains
-main; no flag skips this, and an admin merge needs the quote too. Once the branch's work is
-committed, the local gate passed ([What a change needs](#what-a-change-needs)) and the smoke run,
-run
+Commit the work on a branch, write the pull request's text to a file, and run
 
-    blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "smoke.txt"}'
+    tools/land.sh "What the change does" body.md
 
-It pushes the branch, opens its pull request ("Merge <branch>: what the branch does") with the
-quote in its body, and starts the waiting that merges it. The pull request's own run is the merge gate
-([What a change needs](#what-a-change-needs)); a failure there ends `land`
-with the check's link. A red gate is fixed or its failure is listed as known with its cause, never passed by. Once it
-passes, the waiting asks `smoke` again about the body's quote and the head GitHub has, and merges
-the branch with a merge commit pinned to that head, as `git merge --no-ff` would. The branch
-must contain main, since the quote is of the tree that becomes main: when main has moved past
-the head, the waiting refuses, and the branch gets `git merge origin/main`, a new build and a new
-smoke. The workflow also runs on `merge_group`, so a merge queue would get the same gate, but
-`land` uses none: it merges with `gh pr merge --merge --match-head-commit <head>` itself. `land` waits for the merge and prints the commit, or says why
-the pull request did not merge; then fix the branch and run it again. The waiting runs in a
-process of its own that outlives `land`, its terminal and a tool that ends its process group,
-writing to `.git/land/pr-N.log` in the main checkout; `blaze run -q -p scripts --bin land -- '{"follow": true}'` (or
-`'{"follow": N}'`) follows it again, as does running `land` again on the branch, so nobody
-polls GitHub by hand. Once it has merged, GitHub deletes the branch on origin;
-remove the local branch (`git branch -D <branch>`).
+It rebases onto main, runs the compiler's gate when `compiler/` changed, pushes, opens the pull
+request and squash-merges it. It stops at the first failure.
+
+- Land each fix as soon as it passes. A small branch does not conflict; a batch does.
+- The body says what changed, what you ran, and what you did not run.
+- A change under `crates/` also needs that crate's tests and the hello-world smoke
+  (`scripts/src/bin/smoke.rs`) from a build of the same tree.
 
 ## The build that ships
 

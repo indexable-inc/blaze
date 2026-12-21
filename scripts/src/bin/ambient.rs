@@ -12,8 +12,8 @@
 //! and nothing held the rest of the tree from taking more of `std`: a crate's root lost its
 //! `#![no_std]`, or a file reached for `std::collections::HashMap`, and only a compile of that
 //! crate under the new rules would say so. This holds the count from the text, with no
-//! compiler, as `untyped` and `allocs` hold theirs: a gate step of the `scripts` job
-//! (.github/workflows/blaze.yaml), beside them. thirdparty.rs holds the third-party crates.
+//! compiler, as `untyped` and `allocs` hold theirs: a row of
+//! tools/gate.txt, beside them. thirdparty.rs holds the third-party crates.
 //!
 //! Test code, the text scanner primitives (`item_end`, `comment_end`, `string_end`, `quote_end`,
 //! `word_end`, `ident_len`, `is_ident`), path/crate helpers (`test_path`, `module_files`,

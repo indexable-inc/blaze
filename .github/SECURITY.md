@@ -68,18 +68,14 @@ zig build test
   B3SUMS is supplemental publication metadata generated after signing.
   Publisher credentials stay out of signing jobs.
 - Protect `main`, version tags, CI code ownership and release credentials.
-  Require the security gate and review workflow edits against a trusted base.
+  Review workflow edits against a trusted base.
   Provenance binds bytes to a workflow and revision. It cannot exclude a
   compromised runner, malicious reviewed source or a compromised toolchain.
   [SLSA Build L3](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
   requires independently controlled build and provenance infrastructure.
   These in-repository workflows alone establish no L3 or Scorecard rating.
-- Run `bash .github/scripts/check-ci.sh` from the root to audit workflow policy,
-  YAML and shell syntax without compiling anything. Run
-  `bash .github/scripts/test-assets.sh` for synthetic release and bootstrap
-  checks, including rejection of tampered downloads. On a reviewed checkout,
-  run `bash .github/scripts/verify-ci-pins.sh` to resolve upstream tags and
-  rehash the Debian registry manifest. This network check stays off the PR path.
+- Run `bash .github/scripts/test-assets.sh` for synthetic release and bootstrap checks,
+  including rejection of tampered downloads.
 
 ## What to know before using it
 

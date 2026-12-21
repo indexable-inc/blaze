@@ -203,10 +203,7 @@ what in scope has that type: "`todo!()` in `open`: needs `Result<Dir, FsError>`;
   load's key (the schema and producer versions of the asked invocation and the plan are
   bumped). The policy allows test code (`#[test]`, `#[cfg(test)]`).
 
-  Today the workspace sets `todo = "warn"`. The sole job in `.github/workflows/blaze.yaml`,
-  `ci`, uses a prebuilt blaze. When the change requires workspace tests, it runs the gate
-  (`tools/gate.txt`), the AOT canary and `blaze test` in parallel. Neither that workflow
-  nor `.github/workflows/release.yaml` passes `--deny blaze::todo`.
+  Today the workspace sets `todo = "warn"`, and nothing passes `--deny blaze::todo`.
 - **At run time** a reached `todo!()` fails only its job with a typed error naming the site
   (rule `panics-fail-one-job`): the panic payload is `blaze_core::Todo { file, line, function }`,
   which the job's catch turns into its `JobError::Todo`. Spec only: the job plumbing is not

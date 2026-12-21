@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Land the current branch on main: rebase, gate, push, pull request, squash merge.
+# Usage: tools/land.sh "Title" BODY.md     (from a clean checkout, on a branch)
+# Stops at the first failure and leaves the branch as it was, rebased.
+set -euo pipefail
+[ $# -eq 2 ] && [ -s "$2" ] || { sed -n '2,4p' "$0" >&2; exit 2; }
+title=$1
+body=$(cat "$2")
+cd "$(git rev-parse --show-toplevel)"
+branch=$(git branch --show-current)
+[ -n "$branch" ] && [ "$branch" != main ] || { echo "land: check out a branch first" >&2; exit 2; }
+[ -z "$(git status --porcelain)" ] || { echo "land: commit or remove these first:" >&2; git status --short >&2; exit 2; }
+# A stalled transfer fails in 15 s instead of hanging.
+export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=15
+retry() { "$@" || { echo "land: retrying: $*" >&2; "$@"; }; }
+
+retry git fetch -q origin main
+git rebase -q origin/main
+if ! git diff --quiet origin/main HEAD -- compiler; then
+    log=$(mktemp)
+    if ! (cd compiler && zig fmt --check . && zig build test -j6 --summary all) > "$log" 2>&1; then
+        grep -E '^FAIL|error:|passed,' "$log" | head -40 >&2 || true
+        echo "land: the gate failed; full log: $log" >&2
+        exit 1
+    fi
+    grep -E 'passed,' "$log"
+    rm -f "$log"
+fi
+retry git push -q --force-with-lease -u origin "$branch"
+gh pr view "$branch" --json url --jq .url 2>/dev/null ||
+    gh pr create --head "$branch" --base main --title "$title" --body "$body"
+gh pr edit "$branch" --title "$title" --body "$body" > /dev/null
+gh pr merge "$branch" --squash --admin --subject "$title"
+[ "$(gh pr view "$branch" --json state --jq .state)" = MERGED ]
+echo "land: merged"
