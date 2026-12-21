@@ -461,8 +461,22 @@ fn expectProgramOutput(src: []const u8, expected: []const u8) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = src });
-    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, comptime "zig-out/bin/blaze" ++ @import("builtin").target.exeFileExt(), a);
     defer a.free(exe);
+    // Compile through ARM emission on every host. Only ARM can run the CLI JIT.
+    {
+        const build = try std.process.run(a, io, .{
+            .argv = &.{ exe, "build", "main.rs", "--target=aarch64-macos", "-o", "image" },
+            .cwd = .{ .dir = tmp.dir },
+        });
+        defer a.free(build.stdout);
+        defer a.free(build.stderr);
+        if (build.term != .exited or build.term.exited != 0) {
+            std.debug.print("{s}", .{build.stderr});
+            return error.LibraryBodyBuildFailed;
+        }
+        if (!jit.arm_host) return error.SkipZigTest;
+    }
     const run = try std.process.run(a, io, .{ .argv = &.{ exe, "run", "main.rs" }, .cwd = .{ .dir = tmp.dir } });
     defer a.free(run.stdout);
     defer a.free(run.stderr);
