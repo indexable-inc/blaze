@@ -62,7 +62,7 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     const flag = "--disable-patch=serde_derive";
     const Case = struct { args: []const []const u8, env: []const u8 = "", exit: u8 = 0 };
     const program = if (windows) "program.exe" else "program";
-    const output_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathAlloc(io, a), program });
+    const output_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), program });
     const cases = [_]Case{
         .{ .args = &.{ exe, "check", "main.bl" }, .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl", flag }, .exit = 2 },

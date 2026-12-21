@@ -338,7 +338,7 @@ pub fn patchValId(gpa: Allocator, io: Io, cache_root: Bytes, old_id: ValId, delt
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const blob = try lookup(a, io, base, old_id);
+    const blob = try lookup(a, io, cache_root, old_id);
     defer blob.deinit();
     if (blob.files.len == 0) return error.EmptyWorkspace;
     const delta = try cwd().readFileAlloc(io, delta_path, a, .limited(32 * 1024 * 1024));
@@ -408,7 +408,7 @@ pub fn patchValId(gpa: Allocator, io: Io, cache_root: Bytes, old_id: ValId, delt
     var table = Writer{ .a = a, .buf = .initBuffer(w.buf.items[edge_start..edge_end]) };
     try codec.writeEdges(&table, blob.edges);
     std.debug.assert(table.buf.items.len == edge_end - edge_start);
-    const result = try finish(&w, a, io, base, try narrow(blob.files.len), blob.nc, total, blob.tests, start);
+    const result = try finish(&w, a, io, cache_root, try narrow(blob.files.len), blob.nc, total, blob.tests, start);
     return .{ .old_val_id = old_id, .new_val_id = result.val_id, .patched_items = matched, .patched_files = patched, .untouched_files = result.file_count - patched, .elapsed_ms = result.elapsed_ms };
 }
 
