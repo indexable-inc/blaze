@@ -557,3 +557,55 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
         .lr_save_bytes = lr_save_bytes,
     };
 }
+
+/// Promote private 16-byte slots only when every address use is a vector
+/// operand. Cross-block slots keep a dedicated register across backedges.
+/// Block-local slots can reuse a register after their last read.
+pub fn vectorSlots(scratch: std.mem.Allocator, func: *const Function, counts: []const u32) ![]const u5 {
+    const ops = func.insts.items(.op);
+    const aux = func.insts.items(.aux);
+    const Slot = struct { uses: u32 = 0, first: u32 = NONE, last: u32 = 0, block: u32 = NONE, global: bool = false, defined: bool = false };
+    var slots: []Slot = &.{};
+    for (func.blocks.items) |block| {
+        var i = block.inst_start;
+        while (i < block.inst_end) : (i += 1) {
+            if (ops[i] != .syscall) continue;
+            const op = ssa.Neon.decode(aux[i]) orelse return &.{};
+            if (slots.len == 0) {
+                slots = try scratch.alloc(Slot, ops.len);
+                @memset(slots, .{});
+            }
+            const args = func.callArgsOf(i);
+            for (args, 0..) |v, j| {
+                if (ops[v] != .stack_alloc or func.insts.items(.lhs)[v] != 16) continue;
+                const output = op.vectorResult() and j + 1 == args.len;
+                if (!output and (if (j == 0) op == .splat else !op.binary())) continue;
+                const slot = &slots[v];
+                if (slot.uses == 0) {
+                    slot.first = i;
+                    slot.block = block.inst_start;
+                    slot.defined = output;
+                }
+                slot.global = slot.global or slot.block != block.inst_start;
+                slot.uses += 1;
+                slot.last = i;
+            }
+        }
+    }
+    if (slots.len == 0) return &.{};
+    const regs = try scratch.alloc(u5, ops.len);
+    @memset(regs, 0);
+    var end: [16]u32 = @splat(0);
+    for ([_]bool{ true, false }) |global| {
+        for (slots, 0..) |s, v| {
+            if (!s.defined or s.global != global or counts[v] != s.uses) continue;
+            for (&end, 0..) |*until, r| {
+                if (until.* >= s.first) continue;
+                regs[v] = @intCast(16 + r);
+                until.* = if (global) NONE else s.last;
+                break;
+            }
+        }
+    }
+    return regs;
+}

@@ -34,6 +34,41 @@ pub const IrType = enum(u8) {
     }
 };
 
+/// Share the effectful variadic instruction layout for operand remapping,
+/// liveness and memory barriers. Reserve a class outside Darwin syscalls.
+pub const Neon = enum(u8) {
+    load,
+    splat,
+    eq,
+    and_,
+    or_,
+    xor,
+    max,
+    min,
+    shrn,
+    tbl,
+    sum,
+    pmax,
+    rev16,
+    const base: u32 = 0x4e450000;
+    pub fn decode(aux: u32) ?Neon {
+        if (aux < base or aux >= base + @typeInfo(Neon).@"enum".field_names.len) return null;
+        return @fromBackingInt(@intCast(aux - base));
+    }
+    pub fn binary(self: Neon) bool {
+        return switch (self) {
+            .eq, .and_, .or_, .xor, .tbl, .pmax => true,
+            .load, .splat, .max, .min, .shrn, .sum, .rev16 => false,
+        };
+    }
+    pub fn vectorResult(self: Neon) bool {
+        return switch (self) {
+            .max, .min, .shrn, .sum => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16 => true,
+        };
+    }
+};
+
 pub const Op = enum(u8) {
     // Constants, parameters, and rodata pointers
     const_u64 = 0,
@@ -1140,7 +1175,21 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
+        if (a == NONE or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
+        var args = [3]ValueId{ a, b, dest };
+        if (b == NONE) args[1] = dest;
+        const count: usize = 1 + @as(usize, @intFromBool(b != NONE)) + @as(usize, @intFromBool(dest != NONE));
+        const result = try self.systemOp(Neon.base + @as(u32, @backingInt(op)), args[0..count], if (dest == NONE) .u64 else .void);
+        return if (dest == NONE) result else dest;
+    }
+
     pub fn syscall(self: *SsaBuilder, sys_num: u32, args: []const ValueId) !ValueId {
+        if (Neon.decode(sys_num) != null) return error.ReservedSyscall;
+        return self.systemOp(sys_num, args, .u64);
+    }
+
+    fn systemOp(self: *SsaBuilder, sys_num: u32, args: []const ValueId, ty: IrType) !ValueId {
         self.flushPendingStores();
         std.debug.assert(args.len <= 6);
         const start: u32 = @intCast(self.call_args.items.len);
@@ -1149,7 +1198,7 @@ pub const SsaBuilder = struct {
         }
         return self.emitBody(.{
             .op = .syscall,
-            .ty = .u64,
+            .ty = ty,
             .lhs = start,
             .rhs = @intCast(args.len),
             .aux = sys_num,

@@ -19,6 +19,7 @@ const unknownFunction = @import("construct.zig").unknownFunction;
 const removeDirAll = @import("filesystem_net.zig").removeDirAll;
 
 pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []const lexer.TokenTag, path_turbofish: ?[2]u32) anyerror!?Val {
+    if (try lowerNeon(self, site, path_turbofish)) |value| return value;
     const args = site.args;
     const call_node = site.call_node;
     const hint_ty = site.hint_ty;
@@ -429,4 +430,99 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
     }
 
     return null;
+}
+
+const NeonCall = union(enum) {
+    op: root.ssa.Neon,
+    halfwords,
+    doublewords,
+    bits,
+    lane,
+    lane_q,
+};
+
+const neon_names = std.StaticStringMap(NeonCall).initComptime(.{
+    .{ "vld1q_u8", NeonCall{ .op = .load } },
+    .{ "vdupq_n_u8", NeonCall{ .op = .splat } },
+    .{ "vceqq_u8", NeonCall{ .op = .eq } },
+    .{ "vandq_u8", NeonCall{ .op = .and_ } },
+    .{ "vorrq_u8", NeonCall{ .op = .or_ } },
+    .{ "veorq_u8", NeonCall{ .op = .xor } },
+    .{ "vmaxvq_u8", NeonCall{ .op = .max } },
+    .{ "vminvq_u8", NeonCall{ .op = .min } },
+    .{ "vaddvq_u8", NeonCall{ .op = .sum } },
+    .{ "vshrn_n_u16", NeonCall{ .op = .shrn } },
+    .{ "vqtbl1q_u8", NeonCall{ .op = .tbl } },
+    .{ "vpmaxq_u8", NeonCall{ .op = .pmax } },
+    .{ "vrev16q_u8", NeonCall{ .op = .rev16 } },
+    .{ "vreinterpretq_u16_u8", NeonCall.halfwords },
+    .{ "vreinterpretq_u64_u8", NeonCall.doublewords },
+    .{ "vreinterpret_u64_u8", NeonCall.bits },
+    .{ "vget_lane_u64", NeonCall.lane },
+    .{ "vgetq_lane_u64", NeonCall.lane_q },
+});
+
+pub fn lowerNeon(self: *FnLowerer, site: *const CallSite, generic: ?[2]u32) anyerror!?Val {
+    const name = if (site.imported_fn) |alias| self.ws.interner.get(alias.name) else site.last_str;
+    const call = neon_names.get(name) orelse return null;
+    const path = site.segs;
+    if (site.imported_fn) |alias| {
+        if (!std.mem.eql(u8, self.ws.interner.get(alias.namespace), "aarch64")) return null;
+    } else if (path.len > 1 and site.scoped_owner == null) {
+        const owner = if (self.importedOwner(path)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(path.toks[path.len - 2]);
+        if (!std.mem.eql(u8, owner, "aarch64")) return null;
+    } else return null;
+
+    const args = site.args;
+    const immediate = call == .lane or call == .lane_q or (call == .op and call.op == .shrn);
+    const binary = call == .op and call.op.binary();
+    const arity: usize = if (binary or (immediate and generic == null)) 2 else 1;
+    if (args.len != arity) return error.UnsupportedConstruct;
+    // stdarch accepts both the legacy trailing argument and const generics.
+    const imm = if (!immediate) 0 else if (generic) |span|
+        self.evalConstArg(span[0], span[1]) orelse return error.UnsupportedConstruct
+    else
+        typeck.evalConstInAst(site.a, self.ws, self.res, self.tctx, self.file_id, args[1], &self.subst, 0) orelse return error.UnsupportedConstruct;
+    const bytes = try self.neonVector("u8", true);
+    const hint = switch (call) {
+        .bits => try self.neonVector("u8", false),
+        .lane, .lane_q => try self.neonVector("u64", call == .lane_q),
+        .halfwords, .doublewords => bytes,
+        .op => |op| switch (op) {
+            .load => try self.tctx.internPtr(self.gpa, typeck.TY_U8, false),
+            .splat => typeck.TY_U8,
+            .shrn => try self.neonVector("u16", true),
+            .eq, .and_, .or_, .xor, .tbl, .pmax, .max, .min, .sum, .rev16 => bytes,
+        },
+    };
+    const a = try lowerArgument(self, args[0], hint) orelse return try self.poisonVal();
+    const scalar = call == .op and (call.op == .load or call.op == .splat);
+    if (!scalar and (a.kind != .agg_ptr or self.tctx.layoutOf(a.ty).size != self.tctx.layoutOf(hint).size)) return error.UnsupportedConstruct;
+    switch (call) {
+        .bits, .halfwords, .doublewords => return .{ .kind = .agg_ptr, .ty = try self.neonVector(if (call == .halfwords) "u16" else "u64", call != .bits), .val = a.val },
+        .lane, .lane_q => {
+            if (imm > @as(u64, @intFromBool(call == .lane_q))) return error.UnsupportedConstruct;
+            return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.load64(a.val, @intCast(imm * 8)) };
+        },
+        .op => |op| {
+            const none = root.ssa.NONE;
+            const rhs = if (binary) blk: {
+                const b = try lowerArgument(self, args[1], bytes) orelse return try self.poisonVal();
+                if (b.kind != .agg_ptr or self.tctx.layoutOf(b.ty).size != 16) return error.UnsupportedConstruct;
+                break :blk b.val;
+            } else if (op == .shrn) blk: {
+                if (imm < 1 or imm > 8) return error.UnsupportedConstruct;
+                break :blk try self.b.constU64(imm);
+            } else none;
+            const dest = if (op.vectorResult()) try self.emitEntryAlloca(16, 16) else none;
+            const result = try self.b.neon(op, if (scalar) try self.toScalar(a) else a.val, rhs, dest);
+            if (op == .shrn) {
+                const narrow = try self.emitEntryAlloca(8, 8);
+                try self.b.store64(narrow, result, 0);
+                return .{ .kind = .agg_ptr, .ty = try self.neonVector("u8", false), .val = narrow };
+            }
+            if (dest == none) return .{ .kind = .scalar, .ty = typeck.TY_U8, .val = result };
+            return .{ .kind = .agg_ptr, .ty = bytes, .val = result };
+        },
+    }
 }
