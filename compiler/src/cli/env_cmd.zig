@@ -35,7 +35,7 @@ const usage =
 ;
 
 fn toolHash(store: env.Store, path: Bytes) ![32]u8 {
-    const file = try std.Io.Dir.cwd().openFile(store.io, path, .{});
+    const file = std.Io.Dir.cwd().openFile(store.io, path, .{}) catch |err| return common.diagnose("cannot read '{s}' ({t})", .{ path, err });
     defer file.close(store.io);
     const size = try file.length(store.io);
     if (size == 0) return error.EmptyTool;
@@ -45,7 +45,7 @@ fn toolHash(store: env.Store, path: Bytes) ![32]u8 {
 }
 fn install(store: env.Store, path: Bytes) !env.Generation {
     const a = store.arena;
-    const raw = try std.Io.Dir.cwd().readFileAlloc(store.io, path, a, .limited(64 << 20));
+    const raw = std.Io.Dir.cwd().readFileAlloc(store.io, path, a, .limited(64 << 20)) catch |err| return common.diagnose("cannot read '{s}' ({t})", .{ path, err });
     if (std.mem.startsWith(u8, raw, "BZEN")) return store.switchGeneration(raw, std.fs.path.basename(path));
     const manifest = try std.json.parseFromSliceLeaky(Manifest, a, raw, .{});
     const entries = try a.alloc(env.Entry, manifest.tools.len);
@@ -209,7 +209,7 @@ const sandbox_init = @import("../store/os_fast.zig").sandbox_init;
 // Authority comes from the hostcall mask, never from mutable guest bytes.
 fn runGuest(store: env.Store, e: env.Entry, args: []const Bytes, out: *std.Io.Writer) !u8 {
     if (comptime !sfi.supported) return error.UnsupportedPlatform;
-    const image = try std.Io.Dir.cwd().readFileAlloc(store.io, e.store_path, store.arena, .limited(65536));
+    const image = std.Io.Dir.cwd().readFileAlloc(store.io, e.store_path, store.arena, .limited(65536)) catch |err| return common.diagnose("cannot read '{s}' ({t})", .{ e.store_path, err });
     if (!std.mem.eql(u8, &e.blake3, &env.digest(image))) return error.DigestMismatch;
     if (image.len % 4 != 0) return error.InvalidGuest;
     const words = try store.arena.alloc(u32, image.len / 4);
