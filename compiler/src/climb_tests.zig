@@ -771,3 +771,45 @@ test "integration target expands exported library macros with the caller cfg" {
     defer ws.deinit(gpa);
     try @import("sema/lower/tests.zig").runLoweredTests(&ws, "integration_choice", 1);
 }
+
+test "climb directory keeps member and integration tests but excludes external dependency tests" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "app/src", "app/tests", "app/member/src", "dep/src" }) |path| try tmp.dir.createDirPath(io, path);
+    try write(tmp.dir, "app/Cargo.toml",
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\[workspace]
+        \\members = ["member"]
+        \\[dependencies]
+        \\dep = { path = "../dep" }
+    );
+    try write(tmp.dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n");
+    try write(tmp.dir, "app/member/Cargo.toml", "[package]\nname = \"member\"\nversion = \"0.1.0\"\n");
+    try write(tmp.dir, "dep/src/lib.rs", "pub fn value() -> i32 { 42 } #[test] fn suite_private() { assert!(false); }");
+    try write(tmp.dir, "app/src/lib.rs", "#[test] fn suite_unit() { assert_eq!(dep::value(), 42); }");
+    try write(tmp.dir, "app/tests/client.rs", "#[test] fn suite_client() {}");
+    try write(tmp.dir, "app/member/src/lib.rs", "#[test] fn suite_member() {}");
+    const root = try tmp.dir.realPathFileAlloc(io, "app", gpa);
+    defer gpa.free(root);
+    var ws = try @import("sema/workspace.zig").Workspace.loadFromPathWithOptions(gpa, io, root, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "suite_", 3);
+}
+
+test "climb diverging assignment leaves slice SSA slots untouched" {
+    var ws = try @import("sema/workspace.zig").Workspace.loadFromSourceWithOptions(gpa, io, "slice_exit",
+        \\fn choose(stop: bool) -> usize {
+        \\    let mut text = "abc";
+        \\    if stop { text = return 7; }
+        \\    text.len()
+        \\}
+        \\#[test] fn slice_exit() {
+        \\    assert_eq!(choose(true), 7);
+        \\    assert_eq!(choose(false), 3);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "slice_exit", 1);
+}
