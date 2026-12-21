@@ -13,7 +13,6 @@ const Workspace = api.Workspace;
 const Worker = pool_api.WorkerCtx;
 const dep_store = @import("../store/item_store.zig");
 const SysrootTier = api.SysrootTier;
-const metadata = "@blaze.inputs";
 pub const CrateLoadSpec = struct {
     crate_id: u32,
     name: []const u8,
@@ -39,41 +38,7 @@ pub fn ensureShards(gpa: Allocator, ws: *Workspace, count: usize) !void {
     ws.shards = next;
 }
 
-const universe = @import("../store/dep_universe.zig");
 const registry = @import("../store/registry_store.zig");
-const dep_pack = @import("../store/dep_pack.zig");
-
-pub const Interface = struct {
-    owner: dep_pack.Pack,
-    macros: []const u8,
-
-    pub fn deinit(self: *Interface) void {
-        self.owner.deinit();
-    }
-
-    // Registry extents verify the entire content digest before exposing bytes.
-    // Read only the first ZBP2 row written below. The extent owns the mapping,
-    // so opening or unmapping the embedded pack as a standalone file is invalid.
-    fn inputs(owner: *const dep_pack.Pack, key: cas.ContentId) ![]const u8 {
-        const b = owner.bytes();
-        if (b.len < 64 or !std.mem.eql(u8, b[0..4], "ZBP2") or std.mem.readInt(u32, b[4..8], .little) != 1)
-            return error.InvalidDepPack;
-        const n: usize = std.mem.readInt(u32, b[8..12], .little);
-        const slots: usize = std.mem.readInt(u32, b[12..16], .little);
-        const names: usize = std.mem.readInt(u32, b[16..20], .little);
-        const exports: usize = std.mem.readInt(u32, b[20..24], .little);
-        const start = 64 + 48 * n + 4 * slots;
-        if (n == 0 or start + names + exports != b.len or names < metadata.len or
-            std.mem.readInt(u32, b[64..68], .little) != 0 or
-            std.mem.readInt(u32, b[64 + 4 * n ..][0..4], .little) != metadata.len or
-            !std.mem.eql(u8, b[start..][0..metadata.len], metadata) or
-            !cas.idEql(b[64 + 8 * n ..][0..32].*, key) or
-            std.mem.readInt(u32, b[64 + 40 * n ..][0..4], .little) != 0) return error.InvalidDepPack;
-        const len = std.mem.readInt(u32, b[64 + 44 * n ..][0..4], .little);
-        if (len == 0 or len > exports) return error.InvalidDepPack;
-        return b[start + names ..][0..len];
-    }
-};
 
 const Job = struct {
     spec: CrateLoadSpec,
@@ -86,21 +51,15 @@ const Job = struct {
     failed: bool = false,
     defs: bool = false,
     failure: ?anyerror = null,
-    path: ?[]const u8 = null,
-    key: cas.ContentId = undefined,
+    key: ?registry.Key = null,
     tier: SysrootTier = undefined,
-    pack: ?Interface = null,
-    scope: ?registry.Registry = null,
-    mapped: ?universe.Pending = null,
-    heap: ?universe.Heap = null,
-    heap_key: cas.ContentId = undefined,
-    heap_path: ?[]const u8 = null,
-    registry_key: registry.Key = undefined,
+    pack: ?registry.Pack = null,
+    mapped: ?registry.Pending = null,
+    heap: ?registry.Heap = null,
+    heap_key: ?cas.ContentId = null,
 
-    fn probe(self: *Job, tmp: Allocator, opts: api.LoadOptions, shared: ?registry.Registry) !void {
+    fn probe(self: *Job, opts: api.LoadOptions, shared: ?registry.Registry) !void {
         const pkg = self.spec.locked orelse return;
-        const environ = opts.environ;
-        const home = api.lookupEnv(environ, "HOME") orelse return error.MissingHome;
         const checksum = pkg.checksum orelse return error.MissingRegistryChecksum;
         if (checksum.len == 0) return error.MissingRegistryChecksum;
         for (checksum) |c| if (!std.ascii.isHex(c)) return error.InvalidRegistryChecksum;
@@ -108,35 +67,26 @@ const Job = struct {
             for (part) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != '+') return error.InvalidPackageName;
         }
 
-        const dir = try std.fs.path.join(tmp, &.{ home, ".blaze/cache/zig-v1/deps" });
-        const features = api.depPackKey(pkg, checksum, self.spec.cfg, opts.include_tests);
-        if (isCratesIo(pkg)) {
-            self.scope = shared.?;
-            self.registry_key = .{ .crate_name = pkg.name, .version = pkg.version, .source_blake3 = cas.hashRaw(checksum), .features_hash = features, .target_triple = opts.target };
-        }
-        const key = if (self.scope != null) self.registry_key.valId() else features;
-        const path = try std.fmt.allocPrint(tmp, "{s}/{s}-{s}-{s}.zbp", .{ dir, pkg.name, pkg.version, std.fmt.bytesToHex(key, .lower) });
-        self.path = path;
-        self.key = key;
-        var owner: dep_pack.Pack = if (self.scope) |*scope|
-            try dep_pack.lookup(scope, self.registry_key, path) orelse return
-        else
-            .{ .local = dep_store.openZbpMmapVerified(path) catch |err| switch (err) {
-                error.NotFound => return,
-                else => return err,
-            } };
-        errdefer owner.deinit();
-        const inputs = try Interface.inputs(&owner, key);
-        if (inputs[0] > @backingInt(SysrootTier.std)) return error.InvalidDepPack;
-        self.tier = @fromBackingInt(@intCast(inputs[0]));
-        self.pack = .{ .owner = owner, .macros = inputs[1..] };
+        const scope = shared.?;
+        const crates_io = isCratesIo(pkg);
+        const source = cas.hashRaw(checksum);
+        self.key = .{
+            .crate_name = pkg.name,
+            .version = pkg.version,
+            .source_blake3 = if (crates_io) source else cas.hashDomain("blaze.other.registry.v1", &(cas.hashRaw(pkg.source orelse "") ++ source)),
+            .features_hash = api.depPackKey(pkg, checksum, self.spec.cfg, opts.include_tests),
+            .target_triple = opts.target,
+        };
+        const key = self.key.?.valId();
+        if (crates_io and scope.heaps) self.heap_key = registry.identity(key, self.spec.root_path);
+        self.pack = try scope.get(self.key.?);
+        if (self.pack) |pack| self.tier = pack.tier;
     }
-    fn write(self: *Job, ws: *const Workspace) !void {
+    fn write(self: *Job, scope: *const registry.Registry, ws: *const Workspace) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const tmp = arena.allocator();
-        const path = self.path.?;
-        const key = self.key;
+        const key = self.key.?.valId();
         const crate_id = self.spec.crate_id;
         const crate = ws.crates.get(crate_id);
         var entries: std.ArrayListUnmanaged(dep_store.ExportEntry) = .empty;
@@ -145,16 +95,10 @@ const Job = struct {
         var payload: std.ArrayListUnmanaged(u8) = .empty;
         try payload.append(tmp, @backingInt(crate.sysroot_tier));
         for (0..crate.file_len) |i| try api.appendMacroExports(tmp, &payload, ws.files.get(crate.file_start + i), ws.include_tests);
-        try entries.append(tmp, .{ .item_name = metadata, .sig_hash = key, .export_slice = payload.items });
+        try entries.append(tmp, .{ .item_name = registry.metadata, .sig_hash = key, .export_slice = payload.items });
         for (0..crate.file_len) |i| try api.appendDepExports(tmp, &entries, &names, ws, crate.file_start + i, i);
 
-        try dep_store.writeZbpAtomic(tmp, path, entries.items);
-        var pack = try dep_store.openZbpMmapVerified(path);
-        errdefer pack.deinit();
-        const entry = pack.lookup(metadata) orelse return error.InvalidDepPack;
-        if (!cas.idEql(entry.sig_hash, key)) return error.DepPackChanged;
-        if (self.scope) |*scope| try scope.publish(self.registry_key, &pack);
-        self.pack = .{ .owner = .{ .local = pack }, .macros = entry.export_slice[1..] };
+        self.pack = try scope.publish(tmp, self.key.?, entries.items);
     }
 
     // Isolate generated modules and all mutable symbol tables until join.
@@ -202,7 +146,7 @@ const Job = struct {
         if (self.pack != null) {
             try self.attach(gpa, ws);
             ws.dep_pack_hits += 1;
-            if (self.scope) |scope| ws.global_registry_hits += scope.global_registry_hits;
+            if (isCratesIo(self.spec.locked.?)) ws.global_registry_hits += 1;
         }
     }
 
@@ -349,24 +293,18 @@ const Tasks = struct {
     ws: *Workspace,
     opts: api.LoadOptions,
     jobs: []Job,
-    heap_dir: ?std.Io.Dir = null,
     selected: []*Job = &.{},
 
     fn probe(self: *Tasks, i: usize, w: *Worker) void {
         const job = &self.jobs[i];
-        job.probe(self.ws.shards[w.worker_id].allocator(), self.opts, self.scope) catch |err| {
+        job.probe(self.opts, self.scope) catch |err| {
             job.failure = err;
             return;
         };
         if (job.pack != null and self.opts.dep_interface_only) return;
-        if (job.scope != null) if (self.heap_dir) |dir| {
+        if (job.heap_key) |key| {
             const a = self.ws.shards[w.worker_id].allocator();
-            job.heap_key = universe.identity(job.key, job.spec.root_path);
-            job.heap_path = std.fmt.allocPrint(a, "{s}.heap", .{std.fmt.bytesToHex(job.heap_key, .lower)}) catch |err| {
-                job.failure = err;
-                return;
-            };
-            job.mapped = universe.mapPending(a, self.io, dir, job.heap_path.?, job.heap_key) catch |err| switch (err) {
+            job.mapped = self.scope.?.mapPending(a, key) catch |err| switch (err) {
                 error.FileNotFound, error.Corrupt, error.AccessDenied => null,
                 else => {
                     job.failure = err;
@@ -374,7 +312,7 @@ const Tasks = struct {
                 },
             };
             if (job.mapped != null) return;
-        };
+        }
         const stat = std.Io.Dir.cwd().statFile(self.io, job.spec.root_path, .{}) catch |err| {
             job.failure = err;
             return;
@@ -383,16 +321,16 @@ const Tasks = struct {
     }
     fn persist(self: *Tasks, i: usize, _: *Worker) void {
         const job = &self.jobs[i];
-        const path = job.heap_path orelse return;
+        const key = job.heap_key orelse return;
         if (job.root == null) return;
-        universe.write(std.heap.smp_allocator, self.io, self.heap_dir.?, path, job.heap_key, self.ws, job.spec.crate_id) catch |err| switch (err) {
+        self.scope.?.writeHeap(std.heap.smp_allocator, key, self.ws, job.spec.crate_id) catch |err| switch (err) {
             error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => {},
             else => job.failure = err,
         };
     }
     fn write(self: *Tasks, i: usize, _: *Worker) void {
         const job = self.selected[i];
-        job.write(self.ws) catch |err| {
+        job.write(&self.scope.?, self.ws) catch |err| {
             job.failure = err;
         };
     }
@@ -600,19 +538,13 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     };
     const probe_start = std.Io.Clock.awake.now(io);
     var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
-    defer if (tasks.heap_dir) |dir| dir.close(io);
-    // Borrow one directory across workers. Each job owns its hit counter.
+    // All workers borrow one registry directory until publication completes.
     for (specs) |spec| {
-        const pkg = spec.locked orelse continue;
-        if (!isCratesIo(pkg)) continue;
+        if (spec.locked == null) continue;
         const home = try std.Io.Dir.openDirAbsolute(io, api.lookupEnv(opts.environ, "HOME") orelse return error.MissingHome, .{});
         defer home.close(io);
-        if (!std.mem.eql(u8, api.lookupEnv(opts.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1"))
-            tasks.heap_dir = home.createDirPathOpen(io, ".blaze/store/dep-heaps", .{}) catch |err| switch (err) {
-                error.AccessDenied, error.ReadOnlyFileSystem, error.PermissionDenied => null,
-                else => return err,
-            };
         tasks.scope = try registry.Registry.open(std.heap.smp_allocator, io, home);
+        tasks.scope.?.heaps = !std.mem.eql(u8, api.lookupEnv(opts.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
         break;
     }
     defer if (tasks.scope) |*scope| scope.close();
@@ -625,13 +557,13 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     for (jobs) |*job| {
         if (job.failure) |err| return err;
         if (job.pack != null and opts.dep_interface_only) continue;
-        if (job.path != null and job.pack == null) try misses.append(tmp, job);
+        if (job.key != null and job.pack == null) try misses.append(tmp, job);
         if (job.mapped) |mapped| {
             job.pending = mapped.leaves.len;
-            for (0..job.pending) |i| try sched.push(.{ .priority = .{ .bytes = universe.block_size }, .payload = .{ .block = .{ .job = job, .index = i } } });
+            for (0..job.pending) |i| try sched.push(.{ .priority = .{ .bytes = registry.block_size }, .payload = .{ .block = .{ .job = job, .index = i } } });
             continue;
         }
-        if (job.heap_path != null) sched.populate = true;
+        if (job.heap_key != null) sched.populate = true;
         const path = job.spec.root_path;
         job.root = try sched.enqueue(job, path, job.root_size, 0);
     }
@@ -658,7 +590,6 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     }
     if (misses.items.len == 0) return;
     tasks.selected = misses.items;
-    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(tasks.selected[0].path.?).?);
     pool.parallelFor(tasks.selected.len, &tasks, Tasks.write);
     for (tasks.selected) |job| {
         if (job.failure) |err| return err;
