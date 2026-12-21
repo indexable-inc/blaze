@@ -55,10 +55,80 @@ pub const Profile = struct {
 };
 
 pub fn lowerWithRoots(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tctx: *typeck.TypeContext, opts: LowerOptions, exports: ?*std.ArrayList(FnId), profile: ?*Profile) !LoweredModule {
+    return lowerConfigured(gpa, ws, res, tctx, opts, exports, profile, null);
+}
+
+const Verified = @import("../../../store/dep_fn_cache.zig").Verified;
+const Registry = std.AutoHashMapUnmanaged(FnId, *const Verified);
+
+/// The caller owns the verified packs through splice. Lookup must match the
+/// dependency ValId, canonical path, full concrete substitution, target and
+/// tier. Return null for ambiguous identities or unavailable transitive code.
+pub const PrecompiledDepFns = struct {
+    context: *const anyopaque,
+    lookup: *const fn (*const anyopaque, workspace.CrateId, *const MonoFnSpec, *const typeck.TypeContext) anyerror!?*const Verified,
+
+    fn resolveItem(self: PrecompiledDepFns, ws: *const workspace.Workspace, tc: *const typeck.TypeContext, spec: *const MonoFnSpec) !?*const Verified {
+        if (spec.kind != .fn_item or spec.file_id >= ws.files.len) return null;
+        const owner = ws.files.items(.crate_id)[spec.file_id];
+        if (owner == 0 or owner >= ws.crates.len) return null;
+        return self.lookup(self.context, owner, spec, tc);
+    }
+};
+
+/// Keep the side table with its module: registered FnIds are declarations
+/// whose bodies must come from the pack before ordinary SSA code generation.
+pub const SpliceModule = struct {
+    lowered: LoweredModule,
+    precompiled_dep_fns: Registry,
+
+    pub fn deinit(self: *SpliceModule, gpa: Allocator) void {
+        self.precompiled_dep_fns.deinit(gpa);
+        self.lowered.deinit(gpa);
+    }
+};
+
+pub fn lowerWithPrecompiledDeps(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tctx: *typeck.TypeContext, opts: LowerOptions, exports: ?*std.ArrayList(FnId), profile: ?*Profile, precompiled_dep_fns: PrecompiledDepFns) !SpliceModule {
+    if (opts.mode != .native) return error.UnsupportedPrecompiledMode;
+    var deps = DepQueue{ .source = precompiled_dep_fns };
+    errdefer deps.registry.deinit(gpa);
+    const lowered = try lowerConfigured(gpa, ws, res, tctx, opts, exports, profile, &deps);
+    return .{ .lowered = lowered, .precompiled_dep_fns = deps.registry };
+}
+
+const DepQueue = struct {
+    source: PrecompiledDepFns,
+    registry: Registry = .empty,
+    scanned: usize = 0,
+
+    // Only the owner filters newly appended work. Preserve both FIFO order
+    // among misses and every already assigned FnId, including recursive calls.
+    fn filter(self: *DepQueue, gpa: Allocator, ws: *const workspace.Workspace, tc: *const typeck.TypeContext, out: *LoweredModule) !void {
+        const queue = out.work_queue.items;
+        for (queue[self.scanned..]) |id| {
+            const spec = &out.fn_specs.items[id];
+            if (try self.source.resolveItem(ws, tc, spec)) |verified| {
+                try self.registry.putNoClobber(gpa, id, verified);
+                const abi = out.fn_abis.items[id];
+                const decl = &out.module.functions.items[id];
+                decl.ret_type = abi.ssa_ret_type;
+                decl.param_count = abi.physicalCount();
+                const params = lower.buildParamIrTypes(tc, spec, abi);
+                @memcpy(decl.param_types[0..decl.param_count], params[0..decl.param_count]);
+            } else {
+                queue[self.scanned] = id;
+                self.scanned += 1;
+            }
+        }
+        out.work_queue.shrinkRetainingCapacity(self.scanned);
+    }
+};
+
+fn lowerConfigured(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tctx: *typeck.TypeContext, opts: LowerOptions, exports: ?*std.ArrayList(FnId), profile: ?*Profile, deps: ?*DepQueue) !LoweredModule {
     var reported = false;
     var effective = opts;
     if (opts.json_errors or opts.collect_errors > 1) effective.print_error = false;
-    return lowerWorkspaceImpl(gpa, ws, res, tctx, effective, &reported, exports, profile) catch |err| {
+    return lowerWorkspaceImpl(gpa, ws, res, tctx, effective, &reported, exports, profile, deps) catch |err| {
         if (opts.json_errors and !reported)
             std.debug.print("{f}\n", .{std.json.fmt(Diagnostic{ .kind = @errorName(err) }, .{})});
         return err;
@@ -161,6 +231,7 @@ fn lowerWorkspaceImpl(
     reported: *bool,
     exports: ?*std.ArrayList(FnId),
     profile: ?*Profile,
+    deps: ?*DepQueue,
 ) !LoweredModule {
     const arena = try gpa.create(BuilderArena);
     defer gpa.destroy(arena);
@@ -301,6 +372,10 @@ fn lowerWorkspaceImpl(
     var next: usize = 0;
     while (next < out.work_queue.items.len) {
         if (opts.collect_errors > 1 and out.diagnostics.items.len >= opts.collect_errors) return out;
+        if (deps) |cache| {
+            try cache.filter(gpa, ws, tctx, &out);
+            if (next == out.work_queue.items.len) break;
+        }
         const pending = out.work_queue.items.len - next;
         if (!parallel or pending < 16 or out.module.rodata.items.len >= published or out.fn_specs.items.len >= published or tctx.types.len >= published) {
             const begin = if (profile) |p| p.now() else 0;
@@ -1403,3 +1478,55 @@ pub const FnLists = struct {
             @field(self, field_name).deinit(gpa);
     }
 };
+
+test "BZFN lowering skips the verified dependency body and preserves the caller and misses" {
+    const dep = @import("../../../store/dep_fn_cache.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dep.rs", .data = "#![no_core]\npub fn cached(x: u64) -> u64 { x } pub fn fresh() -> u64 { 1 }" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "dep.rs", a);
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(a, t.io, "root", "#![no_core]\nfn main() -> u64 { dep::cached(dep::fresh()) }", .{ .deps = &.{.{ .name = "dep", .path = path }} });
+    defer ws.deinit(a);
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    var tc = try typeck.checkWorkspace(a, &ws, &res);
+    defer tc.deinit(a);
+    const config: dep.Config = .{ .dep_valid = @splat(1), .target = @import("../../../store/jit_image.zig").target_tag, .opt_tier = 1 };
+    const store: dep.Store = .{ .io = t.io, .dir = tmp.dir };
+    const name = "dep::cached";
+    try store.save(a, config, &.{.{
+        .path = name,
+        .mono = @splat(0),
+        .rodata = &.{},
+        .entry = .{ .compiled_key = config.key(name, @splat(0)), .words = &.{0xd65f03c0}, .summary = .{} },
+    }});
+    var pack = (try store.load(a, config)) orelse return error.MissingPack;
+    defer pack.deinit();
+    const Context = struct {
+        cached: SymId,
+        res: *const resolve.ResolveResult,
+        hit: *const Verified,
+
+        fn lookup(raw: *const anyopaque, owner: workspace.CrateId, spec: *const MonoFnSpec, _: *const typeck.TypeContext) !?*const Verified {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            try t.expect(owner != 0);
+            return if (self.res.items.items(.name)[spec.item_id] == self.cached) self.hit else null;
+        }
+    };
+    const ctx = Context{ .cached = ws.interner.lookup("cached") orelse return error.MissingName, .res = &res, .hit = pack.lookup(name, @splat(0)) orelse return error.MissingFunction };
+    var result = try lowerWithPrecompiledDeps(a, &ws, &res, &tc, .{}, null, null, .{ .context = &ctx, .lookup = Context.lookup });
+    defer result.deinit(a);
+    try t.expectEqual(1, result.precompiled_dep_fns.count());
+    try t.expectEqual(3, result.lowered.module.functions.items.len);
+    for (result.lowered.module.functions.items, 0..) |f, id| {
+        if (std.mem.eql(u8, f.name, "cached")) {
+            try t.expectEqual(0, f.insts.len);
+            try t.expectEqual(1, f.param_count);
+            try t.expectEqual(ctx.hit, result.precompiled_dep_fns.get(@intCast(id)));
+        } else try t.expect(f.insts.len > 0);
+    }
+}
