@@ -3600,3 +3600,72 @@ test "e2e 16: verify --shallow returns updated values and rejects deep operation
         if (case.exit != 0) try testing.expect(run.stderr.len > 0);
     }
 }
+
+test "demand lowering skips dead dependencies and retains indirect and dyn targets" {
+    const io = testing.io;
+    // Use the production allocator so the wave path is exercised.
+    const gpa = std.heap.smp_allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "dep/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\[dependencies]
+        \\helper = { path = "dep" }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/Cargo.toml", .data =
+        \\[package]
+        \\name = "helper"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep/src/lib.rs", .data =
+        \\pub fn dead_leaf() -> u64 { 1 }
+        \\pub fn dead_root() -> u64 { dead_leaf() }
+        \\pub fn double(x: u64) -> u64 { x * 2 }
+    });
+    const exports = comptime blk: {
+        @setEvalBranchQuota(10000);
+        var source: []const u8 = "";
+        for (0..16) |i| source = source ++ std.fmt.comptimePrint("pub extern \"C\" fn exported{d}() -> usize {{ TABLE.len() }}\n", .{i});
+        break :blk source;
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.rs", .data = exports ++
+        \\const TABLE: &[(&str, u64)] = &[("a", 1), ("b", 2), ("c", 3), ("d", 4)];
+        \\use helper::double;
+        \\trait Score { fn score(&self) -> u64; }
+        \\struct Player { value: u64 }
+        \\impl Score for Player { fn score(&self) -> u64 { self.value } }
+        \\pub extern "C" fn apply(s: &dyn Score, f: fn(u64) -> u64) -> u64 { f(s.score()) }
+        \\fn main() -> u64 {
+        \\    let player = Player { value: 21 };
+        \\    let f: fn(u64) -> u64 = double;
+        \\    apply(&player, f) + exported0() as u64
+        \\}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "src/main.rs", gpa);
+    defer gpa.free(path);
+    var ws = try workspace.Workspace.loadFromPath(gpa, io, path);
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    try testing.expect(ws.interner.lookup("dead_root") != null);
+    var tc = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    const driver = @import("sema/lower/core/driver.zig");
+    var profile = driver.Profile{ .io = io };
+    var roots: std.ArrayList(lower.FnId) = .empty;
+    defer roots.deinit(gpa);
+    var out = try driver.lowerWithRoots(gpa, &ws, &res, &tc, .{ .jobs = 2 }, &roots, &profile);
+    defer out.deinit(gpa);
+    try testing.expectEqual(17, roots.items.len);
+    try testing.expect(profile.waves > 0);
+    try testing.expectEqual(1, out.const_rodata_cache.count());
+    for (out.module.functions.items) |func| try testing.expect(!std.mem.startsWith(u8, func.name, "dead_"));
+    try opt.validateModule(gpa, &out.module);
+    var compiled = try aarch64.compileModule(gpa, &out.module, .native);
+    defer compiled.deinit(gpa);
+    var arena = try jit.JitArena.loadNamed(gpa, &compiled, &out.module);
+    defer arena.deinit();
+    try testing.expectEqual(@as(u64, 46), try arena.call0(out.main_fn.?));
+}

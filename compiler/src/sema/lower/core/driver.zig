@@ -36,10 +36,29 @@ pub fn lowerWorkspace(
     tctx: *typeck.TypeContext,
     opts: LowerOptions,
 ) !LoweredModule {
+    return lowerWithRoots(gpa, ws, res, tctx, opts, null, null);
+}
+
+pub const Profile = struct {
+    io: std.Io,
+    waves: usize = 0,
+    serial_count: usize = 0,
+    retries: usize = 0,
+    serial_ns: i96 = 0,
+    parallel_ns: i96 = 0,
+    publish_ns: i96 = 0,
+    retry_ns: i96 = 0,
+
+    fn now(self: *Profile) i96 {
+        return std.Io.Clock.now(.boot, self.io).nanoseconds;
+    }
+};
+
+pub fn lowerWithRoots(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tctx: *typeck.TypeContext, opts: LowerOptions, exports: ?*std.ArrayList(FnId), profile: ?*Profile) !LoweredModule {
     var reported = false;
     var effective = opts;
     if (opts.json_errors or opts.collect_errors > 1) effective.print_error = false;
-    return lowerWorkspaceImpl(gpa, ws, res, tctx, effective, &reported) catch |err| {
+    return lowerWorkspaceImpl(gpa, ws, res, tctx, effective, &reported, exports, profile) catch |err| {
         if (opts.json_errors and !reported)
             std.debug.print("{f}\n", .{std.json.fmt(Diagnostic{ .kind = @errorName(err) }, .{})});
         return err;
@@ -100,6 +119,8 @@ fn lowerWorkspaceImpl(
     tctx: *typeck.TypeContext,
     opts: LowerOptions,
     reported: *bool,
+    exports: ?*std.ArrayList(FnId),
+    profile: ?*Profile,
 ) !LoweredModule {
     const arena = try gpa.create(BuilderArena);
     defer gpa.destroy(arena);
@@ -181,6 +202,28 @@ fn lowerWorkspaceImpl(
         }
     }
 
+    if (!opts.test_mode) for (res.topo_order.items) |item| {
+        if (kinds[item] != .fn_def) continue;
+        const fi = file_ids[item];
+        if (ws.files.items(.crate_id)[fi] != 0) continue;
+        const ast = &ws.files.items(.ast)[fi];
+        if (ast.summary.extern_count == 0) continue;
+        const node = ast_nodes[item];
+        const tags = ws.files.items(.lexed)[fi].tokens.items(.tag);
+        // Immediately preceding modifiers only. Never search through attributes.
+        var pos = ast.nodes.items(.main_tok)[node];
+        if (pos > 0 and (tags[pos - 1] == .str_lit or tags[pos - 1] == .raw_str_lit)) pos -= 1;
+        if (pos == 0 or tags[pos - 1] != .kw_extern) continue;
+        pos -= 1;
+        if (pos > 0 and tags[pos - 1] == .kw_unsafe) pos -= 1;
+        if (pos > 0 and tags[pos - 1] == .kw_async) pos -= 1;
+        if (pos > 0 and tags[pos - 1] == .kw_const) pos -= 1;
+        if (pos == 0 or tags[pos - 1] != .kw_pub or ast.fnInfo(node).body == parser.null_node) continue;
+        if ((try typeck.extractFnGenericParams(gpa, ws, fi, node)).len != 0) continue;
+        const id = try ensureMonoFn(gpa, ws, res, tctx, &out, item, typeck.TY_ERROR, @splat(typeck.TY_ERROR));
+        if (exports) |roots| try roots.append(gpa, id);
+    };
+
     if (out.work_queue.items.len == 0) return error.NoFunctionsToLower;
 
     // 2. Drain demand-driven work queue (FIFO) until transitive closure of reachable items is lowered!
@@ -216,6 +259,11 @@ fn lowerWorkspaceImpl(
     while (next < out.work_queue.items.len) {
         const pending = out.work_queue.items.len - next;
         if (!parallel or pending < 16 or out.module.rodata.items.len >= published or out.fn_specs.items.len >= published or tctx.types.len >= published) {
+            const begin = if (profile) |p| p.now() else 0;
+            defer if (profile) |p| {
+                p.serial_count += 1;
+                p.serial_ns += p.now() - begin;
+            };
             try serial(gpa, ws, res, tctx, &out, opts, out.work_queue.items[next], &scratch);
             next += 1;
             continue;
@@ -235,9 +283,18 @@ fn lowerWorkspaceImpl(
             w.used = false;
             w.ready = false;
         }
-        var wave = Wave{ .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .type_count = tctx.types.len };
+        var wave = Wave{ .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = out.static_end, .type_count = tctx.types.len };
         wave.opts.print_error = false;
+        const begin = if (profile) |p| p.now() else 0;
         lease.?.pool.parallelForLpt(pending, &wave, Wave.run);
+        const joined = if (profile) |p| p.now() else 0;
+        if (profile) |p| {
+            p.parallel_ns += joined - begin;
+            p.waves += 1;
+        }
+        defer if (profile) |p| {
+            p.publish_ns += p.now() - joined;
+        };
         errdefer for (slots) |*slot| {
             if (slot.result) |*func| func.deinit(gpa);
         };
@@ -248,6 +305,13 @@ fn lowerWorkspaceImpl(
                 func.deinit(gpa);
                 slot.result = null;
             }
+            const retry = if (profile) |p| p.now() else 0;
+            defer if (profile) |p| {
+                const ns = p.now() - retry;
+                p.retry_ns += ns;
+                p.publish_ns -= ns;
+                p.retries += 1;
+            };
             try serial(gpa, ws, res, tctx, &out, opts, slot.id, &scratch);
         }
         next += pending;
@@ -308,10 +372,13 @@ const Worker = struct {
 };
 
 const helper_fields = .{ "vec_reserve_fn", "vec_push_fn", "vec_extend_fn", "bytes_eq_fn", "validate_utf8_fn" };
-const Discovery = union(enum) { known: FnId, item: lower.MonoKey, closure: lower.ClosureCallKey, structural: LoweredModule.StructuralKey, helper: lower.Helper, cached: usize };
+const Table = struct { item: ItemId, ty: lower.TypeId, count: ?u32 };
+const Discovery = union(enum) { table: Table, known: FnId, item: lower.MonoKey, closure: lower.ClosureCallKey, structural: LoweredModule.StructuralKey, helper: lower.Helper, cached: usize };
 const Slot = struct {
     id: FnId,
     result: ?ssa.Function = null,
+    live_slots: @FieldType(LoweredModule, "live_vtable_slots") = .empty,
+    static_end: ?u32 = null,
     failure: ?anyerror = null,
     functions: []const ssa.Function = &.{},
     source: *const typeck.TypeContext = undefined,
@@ -343,6 +410,7 @@ const Wave = struct {
     workers: []Worker,
     slots: []Slot,
     start: usize,
+    static_start: u32,
     type_count: usize,
 
     fn run(self: *Wave, i: usize, ctx: *pool.WorkerCtx) void {
@@ -381,6 +449,7 @@ const Wave = struct {
         const parent = self.out;
         var local = LoweredModule{
             .wave_parent = parent,
+            .static_end = parent.static_end,
             // The Unicode tables are immutable. Mark their global offsets
             // just like inherited constants so relocation skips the local base.
             .char_tables = if (parent.char_tables) |tables| .{
@@ -422,7 +491,7 @@ const Wave = struct {
             .runtime_helper => return,
         }
         // Vtables and static offsets depend on the global image layout.
-        if (local.module.rodata.items.len >= published or w.tc.types.len >= published or local.static_end != 0 or local.static_offsets.count() != 0 or local.vtable_cache.count() != 0 or (local.char_tables != null and parent.char_tables == null)) return;
+        if (local.module.rodata.items.len >= published or w.tc.types.len >= published or local.static_offsets.count() != 0 or local.vtable_cache.count() != 0 or (local.char_tables != null and parent.char_tables == null)) return;
         var registered: usize = local.mono_map.count() + local.closure_fn_map.count() + local.structural_fns.count();
         for (std.enums.values(lower.Helper)) |h| {
             if (local.helpers.get(h)) |id| {
@@ -434,12 +503,23 @@ const Wave = struct {
                 if (id & published == 0) registered += 1;
             }
         }
+        // A constant table getter embeds absolute offsets in the static arena.
+        // Reserve against the frozen watermark and validate it at commit.
+        if (local.static_end != parent.static_end) {
+            if (local.static_getter_fns.count() != 0) return;
+            var tables = local.const_rodata_cache.valueIterator();
+            const before = registered;
+            while (tables.next()) |data| if (data.* == .slice_getter) {
+                registered += 1;
+            };
+            if (before == registered) return;
+            slot.static_end = local.static_end;
+        }
         slot.functions = local.module.functions.items;
         if (local.lazy_vtables.items.len != 0 or local.module.vtable_entries.items.len != 0 or local.fn_specs.items.len != registered or local.args_iter_ty != parent.args_iter_ty or local.args_os_iter_ty != parent.args_os_iter_ty or local.byte_matches_ty != parent.byte_matches_ty) return;
-        // Calls through slots already materialized by the owner do not
-        // create new relocations. Only first use needs serial processing.
-        var live = local.live_vtable_slots.keyIterator();
-        while (live.next()) |key| if (!parent.live_vtable_slots.contains(key.*)) return;
+        // The body uses a slot index, independent of the final table layout.
+        // Replay first uses against all tables visible at this FIFO position.
+        slot.live_slots = local.live_vtable_slots;
         // The next job can grow the closure list before the owner joins.
         // Capture arrays remain in this wave's arena, independent of the list.
         slot.closures = try a.dupe(lower.ClosureRecord, local.closures.items[slot.closure_start..]);
@@ -479,6 +559,13 @@ const Wave = struct {
             if (@field(local, field)) |id| {
                 if (id & published == 0) slot.keys[id] = .{ .cached = i };
             }
+        }
+        if (slot.static_end != null) {
+            var tables = local.const_rodata_cache.iterator();
+            while (tables.next()) |entry| switch (entry.value_ptr.*) {
+                .slice_getter => |getter| slot.keys[getter.fn_id] = .{ .table = .{ .item = entry.key_ptr.*, .ty = getter.ty, .count = getter.count } },
+                .none, .rodata => {},
+            };
         }
         slot.data = local.module.rodata.items;
         slot.alignment = local.module.rodata_alignment;
@@ -530,6 +617,14 @@ const Wave = struct {
         if (ty < self.type_count) return ty;
         if (ty >= src.types.len) return null;
         const row = src.types.get(ty);
+        // A reference may wrap a newly instantiated nominal type. Only
+        // recurse down older IDs, never through a cycle or local closure.
+        if ((row.tag == .ref_imm or row.tag == .ref_mut) and row.b == 0 and row.a < ty and row.a >= self.type_count and
+            (src.types.items(.tag)[row.a] == .struct_ty or src.types.items(.tag)[row.a] == .enum_ty))
+        {
+            const inner = try self.importType(slot, row.a) orelse return null;
+            return try self.tc.internRef(self.gpa, inner, row.tag == .ref_mut);
+        }
         if (row.tag != .struct_ty and row.tag != .enum_ty)
             return self.tc.importLowerType(self.gpa, src, self.type_count, ty);
 
@@ -559,6 +654,7 @@ const Wave = struct {
     }
 
     fn publish(self: *Wave, slot: *Slot) !bool {
+        if (slot.static_end != null and self.out.static_end != self.static_start) return false;
         const first = self.out.closures.items.len;
         const src = slot.source;
         for (slot.closures) |*record| {
@@ -586,6 +682,10 @@ const Wave = struct {
         }
         for (slot.keys) |*discovery| switch (discovery.*) {
             .known, .helper, .cached => {},
+            .table => |*key| {
+                if (self.out.const_rodata_cache.contains(key.item)) return false;
+                key.ty = try self.tc.importLowerType(self.gpa, src, self.type_count, key.ty) orelse return false;
+            },
             .structural => |*key| key.ty = try self.importType(slot, key.ty) orelse return false,
             .item => |*key| {
                 key.self_ty = try self.importType(slot, key.self_ty) orelse return false;
@@ -607,7 +707,7 @@ const Wave = struct {
             copy.local_glob_enums = try record.local_glob_enums.clone(self.gpa);
             self.out.closures.appendAssumeCapacity(copy);
             for (slot.keys) |*entry| switch (entry.*) {
-                .known, .helper, .cached => {},
+                .known, .helper, .cached, .table => {},
                 .structural => |*key| {
                     if (key.ty == (record.closure_ty | published)) key.ty = copy.closure_ty;
                 },
@@ -625,9 +725,17 @@ const Wave = struct {
                 },
             };
         }
+        if (slot.static_end) |end| self.out.static_end = end;
         const module = &self.out.module;
         const start = module.functions.items.len;
         for (slot.keys, slot.ids, slot.functions, slot.specs) |discovery, *id, *func, signature| id.* = switch (discovery) {
+            .table => |table| blk: {
+                const name = try self.ws.interner.intern(self.gpa, func.name);
+                const new = try self.addHelper(func);
+                module.functions.items[new].name = self.ws.interner.get(name);
+                try self.out.const_rodata_cache.put(self.gpa, table.item, .{ .slice_getter = .{ .ty = table.ty, .count = table.count, .fn_id = new } });
+                break :blk new;
+            },
             .known => |id_in_prefix| id_in_prefix,
             .structural => |key| self.out.structural_fns.get(key) orelse blk: {
                 const new = try self.addHelper(func);
@@ -650,6 +758,16 @@ const Wave = struct {
             .item => |key| self.out.mono_map.get(key) orelse if (signature) |spec| try self.registerResolved(key, spec) else try lower_traits.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tc, self.out, key.item_id, key.self_ty, key.type_args, key.const_args),
             .closure => |key| try lower.ensureClosureFn(self.gpa, self.ws, self.res, self.tc, self.out, key.closure_id, &key.arg_tys, key.ret_ty, key.abi),
         };
+        var live = slot.live_slots.keyIterator();
+        while (live.next()) |key| {
+            if ((try self.out.live_vtable_slots.getOrPut(self.gpa, key.*)).found_existing) continue;
+            for (self.out.lazy_vtables.items) |vt| {
+                if (vt.trait_item != key.trait_item or key.slot >= vt.items_len) continue;
+                const item = self.out.lazy_vtable_items.items[vt.items_start + key.slot];
+                const callee = try ensureMonoFn(self.gpa, self.ws, self.res, self.tc, self.out, item, vt.concrete_ty, @splat(typeck.TY_ERROR));
+                try module.vtable_entries.append(self.gpa, .{ .rodata_offset = vt.rodata_start + key.slot * 4, .callee = callee });
+            }
+        }
         const base = try module.addAlignedRodata(self.gpa, slot.data, slot.alignment);
         for (slot.externs, slot.symbols) |name, *id| id.* = try module.internExternSym(self.gpa, name);
         for (module.functions.items[start..]) |*func| if (func.insts.len > 0) {
