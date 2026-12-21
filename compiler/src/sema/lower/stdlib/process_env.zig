@@ -485,3 +485,54 @@ pub fn processMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []cons
     }
     return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, recv.ty, true), .val = recv.val };
 }
+
+// Unix path lists are raw bytes. A leading empty component still needs
+// a separator before the next component, so track presence independently.
+pub fn joinPaths(self: *FnLowerer, input: Val) anyerror!Val {
+    const b = &self.b;
+    const spec = try self.forIterator(input);
+    const os = try self.tctx.internOwnedBuffer(self.gpa, try self.ws.interner.intern(self.gpa, "OsString"));
+    const failure = try self.tctx.createAnonStruct(self.gpa, try self.ws.interner.intern(self.gpa, "JoinPathsError"), &.{}, &.{});
+    const ty = try self.tctx.internResult(self.gpa, os, failure);
+    const result = try self.emitEnumSlot(ty, 1);
+    const buf = try self.newBuffer(os);
+    const seen = try self.iteratorCounter();
+    const head = try b.createBlock();
+    const check = try b.createBlock();
+    const valid = try b.createBlock();
+    const separator = try b.createBlock();
+    const append = try b.createBlock();
+    const failed = try b.createBlock();
+    const success = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(head);
+    b.switchToBlock(head);
+    const next = try self.consumeIterator(spec, .next, typeck.TY_ERROR);
+    try b.branch(try b.load64(next.val, 0), check, success);
+    try enter(b, check);
+    const item = try self.emitLoadTyped(next.val, 8, self.tctx.types.items(.a)[next.ty]);
+    const bytes = try self.coerceToByteSlice(try self.loadThroughRefs(item));
+    const colon = try b.memchr(bytes.val, try b.constU64(':'), bytes.len);
+    try b.branch(try b.cmp(.cmp_ult, colon, bytes.len), failed, valid);
+    try enter(b, valid);
+    try b.branch(try b.readVar(seen, valid), separator, append);
+    try enter(b, separator);
+    try self.extendBuffer(buf, try self.literalBytes(":", typeck.TY_SLICE_U8), .clone);
+    try b.jump(append);
+    try enter(b, append);
+    try self.extendBuffer(buf, bytes, .clone);
+    try self.dropValue(item);
+    try b.writeVar(seen, b.current_block, try b.constU64(1));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try enter(b, failed);
+    try self.dropValue(item);
+    try self.dropValue(buf);
+    try b.jump(done);
+    try enter(b, success);
+    try b.store64(result, try b.constU64(0), 0);
+    try self.emitStoreTyped(result, 8, os, buf);
+    try b.jump(done);
+    try enter(b, done);
+    return .{ .kind = .agg_ptr, .ty = ty, .val = result };
+}

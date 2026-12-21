@@ -17,6 +17,7 @@ const ipv4Call = @import("filesystem_net.zig").ipv4Call;
 const tcpCall = @import("filesystem_net.zig").tcpCall;
 
 pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
+    if (try envCall(self, site)) |value| return value;
     const a = site.a;
     const args = site.args;
     const call_node = site.call_node;
@@ -523,5 +524,59 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
         }
     }
 
+    return null;
+}
+
+const EnvCall = enum { current_exe, current_dir, home_dir, temp_dir, args, args_os, @"var", var_os, split_paths, join_paths, vars, vars_os, set_var, remove_var };
+
+// Builtin glob expansion in resolve currently covers architecture imports only.
+fn envImport(self: *FnLowerer, glob: bool) ?u32 {
+    if (self.scope != self.res.file_scopes.items[self.file_id]) return null;
+    const ast = &self.ws.files.items(.ast)[self.file_id];
+    for (ast.rootItems()) |node| {
+        if (ast.nodes.items(.tag)[node] != .item_use) continue;
+        const start = ast.nodes.items(.lhs)[node];
+        const end = ast.nodes.items(.rhs)[node];
+        if (end < start + 6 or !std.mem.eql(u8, self.tokSlice(start), "std") or !std.mem.eql(u8, self.tokSlice(start + 2), "env")) continue;
+        if (!glob or (end == start + 6 and std.mem.eql(u8, self.tokSlice(start + 4), "*"))) return start + 2;
+    }
+    return null;
+}
+
+fn envCall(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
+    const segs = site.segs;
+    const name = if (site.imported_fn) |alias| self.ws.interner.get(alias.name) else site.last_str;
+    const op = std.meta.stringToEnum(EnvCall, name) orelse return null;
+    var qualified = site.*;
+    if (segs.len == 1) {
+        if (site.imported_fn) |alias| {
+            if (!std.mem.eql(u8, self.ws.interner.get(alias.namespace), "env")) return null;
+        } else {
+            if (self.ws.interner.lookup(name)) |sym| {
+                if (self.lookupLocal(sym) != null or self.lookupBlockUse(sym) != null) return null;
+            }
+            if (try self.resolveFreeFnItem(segs) != null) return null;
+        }
+        const owner = envImport(self, site.imported_fn == null) orelse return null;
+        qualified.segs.len = 2;
+        qualified.segs.toks[1] = segs.toks[0];
+        qualified.segs.toks[0] = owner;
+        qualified.segs.start = owner;
+        qualified.last_str = name;
+    } else {
+        const ns = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+        if (!std.mem.eql(u8, ns, "env") or site.scoped_owner != null) return null;
+    }
+    const args = site.args;
+    switch (op) {
+        .join_paths => if (args.len == 1) return try @import("../stdlib/process_env.zig").joinPaths(self, try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()),
+        .vars, .vars_os => if (args.len == 0) return try @import("../stdlib/env_vars.zig").variables(self, op == .vars_os),
+        .set_var, .remove_var => if (args.len == @as(usize, if (op == .set_var) 2 else 1)) {
+            const key = try self.coerceToByteSlice(try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+            const value = if (op == .set_var) try self.coerceToByteSlice(try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return try self.poisonVal()) else null;
+            return try @import("../stdlib/env_mut.zig").mutate(self, key, value);
+        },
+        else => if (segs.len == 1) return @import("intrinsics.zig").lowerIntrinsics(self, &qualified, self.lexed().tokens.items(.tag), null),
+    }
     return null;
 }

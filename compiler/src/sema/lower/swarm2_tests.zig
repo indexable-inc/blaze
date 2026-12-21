@@ -307,3 +307,31 @@ test "swarm2 selects the const specialized impl" {
         \\}
     );
 }
+
+test "swarm2 env glob preserves local functions and joins Unix paths" {
+    try run(
+        \\use std::env::*;
+        \\fn current_dir() -> u32 { 42 }
+        \\#[test] fn check() {
+        \\    assert_eq!(current_dir(), 42);
+        \\    assert!(join_paths(["a:b"].iter().cloned()).is_err());
+        \\    assert_eq!(join_paths(["a", "", "b"].iter().cloned()).unwrap().len(), 4);
+        \\}
+    );
+}
+
+test "swarm2 env glob mutates guest environment and snapshots variables" {
+    try run(
+        \\use std::env::*;
+        \\#[test] fn check() {
+        \\    unsafe { set_var("BLAZE_TEST_KEY", "first"); }
+        \\    assert_eq!(var("BLAZE_TEST_KEY").unwrap(), "first");
+        \\    let snapshot = vars_os();
+        \\    unsafe { set_var("BLAZE_TEST_KEY", "next"); }
+        \\    assert_eq!(var("BLAZE_TEST_KEY").unwrap(), "next");
+        \\    unsafe { remove_var("BLAZE_TEST_KEY"); }
+        \\    assert!(var_os("BLAZE_TEST_KEY").is_none());
+        \\    assert!(snapshot.count() > 0);
+        \\}
+    );
+}
