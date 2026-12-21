@@ -1,0 +1,521 @@
+//! Lexical names are temporary. Only the places that introduce and use them survive.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const d = @import("defs.zig");
+const Crate = @import("crate.zig").Crate;
+const A = std.mem.Allocator;
+const Index = tree.Index;
+const Token = tree.Token;
+const Place = d.Place;
+const Res = d.Res;
+
+pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
+    const row = c.row(owner);
+    switch (row.kind) {
+        .fn_, .const_, .static, .assoc_fn, .assoc_const, .assoc_type, .trait, .trait_alias, .impl, .struct_, .union_, .enum_, .type_alias, .field, .variant => {},
+        .constructor, .macro, .module, .use, .extern_crate, .foreign_type, .foreign_mod, .param_lifetime, .param_const, .param_type, .global_asm, .closure, .anon_const, .opaque_type, .param_impl => return,
+    }
+    var w: Walk = .{ .a = a, .c = c, .owner = owner, .at = row.place };
+    defer {
+        w.heads.deinit(a);
+        w.stack.deinit(a);
+        w.regions.deinit(a);
+        w.pending.deinit(a);
+    }
+    try w.visit(row.place.node);
+}
+
+const Space = enum { local, label, lifetime };
+const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
+const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, region: usize = 0 };
+const Region = struct {
+    def: ids.Def,
+    constrained: bool = false,
+    returned: bool = false,
+    in_bounds: bool = false,
+    late: ?u32 = null,
+};
+const Pending = struct { place: Place, region: usize, depth: u32 };
+
+const Walk = struct {
+    a: A,
+    c: *Crate,
+    owner: ids.Def,
+    at: Place,
+    heads: std.AutoHashMapUnmanaged(Key, usize) = .empty,
+    stack: std.ArrayList(Entry) = .empty,
+    regions: std.ArrayList(Region) = .empty,
+    pending: std.ArrayList(Pending) = .empty,
+    phase: enum { bounds, input, projection, output, body } = .body,
+    barrier: u32 = 0,
+    depth: u32 = 0,
+    recursion: u32 = 0,
+    canonical: ?struct { start: usize, end: usize } = null,
+
+    fn source(w: *Walk) *const d.Source {
+        return &w.c.sources()[@backingInt(w.at.buffer)];
+    }
+    fn ast(w: *Walk) *const tree.Tree {
+        return &w.source().tree;
+    }
+    fn key(w: *Walk, tok: Token, space: Space) Key {
+        return .{ .name = w.c.symbol(w.at, tok), .context = w.source().tokens.context(@backingInt(tok)), .space = space };
+    }
+    fn set(w: *Walk, res: Res) !void {
+        try w.c.record(w.at, .{ .res = res });
+    }
+    fn missing(w: *Walk, name: ids.Symbol) !void {
+        try w.c.fault(w.at, .unresolved_path, w.c.symbols.get(@backingInt(name)));
+        try w.set(.err);
+    }
+    fn push(w: *Walk, k: Key, res: Res) !void {
+        const slot = try w.heads.getOrPut(w.a, k);
+        const prev = if (slot.found_existing) slot.value_ptr.* else null;
+        slot.value_ptr.* = w.stack.items.len;
+        try w.stack.append(w.a, .{ .key = k, .prev = prev, .res = res, .label_scope = w.barrier });
+    }
+    fn restore(w: *Walk, n: usize) void {
+        while (w.stack.items.len > n) {
+            const e = w.stack.pop().?;
+            if (e.prev) |prev| w.heads.getPtr(e.key).?.* = prev else std.debug.assert(w.heads.remove(e.key));
+        }
+    }
+
+    fn lifetime(w: *Walk, token: ?Token) !void {
+        const tok = token orelse return w.set(.inferred_lifetime);
+        const k = w.key(tok, .lifetime);
+        const word = w.c.symbols.get(@backingInt(k.name));
+        if (std.mem.eql(u8, word, "'_")) return w.set(.inferred_lifetime);
+        if (std.mem.eql(u8, word, "'static")) return w.set(.static_lifetime);
+        if (w.heads.get(k)) |idx| {
+            const e = w.stack.items[idx];
+            if (e.res == .bound_lifetime) {
+                var r = e.res;
+                r.bound_lifetime.depth = w.depth - r.bound_lifetime.depth;
+                return w.set(r);
+            }
+            const reg = &w.regions.items[e.region];
+            switch (w.phase) {
+                .bounds => reg.in_bounds = true,
+                .input => reg.constrained = true,
+                .projection => {},
+                .output => reg.returned = true,
+                .body => return w.set(regionRes(reg.*, w.depth)),
+            }
+            return w.pending.append(w.a, .{ .place = w.at, .region = e.region, .depth = w.depth });
+        }
+        if (w.c.candidate(w.owner, k.name, .types)) |r| return w.set(r);
+        return w.missing(k.name);
+    }
+    fn regionRes(r: Region, depth: u32) Res {
+        return if (r.late) |i| .{ .bound_lifetime = .{ .depth = depth, .index = i } } else .{ .def = r.def };
+    }
+    fn binder(w: *Walk, list: tree.List) !void {
+        if (list.len == 0) return;
+        w.depth += 1;
+        for (w.ast().list(list), 0..) |n, i| {
+            if (w.ast().tag(n) != .param_lifetime) return w.c.fault(w.at, .gap, "non-lifetime binder");
+            const tok = w.ast().as(.param_lifetime, n).name;
+            try w.push(w.key(tok, .lifetime), .{ .bound_lifetime = .{ .depth = w.depth, .index = @intCast(i) } });
+        }
+        try w.many(list);
+    }
+    fn function(w: *Walk, f: @FieldType(tree.Node, "item_fn")) !void {
+        // A lifetime used only in the output, or in a predicate, is early-bound.
+        // Delay recording signature uses until the last constraint has been seen.
+        if (f.generics != .none and w.ast().tag(f.generics) == .generics) {
+            for (w.ast().list(w.ast().as(.generics, f.generics).params)) |n| {
+                if (w.ast().tag(n) != .param_lifetime) continue;
+                const lt = w.ast().as(.param_lifetime, n);
+                const k = w.key(lt.name, .lifetime);
+                const r = w.c.candidate(w.owner, k.name, .types) orelse continue;
+                if (r != .def) continue;
+                try w.push(k, r);
+                w.stack.items[w.stack.items.len - 1].region = w.regions.items.len;
+                try w.regions.append(w.a, .{ .def = r.def, .in_bounds = lt.bounds.len != 0 });
+            }
+        }
+        w.phase = .bounds;
+        try w.visit(f.generics);
+        w.phase = .input;
+        try w.many(f.params);
+        w.phase = .output;
+        try w.visit(f.ret);
+        var next: u32 = 0;
+        for (w.regions.items) |*r| {
+            if (!r.in_bounds and (r.constrained or !r.returned)) {
+                r.late = next;
+                next += 1;
+            }
+        }
+        for (w.pending.items) |p| try w.c.record(p.place, .{ .res = regionRes(w.regions.items[p.region], p.depth) });
+        w.phase = .body;
+        try w.visit(f.body);
+    }
+
+    fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
+        if (n == .none) return;
+        const t = w.ast();
+        if (t.tag(n) != .path) return w.visit(n);
+        const prev = w.at;
+        defer w.at = prev;
+        w.at.node = n;
+        const p = t.as(.path, n);
+        const segments = t.list(p.segments);
+        if (segments.len == 0) return w.c.fault(w.at, .syntax, "empty path");
+        var first: ?Res = null;
+        if (ns == .values and p.global == .no and p.qself == .none and segments.len == 1) {
+            const k = w.key(t.token(segments[0]), .local);
+            if (w.heads.get(k)) |i| first = w.stack.items[i].res;
+        }
+        const r = try w.c.resolvePath(w.owner, w.at, ns, first);
+        try w.c.record(w.at, r);
+        const old = w.phase;
+        defer w.phase = old;
+        if (w.phase == .input and (p.qself != .none or r.unresolved != 0)) w.phase = .projection;
+        try w.visit(p.qself);
+        try w.many(p.segments);
+    }
+    fn bind(w: *Walk, p: @FieldType(tree.Node, "pat_bind")) anyerror!void {
+        const k = w.key(p.name, .local);
+        if (!p.flags.by_ref and !p.flags.is_mut and p.sub == .none) {
+            if (w.c.candidate(w.owner, k.name, .values)) |r| {
+                if (r == .def) {
+                    const row = w.c.row(r.def);
+                    if (row.kind == .const_ or row.kind == .assoc_const or row.kind == .constructor or row.kind == .variant) return w.set(r);
+                }
+            }
+        }
+        var r: Res = .{ .local = w.at };
+        // Each nested alternative inherits the first binding transitively.
+        if (w.canonical) |range| {
+            if (w.heads.get(k)) |i| {
+                if (i >= range.start and i < range.end) r = w.stack.items[i].res;
+            }
+        }
+        try w.push(k, r);
+        try w.set(r);
+        try w.visit(p.sub);
+    }
+    fn alternatives(w: *Walk, list: tree.List) anyerror!void {
+        const alts = w.ast().list(list);
+        if (alts.len == 0) return w.c.fault(w.at, .syntax, "empty or-pattern");
+        const start = w.stack.items.len;
+        try w.visit(alts[0]);
+        const end = w.stack.items.len;
+        const enclosing = w.canonical;
+        defer w.canonical = enclosing;
+        w.canonical = .{ .start = start, .end = end };
+        for (alts[1..]) |alt| {
+            defer w.restore(end);
+            try w.visit(alt);
+            var bad = w.stack.items.len - end != end - start;
+            for (w.stack.items[end..]) |e| {
+                const first = e.prev orelse {
+                    bad = true;
+                    continue;
+                };
+                if (first < start or first >= end) {
+                    bad = true;
+                    continue;
+                }
+            }
+            if (bad) try w.c.fault(w.at, .unresolved_path, "inconsistent or-pattern bindings");
+        }
+    }
+    fn label(w: *Walk, t: tree.OptToken, introduce: bool) !void {
+        const tok = t.unwrap() orelse return;
+        const k = w.key(tok, .label);
+        if (introduce) {
+            const r: Res = .{ .label = w.at };
+            try w.push(k, r);
+            return w.set(r);
+        }
+        if (w.heads.get(k)) |i| {
+            const e = w.stack.items[i];
+            if (e.label_scope == w.barrier) return w.set(e.res);
+        }
+        return w.missing(k.name);
+    }
+    fn expansion(w: *Walk, n: Index, stmt: bool) anyerror!void {
+        if (w.c.output(w.at)) |out| {
+            const prev = w.at;
+            defer w.at = prev;
+            w.at = out;
+            if (stmt and w.ast().tag(out.node) == .block) return w.many(w.ast().as(.block, out.node).stmts);
+            return w.visit(out.node);
+        }
+        if (n == .none or w.ast().tag(n) != .path) return w.c.fault(w.at, .syntax, "macro path");
+        const segs = w.ast().list(w.ast().as(.path, n).segments);
+        if (segs.len == 0) return w.c.fault(w.at, .syntax, "empty macro path");
+        const name = w.c.symbol(w.at, w.ast().token(segs[segs.len - 1]));
+        try w.c.fault(w.at, .gap, w.c.symbols.get(@backingInt(name)));
+        try w.c.record(.{ .buffer = w.at.buffer, .node = n }, .{ .res = .err });
+    }
+
+    // A single identifier parses as a type even when it denotes a const parameter.
+    fn argument(w: *Walk, n: Index) anyerror!void {
+        const t = w.ast();
+        if (n == .none or t.tag(n) != .ty_path) return w.visit(n);
+        const i = t.as(.ty_path, n).path;
+        if (i == .none or t.tag(i) != .path) return w.visit(n);
+        const p = t.as(.path, i);
+        if (p.qself == .none and p.global == .no and p.segments.len == 1) {
+            const seg = t.list(p.segments)[0];
+            const name = w.c.symbol(w.at, t.token(seg));
+            if (w.c.candidate(w.owner, name, .types) == null) {
+                if (w.c.candidate(w.owner, name, .values)) |v| {
+                    if (v == .def) {
+                        const kind = w.c.row(v.def).kind;
+                        if (kind == .param_const or kind == .const_ or kind == .assoc_const) return w.path(i, .values);
+                    }
+                }
+            }
+        }
+        try w.visit(n);
+    }
+    fn many(w: *Walk, list: tree.List) anyerror!void {
+        for (w.ast().list(list)) |n| try w.visit(n);
+    }
+    fn visit(w: *Walk, n: Index) anyerror!void {
+        if (n == .none) return;
+        const prev = w.at;
+        defer w.at = prev;
+        w.at.node = n;
+        if (!w.c.active(w.at)) return;
+        if (w.recursion >= 512) return w.c.fault(w.at, .recursion_limit, "lexical scopes");
+        w.recursion += 1;
+        defer w.recursion -= 1;
+        const t = w.ast();
+        const checkpoint = w.stack.items.len;
+        const depth = w.depth;
+        defer w.depth = depth;
+        const node = t.get(n);
+        switch (node) {
+            .item_fn, .item_struct, .item_union, .item_enum, .item_const, .item_static, .item_type, .item_trait, .item_trait_alias, .item_impl => {
+                if (w.recursion != 1) return w.c.fault(w.at, .gap, "block item");
+            },
+            else => {},
+        }
+        switch (node) {
+            .item_fn => |f| try w.function(f),
+            inline .item_trait, .item_trait_alias => |p| {
+                try w.visit(p.generics);
+                try w.many(p.bounds);
+            },
+            .item_impl => |p| {
+                try w.visit(p.generics);
+                try w.visit(p.trait);
+                try w.visit(p.self);
+            },
+            inline .item_struct, .item_union, .item_enum => |p| try w.visit(p.generics),
+            .item_type => |p| {
+                try w.visit(p.generics);
+                try w.many(p.bounds);
+                try w.visit(p.ty);
+            },
+            .item_const => |p| {
+                try w.visit(p.generics);
+                try w.visit(p.ty);
+                try w.visit(p.value);
+            },
+            .item_static => |p| {
+                try w.visit(p.ty);
+                try w.visit(p.value);
+            },
+            .field => |p| {
+                try w.visit(p.ty);
+                try w.visit(p.default);
+            },
+            .variant => |p| try w.visit(p.discriminant),
+            .generics => |p| {
+                try w.many(p.params);
+                try w.many(p.where_);
+            },
+            .param_lifetime => |p| try w.many(p.bounds),
+            .param_type => |p| {
+                try w.many(p.bounds);
+                try w.visit(p.default);
+            },
+            .param_const => |p| {
+                try w.visit(p.ty);
+                try w.visit(p.default);
+            },
+            .where_bound => |p| {
+                defer w.restore(checkpoint);
+                try w.binder(p.binder);
+                try w.visit(p.ty);
+                try w.many(p.bounds);
+            },
+            .where_outlives => |p| {
+                try w.lifetime(p.lifetime);
+                try w.many(p.bounds);
+            },
+            .bound_trait => |p| {
+                defer w.restore(checkpoint);
+                try w.binder(p.binder);
+                try w.visit(p.path);
+            },
+            .bound_outlives => |p| try w.lifetime(p.lifetime),
+            .lifetime => try w.lifetime(t.token(n)),
+            .param => |p| {
+                try w.visit(p.ty);
+                try w.visit(p.pat);
+            },
+            .param_self => |p| {
+                if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
+                try w.visit(p.ty);
+                var k = w.key(t.token(n), .local);
+                k.name = @fromBackingInt(try w.c.symbols.intern("self"));
+                try w.push(k, .{ .local = w.at });
+            },
+            .path => try w.path(n, .types),
+            .segment => |p| try w.visit(p.args),
+            .angle_args => |p| for (t.list(p.args)) |arg| try w.argument(arg),
+            .bound_use => |p| try w.many(p.args),
+            .paren_args => |p| {
+                try w.many(p.inputs);
+                try w.visit(p.output);
+            },
+            .assoc_eq => |p| {
+                try w.visit(p.args);
+                try w.argument(p.value);
+            },
+            .assoc_bound => |p| {
+                try w.visit(p.args);
+                try w.many(p.bounds);
+            },
+            .ty_path => |p| try w.visit(p.path),
+            .ty_ref => |p| {
+                try w.lifetime(p.lifetime.unwrap());
+                try w.visit(p.ty);
+            },
+            inline .ty_ptr, .ty_paren => |p| try w.visit(p.ty),
+            .ty_slice => |p| try w.visit(p.elem),
+            .ty_array => |p| {
+                try w.visit(p.elem);
+                try w.visit(p.len);
+            },
+            inline .ty_tuple, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
+            inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
+            inline .ty_fn, .expr_closure => |p, tag| {
+                defer w.restore(checkpoint);
+                w.barrier += 1;
+                defer w.barrier -= 1;
+                try w.binder(p.binder);
+                try w.many(p.params);
+                try w.visit(p.ret);
+                if (tag == .expr_closure) try w.visit(p.body);
+            },
+            .ty_unsafe_binder => |p| {
+                defer w.restore(checkpoint);
+                try w.binder(p.binder);
+                try w.visit(p.ty);
+            },
+            .ty_pattern => |p| {
+                defer w.restore(checkpoint);
+                try w.visit(p.ty);
+                try w.visit(p.pat);
+            },
+            inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, tag == .stmt_macro),
+            .pat_bind => |p| try w.bind(p),
+            inline .pat_path, .expr_path => |p| try w.path(p.path, .values),
+            inline .pat_range, .expr_range => |p| {
+                try w.visit(p.start);
+                try w.visit(p.end);
+            },
+            inline .pat_ref, .pat_deref, .pat_box, .pat_paren, .pat_field => |p| try w.visit(p.pat),
+            .pat_tuple_struct => |p| {
+                try w.path(p.path, .values);
+                try w.many(p.elems);
+            },
+            .pat_struct => |p| {
+                try w.visit(p.path);
+                try w.many(p.fields);
+            },
+            .pat_or => |p| try w.alternatives(p.alts),
+            .pat_guard => |p| {
+                try w.visit(p.pat);
+                try w.visit(p.cond);
+            },
+            .stmt_let => |p| {
+                try w.visit(p.ty);
+                try w.visit(p.init);
+                try w.visit(p.else_);
+                try w.visit(p.pat);
+            },
+            .block => |p| {
+                defer w.restore(checkpoint);
+                try w.label(p.label, true);
+                try w.many(p.stmts);
+            },
+            inline .arg_const, .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
+            inline .expr_binary, .expr_assign, .expr_assign_op => |p| {
+                try w.visit(p.lhs);
+                try w.visit(p.rhs);
+            },
+            .expr_cast => |p| {
+                try w.visit(p.value);
+                try w.visit(p.ty);
+            },
+            .expr_call => |p| {
+                try w.visit(p.callee);
+                try w.many(p.args);
+            },
+            .expr_method => |p| {
+                try w.visit(p.receiver);
+                try w.visit(p.generics);
+                try w.many(p.args);
+            },
+            .expr_index => |p| {
+                try w.visit(p.value);
+                try w.visit(p.index);
+            },
+            .expr_if => |p| {
+                try w.visit(p.cond);
+                try w.visit(p.then);
+                w.restore(checkpoint);
+                try w.visit(p.else_);
+            },
+            .expr_let => |p| {
+                try w.visit(p.value);
+                try w.visit(p.pat);
+            },
+            .expr_match => |p| {
+                try w.visit(p.value);
+                try w.many(p.arms);
+            },
+            .arm => |p| {
+                defer w.restore(checkpoint);
+                try w.visit(p.pat);
+                try w.visit(p.guard);
+                try w.visit(p.body);
+            },
+            inline .expr_while, .expr_for, .expr_loop => |p, tag| {
+                defer w.restore(checkpoint);
+                if (tag == .expr_for) try w.visit(p.iter);
+                try w.label(p.label, true);
+                if (tag == .expr_while) try w.visit(p.cond);
+                if (tag == .expr_for) try w.visit(p.pat);
+                try w.visit(p.body);
+            },
+            .expr_break => |p| {
+                try w.label(p.label, false);
+                try w.visit(p.value);
+            },
+            .expr_continue => |p| try w.label(p.label, false),
+            .expr_repeat => |p| {
+                try w.visit(p.value);
+                try w.visit(p.len);
+            },
+            .expr_struct => |p| {
+                try w.visit(p.path);
+                try w.many(p.fields);
+                try w.visit(p.base);
+            },
+            .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .invalid => {},
+            .root, .attr, .doc, .visibility, .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm, .use_tree, .data_unit, .data_tuple, .data_record, .lazy_body => try w.c.fault(w.at, .gap, @tagName(node)),
+        }
+    }
+};
