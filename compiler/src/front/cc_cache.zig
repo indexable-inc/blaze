@@ -96,6 +96,18 @@ fn object(a: A, dir: S, key: Id, hit: bool) !Object {
     return .{ .key = key, .hit = hit, .path = try fmt(a, "{s}/{s}.o", .{ dir, hex(key, .lower) }) };
 }
 
+// Clang may rewrite drive and separator spellings in its makefile output.
+// Only the source gets this comparison. Header spellings remain cache inputs.
+fn isSource(a: A, io: Io, source: S, prerequisite: S) !bool {
+    if (std.mem.eql(u8, source, prerequisite)) return true;
+    if (builtin.os.tag != .windows) return false;
+    const input = try cwd().realPathFileAlloc(io, source, a);
+    defer a.free(input);
+    const resolved = try cwd().realPathFileAlloc(io, prerequisite, a);
+    defer a.free(resolved);
+    return std.mem.eql(u8, input, resolved);
+}
+
 fn keyFor(a: A, io: Io, base: Id, deps: S, source: S, snapshot: ?*std.ArrayList(Input)) !Id {
     var tokenizer: std.Build.Cache.DepTokenizer = .{ .bytes = deps };
     var h = Blake.init(.{});
@@ -112,7 +124,7 @@ fn keyFor(a: A, io: Io, base: Id, deps: S, source: S, snapshot: ?*std.ArrayList(
             },
             else => return error.InvalidDepFile,
         };
-        if (std.mem.eql(u8, source, path)) {
+        if (!found and try isSource(a, io, source, path)) {
             found = true;
             // Source path and content are already included in base.
         } else {

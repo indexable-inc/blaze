@@ -44,7 +44,7 @@ pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u
 
 pub const Deadline = enum { fixed, per_test };
 pub fn watchProcess(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64, progress: Deadline) !SubprocessResult {
-    if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
+    if (builtin.os.tag == .windows) return watchWindows(gpa, io, argv, timeout_ms, progress);
     var deadline = timeout_ms;
     const start = Io.Clock.Timestamp.now(io, .boot);
     var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
@@ -65,7 +65,7 @@ pub fn watchProcess(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms
     defer for (&streams) |*stream| stream.deinit(gpa);
     var status: c_int = 0;
     var timed_out = false;
-    const limit = 2 * 1024 * 1024;
+
     var buf: [16384]u8 = undefined;
     while (true) {
         const elapsed = watchElapsed(io, start);
@@ -103,25 +103,8 @@ pub fn watchProcess(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms
             if (fd.revents & std.c.POLL.NVAL != 0) return error.InvalidPipe;
             // Continue consuming beyond the capture limit to avoid backpressure.
             const n = try std.posix.read(fd.fd, &buf);
-            const before = stream.items.len;
-            try stream.appendSlice(gpa, buf[0..@min(n, limit - before)]);
-            if (progress == .per_test and stream == &streams[1] and stream.items.len > before) {
-                // Include partial records split across reads. Give the parent
-                // time to reap a timed-out child and publish its diagnostic.
-                const offset = before -| (test_start.len - 1);
-                const tail = stream.items[offset..];
-                if (std.mem.find(u8, tail, test_start) != null) {
-                    deadline = watchElapsed(io, start) +| timeout_ms +| 500;
-                    // Control records must not crowd out captured diagnostics.
-                    var records = std.mem.splitSequence(u8, tail, test_start);
-                    var kept: usize = 0;
-                    while (records.next()) |part| {
-                        std.mem.copyForwards(u8, tail[kept..][0..part.len], part);
-                        kept += part.len;
-                    }
-                    stream.items.len = offset + kept;
-                }
-            }
+            if (try capture(gpa, stream, buf[0..n], progress == .per_test and stream == &streams[1]))
+                deadline = watchElapsed(io, start) +| timeout_ms +| 500;
             if (n == 0 or (child.id == null and stream.items.len == limit)) fd.fd = -1;
         }
     }
@@ -136,5 +119,120 @@ pub fn watchProcess(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms
         .elapsed_ms = watchElapsed(io, start),
         .exit_code = if (sig == 0) @intCast((status >> 8) & 0xff) else null,
         .signal = if (sig == 0) null else sig,
+    };
+}
+
+const limit = 2 * 1024 * 1024;
+fn capture(gpa: Allocator, stream: *std.ArrayListUnmanaged(u8), buf: []const u8, monitor: bool) !bool {
+    const before = stream.items.len;
+    try stream.appendSlice(gpa, buf[0..@min(buf.len, limit - before)]);
+    if (monitor and stream.items.len > before) {
+        // Include partial records split across reads. Give the parent
+        // time to reap a timed-out child and publish its diagnostic.
+        const offset = before -| (test_start.len - 1);
+        const tail = stream.items[offset..];
+        if (std.mem.find(u8, tail, test_start) != null) {
+            // Control records must not crowd out captured diagnostics.
+            var records = std.mem.splitSequence(u8, tail, test_start);
+            var kept: usize = 0;
+            while (records.next()) |part| {
+                std.mem.copyForwards(u8, tail[kept..][0..part.len], part);
+                kept += part.len;
+            }
+            stream.items.len = offset + kept;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// A pending pipe read on Windows may only complete when the writer exits.
+// Wait on the process independently, killing it before joining the reader.
+const WindowsOutput = struct {
+    gpa: Allocator,
+    io: Io,
+    pipes: [2]Io.File,
+    streams: [2]std.ArrayListUnmanaged(u8) = .{ .empty, .empty },
+    deadline: std.atomic.Value(u64),
+    start: Io.Clock.Timestamp,
+    timeout_ms: u64,
+    progress: Deadline,
+    failure: ?anyerror = null,
+
+    fn drain(self: *WindowsOutput) void {
+        self.readPipes() catch |err| {
+            self.failure = err;
+        };
+    }
+    fn readPipes(self: *WindowsOutput) !void {
+        var buffer: Io.File.MultiReader.Buffer(2) = undefined;
+        var multi: Io.File.MultiReader = undefined;
+        multi.init(self.gpa, self.io, buffer.toStreams(), &self.pipes);
+        defer multi.deinit();
+        while (true) {
+            multi.fill(16384, .none) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            for (&self.streams, 0..) |*stream, i| {
+                const reader = multi.reader(i);
+                if (try capture(self.gpa, stream, reader.buffered(), self.progress == .per_test and i == 1))
+                    self.deadline.store(watchElapsed(self.io, self.start) +| self.timeout_ms +| 500, .release);
+                reader.tossBuffered();
+            }
+        }
+        try multi.checkAnyError();
+    }
+};
+
+fn watchWindows(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64, progress: Deadline) !SubprocessResult {
+    const start = Io.Clock.Timestamp.now(io, .boot);
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    const handle = child.id.?;
+    var output = WindowsOutput{
+        .gpa = gpa,
+        .io = io,
+        .pipes = .{ child.stdout.?, child.stderr.? },
+        .start = start,
+        .timeout_ms = timeout_ms,
+        .deadline = .init(timeout_ms),
+        .progress = progress,
+    };
+    child.stdout = null;
+    child.stderr = null;
+    defer for (output.pipes) |pipe| pipe.close(io);
+    defer for (&output.streams) |*stream| stream.deinit(gpa);
+    var code: ?u8 = null;
+    var timed_out = false;
+    {
+        var reader: ?std.Thread = null;
+        defer if (reader) |thread| thread.join();
+        defer child.kill(io);
+        reader = try std.Thread.spawn(.{}, WindowsOutput.drain, .{&output});
+        while (true) {
+            const end = output.deadline.load(.acquire);
+            if (try @import("../store/os_fast.zig").waitWindowsProcess(handle, end -| watchElapsed(io, start))) {
+                const term = try child.wait(io);
+                if (term == .exited) code = term.exited;
+                break;
+            }
+            if (end == output.deadline.load(.acquire)) {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    if (output.failure) |err| return err;
+    const out = try output.streams[0].toOwnedSlice(gpa);
+    errdefer gpa.free(out);
+    return .{
+        .stdout = out,
+        .stderr = try output.streams[1].toOwnedSlice(gpa),
+        .child_pid = handle,
+        .timed_out = timed_out,
+        .elapsed_ms = watchElapsed(io, start),
+        .exit_code = code,
+        .signal = null,
     };
 }

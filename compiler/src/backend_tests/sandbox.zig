@@ -98,6 +98,7 @@ test "non-RPO fallthrough to dominating header consumes fuel and preserves live 
     try opt.validateModule(a, &mod);
     var native = try aarch64.compileModule(a, &mod, .native);
     defer native.deinit(a);
+    try @import("../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.load(a, &native);
     defer arena.deinit();
     for ([_]u64{ 0, 1, 7, 35 }) |x0| {
@@ -146,7 +147,7 @@ test "division guards trap only for potentially zero divisors" {
                 guards += 1;
             }
             try testing.expectEqual(@as(usize, if (known_nonzero) 0 else 3), guards);
-            if (mode == .native) {
+            if (mode == .native and jit.arm_host) {
                 var arena = try jit.JitArena.load(a, &compiled);
                 defer arena.deinit();
                 try testing.expectEqual(@as(u64, 8), try arena.call2(id, 11, 3));

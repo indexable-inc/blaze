@@ -129,8 +129,8 @@ pub const MappedGraphStore = struct {
         defer _ = std.c.close(fd);
         const len = try @import("platform.zig").mappingSize(fd);
         if (len < 64) return error.InvalidGraph;
-        const m = try std.posix.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-        errdefer std.posix.munmap(m);
+        const m = try @import("../store/os_fast.zig").mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        errdefer @import("../store/os_fast.zig").munmap(m);
         const h: *const BzgHeader = @ptrCast(m.ptr);
         const i = 64 + @as(usize, h.fn_count) * 64;
         const j = i + @as(usize, h.total_insts) * 8;
@@ -139,7 +139,7 @@ pub const MappedGraphStore = struct {
     }
     pub fn deinit(s: MappedGraphStore) void {
         if (builtin.os.tag == .windows) unreachable; // No POSIX mapping can be opened here.
-        std.posix.munmap(s.mapping);
+        @import("../store/os_fast.zig").munmap(s.mapping);
     }
     fn view(s: MappedGraphStore, e: FnEntry) ?FnView {
         const i = @as(usize, e.inst_off) + e.inst_len;
@@ -356,7 +356,7 @@ pub const LiveSsaJit = struct {
         const slots = try a.alloc(Atomic, entries.len);
         errdefer a.free(slots);
         const arena = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(slots.len * 2 * slot_size);
-        errdefer std.posix.munmap(arena);
+        errdefer @import("../store/os_fast.zig").munmap(arena);
         var s = LiveSsaJit{ .a = a, .entries = entries, .insts = insts, .aux = aux, .slab = slab, .arena = arena, .slots = slots };
         for (entries, 0..) |e, i| {
             slots[i] = .init(0);
@@ -367,7 +367,7 @@ pub const LiveSsaJit = struct {
         return s;
     }
     pub fn deinit(s: *LiveSsaJit) void {
-        std.posix.munmap(s.arena);
+        @import("../store/os_fast.zig").munmap(s.arena);
         s.a.free(s.slots);
         s.a.free(s.slab);
         s.a.free(s.aux);

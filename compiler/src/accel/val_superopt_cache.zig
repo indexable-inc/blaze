@@ -11,7 +11,7 @@ const header = "BVSO0001\x01\x00\x00\x00\x00\x00\x00\x00";
 pub const header_len = header.len;
 pub const record_prefix_len = 120;
 const overhead = record_prefix_len + 32;
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
 
 pub const EntryView = struct {
     pre_ir_hash: ValId,
@@ -60,7 +60,7 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
 }
 
 fn map(fd: c_int, len: usize) !Mapping {
-    return std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
+    return @import("../store/os_fast.zig").mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
 }
 
 pub const Cache = struct {
@@ -80,7 +80,7 @@ pub const Cache = struct {
         if (stat.size > std.math.maxInt(u32)) return error.CacheTooLarge;
         if (stat.size == 0) try writeAll(fd, header) else if (stat.size < header_len) return error.CorruptCacheHeader;
         const mapping = try map(fd, if (stat.size == 0) header_len else @intCast(stat.size));
-        errdefer std.posix.munmap(mapping);
+        errdefer @import("../store/os_fast.zig").munmap(mapping);
         if (!std.mem.eql(u8, mapping[0..header_len], header)) return error.CorruptCacheHeader;
         var cache = Cache{ .allocator = allocator, .fd = fd, .mapping = mapping };
         errdefer cache.index.deinit(allocator);
@@ -96,7 +96,7 @@ pub const Cache = struct {
     pub fn deinit(self: *Cache) void {
         if (!supported) return;
         self.index.deinit(self.allocator);
-        std.posix.munmap(self.mapping);
+        @import("../store/os_fast.zig").munmap(self.mapping);
         _ = std.c.close(self.fd);
         self.* = undefined;
     }
@@ -138,9 +138,9 @@ pub const Cache = struct {
         self.state = .needs_reopen;
         try writeAll(self.fd, data);
         const next = try map(self.fd, offset + data.len);
-        errdefer std.posix.munmap(next);
+        errdefer @import("../store/os_fast.zig").munmap(next);
         const stored = try verify(next[offset..]);
-        std.posix.munmap(self.mapping);
+        @import("../store/os_fast.zig").munmap(self.mapping);
         self.mapping = next;
         self.index.putAssumeCapacity(stored.pre_ir_hash, @intCast(offset));
         self.state = .ready;

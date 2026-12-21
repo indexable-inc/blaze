@@ -51,8 +51,8 @@ pub fn evalReference(specs: []const FnSpec, slot_id: SlotId, arg0: u64, arg1: u6
 
 const now = @import("platform.zig").now;
 
-extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
-extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+const pthread_jit_write_protect_np = @import("../store/os_fast.zig").pthread_jit_write_protect_np;
+const sys_icache_invalidate = @import("../store/os_fast.zig").sys_icache_invalidate;
 extern "c" fn blaze_pgo_enter(entry_addr: usize, ctx: *PgoRuntimeCtx, arg0: u64, arg1: u64) u64;
 extern "c" fn blaze_pgo_resolve_thunk() void;
 extern "c" fn blaze_pgo_enqueue_thunk() void;
@@ -229,7 +229,7 @@ pub const AdaptiveJitEngine = struct {
         const start = std.mem.alignForward(usize, specs.len * 12, boundary);
         const size = std.mem.alignForward(usize, specs.len * max_slot_words * 4, boundary);
         const mem = try @import("../tier0/tier0_aarch64.zig").mapJitSlab(start + 2 * size);
-        errdefer std.posix.munmap(mem);
+        errdefer @import("../store/os_fast.zig").munmap(mem);
         const trampoline_region: [*][3]u32 = @ptrCast(mem.ptr);
         pthread_jit_write_protect_np(0);
         for (table, 0..) |*slot, i| {
@@ -282,7 +282,7 @@ pub const AdaptiveJitEngine = struct {
             worker.join();
         }
         self.destroySync();
-        std.posix.munmap(self.mapping);
+        @import("../store/os_fast.zig").munmap(self.mapping);
         const allocator = self.allocator;
         allocator.free(self.slots);
         allocator.free(self.counters);

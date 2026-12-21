@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const item_store = @import("item_store.zig");
 const Allocator = std.mem.Allocator;
 pub const StoreError = item_store.StoreError;
@@ -53,7 +54,7 @@ pub const SymbolHead = struct {
 const Mapping = []align(std.heap.page_size_min) u8;
 fn map(fd: c_int, size: usize, grow: bool) StoreError!Mapping {
     if (grow and std.c.ftruncate(fd, std.math.cast(i64, size) orelse return error.CorruptBounds) != 0) return error.IoError;
-    return std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    return os_fast.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
 }
 
 /// Serialize callers. The exclusive file lock protects the writer's index.
@@ -97,7 +98,7 @@ pub const SymbolHistoryStore = struct {
         const init_fresh = size == 0;
         if (!init_fresh and size < 64) return error.CorruptBounds;
         const m = try map(fd, if (init_fresh) 65536 else @intCast(size), init_fresh);
-        errdefer std.posix.munmap(m);
+        errdefer os_fast.munmap(m);
         var self = SymbolHistoryStore{ .fd = fd, .mapping = m };
         errdefer self.heads.deinit(gpa);
         errdefer self.targets.deinit(gpa);
@@ -125,14 +126,14 @@ pub const SymbolHistoryStore = struct {
     pub fn deinit(self: *SymbolHistoryStore, gpa: Allocator) void {
         self.targets.deinit(gpa);
         self.heads.deinit(gpa);
-        std.posix.munmap(self.mapping);
+        os_fast.munmap(self.mapping);
         _ = std.c.close(self.fd);
         self.* = undefined;
     }
 
     pub fn sync(self: *SymbolHistoryStore) StoreError!void {
         const ms_sync = if (@import("builtin").os.tag == .linux) 0x04 else 0x10;
-        if (std.c.msync(self.mapping.ptr, self.mapping.len, ms_sync) != 0) return error.IoError;
+        if (os_fast.msync(self.mapping.ptr, self.mapping.len, ms_sync) != 0) return error.IoError;
     }
 
     const Transition = struct { target: u64, last_green: ?u64 };
@@ -162,7 +163,7 @@ pub const SymbolHistoryStore = struct {
         const size = self.mapping.len * 2;
         try self.targets.ensureTotalCapacity(gpa, (size - 64) / 160);
         const grown = try map(self.fd, size, true);
-        std.posix.munmap(self.mapping);
+        os_fast.munmap(self.mapping);
         self.mapping = grown;
     }
 

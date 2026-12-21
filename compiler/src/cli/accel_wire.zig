@@ -543,10 +543,6 @@ const Fixture = struct {
         return result;
     }
 };
-// Zig's debug test runner enables a POSIX fork reporter in lower/call.zig
-// even on Windows. Exercise the backend directly there.
-const can_lower_fixture = builtin.os.tag != .windows or !std.options.enable_segfault_handler;
-
 test "Win64 emits a native loop with optional rodata" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |print| {
@@ -579,21 +575,28 @@ test "Win64 emits a native loop with optional rodata" {
     }
 }
 
-test "Win64 arithmetic and loop images disassemble" {
-    if (comptime !can_lower_fixture) return error.SkipZigTest;
+test "Win64 arithmetic and loop images call main and import ExitProcess" {
     var f = Fixture.init();
     defer f.deinit();
-    const a = f.arena.allocator();
+    const a = std.testing.allocator;
     for ([_][]const u8{ "fn main() -> i32 { let mut x = 0; while x < 42 { x += 1; } x }", "fn main() -> i32 { 42 }" }) |src| {
-        var l = try f.compile(src, false);
-        const bytes = try emitWin64Pe(std.testing.allocator, &l.module, l.main_fn.?, false);
-        defer std.testing.allocator.free(bytes);
-        _ = try pe.verifyPe32Plus(bytes);
-        if (builtin.os.tag == .windows) continue;
-        try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "out.exe", .data = bytes });
-        const r = try std.process.run(a, std.testing.io, .{ .argv = &.{ "/usr/bin/objdump", "-h", "-d", try f.path("out.exe") } });
-        try std.testing.expect(r.term == .exited and r.term.exited == 0);
-        for ([_][]const u8{ ".text", ".rdata" }) |s| try std.testing.expect(std.mem.indexOf(u8, r.stdout, s) != null);
+        const l = try f.compile(src, false);
+        var x = try x86.compileModule(a, &l.module, .native_win64);
+        defer x.deinit(a);
+        const entry = l.main_fn.?;
+        const bytes = try linkX86(a, &x, entry, false, true);
+        defer a.free(bytes);
+        const layout = try pe.verifyPe32Plus(bytes);
+        // Decode the entry stub directly. Host objdump may only support ELF.
+        const text = bytes[pe.FILE_ALIGNMENT..][0..layout.text_vsize];
+        try std.testing.expectEqual(layout.text_rva, layout.entry_rva);
+        try std.testing.expectEqualSlices(u8, "\x48\x83\xec\x28\xe8", text[0..5]);
+        const destination = 9 + @as(usize, std.mem.readInt(u32, text[5..9], .little));
+        try std.testing.expectEqual(text.len - x.code_len + x.fn_byte_offsets.items[entry], destination);
+        try std.testing.expectEqualSlices(u8, "\x89\xc1\xff\x15", text[9..13]);
+        const slot = layout.text_rva + 17 + std.mem.readInt(u32, text[13..17], .little);
+        try std.testing.expect(slot >= layout.iat_rva and slot < layout.iat_rva + layout.iat_size);
+        try std.testing.expect(std.mem.find(u8, bytes, "ExitProcess\x00") != null);
     }
 }
 test "incremental .bl cold warm and selective edit" {

@@ -1,6 +1,7 @@
 //! Snapshot policy is pure. Run filesystem operations on a maintenance
 //! thread or explicit CLI invocation. Slices borrow the caller's arena.
 const std = @import("std");
+const os_fast = @import("os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
@@ -76,31 +77,7 @@ pub fn pressure(used: u64, disk: Volume, c: Config) Report {
         .triggered = c.mode == .auto and (used > high or disk.free < reserve),
     };
 }
-// Both LP64 statvfs ABIs start with two unsigned longs. Darwin's block
-// and inode counters are 32-bit even on arm64. Linux adds six spare ints.
-const Disk = struct {
-    const Count = if (builtin.os.tag == .macos) u32 else u64;
-    const Stat = extern struct {
-        bsize: u64,
-        frsize: u64,
-        blocks: Count,
-        bfree: Count,
-        bavail: Count,
-        files: Count,
-        ffree: Count,
-        favail: Count,
-        fsid: u64,
-        flags: u64,
-        namemax: u64,
-        spare: [6]c_int,
-    };
-    extern "c" fn fstatvfs(fd: c_int, stat: *Stat) c_int;
-    extern "c" fn getiopolicy_np(kind: c_int, scope: c_int) c_int;
-    extern "c" fn setiopolicy_np(kind: c_int, scope: c_int, policy: c_int) c_int;
-    const win = std.os.windows;
-    extern "kernel32" fn GetDiskFreeSpaceExW(path: [*:0]const u16, available: *u64, total: *u64, free: ?*u64) callconv(.winapi) win.BOOL;
-    extern "kernel32" fn OpenProcess(access: u32, inherit: win.BOOL, pid: u32) callconv(.winapi) ?win.HANDLE;
-};
+const Disk = os_fast.Disk;
 
 fn volume(io: Io, dir: Io.Dir) !Volume {
     if (builtin.os.tag == .windows) {
@@ -459,10 +436,7 @@ pub fn punchHole(fd: Io.File.Handle, offset: u64, len: u64) !void {
     const start: i64 = @intCast(offset);
     const size: i64 = @intCast(len);
     if (builtin.os.tag == .windows) {
-        const win = std.os.windows;
-        const api = struct {
-            extern "kernel32" fn DeviceIoControl(handle: win.HANDLE, code: u32, in: ?*const anyopaque, in_size: u32, out: ?*anyopaque, out_size: u32, returned: *u32, overlapped: ?*anyopaque) callconv(.winapi) win.BOOL;
-        };
+        const api = os_fast.Win;
         const FSCTL_SET_SPARSE = 0x900c4;
         const FSCTL_SET_ZERO_DATA = 0x980c8;
         const range = extern struct { FileOffset: i64, BeyondFinalZero: i64 }{ .FileOffset = start, .BeyondFinalZero = start + size };

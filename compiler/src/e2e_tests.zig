@@ -12,7 +12,17 @@ const aarch64 = @import("codegen/aarch64.zig");
 const jit = @import("codegen/jit.zig");
 const macho = @import("codegen/macho.zig");
 
-pub const ripgrep_root = "/Volumes/Projects/tmp/big-repos/ripgrep";
+pub const ripgrep_root = @import("fixtures").ripgrep_root;
+
+/// The JIT executes AArch64 instructions directly on the test host.
+pub fn requireArmJit() error{SkipZigTest}!void {
+    if (!jit.arm_host) return error.SkipZigTest;
+}
+
+/// Signed ARM64 Mach-O execution and writable MAP_JIT slabs require Apple silicon.
+pub fn requireAppleSilicon() error{SkipZigTest}!void {
+    if (!@import("codegen/executable_memory.zig").live) return error.SkipZigTest;
+}
 
 pub inline fn elapsedMs(t0: Io.Clock.Timestamp, t1: Io.Clock.Timestamp) f64 {
     const ns: i96 = @max(@as(i96, 1), t0.durationTo(t1).raw.nanoseconds);
@@ -33,6 +43,7 @@ pub fn compileRunAndVerifyMachO(
     macho_path: []const u8,
     expected_exit: u8,
 ) !CompiledRunResult {
+    try requireAppleSilicon();
     const t0 = Io.Clock.Timestamp.now(io, .boot);
 
     var ws = try workspace.Workspace.loadFromSource(gpa, crate_name, rust_src);
@@ -57,6 +68,7 @@ pub fn compileRunAndVerifyMachO(
     var compiled_jit = try compileNative(gpa, &lowered_jit.module);
     defer compiled_jit.deinit(gpa);
 
+    try requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     const jit_ret = try arena.call0(lowered_jit.main_fn.?);
@@ -105,10 +117,19 @@ pub fn verifyImage(path: []const u8, expected: u8) !void {
 }
 
 pub fn compileNative(gpa: std.mem.Allocator, module: *@import("ir/ssa/mod.zig").Module) !aarch64.CompiledModule {
+    try optimize(gpa, module);
+    return aarch64.compileModule(gpa, module, .native);
+}
+
+fn compileGuest(gpa: std.mem.Allocator, module: *@import("ir/ssa/mod.zig").Module) !aarch64.CompiledModule {
+    try optimize(gpa, module);
+    return aarch64.compileForTest(gpa, module);
+}
+
+fn optimize(gpa: std.mem.Allocator, module: *@import("ir/ssa/mod.zig").Module) !void {
     try opt.validateModule(gpa, module);
     _ = try opt.optimizeModule(gpa, module);
     try opt.validateModule(gpa, module);
-    return aarch64.compileModule(gpa, module, .native);
 }
 
 pub fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct { passed: usize, lines: usize, caught: bool } {
@@ -125,8 +146,9 @@ pub fn runUpstreamTests(ws: *workspace.Workspace, filter: ?[]const u8) !struct {
         .test_panic_addr = @intFromPtr(&jit.blazeTestPanicUnwind),
     });
     defer lowered.deinit(gpa);
-    var compiled = try compileNative(gpa, &lowered.module);
+    var compiled = try compileGuest(gpa, &lowered.module);
     defer compiled.deinit(gpa);
+    try requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled, &lowered.module);
     defer arena.deinit();
     var passed: usize = 0;
@@ -168,9 +190,10 @@ pub fn checkAndRunWorkspaceWith(ws: *workspace.Workspace, comptime run: anytype)
     });
     defer lowered_jit.deinit(gpa);
 
-    var compiled_jit = try compileNative(gpa, &lowered_jit.module);
+    var compiled_jit = try compileGuest(gpa, &lowered_jit.module);
     defer compiled_jit.deinit(gpa);
 
+    try requireArmJit();
     var arena = try jit.JitArena.loadNamed(gpa, &compiled_jit, &lowered_jit.module);
     defer arena.deinit();
     return run(&arena, lowered_jit.main_fn orelse return error.MissingMain);

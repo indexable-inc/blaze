@@ -153,10 +153,33 @@ pub const LoadOptions = struct {
         return .{ .cargo_home = lookupEnv(self.environ, "CARGO_HOME"), .home = lookupEnv(self.environ, "HOME") };
     }
 
-    pub const CargoPaths = struct { cargo_home: ?[]const u8, home: ?[]const u8 };
+    pub const FetchLocked = *const fn (Allocator, std.Io, []const u8, []const u8, *const manifest.LockPackage) anyerror!void;
+
+    pub const CargoPaths = struct {
+        cargo_home: ?[]const u8,
+        home: ?[]const u8,
+
+        pub fn cargoHome(self: CargoPaths, tmp: Allocator) ![]const u8 {
+            return self.cargo_home orelse try std.fs.path.join(tmp, &.{ self.home orelse return error.MissingCargoHome, ".cargo" });
+        }
+    };
+
+    pub fn missingManifest(self: LoadOptions, tmp: Allocator, dir: []const u8) anyerror {
+        const report = self.missing_path orelse return error.MissingDependencyManifest;
+        return report(std.fs.path.join(tmp, &.{ dir, "Cargo.toml" }) catch |err| return err);
+    }
+
+    pub fn missing(self: LoadOptions, path: []const u8) anyerror {
+        return if (self.missing_path) |report| report(path) else error.FileNotFound;
+    }
+
+    pub fn registryHome(self: LoadOptions) ?[]const u8 {
+        return self.registry_home orelse lookupEnv(self.environ, "HOME");
+    }
 
     pub fn heapsEnabled(self: LoadOptions) bool {
-        return self.heap_policy != .disabled and !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
+        if (self.heap_policy == .disabled) return false;
+        return self.registry_home != null or !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
     }
 
     pub fn snapshotSlot(self: LoadOptions, input: struct {
@@ -185,12 +208,18 @@ pub const LoadOptions = struct {
         return id;
     }
 
+    // Only CLI callers grant permission to fetch an absent registry.
+    fetch_locked: ?FetchLocked = null,
+    missing_path: ?*const fn ([]const u8) anyerror = null,
+
     /// Indexing tools request every member. Commands at a workspace root
     /// without a package argument use Cargo's default selection.
     workspace_selection: enum { all, defaults } = .all,
 
     expansion_failure: ?struct { arena: Allocator, result: *macro.ExpansionDiagnostic } = null,
     using_capabilities: ?*?UsingCapabilities = null,
+    /// An isolated registry uses this absolute home and heap_policy directly.
+    registry_home: ?[]const u8 = null,
     heap_policy: enum { registry_only, all, disabled } = .registry_only,
     target: []const u8 = "aarch64-apple-darwin",
     patch_policy: manifest.patches.PatchPolicy = .{},
@@ -506,7 +535,7 @@ pub const Workspace = struct {
         var graph = CargoGraph{ .tmp = arena.allocator(), .io = io };
         var base_dir = try canonical(&graph, opts.example_dir orelse std.fs.path.dirname(path) orelse ".");
         var m = try read(&graph, base_dir);
-        if (opts.example_dir != null and m == null) return error.MissingDependencyManifest;
+        if (opts.example_dir != null and m == null) return opts.missingManifest(graph.tmp, base_dir);
         var ancestor = base_dir;
         for (0..4) |_| {
             if (m != null) break;
@@ -541,7 +570,7 @@ pub fn lookupEnv(environ: std.process.Environ, comptime name: [:0]const u8) ?[]c
 }
 
 pub fn envVar(name: [*:0]const u8) ?[]const u8 {
-    return std.mem.span(std.c.getenv(name) orelse return null);
+    return std.mem.span(@import("../../store/os_fast.zig").getenv(name) orelse return null);
 }
 
 test "late module discovery preserves sibling roots and module links" {

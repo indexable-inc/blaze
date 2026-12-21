@@ -4,7 +4,7 @@ const cas = @import("../../cas.zig");
 const lexer = @import("../lexer.zig");
 const parser = @import("../parser/mod.zig");
 const manifest = @import("../manifest.zig");
-const ripgrep_root = "/Volumes/Projects/tmp/big-repos/ripgrep";
+const ripgrep_root = @import("fixtures").ripgrep_root;
 const Workspace = @import("../../sema/workspace/mod.zig").Workspace;
 
 pub fn blake3Vectors() !void {
@@ -122,7 +122,7 @@ pub fn upstreamParse() !void {
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var dir = try std.Io.Dir.openDirAbsolute(io, ripgrep_root, .{ .iterate = true });
+    var dir = try std.Io.Dir.cwd().openDir(io, ripgrep_root, .{ .iterate = true });
     defer dir.close(io);
 
     const FileBuf = struct {
@@ -257,7 +257,7 @@ pub fn upstreamManifest() !void {
     const gpa = testing.allocator;
     const io = testing.io;
 
-    var dir = try std.Io.Dir.openDirAbsolute(io, ripgrep_root, .{});
+    var dir = try std.Io.Dir.cwd().openDir(io, ripgrep_root, .{});
     defer dir.close(io);
 
     const root_toml = try dir.readFileAlloc(io, "Cargo.toml", gpa, .limited(1024 * 1024));

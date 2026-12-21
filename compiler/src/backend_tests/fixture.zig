@@ -20,5 +20,6 @@ pub fn load(mod: *Module) !jit.JitArena {
     const allocator = testing.allocator;
     var compiled = try harness.compileNative(allocator, mod);
     defer compiled.deinit(allocator);
+    try harness.requireArmJit();
     return jit.JitArena.load(allocator, &compiled);
 }

@@ -189,7 +189,7 @@ test "store live build cache hit, same-mtime edit and corrupt extent repair" {
     defer tmp.cleanup();
     const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
     defer dir.close(io);
-    const source = try tmp.dir.createFile(io, "main.rs", .{});
+    const source = try tmp.dir.createFile(io, "main.rs", .{ .read = true });
     defer source.close(io);
     const fixed = std.Io.Timestamp.fromNanoseconds(1_700_000_000_000_000_000);
     try source.writePositionalAll(io, "fn main() -> i32 { util::answer() + 0 }", 0);

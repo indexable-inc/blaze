@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const jit = @import("../tier0/tier0_aarch64.zig");
 const enc = @import("aarch64/enc.zig");
 pub const native = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
 fn now() u64 {
     return if (native) clock_gettime_nsec_np(.UPTIME_RAW) else 0;
 }
@@ -211,7 +211,7 @@ pub const RuntimeSpecializer = struct {
     emitted_bytes: usize = 0,
     specialization_us: f64 = 0,
     pub fn deinit(s: *@This()) void {
-        if (native) if (s.slab) |mem| std.posix.munmap(mem);
+        if (native) if (s.slab) |mem| @import("../store/os_fast.zig").unmapPages(mem);
         s.* = .{};
     }
     fn publish(s: *@This(), c: *const Code) !*align(4) u8 {
@@ -665,7 +665,7 @@ pub const FutamuraRegexJit = struct {
         return .{ .arena = arena, .compile_ns = @intCast(start.durationTo(Timestamp.now(io, .boot)).raw.nanoseconds), .state_count = d.state_count, .code_bytes = arena.len, .uses_neon_prefilter = f.s0.count != 0 };
     }
     pub fn deinit(self: *FutamuraRegexJit) void {
-        std.posix.munmap(self.arena);
+        @import("../store/os_fast.zig").unmapPages(self.arena);
     }
     pub fn findAll(self: *const FutamuraRegexJit, input: []const u8, out: []Match) usize {
         std.debug.assert(input.len <= std.math.maxInt(u32));

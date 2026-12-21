@@ -26,8 +26,9 @@ pub fn run(src: []const u8) !void {
     try std.testing.expectEqual(1, out.test_fns.items.len);
     _ = try opt.optimizeModule(gpa, &out.module);
     try opt.validateModule(gpa, &out.module);
-    var compiled = try arm.compileModule(gpa, &out.module, .native);
+    var compiled = try arm.compileForTest(gpa, &out.module);
     defer compiled.deinit(gpa);
+    try @import("../../../e2e_tests.zig").requireArmJit();
     var arena = try jit.JitArena.load(gpa, &compiled);
     defer arena.deinit();
     for (out.test_fns.items) |entry| {

@@ -256,7 +256,7 @@ const Node = struct {
         for (ast.rootItems()) |n| {
             const name = discovery.moduleName(ast, lexed, data, n, ws.include_tests, .skip) orelse continue;
             const file = if (ast.module_paths.get(n)) |custom| blk: {
-                const path = try std.fs.path.resolveAlloc(a, &.{ dir, custom });
+                const path = try discovery.resolvePath(a, &.{ dir, custom });
                 break :blk discovery.Located{ .path = path, .size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size };
             } else try discovery.locate(a, io, dir, base, self.depth == 0, name) orelse continue;
             try self.children.append(a, .{ .index = n, .path = file.path, .size = file.size });
@@ -606,6 +606,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     const jobs = try tmp.alloc(Job, specs.len);
     for (jobs, specs) |*job, spec| {
         job.* = .{ .spec = spec };
+        job.spec.root_path = try discovery.sourcePath(tmp, spec.root_path);
         job.spec.cfg.is_test = ws.include_tests;
     }
     defer for (jobs) |*job| {
@@ -616,7 +617,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     const probe_start = std.Io.Clock.awake.now(io);
     var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
     // All workers borrow one registry directory until publication completes.
-    const home_path = api.lookupEnv(opts.environ, "HOME");
+    const home_path = opts.registryHome();
     const heaps = opts.heapsEnabled();
     for (specs) |spec| {
         if (spec.locked == null and !(opts.heap_policy == .all and heaps and home_path != null)) continue;
@@ -634,7 +635,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
 
     var misses: std.ArrayListUnmanaged(*Job) = .empty;
     for (jobs) |*job| {
-        if (job.failure) |err| return err;
+        if (job.failure) |err| return if (err == error.FileNotFound) opts.missing(job.spec.root_path) else err;
         if (job.pack != null and opts.dep_interface_only) continue;
         if (job.key != null and job.pack == null) try misses.append(tmp, job);
         if (job.mapped) |mapped| {

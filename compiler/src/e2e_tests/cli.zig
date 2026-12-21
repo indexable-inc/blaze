@@ -4,6 +4,9 @@ const Io = std.Io;
 const workspace = @import("../sema/workspace/mod.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
 
+const windows = @import("builtin").os.tag == .windows;
+const blaze_path = if (windows) "zig-out/bin/blaze.exe" else "zig-out/bin/blaze";
+
 test "e2e 16: CLI UX — unknown target prints clean diagnostic + hint with zero Zig stack trace" {
     const manifest = @import("../front/manifest.zig");
     const gpa = testing.allocator;
@@ -27,10 +30,7 @@ test "e2e 16: CLI UX — unknown target prints clean diagnostic + hint with zero
     try testing.expectEqualStrings("runner", parsed.bins.items[0].name);
     try testing.expectEqualStrings("main.rs", parsed.bins.items[0].path orelse return error.MissingBinPath);
 
-    const exe = Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", gpa) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, blaze_path, gpa);
     defer gpa.free(exe);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -50,7 +50,7 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, blaze_path, a);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data =
@@ -61,15 +61,17 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     var env = try testing.environ.createMap(a);
     const flag = "--disable-patch=serde_derive";
     const Case = struct { args: []const []const u8, env: []const u8 = "", exit: u8 = 0 };
+    const program = if (windows) "program.exe" else "program";
+    const output_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), program });
+    const host = @import("builtin");
+    const target = if (windows) "--target=x86_64-windows" else if (host.os.tag == .linux) "--target=x86_64-linux" else "--target=aarch64-macos";
     const cases = [_]Case{
         .{ .args = &.{ exe, "check", "main.bl" }, .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl", flag }, .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl" }, .env = "serde_derive", .exit = 2 },
         .{ .args = &.{ exe, "check", "main.bl", "--no-patches" } },
         .{ .args = &.{ exe, "check", "main.bl", flag }, .env = "thiserror-impl" },
-        .{ .args = &.{ exe, "build", "main.bl", flag, "--release", "-o", "program" } },
-        .{ .args = &.{"./program"}, .exit = 42 },
-        .{ .args = &.{ exe, "run", "main.bl", flag }, .exit = 42 },
+        .{ .args = &.{ exe, "build", "main.bl", flag, target, "--release", "-o", program } },
     };
     var output: [cases.len][]const u8 = undefined;
     for (cases, 0..) |case, i| {
@@ -82,6 +84,16 @@ test "e2e 16: live patches CLI environment and flags reach disk workers" {
     try testing.expectEqualStrings(output[1], output[2]);
     try testing.expect(!std.mem.eql(u8, output[1], output[3]));
     try testing.expectEqualStrings(output[3], output[4]);
+
+    // Linux arm64 has an ARM JIT but no native ELF writer yet.
+    if (comptime host.cpu.arch == .x86_64 or host.os.tag == .macos) {
+        const native = try std.process.run(a, io, .{ .argv = &.{output_path}, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, native.term);
+    }
+    if (comptime @import("../codegen/jit.zig").arm_host) {
+        const live = try std.process.run(a, io, .{ .argv = &.{ exe, "run", "main.bl", flag }, .cwd = .{ .dir = tmp.dir }, .environ_map = &env });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, live.term);
+    }
 }
 
 test "e2e 16: both output streams share one redirected file, and every command explains itself" {
@@ -118,7 +130,7 @@ test "e2e 16: build --dsym matches the live executable after a one-page code edi
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, blaze_path, a);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const dwarf = "program.dSYM/Contents/Resources/DWARF/program";
@@ -185,7 +197,7 @@ test "e2e 16: build accepts GNU target triples and emits ELF and PE" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, blaze_path, a);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 42 }" });
@@ -202,7 +214,7 @@ test "e2e 16: verify --shallow returns updated values and rejects deep operation
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, blaze_path, a);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const model =

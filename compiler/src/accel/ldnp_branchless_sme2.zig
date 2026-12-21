@@ -1,8 +1,8 @@
 const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
-extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
+const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
+const sysctlbyname = @import("../store/os_fast.zig").sysctlbyname;
 
 pub const Enc = struct {
     pub const smstart_sm: u32 = 0xD503437F;
@@ -71,7 +71,7 @@ pub const JitCode = struct {
     }
     pub fn deinit(self: JitCode) void {
         if (!supported) return;
-        std.posix.munmap(self.mem);
+        @import("../store/os_fast.zig").munmap(self.mem);
     }
     pub fn fnPtr(self: JitCode, comptime F: type) F {
         return @ptrCast(self.mem.ptr);

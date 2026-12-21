@@ -92,6 +92,7 @@ test "1. Braun SSA + aegraph opt + linear validator reduces redundant IR and pre
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
 
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
 
@@ -143,6 +144,7 @@ test "dev flattens both users of a forward select chain to their dominating root
     try testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .select) == null);
     var code = try aarch64.compileModule(a, &m, .native);
     defer code.deinit(a);
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(a, &code);
     defer arena.deinit();
     try testing.expectEqual(22, try arena.call1(id, 11));
@@ -249,6 +251,7 @@ test "native IPRA drops a save only across a direct internal leaf call" {
     defer code.deinit(a);
     // FP/LR alone vs FP/LR plus an aligned callee-save slot.
     try testing.expectEqualSlices(u32, &.{ 16, 32, 32 }, code.fn_frame_sizes.items[1..]);
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(a, &code);
     defer arena.deinit();
     try testing.expectEqual(45, try arena.call1(1, 41));
@@ -281,6 +284,7 @@ test "native ten argument call preserves register and stack argument order" {
     try opt.validateModule(a, &m);
     var code = try aarch64.compileModule(a, &m, .native);
     defer code.deinit(a);
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(a, &code);
     defer arena.deinit();
     try testing.expectEqual(1234567900, try arena.call0(entry));
@@ -444,6 +448,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         try opt.validateModule(a, &mod);
         var baseline = try aarch64.compileModule(a, &mod, .native);
         defer baseline.deinit(a);
+        try harness.requireArmJit();
         var before = try jit.JitArena.load(a, &baseline);
         defer before.deinit();
         f.insts.items(.op)[bound] = .cmp_ult;
@@ -551,6 +556,7 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
             if (word & 0xffc00000 == opcode) break;
         } else return error.MissingVectorMemoryOperation;
     }
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(a, &compiled);
     defer arena.deinit();
     const paint = try arena.getFn(*const fn ([*]u8, u64, usize) callconv(.c) usize, 0);

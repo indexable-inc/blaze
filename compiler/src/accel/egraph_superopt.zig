@@ -8,7 +8,7 @@ pub const JitFn = struct {
     }
     pub fn deinit(j: JitFn) void {
         if (!supported) return;
-        std.posix.munmap(j.mem);
+        @import("../store/os_fast.zig").munmap(j.mem);
     }
     pub fn call(j: JitFn, a: u64, b: u64, c: u64, d: u64) u64 {
         const f: *const fn (u64, u64, u64, u64) callconv(.c) u64 = @ptrCast(j.mem.ptr);

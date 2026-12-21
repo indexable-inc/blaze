@@ -267,8 +267,8 @@ fn registrySource(n: *const CrateNode) bool {
 
 fn cargoHome(tmp: Allocator, opts: DagOptions) !?[]const u8 {
     if (opts.cargo_home) |home| return home;
-    if (std.c.getenv("CARGO_HOME")) |home| return std.mem.span(home);
-    const home = std.c.getenv("HOME") orelse return null;
+    if (@import("../store/os_fast.zig").getenv("CARGO_HOME")) |home| return std.mem.span(home);
+    const home = @import("../store/os_fast.zig").getenv("HOME") orelse return null;
     return try std.fs.path.join(tmp, &.{ std.mem.span(home), ".cargo" });
 }
 

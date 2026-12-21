@@ -204,3 +204,27 @@ test "CSSC signed and unsigned immediate limits and W forms" {
         try std.testing.expectEqual(want, try jit.runJitRaw(&.{ word, enc.RET }, x, 0, 0));
     }
 }
+
+test "ARM JIT chooses Linux anonymous mapping without changing Darwin code" {
+    const t = std.testing;
+    const a = t.allocator;
+    const runtime = @import("../../../sema/runtime_helpers/common.zig");
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "allocate", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const zero = try b.constU64(0);
+    const size = try b.constU64(4096);
+    const ptr = try b.syscall(runtime.DARWIN_SYS_MMAP, &.{ zero, size, try b.constU64(runtime.PROT_RW), try b.constU64(runtime.MAP_PRIVATE_ANON), try b.constU64(std.math.maxInt(u64)), zero });
+    try b.ret(try b.syscall(runtime.DARWIN_SYS_MUNMAP, &.{ ptr, size }));
+    _ = try module.addFunction(a, try b.finish());
+    var linux = try compileModule(a, &module, .linux_jit);
+    defer linux.deinit(a);
+    const words = linux.words.items[0..linux.code_words];
+    try t.expect(std.mem.indexOf(u32, words, &.{ enc.movz(3, 0x22, 0), enc.movz(8, 222, 0), enc.svc(0) }) != null);
+    try t.expect(std.mem.indexOf(u32, words, &.{ enc.movz(8, 215, 0), enc.svc(0) }) != null);
+    var mac = try compileModule(a, &module, .native);
+    defer mac.deinit(a);
+    try t.expectEqual(2, std.mem.countScalar(u32, mac.words.items[0..mac.code_words], enc.svc(0x80)));
+}

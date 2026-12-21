@@ -10,6 +10,7 @@ const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 
 test "4. Live Signed Mach-O executable: codesign --verify --strict + memchr + SVC #0x80 write + exit 42" {
+    try harness.requireAppleSilicon();
     const allocator = testing.allocator;
 
     var mod: Module = .{};
@@ -127,6 +128,7 @@ test "MAP_JIT unsigned high product, carry and borrow on runtime operands" {
 }
 
 test "MAP_JIT Darwin close(-1) returns negative EBADF" {
+    try harness.requireAppleSilicon();
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);
     var b = try fixture.builder("close_invalid", &.{});
@@ -205,6 +207,7 @@ test "MAP_JIT callTest catches nested indirect panic and resumes normal calls" {
 }
 
 test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
+    try harness.requireAppleSilicon();
     const allocator = testing.allocator;
     var mod: Module = .{};
     defer mod.deinit(allocator);
@@ -239,6 +242,7 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
 
     var compiled = try harness.compileNative(testing.allocator, &mod);
     defer compiled.deinit(allocator);
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
     try testing.expectEqual(@as(u64, 42), try arena.call0(probe));
@@ -259,6 +263,7 @@ test "MAP_JIT watchdog interrupts a self-loop and resumes normal calls" {
     const ok_fn = try mod.addFunction(allocator, try ok.finish());
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
 
@@ -284,6 +289,7 @@ test "MAP_JIT memchr masks the needle and finds the first match across NEON and 
     var compiled = try aarch64.compileModule(allocator, &mod, .native);
     defer compiled.deinit(allocator);
     try testing.expectEqual(@as(usize, 2), std.mem.countScalar(u32, compiled.words.items, 0x6e24_8c00));
+    try harness.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
     defer arena.deinit();
     const scan = try arena.getFn(*const fn ([*]const u8, u64, usize) callconv(.c) usize, 0);

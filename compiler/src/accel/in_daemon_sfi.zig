@@ -264,10 +264,10 @@ pub const GuestHandle = struct {
     fn init(comptime policy: Policy) !GuestHandle {
         if (!supported) return error.UnsupportedPlatform;
         const guard = if (policy == .batch) std.heap.pageSize() else 0;
-        const slab = try std.posix.mmap(null, (1 << 32) + active + guard, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        errdefer std.posix.munmap(slab);
+        const slab = try @import("../store/os_fast.zig").mmap(null, (1 << 32) + active + guard, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        errdefer @import("../store/os_fast.zig").munmap(slab);
         const base = slab.ptr + guard;
-        if (std.c.mprotect(@ptrCast(@alignCast(base)), active, .{ .READ = true, .WRITE = true }) != 0) return error.GuestCommitFailed;
+        if (@import("../store/os_fast.zig").mprotect(@ptrCast(@alignCast(base)), active, .{ .READ = true, .WRITE = true }) != 0) return error.GuestCommitFailed;
         const code = try jit.mapJitSlab(active);
         return .{ .slab = slab, .code = code, .ctx = .{ .guest_base = base, .committed_len = active, .strict = @intFromBool(policy != .capabilities) } };
     }
@@ -276,8 +276,8 @@ pub const GuestHandle = struct {
     }
     pub fn deinit(self: *GuestHandle) void {
         if (!supported) return;
-        std.posix.munmap(self.code);
-        std.posix.munmap(self.slab);
+        @import("../store/os_fast.zig").munmap(self.code);
+        @import("../store/os_fast.zig").munmap(self.slab);
         self.* = undefined;
     }
     fn reset(self: *GuestHandle, reset_bytes: usize) void {
@@ -387,9 +387,9 @@ pub const SfiEngine = struct {
     }
 };
 
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
-extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, actions: ?*anyopaque, attr: ?*anyopaque, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;
-extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
+const posix_spawn = @import("../store/os_fast.zig").posix_spawn;
+const waitpid = @import("../store/os_fast.zig").waitpid;
 pub fn benchPosixSpawnTrue(iters: usize) !u64 {
     if (!supported) return error.UnsupportedPlatform;
     if (iters == 0) return error.EmptyBenchmark;

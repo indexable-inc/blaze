@@ -1,6 +1,9 @@
 //! Darwin arm64 incremental executable writer. Pair each trusted sidecar with
 //! its exact source image. Serialize writers and use a trusted output directory.
 const std = @import("std");
+const Io = std.Io;
+const publication = @import("../store/publication.zig");
+const os_fast = @import("../store/os_fast.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 // Mach-O 64-bit ARM64 constants
@@ -203,7 +206,7 @@ pub fn blBetween(from_off: u32, to_off: u32) u32 {
     return 0x9400_0000 | (branchBits(from_off, to_off) catch @panic("BL out of range"));
 }
 
-pub fn emitSignedMachOFile(allocator: Allocator, out_path: []const u8, spec: EmitSpec) !EmitResult {
+pub fn emitSignedMachOFile(allocator: Allocator, io: Io, out_path: []const u8, spec: EmitSpec) !EmitResult {
     var cache = try computeLayout(allocator, spec);
     errdefer cache.deinit(allocator);
     const identifier = spec.identifier;
@@ -250,122 +253,53 @@ pub fn emitSignedMachOFile(allocator: Allocator, out_path: []const u8, spec: Emi
         w.bytes(&digest);
     }
 
-    var tmp = try Temporary.create(out_path, null);
-    defer tmp.cleanup();
-    try writeAll(tmp.fd, img, 0);
-    try tmp.publish();
+    try checkString(out_path);
+    try publication.write(io, Io.Dir.cwd(), out_path, &.{img}, .{ .kind = .executable });
     return .{ .cache = cache, .total_bytes = img.len, .cold_pages_hashed = cache.n_code_slots };
 }
 
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
-extern "c" fn open(path: [*:0]const u8, oflag: c_int, ...) c_int;
-extern "c" fn close(fd: c_int) c_int;
-extern "c" fn pread(fd: c_int, buf: *anyopaque, nbyte: usize, offset: i64) isize;
-extern "c" fn pwrite(fd: c_int, buf: *const anyopaque, nbyte: usize, offset: i64) isize;
-extern "c" fn chmod(path: [*:0]const u8, mode: u16) c_int;
-extern "c" fn unlink(path: [*:0]const u8) c_int;
-extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
-extern "c" fn arc4random_buf(buf: *anyopaque, len: usize) void;
-extern "c" fn __error() *c_int;
-
-fn writeAll(fd: c_int, bytes: []const u8, offset: usize) !void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const n = pwrite(fd, bytes[done..].ptr, @min(bytes.len - done, 1 << 30), @intCast(offset + done));
-        if (n < 0 and __error().* == 4) continue; // EINTR
-        if (n <= 0) return error.WriteFailed;
-        done += @intCast(n);
-    }
-}
-
-fn readSome(fd: c_int, bytes: []u8, offset: usize) !usize {
-    while (true) {
-        const n = pread(fd, bytes.ptr, bytes.len, @intCast(offset));
-        if (n >= 0) return @intCast(n);
-        if (__error().* != 4) return error.ReadFailed;
-    }
-}
-
-fn copyFile(src: [*:0]const u8, dst: c_int) !void {
-    const fd = open(src, 0);
-    if (fd < 0) return error.OpenSourceFailed;
-    defer _ = close(fd);
-    var buf: [65536]u8 = undefined;
-    var pos: usize = 0;
-    while (true) {
-        const n = try readSome(fd, &buf, pos);
-        if (n == 0) return;
-        try writeAll(dst, buf[0..n], pos);
-        pos += n;
-    }
-}
-
-const Path = struct {
-    buf: [1024]u8 = undefined,
-
-    fn set(self: *Path, path: []const u8) !void {
-        if (path.len == 0 or path.len >= self.buf.len) return error.InvalidPath;
-        try checkString(path);
-        @memcpy(self.buf[0..path.len], path);
-        self.buf[path.len] = 0;
-    }
-
-    fn z(self: *const Path) [*:0]const u8 {
-        return @ptrCast(&self.buf);
-    }
-};
-
 const Temporary = struct {
-    tmp: Path = .{},
-    dst: Path = .{},
-    fd: c_int = -1,
-    cloned: bool = false,
+    path: []u8,
+    dst: []const u8,
+    file: Io.File,
+    cloned: bool,
+    closed: bool = false,
     published: bool = false,
 
-    fn create(dst_path: []const u8, source: ?[]const u8) !Temporary {
-        var file: Temporary = .{};
-        try file.dst.set(dst_path);
+    fn create(allocator: Allocator, io: Io, dst: []const u8, src: []const u8) !Temporary {
+        const dir = Io.Dir.cwd();
+        if (std.fs.path.basename(dst).len == 0) return error.InvalidPath;
+        try checkString(dst);
         var nonce: u128 = undefined;
-        arc4random_buf(&nonce, @sizeOf(u128));
-        var name: [1024]u8 = undefined;
-        var dir_len: usize = 0;
-        for (dst_path, 0..) |c, i| {
-            if (c == '/') dir_len = i + 1;
-        }
-        try file.tmp.set(try std.fmt.bufPrint(&name, "{s}.blaze-{x}.tmp", .{ dst_path[0..dir_len], nonce }));
-        const tmp = file.tmp.z();
-        var src: Path = .{};
-        if (source) |path| {
-            try src.set(path);
-            file.cloned = clonefile(src.z(), tmp, 0) == 0;
-        }
-        // O_EXCL also protects an existing sibling if clonefile failed with EEXIST.
-        if (file.cloned) {
-            file.fd = open(tmp, 0x0002);
-            if (file.fd < 0) {
-                _ = unlink(tmp);
-                return error.OpenCloneFailed;
-            }
-        } else {
-            file.fd = open(tmp, 0x0002 | 0x0200 | 0x0800, @as(c_int, 0o600));
-            if (file.fd < 0) return error.CreateTemporaryFailed;
-            errdefer file.cleanup();
-            if (source != null) try copyFile(src.z(), file.fd);
-        }
-        return file;
+        try io.randomSecure(std.mem.asBytes(&nonce));
+        var buf: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, ".blaze-{x}.tmp", .{nonce});
+        const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(dst) orelse ".", name });
+        errdefer allocator.free(path);
+
+        const cloned = try os_fast.cloneOrCopyFileWithStats(io, src, path);
+        errdefer remove(io, path);
+        const file = try dir.openFile(io, path, .{ .mode = .read_write });
+        return .{ .path = path, .dst = dst, .file = file, .cloned = cloned };
     }
 
-    fn cleanup(self: *Temporary) void {
-        if (self.fd >= 0) _ = close(self.fd);
-        if (!self.published) _ = unlink(self.tmp.z());
+    fn remove(io: Io, path: []const u8) void {
+        Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.err("remove temporary image {s}: {t}", .{ path, err });
     }
 
-    fn publish(self: *Temporary) !void {
-        const fd = self.fd;
-        self.fd = -1;
-        if (close(fd) != 0) return error.CloseFailed;
-        if (!self.cloned and chmod(self.tmp.z(), 0o755) != 0) return error.ChmodFailed;
-        if (rename(self.tmp.z(), self.dst.z()) != 0) return error.RenameFailed;
+    fn cleanup(self: *Temporary, allocator: Allocator, io: Io) void {
+        if (!self.closed) self.file.close(io);
+        if (!self.published) remove(io, self.path);
+        allocator.free(self.path);
+    }
+
+    fn publish(self: *Temporary, io: Io) !void {
+        if (Io.File.Permissions.has_executable_bit and !self.cloned)
+            try self.file.setPermissions(io, .fromMode(0o755));
+        self.file.close(io);
+        self.closed = true;
+        const dir = Io.Dir.cwd();
+        try dir.rename(self.path, dir, self.dst, io);
         self.published = true;
     }
 };
@@ -380,6 +314,7 @@ fn fillNops(bytes: []u8) void {
 /// bytes_pwritten counts patch and signature writes, excluding fallback copying.
 pub fn patchFunctionDelta(
     allocator: Allocator,
+    io: Io,
     src_path: []const u8,
     dst_path: []const u8,
     cache: *CodeDirCache,
@@ -408,18 +343,18 @@ pub fn patchFunctionDelta(
     const hashes = try allocator.alloc([32]u8, count);
     defer allocator.free(hashes);
 
-    var tmp = try Temporary.create(dst_path, src_path);
-    defer tmp.cleanup();
-    try writeAll(tmp.fd, std.mem.sliceAsBytes(new_code_words), off);
+    var tmp = try Temporary.create(allocator, io, dst_path, src_path);
+    defer tmp.cleanup(allocator, io);
+    try tmp.file.writePositionalAll(io, std.mem.sliceAsBytes(new_code_words), off);
     var page: [wire.CS_PAGE_SIZE]u8 = undefined;
     if (grow) {
-        try writeAll(tmp.fd, &branch, slot.file_off);
+        try tmp.file.writePositionalAll(io, &branch, slot.file_off);
     } else if (len < write_len) {
         fillNops(&page);
         var pos: usize = len;
         while (pos < write_len) {
             const n = @min(page.len, write_len - pos);
-            try writeAll(tmp.fd, page[0..n], off + pos);
+            try tmp.file.writePositionalAll(io, page[0..n], off + pos);
             pos += n;
         }
     }
@@ -427,16 +362,12 @@ pub fn patchFunctionDelta(
     // Growth follows every slot, so at most one disjoint page precedes the run.
     for (hashes, 0..) |*digest, i| {
         const index = if (i < extra) entry_page else first + i - extra;
-        var done: usize = 0;
-        while (done < page.len) {
-            const n = try readSome(tmp.fd, page[done..], index * wire.CS_PAGE_SIZE + done);
-            if (n == 0) return error.TruncatedImage;
-            done += n;
-        }
+        if (try tmp.file.readPositionalAll(io, &page, index * wire.CS_PAGE_SIZE) != page.len)
+            return error.TruncatedImage;
         Sha256.hash(&page, digest, .{});
-        try writeAll(tmp.fd, digest, cache.hash_table_file_off + index * 32);
+        try tmp.file.writePositionalAll(io, digest, cache.hash_table_file_off + index * 32);
     }
-    try tmp.publish();
+    try tmp.publish(io);
 
     // Nothing fallible after publication. A failed patch leaves the source cache intact.
     if (extra != 0) cache.page_hashes[entry_page] = hashes[0];

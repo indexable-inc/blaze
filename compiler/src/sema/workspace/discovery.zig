@@ -12,6 +12,22 @@ const NONE = @import("mod.zig").NONE;
 const Workspace = @import("mod.zig").Workspace;
 const lexer = @import("../../front/lexer.zig");
 
+/// Workspace keys use Cargo's '/' separator, including for paths obtained
+/// from a Windows directory walk. On POSIX a backslash is a filename byte.
+pub fn logicalPath(path: []u8) []u8 {
+    if (std.fs.path.sep == '\\') std.mem.replaceScalar(u8, path, '\\', '/');
+    return path;
+}
+
+pub fn sourcePath(arena: Allocator, path: []const u8) ![]const u8 {
+    if (std.fs.path.sep != '\\' or std.mem.findScalar(u8, path, '\\') == null) return path;
+    return logicalPath(try arena.dupe(u8, path));
+}
+
+pub fn resolvePath(a: Allocator, parts: []const []const u8) ![]u8 {
+    return logicalPath(try std.fs.path.resolveAlloc(a, parts));
+}
+
 // Indexed and late discovery retain the keyword for malformed declarations.
 // The parallel disk walk skips them.
 pub fn moduleName(ast: *const parser.Ast, lexed: *const lexer.LexResult, src: []const u8, node: parser.NodeIndex, tests: bool, missing: enum { skip, keyword }) ?[]const u8 {
@@ -104,7 +120,7 @@ pub fn loadDiskChildren(self: *Workspace, gpa: Allocator, io: std.Io, file_id: F
 
     for (pending.items) |pm| {
         const mod_path = if (self.files.items(.ast)[file_id].module_paths.get(pm.node)) |path|
-            try std.fs.path.resolveAlloc(gpa, &.{ parent_dir, path })
+            try resolvePath(gpa, &.{ parent_dir, path })
         else
             (try locate(gpa, io, parent_dir, base_name, is_dir_root, pm.name) orelse continue).path;
         defer gpa.free(mod_path);
@@ -131,7 +147,7 @@ pub fn linkBatchChildren(ws: *Workspace, gpa: Allocator, tmp: Allocator, fid: Fi
         const prefix = rel[0 .. rel.len - base_name.len];
         const child_fid: ?FileId = blk: {
             if (f_ast.module_paths.get(node)) |override| {
-                const path = try std.fs.path.resolveAlloc(tmp, &.{ prefix, override });
+                const path = try resolvePath(tmp, &.{ prefix, override });
                 const sym = ws.interner.lookup(path) orelse break :blk null;
                 if (sym.index() >= by_sym.len) break :blk null;
                 break :blk if (by_sym[sym.index()] != NONE) by_sym[sym.index()] else null;

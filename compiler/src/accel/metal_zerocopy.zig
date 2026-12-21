@@ -3,7 +3,7 @@ const std = @import("std");
 const Obj = *anyopaque;
 const Str = [*:0]const u8;
 const Size = extern struct { x: usize, y: usize = 1, z: usize = 1 };
-extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
+const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
 fn now() u64 {
     return clock_gettime_nsec_np(.UPTIME_RAW);
 }

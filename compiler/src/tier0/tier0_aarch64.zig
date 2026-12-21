@@ -21,7 +21,7 @@ pub fn emitAdrpAddWords(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 
 
 const executable = @import("../codegen/executable_memory.zig");
 
-/// The caller owns the whole page-rounded mapping and releases it with std.posix.munmap.
+/// The caller owns the whole page-rounded mapping and releases it with os_fast.unmapPages.
 pub fn mapJitSlab(size: usize) ![]align(std.heap.page_size_min) u8 {
     if (!executable.live) return error.UnsupportedPlatform;
     if (size == 0) return error.EmptyImage;
@@ -50,7 +50,7 @@ pub fn runJitRaw(code: []const u32, arg0: u64, arg1: u64, arg2: u64) !u64 {
     if (!executable.live) return error.UnsupportedPlatform;
     const bytes = std.mem.sliceAsBytes(code);
     const mem = try loadJitBytes(bytes);
-    defer std.posix.munmap(mem);
+    defer @import("../store/os_fast.zig").unmapPages(mem);
     const entry: *const fn (u64, u64, u64) callconv(.c) u64 = @ptrCast(mem.ptr);
     return entry(arg0, arg1, arg2);
 }

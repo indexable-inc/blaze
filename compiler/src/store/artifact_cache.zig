@@ -297,7 +297,7 @@ pub const Probe = struct {
         var h = Hash.init(.{});
         addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, ".", a));
         addField(&h, path);
-        addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, path, a));
+        addField(&h, Io.Dir.cwd().realPathFileAlloc(c.io, path, a) catch |err| return if (err == error.FileNotFound) o.missing(path) else err);
         addField(&h, mode);
         h.update(&.{ @intFromBool(o.include_tests), @intFromBool(o.resolve_cargo_lock), @intFromBool(o.dep_interface_only), @intFromBool(o.compute_content_hashes) });
         h.update(std.mem.asBytes(&o.jobs));
@@ -307,7 +307,7 @@ pub const Probe = struct {
         for (o.deps) |d| {
             addField(&h, d.name);
             addField(&h, d.path);
-            addField(&h, try Io.Dir.cwd().realPathFileAlloc(c.io, d.path, a));
+            addField(&h, Io.Dir.cwd().realPathFileAlloc(c.io, d.path, a) catch |err| return if (err == error.FileNotFound) o.missing(d.path) else err);
         }
         var id: ValId = undefined;
         h.final(&id);
