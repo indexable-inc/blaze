@@ -113,6 +113,17 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     const raw_tag = self.tctx.types.items(.tag)[recv.ty];
     const raw = raw_tag == .ptr_const or raw_tag == .ptr_mut;
     if (!raw and args.len == 0 and self.tctx.alloc_layout == manual_ty) {
+        if (std.mem.eql(u8, meth_name, "dangling_ptr")) {
+            // Layout guarantees a nonzero power of two. Its alignment is itself
+            // a suitably aligned, non-dereferenceable address.
+            const name = try self.ws.interner.intern(self.gpa, "NonNull");
+            const ptr = try self.tctx.internPtr(self.gpa, typeck.TY_U8, false);
+            const ty = try @import("deref.zig").nonNullWrapper(self, name, ptr);
+            const address = try self.b.load64((try self.loadThroughRefs(recv)).val, 8);
+            const slot = try self.emitEntryAlloca(8, 8);
+            try self.b.store64(slot, address, 0);
+            return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+        }
         const size = std.mem.eql(u8, meth_name, "size");
         if (size or std.mem.eql(u8, meth_name, "align"))
             return self.emitLoadTyped((try self.loadThroughRefs(recv)).val, if (size) 0 else 8, typeck.TY_USIZE);
@@ -149,7 +160,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                 const tag = self.tctx.types.items(.tag)[hinted.ty];
                 if (tag != .ptr_const and tag != .ptr_mut) return error.UnsupportedConstruct;
                 break :blk self.tctx.derefType(hinted.ty);
-            } else return error.UnsupportedConstruct;
+            } else if (raw) try @import("deref.zig").returnedCastTarget(self, call_node) else return error.UnsupportedConstruct;
             if (target == typeck.TY_ERROR) return error.UnsupportedConstruct;
             const ty = try self.tctx.internPtr(self.gpa, target, raw_tag == .ptr_mut);
             if (isPairType(self.tctx, ty)) return error.UnsupportedConstruct;
@@ -352,6 +363,26 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     if (buffer_ty < self.tctx.types.len and self.tctx.types.items(.tag)[buffer_ty] == .string_ty) {
         const owner_id = self.tctx.types.items(.a)[buffer_ty];
         const owner: SymId = if (owner_id == 0) try self.ws.interner.intern(self.gpa, "String") else @fromBackingInt(@intCast(owner_id));
+        if (args.len == 0 and std.mem.eql(u8, self.ws.interner.get(owner), "std::ffi::CString")) {
+            const bytes = try self.coerceToByteSlice(try self.loadThroughRefs(recv));
+            if (std.mem.eql(u8, meth_name, "as_ptr")) return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, typeck.TY_I8, false), .val = bytes.val };
+            if (std.mem.eql(u8, meth_name, "as_bytes_with_nul")) return bytes;
+            if (std.mem.eql(u8, meth_name, "as_bytes")) {
+                var view = bytes;
+                view.len = try self.b.sub(bytes.len, try self.b.constU64(1));
+                return view;
+            }
+        }
+        if (args.len == 0 and std.mem.eql(u8, self.ws.interner.get(owner), "std::ffi::NulError")) {
+            if (std.mem.eql(u8, meth_name, "nul_position")) {
+                const bytes = try self.coerceToByteSlice(try self.loadThroughRefs(recv));
+                return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.memchr(bytes.val, try self.b.constU64(0), bytes.len) };
+            }
+            if (std.mem.eql(u8, meth_name, "into_vec")) {
+                try self.consumeLocal(recv_node, .move);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = (try self.loadThroughRefs(recv)).val };
+            }
+        }
         // PathBuf derefs to Path. Resolve its native borrow before the
         // shared buffer ABI can dispatch to an unrelated AsRef on str.
         if (args.len == 0 and std.mem.eql(u8, meth_name, "as_ref") and

@@ -32,6 +32,10 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
     if (segs.len >= 2 and scoped_owner == null) {
         const owner_tok = segs.toks[segs.len - 2];
         const owner = builtin_alias orelse if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(owner_tok);
+        if (args.len == 1 and std.mem.eql(u8, owner, "CString") and std.mem.eql(u8, last_str, "new")) {
+            const value = try lowerOwnedArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal();
+            return try @import("../stdlib/fmt_str.zig").newCString(self, value);
+        }
         if (std.mem.eql(u8, owner, "NonNull")) {
             const checked = std.mem.eql(u8, last_str, "new");
             const from = std.mem.eql(u8, last_str, "from");
@@ -308,6 +312,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
                 const close = segs.toks[segs.len - 1] - 2;
                 const end = close + @as(u32, @intFromBool(self.lexed().tokens.items(.tag)[close] == .shr));
                 elem = try self.resolveTypeSpan(owner_tok + 3, end);
+                if (raw_parts and end == owner_tok + 4 and std.mem.eql(u8, self.tokSlice(owner_tok + 3), "_")) elem = hinted;
                 if (elem == typeck.TY_ERROR and !raw_parts) return error.UnsupportedConstruct;
             }
             if (raw_parts) {

@@ -297,3 +297,79 @@ test "swarm3 Windows console flags respect grouped imports and aliases" {
         \\}
     );
 }
+
+test "swarm3 named unsafe function pointer in Option" {
+    try check(
+        \\struct Ops { lift: Option<unsafe fn(value: u32) -> u32> }
+        \\unsafe fn inc(x: u32) -> u32 { x + 1 }
+        \\fn run(ops: &Ops) -> u32 { unsafe { (ops.lift.unwrap())(41) } }
+        \\#[test] fn check() { assert_eq!(run(&Ops { lift: Some(inc) }), 42); }
+    );
+}
+
+test "swarm3 qualified default and primitive type identity" {
+    try check(
+        \\use core::any::TypeId;
+        \\fn zero<T: Default>() -> T { <T as Default>::default() }
+        \\#[test] fn check() {
+        \\    type Word = u32;
+        \\    assert_eq!(zero::<u32>(), 0);
+        \\    assert_eq!(TypeId::of::<Word>(), TypeId::of::<u32>());
+        \\    assert_ne!(TypeId::of::<i32>(), TypeId::of::<u32>());
+        \\}
+    );
+}
+
+test "swarm3 layout dangling pointer follows runtime alignment" {
+    try check(
+        \\use core::alloc::Layout;
+        \\fn addr(a: usize) -> usize {
+        \\    Layout::from_size_align(0, a).unwrap().dangling_ptr().as_ptr() as usize
+        \\}
+        \\#[test] fn check() { assert_eq!(addr(128), 128); assert_eq!(addr(1), 1); }
+    );
+}
+
+test "swarm3 callable bound supplies optional vector layout" {
+    try check(
+        \\fn reversed<F>(mut f: F) -> usize where F: FnMut(bool) -> Option<Vec<usize>> {
+        \\    let mut xs = match f(true) { Some(xs) => xs, None => return 0 };
+        \\    xs.reverse();
+        \\    xs[0]
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(reversed(|yes| if yes { Some(vec![1usize, 42]) } else { None }), 42);
+        \\}
+    );
+}
+
+test "swarm3 pointer cast inferred by explicit tuple return" {
+    try check(
+        \\fn bytes(x: *const u32) -> (usize, *const u8) {
+        \\    let ptr = unsafe { x.cast() };
+        \\    let len = 4usize;
+        \\    return (len, ptr);
+        \\}
+        \\#[test] fn check() {
+        \\    let word = 42u32;
+        \\    let (n, p) = bytes(&word as *const u32);
+        \\    assert_eq!(n, 4);
+        \\    assert_eq!(unsafe { *p }, 42u8);
+        \\}
+    );
+}
+
+test "swarm3 CString validates and terminates borrowed and owned bytes" {
+    try check(
+        \\use std::ffi::CString;
+        \\#[test] fn check() {
+        \\    let c = CString::new("abc").unwrap();
+        \\    assert_eq!(c.as_bytes(), b"abc");
+        \\    assert_eq!(c.as_bytes_with_nul(), b"abc\0");
+        \\    assert_eq!(unsafe { *c.as_ptr().add(3) }, 0);
+        \\    let e = CString::new(vec![97u8, 0, 98]).unwrap_err();
+        \\    assert_eq!(e.nul_position(), 1);
+        \\    assert_eq!(e.into_vec(), vec![97u8, 0, 98]);
+        \\}
+    );
+}

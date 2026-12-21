@@ -197,7 +197,8 @@ pub fn inferCallableOutput(
         }
         const output = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, start, stop, &subst);
         const payload = if (self.tctx.types.items(.tag)[output] == .option_ty) self.tctx.types.items(.a)[output] else output;
-        if (payload == typeck.TY_BOOL or self.tctx.isInt(payload))
+        if (payload == typeck.TY_BOOL or self.tctx.isInt(payload) or
+            (self.tctx.types.items(.tag)[payload] == .vec_ty and !FnLowerer.typeHasParam(self.tctx, payload)))
             record.bound_output = output
         else if (self.tctx.types.items(.tag)[output] == .result_ty and
             self.tctx.isIoError(self.tctx.types.items(.b)[output]) and self.tctx.types.items(.a)[output] != typeck.TY_ERROR)

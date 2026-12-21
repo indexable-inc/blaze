@@ -22,6 +22,16 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
     const last_str = site.last_str;
     const scoped_owner = site.scoped_owner;
     const imported_fn = site.imported_fn;
+    if (args.len == 0 and scoped_owner == null and segs.len >= 2 and std.mem.eql(u8, last_str, "of") and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "TypeId")) {
+        const span = path_turbofish orelse return error.UnsupportedConstruct;
+        var ty = try self.resolveTypeSpan(span[0], span[1]);
+        if (span[1] == span[0] + 1 and FnLowerer.typeHasParam(self.tctx, ty)) {
+            const name = try self.ws.interner.intern(self.gpa, self.tokSlice(span[0]));
+            ty = try @import("../methods/resolve_method.zig").localAlias(self, span[0], span[1], name) orelse ty;
+        }
+        if (FnLowerer.typeHasParam(self.tctx, ty)) return error.UnsupportedConstruct;
+        return .{ .kind = .scalar, .ty = typeck.TY_U64, .val = try self.b.constU64(try self.tctx.runtimeType(ty)) };
+    }
     if (args.len == 0 and std.mem.eql(u8, last_str, "zeroed") and segs.len >= 2 and std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "mem") and scoped_owner == null) {
         const ty = if (path_turbofish) |span| try self.resolveTypeSpan(span[0], span[1]) else if (hint_ty != typeck.TY_ERROR) hint_ty else try inferZeroed(self, call_node);
         if (typeHasUnknown(self.tctx, ty)) return error.UnsupportedConstruct;

@@ -83,23 +83,23 @@ pub fn scopedOwner(self: *FnLowerer, segs: PathSegs) !?ItemId {
 
 // Block aliases have AST nodes but no resolver ItemId. Inspect only the
 // enclosing function's blocks, including declarations after the use.
-fn localAlias(self: *FnLowerer, segs: PathSegs, owner: SymId) Allocator.Error!?TypeId {
-    if (self.macro_ast != null or self.item_id == NONE or self.res.items.items(.file_id)[self.item_id] != self.file_id) return null;
+pub fn localAlias(self: *FnLowerer, start: u32, close: u32, owner: SymId) Allocator.Error!?TypeId {
+    if (self.item_id == NONE or self.res.items.items(.file_id)[self.item_id] != self.file_id) return null;
     switch (self.res.items.items(.kind)[self.item_id]) {
         .fn_def, .method_def => {},
         else => return null,
     }
-    const tree = self.ast();
+    const tree = &self.ws.files.items(.ast)[self.file_id];
     const body = tree.fnInfo(self.res.items.items(.ast_node)[self.item_id]).body;
     const nodes = tree.nodes;
     const main = nodes.items(.main_tok);
-    if (body == parser.null_node or main[body] >= segs.start) return null;
+    if (body == parser.null_node or main[body] >= start) return null;
     const tags = self.lexed().tokens.items(.tag);
     var block = body;
     var best: ?NodeIndex = null;
     var opening = main[body];
     while (main[block] >= main[body]) {
-        if (nodes.items(.tag)[block] == .expr_block and main[block] >= opening and main[block] < segs.start) {
+        if (nodes.items(.tag)[block] == .expr_block and main[block] >= opening and main[block] < start) {
             for (tree.extra_data.items[nodes.items(.lhs)[block]..nodes.items(.rhs)[block]]) |stmt| {
                 if (nodes.items(.tag)[stmt] != .stmt_item) continue;
                 const decl = nodes.items(.lhs)[stmt];
@@ -107,7 +107,7 @@ fn localAlias(self: *FnLowerer, segs: PathSegs, owner: SymId) Allocator.Error!?T
                 if (!std.mem.eql(u8, self.tokSlice(nodes.items(.lhs)[decl]), self.ws.interner.get(owner))) continue;
                 // Exclude completed sibling blocks.
                 var depth: usize = 0;
-                for (tags[main[block]..segs.start]) |tag| {
+                for (tags[main[block]..start]) |tag| {
                     if (tag == .l_brace) depth += 1;
                     if (tag == .r_brace) {
                         depth -|= 1;
@@ -131,8 +131,7 @@ fn localAlias(self: *FnLowerer, segs: PathSegs, owner: SymId) Allocator.Error!?T
     subst.len = 0;
     subst.const_len = 0;
     const params = try typeck.extractItemGenericParams(self.gpa, self.ws, self.file_id, decl);
-    const close = segs.toks[1] - 2;
-    var cursor = segs.start + 1;
+    var cursor = start + 1;
     if (tags[cursor] == .colon_colon) cursor += 1;
     cursor += 1;
     for (params.syms[0..params.len], 0..) |sym, i| {
@@ -147,7 +146,7 @@ fn localAlias(self: *FnLowerer, segs: PathSegs, owner: SymId) Allocator.Error!?T
 pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
     if (segs.len == 2 and std.mem.eql(u8, self.tokSlice(segs.toks[0]), "Self")) return self.self_ty;
     if (segs.len == 2 and segs.start == segs.toks[0]) {
-        if (try localAlias(self, segs, owner)) |ty| return ty;
+        if (try localAlias(self, segs.start, segs.toks[1] - 2, owner)) |ty| return ty;
     }
     const owner_name = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.ws.interner.get(owner);
     if (try @import("../call/simd.zig").vectorType(self, owner_name)) |ty| return ty;

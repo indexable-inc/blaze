@@ -385,3 +385,26 @@ pub fn charFromCodePoint(self: *FnLowerer, cp: Val, unchecked_char: bool, try_ch
     }
     return self.scalarOption(typeck.TY_CHAR, cp_val, valid);
 }
+
+// Both variants own a byte buffer. The terminator is part of CString's
+// buffer, while NulError retains the input with its original length.
+pub fn newCString(self: *FnLowerer, source: Val) !Val {
+    const tc = self.tctx;
+    const bytes = try self.coerceToByteSlice(try self.loadThroughRefs(source));
+    const vec = try tc.internVec(self.gpa, typeck.TY_U8);
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const nul = try b.memchr(bytes.val, zero, bytes.len);
+    const invalid = try b.cmp(.cmp_ult, nul, bytes.len);
+    const owned = if (source.ty == vec or source.ty == try tc.internString(self.gpa))
+        Val{ .kind = .agg_ptr, .ty = vec, .val = source.val }
+    else
+        try self.copyBuffer(vec, bytes);
+    try self.pushVec(owned, .{ .kind = .scalar, .ty = typeck.TY_U8, .val = zero });
+    const ok = try tc.internOwnedBuffer(self.gpa, try self.ws.interner.intern(self.gpa, "std::ffi::CString"));
+    const err = try tc.internOwnedBuffer(self.gpa, try self.ws.interner.intern(self.gpa, "std::ffi::NulError"));
+    const result = try self.emitResultOk(.{ .kind = .agg_ptr, .ty = ok, .val = owned.val }, try tc.internResult(self.gpa, ok, err));
+    try b.store64(result.val, invalid, 0);
+    try b.store64(result.val, try b.select(.u64, invalid, bytes.len, try b.load64(owned.val, 8)), 16);
+    return result;
+}
