@@ -1,0 +1,512 @@
+const wire = @import("../cli_ood_wire.zig");
+const builtin = @import("builtin");
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const ixtb = @import("../ir/ixtb.zig");
+const ixtv1 = @import("../ir/ixtv1.zig");
+const valid_store = @import("../valid_store.zig");
+const workspace = @import("../sema/workspace.zig");
+const resolve = @import("../sema/resolve.zig");
+const typeck = @import("../sema/typeck.zig");
+const lower = @import("../sema/lower.zig");
+const ssa = @import("../ir/ssa.zig");
+const opt = @import("../ir/opt.zig");
+const aarch64 = @import("../codegen/aarch64.zig");
+const macho = @import("../codegen/macho.zig");
+const x86_64 = @import("../codegen/x86_64.zig");
+const elf64 = @import("../codegen/elf64.zig");
+const report = @import("../report/mod.zig");
+const common = @import("common.zig");
+const emitReport = @import("common.zig").emitReport;
+const legacyHint = @import("common.zig").legacyHint;
+const diagnose = @import("common.zig").diagnose;
+const emitDiagnostics = @import("common.zig").emitDiagnostics;
+const elapsedMs = @import("common.zig").elapsedMs;
+const Bytes = @import("common.zig").Bytes;
+const eq = @import("common.zig").eq;
+const nextValue = @import("common.zig").nextValue;
+const Target = @import("target.zig").Target;
+const tryJobs = @import("target.zig").tryJobs;
+const parseDepSpec = @import("target.zig").parseDepSpec;
+const Input = @import("target.zig").Input;
+const frontendFailed = @import("check_cmd.zig").frontendFailed;
+const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
+
+fn pruneBuild(gpa: Allocator, lowered: *lower.LoweredModule, packet: ?*ssa.FnId) !void {
+    var roots: [3]ssa.FnId = undefined;
+    var count: usize = 0;
+    for ([_]?ssa.FnId{ lowered.entry_fn, lowered.main_fn, if (packet) |id| id.* else null }) |root| {
+        if (root) |id| {
+            roots[count] = id;
+            count += 1;
+        }
+    }
+    if (count == 0) return;
+    const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, roots[0..count]);
+    defer gpa.free(remap);
+    if (lowered.entry_fn) |id| lowered.entry_fn = remap[id];
+    if (lowered.main_fn) |id| lowered.main_fn = remap[id];
+    if (packet) |id| id.* = remap[id.*];
+}
+
+const BuildTarget = enum { aarch64_macos, x86_64_sfi, x86_64_linux, x86_64_windows };
+
+pub fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    var target: Target = .{};
+    var superopt = false;
+    var super_path: ?Bytes = null;
+    var build_target: BuildTarget = .aarch64_macos;
+    var function_map = false;
+    var emit_ixtb_opt: ?Bytes = null;
+    var emit_ixtv_opt: ?[]const u8 = null;
+    var out_path_opt: ?[]const u8 = null;
+    var sfi_mode = false;
+    var sfi_bti = false;
+    var jobs: u32 = 0;
+    var show_stats = false;
+    var release_mode = false;
+    var include_tests = false;
+    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
+    defer deps.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (try target.option(args, &i)) continue;
+        if (try tryJobs(args, &i, &jobs)) continue;
+
+        if (eq(arg, "--target") or std.mem.startsWith(u8, arg, "--target=")) {
+            const value = if (eq(arg, "--target")) try nextValue(args, &i) else arg["--target=".len..];
+            build_target = if (eq(value, "aarch64-macos"))
+                .aarch64_macos
+            else if (eq(value, "x86_64-sfi"))
+                .x86_64_sfi
+            else if (eq(value, "x86_64-linux"))
+                .x86_64_linux
+            else if (eq(value, "x86_64-windows"))
+                .x86_64_windows
+            else
+                return diagnose("unknown target '{s}'", .{value});
+        } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
+            continue; // Build already resolves Cargo.lock.
+        } else if (eq(arg, "--speculative")) {
+            return diagnose("'--speculative' is a synthetic microbenchmark only; run 'blaze bench-ood' instead", .{});
+        } else if (eq(arg, "--superopt")) {
+            superopt = true;
+        } else if (eq(arg, "--superopt-cache") or std.mem.startsWith(u8, arg, "--superopt-cache=")) {
+            super_path = if (eq(arg, "--superopt-cache")) try nextValue(args, &i) else arg["--superopt-cache=".len..];
+            if (super_path.?.len == 0) return diagnose("empty superopt cache path", .{});
+            superopt = true;
+        } else if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
+            sfi_mode = true;
+            sfi_bti = false;
+        } else if (std.mem.eql(u8, arg, "--sfi=bti")) {
+            sfi_mode = true;
+            sfi_bti = true;
+        } else if (std.mem.eql(u8, arg, "--function-map")) {
+            function_map = true;
+        } else if (std.mem.eql(u8, arg, "--stats")) {
+            show_stats = true;
+        } else if (eq(arg, "--release")) {
+            release_mode = true;
+        } else if (std.mem.eql(u8, arg, "--test")) {
+            include_tests = true;
+        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
+            i += 1;
+            const dep = parseDepSpec(args[i]) orelse {
+                return diagnose("invalid --dep '{s}' (expected name=path)", .{args[i]});
+            };
+            try deps.append(gpa, dep);
+        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
+            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
+                return diagnose("invalid '{s}' (expected --dep=name=path)", .{arg});
+            };
+            try deps.append(gpa, dep);
+        } else if (eq(arg, "--emit-ixtb")) {
+            emit_ixtb_opt = try nextValue(args, &i);
+        } else if (std.mem.startsWith(u8, arg, "--emit-ixtb=")) {
+            emit_ixtb_opt = arg["--emit-ixtb=".len..];
+        } else if (eq(arg, "--emit-ixtv")) {
+            emit_ixtv_opt = try nextValue(args, &i);
+        } else if (std.mem.startsWith(u8, arg, "--emit-ixtv=")) {
+            emit_ixtv_opt = arg["--emit-ixtv=".len..];
+        } else if (std.mem.eql(u8, arg, "-o") and i + 1 < args.len) {
+            i += 1;
+            out_path_opt = args[i];
+        } else if (target.positional != null or std.mem.startsWith(u8, arg, "-")) {
+            return diagnose("unexpected argument '{s}'", .{arg});
+        } else {
+            target.positional = arg;
+        }
+    }
+
+    if (out_path_opt == null and emit_ixtv_opt == null and emit_ixtb_opt == null and !target.reporting()) return diagnose("missing -o <out>, --emit-ixtv <path>, or --emit-ixtb <path>", .{});
+    if (superopt and super_path == null) {
+        const alloc = init.arena.allocator();
+        super_path = try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "superopt.cache" });
+    }
+    return emitBuild(gpa, io, stdout, .{
+        .super_path = super_path,
+        .target = target,
+        .build_target = build_target,
+        .out = out_path_opt,
+        .packet = emit_ixtv_opt,
+        .function_map = function_map,
+        .bundle = emit_ixtb_opt,
+        .sfi = sfi_mode,
+        .bti = sfi_bti,
+        .stats = show_stats,
+        .release = release_mode,
+        .load = .{
+            .deps = deps.items,
+            .jobs = jobs,
+            .compute_content_hashes = false,
+            .include_tests = include_tests,
+            .resolve_cargo_lock = true,
+            .environ = init.minimal.environ,
+        },
+    });
+}
+
+const BuildOptions = struct {
+    super_path: ?Bytes = null,
+    silent: bool = false,
+    release: bool = false,
+    build_target: BuildTarget = .aarch64_macos,
+    target: Target,
+    out: ?Bytes,
+    packet: ?Bytes = null,
+    bundle: ?Bytes = null,
+    function_map: bool = false,
+    sfi: bool = false,
+    bti: bool = false,
+    stats: bool,
+    load: workspace.LoadOptions = .{},
+    exporting: bool = false,
+};
+
+pub fn absolute(tmp: Allocator, io: Io, path: Bytes) !Bytes {
+    if (path.len == 0) return diagnose("empty output path", .{});
+    if (std.fs.path.isAbsolute(path)) return path;
+    return std.fs.path.join(tmp, &.{ try std.process.currentPathAlloc(io, tmp), path });
+}
+
+fn writeBundle(gpa: Allocator, io: Io, dest: Bytes, bundle: Bytes, show_stats: bool) !void {
+    const summary = try ixtb.verifyBundle(gpa, bundle);
+    const file = try Io.Dir.createFileAbsolute(io, dest, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, bundle);
+    if (show_stats) std.debug.print("blaze ixtb1: out={s} bytes={d} functions={d} calls={d} code_len={d}\n", .{ dest, bundle.len, summary.fn_count, summary.call_edges, summary.total_code_len });
+}
+
+pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8 {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const target = options.target;
+    const sfi_mode = switch (options.build_target) {
+        .aarch64_macos => options.sfi or (options.bundle != null and options.out == null),
+        .x86_64_sfi => true,
+        .x86_64_linux, .x86_64_windows => false,
+    };
+    if (options.build_target == .x86_64_windows and (options.bundle != null or options.packet != null or options.sfi))
+        return diagnose("x86_64-windows does not support --emit-ixtb, --emit-ixtv or --sfi", .{});
+    if (options.bundle != null and options.build_target == .x86_64_linux)
+        return diagnose("--emit-ixtb requires --target x86_64-sfi or aarch64", .{});
+    if (options.bundle != null and !sfi_mode)
+        return diagnose("--emit-ixtb requires --sfi when combined with -o", .{});
+    if (options.build_target == .x86_64_linux and options.packet != null)
+        return diagnose("--emit-ixtv requires --target x86_64-sfi or aarch64", .{});
+    const sfi_bti = options.bti;
+    const unified = !options.silent and common.cfg.unified() and !target.json_errors;
+    const show_stats = !options.silent and options.stats and !unified;
+    const input = try Input.select(target, scratch.allocator(), io, options.load.environ, true);
+    const path = input.path;
+    const output = if (options.out) |out| try absolute(scratch.allocator(), io, out) else null;
+    const packet_path = if (options.packet) |out| try absolute(scratch.allocator(), io, out) else null;
+    const bundle_path = if (options.bundle) |out| try absolute(scratch.allocator(), io, out) else null;
+    const paths = [_]?Bytes{ output, packet_path, bundle_path, if (common.cfg.report_html) |dest| try absolute(scratch.allocator(), io, dest) else null };
+    for (paths, 0..) |candidate, idx| {
+        const dest = candidate orelse continue;
+        const resolved = try std.fs.path.resolveAlloc(scratch.allocator(), &.{dest});
+        for (paths[0..idx]) |prior| {
+            const other = prior orelse continue;
+            if (eq(resolved, try std.fs.path.resolveAlloc(scratch.allocator(), &.{other}))) {
+                common.cfg.report_html = null;
+                return diagnose("outputs must have distinct paths", .{});
+            }
+        }
+    }
+    const t0 = Io.Clock.Timestamp.now(io, .boot);
+    var ws = try input.load(gpa, io, options.load);
+    defer ws.deinit(gpa);
+    const t1 = Io.Clock.Timestamp.now(io, .boot);
+    const parse_ms = input.parseMs(t0, t1);
+    const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
+    if (show_stats) if (hint) |h| try legacyHint(h);
+
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+    if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, options.silent)) return 1;
+    const t2 = Io.Clock.Timestamp.now(io, .boot);
+
+    var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+        .mode = if (sfi_mode) .sfi else .native,
+        .emit_macho_entry = options.build_target == .aarch64_macos and !sfi_mode,
+        .print_error = !options.silent and !unified and !target.reporting(),
+        .collect_errors = target.collect_errors,
+        .json_errors = target.json_errors,
+    }) catch |err| {
+        if (target.json_errors and err != error.OutOfMemory) return 1;
+        if (unified) return diagnose("cannot lower {s} ({s})", .{ path, @errorName(err) });
+        return err;
+    };
+    defer lowered.deinit(gpa);
+    if (lowered.diagnostics.items.len != 0) {
+        if (options.silent) return 1;
+        if (unified and !target.json_errors) {
+            const diagnostics = try checkDiagnostics(scratch.allocator(), &ws, lowered.diagnostics.items, lowered.diagnostics.items.len);
+            try emitReport(report.errorReport(common.command, path, "Lowering failed", diagnostics));
+        } else try emitDiagnostics(io, lowered.diagnostics.items, target.json_errors);
+        return 1;
+    }
+    if (output == null and packet_path == null and bundle_path == null) return 0;
+    const t3 = Io.Clock.Timestamp.now(io, .boot);
+
+    var fn_idx = lowered.main_fn orelse lowered.entry_fn orelse 0;
+    if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
+    const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
+    try pruneBuild(gpa, &lowered, packet_id);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    const pre_fns = if (bundle_path != null) try ixtb.cloneModuleFunctions(gpa, &lowered.module) else null;
+    defer if (pre_fns) |fns| ixtb.freeClonedFunctions(gpa, fns);
+    var pre = if (packet_path != null) try ixtv1.cloneFunction(gpa, &lowered.module.functions.items[fn_idx]) else null;
+    defer if (pre) |*f| f.deinit(gpa);
+    const opt_stats = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+        .level = if (options.release) .release else .dev,
+        .hot_cold_layout = packet_path == null and bundle_path == null,
+        .jobs = options.load.jobs,
+    });
+    if (options.release and packet_path == null and bundle_path == null) try pruneBuild(gpa, &lowered, null);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    const t4 = Io.Clock.Timestamp.now(io, .boot);
+    const build_view: BuildView = .{
+        .arena = scratch.allocator(),
+        .io = io,
+        .path = output orelse packet_path orelse bundle_path.?,
+        .triple = switch (options.build_target) {
+            .aarch64_macos => "aarch64-apple-darwin",
+            .x86_64_linux => "x86_64-unknown-linux-gnu",
+            .x86_64_windows => "x86_64-pc-windows-msvc",
+            .x86_64_sfi => "x86_64-sfi",
+        },
+        .mode = if (sfi_mode) "SFI" else switch (options.build_target) {
+            .aarch64_macos => "native arm64 Mach-O",
+            .x86_64_linux => "native x86_64 ELF",
+            .x86_64_windows => "native x86_64 PE",
+            .x86_64_sfi => unreachable,
+        },
+        .files = ws.files.len,
+        .hits = opt_stats.l1_slab_hits,
+        .total = opt_stats.l1_slab_hits + opt_stats.l1_overflow_allocs,
+        .hint = hint,
+        .times = .{ t0, t1, t2, t3, t4 },
+    };
+
+    if (options.super_path) |cache_path| {
+        const s = try wire.runSuperoptPass(gpa, io, &lowered.module, cache_path);
+        if (!unified) try stdout.print("superopt: eligible_fns={d} rewritten_fns={d} cache_hits={d} cache_misses={d} saved_cycles={d} superopt_ms={d:.3}\n", .{ s.eligible_fns, s.rewritten_fns, s.cache_hits, s.cache_misses, s.saved_cycles, s.superopt_ms });
+    }
+    if (options.build_target == .x86_64_windows) {
+        const id = lowered.main_fn orelse lowered.entry_fn orelse return diagnose("no `fn main` found in {s}", .{path});
+        if (output) |abs_out| {
+            const bytes = try wire.emitWin64Pe(gpa, &lowered.module, id, lowered.module.functions.items[id].ret_type == .void);
+            defer gpa.free(bytes);
+            const generated = Io.Clock.Timestamp.now(io, .boot);
+            const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
+            defer file.close(io);
+            try file.writeStreamingAll(io, bytes);
+            if (unified) try build_view.emit(generated);
+            if (show_stats) try stdout.print("blaze build: mode=x86_64-windows out={s} bytes={d} total_ms={d:.3}\n", .{ abs_out, bytes.len, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
+        }
+        return 0;
+    }
+    if (options.build_target != .aarch64_macos) {
+        if (bundle_path) |dest| {
+            const bundle = try ixtb.emitX86_64Bundle(gpa, pre_fns.?, &lowered.module);
+            defer gpa.free(bundle);
+            const generated_bundle = Io.Clock.Timestamp.now(io, .boot);
+            try writeBundle(gpa, io, dest, bundle, show_stats);
+            if (output == null and packet_path == null) {
+                if (unified) try build_view.emit(generated_bundle);
+                return 0;
+            }
+        }
+        var x86 = try x86_64.compileModule(gpa, &lowered.module, if (sfi_mode) .sfi_x86_64_v1_strict else .native);
+        defer x86.deinit(gpa);
+        const generated = Io.Clock.Timestamp.now(io, .boot);
+        if (packet_path) |dest| {
+            const packet = try x86_64.emitIxtv1Packet(gpa, &pre.?, &lowered.module.functions.items[fn_idx], x86.functionBytes(fn_idx), x86.fn_frame_sizes.items[fn_idx]);
+            defer gpa.free(packet);
+            _ = try x86_64.verifyIxtv1Packet(packet);
+            const file = try Io.Dir.createFileAbsolute(io, dest, .{});
+            defer file.close(io);
+            try file.writeStreamingAll(io, packet);
+        }
+        if (output) |abs_out| {
+            if (sfi_mode) {
+                const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
+                defer file.close(io);
+                try file.writeStreamingAll(io, x86.asBytes());
+            } else {
+                const entry_id = lowered.main_fn orelse lowered.entry_fn orelse
+                    return diagnose("no `fn main` found in {s}", .{path});
+                const elf_bytes = try elf64.emitExecutable(gpa, &x86, entry_id);
+                defer gpa.free(elf_bytes);
+                _ = try elf64.validateElf64(elf_bytes);
+                const file = try Io.Dir.createFileAbsolute(io, abs_out, if (builtin.os.tag == .windows) .{} else .{ .permissions = .fromMode(0o755) });
+                defer file.close(io);
+                try file.writeStreamingAll(io, elf_bytes);
+                if (builtin.os.tag != .windows) try file.setPermissions(io, .fromMode(0o755));
+            }
+        }
+        if (unified) try build_view.emit(generated);
+        if (show_stats) {
+            const emitted = Io.Clock.Timestamp.now(io, .boot);
+            try stdout.print(
+                "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_bytes={d} l1_hits={d}/{d} hot_cold={d}\n",
+                .{
+                    @tagName(options.build_target),                        output orelse packet_path.?,   parse_ms,
+                    elapsedMs(t1, t2),                                     elapsedMs(t2, t3),             elapsedMs(t3, t4),
+                    elapsedMs(t4, generated),                              elapsedMs(generated, emitted), elapsedMs(t0, emitted),
+                    ws.sysrootCrateCount(),                                x86.asBytes().len,             opt_stats.l1_slab_hits,
+                    opt_stats.l1_slab_hits + opt_stats.l1_overflow_allocs, opt_stats.blocks_reordered,
+                },
+            );
+        }
+        return 0;
+    }
+
+    const cg_mode: aarch64.CodegenMode = if (!sfi_mode)
+        .native
+    else if (sfi_bti)
+        .sfi_aarch64_v1
+    else
+        .sc_sfi_guard4g;
+    var compiled = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
+    defer compiled.deinit(gpa);
+    if (options.function_map) for (lowered.module.functions.items, compiled.fn_byte_offsets.items) |func, off| std.debug.print("fn {x} {s}\n", .{ off, func.name });
+    const t5 = Io.Clock.Timestamp.now(io, .boot);
+
+    if (bundle_path) |dest| {
+        const bundle = try ixtb.emitAarch64Bundle(gpa, pre_fns.?, &lowered.module, &compiled);
+        defer gpa.free(bundle);
+        try writeBundle(gpa, io, dest, bundle, show_stats);
+    }
+    if (packet_path) |dest| {
+        const offsets = compiled.fn_byte_offsets.items;
+        if (fn_idx >= offsets.len) return error.InvalidFunctionOffset;
+        const start_word = offsets[fn_idx] / 4;
+        const end_word = if (fn_idx + 1 < offsets.len) offsets[fn_idx + 1] / 4 else compiled.code_words;
+        if (start_word > end_word or end_word > compiled.words.items.len) return error.InvalidFunctionOffset;
+        const packet = try ixtv1.emitFromSsa(gpa, &pre.?, &lowered.module.functions.items[fn_idx], compiled.words.items[start_word..end_word], compiled.fn_frame_sizes.items[fn_idx]);
+        defer gpa.free(packet);
+        const summary = try ixtv1.verifyPacket(packet);
+        const file = try Io.Dir.createFileAbsolute(io, dest, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, packet);
+        if (show_stats) std.debug.print("blaze ixtv1: out={s} bytes={d} pre_blocks={d} post_blocks={d} code_len={d}\n", .{ dest, packet.len, summary.pre_blocks, summary.post_blocks, summary.code_len });
+    }
+    if (output) |abs_out| {
+        if (sfi_mode) {
+            // Emit raw verified ARM64 SFI machine code bytes.
+            const f = try Io.Dir.createFileAbsolute(io, abs_out, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, compiled.asBytes());
+        } else {
+            const entry_id = lowered.entry_fn orelse return diagnose("no `fn main` found in {s}", .{path});
+            const ident = std.fs.path.basename(abs_out);
+            try macho.writeExecutableFile(gpa, io, abs_out, &compiled, entry_id, ident);
+        }
+    }
+    if (options.exporting and !unified) try stdout.print("exported macho {s} ({d} code words)\n", .{ options.out.?, compiled.code_words });
+    const t6 = Io.Clock.Timestamp.now(io, .boot);
+    if (unified) try build_view.emit(t5);
+
+    if (show_stats) {
+        try stdout.print(
+            "blaze build: mode={s} out={s} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} emit_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d} l1_hits={d}/{d} hot_cold={d}\n",
+            .{
+                if (!sfi_mode) "macho_arm64" else if (sfi_bti) "sfi_aarch64_v1" else "sc_sfi_guard4g",
+                output orelse packet_path orelse bundle_path.?,
+                parse_ms,
+                elapsedMs(t1, t2),
+                elapsedMs(t2, t3),
+                elapsedMs(t3, t4),
+                elapsedMs(t4, t5),
+                elapsedMs(t5, t6),
+                elapsedMs(t0, t6),
+                ws.sysrootCrateCount(),
+                compiled.code_words,
+                opt_stats.l1_slab_hits,
+                opt_stats.l1_slab_hits + opt_stats.l1_overflow_allocs,
+                opt_stats.blocks_reordered,
+            },
+        );
+    }
+
+    return 0;
+}
+
+const BuildView = struct {
+    arena: Allocator,
+    io: Io,
+    path: Bytes,
+    triple: Bytes,
+    mode: Bytes,
+    files: usize,
+    hits: u64,
+    total: u64,
+    hint: ?report.Hint,
+    times: [5]Io.Clock.Timestamp,
+
+    fn emit(self: BuildView, generated: Io.Clock.Timestamp) !void {
+        const end = Io.Clock.Timestamp.now(self.io, .boot);
+        const t = self.times;
+        const name = std.fs.path.basename(self.path);
+        const bytes = (try Io.Dir.cwd().statFile(self.io, self.path, .{})).size;
+        const kb = @as(f64, @floatFromInt(bytes)) / 1024;
+        const a = self.arena;
+        const fmt = std.fmt.allocPrint;
+        try emitReport(.{
+            .header = .{
+                .command = "build",
+                .subject = name,
+                .summary = try fmt(a, "Built `{s}` {s}", .{ name, self.mode }),
+                .status = .ok,
+                .total_ms = elapsedMs(t[0], end),
+                .target_triple = self.triple,
+            },
+            .phases = &.{
+                .{ .name = "lex", .kind = .lex, .duration_ms = elapsedMs(t[0], t[1]) },
+                .{ .name = "sema", .kind = .sema, .duration_ms = elapsedMs(t[1], t[2]) },
+                .{ .name = "lower", .kind = .lower, .duration_ms = elapsedMs(t[2], t[3]) },
+                .{ .name = "opt", .kind = .opt, .duration_ms = elapsedMs(t[3], t[4]) },
+                .{ .name = "cg", .kind = .codegen, .duration_ms = elapsedMs(t[4], generated) },
+                .{ .name = "link", .kind = .link, .duration_ms = elapsedMs(generated, end) },
+            },
+            .metrics = &.{
+                .{ .label = "Files", .value = try fmt(a, "{d}", .{self.files}) },
+                .{ .label = "L1D Hit", .value = if (self.total == 0) "n/a" else try fmt(a, "{d:.1}%", .{100 * @as(f64, @floatFromInt(self.hits)) / @as(f64, @floatFromInt(self.total))}) },
+                .{ .label = "Output", .value = if (kb < 1024) try fmt(a, "{d:.2} KB", .{kb}) else try fmt(a, "{d:.2} MB", .{kb / 1024}) },
+                .{ .label = "Target", .value = self.triple, .tone = .ok },
+                .{ .label = "Mode", .value = self.mode, .tone = .ok },
+            },
+            .hints = if (self.hint) |h| &.{h} else &.{},
+        });
+    }
+};

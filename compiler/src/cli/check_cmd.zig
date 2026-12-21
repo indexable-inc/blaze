@@ -1,0 +1,266 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const workspace = @import("../sema/workspace.zig");
+const resolve = @import("../sema/resolve.zig");
+const typeck = @import("../sema/typeck.zig");
+const report = @import("../report/mod.zig");
+const common = @import("common.zig");
+const emitReport = @import("common.zig").emitReport;
+const legacyHint = @import("common.zig").legacyHint;
+const diagnose = @import("common.zig").diagnose;
+const emitDiagnostics = @import("common.zig").emitDiagnostics;
+const elapsedMs = @import("common.zig").elapsedMs;
+const Bytes = @import("common.zig").Bytes;
+const eq = @import("common.zig").eq;
+const Target = @import("target.zig").Target;
+const tryJobs = @import("target.zig").tryJobs;
+const parseDepSpec = @import("target.zig").parseDepSpec;
+const Input = @import("target.zig").Input;
+
+pub fn cmdCheck(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var target: Target = .{};
+    var jobs: u32 = 0;
+    var show_stats = false;
+    var include_tests = false;
+    var resolve_cargo_lock = false;
+    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
+    defer deps.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (try target.option(args, &i)) continue;
+        if (try tryJobs(args, &i, &jobs)) continue;
+
+        if (std.mem.eql(u8, arg, "--stats")) {
+            show_stats = true;
+        } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
+            resolve_cargo_lock = true;
+        } else if (std.mem.eql(u8, arg, "--test")) {
+            include_tests = true;
+        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
+            i += 1;
+            const dep = parseDepSpec(args[i]) orelse {
+                return diagnose("invalid --dep '{s}' (expected name=path)", .{args[i]});
+            };
+            try deps.append(gpa, dep);
+        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
+            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
+                return diagnose("invalid '{s}' (expected --dep=name=path)", .{arg});
+            };
+            try deps.append(gpa, dep);
+        } else if (target.positional != null or std.mem.startsWith(u8, arg, "-")) {
+            return diagnose("unexpected argument '{s}'", .{arg});
+        } else {
+            target.positional = arg;
+        }
+    }
+    const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, false);
+    if (input.has_cargo_lock) resolve_cargo_lock = true;
+    const path = input.path;
+
+    const t_start = Io.Clock.Timestamp.now(io, .boot);
+    var ws = try input.load(gpa, io, .{
+        .deps = deps.items,
+        .jobs = jobs,
+        .include_tests = include_tests,
+        .environ = init.minimal.environ,
+        .resolve_cargo_lock = resolve_cargo_lock,
+        .compute_content_hashes = false,
+        .dep_interface_only = resolve_cargo_lock,
+    });
+    defer ws.deinit(gpa);
+    const t_lex_parse = Io.Clock.Timestamp.now(io, .boot);
+    const parse_ms = input.parseMs(t_start, t_lex_parse);
+
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+    const unified = common.cfg.unified() and !target.json_errors;
+    if (!unified and target.reporting()) try emitDiagnostics(io, tctx.diagnostics.items, target.json_errors);
+    const t_sema = Io.Clock.Timestamp.now(io, .boot);
+
+    const total_errors = ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + tctx.error_count;
+
+    const a = scratch.allocator();
+    const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(a, ws.files.len, parse_ms) else null;
+    if (unified) {
+        const diagnostics = try checkDiagnostics(a, &ws, tctx.diagnostics.items, total_errors);
+        try emitReport(.{
+            .header = .{
+                .command = "check",
+                .subject = path,
+                .status = if (total_errors == 0) .ok else .err,
+                .summary = if (total_errors == 0) "Check passed" else "Check failed",
+                .total_ms = elapsedMs(t_start, t_sema),
+            },
+            .phases = &.{
+                .{ .name = "lex", .kind = .lex, .duration_ms = parse_ms },
+                .{ .name = "sema", .kind = .sema, .duration_ms = elapsedMs(t_lex_parse, t_sema) },
+            },
+            .metrics = &.{
+                .{ .label = "Crates", .value = try std.fmt.allocPrint(a, "{d}", .{ws.crates.len}) },
+                .{ .label = "Files", .value = try std.fmt.allocPrint(a, "{d}", .{ws.files.len}) },
+                .{ .label = "Items", .value = try std.fmt.allocPrint(a, "{d}", .{res.items.len}) },
+                .{ .label = "Fns", .value = try std.fmt.allocPrint(a, "{d}", .{ws.totalFns()}) },
+                .{ .label = "Errors", .value = try std.fmt.allocPrint(a, "{d}", .{total_errors}), .tone = if (total_errors == 0) .ok else .err },
+            },
+            .diagnostics = diagnostics,
+            .hints = if (hint) |h| &.{h} else &.{},
+        });
+        return @intFromBool(total_errors != 0);
+    }
+    if (hint) |h| try legacyHint(h);
+    if (show_stats) {
+        try stdout.print(
+            "blaze check: lex_parse_ms={d:.3} sema_ms={d:.3} total_ms={d:.3} crates={d} files={d} items={d} fns={d} sysroot_crates={d} errors={d}\n",
+            .{
+                parse_ms,
+                elapsedMs(t_lex_parse, t_sema),
+                elapsedMs(t_start, t_sema),
+                ws.crates.len,
+                ws.files.len,
+                res.items.len,
+                ws.totalFns(),
+                ws.sysrootCrateCount(),
+                total_errors,
+            },
+        );
+        if (ws.dep_pack_hits != 0 or ws.dep_pack_misses != 0) {
+            try stdout.print("dep_packs={d}/{d}\n", .{ ws.dep_pack_hits, ws.dep_pack_misses });
+        }
+    } else if (total_errors == 0) {
+        try stdout.print(
+            "ok ({d} files, {d} items, {d} fns, {d} errors)\n",
+            .{ ws.files.len, res.items.len, ws.totalFns(), total_errors },
+        );
+    }
+
+    if (total_errors != 0) {
+        if (!target.json_errors) std.debug.print("blaze: error: check failed for '{s}' with {d} errors\n", .{ path, total_errors });
+        return 1;
+    }
+    return 0;
+}
+
+fn isExternalRegistryFile(path: Bytes, crate_id: u32) bool {
+    return crate_id != 0 and (std.mem.indexOf(u8, path, "/registry/src/") != null or std.mem.indexOf(u8, path, "\\registry\\src\\") != null);
+}
+
+fn isExternalRegistryPath(path: Bytes) bool {
+    return std.mem.indexOf(u8, path, "/registry/src/") != null or std.mem.indexOf(u8, path, "\\registry\\src\\") != null;
+}
+
+pub fn frontendFailed(a: Allocator, io: Io, path: Bytes, ws: *const workspace.Workspace, res: *const resolve.ResolveResult, tctx: *const typeck.TypeContext, unified: bool, json_errors: bool, silent: bool) !bool {
+    var parse_errors: u32 = 0;
+    var lex_errors: u32 = 0;
+    for (ws.files.items(.path), ws.files.items(.crate_id), ws.files.items(.ast), ws.files.items(.lexed)) |id, crate_id, ast, lexed| {
+        if (isExternalRegistryFile(ws.interner.get(id), crate_id)) continue;
+        parse_errors += ast.summary.error_count;
+        lex_errors += lexed.invalid_count;
+    }
+    const resolve_errors = res.error_count;
+    var typeck_diags: std.ArrayList(typeck.Diagnostic) = .empty;
+    var typeck_errors: u32 = 0;
+    if (tctx.diagnostics.items.len != 0) {
+        for (tctx.diagnostics.items) |diag| {
+            if (isExternalRegistryPath(diag.file)) continue;
+            try typeck_diags.append(a, diag);
+            typeck_errors += 1;
+        }
+    } else {
+        typeck_errors = tctx.error_count;
+    }
+    const total_errors = @as(usize, parse_errors) + lex_errors + resolve_errors + typeck_errors;
+    if (total_errors == 0) return false;
+    if (silent) return true;
+
+    const summary = try std.fmt.allocPrint(a, "parse errors: {d}, lex errors: {d}, resolve errors: {d}, type errors: {d}", .{ parse_errors, lex_errors, resolve_errors, typeck_errors });
+    const errors = typeck_diags.items;
+    if (unified and !json_errors) {
+        const diagnostics = try checkDiagnostics(a, ws, errors, total_errors);
+        try emitReport(report.errorReport(common.command, path, summary, diagnostics));
+    } else {
+        var first = firstSourceError(ws, path);
+        if (errors.len != 0) {
+            try emitDiagnostics(io, errors, json_errors);
+            if (parse_errors == 0 and lex_errors == 0 and errors[0].file.len != 0) first.file = errors[0].file;
+        } else if (json_errors) {
+            if (parse_errors == 0 and lex_errors == 0 and resolve_errors == 0) first.kind = "type_error";
+            first.message = summary;
+            try emitDiagnostics(io, &.{first}, true);
+        }
+        if (!json_errors) std.debug.print("blaze: error: {s}: {s}\n", .{ first.file, summary });
+    }
+    return true;
+}
+
+fn firstSourceError(ws: *const workspace.Workspace, path: Bytes) typeck.Diagnostic {
+    const paths = ws.files.items(.path);
+    for (paths, ws.files.items(.crate_id), ws.files.items(.ast), ws.files.items(.lexed)) |id, crate_id, ast, lexed| {
+        const file_path = ws.interner.get(id);
+        if (isExternalRegistryFile(file_path, crate_id)) continue;
+        if (lexed.invalid_count != 0 or ast.summary.error_count != 0)
+            return .{ .file = file_path, .kind = if (lexed.invalid_count != 0) "lex_error" else "parse_error" };
+    }
+    // Resolution currently records an aggregate count without a source span.
+    return .{ .file = if (paths.len != 0) ws.interner.get(paths[0]) else path, .kind = "resolve_error" };
+}
+
+pub fn checkDiagnostics(a: Allocator, ws: *const workspace.Workspace, errors: []const typeck.Diagnostic, count: usize) ![]const report.Diagnostic {
+    if (errors.len == 0 and count == 0) return &.{};
+    const fix: report.FixBox = .{
+        .title = "Verify the correction",
+        .summary = "Correct the first error, then check again for dependent errors.",
+        .options = &.{.{ .title = "Recheck with source locations", .command = "blaze check --json-errors" }},
+    };
+    const diagnostics = try a.alloc(report.Diagnostic, @max(1, errors.len));
+    if (errors.len == 0) {
+        const first = firstSourceError(ws, "");
+        diagnostics[0] = .{
+            .severity = .err,
+            .code = first.kind,
+            .subject = first.file,
+            .title = try std.fmt.allocPrint(a, "{d} errors including {d} parse errors and {d} invalid tokens", .{ count, ws.totalParseErrors(), ws.totalInvalidTokens() }),
+            .fix = fix,
+        };
+        return diagnostics;
+    }
+    // Use the exact source snapshot seen by type checking, including imported inputs.
+    var sources: std.StringHashMapUnmanaged(Bytes) = .empty;
+    for (ws.files.items(.path), ws.files.items(.src)) |id, src| try sources.put(a, ws.interner.get(id), src);
+    for (errors, diagnostics) |diag, *out| {
+        out.* = .{
+            .severity = .err,
+            .code = diag.kind,
+            .title = if (diag.message.len != 0) diag.message else diag.kind,
+            .subject = diag.file,
+            .fix = fix,
+        };
+        if (diag.line != 0) {
+            if (sources.get(diag.file)) |src| {
+                var lines = std.mem.splitScalar(u8, src, '\n');
+                var n: u32 = 1;
+                while (lines.next()) |line| : (n += 1) {
+                    if (n == diag.line) {
+                        out.snippets = try a.dupe(report.Snippet, &.{.{
+                            .file = diag.file,
+                            .line = n,
+                            .col = @max(1, diag.col),
+                            .source_line = std.mem.trimEnd(u8, line, "\r"),
+                        }});
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return diagnostics;
+}

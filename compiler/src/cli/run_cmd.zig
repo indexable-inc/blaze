@@ -1,0 +1,499 @@
+const wire = @import("../cli_ood_wire.zig");
+const builtin = @import("builtin");
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const valid_store = @import("../valid_store.zig");
+const workspace = @import("../sema/workspace.zig");
+const resolve = @import("../sema/resolve.zig");
+const typeck = @import("../sema/typeck.zig");
+const lower = @import("../sema/lower.zig");
+const ssa = @import("../ir/ssa.zig");
+const opt = @import("../ir/opt.zig");
+const aarch64 = @import("../codegen/aarch64.zig");
+const jit = @import("../codegen/jit.zig");
+const report = @import("../report/mod.zig");
+const common = @import("common.zig");
+const emitReport = @import("common.zig").emitReport;
+const legacyHint = @import("common.zig").legacyHint;
+const diagnose = @import("common.zig").diagnose;
+const positiveOption = @import("common.zig").positiveOption;
+const emitDiagnostics = @import("common.zig").emitDiagnostics;
+const elapsedMs = @import("common.zig").elapsedMs;
+const Bytes = @import("common.zig").Bytes;
+const eq = @import("common.zig").eq;
+const nextValue = @import("common.zig").nextValue;
+const Target = @import("target.zig").Target;
+const tryJobs = @import("target.zig").tryJobs;
+const parseDepSpec = @import("target.zig").parseDepSpec;
+const Input = @import("target.zig").Input;
+const frontendFailed = @import("check_cmd.zig").frontendFailed;
+const checkDiagnostics = @import("check_cmd.zig").checkDiagnostics;
+const TestEnv = @import("test_env.zig").TestEnv;
+
+fn pruneRun(gpa: Allocator, lowered: *lower.LoweredModule, tests: bool) !void {
+    var main_root: [1]ssa.FnId = undefined;
+    const roots = if (tests) try gpa.alloc(ssa.FnId, lowered.test_fns.items.len) else main_root[0..];
+    defer if (tests) gpa.free(roots);
+    if (tests) {
+        for (lowered.test_fns.items, roots) |entry, *id| id.* = entry.fn_id;
+    } else {
+        main_root[0] = lowered.main_fn orelse return;
+    }
+    if (roots.len == 0) return;
+    const remap = try opt.pruneUnreachableFunctions(gpa, &lowered.module, roots);
+    defer gpa.free(remap);
+    if (tests) {
+        for (lowered.test_fns.items) |*entry| entry.fn_id = remap[entry.fn_id];
+    } else {
+        lowered.main_fn = remap[main_root[0]];
+    }
+}
+
+pub fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, test_mode: bool) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    var filters: std.ArrayList(Bytes) = .empty;
+    defer filters.deinit(gpa);
+    var exact = false;
+    var list = false;
+    var harness = false;
+    var selection: enum { normal, ignored, all } = .normal;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var guest: []const []const u8 = &.{};
+    var target: Target = .{};
+    var jobs: u32 = 0;
+    var show_stats = false;
+    var release_mode = false;
+    var incremental = false;
+    var no_cache = false;
+    var inc_path: ?Bytes = null;
+    var sfi_fast = false;
+    var timeout_ms: u32 = 5000;
+    var include_tests = test_mode;
+    var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
+    defer deps.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (test_mode) {
+            if (eq(arg, "--")) {
+                harness = true;
+                guest = args[i + 1 ..];
+                continue;
+            }
+            // JIT tests write directly to the caller's descriptors.
+            if (eq(arg, "--nocapture") or eq(arg, "--show-output")) continue;
+            if (eq(arg, "--exact")) {
+                exact = true;
+                continue;
+            }
+            if (eq(arg, "--list")) {
+                list = true;
+                continue;
+            }
+            if (eq(arg, "--ignored") or eq(arg, "--include-ignored")) {
+                const only = eq(arg, "--ignored");
+                if (selection != .normal and only != (selection == .ignored))
+                    return diagnose("--ignored and --include-ignored conflict", .{});
+                selection = if (only) .ignored else .all;
+                continue;
+            }
+            if (harness) {
+                if (eq(arg, "--format") or std.mem.startsWith(u8, arg, "--format=")) {
+                    const format = if (eq(arg, "--format")) try nextValue(args, &i) else arg[9..];
+                    if (!eq(format, "terse") and !eq(format, "pretty")) return diagnose("expected terse or pretty", .{});
+                    target.quiet = eq(format, "terse");
+                } else if (eq(arg, "--quiet") or eq(arg, "-q")) {
+                    target.quiet = true;
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    return diagnose("unknown test option '{s}'", .{arg});
+                } else try filters.append(gpa, arg);
+                continue;
+            }
+            if (try positiveOption("--timeout-ms", args, &i)) |n| {
+                timeout_ms = n;
+                continue;
+            }
+        }
+        if (test_mode and eq(arg, "--inc")) {
+            incremental = true;
+            continue;
+        }
+        if (test_mode and eq(arg, "--no-cache")) {
+            no_cache = true;
+            target.refresh = true;
+            continue;
+        }
+        if (test_mode and (eq(arg, "--inc-cache") or std.mem.startsWith(u8, arg, "--inc-cache="))) {
+            inc_path = if (eq(arg, "--inc-cache")) try nextValue(args, &i) else arg["--inc-cache=".len..];
+            if (inc_path.?.len == 0) return diagnose("empty incremental cache path", .{});
+            incremental = true;
+            continue;
+        }
+        if (!test_mode and eq(arg, "--speculative")) {
+            return diagnose("'--speculative' is a synthetic microbenchmark only; run 'blaze bench-ood' instead", .{});
+        }
+        if (!test_mode and eq(arg, "--sfi-fast")) {
+            sfi_fast = true;
+            continue;
+        }
+        if (!test_mode and std.mem.eql(u8, arg, "--")) {
+            guest = args[i + 1 ..];
+            break;
+        }
+        if (try target.option(args, &i)) continue;
+        if (try tryJobs(args, &i, &jobs)) continue;
+
+        if (std.mem.eql(u8, arg, "--stats")) {
+            show_stats = true;
+        } else if (eq(arg, "--release")) {
+            release_mode = true;
+        } else if (std.mem.eql(u8, arg, "--test")) {
+            include_tests = true;
+        } else if (std.mem.eql(u8, arg, "--dep") and i + 1 < args.len) {
+            i += 1;
+            const dep = parseDepSpec(args[i]) orelse {
+                return diagnose("invalid --dep '{s}' (expected name=path)", .{args[i]});
+            };
+            try deps.append(gpa, dep);
+        } else if (std.mem.startsWith(u8, arg, "--dep=")) {
+            const dep = parseDepSpec(arg["--dep=".len..]) orelse {
+                return diagnose("invalid '{s}' (expected --dep=name=path)", .{arg});
+            };
+            try deps.append(gpa, dep);
+        } else if (test_mode and std.mem.eql(u8, arg, "--filter") and i + 1 < args.len) {
+            i += 1;
+            try filters.append(gpa, args[i]);
+        } else if (test_mode and std.mem.startsWith(u8, arg, "--filter=")) {
+            try filters.append(gpa, arg[9..]);
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return diagnose("unexpected or incomplete option '{s}'", .{arg});
+        } else if (target.positional != null and test_mode) {
+            try filters.append(gpa, arg);
+        } else if (target.positional != null) {
+            return diagnose("unexpected argument '{s}'", .{arg});
+        } else {
+            target.positional = arg;
+        }
+    }
+    const input = try Input.select(target, scratch.allocator(), io, init.minimal.environ, !test_mode);
+    const path = input.path;
+    var test_env: TestEnv = if (test_mode and input.id == null) try TestEnv.init(gpa, path, init.minimal.environ, list) else .{ .environ = init.minimal.environ };
+    defer test_env.deinit(gpa);
+
+    const t0 = Io.Clock.Timestamp.now(io, .boot);
+    var ws = try input.load(gpa, io, .{
+        .deps = deps.items,
+        .jobs = jobs,
+        .compute_content_hashes = false,
+        .include_tests = include_tests,
+        .environ = init.minimal.environ,
+        .resolve_cargo_lock = true,
+    });
+    defer ws.deinit(gpa);
+    const t1 = Io.Clock.Timestamp.now(io, .boot);
+    const parse_ms = input.parseMs(t0, t1);
+    const unified = common.cfg.unified() and (test_mode or show_stats or common.cfg.explicit_format != null or common.cfg.report_html != null);
+    var view = ExecutionReport{ .a = scratch.allocator(), .subject = path, .files = ws.files.len, .parse_ms = parse_ms, .incremental = incremental and !no_cache, .quiet = input.quiet };
+    defer view.cases.deinit(gpa);
+    if (!list and !input.quiet and input.id == null and (show_stats or common.cfg.format == .tty or common.cfg.explicit_format != null or (test_mode and unified))) {
+        const h = try input.hint(view.a, ws.files.len, parse_ms);
+        if (unified) view.hint = h else try legacyHint(h);
+    }
+
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tctx = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tctx.deinit(gpa);
+    if (try frontendFailed(scratch.allocator(), io, path, &ws, &res, &tctx, unified, target.json_errors, false)) return 1;
+    const t2 = Io.Clock.Timestamp.now(io, .boot);
+
+    // A file target owns crate zero. Its Cargo dependencies provide symbols,
+    // but their private test suites are not part of this invocation.
+    if (test_mode) {
+        var kept: usize = 0;
+        for (res.test_items.items) |entry| {
+            const file = res.items.items(.file_id)[entry.item_id];
+            const name = entry.qualified_name;
+            const matched = for (filters.items) |pattern| {
+                const hit = if (exact)
+                    eq(name, pattern)
+                else if (std.mem.endsWith(u8, pattern, "$"))
+                    std.mem.endsWith(u8, name, pattern[0 .. pattern.len - 1])
+                else
+                    std.mem.indexOf(u8, name, pattern) != null;
+                if (hit) break true;
+            } else filters.items.len == 0;
+            if ((workspace.isSource(path) and ws.files.items(.crate_id)[file] != 0) or !matched or (selection == .ignored and !entry.ignored)) {
+                gpa.free(entry.qualified_name);
+                continue;
+            }
+            res.test_items.items[kept] = entry;
+            if (selection != .normal) res.test_items.items[kept].ignored = false;
+            kept += 1;
+        }
+        res.test_items.items.len = kept;
+        if (list) {
+            for (res.test_items.items) |entry| try stdout.print("{s}: test\n", .{entry.qualified_name});
+            if (!input.quiet) try stdout.print("{d} tests, 0 benchmarks\n", .{kept});
+            return 0;
+        }
+        try test_env.discover(gpa, &ws, &res, deps.items, release_mode);
+    }
+    const trace_exit = if (@import("builtin").os.tag != .windows and !sfi_fast) if (std.c.getenv("BLAZE_BACKTRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false else false;
+    var lowered = lower.lowerWorkspace(gpa, &ws, &res, &tctx, .{
+        .mode = .native,
+        .emit_macho_entry = false,
+        .test_mode = test_mode,
+        .test_filter = null,
+        .test_panic_addr = if (test_mode) @intFromPtr(&jit.blazeTestPanicUnwind) else if (trace_exit) @intFromPtr(&jit.traceExit) else 0,
+        .print_error = !target.reporting() and !unified,
+        .collect_errors = target.collect_errors,
+        .json_errors = target.json_errors,
+    }) catch |err| {
+        if (target.json_errors and err != error.OutOfMemory) return 1;
+        return err;
+    };
+    defer lowered.deinit(gpa);
+    if (lowered.diagnostics.items.len != 0) {
+        if (unified and !target.json_errors) {
+            const diagnostics = try checkDiagnostics(scratch.allocator(), &ws, lowered.diagnostics.items, lowered.diagnostics.items.len);
+            try emitReport(report.errorReport(common.command, path, "Lowering failed", diagnostics));
+        } else try emitDiagnostics(io, lowered.diagnostics.items, target.json_errors);
+        return 1;
+    }
+    const t3 = Io.Clock.Timestamp.now(io, .boot);
+
+    var ignored: usize = 0;
+    if (test_mode) {
+        try wire.useProcessTestArgs(gpa, &lowered, &tctx);
+        for (res.test_items.items) |entry| {
+            if (!entry.ignored) continue;
+            if (unified) try view.cases.append(gpa, .{ .name = entry.qualified_name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.qualified_name});
+            ignored += 1;
+        }
+        if (lowered.test_fns.items.len == 0) {
+            const end = Io.Clock.Timestamp.now(io, .boot);
+            return testReport(&view, stdout, show_stats, parse_ms, 0, 0, ignored, 0, .{ t0, t1, t2, t3, t3, t3, t3, end });
+        }
+    }
+    // The ABI table is keyed by the original function IDs.
+    const original_abi = if (!test_mode and lowered.main_fn != null) lowered.fn_abis.items[lowered.main_fn.?] else null;
+    try pruneRun(gpa, &lowered, test_mode);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    _ = try opt.optimizeModuleWithOptions(gpa, &lowered.module, .{
+        .level = if (release_mode) .release else .dev,
+        .hot_cold_layout = true,
+        .jobs = jobs,
+    });
+    if (release_mode) try pruneRun(gpa, &lowered, test_mode);
+    if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
+    const t4 = Io.Clock.Timestamp.now(io, .boot);
+
+    // Mirror the Darwin entry point's argc/argv/envp globals for std::env::args and std::env::var_os.
+    const tmp = scratch.allocator();
+    const original_env: []const ?[*:0]const u8 = if (@hasField(@TypeOf(init.minimal.environ.block), "slice"))
+        init.minimal.environ.block.slice
+    else
+        &.{};
+    const env_slice = try test_env.merged(tmp, original_env);
+    const argc = guest.len + 1;
+    // Child exec and std::env::var_os read envp immediately after the argv terminator.
+    const argv = try tmp.alloc(?[*:0]const u8, argc + 1 + env_slice.len + 1);
+    argv[0] = (try tmp.dupeSentinel(u8, path, 0)).ptr;
+    for (guest, 1..) |arg, index| argv[index] = (try tmp.dupeSentinel(u8, arg, 0)).ptr;
+    argv[argc] = null;
+    @memcpy(argv[argc + 1 ..][0..env_slice.len], env_slice);
+    argv[argc + 1 + env_slice.len] = null;
+
+    const previous_module = jit.current_module;
+    jit.current_module = &lowered.module;
+    defer jit.current_module = previous_module;
+    if (incremental and !no_cache) {
+        const alloc = scratch.allocator();
+        const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "inc_exec.bxec" });
+        const stats = try wire.runIncrementalTestsWithCases(gpa, io, stdout, &lowered.module, lowered.test_fns.items, cache_path, timeout_ms, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored, !unified, if (unified) &view.cases else null, argc, @intFromPtr(argv.ptr));
+        view.hits = stats.cache_hits;
+        view.executed = stats.executed_tests;
+        const end = Io.Clock.Timestamp.now(io, .boot);
+        if (!unified) try stdout.print("blaze test: cache_hits={d} ran={d}\n", .{ stats.cache_hits, stats.executed_tests });
+        if (show_stats and !unified) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} incremental_ms={d:.3} total_ms={d:.3} code_words={d} impure_forced={d} suite_ns={d}\n", .{ parse_ms, elapsedMs(t1, t2), elapsedMs(t2, t3), elapsedMs(t3, t4), elapsedMs(t4, end), elapsedMs(t0, end), stats.code_words, stats.impure_forced, stats.elapsed_ns });
+        return testReport(&view, stdout, false, parse_ms, stats.passed, stats.failed, ignored, stats.code_words, .{ t0, t1, t2, t3, t4, t4, t4, end });
+    }
+    if (sfi_fast) {
+        const id = lowered.main_fn orelse return diagnose("no `fn main` found in {s}", .{path});
+        const result = try wire.runSfiFast(gpa, io, stdout, &lowered.module, id, show_stats and !unified);
+        if (unified) try view.run(result, null, .{ t0, t1, t2, t3, t4, t4, t4, Io.Clock.Timestamp.now(io, .boot) });
+        return result;
+    }
+    var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
+    defer compiled.deinit(gpa);
+    const t5 = Io.Clock.Timestamp.now(io, .boot);
+
+    var arena = try jit.JitArena.load(gpa, &compiled);
+    defer arena.deinit();
+    const t6 = Io.Clock.Timestamp.now(io, .boot);
+
+    std.mem.writeInt(u64, arena.globals[0..8], argc, .little);
+    std.mem.writeInt(u64, arena.globals[8..16], @intFromPtr(argv.ptr), .little);
+
+    if (test_mode) {
+        var passed: usize = 0;
+        var failed: usize = 0;
+        for (lowered.test_fns.items) |entry| {
+            if (entry.ignored) {
+                ignored += 1;
+                if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = .ignored, .duration_ms = 0 }) else try stdout.print("test {s} ... ignored\n", .{entry.name});
+                continue;
+            }
+            const start = Io.Clock.Timestamp.now(io, .boot);
+            const outcome = try arena.callTestWithTimeout(entry.fn_id, timeout_ms);
+            const ok = if (entry.should_panic) outcome == .panicked else outcome == .passed;
+            if (unified) try view.cases.append(gpa, .{ .name = entry.name, .status = if (outcome == .timed_out) .timeout else if (ok) .pass else .fail, .duration_ms = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot)) });
+            if (outcome == .timed_out) {
+                failed += 1;
+                if (!unified) try stdout.print("test {s} ... TIMEOUT ({d} ms)\n", .{ entry.name, timeout_ms });
+                continue;
+            }
+            if (ok) passed += 1 else failed += 1;
+            if (!unified) try stdout.print("test {s} ... {s}\n", .{ entry.name, if (ok) "ok" else "FAILED" });
+        }
+        return testReport(&view, stdout, show_stats, parse_ms, passed, failed, ignored, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, Io.Clock.Timestamp.now(io, .boot) });
+    }
+
+    const main_id = lowered.main_fn orelse {
+        return diagnose("no `fn main` found in {s}", .{path});
+    };
+
+    var crash_guard = arena.installCrashBacktrace();
+    defer crash_guard.deinit();
+    const main_abi = original_abi.?;
+    const expected_params: u8 = if (main_abi.has_sret) 1 else 0;
+    if (main_abi.ssa_param_count != expected_params) {
+        return diagnose("`fn main` must take 0 parameters", .{});
+    }
+    const result: u64 = if (main_abi.has_sret) blk: {
+        const layout = tctx.layoutOf(main_abi.ret_ty);
+        const sret_buf = try gpa.alloc(u8, @max(layout.size, 8));
+        defer gpa.free(sret_buf);
+        const f = try arena.getFn(*const fn (*anyopaque) callconv(.c) void, main_id);
+        f(sret_buf.ptr);
+        if (tctx.types.items(.tag)[main_abi.ret_ty] == .result_ty)
+            break :blk @intFromBool(std.mem.readInt(u64, sret_buf[0..8], .little) != 0);
+        break :blk 0;
+    } else if (main_abi.ssa_ret_type == .void) blk: {
+        const f = try arena.getFn(*const fn () callconv(.c) void, main_id);
+        f();
+        break :blk 0;
+    } else try arena.call0(main_id);
+    const t7 = Io.Clock.Timestamp.now(io, .boot);
+
+    if (unified) {
+        try view.run(result, compiled.code_words, .{ t0, t1, t2, t3, t4, t5, t6, t7 });
+    } else if (show_stats) {
+        try stdout.print(
+            "blaze run: result={d} lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} sysroot_crates={d} code_words={d}\n",
+            .{
+                result,
+                parse_ms,
+                elapsedMs(t1, t2),
+                elapsedMs(t2, t3),
+                elapsedMs(t3, t4),
+                elapsedMs(t4, t5),
+                elapsedMs(t5, t6),
+                elapsedMs(t6, t7),
+                elapsedMs(t0, t7),
+                ws.sysrootCrateCount(),
+                compiled.code_words,
+            },
+        );
+    }
+
+    return @truncate(result);
+}
+
+fn testReport(view: *ExecutionReport, stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, failed: usize, ignored: usize, code_words: usize, t: [8]Io.Clock.Timestamp) !u8 {
+    const total = elapsedMs(t[0], t[7]);
+    if (!view.incremental and !view.quiet and total > 50.0) {
+        view.extra_hint = .{
+            .text = try std.fmt.allocPrint(view.a, "Save ~{d:.0} ms/run {s} run `blaze explain inc-test` or add `--inc`", .{ total, if (common.cfg.format == .plain) "--" else "—" }),
+            .command = "blaze explain inc-test",
+        };
+    }
+    if (common.cfg.unified()) {
+        var timeouts: u32 = 0;
+        for (view.cases.items) |case| {
+            if (case.status == .timeout) timeouts += 1;
+        }
+        try view.emit(report.testReport(view.subject, .{ .passed = @intCast(passed), .failed = @intCast(failed - timeouts), .ignored = @intCast(ignored), .timed_out = timeouts, .total_ms = total, .cases = view.cases.items }), code_words, t);
+        return if (failed == 0) 0 else 1;
+    }
+    if (show_stats) if (view.extra_hint) |h| try legacyHint(h);
+    try stdout.print("test result: {s}. {d} passed; {d} failed", .{ if (failed == 0) "ok" else "FAILED", passed, failed });
+    if (ignored != 0) try stdout.print("; {d} ignored", .{ignored});
+    try stdout.print(" ({d:.2} ms)\n", .{total});
+    if (show_stats) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} codegen_ms={d:.3} jit_ms={d:.3} exec_ms={d:.3} total_ms={d:.3} code_words={d}\n", .{ parse_ms, elapsedMs(t[1], t[2]), elapsedMs(t[2], t[3]), elapsedMs(t[3], t[4]), elapsedMs(t[4], t[5]), elapsedMs(t[5], t[6]), elapsedMs(t[6], t[7]), total, code_words });
+    return if (failed == 0) 0 else 1;
+}
+
+const ExecutionReport = struct {
+    a: Allocator,
+    subject: Bytes,
+    files: usize,
+    parse_ms: f64,
+    incremental: bool,
+    quiet: bool = false,
+    hits: usize = 0,
+    executed: usize = 0,
+    cases: std.ArrayList(report.TestCase) = .empty,
+    hint: ?report.Hint = null,
+    extra_hint: ?report.Hint = null,
+
+    fn run(self: *const ExecutionReport, result: u64, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
+        try self.emit(.{ .header = .{ .command = "run", .subject = self.subject, .summary = try std.fmt.allocPrint(self.a, "Program returned {d}", .{result}), .status = if (@as(u8, @truncate(result)) == 0) .ok else .err, .total_ms = elapsedMs(t[0], t[7]) } }, words, t);
+    }
+
+    fn emit(self: *const ExecutionReport, base: report.Report, words: ?usize, t: [8]Io.Clock.Timestamp) !void {
+        var rep = base;
+        const phases = [_]report.PhaseBar{
+            .{ .name = "lex", .kind = .lex, .duration_ms = self.parse_ms },
+            .{ .name = "sema", .kind = .sema, .duration_ms = elapsedMs(t[1], t[2]) },
+            .{ .name = "lower", .kind = .lower, .duration_ms = elapsedMs(t[2], t[3]) },
+            .{ .name = "opt", .kind = .opt, .duration_ms = elapsedMs(t[3], t[4]) },
+            .{ .name = if (self.incremental) "inc" else "cg", .kind = if (self.incremental) .cache else .codegen, .duration_ms = elapsedMs(t[4], if (self.incremental) t[7] else t[5]) },
+            .{ .name = "jit", .kind = .jit, .duration_ms = elapsedMs(t[5], t[6]) },
+            .{ .name = "exec", .kind = .exec, .duration_ms = elapsedMs(t[6], t[7]) },
+        };
+        rep.phases = if (self.incremental) phases[0..5] else &phases;
+        var metrics: [4]report.MetricChip = undefined;
+        var count: usize = 0;
+        metrics[count] = .{ .label = "Files", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.files}) };
+        count += 1;
+        if (words) |n| {
+            metrics[count] = .{ .label = "Code Words", .value = try std.fmt.allocPrint(self.a, "{d}", .{n}) };
+            count += 1;
+        }
+        if (self.incremental) {
+            metrics[count] = .{ .label = "Cache Hits", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.hits}), .tone = .ok };
+            count += 1;
+            metrics[count] = .{ .label = "Executed", .value = try std.fmt.allocPrint(self.a, "{d}", .{self.executed}) };
+            count += 1;
+        }
+        rep.metrics = metrics[0..count];
+        var hints: [2]report.Hint = undefined;
+        var hint_count: usize = 0;
+        if (self.hint) |h| {
+            hints[hint_count] = h;
+            hint_count += 1;
+        }
+        if (self.extra_hint) |h| {
+            hints[hint_count] = h;
+            hint_count += 1;
+        }
+        rep.hints = hints[0..hint_count];
+        try emitReport(rep);
+    }
+};
