@@ -3,7 +3,7 @@
 //! Cache expects index/<name> JSON lines and src/<name>-<version>/Cargo.toml.
 //! Supply Cache.online only to refresh the index. No source downloads or execution.
 //!
-//! blaze ladder <top> --rung=graph reports the first missing source per failed root.
+//! zig build ladder -- <top> --rung=graph reports the first missing source per failed root.
 //! Add --unlocked to ignore lockfiles or --oracle to compare index selections
 //! through each root publication date against the withheld lockfile.
 const std = @import("std");

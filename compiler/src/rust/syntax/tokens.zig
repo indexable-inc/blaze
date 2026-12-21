@@ -5,7 +5,16 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const lexer = @import("../../front/lexer.zig");
 
-pub const Tag = lexer.TokenTag;
+// Preserve the lexer prefix for bulk conversion.
+pub const Tag = blk: {
+    const base = std.meta.fieldNames(lexer.TokenTag);
+    const names = base[0..base.len].* ++ [_][:0]const u8{ "doc_outer", "doc_inner", "open_none", "close_none" };
+    break :blk @Enum(u8, .exhaustive, &names, &std.simd.iota(u8, names.len));
+};
+
+pub fn isIdentLike(tag: Tag) bool {
+    return @backingInt(tag) <= @backingInt(Tag.kw_gen) and @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isIdentLike();
+}
 
 /// Parallel columns, ended by one `eof`.
 pub const Tokens = struct {

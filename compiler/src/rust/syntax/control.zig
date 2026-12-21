@@ -1,0 +1,177 @@
+//! Control flow, prefixed blocks and closures share prefixes through the first delimiter.
+const P = @import("parse.zig").Parser;
+const E = @import("parse.zig").Error;
+const t = @import("tree.zig");
+const attrs = @import("attrs.zig");
+const expr = @import("expr.zig");
+const paths = @import("paths.zig");
+const patterns = @import("patterns.zig");
+const stmts = @import("stmts.zig");
+const types = @import("types.zig");
+
+pub fn atom(p: *P, restricted: bool) E!t.Index {
+    const at = p.at();
+    switch (p.tag()) {
+        .kw_if => return ifExpr(p),
+        .kw_match => return matchExpr(p),
+        .kw_for => {
+            if (p.peek(1) == .lt and (p.peek(2) == .lifetime or p.peek(2) == .gt or p.peek(2) == .pound))
+                return closureOrBlock(p, restricted);
+            return loop(p);
+        },
+        .kw_while, .kw_loop, .lifetime => return loop(p),
+        .kw_let => {
+            _ = p.bump();
+            const pat = try patterns.pat(p);
+            _ = try p.expect(.eq);
+            // A logical operator introduces the next condition in a chain.
+            const value = try expr.rhs(p, restricted, 5);
+            return p.add(at, .{ .expr_let = .{ .pat = pat, .value = value } });
+        },
+        .kw_return => {
+            _ = p.bump();
+            return p.add(at, .{ .expr_return = .{ .value = try optionalValue(p, restricted) } });
+        },
+        .kw_break => {
+            _ = p.bump();
+            const label = optionalLabel(p);
+            return p.add(at, .{ .expr_break = .{ .label = label, .value = try optionalValue(p, restricted) } });
+        },
+        .kw_continue => {
+            _ = p.bump();
+            return p.add(at, .{ .expr_continue = .{ .label = optionalLabel(p) } });
+        },
+        .kw_try => {
+            _ = p.bump();
+            return stmts.block(p, .try_, .none);
+        },
+        .kw_unsafe => {
+            _ = p.bump();
+            return stmts.block(p, .unsafe_, .none);
+        },
+        .kw_const, .kw_async, .kw_gen, .kw_move, .kw_static, .pipe, .pipe_pipe => return closureOrBlock(p, restricted),
+        else => {
+            if (p.word("yield")) {
+                _ = p.bump();
+                return p.add(at, .{ .expr_yield = .{ .value = try optionalValue(p, restricted) } });
+            }
+            if (p.word("become")) {
+                _ = p.bump();
+                return p.add(at, .{ .expr_become = .{ .value = try expr.rhs(p, restricted, 0) } });
+            }
+            if (p.word("do") and p.wordAt(1, "yeet")) {
+                _ = p.bump();
+                _ = p.bump();
+                return p.add(at, .{ .expr_yeet = .{ .value = try optionalValue(p, restricted) } });
+            }
+            return p.fail("expected control flow expression");
+        },
+    }
+}
+
+fn optionalLabel(p: *P) t.OptToken {
+    return if (p.tag() == .lifetime) p.opt(p.bump()) else .none;
+}
+
+fn optionalValue(p: *P, restricted: bool) E!t.Index {
+    return if (expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
+}
+
+fn ifExpr(p: *P) E!t.Index {
+    try p.enter();
+    defer p.leave();
+    const at = try p.expect(.kw_if);
+    const cond = try expr.condition(p);
+    const then = try stmts.block(p, .plain, .none);
+    const other: t.Index = if (!p.eat(.kw_else)) .none else if (p.tag() == .kw_if)
+        try ifExpr(p)
+    else
+        try stmts.block(p, .plain, .none);
+    return p.add(at, .{ .expr_if = .{ .cond = cond, .then = then, .else_ = other } });
+}
+
+fn matchExpr(p: *P) E!t.Index {
+    const at = try p.expect(.kw_match);
+    const value = try expr.condition(p);
+    _ = try p.expect(.l_brace);
+    const inner = try attrs.attrs(p, true);
+    const mark = p.mark();
+    while (p.tag() != .r_brace) {
+        const start = p.at();
+        const outer = try attrs.attrs(p, false);
+        const pat = try patterns.pat(p);
+        const guard: t.Index = if (p.eat(.kw_if)) try expr.expr(p) else .none;
+        _ = try p.expect(.fat_arrow);
+        const body = try expr.stmtExpr(p);
+        try p.push(try p.add(start, .{ .arm = .{ .attrs = outer, .pat = pat, .guard = guard, .body = body } }));
+        if (!p.eat(.comma) and p.tag() != .r_brace and !expr.withBlock(p, body))
+            return p.fail("expected comma after match arm");
+    }
+    _ = p.bump();
+    const node = try p.add(at, .{ .expr_match = .{ .value = value, .arms = try p.finish(mark) } });
+    if (inner.len == 0) return node;
+    return p.add(at, .{ .expr_attrs = .{ .attrs = inner, .value = node } });
+}
+
+fn loop(p: *P) E!t.Index {
+    const at = p.at();
+    const label = optionalLabel(p);
+    if (label != .none) {
+        _ = try p.expect(.colon);
+        if (p.tag() == .l_brace) return stmts.block(p, .plain, label);
+    }
+    if (p.eat(.kw_loop)) {
+        const body = try stmts.block(p, .plain, .none);
+        return p.add(at, .{ .expr_loop = .{ .label = label, .body = body } });
+    }
+    if (p.eat(.kw_while)) {
+        const cond = try expr.condition(p);
+        const body = try stmts.block(p, .plain, .none);
+        return p.add(at, .{ .expr_while = .{ .label = label, .cond = cond, .body = body } });
+    }
+    _ = try p.expect(.kw_for);
+    const is_await = p.eat(.kw_await);
+    const pat = try patterns.pat(p);
+    _ = try p.expect(.kw_in);
+    const iter = try expr.condition(p);
+    const body = try stmts.block(p, .plain, .none);
+    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .is_await = if (is_await) .yes else .no } });
+}
+
+fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
+    const at = p.at();
+    const bound = p.tag() == .kw_for;
+    const binder = try paths.binder(p);
+    var flags: t.ClosureFlags = .{};
+    flags.is_const = p.eat(.kw_const);
+    if (!bound and flags.is_const and p.tag() == .l_brace) return stmts.block(p, .const_, .none);
+    flags.is_static = p.eat(.kw_static);
+    flags.is_async = p.eat(.kw_async);
+    flags.is_gen = p.eat(.kw_gen);
+    flags.is_move = p.eat(.kw_move);
+    if (!bound and !flags.is_const and !flags.is_static and (flags.is_async or flags.is_gen) and p.tag() == .l_brace) {
+        const kind: t.BlockKind = if (flags.is_async and flags.is_gen)
+            (if (flags.is_move) .async_gen_move else .async_gen)
+        else if (flags.is_async)
+            (if (flags.is_move) .async_move else .async_)
+        else
+            (if (flags.is_move) .gen_move else .gen);
+        return stmts.block(p, kind, .none);
+    }
+
+    _ = try p.expect(.pipe);
+    const mark = p.mark();
+    while (p.tag() != .pipe and p.tag() != .pipe_pipe) {
+        const start = p.at();
+        const outer = try attrs.attrs(p, false);
+        const pat = try patterns.single(p);
+        const ty: t.Index = if (p.eat(.colon)) try types.ty(p) else .none;
+        try p.push(try p.add(start, .{ .param = .{ .attrs = outer, .pat = pat, .ty = ty } }));
+        if (!p.eat(.comma)) break;
+    }
+    _ = try p.expect(.pipe);
+    const params = try p.finish(mark);
+    const ret: t.Index = if (p.eat(.arrow)) try types.ty(p) else .none;
+    const body = if (ret == .none) try expr.rhs(p, restricted, 0) else try stmts.block(p, .plain, .none);
+    return p.add(at, .{ .expr_closure = .{ .binder = binder, .flags = flags, .params = params, .ret = ret, .body = body } });
+}

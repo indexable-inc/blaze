@@ -1,4 +1,4 @@
-//! blaze ladder <top or top/src> --rung=graph [--oracle] [--unlocked]
+//! zig build ladder -- <top or top/src> --rung=graph [--oracle] [--unlocked]
 //! TSV order defines the population. Missing sources stay in the denominator.
 const std = @import("std");
 const p = @import("../rust/package/mod.zig");
