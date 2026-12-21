@@ -1,6 +1,6 @@
 //! Scores the front end, one rung at a time, over a directory of crates.
 //! Every file is measured alone, so one missing feature never hides another.
-//! blaze ladder DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
+//! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.

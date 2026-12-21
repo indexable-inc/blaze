@@ -1,6 +1,6 @@
 """Check the syntax ladder's failures without compiling or expanding corpus data.
 
-blaze ladder "$root" --rung=syntax --failures > failures.txt
+zig build ladder -- "$root" --rung=syntax --failures > failures.txt
 python3 src/ladder/syntax_oracle.py "$root" failures.txt > src/rust/syntax/corpus.txt
 """
 import argparse
