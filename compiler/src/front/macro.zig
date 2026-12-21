@@ -1055,7 +1055,20 @@ pub const MacroEngine = struct {
         const a = self.alloc();
         const expanded = try self.expandStream(args, cfg_env, opts, depth + 1);
         var buf: std.ArrayListUnmanaged(u8) = .empty;
-        for (expanded) |tok| {
+        var pos: usize = 0;
+        while (pos < expanded.len) : (pos += 1) {
+            // Interpolated expressions retain their precedence groups until
+            // expansion. Only the enclosed literal contributes bytes.
+            var tok = expanded[pos];
+            if (tok.tag == .l_paren) {
+                const close = findMatchingDelim(expanded, pos) orelse return error.NoMatchingRule;
+                var arg = expanded[pos + 1 .. close];
+                while (arg.len >= 2 and arg[0].tag == .l_paren and arg[arg.len - 1].tag == .r_paren)
+                    arg = arg[1 .. arg.len - 1];
+                if (arg.len != 1) return error.InvalidLiteral;
+                tok = arg[0];
+                pos = close;
+            }
             // A pending macro (for example env!("OUT_DIR")) is not literal path text.
             if (tok.tag == .bang) return error.UnknownMacro;
             if (tok.tag == .comma) continue;
@@ -1503,8 +1516,9 @@ pub const MacroEngine = struct {
                         i = close + 1;
                         // Consume trailing `;` after an item-producing macro call `foo!(...);`.
                         const item_scope = if (scopes.getLastOrNull()) |scope| scope.module else depth == 0;
-                        if ((item_scope or std.mem.eql(u8, name, "thread_local")) and i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
-                            filtered.len > 0 and (filtered[filtered.len - 1].tag == .r_brace or filtered[filtered.len - 1].tag == .semi))
+                        if (i < toks.len and toks[i].tag == .semi and open_tag != .l_brace and
+                            (filtered.len == 0 or ((item_scope or std.mem.eql(u8, name, "thread_local")) and
+                                (filtered[filtered.len - 1].tag == .r_brace or filtered[filtered.len - 1].tag == .semi))))
                         {
                             i += 1;
                         }
@@ -1928,6 +1942,21 @@ fn scanFragment(input: []const MToken, start: usize, frag: []const u8, follow: ?
             const is_ty_like = kind == .ty or kind == .path;
             var angle_depth: u32 = 0;
             var i = start;
+            if (kind == .expr) {
+                // Parameter commas belong to the closure. Only a leading
+                // pipe opens parameters, so binary OR stays in the body.
+                var head = start;
+                if (input[head].tag == .kw_async) head += 1;
+                if (head < input.len and input[head].tag == .kw_move) head += 1;
+                if (head < input.len and input[head].tag == .pipe) {
+                    i = head + 1;
+                    while (i < input.len and input[i].tag != .pipe) : (i += 1) {
+                        if (isOpenDelim(input[i].tag)) i = findMatchingDelim(input, i) orelse return null;
+                    }
+                    if (i + 1 >= input.len) return null;
+                    i += 1;
+                }
+            }
             while (i < input.len) {
                 if (angle_depth == 0) {
                     if (follow) |f| {
@@ -2533,4 +2562,40 @@ test "front integration shorthand macro" {
     , &.{}, .{}) orelse return error.ExpectedExpansion;
     defer a.free(result);
     try std.testing.expect(std.mem.indexOf(u8, result, "fn answer") != null);
+}
+
+test "front integration included macro accepts closure parameter commas" {
+    const a = std.testing.allocator;
+    const result = try MacroEngine.expandSource(a,
+        \\macro_rules! apply { ($op:expr, $x:expr) => { const VALUE: u8 = $x; } }
+        \\include!("calls.rs");
+    , &.{}, .{ .virtual_files = &.{.{ .path = "calls.rs", .content = "apply!(move |a: u8, b: u8| a | b, 1);" }} }) orelse return error.ExpectedExpansion;
+    defer a.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "VALUE : u8 = 1;") != null);
+}
+
+test "front integration empty nested invocation leaves no attributed semicolon" {
+    const a = std.testing.allocator;
+    const result = try MacroEngine.expandSource(a,
+        \\macro_rules! erase { () => {} }
+        \\macro_rules! emit { () => { erase!(); struct Kept; } }
+        \\#[cfg(all())] emit!();
+    , &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer a.free(result);
+    var lexed = try lexer.lex(a, result);
+    defer lexed.deinit(a);
+    var ast = try @import("parser.zig").parse(a, result, &lexed.tokens);
+    defer ast.deinit(a);
+    try std.testing.expectEqual(0, ast.summary.error_count);
+    try std.testing.expectEqual(3, ast.rootItems().len);
+}
+
+test "front integration nested concat consumes grouped expr literals" {
+    const a = std.testing.allocator;
+    const result = try MacroEngine.expandSource(a,
+        \\macro_rules! symbol { ($ty:expr) => { concat!("_RMC0", $ty, "E") } }
+        \\symbol!(concat!("TT", "p", "B3_"));
+    , &.{}, .{}) orelse return error.ExpectedExpansion;
+    defer a.free(result);
+    try std.testing.expect(std.mem.endsWith(u8, result, "\"_RMC0TTpB3_E\";"));
 }
