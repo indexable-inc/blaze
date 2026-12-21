@@ -29,6 +29,44 @@ pub fn arrayElemHint(self: *FnLowerer, ty: TypeId) TypeId {
     };
 }
 
+pub fn inferredArrayElem(self: *FnLowerer, elems: []const NodeIndex) anyerror!?TypeId {
+    const a = self.ast();
+    const ntags = a.nodes.items(.tag);
+    const nlhss = a.nodes.items(.lhs);
+    const nrhss = a.nodes.items(.rhs);
+    const nmains = a.nodes.items(.main_tok);
+    for (elems) |en| {
+        if (ntags[en] == .expr_path and nrhss[en] == nlhss[en] + 1) {
+            if (self.ws.interner.lookup(self.tokSlice(nlhss[en]))) |sym| {
+                if (self.lookupLocal(sym)) |loc| {
+                    if (loc.ty != typeck.TY_ERROR) {
+                        return loc.ty;
+                    }
+                } else if (self.subst.lookupConst(sym) == null) {
+                    const item = self.lookupScopedConst(sym) orelse continue;
+                    const row = self.res.items.get(item);
+                    if (row.kind != .const_def) continue;
+                    const annotation = self.ws.files.items(.ast)[row.file_id].nodes.items(.lhs)[row.ast_node];
+                    const ty = try self.resolveTypeNodeIn(row, annotation);
+                    if (!self.tctx.isInt(ty)) continue;
+                    return ty;
+                }
+            }
+        } else if (ntags[en] == .expr_literal) {
+            const lt = self.lexed().tokens.items(.tag)[nmains[en]];
+            if (lt == .byte_lit) {
+                return typeck.TY_U8;
+            } else if (lt == .int_lit) {
+                // An unsuffixed literal can take its type from a later element.
+                if (intLiteralSuffix(self.tokSlice(nmains[en]))) |it| {
+                    return it;
+                }
+            }
+        }
+    }
+    return null;
+}
+
 pub fn lowerArrayLit(self: *FnLowerer, span_s: u32, span_e: u32, hint_ty: TypeId) anyerror!Val {
     const elems = self.ast().extra_data.items[span_s..span_e];
     var elem_ty = self.arrayElemHint(hint_ty);
@@ -40,47 +78,9 @@ pub fn lowerArrayLit(self: *FnLowerer, span_s: u32, span_e: u32, hint_ty: TypeId
     var has_hint = elem_ty != typeck.TY_ERROR;
     if (!has_hint) elem_ty = typeck.TY_U64;
     if (!has_hint and elems.len > 1) {
-        const a = self.ast();
-        const ntags = a.nodes.items(.tag);
-        const nlhss = a.nodes.items(.lhs);
-        const nrhss = a.nodes.items(.rhs);
-        const nmains = a.nodes.items(.main_tok);
-        for (elems) |en| {
-            if (ntags[en] == .expr_path and nrhss[en] == nlhss[en] + 1) {
-                if (self.ws.interner.lookup(self.tokSlice(nlhss[en]))) |sym| {
-                    if (self.lookupLocal(sym)) |loc| {
-                        if (loc.ty != typeck.TY_ERROR) {
-                            elem_ty = loc.ty;
-                            has_hint = true;
-                            break;
-                        }
-                    } else if (self.subst.lookupConst(sym) == null) {
-                        const item = self.lookupScopedConst(sym) orelse continue;
-                        const row = self.res.items.get(item);
-                        if (row.kind != .const_def) continue;
-                        const annotation = self.ws.files.items(.ast)[row.file_id].nodes.items(.lhs)[row.ast_node];
-                        const ty = try self.resolveTypeNodeIn(row, annotation);
-                        if (!self.tctx.isInt(ty)) continue;
-                        elem_ty = ty;
-                        has_hint = true;
-                        break;
-                    }
-                }
-            } else if (ntags[en] == .expr_literal) {
-                const lt = self.lexed().tokens.items(.tag)[nmains[en]];
-                if (lt == .byte_lit) {
-                    elem_ty = typeck.TY_U8;
-                    has_hint = true;
-                    break;
-                } else if (lt == .int_lit) {
-                    // An unsuffixed literal can take its type from a later element.
-                    if (intLiteralSuffix(self.tokSlice(nmains[en]))) |it| {
-                        elem_ty = it;
-                        has_hint = true;
-                        break;
-                    }
-                }
-            }
+        if (try inferredArrayElem(self, elems)) |ty| {
+            elem_ty = ty;
+            has_hint = true;
         }
     }
     var lowered_vals: std.ArrayListUnmanaged(Val) = .empty;

@@ -88,11 +88,13 @@ pub fn lowerUnary(self: *FnLowerer, op_tok: u32, rhs_node: NodeIndex, is_mut_fla
 
             // Promote the array itself, never the address of an entry alloca.
             if (!is_mut and rtag == .expr_array) {
+                const ast = self.ast();
+                const elems = ast.extra_data.items[ast.nodes.items(.lhs)[rhs_node]..ast.nodes.items(.rhs)[rhs_node]];
                 const inner = self.tctx.derefType(hint_ty);
                 const elem = self.tctx.sliceElemType(hint_ty) orelse if (inner < self.tctx.types.len and self.tctx.types.items(.tag)[inner] == .array)
                     self.tctx.types.items(.a)[inner]
                 else
-                    typeck.TY_U8;
+                    (try @import("arrays.zig").inferredArrayElem(self, elems)) orelse typeck.TY_U8;
                 if (try self.tryPromoteArray(rhs_node, elem)) |promoted|
                     return self.coercePair(promoted, hint_ty);
                 if (elem != typeck.TY_U8 and self.tctx.sliceElemType(hint_ty) != null)

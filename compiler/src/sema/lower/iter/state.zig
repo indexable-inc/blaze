@@ -17,7 +17,7 @@ pub const IterMode = union(enum) {
     elements,
     chunks: struct { width: ValueId, exact: bool },
     windows: ValueId,
-    split: struct { pattern: ?Val = null, pred: IterCallable, delimiter: ?ValueId = null, done: VarId, kind: enum { plain, lines, terminator, inclusive, match_indices, matches }, started: ?VarId = null, yield_path_buf: bool = false },
+    split: struct { pattern: ?Val = null, pred: IterCallable, delimiter: ?ValueId = null, done: VarId, remaining: ?VarId = null, kind: enum { plain, lines, terminator, inclusive, match_indices, matches }, started: ?VarId = null, yield_path_buf: bool = false },
 };
 
 // State fields are laid out once while translating producer SSA into the

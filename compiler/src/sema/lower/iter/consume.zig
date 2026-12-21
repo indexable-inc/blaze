@@ -323,7 +323,9 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
             .split => |sp| {
                 const yield_match = sp.kind == .match_indices or sp.kind == .matches;
                 const is_done = try self.b.readVar(sp.done, header);
-                try self.b.branch(try self.b.cmp(.cmp_eq, is_done, try self.b.constU64(0)), body, done);
+                const active = try self.b.cmp(.cmp_eq, is_done, try self.b.constU64(0));
+                const budget = if (sp.remaining) |id| try self.b.readVar(id, header) else null;
+                try self.b.branch(if (budget) |n| try self.b.bitAnd(active, try self.b.cmp(.cmp_ne, n, try self.b.constU64(0))) else active, body, done);
                 self.b.switchToBlock(body);
                 try self.b.sealBlock(body);
                 const start_i = try self.b.readVar(spec.index, body);
@@ -339,12 +341,21 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                 const match_start_v = self.allocVarId();
                 try self.b.writeVar(cur_v, body, start_i);
                 try self.b.writeVar(match_start_v, body, start_i);
+                // The last splitn item consumes the remainder without testing the pattern.
+                if (budget) |n| {
+                    const scan = try self.b.createBlock();
+                    const one = try self.b.constU64(1);
+                    try self.b.writeVar(sp.remaining.?, body, try self.b.sub(n, one));
+                    try self.b.branch(try self.b.cmp(.cmp_eq, n, one), hit_end, scan);
+                    self.b.switchToBlock(scan);
+                    try self.b.sealBlock(scan);
+                }
                 // An empty pattern matches once before the first scalar, then after each scalar.
                 const empty = if (sp.pattern) |pat| try self.b.cmp(.cmp_eq, pat.len, try self.b.constU64(0)) else null;
                 if (sp.started) |started| {
-                    const first = try self.b.cmp(.cmp_eq, try self.b.readVar(started, body), try self.b.constU64(0));
-                    try self.b.writeVar(started, body, try self.b.constU64(1));
-                    try self.b.writeVar(seg_end_v, body, start_i);
+                    const first = try self.b.cmp(.cmp_eq, try self.b.readVar(started, self.b.current_block), try self.b.constU64(0));
+                    try self.b.writeVar(started, self.b.current_block, try self.b.constU64(1));
+                    try self.b.writeVar(seg_end_v, self.b.current_block, start_i);
                     try self.b.branch(try self.b.bitAnd(first, empty.?), emit_blk, scan_hdr);
                 } else try self.b.jump(scan_hdr);
                 self.b.switchToBlock(scan_hdr);

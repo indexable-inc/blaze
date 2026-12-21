@@ -309,7 +309,8 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     const terminator = is_text and args.len == 1 and eql(u8, name, "split_terminator");
     const is_match_indices = is_text and args.len == 1 and eql(u8, name, "match_indices");
     const is_matches = is_text and args.len == 1 and eql(u8, name, "matches");
-    const is_split = is_matches or is_lines or inclusive or terminator or is_match_indices or (eql(u8, name, "split") and args.len == 1);
+    const limited = is_text and args.len == 2 and eql(u8, name, "splitn");
+    const is_split = limited or is_matches or is_lines or inclusive or terminator or is_match_indices or (eql(u8, name, "split") and args.len == 1);
     if (previous == null and is_text and !is_split) return null;
     const is_flat_map = eql(u8, name, "flat_map") and args.len == 1;
     const flatten = eql(u8, name, "flatten") and args.len == 0 and (previous != null or self.tctx.types.items(.tag)[base_ty] == .vec_ty);
@@ -484,16 +485,23 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         }
         spec.mode = if (is_windows) .{ .windows = width } else .{ .chunks = .{ .width = width, .exact = !partial_chunks } };
     } else if (is_split) {
+        const pattern_node = if (is_lines) parser.null_node else args[@intFromBool(limited)];
         spec.mode = .{ .split = .{
-            .pred = self.iterCallable(if (is_lines) parser.null_node else args[0]),
+            .pred = self.iterCallable(pattern_node),
             .done = try self.iteratorCounter(),
             .kind = if (is_lines) .lines else if (is_matches) .matches else if (is_match_indices) .match_indices else if (inclusive) .inclusive else if (terminator) .terminator else .plain,
         } };
 
+        if (limited) {
+            const count = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
+            const remaining = self.allocVarId();
+            try self.b.writeVar(remaining, self.b.current_block, count);
+            spec.mode.split.remaining = remaining;
+        }
         if (is_lines) {
             spec.mode.split.delimiter = try self.b.constU64('\n');
-        } else if (is_text and self.ast().nodes.items(.tag)[args[0]] != .expr_closure) {
-            const pattern = try self.lowerExpr(args[0]);
+        } else if (is_text and self.ast().nodes.items(.tag)[pattern_node] != .expr_closure) {
+            const pattern = try self.lowerExpr(pattern_node);
             if (pattern.ty == typeck.TY_CHAR) {
                 spec.mode.split.delimiter = try self.toScalar(pattern);
             } else if (self.tctx.derefAll(pattern.ty) == typeck.TY_STR) {
