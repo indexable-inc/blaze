@@ -47,7 +47,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
 - Parallel: one owner per file, exact brief. Writers sharing a tree do not build or touch git; one person builds.
-- One fix per branch. Land: `tools/land.sh "Title" body.md` (rebase, full gate, PR, admin squash). Never push `main`.
+- One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
 - Not yours → no `git stash`, no deleting unread.
 
 ## Check (in `compiler/`)
