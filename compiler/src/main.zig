@@ -214,6 +214,16 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
         return 0;
     }
     if (eq(cmd, "explain")) return cmdExplain(args, stdout);
+    if (eq(cmd, "toolchain") or eq(cmd, "self")) return @import("cli/toolchain_cmd.zig").command(init, cmd, args, stdout);
+    if (eq(cmd, "check") or eq(cmd, "build") or eq(cmd, "run")) {
+        const t = @import("store/toolchain.zig");
+        var machine = common.cfg.format == .json or common.cfg.format == .agent;
+        for (args) |arg| {
+            if (eq(arg, "--")) break;
+            if (eq(arg, "--json") or eq(arg, "--json-errors")) machine = true;
+        }
+        t.checkUpdateHint(gpa, io, init.minimal.environ, t.current_version, machine);
+    }
     if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "import")) return cmdImport(init, args, stdout);
     if (eq(cmd, "patches")) return @import("cli/build_cmd.zig").cmdPatches(init, args, stdout);
