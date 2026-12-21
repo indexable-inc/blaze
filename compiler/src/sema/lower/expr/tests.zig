@@ -383,3 +383,75 @@ test "front integration C strings retain the NUL through borrowed function argum
         \\}
     );
 }
+
+test "loop dispatch reloads a mutable unit enum after labelled continue" {
+    try runCheck("enum_dispatch",
+        \\mod core {
+        \\    #[derive(Copy, Clone)] pub enum Step { Start, Next, Done }
+        \\    use self::Step::*;
+        \\    pub struct Machine { pub state: core::Step }
+        \\    pub fn run(m: &mut Machine) -> u32 {
+        \\        let mut state = m.state;
+        \\        let mut visits = 0u32;
+        \\        'dispatch: loop {
+        \\            visits += 1;
+        \\            assert!(visits <= 3);
+        \\            match state {
+        \\                Start => loop { state = Next; continue 'dispatch; },
+        \\                Next => { state = Done; },
+        \\                Done => break,
+        \\            }
+        \\        }
+        \\        m.state = state;
+        \\        visits
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    let mut m = core::Machine { state: core::Step::Start };
+        \\    assert_eq!(core::run(&mut m), 3);
+        \\    assert_eq!(core::run(&mut m), 1);
+        \\}
+    );
+}
+
+test "byte slice pattern preserves reference array stride across maps" {
+    try runCheck("slice_pattern_stride",
+        \\fn decode(input: &[u8]) -> u32 {
+        \\    input.chunks_exact(2)
+        \\        .map(|pair| match pair { [a, b] => [a, b], _ => unreachable!() })
+        \\        .map(|[&a, &b]| (a as u32) * 256 + b as u32)
+        \\        .sum::<u32>()
+        \\}
+        \\#[test] fn check() {
+        \\    let pair = [1u8, 2];
+        \\    let bytes = [1u8, 2, 3, 4, 5];
+        \\    assert_eq!(decode(&pair), 258);
+        \\    assert_eq!(decode(&bytes[..4]), 1030);
+        \\    assert_eq!(bytes[4], 5);
+        \\}
+    );
+}
+
+test "slice views preserve byte width through conversions and closure capture" {
+    try runCheck("slice_views",
+        \\use core::cell::Cell;
+        \\fn read(bytes: &[u8]) -> u16 {
+        \\    let pair = bytes.iter().as_slice().try_into().unwrap_or_default();
+        \\    u16::from_le_bytes(pair)
+        \\}
+        \\fn update(bytes: &mut [u8]) {
+        \\    let cells = Cell::from_mut(bytes).as_slice_of_cells();
+        \\    cells[1].set(cells[0].get());
+        \\}
+        \\#[test] fn check() {
+        \\    let mut data = [7u8, 3];
+        \\    assert_eq!(read(&data), 775);
+        \\    assert_eq!(read(&data[..1]), 0);
+        \\    update(&mut data);
+        \\    let mut out = vec![];
+        \\    let mut append = |part: &[u8]| out.extend_from_slice(part);
+        \\    append(&data);
+        \\    assert_eq!(out.as_slice(), &[7u8, 7]);
+        \\}
+    );
+}

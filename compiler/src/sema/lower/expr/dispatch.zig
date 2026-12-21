@@ -123,6 +123,7 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
         },
         .expr_method_call => {
             if (a.methodCallArgs(node).len == 0) {
+                if (try @import("slices.zig").lowerSliceConversion(self, lhs, self.tokSlice(main_tok), hint_ty)) |v| return v;
                 if (try @import("literals.zig").lowerCStrMethod(self, lhs, self.tokSlice(main_tok))) |v| return v;
             }
             if (try @import("../call.zig").threadBuilderSpawn(self, node)) |spawned| return spawned;
@@ -266,10 +267,12 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
         .expr_loop => return self.lowerLoopExpr(main_tok, lhs, hint_ty),
         .expr_return => {
             const ret_ty = if (self.inline_exit) |exit| exit.ty else self.abi.ret_ty;
-            const rv: Val = if (lhs != parser.null_node)
+            var rv: Val = if (lhs != parser.null_node)
                 try self.lowerExprWithHint(lhs, ret_ty)
             else
                 .{ .kind = .void_val, .ty = typeck.TY_VOID };
+            if (rv.kind == .scalar and self.tctx.isInt(ret_ty) and self.tctx.types.items(.tag)[rv.ty] == .ref_imm and self.tctx.derefType(rv.ty) == ret_ty)
+                rv = try self.emitLoadTyped(rv.val, 0, ret_ty);
             try self.consumeLocal(lhs, .move);
             if (self.inline_exit) |exit| {
                 if (!self.isTerminated()) try self.finishInlineReturn(exit, rv);

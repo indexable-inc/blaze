@@ -111,13 +111,7 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
             }
             for (pats, 0..) |pat, i| {
                 if (rest == i) continue;
-                // Load bare scalars and slice descriptors by value. Constructors
-                // retain the slice borrow for their nested field bindings.
-                const is_bare_binding = (a.nodes.items(.tag)[pat] == .pat_ident and a.nodes.items(.lhs)[pat] == parser.null_node) or
-                    a.nodes.items(.tag)[pat] == .pat_path;
-                const by_value = is_bare_binding and
-                    (self.tctx.isFatSlice(elem) or !self.tctx.isAggregate(elem));
-                const parent = if (by_value) base_ty else val.ty;
+                const parent = if (self.tctx.isFatSlice(elem)) base_ty else val.ty;
                 if (i < (rest orelse pats.len)) {
                     try self.bindProjectedPattern(pat, parent, sl.val, @intCast(i * elem_stride), elem);
                 } else if (statically_ok) {
@@ -314,7 +308,7 @@ pub fn patHasBindings(self: *const FnLowerer, pat_node: NodeIndex) bool {
 
 pub fn bindProjectedPattern(self: *FnLowerer, pat: NodeIndex, parent: TypeId, base: ValueId, offset: u32, ty: TypeId) anyerror!void {
     const tag = self.tctx.types.items(.tag)[self.tctx.resolveType(parent)];
-    if (tag != .ref_imm and tag != .ref_mut) return self.bindPayloadPattern(pat, base, offset, ty);
+    if (parent != typeck.TY_SLICE_U8 and tag != .ref_imm and tag != .ref_mut) return self.bindPayloadPattern(pat, base, offset, ty);
 
     // Carry the borrow through nested constructors such as Some(Filter(f)).
     const ptr = if (offset == 0) base else try self.b.gep(base, try self.b.constU64(offset), 1);
