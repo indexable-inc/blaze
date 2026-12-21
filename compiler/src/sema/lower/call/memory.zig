@@ -251,7 +251,10 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
         const raw = ctor == .from_raw_parts or ctor == .from_raw_parts_mut;
         const mut = ctor == .from_mut or ctor == .from_raw_parts_mut;
         if (args.len != @as(usize, if (raw) 2 else 1)) return error.UnsupportedConstruct;
-        var data = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+        // A raw slice constructor constrains the pointee of an inferred pointer cast.
+        const elem_hint = self.arrayElemHint(hint_ty);
+        const data_hint = if (raw and elem_hint != typeck.TY_ERROR) try self.tctx.internPtr(self.gpa, elem_hint, mut) else typeck.TY_ERROR;
+        var data = try lowerArgument(self, args[0], data_hint) orelse return try self.poisonVal();
         switch (self.tctx.types.items(.tag)[data.ty]) {
             .ptr_mut => if (!raw) return error.UnsupportedConstruct,
             .ptr_const => if (!raw or mut) return error.UnsupportedConstruct,
