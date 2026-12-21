@@ -3355,3 +3355,90 @@ test "SfiTestPool live Apple Silicon batches reset memory and recover from traps
     defer mixed.deinit();
     try testing.expectEqualSlices(@TypeOf(mixed.outcomes[0]), &.{ .trapped, .passed, .failed, .timeout, .passed, .timeout }, mixed.outcomes);
 }
+
+// The "e2e 16:" group depends on the installed CLI even in filtered builds.
+test "e2e 16: build --dsym matches the live executable after a one-page code edit" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dwarf = "program.dSYM/Contents/Resources/DWARF/program";
+    for ([_]u8{ 41, 42 }) |expected| {
+        const src = try std.fmt.allocPrint(a,
+            \\#[inline(never)] fn answer() -> i32 {{ {d} }}
+            \\fn main() -> i32 {{ answer() }}
+        , .{expected});
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = src });
+        const build = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ exe, "build", "main.rs", "--stats", "-o", "program" } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, build.term);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "program.dSYM", .{}));
+        // store/exec counts the refreshed UUID header in addition to the code page.
+        if (expected == 42) try testing.expect(std.mem.find(u8, build.stdout, "delta_applied=true dirty_pages=2\n") != null);
+    }
+    const before = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
+    const commands = [_][]const []const u8{
+        &.{ exe, "build", "main.rs", "--dsym", "-o", "program" },
+        &.{"./program"},
+        &.{ "/usr/bin/dwarfdump", "--verify", dwarf },
+        &.{ "/usr/bin/dwarfdump", "--uuid", "program" },
+        &.{ "/usr/bin/dwarfdump", "--uuid", dwarf },
+    };
+    var output: [commands.len][]const u8 = undefined;
+    for (commands, 0..) |argv, i| {
+        const run = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = argv });
+        try testing.expectEqual(std.process.Child.Term{ .exited = if (i == 1) 42 else 0 }, run.term);
+        output[i] = run.stdout;
+    }
+    try testing.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
+    for (output[3..]) |line| try testing.expect(std.mem.startsWith(u8, line, "UUID: ") and line.len >= 42);
+    try testing.expectEqualStrings(output[3][6..42], output[4][6..42]);
+
+    // Take the PC from Apple's decoded rows, independently of Blaze's index.
+    const lines = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ "/usr/bin/dwarfdump", "--debug-line", dwarf } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, lines.term);
+    var rows = std.mem.tokenizeScalar(u8, lines.stdout, '\n');
+    const pc = while (rows.next()) |row| {
+        var fields = std.mem.tokenizeAny(u8, row, " \t");
+        const address = fields.next() orelse continue;
+        if (std.mem.startsWith(u8, address, "0x") and address.len == 18) break address;
+    } else return error.MissingLineRow;
+    const original = try tmp.dir.readFileAlloc(io, dwarf, a, .limited(1024 * 1024));
+    try tmp.dir.deleteFile(io, dwarf);
+    const lookup = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ exe, "debug-info", "program", "--pc", pc } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, lookup.term);
+    try testing.expect(std.mem.find(u8, lookup.stdout, "main.rs") != null);
+    const emit = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ exe, "debug-info", "program", "--emit-dsym" } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, emit.term);
+    try testing.expectEqualSlices(u8, original, try tmp.dir.readFileAlloc(io, dwarf, a, .limited(1024 * 1024)));
+
+    // Same image, new declaration lines. The latest debug build owns the index.
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "\n#[inline(never)] fn answer() -> i32 { 42 }\nfn main() -> i32 { answer() }" });
+    const moved = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ exe, "build", "main.rs", "--debug-info", "-o", "program" } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, moved.term);
+    try testing.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
+    const updated = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ exe, "debug-info", "program", "--pc", pc } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, updated.term);
+    try testing.expect(!std.mem.eql(u8, updated.stdout, lookup.stdout));
+}
+
+test "e2e 16: build accepts GNU target triples and emits ELF and PE" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 42 }" });
+    inline for (.{ "linux", "windows" }, .{ "\x7fELF", "MZ" }) |os, magic| {
+        const run = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ exe, "build", "main.rs", "--target=x86_64-" ++ os ++ "-gnu", "-o", os } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+        const bytes = try tmp.dir.readFileAlloc(io, os, a, .limited(1024 * 1024));
+        try testing.expect(std.mem.startsWith(u8, bytes, magic));
+    }
+}
