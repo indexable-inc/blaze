@@ -168,6 +168,10 @@ pub inline fn umulhReg(rd: u5, rn: u5, rm: u5) u32 {
     return 0x9BC0_7C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
 }
 
+pub inline fn smulhReg(rd: u5, rn: u5, rm: u5) u32 {
+    return 0x9B40_7C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+}
+
 pub inline fn addsReg(rd: u5, rn: u5, rm: u5) u32 {
     return 0xAB00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
 }
@@ -197,12 +201,19 @@ pub inline fn blr(rn: u5) u32 {
 }
 
 pub inline fn mulReg(rd: u5, rn: u5, rm: u5) u32 {
-    // madd Xd, Xn, Xm, xzr
-    return 0x9B00_7C00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
+    return maddReg(rd, rn, rm, types.XZR);
+}
+
+inline fn multiplyAccumulate(comptime opcode: u32, rd: u5, rn: u5, rm: u5, ra: u5) u32 {
+    return opcode | (@as(u32, rm) << 16) | (@as(u32, ra) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn maddReg(rd: u5, rn: u5, rm: u5, ra: u5) u32 {
+    return multiplyAccumulate(0x9B00_0000, rd, rn, rm, ra);
 }
 
 pub inline fn msubReg(rd: u5, rn: u5, rm: u5, ra: u5) u32 {
-    return 0x9B00_8000 | (@as(u32, rm) << 16) | (@as(u32, ra) << 10) | (@as(u32, rn) << 5) | rd;
+    return multiplyAccumulate(0x9B00_8000, rd, rn, rm, ra);
 }
 
 pub inline fn udivReg(rd: u5, rn: u5, rm: u5) u32 {
@@ -248,6 +259,10 @@ pub inline fn cset(rd: u5, cond: Cond) u32 {
 
 pub inline fn csel(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
     return 0x9A80_0000 | (@as(u32, rm) << 16) | (@as(u32, @backingInt(cond)) << 12) | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn csneg(rd: u5, rn: u5, rm: u5, cond: Cond) u32 {
+    return csel(rd, rn, rm, cond) | 0x4000_0400;
 }
 
 // Unsigned-offset memory ops
@@ -313,6 +328,13 @@ pub inline fn fsubD(vd: u5, vn: u5, vm: u5) u32 {
 }
 pub inline fn fmulD(vd: u5, vn: u5, vm: u5) u32 {
     return 0x1E60_0800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
+}
+pub inline fn fmaddD(vd: u5, vn: u5, vm: u5, va: u5) u32 {
+    return multiplyAccumulate(0x1F40_0000, vd, vn, vm, va);
+}
+/// Single rounding of Va - Vn * Vm.
+pub inline fn fmsubD(vd: u5, vn: u5, vm: u5, va: u5) u32 {
+    return multiplyAccumulate(0x1F40_8000, vd, vn, vm, va);
 }
 pub inline fn fdivD(vd: u5, vn: u5, vm: u5) u32 {
     return 0x1E60_1800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
@@ -533,4 +555,15 @@ pub fn neonBinary(base: u32, d: u5, n: u5, m: u5) u32 {
 /// UMOV Wd, V0.H[0] after UADDLV H0, Vn.16B.
 pub inline fn umovHalf(rd: u5) u32 {
     return 0x0e023c00 | @as(u32, rd);
+}
+
+test "aarch64 multiply and conditional negate instruction words" {
+    const expectEqual = @import("std").testing.expectEqual;
+    try expectEqual(@as(u32, 0x9B03_1041), maddReg(1, 2, 3, 4));
+    try expectEqual(@as(u32, 0x9B03_9041), msubReg(1, 2, 3, 4));
+    try expectEqual(@as(u32, 0x1F43_1041), fmaddD(1, 2, 3, 4));
+    try expectEqual(@as(u32, 0x1F43_9041), fmsubD(1, 2, 3, 4));
+    try expectEqual(@as(u32, 0x9B43_7C41), smulhReg(1, 2, 3));
+    try expectEqual(@as(u32, 0x9BC3_7C41), umulhReg(1, 2, 3));
+    try expectEqual(@as(u32, 0xDA83_B441), csneg(1, 2, 3, .lt));
 }

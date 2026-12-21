@@ -1,0 +1,241 @@
+//! One native function after frame.finish. Local branches are resolved,
+//! module relocations still occupy opaque NOP runs. SFI is kept verbatim.
+const std = @import("std");
+const enc = @import("enc.zig");
+const types = @import("types.zig");
+pub const Rounding = enum { strict, contract };
+pub const Patches = struct {
+    /// Producer PCs with a sole use in the next instruction, proved by SSA.
+    last_use: []const u32 = &.{},
+    calls: []types.CallPatch = &.{},
+    functions: []types.FnAddrPatch = &.{},
+    rodata: []types.RodataPatch = &.{},
+    globals: []types.GlobalPatch = &.{},
+    externs: []types.ExternPatch = &.{},
+};
+fn rd(w: u32) u5 {
+    return @truncate(w);
+}
+fn rn(w: u32) u5 {
+    return @truncate(w >> 5);
+}
+fn rm(w: u32) u5 {
+    return @truncate(w >> 16);
+}
+const Branch = enum {
+    direct,
+    conditional,
+    bit,
+    fn decode(w: u32) ?Branch {
+        if (w & 0x7c000000 == 0x14000000) return .direct;
+        if (w >> 24 == 0x54 or w & 0x7e000000 == 0x34000000) return .conditional;
+        if (w & 0x7e000000 == 0x36000000) return .bit;
+        return null;
+    }
+    fn target(self: Branch, w: u32, i: usize) i64 {
+        const s: i32 = @bitCast(w);
+        const d = switch (self) {
+            .direct => (s << 6) >> 6,
+            .conditional => (s << 8) >> 13,
+            .bit => (s << 13) >> 18,
+        };
+        return @as(i64, @intCast(i)) + d;
+    }
+    fn relocate(self: Branch, w: u32, d: i64) u32 {
+        // Monotone compaction cannot increase branch distance.
+        const bits: u32 = @bitCast(@as(i32, @intCast(d)));
+        const mask: u32 = switch (self) {
+            .direct => 0x03ffffff,
+            .conditional => 0x00ffffe0,
+            .bit => 0x0007ffe0,
+        };
+        return (w & ~mask) | ((bits << @as(u5, if (self == .direct) 0 else 5)) & mask);
+    }
+};
+fn move(w: u32) bool {
+    return w & 0xffe0ffe0 == 0xaa0003e0;
+}
+fn identity(w: u32) bool {
+    return (move(w) and rd(w) == rm(w)) or (w & 0xffbffc00 == 0x91000000 and rd(w) == rn(w));
+}
+// Bounded straight-line proof. Unknown words including pending calls
+// are barriers. Blaze returns one integer, with x18 reserved.
+fn dead(words: []const u32, t: u5, fp: bool) bool {
+    for (words[0..@min(words.len, 12)]) |w| {
+        if (w == enc.RET) return if (fp) t > 0 and t < 8 else t > 0 and t < 18;
+        if (fp) {
+            if (w & 0xfffffc00 == enc.fmovDToGpr(0, 0) and rn(w) != t) continue;
+            return w & 0xfffffc00 == enc.fmovGprToD(0, 0) and rd(w) == t;
+        }
+        if (move(w)) {
+            if (rm(w) == t) return false;
+        } else if (w & 0xff800000 == 0xd2800000 or w & 0xff800000 == 0x92800000) {
+            // MOVZ/MOVN have no inputs.
+        } else if (w & 0xff000000 == 0x8b000000 or w & 0xff000000 == 0xcb000000) {
+            if (rn(w) == t or rm(w) == t) return false;
+        } else if (w & 0xff800000 == 0x91000000 or w & 0xff800000 == 0xd1000000 or w & 0xffc00000 == 0xf9400000) {
+            if (rn(w) == t) return false;
+        } else return false;
+        if (rd(w) == t) return true;
+    }
+    return false;
+}
+fn arithmetic(a: u32, b: u32, tail: []const u32, last_use: bool, rounding: Rounding) ?u32 {
+    const t = rd(a);
+    const d = rd(b);
+    const op = b & 0xffe0fc00;
+    const fp = a & 0xffe0fc00 == 0x1e600800;
+    if (fp) {
+        if (rounding == .strict or (op != 0x1e602800 and op != 0x1e603800)) return null;
+    } else if (t == 31 or (op != 0x8b000000 and op != 0xcb000000)) return null;
+    const sub = op == 0xcb000000 or op == 0x1e603800;
+    const c = if (rm(b) == t) rn(b) else if (!sub and rn(b) == t) rm(b) else return null;
+    if (c == t or (d != t and !last_use and !dead(tail, t, fp))) return null;
+    if (fp) return if (sub) enc.fmsubD(d, rn(a), rm(a), c) else enc.fmaddD(d, rn(a), rm(a), c);
+    if (a & 0xffe0fc00 == 0x9b007c00) return if (sub) enc.msubReg(d, rn(a), rm(a), c) else enc.maddReg(d, rn(a), rm(a), c);
+    if (a & 0xffc00000 == 0xd3400000) {
+        const k: u6 = 0 -% @as(u6, @truncate(a >> 16));
+        if (a == enc.lslImm(t, rn(a), k)) return if (sub) enc.subRegShift(d, c, rn(a), false, k) else enc.addRegShift(d, c, rn(a), false, k);
+    }
+    return null;
+}
+const Access = struct {
+    load: bool,
+    offset: i32,
+    fn decode(w: u32) ?Access {
+        const offset: i32 = if (w & 0xff800000 == 0xf9000000)
+            @intCast((w >> 10 & 4095) * 8)
+        else if (w & 0xffa00c00 == 0xf8000000)
+            @as(i9, @bitCast(@as(u9, @truncate(w >> 12))))
+        else
+            return null;
+        return .{ .load = w & 0x400000 != 0, .offset = offset };
+    }
+};
+fn pair(a: u32, b: u32) ?u32 {
+    if (rn(a) != rn(b)) return null;
+    const x = Access.decode(a) orelse return null;
+    const y = Access.decode(b) orelse return null;
+    if (x.load != y.load or x.offset + 8 != y.offset or x.offset & 7 != 0) return null;
+    const off = std.math.cast(i7, x.offset >> 3) orelse return null;
+    if (!x.load) return enc.stp64(rd(a), rd(b), rn(a), off);
+    if (rd(a) == rd(b) or (rn(a) != 31 and rd(a) == rn(a))) return null;
+    return enc.ldp64(rd(a), rd(b), rn(a), off);
+}
+fn flagsDead(words: []const u32) bool {
+    for (words[0..@min(words.len, 12)]) |w| {
+        if (w == enc.RET or w & 0xff800000 == 0xf1000000 or w & 0xff200000 == 0xeb000000) return true;
+        if (move(w) or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
+            w & 0xff800000 == 0x91000000 or w & 0xff000000 == 0x8b000000) continue;
+        return false;
+    }
+    return false;
+}
+fn diamond(w: []const u32) ?u32 {
+    if (w[0] & 0xfffffff0 != 0x54000060 or w[2] != enc.b(2) or rd(w[1]) != rd(w[3])) return null;
+    const bits: u4 = @truncate(w[0]);
+    if (bits == 6 or bits == 7 or bits >= 14) return null;
+    const cond: types.Cond = @fromBackingInt(bits);
+    const d = rd(w[1]);
+    if (move(w[1]) and move(w[3])) return enc.csel(d, rm(w[3]), rm(w[1]), cond);
+    if (w[1] == enc.movz(d, 0, 0) and w[3] == enc.movz(d, 1, 0)) return enc.cset(d, cond);
+    if (w[1] == enc.movz(d, 1, 0) and w[3] == enc.movz(d, 0, 0)) return enc.cset(d, cond.invert());
+    return null;
+}
+
+pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, patches: Patches) types.CodegenError!usize {
+    if (words.len < 2) return words.len;
+    const Entry = packed struct { incoming: u2 = 0, last_use: bool = false };
+    const entries = try allocator.alloc(Entry, words.len + 1);
+    defer allocator.free(entries);
+    @memset(entries, .{});
+    for (patches.last_use) |pc| entries[pc].last_use = true;
+    for (words, 0..) |w, i| {
+        if (Branch.decode(w)) |br| {
+            const dest = br.target(w, i);
+            if (dest < 0 or dest > words.len) return error.BranchOutOfRange;
+            entries[@intCast(dest)].incoming +|= 1;
+        }
+        // A literal load or resolved ADR would require a separate data map.
+        if (w & 0x1f000000 == 0x10000000 or w & 0x3b000000 == 0x18000000) return words.len;
+    }
+    const map = try allocator.alloc(u32, words.len + 1);
+    defer allocator.free(map);
+    var out: u32 = 0;
+    var i: usize = 0;
+    while (i < words.len) {
+        const w = words[i..];
+        const a = w[0];
+        map[i] = out;
+        if (identity(a)) {
+            i += 1;
+            continue;
+        }
+        if (w.len >= 4 and entries[i + 1].incoming == 0 and entries[i + 2].incoming == 0 and entries[i + 3].incoming == 1) {
+            if (diamond(w)) |sel| {
+                @memset(map[i..][0..4], out);
+                words[out] = sel;
+                out += 1;
+                i += 4;
+                continue;
+            }
+        }
+        if (w.len >= 2 and entries[i + 1].incoming == 0) {
+            const b = w[1];
+            if (pair(a, b) orelse arithmetic(a, b, w[2..], entries[i].last_use, rounding)) |fused| {
+                map[i + 1] = out;
+                words[out] = fused;
+                out += 1;
+                i += 2;
+                continue;
+            }
+            if (rn(a) == 31 and rn(b) == 31) {
+                if (Access.decode(a)) |store| if (Access.decode(b)) |load| {
+                    if (!store.load and load.load and store.offset == load.offset) {
+                        words[out] = a;
+                        out += 1;
+                        map[i + 1] = out;
+                        if (rd(a) != rd(b)) {
+                            words[out] = enc.movReg(rd(b), rd(a));
+                            out += 1;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                };
+            }
+            // CMP immediate reads SP for Rn=31 whereas CBZ tests XZR.
+            if (a == enc.cmpImm(rn(a), 0) and rn(a) != 31 and b & 0xff00001e == 0x54000000) {
+                const dest: usize = @intCast(Branch.conditional.target(b, i + 1));
+                const taken = if (dest < i) words[map[dest]..out] else words[dest..];
+                if (flagsDead(w[2..]) and flagsDead(taken)) {
+                    map[i + 1] = out;
+                    words[out] = (b & 0x00ffffe0) | 0xb4000000 | ((b & 1) << 24) | rn(a);
+                    out += 1;
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        words[out] = a;
+        out += 1;
+        i += 1;
+    }
+    map[words.len] = out;
+    if (out == words.len) return out;
+    // A consumed run maps to a single PC. The last input index owns the
+    // retained word (including the branch in a CMP+B.cond rewrite).
+    for (0..words.len) |src| {
+        const pc = map[src];
+        if (pc == map[src + 1]) continue;
+        const w = words[pc];
+        if (Branch.decode(w)) |br| {
+            const dest = map[@intCast(br.target(w, src))];
+            words[pc] = br.relocate(w, @as(i64, dest) - pc);
+        }
+    }
+    inline for (.{ patches.calls, patches.functions, patches.rodata, patches.globals, patches.externs }) |list| {
+        for (list) |*p| p.word_idx = map[p.word_idx];
+    }
+    return out;
+}
