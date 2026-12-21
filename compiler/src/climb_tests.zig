@@ -732,3 +732,18 @@ test "climb compiled sysroot slab reuses zeroed blocks with flat resident memory
     ;
     try expectSysrootConsumer("sysroot_slab_consumer", src, .allocate);
 }
+
+test "static table borrows survive a second getter" {
+    var ws = try @import("sema/workspace.zig").Workspace.loadFromSourceWithOptions(gpa, io, "static_tables",
+        \\static A: &[(&str, Option<&[&str]>)] = &[("one", Some(&["first"]))];
+        \\static B: &[(&str, Option<&[&str]>)] = &[("two", Some(&["second"]))];
+        \\#[test] fn check_tables() {
+        \\    let a = A;
+        \\    assert_eq!(B[0].0, "two");
+        \\    assert_eq!(a[0].0, "one");
+        \\    assert_eq!(a[0].1, Some(&["first"][..]));
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try @import("sema/lower/tests.zig").runLoweredTests(&ws, "check_tables", 1);
+}

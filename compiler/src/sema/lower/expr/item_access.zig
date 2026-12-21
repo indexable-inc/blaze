@@ -180,6 +180,10 @@ pub fn lowerItemAccess(self: *FnLowerer, item_id: ItemId, address: bool, receive
                 try self.b.sealBlock(retry);
                 self.b.switchToBlock(write);
                 try self.b.sealBlock(write);
+                // Nested array borrows must survive the initializing frame.
+                const previous_arena = self.table_arena;
+                self.table_arena = storage;
+                defer self.table_arena = previous_arena;
                 const initial_ty = if (atomic) inner else decl_ty;
                 const initial = try self.lowerExprWithHint(initial_node, initial_ty);
                 try self.emitStoreTyped(ptr, 0, initial_ty, initial);
