@@ -351,3 +351,55 @@ pub fn nonNullWrapper(self: *FnLowerer, name: SymId, ptr: TypeId) !TypeId {
     const field = try self.ws.interner.intern(self.gpa, "pointer");
     return self.tctx.createAnonStruct(self.gpa, name, &.{field}, &.{ptr});
 }
+
+// A let-bound raw cast can acquire its pointee from an explicit tuple
+// return. Follow the actual binding and tuple position, never a matching
+// pointer somewhere else in the signature.
+pub fn returnedCastTarget(self: *FnLowerer, call: NodeIndex) !TypeId {
+    const a = self.ast();
+    const init = self.lock_binding;
+    const ret = self.abi.ret_ty;
+    if (init >= a.nodes.len or self.tctx.types.items(.tag)[ret] != .tuple) return typeck.TY_ERROR;
+    const tags = a.nodes.items(.tag);
+    const lhs = a.nodes.items(.lhs);
+    const rhs = a.nodes.items(.rhs);
+    if (init != call) {
+        if (tags[init] != .expr_unsafe_block) return typeck.TY_ERROR;
+        const body = lhs[init];
+        if (rhs[body] != lhs[body] + 1) return typeck.TY_ERROR;
+        const stmt = a.extra_data.items[lhs[body]];
+        if (tags[stmt] != .stmt_expr or lhs[stmt] != call) return typeck.TY_ERROR;
+    }
+    const binding = init + 1;
+    if (binding >= tags.len or tags[binding] != .stmt_let) return typeck.TY_ERROR;
+    const info = a.letInfo(binding);
+    if (info.init_expr != init or (tags[info.pat] != .pat_ident and tags[info.pat] != .pat_path)) return typeck.TY_ERROR;
+    const sym = try typeck.extractPatNameInAst(a, self.gpa, self.ws, self.file_id, info.pat);
+    if (sym == .empty) return typeck.TY_ERROR;
+
+    // Nodes are postorder. Stop at the enclosing block or a nested scope.
+    var block = binding + 1;
+    while (block < tags.len and tags[block] != .expr_block) : (block += 1) {}
+    if (block == tags.len) return typeck.TY_ERROR;
+    const stmts = a.extra_data.items[lhs[block]..rhs[block]];
+    const index = std.mem.indexOfScalar(NodeIndex, stmts, binding) orelse return typeck.TY_ERROR;
+    for (stmts[index + 1 ..]) |stmt| {
+        if (tags[stmt] == .stmt_let) {
+            const next = a.letInfo(stmt);
+            if ((tags[next.pat] != .pat_ident and tags[next.pat] != .pat_path) or try typeck.extractPatNameInAst(a, self.gpa, self.ws, self.file_id, next.pat) == sym) break;
+            continue;
+        }
+        if (tags[stmt] != .stmt_expr_semi and tags[stmt] != .stmt_expr) break;
+        const expr = lhs[stmt];
+        if (tags[expr] != .expr_return) break;
+        const tuple = lhs[expr];
+        if (tuple >= tags.len or tags[tuple] != .expr_tuple) break;
+        for (a.extra_data.items[lhs[tuple]..rhs[tuple]], 0..) |field, i| {
+            if (try self.localPathSym(field) != sym) continue;
+            const expected = self.tupleField(ret, @intCast(i)) orelse break;
+            if (root.isRawPointer(self.tctx, expected.ty)) return self.tctx.derefType(expected.ty);
+        }
+        break;
+    }
+    return typeck.TY_ERROR;
+}

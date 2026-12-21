@@ -238,6 +238,7 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             const name = self.tokSlice(trait_path.toks[trait_path.len - 2]);
             const trait = if (owner) |id| self.res.items.items(.name)[id] else try self.ws.interner.intern(self.gpa, name);
             const method = try self.ws.interner.intern(self.gpa, last_str);
+            if (qualified and owner == null and qualified_ty != typeck.TY_ERROR and args.len == 0 and std.mem.eql(u8, name, "Default") and std.mem.eql(u8, last_str, "default")) return self.emitDefaultValue(qualified_ty);
             const decl = self.res.trait_methods.get(.{ .owner_type = trait, .method_name = method });
             if (owner == null and !qualified and args.len == 2 and std.mem.eql(u8, name, "PartialEq") and std.mem.eql(u8, last_str, "eq")) {
                 const left = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();

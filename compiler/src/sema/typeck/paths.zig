@@ -243,9 +243,10 @@ pub fn resolveTypeTokensUncached(
     }
 
     // Token-only type defaults and dyn callables share signature parsing.
-    const bare_fn = tok_tags[start_tok] == .kw_fn;
+    const fn_start = start_tok + @as(u32, @intFromBool(tok_tags[start_tok] == .kw_unsafe));
+    const bare_fn = fn_start < end_tok and tok_tags[fn_start] == .kw_fn;
     if (bare_fn or tok_tags[start_tok] == .kw_dyn) {
-        var open = start_tok + 1;
+        var open = fn_start + 1;
         while (!bare_fn and open < end_tok and (tok_tags[open].isIdentLike() or tok_tags[open] == .colon_colon)) : (open += 1) {}
         if (open < end_tok and tok_tags[open] == .l_paren) {
             const principal = resolve.tokText(src, lexed, open - 1);
@@ -259,6 +260,8 @@ pub fn resolveTypeTokensUncached(
                     const token = tok_tags[cursor];
                     if (nesting == 0 and (token == .comma or token == .r_paren)) {
                         if (begin < cursor) {
+                            if (bare_fn and begin + 1 < cursor and tok_tags[begin].isIdentLike() and tok_tags[begin + 1] == .colon) begin += 2;
+                            if (begin == cursor) return TY_ERROR;
                             const input = try resolveTypePathTokens(gpa, ws, res, ctx, file_id, begin, cursor, subst);
                             if (input == TY_ERROR) {
                                 @branchHint(.unlikely);
