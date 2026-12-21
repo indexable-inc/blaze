@@ -1,0 +1,499 @@
+const root = @import("../../lower.zig");
+const std = root.std;
+const workspace = root.workspace;
+const resolve = root.resolve;
+const runLoweredTests = @import("../tests.zig").runLoweredTests;
+
+test "thread sleep waits for Duration and thread calls resolve through imports" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "threads",
+        \\use std::thread;
+        \\use std::thread::{sleep as pause, panicking};
+        \\#[test] fn check_thread() {
+        \\    use std::thread::yield_now;
+        \\    let dur = std::time::Duration::from_millis(1);
+        \\    let start = std::time::Instant::now();
+        \\    std::thread::sleep(dur);
+        \\    assert!(start.elapsed().as_millis() >= 1u128);
+        \\    pause(std::time::Duration::ZERO);
+        \\    thread::yield_now();
+        \\    yield_now();
+        \\    assert!(!panicking());
+        \\    assert!(!std::thread::panicking());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "time conversions, equal instants and named fixed precision fields" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "time",
+        \\use std::time::{Duration, Instant};
+        \\#[test] fn check_time() {
+        \\    let start = Instant::now();
+        \\    assert_eq!(start.duration_since(start), Duration::ZERO);
+        \\    assert_eq!(start.checked_duration_since(start).unwrap().as_nanos(), 0u128);
+        \\    assert_eq!(start.saturating_duration_since(start).as_secs(), 0);
+        \\    let d = Duration::new(2, 1_004_005_600);
+        \\    assert_eq!(d.as_secs(), 3);
+        \\    assert_eq!(d.as_millis(), 3004u128);
+        \\    assert_eq!(d.as_micros(), 3004005u128);
+        \\    assert_eq!(d.subsec_nanos(), 4005600);
+        \\    assert_eq!(Duration::from_secs(1).as_nanos(), 1000000000u128);
+        \\    assert_eq!(Duration::from_millis(500).as_secs_f32(), 0.5f32);
+        \\    assert_eq!(Duration::from_micros(1200).subsec_millis(), 1);
+        \\    assert_eq!(Duration::from_nanos(1200).subsec_micros(), 1);
+        \\    assert_eq!(format!("{secs:0.6}s {n}", n = d.as_secs(), secs = d.as_secs_f64()), "3.004006s 3");
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "shared directory cache keeps weak payload identity across lock scopes" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "cache",
+        \\use std::sync::{Arc, Weak, RwLock};
+        \\use std::collections::HashMap;
+        \\use std::ffi::{OsString, OsStr};
+        \\#[test] fn check_cache() {
+        \\    let cache: Arc<RwLock<HashMap<OsString, Weak<usize>>>> = Arc::new(RwLock::new(HashMap::new()));
+        \\    let value = Arc::new(42usize);
+        \\    let a = Arc::clone(&value);
+        \\    let b = Clone::clone(&value);
+        \\    let c = value.clone();
+        \\    assert_eq!(Arc::strong_count(&value), 4usize);
+        \\    drop(a);
+        \\    drop(b);
+        \\    drop(c);
+        \\    assert_eq!(Arc::strong_count(&value), 1usize);
+        \\    let w = Arc::downgrade(&value);
+        \\    assert_eq!(Arc::weak_count(&value), 1usize);
+        \\    drop(w);
+        \\    assert_eq!(Arc::weak_count(&value), 0usize);
+        \\    let key = OsStr::new("parent");
+        \\    {
+        \\        let mut map = cache.write().unwrap();
+        \\        map.insert(key.to_os_string(), Arc::downgrade(&value));
+        \\        assert!(cache.try_read().is_err());
+        \\    }
+        \\    let map = cache.read().unwrap();
+        \\    let weak = map.get(key).unwrap();
+        \\    let hit = weak.upgrade().unwrap();
+        \\    assert!(Arc::ptr_eq(&value, &hit));
+        \\    assert_eq!(*Weak::clone(weak).upgrade().unwrap(), 42usize);
+        \\    assert!(Weak::new().upgrade().is_none());
+        \\}
+        \\#[test] fn check_guards() {
+        \\    let mut lock = RwLock::new(1usize);
+        \\    *lock.get_mut().unwrap() = 3usize;
+        \\    {
+        \\        let a = lock.read().unwrap();
+        \\        let b = lock.try_read().unwrap();
+        \\        assert_eq!(*a, *b);
+        \\        assert!(lock.try_write().is_err());
+        \\    }
+        \\    {
+        \\        let mut w = lock.try_write().unwrap();
+        \\        *w += 1usize;
+        \\    }
+        \\    for i in 0usize..2usize {
+        \\        let mut w = lock.write().unwrap();
+        \\        if i == 0usize { continue; }
+        \\        *w += 1usize;
+        \\    }
+        \\    assert_eq!(lock.into_inner().unwrap(), 5usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 2);
+}
+
+test "scoped mutex mapping, atomic updates and boxed mutable captures" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "sync",
+        \\use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        \\#[test] fn check_lock() {
+        \\    let m = Some(3usize).map(std::sync::Mutex::new).unwrap();
+        \\    {
+        \\        let mut guard = m.lock().unwrap();
+        \\        *guard += 4usize;
+        \\    }
+        \\    let guard = m.lock().unwrap();
+        \\    assert_eq!(*guard, 7usize);
+        \\}
+        \\#[test] fn check_atomic() {
+        \\    let flag = AtomicBool::new(false);
+        \\    flag.store(true, Ordering::Release);
+        \\    assert!(flag.load(Ordering::Acquire));
+        \\    assert!(flag.swap(false, Ordering::SeqCst));
+        \\    assert!(!flag.load(Ordering::Relaxed));
+        \\    let count = AtomicUsize::new(4);
+        \\    assert_eq!(count.fetch_add(3, Ordering::AcqRel), 4usize);
+        \\    assert_eq!(count.load(Ordering::SeqCst), 7usize);
+        \\}
+        \\#[test] fn check_box() {
+        \\    let mut n = 1usize;
+        \\    let mut f = Box::new(move |x: usize| -> usize { n += x; n });
+        \\    assert_eq!(f(2usize), 3usize);
+        \\    assert_eq!(f(4usize), 7usize);
+        \\}
+        \\#[test] fn check_erased() {
+        \\    let n = 4usize;
+        \\    let f: std::sync::Arc<dyn Fn(usize) -> usize + Send + Sync> = std::sync::Arc::new(move |x| x + n);
+        \\    let g = move |x: usize| -> usize { f(x) };
+        \\    assert_eq!(g(3usize), 7usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 4);
+}
+
+test "deferred join drains messages from cloned senders in order" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "channel",
+        \\#[test] fn check_channel() {
+        \\    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        \\    let reader = std::thread::spawn(move || -> usize {
+        \\        let mut digits = 0usize;
+        \\        for digit in rx.iter() { digits = digits * 10usize + digit; }
+        \\        digits
+        \\    });
+        \\    let other = tx.clone();
+        \\    tx.send(4usize).unwrap();
+        \\    drop(tx);
+        \\    other.send(2usize).unwrap();
+        \\    drop(other);
+        \\    assert_eq!(reader.join().unwrap(), 42usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "cfg-gated signed atomic alias shares storage across atomic and mutable access" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "atomic_alias",
+        \\use core::sync::atomic::Ordering;
+        \\#[cfg(target_has_atomic = "64")]
+        \\type MyAtomic = core::sync::atomic::AtomicI64;
+        \\#[test] fn check_alias() {
+        \\    let mut value = MyAtomic::new(0);
+        \\    assert_eq!(value.load(Ordering::Relaxed), 0i64);
+        \\    value.store(-3i64, Ordering::Release);
+        \\    assert_eq!(value.fetch_add(5i64, Ordering::AcqRel), -3i64);
+        \\    assert_eq!(*value.get_mut(), 2i64);
+        \\    *value.get_mut() = 9i64;
+        \\    assert_eq!(value.load(Ordering::Acquire), 9i64);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "nested atomic Ordering alias coexists with cmp Ordering" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "atomic_alias",
+        \\use std::{cmp::Ordering, sync::atomic::{AtomicBool, Ordering as AtomicOrdering}};
+        \\fn order(o: AtomicOrdering) -> AtomicOrdering { o }
+        \\#[test] fn check_alias() {
+        \\    let flag = AtomicBool::new(false);
+        \\    flag.store(true, AtomicOrdering::SeqCst);
+        \\    assert!(flag.load(order(AtomicOrdering::Acquire)));
+        \\    assert!(flag.swap(false, AtomicOrdering::AcqRel));
+        \\    flag.store(true, AtomicOrdering::Release);
+        \\    assert!(flag.load(AtomicOrdering::Relaxed));
+        \\    assert_eq!(Ordering::Less.reverse(), Ordering::Greater);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "atomic reexports preserve Ordering for compiler_fence and swap" {
+    const gpa = std.testing.allocator;
+    inline for (.{ "{AtomicUsize, Ordering, compiler_fence}", "*" }) |imports| {
+        var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "atomic_reexport",
+            \\mod prim { pub mod atomic {
+            \\    pub use core::sync::atomic::{AtomicUsize, Ordering, compiler_fence};
+            \\} }
+            \\use crate::prim::atomic::
+        ++ imports ++ ";\n" ++
+            \\fn swap_val(a: &AtomicUsize, ord: Ordering) -> usize {
+            \\    compiler_fence(ord);
+            \\    a.swap(5, ord)
+            \\}
+            \\#[test] fn check_swap() {
+            \\    let a = AtomicUsize::new(7);
+            \\    assert_eq!(swap_val(&a, Ordering::AcqRel), 7usize);
+            \\    assert_eq!(a.load(Ordering::Acquire), 5usize);
+            \\}
+        , .{ .include_tests = true });
+        defer ws.deinit(gpa);
+        try runLoweredTests(&ws, "check_", 1);
+    }
+}
+
+test "grouped imports through a reexported atomic module preserve swap types" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "atomic_module_reexport",
+        \\mod primitive { pub mod sync { pub use core::sync::atomic; } }
+        \\use crate::primitive::sync::atomic::{AtomicUsize, Ordering};
+        \\fn swap_val(a: &AtomicUsize, ord: Ordering) -> usize { a.swap(5, ord) }
+        \\#[test] fn check_swap() {
+        \\    let a = AtomicUsize::new(7);
+        \\    assert_eq!(swap_val(&a, Ordering::AcqRel), 7usize);
+        \\    assert_eq!(a.load(Ordering::Acquire), 5usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "atomic ordering flows through branches, parameters and patterns" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "atomic_order",
+        \\use core::sync::atomic::{AtomicUsize, Ordering};
+        \\fn read_order(order: Ordering) -> Ordering {
+        \\    match order {
+        \\        Ordering::Release => Ordering::Acquire,
+        \\        _ => Ordering::Relaxed,
+        \\    }
+        \\}
+        \\#[test] fn check_order() {
+        \\    let value = AtomicUsize::new(0);
+        \\    let order = if value.load(Ordering::Relaxed) == 0 { Ordering::Release } else { Ordering::Relaxed };
+        \\    value.store(7, order);
+        \\    core::sync::atomic::fence(order);
+        \\    assert_eq!(read_order(order), Ordering::Acquire);
+        \\    assert_eq!(read_order(Ordering::Relaxed), Ordering::Relaxed);
+        \\    assert_eq!(value.load(read_order(order)), 7usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "atomic compare exchange returns observed values and preserves state on failure" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "exchange",
+        \\use std::sync::atomic::{AtomicUsize, Ordering};
+        \\static STATE: AtomicUsize = AtomicUsize::new(3usize);
+        \\#[test] fn check_exchange() {
+        \\    assert_eq!(STATE.compare_exchange(3usize, 7usize, Ordering::AcqRel, Ordering::Acquire).unwrap(), 3usize);
+        \\    core::hint::spin_loop();
+        \\    match STATE.compare_exchange(3usize, 9usize, Ordering::SeqCst, Ordering::Relaxed) {
+        \\        Ok(_) => assert!(false),
+        \\        Err(old) => assert_eq!(old, 7usize),
+        \\    }
+        \\    assert!(STATE.compare_exchange_weak(3usize, 11usize, Ordering::Relaxed, Ordering::Relaxed).is_err());
+        \\    assert_eq!(STATE.load(Ordering::Acquire), 7usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "LazyLock initializes static strings and dependent borrowed choices once on demand" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "lazy_docs",
+        \\use std::sync::LazyLock;
+        \\use std::sync::atomic::{AtomicUsize, Ordering};
+        \\static CALLS: AtomicUsize = AtomicUsize::new(0usize);
+        \\fn make_title() -> String {
+        \\    CALLS.fetch_add(1usize, Ordering::Relaxed);
+        \\    "title".to_string()
+        \\}
+        \\static TITLE: LazyLock<String> = LazyLock::new(make_title);
+        \\fn doc_long() -> &'static str {
+        \\    static DOC: LazyLock<String> = LazyLock::new(|| {
+        \\        CALLS.fetch_add(1usize, Ordering::Relaxed);
+        \\        let mut doc = String::new();
+        \\        doc.push_str("links");
+        \\        doc
+        \\    });
+        \\    &DOC
+        \\}
+        \\fn doc_choices() -> &'static [&'static str] {
+        \\    static CHOICES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        \\        CALLS.fetch_add(1usize, Ordering::Relaxed);
+        \\        let mut names: Vec<String> = Vec::new();
+        \\        names.push("one".to_string());
+        \\        names.push("two".to_string());
+        \\        names
+        \\    });
+        \\    static BORROWED: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        \\        CALLS.fetch_add(1usize, Ordering::Relaxed);
+        \\        CHOICES.iter().map(|name| &**name).collect()
+        \\    });
+        \\    let direct: &'static [&'static str] = &BORROWED;
+        \\    assert_eq!(direct.len(), 2usize);
+        \\    &*BORROWED
+        \\}
+        \\#[test] fn check_docs() {
+        \\    assert_eq!(CALLS.load(Ordering::Relaxed), 0usize);
+        \\    assert_eq!(doc_long(), "links");
+        \\    assert_eq!(doc_long(), "links");
+        \\    assert_eq!(CALLS.load(Ordering::Relaxed), 1usize);
+        \\    assert_eq!(doc_choices().len(), 2usize);
+        \\    assert_eq!(doc_choices()[0], "one");
+        \\    assert_eq!(doc_choices()[1], "two");
+        \\    assert_eq!(CALLS.load(Ordering::Relaxed), 3usize);
+        \\    assert_eq!(std::sync::LazyLock::force(&TITLE).as_str(), "title");
+        \\    assert_eq!(TITLE.as_str(), "title");
+        \\    assert_eq!(CALLS.load(Ordering::Relaxed), 4usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "OnceLock rejects replacement and get_mut borrows the stored value" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "once_methods",
+        \\use std::sync::OnceLock;
+        \\use std::cell::OnceCell;
+        \\#[test] fn check_lock() {
+        \\    let mut cell: OnceLock<u64> = OnceLock::new();
+        \\    assert!(cell.get().is_none());
+        \\    assert!(cell.get_mut().is_none());
+        \\    cell.set(11u64).unwrap();
+        \\    if let Err(value) = cell.set(22u64) {
+        \\        assert_eq!(*cell.get().unwrap(), 11u64);
+        \\        *cell.get_mut().unwrap() = value;
+        \\    }
+        \\    assert_eq!(*cell.get().unwrap(), 22u64);
+        \\}
+        \\#[test] fn check_cell() {
+        \\    let mut cell: OnceCell<u64> = OnceCell::default();
+        \\    assert_eq!(*cell.get_or_init(|| 3u64), 3u64);
+        \\    assert_eq!(*cell.get_or_init(|| 4u64), 3u64);
+        \\    assert_eq!(cell.take().unwrap(), 3u64);
+        \\    assert!(cell.get().is_none());
+        \\    cell.set(5u64).unwrap();
+        \\    assert_eq!(cell.into_inner().unwrap(), 5u64);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 2);
+}
+
+test "lower regression parallelism" {
+    const gpa = std.testing.allocator;
+    const expected = try std.fmt.allocPrint(gpa, "{d}usize", .{try std.Thread.getCpuCount()});
+    defer gpa.free(expected);
+    const source = try std.mem.replaceOwned(u8, gpa,
+        \\#[test] fn check_parallelism() {
+        \\    let count = std::thread::available_parallelism().map_or(0, |n| n.get());
+        \\    assert!(count >= 1usize);
+        \\    assert_eq!(count, EXPECTED);
+        \\}
+    , "EXPECTED", expected);
+    defer gpa.free(source);
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "parallelism", source, .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "lower regression scope" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "scope",
+        \\#[test] fn check_scope() {
+        \\    let mut a = 0usize;
+        \\    let mut b = 0usize;
+        \\    std::thread::scope(|s| {
+        \\        s.spawn(|| { a += 1; });
+        \\        let h = s.spawn(|| { b += 1; });
+        \\        h.join().unwrap();
+        \\    });
+        \\    assert_eq!(a, 1usize);
+        \\    assert_eq!(b, 1usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "Rung 9: AtomicPtr, UnsafeCell, thread_local!, Mutex::try_lock, and dyn io::Read" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "rung9_ptr",
+        \\use std::cell::UnsafeCell;
+        \\use std::sync::atomic::{AtomicPtr, Ordering};
+        \\use std::sync::Mutex;
+        \\thread_local! { static TL_VAL: usize = 99; }
+        \\fn read_pair(read_from: &mut dyn std::io::Read) {
+        \\    let mut buf = [0u8; 2];
+        \\    assert_eq!(read_from.read(&mut buf).unwrap(), 2usize);
+        \\    assert_eq!(buf[0], b'a');
+        \\    assert_eq!(buf[1], b'b');
+        \\}
+        \\#[test] fn check_ptr() {
+        \\    let slot: AtomicPtr<usize> = AtomicPtr::new(core::ptr::null_mut());
+        \\    let raw = Box::into_raw(Box::new(42usize));
+        \\    let old = slot.compare_exchange(core::ptr::null_mut(), raw, Ordering::SeqCst, Ordering::SeqCst).unwrap();
+        \\    assert!(old.is_null());
+        \\    let ptr = slot.compare_exchange(raw, core::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst).unwrap();
+        \\    unsafe {
+        \\        assert_eq!(*ptr.as_ref().unwrap(), 42usize);
+        \\        let owned = Box::from_raw(ptr);
+        \\        assert_eq!(*owned, 42usize);
+        \\    }
+        \\    let cell = UnsafeCell::new(None::<usize>);
+        \\    unsafe { *cell.get() = Some(7); }
+        \\    assert_eq!(cell.into_inner(), Some(7));
+        \\    assert_eq!(TL_VAL.with(|v| *v), 99usize);
+        \\    assert!(Mutex::new(10usize).try_lock().is_ok());
+        \\    let mut input: &[u8] = b"abc".as_slice();
+        \\    read_pair(&mut input);
+        \\    assert_eq!(input.len(), 1usize);
+        \\    assert_eq!(input[0], b'c');
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "AtomicPtr load preserves the raw receiver for an aggregate pointee" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "lazy_poll",
+        \\use std::sync::atomic::{AtomicPtr, Ordering};
+        \\struct Lazy<T, F> { data: AtomicPtr<T>, create: F }
+        \\impl<T, F> Lazy<T, F> {
+        \\    fn poll(&self) -> Option<&T> {
+        \\        let ptr = self.data.load(Ordering::Acquire);
+        \\        if ptr.is_null() { return None; }
+        \\        Some(unsafe { &*ptr })
+        \\    }
+        \\}
+        \\#[test] fn check_poll() {
+        \\    let mut value: Option<usize> = None;
+        \\    let lazy: Lazy<Option<usize>, usize> = Lazy {
+        \\        data: AtomicPtr::new(core::ptr::null_mut()), create: 0usize,
+        \\    };
+        \\    assert!(lazy.poll().is_none());
+        \\    lazy.data.store(&mut value as *mut Option<usize>, Ordering::Release);
+        \\    assert!(lazy.poll().is_some());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "AtomicIsize get_mut aliases the slot read by load" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "atomic_slot",
+        \\use core::sync::atomic::{AtomicIsize, Ordering};
+        \\#[test] fn check_slot() {
+        \\    let mut counter = AtomicIsize::new(5isize);
+        \\    let slot = counter.get_mut();
+        \\    assert_eq!(*slot, 5isize);
+        \\    *slot = -7isize;
+        \\    assert_eq!(counter.load(Ordering::Relaxed), -7isize);
+        \\    *AtomicIsize::get_mut(&mut counter) = 9isize;
+        \\    assert_eq!(counter.load(Ordering::Relaxed), 9isize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
