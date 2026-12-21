@@ -17,9 +17,19 @@ const CALLER_REGS = [_]u5{ 9, 10, 11, 12, 13, 14, 15 };
 const CALLEE_REGS_NATIVE = [_]u5{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 const CALLEE_REGS_SFI = [_]u5{ 19, 20, 21, 22 };
 
+fn freePartner(loc: Loc, start: u32, free_at: *const [32]u32, caller: []const u5, callee: []const u5) ?u5 {
+    if (loc.tag != .reg) return null;
+    const r: u5 = @intCast(loc.val);
+    if (free_at[r] > start) return null;
+    if (std.mem.findScalar(u5, caller, r) != null or std.mem.findScalar(u5, callee, r) != null) return r;
+    return null;
+}
+
 pub const Allocation = struct {
     locs: []Loc,
     use_count: []u32,
+    single_user: []u32,
+    iv_end: []u32,
     saved_callee: [12]u5,
     saved_callee_len: usize,
     has_calls: bool,
@@ -49,25 +59,44 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
     @memset(use_count, 0);
     @memset(use_weight, 0);
     @memset(loop_depth, 0);
-    if (mode == .native) {
-        for (func.blocks.items, 0..) |blk, b_idx| {
-            const term = blk.inst_end - 1;
-            const targets: [2]BlockId = switch (ops[term]) {
-                .jump => .{ auxs[term], NONE },
-                .branch => .{ rhss[term], auxs[term] },
-                else => .{ NONE, NONE },
-            };
-            for (targets) |tgt| {
-                if (tgt <= b_idx) {
-                    loop_depth[tgt] +%= 1;
-                    if (b_idx + 1 < n_blocks) loop_depth[b_idx + 1] -%= 1;
+    const single_user = try scratch.alloc(u32, if (mode == .native) n_insts else 0);
+    @memset(single_user, NONE);
+    const Hint = struct { phi: ValueId = NONE, depth: u32 = 0 };
+    const hints = try scratch.alloc(Hint, single_user.len);
+    @memset(hints, .{});
+    const headers = try scratch.alloc(bool, n_blocks);
+    @memset(headers, false);
+    if (mode == .native and n_blocks > 1) {
+        var dom = try @import("../../ir/opt/dom.zig").computeDominators(scratch, func);
+        defer dom.deinit(scratch);
+        const seen = try @import("../../l1_frontier.zig").DenseBitset.init(scratch, n_blocks);
+        const work = try scratch.alloc(BlockId, n_blocks);
+        for (dom.rpo_order) |header| {
+            for (func.predsOf(header)) |tail| {
+                if (!dom.dominates(header, tail)) continue;
+                headers[header] = true;
+                // Mark the header first so the reverse walk stops there,
+                // including when the latch is the header itself.
+                work[0] = header;
+                seen.set(header);
+                var len: usize = 1;
+                if (!seen.testAndSet(tail)) {
+                    work[len] = tail;
+                    len += 1;
+                }
+                var cursor: usize = 1;
+                while (cursor < len) : (cursor += 1) {
+                    for (func.predsOf(work[cursor])) |pred| {
+                        if (dom.rpo_num[pred] == NONE or seen.testAndSet(pred)) continue;
+                        work[len] = pred;
+                        len += 1;
+                    }
+                }
+                for (work[0..len]) |b| {
+                    loop_depth[b] +|= 1;
+                    seen.clear(b);
                 }
             }
-        }
-        var nesting: u32 = 0;
-        for (loop_depth) |*delta| {
-            nesting +%= delta.*;
-            delta.* = @min(8, nesting);
         }
     }
 
@@ -88,6 +117,7 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
         heads: []u32,
         list: std.ArrayListUnmanaged(CrossUse) = .empty,
         counts: []u32,
+        users: []u32,
         weights: []u32,
         depths: []const u32,
         starts: []u32,
@@ -101,8 +131,9 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
                 try self.list.append(self.alloc, .{ .block = @intCast(block), .next = self.heads[v] });
                 self.heads[v] = @intCast(self.list.items.len - 1);
             }
+            if (self.users.len != 0) self.users[v] = pos;
             self.counts[v] +|= 1;
-            self.weights[v] +|= @as(u32, 1) << @intCast(self.depths[block] * 3);
+            self.weights[v] +|= @as(u32, 1) << @intCast(@min(self.depths[block] *| 3, 16));
             self.ends[v] = @max(self.ends[v], pos);
             if (pos < v) self.unordered.* = true;
             self.starts[v] = @min(self.starts[v], pos);
@@ -115,6 +146,7 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
         .entry_has_preds = entry_has_preds,
         .heads = try scratch.alloc(u32, if (n_blocks > 1 or entry_has_preds) n_insts else 0),
         .counts = use_count,
+        .users = single_user,
         .weights = use_weight,
         .depths = loop_depth,
         .starts = iv_start,
@@ -216,10 +248,23 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
                     for (func.phiArgsOf(i)) |inc| {
                         const pred_end = func.blocks.items[inc.block].inst_end - 1;
                         try uses.record(inc.block, inc.value, pred_end);
+                        if (inc.value < hints.len) {
+                            single_user[inc.value] = i;
+                            const hint = &hints[inc.value];
+                            if (hint.phi == NONE or loop_depth[inc.block] > hint.depth)
+                                hint.* = .{ .phi = i, .depth = loop_depth[inc.block] };
+                        }
                     }
                 },
                 else => {},
             }
+        }
+    }
+
+    for (func.blocks.items, headers) |blk, header| {
+        if (!header) continue;
+        for (blk.inst_start..blk.inst_end) |v| {
+            if (ops[v] == .phi) use_weight[v] *|= 2;
         }
     }
 
@@ -382,28 +427,40 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
         if (!ops[i].producesValue() or ops[i] == .stack_alloc) continue;
         const cur_start = iv_start[i];
 
+        const eligible: []const u5 = if (crosses_call[i] == 0) caller_pool else &.{};
         var chosen: ?u5 = null;
-        if (crosses_call[i] == 0) {
-            for (caller_pool) |r| {
+        if (mode == .native) {
+            // Only reuse a partner whose interval has ended. Check both
+            // directions since scan order can differ from definition order.
+            var depth: u32 = 0;
+            const hint = hints[i];
+            if (hint.phi != NONE) {
+                chosen = freePartner(locs[hint.phi], cur_start, &reg_free_at, eligible, callee_pool);
+                depth = hint.depth;
+            }
+            if (ops[i] == .phi) {
+                for (func.phiArgsOf(i)) |inc| {
+                    if (inc.value >= n_insts or (chosen != null and loop_depth[inc.block] <= depth)) continue;
+                    chosen = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
+                    depth = loop_depth[inc.block];
+                }
+            }
+        }
+        for ([_][]const u5{ eligible, callee_pool }) |pool| {
+            if (chosen != null) break;
+            for (pool) |r| {
                 if (reg_free_at[r] <= cur_start) {
                     chosen = r;
                     break;
                 }
             }
         }
-        if (chosen == null) {
-            for (callee_pool) |r| {
-                if (reg_free_at[r] <= cur_start) {
-                    chosen = r;
-                    used_callee_mask |= (@as(u32, 1) << r);
-                    break;
-                }
-            }
+        if (chosen) |r| {
+            if (std.mem.findScalar(u5, callee_pool, r) != null) used_callee_mask |= @as(u32, 1) << r;
         }
 
         if (mode == .native and chosen == null) {
             var victim = i;
-            const eligible: []const u5 = if (crosses_call[i] == 0) caller_pool else &.{};
             for ([_][]const u5{ eligible, callee_pool }) |pool| {
                 for (pool) |r| {
                     const v = active_vreg[r];
@@ -488,6 +545,8 @@ pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode) Co
     return .{
         .locs = locs,
         .use_count = use_count,
+        .single_user = single_user,
+        .iv_end = iv_end,
         .saved_callee = saved_callee,
         .saved_callee_len = saved_callee_len,
         .has_calls = has_calls,

@@ -36,7 +36,7 @@ pub fn emitFuelCheck(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), s
     try code.append(allocator, enc.NOP);
 }
 
-pub fn emitImm64(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u5, val: u64) !void {
+pub fn emitImm64(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u5, val: u64, mode: CodegenMode) !void {
     if (val == 0) {
         try code.append(allocator, enc.movz(rd, 0, 0));
         return;
@@ -44,6 +44,14 @@ pub fn emitImm64(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u
     if (val == std.math.maxInt(u64)) {
         try code.append(allocator, enc.movn(rd, 0, 0));
         return;
+    }
+    if (mode == .native) {
+        // Normalize to the first nonzero halfword to test MOVZ and MOVN.
+        const shift: u6 = @intCast(@ctz(val) & 0x30);
+        if (val >> shift <= 0xffff) return code.append(allocator, enc.movz(rd, @intCast(val >> shift), @intCast(shift >> 4)));
+        const inv_shift: u6 = @intCast(@ctz(~val) & 0x30);
+        if (~val >> inv_shift <= 0xffff) return code.append(allocator, enc.movn(rd, @intCast(~val >> inv_shift), @intCast(inv_shift >> 4)));
+        if (enc.encodeLogicalImm64(val)) |imm| return code.append(allocator, enc.orrImm(rd, types.XZR, imm));
     }
     var emitted = false;
     inline for (0..4) |hw_usize| {
@@ -96,7 +104,7 @@ pub fn emitLoadFromLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32),
     switch (loc.tag) {
         .reg => return @intCast(loc.val),
         .remat => {
-            try emitImm64(allocator, code, scratch, func.constValueAt(loc.val));
+            try emitImm64(allocator, code, scratch, func.constValueAt(loc.val), mode);
             return scratch;
         },
         .spill => {
@@ -110,6 +118,12 @@ pub fn emitLoadFromLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32),
         },
         .none => return error.UnallocatedValue,
     }
+}
+
+/// Only for operands where register 31 denotes the zero register.
+pub fn emitLoadFromLocZero(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, loc: Loc, scratch: u5) !u5 {
+    if (mode == .native and loc.tag == .remat and func.constValueAt(loc.val) == 0) return types.XZR;
+    return emitLoadFromLoc(allocator, code, func, mode, loc, scratch);
 }
 
 pub fn emitStoreToLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), loc: Loc, src_reg: u5) !void {
@@ -138,6 +152,8 @@ pub fn emitAddImmLarge(allocator: Allocator, code: *std.ArrayListUnmanaged(u32),
     }
 }
 
+// SFI stack accesses pass memoryOffset alignment checks and spills are
+// eight-byte aligned, so only native accesses need unscaled addressing.
 pub fn emitLoadMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op: Op, rt: u5, base: u5, offset: u32) !void {
     switch (op) {
         .load8 => {
@@ -151,6 +167,8 @@ pub fn emitLoadMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op:
         .load32 => {
             if ((offset & 3) == 0 and (offset >> 2) <= 4095) {
                 try code.append(allocator, enc.ldr32Imm(rt, base, @intCast(offset >> 2)));
+            } else if (offset <= 255) {
+                try code.append(allocator, enc.ldurW(rt, base, @intCast(offset)));
             } else {
                 try emitAddImmLarge(allocator, code, SCR2, base, offset);
                 try code.append(allocator, enc.ldr32Imm(rt, SCR2, 0));
@@ -159,6 +177,8 @@ pub fn emitLoadMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op:
         .load64 => {
             if ((offset & 7) == 0 and (offset >> 3) <= 4095) {
                 try code.append(allocator, enc.ldr64Imm(rt, base, @intCast(offset >> 3)));
+            } else if (offset <= 255) {
+                try code.append(allocator, enc.ldur(rt, base, @intCast(offset)));
             } else {
                 try emitAddImmLarge(allocator, code, SCR2, base, offset);
                 try code.append(allocator, enc.ldr64Imm(rt, SCR2, 0));
@@ -181,6 +201,8 @@ pub fn emitStoreMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op
         .store32 => {
             if ((offset & 3) == 0 and (offset >> 2) <= 4095) {
                 try code.append(allocator, enc.str32Imm(rt, base, @intCast(offset >> 2)));
+            } else if (offset <= 255) {
+                try code.append(allocator, enc.sturW(rt, base, @intCast(offset)));
             } else {
                 try emitAddImmLarge(allocator, code, SCR2, base, offset);
                 try code.append(allocator, enc.str32Imm(rt, SCR2, 0));
@@ -189,6 +211,8 @@ pub fn emitStoreMem(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), op
         .store64 => {
             if ((offset & 7) == 0 and (offset >> 3) <= 4095) {
                 try code.append(allocator, enc.str64Imm(rt, base, @intCast(offset >> 3)));
+            } else if (offset <= 255) {
+                try code.append(allocator, enc.stur(rt, base, @intCast(offset)));
             } else {
                 try emitAddImmLarge(allocator, code, SCR2, base, offset);
                 try code.append(allocator, enc.str64Imm(rt, SCR2, 0));

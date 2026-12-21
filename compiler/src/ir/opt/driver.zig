@@ -1,4 +1,7 @@
 const ssa = @import("../ssa.zig");
+const cfg = @import("cfg.zig");
+const licm = @import("licm.zig");
+const sroa = @import("sroa.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const l1 = @import("../../l1_frontier.zig");
@@ -43,11 +46,34 @@ fn optimizeStandalone(comptime level: OptLevel, allocator: Allocator, func: *Fun
 }
 
 fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: *l1.L1ScratchSlab, module: ?*const Module, layout: bool) !OptStats {
-    // Giant functions benefit from a linear prepass followed by dominator GVN.
-    if (level == .dev or func.insts.len <= 32768) return optimizePass(level, allocator, func, slab.allocator(), module, layout);
-    var total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false);
-    slab.reset();
+    if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), module, layout);
+    var total: OptStats = .{};
+    if (func.insts.len == 0 or func.blocks.items.len == 0) return total;
+    if (func.insts.len > 32768) {
+        total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false);
+        slab.reset();
+    }
+
+    // Reuse the worker slab between phases. Only repeat GVN and DCE when
+    // rewrites exposed new copies, arithmetic or dead stores.
     mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+    slab.reset();
+    const cfg_changed = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
+    slab.reset();
+    const promoted = try sroa.runSroaWithScratch(allocator, func, slab.allocator());
+    slab.reset();
+    if (cfg_changed or promoted) {
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+        slab.reset();
+        // Forwarded loads and pruned phis can make a second branch constant.
+        // Remove its dead edge before computing natural loops.
+        _ = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
+        slab.reset();
+    }
+    if (try licm.runLicmWithScratch(allocator, func, slab.allocator())) {
+        slab.reset();
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+    }
     return total;
 }
 

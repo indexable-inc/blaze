@@ -221,6 +221,10 @@ pub inline fn orrReg(rd: u5, rn: u5, rm: u5) u32 {
     return 0xAA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
 }
 
+pub inline fn mvnReg(rd: u5, rn: u5) u32 {
+    return 0xAA20_03E0 | (@as(u32, rn) << 16) | rd;
+}
+
 pub inline fn eorReg(rd: u5, rn: u5, rm: u5) u32 {
     return 0xCA00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd;
 }
@@ -384,4 +388,132 @@ pub inline fn adrp(rd: u5, page_delta: i21) u32 {
     const immlo: u32 = u21_bits & 0x3;
     const immhi: u32 = (u21_bits >> 2) & 0x7FFFF;
     return 0x9000_0000 | (immlo << 29) | (immhi << 5) | rd;
+}
+
+pub inline fn csetm(rd: u5, cond: Cond) u32 {
+    return 0xDA9F_03E0 | (@as(u32, @backingInt(cond.invert())) << 12) | rd;
+}
+
+pub inline fn ubfx(rd: u5, rn: u5, lsb: u6, width: u6) u32 {
+    const last = lsb + (width - 1);
+    return 0xD340_0000 | (@as(u32, lsb) << 16) | (@as(u32, last) << 10) | (@as(u32, rn) << 5) | rd;
+}
+
+pub const LogicalImm64 = struct {
+    n: u1,
+    immr: u6,
+    imms: u6,
+
+    inline fn bits(self: LogicalImm64) u32 {
+        return (@as(u32, self.n) << 22) | (@as(u32, self.immr) << 16) | (@as(u32, self.imms) << 10);
+    }
+};
+
+pub fn encodeLogicalImm64(val: u64) ?LogicalImm64 {
+    const std = @import("std");
+    // Rotate the first circular run to bit zero. The next run's start
+    // determines the only possible element width (ctz(0) gives 64).
+    const starts = val & ~std.math.rotl(u64, val, 1);
+    if (starts == 0) return null;
+    const start: u6 = @intCast(@ctz(starts));
+    const normalized = std.math.rotr(u64, val, start);
+    const ones: u6 = @intCast(@ctz(~normalized));
+    const width = @ctz(normalized & (normalized + 1));
+    if (width & (width - 1) != 0) return null;
+    if (width != 64 and std.math.rotr(u64, val, width) != val) return null;
+
+    // DecodeBitMasks takes log2(width) from the highest set bit of N:~imms.
+    const levels: u6 = @intCast(width - 1);
+    return .{
+        .n = @intFromBool(width == 64),
+        .immr = (@as(u6, 0) -% start) & levels,
+        .imms = ~(levels | (levels << 1)) | (ones - 1),
+    };
+}
+
+pub inline fn addRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
+    return addReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+}
+
+pub inline fn subRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
+    return subReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+}
+
+pub inline fn orrRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
+    return orrReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+}
+
+pub inline fn andRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
+    return andReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+}
+
+pub inline fn eorRegShift(rd: u5, rn: u5, rm: u5, lsr: bool, amount: u6) u32 {
+    return eorReg(rd, rn, rm) | (@as(u32, @intFromBool(lsr)) << 22) | (@as(u32, amount) << 10);
+}
+
+pub inline fn andImm(rd: u5, rn: u5, imm: LogicalImm64) u32 {
+    return 0x9200_0000 | imm.bits() | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn orrImm(rd: u5, rn: u5, imm: LogicalImm64) u32 {
+    return 0xB200_0000 | imm.bits() | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn eorImm(rd: u5, rn: u5, imm: LogicalImm64) u32 {
+    return 0xD200_0000 | imm.bits() | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn ldur(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0xF840_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn ldurW(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0xB840_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn ldurb(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0x3840_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn stur(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0xF800_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn sturW(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0xB800_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn sturb(rt: u5, rn: u5, simm9: i9) u32 {
+    const offset: u32 = @as(u9, @bitCast(simm9));
+    return 0x3800_0000 | (offset << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+// option=011 selects Xm, S scales by log2(access size).
+inline fn indexed(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
+    return 0x6800 | (@as(u32, rm) << 16) | (@as(u32, @intFromBool(shifted)) << 12) | (@as(u32, rn) << 5) | rt;
+}
+
+pub inline fn ldrRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
+    return 0xF860_0000 | indexed(rt, rn, rm, shifted);
+}
+
+pub inline fn ldrWRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
+    return 0xB860_0000 | indexed(rt, rn, rm, shifted);
+}
+
+pub inline fn strRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
+    return 0xF820_0000 | indexed(rt, rn, rm, shifted);
+}
+
+pub inline fn strWRegShift(rt: u5, rn: u5, rm: u5, shifted: bool) u32 {
+    return 0xB820_0000 | indexed(rt, rn, rm, shifted);
+}
+
+pub inline fn strbReg(rt: u5, rn: u5, rm: u5) u32 {
+    return 0x3820_0000 | indexed(rt, rn, rm, false);
 }
