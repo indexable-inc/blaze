@@ -363,7 +363,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         if (try artifact_cache.restore(c, key, output.?, executable, stats)) {
             stats.preparse_hits += 1;
             const end = Io.Clock.Timestamp.now(io, .boot);
-            if (show_stats) try stdout.print("blaze build: preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 inputs={d} discovery_ns={d} hash_ns={d} daemon_ns={d} daemon_hit={} cache_hit_ns={d} reused={d} raw={d} disk={d} total_ms={d:.3}\n", .{ stats.file_count, stats.discovery_ns, stats.hash_ns, stats.daemon_ns, stats.daemon_hit, stats.hit_ns.?, stats.reused, stats.raw, stats.disk, elapsedMs(t0, end) });
+            if (show_stats) try stdout.print("blaze build: preparse_hits=1 lex_parse_ms=0.000 sema_ms=0.000 lower_ms=0.000 opt_ms=0.000 codegen_ms=0.000 emit_ms={d:.3} inputs={d} discovery_ns={d} hash_ns={d} daemon_ns={d} daemon_hit={} cache_hit_ns={d} reused={d} raw={d} disk={d} total_ms={d:.3}\n", .{ @as(f64, @floatFromInt(stats.materialize_ns)) / 1e6, stats.file_count, stats.discovery_ns, stats.hash_ns, stats.daemon_ns, stats.daemon_hit, stats.hit_ns.?, stats.reused, stats.raw, stats.disk, elapsedMs(t0, end) });
             if (unified) try emitReport(.{ .header = .{ .command = "build", .subject = std.fs.path.basename(output.?), .summary = "Restored cached binary", .status = .ok, .total_ms = elapsedMs(t0, end) } });
             return 0;
         }
@@ -595,7 +595,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             } else {
                 const bytes = try macho.emitExecutable(gpa, &compiled, entry_id, ident);
                 defer gpa.free(bytes);
-                try artifact_cache.emit(io, abs_out, bytes, true);
+                try macho.publishImage(tmp, io, abs_out, bytes);
                 if (options.dsym) try saveDebug(tmp, io, options.load.environ, abs_out, bytes, &ws, &res, &lowered, origins.?, compiled.fn_byte_offsets.items);
                 if (artifact) |key| try cache.?.putExecutable(key, bytes);
             }

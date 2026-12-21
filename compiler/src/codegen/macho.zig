@@ -573,13 +573,12 @@ pub fn writeExecutableFile(
     try publishImage(allocator, io, path, bytes);
 }
 
-fn publishImage(allocator: Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
+pub fn publishImage(allocator: Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
     // Write to a fresh sibling temporary file and atomically rename into `path`.
     // This preserves any existing binary on failure AND guarantees a brand-new inode
     // so macOS never reuses a stale kernel code-signature (`csblob`) cache entry.
-    var nonce: u64 = 0;
-    io.random(std.mem.asBytes(&nonce));
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.blaze.{x}.tmp", .{ path, nonce });
+    const pid = if (@import("builtin").os.tag == .windows) std.os.windows.GetCurrentProcessId() else std.c.getpid();
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.blaze-tmp.{d}", .{ path, pid });
     defer allocator.free(tmp_path);
 
     {
@@ -697,8 +696,6 @@ pub const FnPatch = struct {
 };
 pub const DeltaStats = struct { dirty_pages: usize };
 
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
-
 /// Publish a fresh inode only after every modified page has been signed.
 /// Source-order slots let us coalesce pages with constant scratch per patch.
 pub fn patchDeltaExecutable(allocator: Allocator, io: std.Io, base_path: []const u8, out_path: []const u8, layout: DeltaLayout, patches: []const FnPatch) !DeltaStats {
@@ -722,12 +719,7 @@ pub fn patchDeltaExecutable(allocator: Allocator, io: std.Io, base_path: []const
     io.random(std.mem.asBytes(&nonce));
     const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.blaze.{x}.tmp", .{ out_path, nonce }, 0);
     defer allocator.free(tmp);
-    if (@import("builtin").os.tag == .macos) {
-        if (std.mem.indexOfScalar(u8, base_path, 0) != null or std.mem.indexOfScalar(u8, out_path, 0) != null) return error.InvalidPath;
-        const src = try allocator.dupeSentinel(u8, base_path, 0);
-        defer allocator.free(src);
-        if (clonefile(src, tmp, 0) != 0) return error.CloneFailed;
-    } else try dir.copyFile(base_path, dir, tmp, io, .{ .replace = false });
+    try @import("../store/artifact_cache.zig").cloneOrCopyFile(io, base_path, tmp);
     errdefer dir.deleteFile(io, tmp) catch |err| std.log.err("cleanup {s}: {s}", .{ tmp, @errorName(err) });
     var dirty: usize = 0;
     {

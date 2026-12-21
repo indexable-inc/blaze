@@ -110,6 +110,7 @@ pub const Stats = struct {
     dep_reused: usize = 0,
     delta_applied: bool = false,
     dirty_pages: usize = 0,
+    materialize_ns: i96 = 0,
     hit_ns: ?i96 = null,
     raw: usize = 0,
     disk: usize = 0,
@@ -255,10 +256,12 @@ pub fn restore(cache: ArtifactCache, key: Key, path: Bytes, exec: bool, stats: *
     const start = Io.Clock.Timestamp.now(cache.io, .boot);
     const id = try journal.lookup(cache.a, cache.io, cache.dir, key.valId()) orelse return false;
     if (exec) {
-        const size = images.restore(cache.io, cache.dir, id, path) catch |err| switch (err) {
+        const before = Io.Clock.Timestamp.now(cache.io, .boot);
+        const size = cloneOrCopyFile(cache.io, CachedImage{ .dir = cache.dir, .id = id }, path) catch |err| switch (err) {
             error.FileNotFound, error.Corrupt => return false,
             else => return err,
         };
+        stats.materialize_ns = before.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
         stats.raw = size;
         stats.disk = size;
         stats.artifact = id;
@@ -271,7 +274,9 @@ pub fn restore(cache: ArtifactCache, key: Key, path: Bytes, exec: bool, stats: *
     stats.raw = hit.bytes.len;
     stats.disk = hit.extent.mapping.len;
     stats.artifact = id;
+    const before = Io.Clock.Timestamp.now(cache.io, .boot);
     try emit(cache.io, path, hit.bytes, exec);
+    stats.materialize_ns = before.durationTo(Io.Clock.Timestamp.now(cache.io, .boot)).raw.toNanoseconds();
     return true;
 }
 
@@ -521,3 +526,24 @@ pub const Probe = struct {
         return id;
     }
 };
+
+extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+const CachedImage = struct { dir: Io.Dir, id: ValId };
+
+/// Cached images stay pinned to the verified descriptor through rename.
+/// Delta writers own a unique sibling and publish it only after re-signing.
+pub fn cloneOrCopyFile(io: Io, src: anytype, dst: anytype) !if (@TypeOf(src) == CachedImage) usize else void {
+    if (@TypeOf(src) == CachedImage) return images.restore(io, src.dir, src.id, dst);
+    if (builtin.os.tag == .macos) {
+        if (std.mem.indexOfScalar(u8, src, 0) != null or std.mem.indexOfScalar(u8, dst, 0) != null) return error.InvalidPath;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{src}, 0);
+        switch (std.posix.errno(clonefile(path, dst, 0))) {
+            .SUCCESS => return,
+            .XDEV, .OPNOTSUPP => {},
+            else => return error.CloneFailed,
+        }
+    }
+    const dir = Io.Dir.cwd();
+    try dir.copyFile(src, dir, dst, io, .{ .replace = false });
+}

@@ -57,9 +57,6 @@ const CompileBatch = struct {
     output: opt.OutputAllocator,
     failures: []?anyerror,
 
-    fn classify(batch: *CompileBatch, i: usize, _: *work_pool.WorkerCtx) void {
-        batch.results[i].is_leaf = leaf(&batch.module.functions.items[i]);
-    }
     fn leaf(f: *const ssa.Function) bool {
         for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
         return true;
@@ -84,9 +81,22 @@ const CompileBatch = struct {
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 
-    // Kahn's algorithm on reverse call edges. Leaves already emitted (possibly
-    // fused with optimization) need no edges. Publish only after workers join.
     fn callers(batch: *CompileBatch, a: Allocator, team: ?*work_pool.WorkPool, order: []usize, masks: []u32) CodegenError!void {
+        if (team != null) {
+            // Only publish leaf masks after workers join. Non-leaf targets
+            // retain the full ABI throughout the parallel caller pass.
+            var count: usize = 0;
+            for (batch.results, 0..) |*result, i| {
+                if (result.is_leaf) {
+                    masks[i] = result.clobber_mask;
+                } else {
+                    order[count] = i;
+                    count += 1;
+                }
+            }
+            return batch.dispatch(team, order[0..count]);
+        }
+        // Small serial modules propagate transitive masks without pool barriers.
         const Node = struct {
             remaining: usize = 0,
             callers: std.ArrayListUnmanaged(ssa.FnId) = .empty,
@@ -115,7 +125,7 @@ const CompileBatch = struct {
         var start: usize = 0;
         while (start < end) {
             const jobs = order[start..end];
-            try batch.dispatch(if (jobs.len == 1) null else team, jobs);
+            try batch.dispatch(null, jobs);
             start = end;
             for (jobs) |i| {
                 masks[i] = batch.results[i].clobber_mask;
@@ -208,14 +218,9 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         @memset(failures, null);
         var batch = CompileBatch{ .module = module, .mode = mode, .arenas = workers, .results = results, .ipra = .{ .callee_clobbers = masks }, .pending = pending, .output = .{ .child = allocator }, .failures = failures };
         // Fused jobs classify after optimization. Emit leaves in the first pass.
-        if (!fused and masks != null) {
-            if (team) |t| t.parallelForSteal(count, &batch, CompileBatch.classify) else {
-                for (module.functions.items, results) |*f, *r| r.is_leaf = CompileBatch.leaf(f);
-            }
-        }
         var first: usize = 0;
-
-        for (results, 0..) |*r, i| {
+        for (module.functions.items, results, 0..) |*f, *r, i| {
+            if (!fused and masks != null) r.is_leaf = CompileBatch.leaf(f);
             if (fused or masks == null or r.is_leaf) {
                 order[first] = i;
                 first += 1;
