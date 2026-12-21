@@ -107,6 +107,9 @@ pub const Stats = struct {
     preparse_hits: usize = 0,
     mapped: usize = 0,
     reused: usize = 0,
+    dep_reused: usize = 0,
+    delta_applied: bool = false,
+    dirty_pages: usize = 0,
     hit_ns: ?i96 = null,
     raw: usize = 0,
     disk: usize = 0,
@@ -148,29 +151,59 @@ fn recover(cache: ArtifactCache, id: ValId) !?Hit {
     };
 }
 
-// The loader has already expanded macros. Cache the ordered export signatures
-// and body identities separately so an edit need only reslice changed files.
-pub fn cacheExports(cache: ArtifactCache, ws: *const ws_api.Workspace, compiler: ValId, stats: *Stats) !void {
-    const keys = try cache.a.alloc(ValId, ws.files.len);
-    defer cache.a.free(keys);
-    const files = try cache.a.alloc(usize, ws.files.len);
-    defer cache.a.free(files);
+// One shard per dependency. Files can be interleaved by the parallel
+// loader. Keep module order and group once, without scanning per crate.
+pub fn cacheExports(cache: ArtifactCache, ws: *const ws_api.Workspace, compiler: ValId, mode: Bytes, stats: *Stats) !void {
+    if (ws.crates.len <= 1) return;
+    var scratch = std.heap.ArenaAllocator.init(cache.a);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const groups = try tmp.alloc(std.ArrayList(usize), ws.crates.len);
+    @memset(groups, .empty);
+    for (ws.files.items(.crate_id), 0..) |id, i| {
+        if (id != 0) try groups[id].append(tmp, i);
+    }
+    const keys = try tmp.alloc(ValId, groups.len);
+    const files = try tmp.alloc([]const usize, groups.len);
     var count: usize = 0;
-    for (0..ws.files.len) |i| {
-        const file = ws.files.get(i);
-        if (file.crate_id == 0) continue;
-        const cfg = &file.ast.cfg_env;
+    for (groups, 0..) |group, id| {
+        if (group.items.len == 0) continue;
+        const crate = ws.crates.get(id);
+        var content = Hash.init(.{});
         var features = Hash.init(.{});
         features.update(&compiler);
-        inline for (.{ cfg.target_arch, cfg.target_os, cfg.target_family, cfg.target_env, cfg.target_pointer_width, cfg.target_endian, cfg.target_vendor, cfg.target_abi, cfg.panic_strategy, cfg.package_version orelse "" }) |s| addField(&features, s);
-        features.update(&.{ @intFromBool(cfg.is_test), @intFromBool(cfg.debug_assertions), @intFromBool(ws.include_tests) });
-        for (cfg.features) |s| addField(&features, s);
-        var config: ValId = undefined;
-        features.final(&config);
-        const key = Key{ .crate_name = ws.interner.get(ws.crates.items(.name)[file.crate_id]), .ver = "exports-v2", .content_blake3 = extents.hash(file.src), .features_hash = config };
-        const file_id = key.valId();
-        keys[count] = file_id;
-        files[count] = i;
+        addField(&features, mode);
+        addField(&features, ws.interner.get(crate.edition));
+        features.update(&.{@intFromBool(ws.include_tests)});
+        for (group.items) |i| {
+            const file = ws.files.get(i);
+            addField(&content, ws.interner.get(file.path));
+            const digest = if (std.mem.eql(u8, &file.content_id, &@import("../cas.zig").zero_id))
+                @import("../cas.zig").hashDomain("blaze.src.v1", file.src)
+            else
+                file.content_id;
+            content.update(&digest);
+            const cfg = &file.ast.cfg_env;
+            inline for (.{ cfg.target_arch, cfg.target_os, cfg.target_family, cfg.target_env, cfg.target_pointer_width, cfg.target_endian, cfg.target_vendor, cfg.target_abi, cfg.panic_strategy }) |s| addField(&features, s);
+            features.update(&.{ @intFromBool(cfg.is_test), @intFromBool(cfg.debug_assertions) });
+            // Features and package_version borrow loader scratch. Hash their
+            // actual export effects instead: expanded source above and cfg
+            // exclusions on the roots that appendDepExports traverses.
+            const roots = file.ast.rootItems();
+            features.update(std.mem.asBytes(&roots.len));
+            if (file.ast.cfg_disabled_nodes.count() != 0 or file.ast.cfg_test_nodes.count() != 0) {
+                for (roots, 0..) |node, ordinal| {
+                    if (file.ast.cfg_disabled_nodes.contains(node) or (!ws.include_tests and file.ast.cfg_test_nodes.contains(node)))
+                        features.update(std.mem.asBytes(&ordinal));
+                }
+            }
+            features.update(std.mem.asBytes(&roots.len));
+        }
+        var key = Key{ .crate_name = ws.interner.get(crate.name), .ver = "crate-exports-v3", .content_blake3 = undefined, .features_hash = undefined };
+        content.final(&key.content_blake3);
+        features.final(&key.features_hash);
+        keys[count] = key.valId();
+        files[count] = group.items;
         count += 1;
     }
     const results = try cache.a.alloc(?ValId, count);
@@ -180,13 +213,14 @@ pub fn cacheExports(cache: ArtifactCache, ws: *const ws_api.Workspace, compiler:
     defer dirty.deinit(cache.a);
     var changes: std.ArrayList(journal.Change) = .empty;
     defer changes.deinit(cache.a);
-    for (keys[0..count], files[0..count], results) |key, i, result| {
+    for (keys[0..count], files[0..count], results) |key, members, result| {
         if (result) |value| {
             if (try recover(cache, value)) |existing| {
                 var hit = existing;
                 defer hit.deinit();
                 if (hit.bytes.len != 0 and hit.bytes.ptr == hit.extent.mapping.ptr + hit.extent.rows[0].offset) stats.mapped += 1;
-                stats.reused += 1;
+                stats.reused += members.len;
+                stats.dep_reused += 1;
                 continue;
             }
         }
@@ -197,9 +231,13 @@ pub fn cacheExports(cache: ArtifactCache, ws: *const ws_api.Workspace, compiler:
             const a = arena.allocator();
             var entries: std.ArrayList(@import("item_store.zig").ExportEntry) = .empty;
             var names: std.StringHashMapUnmanaged(void) = .empty;
-            try @import("../sema/workspace.zig").appendDepExports(a, &entries, &names, ws, i, 0);
+            for (members, 0..) |i, ordinal| try ws_api.appendDepExports(a, &entries, &names, ws, i, ordinal);
             var table: std.ArrayList(u8) = .empty;
             for (entries.items) |entry| {
+                var name_len: [8]u8 = undefined;
+                std.mem.writeInt(u64, &name_len, entry.item_name.len, .little);
+                try table.appendSlice(a, &name_len);
+                try table.appendSlice(a, entry.item_name);
                 try table.appendSlice(a, &entry.sig_hash);
                 var len: [8]u8 = undefined;
                 std.mem.writeInt(u64, &len, entry.export_slice.len, .little);

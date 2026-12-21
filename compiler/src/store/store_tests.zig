@@ -618,3 +618,116 @@ test "store live run restores a JIT image before parsing and executes edited cod
     try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = "fn main() -> i32 { 8 }" });
     try t.expectEqual(8, try run(gpa, io, .empty, &.{path}, &sink.writer, false, dir));
 }
+
+test "store live build patches a signed Mach-O after one function edit" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const build = @import("../cli/build_cmd.zig");
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
+    defer dir.close(io);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sink = std.Io.Writer.Allocating.init(a);
+    var stats: artifact_cache.Stats = .{};
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const out = try std.fs.path.join(a, &.{ base, "program" });
+    const opts: build.BuildOptions = .{
+        .cache_dir = dir,
+        .cache_stats = &stats,
+        .silent = true,
+        .target = .{ .positional = try std.fs.path.join(a, &.{ base, "main.rs" }) },
+        .out = out,
+        .stats = false,
+    };
+    for ([_]u8{ 41, 42 }) |expected| {
+        const program = try std.fmt.allocPrint(a,
+            \\#[inline(never)] fn answer() -> i32 {{ {d} }}
+            \\fn main() -> i32 {{ answer() }}
+        , .{expected});
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = program });
+        try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+        try t.expectEqual(expected == 42, stats.delta_applied);
+        if (expected == 42) try t.expect(stats.dirty_pages > 0 and stats.dirty_pages <= 2);
+        const signature = try std.process.run(a, io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", out } });
+        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, signature.term);
+        const run = try std.process.run(a, io, .{ .argv = &.{out} });
+        try t.expectEqual(std.process.Child.Term{ .exited = expected }, run.term);
+        if (expected == 42) {
+            const patched = try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024));
+            var clean = opts;
+            clean.cache_dir = null;
+            try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, clean));
+            try t.expectEqualSlices(u8, patched, try tmp.dir.readFileAlloc(io, "program", a, .limited(1024 * 1024)));
+        }
+    }
+}
+
+test "store live build reuses one Cargo.lock dependency across a root edit" {
+    const build = @import("../cli/build_cmd.zig");
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try artifact_cache.ArtifactCache.openDir(io, tmp.dir);
+    defer dir.close(io);
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".cargo");
+    try tmp.dir.createDirPath(io, "vendor/util-1.0.0/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".cargo/config.toml", .data =
+        \\[source.crates-io]
+        \\replace-with = "local"
+        \\[source.local]
+        \\directory = "vendor"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\version = "1.0.0"
+        \\[dependencies]
+        \\util = "1"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data =
+        \\version = 4
+        \\[[package]]
+        \\name = "app"
+        \\version = "1.0.0"
+        \\dependencies = ["util"]
+        \\[[package]]
+        \\name = "util"
+        \\version = "1.0.0"
+        \\source = "registry+https://github.com/rust-lang/crates.io-index"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/util-1.0.0/Cargo.toml", .data =
+        \\[package]
+        \\name = "util"
+        \\version = "1.0.0"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/util-1.0.0/src/lib.rs", .data = "pub fn answer() -> i32 { 41 }" });
+    const root = "src/main.rs";
+    try tmp.dir.writeFile(io, .{ .sub_path = root, .data = "fn main() -> i32 { util::answer() }" });
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sink = std.Io.Writer.Allocating.init(a);
+    var stats: artifact_cache.Stats = .{};
+    const opts: build.BuildOptions = .{
+        .cache_dir = dir,
+        .cache_stats = &stats,
+        .silent = true,
+        .target = .{ .positional = try tmp.dir.realPathFileAlloc(io, root, a) },
+        .out = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "program" }),
+        .stats = false,
+        .load = .{ .resolve_cargo_lock = true },
+    };
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expectEqual(0, stats.dep_reused);
+    try tmp.dir.writeFile(io, .{ .sub_path = root, .data = "fn main() -> i32 { util::answer() + 1 }" });
+    try t.expectEqual(0, try build.emitBuild(gpa, io, &sink.writer, opts));
+    try t.expectEqual(0, stats.preparse_hits);
+    try t.expectEqual(1, stats.dep_reused);
+}

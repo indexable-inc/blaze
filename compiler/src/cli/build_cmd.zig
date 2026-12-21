@@ -304,7 +304,8 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const hint = if (!input.quiet and input.id == null and (show_stats or unified)) try input.hint(scratch.allocator(), ws.files.len, parse_ms) else null;
     if (show_stats) if (hint) |h| try legacyHint(h);
     const artifact = if (probe) |p| blk: {
-        try artifact_cache.cacheExports(p.c, &ws, p.index.features_hash, stats);
+        try artifact_cache.cacheExports(p.c, &ws, p.index.features_hash, mode, stats);
+        if (show_stats) try stdout.print("reused_deps={d}\n", .{stats.dep_reused});
         break :blk try p.record(&ws);
     } else null;
 
@@ -481,12 +482,20 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         } else {
             const entry_id = lowered.entry_fn orelse return diagnose("no `fn main` found in {s}", .{path});
             const ident = std.fs.path.basename(abs_out);
-            const bytes = try macho.emitExecutable(gpa, &compiled, entry_id, ident);
-            defer gpa.free(bytes);
-            try artifact_cache.emit(io, abs_out, bytes, true);
-            if (artifact) |key| try cache.?.putExecutable(key, bytes);
+            if (builtin.os.tag == .macos and artifact != null) {
+                if (try @import("../store/exec.zig").buildMachO(tmp, io, cache.?.dir, probe.?.index.valId(), artifact.?.valId(), abs_out, &compiled, entry_id)) |pages| {
+                    stats.delta_applied = true;
+                    stats.dirty_pages = pages;
+                }
+            } else {
+                const bytes = try macho.emitExecutable(gpa, &compiled, entry_id, ident);
+                defer gpa.free(bytes);
+                try artifact_cache.emit(io, abs_out, bytes, true);
+                if (artifact) |key| try cache.?.putExecutable(key, bytes);
+            }
         }
     }
+    if (show_stats) try stdout.print("delta_applied={} dirty_pages={d}\n", .{ stats.delta_applied, stats.dirty_pages });
     if (options.exporting and !unified) try stdout.print("exported macho {s} ({d} code words)\n", .{ options.out.?, compiled.code_words });
     const t6 = Io.Clock.Timestamp.now(io, .boot);
     if (unified) try build_view.emit(t5);
