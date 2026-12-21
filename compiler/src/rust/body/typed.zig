@@ -1,0 +1,109 @@
+//! The checker's answer for one body. Columns are indexed by the ids of
+//! `hir.Body`. No inference variable is left; regions are erased.
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
+const hir = @import("hir.zig");
+const Def = ids.Def;
+
+/// Applied to an expression in order, after it is evaluated.
+pub const Adjust = struct { kind: Kind, target: ty.Ty };
+pub const Kind = union(enum) {
+    never_to_any,
+    /// `*`; with `via` through `Deref` or `DerefMut`.
+    deref: ?ty.Mutability,
+    borrow: struct { mutability: ty.Mutability, two_phase: bool },
+    borrow_raw: ty.Mutability,
+    reify_fn,
+    unsafe_fn,
+    closure_fn: struct { is_unsafe: bool },
+    mut_to_const_ptr,
+    array_to_ptr,
+    /// `CoerceUnsized`, or a built-in unsizing when both sides are pointers.
+    unsize,
+};
+
+/// What a path, call, method, operator, index or field means.
+pub const Resolution = union(enum) {
+    /// Primitive operator, index of a slice or array.
+    builtin,
+    local: hir.Local,
+    /// A function, method, const, constructor, static: with all arguments.
+    item: struct { def: Def, args: ty.List },
+    field: u32,
+    variant: u32,
+    /// A const parameter.
+    const_param: ty.Const,
+};
+
+pub const CaptureMode = union(enum) { by_value, by_ref: enum { shared, unique_immutable, mutable } };
+pub const Capture = struct {
+    local: hir.Local,
+    /// Fields and derefs from the local to the captured place.
+    path: []const union(enum) { deref, field: struct { index: u32, variant: u32 } },
+    ty: ty.Ty,
+    mode: CaptureMode,
+};
+pub const Closure = struct {
+    def: Def,
+    kind: ty.ClosureKind,
+    signature: struct { regions: u32, sig: ty.Sig },
+    captures: []const Capture,
+    /// For coroutines.
+    yield_ty: ty.Ty = .unit,
+    resume_ty: ty.Ty = .unit,
+    return_ty: ty.Ty = .unit,
+};
+
+pub const BindingMode = union(enum) { move, ref: ty.Mutability };
+
+pub const Typed = struct {
+    expr_ty: []const ty.Ty,
+    /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
+    adjust_at: []const u32,
+    adjusts: []const Adjust,
+    resolution: []const Resolution,
+    pat_ty: []const ty.Ty,
+    /// Implicit dereferences before the pattern, outermost first.
+    pat_derefs: []const []const ty.Ty,
+    pat_resolution: []const Resolution,
+    /// For `bind` patterns.
+    pat_mode: []const BindingMode,
+    ty_nodes: []const ty.Ty,
+    local_ty: []const ty.Ty,
+    closures: []const Closure,
+    /// Type annotations with their regions kept, for the borrow checker.
+    annotations: []const Annotation,
+    /// The body is unusable for later stages when any is present.
+    faults: []const Fault,
+
+    pub const Annotation = struct { ty: ty.Ty, on: union(enum) { pat: hir.Pat, expr: hir.Expr } };
+};
+
+pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty };
+/// rustc's code where one exists. `gap` is legal Rust that blaze does not check yet.
+pub const Code = enum(u16) {
+    gap = 0,
+    argument_count = 61,
+    wrong_generic_count = 107,
+    not_a_struct_field = 560,
+    unsatisfied_bound = 277,
+    projection_mismatch = 271,
+    type_annotations_needed = 282,
+    mismatched_types = 308,
+    invalid_cast = 606,
+    no_field = 609,
+    no_method = 599,
+    not_callable = 618,
+    ambiguous_method = 34,
+    not_dereferencable = 614,
+    not_iterable = 600,
+    private = 616,
+    non_exhaustive = 4,
+    refutable = 5,
+    missing_field = 63,
+    invalid_operand = 369,
+    invalid_place = 70,
+    needs_unsafe = 133,
+    not_const = 15,
+    other = 1,
+};
