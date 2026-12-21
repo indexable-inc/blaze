@@ -1,0 +1,304 @@
+//! Binder contents are entered even for an empty binder, as in Types.make.
+const std = @import("std");
+const ty = @import("ty.zig");
+const Types = ty.Types;
+const Term = ty.Term;
+const Arg = ty.Arg;
+
+pub const Error = error{ OutOfMemory, MissingArgument, WrongArgumentSort, BinderOverflow, FoldOverflow, NotFreeVariable };
+
+pub fn subst(ts: Types, t: Term, args: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .subst = args } };
+    return walk.run(t);
+}
+
+/// Instantiate one binder. Pass its contents, without the binder itself.
+pub fn open(ts: Types, t: Term, regions: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .open = regions } };
+    return walk.run(t);
+}
+
+pub fn shift(ts: Types, t: Term, amount: u32) Error!Term {
+    if (amount == 0) return t;
+    var walk: Walk = .{ .ts = ts, .op = .{ .shift = amount } };
+    return walk.run(t);
+}
+
+pub fn erase(ts: Types, t: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = true } };
+    return walk.run(t);
+}
+
+pub fn eraseFree(ts: Types, t: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = false } };
+    return walk.run(t);
+}
+
+/// Replace a free variable in all sorts without capturing escaping regions.
+pub fn replaceFree(ts: Types, t: Term, from: Term, to: Arg) Error!Term {
+    const sort: ty.Sort = switch (ts.tag(from)) {
+        .param, .infer, .placeholder => .ty,
+        .re_param, .re_infer, .re_placeholder => .region,
+        .ct_param, .ct_infer => .const_,
+        else => return error.NotFreeVariable,
+    };
+    if (sort != to.sort) return error.WrongArgumentSort;
+    var walk: Walk = .{ .ts = ts, .op = .{ .replace = .{
+        .from = from,
+        .to = to.term(),
+        .facts = ts.flags(from),
+    } } };
+    return walk.run(t);
+}
+
+const Walk = struct {
+    // A shared subterm can occur under different numbers of binders.
+    const Key = packed struct(u64) { term: Term, depth: u32 };
+    ts: Types,
+    depth: u32 = 0,
+    nesting: u32 = 0,
+    keys: [16]Key = undefined,
+    outputs: [16]Term = undefined,
+    used: usize = 0,
+    spill: std.AutoHashMapUnmanaged(u64, Term) = .empty,
+    op: union(enum) {
+        subst: Term,
+        open: Term,
+        shift: u32,
+        erase: bool,
+        replace: struct { from: Term, to: Term, facts: ty.Flags },
+    },
+
+    fn relevant(self: *Walk, f: ty.Flags) bool {
+        return switch (self.op) {
+            .subst => f.has_param,
+            .open, .shift => f.outer > self.depth,
+            .erase => f.has_region,
+            .replace => |r| (f.has_infer and r.facts.has_infer) or
+                (f.has_param and r.facts.has_param) or
+                (f.has_placeholder and r.facts.has_placeholder),
+        };
+    }
+
+    fn argument(self: *Walk, list: Term, index: u32, sort: ty.Sort) Error!Term {
+        const args = self.ts.items(list);
+        if (index >= args.len) return error.MissingArgument;
+        const arg = args[index];
+        if (arg.sort != sort) return error.WrongArgumentSort;
+        return shift(self.ts, arg.term(), self.depth);
+    }
+
+    fn run(self: *Walk, t: Term) Error!Term {
+        defer self.spill.deinit(self.ts.allocator());
+        return self.visit(t);
+    }
+
+    pub fn visit(self: *Walk, t: Term) Error!Term {
+        if (!self.relevant(self.ts.flags(t))) return t;
+        if (self.nesting == 256) return error.FoldOverflow;
+        self.nesting += 1;
+        defer self.nesting -= 1;
+        const kind = self.ts.get(t);
+        switch (self.op) {
+            .subst => |args| switch (kind) {
+                .param => |p| return self.argument(args, p.index, .ty),
+                .re_param => |p| return self.argument(args, p.index, .region),
+                .ct_param => |p| return self.argument(args, p.index, .const_),
+                else => {},
+            },
+            .shift => |amount| if (kind == .re_bound) {
+                const b = kind.re_bound;
+                // The summary stores depth + 1 in a u16.
+                if (amount >= std.math.maxInt(u16) - b.depth) return error.BinderOverflow;
+                return self.ts.make(.{ .re_bound = .{ .depth = b.depth + amount, .index = b.index } });
+            },
+            .open => |args| if (kind == .re_bound) {
+                const b = kind.re_bound;
+                if (b.depth == self.depth) return self.argument(args, b.index, .region);
+                return self.ts.make(.{ .re_bound = .{ .depth = b.depth - 1, .index = b.index } });
+            },
+            .erase => |all| switch (kind) {
+                .re_static, .re_param, .re_infer, .re_placeholder => return .re_erased,
+                .re_bound => return if (all) .re_erased else t,
+                else => {},
+            },
+            .replace => |r| if (t == r.from) return shift(self.ts, r.to, self.depth),
+        }
+        const enters: u32 = switch (kind) {
+            .list, .prim => 0,
+            inline else => |payload| @intFromBool(@hasField(@TypeOf(payload), "regions")),
+        };
+        const key: Key = .{ .term = t, .depth = self.depth };
+        for (self.keys[0..self.used], 0..) |k, i| {
+            if (k == key) return self.outputs[i];
+        }
+        if (self.spill.get(@bitCast(key))) |value| return value;
+        self.depth += enters;
+        defer self.depth -= enters;
+        const result = try mapChildren(self.ts, t, self);
+        if (self.used < self.keys.len) {
+            self.keys[self.used] = key;
+            self.outputs[self.used] = result;
+            self.used += 1;
+        } else try self.spill.put(self.ts.allocator(), @bitCast(key), result);
+        return result;
+    }
+};
+
+fn Result(comptime C: type) type {
+    const R = @TypeOf(@as(C, undefined).visit(@as(Term, undefined)));
+    return (std.mem.Allocator.Error || @typeInfo(R).error_union.error_set)!Term;
+}
+
+/// The visitor controls recursion. An unchanged subtree never enters the interner.
+pub fn mapChildren(ts: Types, t: Term, ctx: anytype) Result(@TypeOf(ctx)) {
+    switch (ts.get(t)) {
+        .prim => return t,
+        .list => |args| return mapList(ts, t, args, ctx),
+        inline else => |payload, tag| {
+            var out = payload;
+            var changed = false;
+            inline for (comptime std.meta.fieldNames(@TypeOf(payload))) |name| {
+                const value = @field(payload, name);
+                const F = @TypeOf(value);
+                if (F == Term or F == Arg) {
+                    const old = if (F == Term) value else value.term();
+                    const new = try ctx.visit(old);
+                    if (old != new) {
+                        changed = true;
+                        @field(out, name) = if (F == Term) new else Arg.of(value.sort, new);
+                    }
+                }
+            }
+            if (!changed) return t;
+            return ts.make(@unionInit(ty.Kind, @tagName(tag), out));
+        },
+    }
+}
+
+fn mapList(ts: Types, t: Term, args: []const Arg, ctx: anytype) Result(@TypeOf(ctx)) {
+    var buf: [32]Arg = undefined;
+    var out: ?[]Arg = null;
+    const a = ts.allocator();
+    defer if (out) |items| {
+        if (items.len > buf.len) a.free(items);
+    };
+    for (args, 0..) |arg, i| {
+        const new = try ctx.visit(arg.term());
+        if (out == null) {
+            if (new == arg.term()) continue;
+            out = if (args.len <= buf.len) buf[0..args.len] else try a.alloc(Arg, args.len);
+            @memcpy(out.?[0..i], args[0..i]);
+        }
+        out.?[i] = .of(arg.sort, new);
+    }
+    return if (out) |items| ts.list(items) else t;
+}
+
+test "rust.types folds distinguish local, escaping and substituted regions" {
+    const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const local = try t.allocator.create(Types.Local);
+    defer t.allocator.destroy(local);
+    try local.init(t.allocator);
+    defer local.deinit();
+    const ts: Types = .{ .global = global, .local = local };
+
+    const p = try ts.make(.{ .re_param = .{ .index = 0, .name = .empty } });
+    const r = try ts.make(.{ .re_infer = .{ .id = 0 } });
+    const bound = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
+    const outer = try ts.make(.{ .re_bound = .{ .depth = 1, .index = 0 } });
+    const farther = try ts.make(.{ .re_bound = .{ .depth = 2, .index = 0 } });
+    const under = struct {
+        fn pred(types: Types, a: Term, b: Term) !Term {
+            return types.make(.{ .outlives_region = .{ .regions = 1, .a = a, .b = b } });
+        }
+    }.pred;
+
+    const binds = try under(ts, bound, p);
+    const escaped = try under(ts, bound, outer);
+    const shifted = try under(ts, bound, farther);
+    const regions = try ts.list(&.{.of(.region, bound)});
+    try t.expectEqual(escaped, try subst(ts, binds, regions));
+    try t.expectEqual(escaped, try replaceFree(ts, binds, p, .of(.region, bound)));
+    try t.expectEqual(shifted, try shift(ts, escaped, 1));
+    try t.expectEqual(escaped, try open(ts, shifted, .no_args));
+    try t.expectEqual(escaped, try open(ts, escaped, regions));
+    try t.expectEqual(binds, try shift(ts, binds, std.math.maxInt(u32)));
+    try t.expectError(error.BinderOverflow, shift(ts, escaped, std.math.maxInt(u32)));
+    try t.expectError(error.MissingArgument, open(ts, escaped, .no_args));
+    try t.expectError(error.NotFreeVariable, replaceFree(ts, binds, bound, .of(.region, r)));
+
+    const instantiated = try open(ts, escaped, try ts.list(&.{.of(.region, r)}));
+    try t.expect(instantiated.isLocal());
+    try t.expectEqual(try under(ts, bound, r), instantiated);
+    try t.expectEqual(try under(ts, bound, .re_erased), try eraseFree(ts, instantiated));
+    try t.expectEqual(try under(ts, .re_erased, .re_erased), try erase(ts, instantiated));
+    try t.expectEqual(binds, try replaceFree(ts, instantiated, r, .of(.region, p)));
+}
+
+test "rust.types substitution checks sorts, traverses projection outputs and handles wide lists" {
+    const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: Types = .{ .global = global };
+
+    const p = try ts.make(.{ .param = .{ .index = 0, .name = .empty } });
+    const n = try ts.make(.{ .ct_param = .{ .index = 1, .name = .empty } });
+    const value = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 12, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    const args = try ts.list(&.{ .of(.ty, .bool), .of(.const_, value) });
+    const wrong = try ts.list(&.{ .of(.const_, value), .of(.ty, .bool) });
+    const arr = try ts.make(.{ .array = .{ .elem = p, .len = n } });
+    const expected = try ts.make(.{ .array = .{ .elem = .bool, .len = value } });
+    const projection = try ts.make(.{ .is_projection = .{
+        .regions = 0,
+        .def = .fromRaw(1),
+        .args = try ts.list(&.{.of(.ty, p)}),
+        .term = .of(.ty, arr),
+    } });
+    const got = ts.get(try subst(ts, projection, args)).is_projection;
+    try t.expectEqual(Term.bool, ts.items(got.args)[0].term());
+    try t.expectEqual(Arg.of(.ty, expected), got.term);
+    try t.expectError(error.WrongArgumentSort, subst(ts, arr, wrong));
+    try t.expectError(error.MissingArgument, subst(ts, projection, .no_args));
+    try t.expectEqual(expected, try subst(ts, expected, .no_args));
+
+    var many: [128]Arg = @splat(.of(.ty, expected));
+    const concrete = try ts.list(&many);
+    for ([_]usize{ 0, 31, 32, 63, 127 }) |i| {
+        many[i] = .of(.ty, arr);
+        const input = try ts.list(&many);
+        try t.expectEqual(concrete, try subst(ts, input, args));
+        many[i] = .of(.ty, expected);
+    }
+}
+
+test "rust.types folding shared terms uses the binder depth in the key" {
+    const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: Types = .{ .global = global };
+    const p = try ts.make(.{ .re_param = .{ .index = 0, .name = .empty } });
+    const bound = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
+    const ref = try ts.make(.{ .ref = .{ .region = p, .ty = .unit, .mutability = .not } });
+    const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{.of(.ty, ref)}), .flags = .{}, .abi = .empty } });
+    const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 1, .sig = sig } });
+    var pair = try ts.list(&.{ .of(.ty, ref), .of(.ty, ptr) });
+    for (0..32) |_| {
+        const tuple = try ts.make(.{ .tuple = .{ .elems = pair } });
+        pair = try ts.list(&.{ .of(.ty, tuple), .of(.ty, tuple) });
+    }
+    var result = try subst(ts, pair, try ts.list(&.{.of(.region, bound)}));
+    for (0..32) |_| result = ts.get(ts.items(result)[0].term()).tuple.elems;
+    const items = ts.items(result);
+    try t.expectEqual(bound, ts.get(items[0].term()).ref.region);
+    const nested = ts.get(ts.get(items[1].term()).fn_ptr.sig).sig.tys;
+    try t.expectEqual(try shift(ts, bound, 1), ts.get(ts.items(nested)[0].term()).ref.region);
+}
