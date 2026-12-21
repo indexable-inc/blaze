@@ -225,7 +225,7 @@ pub fn checkWorkspace(
                 ctx.enums.items(.default_variant_idx)[eid] = @intCast(v_rel_idx);
             }
             if (discr_node != parser.null_node) {
-                if (evalConstU64(ws, res, &ctx, fi, discr_node, null, 0)) |dv| {
+                if (evalConstU64(ws, res, &ctx, fi, discr_node, &owner, 0)) |dv| {
                     next_discr = dv;
                 } else {
                     try recordError(&ctx, gpa, ws, fi, vtok, "enum_discriminant", "cannot evaluate enum discriminant");

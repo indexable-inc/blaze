@@ -173,7 +173,48 @@ fn evalInt(comptime T: type, ast: *const parser.Ast, ws: *const workspace.Worksp
             const tags = lexed.tokens.items(.tag);
             const args = ast.callArgs(node);
             if (args.len == 1) {
+                if (end == start + 1) {
+                    const sym = ws.interner.lookup(resolve.tokText(src, lexed, start)) orelse return null;
+                    const scope = if (subst) |s| s.scope orelse res.file_scopes.items[file_id] else res.file_scopes.items[file_id];
+                    const item = res.lookupInScope(scope, sym) orelse return null;
+                    if (res.items.items(.kind)[item] != .fn_def) return null;
+                    const fi = res.items.items(.file_id)[item];
+                    const f = &ws.files.items(.ast)[fi];
+                    const decl = res.items.items(.ast_node)[item];
+                    const tok = f.nodes.items(.main_tok)[decl];
+                    const tokens = &ws.files.items(.lexed)[fi];
+                    if (tok == 0 or tokens.tokens.items(.tag)[tok - 1] != .kw_const) return null;
+                    const info = f.fnInfo(decl);
+                    if (info.params.len != 1 or info.body == parser.null_node) return null;
+                    const param = info.params[0];
+                    const pat = f.nodes.items(.lhs)[param];
+                    const ty = f.nodes.items(.rhs)[param];
+                    if (pat == parser.null_node or ty == parser.null_node or f.nodes.items(.tag)[ty] != .ty_path) return null;
+                    const source = ws.files.items(.src)[fi];
+                    const arg_ty = primitiveFromName(resolve.tokText(source, tokens, f.nodes.items(.lhs)[ty])) orelse return null;
+                    if (!ctx.isInt(arg_ty) or ctx.layoutOf(arg_ty).size > 8) return null;
+                    // Fold a single-expression signed-to-unsigned conversion at the
+                    // parameter's declared width, including negative arguments.
+                    if (!ctx.isSigned(arg_ty)) return null;
+                    const ftags = f.nodes.items(.tag);
+                    const left = f.nodes.items(.lhs);
+                    const right = f.nodes.items(.rhs);
+                    const toks = f.nodes.items(.main_tok);
+                    if (ftags[info.body] != .expr_block or right[info.body] != left[info.body] + 1) return null;
+                    const stmt = f.extra_data.items[left[info.body]];
+                    if (ftags[stmt] != .stmt_expr) return null;
+                    const call = left[stmt];
+                    if (ftags[call] != .expr_method_call or f.methodCallArgs(call).len != 0 or
+                        !std.mem.eql(u8, resolve.tokText(source, tokens, toks[call]), "cast_unsigned")) return null;
+                    const recv = left[call];
+                    if (ftags[recv] != .expr_path or right[recv] != left[recv] + 1 or
+                        !std.mem.eql(u8, resolve.tokText(source, tokens, left[recv]), resolve.tokText(source, tokens, toks[pat]))) return null;
+                    const value = evalInt(i256, ast, ws, res, ctx, file_id, args[0], subst, depth + 1) orelse return null;
+                    const mask = (@as(i256, 1) << @intCast(ctx.layoutOf(arg_ty).size * 8)) - 1;
+                    return @intCast(value & mask);
+                }
                 var mem = start;
+
                 if (end >= start + 2 and (std.mem.eql(u8, resolve.tokText(src, lexed, start), "core") or std.mem.eql(u8, resolve.tokText(src, lexed, start), "std"))) mem += 2;
                 if (end < mem + 7 or !std.mem.eql(u8, resolve.tokText(src, lexed, mem), "mem") or
                     !std.mem.eql(u8, resolve.tokText(src, lexed, mem + 2), "transmute") or
@@ -297,15 +338,29 @@ fn evalInt(comptime T: type, ast: *const parser.Ast, ws: *const workspace.Worksp
                     }
                 }
                 if (ws.interner.lookup(last_name)) |sym| {
-                    if (subst) |s| {
-                        if (s.lookupConst(sym)) |cv| return cv;
+                    if (rhs == lhs + 1) {
+                        if (subst) |s| if (s.lookupConst(sym)) |cv| return cv;
                     }
-                    if (res.lookupConst(sym)) |c_item| {
-                        const cfi = res.items.items(.file_id)[c_item];
-                        const cnode = res.items.items(.ast_node)[c_item];
-                        const init_expr = ws.files.items(.ast)[cfi].nodes.items(.rhs)[cnode];
-                        return evalInt(T, &ws.files.items(.ast)[cfi], ws, res, ctx, cfi, init_expr, subst, depth + 1);
-                    }
+                    const scope = if (subst) |s| s.scope orelse res.file_scopes.items[file_id] else res.file_scopes.items[file_id];
+                    const root = if (subst) |s| s.lookupBlockUse(ws.interner.lookup(resolve.tokText(src, lexed, lhs)) orelse .empty) else null;
+                    const item = (if (rhs == lhs + 1) root else null) orelse res.pathItem(ws, file_id, scope, lhs, rhs - 1, sym, root) orelse blk: {
+                        // A cfg-expanded glob can leave a re-export unbound. Require
+                        // the candidate's declaring module and crate to agree.
+                        if (rhs != lhs + 3 or root != null) return null;
+                        const module = ws.interner.lookup(resolve.tokText(src, lexed, lhs)) orelse return null;
+                        if (res.lookupInScope(scope, module) != null) return null;
+                        const candidate = res.lookupConst(sym) orelse return null;
+                        const owner = res.module_items.get(res.items.items(.scope)[candidate]) orelse return null;
+                        if (res.items.items(.name)[owner] != module or ws.files.items(.crate_id)[res.items.items(.file_id)[candidate]] != ws.files.items(.crate_id)[file_id]) return null;
+                        break :blk candidate;
+                    };
+                    if (res.items.items(.kind)[item] != .const_def) return null;
+                    const fi = res.items.items(.file_id)[item];
+                    const decl = res.items.items(.ast_node)[item];
+                    const f = &ws.files.items(.ast)[fi];
+                    var bindings = TypeSubst{};
+                    bindings.setItemScope(res, item);
+                    return evalInt(T, f, ws, res, ctx, fi, f.nodes.items(.rhs)[decl], &bindings, depth + 1);
                 }
             }
             return null;

@@ -331,3 +331,68 @@ test "typeck impl Iterator keeps array item before trailing bounds" {
     }
     return error.MissingSignature;
 }
+
+test "enum discriminant uses the qualified module constant" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\const FLAG: u32 = 7;
+        \\mod c { mod raw { pub const FLAG: i32 = 0x00200000; } const fn convert(n: i32) -> u32 { n.cast_unsigned() } pub const FLAG: u32 = convert(raw::FLAG); }
+        \\#[repr(u32)] enum ReparsePoint { Follow = 0, Open = c::FLAG }
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(0, ctx.error_count);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 0x00200000 }, ctx.enum_variants.items(.discr));
+}
+
+test "slice parameter array length uses the enclosing module constant" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\const KEY: usize = 32;
+        \\mod rows {
+        \\    const KEY: usize = 16;
+        \\    fn rows_of(keys: &[[u8; KEY]]) {}
+        \\}
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(0, ctx.error_count);
+    for (ctx.fn_sigs.rows) |row| {
+        const sig = row orelse continue;
+        const keys = ctx.fnSigParams(sig)[0].ty;
+        try std.testing.expectEqual(try ctx.internArray(gpa, TY_U8, 16), ctx.sliceElemType(keys).?);
+        return;
+    }
+    return error.MissingSignature;
+}
+
+test "generic type parameter resolves an associated constant through a blanket impl" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSource(gpa, "example",
+        \\const LAYOUT: usize = 99;
+        \\trait Properties { const LAYOUT: usize; }
+        \\impl<U> Properties for U { const LAYOUT: usize = 16; }
+        \\fn layout<T: Properties>(bytes: [u8; T::LAYOUT]) {}
+    );
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(0, ws.totalParseErrors());
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var ctx = try checkWorkspace(gpa, &ws, &res);
+    defer ctx.deinit(gpa);
+    try std.testing.expectEqual(0, ctx.error_count);
+    for (ctx.fn_sigs.rows) |row| {
+        const sig = row orelse continue;
+        try std.testing.expectEqual(try ctx.internArray(gpa, TY_U8, 16), ctx.fnSigParams(sig)[0].ty);
+        return;
+    }
+    return error.MissingSignature;
+}
