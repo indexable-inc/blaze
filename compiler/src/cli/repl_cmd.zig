@@ -1,5 +1,6 @@
-//! Source-backed sessions. A request owns its compiler world. Only validated
-//! declarations and binding source survive into the next request.
+//! CLI and MCP share immutable snapshots. Replay only declarations and bindings.
+//! --fork=NAME creates a branch and directs any following code to it.
+//! --hypotheses consumes the remaining arguments as independent expressions.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -30,6 +31,7 @@ const Result = struct {
     stdout: Bytes = "",
     diagnostics: []const typeck.Diagnostic = &.{},
     session: Bytes = "default",
+    step_valid: ?Bytes = null,
     elapsed_ms: f64 = 0,
 
     fn failure(a: A, kind: Bytes) !Result {
@@ -106,7 +108,8 @@ fn rejected(a: A, diagnostics: []const typeck.Diagnostic) !Result {
     return .{ .ok = false, .diagnostics = copy };
 }
 
-fn compile(a: A, src: Bytes) !Result {
+fn compile(a: A, io: Io, src: Bytes, mode: Mode) !Result {
+    const start = Io.Clock.Timestamp.now(io, .boot);
     var ws = try workspace.Workspace.loadFromSource(a, "repl", src);
     defer ws.deinit(a);
     if (ws.totalParseErrors() + ws.totalInvalidTokens() != 0) return error.ParseError;
@@ -126,93 +129,217 @@ fn compile(a: A, src: Bytes) !Result {
     const ty = for (module.fn_abis.items) |abi| {
         if (abi.item_id < names.len and names[abi.item_id] == identity) break abi.ret_ty;
     } else typeck.TY_VOID;
+    if (mode == .verify) return obligations(a, src, &module, names, &ws);
+    if (mode == .inspect) {
+        var compiled = try arm.compileModule(a, &module.module, .native);
+        defer compiled.deinit(a);
+        var insts: usize = 0;
+        var blocks: usize = 0;
+        for (module.module.functions.items) |f| {
+            insts += f.insts.len;
+            blocks += f.blocks.items.len;
+        }
+        const label: Bytes = if (ty == typeck.TY_VOID) "()" else tc.builtinOwner(ty) orelse return error.UnsupportedResultType;
+        return structured(a, .{ .type = label, .ssa_insts = insts, .ssa_blocks = blocks, .code_words = compiled.words.items.len, .compile_us = micros(io, start) });
+    }
     switch (ty) {
         typeck.TY_VOID, typeck.TY_BOOL, typeck.TY_U8...typeck.TY_ISIZE => return execute(a, &module, ty),
         else => return error.UnsupportedResultType,
     }
 }
 
-const History = struct { items: Bytes = "", bindings: Bytes = "" };
-const Session = struct {
-    pool: A,
-    id: Bytes = "default",
-    path: ?Bytes = null,
+fn structured(a: A, data: anytype) !Result {
+    return .{ .value = try std.json.parseFromSliceLeaky(V, a, try json(a, data), .{}) };
+}
+fn micros(io: Io, start: Io.Clock.Timestamp) u64 {
+    return @intCast(@divTrunc(start.durationTo(.now(io, .boot)).raw.nanoseconds, 1000));
+}
+
+fn symbols(a: A, io: Io, path: Bytes, filter: Bytes) !Result {
+    if (path.len == 0) return error.MissingPath;
+    var ws = try workspace.Workspace.loadFromPath(a, io, path);
+    defer ws.deinit(a);
+    if (ws.totalParseErrors() + ws.totalInvalidTokens() != 0) return error.ParseError;
+    var res = try resolve.resolveWorkspace(a, &ws);
+    defer res.deinit(a);
+    const Symbol = struct { file: Bytes, line: usize, kind: Bytes, name: Bytes };
+    var rows: std.ArrayList(Symbol) = .empty;
+    const Lines = struct {
+        ends: std.ArrayList(u32) = .empty,
+        fn before(pos: u32, end: u32) bool {
+            return end < pos;
+        }
+    };
+    const lines = try a.alloc(?Lines, ws.files.len);
+    @memset(lines, null);
+    for (0..res.items.len) |i| {
+        const item = res.items.get(i);
+        const kind: Bytes = switch (item.kind) {
+            .fn_def, .method_def => "fn",
+            .struct_def => "struct",
+            .enum_def => "enum",
+            .trait_def => "trait",
+            .const_def => "const",
+            .module, .union_def, .type_alias, .static_def, .extern_crate, .use_import => continue,
+        };
+        const name = ws.interner.get(item.name);
+        if (filter.len != 0 and std.mem.find(u8, name, filter) == null) continue;
+        if (item.file_id >= ws.files.len) continue;
+        const f = ws.files.get(item.file_id);
+        if (item.ast_node >= f.ast.nodes.len) continue;
+        const tok = f.ast.nodes.items(.main_tok)[item.ast_node];
+        const pos = f.lexed.tokens.items(.start)[tok];
+        const index = &lines[item.file_id];
+        if (index.* == null) {
+            index.* = .{};
+            for (f.src, 0..) |c, j| if (c == '\n') {
+                try index.*.?.ends.append(a, @intCast(j));
+            };
+        }
+        try rows.append(a, .{ .file = ws.interner.get(f.path), .line = 1 + std.sort.partitionPoint(u32, index.*.?.ends.items, pos, Lines.before), .kind = kind, .name = name });
+    }
+    return structured(a, rows.items);
+}
+
+// A translated certificate is a proof obligation, never evidence of discharge.
+fn obligations(a: A, src: Bytes, module: *lower.LoweredModule, names: []const resolve.SymId, ws: *workspace.Workspace) !Result {
+    const bridge = @import("../ir/shallow_bridge.zig");
+    var exported: std.ArrayList(V) = .empty;
+    var unsupported: std.ArrayList(struct { name: Bytes, reason: Bytes }) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (module.fn_abis.items) |abi| {
+        if (abi.item_id >= names.len) continue;
+        const name = ws.interner.get(names[abi.item_id]);
+        if (eq(name, "main") or eq(name, "__blaze_value") or (try seen.getOrPut(a, name)).found_existing) continue;
+        const model = bridge.translateTarget(a, src, name) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try unsupported.append(a, .{ .name = name, .reason = @errorName(err) });
+            continue;
+        };
+        const spec = std.fmt.bytesToHex(bridge.specValId(model), .lower);
+        const digest = std.fmt.bytesToHex(bridge.modelValId(model), .lower);
+        const cert = try model.toCertJson(a, name, &spec, &digest);
+        try exported.append(a, try std.json.parseFromSliceLeaky(V, a, cert, .{}));
+    }
+    return structured(a, .{ .exported = exported.items.len, .verified = 0, .obligations = exported.items, .unsupported = unsupported.items });
+}
+const dag = @import("repl_dag.zig");
+const Mode = enum { evaluate, inspect, verify };
+const Keyword = enum { @"fn", @"struct", @"enum", @"const", impl, trait, let };
+const Source = struct {
     items: std.ArrayList(u8) = .empty,
     bindings: std.ArrayList(u8) = .empty,
+    probes: std.ArrayList(u8) = .empty,
 
-    fn read(a: A, io: Io, path: Bytes) !History {
-        const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_size)) catch |err| switch (err) {
-            error.FileNotFound => return .{},
-            else => return err,
-        };
-        return std.json.parseFromSliceLeaky(History, a, bytes, .{});
+    fn append(self: *Source, a: A, code: Bytes, probe: bool) !bool {
+        const decl = trim(if (std.mem.startsWith(u8, code, "pub ")) code[4..] else code);
+        var words = std.mem.tokenizeAny(u8, decl, " \r\n\t");
+        const keyword = std.meta.stringToEnum(Keyword, words.next() orelse return false) orelse return false;
+        const dest = if (keyword == .let) &self.bindings else &self.items;
+        try dest.appendSlice(a, code);
+        if (keyword == .let and !std.mem.endsWith(u8, code, ";")) try dest.append(a, ';');
+        try dest.append(a, '\n');
+        if (probe and keyword == .@"fn") {
+            const name = trim(std.mem.sliceTo(decl[2..], '('));
+            if (std.mem.indexOfScalar(u8, name, '<') == null) try self.probes.print(a, "let _ = {s};\n", .{name});
+        }
+        return true;
     }
-    fn eval(self: *Session, a: A, io: Io, code: Bytes, reset: bool) !Result {
+    fn load(d: dag.Dag, parent: Bytes, verify: bool) !Source {
+        var s: Source = .{};
+        for (try d.definitions(parent)) |line| if (!try s.append(d.a, line, verify)) return error.InvalidDefinition;
+        return s;
+    }
+    fn evaluate(self: Source, a: A, io: Io, code: Bytes, mode: Mode, definition: bool) !Result {
+        const statement = definition or code.len == 0 or std.mem.endsWith(u8, code, ";");
+        const src = try std.mem.concat(a, u8, &.{
+            self.items.items,                          "\nfn __blaze_value<T>(x:T)->T{x}\nfn main() -> i64 {\n",
+            self.bindings.items,                       self.probes.items,
+            if (statement) "" else "__blaze_value(\n", if (definition) "" else code,
+            if (statement) "\n0" else "\n)",           "\n}\n",
+        });
+        var result = try compile(a, io, src, mode);
+        if (statement and mode == .evaluate) result.value = .null;
+        return result;
+    }
+};
+
+const Session = struct {
+    root: Bytes,
+    id: Bytes = "default",
+    fn open(init: Init, id: Bytes) !Session {
+        const a = init.arena.allocator();
+        const env = init.minimal.environ;
+        const store = workspace.lookupEnv(env, "BLAZE_STORE_DIR") orelse try std.fs.path.join(a, &.{ workspace.lookupEnv(env, "HOME") orelse return error.MissingHome, ".blaze", "store" });
+        if (store.len == 0) return error.EmptyStorePath;
+        return .{ .root = try std.fs.path.join(a, &.{ store, "sessions" }), .id = id };
+    }
+    fn graph(self: Session, a: A, io: Io) dag.Dag {
+        return .{ .a = a, .io = io, .root = self.root, .id = self.id };
+    }
+    fn batch(self: Session, a: A, io: Io, codes: []const Bytes) !Bytes {
+        const d = self.graph(a, io);
+        const parent = blk: {
+            const lock = try d.lock();
+            defer lock.close(io);
+            break :blk try d.head();
+        };
+        const snapshot = try Source.load(d, parent, false);
+        var buf: Io.Writer.Allocating = .init(a);
+        try buf.writer.writeByte('[');
+        for (codes, 0..) |code, i| {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const temp = arena.allocator();
+            const start = Io.Clock.Timestamp.now(io, .boot);
+            const r = snapshot.evaluate(temp, io, trim(code), .evaluate, false) catch |err| try Result.failure(temp, @errorName(err));
+            if (i != 0) try buf.writer.writeByte(',');
+            try std.json.Stringify.value(.{ .code = code, .ok = r.ok, .value = r.value, .stdout = r.stdout, .elapsed_us = micros(io, start), .@"error" = if (r.diagnostics.len > 0) r.diagnostics[0].kind else if (!r.ok) @as(?Bytes, "CompilationFailed") else null }, .{}, &buf.writer);
+        }
+        try buf.writer.writeByte(']');
+        return buf.written();
+    }
+    fn eval(self: Session, a: A, io: Io, code: Bytes, reset: bool) !Result {
         const start = Io.Clock.Timestamp.now(io, .boot);
-        var result = self.submit(a, io, trim(code), reset) catch |err| try Result.failure(a, @errorName(err));
+        var result = self.submit(a, io, trim(code), reset, start) catch |err| try Result.failure(a, @errorName(err));
         result.session = self.id;
         result.elapsed_ms = common.elapsedMs(start, .now(io, .boot));
         return result;
     }
-    fn submit(self: *Session, a: A, io: Io, code: Bytes, reset: bool) !Result {
-        var lock: ?Io.File = null;
-        defer if (lock) |file| file.close(io);
-        var next = History{ .items = self.items.items, .bindings = self.bindings.items };
-        if (self.path) |path| {
-            lock = try Io.Dir.cwd().createFile(io, try std.fmt.allocPrint(a, "{s}.lock", .{path}), .{ .lock = .exclusive, .truncate = false });
-            if (!reset) next = try read(a, io, path);
-        }
-        if (reset) next = .{};
-        if (eq(code, ":defs")) return .{ .value = .{ .string = try std.mem.concat(a, u8, &.{ next.items, next.bindings }) } };
-        const declaration = trim(if (std.mem.startsWith(u8, code, "pub ")) code[4..] else code);
-        var words = std.mem.tokenizeAny(u8, declaration, " \t\n\r");
-        const keyword = words.next() orelse "";
-        const item = eq(keyword, "fn") or eq(keyword, "struct") or eq(keyword, "enum") or eq(keyword, "const") or eq(keyword, "impl");
-        const binding = eq(keyword, "let");
-        const definition = item or binding;
-        if (definition) {
-            const dest = if (item) &next.items else &next.bindings;
-            dest.* = try std.mem.concat(a, u8, &.{ dest.*, code, if (binding and !std.mem.endsWith(u8, code, ";")) ";\n" else "\n" });
-        }
-        const statement = definition or code.len == 0 or std.mem.endsWith(u8, code, ";");
-        // Take the function address so demand-driven lowering also checks
-        // the body of a newly submitted non-generic function.
-        var probe: Bytes = "";
-        if (eq(keyword, "fn")) {
-            const name = trim(std.mem.sliceTo(declaration[2..], '('));
-            if (std.mem.indexOfScalar(u8, name, '<') == null)
-                probe = try std.mem.concat(a, u8, &.{ "let _ = ", name, ";\n" });
-        }
-        const src = try std.mem.concat(a, u8, &.{
-            next.items,                                "\nfn __blaze_value<T>(x:T)->T{x}\nfn main() -> i64 {\n",
-            next.bindings,                             probe,
-            if (statement) "" else "__blaze_value(\n", if (definition) "" else code,
-            if (statement) "\n0" else "\n)",           "\n}\n",
-        });
-        var result = if (code.len == 0 and reset) Result{} else try compile(a, src);
-        if (!result.ok) return result;
-        if (statement) result.value = .null;
-        if (definition or reset) {
-            if (self.path) |path| {
-                const data = try json(a, next);
-                if (data.len >= max_size) return error.SessionTooLarge;
-                var file = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = if (builtin.os.tag == .windows) .default_file else @fromBackingInt(@intCast(0o600)) });
-                defer file.deinit(io);
-                try file.file.writeStreamingAll(io, data);
-                try file.file.sync(io);
-                try file.replace(io);
-            } else {
-                try self.items.ensureTotalCapacity(self.pool, next.items.len);
-                try self.bindings.ensureTotalCapacity(self.pool, next.bindings.len);
-                if (reset or item) {
-                    self.items.clearRetainingCapacity();
-                    self.items.appendSliceAssumeCapacity(next.items);
-                }
-                if (reset or binding) {
-                    self.bindings.clearRetainingCapacity();
-                    self.bindings.appendSliceAssumeCapacity(next.bindings);
-                }
+    fn submit(self: Session, a: A, io: Io, input: Bytes, reset: bool, start: Io.Clock.Timestamp) !Result {
+        const d = self.graph(a, io);
+        const observed = blk: {
+            const lock = try d.lock();
+            defer lock.close(io);
+            if (eq(input, ":reset") or (reset and input.len == 0)) {
+                try d.reset();
+                return .{ .step_valid = dag.empty };
             }
+            const head = try d.head();
+            if (try d.command(if (reset) dag.empty else head, input)) |v| return .{ .value = v };
+            break :blk head;
+        };
+        const parent = if (reset) dag.empty else observed;
+        if (std.mem.startsWith(u8, input, ":symbols ")) {
+            var args = std.mem.tokenizeAny(u8, input[9..], " \t");
+            return symbols(a, io, args.next() orelse return error.MissingPath, trim(args.rest()));
+        }
+        const mode: Mode = if (eq(input, ":verify")) .verify else if (std.mem.startsWith(u8, input, ":inspect ")) .inspect else .evaluate;
+        var src = try Source.load(d, parent, mode == .verify);
+        if (eq(input, ":defs")) return .{ .value = .{ .string = try std.mem.concat(a, u8, &.{ src.items.items, src.bindings.items }) } };
+        const code = switch (mode) {
+            .verify => "",
+            .inspect => trim(input[9..]),
+            .evaluate => input,
+        };
+        const def = mode == .evaluate and try src.append(a, code, true);
+        var result = try src.evaluate(a, io, code, mode, def);
+        if (result.ok and mode == .evaluate) {
+            // Compilation and guest execution never hold the store lock.
+            const lock = try d.lock();
+            defer lock.close(io);
+            if (!eq(try d.head(), observed)) return error.SessionChanged;
+            result.step_valid = try d.commit(parent, if (def) .def else .expr, code, try json(a, result.value), micros(io, start));
         }
         return result;
     }
@@ -245,8 +372,8 @@ fn rpc(init: Init, method: Method, path: Bytes) !Bytes {
 }
 
 const tools =
-    \\{"tools":[{"name":"blaze_eval","description":"Evaluate Blaze source in a session","inputSchema":{"type":"object","required":["code"],"properties":{"code":{"type":"string"},"session":{"type":"string"},"reset":{"type":"boolean"}}}},
-    \\{"name":"blaze_rpc","description":"Query Blaze. check requires params.path","inputSchema":{"type":"object","required":["method"],"properties":{"method":{"type":"string","enum":["check","store.status","toolchain.list","env.generations"]},"params":{"type":"object","properties":{"path":{"type":"string"}}}}}}]}
+    \\{"tools":[{"name":"blaze_eval","description":"Evaluate Blaze source in a session","inputSchema":{"type":"object","oneOf":[{"required":["code"]},{"required":["hypotheses"]}],"properties":{"hypotheses":{"type":"array","items":{"type":"string"}},"code":{"type":"string"},"session":{"type":"string"},"reset":{"type":"boolean"}}}},
+    \\{"name":"blaze_rpc","description":"Query Blaze. check requires params.path","inputSchema":{"type":"object","required":["method"],"properties":{"method":{"type":"string","enum":["inspect","symbols","verify","fork","undo","checkout","diff","history","check","store.status","toolchain.list","env.generations"]},"params":{"type":"object","properties":{"session":{"type":"string"},"expr":{"type":"string"},"filter":{"type":"string"},"branch":{"type":"string"},"step_valid":{"type":"string"},"valid_a":{"type":"string"},"valid_b":{"type":"string"},"n":{"type":"integer"},"path":{"type":"string"}}}}}}]}
 ;
 fn field(v: V, key: Bytes) ?V {
     return if (v == .object) v.object.get(key) else null;
@@ -259,30 +386,43 @@ fn fault(a: A, id: V, code: i32, message: Bytes) !Bytes {
     return json(a, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } });
 }
 const Server = struct {
-    pool: A,
-    sessions: std.StringHashMapUnmanaged(Session) = .empty,
-
-    fn call(self: *Server, init: Init, params: V) !Bytes {
+    fn call(_: *Server, init: Init, params: V) !Bytes {
         const a = init.arena.allocator();
         const name = string(params, "name") orelse return error.InvalidParams;
         const args = field(params, "arguments") orelse return error.InvalidParams;
-        if (eq(name, "blaze_rpc")) {
-            const method = std.meta.stringToEnum(Method, string(args, "method") orelse return error.InvalidParams) orelse return error.InvalidParams;
-            const p = field(args, "params");
-            if (p != null and p.? != .object) return error.InvalidParams;
-            return rpc(init, method, string(p orelse .null, "path") orelse "");
+        const rpc_call = eq(name, "blaze_rpc");
+        const p = if (rpc_call) field(args, "params") orelse args else args;
+        if (p != .object) return error.InvalidParams;
+        const id = string(p, "session") orelse if (field(p, "session") != null) return error.InvalidParams else "default";
+        if (rpc_call) {
+            const method = string(args, "method") orelse return error.InvalidParams;
+            if (std.meta.stringToEnum(Method, method)) |m| return rpc(init, m, string(p, "path") orelse "");
+            if (eq(method, "symbols")) return json(a, (try symbols(a, init.io, string(p, "path") orelse return error.MissingPath, string(p, "filter") orelse "")).value);
+            const op = std.meta.stringToEnum(enum { fork, undo, checkout, history, diff, inspect, verify }, method) orelse return error.InvalidParams;
+            const arg: Bytes = switch (op) {
+                .fork => string(p, "branch") orelse return error.InvalidParams,
+                .undo => try json(a, field(p, "n") orelse V{ .integer = 1 }),
+                .checkout => string(p, "step_valid") orelse string(p, "prefix") orelse return error.InvalidParams,
+                .diff => try std.mem.concat(a, u8, &.{ string(p, "valid_a") orelse return error.InvalidParams, " ", string(p, "valid_b") orelse return error.InvalidParams }),
+                .inspect => string(p, "expr") orelse string(p, "code") orelse return error.InvalidParams,
+                .history, .verify => "",
+            };
+            const session = try Session.open(init, id);
+            const r = try session.eval(a, init.io, try std.mem.concat(a, u8, &.{ ":", method, " ", arg }), false);
+            return if (r.ok) json(a, r.value) else json(a, r);
         }
         if (!eq(name, "blaze_eval")) return error.UnknownTool;
-        const code = string(args, "code") orelse return error.InvalidParams;
-        const id = field(args, "session") orelse V{ .string = "default" };
+        const session = try Session.open(init, id);
         const reset = field(args, "reset") orelse V{ .bool = false };
-        if (id != .string or reset != .bool) return error.InvalidParams;
-        const slot = try self.sessions.getOrPut(self.pool, id.string);
-        if (!slot.found_existing) {
-            slot.key_ptr.* = try self.pool.dupe(u8, id.string);
-            slot.value_ptr.* = .{ .id = slot.key_ptr.*, .pool = self.pool };
+        if (reset != .bool) return error.InvalidParams;
+        if (field(args, "hypotheses")) |list| {
+            if (list != .array or reset.bool or field(args, "code") != null) return error.InvalidParams;
+            const codes = try a.alloc(Bytes, list.array.items.len);
+            for (codes, list.array.items) |*c, v| c.* = if (v == .string) v.string else return error.InvalidParams;
+            return session.batch(a, init.io, codes);
         }
-        return json(a, try slot.value_ptr.eval(a, init.io, code, reset.bool));
+        const code = string(args, "code") orelse return error.InvalidParams;
+        return json(a, try session.eval(a, init.io, code, reset.bool));
     }
 
     fn reply(self: *Server, init: Init, line: Bytes) !?Bytes {
@@ -332,25 +472,38 @@ fn display(init: Init, s: *Session, out: *Io.Writer, code: Bytes, reset: bool, m
 pub fn run(init: Init, cmd: Bytes, args: []const Bytes, out: *Io.Writer) !u8 {
     const pool = init.arena.allocator();
     const io = init.io;
-    var session: Session = .{ .pool = pool };
     var machine = false;
     var reset = false;
+    var id: Bytes = "default";
     var code: ?Bytes = null;
-    for (args) |arg| {
-        if (eq(arg, "--json")) machine = true else if (eq(arg, "--reset")) reset = true else if (std.mem.startsWith(u8, arg, "--session=")) {
-            const id = arg[10..];
-            if (id.len == 0 or id.len > 128) return error.InvalidSession;
-            for (id) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidSession;
-            const home = workspace.lookupEnv(init.minimal.environ, "HOME") orelse workspace.lookupEnv(init.minimal.environ, "TMPDIR") orelse return error.MissingHome;
-            const dir = try std.fs.path.join(pool, &.{ home, ".blaze", "store", "sessions" });
-            try Io.Dir.cwd().createDirPath(io, dir);
-            session.id = id;
-            session.path = try std.fmt.allocPrint(pool, "{s}/{s}.session", .{ dir, id });
+    var branch: ?Bytes = null;
+    var batch: ?[]const Bytes = null;
+    for (args, 0..) |arg, i| {
+        if (eq(arg, "--json")) machine = true else if (eq(arg, "--reset")) reset = true else if (std.mem.startsWith(u8, arg, "--session=")) id = arg[10..] else if (std.mem.startsWith(u8, arg, "--fork=")) branch = arg[7..] else if (eq(arg, "--hypotheses")) {
+            batch = args[i + 1 ..];
+            break;
         } else if (code == null) code = arg else return error.InvalidArguments;
+    }
+    var session = try Session.open(init, id);
+    if (batch) |codes| {
+        if (!eq(cmd, "eval") or reset or code != null or branch != null or codes.len == 0) return error.InvalidArguments;
+        try out.print("{s}\n", .{try session.batch(pool, io, codes)});
+        return 0;
+    }
+    if (branch) |b| {
+        if (reset or b.len == 0 or eq(cmd, "mcp")) return error.InvalidArguments;
+        const fork = try std.mem.concat(pool, u8, &.{ ":fork ", b });
+        if (code == null and eq(cmd, "eval")) return display(init, &session, out, fork, false, machine);
+        const r = try session.eval(pool, io, fork, false);
+        if (!r.ok) {
+            try out.print("{s}\n", .{try json(pool, r)});
+            return 1;
+        }
+        session.id = b;
     }
     if (eq(cmd, "eval")) return display(init, &session, out, trim(code orelse if (reset) "" else return error.MissingCode), reset, machine);
     const mcp = eq(cmd, "mcp");
-    var server: Server = .{ .pool = pool };
+    var server: Server = .{};
     const tty = !mcp and !machine and try Io.File.stdin().isTty(io);
     var input = Io.File.stdin().readerStreaming(io, try pool.alloc(u8, max_size));
     const r = &input.interface;
@@ -397,23 +550,21 @@ test "e2e_tests. repl JIT expressions and session rollback across reload" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const path = try std.fs.path.join(a, &.{ dir, "test.session" });
-    var session: Session = .{ .pool = a };
+    var session: Session = .{ .root = dir };
     const answer = try session.eval(a, io, "21 * 2", false);
     try std.testing.expectEqual(@as(i64, 42), answer.value.integer);
     try std.testing.expect((try session.eval(a, io, "true", false)).value.bool);
     const printed = try session.eval(a, io, "println!(\"hello\");", false);
     try std.testing.expect(printed.ok);
     try std.testing.expectEqualStrings("hello\n", printed.stdout);
-    for ([_]?Bytes{ null, path }) |disk| {
-        session.path = disk;
+    {
         try std.testing.expect((try session.eval(a, io, "fn sq(x: i64) -> i64 { x * x }", true)).ok);
         try std.testing.expect((try session.eval(a, io, "let b = 6;", false)).ok);
         const bad = try session.eval(a, io, "let broken = missing(;", false);
         try std.testing.expect(!bad.ok and bad.diagnostics.len > 0);
         const invalid = try session.eval(a, io, "fn bad() -> i64 { missing() }", false);
         try std.testing.expect(!invalid.ok and eq(invalid.diagnostics[0].kind, "UnknownFunction"));
-        if (disk != null) session = .{ .pool = a, .path = disk };
+        session = .{ .root = dir };
         const value = try session.eval(a, io, "sq(b) + 6", false);
         try std.testing.expect(value.ok and value.value.integer == 42);
         try std.testing.expect((try session.eval(a, io, "", true)).ok);
@@ -435,7 +586,7 @@ test "e2e_tests. repl MCP round trip" {
     const root = try tmp.dir.realPathFileAlloc(init.io, ".", a);
     const env = try std.fmt.allocPrintSentinel(a, "BLAZE_STORE_DIR={s}", .{root}, 0);
     init.minimal.environ = .{ .block = .{ .slice = &.{env.ptr} } };
-    var server: Server = .{ .pool = a };
+    var server: Server = .{};
     try std.testing.expect(try server.reply(init,
         \\{"jsonrpc":"2.0","method":"notifications/initialized"}
     ) == null);
@@ -448,11 +599,53 @@ test "e2e_tests. repl MCP round trip" {
         ,
         \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"blaze_rpc","arguments":{"method":"store.status"}}}
         ,
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"hypotheses":["7*9","bad("]}}}
+        ,
+        \\{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"blaze_rpc","arguments":{"method":"inspect","params":{"expr":"2+3"}}}}
+        ,
+        \\{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"blaze_rpc","arguments":{"method":"history"}}}
+        ,
         "{",
     };
-    for (requests, [_]Bytes{ "2024-11-05", "blaze_rpc", "42", "used_store", "-32700" }) |req, needle| {
+    for (requests, [_]Bytes{ "2024-11-05", "blaze_rpc", "42", "used_store", "63", "ssa_blocks", "21 * 2", "-32700" }) |req, needle| {
         const response = (try server.reply(init, req)).?;
         _ = try std.json.parseFromSliceLeaky(V, a, response, .{});
         try std.testing.expect(std.mem.indexOf(u8, response, needle) != null);
     }
+}
+
+test {
+    _ = @import("env_cmd.zig");
+    _ = dag;
+}
+
+test "e2e_tests. repl branch snapshot introspection and hypotheses" {
+    if (!supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const session: Session = .{ .root = dir };
+    const source = "fn square(x:i64)->i64{x*x}";
+    const def = try session.eval(a, io, source, false);
+    try std.testing.expect(def.ok);
+    const graph = session.graph(a, io);
+    const rows = try std.json.parseFromSliceLeaky(V, a, try session.batch(a, io, &.{ "square(4)", "unknown()", "square(5)" }), .{});
+    try std.testing.expectEqual(16, field(rows.array.items[0], "value").?.integer);
+    try std.testing.expect(!field(rows.array.items[1], "ok").?.bool);
+    try std.testing.expectEqual(25, field(rows.array.items[2], "value").?.integer);
+    const info = try session.eval(a, io, ":inspect square(3)", false);
+    try std.testing.expect(info.ok);
+    try std.testing.expectEqualStrings("i64", string(info.value, "type").?);
+    try std.testing.expect(field(info.value, "code_words").?.integer > 0);
+    const proof = try session.eval(a, io, ":verify", false);
+    try std.testing.expect(proof.ok);
+    try std.testing.expectEqual(1, field(proof.value, "exported").?.integer);
+    try tmp.dir.writeFile(io, .{ .sub_path = "symbols.rs", .data = "\n" ++ source });
+    const syms = try symbols(a, io, try std.fs.path.join(a, &.{ dir, "symbols.rs" }), "squ");
+    try std.testing.expectEqual(2, field(syms.value.array.items[0], "line").?.integer);
+    try std.testing.expectEqualStrings(def.step_valid.?, try graph.head());
 }
