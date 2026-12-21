@@ -38,7 +38,6 @@ pub const Options = struct {
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
-    parser: ?@import("match.zig").Parser = null,
 };
 const Item = struct { name: Symbol, def: Def };
 const Map = std.AutoHashMapUnmanaged;
@@ -72,8 +71,25 @@ pub const Crate = struct {
     ranges: []Slice = &.{},
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
+    history: Map(Symbol, List(Change)) = .empty,
     contexts: List(Def) = .empty,
 
+    const Change = struct { pos: usize, def: ?Def };
+    pub fn mark(c: *Crate, name: Symbol, d: ?Def) !void {
+        const e = try c.history.getOrPut(c.a, name);
+        if (!e.found_existing) e.value_ptr.* = .empty;
+        try e.value_ptr.append(c.a, .{ .pos = c.rows.len, .def = d });
+    }
+    pub fn textual(c: *const Crate, owner: Def, name: Symbol) ?Def {
+        const events = (c.history.get(name) orelse return null).items;
+        var lo: usize = 0;
+        var hi = events.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (events[mid].pos <= owner.index) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) null else events[lo - 1].def;
+    }
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.get(d.owner()).?;
     }
@@ -101,10 +117,10 @@ pub const Crate = struct {
         return c.view(p.buffer).tokens.text[@backingInt(t)];
     }
     pub fn intern(c: *const Crate, s: Str) !Symbol {
-        return @fromBackingInt(try c.symbols.intern(s));
+        return try c.symbols.intern(s);
     }
     pub fn text(c: *const Crate, s: Symbol) Str {
-        return c.symbols.get(@backingInt(s));
+        return c.symbols.get(s);
     }
     pub fn langItems(c: *const Crate) []const Item {
         return c.langs.items;
@@ -215,19 +231,19 @@ pub const Crate = struct {
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-        const parser = c.options.parser orelse return error.ParserUnavailable;
-        const parsed = try parser(c.a, &tokens.tokens, kind, 0);
+        const parser = @import("../syntax/parse.zig");
+        const parsed = if (kind == .file or kind == .items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
         try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = parsed.tree, .from = from });
         try c.data.append(c.a, .{ .tokens = tokens, .src = src });
         c.bytes += src.len;
-        if (tokens.doc_comments != 0) try c.fault(p, .gap, "doc comment tokens");
         for (parsed.tree.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) try c.outputs.put(c.a, from.call, p);
         return p;
     }
     fn finish(c: *Crate) !void {
         try c.table.finish();
+        for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
         try c.issues.appendSlice(c.a, c.table.faults.items);
         c.ranges = try c.a.alloc(Slice, c.rows.len);
         @memset(c.ranges, .{});
@@ -276,12 +292,8 @@ pub fn build(a: A, o: Options) !Crate {
     for (o.outputs) |out| try c.provided.put(a, out.call, out.tokens);
     const src = try o.read(a, o.file);
     const v = try tt.lex(a, o.symbols, src, o.edition);
-    if (o.parser == null) {
-        c.bytes = src.len;
-        try c.issues.append(a, .{ .place = .{ .buffer = v.buffer, .node = .none }, .token = @fromBackingInt(0), .code = .gap, .text = "parser unavailable" });
-        return c;
-    }
     const p = try c.parse(v, src, .{ .file = o.file }, .file);
+    if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
@@ -295,45 +307,13 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
         fn read(_: A, _: Str) anyerror!Str {
             return "macro_rules! make { ($x:ident) => {pub struct $x;} } make!(A); fn f(x:A){x}";
         }
-        fn tok(i: u32) tree.Token {
-            return @fromBackingInt(i);
-        }
-        fn pathAt(t: *tree.Tree, a: A, i: u32) !tree.Index {
-            const seg = try t.add(a, tok(i), .{ .segment = .{ .args = .none } });
-            return t.add(a, tok(i), .{ .path = .{ .global = .no, .qself = .none, .trait_len = 0, .segments = try t.addList(a, &.{seg}) } });
-        }
-        fn parse(a: A, tokens: *const Tokens, k: entry.Entry, _: u32) A.Error!entry.Parsed {
-            var t: tree.Tree = .{};
-            const root: tree.Node = .{ .root = .{ .attrs = .{}, .items = .{} } };
-            _ = try t.add(a, tok(0), root);
-            const items = if (k == .items) blk: {
-                const vis = try t.add(a, tok(0), .{ .visibility = .{ .kind = .public, .path = .none } });
-                const data = try t.add(a, tok(3), .{ .data_unit = .{} });
-                const item = try t.add(a, tok(1), .{ .item_struct = .{ .attrs = .{}, .vis = vis, .name = tok(2), .generics = .none, .data = data } });
-                break :blk try t.addList(a, &.{item});
-            } else blk: {
-                const rule = try t.add(a, tok(0), .{ .item_macro_rules = .{ .attrs = .{}, .name = tok(2), .body = .{ .start = tok(4), .end = tok(18) } } });
-                const call = try t.add(a, tok(19), .{ .item_macro_call = .{ .attrs = .{}, .path = try pathAt(&t, a, 19), .open = tok(21), .args = .{ .start = tok(22), .end = tok(23) } } });
-                const pat = try t.add(a, tok(28), .{ .pat_bind = .{ .name = tok(28), .flags = .{}, .sub = .none } });
-                const ty = try t.add(a, tok(30), .{ .ty_path = .{ .path = try pathAt(&t, a, 30) } });
-                const param = try t.add(a, tok(28), .{ .param = .{ .attrs = .{}, .pat = pat, .ty = ty } });
-                const value = try t.add(a, tok(33), .{ .expr_path = .{ .path = try pathAt(&t, a, 33) } });
-                const stmt = try t.add(a, tok(33), .{ .stmt_expr = .{ .attrs = .{}, .value = value, .semi = .no } });
-                const body = try t.add(a, tok(32), .{ .block = .{ .attrs = .{}, .kind = .plain, .label = .none, .stmts = try t.addList(a, &.{stmt}) } });
-                const f = try t.add(a, tok(25), .{ .item_fn = .{ .name = tok(26), .attrs = .{}, .vis = .none, .abi = .none, .flags = .{}, .generics = .none, .params = try t.addList(a, &.{param}), .ret = .none, .body = body } });
-                break :blk try t.addList(a, &.{ rule, call, f });
-            };
-            const n = try t.add(a, tok(0), .{ .root = .{ .attrs = .{}, .items = items } });
-            t.rows.set(0, t.rows.get(@backingInt(n)));
-            return .{ .tree = t, .node = .none, .end = @intCast(tokens.tags.len - 1) };
-        }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const syms = try a.create(Symbols);
     try syms.init(a);
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021, .parser = fixture.parse });
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(2, c.sources().len);

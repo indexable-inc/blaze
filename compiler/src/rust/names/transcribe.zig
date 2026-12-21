@@ -70,11 +70,11 @@ const State = struct {
     }
 
     fn intern(s: *State, bytes: []const u8) Error!Symbol {
-        return @fromBackingInt(try s.template.symbols.intern(bytes));
+        return try s.template.symbols.intern(bytes);
     }
 
     fn nameAt(s: *State, i: u32) Error!Symbol {
-        if (!s.template.tokens.tags[i].isAnyKeywordOrIdent()) return error.InvalidTemplate;
+        if (!tt.ident(s.template.tokens.tags[i])) return error.InvalidTemplate;
         const name = s.template.tokens.text[i];
         if (name != .empty) return name;
         return s.intern(s.template.word(i));
@@ -170,7 +170,7 @@ const State = struct {
             if (tags[i] != .dollar) continue;
             i += 1;
             if (i == end) return error.InvalidTemplate;
-            if (!tags[i].isAnyKeywordOrIdent()) continue;
+            if (!tt.ident(tags[i])) continue;
             const v = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse continue;
             if (v == .count) {
                 if (count != null and count.? != v.count) return error.InconsistentRepetition;
@@ -259,13 +259,13 @@ const State = struct {
             const part = view.word(at);
             try s.charge(part.len);
             if (tag == .str_lit or tag == .raw_str_lit) {
-                const raw = lexer.unescapeStringLit(s.a, part, tag) catch |err| switch (err) {
+                const raw = lexer.unescapeStringLit(s.a, part, @fromBackingInt(@backingInt(tag))) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidConcat,
                 };
                 defer s.a.free(raw);
                 try bytes.appendSlice(s.a, raw);
-            } else if (tag.isAnyKeywordOrIdent() or tag == .int_lit) {
+            } else if (tt.ident(tag) or tag == .int_lit) {
                 try bytes.appendSlice(s.a, part);
             } else return error.InvalidConcat;
             parts += 1;
@@ -278,9 +278,9 @@ const State = struct {
         var lexed = try lexer.lex(s.a, bytes.items);
         defer lexed.deinit(s.a);
         if (lexed.tokens.len != 2 or lexed.tokens.items(.len)[0] != bytes.items.len) return error.InvalidConcat;
-        const tag = lexed.tokens.items(.tag)[0];
-        if (!tag.isAnyKeywordOrIdent() or tag == .raw_ident) return error.InvalidConcat;
-        try s.append(tag, if (tag == .ident) try s.intern(bytes.items) else .empty, s.mark(open));
+        const tag: Tag = @fromBackingInt(@backingInt(lexed.tokens.items(.tag)[0]));
+        if (!tt.ident(tag) or tag == .raw_ident) return error.InvalidConcat;
+        try s.append(tag, try s.intern(bytes.items), s.mark(open));
     }
 };
 test "rust.names transcribe nested repetition, counts, identifier construction and contexts" {
@@ -310,7 +310,7 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
         try t.expectEqualSlices(Tag, want.tokens.tags, got.tags);
         try t.expectEqualSlices(Symbol, want.tokens.text, got.text);
         for (got.origin.?, got.text, got.tags) |origin, text, tag| {
-            const spliced = tag == .ident and symbols.get(@backingInt(text)).len == 1;
+            const spliced = tag == .ident and symbols.get(text).len == 1;
             try t.expectEqual(if (spliced) ids.Context.root else context, origin.context);
             try t.expectEqual(if (spliced) ids.Edition.rust2018 else ids.Edition.rust2021, origin.edition);
         }

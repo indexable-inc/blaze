@@ -94,7 +94,6 @@ const Result = struct {
     ns: u64 = 0,
     counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: ?anyerror = null,
-    parser_missing: bool = false,
 
     fn count(self: *Result, keep: A, key: []const u8) !void {
         if (self.counts.getPtr(key)) |n| {
@@ -139,7 +138,7 @@ const Result = struct {
             .read = Reader.read,
             .edition = edition,
             .cfg = cfg.appleSilicon,
-            .id = @fromBackingInt(@as(u32, @intCast(index))),
+            .id = @fromBackingInt(@as(u32, @intCast(if (session != null) index else 0))),
             .deps = deps.items,
             .name = crate_name,
         });
@@ -152,7 +151,6 @@ const Result = struct {
         const scripted = if (m.package.build) |script| script.len != 0 else try hasFile(io, try path.join(a, &.{ pkg.root, "build.rs" }));
         if (scripted) try self.count(keep, "gap: build outputs");
         for (c.faults()) |fault| {
-            if (fault.code == .gap and std.mem.eql(u8, fault.text, "parser unavailable")) self.parser_missing = true;
             const code = @tagName(fault.code);
             switch (fault.code) {
                 .gap, .syntax, .invalid_attribute, .no_rule_matched, .unresolved_macro => {
@@ -259,7 +257,7 @@ const Cluster = struct {
     }
 };
 
-pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, w: *Io.Writer) !u8 {
+pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, w: *Io.Writer) !u8 {
     var packages: std.ArrayList(Package) = .empty;
     for (roots) |root| try collect(a, io, root, &packages);
     if (packages.items.len == 0) return error.EmptyCorpus;
@@ -271,7 +269,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
             pkg.base = reader.base;
         }
     }
-    const lease = try pool.acquireSharedPool();
+    const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
     const lanes = try a.alloc(Lane, if (names_root != null) 1 else lease.pool.threadCount());
     for (lanes) |*lane| lane.* = .{ .scratch = .init(std.heap.smp_allocator), .keep = .init(std.heap.smp_allocator) };
@@ -288,7 +286,6 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
     var passed: usize = 0;
     var measured: usize = 0;
-    var tokenized: usize = 0;
     var sum: Result = .{};
     for (packages.items, results) |pkg, *r| {
         if (r.failed) |err| try r.count(a, @errorName(err));
@@ -297,7 +294,6 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
         sum.resolved += r.resolved;
         sum.total += r.total;
         if (r.ns != 0) measured += 1;
-        if (r.parser_missing) tokenized += 1;
         if (r.counts.count() == 0) passed += 1;
         for (r.counts.keys(), r.counts.values()) |key, n| {
             const e = try clusters.getOrPut(a, key);
@@ -309,7 +305,6 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
     try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, no features)\n", .{ passed, results.len, sum.resolved, sum.total, measured });
-    if (tokenized != 0) try w.print("parser unavailable for {d} crates, throughput includes root tokenization only for these crates\n", .{tokenized});
     try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, lanes.len, sum.bytes });
     if (sum.ns != 0) {
         const rate = @as(f64, @floatFromInt(sum.bytes)) * 1000 / @as(f64, @floatFromInt(sum.ns));
@@ -358,7 +353,7 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{base}, 5, null, &out.writer));
+    try t.expectEqual(1, try run(a, t.io, &.{base}, 5, null, 1, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
     try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: WorkspaceEdition") != null);
     try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));

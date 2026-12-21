@@ -108,7 +108,7 @@ fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), 
     // extra until the complete list has been recorded.
     var segments: tree.List = .{ .start = @intCast(t.extra.items.len) };
     while (true) {
-        if (i >= end or !tags[i].isAnyKeywordOrIdent()) return error.InvalidAttribute;
+        if (i >= end or !tt.ident(tags[i])) return error.InvalidAttribute;
         const seg = try t.add(a, @fromBackingInt(i), .{ .segment = .{ .args = .none } });
         try t.extra.append(a, @backingInt(seg));
         segments.len += 1;
@@ -156,7 +156,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         if (end < start or end - start != 2 or tags[start] != .eq or
             (tags[start + 1] != .str_lit and tags[start + 1] != .raw_str_lit))
             return c.fault(at, .invalid_attribute, name);
-        const value = lexer.unescapeStringLit(c.a, v.word(start + 1), tags[start + 1]) catch |e| switch (e) {
+        const value = lexer.unescapeStringLit(c.a, v.word(start + 1), @fromBackingInt(@backingInt(tags[start + 1]))) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
         };
@@ -166,7 +166,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         } else {
             const slot = if (eq(name, "lang")) &out.lang else &out.diagnostic;
             if (slot.* != null) return c.fault(at, .duplicate, name);
-            slot.* = @fromBackingInt(try c.symbols.intern(value));
+            slot.* = try c.symbols.intern(value);
         }
         return;
     }
@@ -174,9 +174,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         if (start == end) {
             out.builtin = .empty;
         } else {
-            if (end < start or end - start < 3 or tags[start] != .l_paren or !tags[start + 1].isAnyKeywordOrIdent())
+            if (end < start or end - start < 3 or tags[start] != .l_paren or !tt.ident(tags[start + 1]))
                 return c.fault(at, .invalid_attribute, name);
-            out.builtin = @fromBackingInt(try c.symbols.intern(v.word(start + 1)));
+            out.builtin = try c.symbols.intern(v.word(start + 1));
         }
         return;
     }
@@ -192,7 +192,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         while (i < end - 1) {
             if (tags[i] == .colon_colon) i += 1;
             while (true) {
-                if (i >= end - 1 or !tags[i].isAnyKeywordOrIdent()) return c.fault(at, .invalid_attribute, name);
+                if (i >= end - 1 or !tt.ident(tags[i])) return c.fault(at, .invalid_attribute, name);
                 i += 1;
                 if (i >= end - 1 or tags[i] != .colon_colon) break;
                 i += 1;

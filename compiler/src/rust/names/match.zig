@@ -118,9 +118,9 @@ const Compile = struct {
             }
             i += 1;
             if (i >= last) return error.InvalidMatcher;
-            if (tags[i].isAnyKeywordOrIdent()) {
+            if (tt.ident(tags[i])) {
                 if (last - i < 3 or tags[i + 1] != .colon or std.mem.eql(u8, self.pat.word(i), "_")) return error.InvalidMatcher;
-                const name: Symbol = @fromBackingInt(try self.pat.symbols.intern(self.pat.word(i)));
+                const name: Symbol = try self.pat.symbols.intern(self.pat.word(i));
                 const kind = std.meta.stringToEnum(Fragment, self.pat.word(i + 2)) orelse return error.UnknownFragment;
                 if (self.captures.paths.contains(name)) return error.DuplicateBinding;
                 try self.captures.paths.put(self.a, name, try self.a.dupe(u32, self.groups[0..level]));
@@ -336,7 +336,7 @@ fn isLiteral(t: Tag) bool {
 fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
     if (t == .eof) return kind == .vis;
     if (t == .r_paren or t == .r_brace or t == .r_bracket) return false;
-    const ident = t.isAnyKeywordOrIdent();
+    const ident = tt.ident(t);
     const path = ident or t == .colon_colon;
     const ty = path or switch (t) {
         .l_paren, .l_bracket, .bang, .star, .amp, .amp_amp, .lt, .shl, .question => true,
@@ -401,7 +401,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
     defer symbols.deinit();
     const pattern = try tt.lex(a, symbols, "$($i:ident [$($x:tt),*]),+ $(,)?", .rust2021);
     const end: u32 = @intCast(pattern.tokens.tags.len - 1);
-    const name: Symbol = @fromBackingInt(try symbols.intern("x"));
+    const name: Symbol = try symbols.intern("x");
     for ([_][]const u8{ "a[], b[1,(z)]", "a[], b[1,(z)]," }) |src| {
         const input = try tt.lex(a, symbols, src, .rust2021);
         const caps = (try run(a, pattern, 0, end, input, 0, @intCast(input.tokens.tags.len - 1), null)).?;

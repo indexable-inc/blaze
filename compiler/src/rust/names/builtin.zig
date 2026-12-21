@@ -7,7 +7,7 @@ const cfg = @import("cfg.zig");
 const format = @import("format.zig");
 const lexer = @import("../../front/lexer.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
-const Tag = lexer.TokenTag;
+const Tag = @import("../syntax/tokens.zig").Tag;
 const A = std.mem.Allocator;
 const Bytes = std.ArrayList(u8);
 
@@ -127,7 +127,7 @@ fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
 
 fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
     const o = v.origin(at);
-    const sym: ids.Symbol = @fromBackingInt(try v.symbols.intern(text));
+    const sym: ids.Symbol = try v.symbols.intern(text);
     return .{
         .tags = try a.dupe(Tag, &.{ tag, .eof }),
         .text = try a.dupe(ids.Symbol, &.{ sym, .empty }),
@@ -161,7 +161,7 @@ fn quote(a: A, raw: []const u8, bytes: bool) ![]const u8 {
 fn decode(a: A, v: tt.View, i: u32) ![]const u8 {
     const tag = v.tokens.tags[i];
     if (tag != .str_lit and tag != .raw_str_lit) return error.ExpectedLiteral;
-    return lexer.unescapeStringLit(a, v.word(i), tag);
+    return lexer.unescapeStringLit(a, v.word(i), @fromBackingInt(@backingInt(tag)));
 }
 
 fn stop(v: tt.View, start: u32, end: u32, needle: Tag) !u32 {
@@ -263,7 +263,7 @@ fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
         const word = v.word(i);
         if (bytes) switch (tags[i]) {
             .byte_lit => try out.append(a, try byte(v, i)),
-            .byte_str_lit, .raw_byte_str_lit => try out.appendSlice(a, try lexer.unescapeStringLit(a, word, tags[i])),
+            .byte_str_lit, .raw_byte_str_lit => try out.appendSlice(a, try lexer.unescapeStringLit(a, word, @fromBackingInt(@backingInt(tags[i])))),
             .l_bracket => {
                 const close = v.mate[i];
                 if (close <= i or close >= end) return error.InvalidDelimiter;
@@ -313,7 +313,7 @@ fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
             const prev = tags[i - 1];
             const attached = if (v.tokens.starts) |s| s[i] - s[i - 1] == v.word(i - 1).len + @as(usize, if (prev == .raw_ident) 2 else 0) else v.origin(i - 1).joint or switch (tag) {
                 .r_paren, .r_bracket, .comma, .semi, .dot, .colon_colon, .question => true,
-                .l_paren => prev.isIdentLike() or prev == .bang,
+                .l_paren => @import("../syntax/tokens.zig").isIdentLike(prev) or prev == .bang,
                 else => prev == .l_paren or prev == .l_bracket or prev == .dot or prev == .colon_colon,
             };
             if (!attached) try out.append(a, ' ');
@@ -364,7 +364,7 @@ test "rust.names builtin values, selected token origins and unsupported lowering
         const view = try tt.lex(a, symbols, case[1], .rust2021);
         const out = try run(a, case[0], view, 0, @intCast(view.tokens.tags.len - 1), opts);
         try t.expectEqual(2, out.tags.len);
-        try t.expectEqualStrings(case[2], symbols.get(@backingInt(out.text[0])));
+        try t.expectEqualStrings(case[2], symbols.get(out.text[0]));
         if (std.mem.eql(u8, case[0], "cfg_select")) try t.expectEqual(view.origin(10), out.origin.?[0]);
     }
     const empty = try tt.lex(a, symbols, "", .rust2024);

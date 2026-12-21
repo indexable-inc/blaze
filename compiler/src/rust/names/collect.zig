@@ -157,6 +157,7 @@ const Walk = struct {
                 if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
                     try w.changes.append(c.a, .{ .name = name, .previous = w.textual.get(name) });
                     try w.textual.put(c.a, name, d);
+                    try c.mark(name, d);
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
@@ -182,11 +183,13 @@ const Walk = struct {
                 if (child.source) |src| {
                     const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
                     const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
+                    if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
                     const root = c.ast(file.buffer).as(.root, file.node);
                     if (try attrs.read(c, file, root.attrs) != null) try w.list(sub, file.buffer, root.items) else try c.fault(p, .gap, "disabled file module");
                 } else try w.list(sub, p.buffer, x.items);
                 if (!m.macro_use) while (w.changes.items.len > mark) {
                     const change = w.changes.pop().?;
+                    try c.mark(change.name, change.previous);
                     if (change.previous) |prev| try w.textual.put(c.a, change.name, prev) else _ = w.textual.remove(change.name);
                 };
             },
@@ -247,17 +250,21 @@ const Walk = struct {
         const p = call.place;
         const x = c.ast(p.buffer).as(.item_macro_call, p.node);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
-        const tokens = invoke(c, d, p, x.args) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            return c.fault(p, switch (err) {
-                error.Ambiguous => .ambiguous,
-                error.NoRuleMatched => .no_rule_matched,
-                else => .gap,
-            }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
-        };
+        const tokens = try checked(c, d, p, x.args) orelse return;
         try w.output(call.ctx, p, tokens);
     }
 };
+fn checked(c: *Crate, d: Def, p: Place, args: tree.Range) !?@import("../syntax/tokens.zig").Tokens {
+    return invoke(c, d, p, args) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try c.fault(p, switch (err) {
+            error.Ambiguous => .ambiguous,
+            error.NoRuleMatched => .no_rule_matched,
+            else => .gap,
+        }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
+        return null;
+    };
+}
 fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range) !@import("../syntax/tokens.zig").Tokens {
     const h = c.home(d);
     const r = c.row(d);
@@ -290,7 +297,7 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range) !@import("../syntax/tok
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
         if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
-        if (try @import("match.zig").run(c.a, v, i + 1, close, input, first, last, c.options.parser)) |caps| {
+        if (try @import("match.zig").run(c.a, v, i + 1, close, input, first, last, @import("../syntax/parse.zig").parse)) |caps| {
             try c.contexts.append(c.a, d);
             return @import("transcribe.zig").run(c.a, v, rhs + 1, v.mate[rhs], input, caps, @fromBackingInt(@as(u32, @intCast(c.contexts.items.len))));
         }
@@ -298,4 +305,29 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range) !@import("../syntax/tok
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
     }
     return error.NoRuleMatched;
+}
+
+pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
+    const t = c.ast(p.buffer);
+    const path = Place{ .buffer = p.buffer, .node = n };
+    const q = t.as(.path, n);
+    if (q.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
+    var small: [16]Symbol = undefined;
+    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
+    const tokens = c.proc(p) orelse blk: {
+        var target: ?Def = if (seg.len == 1 and q.global == .no) c.textual(owner, seg[0]) else null;
+        if (target == null) {
+            if (c.table.resolve(c.scope(owner), .macros, seg, q.global == .yes)) |r| {
+                if (r.unresolved == 0) target = r.res.def;
+            }
+        }
+        const d = target orelse {
+            try c.record(path, .{ .res = .err });
+            return c.fault(p, .gap, c.text(seg[seg.len - 1]));
+        };
+        try c.record(path, .{ .res = .{ .def = d } });
+        break :blk try checked(c, d, p, args) orelse return;
+    };
+    const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
+    _ = try c.parse(v, "", .{ .call = p }, kind);
 }

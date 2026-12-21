@@ -146,7 +146,7 @@ pub const Table = struct {
         if (t.contributions.get(.{ .key = key, .id = none })) |i| {
             const old = t.candidates.items[i].binding.?;
             if (old.def != def) {
-                try t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(@backingInt(name)) });
+                try t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
                 return;
             }
         }
@@ -417,13 +417,13 @@ pub const Table = struct {
                     }
                 }
             }
-            if (issue) |code| try t.faults.append(t.a, .{ .place = u.place, .token = u.token, .code = code, .text = if (u.path.len == 0) "empty import" else t.symbols.get(@backingInt(u.path[u.path.len - 1])) });
+            if (issue) |code| try t.faults.append(t.a, .{ .place = u.place, .token = u.token, .code = code, .text = if (u.path.len == 0) "empty import" else t.symbols.get(u.path[u.path.len - 1]) });
         }
     }
 };
 
 fn sym(s: *Symbols, text: []const u8) !Symbol {
-    return @fromBackingInt(try s.intern(text));
+    return try s.intern(text);
 }
 
 test "rust.names imports wake late aliases, retract shadowed globs and preserve privacy" {

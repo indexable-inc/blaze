@@ -5,7 +5,7 @@ const tt = @import("tt.zig");
 const lexer = @import("../../front/lexer.zig");
 const A = std.mem.Allocator;
 const View = tt.View;
-const Tag = lexer.TokenTag;
+const Tag = @import("../syntax/tokens.zig").Tag;
 const Str = []const u8;
 
 pub const Range = struct { start: u32, end: u32 };
@@ -135,7 +135,7 @@ const Cursor = struct {
         const text = raw[start + 1 .. end];
         if (tag == .raw_str_lit or std.mem.indexOfScalar(u8, text, '\\') == null) return text;
         var stack = std.heap.FixedBufferAllocator.init(buf);
-        return lexer.unescapeStringLit(stack.allocator(), raw, tag) catch |e| switch (e) {
+        return lexer.unescapeStringLit(stack.allocator(), raw, @fromBackingInt(@backingInt(tag))) catch |e| switch (e) {
             error.OutOfMemory => error.EscapedCfgLiteralTooLong,
             error.InvalidLiteral => error.InvalidCfg,
         };
@@ -160,7 +160,7 @@ const Cursor = struct {
         if (depth >= 128) return error.CfgRecursionLimit;
         if (self.eat(.kw_true)) return true;
         if (self.eat(.kw_false)) return false;
-        if (!self.peek().isAnyKeywordOrIdent()) return error.InvalidCfg;
+        if (!tt.ident(self.peek())) return error.InvalidCfg;
         const name = self.view.word(self.at);
         self.at += 1;
         if (self.eat(.eq)) return self.compare(target, name);

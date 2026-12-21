@@ -7,18 +7,17 @@ const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
 const A = std.mem.Allocator;
 
-pub const Symbols = @import("../intern.zig").Interner(u8, &.{""});
+pub const Symbols = @import("../symbols.zig").Symbols;
 
 pub const View = struct {
     tokens: Tokens,
     symbols: *Symbols,
     buffer: ids.Buffer,
     mate: []const u32,
-    doc_comments: u32 = 0,
 
     pub fn word(self: View, i: u32) []const u8 {
         const text = self.tokens.text[i];
-        if (text != .empty) return self.symbols.get(@backingInt(text));
+        if (text != .empty) return self.symbols.get(text);
         return spelling(self.tokens.tags[i]);
     }
 
@@ -42,29 +41,11 @@ pub const View = struct {
 };
 
 pub fn lex(a: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
-    if (src.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
-    const raw = try lexer.lex(a, src);
-    const tags = raw.tokens.items(.tag);
-    const text = try a.alloc(ids.Symbol, tags.len);
-    for (tags, text, 0..) |tag, *sym, i| {
-        if (tag == .invalid) return error.InvalidToken;
-        if (tag == .eof or @backingInt(tag) >= @backingInt(Tag.l_paren)) {
-            sym.* = .empty;
-            continue;
-        }
-        const s = raw.slice(src, i);
-        sym.* = @fromBackingInt(try symbols.intern(if (tag == .raw_ident) s[2..] else s));
-    }
-    var v = try index(a, symbols, .{
-        .tags = tags,
-        .text = text,
-        .starts = raw.tokens.items(.start),
-        .edition = edition,
-    }, @fromBackingInt(0));
-    v.doc_comments = raw.doc_comment_count;
-    return v;
+    return index(a, symbols, try @import("../syntax/source.zig").lex(a, symbols, src, edition), @fromBackingInt(0));
 }
-
+pub fn ident(tag: Tag) bool {
+    return @backingInt(tag) <= @backingInt(Tag.kw_gen) and @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isAnyKeywordOrIdent();
+}
 pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View {
     const n = tokens.tags.len;
     if (n == 0 or tokens.tags[n - 1] != .eof or n > std.math.maxInt(u32) or tokens.text.len != n)
@@ -114,7 +95,7 @@ fn punctuation(tag: Tag) bool {
 }
 
 fn spelling(tag: Tag) []const u8 {
-    if (tag.isAnyKeywordOrIdent() and tag != .ident and tag != .raw_ident) return @tagName(tag)[3..];
+    if (ident(tag) and tag != .ident and tag != .raw_ident) return @tagName(tag)[3..];
     return switch (tag) {
         .l_paren => "(",
         .r_paren => ")",

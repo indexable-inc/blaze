@@ -66,7 +66,7 @@ const Walk = struct {
         try w.c.record(w.at, .{ .res = res });
     }
     fn missing(w: *Walk, name: ids.Symbol) !void {
-        try w.c.fault(w.at, .unresolved_path, w.c.symbols.get(@backingInt(name)));
+        try w.c.fault(w.at, .unresolved_path, w.c.symbols.get(name));
         try w.set(.err);
     }
     fn push(w: *Walk, k: Key, res: Res) !void {
@@ -85,7 +85,7 @@ const Walk = struct {
     fn lifetime(w: *Walk, token: ?Token) !void {
         const tok = token orelse return w.set(.inferred_lifetime);
         const k = w.key(tok, .lifetime);
-        const word = w.c.symbols.get(@backingInt(k.name));
+        const word = w.c.symbols.get(k.name);
         if (std.mem.eql(u8, word, "'_")) return w.set(.inferred_lifetime);
         if (std.mem.eql(u8, word, "'static")) return w.set(.static_lifetime);
         if (w.heads.get(k)) |idx| {
@@ -238,7 +238,10 @@ const Walk = struct {
         }
         return w.missing(k.name);
     }
-    fn expansion(w: *Walk, n: Index, stmt: bool) anyerror!void {
+    fn expansion(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
+        if (w.recursion >= 128) return w.c.fault(w.at, .recursion_limit, "macro call");
+        if (w.c.output(w.at) == null) try @import("collect.zig").expandBody(w.c, w.owner, w.at, n, args, kind);
+        const stmt = kind == .stmts;
         if (w.c.output(w.at)) |out| {
             const prev = w.at;
             defer w.at = prev;
@@ -246,12 +249,6 @@ const Walk = struct {
             if (stmt and w.ast().tag(out.node) == .block) return w.many(w.ast().as(.block, out.node).stmts);
             return w.visit(out.node);
         }
-        if (n == .none or w.ast().tag(n) != .path) return w.c.fault(w.at, .syntax, "macro path");
-        const segs = w.ast().list(w.ast().as(.path, n).segments);
-        if (segs.len == 0) return w.c.fault(w.at, .syntax, "empty macro path");
-        const name = w.c.symbol(w.at, w.ast().token(segs[segs.len - 1]));
-        try w.c.fault(w.at, .gap, w.c.symbols.get(@backingInt(name)));
-        try w.c.record(.{ .buffer = w.at.buffer, .node = n }, .{ .res = .err });
     }
 
     // A single identifier parses as a type even when it denotes a const parameter.
@@ -367,7 +364,7 @@ const Walk = struct {
                 if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
                 try w.visit(p.ty);
                 var k = w.key(t.token(n), .local);
-                k.name = @fromBackingInt(try w.c.symbols.intern("self"));
+                k.name = try w.c.symbols.intern("self");
                 try w.push(k, .{ .local = w.at });
             },
             .path => try w.path(n, .types),
@@ -418,7 +415,13 @@ const Walk = struct {
                 try w.visit(p.ty);
                 try w.visit(p.pat);
             },
-            inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, tag == .stmt_macro),
+            inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, switch (tag) {
+                .ty_macro => .whole_ty,
+                .pat_macro => .whole_pat,
+                .expr_macro => .whole_expr,
+                .stmt_macro, .item_macro_call => .stmts,
+                else => unreachable,
+            }),
             .pat_bind => |p| try w.bind(p),
             inline .pat_path, .expr_path => |p| try w.path(p.path, .values),
             inline .pat_range, .expr_range => |p| {
@@ -515,6 +518,7 @@ const Walk = struct {
                 try w.visit(p.base);
             },
             .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .invalid => {},
+            .expr_builtin => |x| try w.c.fault(w.at, .gap, w.c.view(w.at.buffer).word(@backingInt(x.name))),
             .root, .attr, .doc, .visibility, .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm, .use_tree, .data_unit, .data_tuple, .data_record, .lazy_body => try w.c.fault(w.at, .gap, @tagName(node)),
         }
     }
