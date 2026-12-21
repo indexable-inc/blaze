@@ -3,6 +3,7 @@
 //! Zero-copy slices referencing the input TOML buffer wherever possible.
 
 const std = @import("std");
+pub const patches = @import("build_script_patches.zig");
 const Allocator = std.mem.Allocator;
 
 const Strings = std.ArrayListUnmanaged([]const u8);
@@ -27,6 +28,9 @@ pub const TargetEntry = struct {
 };
 
 pub const PackageInfo = struct {
+    pub fn buildScriptCfgs(self: PackageInfo, target: []const u8, policy: patches.PatchPolicy) ?[]const []const u8 {
+        return patches.lookupBuildScriptCfgs(self.name, self.version, target, policy);
+    }
     name: []const u8 = "",
     version: []const u8 = "",
     edition: []const u8 = "",

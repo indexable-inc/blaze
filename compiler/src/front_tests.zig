@@ -1784,3 +1784,78 @@ test "front: pure functions, function pointers and array iterator bounds" {
     try testing.expectEqual(3, ast.rootItems().len);
     try testing.expectEqual(2, ast.summary.fn_count);
 }
+
+const script_patches = @import("front/build_script_patches.zig");
+
+test "build script patches: audited versions, gaps and boundaries" {
+    const lookup = script_patches.lookupBuildScriptCfgs;
+    const target = "x86_64-unknown-linux-gnu";
+    const Case = struct { []const u8, []const u8, []const u8, []const u8 };
+    for ([_]Case{
+        .{ "libc", "0.2.177", "0.2.191", "0.2.188" },
+        .{ "serde", "1.0.228", "1.0.229", "1.0.227" },
+        .{ "serde_core", "1.0.228", "1.0.229", "1.0.230" },
+        .{ "serde_json", "1.0.140", "1.0.154", "1.0.155" },
+        .{ "anyhow", "1.0.104", "1.0.105", "1.0.103" },
+        .{ "thiserror", "1.0.69", "2.0.21", "2.0.17" },
+        .{ "proc-macro2", "1.0.101", "1.0.107", "1.0.108" },
+        .{ "quote", "1.0.41", "1.0.47", "1.0.40" },
+        .{ "semver", "1.0.20", "1.0.26", "1.0.27" },
+        .{ "parking_lot_core", "0.9.11", "0.9.12", "0.10.11" },
+        .{ "crossbeam-utils", "0.8.21", "0.8.23", "0.8.22" },
+        .{ "crossbeam-deque", "0.8.8", "0.8.8", "0.8.9" },
+        .{ "crossbeam-epoch", "0.9.21", "0.9.21", "0.9.20" },
+        .{ "zmij", "1.0.23", "1.0.23", "1.0.24" },
+        .{ "encoding_rs", "0.8.44", "0.8.44", "0.8.43" },
+    }) |case| {
+        const name, const first, const last, const rejected = case;
+        try testing.expect(lookup(name, first, target, .{}) != null);
+        try testing.expect(lookup(name, last, target, .{}) != null);
+        try testing.expect(lookup(name, rejected, target, .{}) == null);
+        try testing.expect(lookup(name, first, target, .{ .disable_all = true }) == null);
+    }
+    for ([_][]const u8{ "", "1.0", "1.0.0228", "1.0.228-rc.1", "1.0.228+local", "1.0.228.0", "2.0.228" }) |version| {
+        try testing.expect(lookup("serde", version, target, .{}) == null);
+    }
+    try testing.expect(lookup("unknown", "1.0.228", target, .{}) == null);
+    try testing.expect(lookup("crossbeam-utils", "0.8.23", "x86_64-unknown-linux-gnutsan", .{}) == null);
+}
+
+test "build script patches: emitted cfgs differ from check-cfg declarations" {
+    const lookup = script_patches.lookupBuildScriptCfgs;
+    const target = "x86_64-unknown-linux-gnu";
+    try testing.expectEqualStrings("freebsd12", lookup("libc", "0.2.189", target, .{}).?[0]);
+    try testing.expectEqualStrings("linux_time_bits64", lookup("libc", "0.2.190", target, .{}).?[0]);
+    try testing.expectEqual(0, lookup("libc", "0.2.190", "aarch64-apple-darwin", .{}).?.len);
+    try testing.expectEqualStrings("if_docsrs_then_no_serde_core", lookup("serde", "1.0.228", target, .{}).?[0]);
+    try testing.expectEqualStrings("fast_arithmetic=\"64\"", lookup("serde_json", "1.0.150", "wasm32-unknown-unknown", .{}).?[0]);
+    try testing.expectEqual(0, lookup("semver", "1.0.23", target, .{}).?.len);
+}
+
+test "build script patches: selective opt-outs normalize separators and preserve sibling crates" {
+    const lookup = script_patches.lookupBuildScriptCfgs;
+    const target = "x86_64-unknown-linux-gnu";
+    const policy: script_patches.PatchPolicy = .{ .disabled_crates = &.{ "serde_json", "libc", "crossbeam-utils" } };
+    try testing.expect(lookup("serde-json", "1.0.140", target, .{}) != null);
+    try testing.expect(lookup("serde-json", "1.0.140", target, policy) == null);
+    try testing.expect(lookup("libc", "0.2.177", target, policy) == null);
+    try testing.expect(lookup("crossbeam_utils", "0.8.21", target, policy) == null);
+    try testing.expect(lookup("crossbeam-epoch", "0.9.21", target, policy) != null);
+    try testing.expect(lookup("serde", "1.0.228", target, policy) != null);
+    const single: script_patches.PatchPolicy = .{ .disabled_crates = &.{"serde"} };
+    try testing.expect(lookup("serde", "1.0.228", target, single) == null);
+    try testing.expect(lookup("serde_core", "1.0.228", target, single) != null);
+}
+
+test "build-script patches combine env and repeated CLI options" {
+    var opts = try @import("cli/common.zig").PatchOptions.init("serde_json, libc");
+    const args = [_][]const u8{ "--disable-patch=serde", "--disable-patch", "crossbeam_utils", "--disable-patch=serde-json" };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) try testing.expect(try opts.consume(&args, &i));
+    try testing.expectEqual(4, opts.policy().disabled_crates.len);
+    for ([_][]const u8{ "serde-json", "libc", "serde", "crossbeam-utils" }) |name| try testing.expect(opts.policy().disabled(name));
+    try testing.expect(!opts.policy().disabled("serde_core"));
+    i = 0;
+    try testing.expect(try opts.consume(&.{"--no-patches"}, &i));
+    try testing.expect(opts.policy().disabled("serde_core"));
+}

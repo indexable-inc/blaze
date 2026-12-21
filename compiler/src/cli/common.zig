@@ -112,3 +112,48 @@ pub fn nextValue(args: []const Bytes, i: *usize) !Bytes {
     if (i.* >= args.len or args[i.*].len == 0 or std.mem.startsWith(u8, args[i.*], "-")) return diagnose("missing value for {s}", .{flag});
     return args[i.*];
 }
+
+pub const PatchOptions = struct {
+    names: [manifest.patches.entries.len]Bytes = undefined,
+    len: usize = 0,
+    all: bool = false,
+
+    pub fn init(env: ?Bytes) !PatchOptions {
+        var result: PatchOptions = .{};
+        var names = std.mem.tokenizeScalar(u8, env orelse "", ',');
+        while (names.next()) |part| {
+            const name = std.mem.trim(u8, part, " \t\r\n");
+            if (name.len != 0) try result.disable(name);
+        }
+        return result;
+    }
+
+    fn disable(self: *PatchOptions, name: Bytes) !void {
+        const one: manifest.patches.PatchPolicy = .{ .disabled_crates = &.{name} };
+        for (manifest.patches.entries) |entry| {
+            if (!one.disabled(entry.name)) continue;
+            if (!self.policy().disabled(entry.name)) {
+                self.names[self.len] = entry.name;
+                self.len += 1;
+            }
+            return;
+        }
+        return diagnose("unknown build-script patch '{s}', see blaze patches", .{name});
+    }
+
+    pub fn consume(self: *PatchOptions, args: []const Bytes, i: *usize) !bool {
+        const arg = args[i.*];
+        if (eq(arg, "--no-patches")) {
+            self.all = true;
+        } else if (eq(arg, "--disable-patch")) {
+            try self.disable(try nextValue(args, i));
+        } else if (std.mem.startsWith(u8, arg, "--disable-patch=")) {
+            try self.disable(arg["--disable-patch=".len..]);
+        } else return false;
+        return true;
+    }
+
+    pub fn policy(self: *const PatchOptions) manifest.patches.PatchPolicy {
+        return .{ .disable_all = self.all, .disabled_crates = self.names[0..self.len] };
+    }
+};

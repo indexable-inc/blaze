@@ -119,6 +119,7 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     }
     if (eq(cmd, "explain")) return cmdExplain(args, stdout);
     if (eq(cmd, "import")) return cmdImport(init, args, stdout);
+    if (eq(cmd, "patches")) return @import("cli/build_cmd.zig").cmdPatches(init, args, stdout);
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
     if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
     if (eq(cmd, "daemon")) return cmdDaemon(init, args, stdout);
@@ -168,6 +169,8 @@ fn printUsage(w: anytype) !void {
         \\  blaze bench-ood                   Run synthetic acceleration microbenchmarks
         \\  blaze explain [fast-run|inc-test|superopt|all]  Show quantified speedup workflows
         \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
+        \\  blaze patches [--no-patches] [--disable-patch <crate>]...  List recipes and versions
+        \\  BLAZE_DISABLE_PATCHES=serde_json,libc disables named recipes for build and patches.
         \\  blaze patch <b3:val_id> <delta_file> [--stats]
         \\  blaze export <b3:val_id> [--bl <out_dir> | --rs <out_dir>] [--macho <out_bin>] [--stats]
         \\  blaze daemon [start|status|stop] [--dir <path>] [--socket <path>] [--foreground]
@@ -180,7 +183,7 @@ fn printUsage(w: anytype) !void {
         \\  blaze check [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
         \\  blaze run [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
-        \\  blaze build [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
+        \\  blaze build [--no-patches] [--disable-patch=<crate>]... [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
         \\
     , .{});
 }
