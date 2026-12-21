@@ -61,9 +61,9 @@ const CS_ADHOC: u32 = 0x0000_0002;
 const CS_LINKER_SIGNED: u32 = 0x0002_0000;
 const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
 const CS_HASHTYPE_SHA256: u8 = 2;
-const CS_HASH_SIZE: usize = 32;
+const CS_HASH_SIZE = parallel_macho.CS_HASH_SIZE;
 const CS_PAGE_SHIFT: u8 = 12;
-const CS_PAGE_SIZE: usize = 1 << CS_PAGE_SHIFT; // 4 KiB
+const CS_PAGE_SIZE = parallel_macho.CS_PAGE_SIZE; // 4 KiB
 const CS_SUPERBLOB_HDR: usize = 12 + 8; // magic+len+count + 1 BlobIndex
 const CS_CODEDIR_HDR: usize = 88; // through execSegFlags
 const CS_ALIGN: usize = 16;
@@ -86,6 +86,10 @@ pub fn emitExecutable(
     entry_fn: FnId,
     identifier: []const u8,
 ) MachOError![]u8 {
+    return emitImage(allocator, compiled, entry_fn, identifier, null);
+}
+
+fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8, capture: ?*DeltaLayout) MachOError![]u8 {
     const payload = compiled.asBytes();
     if (payload.len == 0) return error.EmptyImage;
     if (entry_fn >= compiled.fn_byte_offsets.items.len) return error.InvalidEntryFn;
@@ -484,6 +488,17 @@ pub fn emitExecutable(
 
     Sha256.hash(img[0..@min(CS_PAGE_SIZE, code_limit)], hashes[0..CS_HASH_SIZE], .{});
 
+    if (capture) |layout| {
+        const offsets = compiled.fn_byte_offsets.items;
+        const slots = try allocator.alloc(DeltaLayout.Slot, offsets.len);
+        errdefer allocator.free(slots);
+        for (slots, offsets, 0..) |*slot, start, i| {
+            const end = if (i + 1 < offsets.len) offsets[i + 1] else code_len;
+            if (start > end or end > code_len or start % 4 != 0) return error.InvalidEntryFn;
+            slot.* = .{ .offset = code_off + start, .capacity = end - start };
+        }
+        layout.* = .{ .slots = slots, .hash_offset = w.pos, .total_size = img.len, .code_end = code_off + code_len, .uuid_offset = uuid_pos, .uuid = uuid_bytes };
+    }
     return img;
 }
 
@@ -499,6 +514,10 @@ pub fn writeExecutableFile(
     const bytes = try emitExecutable(allocator, compiled, entry_fn, identifier);
     defer allocator.free(bytes);
 
+    try publishImage(allocator, io, path, bytes);
+}
+
+fn publishImage(allocator: Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
     // Write to a fresh sibling temporary file and atomically rename into `path`.
     // This preserves any existing binary on failure AND guarantees a brand-new inode
     // so macOS never reuses a stale kernel code-signature (`csblob`) cache entry.
@@ -584,4 +603,107 @@ inline fn alignUp64Checked(v: u64, a: u64) ?u64 {
 
 inline fn alignUp64(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
+}
+
+/// Trusted metadata for one cold image and its descendants. Deltas retain
+/// the base UUID and all addresses. Relocation or data changes require a cold link.
+pub const DeltaLayout = struct {
+    pub const Slot = struct { offset: usize, capacity: usize };
+    slots: []const Slot,
+    hash_offset: usize,
+    total_size: usize,
+    code_end: usize,
+    uuid_offset: usize,
+    uuid: [16]u8,
+
+    pub fn deinit(self: DeltaLayout, allocator: Allocator) void {
+        allocator.free(self.slots);
+    }
+};
+
+pub fn writeDeltaBase(allocator: Allocator, io: std.Io, path: []const u8, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8) !DeltaLayout {
+    var layout: DeltaLayout = undefined;
+    const bytes = try emitImage(allocator, compiled, entry_fn, identifier, &layout);
+    defer allocator.free(bytes);
+    errdefer layout.deinit(allocator);
+    try publishImage(allocator, io, path, bytes);
+    return layout;
+}
+
+pub const FnPatch = struct {
+    fn_id: FnId,
+    /// Fully relocated little-endian ARM64 instructions.
+    code: []const u8,
+
+    fn before(_: void, lhs: FnPatch, rhs: FnPatch) bool {
+        return lhs.fn_id < rhs.fn_id;
+    }
+};
+pub const DeltaStats = struct { dirty_pages: usize };
+
+extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+
+/// Publish a fresh inode only after every modified page has been signed.
+/// Source-order slots let us coalesce pages with constant scratch per patch.
+pub fn patchDeltaExecutable(allocator: Allocator, io: std.Io, base_path: []const u8, out_path: []const u8, layout: DeltaLayout, patches: []const FnPatch) !DeltaStats {
+    const sorted = try allocator.dupe(FnPatch, patches);
+    defer allocator.free(sorted);
+    std.mem.sortUnstable(FnPatch, sorted, {}, FnPatch.before);
+    var previous_end: usize = CS_PAGE_SIZE;
+    for (sorted) |patch| {
+        if (patch.fn_id >= layout.slots.len) return error.InvalidEntryFn;
+        const slot = layout.slots[patch.fn_id];
+        if (patch.code.len > slot.capacity) return error.SlotOverflow;
+        if (patch.code.len == 0 or patch.code.len % 4 != 0) return error.InvalidCode;
+        if (slot.offset < previous_end or slot.offset % 4 != 0 or slot.capacity % 4 != 0 or slot.offset > layout.code_end or slot.capacity > layout.code_end - slot.offset) return error.InvalidLayout;
+        previous_end = slot.offset + slot.capacity;
+    }
+    if (layout.code_end > layout.hash_offset or layout.hash_offset > layout.total_size or
+        ((layout.code_end -| 1) / CS_PAGE_SIZE + 1) > (layout.total_size - layout.hash_offset) / CS_HASH_SIZE) return error.InvalidLayout;
+
+    const dir = std.Io.Dir.cwd();
+    var nonce: u64 = undefined;
+    io.random(std.mem.asBytes(&nonce));
+    const tmp = try std.fmt.allocPrintSentinel(allocator, "{s}.blaze.{x}.tmp", .{ out_path, nonce }, 0);
+    defer allocator.free(tmp);
+    if (@import("builtin").os.tag == .macos) {
+        if (std.mem.indexOfScalar(u8, base_path, 0) != null or std.mem.indexOfScalar(u8, out_path, 0) != null) return error.InvalidPath;
+        const src = try allocator.dupeSentinel(u8, base_path, 0);
+        defer allocator.free(src);
+        if (clonefile(src, tmp, 0) != 0) return error.CloneFailed;
+    } else try dir.copyFile(base_path, dir, tmp, io, .{ .replace = false });
+    errdefer dir.deleteFile(io, tmp) catch |err| std.log.err("cleanup {s}: {s}", .{ tmp, @errorName(err) });
+    var dirty: usize = 0;
+    {
+        const file = try dir.openFile(io, tmp, .{ .mode = .read_write });
+        defer file.close(io);
+        var uuid: [16]u8 = undefined;
+        if (try file.length(io) != layout.total_size or try file.readPositionalAll(io, &uuid, layout.uuid_offset) != uuid.len or !std.mem.eql(u8, &uuid, &layout.uuid)) return error.BaseMismatch;
+        const padding: [CS_PAGE_SIZE / 4][4]u8 = @splat(.{ 0x1f, 0x20, 0x03, 0xd5 });
+        for (sorted) |patch| {
+            const slot = layout.slots[patch.fn_id];
+            try file.writePositionalAll(io, patch.code, slot.offset);
+            var pos = patch.code.len;
+            while (pos < slot.capacity) {
+                const n = @min(CS_PAGE_SIZE, slot.capacity - pos);
+                try file.writePositionalAll(io, std.mem.asBytes(&padding)[0..n], slot.offset + pos);
+                pos += n;
+            }
+        }
+        var next_page: usize = 0;
+        for (sorted) |patch| {
+            const slot = layout.slots[patch.fn_id];
+            next_page = @max(next_page, slot.offset / CS_PAGE_SIZE);
+            while (next_page <= (slot.offset + slot.capacity - 1) / CS_PAGE_SIZE) : (next_page += 1) {
+                var page: [CS_PAGE_SIZE]u8 = undefined;
+                if (try file.readPositionalAll(io, &page, next_page * CS_PAGE_SIZE) != page.len) return error.BaseMismatch;
+                var digest: [CS_HASH_SIZE]u8 = undefined;
+                parallel_macho.sha256HashPage(&page, &digest);
+                try file.writePositionalAll(io, &digest, layout.hash_offset + next_page * CS_HASH_SIZE);
+                dirty += 1;
+            }
+        }
+    }
+    try dir.rename(tmp, dir, out_path, io);
+    return .{ .dirty_pages = dirty };
 }
