@@ -273,9 +273,9 @@ pub fn inferCallableOutput(
     }
     if (!has_output) return;
     const output_tok = close + 2;
-    if (output_tok + 3 < end and tags[output_tok + 1] == .lt and tags[output_tok + 3] == .gt and
-        std.mem.eql(u8, resolve.tokText(target_src, lex, output_tok), "Vec"))
-    {
+    if (output_tok + 3 < end and tags[output_tok + 1] == .lt and tags[output_tok + 3] == .gt) {
+        const output = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, output_tok, output_tok + 4, &subst);
+        if (self.tctx.types.items(.tag)[output] != .vec_ty or self.isDeque(output)) return;
         const sym = self.ws.interner.lookup(resolve.tokText(target_src, lex, output_tok + 2)) orelse return;
         const slot = genericIndex(params, sym) orelse return;
         if (types[slot] != typeck.TY_ERROR) return;

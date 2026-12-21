@@ -458,6 +458,14 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
         }
     }
     if (try self.collectionMethod(recv_node, recv, meth_name, args)) |result| return result;
+    // Arrays implement IntoIterator. Their own trait methods take precedence
+    // over consumers available on the cursor produced by into_iter().
+    if (self.out.array_methods_start < self.res.items.len and self.tctx.types.items(.tag)[cell_ty] == .array) {
+        if (self.ws.interner.lookup(meth_name)) |sym| {
+            if (try @import("../traits.zig").arrayMethod(self, cell_ty, null, sym)) |item|
+                return @import("../call/generic_call.zig").emitGenericItemCallWithReceiver(self, item, cell_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+        }
+    }
     var iterator_hint = hint_ty;
     if (context.op == .collect or context.op == .sum or context.op == .product) {
         if (self.ast().method_turbofish.get(call_node)) |span| {
@@ -469,18 +477,18 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     if (registry.narrow(ReaderAdapterOp, context.op) != null) {
         if (try self.readerMethod(recv, recv_lv, meth_name, args)) |value| return value;
     }
-    if (try self.iteratorMethod(recv, meth_name, args, iterator_hint)) |result| {
+    const iter = @import("../iter/method.zig");
+    if (args.len == 0 and cell_ty < self.tctx.types.len and !self.iterators.contains(recv.val) and iter.recoverIterator(self, cell_ty) == null) {
+        if (try iter.returnedIterator(self, recv, cell_ty, meth_name)) |result| return result;
+    }
+    if (context.op) |operation| if (try self.iteratorMethod(recv, operation, args, iterator_hint)) |result| {
         if (context.op == .into_iter or context.op == .into_values) try self.consumeLocal(recv_node, .move);
         return result;
-    }
+    };
     if (args.len == 0 and context.op == .by_ref) {
         const ty = self.tctx.derefAll(recv.ty);
-        if (self.tctx.structNameSym(ty)) |owner| {
-            if (self.ws.interner.lookup("next")) |next| {
-                if (self.iteratorNextMethod(ty) != null or self.lookupReceiverMethod(ty, owner, next) != null)
-                    return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, ty, true), .val = recv.val };
-            }
-        }
+        if (self.iteratorNextMethod(ty) != null)
+            return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, ty, true), .val = recv.val };
     }
     return @import("io_slice/mod.zig").dispatch(self, context, recv);
 }

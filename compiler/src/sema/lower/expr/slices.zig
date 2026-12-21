@@ -189,7 +189,7 @@ pub fn lowerSliceConversion(self: *FnLowerer, recv: NodeIndex, name: []const u8,
         if (self.tctx.types.items(.tag)[result.ty] != .result_ty) return error.UnsupportedConstruct;
         return try self.lowerUnwrapOr(result.val, result.ty, .default);
     }
-    if (eql(u8, name, "as_slice") and eql(u8, method, "iter")) {
+    if (eql(u8, name, "as_slice") and @import("../call/registry.zig").operation(method) == .iter) {
         if (try self.hintReceiverType(lhs[recv], &.{}, recv)) |ty| {
             if (self.tctx.structNameSym(self.tctx.derefAll(ty)) != null) return null;
         }

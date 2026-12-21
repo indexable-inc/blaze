@@ -482,3 +482,84 @@ test "fmt writer failure stops a nested Display before the next write" {
         \\}
     );
 }
+
+test "library collision generic Vec keeps its own trait implementation" {
+    try runCheck("local_vec",
+        \\struct Vec<T> { value: T }
+        \\trait Score { fn score(&self) -> i32; }
+        \\impl<T> Score for Vec<T> { fn score(&self) -> i32 { 42 } }
+        \\#[test] fn check() {
+        \\    let v = Vec { value: 7i32 };
+        \\    assert_eq!(v.score(), 42);
+        \\}
+    );
+}
+
+test "library collision Option uses the declared discriminant" {
+    try runCheck("local_option",
+        \\enum Option { Some(i32), Other, None }
+        \\fn score(x: Option) -> i32 {
+        \\    match x { Option::Some(n) => n, Option::Other => 1, Option::None => 42 }
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(score(Option::None), 42);
+        \\    assert_eq!(score(Option::Some(17)), 17);
+        \\}
+    );
+}
+
+test "library collision trait collect on an array" {
+    try runCheck("local_collect",
+        \\trait Score { fn collect(&self) -> i32; }
+        \\impl Score for [i32; 2] { fn collect(&self) -> i32 { self[0] + self[1] } }
+        \\#[test] fn check() { assert_eq!([17i32, 25].collect(), 42); }
+    );
+}
+
+test "library collision Vec constructor infers the declared return type" {
+    try runCheck("local_vec_new",
+        \\struct Vec { value: i32 }
+        \\impl Vec { fn new() -> Self { Self { value: 42 } } }
+        \\fn identity<T>(x: T) -> T { x }
+        \\#[test] fn check() { assert_eq!(identity(Vec::new()).value, 42); }
+    );
+}
+
+test "library collision Vec with next and collect is not an iterator" {
+    try runCheck("local_vec_trait",
+        \\struct Vec { value: i32 }
+        \\trait Score {
+        \\    fn next(&self) -> Option<i32>;
+        \\    fn collect(&self) -> i32;
+        \\}
+        \\impl Score for Vec {
+        \\    fn next(&self) -> Option<i32> { None }
+        \\    fn collect(&self) -> i32 { self.value }
+        \\}
+        \\#[test] fn check() {
+        \\    let v = Vec { value: 42 };
+        \\    assert!(v.next().is_none());
+        \\    assert_eq!(v.collect(), 42);
+        \\}
+    );
+}
+
+test "library collision Vec constructor inside a closure returns a scalar" {
+    try runCheck("local_vec_scalar",
+        \\struct Vec;
+        \\impl Vec { fn new() -> i32 { 42 } }
+        \\fn apply<T, F: FnOnce() -> T>(f: F) -> T { f() }
+        \\#[test] fn check() { assert_eq!(apply(|| Vec::new()), 42); }
+    );
+}
+
+test "library collision a user Receiver owns its iter method" {
+    try runCheck("local_receiver",
+        \\struct Receiver { value: i32 }
+        \\impl Receiver { fn iter(&self) -> i32 { self.value } }
+        \\#[test] fn check() {
+        \\    let receiver = Receiver { value: 42 };
+        \\    assert_eq!(receiver.iter(), 42);
+        \\}
+    );
+}

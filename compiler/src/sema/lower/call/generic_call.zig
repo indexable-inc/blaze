@@ -358,8 +358,9 @@ pub fn emitGenericItemCallWithReceiver(
             var leaf = ret.lhs;
             while (leaf + 2 < ret.rhs and tags[leaf + 1] == .colon_colon) leaf += 2;
             if (leaf >= ret.rhs) break :infer_array;
-            const name = resolve.tokText(src, lex, leaf);
-            if (!std.mem.eql(u8, name, "Result") and !std.mem.eql(u8, name, "Option")) break :infer_array;
+            const sig = self.tctx.fn_sigs.get(item_id) orelse break :infer_array;
+            const wrapper = self.tctx.types.items(.tag)[sig.ret_ty];
+            if (wrapper != .result_ty and wrapper != .option_ty) break :infer_array;
             var cursor = leaf + 2;
             if (cursor >= ret.rhs or tags[leaf + 1] != .lt) break :infer_array;
             const span = typeck.nextGenericArg(tags, &cursor, ret.rhs - 1) orelse break :infer_array;

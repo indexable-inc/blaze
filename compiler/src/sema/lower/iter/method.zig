@@ -1,3 +1,4 @@
+const registry = @import("../call/registry.zig");
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -57,7 +58,7 @@ pub fn recoverIterator(self: *FnLowerer, ty: TypeId) ?IterSpec {
 
 // An opaque iterator may carry SSA counters and adapter descriptors local to
 // its producer. Lower the producer in the caller so that identity survives.
-fn returnedIterator(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8) anyerror!?Val {
+pub fn returnedIterator(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8) anyerror!?Val {
     const owner = self.tctx.structNameSym(ty) orelse return null;
     const sym = self.ws.interner.lookup(name) orelse return null;
     const method = self.lookupReceiverMethod(ty, owner, sym) orelse return null;
@@ -104,15 +105,12 @@ fn rangeEndpointType(self: *FnLowerer, arg: NodeIndex) ?TypeId {
     return root.intLiteralSuffix(self.tokSlice(toks[hi]));
 }
 
-pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const NodeIndex, hint: TypeId) anyerror!?Val {
-    errdefer self.noteError("UnsupportedIterator", name, parser.null_node, "cannot lower iterator operation");
+pub fn iteratorMethod(self: *FnLowerer, recv: Val, operation: registry.Op, args: []const NodeIndex, hint: TypeId) anyerror!?Val {
+    errdefer self.noteError("UnsupportedIterator", @tagName(operation), parser.null_node, "cannot lower iterator operation");
     const eql = std.mem.eql;
     const base_ty = self.tctx.derefAll(recv.ty);
     const previous = self.iterators.get(recv.val) orelse recoverIterator(self, base_ty);
-    if (previous == null and args.len == 0 and base_ty < self.tctx.types.len) {
-        if (try returnedIterator(self, recv, base_ty, name)) |result| return result;
-    }
-    if (args.len == 0 and eql(u8, name, "size_hint") and (previous != null or iteratorToken(self, base_ty) != null or self.tctx.types.items(.tag)[base_ty] == .range_ty)) {
+    if (args.len == 0 and operation == .size_hint and (previous != null or iteratorToken(self, base_ty) != null or self.tctx.types.items(.tag)[base_ty] == .range_ty)) {
         const cursor = previous orelse if (self.tctx.types.items(.tag)[base_ty] == .range_ty and self.tctx.rangeKind(base_ty) == .exclusive)
             try self.iteratorSource(recv, false)
         else
@@ -130,9 +128,9 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
 
     if (previous) |spec| {
         if (args.len == 0 and spec.mode == .chunks and spec.mode.chunks.exact and
-            (eql(u8, name, "remainder") or eql(u8, name, "into_remainder")))
+            (operation == .remainder or operation == .into_remainder))
         {
-            const mutable = eql(u8, name, "into_remainder");
+            const mutable = operation == .into_remainder;
             if (mutable and !spec.mutable) return error.UnsupportedConstruct;
             const src = spec.source;
             const elem = self.tctx.sliceElemType(src.ty) orelse self.tctx.types.items(.a)[self.tctx.derefAll(src.ty)];
@@ -141,7 +139,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             return Val{ .kind = .slice, .ty = try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), mutable), .val = ptr, .len = n };
         }
     }
-    if (args.len == 0 and eql(u8, name, "len")) {
+    if (args.len == 0 and operation == .len) {
         if (previous) |spec| {
             if (try exactLength(self, spec)) |length|
                 return Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = length };
@@ -152,20 +150,20 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     }
     // Option implements IntoIterator, but map, take and zip are inherent methods.
     if (previous == null and base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .option_ty and
-        !eql(u8, name, "iter") and !eql(u8, name, "iter_mut") and !eql(u8, name, "into_iter")) return null;
+        operation != .iter and operation != .iter_mut and operation != .into_iter) return null;
     const stored = self.storedIterator(base_ty);
     const chars = stored == .chars or stored == .char_indices;
     const peekable = stored == .peekable;
-    if ((stored != null or previous != null) and args.len == 0 and eql(u8, name, "by_ref"))
+    if ((stored != null or previous != null) and args.len == 0 and operation == .by_ref)
         return Val{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, base_ty, true), .val = recv.val };
     if (chars and args.len == 0) {
-        if (eql(u8, name, "as_str")) return try self.charsAsStr(recv);
-        if (stored == .char_indices and eql(u8, name, "offset"))
+        if (operation == .as_str) return try self.charsAsStr(recv);
+        if (stored == .char_indices and operation == .offset)
             return Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 16) };
-        if (eql(u8, name, "next") or eql(u8, name, "next_back"))
-            return try self.charsNext(recv, eql(u8, name, "next_back"), stored == .char_indices);
+        if (operation == .next or operation == .next_back)
+            return try self.charsNext(recv, operation == .next_back, stored == .char_indices);
     }
-    if (args.len == 0 and eql(u8, name, "peekable")) {
+    if (args.len == 0 and operation == .peekable) {
         const inner = previous orelse (try self.iteratorSource(recv, false)) orelse return null;
         const range = self.tctx.types.items(.tag)[base_ty] == .range_ty and self.tctx.rangeKind(base_ty) == .exclusive;
         if (previous != null or (stored == null and !range and inner.builtin != .custom)) {
@@ -188,12 +186,17 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         return Val{ .kind = .agg_ptr, .ty = ty, .val = slot };
     }
     if (peekable or (previous != null and previous.?.builtin == .local_peek and previous.?.last == null)) {
-        if ((args.len == 0 and (eql(u8, name, "peek") or eql(u8, name, "peek_mut") or eql(u8, name, "next"))) or
-            (args.len == 1 and (eql(u8, name, "next_if") or eql(u8, name, "next_if_eq"))))
-            return try self.peekOperation(previous orelse try self.forIterator(recv), name, args);
+        const Peek = @import("source.zig").Peek;
+        if (registry.narrow(std.meta.Tag(Peek), operation)) |kind| {
+            const action: Peek = switch (kind) {
+                inline .peek, .peek_mut, .next => |tag| if (args.len == 0) @unionInit(Peek, @tagName(tag), {}) else return null,
+                inline .next_if, .next_if_eq => |tag| if (args.len == 1) @unionInit(Peek, @tagName(tag), args[0]) else return null,
+            };
+            return try self.peekOperation(previous orelse try self.forIterator(recv), action);
+        }
     }
     if (args.len == 0 and previous == null and base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .range_ty and
-        self.tctx.rangeKind(base_ty).isInclusive() and self.tctx.rangeKind(base_ty).hasStart() and (eql(u8, name, "next") or eql(u8, name, "next_back")))
+        self.tctx.rangeKind(base_ty).isInclusive() and self.tctx.rangeKind(base_ty).hasStart() and (operation == .next or operation == .next_back))
     {
         const elem = self.tctx.types.items(.a)[base_ty];
         if (!self.tctx.isInt128(elem)) {
@@ -201,7 +204,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             const ptr = (try self.loadThroughRefs(recv)).val;
             const lo = try b.load64(ptr, 0);
             const hi = try b.load64(ptr, 8);
-            const back = eql(u8, name, "next_back");
+            const back = operation == .next_back;
             const valid = try b.cmp(if (self.tctx.isSigned(elem)) .cmp_le else .cmp_ule, lo, hi);
             const more = try b.cmp(if (self.tctx.isSigned(elem)) .cmp_lt else .cmp_ult, lo, hi);
             const one = try b.constU64(1);
@@ -211,7 +214,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             return try self.scalarOption(elem, if (back) hi else lo, valid);
         }
     }
-    const comparison = if (args.len == 1) std.meta.stringToEnum(IterCmp, name) else null;
+    const comparison = if (args.len == 1) registry.narrow(IterCmp, operation) else null;
     if (comparison) |op| {
         const range = base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .range_ty;
         const cursor = base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .vec_ty and self.tctx.types.items(.b)[base_ty] == 1;
@@ -226,23 +229,23 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     if (base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .vec_ty and !self.isDeque(base_ty)) {
         const cursor = self.tctx.types.items(.b)[base_ty] == 1;
         const elem = self.tctx.types.items(.a)[base_ty];
-        if (args.len == 0 and eql(u8, name, "into_iter") and recv.ty == base_ty) {
+        if (args.len == 0 and operation == .into_iter and recv.ty == base_ty) {
             if (cursor) return recv;
             return try self.vecIntoIter(recv, elem);
         }
-        if (!cursor and args.len == 1 and eql(u8, name, "truncate")) {
+        if (!cursor and args.len == 1 and operation == .truncate) {
             const n = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
             const len = try self.b.load64(recv.val, 8);
             try self.truncateVec(recv, elem, len, try self.b.select(.u64, try self.b.cmp(.cmp_ult, n, len), n, len));
             return Val{ .kind = .void_val, .ty = typeck.TY_VOID };
         }
-        if (cursor and args.len == 0 and (eql(u8, name, "len") or eql(u8, name, "size_hint"))) {
+        if (cursor and args.len == 0 and (operation == .len or operation == .size_hint)) {
             const len = Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try self.b.load64(recv.val, 8) };
-            if (eql(u8, name, "len")) return len;
+            if (operation == .len) return len;
             return try self.tuplePair(len, try self.emitOptionSome(len, typeck.TY_ERROR));
         }
-        const back = args.len == 0 and eql(u8, name, "next_back");
-        if (cursor and (back or (args.len == 0 and eql(u8, name, "next")) or (args.len == 1 and eql(u8, name, "nth")))) {
+        const back = args.len == 0 and operation == .next_back;
+        if (cursor and (back or (args.len == 0 and operation == .next) or (args.len == 1 and operation == .nth))) {
             const zero = try self.b.constU64(0);
             const n = if (args.len == 0) zero else try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
             var spec = (try self.iteratorSource(recv, false)).?;
@@ -258,7 +261,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             return try self.consumeIterator(spec, .next, hint);
         }
     }
-    if (args.len == 0 and eql(u8, name, "split_whitespace")) {
+    if (args.len == 0 and operation == .split_whitespace) {
         const ty = self.tctx.derefAll(recv.ty);
         const str_ref = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
         const view: Val = if (ty == typeck.TY_STR and recv.kind == .slice)
@@ -271,7 +274,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         words.mode = .whitespace;
         return try self.iteratorHandle(words);
     }
-    if (args.len == 0 and eql(u8, name, "next_back")) {
+    if (args.len == 0 and operation == .next_back) {
         if (previous) |prior| {
             try checkReverse(self, prior);
             var backwards = prior;
@@ -279,40 +282,40 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             return try self.consumeIterator(backwards, .next, hint);
         }
     }
-    const keys = eql(u8, name, "keys");
-    const values_mut = eql(u8, name, "values_mut");
-    const values = values_mut or eql(u8, name, "values");
-    const into_values = eql(u8, name, "into_values");
+    const keys = operation == .keys;
+    const values_mut = operation == .values_mut;
+    const values = values_mut or operation == .values;
+    const into_values = operation == .into_values;
     if ((keys or values or into_values) and self.tctx.types.items(.tag)[self.tctx.derefAll(recv.ty)] != .map_ty) return null;
-    const borrowed = keys or values or eql(u8, name, "iter") or eql(u8, name, "iter_mut");
-    if (previous == null and args.len == 0 and eql(u8, name, "into_iter")) {
+    const borrowed = keys or values or operation == .iter or operation == .iter_mut;
+    if (previous == null and args.len == 0 and operation == .into_iter) {
         if (try @import("loops.zig").customIntoIterator(self, recv)) |cursor| return try self.iteratorHandle(cursor);
     }
-    const start = borrowed or into_values or eql(u8, name, "into_iter");
-    const cycle = eql(u8, name, "cycle") and args.len == 0;
-    const zip = eql(u8, name, "zip") and args.len == 1;
-    const is_chain = eql(u8, name, "chain") and args.len == 1;
-    const partial_chunks = eql(u8, name, "chunks") or eql(u8, name, "chunks_mut");
-    const is_chunks = (partial_chunks or eql(u8, name, "chunks_exact") or eql(u8, name, "chunks_exact_mut")) and args.len == 1;
-    const is_windows = eql(u8, name, "windows") and args.len == 1;
+    const start = borrowed or into_values or operation == .into_iter;
+    const cycle = operation == .cycle and args.len == 0;
+    const zip = operation == .zip and args.len == 1;
+    const is_chain = operation == .chain and args.len == 1;
+    const partial_chunks = operation == .chunks or operation == .chunks_mut;
+    const is_chunks = (partial_chunks or operation == .chunks_exact or operation == .chunks_exact_mut) and args.len == 1;
+    const is_windows = operation == .windows and args.len == 1;
     const is_text = base_ty == typeck.TY_STR or (base_ty < self.tctx.types.len and self.tctx.types.items(.tag)[base_ty] == .string_ty);
-    if (is_text and args.len == 0 and eql(u8, name, "bytes")) {
+    if (is_text and args.len == 0 and operation == .bytes) {
         var bytes = try self.coerceToByteSlice(recv);
         bytes.ty = try self.tctx.internSlice(self.gpa, typeck.TY_U8);
         var spec = (try self.iteratorSource(bytes, false)) orelse return error.UnsupportedConstruct;
         spec.borrow = false;
         return try self.iteratorHandle(spec);
     }
-    const is_lines = is_text and args.len == 0 and eql(u8, name, "lines");
-    const inclusive = is_text and args.len == 1 and eql(u8, name, "split_inclusive");
-    const terminator = is_text and args.len == 1 and eql(u8, name, "split_terminator");
-    const is_match_indices = is_text and args.len == 1 and eql(u8, name, "match_indices");
-    const is_matches = is_text and args.len == 1 and eql(u8, name, "matches");
-    const limited = is_text and args.len == 2 and eql(u8, name, "splitn");
-    const is_split = limited or is_matches or is_lines or inclusive or terminator or is_match_indices or (eql(u8, name, "split") and args.len == 1);
+    const is_lines = is_text and args.len == 0 and operation == .lines;
+    const inclusive = is_text and args.len == 1 and operation == .split_inclusive;
+    const terminator = is_text and args.len == 1 and operation == .split_terminator;
+    const is_match_indices = is_text and args.len == 1 and operation == .match_indices;
+    const is_matches = is_text and args.len == 1 and operation == .matches;
+    const limited = is_text and args.len == 2 and operation == .splitn;
+    const is_split = limited or is_matches or is_lines or inclusive or terminator or is_match_indices or (operation == .split and args.len == 1);
     if (previous == null and is_text and !is_split) return null;
-    const is_flat_map = eql(u8, name, "flat_map") and args.len == 1;
-    const flatten = eql(u8, name, "flatten") and args.len == 0 and (previous != null or self.tctx.types.items(.tag)[base_ty] == .vec_ty);
+    const is_flat_map = operation == .flat_map and args.len == 1;
+    const flatten = operation == .flatten and args.len == 0 and (previous != null or self.tctx.types.items(.tag)[base_ty] == .vec_ty);
 
     // Plain collections retain their inherent last() returning a reference.
     const iterator_receiver = previous != null or (recv.kind != .slice and base_ty < self.tctx.types.len and switch (self.tctx.types.items(.tag)[base_ty]) {
@@ -320,35 +323,33 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         .array, .map_ty, .set_ty => false,
         else => true,
     });
-    const consumer: ?Consumer = if (std.meta.stringToEnum(std.meta.Tag(Consumer), name)) |op| switch (op) {
+    const Terminal = enum { fold, nth, any, all, min_by_key, max_by_key, find, for_each, position, rposition, count, sum, product, min, max, collect, last, next };
+    const consumer: ?Consumer = if (registry.narrow(Terminal, operation)) |op| switch (op) {
         .fold => if (args.len == 2) .{ .fold = .{ .init = args[0], .callable = args[1], .fallible = false } } else null,
         .nth => if (args.len == 1 and iterator_receiver and (previous != null or !self.isArgs(base_ty))) .{ .nth = args[0] } else null,
         inline .any, .all, .min_by_key, .max_by_key, .find, .for_each, .position, .rposition => |tag| if (args.len == 1) @unionInit(Consumer, @tagName(tag), args[0]) else null,
         inline .count, .sum, .product, .min, .max, .collect => |tag| if (args.len == 0) @unionInit(Consumer, @tagName(tag), {}) else null,
         .last => if (args.len == 0 and iterator_receiver) .last else null,
         .next => if (args.len == 0 and (previous != null or self.tctx.dynIteratorItem(self.ws, recv.ty) != null)) .next else null,
-        .body, .command_args, .extend => null,
-    } else if (args.len == 2 and eql(u8, name, "try_fold"))
+    } else if (args.len == 2 and operation == .try_fold)
         .{ .fold = .{ .init = args[0], .callable = args[1], .fallible = true } }
-    else if (args.len == 1 and iterator_receiver and eql(u8, name, "try_for_each"))
+    else if (args.len == 1 and iterator_receiver and operation == .try_for_each)
         .{ .fold = .{ .init = null, .callable = args[0], .fallible = true } }
     else
         null;
-    const enumerate = eql(u8, name, "enumerate");
-    const step = args.len == 1 and eql(u8, name, "step_by");
-    const reverse = eql(u8, name, "rev");
-    const copy = eql(u8, name, "copied") or eql(u8, name, "cloned");
-    const map = eql(u8, name, "map");
-    const filter = eql(u8, name, "filter");
-    const find_map = args.len == 1 and eql(u8, name, "find_map");
-    const filter_map = find_map or (args.len == 1 and eql(u8, name, "filter_map"));
-    const take = args.len == 1 and eql(u8, name, "take");
-    const skip = args.len == 1 and eql(u8, name, "skip");
-    const take_while = args.len == 1 and eql(u8, name, "take_while");
-    const skip_while = args.len == 1 and eql(u8, name, "skip_while");
+    const StageOp = @FieldType(@import("state.zig").Adapter, "op");
+    const Stage = enum { enumerate, copied, cloned, map, filter, filter_map, find_map, take_while, skip_while };
+    const stage_kind = registry.narrow(Stage, operation);
+    if (stage_kind) |kind| switch (kind) {
+        .enumerate, .copied, .cloned => if (args.len != 0) return null,
+        .map, .filter, .filter_map, .find_map, .take_while, .skip_while => if (args.len != 1) return null,
+    };
+    const step = args.len == 1 and operation == .step_by;
+    const limit_items = args.len == 1 and (operation == .take or operation == .skip);
     // Keep argv's concrete cursor for constant-time skips and forwarding.
-    if (previous == null and self.isArgs(base_ty) and (skip or eql(u8, name, "count"))) return null;
-    if (!step and !is_chain and !cycle and !zip and !start and !is_chunks and !is_windows and !is_split and !flatten and !is_flat_map and consumer == null and !enumerate and !reverse and !copy and !map and !filter and !filter_map and !take and !skip and !take_while and !skip_while) return null;
+    if (previous == null and self.isArgs(base_ty) and (operation == .skip or operation == .count)) return null;
+    if (!step and !is_chain and !cycle and !zip and !start and !is_chunks and !is_windows and !is_split and !flatten and
+        !is_flat_map and consumer == null and operation != .rev and stage_kind == null and !limit_items) return null;
     var source = recv;
     // An untyped lower bound defaults to u64 before the upper bound is
     // visited. Recover the explicit endpoint type before building the cursor.
@@ -386,7 +387,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     if (spec.set_op != null) return error.UnsupportedConstruct;
     if (keys) spec.projection = .keys;
     if (values or into_values) spec.projection = .values;
-    if (values_mut or eql(u8, name, "iter_mut") or eql(u8, name, "chunks_exact_mut") or eql(u8, name, "chunks_mut")) spec.mutable = true;
+    if (values_mut or operation == .iter_mut or operation == .chunks_exact_mut or operation == .chunks_mut) spec.mutable = true;
     if (cycle) {
         // Cycle needs a replayable interval. Decode only the remaining suffix.
         if (spec.builtin == .chars and spec.last == null) {
@@ -489,7 +490,8 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             .reverse = spec.reverse,
         } } });
         spec.last = self.adapters.items.len - 1;
-    } else if (take or skip) {
+    } else if (limit_items) {
+        const take = operation == .take;
         const n = try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
         if (spec.cycle or spec.last != null or !spec.indexedElements()) {
             const remaining = self.allocVarId();
@@ -520,34 +522,29 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             .end = try self.iteratorCounter(),
             .flat_map = .{ .mapper = if (flatten) null else try self.iterCallable(args[0]), .data = try self.iteratorCounter() },
         };
-    } else if (reverse) {
+    } else if (operation == .rev) {
         try checkReverse(self, spec);
         spec.reverse = !spec.reverse;
-    } else if (!start) {
-        const sw_var: VarId = if (skip_while) blk: {
-            const v = self.allocVarId();
-            try self.b.writeVar(v, self.b.current_block, try self.b.constU64(1));
-            break :blk v;
-        } else 0;
-        try self.adapters.append(self.gpa, .{
-            .previous = spec.last,
-            .op = if (enumerate) .{ .enumerate = .{ .counter = try self.iteratorCounter(), .reverse = spec.reverse } } else if (copy) .{ .copy = eql(u8, name, "cloned") } else blk: {
-                if (args.len != 1) return error.UnsupportedConstruct;
-                const callback = try self.iterCallable(args[0]);
-                if (map) break :blk .{ .map = callback };
-                if (filter_map) break :blk .{ .filter_map = callback };
-                if (take_while) break :blk .{ .take_while = callback };
-                if (skip_while) break :blk .{ .skip_while = .{ .pred = callback, .active = sw_var } };
-                break :blk .{ .filter = callback };
+    } else if (stage_kind) |kind| {
+        const stage: StageOp = switch (kind) {
+            .enumerate => .{ .enumerate = .{ .counter = try self.iteratorCounter(), .reverse = spec.reverse } },
+            .copied, .cloned => .{ .copy = kind == .cloned },
+            inline .map, .filter, .take_while => |tag| @unionInit(StageOp, @tagName(tag), try self.iterCallable(args[0])),
+            .filter_map, .find_map => .{ .filter_map = try self.iterCallable(args[0]) },
+            .skip_while => blk: {
+                const active = self.allocVarId();
+                try self.b.writeVar(active, self.b.current_block, try self.b.constU64(1));
+                break :blk .{ .skip_while = .{ .pred = try self.iterCallable(args[0]), .active = active } };
             },
-        });
+        };
+        try self.adapters.append(self.gpa, .{ .previous = spec.last, .op = stage });
         spec.last = self.adapters.items.len - 1;
     }
-    if (find_map) return try self.consumeIterator(spec, .next, hint);
+    if (stage_kind == .find_map) return try self.consumeIterator(spec, .next, hint);
     // SSA counters are local to one function. A stored projection can be
     // advanced by a separate closure body, so give it a shared concrete
     // cursor. Only precompute pure views of an immutable contiguous source.
-    if (map and args.len == 1 and previous != null and previous.?.last == null and spec.borrow and !spec.mutable and
+    if (stage_kind == .map and previous != null and previous.?.last == null and spec.borrow and !spec.mutable and
         !spec.cycle and spec.indexedElements() and
         self.lock_binding != parser.null_node and self.lock_binding < self.ast().nodes.len and
         self.ast().nodes.items(.tag)[self.lock_binding] == .expr_method_call)

@@ -105,6 +105,31 @@ pub fn inheritMethods(gpa: Allocator, ws: *const workspace.Workspace, out: *Reso
     }
 }
 
+// Compact representations have no ItemId in a source-only workspace.
+// For loaded Rust layouts compare the actual declaration, including reexports.
+pub const LanguageItem = enum {
+    Vec,
+    Option,
+    Result,
+
+    const Path = struct { crate: []const u8, module: []const u8, head: ti.Head };
+    const paths = std.EnumArray(LanguageItem, Path).init(.{
+        .Vec = .{ .crate = "alloc", .module = "vec", .head = .vec },
+        .Option = .{ .crate = "core", .module = "option", .head = .option },
+        .Result = .{ .crate = "core", .module = "result", .head = .result },
+    });
+
+    pub fn declaration(item: LanguageItem, ws: *const workspace.Workspace, res: *const ResolveResult, file: FileId) ?ItemId {
+        const path = paths.get(item);
+        const crate = ws.interner.lookup(path.crate) orelse return null;
+        const scope = res.externalScope(ws, file, crate) orelse return null;
+        const module = res.lookupInScope(scope, ws.interner.lookup(path.module) orelse return null) orelse return null;
+        const nested = res.mod_scopes.get(module) orelse return null;
+        const decl = res.scopedType(nested, ws.interner.lookup(@tagName(item)) orelse return null) orelse return null;
+        return res.nominalOwner(decl);
+    }
+};
+
 fn blanketHead(ws: *const workspace.Workspace, row: TraitImplRow) ?ti.Head {
     const tree = &ws.files.items(.ast)[row.file_id];
     const ty = tree.implInfo(row.impl_node).self_ty;
@@ -122,9 +147,8 @@ fn blanketHead(ws: *const workspace.Workspace, row: TraitImplRow) ?ti.Head {
         .ty_path => blk: {
             const name = ws.interner.get(row.self_type);
             if (row.blanket_bound != null or selfParamToken(ws, row.file_id, row.impl_node, ty, name) != null) break :blk .any;
-            if (std.mem.eql(u8, name, "Vec")) break :blk .vec;
-            if (std.mem.eql(u8, name, "Option")) break :blk .option;
-            if (std.mem.eql(u8, name, "Result")) break :blk .result;
+            if (row.nominal_owner != null) break :blk .nominal;
+            if (std.meta.stringToEnum(LanguageItem, name)) |item| break :blk LanguageItem.paths.get(item).head;
             break :blk .nominal;
         },
         else => .any,

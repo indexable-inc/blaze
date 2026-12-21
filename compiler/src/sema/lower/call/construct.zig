@@ -301,9 +301,8 @@ pub fn callFromImpl(self: *FnLowerer, target_sym: SymId, target_ty: TypeId, recv
                 const item = FnLowerer.receiverItem(self.tctx, formal);
                 if (item == NONE) continue;
                 const row = self.res.items.get(item);
-                const crate = self.ws.files.items(.crate_id)[row.file_id];
-                if (!std.mem.eql(u8, self.ws.interner.get(row.name), "Vec") or
-                    !std.mem.eql(u8, self.ws.interner.get(self.ws.crates.items(.name)[crate]), "alloc")) continue;
+                const LanguageItem = @import("../../resolve/traits.zig").LanguageItem;
+                if (LanguageItem.Vec.declaration(self.ws, self.res, self.file_id) != item) continue;
                 const params = try typeck.extractItemGenericParams(self.gpa, self.ws, row.file_id, row.ast_node);
                 if (params.len != 2) continue;
                 var sub = typeck.TypeSubst{};

@@ -175,72 +175,12 @@ pub const IterCallable = struct {
             try lower.bindCaptures(source.val, lower.out.closures.items[cid].captures.items);
         }
         if (arg) |value| {
-            if (try associatedCallback(lower, call.node, value)) |result| return result;
+            if (try @import("../call/inline_callable.zig").associatedCallback(lower, call.node, value)) |result| return result;
             return lower.invokeInlineCallable(call.node, value, hint);
         }
         return lower.invokeInlineCallableZero(call.node, hint);
     }
 };
-
-fn associatedCallback(self: *FnLowerer, node: NodeIndex, arg: Val) anyerror!?Val {
-    const nodes = self.ast().nodes;
-    if (nodes.items(.tag)[node] != .expr_path) return null;
-    const path = self.collectPathSegments(nodes.items(.lhs)[node], nodes.items(.rhs)[node]);
-    if (path.len < 2) return null;
-    const owner = self.tokSlice(path.toks[path.len - 2]);
-    const name = self.tokSlice(path.toks[path.len - 1]);
-    const eq = std.mem.eql;
-    const tc = self.tctx;
-    const input_ty = tc.derefAll(arg.ty);
-    const string_view = eq(u8, owner, "String") and eq(u8, name, "as_str") and
-        input_ty < tc.types.len and tc.types.items(.tag)[input_ty] == .string_ty;
-    if (!string_view and try self.scopedOwner(path) != null) return null;
-    if (root.primitiveFromName(owner)) |ty| {
-        if (tc.isInt(ty) and (eq(u8, name, "to_le_bytes") or eq(u8, name, "to_be_bytes") or eq(u8, name, "to_ne_bytes"))) {
-            const value = try self.loadThroughRefs(arg);
-            if (value.ty != ty) return null;
-            return self.integerMethod(value, name, &.{});
-        }
-    }
-    if (!eq(u8, name, "as_ref") and !eq(u8, name, "as_str") and !eq(u8, name, "as_slice") and
-        !eq(u8, name, "to_owned") and !eq(u8, name, "is_none") and !eq(u8, name, "is_some")) return null;
-    // Stop at the owner to preserve the pointer and metadata of fat boxes.
-    var value = arg;
-    while (value.kind == .scalar and value.ty < tc.types.len) {
-        const tag = tc.types.items(.tag)[value.ty];
-        if (tag != .ref_imm and tag != .ref_mut) break;
-        value = try self.emitLoadTyped(value.val, 0, tc.derefType(value.ty));
-    }
-    if (value.ty >= tc.types.len) return null;
-    const tag = tc.types.items(.tag)[value.ty];
-    if (tag == .box_ty and eq(u8, name, "as_ref") and (eq(u8, owner, "Box") or eq(u8, owner, "Arc") or eq(u8, owner, "Rc"))) {
-        value.ty = try tc.internRef(self.gpa, tc.derefType(value.ty), false);
-        return value;
-    }
-    if (tag == .string_ty and eq(u8, owner, "String") and eq(u8, name, "as_str")) {
-        var bytes = try self.coerceToByteSlice(value);
-        bytes.ty = try tc.internRef(self.gpa, typeck.TY_STR, false);
-        return bytes;
-    }
-    if (tag == .vec_ty and eq(u8, owner, "Vec") and eq(u8, name, "as_slice"))
-        return try self.coerceToByteSlice(value);
-    if (tc.derefAll(value.ty) == typeck.TY_STR and eq(u8, owner, "str") and eq(u8, name, "to_owned"))
-        return try self.copyBuffer(try tc.internString(self.gpa), value);
-    if (tag == .option_ty and eq(u8, owner, "Option")) {
-        if (eq(u8, name, "is_none") or eq(u8, name, "is_some")) {
-            const expected = try self.b.constU64(@intFromBool(eq(u8, name, "is_some")));
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(value.val, 0), expected) };
-        }
-        if (eq(u8, name, "as_ref")) {
-            const ref = try tc.internRef(self.gpa, tc.types.items(.a)[value.ty], false);
-            const opt = try self.emitOptionNone(try tc.internOption(self.gpa, ref));
-            try self.b.store64(opt.val, try self.b.load64(value.val, 0), 0);
-            try self.b.store64(opt.val, try self.b.gep(value.val, try self.b.constU64(8), 1), 8);
-            return opt;
-        }
-    }
-    return null;
-}
 
 pub fn iterCallable(self: *FnLowerer, node: NodeIndex) !IterCallable {
     var call: IterCallable = .{ .node = node, .macro_ast = self.macro_ast, .owner = self.item_id };

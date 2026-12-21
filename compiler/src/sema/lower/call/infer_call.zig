@@ -54,17 +54,28 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                 const inner = try self.inferAstExprType(fi, args[0], ctx, bindings);
                 return self.tctx.internWrapping(self.gpa, self.ws, inner);
             }
-            if (std.mem.eql(u8, variant_name, "Ok")) {
-                const ok_t = if (args.len >= 1) try self.inferAstExprType(fi, args[0], ctx, bindings) else typeck.TY_VOID;
-                return self.variantHint(segments, pe, try self.tctx.internResult(self.gpa, ok_t, typeck.TY_ERROR), .result_ty, .{ .file = fi, .ctx = ctx });
-            }
-            if (std.mem.eql(u8, variant_name, "Err")) {
-                const err_t = if (args.len >= 1) try self.inferAstExprType(fi, args[0], ctx, bindings) else typeck.TY_VOID;
-                return self.variantHint(segments, pe, try self.tctx.internResult(self.gpa, typeck.TY_ERROR, err_t), .result_ty, .{ .file = fi, .ctx = ctx });
-            }
-            if (std.mem.eql(u8, variant_name, "Some")) {
-                const in_t = if (args.len >= 1) try self.inferAstExprType(fi, args[0], ctx, bindings) else typeck.TY_USIZE;
-                return self.variantHint(segments, pe, try self.tctx.internOption(self.gpa, in_t), .option_ty, .{ .file = fi, .ctx = ctx });
+            const Variant = enum { Ok, Err, Some };
+            const registry = @import("registry.zig");
+            if (registry.narrow(Variant, registry.operation(variant_name))) |variant| {
+                if (segments.len >= 2) {
+                    const end = segments.toks[segments.len - 1] - 1;
+                    const ty = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, ps, end, &scope);
+                    if (self.tctx.types.items(.tag)[ty] == .enum_ty) {
+                        if (self.ws.interner.lookup(variant_name)) |sym| {
+                            if (self.tctx.lookupEnumVariant(ty, sym) != null) return ty;
+                        }
+                    }
+                }
+                const payload = if (args.len != 0) try self.inferAstExprType(fi, args[0], ctx, bindings) else if (variant == .Some) typeck.TY_USIZE else typeck.TY_VOID;
+                const hint = switch (variant) {
+                    .Ok => try self.tctx.internResult(self.gpa, payload, typeck.TY_ERROR),
+                    .Err => try self.tctx.internResult(self.gpa, typeck.TY_ERROR, payload),
+                    .Some => try self.tctx.internOption(self.gpa, payload),
+                };
+                return switch (variant) {
+                    .Ok, .Err => self.variantHint(segments, pe, hint, .result_ty, .{ .file = fi, .ctx = ctx }),
+                    .Some => self.variantHint(segments, pe, hint, .option_ty, .{ .file = fi, .ctx = ctx }),
+                };
             }
             const last_nm = resolve.tokText(s, l, pe - 1);
             const nm_sym = try self.ws.interner.intern(self.gpa, last_nm);
@@ -76,10 +87,6 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                     return self.tctx.internResult(self.gpa, try self.tctx.internMetadata(self.gpa), try self.tctx.internIoError(self.gpa));
                 if (std.mem.eql(u8, owner_nm, "String") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "from")))
                     return self.tctx.internString(self.gpa);
-                if (std.mem.eql(u8, owner_nm, "VecDeque") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "with_capacity")))
-                    return self.tctx.internDeque(self.gpa, typeck.TY_ERROR);
-                if (std.mem.eql(u8, owner_nm, "Vec") and (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "with_capacity")))
-                    return self.tctx.internVec(self.gpa, typeck.TY_ERROR);
                 if (primitiveFromName(owner_nm)) |pty| return floatQueryType(pty, last_nm) orelse pty;
                 const owner = try self.ws.interner.intern(self.gpa, owner_nm);
                 const shadowed = scope.lookupBlockUse(owner) != null or self.res.scopedType(module, owner) != null;
@@ -91,6 +98,10 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                     (segments.len == 2 or (segments.len >= 3 and std.mem.eql(u8, resolve.tokText(s, l, segments.toks[segments.len - 3]), "hash")))) return typeck.TY_U64;
                 const ty = local_alias orelse try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, ps, pe - 2, &scope);
                 if (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "with_capacity")) switch (self.tctx.types.items(.tag)[ty]) {
+                    .vec_ty => return if (self.isDeque(ty))
+                        self.tctx.internDeque(self.gpa, typeck.TY_ERROR)
+                    else
+                        self.tctx.internVec(self.gpa, typeck.TY_ERROR),
                     .map_ty, .set_ty => return ty,
                     else => {},
                 };

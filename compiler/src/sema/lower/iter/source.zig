@@ -186,11 +186,7 @@ pub fn iteratorSource(self: *FnLowerer, recv: Val, borrow: bool) !?IterSpec {
                     .index = try self.iteratorCounter(),
                     .end = try self.iteratorCounter(),
                 };
-                next_fn = self.iteratorNextMethod(ty) orelse blk: {
-                    const owner = self.tctx.structNameSym(ty) orelse return null;
-                    const next = self.ws.interner.lookup("next") orelse return null;
-                    break :blk self.lookupReceiverMethod(ty, owner, next) orelse return null;
-                };
+                next_fn = self.iteratorNextMethod(ty) orelse return null;
                 // Keep borrowed receivers intact. An owned scalar enum needs
                 // one address for the entire loop, not a fresh copy per poll.
                 if (recv.ty == ty and recv.kind == .scalar) {
@@ -234,7 +230,7 @@ pub fn pollIterator(self: *FnLowerer, spec: IterSpec) anyerror!Val {
         .repeat, .repeat_with, .from_fn, .path_ancestors => unreachable,
         .chars => try self.charsNext(sequence, spec.reverse, false),
         .char_indices => try self.charsNext(sequence, spec.reverse, true),
-        .peekable, .local_peek => try self.peekOperation(spec, "next", &.{}),
+        .peekable, .local_peek => try self.peekOperation(spec, .next),
         .directory => try self.readDirNext(sequence),
         .argv => try self.argsNext(sequence),
         .causes => try self.nextCause(spec),
@@ -252,11 +248,19 @@ pub fn pollIterator(self: *FnLowerer, spec: IterSpec) anyerror!Val {
     };
 }
 
-pub fn peekOperation(self: *FnLowerer, spec: IterSpec, name: []const u8, args: []const NodeIndex) anyerror!Val {
+pub const Peek = union(enum) {
+    peek,
+    peek_mut,
+    next,
+    next_if: NodeIndex,
+    next_if_eq: NodeIndex,
+};
+
+pub fn peekOperation(self: *FnLowerer, spec: IterSpec, action: Peek) anyerror!Val {
     const b = &self.b;
     const local = spec.builtin == .local_peek;
     const cursor = spec.source;
-    const expected = if (std.mem.eql(u8, name, "next_if_eq")) try self.lowerExpr(args[0]) else null;
+    const expected = if (action == .next_if_eq) try self.lowerExpr(action.next_if_eq) else null;
     const flag = if (local) 0 else (self.tctx.lookupStructFieldByIndex(cursor.ty, 1) orelse return error.UnsupportedConstruct).offset;
     const stored = if (local) null else blk: {
         const field = self.tctx.lookupStructFieldByIndex(cursor.ty, 2) orelse return error.UnsupportedConstruct;
@@ -300,13 +304,13 @@ pub fn peekOperation(self: *FnLowerer, spec: IterSpec, name: []const u8, args: [
 
     const present = try b.load64(cache.val, 0);
     const item = self.tctx.types.items(.a)[cache.ty];
-    const mutable = std.mem.eql(u8, name, "peek_mut");
+    const mutable = action == .peek_mut;
     const reference = Val{
         .kind = .scalar,
         .ty = try self.tctx.internRef(self.gpa, item, mutable),
         .val = try b.gep(cache.val, try b.constU64(8), 1),
     };
-    if (mutable or std.mem.eql(u8, name, "peek")) {
+    if (mutable or action == .peek) {
         const result = try self.emitOptionSome(reference, typeck.TY_ERROR);
         try b.store64(result.val, present, 0);
         return result;
@@ -314,7 +318,7 @@ pub fn peekOperation(self: *FnLowerer, spec: IterSpec, name: []const u8, args: [
 
     const result = try self.emitOptionNone(cache.ty);
     const done = try b.createBlock();
-    if (args.len != 0) {
+    if (action == .next_if or action == .next_if_eq) {
         const check = try b.createBlock();
         const take = try b.createBlock();
         try b.branch(present, check, take);
@@ -323,7 +327,7 @@ pub fn peekOperation(self: *FnLowerer, spec: IterSpec, name: []const u8, args: [
         const accept = if (expected) |value|
             try self.emitGenericEq(reference, value)
         else
-            try self.toScalar(try self.invokeInlineCallable(args[0], reference, typeck.TY_BOOL));
+            try self.toScalar(try self.invokeInlineCallable(action.next_if, reference, typeck.TY_BOOL));
         try b.branch(accept, take, done);
         b.switchToBlock(take);
         try b.sealBlock(take);

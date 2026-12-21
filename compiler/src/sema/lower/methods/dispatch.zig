@@ -339,7 +339,7 @@ pub fn dispatch(self: *FnLowerer, context: Call) anyerror!Val {
         const order = try self.loadThroughRefs(recv);
         return .{ .kind = .scalar, .ty = time_ty, .val = try self.b.sub(try self.b.constU64(0), order.val) };
     }
-    if (try @import("../stdlib.zig").mpscMethod(self, recv, time_ty, meth_name, args, hint_ty, recv_node)) |res| return res;
+    if (try @import("../stdlib.zig").mpscMethod(self, recv, time_ty, operation, args, hint_ty, recv_node)) |res| return res;
     if (args.len == 1 and operation == .spawn and self.tctx.hostType(.Scope) == self.tctx.derefAll(recv.ty))
         return self.spawnThread(args[0]);
     const finished = operation == .is_finished;

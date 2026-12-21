@@ -64,7 +64,7 @@ fn dynIteratorFn(self: *FnLowerer, ty: TypeId, item: TypeId) anyerror!FnId {
     b.switchToBlock(child.body_entry);
     const option = try self.tctx.internOption(self.gpa, item);
     const result = switch (self.tctx.types.items(.tag)[ty]) {
-        .vec_ty => (try child.iteratorMethod(source, "next", &.{}, option)) orelse return error.UnsupportedConstruct,
+        .vec_ty => (try child.iteratorMethod(source, .next, &.{}, option)) orelse return error.UnsupportedConstruct,
         .range_ty => blk: {
             if (self.tctx.rangeKind(ty) != .exclusive) return error.UnsupportedConstruct;
             var range = (try child.iteratorSource(source, false)) orelse return error.UnsupportedConstruct;

@@ -370,9 +370,15 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
             const lazy_error = option and eq(u8, method, "ok_or_else");
             const chain = (option or result) and eq(u8, method, "and_then");
             const iterator = kind == .range_ty or (kind == .vec_ty and second == 1);
-            if (iterator and eq(u8, method, "collect") and main_tok + 3 < l.tokens.len and
-                std.mem.eql(u8, resolve.tokText(s, l, main_tok + 3), "Vec"))
-                return self.tctx.internVec(self.gpa, payload);
+            if (iterator and @import("registry.zig").operation(method) == .collect) {
+                if (a.method_turbofish.get(node)) |span| {
+                    const end = span[1] + @as(u32, @intFromBool(l.tokens.items(.tag)[span[1]] == .shr));
+                    const target = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, span[0], end, &substWithUses(ctx.subst, &ctx.use_aliases));
+                    if (self.tctx.types.items(.tag)[target] == .vec_ty and !self.isDeque(target))
+                        return self.tctx.internVec(self.gpa, payload);
+                    return target;
+                }
+            }
             const map = (option or result or kind == .array or iterator) and eq(u8, method, "map");
             if (args.len == 1 and (map or chain or map_error or lazy_error)) {
                 const input = if (map_error) second else payload;

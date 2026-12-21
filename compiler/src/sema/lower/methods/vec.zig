@@ -324,7 +324,8 @@ pub fn dequeMethod(self: *FnLowerer, node: NodeIndex, recv: Val, name: []const u
         try self.pushDeque(dest, value, eq(u8, name, "push_front"));
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
-    if (eq(u8, name, "iter") or eq(u8, name, "iter_mut") or eq(u8, name, "into_iter")) return null;
+    const operation = @import("../call/registry.zig").operation(name);
+    if (operation == .iter or operation == .iter_mut or operation == .into_iter) return null;
     const unit = Val{ .kind = .void_val, .ty = typeck.TY_VOID };
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
