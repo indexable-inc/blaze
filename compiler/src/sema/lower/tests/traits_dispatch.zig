@@ -195,6 +195,37 @@ test "qualified constants and statics use the declaring module" {
     try runLoweredTests(&ws, "check_", 1);
 }
 
+test "Box defaults initialize independent large pointees through the inner Default impl" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "boxed_defaults",
+        \\struct LargeStruct { head: u64, bytes: [u8; 4096], tail: u64 }
+        \\impl Default for LargeStruct {
+        \\    fn default() -> Self {
+        \\        Self { head: 17, bytes: [42; 4096], tail: 93 }
+        \\    }
+        \\}
+        \\#[test] fn check_box_defaults() {
+        \\    let mut explicit = Box::<LargeStruct>::default();
+        \\    let inferred: Box<LargeStruct> = Default::default();
+        \\    let bare: Box<LargeStruct> = Box::default();
+        \\    let nested = Box::<LargeStruct>::new(Default::default());
+        \\    assert_eq!(bare.tail, 93u64);
+        \\    assert_eq!(nested.head, 17u64);
+        \\    let constructed = Box::new(LargeStruct::default());
+        \\    assert_eq!(explicit.head, 17u64);
+        \\    assert_eq!(explicit.bytes[4095], 42u8);
+        \\    assert_eq!(explicit.tail, 93u64);
+        \\    explicit.tail = 7;
+        \\    assert_eq!(inferred.head, 17u64);
+        \\    assert_eq!(inferred.tail, 93u64);
+        \\    assert_eq!(constructed.tail, 93u64);
+        \\    assert_eq!(explicit.tail, 7u64);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_box_defaults", 1);
+}
+
 test "scoped recursive defaults, shared static initialization and argv extension" {
     const gpa = std.testing.allocator;
     var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "flags",
@@ -630,4 +661,36 @@ test "generic projection Self reaches a default associated function" {
     , .{ .include_tests = true });
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_default", 1);
+}
+
+test "primitive From conversions coexist with nominal source impls" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "primitive_from",
+        \\struct First(u8);
+        \\struct Second(u8);
+        \\impl From<First> for i32 { fn from(x: First) -> Self { x.0 as i32 + 10 } }
+        \\impl From<Second> for i32 { fn from(x: Second) -> Self { x.0 as i32 + 20 } }
+        \\#[test] fn check_conversions() {
+        \\    assert_eq!(i32::from(First(1)), 11);
+        \\    assert_eq!(i32::from(Second(2)), 22);
+        \\    assert_eq!(i32::from(513u16), 513);
+        \\    assert_eq!(i32::from(-7i16), -7);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_conversions", 1);
+}
+
+test "resolved core transmute uses the intrinsic with inferred and explicit layouts" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "core",
+        \\mod intrinsics { pub const unsafe fn transmute<Src, Dst>(src: Src) -> Dst; }
+        \\#[test] fn check_intrinsic() {
+        \\    let value: i16 = unsafe { intrinsics::transmute(65535u16) };
+        \\    assert_eq!(value, -1i16);
+        \\    assert_eq!(unsafe { intrinsics::transmute::<i16, u16>(value) }, 65535u16);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_intrinsic", 1);
 }
