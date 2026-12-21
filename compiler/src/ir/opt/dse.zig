@@ -28,12 +28,18 @@ const Access = struct {
         return @as(u64, self.offset) + self.width;
     }
 
-    fn overlaps(a: Access, b: Access) bool {
+    fn overlaps(a: Access, b: Access, f: *const Function) bool {
         if (a.ptr == b.ptr) return a.offset < b.end() and b.offset < a.end();
         // An incoming pointer cannot denote storage in this activation.
-        // SSA carries no &mut witness, so two parameters may still alias.
+
         if (a.base == .unknown or b.base == .unknown) return true;
-        return a.base == .parameter and b.base == .parameter;
+        if (a.base != .parameter or b.base != .parameter) return false;
+        if (f.param_noalias_mask == 0) return true;
+        const i = f.insts.items(.aux)[a.ptr];
+        const j = f.insts.items(.aux)[b.ptr];
+        if (i == j or i >= 32 or j >= 32) return true;
+        const pair = (@as(u32, 1) << @intCast(i)) | (@as(u32, 1) << @intCast(j));
+        return f.param_noalias_mask & pair == 0;
     }
 
     fn covers(a: Access, b: Access) bool {
@@ -78,7 +84,7 @@ const Window = struct {
         var k: usize = 0;
         while (k < self.len) {
             const old = self.pending[k];
-            if (!old.addr.overlaps(addr)) {
+            if (!old.addr.overlaps(addr, f)) {
                 k += 1;
                 continue;
             }
@@ -177,6 +183,8 @@ test "DSE respects pointer aliasing, partial overlap, observers, fences and call
         var f = try b.finish();
         defer f.deinit(a);
         try std.testing.expect(!run(&f, empty));
+        f.param_noalias_mask = 1;
+        try std.testing.expectEqual(case == 0 or case == 2, run(&f, empty));
     }
 }
 

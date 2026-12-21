@@ -163,6 +163,9 @@ pub fn sarCl64(b: Buf, a: Allocator, dst: Reg) !void {
 pub fn mulReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 4, r);
 }
+pub fn imulWideReg64(b: Buf, a: Allocator, r: Reg) !void {
+    try rr(b, a, true, 0xf7, 5, r);
+}
 pub fn divReg64(b: Buf, a: Allocator, r: Reg) !void {
     try rr(b, a, true, 0xf7, 6, r);
 }

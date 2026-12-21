@@ -567,3 +567,18 @@ test "aarch64 multiply and conditional negate instruction words" {
     try expectEqual(@as(u32, 0x9BC3_7C41), umulhReg(1, 2, 3));
     try expectEqual(@as(u32, 0xDA83_B441), csneg(1, 2, 3, .lt));
 }
+
+/// NEON has no 64-bit lane multiply. Compute the cross terms modulo 2^32,
+/// shift their sum into the high halves, then widen-accumulate low * low.
+/// All source reads precede the first write of d, allowing d == n or m.
+pub fn mul2D(d: u5, n: u5, m: u5) [7]u32 {
+    return .{
+        0x4ea00800 | (@as(u32, n) << 5) | 3, // rev64 v3.4s, vn.4s
+        neonBinary(0x4ea09c00, 3, 3, m), // mul v3.4s, v3.4s, vm.4s
+        neonBinary(0x4e801800, 4, n, n), // uzp1 v4.4s, vn.4s, vn.4s
+        neonBinary(0x4e801800, 5, m, m), // uzp1 v5.4s, vm.4s, vm.4s
+        neonBinary(0x4ea0bc00, 3, 3, 3), // addp v3.4s, v3.4s, v3.4s
+        0x2ea13800 | (3 << 5) | @as(u32, d), // shll vd.2d, v3.2s, #32
+        neonBinary(0x2ea08000, d, 4, 5), // umlal vd.2d, v4.2s, v5.2s
+    };
+}

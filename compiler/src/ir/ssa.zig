@@ -50,21 +50,72 @@ pub const Neon = enum(u8) {
     sum,
     pmax,
     rev16,
-    const base: u32 = 0x4e450000;
-    pub fn decode(aux: u32) ?Neon {
-        if (aux < base or aux >= base + @typeInfo(Neon).@"enum".field_names.len) return null;
-        return @fromBackingInt(@intCast(aux - base));
-    }
+    pub const decode = VectorOp.decode;
     pub fn binary(self: Neon) bool {
-        return switch (self) {
-            .eq, .and_, .or_, .xor, .tbl, .pmax => true,
-            .load, .splat, .max, .min, .shrn, .sum, .rev16 => false,
-        };
+        return self.vectorOp().binary();
     }
     pub fn vectorResult(self: Neon) bool {
+        return self.vectorOp().vectorResult();
+    }
+    fn vectorOp(self: Neon) VectorOp {
         return switch (self) {
-            .max, .min, .shrn, .sum => false,
-            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16 => true,
+            inline else => |op| @field(VectorOp, @tagName(op)),
+        };
+    }
+};
+
+/// Internal operations share the existing variadic operand table. Keep
+/// source-level intrinsic overload resolution limited to the Neon subset.
+pub const SMULH = 0x534d0000;
+pub const VectorOp = enum(u8) {
+    load,
+    splat,
+    eq,
+    and_,
+    or_,
+    xor,
+    max,
+    min,
+    shrn,
+    tbl,
+    sum,
+    pmax,
+    rev16,
+    vload128,
+    vstore128,
+    vsplat64,
+    vsplat32,
+    vadd_u64x2,
+    vmul_u64x2,
+    vadd_f64x2,
+    vmla_f64x2,
+    vadd_u32x4,
+    vmla_u32x4,
+    vsum_u64x2,
+    vand128,
+    vxor128,
+    viota64,
+    const base: u32 = 0x4e450000;
+    pub fn decode(aux: u32) ?VectorOp {
+        if (aux < base or aux >= base + @typeInfo(VectorOp).@"enum".field_names.len) return null;
+        return @fromBackingInt(@intCast(aux - base));
+    }
+    pub fn arity(self: VectorOp) u32 {
+        return 1 + @as(u32, @intFromBool(self.binary() or self == .shrn)) + @as(u32, @intFromBool(self.vectorResult()));
+    }
+    pub fn resultType(self: VectorOp) IrType {
+        return if (self.vectorResult() or self == .vstore128) .void else .u64;
+    }
+    pub fn binary(self: VectorOp) bool {
+        return switch (self) {
+            .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128 => true,
+            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64 => false,
+        };
+    }
+    pub fn vectorResult(self: VectorOp) bool {
+        return switch (self) {
+            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64 => true,
         };
     }
 };
@@ -338,7 +389,7 @@ pub const Op = enum(u8) {
 /// - `call_indirect`: same argument slice as `call`, `aux` = callee pointer ValueId
 /// - `call`: `lhs` = start in `call_args`, `rhs` = arg count (`0..8`), `aux` = callee FnId
 /// - `ret`: `lhs` = return ValueId (or `NONE` for void)
-/// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number
+/// - `syscall`: `lhs` = start in `call_args`, `rhs` = arg count (`0..6`), `aux` = Darwin syscall number or reserved SMULH / VectorOp code
 /// - Pointer atomics use lhs for the address, rhs for the input (CAS expected),
 ///   aux for CAS desired and ty for the access width. RMW and CAS return the old value.
 /// - `memchr`: `lhs` = ptr ValueId, `rhs` = needle byte ValueId, `aux` = length ValueId
@@ -392,6 +443,8 @@ pub fn isColdFunctionName(name: []const u8) bool {
 pub const MAX_PARAMS: usize = 32;
 
 pub const Function = struct {
+    // Bit i certifies that pointer parameter i is exclusive for the call.
+    param_noalias_mask: u32 = 0,
     name: []const u8,
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
@@ -1188,17 +1241,23 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn smulh(self: *SsaBuilder, lhs: ValueId, rhs: ValueId) !ValueId {
+        return self.systemOp(SMULH, &.{ lhs, rhs }, .u64);
+    }
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
+        return self.vector(op.vectorOp(), a, b, dest);
+    }
+    pub fn vector(self: *SsaBuilder, op: VectorOp, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         if (a == NONE or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
         var args = [3]ValueId{ a, b, dest };
         if (b == NONE) args[1] = dest;
-        const count: usize = 1 + @as(usize, @intFromBool(b != NONE)) + @as(usize, @intFromBool(dest != NONE));
-        const result = try self.systemOp(Neon.base + @as(u32, @backingInt(op)), args[0..count], if (dest == NONE) .u64 else .void);
+        const count = op.arity();
+        const result = try self.systemOp(VectorOp.base + @as(u32, @backingInt(op)), args[0..count], op.resultType());
         return if (dest == NONE) result else dest;
     }
 
     pub fn syscall(self: *SsaBuilder, sys_num: u32, args: []const ValueId) !ValueId {
-        if (Neon.decode(sys_num) != null) return error.ReservedSyscall;
+        if (sys_num == SMULH or VectorOp.decode(sys_num) != null) return error.ReservedSyscall;
         return self.systemOp(sys_num, args, .u64);
     }
 

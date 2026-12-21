@@ -14,16 +14,19 @@ const Magic = struct {
     add: bool,
 
     // M = ceil(2^(64+k)/d). The upward error in the scaled numerator
-    // is below 1/d if M*d - 2^(64+k) <= 2^k. Otherwise take one more
-    // bit: 2^(k+1) > d, so this always suffices. Store the low 64 bits
-    // and account for the extra high bit using a carry-free average.
-    fn init(d: u64) Magic {
-        const k: u6 = @intCast(63 - @clz(d));
+    // is below 1/d if M*d - 2^(64+k) <= 2^k. Signed numerators only
+    // reach 2^63 in magnitude, so start one bit lower at the same error
+    // threshold (the endpoint -2^63 permits error exactly 1/d because
+    // truncation rounds a negative quotient up after flooring). Otherwise
+    // take one more bit and compensate for the multiplier's top bit.
+    fn init(d: u64, comptime signed: bool) Magic {
+        const log: u6 = @intCast(63 - @clz(d));
+        const k = log - @as(u6, @intFromBool(signed));
         const scale = @as(u128, 1) << (64 + @as(u7, k));
         const m = scale / d;
         const r: u64 = @intCast(scale - m * d);
-        if (d - r <= @as(u64, 1) << k) return .{ .multiplier = @intCast(m + 1), .shift = k, .add = false };
-        return .{ .multiplier = @truncate(2 * m + @as(u128, @intFromBool(r >= d - r)) + 1), .shift = k, .add = true };
+        if (d - r <= @as(u64, 1) << log) return .{ .multiplier = @intCast(m + 1), .shift = k, .add = false };
+        return .{ .multiplier = @truncate(2 * m + @as(u128, @intFromBool(r >= d - r)) + 1), .shift = log, .add = true };
     }
 };
 
@@ -42,6 +45,8 @@ const Edit = struct { at: Id, first: usize, replacement: Inst };
 const Plan = struct {
     scratch: A,
     base: usize,
+    arg_base: usize,
+    args: std.ArrayListUnmanaged(Id) = .empty,
     extra: std.ArrayListUnmanaged(Inst) = .empty,
 
     fn emit(p: *Plan, inst: Inst) !Id {
@@ -54,7 +59,7 @@ const Plan = struct {
     }
     fn quotient(p: *Plan, x: Id, d: u64) !Inst {
         if (std.math.isPowerOfTwo(d)) return binary(.lsr, x, try p.imm(@ctz(d)));
-        const m = Magic.init(d);
+        const m = Magic.init(d, false);
         var high = try p.emit(binary(.umulh, x, try p.imm(m.multiplier)));
         if (m.add) {
             const delta = try p.emit(binary(.sub, x, high));
@@ -74,12 +79,17 @@ const Plan = struct {
             const q = binary(.asr, biased, try p.imm(@ctz(d)));
             return if (negative) binary(.sub, try p.imm(0), try p.emit(q)) else q;
         }
-        // Unsigned magnitude handles INT_MIN without signed overflow.
-        const flipped = try p.emit(binary(.bit_xor, x, sign));
-        const magnitude = try p.emit(binary(.sub, flipped, sign));
-        const q = try p.emit(try p.quotient(magnitude, d));
-        const mask = if (negative) try p.emit(binary(.bit_xor, sign, try p.imm(std.math.maxInt(u64)))) else sign;
-        return binary(.sub, try p.emit(binary(.bit_xor, q, mask)), mask);
+        const m = Magic.init(d, true);
+        const start: Id = @intCast(p.arg_base + p.args.items.len);
+        const multiplier = try p.imm(m.multiplier);
+        try p.args.appendSlice(p.scratch, &.{ x, multiplier });
+        var high = try p.emit(.{ .op = .syscall, .ty = .u64, .lhs = start, .rhs = 2, .aux = ssa.SMULH });
+        // SMULH interpreted M >= 2^63 as M - 2^64.
+        if (m.add) high = try p.emit(binary(.add, high, x));
+        const q = if (m.shift == 0) high else try p.emit(binary(.asr, high, try p.imm(m.shift)));
+        // Rounding the multiplier upward puts every negative dividend
+        // just below its exact quotient, even at multiples of d.
+        return if (negative) binary(.sub, sign, q) else binary(.sub, q, sign);
     }
 
     fn reduce(p: *Plan, f: *const ssa.Function, inst: Inst) !?Inst {
@@ -134,7 +144,7 @@ const Plan = struct {
 };
 
 pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
-    var plan = Plan{ .scratch = scratch, .base = f.insts.len };
+    var plan = Plan{ .scratch = scratch, .base = f.insts.len, .arg_base = f.call_args.items.len };
     var edits: std.ArrayListUnmanaged(Edit) = .empty;
     for (f.insts.items(.op), 0..) |op, i| {
         switch (op) {
@@ -155,7 +165,9 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
         return @intCast(edits.items.len);
     }
     const map = try scratch.alloc(Id, plan.base + plan.extra.items.len);
+    try f.call_args.ensureUnusedCapacity(a, plan.args.items.len);
     try f.insts.resize(a, map.len);
+    f.call_args.appendSliceAssumeCapacity(plan.args.items);
     var cursor = edits.items.len;
     var end = plan.extra.items.len;
     var i = plan.base;
@@ -196,6 +208,10 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     try std.testing.expectEqual(1, try run(a, &f, arena.allocator()));
     try @import("validate.zig").validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), op) == null);
+    const magnitude = if (op == .sdiv and c >> 63 != 0) 0 -% c else c;
+    if ((op == .sdiv or op == .udiv or op == .urem) and !std.math.isPowerOfTwo(magnitude)) {
+        try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), if (op == .sdiv) .syscall else .umulh) != null);
+    }
 
     // Execute the actual replacement graph, including remapped IDs.
     const fold = @import("const_fold.zig").foldBinop;
@@ -207,6 +223,14 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
                 .block => continue,
                 .param => x,
                 .const_u64 => inst.constVal(),
+                .syscall => blk: {
+                    try std.testing.expectEqual(ssa.SMULH, inst.aux);
+                    const args = f.callArgsOf(@intCast(i));
+                    try std.testing.expectEqual(2, args.len);
+                    const lhs: i64 = @bitCast(values[args[0]]);
+                    const rhs: i64 = @bitCast(values[args[1]]);
+                    break :blk @bitCast(@as(i64, @intCast((@as(i128, lhs) * rhs) >> 64)));
+                },
                 .ret => {
                     try std.testing.expectEqual(fold(op, x, c).?, values[inst.lhs]);
                     break;
@@ -222,7 +246,8 @@ test "fast_math exact quotient and remainder at multiples and word boundaries" {
     const min = 1 << 63;
     for ([_]u64{ 2, 3, 4, 5, 7, 8, 9, 10, 15, 16, 31, 100, 1000, 0x7fffffff, 0x80000000, 0xffffffff, 1 << 32, min - 1, min, min + 1, max - 1, max }) |d| {
         const last = max / d * d;
-        const inputs = [_]u64{ 0, 1, d - 1, d, d +% 1, 0 -% d, 1 -% d, max - d, last - 1, last, last +% 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xffffffff80000000, min - 1, min, min + 1, max - 1, max };
+        const edge = (min - 1) / d * d;
+        const inputs = [_]u64{ 0, 1, d - 1, d, d +% 1, 0 -% d, 1 -% d, max - d, last - 1, last, last +% 1, edge -% 1, edge, edge + 1, 0 -% edge, 1 -% edge, max - edge, 0x7fffffff, 0x80000000, 0xffffffff, 0xffffffff80000000, min - 1, min, min + 1, max - 1, max };
         try differential(.udiv, d, &inputs);
         try differential(.urem, d, &inputs);
         if (d != max) try differential(.sdiv, d, &inputs);

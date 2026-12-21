@@ -276,7 +276,14 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .syscall => {
                     const start = lhss[i];
                     const argc = rhss[i];
-                    if (argc > 6 or start + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    if (argc > 6 or @as(usize, start) + argc > func.call_args.items.len) return error.OperandOutOfBounds;
+                    if (ssa.VectorOp.decode(auxs[i])) |vector| {
+                        if (argc != vector.arity()) return error.CallArgCountMismatch;
+                        if (ty != vector.resultType()) return error.TypeMismatch;
+                    } else if (auxs[i] == ssa.SMULH) {
+                        if (argc != 2) return error.CallArgCountMismatch;
+                        if (ty != .u64) return error.TypeMismatch;
+                    }
                     if (reachable) {
                         for (func.call_args.items[start .. start + argc]) |a| {
                             try checkUse(&dom, def_block, ops, i, b_idx, a);

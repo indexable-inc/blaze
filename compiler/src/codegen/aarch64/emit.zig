@@ -50,6 +50,14 @@ pub fn emitImm64(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u
         const inv_shift: u6 = @intCast(@ctz(~val) & 0x30);
         if (~val >> inv_shift <= 0xffff) return code.append(allocator, enc.movn(rd, @intCast(~val >> inv_shift), @intCast(inv_shift >> 4)));
         if (enc.encodeLogicalImm64(val)) |imm| return code.append(allocator, enc.orrImm(rd, types.XZR, imm));
+        // Rounded reciprocals often differ by one from a logical immediate.
+        // Materialize the repeating bits once and patch the low halfword.
+        if (val & 0xffff != 0 and val >> 32 != 0) {
+            if (enc.encodeLogicalImm64(val - 1)) |imm| {
+                try code.append(allocator, enc.orrImm(rd, types.XZR, imm));
+                return code.append(allocator, enc.movk(rd, @truncate(val), 0));
+            }
+        }
     }
     var emitted = false;
     inline for (0..4) |hw_usize| {
