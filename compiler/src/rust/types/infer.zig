@@ -1,0 +1,303 @@
+//! Local terms allocated after a snapshot cannot escape a rollback.
+const std = @import("std");
+const ty = @import("ty.zig");
+const fold = @import("fold.zig");
+const Term = ty.Term;
+pub const Error = error{ OutOfMemory, TypeMismatch, OccursCheck, UniverseLeak, InferenceOverflow, MissingLocalInterner };
+pub fn mismatch(err: anyerror) bool {
+    return switch (err) {
+        error.TypeMismatch, error.OccursCheck, error.UniverseLeak => true,
+        else => false,
+    };
+}
+
+const Row = struct { parent: u32, rank: u8 = 0, universe: u32, value: Term };
+const Undo = struct { id: u32, old: Row };
+pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32 };
+
+pub const Table = struct {
+    a: std.mem.Allocator,
+    ts: ty.Types,
+    universe: u32 = 0,
+    rows: std.MultiArrayList(Row) = .empty,
+    log: std.ArrayList(Undo) = .empty,
+    level: usize = 0,
+
+    pub fn init(a: std.mem.Allocator, ts: ty.Types) Table {
+        return .{ .a = a, .ts = ts };
+    }
+
+    pub fn deinit(self: *Table) void {
+        self.rows.deinit(self.a);
+        self.log.deinit(self.a);
+        self.* = undefined;
+    }
+
+    pub fn snapshot(self: *Table) Snapshot {
+        self.level += 1;
+        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe };
+    }
+
+    pub fn rollback(self: *Table, s: Snapshot) void {
+        std.debug.assert(self.level == s.level);
+        while (self.log.items.len > s.changes) {
+            const u = self.log.pop().?;
+            self.rows.set(u.id, u.old);
+        }
+        self.rows.shrinkRetainingCapacity(s.vars);
+        self.universe = s.universe;
+        self.level -= 1;
+    }
+
+    pub fn commit(self: *Table, s: Snapshot) void {
+        std.debug.assert(self.level == s.level);
+        self.level -= 1;
+        if (self.level == 0) self.log.clearRetainingCapacity();
+    }
+
+    pub fn enter(self: *Table) Error!u32 {
+        if (self.universe == std.math.maxInt(u32)) return error.InferenceOverflow;
+        self.universe += 1;
+        return self.universe;
+    }
+
+    pub fn fresh(self: *Table, sort: ty.Sort, kind: ty.InferKind) Error!Term {
+        const id = std.math.cast(u32, self.rows.len) orelse return error.InferenceOverflow;
+        if (sort != .ty and kind != .general) return error.TypeMismatch;
+        if (self.ts.local == null) return error.MissingLocalInterner;
+        const t = try self.ts.make(switch (sort) {
+            .ty => .{ .infer = .{ .kind = kind, .id = id } },
+            .region => .{ .re_infer = .{ .id = id } },
+            .const_ => .{ .ct_infer = .{ .id = id } },
+        });
+        try self.rows.append(self.a, .{ .parent = id, .value = t, .universe = self.universe });
+        return t;
+    }
+
+    fn write(self: *Table, id: u32, row: Row) Error!void {
+        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) });
+        self.rows.set(id, row);
+    }
+
+    // Rank bounds the walk even across rollbacks. Path compression
+    // would require undo entries for ordinary reads in probes.
+    fn root(self: *const Table, t: Term) ?u32 {
+        if (!t.isLocal()) return null;
+        var id = switch (self.ts.get(t)) {
+            inline .infer, .re_infer, .ct_infer => |v| v.id,
+            else => return null,
+        };
+        const parents = self.rows.items(.parent);
+        while (parents[id] != id) id = parents[id];
+        return id;
+    }
+
+    pub fn shallow(self: *const Table, t: Term) Term {
+        const id = self.root(t) orelse return t;
+        return self.rows.items(.value)[id];
+    }
+
+    pub fn universeOf(self: *const Table, t: Term) u32 {
+        return self.rows.items(.universe)[self.root(t).?];
+    }
+
+    pub fn resolve(self: *Table, t: Term) Error!Term {
+        if (!t.isLocal()) return t;
+        var walk: Walk = .{ .table = self };
+        defer walk.memo.deinit(self.a);
+        return walk.visit(t);
+    }
+
+    pub fn bind(self: *Table, variable: Term, term: Term) Error!void {
+        const x = self.shallow(variable);
+        const y = self.shallow(term);
+        if (x == y) return;
+        const left = self.root(x);
+        const right = self.root(y);
+        if (left == null and right == null) return error.TypeMismatch;
+        const id = left orelse right.?;
+        const v = if (left == null) y else x;
+        const other = if (left == null) x else y;
+        const from = self.ts.get(v);
+        const to = self.ts.get(other);
+        if (sortOf(from) != sortOf(to)) return error.TypeMismatch;
+        const s = self.snapshot();
+        errdefer self.rollback(s);
+        if (left != null and right != null) {
+            // Unbound classes retain the term with the tightest numeric constraint.
+            var chosen = v;
+            if (from == .infer and to == .infer) {
+                if (from.infer.kind == .general) {
+                    chosen = other;
+                } else if (to.infer.kind != .general and from.infer.kind != to.infer.kind) return error.TypeMismatch;
+            }
+            try self.join(id, right.?, chosen);
+        } else {
+            if (from == .infer and !accepts(from.infer.kind, to)) return error.TypeMismatch;
+            var row = self.rows.get(id);
+            const flags = self.ts.flags(other);
+            if (flags.outer != 0) return error.UniverseLeak;
+            if (flags.has_infer or flags.has_placeholder) {
+                var walk: Walk = .{ .table = self, .needle = id, .ceiling = row.universe };
+                defer walk.memo.deinit(self.a);
+                _ = try walk.visit(other);
+            }
+            row.value = other;
+            try self.write(id, row);
+        }
+        self.commit(s);
+    }
+
+    fn join(self: *Table, x: u32, y: u32, chosen: Term) Error!void {
+        var a = self.rows.get(x);
+        var b = self.rows.get(y);
+        if (a.rank < b.rank) return self.join(y, x, chosen);
+        b.parent = x;
+        a.rank += @intFromBool(a.rank == b.rank);
+        a.universe = @min(a.universe, b.universe);
+        a.value = chosen;
+        try self.write(y, b);
+        try self.write(x, a);
+    }
+};
+
+fn sortOf(k: ty.Kind) ?ty.Sort {
+    return switch (k) {
+        .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .re_infer => .region,
+        .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer => .const_,
+        .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => null,
+        else => .ty,
+    };
+}
+
+fn accepts(kind: ty.InferKind, to: ty.Kind) bool {
+    if (kind == .general or to == .err) return true;
+    if (to != .prim) return false;
+    return switch (to.prim) {
+        .bool, .char, .never, .str => false,
+        .f16, .f32, .f64, .f128 => kind == .float,
+        else => kind == .int,
+    };
+}
+
+// Both walks follow bindings. The occurs check lowers younger roots so
+// later assignments cannot smuggle placeholders through a compound type.
+const Walk = struct {
+    table: *Table,
+    needle: ?u32 = null,
+    ceiling: u32 = 0,
+    depth: u32 = 0,
+    // Most probes visit only a list and its immediate children.
+    keys: [8]Term = undefined,
+    values: [8]Term = undefined,
+    used: usize = 0,
+    memo: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+
+    pub fn visit(self: *Walk, t: Term) Error!Term {
+        const tab = self.table;
+        if (!t.isLocal() and (self.needle == null or !tab.ts.flags(t).has_placeholder)) return t;
+        for (self.keys[0..self.used], 0..) |key, i| {
+            if (key == t) return self.values[i];
+        }
+        if (self.memo.get(t)) |hit| return hit;
+        if (self.depth >= 192) return error.InferenceOverflow;
+        self.depth += 1;
+        defer self.depth -= 1;
+        if (tab.root(t)) |id| {
+            if (self.needle == id) return error.OccursCheck;
+            var row = tab.rows.get(id);
+            if (tab.root(row.value) == null) {
+                const value = try self.visit(row.value);
+                return if (self.needle == null) value else t;
+            }
+            if (self.needle != null and row.universe > self.ceiling) {
+                row.universe = self.ceiling;
+                try tab.write(id, row);
+            }
+            return if (self.needle == null) row.value else t;
+        }
+        if (self.needle != null) switch (tab.ts.get(t)) {
+            inline .placeholder, .re_placeholder => |p| {
+                if (p.universe > self.ceiling) return error.UniverseLeak;
+                return t;
+            },
+            else => {},
+        };
+        const result = try fold.mapChildren(tab.ts, t, self);
+        if (self.used < self.keys.len) {
+            self.keys[self.used] = t;
+            self.values[self.used] = result;
+            self.used += 1;
+        } else try self.memo.put(tab.a, t, result);
+        return result;
+    }
+};
+
+test "rust.types inference nested probes, numeric constraints and universes" {
+    const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const local = try t.allocator.create(ty.Types.Local);
+    defer t.allocator.destroy(local);
+    try local.init(t.allocator);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = global, .local = local };
+    var tab = Table.init(t.allocator, ts);
+    defer tab.deinit();
+
+    const x = try tab.fresh(.ty, .general);
+    const y = try tab.fresh(.ty, .general);
+    const int = try tab.fresh(.ty, .int);
+    const float = try tab.fresh(.ty, .float);
+    const outer = tab.snapshot();
+    try tab.bind(x, y);
+    try tab.bind(x, int);
+    try t.expectEqual(int, tab.shallow(y));
+    try t.expectError(error.TypeMismatch, tab.bind(x, float));
+    try t.expectError(error.TypeMismatch, tab.bind(y, .bool));
+    const inner = tab.snapshot();
+    try tab.bind(y, .i32);
+    try tab.bind(float, .prim(.f64));
+    tab.commit(inner);
+    try t.expectEqual(Term.i32, try tab.resolve(int));
+    tab.rollback(outer);
+    for ([_]Term{ x, y, int, float }) |v| try t.expectEqual(v, tab.shallow(v));
+
+    const region = try tab.fresh(.region, .general);
+    const len = try tab.fresh(.const_, .general);
+    const array = try ts.make(.{ .array = .{ .elem = x, .len = len } });
+    const ref = try ts.make(.{ .ref = .{ .ty = y, .mutability = .not, .region = region } });
+    const probe = tab.snapshot();
+    try tab.bind(y, array);
+    try t.expectError(error.OccursCheck, tab.bind(x, ref));
+    try t.expectError(error.TypeMismatch, tab.bind(len, region));
+    try tab.bind(region, .re_static);
+    try tab.bind(x, .bool);
+    const n = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 9, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    try tab.bind(len, n);
+    const concrete = try tab.resolve(ref);
+    try t.expect(!concrete.isLocal());
+    const r = ts.get(concrete).ref;
+    try t.expectEqual(Term.re_static, r.region);
+    try t.expectEqual(n, ts.get(r.ty).array.len);
+    try t.expectEqual(Term.bool, ts.get(r.ty).array.elem);
+    tab.rollback(probe);
+
+    const binder = tab.snapshot();
+    const u = try tab.enter();
+    const late = try tab.fresh(.region, .general);
+    const ph = try ts.make(.{ .re_placeholder = .{ .universe = u, .index = 0 } });
+    try t.expectError(error.UniverseLeak, tab.bind(region, ph));
+    const compound = try ts.make(.{ .ref = .{ .ty = .bool, .mutability = .not, .region = late } });
+    const narrow = tab.snapshot();
+    try tab.bind(x, compound);
+    try t.expectError(error.UniverseLeak, tab.bind(late, ph));
+    tab.rollback(narrow);
+    try tab.bind(late, ph);
+    try t.expectError(error.UniverseLeak, tab.bind(x, compound));
+    tab.rollback(binder);
+    try t.expectEqual(0, tab.universe);
+    try t.expectEqual(x, tab.shallow(x));
+}
