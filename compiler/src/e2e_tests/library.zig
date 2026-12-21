@@ -613,6 +613,19 @@ test "library bodies float abs exp and copysign" {
     , "true true true\ntrue true true\n");
 }
 
+test "library bodies Result payload projections" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    let n: Result<u128, i32> = Ok(1u128 << 80);
+        \\    let e: Result<u128, i32> = Err(-7);
+        \\    println!("{} {}", n.ok().unwrap() >> 80 == 1, e.err().unwrap());
+        \\    let no: Result<i32, i32> = Err(9);
+        \\    let yes: Result<i32, i32> = Ok(10);
+        \\    println!("{} {}", no.ok().is_none(), yes.err().is_none());
+        \\}
+    , "true -7\ntrue true\n");
+}
+
 test "library bodies parse error Display" {
     try expectProgramOutput(
         \\fn main() { match "12x".parse::<i32>() { Ok(_) => (), Err(e) => println!("bad: {e}") } }

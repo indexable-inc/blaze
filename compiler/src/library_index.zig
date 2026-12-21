@@ -202,6 +202,8 @@ const Member = enum {
     is_ascii_punctuation,
     is_some,
     is_none,
+    ok,
+    err,
     is_ok,
     is_err,
     from_le,
