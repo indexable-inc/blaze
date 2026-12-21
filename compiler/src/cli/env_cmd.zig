@@ -24,6 +24,7 @@ const Tool = struct {
 const Manifest = struct { label: Bytes, tools: []const Tool };
 const usage =
     \\blaze env hook zsh|bash|fish
+    \\blaze env exec <tool> [--dry-run] [--json] [-- args...]
     \\blaze env resolve <tool> [--json]
     \\blaze env switch <manifest> | rollback | generations [--json]
     \\blaze env delta <old_dir> <new_dir> [--json]
@@ -69,6 +70,7 @@ pub fn command(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer)
     const store: env.Store = .{ .io = init.io, .arena = a, .root = root };
     const cmd = args[0];
     if (eq(cmd, "hook")) return hook(init, args[1..], out, store);
+    if (eq(cmd, "exec")) return execute(store, try std.process.currentPathAlloc(init.io, a), args[1..], out);
     const flag = eq(args[args.len - 1], "--json");
     const json = flag or common.cfg.format == .json;
     const n = args.len - @as(usize, @intFromBool(flag));
@@ -76,9 +78,7 @@ pub fn command(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer)
         const stats = try @import("../store/fn_delta.zig").compareDirectories(init.io, init.gpa, args[1], args[2]);
         if (json) try std.json.Stringify.value(stats, .{}, out) else try out.print("{d} reused, {d} transferred ({d}/{d} bytes)", .{ stats.reused, stats.transferred, stats.transferred_bytes, stats.total_bytes });
     } else if (eq(cmd, "resolve") and n == 2) {
-        const pin = try env.projectPin(try std.process.currentPathAlloc(init.io, a), store);
-        const selected = if (pin) |p| try store.pinned(p) orelse return error.UnknownGeneration else try store.current() orelse return error.NoGeneration;
-        var map = try store.open(selected);
+        var map = try selectedIndex(store, try std.process.currentPathAlloc(init.io, a));
         defer map.deinit();
         const e = try env.lookup(map.bytes, args[1]) orelse return error.UnknownTool;
         if (!std.mem.eql(u8, &e.blake3, &try toolHash(store, e.store_path))) return error.DigestMismatch;
@@ -98,4 +98,228 @@ pub fn command(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer)
     }
     try out.writeByte('\n');
     return 0;
+}
+
+fn selectedIndex(store: env.Store, cwd: Bytes) !env.Mapping {
+    const pin = try env.projectPin(cwd, store);
+    const selected = if (pin) |p| try store.pinned(p) orelse return error.UnknownGeneration else try store.current() orelse return error.NoGeneration;
+    return store.open(selected);
+}
+
+const Options = struct {
+    name: Bytes,
+    preview: bool,
+    argv: []const Bytes,
+
+    fn parse(args: []const Bytes) !Options {
+        if (args.len == 0 or std.mem.startsWith(u8, args[0], "--")) return error.MissingTool;
+        var preview = common.cfg.format == .json;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            if (common.eq(args[i], "--")) {
+                i += 1;
+                break;
+            }
+            if (common.eq(args[i], "--dry-run") or common.eq(args[i], "--json")) preview = true else if (std.mem.startsWith(u8, args[i], "--")) return error.InvalidArguments else break;
+        }
+        return .{ .name = args[0], .preview = preview, .argv = args[i..] };
+    }
+};
+
+fn execute(store: env.Store, cwd: Bytes, args: []const Bytes, out: *std.Io.Writer) !u8 {
+    const opts = try Options.parse(args);
+    var map = try selectedIndex(store, cwd);
+    defer map.deinit();
+    const e = try env.lookup(map.bytes, opts.name) orelse return error.UnknownTool;
+    const caps = .{
+        .write_stdout = e.cap_flags & 1 != 0,
+        .clock_ns = e.cap_flags & 2 != 0,
+        .exit_code = e.cap_flags & 4 != 0,
+    };
+    if (opts.preview) {
+        const digest = std.fmt.bytesToHex(e.blake3, .lower);
+        try std.json.Stringify.value(.{
+            .tool_name = e.tool_name,
+            .store_path = e.store_path,
+            .valid = &digest,
+            .blake3 = &digest,
+            .exec_mode = @tagName(e.exec_mode),
+            .cap_flags = e.cap_flags,
+            .hostcalls = if (e.exec_mode == .sfi_hostcall) caps else null,
+        }, .{}, out);
+        try out.writeByte('\n');
+        return 0;
+    }
+    return switch (e.exec_mode) {
+        .os_sandbox => runOs(store, e, opts.argv),
+        .sfi_hostcall => runGuest(store, e, opts.argv, out),
+    };
+}
+
+const builtin = @import("builtin");
+const sandbox = "/usr/bin/sandbox-exec";
+// Pass the canonical executable as data, never as profile source.
+const profile =
+    \\(version 1)
+    \\(deny default)
+    \\(allow process-exec (literal (param "TOOL")))
+    \\(allow file-read* (literal "/") (literal (param "TOOL"))
+    \\    (subpath "/usr/lib") (subpath "/System/Library"))
+    \\(allow sysctl-read)
+;
+
+fn hasSandbox(io: std.Io) !bool {
+    if (builtin.os.tag != .macos) return false;
+    std.Io.Dir.accessAbsolute(io, sandbox, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn runOs(store: env.Store, e: env.Entry, args: []const Bytes) !u8 {
+    if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
+    const a = store.arena;
+    const path = try std.Io.Dir.realPathFileAbsoluteAlloc(store.io, e.store_path, a);
+    var argv: std.ArrayList(Bytes) = .empty;
+    if (try hasSandbox(store.io)) {
+        try argv.appendSlice(a, &.{ sandbox, "-D", try std.fmt.allocPrint(a, "TOOL={s}", .{path}), "-p", profile });
+    }
+    try argv.append(a, path);
+    try argv.appendSlice(a, args);
+    var clean = std.process.Environ.Map.init(a);
+    defer clean.deinit();
+    try clean.put("BLAZE_CAP_FLAGS", try std.fmt.allocPrint(a, "{d}", .{e.cap_flags}));
+    try clean.put("BLAZE_EXEC_MODE", @tagName(e.exec_mode));
+    if (!std.mem.eql(u8, &e.blake3, &try toolHash(store, path))) return error.DigestMismatch;
+    var child = try std.process.spawn(store.io, .{ .argv = argv.items, .environ_map = &clean, .cwd = .{ .path = "/" }, .stdin = .ignore });
+    defer child.kill(store.io);
+    return switch (try child.wait(store.io)) {
+        .exited => |code| code,
+        .signal => |sig| std.math.cast(u8, 128 + @as(u32, @intCast(@backingInt(sig)))) orelse error.UnknownSignal,
+        .stopped, .unknown => error.AbnormalTermination,
+    };
+}
+
+const sfi = @import("../accel/in_daemon_sfi.zig");
+extern "c" fn sandbox_init(profile_text: [*:0]const u8, flags: u64, message: ?*?[*:0]u8) c_int;
+
+// The guest ABI receives only a bounded argv and capability environment at
+// heap offset zero: argc (u32 LE), NUL-terminated argv, then BLAZE_CAP_FLAGS.
+// Authority comes from the hostcall mask, never from mutable guest bytes.
+fn runGuest(store: env.Store, e: env.Entry, args: []const Bytes, out: *std.Io.Writer) !u8 {
+    if (comptime !sfi.supported) return error.UnsupportedPlatform;
+    const image = try std.Io.Dir.cwd().readFileAlloc(store.io, e.store_path, store.arena, .limited(65536));
+    if (!std.mem.eql(u8, &e.blake3, &env.digest(image))) return error.DigestMismatch;
+    if (image.len % 4 != 0) return error.InvalidGuest;
+    const words = try store.arena.alloc(u32, image.len / 4);
+    @memcpy(std.mem.sliceAsBytes(words), image);
+    try sfi.verify(.capabilities, words);
+    var input: [65536]u8 = @splat(0);
+    var w = std.Io.Writer.fixed(&input);
+    try w.writeInt(u32, std.math.cast(u32, args.len + 1) orelse return error.TooManyArguments, .little);
+    try w.print("{s}\x00", .{e.tool_name});
+    for (args) |arg| try w.print("{s}\x00", .{arg});
+    try w.print("BLAZE_CAP_FLAGS={d}\x00\x00", .{e.cap_flags});
+
+    // Guard faults and unbounded loops are confined to the child. The
+    // hostcall ring caps output at 4096 bytes, plus a one-byte exit trailer.
+    var fds: [2]c_int = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    defer _ = std.c.close(fds[0]);
+    const pid = std.c.fork();
+    if (pid == 0) {
+        _ = std.c.close(fds[0]);
+        _ = std.c.alarm(5);
+        var guest = sfi.loadGuest(words) catch std.c._exit(1);
+        if (sandbox_init("(version 1)(deny default)", 0, null) != 0) std.c._exit(2);
+        @memcpy(guest.heap(), &input);
+        const result = sfi.invoke(&guest, e.cap_flags, 0) catch std.c._exit(3);
+        const code: u8 = @truncate(result.value);
+        if (std.c.write(fds[1], result.stdout.ptr, result.stdout.len) != result.stdout.len or std.c.write(fds[1], std.mem.asBytes(&code), 1) != 1) std.c._exit(4);
+        std.c._exit(0);
+    }
+    _ = std.c.close(fds[1]);
+    if (pid < 0) return error.ForkFailed;
+    var buf: [4097]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(fds[0], buf[len..].ptr, buf.len - len);
+        if (n < 0 and std.c.errno(n) == .INTR) continue;
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    var status: c_int = 0;
+    while (std.c.waitpid(pid, &status, 0) < 0) if (std.c.errno(-1) != .INTR) return error.WaitFailed;
+    if (status & 0x7f == @backingInt(std.c.SIG.ALRM)) return error.GuestTimeout;
+    if (status != 0 or len == 0) return error.GuestFailed;
+    try out.writeAll(buf[0 .. len - 1]);
+    return buf[len - 1];
+}
+
+test "e2e_tests. env exec preserves child flags after separator" {
+    const t = std.testing;
+    const opts = try Options.parse(&.{ "x", "--", "--json", "--dry-run" });
+    try t.expect(!opts.preview);
+    try t.expectEqualStrings("--json", opts.argv[0]);
+    try t.expectEqualStrings("--dry-run", opts.argv[1]);
+    try t.expectError(error.MissingTool, Options.parse(&.{}));
+    try t.expectError(error.InvalidArguments, Options.parse(&.{ "x", "--bad" }));
+}
+
+test "e2e_tests. env exec maps selected generation, previews without spawning and returns OS exit" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const store: env.Store = .{ .arena = arena.allocator(), .io = t.io, .root = ".zig-cache/tmp/" ++ tmp.sub_path };
+    var tools = [_]env.Entry{
+        .{ .tool_name = "foreign", .store_path = "/usr/bin/false", .blake3 = try toolHash(store, "/usr/bin/false") },
+        .{ .tool_name = "guest", .store_path = "/missing/guest", .blake3 = @splat(7), .exec_mode = .sfi_hostcall, .cap_flags = 5 },
+    };
+    _ = try store.switchGeneration(try env.encode(store.arena, &tools), "test");
+    var buf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try t.expectEqual(0, try execute(store, store.root, &.{ "guest", "--dry-run", "--json" }, &out));
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, store.arena, out.buffered(), .{});
+    try t.expectEqualStrings("sfi_hostcall", json.object.get("exec_mode").?.string);
+    try t.expectEqualStrings("/missing/guest", json.object.get("store_path").?.string);
+    try t.expectEqual(5, json.object.get("cap_flags").?.integer);
+    try t.expectError(error.UnknownTool, execute(store, store.root, &.{"unknown"}, &out));
+    try t.expectEqual(1, try execute(store, store.root, &.{"foreign"}, &out));
+}
+
+test "e2e_tests. env exec invokes verified SFI image with guest argv and rejects changed bytes" {
+    if (comptime !sfi.supported) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const store: env.Store = .{ .arena = arena.allocator(), .io = t.io, .root = ".zig-cache/tmp/" ++ tmp.sub_path };
+    var words: [8]u32 = undefined;
+    var builder = @import("../accel/inproc_sfi_exec.zig").SfiBuilder{ .storage = &words };
+    try builder.movz(1, 6);
+    try builder.movz(2, 1);
+    try builder.cap(.write_stdout);
+    try builder.movz(1, 37);
+    try builder.cap(.exit_code);
+    try builder.exit();
+    const image = std.mem.sliceAsBytes(builder.words());
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "guest", .data = image });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "guest", store.arena);
+    var entries = [_]env.Entry{.{ .tool_name = "g", .store_path = path, .blake3 = env.digest(image), .exec_mode = .sfi_hostcall, .cap_flags = 5 }};
+    _ = try store.switchGeneration(try env.encode(store.arena, &entries), "guest");
+    var buf: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try t.expectEqual(37, try execute(store, store.root, &.{ "g", "--", "A" }, &out));
+    try t.expectEqualStrings("A", out.buffered());
+    entries[0].cap_flags = 4;
+    _ = try store.switchGeneration(try env.encode(store.arena, &entries), "no-output");
+    try t.expectEqual(37, try execute(store, store.root, &.{ "g", "--", "B" }, &out));
+    try t.expectEqualStrings("A", out.buffered());
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "guest", .data = "changed" });
+    try t.expectError(error.DigestMismatch, execute(store, store.root, &.{"g"}, &out));
 }
