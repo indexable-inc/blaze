@@ -147,15 +147,12 @@ pub const WorkPool = struct {
         _ = self.epoch.fetchAdd(1, .seq_cst);
         if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
     }
-    inline fn waitForPeer(self: *WorkPool, spins: usize) void {
-        if (spins < 32) std.atomic.spinLoopHint() else if (spins < 400) self.wait_policy.spinWaitTimed() else std.Thread.yield() catch {};
-    }
     fn worker(self: *WorkPool, id: usize) void {
         if (chase.apple_arm and self.fast_count > 0) _ = std.c.pthread_set_qos_class_self_np(workerQos(id, self.fast_count), 0);
         // The first dispatch may precede thread startup.
         var seen: u32 = 0;
         while (true) {
-            // Spin, then yield to oversubscribed peers before parking.
+            // Only idle workers use timed waits before parking.
             var spins: usize = 0;
             while (self.wait_policy.loadAcquireWeak(&self.epoch) == seen) : (spins += 1) {
                 if (spins == 800) {
@@ -164,7 +161,7 @@ pub const WorkPool = struct {
                     _ = self.sleeping_workers.fetchSub(1, .seq_cst);
                     break;
                 }
-                self.waitForPeer(spins);
+                if (spins < 400) std.atomic.spinLoopHint() else self.wait_policy.spinWaitTimed();
             }
             seen = self.epoch.load(.acquire);
             self.execute(self.job orelse return, id);
@@ -259,7 +256,7 @@ pub const WorkPool = struct {
         self.execute(job, 0);
         var spins: usize = 0;
         while (self.done_workers.load(.acquire) != expected_done) : (spins += 1) {
-            self.waitForPeer(spins);
+            if (spins < 400) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
         }
     }
 

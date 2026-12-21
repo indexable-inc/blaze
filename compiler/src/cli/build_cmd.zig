@@ -290,6 +290,31 @@ fn writeBundle(gpa: Allocator, io: Io, dest: Bytes, bundle: Bytes, show_stats: b
     if (show_stats) std.debug.print("blaze ixtb1: out={s} bytes={d} functions={d} calls={d} code_len={d}\n", .{ dest, bundle.len, summary.fn_count, summary.call_edges, summary.total_code_len });
 }
 
+const bzfn = @import("../store/dep_fn_cache.zig");
+
+fn matchLeaves(cache: *bzfn.Build, ws: *const workspace.Workspace, lowered: *const lower.LoweredModule, origins: []const u32, jobs: u32) !void {
+    cache.lookup = .batched;
+    try @import("../sema/lower/core/driver.zig").matchRegistryLeaves(cache, ws, lowered, origins);
+    try cache.matchBatch(&lowered.module, jobs);
+}
+
+fn compilerImageId(io: Io) ![32]u8 {
+    if (builtin.os.tag == .macos) {
+        const base = std.c._dyld_get_image_header_containing_address(@ptrCast(&compilerImageId)) orelse return error.MissingCompilerImage;
+        const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(base));
+        const commands: [*]const u8 = @as([*]const u8, @ptrCast(header)) + @sizeOf(std.macho.mach_header_64);
+        var it = try std.macho.LoadCommandIterator.init(header, commands[0..header.sizeofcmds]);
+        while (try it.next()) |lc| if (lc.hdr.cmd == .UUID) return @import("../cas.zig").hashRaw(&(lc.cast(std.macho.uuid_command) orelse return error.InvalidMachO).uuid);
+        return error.MissingCompilerId;
+    }
+    const file = try std.process.openExecutable(io, .{});
+    defer file.close(io);
+    const store = @import("../store/item_store.zig");
+    const mapping = try store.mapReadOnly(file, io, try file.length(io));
+    defer store.releaseMapping(mapping);
+    return @import("../cas.zig").hashRaw(mapping);
+}
+
 pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8 {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -429,14 +454,17 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     if (packet_path != null and fn_idx >= lowered.module.functions.items.len) return diagnose("no function to emit", .{});
     const packet_id: ?*ssa.FnId = if (packet_path != null) &fn_idx else null;
     const before_prune = lowered.module.functions.items.len;
-    const bzfn = @import("../store/dep_fn_cache.zig");
     var deps: ?bzfn.Build = if (options.build_target == .aarch64_macos and !sfi_mode and ws.dep_packs.count() != 0 and
         packet_path == null and bundle_path == null and options.super_path == null and workspace.lookupEnv(load.environ, "BLAZE_NO_DEP_HEAP") == null)
     blk: {
         const d = try bzfn.openDir(io, workspace.lookupEnv(load.environ, "HOME") orelse return error.MissingHome);
         errdefer d.close(io);
-        const identity = probe orelse try artifact_cache.Probe.init(.{ .io = io, .dir = d, .a = tmp }, tmp, path, "bzfn", mode, load);
-        break :blk .{ .store = .{ .io = io, .dir = d }, .arena = tmp, .compiler = identity.index.features_hash, .tier = @intFromBool(options.release) };
+        const cpu = @import("../cpu_features.zig").nativeMask();
+        const cpu_id = @import("../cas.zig").hashDomain("blaze.bzfn.compiler.v1", std.mem.asBytes(&cpu));
+        // Keep compiler revisions separate even when the artifact probe is disabled.
+        const compiler = if (probe) |p| p.index.features_hash else try compilerImageId(io);
+        const identity = @import("../store/fn_summary.zig").depKey(compiler, mode, cpu_id, options.build_target.triple(), @intFromBool(options.release));
+        break :blk .{ .store = .{ .io = io, .dir = d }, .arena = tmp, .compiler = identity, .tier = @intFromBool(options.release) };
     } else null;
     defer if (deps) |*b| b.deinit();
     const origins = if (options.dsym or deps != null) try tmp.alloc(u32, before_prune) else null;
@@ -452,7 +480,11 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
     const optimization_inputs = lowered.module.functions.items.len;
     const prune_release = options.release and packet_path == null and bundle_path == null;
     var after_opt: usize = undefined;
-    if (!options.release) if (deps) |*b| try lowering.matchRegistryLeaves(b, &ws, &lowered, origins.?);
+    if (!options.release) if (deps) |*b| {
+        const start = if (show_stats) Io.Clock.Timestamp.now(io, .boot) else undefined;
+        try matchLeaves(b, &ws, &lowered, origins.?, options.load.jobs);
+        if (show_stats) try stdout.print("prune_ms={d:.3} bzfn_match_ms={d:.3}\n", .{ elapsedMs(t3, start), elapsedMs(start, Io.Clock.Timestamp.now(io, .boot)) });
+    };
     const opt_stats = if (prune_release) optimized: {
         const driver = @import("../ir/opt/driver.zig");
         var dirty: []bool = undefined;
@@ -562,7 +594,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         .sfi_aarch64_v1
     else
         .sc_sfi_guard4g;
-    if (options.release) if (deps) |*b| try lowering.matchRegistryLeaves(b, &ws, &lowered, origins.?);
+    if (options.release) if (deps) |*b| try matchLeaves(b, &ws, &lowered, origins.?, options.load.jobs);
     var compiled = if (deps) |*b| try @import("../codegen/aarch64/module.zig").compileWithDeps(gpa, &lowered.module, b) else try aarch64.compileModule(gpa, &lowered.module, cg_mode);
     defer compiled.deinit(gpa);
     if (show_stats) try stdout.print("bzfn_hits={d} files={d} functions_lowered={d} optimization_inputs={d} functions_before_prune={d} functions_after_prune={d} functions_emitted={d}\n", .{ if (deps) |b| b.count else 0, ws.files.len, before_prune, optimization_inputs, after_opt, lowered.module.functions.items.len, compiled.fn_byte_offsets.items.len });
@@ -607,7 +639,9 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             } else {
                 const bytes = try macho.emitExecutable(gpa, &compiled, entry_id, ident);
                 defer gpa.free(bytes);
+                const signed = if (show_stats) Io.Clock.Timestamp.now(io, .boot) else undefined;
                 try macho.publishImage(tmp, io, abs_out, bytes);
+                if (show_stats) try stdout.print("image_ms={d:.3} publish_ms={d:.3}\n", .{ elapsedMs(t5, signed), elapsedMs(signed, Io.Clock.Timestamp.now(io, .boot)) });
                 if (options.dsym) try saveDebug(tmp, io, options.load.environ, abs_out, bytes, &ws, &res, &lowered, origins.?, compiled.fn_byte_offsets.items);
                 if (artifact) |key| try cache.?.putExecutable(key, bytes);
             }

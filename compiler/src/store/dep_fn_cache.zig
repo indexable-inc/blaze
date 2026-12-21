@@ -2,6 +2,7 @@
 //! records, constants index local rodata. Global offsets retain producer ABI.
 //! Use scratch arenas. Registry borrows must not outlive the mapping.
 const std = @import("std");
+const pool = @import("../fast/work_pool.zig");
 const jit = @import("jit_image.zig");
 const summary = @import("fn_summary.zig");
 const types = @import("../codegen/aarch64/types.zig");
@@ -223,7 +224,10 @@ const ssa = @import("../ir/ssa.zig");
 pub const Build = struct {
     const Shard = struct {
         config: Config,
-        pack: ?Pack,
+        pack: ?Pack = null,
+        scratch: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+        indices: std.ArrayList(usize) = .empty,
+        failure: ?anyerror = null,
         records: std.ArrayList(Record) = .empty,
         seen: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     };
@@ -241,10 +245,14 @@ pub const Build = struct {
     hits: []?*const Verified = &.{},
     pending: []bool = &.{},
     count: usize = 0,
+    lookup: enum { immediate, batched } = .immediate,
 
     pub fn deinit(b: *Build) void {
         var it = b.shards.valueIterator();
-        while (it.next()) |s| if (s.*.pack) |*p| p.deinit();
+        while (it.next()) |s| {
+            if (s.*.pack) |*p| p.deinit();
+            s.*.scratch.deinit();
+        }
         b.store.dir.close(b.store.io);
     }
 
@@ -258,21 +266,64 @@ pub const Build = struct {
     }
 
     pub fn consider(b: *Build, dep: Hash, m: *const ssa.Module, i: usize) !void {
+        const slot = try b.shards.getOrPut(b.arena, dep);
+        if (!slot.found_existing) {
+            errdefer _ = b.shards.remove(dep);
+            const cfg = Config{ .dep_valid = summary.depKey(dep, "native-leaves-v1", b.compiler, jit.target_tag, b.tier), .opt_tier = b.tier };
+            const s = try b.arena.create(Shard);
+            s.* = .{ .config = cfg };
+            if (b.lookup == .immediate) s.pack = try b.store.load(b.arena, cfg);
+            slot.value_ptr.* = s;
+        }
+        const s = slot.value_ptr.*;
+        if (b.lookup == .batched) return s.indices.append(b.arena, i);
+        try b.match(s, m, i);
+    }
+
+    /// Group leaves by dependency before dispatch. Each worker owns a mapping,
+    /// its decoding arena and disjoint function indices through the join.
+    pub fn matchBatch(b: *Build, module: *const ssa.Module, jobs: u32) !void {
+        std.debug.assert(b.lookup == .batched);
+        const shards = try b.arena.alloc(*Shard, b.shards.count());
+        var it = b.shards.valueIterator();
+        for (shards) |*s| s.* = it.next().?.*;
+        if (shards.len == 0) return;
+
+        const Batch = struct {
+            cache: *Build,
+            module: *const ssa.Module,
+            tasks: []*Shard,
+
+            fn heavier(_: void, a: *Shard, c: *Shard) bool {
+                return a.indices.items.len > c.indices.items.len;
+            }
+
+            fn run(batch: @This(), index: usize, _: *pool.WorkerCtx) void {
+                const shard = batch.tasks[index];
+                shard.pack = batch.cache.store.load(shard.scratch.allocator(), shard.config) catch |err| {
+                    shard.failure = err;
+                    return;
+                };
+                for (shard.indices.items) |i| batch.cache.match(shard, batch.module, i) catch |err| {
+                    shard.failure = err;
+                    return;
+                };
+            }
+        };
+        const lease = try pool.acquirePool(b.store.io, jobs);
+        defer lease.release();
+        std.mem.sortUnstable(*Shard, shards, {}, Batch.heavier);
+        lease.pool.parallelForLpt(shards.len, Batch{ .cache = b, .module = module, .tasks = shards }, Batch.run);
+        for (shards) |s| if (s.failure) |err| return err;
+    }
+
+    fn match(b: *Build, s: *Shard, m: *const ssa.Module, i: usize) !void {
         const f = &m.functions.items[i];
         if (f.name.len == 0 or f.insts.len == 0) return;
         for (f.insts.items(.op)) |op| switch (op) {
             .call, .call_indirect, .syscall, .str_ptr, .global_addr, .extern_addr, .fn_ptr => return,
             else => {},
         };
-        const slot = try b.shards.getOrPut(b.arena, dep);
-        if (!slot.found_existing) {
-            errdefer _ = b.shards.remove(dep);
-            const cfg = Config{ .dep_valid = summary.depKey(dep, "native-leaves-v1", b.compiler, jit.target_tag, b.tier), .opt_tier = b.tier };
-            const s = try b.arena.create(Shard);
-            s.* = .{ .config = cfg, .pack = try b.store.load(b.arena, cfg) };
-            slot.value_ptr.* = s;
-        }
-        const s = slot.value_ptr.*;
         // The concrete SSA and physical signature subsume substitutions,
         // including any workspace-specific specialization or inlining.
         const facts = summary.summarize(m, f, &.{});
@@ -310,3 +361,43 @@ pub const Build = struct {
         }
     }
 };
+
+test "store.store_tests. BZFN batch keeps identical names in separate dependency shards" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    for (0..2) |i| {
+        var leaf = try ssa.SsaBuilder.init(a, "same", &.{}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(try leaf.constU64(i));
+        _ = try m.addFunction(a, try leaf.finish());
+    }
+    for (0..2) |pass| {
+        var cache: Build = .{
+            .arena = a,
+            .compiler = @splat(1),
+            .tier = 0,
+            .lookup = .batched,
+            .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) },
+        };
+        defer cache.deinit();
+        try cache.prepare(2);
+        for (0..2) |i| try cache.consider(@splat(@intCast(i)), &m, i);
+        try cache.matchBatch(&m, 2);
+        for (0..2) |i| {
+            try t.expectEqual(pass == 0, cache.pending[i]);
+            if (pass == 0) {
+                try cache.capture(i, "same", &.{0xd65f03c0}, 0, 0);
+            } else {
+                const hit = cache.hits[i] orelse return error.MissingHit;
+                try t.expectEqual(summary.summarize(&m, &m.functions.items[i], &.{}).fn_valid, hit.entry().summary.fn_valid);
+            }
+        }
+        try cache.publish();
+    }
+}

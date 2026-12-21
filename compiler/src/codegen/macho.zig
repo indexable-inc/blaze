@@ -645,7 +645,10 @@ pub fn publishImage(allocator: Allocator, io: std.Io, path: []const u8, bytes: [
         errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
         defer file.close(io);
         try file.writeStreamingAll(io, bytes);
-        if (@import("builtin").os.tag != .windows) try file.setPermissions(io, .fromMode(0o755));
+        // Creation normally supplied the final mode. Only change metadata
+        // when the caller's umask removed permissions.
+        if (builtin.os.tag != .windows and (try file.stat(io)).permissions.toMode() & 0o7777 != 0o755)
+            try file.setPermissions(io, .fromMode(0o755));
     }
     errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
     try std.Io.Dir.renameAbsolute(tmp_path, path, io);
