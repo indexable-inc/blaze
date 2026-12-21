@@ -39,6 +39,10 @@ pub fn checkWorkspace(
     ws: *workspace.Workspace,
     res: *const resolve.ResolveResult,
 ) !TypeContext {
+    return checkWithThreshold(gpa, ws, res, 1024);
+}
+
+fn checkWithThreshold(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, threshold: usize) !TypeContext {
     var ctx = try TypeContext.init(gpa);
     errdefer ctx.deinit(gpa);
 
@@ -281,18 +285,21 @@ pub fn checkWorkspace(
         }
     }
 
-    // Pass 4: Resolve function & method signatures in Kahn topological order.
-    var signature_names: [512]SignatureName = undefined;
-    if (functions >= 256) {
-        @memset(&signature_names, .{});
-        ctx.signature_names = &signature_names;
-    }
-    var self_sym: SymId = .empty;
-    var last_impl: NodeIndex = parser.null_node;
-    var last_file: ?FileId = null;
-    var impl_bindings = ImplBindings{};
-    for (res.topo_order.items) |item_id| {
-        if (kinds[item_id] != .fn_def and kinds[item_id] != .method_def) continue;
+    // Pass 4 publishes in the same Kahn order as the declaration passes.
+    try signatures(gpa, ws, res, &ctx, functions, threshold);
+    return ctx;
+}
+
+const SignatureState = struct {
+    self_sym: SymId = .empty,
+    last_impl: NodeIndex = parser.null_node,
+    last_file: ?FileId = null,
+    impl_bindings: ImplBindings = .{},
+
+    fn resolveOne(state: *SignatureState, gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, item_id: ItemId) !void {
+        const names = res.items.items(.name);
+        const file_ids = res.items.items(.file_id);
+        const ast_nodes = res.items.items(.ast_node);
         const fi = file_ids[item_id];
         const node = ast_nodes[item_id];
         const ast = &ws.files.items(.ast)[fi];
@@ -304,14 +311,14 @@ pub fn checkWorkspace(
 
         // Two impls of the same declaration can have different Self types.
         const impl_node = res.items.items(.impl_node)[item_id];
-        if (impl_node == parser.null_node or last_impl != impl_node or last_file != fi) {
-            impl_bindings = try implSubst(gpa, ws, res, &ctx, item_id);
-            last_impl = impl_node;
-            last_file = fi;
+        if (impl_node == parser.null_node or state.last_impl != impl_node or state.last_file != fi) {
+            state.impl_bindings = try implSubst(gpa, ws, res, ctx, item_id);
+            state.last_impl = impl_node;
+            state.last_file = fi;
         }
         // A method's type parameters shadow visible items even inside Option<N>.
         // Keep them out of the impl bindings shared with sibling methods.
-        var subst = impl_bindings.subst;
+        var subst = state.impl_bindings.subst;
         const declared = try extractFnGenericParams(gpa, ws, fi, node);
         for (declared.syms[0..declared.len], 0..) |sym, i| {
             if (declared.is_const[i]) continue;
@@ -345,15 +352,15 @@ pub fn checkWorkspace(
                     is_mut = true;
                     off += 1;
                 }
-                if (self_sym == .empty) self_sym = try ws.interner.intern(gpa, "self");
+                if (state.self_sym == .empty) state.self_sym = try ws.interner.intern(gpa, "self");
                 const p_ty: TypeId = if (p_rhs != parser.null_node)
-                    try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, p_rhs, &subst)
+                    try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, p_rhs, &subst)
                 else if (is_ref)
                     try ctx.internRef(gpa, self_ty, is_mut)
                 else
                     self_ty;
                 ctx.fn_params.appendAssumeCapacity(.{
-                    .name = self_sym,
+                    .name = state.self_sym,
                     .ty = p_ty,
                     .is_self = true,
                     .self_is_ref = is_ref,
@@ -364,10 +371,10 @@ pub fn checkWorkspace(
                 const bound_hint = if (p_rhs != parser.null_node and ast.nodes.items(.tag)[p_rhs] == .ty_impl_trait) blk: {
                     const bound = ast.nodes.items(.lhs)[p_rhs];
                     if (bound == parser.null_node or ast.nodes.items(.tag)[bound] != .ty_path) break :blk TY_ERROR;
-                    break :blk try resolveTypePathTokens(gpa, ws, res, &ctx, fi, ast.nodes.items(.lhs)[bound], ast.nodes.items(.rhs)[bound], &subst);
+                    break :blk try resolveTypePathTokens(gpa, ws, res, ctx, fi, ast.nodes.items(.lhs)[bound], ast.nodes.items(.rhs)[bound], &subst);
                 } else TY_ERROR;
                 const p_ty = if (p_rhs != parser.null_node)
-                    try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, p_rhs, &subst)
+                    try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, p_rhs, &subst)
                 else
                     try ctx.freshVar(gpa);
                 ctx.fn_params.appendAssumeCapacity(.{
@@ -386,7 +393,7 @@ pub fn checkWorkspace(
         if (collected_inputs.len > collected_inputs.syms.len) return error.TooManyParams;
         const inputs = try ctx.saveInputGenerics(gpa, collected_inputs.slice());
         const ret_ty: TypeId = if (finfo.ret_ty != parser.null_node)
-            try resolveTypeNodeWithSubst(gpa, ws, res, &ctx, fi, finfo.ret_ty, &subst)
+            try resolveTypeNodeWithSubst(gpa, ws, res, ctx, fi, finfo.ret_ty, &subst)
         else
             TY_VOID;
 
@@ -397,13 +404,10 @@ pub fn checkWorkspace(
             .param_len = @intCast(ctx.fn_params.items.len - p_start),
             .ret_ty = ret_ty,
             .owner_type_id = self_ty,
-            .fixed_alias = impl_bindings.fixed_alias,
+            .fixed_alias = state.impl_bindings.fixed_alias,
         };
     }
-
-    ctx.signature_names = &.{};
-    return ctx;
-}
+};
 
 const ImplBindings = struct { subst: TypeSubst = .{}, fixed_alias: bool = false };
 
@@ -460,4 +464,238 @@ pub fn extractPatNameInAst(ast: *const parser.Ast, gpa: Allocator, ws: *workspac
         .pat_ref => return extractPatNameInAst(ast, gpa, ws, file_id, ast.nodes.items(.lhs)[pat_node]),
         else => return .empty,
     }
+}
+
+const pool_api = @import("../../fast/work_pool.zig");
+
+fn signatures(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, count: usize, threshold: usize) !void {
+    const kinds = res.items.items(.kind);
+    if (count < threshold) {
+        var state = SignatureState{};
+        var names: [512]SignatureName = undefined;
+        if (count >= 256) {
+            @memset(&names, .{});
+            ctx.signature_names = &names;
+        }
+        defer ctx.signature_names = &.{};
+        for (res.topo_order.items) |item| {
+            if (kinds[item] == .fn_def or kinds[item] == .method_def) try state.resolveOne(gpa, ws, res, ctx, item);
+        }
+        return;
+    }
+    const lease = try pool_api.acquireSharedPool();
+    defer lease.release();
+    const entries = try gpa.alloc(Entry, count);
+    defer gpa.free(entries);
+    var n: usize = 0;
+    for (res.topo_order.items) |item| {
+        if (kinds[item] != .fn_def and kinds[item] != .method_def) continue;
+        entries[n].item = item;
+        n += 1;
+    }
+    const lanes = try gpa.alloc(Lane, lease.pool.threadCount());
+    defer gpa.free(lanes);
+    for (lanes, 0..) |*lane, i| lane.* = .{ .entries = entries[n * i / lanes.len .. n * (i + 1) / lanes.len] };
+    defer for (lanes) |*lane| lane.arena.deinit();
+    const batch = Batch{ .ws = ws, .res = res, .ctx = ctx, .lanes = lanes };
+    lease.pool.parallelFor(lanes.len, &batch, Batch.run);
+    const prefix = ctx.types.len;
+    var owner = SignatureState{};
+    for (lanes) |*lane| {
+        if (lane.failure) |err| return err;
+        try lane.publish(gpa, ws, res, ctx, prefix, &owner);
+    }
+}
+
+const Entry = struct { item: ItemId, symbols: u32, types: u32, replay: bool };
+const Batch = struct {
+    ws: *const workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    ctx: *const TypeContext,
+    lanes: []Lane,
+
+    fn run(self: *const Batch, i: usize, _: *pool_api.WorkerCtx) void {
+        const lane = &self.lanes[i];
+        lane.check(self) catch |err| {
+            lane.failure = err;
+        };
+    }
+};
+
+const Lane = struct {
+    arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.smp_allocator),
+    entries: []Entry,
+    local: TypeContext = undefined,
+    strings: @import("../../cas.zig").StringInterner = undefined,
+    symbols: []SymId = undefined,
+    types: []TypeId = undefined,
+    failure: ?error{ OutOfMemory, TooManyParams } = null,
+
+    fn check(l: *Lane, b: *const Batch) !void {
+        const a = l.arena.allocator();
+        var ws = b.ws.*;
+        ws.interner = b.ws.interner.overlay();
+        l.local = try b.ctx.lowerSnapshot(a, null);
+        // The only shared writes are disjoint signature rows indexed by ItemId.
+        l.local.fn_params = .empty;
+        try l.local.fn_params.ensureTotalCapacity(a, l.entries.len * 2);
+        var names: [512]SignatureName = @splat(.{});
+        l.local.signature_names = &names;
+        defer l.local.signature_names = &.{};
+        var state = SignatureState{};
+        for (l.entries) |*entry| {
+            const errors = l.local.error_count;
+            const first = l.local.types.len;
+            try state.resolveOne(a, &ws, b.res, &l.local, entry.item);
+            entry.symbols = @intCast(ws.interner.count());
+            entry.types = @intCast(l.local.types.len);
+            entry.replay = errors != l.local.error_count;
+            // Anonymous builtins, inference variables and dynamic trait metadata
+            // have owner-side state beyond a structural interning key.
+            for (first..entry.types) |id| {
+                const row = l.local.types.get(id);
+                switch (row.tag) {
+                    .struct_ty => if (l.local.structs.items(.item_id)[row.a] == types_mod.NONE) {
+                        entry.replay = true;
+                    },
+                    .enum_ty => if (l.local.enums.items(.item_id)[row.a] == types_mod.NONE) {
+                        entry.replay = true;
+                    },
+                    .dyn_trait, .dyn_callable, .type_var, .closure_ty => entry.replay = true,
+                    else => {},
+                }
+            }
+        }
+        l.strings = ws.interner;
+        l.symbols = try a.alloc(SymId, l.strings.spans.len);
+        l.types = try a.alloc(TypeId, l.local.types.len - b.ctx.types.len);
+    }
+
+    fn sym(l: *const Lane, id: SymId) SymId {
+        return if (id.index() < l.strings.first_local) id else l.symbols[id.index() - l.strings.first_local];
+    }
+    fn ty(l: *const Lane, id: TypeId) TypeId {
+        const prefix = l.local.types.len - l.types.len;
+        return if (id < prefix) id else l.types[id - prefix];
+    }
+
+    // Type rows are append-only and children precede their structural parents.
+    // NONE propagates owner-only dependencies without exporting private IDs.
+    fn import(l: *Lane, gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, id: usize) !TypeId {
+        const row = l.local.types.get(id);
+        var a = row.a;
+        var b = row.b;
+        switch (row.tag) {
+            .ref_imm, .ref_mut, .ptr_const, .ptr_mut, .slice, .array, .option_ty, .vec_ty, .range_ty, .box_ty, .set_ty, .cow_ty, .cell_ty, .mutex_ty, .weak_ty, .once_lock_ty, .lazy_lock_ty, .atomic_ty => a = l.ty(a),
+            .result_ty, .map_ty => {
+                a = l.ty(a);
+                b = l.ty(b);
+            },
+            .generic_param, .string_ty => a = l.sym(@fromBackingInt(a)).index(),
+            .tuple, .fn_ptr => {
+                const n = b + @as(u32, @intFromBool(row.tag == .fn_ptr));
+                const children = l.local.extra_types.items[a..][0..n];
+                for (children) |child| if (l.ty(child) == types_mod.NONE) return types_mod.NONE;
+                a = @intCast(ctx.extra_types.items.len);
+                try ctx.extra_types.ensureUnusedCapacity(gpa, n);
+                for (children) |child| ctx.extra_types.appendAssumeCapacity(l.ty(child));
+            },
+            .prim, .metadata_ty, .read_dir_ty, .dir_entry_ty => {},
+            .struct_ty, .enum_ty => {
+                const item = if (row.tag == .struct_ty) l.local.structs.items(.item_id)[a] else l.local.enums.items(.item_id)[a];
+                if (item == types_mod.NONE) return types_mod.NONE;
+                var subst = l.local.nominalSubst(@intCast(id)).?.*;
+                var key = types_mod.GenericTypeKey{ .item_id = item };
+                for (subst.args[0..subst.len], 0..) |arg, i| {
+                    const mapped = l.ty(arg);
+                    if (mapped == types_mod.NONE) return types_mod.NONE;
+                    key.setTypeArg(i, mapped);
+                    subst.args[i] = mapped;
+                    subst.params[i] = l.sym(subst.params[i]);
+                }
+                for (subst.const_args[0..subst.const_len], 0..) |arg, i| key.setConstArg(i, arg);
+                for (subst.const_params[0..subst.const_len]) |*param| param.* = l.sym(param.*);
+                subst.self_ty = TY_ERROR;
+                // This also registers recursive fields before the next row.
+                return generics_mod.instantiateGenericType(gpa, ws, res, ctx, key, subst);
+            },
+            .dyn_trait, .dyn_callable, .closure_ty, .type_var => return types_mod.NONE,
+        }
+        if (a == types_mod.NONE or b == types_mod.NONE) return types_mod.NONE;
+        return internRaw(ctx, gpa, row.tag, a, b);
+    }
+
+    fn publish(l: *Lane, gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, ctx: *TypeContext, prefix: usize, owner: *SignatureState) !void {
+        var s = l.strings.first_local;
+        var t = prefix;
+        for (l.entries) |entry| {
+            while (s < entry.symbols) : (s += 1) l.symbols[s - l.strings.first_local] = try ws.interner.intern(gpa, l.strings.get(@fromBackingInt(s)));
+            // Register owner-only definitions and diagnostics before importing any
+            // later structural rows, preserving their original TypeId order.
+            if (entry.replay) try owner.resolveOne(gpa, ws, res, ctx, entry.item);
+            var replay = false;
+            while (t < entry.types) : (t += 1) {
+                const mapped = try l.import(gpa, ws, res, ctx, t);
+                l.types[t - prefix] = mapped;
+                if (mapped == types_mod.NONE) replay = true;
+            }
+            if (entry.replay) continue;
+            const sig = &ctx.fn_sigs.rows[entry.item].?;
+            const params = l.local.fnSigParams(sig.*);
+            sig.ret_ty = l.ty(sig.ret_ty);
+            sig.owner_type_id = l.ty(sig.owner_type_id);
+            if (sig.ret_ty == types_mod.NONE or sig.owner_type_id == types_mod.NONE) replay = true;
+            for (params) |p| if (l.ty(p.ty) == types_mod.NONE or l.ty(p.bound_hint) == types_mod.NONE) {
+                replay = true;
+                break;
+            };
+            if (replay) {
+                try owner.resolveOne(gpa, ws, res, ctx, entry.item);
+                continue;
+            }
+            if (sig.inputs.len != 0) {
+                var inputs: [TypeSubst.max_type_params]SymId = undefined;
+                for (sig.inputs, 0..) |input, i| inputs[i] = l.sym(input);
+                sig.inputs = try ctx.saveInputGenerics(gpa, inputs[0..sig.inputs.len]);
+            }
+            sig.param_start = @intCast(ctx.fn_params.items.len);
+            try ctx.fn_params.ensureUnusedCapacity(gpa, params.len);
+            for (params) |p| {
+                var param = p;
+                param.name = l.sym(p.name);
+                param.ty = l.ty(p.ty);
+                param.bound_hint = l.ty(p.bound_hint);
+                ctx.fn_params.appendAssumeCapacity(param);
+            }
+        }
+    }
+};
+
+test "parallel signatures preserve serial type and symbol order" {
+    const a = std.testing.allocator;
+    var src: std.Io.Writer.Allocating = .init(a);
+    defer src.deinit();
+    try src.writer.writeAll("struct Wrap<T> { value: T } trait Readable {}\n");
+    for (0..1024) |i| {
+        try src.writer.print("fn f{d}<T>(arg{d}: Wrap<T>, other: impl Readable) -> (&T, Option<T>) {{}}\n", .{ i, i });
+    }
+    var left = try workspace.Workspace.loadFromSource(a, "example", src.written());
+    defer left.deinit(a);
+    var right = try workspace.Workspace.loadFromSource(a, "example", src.written());
+    defer right.deinit(a);
+    var lr = try resolve.resolveWorkspace(a, &left);
+    defer lr.deinit(a);
+    var rr = try resolve.resolveWorkspace(a, &right);
+    defer rr.deinit(a);
+    var serial = try checkWithThreshold(a, &left, &lr, std.math.maxInt(usize));
+    defer serial.deinit(a);
+    var parallel = try checkWorkspace(a, &right, &rr);
+    defer parallel.deinit(a);
+    try std.testing.expectEqual(0, right.totalParseErrors());
+    try std.testing.expectEqual(0, parallel.error_count);
+    try std.testing.expectEqualDeep(serial.fn_params.items, parallel.fn_params.items);
+    try std.testing.expectEqualDeep(serial.fn_sigs.rows, parallel.fn_sigs.rows);
+    try std.testing.expectEqualSlices(u8, left.interner.bytes.items, right.interner.bytes.items);
+    try std.testing.expectEqual(serial.types.len, parallel.types.len);
+    for (0..serial.types.len) |i| try std.testing.expectEqualDeep(serial.types.get(i), parallel.types.get(i));
 }
