@@ -447,13 +447,12 @@ pub const MacroEngine = struct {
             var start_name = prefix.len;
             while (start_name > 0 and (std.ascii.isAlphanumeric(prefix[start_name - 1]) or prefix[start_name - 1] == '_')) start_name -= 1;
             if (std.mem.endsWith(u8, std.mem.trimEnd(u8, prefix[0..start_name], " \t\r\n"), "::")) result = .local;
-            inline for (.{ "thread_local", "macro_rules", "concat", "stringify", "include", "include_str", "include_bytes", "env", "option_env", "cfg", "file", "line", "column", "module_path", "compile_error" }) |name| {
-                if (std.mem.endsWith(u8, prefix, name)) {
-                    if (comptime std.mem.startsWith(u8, name, "include")) {
-                        const start = prefix.len - name.len;
-                        if (start == 0 or !(std.ascii.isAlphanumeric(prefix[start - 1]) or prefix[start - 1] == '_' or prefix[start - 1] >= 128)) return .include;
-                    } else result = .local;
-                }
+            const name = prefix[start_name..];
+            if (std.mem.eql(u8, name, "macro_rules")) result = .local;
+            if (builtins.get(name)) |builtin| {
+                if ((builtin == .include or builtin == .include_str or builtin == .include_bytes) and
+                    (start_name == 0 or prefix[start_name - 1] < 128)) return .include;
+                result = .local;
             }
             pos = bang + 1;
         }
@@ -790,8 +789,15 @@ pub const MacroEngine = struct {
             .concat => {
                 return self.expandConcat(args, cfg_env, opts, depth);
             },
-            .cfg => {
-                const ok = evalCfgMTokens(cfg_env, args);
+            .cfg, .x86_feature => {
+                const ok = if (builtin == .cfg) evalCfgMTokens(cfg_env, args) else blk: {
+                    // Cross compilation can only assume features guaranteed by the target.
+                    if (!std.mem.eql(u8, cfg_env.target_arch, "x86_64") or
+                        !(args.len == 1 or (args.len == 2 and args[1].tag == .comma)) or
+                        (args[0].tag != .str_lit and args[0].tag != .raw_str_lit)) return error.NoMatchingRule;
+                    const parser = CfgParser{ .env = cfg_env, .mtokens = args, .pos = 0 };
+                    break :blk parser.evalKeyValue("target_feature", args[0].tag, args[0].text) catch return error.InvalidLiteral;
+                };
                 return try a.dupe(MToken, &.{.{
                     .tag = if (ok) .kw_true else .kw_false,
                     .text = if (ok) "true" else "false",
@@ -1229,12 +1235,13 @@ pub const MacroEngine = struct {
     fn isSourceMacro(self: *const MacroEngine, name: []const u8) bool {
         return switch (builtins.get(name) orelse .other) {
             .other, .cfg, .env, .option_env => self.findDefIndex(name) != null,
-            .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .thread_local => true,
+            .x86_feature, .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .thread_local => true,
         };
     }
 
-    const Builtin = enum { other, line, column, file, module_path, compile_error, stringify, concat, include, include_str, include_bytes, cfg, env, option_env, thread_local };
+    const Builtin = enum { other, x86_feature, line, column, file, module_path, compile_error, stringify, concat, include, include_str, include_bytes, cfg, env, option_env, thread_local };
     const builtins = std.StaticStringMap(Builtin).initComptime(.{
+        .{ "is_x86_feature_detected", .x86_feature },
         .{ "line", .line },
         .{ "column", .column },
         .{ "file", .file },
@@ -1253,7 +1260,7 @@ pub const MacroEngine = struct {
     fn isQualifiedBuiltin(name: []const u8) bool {
         return switch (builtins.get(name) orelse .other) {
             .other, .thread_local => false,
-            .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .cfg, .env, .option_env => true,
+            .x86_feature, .line, .column, .file, .module_path, .compile_error, .stringify, .concat, .include, .include_str, .include_bytes, .cfg, .env, .option_env => true,
         };
     }
 
@@ -2355,8 +2362,9 @@ fn appendUniqueStr(a: Allocator, list: *std.ArrayListUnmanaged([]const u8), item
 }
 
 fn isKnownPureBuiltin(name: []const u8) bool {
-    const Kind = enum { cfg, concat, stringify, option_env, env, include_str, include_bytes, line, column, file, module_path, compile_error, format_args, assert, assert_eq, assert_ne, debug_assert, panic, unreachable_macro, todo, unimplemented, vec, format, println, eprintln, write, writeln };
+    const Kind = enum { x86_feature, cfg, concat, stringify, option_env, env, include_str, include_bytes, line, column, file, module_path, compile_error, format_args, assert, assert_eq, assert_ne, debug_assert, panic, unreachable_macro, todo, unimplemented, vec, format, println, eprintln, write, writeln };
     const names = std.StaticStringMap(Kind).initComptime(.{
+        .{ "is_x86_feature_detected", .x86_feature },
         .{ "cfg", .cfg },
         .{ "concat", .concat },
         .{ "stringify", .stringify },
@@ -2386,7 +2394,7 @@ fn isKnownPureBuiltin(name: []const u8) bool {
         .{ "writeln", .writeln },
     });
     return switch (names.get(name) orelse return false) {
-        .cfg, .concat, .stringify, .option_env, .env, .include_str, .include_bytes, .line, .column, .file, .module_path, .compile_error, .format_args, .assert, .assert_eq, .assert_ne, .debug_assert, .panic, .unreachable_macro, .todo, .unimplemented, .vec, .format, .println, .eprintln, .write, .writeln => true,
+        .cfg, .concat, .stringify, .option_env, .env, .include_str, .include_bytes, .x86_feature, .line, .column, .file, .module_path, .compile_error, .format_args, .assert, .assert_eq, .assert_ne, .debug_assert, .panic, .unreachable_macro, .todo, .unimplemented, .vec, .format, .println, .eprintln, .write, .writeln => true,
     };
 }
 
