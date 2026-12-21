@@ -1,15 +1,81 @@
-//! The log inode owns the lock. Publish only a synced prefix by atomic
-//! replacement of its length and chain digest. Ignore unpublished bytes.
+//! One file: two head slots, then frames chained by digest. The valid head
+//! with the greater end governs, and bytes past its end mean nothing.
+//!
+//! Power cuts: a commit writes its frame past the end, orders that before
+//! everything later, then writes the slot that does not govern. So a cut
+//! leaves the old head or the new one, and either names whole frames. The
+//! head and the log cannot part, being one inode. A commit may be lost (the
+//! index is rebuildable) but never damages an earlier one. `Plan` is the
+//! whole protocol, and the test below cuts it at every point.
 const std = @import("std");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Id = [32]u8;
 const Hash = std.crypto.hash.Blake3;
 pub const Change = extern struct { key: Id, id: Id };
-const log = "manifest.journal";
-const head = "manifest.head";
-const magic = "BLPD0200";
-const State = struct { torn: bool = false, end: u64 = 0, chain: Id = @splat(0) };
+pub const log = "manifest.log";
+const magic = "BLPD0300";
+/// Apart, so a torn write of one cannot reach the other on any sector size.
+const slot_stride = 4096;
+const frames_start = 2 * slot_stride;
+
+const Head = struct {
+    end: u64 = frames_start,
+    chain: Id = @splat(0),
+    /// Where the next head goes: never the slot that governs now.
+    next_slot: u1 = 0,
+
+    const size = 80;
+
+    fn encode(h: Head) [size]u8 {
+        var f: [size]u8 = undefined;
+        f[0..8].* = magic.*;
+        std.mem.writeInt(u64, f[8..16], h.end, .little);
+        f[16..48].* = h.chain;
+        f[48..80].* = digest(f[0..48], "");
+        return f;
+    }
+    fn decode(f: *const [size]u8) ?Head {
+        if (!std.mem.eql(u8, f[0..8], magic) or !std.mem.eql(u8, f[48..80], &digest(f[0..48], ""))) return null;
+        return .{ .end = std.mem.readInt(u64, f[8..16], .little), .chain = f[16..48].* };
+    }
+    /// One unreadable slot is a cut commit. Two were both once written, so
+    /// that is damage, not a cut.
+    fn read(io: Io, file: Io.File) !Head {
+        var best: ?Head = null;
+        var damaged: usize = 0;
+        for (0..2) |i| {
+            var f: [size]u8 = @splat(0);
+            _ = try file.readPositionalAll(io, &f, i * slot_stride);
+            if (decode(&f)) |h| {
+                if (best == null or h.end > best.?.end) best = .{ .end = h.end, .chain = h.chain, .next_slot = @intCast(1 - i) };
+            } else if (!std.mem.allEqual(u8, &f, 0)) damaged += 1;
+        }
+        if (damaged == 2) return error.CorruptLog;
+        return best orelse .{};
+    }
+};
+
+/// The writes of one commit. `frame` must be ordered before `head`.
+const Plan = struct {
+    frame: []const u8,
+    frame_at: u64,
+    head: [Head.size]u8,
+    head_at: u64,
+
+    fn init(old: Head, frame: []const u8) Plan {
+        const new: Head = .{ .end = old.end + frame.len, .chain = frame[48..80].* };
+        return .{ .frame = frame, .frame_at = old.end, .head = new.encode(), .head_at = @as(u64, old.next_slot) * slot_stride };
+    }
+    fn run(p: *const Plan, io: Io, file: Io.File) !void {
+        try file.writePositionalAll(io, p.frame, p.frame_at);
+        try publication.order(io, file);
+        // The next commit's ordering covers this write before it touches
+        // the other slot, so two heads are never in flight together.
+        try file.writePositionalAll(io, &p.head, p.head_at);
+    }
+};
+const publication = @import("publication.zig");
 
 fn digest(x: []const u8, y: []const u8) Id {
     var hash = Hash.init(.{});
@@ -20,33 +86,30 @@ fn digest(x: []const u8, y: []const u8) Id {
     return id;
 }
 
-fn replay(a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: []?Id) !State {
-    var h: [81]u8 = undefined;
-    const data = dir.readFile(io, head, &h) catch |err| switch (err) {
-        error.FileNotFound => return .{},
-        else => return err,
-    };
-    if (data.len != 80 or !std.mem.eql(u8, h[0..8], magic) or !std.mem.eql(u8, h[48..80], &digest(h[0..48], ""))) return error.CorruptLog;
-    const end = std.mem.readInt(u64, h[8..16], .little);
-    const limit = @min(end, try file.length(io));
+fn replay(a: A, io: Io, file: Io.File, keys: []const Id, results: []?Id) !Head {
+    const governs = try Head.read(io, file);
+    const limit = governs.end;
+    if (limit < frames_start) return error.CorruptLog;
+    if (limit == frames_start) return governs;
+    if (try file.length(io) < limit) return error.CorruptLog;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var routing: ?Routing = null;
-    var s: State = .{};
+    var s: Head = .{ .next_slot = governs.next_slot };
     // The caller holds the inode lock through replay. Map only the
     // committed prefix and verify the entire chain before returning.
     const store = @import("item_store.zig");
-    const mapping = if (limit != 0) try store.mapReadOnly(file, io, @intCast(limit)) else null;
-    defer if (mapping) |m| store.releaseMapping(m);
+    const mapping = try store.mapReadOnly(file, io, @intCast(limit));
+    defer store.releaseMapping(mapping);
     while (limit - s.end >= 80) {
-        const frame = mapping.?[@intCast(s.end)..];
+        const frame = mapping[@intCast(s.end)..];
         const f = frame[0..80];
         const n = std.mem.readInt(u32, f[8..12], .little);
         if (!std.mem.eql(u8, f[0..8], magic) or n == 0 or !std.mem.eql(u8, f[16..48], &s.chain)) return error.CorruptLog;
         const length = std.mem.readInt(u32, f[12..16], .little);
         const size = @as(u64, length) + 80;
         if (length < @as(u64, n) * 64 + 8) return error.CorruptLog;
-        if (size > limit - s.end) break;
+        if (size > limit - s.end) return error.CorruptLog;
         const bytes = frame[80..][0..length];
         s.chain = digest(f[0..48], bytes);
         if (!std.mem.eql(u8, &s.chain, f[48..80])) return error.CorruptLog;
@@ -61,8 +124,7 @@ fn replay(a: A, io: Io, dir: Io.Dir, file: Io.File, keys: []const Id, results: [
         }
         s.end += size;
     }
-    if (limit == end and (s.end != end or !std.mem.eql(u8, &s.chain, h[16..48]))) return error.CorruptLog;
-    s.torn = limit < end;
+    if (s.end != limit or !std.mem.eql(u8, &s.chain, &governs.chain)) return error.CorruptLog;
     return s;
 }
 
@@ -78,18 +140,11 @@ pub fn lookupMany(a: A, io: Io, dir: Io.Dir, keys: []const Id, results: []?Id) !
     errdefer @memset(results, null);
     if (keys.len == 0) return;
     const file = dir.openFile(io, log, .{ .lock = .shared }) catch |err| switch (err) {
-        error.FileNotFound => {
-            const existing = dir.openFile(io, head, .{}) catch |e| switch (e) {
-                error.FileNotFound => return,
-                else => return e,
-            };
-            existing.close(io);
-            return error.CorruptLog;
-        },
+        error.FileNotFound => return,
         else => return err,
     };
     defer file.close(io);
-    _ = try replay(a, io, dir, file, keys, results);
+    _ = try replay(a, io, file, keys, results);
 }
 
 pub fn insert(a: A, io: Io, dir: Io.Dir, change: Change) !void {
@@ -113,7 +168,7 @@ fn publish(a: A, io: Io, dir: Io.Dir, changes: []const Change, immutable: bool) 
     const results = try a.alloc(?Id, changes.len);
     defer a.free(results);
     @memset(results, null);
-    const s = try replay(a, io, dir, file, keys, results);
+    const s = try replay(a, io, file, keys, results);
     var seen: std.AutoHashMapUnmanaged(Id, void) = .empty;
     defer seen.deinit(a);
     var dirty: std.ArrayList(Change) = .empty;
@@ -127,33 +182,24 @@ fn publish(a: A, io: Io, dir: Io.Dir, changes: []const Change, immutable: bool) 
         try dirty.append(a, row);
     }
     if (dirty.items.len == 0) return 0;
-    const n = std.math.cast(u32, dirty.items.len) orelse return error.TooManyChanges;
-    const bytes = try encode(a, dirty.items);
-    defer a.free(bytes);
-    var f: [80]u8 = undefined;
-    f[0..8].* = magic.*;
-    std.mem.writeInt(u32, f[8..12], n, .little);
-    std.mem.writeInt(u32, f[12..16], std.math.cast(u32, bytes.len) orelse return error.TooManyChanges, .little);
-    f[16..48].* = s.chain;
-    f[48..80].* = digest(f[0..48], bytes);
-    // Repair a stale head before reusing torn bytes, so a second crash
-    // cannot accidentally publish a replacement frame.
-    if (s.torn) try writeHead(io, dir, s.end, s.chain);
-    if (try file.length(io) != s.end) try file.setLength(io, s.end);
-    try file.writePositionalAll(io, &f, s.end);
-    try file.writePositionalAll(io, bytes, s.end + 80);
-    try file.sync(io);
-    try writeHead(io, dir, s.end + 80 + bytes.len, f[48..80].*);
-    return n;
+    const frame = try frameOf(a, s.chain, dirty.items);
+    defer a.free(frame);
+    try Plan.init(s, frame).run(io, file);
+    return dirty.items.len;
 }
 
-fn writeHead(io: Io, dir: Io.Dir, end: u64, chain: Id) !void {
-    var f: [80]u8 = undefined;
+fn frameOf(a: A, chain: Id, rows: []const Change) ![]u8 {
+    const bytes = try encode(a, rows);
+    defer a.free(bytes);
+    const f = try a.alloc(u8, 80 + bytes.len);
+    errdefer a.free(f);
     f[0..8].* = magic.*;
-    std.mem.writeInt(u64, f[8..16], end, .little);
+    std.mem.writeInt(u32, f[8..12], std.math.cast(u32, rows.len) orelse return error.TooManyChanges, .little);
+    std.mem.writeInt(u32, f[12..16], std.math.cast(u32, bytes.len) orelse return error.TooManyChanges, .little);
     f[16..48].* = chain;
-    f[48..80].* = digest(f[0..48], "");
-    try @import("publication.zig").write(io, dir, head, &.{&f}, .{ .sync = .directory });
+    f[48..80].* = digest(f[0..48], bytes);
+    @memcpy(f[80..], bytes);
+    return f;
 }
 
 const compact = @import("compact_index.zig");
@@ -281,4 +327,57 @@ test "store journal batch routes duplicate and colliding prefixes" {
     try lookupMany(t.allocator, t.io, tmp.dir, &.{ y, x, z, y }, &results);
     try t.expectEqualDeep([4]?Id{ z, y, null, z }, results);
     try t.expectEqualDeep(@as(?Id, y), try lookup(t.allocator, t.io, tmp.dir, x));
+}
+
+test "store journal survives a power cut at every point of a commit" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const key: Id = @splat(7);
+    // Commits 0 (creation), 1 and 2 use both slots and reuse the first.
+    var cases: usize = 0;
+    for (0..3) |commits| {
+        try tmp.dir.writeFile(io, .{ .sub_path = log, .data = "" });
+        for (0..commits) |i| _ = try commit(t.allocator, io, tmp.dir, &.{.{ .key = key, .id = @splat(@intCast(i + 1)) }});
+        const before = try tmp.dir.readFileAlloc(io, log, t.allocator, .limited(1 << 20));
+        defer t.allocator.free(before);
+        const old: ?Id = if (commits == 0) null else @splat(@intCast(commits));
+        const new: Id = @splat(@intCast(commits + 1));
+        const head = blk: {
+            const file = try tmp.dir.openFile(io, log, .{});
+            defer file.close(io);
+            break :blk try Head.read(io, file);
+        };
+        const frame = try frameOf(t.allocator, head.chain, &.{.{ .key = key, .id = new }});
+        defer t.allocator.free(frame);
+        const plan = Plan.init(head, frame);
+        // Before the order point any part of the frame may be down, first
+        // bytes or last. After it the frame is whole and the head may tear.
+        for ([_]struct { bytes: []const u8, at: u64, ordered: bool }{
+            .{ .bytes = plan.frame, .at = plan.frame_at, .ordered = false },
+            .{ .bytes = &plan.head, .at = plan.head_at, .ordered = true },
+        }) |w| {
+            for (0..w.bytes.len + 1) |n| for ([_]bool{ true, false }) |first| {
+                try tmp.dir.writeFile(io, .{ .sub_path = log, .data = before });
+                const file = try tmp.dir.openFile(io, log, .{ .mode = .read_write });
+                if (w.ordered) try file.writePositionalAll(io, plan.frame, plan.frame_at);
+                const from = if (first) 0 else w.bytes.len - n;
+                try file.writePositionalAll(io, w.bytes[from..][0..n], w.at + from);
+                file.close(io);
+                const expected: ?Id = if (w.ordered and n == w.bytes.len) new else old;
+                const got = try lookup(t.allocator, io, tmp.dir, key);
+                // Slot bytes can already match, so a short tear may be whole.
+                if (w.ordered and got != null and std.mem.eql(u8, &got.?, &new)) continue;
+                try t.expectEqualDeep(expected, got);
+                // And the next commit works on whatever the cut left.
+                if (n % 16 == 0) {
+                    _ = try commit(t.allocator, io, tmp.dir, &.{.{ .key = key, .id = new }});
+                    try t.expectEqualDeep(@as(?Id, new), try lookup(t.allocator, io, tmp.dir, key));
+                }
+                cases += 1;
+            };
+        }
+    }
+    try t.expect(cases > 1000);
 }

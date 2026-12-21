@@ -245,7 +245,7 @@ pub fn buildMachO(a: A, io: Io, dir: Io.Dir, project: Id, key: Id, out: Bytes, m
     }
     const file = try root.openFile(io, leaf, .{});
     defer file.close(io);
-    try file.sync(io);
+    try @import("publication.zig").order(io, file);
     const mapping = try store.mapReadOnly(file, io, header.total_size);
     defer store.releaseMapping(mapping);
     try std.crypto.hash.Blake3.hashParallel(mapping, &header.image, .{}, a, io);
