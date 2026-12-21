@@ -12,6 +12,7 @@ fn instruction(w: u32) E!void {
     if (w == 0x91408356 or w == 0xd503201f or w == 0xd503245f) return;
     if (w == 0xd63f0320 or w == 0xd61f02e0 or w & 0xffc003ff == 0xf100037b) return error.ReservedGate;
     if (w & 0x0a000000 == 0x08000000) {
+        if (w & 0xffa0ffe0 == 0x3ca04b40 and reg(m)) return;
         if (w & 0x3fa0ffe0 != 0x38204b40 or !reg(m)) return error.UnconfinedMemoryAccess;
         if (!reg(d)) return error.ForbiddenRegisterClobber;
         return;
@@ -31,6 +32,7 @@ fn instruction(w: u32) E!void {
     }
     const binary = w & 0xffe0fc00;
     switch (binary) {
+        0x4ee08400, 0x4ea08400, 0x4ea09400, 0x4e60d400, 0x4e60cc00, 0x4e201c00, 0x4e000000, 0x6e20a400, 0x4ea09c00, 0x4e801800, 0x4ea0bc00, 0x2ea08000, 0x6e208c00, 0x4ea01c00, 0x6e201c00 => return,
         0x1e602800, 0x1e603800, 0x1e600800, 0x1e601800, 0x1e602000 => return,
         else => {},
     }
@@ -38,12 +40,13 @@ fn instruction(w: u32) E!void {
     switch (w & 0xfffffc00) {
         0x1e614000, 0x1e61c000 => return,
         0x9e670000, 0x9e630000, 0x9e620000 => if (reg(n)) return,
-        0x9e660000, 0x9e790000, 0x9e780000 => if (reg(d)) return,
+        0x4e183c00, 0x9e660000, 0x9e790000, 0x9e780000 => if (reg(d)) return,
         else => {},
     }
     if (!reg(d) or !reg(n) or !reg(m)) return error.ForbiddenRegisterClobber;
     if (w & 0x1f200000 == 0x0b000000 or w & 0x1f000000 == 0x0a000000 or w & 0x3fe00800 == 0x1a800000) return;
     if (w & 0x7fe00000 == 0x1b000000 and reg(@truncate(w >> 10))) return;
+    if (binary == 0x9bc07c00 or binary == 0x9b407c00 or binary == 0x9ac06400) return;
     switch (binary & 0x7fffffff) {
         0x1ac00800, 0x1ac00c00, 0x1ac02000, 0x1ac02400, 0x1ac02800, 0x1ac02c00 => return,
         else => return error.UnsupportedOpcode,

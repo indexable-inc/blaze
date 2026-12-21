@@ -32,12 +32,12 @@ const Builder = struct {
         try b.emit(enc.movk(r, @truncate(offset >> 16), 1));
         try b.emit(0x8b204340 | (@as(u32, r) << 16) | r); // add xd, x26, wd, uxtw
     }
-    fn memory(b: *Builder, d: u5, n: u5, size: u2, load: bool, offset: u32) !void {
+    fn memory(b: *Builder, d: u5, n: u5, size: u2, load: bool, offset: i32) !void {
         const base = if (n == 31) @as(u5, sp) else try native(n);
         var index = base;
         if (offset != 0) {
-            if (offset > 4095) return error.FrameOffsetTooLarge;
-            try b.emit(enc.addImm(scratch, base, @intCast(offset), false));
+            if (@abs(offset) > 4095) return error.FrameOffsetTooLarge;
+            try b.emit(if (offset < 0) enc.subImm(scratch, base, @intCast(-offset), false) else enc.addImm(scratch, base, @intCast(offset), false));
             index = scratch;
         }
         const data = if (d == 30) @as(u5, lr) else try native(d);
@@ -73,7 +73,8 @@ fn block(b: *Builder, m: *const Module, start: usize) !void {
     while (pc < code.len) : (pc += 1) {
         if (b.offsets.contains(pc)) return b.branch(enc.b(0), pc);
         try b.offsets.put(b.a, pc, b.words.items.len);
-        const w = code[pc];
+        // BC.cond has the same architectural behavior as B.cond.
+        const w = if (code[pc] & 0xff000010 == 0x54000010) code[pc] & 0xffffffef else code[pc];
         const d: u5 = @truncate(w);
         const n: u5 = @truncate(w >> 5);
         const rm: u5 = @truncate(w >> 16);
@@ -130,15 +131,39 @@ fn block(b: *Builder, m: *const Module, start: usize) !void {
         }
         const load = w & 0x400000 != 0;
         if (w & 0xff800000 == 0xa9000000) {
-            const offset = (w >> 15) & 127;
-            if (offset >= 64 or n != 31) return error.UnsupportedPair;
-            try b.memory(d, n, 3, load, offset * 8);
-            try b.memory(@truncate(w >> 10), n, 3, load, offset * 8 + 8);
+            const offset: i32 = @as(i7, @truncate(@as(i32, @bitCast(w)) >> 15));
+            const other: u5 = @truncate(w >> 10);
+            // Read the address register last if it is also a destination.
+            if (load and n == d and n != 31) {
+                try b.memory(other, n, 3, load, offset * 8 + 8);
+                try b.memory(d, n, 3, load, offset * 8);
+            } else {
+                try b.memory(d, n, 3, load, offset * 8);
+                try b.memory(other, n, 3, load, offset * 8 + 8);
+            }
             continue;
         }
+        const size: u2 = @truncate(w >> 30);
         if (w & 0x3f800000 == 0x39000000) {
-            const size: u2 = @truncate(w >> 30);
-            try b.memory(d, n, size, load, (w >> 10 & 4095) << size);
+            try b.memory(d, n, size, load, @intCast((w >> 10 & 4095) << size));
+            continue;
+        }
+        if (w & 0x3fa00c00 == 0x38000000) {
+            try b.memory(d, n, size, load, @as(i9, @truncate(@as(i32, @bitCast(w)) >> 12)));
+            continue;
+        }
+        if (w & 0x3fa0ec00 == 0x38206800) {
+            if (n == 31) return error.UnsupportedIndex;
+            try b.emit(enc.addRegLsl(scratch, try native(n), try native(rm), if (w & 4096 != 0) size else 0));
+            try b.emit(0x38204b40 | (w & 0xc0400000) | (scratch << 16) | try native(d));
+            continue;
+        }
+        if (w & 0xff800000 == 0x3d800000) {
+            const base = if (n == 31) @as(u5, sp) else try native(n);
+            const off = (w >> 10 & 4095) * 16;
+            if (off > 4095) return error.FrameOffsetTooLarge;
+            try b.emit(enc.addImm(scratch, base, @intCast(off), false));
+            try b.emit(0x3ca04b40 | (w & 0x400000) | (scratch << 16) | d);
             continue;
         }
         if (w & 0x1f800000 == 0x11000000) {
@@ -150,6 +175,11 @@ fn block(b: *Builder, m: *const Module, start: usize) !void {
         if (w & 0xffe0001f == 0xd4000001) return error.RawSyscall;
         if (w & 0xfffffc1f == 0xd63f0000) return error.IndirectCall;
         if (w & 0xffe0001f == 0xd4200000) return b.emit(0xd4200000);
+        if (w & 0xfffffc00 == 0x4e183c00) {
+            _ = try native(d);
+            try b.emit(w);
+            continue;
+        }
         _ = try native(d);
         if (w & 0x1f800000 != 0x12800000) {
             _ = try native(n);

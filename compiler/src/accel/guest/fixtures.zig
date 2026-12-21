@@ -34,6 +34,12 @@ fn check(a: std.mem.Allocator, ws: *Workspace, label: []const u8, count: usize, 
     var compiled = try aarch64.compileModule(a, &lowered.module, .guest);
     defer compiled.deinit(a);
 
+    if (failures.len != 0) for (tests) |entry| {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const words = try @import("translate.zig").translate(scratch.allocator(), &compiled, entry.fn_id);
+        try @import("mutations.zig").check(a, words);
+    };
     const start = now();
     const results = try runner.runGuestTests(a, &compiled, tests, 500);
     const ns = now() - start;
