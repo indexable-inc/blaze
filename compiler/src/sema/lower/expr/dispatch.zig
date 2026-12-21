@@ -103,6 +103,13 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
         .expr_call => {
             const sym = try self.localPathSym(lhs);
             if (sym != .empty and self.lookupLocal(sym) == null) {
+                if (@import("paths.zig").importedBound(self, sym)) |bound_tag| {
+                    const args = a.callArgs(node);
+                    if (args.len != 1 or bound_tag == .Unbounded) return error.UnsupportedConstruct;
+                    const elem = self.tctx.boundElem(hint_ty) orelse typeck.TY_ERROR;
+                    const value = try @import("../call/construct.zig").lowerArgument(self, args[0], elem) orelse return self.poisonVal();
+                    return self.emitBound(if (elem == typeck.TY_ERROR) value.ty else elem, bound_tag, value);
+                }
                 if (namedVariant(self, sym)) |found|
                     return self.lowerVariantCall(found.enum_ty, found.vloc, a.callArgs(node));
             }
@@ -149,6 +156,7 @@ fn lowerExprWithHintImpl(self: *FnLowerer, node: NodeIndex, hint_ty: TypeId) any
                     return self.dispatchMethod(node, lhs, "map", hint_ty, recv, null, 0);
                 }
             }
+            if (std.mem.eql(u8, self.tokSlice(main_tok), "push")) try @import("hints.zig").refinePushReceiver(self, node, lhs);
             const res = try self.lowerMethodCall(node, main_tok, lhs, hint_ty);
             if (a.methodCallArgs(node).len == 0 and std.mem.eql(u8, self.tokSlice(main_tok), "borrow"))
                 return lowerBorrowDeref(self, res, hint_ty);

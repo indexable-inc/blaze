@@ -476,3 +476,49 @@ pub fn hintReceiverType(self: *FnLowerer, node: NodeIndex, stmts: []const NodeIn
     const sig = self.tctx.fn_sigs.get(item) orelse return null;
     return sig.ret_ty;
 }
+
+// A loop binding may first constrain a collection after its initializer.
+// Only refine a receiver in place when its existing storage layout is fixed.
+pub fn refinePushReceiver(self: *FnLowerer, node: NodeIndex, recv: NodeIndex) !void {
+    const args = self.ast().methodCallArgs(node);
+    if (args.len != 1) return;
+    const receiver = try self.localPathSym(recv);
+    if (receiver == .empty) return;
+    const index = self.localIndex(receiver) orelse return;
+    const ty = self.locals.items[index].ty;
+    const tc = self.tctx;
+    if (tc.types.items(.tag)[ty] != .struct_ty) return;
+    const sid = tc.types.items(.a)[ty];
+    const item = tc.structs.items(.item_id)[sid];
+    if (item == root.NONE or tc.item_to_type.get(item) != ty) return;
+    const fi = self.res.items.items(.file_id)[item];
+    const params = try typeck.extractItemGenericParams(self.gpa, self.ws, fi, self.res.items.items(.ast_node)[item]);
+    var key = typeck.GenericTypeKey{ .item_id = item };
+    if (params.len == 0 or params.len > key.type_args.len) return;
+    const method = self.lookupReceiverMethod(ty, tc.structs.items(.name)[sid], try self.ws.interner.intern(self.gpa, "push")) orelse return;
+    const sig = tc.fn_sigs.get(method) orelse return;
+    const inputs = tc.fnSigParams(sig);
+    if (inputs.len != 2 or !inputs[0].is_self) return;
+    const formal = inputs[1].ty;
+    if (tc.types.items(.tag)[formal] != .generic_param) return;
+    const ctx: FnLowerer.InferenceContext = .{ .macro_ast = self.macro_ast, .self_ty = self.self_ty, .subst = self.subst, .use_aliases = self.use_aliases };
+    var bindings: std.ArrayListUnmanaged(FnLowerer.InferredBinding) = .empty;
+    defer bindings.deinit(self.gpa);
+    const actual = try self.inferAstExprType(self.file_id, args[0], &ctx, &bindings);
+    if (FnLowerer.typeHasUnknown(tc, actual) or FnLowerer.typeHasParam(tc, actual)) return;
+    const slot = FnLowerer.genericIndex(params, @fromBackingInt(@intCast(tc.types.items(.a)[formal]))) orelse return;
+    // Keep independent parameters in the representation used by new().
+    const original = tc.structs.items(.subst)[sid];
+    for (0..params.len) |i| {
+        if (params.is_const[i]) return;
+        key.type_args[i] = if (i == slot) actual else original.lookup(params.syms[i]) orelse try tc.internGenericParam(self.gpa, params.syms[i]);
+    }
+    const concrete = try self.inferredStructType(ty, params, key);
+    if (!std.meta.eql(tc.layoutOf(ty), tc.layoutOf(concrete))) return;
+    for (0..tc.structs.items(.field_len)[sid]) |i| {
+        const before = tc.lookupStructFieldByIndex(ty, @intCast(i)) orelse return;
+        const after = tc.lookupStructFieldByIndex(concrete, @intCast(i)) orelse return;
+        if (before.offset != after.offset or !std.meta.eql(tc.layoutOf(before.ty), tc.layoutOf(after.ty))) return;
+    }
+    self.locals.items[index].ty = concrete;
+}
