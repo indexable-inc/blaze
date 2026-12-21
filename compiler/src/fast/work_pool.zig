@@ -50,11 +50,42 @@ const WorkerSlot = struct {
     arena: BumpArena align(64),
 };
 
+// QoS is a scheduling preference. The kernel retains core placement.
+fn workerQos(id: usize, fast_count: usize) std.c.qos_class_t {
+    return if (id < fast_count) .USER_INTERACTIVE else .USER_INITIATED;
+}
+
+const CallerQos = struct {
+    class: if (chase.apple_arm) std.c.qos_class_t else void,
+    priority: c_int,
+
+    fn read() ?CallerQos {
+        var old: CallerQos = undefined;
+        if (std.c.pthread_get_qos_class_np(std.c.pthread_self(), &old.class, &old.priority) != 0) return null;
+        return old;
+    }
+
+    fn elevate(fast_count: usize) ?CallerQos {
+        if (!chase.apple_arm or fast_count == 0) return null;
+        const old = read() orelse return null;
+        // UNSPECIFIED is not a valid setter argument, so leave opted-out callers alone.
+        if (old.class == .UNSPECIFIED or old.class == .USER_INTERACTIVE) return null;
+        if (std.c.pthread_set_qos_class_self_np(workerQos(0, fast_count), 0) != 0) return null;
+        return old;
+    }
+
+    fn restore(old: CallerQos) void {
+        if (chase.apple_arm) _ = std.c.pthread_set_qos_class_self_np(old.class, old.priority);
+    }
+};
+
 /// Single synchronous dispatcher. Callbacks must not reenter this pool.
 pub const WorkPool = struct {
     allocator: A,
     io: std.Io,
     slots: []WorkerSlot,
+    wait_policy: chase.WaitPolicy,
+    fast_count: usize,
     threads: [63]std.Thread = undefined,
     epoch: Atomic(u32) align(64) = .init(0),
     sleeping_workers: Atomic(u32) align(64) = .init(0),
@@ -79,7 +110,7 @@ pub const WorkPool = struct {
         errdefer allocator.destroy(self);
         const slots = try allocator.alloc(WorkerSlot, n);
         errdefer allocator.free(slots);
-        self.* = .{ .allocator = allocator, .io = io, .slots = slots };
+        self.* = .{ .allocator = allocator, .io = io, .slots = slots, .wait_policy = .detect(), .fast_count = @min(n, chase.WaitPolicy.hostValue("hw.perflevel0.physicalcpu")) };
         var ready: usize = 0;
         errdefer for (slots[0..ready]) |*s| s.arena.deinit(allocator);
         for (slots) |*s| {
@@ -116,23 +147,24 @@ pub const WorkPool = struct {
         _ = self.epoch.fetchAdd(1, .seq_cst);
         if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
     }
-    inline fn waitForPeer(spins: usize) void {
-        if (spins < 400) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
+    inline fn waitForPeer(self: *WorkPool, spins: usize) void {
+        if (spins < 32) std.atomic.spinLoopHint() else if (spins < 400) self.wait_policy.spinWaitTimed() else std.Thread.yield() catch {};
     }
     fn worker(self: *WorkPool, id: usize) void {
+        if (chase.apple_arm and self.fast_count > 0) _ = std.c.pthread_set_qos_class_self_np(workerQos(id, self.fast_count), 0);
         // The first dispatch may precede thread startup.
         var seen: u32 = 0;
         while (true) {
             // Spin, then yield to oversubscribed peers before parking.
             var spins: usize = 0;
-            while (self.epoch.load(.acquire) == seen) : (spins += 1) {
+            while (self.wait_policy.loadAcquireWeak(&self.epoch) == seen) : (spins += 1) {
                 if (spins == 800) {
                     _ = self.sleeping_workers.fetchAdd(1, .seq_cst);
                     while (self.epoch.load(.seq_cst) == seen) self.io.futexWaitUncancelable(u32, &self.epoch.raw, seen);
                     _ = self.sleeping_workers.fetchSub(1, .seq_cst);
                     break;
                 }
-                waitForPeer(spins);
+                self.waitForPeer(spins);
             }
             seen = self.epoch.load(.acquire);
             self.execute(self.job orelse return, id);
@@ -174,11 +206,13 @@ pub const WorkPool = struct {
         if (count == 0) return;
         const n = self.slots.len;
         if (count == 1 or n == 1) {
+            const old = CallerQos.elevate(self.fast_count);
+            defer if (old) |q| q.restore();
             var wc = WorkerCtx{ .worker_id = 0, .arena = &self.slots[0].arena };
             for (0..count) |i| func(ctx, i, &wc);
             return;
         }
-        if (schedule != .static) self.next_idx.store(0, .monotonic);
+        if (schedule != .static) self.next_idx.store(if (schedule == .lpt) @min(count, self.fast_count) else 0, .monotonic);
 
         const Runner = struct {
             fn run(pool: *WorkPool, raw: *const anyopaque, wc: *WorkerCtx, total: usize) void {
@@ -197,6 +231,10 @@ pub const WorkPool = struct {
                     for (lo..hi) |i| func(arg.*, i, wc);
                     return;
                 }
+                // Input is longest first. Reserve the head for fast workers
+                // before any peer can race for the shared tail.
+                if (schedule == .lpt and wc.worker_id < @min(total, pool.fast_count))
+                    func(arg.*, wc.worker_id, wc);
                 const step: usize = if (schedule == .lpt) 1 else @max(1, total / (workers * 4));
                 // Reserve one partial chunk and one failed claim per worker.
                 const can_add = step <= (std.math.maxInt(usize) - total) / (workers + 1);
@@ -211,6 +249,8 @@ pub const WorkPool = struct {
     }
 
     fn runJob(self: *WorkPool, job: Job) void {
+        const old = CallerQos.elevate(self.fast_count);
+        defer if (old) |q| q.restore();
         const expected_done = self.slots.len - 1;
         if (expected_done == 0) return self.execute(job, 0);
         self.job = job;
@@ -219,7 +259,7 @@ pub const WorkPool = struct {
         self.execute(job, 0);
         var spins: usize = 0;
         while (self.done_workers.load(.acquire) != expected_done) : (spins += 1) {
-            waitForPeer(spins);
+            self.waitForPeer(spins);
         }
     }
 
@@ -405,4 +445,34 @@ pub fn collectRsFiles(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
     };
     std.mem.sort([]u8, paths.items, {}, Order.less);
     return paths.toOwnedSlice(allocator);
+}
+
+test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {
+    const Batch = struct {
+        owners: [37]usize = @splat(99),
+        classes: [18]?CallerQos = @splat(null),
+        fn record(batch: *@This(), i: usize, wc: *WorkerCtx) void {
+            batch.owners[i] = wc.worker_id;
+        }
+        fn inspect(batch: *@This(), i: usize, _: *WorkerCtx) void {
+            batch.classes[i] = CallerQos.read();
+        }
+    };
+    var batch: Batch = .{};
+    const team = try WorkPool.initWithArena(std.testing.allocator, std.testing.io, 18, 0);
+    defer team.deinit();
+    if (chase.apple_arm and team.fast_count != 0) {
+        const before = CallerQos.read() orelse return error.MissingQos;
+        team.parallelFor(18, &batch, Batch.inspect);
+        try std.testing.expectEqual(before, CallerQos.read() orelse return error.MissingQos);
+        for (batch.classes, 0..) |value, id| {
+            if (id == 0 and before.class == .UNSPECIFIED) continue;
+            try std.testing.expectEqual(workerQos(id, team.fast_count), (value orelse return error.MissingQos).class);
+        }
+    }
+    team.parallelForLpt(batch.owners.len, &batch, Batch.record);
+    for (batch.owners, 0..) |id, i| {
+        try std.testing.expect(id < team.threadCount());
+        if (i < team.fast_count) try std.testing.expectEqual(i, id);
+    }
 }

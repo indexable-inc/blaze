@@ -67,9 +67,11 @@ pub fn compileFunction(
         }
     }
     defer if (lowered) |*f| f.deinit(scratch);
+    const scalars: []emit.Scalar = if (mode == .native and enc.hasCssc()) try arithmetic.scalarize(scratch, original, &lowered) else &.{};
     const func = if (lowered) |*f| f else original;
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
+    const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func) else &.{};
     if (n_insts == 0 or n_blocks == 0) return 0;
 
     const ops = func.insts.items(.op);
@@ -80,6 +82,7 @@ pub fn compileFunction(
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
     const locs = allocation.locs;
     const use_count = allocation.use_count;
+    try arithmetic.prune(scratch, func, scalars, use_count);
     const delayed = try scratch.alloc(u32, allocation.single_user.len);
     @memset(delayed, NONE);
     const has_calls = allocation.has_calls;
@@ -106,6 +109,14 @@ pub fn compileFunction(
         while (i < blk.inst_end) : (i += 1) {
             const op = ops[i];
             const dst = locs[i];
+            if (scalars.len != 0) switch (scalars[i]) {
+                .ordinary => {},
+                .dead => continue,
+                else => {
+                    try emit.emitScalar(allocator, code, func, locs[lhss[i]], dst, scalars[i]);
+                    continue;
+                },
+            };
             if (mode == .native and (op == .shl or op == .lsr) and use_count[i] == 1) fuse: {
                 // Rematerialized constants emit no code and cannot overwrite either input.
                 var second = i + 1;
@@ -636,7 +647,7 @@ pub fn compileFunction(
                     try collectPhiMoves(scratch, func, b_idx, f_blk, locs, &f_moves);
 
                     if (mode == .native) {
-                        try @import("branch.zig").native(allocator, code, scratch, &branch_patches, func, locs, i, b_idx + 1, t_moves.items, f_moves.items, fused);
+                        try @import("branch.zig").native(cold, allocator, code, scratch, &branch_patches, func, locs, i, b_idx + 1, t_moves.items, f_moves.items, fused);
                         continue;
                     }
                     const cond_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
@@ -690,6 +701,7 @@ pub fn compileFunction(
     }
 
     try frame.finish(allocator, code, mode, &allocation, div_trap_patches.items, fuel_trap_patches.items, branch_patches.items, block_word_off);
+    if (cold.len != 0) @import("branch.zig").hintCold(cold, code.items, branch_patches.items);
     if (mode == .native) code.items.len = try @import("peephole.zig").optimize(scratch, code.items, .strict, .{
         .last_use = last_use.items,
         .calls = call_patches.items,

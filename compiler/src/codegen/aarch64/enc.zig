@@ -16,6 +16,107 @@ pub const umovX_D1 = Neon.umovX_D1;
 pub const rbit = Neon.rbit;
 pub const clz = Neon.clz;
 
+pub threadlocal var testDisableExtensions = false;
+
+fn hostFeature(comptime name: [:0]const u8) bool {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return false;
+    if (builtin.is_test and testDisableExtensions) return false;
+    const Cache = struct {
+        const key = name;
+        const State = enum(u8) { unknown, probing, absent, present };
+        var state = @import("std").atomic.Value(State).init(.unknown);
+    };
+    while (true) switch (Cache.state.load(.acquire)) {
+        .present => return true,
+        .absent => return false,
+        .probing => @import("std").atomic.spinLoopHint(),
+        .unknown => {
+            @branchHint(.cold);
+            if (Cache.state.cmpxchgStrong(.unknown, .probing, .acq_rel, .acquire) != null) continue;
+            var flag: c_int = 0;
+            var len: usize = @sizeOf(c_int);
+            const found = @import("std").c.sysctlbyname(Cache.key, &flag, &len, null, 0) == 0 and
+                len == @sizeOf(c_int) and flag == 1;
+            Cache.state.store(if (found) .present else .absent, .release);
+            return found;
+        },
+    };
+}
+
+pub fn hasCssc() bool {
+    return hostFeature("hw.optional.arm.FEAT_CSSC");
+}
+
+pub fn hasHbc() bool {
+    return hostFeature("hw.optional.arm.FEAT_HBC");
+}
+
+pub inline fn cnt(rd: u5, rn: u5) u32 {
+    return 0xDAC0_1C00 | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn cntW(rd: u5, rn: u5) u32 {
+    return cnt(rd, rn) & 0x7FFF_FFFF;
+}
+
+pub inline fn ctz(rd: u5, rn: u5) u32 {
+    return 0xDAC0_1800 | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn ctzW(rd: u5, rn: u5) u32 {
+    return ctz(rd, rn) & 0x7FFF_FFFF;
+}
+
+pub inline fn abs(rd: u5, rn: u5) u32 {
+    return 0xDAC0_2000 | (@as(u32, rn) << 5) | rd;
+}
+
+pub inline fn absW(rd: u5, rn: u5) u32 {
+    return abs(rd, rn) & 0x7FFF_FFFF;
+}
+
+// Both formats use bit 0 of opc for unsigned and bit 1 for minimum.
+fn MinMax(comptime opc: u2) type {
+    return struct {
+        const Imm = if (opc & 1 == 0) i8 else u8;
+
+        inline fn reg(rd: u5, rn: u5, rm: u5) u32 {
+            return 0x9AC0_6000 | (@as(u32, rm) << 16) | (@as(u32, opc) << 10) | (@as(u32, rn) << 5) | rd;
+        }
+
+        inline fn imm(rd: u5, rn: u5, value: Imm) u32 {
+            const bits: u8 = @bitCast(value);
+            return 0x91C0_0000 | (@as(u32, opc) << 18) | (@as(u32, bits) << 10) | (@as(u32, rn) << 5) | rd;
+        }
+
+        inline fn regW(rd: u5, rn: u5, rm: u5) u32 {
+            return reg(rd, rn, rm) & 0x7FFF_FFFF;
+        }
+
+        inline fn immW(rd: u5, rn: u5, value: Imm) u32 {
+            return imm(rd, rn, value) & 0x7FFF_FFFF;
+        }
+    };
+}
+
+pub const smax = MinMax(0).reg;
+pub const umax = MinMax(1).reg;
+pub const smin = MinMax(2).reg;
+pub const umin = MinMax(3).reg;
+pub const smaxImm = MinMax(0).imm;
+pub const umaxImm = MinMax(1).imm;
+pub const sminImm = MinMax(2).imm;
+pub const uminImm = MinMax(3).imm;
+pub const smaxW = MinMax(0).regW;
+pub const umaxW = MinMax(1).regW;
+pub const sminW = MinMax(2).regW;
+pub const uminW = MinMax(3).regW;
+pub const smaxImmW = MinMax(0).immW;
+pub const umaxImmW = MinMax(1).immW;
+pub const sminImmW = MinMax(2).immW;
+pub const uminImmW = MinMax(3).immW;
+
 pub inline fn cbnzW(rt: u5, word_delta: i19) u32 {
     return cbnz(rt, word_delta) & 0x7fff_ffff;
 }
@@ -386,6 +487,10 @@ pub inline fn bl(word_delta: i26) u32 {
 pub inline fn bCond(cond: Cond, word_delta: i19) u32 {
     const u19_bits: u32 = @as(u19, @bitCast(word_delta));
     return 0x5400_0000 | (u19_bits << 5) | @backingInt(cond);
+}
+
+pub inline fn bcCond(cond: Cond, word_delta: i19) u32 {
+    return bCond(cond, word_delta) | 0x10;
 }
 
 pub inline fn cbz(rt: u5, word_delta: i19) u32 {

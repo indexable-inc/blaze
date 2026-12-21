@@ -1,6 +1,64 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
+const builtin = @import("builtin");
+pub const apple_arm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+
+pub const WaitPolicy = struct {
+    rcpc: bool = false,
+    wfxt: bool = false,
+
+    pub fn detect() WaitPolicy {
+        return .{
+            .rcpc = hostValue("hw.optional.arm.FEAT_LRCPC2") == 1,
+            .wfxt = hostValue("hw.optional.arm.FEAT_WFxT") == 1,
+        };
+    }
+
+    pub fn hostValue(comptime key: [:0]const u8) u32 {
+        if (!apple_arm) return 0;
+        var value: u32 = 0;
+        var size: usize = @sizeOf(u32);
+        return if (std.c.sysctlbyname(key, &value, &size, null, 0) == 0 and size == @sizeOf(u32)) value else 0;
+    }
+
+    /// Only for polling release-published flags. Never replace the SC
+    /// store/load pairs in the deque or the futex sleep handshake.
+    pub inline fn loadAcquireWeak(self: WaitPolicy, flag: *const Atomic(u32)) u32 {
+        if (apple_arm and self.rcpc) {
+            // LDAPR W0, [X0]. Use the word so baseline targets assemble too.
+            return asm volatile (".long 0xb8bfc000"
+                : [out] "={x0}" (-> u32),
+                : [addr] "{x0}" (&flag.raw),
+                : .{ .memory = true });
+        }
+        return flag.load(.acquire);
+    }
+
+    pub inline fn spinWaitTimed(self: WaitPolicy) void {
+        if (apple_arm and self.wfxt) {
+            // WFET X0 takes an absolute virtual counter deadline. Bound
+            // the nap even if no peer issues SEV (6 ticks at 24 MHz).
+            const ticks = asm volatile ("mrs %[v], cntvct_el0"
+                : [v] "=r" (-> u64),
+            );
+            asm volatile (".long 0xd5031000"
+                :
+                : [deadline] "{x0}" (ticks +% 6),
+                : .{ .memory = true });
+        } else std.atomic.spinLoopHint();
+    }
+};
+
+test "LDAPR and WFET host and portable polling" {
+    var flag: Atomic(u32) = .init(0);
+    for ([_]WaitPolicy{ .{}, .detect() }) |wait| {
+        flag.store(0x8000_002a, .release);
+        try std.testing.expectEqual(@as(u32, 0x8000_002a), wait.loadAcquireWeak(&flag));
+        wait.spinWaitTimed();
+    }
+}
+
 /// One owner, multiple thieves. Atomic slots protect delayed readers on ring reuse.
 pub fn ChaseLevDeque(comptime T: type, comptime cap_pow2: usize) type {
     return Ring(T, cap_pow2, true);
@@ -111,6 +169,7 @@ pub const CoreScratch = struct {
 pub fn WorkStealingScheduler(comptime Job: type) type {
     return struct {
         const Self = @This();
+        wait: WaitPolicy,
         active: Atomic(usize) align(128) = .init(0),
         failure: Atomic(u32) align(128) = .init(0),
         workers: []Worker align(128),
@@ -142,7 +201,7 @@ pub fn WorkStealingScheduler(comptime Job: type) type {
             /// positive until all child reservations finish.
             pub fn spawn(self: *Worker, job: Job) !void {
                 const s = self.scheduler;
-                if (s.failure.load(.acquire) != 0) return error.Cancelled;
+                if (s.wait.loadAcquireWeak(&s.failure) != 0) return error.Cancelled;
                 _ = s.active.fetchAdd(1, .monotonic);
                 errdefer _ = s.active.fetchSub(1, .release);
                 self.queue.push(job) catch {
@@ -170,10 +229,10 @@ pub fn WorkStealingScheduler(comptime Job: type) type {
 
             fn execute(self: *Worker, ctx: anytype, comptime worker_fn: anytype) void {
                 const s = self.scheduler;
-                while (s.failure.load(.acquire) == 0) {
+                while (s.wait.loadAcquireWeak(&s.failure) == 0) {
                     const job = self.next() orelse {
                         if (s.active.load(.acquire) == 0) return;
-                        std.atomic.spinLoopHint();
+                        s.wait.spinWaitTimed();
                         continue;
                     };
                     if (@typeInfo(Job) == .pointer) {
@@ -194,7 +253,7 @@ pub fn WorkStealingScheduler(comptime Job: type) type {
         pub fn run(team: *pool.WorkPool, allocator: A, initial_jobs: []const Job, ctx: anytype, comptime worker_fn: anytype) !void {
             const workers = try allocator.alloc(Worker, team.threadCount());
             defer allocator.free(workers);
-            var scheduler = Self{ .allocator = allocator, .workers = workers };
+            var scheduler = Self{ .wait = team.wait_policy, .allocator = allocator, .workers = workers };
             for (workers, 0..) |*w, i| w.init(&scheduler, i);
             defer for (workers) |*w| w.deinit();
             for (initial_jobs, 0..) |job, i| try workers[i % workers.len].spawn(job);

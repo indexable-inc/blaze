@@ -223,6 +223,7 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     const t = locs[rhss[i]];
     const f = locs[auxs[i]];
     const fused_cond: ?Cond = if (fused) |cmp| blk: {
+        if (enc.hasCssc() and try extremum(allocator, code, func, locs, i, cmp)) return;
         std.debug.assert(mode == .native);
         const cond = try flags(allocator, code, func, mode, locs, cmp);
         if (t.tag == .remat and f.tag == .remat) {
@@ -289,4 +290,143 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     };
     try code.append(allocator, word);
     if (locs[i].tag != .reg) try emitStoreToLoc(allocator, code, locs[i], rd);
+}
+
+// Recognize countLimb's complete SWAR identity. Definitions precede their
+// dependent shifts even when commutative operands change order.
+const Pattern = struct {
+    f: *const Function,
+    ops: []const ssa.Op,
+    l: []const u32,
+    r: []const u32,
+    fn lit(p: Pattern, v: u32, k: u64) bool {
+        return p.ops[v] == .const_u64 and p.f.constValueAt(v) == k;
+    }
+    fn with(p: Pattern, v: u32, tag: ssa.Op, k: u64) ?u32 {
+        if (p.ops[v] != tag) return null;
+        if (p.lit(p.r[v], k)) return p.l[v];
+        if (tag != .lsr and tag != .sub and p.lit(p.l[v], k)) return p.r[v];
+        return null;
+    }
+    fn count(p: Pattern, i: u32) ?Unary {
+        const product = p.with(i, .lsr, 56) orelse return null;
+        const bytes = p.with(product, .mul, 0x0101010101010101) orelse return null;
+        const sum = p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f) orelse return null;
+        if (p.ops[sum] != .add) return null;
+        const pairs = @min(p.l[sum], p.r[sum]);
+        if (p.with(@max(p.l[sum], p.r[sum]), .lsr, 4) != pairs or p.ops[pairs] != .add) return null;
+        const a = p.with(p.l[pairs], .bit_and, 0x3333333333333333) orelse return null;
+        const b = p.with(p.r[pairs], .bit_and, 0x3333333333333333) orelse return null;
+        const sub = @min(a, b);
+        if (p.with(@max(a, b), .lsr, 2) != sub or p.ops[sub] != .sub) return null;
+        const x = p.l[sub];
+        const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555) orelse return null;
+        if (p.with(half_bits, .lsr, 1) != x) return null;
+        if (p.ops[x] == .bit_and) {
+            for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, dec| {
+                const ones = std.math.maxInt(u64);
+                const v = p.with(inv, .bit_xor, ones) orelse continue;
+                if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = .ctz, .src = p.with(v, .bit_and, ones) orelse v };
+            }
+        }
+        return .{ .kind = .cnt, .src = p.with(x, .bit_and, std.math.maxInt(u64)) orelse x };
+    }
+    fn absolute(p: Pattern, i: u32) ?Unary {
+        const cmp = p.l[i];
+        if (p.ops[cmp] != .cmp_lt and p.ops[cmp] != .cmp_le) return null;
+        const neg = p.r[i];
+        const x = p.f.insts.items(.aux)[i];
+        if (p.l[cmp] != x or !p.lit(p.r[cmp], 0) or p.ops[neg] != .sub or !p.lit(p.l[neg], 0) or p.r[neg] != x) return null;
+        return .{ .kind = .abs, .src = x };
+    }
+};
+
+const Unary = struct { kind: emit.Scalar, src: u32 };
+
+// Present a unary use to register allocation without changing shared SSA.
+pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Function) ![]emit.Scalar {
+    const f = if (lowered.*) |*v| v else original;
+    const p = Pattern{ .f = f, .ops = f.insts.items(.op), .l = f.insts.items(.lhs), .r = f.insts.items(.rhs) };
+    var kinds: []emit.Scalar = &.{};
+    for (p.ops, 0..) |op, idx| {
+        const i: u32 = @intCast(idx);
+        const match = switch (op) {
+            .lsr => p.count(i),
+            .select => p.absolute(i),
+            else => null,
+        } orelse continue;
+        if (kinds.len == 0) {
+            kinds = try scratch.alloc(emit.Scalar, f.insts.len);
+            @memset(kinds, .ordinary);
+            if (lowered.* == null) lowered.* = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
+        }
+        kinds[i] = match.kind;
+        lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = match.src });
+    }
+    return kinds;
+}
+
+// Keep shared intermediates and leave last-use fusion proofs intact.
+pub fn prune(scratch: Allocator, f: *const Function, kinds: []emit.Scalar, uses: []const u32) !void {
+    if (kinds.len == 0) return;
+    const counts = try scratch.dupe(u32, uses);
+    var i = counts.len;
+    while (i > 0) {
+        i -= 1;
+        if (counts[i] != 0) continue;
+        switch (f.insts.items(.op)[i]) {
+            .add, .sub, .bit_xor, .bit_and, .mul, .lsr, .cmp_lt, .cmp_le => {
+                counts[f.insts.items(.lhs)[i]] -= 1;
+                counts[f.insts.items(.rhs)[i]] -= 1;
+                kinds[i] = .dead;
+            },
+            else => {},
+        }
+    }
+}
+
+fn extremum(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, locs: []const Loc, i: u32, cmp: u32) !bool {
+    const signed = switch (f.insts.items(.op)[cmp]) {
+        .cmp_lt, .cmp_le => true,
+        .cmp_ult, .cmp_ule => false,
+        else => return false,
+    };
+    const x = f.insts.items(.lhs)[cmp];
+    const y = f.insts.items(.rhs)[cmp];
+    const t = f.insts.items(.rhs)[i];
+    const e = f.insts.items(.aux)[i];
+    const min = t == x and e == y;
+    if (!min and !(t == y and e == x)) return false;
+    // Preserve the native CMP/CSEL contract for a pair feeding both
+    // signed and unsigned conditions across flag-preserving stores.
+    const ops = f.insts.items(.op);
+    var next = i + 1;
+    while (next < ops.len and next - i <= 4) : (next += 1) {
+        const other_signed = switch (ops[next]) {
+            .store8, .store32, .store64 => continue,
+            .cmp_lt, .cmp_le => true,
+            .cmp_ult, .cmp_ule => false,
+            else => break,
+        };
+        if (other_signed != signed and f.insts.items(.lhs)[next] == x and f.insts.items(.rhs)[next] == y) return false;
+        break;
+    }
+    const swap = locs[x].tag == .remat;
+    const rn = try emitLoadFromLoc(a, code, f, .native, locs[if (swap) y else x], SCR0);
+    const other = locs[if (swap) x else y];
+    const rd = dstRegOr(locs[i], SCR0);
+    const word: u32 = blk: {
+        if (other.tag == .remat) {
+            const k = f.constValueAt(other.val);
+            if (signed) {
+                if (std.math.cast(i8, @as(i64, @bitCast(k)))) |imm| break :blk if (min) enc.sminImm(rd, rn, imm) else enc.smaxImm(rd, rn, imm);
+            } else if (std.math.cast(u8, k)) |imm| break :blk if (min) enc.uminImm(rd, rn, imm) else enc.umaxImm(rd, rn, imm);
+        }
+        const rm = try emitLoadFromLoc(a, code, f, .native, other, SCR1);
+        if (signed) break :blk if (min) enc.smin(rd, rn, rm) else enc.smax(rd, rn, rm);
+        break :blk if (min) enc.umin(rd, rn, rm) else enc.umax(rd, rn, rm);
+    };
+    try code.append(a, word);
+    try emitStoreToLoc(a, code, locs[i], rd);
+    return true;
 }
