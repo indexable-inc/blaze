@@ -5,7 +5,7 @@ description: "Mandatory orientation guide for blaze. Load BEFORE doing anything 
 
 # Must-Read Orientation: `blaze`
 
-Read this before touching Rust, Cargo, or tooling in this repo. Also check [`agents/kb/`](../../../agents/kb/) for your area (rule 63).
+Read this before touching Rust, Cargo, or tooling in this repo. For work on the Zig compiler, start with [`compiler/README.md`](../../../compiler/README.md): the pipeline, and which directory owns which symptom. Also check [`agents/kb/`](../../../agents/kb/) for your area (rule 63).
 
 > **Live Reality ledger:** Read [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md) for live generated ground truth on tiers, CLI commands, pins, and workspace counts; regenerate with `blaze run -q -p scripts --bin reality -- '{"command": "write"}'`.
 
