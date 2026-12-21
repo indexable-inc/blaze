@@ -81,7 +81,7 @@ const Packet = struct {
     }
 };
 
-pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_bytes: []const u8, frame_size: u16) ![]u8 {
+pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *const ssa.Function, code_bytes: []const u8, frame_size: u32) ![]u8 {
     if (frame_size > 65520 or frame_size % 16 != 0) return error.BadFrame;
     const len = std.math.cast(u32, code_bytes.len) orelse return error.PacketOverflow;
     // Reuse the canonical graph lowering and loop-expanded live intervals.
@@ -146,7 +146,7 @@ pub fn emitIxtv1Packet(gpa: Allocator, pre_fn: *const ssa.Function, post_fn: *co
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, template[0..prefix]);
     try out.append(gpa, 0);
-    try Packet.put(&out, gpa, @max(frame_size, std.mem.alignForward(u16, spills * 8, 16)));
+    try Packet.put(&out, gpa, @max(@as(u16, @intCast(frame_size)), std.mem.alignForward(u16, spills * 8, 16)));
     try Packet.put(&out, gpa, spills);
     for (order) |i| {
         const v = live[i];

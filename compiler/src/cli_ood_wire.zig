@@ -16,128 +16,71 @@ const lazy = @import("ood/lazy_speculative.zig");
 const sfi = @import("ood2/in_daemon_sfi.zig");
 const is_darwin_arm64 = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const is_posix = builtin.os.tag == .macos or builtin.os.tag == .linux;
-const WinWrite = struct { offset: u32, len: u32 };
 
-fn winLiteral(f: *const ssa.Function, id: u32, before: usize, op: ssa.Op) !u32 {
-    var v = id;
-    while (v < before) {
-        const inst = f.insts.get(v);
-        if (inst.op == op) return v;
-        if (inst.op != .copy or inst.lhs >= v) break;
-        v = inst.lhs;
+const x86 = @import("codegen/x86_64.zig");
+pub fn linkX86(a: Allocator, x: *const x86.CompiledModule, entry: ssa.FnId, void_ret: bool, win: bool) ![]u8 {
+    const elf = @import("codegen/elf64.zig");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    if (entry >= x.fn_byte_offsets.items.len or x.fn_byte_lens.items[entry] == 0) return error.InvalidEntryFn;
+    // Pad before the module so PE .rdata immediately follows the code in memory.
+    // This preserves RIP-relative literals and slot-relative vtables.
+    const len = std.mem.alignForward(usize, @as(usize, x.code_len) + 32, if (win) pe.SECTION_ALIGNMENT else 1);
+    if (len > std.math.maxInt(i32)) return error.ImageTooLarge;
+    const base: u32 = @intCast(len - x.code_len);
+    const code = try tmp.alloc(u8, len);
+    @memset(code, 0x90);
+    @memcpy(code[base..], x.asBytes()[0..x.code_len]);
+    // Win64 shadow space or Linux argc/argv, call main, exit with its result.
+    const start: []const u8 = if (win) "\x48\x83\xec\x28\xe8" else "\x48\x8b\x3c\x24\x48\x8d\x74\x24\x08\xe8";
+    @memcpy(code[0..start.len], start);
+    const ret: u32 = @intCast(start.len + 4);
+    std.mem.writeInt(u32, code[start.len..][0..4], base + x.fn_byte_offsets.items[entry] - ret, .little);
+    code[ret] = if (void_ret) 0x31 else 0x89;
+    code[ret + 1] = if (win) (if (void_ret) 0xc9 else 0xc1) else (if (void_ret) 0xff else 0xc7);
+    const exit: []const u8 = if (win) "\xff\x15\x00\x00\x00\x00" else "\xb8\x3c\x00\x00\x00\x0f\x05";
+    @memcpy(code[ret + 2 ..][0..exit.len], exit);
+    const gp = try tmp.alloc(elf.Patch, x.global_patches.items.len);
+    var size = x.globals.len;
+    for (gp, x.global_patches.items) |*p, g| {
+        p.* = .{ .offset = base + g.word_idx, .target = g.offset };
+        size = @max(size, @as(usize, g.offset) + 64);
     }
-    return error.UnsupportedWin64Construct;
-}
-
-fn winWrites(a: Allocator, m: *const ssa.Module, f: *const ssa.Function, writes: *std.ArrayList(WinWrite), void_ret: bool) !u32 {
-    if (f.blocks.items.len != 1) return error.UnsupportedWin64Construct;
-    for (f.insts.items(.op), 0..) |op, i| {
-        const inst = f.insts.get(i);
-        switch (op) {
-            .block, .nop, .copy, .str_ptr, .const_u64 => {},
-            .jump => if (!fallthroughJump(f, i)) return error.UnsupportedWin64Construct,
-            .call, .syscall => {
-                const args = f.callArgsOf(i);
-                if (op == .call) {
-                    if (!std.mem.eql(u8, m.functions.items[inst.aux].name, "__blaze_fd_write_all") or args.len != 4)
-                        return error.UnsupportedWin64Construct;
-                } else if (inst.aux != 4 or args.len != 3) return error.UnsupportedWin64Construct;
-                const data = args[args.len - 3 ..];
-                const fd = f.constValueAt(try winLiteral(f, data[0], i, .const_u64));
-                const str = f.insts.get(try winLiteral(f, data[1], i, .str_ptr));
-                const len = f.constValueAt(try winLiteral(f, data[2], i, .const_u64));
-                if (fd != 1 or len != str.rhs or @as(u64, str.lhs) + len > m.rodata.items.len)
-                    return error.UnsupportedWin64Construct;
-                try writes.append(a, .{ .offset = str.lhs, .len = str.rhs });
-            },
-            .ret => {
-                if (i + 1 != f.insts.len or writes.items.len == 0) return error.UnsupportedWin64Construct;
-                if (void_ret and inst.lhs == ssa.NONE) return 0;
-                return @truncate(f.constValueAt(try winLiteral(f, inst.lhs, i, .const_u64)));
-            },
-            else => return error.UnsupportedWin64Construct,
-        }
+    if (size > std.math.maxInt(i32)) return error.ImageTooLarge;
+    const globals = try tmp.alloc(u8, size);
+    @memcpy(globals[0..x.globals.len], x.globals);
+    @memset(globals[x.globals.len..], 0);
+    const extra: usize = @intFromBool(win);
+    const ep = try tmp.alloc(elf.Patch, x.extern_patches.items.len + extra);
+    const names = try tmp.alloc([]const u8, x.extern_syms.items.len + extra);
+    for (x.extern_syms.items, 0..) |name, i| names[i] = name;
+    for (x.extern_patches.items, 0..) |e, i| {
+        const at = base + e.word_idx;
+        // Load the pointer in the GOT/IAT slot instead of taking its address.
+        if (at + 4 > code.len or code[at - 2] != 0x8d) return error.InvalidPatch;
+        code[at - 2] = 0x8b;
+        ep[i] = .{ .offset = at, .target = e.sym_id };
     }
-    return error.UnsupportedWin64Construct;
-}
-
-pub fn emitWin64Pe(a: Allocator, m: *const ssa.Module, entry: ssa.FnId, void_ret: bool) ![]u8 {
-    const abi = @import("codegen/win64_abi.zig");
-    const x86 = @import("codegen/x86_64.zig");
-    var reachable: std.AutoArrayHashMapUnmanaged(ssa.FnId, void) = .empty;
-    defer reachable.deinit(a);
-    try reachable.put(a, entry, {});
-    var prints = false;
-    var idx: usize = 0;
-    while (idx < reachable.count()) : (idx += 1) {
-        const f = &m.functions.items[reachable.keys()[idx]];
-        if (std.mem.eql(u8, f.name, "__blaze_fd_write_all")) prints = true;
-        for (f.insts.items(.op), f.insts.items(.aux)) |op, target| {
-            switch (op) {
-                .call, .fn_ptr => try reachable.put(a, target, {}),
-                .global_addr, .extern_addr, .call_indirect => return error.UnsupportedWin64Construct,
-                .syscall => if (target == 4) {
-                    prints = true;
-                } else return error.UnsupportedWin64Construct,
-                else => {},
-            }
-        }
+    if (win) {
+        names[names.len - 1] = "ExitProcess";
+        ep[ep.len - 1] = .{ .offset = ret + 4, .target = @intCast(names.len - 1) };
     }
-    var writes: std.ArrayList(WinWrite) = .empty;
-    defer writes.deinit(a);
-    var code: x86.CompiledModule = .{};
-    defer code.deinit(a);
-    const exit = if (prints) try winWrites(a, m, &m.functions.items[entry], &writes, void_ret) else 0;
-    if (!prints) {
-        // Preserve function IDs while excluding unused host runtime bodies.
-        var view = m.*;
-        view.functions.items = try a.dupe(ssa.Function, m.functions.items);
-        defer a.free(view.functions.items);
-        for (view.functions.items, 0..) |*f, id| {
-            if (!reachable.contains(@intCast(id))) f.* = .{ .name = f.name };
-        }
-        code = x86.compileModule(a, &view, .native) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.UnsupportedWin64Construct,
-        };
-    }
-    const data: []const u8 = if (prints) m.rodata.items else &.{};
-    var b: std.ArrayList(u8) = .empty;
-    defer b.deinit(a);
-    const frame = if (prints) abi.computeFrameSize(8, 1, 0) else abi.computeFrameSize(0, 0, 0);
-    for (0..2) |_| {
-        const size = b.items.len;
-        const l = try pe.Layout.init(@max(1, size + code.asBytes().len), data.len);
-        b.clearRetainingCapacity();
-        try abi.emitPrologue(&b, a, &.{}, frame);
-        if (prints) {
-            for (writes.items) |write| {
-                try abi.emitMovImm32(&b, a, .rcx, @bitCast(abi.STD_OUTPUT_HANDLE));
-                try abi.emitCallIat(&b, a, l.text_rva, l.iatRva(.GetStdHandle));
-                try abi.emitMovRegReg64(&b, a, .rcx, .rax);
-                try abi.emitLeaRip(&b, a, .rdx, l.text_rva, l.rdataRva(write.offset));
-                try abi.emitMovImm32(&b, a, .r8, write.len);
-                try abi.emitLeaRspDisp(&b, a, .r9, 40);
-                try abi.emitStoreStackZero64(&b, a, 32);
-                try abi.emitCallIat(&b, a, l.text_rva, l.iatRva(.WriteFile));
-            }
-            try abi.emitMovImm32(&b, a, .rcx, exit);
-        } else {
-            try b.append(a, 0xe8);
-            const delta = if (size == 0) 0 else size + code.fn_byte_offsets.items[entry] - (b.items.len + 4);
-            try b.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(i32, std.math.cast(i32, delta) orelse return error.ImageTooLarge)));
-            if (void_ret) try abi.emitXorReg32(&b, a, .rcx) else try abi.emitMovRegReg64(&b, a, .rcx, .rax);
-        }
-        try abi.emitCallIat(&b, a, l.text_rva, l.iatRva(.ExitProcess));
-        try abi.emitEpilogue(&b, a, &.{}, frame);
-    }
-    try b.appendSlice(a, code.asBytes());
-    const bytes = try pe.emitPe32Plus(a, b.items, data, 0);
+    const input: elf.LinkInput = .{ .code = code, .rodata = x.asBytes()[x.code_len..], .globals = globals, .global_patches = gp, .extern_patches = ep, .extern_syms = names };
+    const bytes = if (win) try pe.emitLinkedPe(a, input) else try elf.emitLinkedExecutable(a, input);
     errdefer a.free(bytes);
-    _ = try pe.verifyPe32Plus(bytes);
+    if (win) {
+        _ = try pe.verifyPe32Plus(bytes);
+    } else {
+        _ = try elf.validateElf64(bytes);
+    }
     return bytes;
 }
-
+fn emitWin64Pe(a: Allocator, m: *const ssa.Module, entry: ssa.FnId, void_ret: bool) ![]u8 {
+    var x = try x86.compileModule(a, m, .native_win64);
+    defer x.deinit(a);
+    return linkX86(a, &x, entry, void_ret, true);
+}
 fn ensureParentDir(io: Io, path: []const u8) !void {
     const parent = std.fs.path.dirname(path) orelse return;
     if (parent.len == 0) return;
@@ -577,38 +520,7 @@ const Fixture = struct {
 // even on Windows. Exercise the backend directly there.
 const can_lower_fixture = builtin.os.tag != .windows or !std.options.enable_segfault_handler;
 
-test "Win64 rejects conditional println" {
-    if (comptime !can_lower_fixture) return error.SkipZigTest;
-    var fixture = Fixture.init();
-    defer fixture.deinit();
-    const a = fixture.arena.allocator();
-    var branched = try fixture.compile("fn main() { if false { println!(\"NEVER\"); } println!(\"REAL\"); }", false);
-    try std.testing.expectError(error.UnsupportedWin64Construct, emitWin64Pe(a, &branched.module, branched.main_fn.?, true));
-}
-
-test "Win64 emits literal stdout and rejects a non-stdout descriptor" {
-    var fixture = Fixture.init();
-    defer fixture.deinit();
-    const a = fixture.arena.allocator();
-
-    var m: ssa.Module = .{};
-    var b = try ssa.SsaBuilder.init(a, "main", &.{}, .void);
-    defer b.deinit();
-    b.switchToBlock(try b.createBlock());
-    const offset = try m.addRodata(a, "hello\n");
-    _ = try b.syscall(4, &.{ try b.constU64(1), try b.strPtr(offset, 6), try b.constU64(6) });
-    try b.ret(null);
-    const entry = try m.addFunction(a, try b.finish());
-    const bytes = try emitWin64Pe(std.testing.allocator, &m, entry, true);
-    defer std.testing.allocator.free(bytes);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "hello\n") != null);
-    const body = &m.functions.items[entry];
-    const call = std.mem.indexOfScalar(ssa.Op, body.insts.items(.op), .syscall).?;
-    body.insts.items(.lhs)[body.callArgsOf(call)[0]] = 2;
-    try std.testing.expectError(error.UnsupportedWin64Construct, emitWin64Pe(a, &m, entry, true));
-}
-
-test "Win64 emits a native loop and rejects conditional writes" {
+test "Win64 emits a native loop with optional rodata" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |print| {
         var m: ssa.Module = .{};
@@ -634,13 +546,9 @@ test "Win64 emits a native loop and rejects conditional writes" {
         b.switchToBlock(done);
         try b.ret(next);
         const entry = try m.addFunction(a, try b.finish());
-        if (print) {
-            try std.testing.expectError(error.UnsupportedWin64Construct, emitWin64Pe(a, &m, entry, false));
-        } else {
-            const image = try emitWin64Pe(a, &m, entry, false);
-            defer a.free(image);
-            _ = try pe.verifyPe32Plus(image);
-        }
+        const image = try emitWin64Pe(a, &m, entry, false);
+        defer a.free(image);
+        _ = try pe.verifyPe32Plus(image);
     }
 }
 
@@ -658,7 +566,7 @@ test "Win64 arithmetic and loop images disassemble" {
         try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "out.exe", .data = bytes });
         const r = try std.process.run(a, std.testing.io, .{ .argv = &.{ "/usr/bin/objdump", "-h", "-d", try f.path("out.exe") } });
         try std.testing.expect(r.term == .exited and r.term.exited == 0);
-        for ([_][]const u8{ ".text", ".rdata", ".idata" }) |s| try std.testing.expect(std.mem.indexOf(u8, r.stdout, s) != null);
+        for ([_][]const u8{ ".text", ".rdata" }) |s| try std.testing.expect(std.mem.indexOf(u8, r.stdout, s) != null);
     }
 }
 test "incremental .bl cold warm and selective edit" {

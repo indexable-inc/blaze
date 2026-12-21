@@ -16,7 +16,6 @@ const opt = @import("../ir/opt.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
 const macho = @import("../codegen/macho.zig");
 const x86_64 = @import("../codegen/x86_64.zig");
-const elf64 = @import("../codegen/elf64.zig");
 const report = @import("../report/mod.zig");
 const common = @import("common.zig");
 const emitReport = @import("common.zig").emitReport;
@@ -379,21 +378,6 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
         const s = try wire.runSuperoptPass(gpa, io, &lowered.module, cache_path);
         if (!unified) try stdout.print("superopt: eligible_fns={d} rewritten_fns={d} cache_hits={d} cache_misses={d} saved_cycles={d} superopt_ms={d:.3}\n", .{ s.eligible_fns, s.rewritten_fns, s.cache_hits, s.cache_misses, s.saved_cycles, s.superopt_ms });
     }
-    if (options.build_target == .x86_64_windows) {
-        const id = lowered.main_fn orelse lowered.entry_fn orelse return diagnose("no `fn main` found in {s}", .{path});
-        if (output) |abs_out| {
-            const bytes = try wire.emitWin64Pe(gpa, &lowered.module, id, lowered.module.functions.items[id].ret_type == .void);
-            defer gpa.free(bytes);
-            const generated = Io.Clock.Timestamp.now(io, .boot);
-            const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
-            defer file.close(io);
-            try file.writeStreamingAll(io, bytes);
-            if (artifact) |key| try cache.?.put(key, bytes, true);
-            if (unified) try build_view.emit(generated);
-            if (show_stats) try stdout.print("blaze build: mode=x86_64-windows out={s} bytes={d} total_ms={d:.3}\n", .{ abs_out, bytes.len, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
-        }
-        return 0;
-    }
     if (options.build_target != .aarch64_macos) {
         if (bundle_path) |dest| {
             const bundle = try ixtb.emitX86_64Bundle(gpa, pre_fns.?, &lowered.module);
@@ -406,7 +390,7 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
                 return 0;
             }
         }
-        var x86 = try x86_64.compileModule(gpa, &lowered.module, if (sfi_mode) .sfi_x86_64_v1_strict else .native);
+        var x86 = try x86_64.compileModule(gpa, &lowered.module, if (sfi_mode) .sfi_x86_64_v1_strict else if (options.build_target == .x86_64_windows) .native_win64 else .native);
         defer x86.deinit(gpa);
         const generated = Io.Clock.Timestamp.now(io, .boot);
         if (packet_path) |dest| {
@@ -426,13 +410,12 @@ pub fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions)
             } else {
                 const entry_id = lowered.main_fn orelse lowered.entry_fn orelse
                     return diagnose("no `fn main` found in {s}", .{path});
-                const elf_bytes = try elf64.emitExecutable(gpa, &x86, entry_id);
-                defer gpa.free(elf_bytes);
-                _ = try elf64.validateElf64(elf_bytes);
+                const image_bytes = try wire.linkX86(gpa, &x86, entry_id, lowered.module.functions.items[entry_id].ret_type == .void, options.build_target == .x86_64_windows);
+                defer gpa.free(image_bytes);
                 const file = try Io.Dir.createFileAbsolute(io, abs_out, if (builtin.os.tag == .windows) .{} else .{ .permissions = .fromMode(0o755) });
                 defer file.close(io);
-                try file.writeStreamingAll(io, elf_bytes);
-                if (artifact) |key| try cache.?.put(key, elf_bytes, true);
+                try file.writeStreamingAll(io, image_bytes);
+                if (artifact) |key| try cache.?.put(key, image_bytes, true);
                 if (builtin.os.tag != .windows) try file.setPermissions(io, .fromMode(0o755));
             }
         }

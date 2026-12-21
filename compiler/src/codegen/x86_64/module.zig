@@ -12,7 +12,7 @@ pub const CompiledModule = struct {
     code_len: u32 = 0,
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
     fn_byte_lens: std.ArrayListUnmanaged(u32) = .empty,
-    fn_frame_sizes: std.ArrayListUnmanaged(u16) = .empty,
+    fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
     /// The SSA module only carries offsets. The embedding linker supplies
     /// the borrowed global initializer bytes, if any.
     globals: []const u8 = &.{},
@@ -54,10 +54,10 @@ pub fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
 pub const FunctionCode = struct {
     bytes: Bytes = .empty,
     refs: std.ArrayListUnmanaged(Relocation) = .empty,
-    frame: CodegenError!u16 = undefined,
+    frame: CodegenError!u32 = undefined,
 };
 
-const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode) CodegenError!u16;
+const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode) CodegenError!u32;
 const Batch = struct {
     module: *const ssa.Module,
     mode: CodegenMode,
