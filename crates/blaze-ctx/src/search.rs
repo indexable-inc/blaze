@@ -13,13 +13,13 @@ use crate::embed::EmbedError;
 use crate::format::{render_tab, search_result_to_value};
 use crate::graph::{EdgeKind, expand_1hop};
 use crate::math::{ln_f64, round3};
-use crate::tree::{AgentNoteNode, CrateNode, CrateStatus, CtxIndex, DocNode, DocStatus, NoteKind, format_slice_ptr};
+use crate::tree::{AgentNoteNode, CrateNode, CrateStatus, CtxIndex, DocNode, DocStatus, format_slice_ptr};
 
 /// Default token budget when none is specified by the caller.
 pub const DEFAULT_BUDGET_TOKENS: usize = 2000;
 /// Default maximum number of ranked hits considered before budget packing.
 pub const DEFAULT_MAX_HITS: usize = 24;
-/// Maximum fresh KB entries attached to an `area` report.
+/// Maximum KB entries attached to an `area` report.
 pub const AREA_KB_MAX_ENTRIES: usize = 5;
 /// Maximum rendered `blaze-tab` tokens budgeted for the `area` KB section.
 pub const AREA_KB_BUDGET_TOKENS: usize = 350;
@@ -53,8 +53,6 @@ pub struct QueryOpts<'q> {
     pub budget_tokens: usize,
     pub max_hits: usize,
     pub expand_hops: bool,
-    /// When `false` (default), stale KB entries are excluded (`0.0` weight).
-    pub include_stale: bool,
     /// Optional dense embedding vector for hybrid retrieval.
     /// When `Some`, the index MUST hold matching-dimension embeddings or [`SearchError`] is returned.
     pub dense: Option<&'q [f32]>,
@@ -70,18 +68,10 @@ impl<'q> QueryOpts<'q> {
             budget_tokens,
             max_hits: DEFAULT_MAX_HITS,
             expand_hops: true,
-            include_stale: false,
             dense: None,
             weights: None,
         }
     }
-}
-
-/// Options controlling an [`area_report`] lookup.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct AreaOpts {
-    /// When `false` (default), stale KB entries are omitted and counted in `kb_stale_omitted`.
-    pub include_stale: bool,
 }
 
 /// Typed search errors (Rule 3: no silent fallback on dense query mismatch).
@@ -117,11 +107,7 @@ impl core::error::Error for SearchError<'_> {}
 pub enum NodeKind {
     Crate,
     Doc,
-    Invariant,
-    Gotcha,
-    Howto,
-    DeadEnd,
-    Baseline,
+    Fact,
 }
 
 impl NodeKind {
@@ -129,11 +115,7 @@ impl NodeKind {
         match self {
             NodeKind::Crate => "crate",
             NodeKind::Doc => "doc",
-            NodeKind::Invariant => "invariant",
-            NodeKind::Gotcha => "gotcha",
-            NodeKind::Howto => "howto",
-            NodeKind::DeadEnd => "dead_end",
-            NodeKind::Baseline => "baseline",
+            NodeKind::Fact => "fact",
         }
     }
 
@@ -172,7 +154,6 @@ pub struct SearchResult<'a> {
     pub used_tokens: usize,
     pub total_candidates: usize,
     pub omitted: usize,
-    pub kb_stale_omitted: u32,
     pub hits: Scratch<'a, SearchHit<'a>>,
     pub sections: Scratch<'a, SectionHit<'a>>,
 }
@@ -217,7 +198,6 @@ pub struct AreaDoc<'a> {
 pub struct AreaNote<'a> {
     pub kind: Text<'a>,
     pub note_id: Text<'a>,
-    pub state: Text<'a>,
     pub ptr: Text<'a>,
     pub summary: Text<'a>,
 }
@@ -236,7 +216,6 @@ pub struct AreaReport<'a> {
     pub exports: Scratch<'a, AreaExport<'a>>,
     pub design_docs: Scratch<'a, AreaDoc<'a>>,
     pub kb: Scratch<'a, AreaNote<'a>>,
-    pub kb_stale_omitted: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -370,13 +349,7 @@ impl<'idx> NodeRef<'idx, '_> {
         match self {
             NodeRef::Crate(_) => NodeKind::Crate,
             NodeRef::Doc(_) => NodeKind::Doc,
-            NodeRef::Note(n) => match n.kind {
-                NoteKind::Invariant => NodeKind::Invariant,
-                NoteKind::Gotcha => NodeKind::Gotcha,
-                NoteKind::Howto => NodeKind::Howto,
-                NoteKind::DeadEnd => NodeKind::DeadEnd,
-                NoteKind::Baseline => NodeKind::Baseline,
-            },
+            NodeRef::Note(_) => NodeKind::Fact,
         }
     }
 
@@ -384,7 +357,7 @@ impl<'idx> NodeRef<'idx, '_> {
         match self {
             NodeRef::Crate(c) => Text::from_str(c.status.as_str()),
             NodeRef::Doc(d) => d.effective_status(alloc),
-            NodeRef::Note(n) => Text::from_str(if n.fresh { "fresh" } else { "stale" }),
+            NodeRef::Note(_) => Text::from_str("fact"),
         }
     }
 
@@ -412,7 +385,7 @@ impl<'idx> NodeRef<'idx, '_> {
         }
     }
 
-    fn freshness_multiplier(&self, include_stale: bool) -> f64 {
+    fn status_multiplier(&self) -> f64 {
         match self {
             NodeRef::Crate(c) => match c.status {
                 CrateStatus::Live => 1.05,
@@ -426,18 +399,7 @@ impl<'idx> NodeRef<'idx, '_> {
                 DocStatus::Record => 0.85,
                 DocStatus::Superseded => 0.55,
             },
-            NodeRef::Note(n) => {
-                if !n.fresh {
-                    return if include_stale { 0.70 } else { 0.0 };
-                }
-                match n.kind {
-                    NoteKind::DeadEnd => 1.08,
-                    NoteKind::Gotcha => 1.05,
-                    NoteKind::Invariant => 1.03,
-                    NoteKind::Howto => 1.01,
-                    NoteKind::Baseline => 0.96,
-                }
-            }
+            NodeRef::Note(_) => 1.03,
         }
     }
 }
@@ -525,17 +487,12 @@ fn prepare_corpus<'a, 'idx, 'storage>(
         let mut tf = guard(BTreeMap::new(), alloc);
         let mut wlen = 0.0f64;
         let mut tris = guard(BTreeSet::new(), alloc);
-        add_weighted_tokens(n.note_id.as_str(), 2.5, &mut tf.0, &mut wlen, Some(&mut tris.0));
-        add_weighted_tokens(n.area.as_str(), 2.4, &mut tf.0, &mut wlen, Some(&mut tris.0));
         add_weighted_tokens(n.summary.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
         for t in n.tags.as_slice() {
             add_weighted_tokens(t.as_str(), 2.0, &mut tf.0, &mut wlen, Some(&mut tris.0));
         }
         for p in n.paths.as_slice() {
             add_weighted_tokens(p.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
-        }
-        for sym in n.symbols.as_slice() {
-            add_weighted_tokens(sym.as_str(), 2.5, &mut tf.0, &mut wlen, Some(&mut tris.0));
         }
         add_weighted_tokens(n.detail.as_str(), 1.0, &mut tf.0, &mut wlen, None);
         corpus.push(PreparedDoc { node: NodeRef::Note(n), tf, weighted_len: wlen, trigrams: tris });
@@ -638,8 +595,6 @@ pub fn search<'a>(
         let mut nodes_by_id = BTreeMap::<&str, NodeRef<'_, '_>>::new();
         let mut scored: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
         let mut section_hits: Scratch<'a, SectionHit<'a>> = Scratch::new();
-        let mut stale_counted = BTreeSet::<&str>::new();
-        let mut kb_stale_omitted = 0u32;
 
         let threshold = if opts.dense.is_some() { 0.08 } else { 0.12 };
         let query = opts.query.trim();
@@ -694,7 +649,6 @@ pub fn search<'a>(
                 Some(qvec) => match index.embeddings.cosine(node_id, qvec) {
                     Ok(score) => score.unwrap_or(0.0).max(0.0),
                     Err(error) => {
-                        stale_counted.drop_with(alloc);
                         nodes_by_id.drop_with(alloc);
                         idf.drop_with(alloc);
                         unique_qterms.drop_with(alloc);
@@ -714,14 +668,7 @@ pub fn search<'a>(
                 + weights.dense * dense_sim
                 + exact_boost;
 
-            let mult = doc.node.freshness_multiplier(opts.include_stale);
-            if mult == 0.0 {
-                if raw_score.is_finite() && raw_score >= threshold && stale_counted.insert(node_id) {
-                    kb_stale_omitted = kb_stale_omitted.saturating_add(1);
-                }
-                continue;
-            }
-
+            let mult = doc.node.status_multiplier();
             let combined = raw_score * mult;
 
             // Filter noise (require meaningful lexical or dense match).
@@ -825,10 +772,7 @@ pub fn search<'a>(
                     continue;
                 }
                 if let Some(&node) = nodes_by_id.get(nb.node_id.as_str()) {
-                    let mult = node.freshness_multiplier(opts.include_stale);
-                    if mult == 0.0 {
-                        continue;
-                    }
+                    let mult = node.status_multiplier();
                     let adj = nb.score * mult;
                     let ptr = node.default_ptr(alloc);
                     scored.push(ScoredCand {
@@ -842,50 +786,6 @@ pub fn search<'a>(
                 }
             }
 
-            // Account for stale KB entries that apply to top crate/doc seeds:
-            // count them in `kb_stale_omitted` when `include_stale == false`, or surface them when `true`.
-            for n in index.notes.as_slice() {
-                if n.fresh {
-                    continue;
-                }
-                let mut best_seed: Option<(&str, f64)> = None;
-                for &(sid, sscore) in seeds.as_slice() {
-                    let matches = if let Some(cname) = sid.strip_prefix("crate:") {
-                        note_matches_crate_name(n, cname)
-                    } else if let Some(dpath) = sid.strip_prefix("doc:") {
-                        note_matches_doc_path(n, dpath)
-                    } else {
-                        false
-                    };
-                    if matches && best_seed.map_or(true, |(_, prev)| sscore > prev) {
-                        best_seed = Some((sid, sscore));
-                    }
-                }
-                if let Some((sid, sscore)) = best_seed {
-                    if !opts.include_stale {
-                        if stale_counted.insert(n.id.as_str()) {
-                            kb_stale_omitted = kb_stale_omitted.saturating_add(1);
-                        }
-                    } else if !present.contains(n.id.as_str()) {
-                        let Some(&node) = nodes_by_id.get(n.id.as_str()) else {
-                            continue;
-                        };
-                        let adj = sscore
-                            * EdgeKind::AppliesTo.expansion_weight()
-                            * node.freshness_multiplier(true);
-                        let ptr = n.ptr(alloc);
-                        scored.push(ScoredCand {
-                            node,
-                            score: adj,
-                            match_source: "graph-1hop",
-                            best_ptr: ptr,
-                            via: Some(Text::formatted(format_args!("kb_for({sid})"))),
-                        });
-                        present.insert(n.id.as_str());
-                    }
-                }
-            }
-
             present.drop_with(alloc);
             scored.sort_unstable_by(|a, b| {
                 b.score
@@ -894,12 +794,11 @@ pub fn search<'a>(
             });
         }
 
-        stale_counted.drop_with(alloc);
         nodes_by_id.drop_with(alloc);
         let total_candidates = scored.len();
         let cap = opts.max_hits.max(1);
 
-        // Partition into primary (crate/doc) and KB candidates so fresh KB entries get a reserved
+        // Partition into primary (crate/doc) and KB candidates so KB entries get a reserved
         // budget slice (up to 20% of `budget_tokens`, max 5 entries) without crowding out primary hits.
         let mut primary_cands: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
         let mut kb_cands: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
@@ -916,20 +815,6 @@ pub fn search<'a>(
             primary_cands.truncate(cap);
         }
 
-        kb_cands.sort_unstable_by(|a, b| {
-            let (af, ap) = match a.node {
-                NodeRef::Note(n) => (n.fresh, n.kind.kb_priority()),
-                NodeRef::Crate(_) | NodeRef::Doc(_) => (true, 4),
-            };
-            let (bf, bp) = match b.node {
-                NodeRef::Note(n) => (n.fresh, n.kind.kb_priority()),
-                NodeRef::Crate(_) | NodeRef::Doc(_) => (true, 4),
-            };
-            bf.cmp(&af)
-                .then_with(|| b.score.total_cmp(&a.score))
-                .then_with(|| ap.cmp(&bp))
-                .then_with(|| a.node.id().cmp(b.node.id()))
-        });
         if kb_cands.len() > QUERY_KB_MAX_ENTRIES {
             kb_cands.truncate(QUERY_KB_MAX_ENTRIES);
         }
@@ -987,7 +872,6 @@ pub fn search<'a>(
             opts.query,
             opts.budget_tokens,
             total_candidates,
-            kb_stale_omitted,
             primary_hits,
             kb_hits,
             section_hits,
@@ -1074,18 +958,12 @@ fn note_matches_crate_name(n: &AgentNoteNode<'_>, crate_name: &str) -> bool {
     false
 }
 
-fn note_matches_doc_path(n: &AgentNoteNode<'_>, doc_path: &str) -> bool {
-    n.tags.as_slice().iter().any(|t| t.as_str() == doc_path)
-        || n.paths.as_slice().iter().any(|p| p.as_str() == doc_path)
-}
-
 /// Greedily packs primary hits, reserved KB hits (up to 20% of `budget_tokens`, max 5 entries),
 /// and sections so the rendered `blaze-tab` output fits inside `budget_tokens`.
 fn pack_to_budget<'a>(
     query: &str,
     budget_tokens: usize,
     total_candidates: usize,
-    kb_stale_omitted: u32,
     primary_hits: Scratch<'a, SearchHit<'a>>,
     kb_hits: Scratch<'a, SearchHit<'a>>,
     all_sections: Scratch<'a, SectionHit<'a>>,
@@ -1128,7 +1006,6 @@ fn pack_to_budget<'a>(
             used_tokens: 0,
             total_candidates,
             omitted: total_candidates.saturating_sub(hits.len()),
-            kb_stale_omitted,
             hits,
             sections: kept_sections,
         };
@@ -1292,11 +1169,10 @@ pub fn doc_outline<'a>(index: &CtxIndex<'_>, doc_path: &str, alloc: Alloc<'a>) -
 
 /// Builds a focused subsystem card (`blaze-ctx area <crate-or-topic>`) combining the crate node,
 /// dependencies, reverse dependents, top exports, linked design docs, and a budgeted KB section
-/// (top 5 fresh entries, <= 350 tokens, priority `DeadEnd > Gotcha > Invariant > Howto`).
+/// (top 5 entries, <= 350 tokens).
 pub fn area_report<'a>(
     index: &CtxIndex<'_>,
     target: &str,
-    opts: AreaOpts,
     alloc: Alloc<'a>,
 ) -> Result<AreaReport<'a>, SearchError<'a>> {
     with alloc = alloc {
@@ -1325,10 +1201,6 @@ pub fn area_report<'a>(
             let mut docs_by_id = BTreeMap::new();
             for doc in index.docs.as_slice() {
                 docs_by_id.insert(doc.id.as_str(), doc);
-            }
-            let mut export_names = BTreeSet::new();
-            for ex in c.exports.as_slice() {
-                export_names.insert(ex.name.as_str());
             }
             for d in c.deps.as_slice() {
                 deps.push(Text::from_str(d.as_str()));
@@ -1372,7 +1244,6 @@ pub fn area_report<'a>(
 
             // Collect candidate KB notes: exact path/crate matches first (tier 0), indirect mentions second (tier 1).
             let mut kb_cands = Scratch::new();
-            let mut kb_stale_omitted = 0u32;
             for (idx, n) in index.notes.as_slice().iter().enumerate() {
                 let exact = note_matches_crate_name(n, c.name.as_str())
                     || n.paths.as_slice().iter().any(|p| {
@@ -1384,11 +1255,7 @@ pub fn area_report<'a>(
                 let indirect = !exact
                     && (graph_kb_ids.contains(n.id.as_str())
                         || contains_ci(n.area.as_str(), c.name.as_str())
-                        || contains_ci(n.summary.as_str(), c.name.as_str())
-                        || n.symbols
-                            .as_slice()
-                            .iter()
-                            .any(|sym| export_names.contains(sym.as_str())));
+                        || contains_ci(n.summary.as_str(), c.name.as_str()));
 
                 let tier = if exact {
                     0u8
@@ -1398,15 +1265,10 @@ pub fn area_report<'a>(
                     continue;
                 };
 
-                if !n.fresh && !opts.include_stale {
-                    kb_stale_omitted = kb_stale_omitted.saturating_add(1);
-                    continue;
-                }
                 kb_cands.push((tier, idx, n));
             }
 
             graph_kb_ids.drop_with(alloc);
-            export_names.drop_with(alloc);
             let kb = pack_area_kb(kb_cands)?;
 
             return Ok(AreaReport {
@@ -1422,7 +1284,6 @@ pub fn area_report<'a>(
                 exports,
                 design_docs,
                 kb,
-                kb_stale_omitted,
             });
         }
 
@@ -1446,13 +1307,14 @@ pub fn area_report<'a>(
         }
 
         let mut kb_cands = Scratch::new();
-        let mut kb_stale_omitted = 0u32;
         for (idx, n) in index.notes.as_slice().iter().enumerate() {
             let exact = n.tags.as_slice().iter().any(|t| t.as_str().eq_ignore_ascii_case(clean))
                 || n.paths.as_slice().iter().any(|p| p.as_str().eq_ignore_ascii_case(clean))
                 || n.domain.as_str().eq_ignore_ascii_case(clean);
             let indirect = !exact
-                && (contains_ci(n.area.as_str(), clean) || contains_ci(n.summary.as_str(), clean));
+                && (n.paths.as_slice().iter().any(|p| contains_ci(p.as_str(), clean))
+                    || contains_ci(n.area.as_str(), clean)
+                    || contains_ci(n.summary.as_str(), clean));
             let tier = if exact {
                 0u8
             } else if indirect {
@@ -1460,10 +1322,6 @@ pub fn area_report<'a>(
             } else {
                 continue;
             };
-            if !n.fresh && !opts.include_stale {
-                kb_stale_omitted = kb_stale_omitted.saturating_add(1);
-                continue;
-            }
             kb_cands.push((tier, idx, n));
         }
 
@@ -1482,20 +1340,17 @@ pub fn area_report<'a>(
             exports,
             design_docs,
             kb,
-            kb_stale_omitted,
         })
     }
 }
 
-/// Orders KB candidates by `(match_tier, !fresh, kb_priority, note_id)` and packs up to
+/// Orders KB candidates by `(match_tier, note_id)` and packs up to
 /// [`AREA_KB_MAX_ENTRIES`] entries within [`AREA_KB_BUDGET_TOKENS`] rendered `blaze-tab` tokens.
 fn pack_area_kb<'a>(
     mut cands: Scratch<'a, (u8, usize, &AgentNoteNode<'_>)>,
 ) -> Result<Scratch<'a, AreaNote<'a>>, SearchError<'a>> using alloc: Alloc<'a> {
     cands.sort_unstable_by(|&(ta, ia, na), &(tb, ib, nb)| {
         ta.cmp(&tb)
-            .then_with(|| nb.fresh.cmp(&na.fresh))
-            .then_with(|| na.kind.kb_priority().cmp(&nb.kind.kb_priority()))
             .then_with(|| na.note_id.as_str().cmp(nb.note_id.as_str()))
             .then_with(|| ia.cmp(&ib))
     });
@@ -1506,9 +1361,8 @@ fn pack_area_kb<'a>(
             break;
         }
         kb.push(AreaNote {
-            kind: Text::from_str(n.kind.as_str()),
+            kind: Text::from_str(NodeKind::Fact.as_str()),
             note_id: Text::from_str(n.note_id.as_str()),
-            state: Text::from_str(if n.fresh { "fresh" } else { "stale" }),
             ptr: n.ptr(alloc),
             summary: Text::from_str(n.summary.as_str()),
         });

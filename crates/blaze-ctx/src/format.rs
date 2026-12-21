@@ -111,13 +111,12 @@ pub fn render_value<'a>(
 
 /// Converts a [`SearchResult`] into a tabular [`Value`] (`hits` + `sections` union-schema tables).
 pub fn search_result_to_value<'a>(res: &SearchResult<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut root = Map::with_capacity_in(8, alloc);
+    let mut root = Map::with_capacity_in(7, alloc);
     root.field("query", res.query.as_str().to_value(alloc), alloc);
     root.field("budget_tokens", res.budget_tokens.to_value(alloc), alloc);
     root.field("used_tokens", res.used_tokens.to_value(alloc), alloc);
     root.field("total_candidates", res.total_candidates.to_value(alloc), alloc);
     root.field("omitted", res.omitted.to_value(alloc), alloc);
-    root.field("kb_stale_omitted", res.kb_stale_omitted.to_value(alloc), alloc);
 
     root.field("hits", res.hits.as_slice().to_value(alloc), alloc);
 
@@ -145,11 +144,8 @@ pub fn domain_map_to_value<'a>(
     root.field("notes", total_notes.to_value(alloc), alloc);
     root.field("edges", total_edges.to_value(alloc), alloc);
 
-    let mut kb_map = Map::with_capacity_in(4, alloc);
-    kb_map.field("fresh", kb.fresh.to_value(alloc), alloc);
-    kb_map.field("stale", kb.stale.to_value(alloc), alloc);
-    kb_map.field("dead_ends", kb.dead_ends.to_value(alloc), alloc);
-    kb_map.field("baselines", kb.baselines.to_value(alloc), alloc);
+    let mut kb_map = Map::with_capacity_in(1, alloc);
+    kb_map.field("facts", kb.facts.to_value(alloc), alloc);
     root.field("kb", Value::Map(kb_map), alloc);
 
     root.field("domains", domains.to_value(alloc), alloc);
@@ -200,7 +196,6 @@ pub fn area_to_value<'a>(report: &AreaReport<'_>, alloc: Alloc<'a>) -> Value<All
     root.field("design_docs", report.design_docs.as_slice().to_value(alloc), alloc);
 
     root.field("kb", report.kb.as_slice().to_value(alloc), alloc);
-    root.field("kb_stale_omitted", report.kb_stale_omitted.to_value(alloc), alloc);
 
     Value::Map(root)
 }
@@ -259,10 +254,9 @@ impl<'a> ToValue<Alloc<'a>> for SearchHit<'_> {
 
 impl<'a> ToValue<Alloc<'a>> for AreaNote<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        let mut row = Map::with_capacity_in(5, alloc);
+        let mut row = Map::with_capacity_in(4, alloc);
         row.field("kind", self.kind.as_str().to_value(alloc), alloc);
         row.field("id", self.note_id.as_str().to_value(alloc), alloc);
-        row.field("state", self.state.as_str().to_value(alloc), alloc);
         row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
         row.field("summary", self.summary.as_str().to_value(alloc), alloc);
         Value::Map(row)
@@ -271,7 +265,7 @@ impl<'a> ToValue<Alloc<'a>> for AreaNote<'_> {
 
 impl<'a> ToValue<Alloc<'a>> for DomainSummary<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        let mut row = Map::with_capacity_in(10, alloc);
+        let mut row = Map::with_capacity_in(9, alloc);
         row.field("domain", self.domain.as_str().to_value(alloc), alloc);
         row.field("crates", self.crate_count.to_value(alloc), alloc);
         row.field("live", self.live_crates.to_value(alloc), alloc);
@@ -279,7 +273,6 @@ impl<'a> ToValue<Alloc<'a>> for DomainSummary<'_> {
         row.field("exp", self.experimental_crates.to_value(alloc), alloc);
         row.field("docs", self.doc_count.to_value(alloc), alloc);
         row.field("notes", self.note_count.to_value(alloc), alloc);
-        row.field("kb_fresh", self.kb_fresh.to_value(alloc), alloc);
         row.field("key_crates", self.key_crates.as_slice().to_value(alloc), alloc);
         row.field("key_docs", self.key_docs.as_slice().to_value(alloc), alloc);
         Value::Map(row)

@@ -23,4 +23,5 @@ comptime {
     _ = @import("cli/accel_wire.zig");
     _ = @import("cli/fix.zig");
     _ = @import("cli/repl_cmd.zig");
+    _ = @import("know/mod.zig");
 }

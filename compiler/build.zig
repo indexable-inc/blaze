@@ -56,7 +56,7 @@ fn buildBlaze(b: *std.Build) void {
             "e2e_tests.",         "store.daemon.",    "store.gh_fetch.",        "store.history_tests.", "store.item_",
             "store.store_tests.", "tier0.",           "fast.",                  "x86_64_tests.",        "ir.",
             "main.",              "codegen.aarch64.", "codegen.pe_coff_tests.", "lang.",                "cli.accel_wire.",
-            "sema.",              "l1_frontier.",
+            "sema.",              "l1_frontier.",     "know.",
         } else &.{ "accel.", "codegen.neon_kernels", "valid_store." };
         const runner = b.addRunArtifact(b.addTest(.{ .name = name, .root_module = tests, .filters = selected }));
         if (correctness) {

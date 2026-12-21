@@ -1,76 +1,80 @@
 # blaze
 
-Blaze is a full-stack Rust toolchain and runtime with one fast path across Linux, macOS, Windows, and bare metal.
-Design architectures, primitives, protocols, and interfaces for an unconstrained society of AI agents. Derive the optimum from physics, information theory, and math without assuming human conventions. Take the shortest feasible path from today's hardware.
+Blaze is a Rust compiler, language and standard library built for AI agents. Existing Rust must
+keep working. [The philosophy](docs/philosophy.md) says how to choose between designs. Read it
+once. This page is what to do.
 
-## Five Principles
+## Where things are
 
-1. **Decide by expected value — continuous task DAG & immediate fusion.** Decompose work into file-disjoint tracks with explicit dependencies, launch work as soon as it unblocks, and **never wait for a whole wave to finish** — fuse and land finished disjoint tracks immediately while longer debugging tracks continue. Gate runs over 2m with `.orc` (`build-and-test`); run checks under 30s first. Climb workspaces bottom-up from leaf crates (`depth 0` in `Cargo.lock` topological order) via `blaze climb <workspace> --json` (or `--collect-errors=200` with poison recovery) to rank deduplicated blocker clusters by Bellman EV (`crates_unlocked`, `hits`); assume `E[bugs_left] >= 2` and attack the top 6–10 clusters in parallel — never top-down 1-error serial loops or retrying known-broken commands.
-2. **Keep performance partition-invariant and L1-cache-first.** Overlap work in zero-cost sans-IO cores so cold builds scale with item work and critical-path depth (no crate/file barriers) and incremental cost depends only on changed items and their dependents. Design compilers and emitted binaries around Apple Silicon's `128 KiB` L1D / `192 KiB` L1I (`128 B` lines): reusable per-core `128 KiB` L1D scratch slabs, frontier `@prefetch` (`PRFM PLDL1KEEP`/`PLDL1STRM`), batch-8 MLP lookups, `8 B/inst` compact SoA IR, hot/cold L1I partitioning, `LDNP`/`STNP` non-temporal streaming, 512-bit SME2 / zero-copy GPU offload where bandwidth-bound, zero-ABI IPRA, `NOP`-patched guards, lazy speculative compilation, Futamura runtime specialization, and transitive-`ValId` incremental execution (see [perf-and-tracing](.agents/skills/perf-and-tracing/SKILL.md)).
-3. **Subtract first and default to Blaze type proofs.** Break public APIs freely for cleaner, safer or canonical designs. Use containers with zero allocator bytes and typed `Result`s. Port all workspace callers together and delete outdated or panicking APIs, duplicate paths, wrappers, aliases and compatibility layers. Give each concept one home, compute facts and plans once, refine bounds with `T is P`, and require `#[blaze::verified_by(fn)]` or private-constructor proofs at every sink.
-   - **No public-API stability wall.** In `blaze-2026.11`+, `pub fn` infers unambiguous field-level borrows (`FieldView`), lifetimes, and error unions (`-> Result<T, _>`) just like private functions.
-     Annotate only to clarify a contract or resolve ambiguity, never for semver.
-   - Explain and fix root causes. For gaps types cannot close, add a repo-wide `blaze-lint` rule, `blaze-sim` planted-bug oracle or `dups jank` check before prose.
-4. **Dogfood the whole stack.** Use `blaze` for all builds, checks, tests, and smokes (no `cargo`, Python, or `rustc` builds/fallbacks; reserve `rustc` strictly as a differential output oracle on newly green leaf crates). Prefer JIT and require real sandboxed execution. Optimize one typed core for agents with thin human views.
-5. **Kill only confirmed stalls (and enforce `5 s` per-test JIT watchdogs).** Monitor long builds with non-killing checkpoints and kill only on watchdog evidence of zero progress (0% CPU or deadlocked stack sample)—never hard-timeout a progressing build. Enforce a hard `5 s` per-test timeout in `blaze test` and `blaze climb` so infinite-looping JIT tests never hang a worker.
-   - [Profile immediately](.agents/skills/perf-and-tracing/SKILL.md) when any compiler phase or command exceeds 5 s (warm run > 100 ms). Capture an 8-second stack sample and `blaze --stats`. Fix the frame with the most measured self time first. Never stack unprofiled performance PRs.
-   - **Native Zig compiler & `ValId` artifact boundary.** `blaze` (`compiler/`, Zig `0.17.1`, zero C/LLVM/external linker) emits BLAKE3 `ValId` / SFI artifacts for transitive-`ValId` incremental execution. Store verified builds in `~/.blaze/store` tagged by `(version, git-commit, tree-digest)`.
+| Path | What it is |
+|---|---|
+| `compiler/` | The native compiler, in Zig 0.17.1. New compiler work goes here. |
+| `crates/blaze-std` | `bstd`, the standard library, over the smaller `crates/blaze-*`. |
+| `crates/` (rest) | The older Rust compiler and tools still in use. |
+| `library/` | Rust's own std, vendored. Regenerate its digest after an edit. |
+| `docs/` | [Index](docs/README.md). Each page says whether it is current, a plan or a record. |
+| `agents/know.md` | Hard-won facts, each with a check that it still holds. |
 
-## Non-Negotiables
+Before touching an area, run `blaze know <path or words>`. Load the matching skill from
+`.agents/skills/`, starting with [must_read_blaze](.agents/skills/must_read_blaze/SKILL.md).
 
-- **Types, exhaustiveness, shared cores, and formal OS specs over tests/fuzzing:** Eliminate bug classes by construction first (types, exhaustive enums, shared cores, stronger PL primitives). Even for OS/kernel/storage boundaries (`open`, `fsync`, `rename`, `mmap`, `io_uring`/`kqueue`, `wake_fd`), write a **formal behavioral OS spec** (`requires`/`ensures`/`proof fn` over an abstract kernel/crash model) and **prove** sans-IO runtime/storage code against that spec statically — reserving live runtime tests/DSTs strictly to validate that real host kernels & hardware obey the spec axioms and to measure silicon performance.
-- **Split the 253-crate `blaze-cli` Git-style.** A tiny `blaze` mux dispatches to a core compiler binary (`build`/`check`/`run`/`test` only, ~65–75 crates) or independent binaries (`blaze-repl`, `blaze-mcp`, `blaze-fmt`, `blaze-lint`, `blaze-fetch` for HTTP/TLS/QUIC fetch and publish, `blaze-tui` for VT/TUI, `blaze-ctx`, `blaze-bench`). Keep these subcommands out of the core link. Target 3–4× faster cold core builds alongside the native Zig compiler in `compiler/`.
-- **Workers.** Launch `codex exec --subagents --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for parallel workers. Use `model_reasoning_effort=medium` for hard bugs. The coordinator verifies and lands changes.
-- **Persistent slots.** Assign each file-disjoint worker one idle, clean slot in `/tmp/blaze-slot-1` through `/tmp/blaze-slot-4`. Run `git fetch origin main && git checkout -B <branch> origin/main` there with a fresh branch name. Keep each slot and its own `compiler/.zig-cache` warm between jobs. Never share caches or create throwaway worktrees.
-- **Zig 0.17.1.** Start with the [compiler map](compiler/README.md). In `compiler/`, run `zig build check` (~0.1–6 s, no LLVM codegen or linking), then `zig build test -Dfilter=<topic>` in Debug.
-- On Zig 0.17.1 aarch64-macos, never use `-fno-llvm` (runaway OOM leak) or `-fincremental` (panic at `TODO(MachO2): load archive`).
-- Follow [Idiomatic Zig 0.17.1](.agents/skills/changing-code/SKILL.md#idiomatic-zig-0171).
-- **Debugging.** Prefer blaze-zig’s built-in crash trace (<1 ms) or macOS `~/Library/Logs/DiagnosticReports/*.ips` with `atos`. Only use `timeout 8 lldb`.
-- **Keep modules focused.** Aim for 300–600 LOC. Split by topic before ~1,000 LOC.
-- **One sans-IO compiler world** combines `blaze_build::compiled_world` and `blaze_ty::unified::InternPool`.
-- **One compilation session** in the core compiler uses `blaze_ladder::run::make_one::session::CompileSession` with `own_process` and the `CodeShard::Toolchain` host-`std` shard. Never spawn separate drivers for `build.rs`, proc-macros, LTO, or bootstrap.
-- **One storage primitive** uses `BZEX01` zero-copy mmap extents in `blaze-ids`/`blaze-cas` and `BLPD` dirty-only commits in `blaze-cas`.
-- **Check `tools/homes.txt` before adding any crate, file, or helper.** Run `dups check`, `dups vocab-check`, and `dups jank` before PRs. `tools/gate.txt` enforces `homes all`, `dups vocab-check`, and `dups check`.
-- **Keep blaze-2026.11+ safe by default.** Deny production panics, unchecked indexing and narrowing `as`.
-  Under `edition = "blaze-2026.11"` and later, **both production and test code ban `.unwrap()` and `.expect()`** — use `?` in `Result`-returning tests, `let Ok(x) = ... else { ... }`, `assert_eq!`, or typed index iterators, and never replace `i as u32` with `u32::try_from(i).unwrap()`.
-  Default to `#![forbid(unsafe_code)]`, semantic `Published*` atomics and linear FDs. Bound parsing with `WireSlice::checked_reserve_count` and `Depth<MAX>`.
-  Use `OrderMap` for output and hashes (no unordered `HashMap::iter`), `RelSpan`, `FiniteF32`/`FiniteF64` and `Align`. Deny `wildcard-enum-match` globally. Never use `_ =>` on finite enums. Mark bootstrap crates `#[blaze::stage0]`.
-- **Force the good way in the edition, don't just deny.** Every new `blaze-2026.11`+ feature defaults to the right primitive (0-byte `using alloc` prelude, compiler-inserted `DropWith<Alloc<'_>>` at scope exit, native `fn main() using ...` and `#[blaze::test]` lowering, `comptime fn(...) -> type` in type position, pure-by-default functions), never a lint ban plus manual boilerplate.
-  Reserve `using (...)` for runtime capabilities (`alloc`, `fs`, `net`, `clock`, `out`, `env`, `rand`, `cx`, trait witnesses) and `/ { ... }` for intrinsic compile-time effects (`panic`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`). No overlap or `ALLOC`/`FS`/`NET` in `EffectSet`. See the [edition plan](docs/edition-force-good-way.md).
-  - **Seven orthogonal primitives.** Use `using`/`with` for capabilities, `/` + `.do` for effects and suspension, `linear` + automatic `DropWith` for obligations, `T is PAT` + contracts + `?` in `const` for refinements and validation, `comptime fn(...) -> type` + `reflect` for metaprogramming, contracts + `proof fn` + `ghost` for verification, and `A | B` for error and value unions.
-  - **Three verification primitives.** Write `requires(...)`/`ensures(...)` contracts, erased `proof fn` lemmas and trait/quotient laws, and erased `ghost fn`, `ghost let` or `ghost { ... }` helpers and values.
-    Replace `law ...: ...;` and `proof name(...) {}` with `proof fn assoc(...) ensures(...);` in the trait and `proof fn assoc(...) {}` in the impl. Migrate `spec fn` to pure `fn` or `ghost fn`.
-  - **One canonical way per concept.** Once `/` and pure-by-default functions are wired, delete and ban `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
-    Replace inferred `.Variant`, Elvis `?:` and interpolation `f"..."` with `Enum::Variant`, `Option`/`Result` combinators or `match`, and macro-free `bstd::fmt::format`/`println`, respectively. Keep `|>` and postfix `.match`.
-    Collapse `ABox`/`CapVec`/`blaze_own::Vec<T, A>`/`LinearGuard` into one `bstd::Vec`/`Box`/`Soa` family.
-  - **Use general PL primitives.** Never add `const_*` duplicates (`const_parse`, `const_new`), `::lit()` or `Safe*`. Default to `RelPath`, `Url`, `EnvVar`. Reserve `Raw*` for untrusted types. In `const`, failed `?` is a compile error. Discharge `requires(...)` at consteval. Never allow `.unwrap()` in `const`.
-  - **Zero `const fn`/`const trait`/`~const` coloring in `blaze-2026.11`+.** Pure functions (`using () / {}` or `using alloc / {}`) are compile-time evaluable. Reserve `const` for values and blocks (`const P: RelPath = "...".parse()?;`).
-  - **Deny `async`/`.await` in `blaze-2026.11`+.** Use `/ {suspend}` (or `/ e`) + `.do` + `machine`/`Cx::scope`/passive `wait_any`. No `Pin`/`Future` or destructive `select!`.
-  - **Check integer arithmetic in debug and release.** For `+`, `-` and `*`, prove bounds with `T is lo..=hi` or check and trap on overflow. Require explicit `.wrapping_*` or `.saturating_*`.
-  - **Name arguments** when two or more adjacent parameters share a type.
-  - **Ban glob imports** (`use foo::*`) outside the edition prelude.
-  - **Default diagnostics** include a typed witness and a machine-applicable fix.
-- **No silent fallbacks or stubs.** Preserve causes with `ErrA | ErrB`. Never swallow errors via `.ok()` or `continue`. Name what broke and where. Lead replies with any compile failure or unchecked item.
-- **Type effects.** Distinguish `Scratch` and `Stretch` by type under `using alloc`. Omit `using` and `/` for pure transforms (pure `/ {}`, zero external capabilities). Keep `using fs` and `using env` in drivers so daemons and tests share deterministic sans-IO cores.
-- **Use primitives.** Build features in `bstd` with `comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, or `#[blaze::linear]`. Change the compiler only to add or strengthen a general primitive that `bstd` cannot express.
-- **Protect the shared store.** Stop and fix a broken `~/.blaze/store` as P0. Never bypass it with a scratch `/tmp` home.
-- **Mac landing.** The fast correctness gate is `(cd compiler && zig build test && zig fmt --check .)`. Run `zig build test-bench` only for changes to `ood/`, `ood2/` or `codegen/`, or for releases. Run ReleaseFast and the three-OS check once, only after the final rebase and only when installing `blaze-zig` or changing OS, codegen or release paths. Skip normal PR CI and admin-merge immediately (`gh pr merge --squash --admin --delete-branch`). Stable releases (`v0.x`, `v1.0`, `release/*`) require green three-OS and ecosystem `stable-required` CI before publishing.
+## How to work
 
-## Communication
+- **Decide and act.** Pick the best long-term design, say which you chose and why, and build it.
+  Breaking our own interfaces is fine if every caller moves in the same change.
+- **Finish the switch.** A new path is done when a real command uses it and the old one is gone.
+- **Fix the cause.** Prefer a type, then a lint or simulation, then a test. A written rule is last.
+- **Search before adding.** Check [tools/homes.txt](tools/homes.txt) for the one home of a concept.
+  If a second copy exists, merge them.
+- **Work in parallel in one tree.** Give each writer its own files and an exact brief. Writers edit
+  without building or running git. One person then builds once and fixes what broke.
+- **Land small finished pieces early.** Open a pull request with what you checked, then
+  `gh pr merge --squash --admin --delete-branch`. Never push to `main` directly.
+- **Leave others' work alone.** No `git stash` in a shared checkout, and look before you delete.
 
-- Write dry, plain replies (3–6 lines by default). Omit filler, padding, status walls, internal IDs, hashes, and plumbing. Explain why, correct misconceptions early, and never narrate these rules.
-- Lead status with progress fractions (`5/130 crates`). Give elapsed time, completed work, remaining challenges, and ETAs extrapolated from recent progress. Use a short Mermaid DAG when helpful for parallel plans.
-- Mark warm runs and timings with `🔅`, cold with `🧊`. Use no other emoji.
+## Checks
 
-## Code Review Red Lines
+| When | Run in `compiler/` |
+|---|---|
+| While editing | `zig build check`, then `zig build test -Dfilter=<topic>` |
+| Before landing | `zig build test && zig fmt --check .` |
+| Code generation or kernels changed | also `zig build test-bench` |
+| Installing, releasing, or OS or codegen changes | also ReleaseFast and all three systems, once, after the last rebase |
 
-- **Prevent O(items × workspace).** Every verified record handle exposes its precomputed `ContentId`. Never rehash record bytes for keys or fingerprints. Explicit crate/session parent types own shared immutable caches and snapshots, never bodies or items. Gate per-body and per-item hot paths with `perfladder` in `< 30s` (`N = 10` vs `N = 100`, `α̂ <= 1.15`, `O(1)` bytes hashed and outlined per item).
-- **Fail closed.** Require proof of a complete walk (`ExhaustedWorklist`) to infer or cache a negative result. Never negative-cache a transient `InfraMiss`. Return typed `Limit` on depth or step exhaustion. Owners must carry irreversible transitions and obligations across `?` in `#[blaze::linear]` tokens or variants (`TxState::Publishing`, `ReadProgress`), never bare `bool` flags.
-- **Prove rewrites and protocols.** Use refinement types (`T is P`, e.g. `imm12: u16 is 0..64`) for single-value domain bounds. Express relational invariants on pure bitvector/LIR rewrites, bounds and offset math, `unsafe` code, and small protocol state machines with native `requires`/`ensures`/`invariant`/`decreases` clauses and `-> (r: T)`. Run deterministic, fixed-fuel, fixed-seed `blaze prove` / `blaze check --verify` (zero wall-clock timeouts, never Z3), paired with `< 5 s` runtime tests and `blaze-sim` differential oracles. On `Unknown(ProofHint)`, add the suggested `invariant`, `ensures`, or lemma. Never drop the contract.
-- **Correctness and trust.** Reject broken Rust semantics, undocumented `unsafe`, unverified fetched bytes or `(summary, bytes)` pairs, and hand-assembled, incomplete or machine-local cache keys.
-- **Edition and target checks.** Reject ambiguous `Option<T>` or `Default` for authority, edition or target layout. Never downgrade hard edition errors to advisory lints or scan raw tokens across attribute trees.
-- **No duplicates or dead islands.** Reject duplicate drivers, worlds, stores, or helpers, stubs, fallbacks, swallowed errors, code with no live caller, and leftover scaffolding.
-- **Durability, sandbox and secrets.** Reject concurrent, durable, or deleting code without crash/interleaving simulation tests, unsandboxed user code, and exposed secrets.
+For Rust code use `blaze`, not `cargo`. `rustc` is only for comparing results. The native
+`blaze check` does not check function bodies yet, so a pass there proves less than it says. Run
+the code or its tests. More in [build-and-test](.agents/skills/build-and-test/SKILL.md).
 
----
-Rationale, architecture tradeoffs, and full skill index: [AGENTS.explanation.md](AGENTS.explanation.md) · domain rules: `.agents/skills/*/SKILL.md`.
+Run at most three heavy builds at once on the Mac. Linux work goes in an ix virtual machine.
+
+## Code
+
+- **Rust editions keep their meaning.** New features work in every edition. Changes that break
+  valid Rust go only in the [blaze edition](docs/plan/design/edition.md).
+- **Say what a function needs.** Pass allocators, files, clocks and networks as arguments. New code
+  uses `bstd`, with no `std` and no global allocator.
+- **Keep decisions apart from I/O.** Write a pure state machine, and a thin driver that runs it.
+- **Return typed errors** that name the thing that failed. No panics in production, no swallowed
+  errors, no fallback and no stub. Refuse by name instead.
+- **Match every case** of a finite enum. No `_ =>`.
+- **Check sizes and arithmetic** that come from outside before allocating or indexing.
+- **Give `unsafe` a written proof**, and keep it in the few crates meant for it.
+- **Do work per item, never per crate.** An edit's cost must not grow with the size of the project.
+  Hash bytes once and pass the identity along.
+- **Never save "no" from an unfinished search,** and never build a cache key that leaves out an input.
+- **Test what can lose data** by simulating crashes and every order of events.
+- **Split files by topic** when they stop being about one thing.
+
+## Never
+
+- Run Hypervisor.framework or `hvbox` on the Mac. It crashed the kernel.
+- Run user code, build scripts or macros outside the sandbox.
+- Point `HOME` at a scratch folder to get past a broken `~/.blaze/store`. Stop and fix the store.
+- Use an AWS machine, or put a secret or private code in public output.
+- Report a check, benchmark or feature as working when part of it was skipped.
+
+## Replies
+
+Lead with what failed or what is unfinished. Then say what changed and why, in three to six plain
+lines. Mark timings 🔅 warm or 🧊 cold, with the core count. Use no other emoji, and leave out
+hashes and internal names.
