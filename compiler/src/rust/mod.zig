@@ -1,4 +1,5 @@
 //! See README.md.
+const std = @import("std");
 pub const ids = @import("ids.zig");
 pub const tokens = @import("syntax/tokens.zig");
 pub const tree = @import("syntax/tree.zig");
@@ -7,6 +8,9 @@ pub const intern = @import("intern.zig");
 pub const ty = @import("types/ty.zig");
 pub const defs = @import("names/defs.zig");
 pub const query = @import("items/query.zig");
+pub const hir = @import("body/hir.zig");
+pub const typed = @import("body/typed.zig");
+pub const graph = @import("flow/graph.zig");
 
 test {
     _ = ids;
@@ -17,4 +21,6 @@ test {
     _ = ty;
     _ = &defs.Row;
     _ = &query.SelfKey.of;
+    // Contracts without users yet: resolve every field type.
+    inline for (.{ hir.Node, hir.PatNode, hir.Stmt, hir.Body, hir.Closure, hir.Format, hir.Asm, typed.Typed, typed.Adjust, typed.Closure, typed.Fault, graph.Body, graph.Statement, graph.Terminator, graph.BlockInfo, graph.Projection }) |T| _ = @sizeOf(T);
 }
