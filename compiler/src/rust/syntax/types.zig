@@ -1,0 +1,303 @@
+//! Types and signatures share parameter parsing with item declarations.
+const P = @import("parse.zig").Parser;
+const E = @import("parse.zig").Error;
+const t = @import("tree.zig");
+const Tag = @import("tokens.zig").Tag;
+const paths = @import("paths.zig");
+const patterns = @import("patterns.zig");
+const expr = @import("expr.zig");
+
+pub fn ty(p: *P) E!t.Index {
+    return parse(p, true);
+}
+
+pub fn noPlus(p: *P) E!t.Index {
+    return parse(p, false);
+}
+
+pub fn cast(p: *P) E!t.Index {
+    return noPlus(p);
+}
+
+fn parse(p: *P, plus: bool) E!t.Index {
+    try p.enter();
+    defer p.leave();
+    const at = p.at();
+    const base = try primary(p, plus);
+    if (p.word("is")) {
+        _ = p.bump();
+        return p.add(at, .{ .ty_pattern = .{ .ty = base, .pat = try patterns.single(p) } });
+    }
+    return base;
+}
+
+fn primary(p: *P, plus: bool) E!t.Index {
+    const at = p.at();
+    switch (p.tag()) {
+        .open_none => {
+            _ = p.bump();
+            const inner = try ty(p);
+            _ = try p.expect(.close_none);
+            return inner;
+        },
+        .bang => return p.add(p.bump(), .{ .ty_never = .{} }),
+        .amp, .amp_amp => {
+            _ = try p.expect(.amp);
+            const lifetime = takeLifetime(p);
+            const mutability = takeMut(p);
+            return p.add(at, .{ .ty_ref = .{ .lifetime = lifetime, .mutability = mutability, .ty = try noPlus(p) } });
+        },
+        .star => {
+            _ = p.bump();
+            const mutability = takeMut(p);
+            if (mutability == .not) _ = try p.expect(.kw_const);
+            return p.add(at, .{ .ty_ptr = .{ .mutability = mutability, .ty = try noPlus(p) } });
+        },
+        .l_bracket => {
+            _ = p.bump();
+            const elem = try ty(p);
+            if (p.eat(.r_bracket)) return p.add(at, .{ .ty_slice = .{ .elem = elem } });
+            _ = try p.expect(.semi);
+            const len = try expr.expr(p);
+            _ = try p.expect(.r_bracket);
+            return p.add(at, .{ .ty_array = .{ .elem = elem, .len = len } });
+        },
+        .l_paren => return tuple(p, plus),
+        .kw_impl => {
+            _ = p.bump();
+            return p.add(at, .{ .ty_impl = .{ .bounds = try objectBounds(p, plus) } });
+        },
+        .kw_unsafe => if (p.peek(1) == .lt) {
+            _ = p.bump();
+            const binder = try paths.params(p);
+            return p.add(at, .{ .ty_unsafe_binder = .{ .binder = binder, .ty = try parse(p, plus) } });
+        },
+        .lifetime, .question, .kw_async => return p.add(at, .{ .ty_dyn = .{ .bounds = try objectBounds(p, plus), .bare = .yes } }),
+        else => {},
+    }
+    if (p.word("_")) return p.add(p.bump(), .{ .ty_infer = .{} });
+    if (p.word("typeof")) {
+        _ = p.bump();
+        _ = try p.expect(.l_paren);
+        const value = try expr.expr(p);
+        _ = try p.expect(.r_paren);
+        return p.add(at, .{ .ty_typeof = .{ .value = value } });
+    }
+    if (p.tag() == .kw_dyn or (p.word("dyn") and dynIn2015(p.peek(1)))) {
+        _ = p.bump();
+        if (p.tag() == .star) return p.fail("unsupported dyn* type");
+        return p.add(at, .{ .ty_dyn = .{ .bounds = try objectBounds(p, plus), .bare = .no } });
+    }
+    const has_binder = p.tag() == .kw_for;
+    const binder = if (has_binder) try paths.binder(p) else t.List{};
+    switch (p.tag()) {
+        .kw_unsafe, .kw_extern, .kw_fn => return function(p, at, binder),
+        else => {},
+    }
+    const path = try paths.path(p, .ty);
+    if (!has_binder and p.eat(.bang)) {
+        const open = p.at();
+        return p.add(at, .{ .ty_macro = .{ .path = path, .open = open, .args = try p.group() } });
+    }
+    if (has_binder or (plus and p.tag() == .plus)) return bareObject(p, plus, at, path, binder);
+    return p.add(at, .{ .ty_path = .{ .path = path } });
+}
+
+fn takeLifetime(p: *P) t.OptToken {
+    return if (p.tag() == .lifetime) p.opt(p.bump()) else .none;
+}
+
+fn takeMut(p: *P) t.Mutability {
+    return if (p.eat(.kw_mut)) .mut else .not;
+}
+
+fn dynIn2015(next: Tag) bool {
+    return switch (next) {
+        .kw_for, .kw_Self, .kw_self, .kw_super, .kw_crate, .lifetime, .question => true,
+        else => @import("tokens.zig").isIdentLike(next),
+    };
+}
+
+fn tuple(p: *P, plus: bool) E!t.Index {
+    const at = p.bump();
+    if (p.eat(.r_paren)) return p.add(at, .{ .ty_tuple = .{ .elems = .{} } });
+    const first = try ty(p);
+    if (p.eat(.r_paren)) {
+        if (plus and p.tag() == .plus and p.tree.tag(first) == .ty_path) return bareObject(p, plus, at, p.tree.as(.ty_path, first).path, .{});
+        return p.add(at, .{ .ty_paren = .{ .ty = first } });
+    }
+    const mark = p.mark();
+    try p.push(first);
+    while (p.eat(.comma) and p.tag() != .r_paren) try p.push(try ty(p));
+    _ = try p.expect(.r_paren);
+    return p.add(at, .{ .ty_tuple = .{ .elems = try p.finish(mark) } });
+}
+
+fn bareObject(p: *P, plus: bool, at: t.Token, path: t.Index, binder: t.List) E!t.Index {
+    const first = try p.add(at, .{ .bound_trait = .{ .binder = binder, .flags = .{}, .path = path } });
+    const bounds = if (plus) try paths.moreBounds(p, first) else try p.tree.addList(p.a, &.{first});
+    return p.add(at, .{ .ty_dyn = .{ .bounds = bounds, .bare = .yes } });
+}
+
+fn objectBounds(p: *P, plus: bool) E!t.List {
+    const first = try paths.singleBound(p);
+    if (plus) return paths.moreBounds(p, first);
+    return p.tree.addList(p.a, &.{first});
+}
+
+fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
+    var flags: t.FnFlags = .{};
+    flags.is_unsafe = p.eat(.kw_unsafe);
+    flags.is_extern = p.eat(.kw_extern);
+    const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) p.opt(p.bump()) else .none;
+    _ = try p.expect(.kw_fn);
+    const params = try parameters(p, &flags, true);
+    const ret = if (p.eat(.arrow)) try noPlus(p) else t.Index.none;
+    return p.add(at, .{ .ty_fn = .{ .binder = binder, .flags = flags, .abi = abi, .params = params, .ret = ret } });
+}
+
+pub fn parameters(p: *P, flags: *t.FnFlags, bare: bool) E!t.List {
+    _ = try p.expect(.l_paren);
+    const mark = p.mark();
+    var first = true;
+    while (p.tag() != .r_paren) {
+        if (flags.variadic) return p.fail("variadic parameter must be last");
+        const attrs = try @import("attrs.zig").attrs(p, false);
+        if (first and !bare and isReceiver(p)) {
+            try p.push(try receiver(p, attrs));
+        } else {
+            try p.push(try parameter(p, attrs, flags, bare));
+        }
+        first = false;
+        if (!p.eat(.comma)) break;
+    }
+    _ = try p.expect(.r_paren);
+    return p.finish(mark);
+}
+
+fn isReceiver(p: *P) bool {
+    var i: u32 = 0;
+    if (p.tag() == .amp) {
+        i += 1;
+        if (p.peek(i) == .lifetime) i += 1;
+    }
+    if (p.peek(i) == .kw_mut) i += 1;
+    return p.peek(i) == .kw_self and p.peek(i + 1) != .colon_colon;
+}
+
+fn receiver(p: *P, attrs: t.List) E!t.Index {
+    const at = p.at();
+    const ref = p.eat(.amp);
+    const lifetime = if (ref) takeLifetime(p) else t.OptToken.none;
+    const mutability = takeMut(p);
+    const name = try p.expect(.kw_self);
+    const typ = if (!ref and p.eat(.colon)) try ty(p) else try p.add(name, .{ .ty_self_implicit = .{} });
+    return p.add(at, .{ .param_self = .{
+        .attrs = attrs,
+        .by_ref = if (ref) .yes else .no,
+        .lifetime = lifetime,
+        .mutability = mutability,
+        .ty = typ,
+    } });
+}
+
+fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, bare: bool) E!t.Index {
+    const at = p.at();
+    var pat: t.Index = .none;
+    if (p.tag() != .dot_dot_dot and (if (bare) p.peek(1) == .colon else namedParameter(p))) {
+        pat = try patterns.single(p);
+        _ = try p.expect(.colon);
+    }
+    flags.variadic = p.eat(.dot_dot_dot);
+    const typ = if (flags.variadic) t.Index.none else try ty(p);
+    return p.add(at, .{ .param = .{ .attrs = attrs, .pat = pat, .ty = typ } });
+}
+
+// A 2015 trait declaration can start a parameter with a type. Distinguish
+// patterns by a top-level colon without speculatively building two subtrees.
+fn namedParameter(p: *P) bool {
+    if (p.peek(1) == .colon or p.tokens.editionAt(p.pos) != .rust2015) return true;
+    var depth: u32 = 0;
+    var i: u32 = 0;
+    while (true) : (i += 1) {
+        const tag = p.peek(i);
+        switch (tag) {
+            .eof => return false,
+            .l_paren, .l_brace, .l_bracket, .open_none => depth += 1,
+            .r_paren, .r_brace, .r_bracket, .close_none => if (depth == 0) return false else {
+                depth -= 1;
+            },
+            .colon => if (depth == 0) return true,
+            .lt, .shl, .kw_fn, .comma, .lifetime, .star => if (depth == 0) return false,
+            else => {},
+        }
+    }
+}
+
+test "rust.syntax type forms and parameter boundaries" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Symbols = @import("../symbols.zig").Symbols;
+    const syms = try a.create(Symbols);
+    defer a.destroy(syms);
+    try syms.init(a);
+    defer syms.deinit();
+    const cases = [_]struct { []const u8, t.Tag }{
+        .{ "for<'a> unsafe extern \"C\" fn(x: &'a T, *const U, ...) -> !", .ty_fn },
+        .{ "for<'a> F(&'a T) -> U + G", .ty_dyn },
+        .{ "dyn A<B = C> + 'a", .ty_dyn },
+        .{ "impl A + use<'a, T>", .ty_impl },
+        .{ "unsafe<'a> &'a T", .ty_unsafe_binder },
+        .{ "T is 1..=3", .ty_pattern },
+        .{ "[&&mut T; N + 1]", .ty_array },
+        .{ "(A<B<C>>,)", .ty_tuple },
+        .{ "(A<B<C>>)", .ty_paren },
+    };
+    for (cases) |case| {
+        const tokens = try @import("source.zig").lex(arena.allocator(), syms, case[0], .rust2024);
+        var result = try @import("parse.zig").parse(a, &tokens, .whole_ty, 0);
+        defer result.tree.deinit(a);
+        if (result.tree.errors.items.len != 0) {
+            std.debug.print("{s} at {d}: {s}\n", .{ case[0], result.end, result.tree.errors.items[0].message });
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(case[1], result.tree.tag(result.node));
+        if (case[1] == .ty_fn) {
+            const f = result.tree.as(.ty_fn, result.node);
+            try std.testing.expect(f.flags.is_unsafe and f.flags.is_extern and f.flags.variadic);
+            try std.testing.expectEqual(1, f.binder.len);
+            try std.testing.expectEqual(3, f.params.len);
+            try std.testing.expectEqual(t.Tag.ty_never, result.tree.tag(f.ret));
+        }
+    }
+}
+
+test "rust.syntax 2015 anonymous parameters retain type and receiver syntax" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Symbols = @import("../symbols.zig").Symbols;
+    const syms = try a.create(Symbols);
+    defer a.destroy(syms);
+    try syms.init(a);
+    defer syms.deinit();
+    const tokens = try @import("source.zig").lex(arena.allocator(), syms, "fn f(&'a mut self, T, &U, (V, W), fn(x: Z), (x, y): (A, B));", .rust2015);
+    var result = try @import("parse.zig").parse(a, &tokens, .item, 0);
+    defer result.tree.deinit(a);
+    try std.testing.expectEqual(0, result.tree.errors.items.len);
+    const tree = &result.tree;
+    const params = tree.list(tree.as(.item_fn, result.node).params);
+    try std.testing.expectEqual(6, params.len);
+    const self = tree.as(.param_self, params[0]);
+    try std.testing.expect(self.by_ref == .yes and self.mutability == .mut and self.lifetime != .none);
+    const expected = [_]t.Tag{ .ty_path, .ty_ref, .ty_tuple, .ty_fn };
+    for (expected, params[1..5]) |tag, idx| {
+        const param = tree.as(.param, idx);
+        try std.testing.expectEqual(t.Index.none, param.pat);
+        try std.testing.expectEqual(tag, tree.tag(param.ty));
+    }
+    try std.testing.expectEqual(t.Tag.pat_tuple, tree.tag(tree.as(.param, params[5]).pat));
+}

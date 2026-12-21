@@ -1,0 +1,317 @@
+//! Paths, generic arguments, parameters and predicates.
+const P = @import("parse.zig").Parser;
+const E = @import("parse.zig").Error;
+const t = @import("tree.zig");
+const Tag = @import("tokens.zig").Tag;
+const types = @import("types.zig");
+const expr = @import("expr.zig");
+const attrs = @import("attrs.zig").attrs;
+
+pub const Mode = enum { ty, expr, simple };
+fn lt(tag: Tag) bool {
+    return tag == .lt or tag == .shl;
+}
+fn gt(tag: Tag) bool {
+    return switch (tag) {
+        .gt, .gt_eq, .shr, .shr_eq => true,
+        else => false,
+    };
+}
+
+fn segmentName(p: *P) E!t.Token {
+    return switch (p.tag()) {
+        .kw_self, .kw_Self, .kw_super, .kw_crate => p.bump(),
+        else => p.name(),
+    };
+}
+
+pub fn path(p: *P, mode: Mode) E!t.Index {
+    const at = p.at();
+    const mark = p.mark();
+    var qself: t.Index = .none;
+    var trait_len: u32 = 0;
+    var global = false;
+    if (mode != .simple and lt(p.tag())) {
+        _ = try p.expect(.lt);
+        qself = try types.ty(p);
+        if (p.eat(.kw_as)) {
+            global = p.eat(.colon_colon);
+            try segments(p, .ty);
+            trait_len = @intCast(p.mark() - mark);
+        }
+        _ = try p.expect(.gt);
+        _ = try p.expect(.colon_colon);
+    } else global = p.eat(.colon_colon);
+    try segments(p, mode);
+    return p.add(at, .{ .path = .{
+        .global = if (global) .yes else .no,
+        .qself = qself,
+        .trait_len = trait_len,
+        .segments = try p.finish(mark),
+    } });
+}
+
+fn segments(p: *P, mode: Mode) E!void {
+    while (true) {
+        const name = try segmentName(p);
+        var args: t.Index = .none;
+        if (mode != .simple) {
+            const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
+            if (fish) _ = p.bump();
+            if (fish or mode == .ty) {
+                if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
+            }
+        }
+        try p.push(try p.add(name, .{ .segment = .{ .args = args } }));
+        if (p.tag() != .colon_colon) break;
+        if (mode == .simple and (p.peek(1) == .star or p.peek(1) == .l_brace)) break;
+        _ = p.bump();
+    }
+}
+
+fn parens(p: *P) E!t.Index {
+    const at = p.bump();
+    if (p.eat(.dot_dot)) {
+        _ = try p.expect(.r_paren);
+        return p.add(at, .{ .rtn_args = .{} });
+    }
+    const mark = p.mark();
+    while (p.tag() != .r_paren) {
+        try p.push(try types.ty(p));
+        if (!p.eat(.comma)) break;
+    }
+    _ = try p.expect(.r_paren);
+    const inputs = try p.finish(mark);
+    const output = if (p.eat(.arrow)) try types.noPlus(p) else t.Index.none;
+    return p.add(at, .{ .paren_args = .{ .inputs = inputs, .output = output } });
+}
+
+pub fn angles(p: *P) E!t.Index {
+    try p.enter();
+    defer p.leave();
+    const at = try p.expect(.lt);
+    const mark = p.mark();
+    while (!gt(p.tag())) {
+        try p.push(try argument(p));
+        if (!p.eat(.comma)) break;
+    }
+    _ = try p.expect(.gt);
+    return p.add(at, .{ .angle_args = .{ .args = try p.finish(mark) } });
+}
+
+fn argument(p: *P) E!t.Index {
+    const at = p.at();
+    if (p.eat(.lifetime)) return p.add(at, .{ .lifetime = .{} });
+    if (p.ident() and (p.peek(1) == .eq or p.peek(1) == .colon)) {
+        _ = p.bump();
+        return assoc(p, at, .none);
+    }
+    const value = try typeOrConst(p);
+    if (p.tag() != .eq and p.tag() != .colon) return value;
+
+    // A generic associated binding and a path type share the whole prefix.
+    if (p.tree.tag(value) != .ty_path) return p.fail("expected associated item name");
+    const prefix = p.tree.as(.path, p.tree.as(.ty_path, value).path);
+    if (prefix.global == .yes or prefix.qself != .none or prefix.segments.len != 1) return p.fail("expected single associated item name");
+    const segment = p.tree.list(prefix.segments)[0];
+    const args = p.tree.as(.segment, segment).args;
+    // Arguments precede the segment. Discard only its enclosing
+    // segment, path and type, including the one-element segment list.
+    p.tree.rows.len = @backingInt(segment);
+    p.tree.extra.shrinkRetainingCapacity(prefix.segments.start);
+    return assoc(p, at, args);
+}
+
+fn assoc(p: *P, name: t.Token, args: t.Index) E!t.Index {
+    if (p.eat(.colon)) return p.add(name, .{ .assoc_bound = .{ .name = name, .args = args, .bounds = try bounds(p) } });
+    _ = try p.expect(.eq);
+    return p.add(name, .{ .assoc_eq = .{ .name = name, .args = args, .value = try typeOrConst(p) } });
+}
+
+fn typeOrConst(p: *P) E!t.Index {
+    if (p.literal() or p.tag() == .minus or p.tag() == .l_brace) return constArgument(p);
+    return types.ty(p);
+}
+
+fn constArgument(p: *P) E!t.Index {
+    const at = p.at();
+    const value = if (p.tag() == .l_brace)
+        try @import("stmts.zig").block(p, .plain, .none)
+    else if (p.tag() == .minus or p.literal())
+        try expr.literal(p)
+    else
+        try p.add(at, .{ .expr_path = .{ .path = try path(p, .expr) } });
+    return p.add(at, .{ .arg_const = .{ .value = value } });
+}
+
+pub fn params(p: *P) E!t.List {
+    if (!p.eat(.lt)) return .{};
+    try p.enter();
+    defer p.leave();
+    const mark = p.mark();
+    while (!gt(p.tag())) {
+        try p.push(try parameter(p));
+        if (!p.eat(.comma)) break;
+    }
+    _ = try p.expect(.gt);
+    return p.finish(mark);
+}
+
+fn parameter(p: *P) E!t.Index {
+    const annotations = try attrs(p, false);
+    const at = p.at();
+    if (p.eat(.lifetime)) {
+        return p.add(at, .{ .param_lifetime = .{
+            .attrs = annotations,
+            .name = at,
+            .bounds = if (p.eat(.colon)) try outlives(p) else .{},
+        } });
+    }
+    if (p.eat(.kw_const)) {
+        const name = try p.name();
+        _ = try p.expect(.colon);
+        const ty = try types.ty(p);
+        return p.add(at, .{ .param_const = .{
+            .attrs = annotations,
+            .name = name,
+            .ty = ty,
+            .default = if (p.eat(.eq)) try constArgument(p) else .none,
+        } });
+    }
+    const name = try p.name();
+    const limits: t.List = if (p.eat(.colon)) try bounds(p) else .{};
+    return p.add(at, .{ .param_type = .{
+        .attrs = annotations,
+        .name = name,
+        .bounds = limits,
+        .default = if (p.eat(.eq)) try types.ty(p) else .none,
+    } });
+}
+
+pub fn binder(p: *P) E!t.List {
+    if (!p.eat(.kw_for)) return .{};
+    if (p.tag() != .lt) return p.fail("expected lifetime binder");
+    return params(p);
+}
+
+fn outlives(p: *P) E!t.List {
+    const mark = p.mark();
+    while (p.tag() == .lifetime) {
+        const tok = p.bump();
+        try p.push(try p.add(tok, .{ .bound_outlives = .{ .lifetime = tok } }));
+        if (!p.eat(.plus)) break;
+    }
+    return p.finish(mark);
+}
+
+fn endsBounds(p: *P) bool {
+    return switch (p.tag()) {
+        .comma, .eq, .semi, .l_brace, .r_brace, .kw_where, .r_paren, .r_bracket, .eof, .fat_arrow, .pipe, .pipe_pipe => true,
+        else => gt(p.tag()),
+    };
+}
+
+pub fn bounds(p: *P) E!t.List {
+    if (endsBounds(p)) return .{};
+    return moreBounds(p, try singleBound(p));
+}
+
+pub fn moreBounds(p: *P, first: t.Index) E!t.List {
+    const mark = p.mark();
+    try p.push(first);
+    while (p.eat(.plus) and !endsBounds(p)) try p.push(try singleBound(p));
+    return p.finish(mark);
+}
+
+pub fn singleBound(p: *P) E!t.Index {
+    try p.enter();
+    defer p.leave();
+    const at = p.at();
+    if (p.eat(.lifetime)) return p.add(at, .{ .bound_outlives = .{ .lifetime = at } });
+    if (p.eat(.kw_use)) {
+        _ = try p.expect(.lt);
+        const mark = p.mark();
+        while (!gt(p.tag())) {
+            try p.push(if (p.tag() == .lifetime) try p.add(p.bump(), .{ .lifetime = .{} }) else try path(p, .simple));
+            if (!p.eat(.comma)) break;
+        }
+        _ = try p.expect(.gt);
+        return p.add(at, .{ .bound_use = .{ .args = try p.finish(mark) } });
+    }
+    const paren = p.eat(.l_paren);
+    var bind = try binder(p);
+    var flags: t.BoundFlags = .{};
+    if (p.eat(.l_bracket)) {
+        _ = try p.expect(.kw_const);
+        _ = try p.expect(.r_bracket);
+        flags.maybe_const = true;
+    } else if (p.eat(.tilde)) {
+        _ = try p.expect(.kw_const);
+        flags.maybe_const = true;
+    } else flags.is_const = p.eat(.kw_const);
+    flags.maybe = p.eat(.question);
+    flags.negative = p.eat(.bang);
+    flags.is_async = p.eat(.kw_async);
+    if (bind.len == 0 and p.tag() == .kw_for) bind = try binder(p);
+    const trait = try path(p, .ty);
+    if (paren) _ = try p.expect(.r_paren);
+    return p.add(at, .{ .bound_trait = .{ .binder = bind, .flags = flags, .path = trait } });
+}
+
+pub fn whereClause(p: *P) E!t.List {
+    if (!p.eat(.kw_where)) return .{};
+    const mark = p.mark();
+    while (true) {
+        switch (p.tag()) {
+            .eq, .l_brace, .semi, .eof => break,
+            else => {},
+        }
+        const at = p.at();
+        if (p.eat(.lifetime)) {
+            _ = try p.expect(.colon);
+            try p.push(try p.add(at, .{ .where_outlives = .{ .lifetime = at, .bounds = try outlives(p) } }));
+        } else {
+            const bind = try binder(p);
+            const ty = try types.ty(p);
+            _ = try p.expect(.colon);
+            try p.push(try p.add(at, .{ .where_bound = .{ .binder = bind, .ty = ty, .bounds = try bounds(p) } }));
+        }
+        if (!p.eat(.comma)) break;
+    }
+    return p.finish(mark);
+}
+
+test "rust.syntax qualified paths preserve the trait boundary and associated arguments" {
+    const std = @import("std");
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../symbols.zig").Symbols);
+    try syms.init(testing.allocator);
+    defer syms.deinit();
+    const Case = struct {
+        source: []const u8,
+        trait_len: u32,
+        args: []const t.Tag,
+    };
+    for ([_]Case{
+        .{ .source = "<T>::F<X<Y>>", .trait_len = 0, .args = &.{.ty_path} },
+        .{ .source = "<<T as A>::B as c::D>::F<'a, -2, {N + 1}>", .trait_len = 2, .args = &.{ .lifetime, .arg_const, .arg_const } },
+        .{ .source = "<T as A>::F<Item<'a> = Q, K: for<'b> R<&'b T> + 'a>", .trait_len = 1, .args = &.{ .assoc_eq, .assoc_bound } },
+    }) |case| {
+        const tokens = try @import("source.zig").lex(a, syms, case.source, .rust2024);
+        const result = try @import("parse.zig").parse(a, &tokens, .path, 0);
+        const tree = &result.tree;
+        try testing.expectEqual(0, tree.errors.items.len);
+        try testing.expectEqual(tokens.tags.len - 1, result.end);
+        const value = tree.as(.path, result.node);
+        try testing.expect(value.qself != .none);
+        try testing.expectEqual(case.trait_len, value.trait_len);
+        const last = tree.list(value.segments)[case.trait_len];
+        const angle = tree.as(.segment, last).args;
+        const args = tree.list(tree.as(.angle_args, angle).args);
+        try testing.expectEqual(case.args.len, args.len);
+        for (args, case.args) |arg, expected| try testing.expectEqual(expected, tree.tag(arg));
+    }
+}
