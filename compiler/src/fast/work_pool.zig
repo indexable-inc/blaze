@@ -116,34 +116,23 @@ pub const WorkPool = struct {
         _ = self.epoch.fetchAdd(1, .seq_cst);
         if (self.sleeping_workers.load(.seq_cst) > 0) self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
     }
+    inline fn waitForPeer(spins: usize) void {
+        if (spins < 400) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
+    }
     fn worker(self: *WorkPool, id: usize) void {
         // The first dispatch may precede thread startup.
         var seen: u32 = 0;
         while (true) {
-            // Phase 1: ultra-short tight spin (~3us) for sub-microsecond warm dispatches.
-            var awake = false;
-            for (0..400) |_| {
-                if (self.epoch.load(.acquire) != seen) {
-                    awake = true;
+            // Spin, then yield to oversubscribed peers before parking.
+            var spins: usize = 0;
+            while (self.epoch.load(.acquire) == seen) : (spins += 1) {
+                if (spins == 800) {
+                    _ = self.sleeping_workers.fetchAdd(1, .seq_cst);
+                    while (self.epoch.load(.seq_cst) == seen) self.io.futexWaitUncancelable(u32, &self.epoch.raw, seen);
+                    _ = self.sleeping_workers.fetchSub(1, .seq_cst);
                     break;
                 }
-                std.atomic.spinLoopHint();
-            }
-            // Phase 2: cooperative yield spin (~300us) so oversubscribed cores never convoy.
-            if (!awake) {
-                for (0..400) |_| {
-                    if (self.epoch.load(.acquire) != seen) {
-                        awake = true;
-                        break;
-                    }
-                    std.Thread.yield() catch {};
-                }
-            }
-            // Phase 3: deep park at 0% CPU via OS futex.
-            if (!awake) {
-                _ = self.sleeping_workers.fetchAdd(1, .seq_cst);
-                while (self.epoch.load(.seq_cst) == seen) self.io.futexWaitUncancelable(u32, &self.epoch.raw, seen);
-                _ = self.sleeping_workers.fetchSub(1, .seq_cst);
+                waitForPeer(spins);
             }
             seen = self.epoch.load(.acquire);
             self.execute(self.job orelse return, id);
@@ -176,9 +165,7 @@ pub const WorkPool = struct {
                 } else peer_fn(arg.*, wc.worker_id - 1, peers, wc);
             }
         };
-        const job = Job{ .context = @ptrCast(&ctx), .run = Runner.run, .count = self.slots.len - 1 };
-        if (job.count == 0) return self.execute(job, 0);
-        self.runJob(job);
+        self.runJob(.{ .context = @ptrCast(&ctx), .run = Runner.run, .count = self.slots.len - 1 });
     }
 
     const Schedule = enum { static, steal, lpt };
@@ -220,23 +207,19 @@ pub const WorkPool = struct {
                 }
             }
         };
-        const job = Job{ .context = @ptrCast(&ctx), .run = Runner.run, .count = count };
-        self.runJob(job);
+        self.runJob(.{ .context = @ptrCast(&ctx), .run = Runner.run, .count = count });
     }
 
     fn runJob(self: *WorkPool, job: Job) void {
         const expected_done = self.slots.len - 1;
+        if (expected_done == 0) return self.execute(job, 0);
         self.job = job;
         self.done_workers.store(0, .monotonic);
         self.publish();
         self.execute(job, 0);
         var spins: usize = 0;
         while (self.done_workers.load(.acquire) != expected_done) : (spins += 1) {
-            if (spins < 400) {
-                std.atomic.spinLoopHint();
-            } else {
-                std.Thread.yield() catch {};
-            }
+            waitForPeer(spins);
         }
     }
 

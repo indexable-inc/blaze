@@ -199,16 +199,12 @@ pub fn WorkStealingScheduler(comptime Job: type) type {
             defer for (workers) |*w| w.deinit();
             for (initial_jobs, 0..) |job, i| try workers[i % workers.len].spawn(job);
 
-            const Batch = struct {
-                lanes: []Worker,
-                context: @TypeOf(ctx),
-
-                fn drive(batch: *@This(), i: usize, _: *pool.WorkerCtx) void {
-                    batch.lanes[i].execute(batch.context, worker_fn);
+            const batch = .{ .lanes = workers, .context = ctx };
+            team.parallelFor(workers.len, &batch, struct {
+                fn drive(b: @TypeOf(&batch), i: usize, _: *pool.WorkerCtx) void {
+                    b.lanes[i].execute(b.context, worker_fn);
                 }
-            };
-            var batch = Batch{ .lanes = workers, .context = ctx };
-            team.parallelFor(workers.len, &batch, Batch.drive);
+            }.drive);
             const failure = scheduler.failure.load(.acquire);
             if (failure != 0) return @errorFromInt(@as(u16, @intCast(failure)));
         }
