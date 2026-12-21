@@ -14,12 +14,14 @@ builds or runtime shell-outs (`no-rustc`); reserve `rustc` strictly for differen
 cross-checks on newly green leaf crates. Reject unbuilt stubs loudly by default everywhere
 (`no-fallback`). Never emit silent trap stubs or require `--deny-stubs`.
 
-**Native Zig compiler (`compiler/`).** The Zig `0.17.1` `blaze` compiler in `compiler/` has zero C,
-zero LLVM, and zero external linker. Keep `compiler/src/sema/lower/` split into file-disjoint
-feature modules (`expr`, `call`, `methods`, `iter`, `traits`, `stdlib`). Feature workers use Debug only.
-Batch incremental `zig build`, filtered tests (Zig `--test-filter`, aim for under 5–20 s) and the
-targeted smoke in one shell command chained with `&&`. Never run ReleaseFast or cross-compiles
-in this loop. Normal PRs run warm Debug `(cd compiler && zig build test && zig fmt --check .)` (~5–15 s). Run ReleaseFast and the three-OS check once, only after the final rebase and only when installing `blaze-zig` or changing OS, codegen or release paths.
+## Zig 0.17.1 development
+
+Check `zig version` first. In `compiler/`, run `zig build check` (~0.1–6 s, no LLVM codegen or linking), then `zig build test -Dfilter=<topic>` in Debug.
+Explicit `-Dfilter` values replace the default namespace filters and match any supplied substring, including transitive imports. When adding a suite, check its namespace in `compiler/build.zig`. The check step always analyzes the executable and both test roots.
+On Zig 0.17.1 aarch64-macos, never use `-fno-llvm` (runaway OOM leak) or `-fincremental` (panic at `TODO(MachO2): load archive`).
+
+The fast PR gate is `zig build test && zig fmt --check .`. Run `zig build test-bench` only for changes to `ood/`, `ood2/` or `codegen/`, or for releases.
+Run ReleaseFast and the three-OS check once, only after the final rebase and only when installing `blaze-zig` or changing OS, codegen or release paths.
 Store verified builds in
 `~/.blaze/store` tagged by `(version, git-commit, tree-digest)`.
 
@@ -139,7 +141,7 @@ Give each worker a task, owned paths, expected outcome and verification command.
 
 ## agents-are-a-cost (rule 48)
 
-Never use subagents for coding or orchestration. Launch global `codex exec --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` directly in parallel background shell jobs. Use `model_reasoning_effort=medium` for hard bugs. Start ready work as slots free up.
+Launch `codex exec --subagents --yolo -m gpt-6.3-astra -c model_reasoning_effort=low -c service_tier=fast` for parallel workers. Use `model_reasoning_effort=medium` for hard bugs. Start ready work as slots free up.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
