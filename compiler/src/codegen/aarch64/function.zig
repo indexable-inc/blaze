@@ -454,35 +454,84 @@ pub fn compileFunction(
                     }
                 },
                 .syscall => {
+                    if (auxs[i] == ssa.SMULH) {
+                        const args = func.callArgsOf(i);
+                        if (args.len != 2) return error.UnsupportedOp;
+                        const x = try emitLoadFromLoc(allocator, code, func, mode, locs[args[0]], SCR0);
+                        const y = try emitLoadFromLoc(allocator, code, func, mode, locs[args[1]], SCR1);
+                        const rd = dstRegOr(dst, SCR0);
+                        try code.append(allocator, enc.smulhReg(rd, x, y));
+                        try emitStoreToLoc(allocator, code, dst, rd);
+                        continue;
+                    }
                     if (ssa.Neon.decode(auxs[i])) |neon| {
                         @branchHint(.unlikely);
                         if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
                         const args = func.callArgsOf(i);
                         const wide_bytes = neon == .sum and sum == .bytes;
                         const wide_words = neon == .sum and sum == .words;
-                        const count: usize = 1 + @as(usize, @intFromBool(neon.binary() or neon == .shrn)) + @as(usize, @intFromBool(neon.vectorResult()));
+                        const count = neon.arity();
                         if (args.len != count) return error.UnsupportedOp;
                         const out_reg: u5 = if (neon.vectorResult() and vectors.len != 0) vectors[args[count - 1]] else 0;
-                        var inputs = [_]u5{ 0, 1 };
-                        for (inputs[0..if (neon.binary()) @as(usize, 2) else 1], 0..) |*reg, j| {
+                        // Only a read-modify-write needs v0 distinct from both inputs.
+                        const load_acc = (neon == .vmla_f64x2 or neon == .vmla_u32x4) and out_reg == 0;
+                        var inputs: [2]u5 = if (load_acc) .{ 1, 2 } else .{ 0, 1 };
+                        const scalar = neon == .splat or neon == .vsplat64 or neon == .vsplat32 or neon == .viota64;
+                        for (inputs[0..if (neon.binary() and neon != .vstore128) @as(usize, 2) else 1], 0..) |*reg, j| {
                             const v = args[j];
-                            if (vectors.len != 0 and vectors[v] != 0) {
+                            if (!scalar and vectors.len != 0 and vectors[v] != 0) {
                                 reg.* = vectors[v];
                             } else {
                                 const base = try emitLoadFromLoc(allocator, code, func, mode, locs[v], SCR0);
-                                if (neon == .load or neon == .splat) reg.* = out_reg;
-                                try code.append(allocator, if (neon == .splat) enc.dup16B(reg.*, base) else enc.ldrQ(reg.*, base, 0));
+                                switch (neon) {
+                                    .load, .vload128 => reg.* = out_reg,
+                                    .splat, .vsplat64, .vsplat32, .viota64 => {
+                                        const dup = enc.dup16B(out_reg, base);
+                                        const size: u32 = if (neon == .splat) 1 else if (neon == .vsplat32) 4 else 8;
+                                        try code.append(allocator, dup + ((size - 1) << 16));
+                                        if (neon == .viota64) {
+                                            try code.append(allocator, enc.addImm(SCR1, base, 1, false));
+                                            try code.append(allocator, 0x4e181c00 | (@as(u32, SCR1) << 5) | out_reg);
+                                        }
+                                        continue;
+                                    },
+                                    else => {},
+                                }
+                                try code.append(allocator, enc.ldrQ(reg.*, base, 0));
                             }
                         }
                         const n = inputs[0];
                         const m = inputs[1];
+                        if (load_acc) {
+                            const base = try emitLoadFromLoc(allocator, code, func, mode, locs[args[2]], SCR0);
+                            try code.append(allocator, enc.ldrQ(0, base, 0));
+                        }
                         const inst: ?u32 = switch (neon) {
-                            .load => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
-                            .splat => null,
+                            .load, .vload128 => if (n == out_reg) null else enc.orr16B(out_reg, n, n),
+                            .vstore128 => {
+                                if (vectors.len != 0 and vectors[args[1]] != 0) {
+                                    try code.append(allocator, enc.orr16B(vectors[args[1]], n, n));
+                                } else {
+                                    const base = try emitLoadFromLoc(allocator, code, func, mode, locs[args[1]], SCR0);
+                                    try code.append(allocator, enc.strQ(n, base, 0));
+                                }
+                                continue;
+                            },
+                            .splat, .vsplat64, .vsplat32, .viota64 => null,
+                            .vadd_u64x2 => enc.neonBinary(0x4ee08400, out_reg, n, m),
+                            .vadd_u32x4 => enc.neonBinary(0x4ea08400, out_reg, n, m),
+                            .vmla_u32x4 => enc.neonBinary(0x4ea09400, out_reg, n, m),
+                            .vadd_f64x2 => enc.neonBinary(0x4e60d400, out_reg, n, m),
+                            .vmla_f64x2 => enc.neonBinary(0x4e60cc00, out_reg, n, m),
+                            .vmul_u64x2 => blk_mul: {
+                                try code.appendSlice(allocator, &enc.mul2D(out_reg, n, m));
+                                break :blk_mul null;
+                            },
+                            .vsum_u64x2 => 0x5ef1b800 | (@as(u32, n) << 5),
                             .eq => enc.cmeq16B(out_reg, n, m),
-                            .and_ => enc.neonBinary(0x4e201c00, out_reg, n, m),
+                            .and_, .vand128 => enc.neonBinary(0x4e201c00, out_reg, n, m),
                             .or_ => enc.orr16B(out_reg, n, m),
-                            .xor => enc.eor16B(out_reg, n, m),
+                            .xor, .vxor128 => enc.eor16B(out_reg, n, m),
                             .tbl => enc.neonBinary(0x4e000000, out_reg, n, m),
                             .pmax => enc.neonBinary(0x6e20a400, out_reg, n, m),
                             .rev16 => enc.neonBinary(0x4e201800, out_reg, n, 0),
@@ -503,7 +552,7 @@ pub fn compileFunction(
                             try code.append(allocator, enc.strQ(0, out, 0));
                         } else if (dst.tag != .none) {
                             const rd = dstRegOr(dst, SCR0);
-                            try code.append(allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else if (wide_bytes) enc.umovHalf(rd) else if (wide_words) enc.fmovDToGpr(rd, 0) else enc.umovW_B0(rd, 0));
+                            try code.append(allocator, if (neon == .shrn) 0x4e083c00 | @as(u32, rd) else if (wide_bytes) enc.umovHalf(rd) else if (wide_words or neon == .vsum_u64x2) enc.fmovDToGpr(rd, 0) else enc.umovW_B0(rd, 0));
                             try emitStoreToLoc(allocator, code, dst, rd);
                         }
                         continue;

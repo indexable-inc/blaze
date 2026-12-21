@@ -961,6 +961,13 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
                 values[i] = switch (op) {
                     .block => continue,
                     .param => word,
+                    .syscall => blk: {
+                        try std.testing.expectEqual(ssa.SMULH, inst.aux);
+                        const args = f.callArgsOf(i);
+                        const lhs: i64 = @bitCast(values[args[0]]);
+                        const rhs: i64 = @bitCast(values[args[1]]);
+                        break :blk @bitCast(@as(i64, @intCast((@as(i128, lhs) * rhs) >> 64)));
+                    },
                     .const_u64 => inst.constVal(),
                     .ret => {
                         try std.testing.expectEqual(expected, values[inst.lhs]);

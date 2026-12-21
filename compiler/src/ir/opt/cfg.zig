@@ -126,7 +126,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
     thread(f, terms, ids, values);
     _ = walk(f, terms, ids);
 
-    var out: Function = .{ .name = f.name, .param_types = f.param_types, .param_count = f.param_count, .ret_type = f.ret_type };
+    var out: Function = .{ .name = f.name, .param_noalias_mask = f.param_noalias_mask, .param_types = f.param_types, .param_count = f.param_count, .ret_type = f.ret_type };
     errdefer out.deinit(a);
     try out.insts.ensureTotalCapacity(a, f.insts.len);
     var copies: std.ArrayListUnmanaged(u32) = .empty;

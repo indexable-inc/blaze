@@ -150,6 +150,7 @@ const Combine = enum {
 };
 
 const Kernel = struct {
+    pre: u32,
     iv: u32,
     bound: u32,
     body: ssa.BlockInfo,
@@ -193,35 +194,43 @@ fn combine(f: *const F, k: Kernel, refs: usize) Combine {
 
 fn matchLoop(f: *const F) ?Kernel {
     const blocks = f.blocks.items;
-    if (blocks.len != 4 or f.insts.len > @typeInfo(Values).array.len) return null;
-    const entry = blocks[0].inst_end - 1;
+    if ((blocks.len != 4 and blocks.len != 5) or f.insts.len > @typeInfo(Values).array.len) return null;
+    // Source lowering can split parameter definitions from loop initialization.
+    const pre: u32 = @intCast(blocks.len - 4);
+    if (pre != 0) {
+        const jump = f.insts.get(blocks[0].inst_end - 1);
+        if (jump.op != .jump or jump.aux != pre) return null;
+    }
+    const entry = blocks[pre].inst_end - 1;
     const start = f.insts.get(entry);
     if (start.op != .jump or start.aux == 0) return null;
     const h = start.aux;
     const loop = scev.analyze(f, h) orelse return null;
-    if (loop.pre != 0 or loop.body != loop.latch or loop.stride != 1 or loop.predicate != .cmp_ult or
+    if (h <= pre or loop.pre != pre or loop.body != loop.latch or loop.stride != 1 or loop.predicate != .cmp_ult or
         loop.init >= entry or !constant(f, loop.init, 0) or loop.bound >= entry) return null;
-    if (loop.body == h or loop.exit == h or loop.body == 0 or loop.exit == 0 or loop.exit == loop.body) return null;
+    if (loop.body == h or loop.exit == h or loop.body <= pre or loop.exit <= pre or loop.exit == loop.body) return null;
     const body = blocks[loop.body];
     const back = f.insts.get(body.inst_end - 1);
     if (back.op != .jump or back.aux != h or body.inst_end - body.inst_start > 26) return null;
     const exit = blocks[loop.exit];
     const ret = f.insts.get(exit.inst_end - 1);
     if (ret.op != .ret or exit.inst_end - exit.inst_start != 2) return null;
-    for (f.insts.items(.op)[1..entry]) |op| if (op != .param and op != .const_u64) return null;
+    for (blocks[0 .. pre + 1]) |block| {
+        for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| if (op != .param and op != .const_u64) return null;
+    }
     if (f.insts.items(.ty)[loop.bound] != .u64) return null;
     if (f.insts.items(.op)[loop.bound] == .const_u64 and f.constValueAt(loop.bound) < 4) return null;
     const header = blocks[h];
     const br = f.insts.get(header.inst_end - 1);
     if (br.lhs != header.inst_end - 2 or br.rhs != loop.body) return null;
-    var k = Kernel{ .iv = loop.iv, .bound = loop.bound, .body = body, .result = ret.lhs };
+    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .body = body, .result = ret.lhs };
     for (header.inst_start + 1..br.lhs) |id| {
         if (id == k.iv) continue;
         const phi = f.insts.get(id);
         if (k.acc != none or phi.op != .phi or phi.ty != .u64 or phi.rhs != 2) return null;
         k.acc = @intCast(id);
         for (f.phiArgsOf(id)) |arg| {
-            if (arg.block == 0) k.init = arg.value;
+            if (arg.block == pre) k.init = arg.value;
             if (arg.block == loop.body) k.update = arg.value;
         }
         if (k.init >= entry or k.update <= body.inst_start or k.update >= body.inst_end - 1) return null;
@@ -266,6 +275,133 @@ fn iteration(b: *Builder, f: *const F, k: Kernel, ids: *Values) !void {
     }
 }
 
+// A packet covers two adjacent u64s or four low words of u64 expressions
+// consumed by a truncating store. The latter permits only operations which
+// commute with truncation. Never contract or reassociate scalar FP.
+const Packet = struct {
+    size: u32 = 8,
+    used: [96]bool = @splat(false),
+    slots: Values = @splat(none),
+    sums: [2]u32 = @splat(none),
+    step: u32 = none,
+
+    fn match(f: *const F, k: Kernel) ?Packet {
+        if (k.acc != none and k.kind != .sum) return null;
+        var p = Packet{};
+        var target = none;
+        var reads: u32 = 0;
+        const lo = k.body.inst_start + 1;
+        const hi = k.body.inst_end - 1;
+        for (lo..hi) |id| {
+            const x = f.insts.get(id);
+            switch (x.op) {
+                .const_u64 => {},
+                .gep => {
+                    if (x.rhs != k.iv or f.insts.items(.op)[x.lhs] != .param) return null;
+                },
+                .load64, .load32, .store64, .store32 => {
+                    const store = x.op == .store64 or x.op == .store32;
+                    if ((if (store) x.aux else x.rhs) != 0) return null;
+                    const ptr = f.insts.get(x.lhs);
+                    if (ptr.op != .gep or ptr.aux != @as(u32, if (x.op == .store32 or x.op == .load32) 4 else 8)) return null;
+                    if (reads != 0 or target != none) {
+                        if (p.size != ptr.aux) return null;
+                    }
+                    p.size = ptr.aux;
+                    const param = f.insts.items(.aux)[ptr.lhs];
+                    if (store) {
+                        if (target != none or k.acc != none) return null;
+                        target = param;
+                        p.used[x.rhs] = true;
+                    } else reads |= @as(u32, 1) << @intCast(param);
+                },
+                .add, .mul, .bit_xor, .bit_and, .fadd => {},
+                else => return null,
+            }
+        }
+        if (target != none) {
+            // Same-base accesses use exactly the same element. Every other
+            // load must be proven independent from the store.
+            const bit = @as(u32, 1) << @intCast(target);
+            if (f.param_noalias_mask & bit == 0 and reads & ~(bit | f.param_noalias_mask) != 0) return null;
+        } else {
+            if (p.size != 8 or k.update == none) return null;
+            p.used[k.update] = true;
+        }
+        var id = hi;
+        while (id > lo) {
+            id -= 1;
+            if (!p.used[id]) continue;
+            const x = f.insts.get(id);
+            switch (x.op) {
+                .load64, .load32, .const_u64 => {},
+                .add, .mul, .bit_xor, .bit_and, .fadd => {
+                    if (x.op == .fadd and p.size != 8) return null;
+                    p.used[x.lhs] = true;
+                    p.used[x.rhs] = true;
+                },
+                else => return null,
+            }
+        }
+        if (p.size == 4 and p.used[k.iv]) return null;
+        return p;
+    }
+
+    fn prepare(p: *Packet, b: *Builder, f: *const F, k: Kernel, ids: *Values, zero: u32) !void {
+        for (p.used, 0..) |used, id| {
+            if (!used or id == k.acc or id == k.update) continue;
+            const slot = try b.stackAlloc(16, 16);
+            p.slots[id] = slot;
+            const x = f.insts.get(id);
+            if (x.op == .const_u64 or x.op == .param) {
+                const value = if (x.op == .param) ids[id] else try b.constTyped(x.ty, x.constVal());
+                _ = try b.vector(if (p.size == 8) .vsplat64 else .vsplat32, value, none, slot);
+            }
+        }
+        if (p.used[k.iv]) {
+            _ = try b.vector(.viota64, zero, none, p.slots[k.iv]);
+            p.step = try b.vector(.vsplat64, try b.constU64(2), none, try b.stackAlloc(16, 16));
+        }
+        if (k.acc != none) {
+            for (&p.sums) |*s| s.* = try b.vector(.vsplat64, zero, none, try b.stackAlloc(16, 16));
+        }
+    }
+
+    fn emit(p: *Packet, b: *Builder, f: *const F, k: Kernel, ids: *Values, lane: usize) !void {
+        const v = &p.slots;
+        if (k.acc != none) {
+            v[k.acc] = p.sums[lane];
+            v[k.update] = p.sums[lane];
+        }
+
+        for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
+            const x = f.insts.get(id);
+            switch (x.op) {
+                .gep => ids[id] = try b.gep(ids[x.lhs], ids[k.iv], x.aux),
+                .store64, .store32 => _ = try b.vector(.vstore128, v[x.rhs], ids[x.lhs], none),
+                .load64, .load32 => if (p.used[id]) {
+                    _ = try b.vector(.vload128, ids[x.lhs], none, v[id]);
+                },
+                .const_u64 => {},
+                else => {
+                    if (!p.used[id]) continue;
+                    const op: ssa.VectorOp = switch (x.op) {
+                        .add => if (p.size == 8) .vadd_u64x2 else .vadd_u32x4,
+                        .mul => if (p.size == 8) .vmul_u64x2 else .vmla_u32x4,
+                        .fadd => .vadd_f64x2,
+                        .bit_xor => .vxor128,
+                        .bit_and => .vand128,
+                        else => unreachable,
+                    };
+                    if (op == .vmla_u32x4) _ = try b.vector(.vxor128, v[x.lhs], v[x.lhs], v[id]);
+                    _ = try b.vector(op, v[x.lhs], v[x.rhs], v[id]);
+                },
+            }
+        }
+        if (p.used[k.iv]) _ = try b.vector(.vadd_u64x2, v[k.iv], p.step, v[k.iv]);
+    }
+};
+
 fn build(a: Allocator, f: *const F, k: Kernel) !F {
     var b = try Builder.init(a, f.name, f.param_types[0..f.param_count], f.ret_type);
     defer b.deinit();
@@ -273,11 +409,14 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
     b.switchToBlock(prev);
     try b.sealBlock(prev);
     var ids: Values = undefined;
-    for (1..f.blocks.items[0].inst_end - 1) |id| {
+    for (1..f.blocks.items[k.pre].inst_end - 1) |id| {
         const x = f.insts.get(id);
+        if (x.op == .jump or x.op == .block) continue;
         ids[id] = if (x.op == .param) try b.param(@intCast(x.aux)) else try b.constTyped(x.ty, x.constVal());
     }
     const zero = try b.constU64(0);
+    var packet = Packet.match(f, k);
+    if (packet) |*p| try p.prepare(&b, f, k, &ids, zero);
     var index = zero;
     // floor(n / 4) * 4 means i+3 and the next IV cannot overflow.
     const limit = try b.bitAnd(ids[k.bound], try b.constU64(~@as(u64, 3)));
@@ -292,7 +431,7 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
         const head = try b.createBlock();
         const body = try b.createBlock();
         const done = try b.createBlock();
-        const lanes = if (wide) k.lanes() else @min(k.lanes(), 1);
+        const lanes = if (wide and packet != null) 0 else if (wide) k.lanes() else @min(k.lanes(), 1);
         try b.writeVar(0, prev, index);
         for (0..lanes) |j| try b.writeVar(@intCast(j + 1), prev, acc[j]);
         try b.jump(head);
@@ -304,7 +443,15 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
         try b.sealBlock(body);
         var next = acc;
         const width: usize = if (wide) 4 else 1;
-        for (0..width) |j| {
+        if (wide and packet != null) {
+            const p = &packet.?;
+            ids[k.iv] = index;
+            try p.emit(&b, f, k, &ids, 0);
+            if (p.size == 8) {
+                ids[k.iv] = try b.add(index, steps[2]);
+                try p.emit(&b, f, k, &ids, 1);
+            }
+        } else for (0..width) |j| {
             ids[k.iv] = if (j == 0) index else try b.add(index, steps[j]);
             const lane = if (lanes == 4) j else 0;
             if (k.acc != none) ids[k.acc] = next[lane];
@@ -317,6 +464,11 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
         try b.sealBlock(head);
         b.switchToBlock(done);
         try b.sealBlock(done);
+        if (wide and packet != null and k.acc != none) {
+            const sums = packet.?.sums;
+            const joined = try b.vector(.vadd_u64x2, sums[0], sums[1], sums[0]);
+            acc[0] = try b.add(acc[0], try b.vector(.vsum_u64x2, joined, none, none));
+        }
         if (lanes == 4) acc[0] = try k.kind.merge(&b, try k.kind.merge(&b, acc[0], acc[1]), try k.kind.merge(&b, acc[2], acc[3]));
         prev = done;
     }
@@ -327,7 +479,7 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
 }
 
 pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
-    const k = matchLoop(f) orelse return false;
+    const k = matchLoop(f) orelse return @import("periodic.zig").run(a, f, scratch);
     // Native AArch64 lowers these intact kernels to 128-bit NEON. Shared
     // SSA cannot contain native-only syscalls (also used by SFI and x86).
     const reductions = @import("reductions.zig");
@@ -337,9 +489,13 @@ pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
         tmp.deinit(scratch);
         return false;
     }
-    var tmp = try build(scratch, f, k);
+    var tmp = build(scratch, f, k) catch |err| switch (err) {
+        error.InvalidNeonOperands => unreachable,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     defer tmp.deinit(scratch);
-    const out = try @import("../verify_packet.zig").cloneFunction(a, &tmp);
+    var out = try @import("../verify_packet.zig").cloneFunction(a, &tmp);
+    out.param_noalias_mask = f.param_noalias_mask;
     f.deinit(a);
     f.* = out;
     return true;
@@ -349,6 +505,8 @@ pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
 // in bytes. The second array can overlap the first by one element.
 pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
     var vals: [256]u64 = undefined;
+    var vec: [256][2]u64 = undefined;
+    const words: *[128]u32 = @ptrCast(mem);
     var block: u32 = 0;
     var pred: u32 = none;
     const args = [_]u64{ 0, dst * 8, n };
@@ -358,6 +516,40 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
         for (info.inst_start + 1..info.inst_end) |id| {
             const x = f.insts.get(id);
             vals[id] = switch (x.op) {
+                .stack_alloc => id,
+                .syscall => blk: {
+                    const op = ssa.VectorOp.decode(x.aux) orelse return error.BadTestOp;
+                    const a = f.callArgsOf(id);
+                    const d = a[a.len - 1];
+                    switch (op) {
+                        .viota64 => vec[d] = .{ vals[a[0]], vals[a[0]] + 1 },
+                        .vsplat32 => vec[d] = @bitCast(@as([4]u32, @splat(@truncate(vals[a[0]])))),
+                        .vmla_u32x4, .vadd_u32x4 => {
+                            const l: @Vector(4, u32) = @bitCast(vec[a[0]]);
+                            const r: @Vector(4, u32) = @bitCast(vec[a[1]]);
+                            vec[d] = @bitCast(if (op == .vmla_u32x4) l *% r +% @as(@Vector(4, u32), @bitCast(vec[d])) else l +% r);
+                        },
+                        .vsplat64 => vec[d] = @splat(vals[a[0]]),
+                        .vload128 => vec[d] = mem[vals[a[0]] / 8 ..][0..2].*,
+                        .vstore128 => mem[vals[d] / 8 ..][0..2].* = vec[a[0]],
+                        .vsum_u64x2 => break :blk vec[a[0]][0] +% vec[a[0]][1],
+                        .vadd_u64x2, .vmul_u64x2, .vxor128, .vand128 => {
+                            for (0..2) |i| {
+                                const l = vec[a[0]][i];
+                                const r = vec[a[1]][i];
+                                vec[d][i] = switch (op) {
+                                    .vadd_u64x2 => l +% r,
+                                    .vmul_u64x2 => l *% r,
+                                    .vxor128 => l ^ r,
+                                    .vand128 => l & r,
+                                    else => unreachable,
+                                };
+                            }
+                        },
+                        else => return error.BadTestOp,
+                    }
+                    continue;
+                },
                 .param => args[x.aux],
                 .const_u64 => x.constVal(),
                 .phi => blk: {
@@ -368,11 +560,17 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                 .fmul => @bitCast(@as(f64, @bitCast(vals[x.lhs])) * @as(f64, @bitCast(vals[x.rhs]))),
                 .fadd => @bitCast(@as(f64, @bitCast(vals[x.lhs])) + @as(f64, @bitCast(vals[x.rhs]))),
                 .mul => vals[x.lhs] *% vals[x.rhs],
+                .bit_xor => vals[x.lhs] ^ vals[x.rhs],
                 .bit_and => vals[x.lhs] & vals[x.rhs],
                 .cmp_ule => @intFromBool(vals[x.lhs] <= vals[x.rhs]),
                 .cmp_ult => @intFromBool(vals[x.lhs] < vals[x.rhs]),
                 .select => if (vals[x.lhs] != 0) vals[x.rhs] else vals[x.aux],
                 .gep => vals[x.lhs] + vals[x.rhs] * x.aux,
+                .load32 => words[(vals[x.lhs] + x.rhs) / 4],
+                .store32 => {
+                    words[(vals[x.lhs] + x.aux) / 4] = @truncate(vals[x.rhs]);
+                    continue;
+                },
                 .load64 => mem[(vals[x.lhs] + x.rhs) / 8],
                 .store64 => {
                     mem[(vals[x.lhs] + x.aux) / 8] = vals[x.rhs];
@@ -397,9 +595,11 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
 
 test "autovec four-way reductions, ordered overlapping map and every tail" {
     const a = std.testing.allocator;
-    const Case = enum { fp, sum, dot, min, max, map, scan, saxpy, fill };
+    const Case = enum { fp, sum, dot, mac, min, max, map, map32, independent, scan, saxpy, fill };
     for (std.enums.values(Case)) |case| {
-        const writes = case == .map or case == .fill or case == .saxpy;
+        errdefer std.debug.print("autovec case {s}\n", .{@tagName(case)});
+        const independent = case == .independent or case == .map32;
+        const writes = independent or case == .map or case == .fill or case == .saxpy;
         var b = try Builder.init(a, "kernel", &.{ .ptr, .ptr, .u64 }, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -420,8 +620,10 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         const acc = if (!writes) try b.readVar(1, head) else none;
         try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
         b.switchToBlock(body);
-        const item = try b.load64(try b.gep(src, i, 8), 0);
-        if (writes) {
+        const item = if (case == .fill or case == .mac) none else if (case == .map32) try b.load32(try b.gep(src, i, 4), 0) else try b.load64(try b.gep(src, i, 8), 0);
+        if (case == .map32) {
+            try b.store32(try b.gep(dst, i, 4), try b.add(one, try b.mul(item, item)), 0);
+        } else if (writes) {
             const target = try b.gep(dst, i, 8);
             const value = if (case == .fill) one else if (case == .saxpy)
                 try b.fadd(try b.fmul(factor, item), try b.load64(target, 0))
@@ -432,10 +634,11 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
             const next = switch (case) {
                 .fp => try b.fadd(acc, item),
                 .sum, .scan => try b.add(acc, item),
+                .mac => try b.add(acc, try b.mul(try b.bitAnd(i, try b.constU64(65535)), try b.bitXor(i, try b.constU64(123)))),
                 .dot => try b.add(acc, try b.mul(item, try b.load64(try b.gep(dst, i, 8), 0))),
                 .min => try b.select(.u64, try b.cmp(.cmp_ult, item, acc), item, acc),
                 .max => try b.select(.u64, try b.cmp(.cmp_ult, item, acc), acc, item),
-                .map, .saxpy, .fill => unreachable,
+                .map, .map32, .independent, .saxpy, .fill => unreachable,
             };
             if (case == .scan) try b.store64(try b.gep(dst, i, 8), acc, 0);
             try b.writeVar(1, body, next);
@@ -448,14 +651,36 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         defer f.deinit(a);
         var original = try @import("../verify_packet.zig").cloneFunction(a, &f);
         defer original.deinit(a);
+        if (independent) f.param_noalias_mask = 2;
         _ = try @import("driver.zig").optimizeFunc(a, &f);
+        if (independent) try std.testing.expectEqual(2, f.param_noalias_mask);
         try std.testing.expectEqual(7, f.blocks.items.len);
         try std.testing.expect(!try unroll(a, &f, a));
         try @import("validate.zig").validateFunc(a, &f, null);
         const header = f.blocks.items[1];
-        const expected: usize = if (writes) 1 else if (case == .scan or case == .fp) 2 else 5;
+        const vector = independent or case == .sum or case == .dot or case == .mac or case == .fill;
+        try std.testing.expectEqual(vector, std.mem.findScalar(ssa.Op, f.insts.items(.op), .syscall) != null);
+        const builtin = @import("builtin");
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin() and vector) {
+            var module = ssa.Module{};
+            defer module.deinit(a);
+            _ = try module.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &f));
+            var image = try @import("../../codegen/aarch64.zig").compileModule(a, &module, .native);
+            defer image.deinit(a);
+            for (0..12) |len| {
+                var data: [64]u64 = undefined;
+                for (&data, 0..) |*v, j| v.* = 0xfedcba9876543210 *% j;
+                var reference = data;
+                const expected = try executeLoop(&original, len, 32, &reference);
+                const actual = try @import("../../tier0/tier0_aarch64.zig").runJitRaw(image.words.items, @intFromPtr(&data), @intFromPtr(&data[32]), len);
+                try std.testing.expectEqual(expected, actual);
+                try std.testing.expectEqualSlices(u64, &reference, &data);
+            }
+        }
+        const expected: usize = if (writes or vector) 1 else if (case == .scan or case == .fp) 2 else 5;
         try std.testing.expectEqual(expected, std.mem.countScalar(ssa.Op, f.insts.items(.op)[header.inst_start..header.inst_end], .phi));
         for ([_]usize{ 1, 32 }) |offset| {
+            if (independent and offset < 32) continue;
             for (0..32) |len| {
                 var x: [64]u64 = undefined;
                 for (&x, 0..) |*v, j| v.* = if (j % 5 == 1) ~@as(u64, j) else (3 * j + 17) % 41;

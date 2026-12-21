@@ -309,7 +309,8 @@ const Lower = struct {
             .call, .call_indirect => if (c.strict) return error.DirectCallForbiddenInSfi,
             .syscall => {
                 if (c.strict) return error.SyscallForbiddenInSfi;
-                c.has_syscall = true;
+                const aux = c.f.insts.items(.aux)[i];
+                if (aux != ssa.SMULH and ssa.Neon.decode(aux) == null) c.has_syscall = true;
             },
             .global_addr, .extern_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             else => {},
@@ -486,6 +487,21 @@ const Lower = struct {
                     },
                     .call, .call_indirect, .syscall => {
                         const args = c.f.callArgsOf(i);
+                        if (x.op == .syscall) {
+                            if (x.aux == ssa.SMULH) {
+                                if (args.len != 2) return error.UnsupportedOp;
+                                try c.read(args[0], .rax);
+                                try c.read(args[1], .r10);
+                                try enc.imulWideReg64(b, a, .r10);
+                                try c.emitMove(c.loc[i], register(.rdx));
+                                continue;
+                            }
+                            if (ssa.Neon.decode(x.aux)) |op| {
+                                try floats.vector(c, op, args);
+                                if (x.ty != .void) try c.emitMove(c.loc[i], register(.rax));
+                                continue;
+                            }
+                        }
                         const regs = if (x.op == .syscall) Config.ARG_REGS else c.argRegs();
                         if (x.op == .syscall and args.len > regs.len) return error.TooManyCallArgs;
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
@@ -519,3 +535,32 @@ const Lower = struct {
         for (c.edges.items) |e| try patch(b, e.end, if (e.block) |id| starts[id] else exit);
     }
 };
+
+test "x86 vector slots lower inline on both native ABIs" {
+    const a = std.testing.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "vectors", &.{ .u64, .ptr }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const n = try b.param(0);
+    const ptr = try b.param(1);
+    const x = try b.vector(.viota64, n, ssa.NONE, try b.stackAlloc(16, 16));
+    const y = try b.vector(.vload128, ptr, ssa.NONE, try b.stackAlloc(16, 16));
+    const z = try b.vector(.vsplat64, n, ssa.NONE, try b.stackAlloc(16, 16));
+    for ([_]ssa.VectorOp{ .vmul_u64x2, .vadd_u64x2, .vadd_u32x4, .vmla_u32x4, .vadd_f64x2, .vmla_f64x2 }) |op| {
+        _ = try b.vector(op, x, y, z);
+    }
+    _ = try b.vector(.vstore128, z, ptr, ssa.NONE);
+    try b.ret(try b.vector(.vsum_u64x2, z, ssa.NONE, ssa.NONE));
+    const id = try m.addFunction(a, try b.finish());
+    for ([_]CodegenMode{ .native, .native_win64 }) |mode| {
+        var c = try compileModule(a, &m, mode);
+        defer c.deinit(a);
+        const code = c.functionBytes(id);
+        for ([_][]const u8{ "\xf3\x0f\x7f", "\x66\x0f\xf4", "\x66\x0f\xd4", "\x66\x0f\xfe", "\x66\x0f\x58", "\xc4\xe2\xf1\xa8\xc3" }) |opcode| {
+            try std.testing.expect(std.mem.count(u8, code, opcode) > 0);
+        }
+    }
+}

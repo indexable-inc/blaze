@@ -121,3 +121,66 @@ pub fn compare(c: anytype, x: ssa.Inst) !?enc.Cond {
     try c.b.appendSlice(c.a, from_rax ++ from_r10 ++ "\x66\x0f\x2e\xc8");
     return cc;
 }
+
+/// Unaligned 128-bit slots. Load all inputs before storing so the result
+/// may alias either source. XMM0..3 are volatile on SysV and Win64.
+pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
+    const a = c.a;
+    const b = c.b;
+    const count = op.arity();
+    if (args.len != count) return error.UnsupportedOp;
+    try c.read(args[0], .rax);
+    switch (op) {
+        .vsplat64 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x6c\xc0"), // punpcklqdq
+        .vsplat32 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x70\xc0\x00"), // pshufd
+        .viota64 => {
+            try b.appendSlice(a, from_rax);
+            try enc.addImm64(b, a, .rax, 1);
+            try b.appendSlice(a, "\x66\x48\x0f\x6e\xc8\x66\x0f\x6c\xc1");
+        },
+        .vsum_u64x2 => {
+            try enc.loadBase64(b, a, .r10, .rax, 8);
+            try enc.loadBase64(b, a, .rax, .rax, 0);
+            return enc.addReg64(b, a, .rax, .r10);
+        },
+        .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
+        .vadd_u64x2, .vadd_u32x4, .vadd_f64x2, .vand128, .vxor128, .vmul_u64x2, .vmla_u32x4, .vmla_f64x2 => {
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
+            try c.read(args[1], .rax);
+            try b.appendSlice(a, "\xf3\x0f\x6f\x08");
+            if (op == .vmla_u32x4 or op == .vmla_f64x2) {
+                try c.read(args[2], .rax);
+                try b.appendSlice(a, "\xf3\x0f\x6f\x18"); // movdqu xmm3,[rax]
+            }
+            try b.appendSlice(a, switch (op) {
+                .vadd_u64x2 => "\x66\x0f\xd4\xc1",
+                .vadd_u32x4 => "\x66\x0f\xfe\xc1",
+                .vadd_f64x2 => "\x66\x0f\x58\xc1",
+                .vand128 => "\x66\x0f\xdb\xc1",
+                .vxor128 => "\x66\x0f\xef\xc1",
+                // VFMADD213PD xmm0,xmm1,xmm3. Explicit fused ops require
+                // FMA3; splitting the multiply would round twice.
+                .vmla_f64x2 => "\xc4\xe2\xf1\xa8\xc3",
+                // PMULUDQ takes even dwords. Add both cross products
+                // shifted left 32; the high-high product vanishes mod 2^64.
+                .vmul_u64x2 => "\x66\x0f\x70\xd0\xb1" ++ // swap halves of x into xmm2
+                    "\x66\x0f\xf4\xd1" ++ // xhi*ylo
+                    "\x66\x0f\x70\xd9\xb1" ++ // swap halves of y into xmm3
+                    "\x66\x0f\xf4\xd8" ++ // yhi*xlo
+                    "\x66\x0f\xd4\xd3\x66\x0f\x73\xf2\x20" ++
+                    "\x66\x0f\xf4\xc1\x66\x0f\xd4\xc2",
+                // Compute odd lanes separately. Discard high products
+                // with PSHUFD, then interleave low dwords and add.
+                .vmla_u32x4 => "\x66\x0f\x70\xd0\xb1" ++
+                    "\x66\x0f\xf4\xc1" ++
+                    "\x66\x0f\x70\xc9\xb1\x66\x0f\xf4\xd1" ++
+                    "\x66\x0f\x70\xc0\x88\x66\x0f\x70\xd2\x88" ++
+                    "\x66\x0f\x62\xc2\x66\x0f\xfe\xc3",
+                else => unreachable,
+            });
+        },
+        else => return error.UnsupportedOp,
+    }
+    try c.read(args[count - 1], .rax);
+    try b.appendSlice(a, "\xf3\x0f\x7f\x00");
+}

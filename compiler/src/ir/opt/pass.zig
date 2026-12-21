@@ -355,6 +355,17 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         stats.strength_reduced += 1;
                     }
                     if (op == .cmp_ult or op == .cmp_ule) {
+                        // Every set bit of x & mask also occurs in mask.
+                        if (a < orig_n and ops[a] == .bit_and and is_const.get(b) and is_const.get(rhss[a])) {
+                            const mask = const_val[rhss[a]];
+                            if (mask < const_val[b] or (op == .cmp_ule and mask == const_val[b])) {
+                                func.insts.set(i, Inst.makeConst(ty, 1));
+                                is_const.set(i);
+                                const_val[i] = 1;
+                                stats.folded += 1;
+                                continue;
+                            }
+                        }
                         const lhs_zero = is_const.get(a) and const_val[a] == 0;
                         const rhs_zero = is_const.get(b) and const_val[b] == 0;
                         if ((op == .cmp_ult and rhs_zero) or (op == .cmp_ule and lhs_zero)) {

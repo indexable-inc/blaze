@@ -589,3 +589,69 @@ test "peephole preserves every module relocation and reserved word" {
     try std.testing.expectEqual(enc.RET, words[13]);
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 5, 9 }, &.{ calls[0].word_idx, functions[0].word_idx, rodata[0].word_idx, globals[0].word_idx, externs[0].word_idx });
 }
+
+test "native NEON integer product high cross terms, iota, store and horizontal reduction" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "mul2d", &.{ .ptr, .u64, .ptr }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const base = try b.param(1);
+    const out = try b.param(2);
+    const none = ssa.NONE;
+    const x = try b.vector(.vload128, src, none, try b.stackAlloc(16, 16));
+    const y = try b.vector(.viota64, base, none, try b.stackAlloc(16, 16));
+    const prod = try b.vector(.vmul_u64x2, x, y, x);
+    const sum = try b.vector(.vadd_u64x2, prod, y, prod);
+    _ = try b.vector(.vstore128, sum, out, none);
+    const high = try b.smulh(base, try b.constU64(3));
+    try b.ret(try b.add(try b.vector(.vsum_u64x2, sum, none, none), high));
+    _ = try module.addFunction(a, try b.finish());
+    var image = try compileModule(a, &module, .native);
+    defer image.deinit(a);
+    const inputs = [_]u64{ 0xdeadcafe12345678, 0xfede1122fedc9810 };
+    for ([_]u64{ 0, 1, 0x8123456712345678, 0xffffffffffffffff }) |start| {
+        var actual: [2]u64 = undefined;
+        const result = try jit.runJitRaw(image.words.items, @intFromPtr(&inputs), start, @intFromPtr(&actual));
+        const high_word: i64 = @intCast((@as(i128, @as(i64, @bitCast(start))) * 3) >> 64);
+        var expected: u64 = @bitCast(high_word);
+        for (inputs, actual, 0..) |v, lane, i| {
+            const value = (v +% 1) *% (start +% i);
+            try std.testing.expectEqual(value, lane);
+            expected +%= value;
+        }
+        try std.testing.expectEqual(expected, result);
+    }
+}
+
+test "native NEON packed multiply accumulate and add" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const none = ssa.NONE;
+    inline for (.{ u32, f64 }) |T| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "mla", &.{ .ptr, .ptr, .ptr }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const src = try b.param(0);
+        const rhs = try b.param(1);
+        const out = try b.param(2);
+        const acc = try b.vector(.vload128, src, none, try b.stackAlloc(16, 16));
+        _ = try b.vector(if (T == u32) .vmla_u32x4 else .vmla_f64x2, src, rhs, acc);
+        _ = try b.vector(if (T == u32) .vadd_u32x4 else .vadd_f64x2, acc, rhs, acc);
+        _ = try b.vector(.vstore128, acc, out, none);
+        try b.ret(try b.constU64(0));
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native);
+        defer image.deinit(a);
+        const x: [16 / @sizeOf(T)]T = @splat(3);
+        const y: [16 / @sizeOf(T)]T = @splat(5);
+        var result: [16 / @sizeOf(T)]T = undefined;
+        _ = try jit.runJitRaw(image.words.items, @intFromPtr(&x), @intFromPtr(&y), @intFromPtr(&result));
+        for (result) |v| try std.testing.expectEqual(@as(T, 23), v);
+    }
+}
