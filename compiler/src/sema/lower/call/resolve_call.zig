@@ -42,6 +42,10 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
     // 7. Built-in `usize::from(x)` / `u64::from(x)` / `i64::from(x)` & `from_le_bytes` / `from_be_bytes`!
     if (segs.len >= 2 and args.len == 1) {
         const ty_name = self.tokSlice(segs.toks[segs.len - 2]);
+        if (std.mem.eql(u8, ty_name, "char") and std.mem.eql(u8, last_str, "decode_utf16")) {
+            const units = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+            return decodeUtf16(self, units);
+        }
         if (std.mem.eql(u8, ty_name, "ExitCode") and std.mem.eql(u8, last_str, "from"))
             return self.convertPrimitive((try lowerArgument(self, args[0], typeck.TY_U8) orelse return self.poisonVal()), typeck.TY_U8);
         const unchecked_char = std.mem.eql(u8, last_str, "from_u32_unchecked");
@@ -379,11 +383,11 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             const first = typeck.nextGenericArg(path_tags, &cursor, tf[1]) orelse return error.UnsupportedConstruct;
             const target = if (typeck.nextGenericArg(path_tags, &cursor, tf[1])) |second| blk: {
                 if (cursor < tf[1]) return error.UnsupportedConstruct;
-                src_ty = try self.resolveTypeSpan(first[0], first[1]);
+                src_ty = try transmuteType(self, first[0], first[1]);
                 break :blk second;
             } else first;
             if (!std.mem.eql(u8, self.tokSlice(target[0]), "_"))
-                dst_ty = try self.resolveTypeSpan(target[0], target[1]);
+                dst_ty = try transmuteType(self, target[0], target[1]);
         }
         if (dst_ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
         const val = (try lowerOwnedArgument(self, args[0], src_ty) orelse return self.poisonVal());
@@ -585,4 +589,72 @@ fn mapOwner(self: *FnLowerer, call: root.NodeIndex, trait: SymId, receiver: ?roo
         selected = symbol;
     }
     return selected;
+}
+
+// Block aliases are absent from the nominal block type table. Resolve their
+// parsed RHS before using a generic placeholder as a transmute layout.
+fn transmuteType(self: *FnLowerer, start: u32, end: u32) !TypeId {
+    const ty = try self.resolveTypeSpan(start, end);
+    if (end != start + 1 or self.tctx.types.items(.tag)[ty] != .generic_param) return ty;
+    return resolveBlockAlias(self, ty);
+}
+
+pub fn resolveBlockAlias(self: *FnLowerer, ty: TypeId) !TypeId {
+    if (self.tctx.types.items(.tag)[ty] != .generic_param) return ty;
+    const name = self.ws.interner.get(@fromBackingInt(@intCast(self.tctx.types.items(.a)[ty])));
+    const a = &self.ws.files.items(.ast)[self.file_id];
+    var block = self.subst.block;
+    while (block != parser.null_node) {
+        for (a.extra_data.items[a.nodes.items(.lhs)[block]..a.nodes.items(.rhs)[block]]) |stmt| {
+            if (a.nodes.items(.tag)[stmt] != .stmt_item) continue;
+            const item = a.nodes.items(.lhs)[stmt];
+            if (item == parser.null_node or a.nodes.items(.tag)[item] != .item_type_alias or a.cfg_disabled_nodes.contains(item)) continue;
+            if (std.mem.eql(u8, self.tokSlice(a.nodes.items(.lhs)[item]), name))
+                return root.resolveLowerTypeInAst(a, self.gpa, self.ws, self.res, self.tctx, self.file_id, a.nodes.items(.rhs)[item], &self.localSubst());
+        }
+        block = self.res.block_parents.get(.{ .file = self.file_id, .node = block }) orelse break;
+    }
+    return ty;
+}
+
+fn decodeUtf16(self: *FnLowerer, units: Val) anyerror!Val {
+    const vec = try self.consumeIterator(try self.forIterator(units), .collect, typeck.TY_ERROR);
+    if (self.bufferElem(vec.ty) != typeck.TY_U16) return error.UnsupportedConstruct;
+    const input = try self.coerceToByteSlice(vec);
+    const result = try self.tctx.internResult(self.gpa, typeck.TY_CHAR, typeck.TY_U16);
+    const output = try self.newVec(result);
+    const b = &self.b;
+    const pos = self.allocVarId();
+    const check = try b.createBlock();
+    const body = try b.createBlock();
+    const invalid = try b.createBlock();
+    const valid = try b.createBlock();
+    const advance = try b.createBlock();
+    const done = try b.createBlock();
+    try b.writeVar(pos, b.current_block, try b.constU64(0));
+    try b.jump(check);
+    b.switchToBlock(check);
+    const i = try b.readVar(pos, check);
+    try b.branch(try b.cmp(.cmp_ult, i, input.len), body, done);
+    b.switchToBlock(body);
+    try b.sealBlock(body);
+    const decoded = try @import("std_owner.zig").decodeWide(self, input, i);
+    const off = try b.sub(decoded.scalar, try b.constU64(0xd800));
+    try b.branch(try b.cmp(.cmp_ult, off, try b.constU64(0x800)), invalid, valid);
+    b.switchToBlock(invalid);
+    try b.sealBlock(invalid);
+    try self.pushVec(output, try self.emitResultErr(.{ .kind = .scalar, .ty = typeck.TY_U16, .val = decoded.scalar }, result));
+    try b.jump(advance);
+    b.switchToBlock(valid);
+    try b.sealBlock(valid);
+    try self.pushVec(output, try self.emitResultOk(.{ .kind = .scalar, .ty = typeck.TY_CHAR, .val = decoded.scalar }, result));
+    try b.jump(advance);
+    b.switchToBlock(advance);
+    try b.sealBlock(advance);
+    try b.writeVar(pos, b.current_block, decoded.next);
+    try b.jump(check);
+    try b.sealBlock(check);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return self.vecIntoIter(output, result);
 }

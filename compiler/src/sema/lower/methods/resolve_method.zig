@@ -150,6 +150,7 @@ pub fn associatedOwner(self: *FnLowerer, segs: PathSegs, owner: SymId) !TypeId {
         if (try localAlias(self, segs, owner)) |ty| return ty;
     }
     const owner_name = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.ws.interner.get(owner);
+    if (try @import("../call/simd.zig").vectorType(self, owner_name)) |ty| return ty;
     if (try self.tctx.neonType(self.gpa, self.ws, owner_name)) |ty| return ty;
     if (segs.len > 2 or segs.start != segs.toks[0] or segs.toks[1] > segs.toks[0] + 2 or self.explicitStdOwner(segs)) {
         const ty = try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1);

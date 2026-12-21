@@ -321,6 +321,11 @@ pub fn charOrByteMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []c
             if (args.len != 0) return error.UnsupportedConstruct;
             return try self.charProperty(x.val, property);
         }
+        if (args.len == 0 and std.mem.eql(u8, name, "len_utf16")) {
+            const bmp = try self.b.cmp(.cmp_ult, x.val, try self.b.constU64(0x10000));
+            const units = try self.b.select(.u64, bmp, try self.b.constU64(1), try self.b.constU64(2));
+            return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = units };
+        }
         if (args.len == 0 and std.mem.eql(u8, name, "len_utf8")) {
             const encoded = try self.charBytes(x.val);
             return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = encoded.len };

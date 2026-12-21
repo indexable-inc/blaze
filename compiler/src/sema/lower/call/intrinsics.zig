@@ -19,6 +19,7 @@ const unknownFunction = @import("construct.zig").unknownFunction;
 const removeDirAll = @import("filesystem_net.zig").removeDirAll;
 
 pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []const lexer.TokenTag, path_turbofish: ?[2]u32) anyerror!?Val {
+    if (try @import("simd.zig").lower(self, site)) |value| return value;
     if (try lowerNeon(self, site, path_turbofish)) |value| return value;
     const args = site.args;
     const call_node = site.call_node;
@@ -184,6 +185,13 @@ pub fn lowerIntrinsics(self: *FnLowerer, site: *const CallSite, path_tags: []con
             const file = std.mem.eql(u8, ns, "File");
             const owned = std.mem.eql(u8, ns, "OwnedFd");
             const from_raw = std.mem.eql(u8, ns, "FromRawFd");
+            if ((file or std.mem.eql(u8, ns, "FromRawHandle")) and std.mem.eql(u8, last_str, "from_raw_handle")) {
+                const handle = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+                const ty = try self.tctx.internHost(self.gpa, self.ws, .File);
+                const slot = try self.emitEntryAlloca(8, 8);
+                try self.b.store64(slot, try self.toScalar(handle), 0);
+                return Val{ .kind = .agg_ptr, .ty = ty, .val = slot };
+            }
             if ((file or owned or from_raw) and std.mem.eql(u8, last_str, "from_raw_fd")) {
                 const descriptor = (try lowerArgument(self, args[0], typeck.TY_I32) orelse return try self.poisonVal());
                 const kind: resolve.HostType = if (owned or (from_raw and self.tctx.hostType(.OwnedFd) == hint_ty)) .OwnedFd else .File;

@@ -206,3 +206,53 @@ test "swarm3 generic slice width follows previous argument or turbofish" {
         \\}
     );
 }
+
+test "swarm3 indirect call through block function alias" {
+    try check(
+        \\#[test] fn check() {
+        \\    type P = *mut ();
+        \\    fn bump_local(x: u8) -> u8 { x + 1 }
+        \\    type F = unsafe fn(u8) -> u8;
+        \\    let f = bump_local as F;
+        \\    unsafe { assert_eq!(f(6), 7); }
+        \\    let p = bump_local as *mut ();
+        \\    unsafe { assert_eq!(core::mem::transmute::<P, F>(p)(41), 42); }
+        \\}
+    );
+}
+
+test "swarm3 raw handles preserve high bits" {
+    try check(
+        \\use std::fs::File;
+        \\#[test] fn check() {
+        \\    let h = 0x100000042usize;
+        \\    let f = unsafe { File::from_raw_handle(h as *mut core::ffi::c_void) };
+        \\    assert_eq!(f.as_raw_handle() as usize, h);
+        \\    assert_eq!(f.into_raw_handle() as usize, h);
+        \\    assert_eq!('𐀀'.len_utf16(), 2);
+        \\}
+    );
+}
+
+test "swarm3 SSE2 low lane and signed byte mask" {
+    try check(
+        \\#[test] fn check() {
+        \\    let x = _mm_set_epi64x(-1i64, 7i64);
+        \\    let y = _mm_setzero_si128();
+        \\    assert_eq!(_mm_cvtsi128_si64(x), 7);
+        \\    assert_eq!(_mm_movemask_epi8(_mm_cmpgt_epi8(y, x)), 65280);
+        \\}
+    );
+}
+
+test "swarm3 wide pairs and lone surrogate" {
+    try check(
+        \\#[test] fn check() {
+        \\    let mut it = "𐀀".encode_utf16();
+        \\    assert_eq!(it.next(), Some(0xd800u16));
+        \\    assert_eq!(it.next(), Some(0xdc00u16));
+        \\    let units = [0xd800u16, 0xdc00u16, 0xd800u16];
+        \\    assert_eq!(String::from_utf16_lossy(&units), "𐀀�");
+        \\}
+    );
+}
