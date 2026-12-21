@@ -28,9 +28,27 @@ const IterSpec = FnLowerer.IterSpec;
 const KeyOrder = FnLowerer.KeyOrder;
 const primitiveFromName = root.primitiveFromName;
 
+pub fn ensureBoxAllocFn(gpa: Allocator, out: *LoweredModule) !FnId {
+    if (out.helpers.get(.box_alloc)) |id| return id;
+    const func = try runtime_helpers.emitBoxAlloc(gpa);
+    const id = try appendRuntimeHelper(gpa, out, func, func.param_count, func.ret_type);
+    out.helpers.set(.box_alloc, id);
+    return id;
+}
+
+pub fn ensureBoxFreeFn(gpa: Allocator, out: *LoweredModule) !FnId {
+    if (out.helpers.get(.box_free)) |id| return id;
+    const func = try runtime_helpers.emitBoxFree(gpa);
+    const id = try appendRuntimeHelper(gpa, out, func, func.param_count, func.ret_type);
+    out.helpers.set(.box_free, id);
+    return id;
+}
+
 pub fn ensureVecReserveFn(gpa: Allocator, out: *LoweredModule) !FnId {
     if (out.vec_reserve_fn) |id| return id;
-    const func = try runtime_helpers.emitVecReserve(gpa);
+    const alloc_id = try ensureBoxAllocFn(gpa, out);
+    const free_id = try ensureBoxFreeFn(gpa, out);
+    const func = try runtime_helpers.emitVecReserve(gpa, alloc_id, free_id);
     const id = try appendRuntimeHelper(gpa, out, func, 2, .void);
     out.vec_reserve_fn = id;
     return id;
@@ -140,7 +158,7 @@ pub fn commandOutput(self: *FnLowerer, cmd: Val) anyerror!Val {
         try b.branch(cap, release, next);
         b.switchToBlock(release);
         try b.sealBlock(release);
-        _ = try b.syscall(runtime_helpers.DARWIN_SYS_MUNMAP, &.{ try b.load64(output, off), cap });
+        _ = try b.call(try self.helper(.box_free), .void, &.{try b.load64(output, off)});
         try b.jump(next);
         b.switchToBlock(next);
         try b.sealBlock(next);
@@ -1964,7 +1982,7 @@ pub fn readString(self: *FnLowerer, reader: Val) anyerror!Val {
     try b.branch(cap, release, done);
     b.switchToBlock(release);
     try b.sealBlock(release);
-    _ = try b.syscall(runtime_helpers.DARWIN_SYS_MUNMAP, &.{ try b.load64(string.val, 0), cap });
+    _ = try b.call(try self.helper(.box_free), .void, &.{try b.load64(string.val, 0)});
     try b.jump(done);
     b.switchToBlock(done);
     try b.sealBlock(done);
@@ -2842,6 +2860,11 @@ pub fn newLock(self: *FnLowerer, value: Val, ty: TypeId) !Val {
 pub fn boxValue(self: *FnLowerer, owner: []const u8, value: Val, hint_ty: TypeId, inner_hint: TypeId) anyerror!Val {
     var iv = value;
     if (self.isBoxedError(hint_ty)) return self.boxErrorMessage(hint_ty, iv);
+    if (self.tctx.dynIteratorItem(self.ws, inner_hint)) |item| {
+        if (iv.ty == hint_ty and iv.kind == .dyn_obj) return iv;
+        if (self.iterators.get(iv.val)) |spec|
+            return try self.reifyLazyIterator(spec, item) orelse return error.UnsupportedConstruct;
+    }
     // A local adapter handle cannot escape its SSA frame in a box.
     if (self.tctx.types.items(.tag)[inner_hint] == .vec_ty and self.tctx.types.items(.b)[inner_hint] == 1) {
         iv = try self.iteratorArgument(iv, self.bufferElem(inner_hint));
@@ -4310,13 +4333,13 @@ pub fn dropCommand(self: *FnLowerer, ptr: ValueId) !void {
     b.switchToBlock(body);
     try b.sealBlock(body);
     const arg = try b.gep(argv, try b.mul(i, stride), 1);
-    _ = try b.syscall(runtime_helpers.DARWIN_SYS_MUNMAP, &.{ try b.load64(arg, 0), try b.load64(arg, 16) });
+    _ = try b.call(try self.helper(.box_free), .void, &.{try b.load64(arg, 0)});
     try b.writeVar(index, body, try b.add(i, try b.constU64(1)));
     try b.jump(head);
     try b.sealBlock(head);
     b.switchToBlock(done);
     try b.sealBlock(done);
-    _ = try b.syscall(runtime_helpers.DARWIN_SYS_MUNMAP, &.{ argv, try b.mul(try b.load64(ptr, 16), stride) });
+    _ = try b.call(try self.helper(.box_free), .void, &.{argv});
 }
 
 pub fn commandFd(self: *FnLowerer, stream: Val) !ValueId {

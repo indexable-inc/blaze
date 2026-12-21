@@ -245,7 +245,7 @@ pub const LoweredTest = struct {
     ignored: bool,
 };
 
-pub const Helper = enum { volatile8, volatile32, volatile64, path_separator, thread_sleep, thread_yield, spawn_process, wait_process, env_var, utf8_error, str_boundary, replace_str, chars, lowercase, repeat, vec_reserve_elem, capture, file_open, fd_is_terminal, file_metadata, buf_read, fd_read_to_end, fs_read, fs_write, fd_write_all, fs_metadata, fs_symlink_metadata, fs_canonicalize, fs_read_dir, fmt_u64, fmt_i64, bstr_escape, bstr_unescape, memrchr, memchr_count, udiv128, box_alloc, args_next, f64_exp };
+pub const Helper = enum { volatile8, volatile32, volatile64, path_separator, thread_sleep, thread_yield, spawn_process, wait_process, env_var, utf8_error, str_boundary, replace_str, chars, lowercase, repeat, vec_reserve_elem, capture, file_open, fd_is_terminal, file_metadata, buf_read, fd_read_to_end, fs_read, fs_write, fd_write_all, fs_metadata, fs_symlink_metadata, fs_canonicalize, fs_read_dir, fmt_u64, fmt_i64, bstr_escape, bstr_unescape, memrchr, memchr_count, udiv128, box_alloc, box_free, args_next, f64_exp };
 
 pub const VtableKey = struct { concrete_ty: TypeId, trait_ty: TypeId };
 
@@ -1600,7 +1600,7 @@ pub const FnLowerer = struct {
     pub fn helper(self: *FnLowerer, which: Helper) anyerror!FnId {
         if (self.out.helpers.get(which)) |id| return id;
         const func = try switch (which) {
-            .vec_reserve_elem => runtime_helpers.emitVecReserveElem(self.gpa),
+            .vec_reserve_elem => runtime_helpers.emitVecReserveElem(self.gpa, try self.helper(.box_alloc), try self.helper(.box_free)),
             .capture => runtime_helpers.emitCapture(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
             .fs_read => runtime_helpers.emitFsRead(self.gpa, try ensureVecReserveFn(self.gpa, self.out)),
             .fs_write => runtime_helpers.emitFsWrite(self.gpa),
@@ -1635,6 +1635,7 @@ pub const FnLowerer = struct {
             .memchr_count => runtime_helpers.emitMemchrCount(self.gpa),
             .udiv128 => runtime_helpers.emitUdiv128(self.gpa),
             .box_alloc => runtime_helpers.emitBoxAlloc(self.gpa),
+            .box_free => runtime_helpers.emitBoxFree(self.gpa),
             .f64_exp => runtime_helpers.emitF64Exp(self.gpa),
             .spawn_process => runtime_helpers.emitSpawn(self.gpa),
             .wait_process => runtime_helpers.emitWait(self.gpa),
@@ -1885,7 +1886,7 @@ pub const FnLowerer = struct {
             return lower_traits.coerceToDynTrait(self, v, target_ty);
         const trait_sym = self.tctx.dynTraitSym(target_ty) orelse return error.UnsupportedConstruct;
         const concrete = self.tctx.derefType(v.ty);
-        if (self.tctx.isFatDyn(v.ty) or self.tctx.isFatDyn(concrete) or self.isDynRead(trait_sym))
+        if (self.tctx.isFatDyn(v.ty) or self.tctx.isFatDyn(concrete) or self.isDynRead(trait_sym) or self.tctx.dynIteratorItem(self.ws, target_ty) != null)
             return lower_traits.coerceToDynTrait(self, v, target_ty);
         if (self.tctx.types.items(.tag)[target_ty] == .box_ty and
             (v.kind != .scalar or self.tctx.types.items(.tag)[v.ty] != .box_ty or self.tctx.types.items(.b)[v.ty] != self.tctx.types.items(.b)[target_ty]))
@@ -2469,6 +2470,7 @@ pub const FnLowerer = struct {
     pub const dropDequeIterator = lower_iter.dropDequeIterator;
     pub const consumeIterator = lower_iter.consumeIterator;
     pub const iteratorArgument = lower_iter.iteratorArgument;
+    pub const reifyLazyIterator = lower_iter.reifyLazyIterator;
     pub const iteratorBoundItem = lower_iter.iteratorBoundItem;
     pub const bindingSym = lower_iter.bindingSym;
     pub const loopBindingHint = lower_iter.loopBindingHint;

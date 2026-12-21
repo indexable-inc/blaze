@@ -120,6 +120,7 @@ pub fn inlineIteratorCall(self: *FnLowerer, spec: *const MonoFnSpec, recv: ?Val,
 
 // Iterator callbacks can outlive the macro expansion that parsed their nodes.
 pub const IterCallable = struct {
+    environment: ?Val = null,
     node: NodeIndex,
     macro_ast: ?*const parser.Ast,
     owner: ItemId,
@@ -127,7 +128,7 @@ pub const IterCallable = struct {
     receiver_ty: TypeId = typeck.TY_ERROR,
 
     pub fn invoke(call: IterCallable, lower: *FnLowerer, arg: ?Val, hint: TypeId) anyerror!Val {
-        return call.invokeWithEnv(lower, arg, hint, null);
+        return call.invokeWithEnv(lower, arg, hint, call.environment);
     }
 
     pub fn invokeWithEnv(call: IterCallable, lower: *FnLowerer, arg: ?Val, hint: TypeId, env: ?Val) anyerror!Val {
@@ -256,6 +257,132 @@ pub const IterMode = union(enum) {
     split: struct { pattern: ?Val = null, pred: IterCallable, delimiter: ?ValueId = null, done: VarId, kind: enum { plain, lines, terminator, inclusive, match_indices, matches }, started: ?VarId = null, yield_path_buf: bool = false },
 };
 
+// State fields are laid out once while translating producer SSA into the
+// helper's SSA. Only mutable cursor words need writing back on return.
+const LazyState = struct {
+    parent: *FnLowerer,
+    child: *FnLowerer,
+    ptr: ValueId,
+    size: u32 = 0,
+    fields: std.ArrayListUnmanaged(struct { offset: u32, value: Val, cursor: ?VarId }) = .empty,
+
+    fn field(s: *LazyState, v: Val, cursor: ?VarId) !Val {
+        const layout = s.parent.tctx.layoutOf(v.ty);
+        const offset = std.mem.alignForward(u32, s.size, @max(layout.@"align", 8));
+        s.size = offset + @max(layout.size, 8);
+        try s.fields.append(s.parent.gpa, .{ .offset = offset, .value = v, .cursor = cursor });
+        return s.child.emitLoadTyped(s.ptr, offset, v.ty);
+    }
+
+    fn word(s: *LazyState, v: ValueId) !ValueId {
+        return (try s.field(.{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = v }, null)).val;
+    }
+
+    fn counter(s: *LazyState, id: VarId) !VarId {
+        const fresh = s.child.allocVarId();
+        const initial = try s.parent.b.readVar(id, s.parent.b.current_block);
+        const loaded = try s.field(.{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = initial }, fresh);
+        try s.child.b.writeVar(fresh, s.child.b.current_block, loaded.val);
+        return fresh;
+    }
+
+    fn capture(s: *LazyState, call: *IterCallable) !void {
+        const parent = s.parent;
+        const saved = parent.macro_ast;
+        parent.macro_ast = call.macro_ast;
+        defer parent.macro_ast = saved;
+        if (parent.ast().nodes.items(.tag)[call.node] == .expr_closure)
+            call.environment = try s.field(try parent.lowerClosureExpr(call.node), null);
+    }
+
+    fn adapters(s: *LazyState, last: ?usize) anyerror!?usize {
+        var stage = s.parent.adapters.items[last orelse return null];
+        stage.previous = try s.adapters(stage.previous);
+        switch (stage.op) {
+            .copy => {},
+            .filter, .map, .filter_map, .take_while => |*call| try s.capture(call),
+            .skip_while => |*op| {
+                op.active = try s.counter(op.active);
+                try s.capture(&op.pred);
+            },
+            .step => |*op| {
+                op.skip = try s.counter(op.skip);
+                op.width = try s.word(op.width);
+            },
+            .enumerate => |*op| op.counter = try s.counter(op.counter),
+            .skip, .take => |*id| id.* = try s.counter(id.*),
+            .zip => |*other| try s.translate(other),
+        }
+        try s.child.adapters.append(s.child.gpa, stage);
+        return s.child.adapters.items.len - 1;
+    }
+
+    fn translate(s: *LazyState, spec: *IterSpec) anyerror!void {
+        const tc = s.parent.tctx;
+        const ty = tc.derefAll(spec.source.ty);
+        if (spec.builtin == .none and spec.next_fn == null) {
+            // Collection sources have already been projected to (base, length).
+            const tag = tc.types.items(.tag)[ty];
+            if (tag == .array and !spec.borrow or s.parent.isDeque(ty) or (tag == .range_ty and tc.isInt128(tc.types.items(.a)[ty]))) {
+                spec.source.val = (try s.field(.{ .kind = .agg_ptr, .ty = ty, .val = spec.source.val }, null)).val;
+            } else spec.source.val = try s.word(spec.source.val);
+            spec.source.len = try s.word(spec.source.len);
+        } else if (spec.source.kind != .void_val) spec.source = try s.field(spec.source, null);
+        if (spec.builtin == .repeat_with) try s.capture(&spec.builtin.repeat_with);
+        spec.index = try s.counter(spec.index);
+        spec.end = if (spec.next_fn == null) try s.counter(spec.end) else try s.child.iteratorCounter();
+        if (spec.cycle) spec.cycle_start = try s.word(spec.cycle_start);
+        spec.last = try s.adapters(spec.last);
+    }
+};
+
+fn canReify(self: *FnLowerer, spec: IterSpec) bool {
+    if (spec.flat_map != null or spec.set_op != null or spec.mode != .elements) return false;
+    switch (spec.builtin) {
+        .chain, .local_peek, .buf_lines, .path_ancestors => return false,
+        else => {},
+    }
+    var cursor = spec.last;
+    while (cursor) |index| {
+        const stage = self.adapters.items[index];
+        if (stage.op == .zip and !canReify(self, stage.op.zip)) return false;
+        cursor = stage.previous;
+    }
+    return true;
+}
+
+pub fn reifyLazyIterator(self: *FnLowerer, original: IterSpec, item_hint: TypeId) anyerror!?Val {
+    if (!canReify(self, original)) return null;
+    if (original.builtin == .dyn_iter and original.last == null) return original.source;
+    const name = "__blaze_lazy_iter_next";
+    const id = try root.appendRuntimeHelper(self.gpa, self.out, .{ .name = name }, 2, .void);
+    var child = try self.helperBody(id, self.self_ty, name, &.{ .ptr, .ptr });
+    defer child.deinit();
+    child.subst = self.subst;
+    child.use_aliases = try self.use_aliases.clone(self.gpa);
+    child.local_glob_enums = try self.local_glob_enums.clone(self.gpa);
+    const dest = try child.b.param(0);
+    var state = LazyState{ .parent = self, .child = &child, .ptr = try child.b.param(1) };
+    defer state.fields.deinit(self.gpa);
+    child.b.switchToBlock(child.body_entry);
+    var spec = original;
+    spec.item_hint = item_hint;
+    try state.translate(&spec);
+    const hint = if (item_hint == typeck.TY_ERROR) typeck.TY_ERROR else try self.tctx.internOption(self.gpa, item_hint);
+    const result = try child.consumeIterator(spec, .next, hint);
+    try child.emitStoreTyped(dest, 0, result.ty, result);
+    const ptr = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(state.size)});
+    for (state.fields.items) |field| {
+        try self.emitStoreTyped(ptr, field.offset, field.value.ty, field.value);
+        if (field.cursor) |cursor| try child.b.store64(state.ptr, try child.b.readVar(cursor, child.b.current_block), field.offset);
+    }
+    _ = try child.finishHelperBody(id, null);
+    const offset = try self.out.module.addVtable(self.gpa, &.{id});
+    const item = self.tctx.types.items(.a)[result.ty];
+    const trait = try self.tctx.internDynTrait(self.gpa, try self.ws.interner.intern(self.gpa, "Iterator"), item);
+    return .{ .kind = .dyn_obj, .ty = try self.tctx.internBox(self.gpa, trait), .val = ptr, .len = try self.b.strPtr(offset, 4) };
+}
+
 pub const IterSpec = struct {
     // A local adapter's output type becomes known when its next call is lowered.
     zip_reverse: bool = false,
@@ -283,6 +410,7 @@ pub const IterSpec = struct {
         repeat_with: IterCallable,
         from_fn: IterCallable,
         directory,
+        dyn_iter: TypeId,
         argv,
         causes,
         path_ancestors,
@@ -429,6 +557,7 @@ pub fn iteratorSource(self: *FnLowerer, recv: Val, borrow: bool) !?IterSpec {
     const ty = self.tctx.derefAll(recv.ty);
     if (ty >= self.tctx.types.len) return null;
     if (recoverIterator(self, ty)) |local| return local;
+    if (self.tctx.dynIteratorItem(self.ws, recv.ty)) |item| return .{ .source = recv, .builtin = .{ .dyn_iter = item }, .index = try self.iteratorCounter(), .end = try self.iteratorCounter() };
     var source = recv;
     if (self.isArgs(ty)) return .{ .source = recv, .builtin = .argv, .index = try self.iteratorCounter(), .end = try self.iteratorCounter() };
     var next_fn: ?ItemId = null;
@@ -520,6 +649,14 @@ pub fn iteratorSource(self: *FnLowerer, recv: Val, borrow: bool) !?IterSpec {
 pub fn pollIterator(self: *FnLowerer, spec: IterSpec) anyerror!Val {
     const sequence = spec.source;
     return switch (spec.builtin) {
+        .dyn_iter => |item| blk: {
+            const result = try self.emitOptionNone(try self.tctx.internOption(self.gpa, item));
+            const shift = try self.b.constU64(32);
+            const delta = try self.b.asr(try self.b.shl(try self.b.load32(sequence.len, 0), shift), shift);
+            const addr = try self.b.gep(sequence.len, delta, 1);
+            _ = try self.b.callIndirect(addr, .void, &.{ result.val, sequence.val });
+            break :blk result;
+        },
         .repeat, .repeat_with, .from_fn, .path_ancestors => unreachable,
         .chars => try self.charsNext(sequence, spec.reverse, false),
         .char_indices => try self.charsNext(sequence, spec.reverse, true),
@@ -951,7 +1088,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         .collect
     else if (iterator_receiver and eql(u8, name, "last"))
         .last
-    else if (previous != null and eql(u8, name, "next"))
+    else if ((previous != null or self.tctx.dynIteratorItem(self.ws, recv.ty) != null) and eql(u8, name, "next"))
         .next
     else
         null;
@@ -1184,7 +1321,7 @@ pub fn cloneCounter(self: *FnLowerer, original: VarId) !VarId {
 pub fn cloneIterator(self: *FnLowerer, original: IterSpec) anyerror!IterSpec {
     // These cursors live in the underlying resource, outside the descriptor.
     switch (original.builtin) {
-        .directory, .argv, .buf_lines => return error.UnsupportedConstruct,
+        .dyn_iter, .directory, .argv, .buf_lines => return error.UnsupportedConstruct,
         .none, .chars, .char_indices, .peekable, .local_peek, .chain, .repeat, .repeat_with, .from_fn, .causes, .path_ancestors => {},
     }
     var spec = original;
@@ -2164,6 +2301,11 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
                 item = .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = index };
             }
             if (consumer == .find) try self.filterItem(self.iterCallable(consumer.find), item, header);
+            // A nested iterator returned by next must outlive this SSA frame.
+            if (self.iterators.get(item.val)) |inner| {
+                const inner_hint = self.tctx.dynIteratorItem(self.ws, spec.item_hint) orelse typeck.TY_ERROR;
+                item = try self.reifyLazyIterator(inner, inner_hint) orelse return error.UnsupportedConstruct;
+            }
             result = try self.emitOptionSome(item, hint);
             const join = try self.b.createBlock();
             try self.b.jump(join);

@@ -1013,9 +1013,9 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
             const elem = self.tctx.sliceElemType(ty) orelse return error.UnsupportedConstruct;
             return self.dropSequence(value.val, value.len, value.len, elem);
         }
-        const bytes = @max(self.tctx.layoutOf(inner).size, 4096);
-        try self.visitField(null, value.val, 0, inner);
-        _ = try b.syscall(runtime_helpers.DARWIN_SYS_MUNMAP, &.{ value.val, try b.constU64(bytes) });
+        // An erased box stores its vtable separately from the allocation.
+        if (value.kind != .dyn_obj) try self.visitField(null, value.val, 0, inner);
+        _ = try b.call(try self.helper(.box_free), .void, &.{value.val});
         return;
     }
     if (tag == .vec_ty and self.isDeque(ty)) {
@@ -1098,7 +1098,7 @@ pub fn dropSequence(self: *FnLowerer, ptr: ValueId, len: ValueId, capacity: ?Val
         try b.branch(bytes, release, done);
         b.switchToBlock(release);
         try b.sealBlock(release);
-        _ = try b.syscall(runtime_helpers.DARWIN_SYS_MUNMAP, &.{ ptr, bytes });
+        _ = try b.call(try self.helper(.box_free), .void, &.{ptr});
         try b.jump(done);
         b.switchToBlock(done);
         try b.sealBlock(done);
@@ -1342,6 +1342,41 @@ pub fn readImpl(self: *FnLowerer, ty: TypeId, owner: SymId, spec: *const MonoFnS
     return id;
 }
 
+fn dynIteratorFn(self: *FnLowerer, ty: TypeId, item: TypeId) anyerror!FnId {
+    const name = "__blaze_dyn_iter_next";
+    const id = try appendRuntimeHelper(self.gpa, self.out, .{ .name = name }, 2, .void);
+    var child = try self.helperBody(id, ty, name, &.{ .ptr, .ptr });
+    defer child.deinit();
+    const b = &child.b;
+    const dest = try b.param(0);
+    const source = Val{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, ty, true), .val = try b.param(1) };
+    b.switchToBlock(child.body_entry);
+    const option = try self.tctx.internOption(self.gpa, item);
+    const result = switch (self.tctx.types.items(.tag)[ty]) {
+        .vec_ty => (try child.iteratorMethod(source, "next", &.{}, option)) orelse return error.UnsupportedConstruct,
+        .range_ty => blk: {
+            if (self.tctx.rangeKind(ty) != .exclusive) return error.UnsupportedConstruct;
+            var range = (try child.iteratorSource(source, false)) orelse return error.UnsupportedConstruct;
+            range.borrow = false;
+            const next = try child.consumeIterator(range, .next, option);
+            const step = try b.load64(next.val, 0);
+            if (item == typeck.TY_U128 or item == typeck.TY_I128) {
+                const lo = try child.emitLoadTyped(source.val, 0, item);
+                const advanced = try child.wideBinary(.plus, lo, .{ .kind = .int128, .ty = item, .val = step, .len = try b.constU64(0) });
+                try child.emitStoreTyped(source.val, 0, item, advanced);
+            } else {
+                // Scalar range endpoints occupy a word even for narrow integers.
+                try b.store64(source.val, try b.add(range.source.val, step), 0);
+            }
+            break :blk next;
+        },
+        else => try child.pollIterator((try child.iteratorSource(source, false)) orelse return error.UnsupportedConstruct),
+    };
+    if (result.ty != option) return error.UnsupportedConstruct;
+    try child.emitStoreTyped(dest, 0, option, result);
+    return child.finishHelperBody(id, null);
+}
+
 pub fn dynReadFn(self: *FnLowerer, ty: TypeId) anyerror!FnId {
     const fd = self.readableFd(ty);
     const spec = try self.readSpec();
@@ -1438,9 +1473,10 @@ pub fn coerceToDynTrait(self: *FnLowerer, v: Val, target_ty: TypeId) anyerror!Va
     if (is_read and concrete != typeck.TY_SLICE_U8 and self.tctx.types.items(.tag)[concrete] == .ref_mut)
         return self.coerceToDynTrait(try self.emitLoadTyped(v.val, 0, concrete), target_ty);
     const key = VtableKey{ .concrete_ty = concrete, .trait_ty = self.tctx.derefAll(target_ty) };
-    if (is_read) {
+    const iterator_item = self.tctx.dynIteratorItem(self.ws, target_ty);
+    if (is_read or iterator_item != null) {
         const offset = self.out.vtable_cache.get(key) orelse blk: {
-            const callee = try self.dynReadFn(concrete);
+            const callee = if (iterator_item) |item| try dynIteratorFn(self, concrete, item) else try self.dynReadFn(concrete);
             const off = try self.out.module.addVtable(self.gpa, &.{callee});
             try self.out.vtable_cache.put(self.gpa, key, off);
             break :blk off;

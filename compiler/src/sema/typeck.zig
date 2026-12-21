@@ -1244,6 +1244,14 @@ pub const TypeContext = struct {
         };
     }
 
+    pub fn dynIteratorItem(self: *const TypeContext, ws: *const workspace.Workspace, ty: TypeId) ?TypeId {
+        const base = self.derefAll(ty);
+        if (base >= self.types.len or self.types.items(.tag)[base] != .dyn_trait or
+            self.dynTraitSym(base) != ws.interner.lookup("Iterator")) return null;
+        const encoded = self.types.items(.b)[base];
+        return if (encoded == 0) null else encoded - 1;
+    }
+
     pub fn dynTraitSym(self: *const TypeContext, ty: TypeId) ?SymId {
         if (ty >= self.types.len) return null;
         var inner = switch (self.types.items(.tag)[ty]) {
@@ -2841,12 +2849,6 @@ fn resolveTypeTokensUncached(
             try resolveTypePathTokens(gpa, ws, res, ctx, file_id, go + 1, args_end, subst)
         else
             TY_U64;
-        if (std.mem.eql(u8, name, "Box") and ctx.types.items(.tag)[inner] == .dyn_trait and ctx.types.items(.b)[inner] != 0 and
-            ctx.dynTraitSym(inner) == ws.interner.lookup("Iterator"))
-        {
-            const cursor = try ctx.internVecIter(gpa, ctx.types.items(.b)[inner] - 1);
-            return ctx.internBox(gpa, cursor);
-        }
         return if (!std.mem.eql(u8, name, "Box")) ctx.internArc(gpa, inner) else ctx.internBox(gpa, inner);
     }
 
@@ -3935,6 +3937,7 @@ fn projectAssociatedType(gpa: Allocator, ws: *workspace.Workspace, res: *const r
     {
         const base = ctx.derefAll(ty);
         const tag = ctx.types.items(.tag)[base];
+        if (ctx.dynIteratorItem(ws, base)) |item| return item;
         if (tag == .range_ty or (tag == .vec_ty and ctx.types.items(.b)[base] == 1)) return ctx.types.items(.a)[base];
         if (ctx.structNameSym(base)) |owner| {
             const repr = ws.interner.get(owner);

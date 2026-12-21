@@ -1258,9 +1258,11 @@ pub fn lowerBlockWithHint(self: *FnLowerer, block_node: NodeIndex, hint_ty: Type
                         continue;
                     }
                     const sym = try typeck.extractPatNameInAst(self.ast(), self.gpa, self.ws, self.file_id, pat);
-                    // Direct bindings already use inferLocalUses. Only tuple projections
-                    // need the extra mapping from a returned struct field.
-                    if (returned.getPtr(sym)) |binding| binding.stmt = if (struct_tail) parser.null_node else stmt;
+                    // Direct initializers use inferLocalUses. A block can hide a
+                    // generic constructor whose arguments do not determine its layout.
+                    const init = a.letInfo(stmt).init_expr;
+                    const block_init = init != parser.null_node and a.nodes.items(.tag)[init] == .expr_block;
+                    if (returned.getPtr(sym)) |binding| binding.stmt = if (struct_tail and !block_init) parser.null_node else stmt;
                 }
             }
         }
@@ -3833,6 +3835,35 @@ pub fn tryAppendText(self: *FnLowerer, ptr: ValueId, ty: TypeId, rhs: Val) !?Val
     return Val{ .kind = .void_val, .ty = typeck.TY_VOID };
 }
 
+fn lowerStructAddAssign(self: *FnLowerer, ptr: ValueId, ty: TypeId, rhs_val: Val) anyerror!Val {
+    const owner = self.tctx.structNameSym(ty) orelse return error.UnsupportedConstruct;
+    const method = try self.ws.interner.intern(self.gpa, "add_assign");
+    const rhs_tag = self.tctx.types.items(.tag)[rhs_val.ty];
+    const rhs_is_ref = rhs_tag == .ref_imm or rhs_tag == .ref_mut;
+    var selected: ?ItemId = null;
+    const owner_item = FnLowerer.receiverItem(self.tctx, ty);
+    if (owner_item != NONE) {
+        if (self.res.item_trait_methods.get(.{ .owner = owner_item, .name = method })) |head| {
+            var cur: ?ItemId = head;
+            while (cur) |cand| : (cur = self.res.next_method.get(cand)) {
+                const c_ast = &self.ws.files.items(.ast)[self.res.items.items(.file_id)[cand]];
+                const c_params = c_ast.fnInfo(self.res.items.items(.ast_node)[cand]).params;
+                if (c_params.len < 2) continue;
+                const p_ty_node = c_ast.nodes.items(.rhs)[c_params[1]];
+                const p_is_ref = p_ty_node != parser.null_node and c_ast.nodes.items(.tag)[p_ty_node] == .ty_ref;
+                if (p_is_ref == rhs_is_ref) {
+                    selected = cand;
+                    break;
+                }
+            }
+        }
+    }
+    const item = selected orelse self.lookupReceiverMethod(ty, owner, method) orelse return error.UnsupportedConstruct;
+    const target = Val{ .kind = .agg_ptr, .ty = ty, .val = ptr };
+    const callee_id = try root.ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
+    return self.emitPreEvaluatedCall(callee_id, target, &.{rhs_val});
+}
+
 pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex, source: AssignSource) anyerror!Val {
     const a = self.ast();
     const ltag = a.nodes.items(.tag)[lhs_node];
@@ -3925,6 +3956,8 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                 }
                 if (op_tag == .plus_eq and loc.kind == .agg_slot) {
                     if (try self.tryAppendText(loc.slot_a, loc.ty, rhs)) |result| return result;
+                    if (self.tctx.types.items(.tag)[loc.ty] == .struct_ty)
+                        return lowerStructAddAssign(self, loc.slot_a, loc.ty, rhs);
                 }
                 if (op_tag == .eq and loc.kind == .agg_slot and
                     self.tctx.types.items(.tag)[loc.ty] == .vec_ty and self.refinesVecElem(loc.ty, rhs.ty))
@@ -3981,11 +4014,9 @@ pub fn assignPlace(self: *FnLowerer, op_tag: lexer.TokenTag, lhs_node: NodeIndex
                 return self.assignWrapping(op_tag, lv.ptr, inner, try source.resolve(self, wrappingRhsHint(op_tag, lv.ty)));
         }
         if (op_tag == .plus_eq and source == .expr and self.tctx.types.items(.tag)[lv.ty] == .struct_ty) {
-            const owner = self.tctx.structNameSym(lv.ty) orelse return error.UnsupportedConstruct;
-            const method = try self.ws.interner.intern(self.gpa, "add_assign");
-            const item = self.lookupReceiverMethod(lv.ty, owner, method) orelse return error.UnsupportedConstruct;
-            const target = Val{ .kind = .agg_ptr, .ty = lv.ty, .val = lv.ptr };
-            return self.emitGenericItemCall(item, lv.ty, target, &.{source.expr}, null, typeck.TY_VOID);
+            const rhs_val = try self.lowerExpr(source.expr);
+            if (self.recovering and rhs_val.ty == typeck.TY_ERROR) return self.poisonVal();
+            return lowerStructAddAssign(self, lv.ptr, lv.ty, rhs_val);
         }
         const operand = try source.resolve(self, lv.ty);
         const rv = if (op_tag != .eq and self.tctx.isInt(lv.ty)) try integerOperand(self, operand) else operand;

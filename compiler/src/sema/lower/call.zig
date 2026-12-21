@@ -1313,6 +1313,22 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
     if (segs.len >= 2) {
         const ns = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
         const layout_array = args.len == 1 and std.mem.eql(u8, last_str, "array");
+        if (scoped_owner == null and std.mem.eql(u8, ns, "Layout") and args.len == 2 and std.mem.eql(u8, last_str, "from_size_align")) {
+            const bytes = try self.toScalar(try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return self.poisonVal());
+            const alignment = try self.toScalar(try lowerArgument(self, args[1], typeck.TY_USIZE) orelse return self.poisonVal());
+            const ty = try self.tctx.internResult(self.gpa, try self.tctx.internAllocLayout(self.gpa, self.ws), typeck.TY_VOID);
+            const slot = try self.emitEntryAlloca(self.tctx.layoutOf(ty).size, 8);
+            // For a nonzero power of two, padded size fits isize iff size <= MAX - (align - 1).
+            const mask = try self.b.sub(alignment, try self.b.constU64(1));
+            const max = try self.b.constU64(std.math.maxInt(i64));
+            const bad_mask = try self.b.cmp(.cmp_ne, try self.b.bitAnd(alignment, mask), try self.b.constU64(0));
+            const invalid = try self.b.bitOr(bad_mask, try self.b.cmp(.cmp_ult, max, mask));
+            const overflow = try self.b.cmp(.cmp_ult, try self.b.sub(max, mask), bytes);
+            try self.b.store64(slot, try self.b.bitOr(invalid, overflow), 0);
+            try self.b.store64(slot, bytes, 8);
+            try self.b.store64(slot, alignment, 16);
+            return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+        }
         if (scoped_owner == null and std.mem.eql(u8, ns, "Layout") and
             (layout_array or (args.len == 0 and std.mem.eql(u8, last_str, "new"))))
         {
@@ -1349,13 +1365,41 @@ pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex,
             if (layout.kind != .agg_ptr or layout.ty != self.tctx.alloc_layout)
                 return error.UnsupportedConstruct;
             const bytes = try self.b.load64(layout.val, 0);
+            const alignment = try self.b.load64(layout.val, 8);
+            const small_align = try self.b.cmp(.cmp_ule, alignment, try self.b.constU64(16));
+            // Slab and large allocations both start on a 16-byte boundary.
+            // For stronger alignments reserve one alignment unit and record
+            // the original pointer in the last word before the aligned payload.
+            const zero = try self.b.constU64(0);
+            const word = try self.b.constU64(8);
+            const aligned = try self.b.createBlock();
+            const done = try self.b.createBlock();
+            const result = self.allocVarId();
+            const base = if (dealloc) ptr else blk: {
+                const padded = try self.b.add(bytes, alignment);
+                const size = try self.b.select(.u64, small_align, bytes, padded);
+                break :blk try self.b.call(try self.helper(.box_alloc), .ptr, &.{size});
+            };
+            try self.b.writeVar(result, self.b.current_block, base);
+            try self.b.branch(small_align, done, aligned);
+            self.b.switchToBlock(aligned);
+            try self.b.sealBlock(aligned);
             if (dealloc) {
-                _ = try self.b.syscall(runtime_helpers.DARWIN_SYS_MUNMAP, &.{ ptr, bytes });
+                try self.b.writeVar(result, aligned, try self.b.load64(try self.b.sub(base, word), 0));
+            } else {
+                const mask = try self.b.sub(zero, alignment);
+                const payload = try self.b.bitAnd(try self.b.add(base, alignment), mask);
+                try self.b.store64(try self.b.sub(payload, word), base, 0);
+                try self.b.writeVar(result, aligned, payload);
+            }
+            try self.b.jump(done);
+            self.b.switchToBlock(done);
+            try self.b.sealBlock(done);
+            const data = try self.b.readVar(result, done);
+            if (dealloc) {
+                _ = try self.b.call(try self.helper(.box_free), .void, &.{data});
                 return .{ .kind = .void_val, .ty = typeck.TY_VOID };
             }
-            // Anonymous mappings are zero-filled and aligned to at least one page.
-            try self.emitBoundsCheck(try self.b.cmp(.cmp_ule, try self.b.load64(layout.val, 8), try self.b.constU64(4096)));
-            const data = try self.b.call(try self.helper(.box_alloc), .ptr, &.{bytes});
             return .{ .kind = .scalar, .ty = try self.tctx.internPtr(self.gpa, typeck.TY_U8, true), .val = data };
         }
         if (alloc_ns and args.len == 1 and std.mem.eql(u8, last_str, "handle_alloc_error")) {
@@ -3572,6 +3616,8 @@ pub fn inferWhereOutputs(
             const slot = genericIndex(params, sym) orelse continue;
             const elem = if (self.isArgs(callable))
                 try self.argsItem(callable)
+            else if (self.tctx.dynIteratorItem(self.ws, callable)) |iter_item|
+                iter_item
             else if (kind == .vec_ty and (self.tctx.types.items(.b)[callable] == 1 or std.mem.eql(u8, trait, "IntoIterator")))
                 self.bufferElem(callable)
             else
@@ -4106,7 +4152,54 @@ pub fn emitGenericItemCall(
                     self.bufferElem(param_ty)
                 else
                     typeck.TY_ERROR;
-                eval_args[ai] = try self.iteratorArgument(eval_args[ai], item_hint);
+                // A next-only object cannot implement reverse traversal or exact length.
+                const needs_cursor = blk: {
+                    if (cursor) break :blk true;
+                    const lex = &self.ws.files.items(.lexed)[fi];
+                    const src = self.ws.files.items(.src)[fi];
+                    const tags = lex.tokens.items(.tag);
+                    const bound = target_ast.nodes.items(.lhs)[param];
+                    if (bound == parser.null_node or finfo.body == parser.null_node) break :blk false;
+                    const is_impl = tag == .ty_impl_trait;
+                    if (is_impl and target_ast.nodes.items(.tag)[bound] != .ty_path) break :blk false;
+                    var i = if (is_impl) target_ast.nodes.items(.lhs)[bound] else finfo.name_tok + 1;
+                    const end = if (is_impl) target_ast.nodes.items(.rhs)[bound] else target_ast.nodes.items(.main_tok)[finfo.body];
+                    while (i < end) : (i += 1) {
+                        if (!is_impl) {
+                            if (tags[i] == .l_paren) {
+                                while (i < end and tags[i] != .kw_where) i += 1;
+                                continue;
+                            }
+                            if (i + 2 >= end or tags[i + 1] != .colon or
+                                !std.mem.eql(u8, resolve.tokText(src, lex, i), resolve.tokText(src, lex, bound))) continue;
+                            i += 2;
+                        }
+                        var depth: u32 = 0;
+                        while (i < end) : (i += 1) {
+                            switch (tags[i]) {
+                                .lt, .l_paren, .l_bracket => depth += 1,
+                                .gt, .r_paren, .r_bracket => if (depth == 0) break else {
+                                    depth -= 1;
+                                },
+                                .shr => if (depth < 2) break else {
+                                    depth -= 2;
+                                },
+                                .comma => if (depth == 0) break,
+                                else => if (depth == 0) {
+                                    const name = resolve.tokText(src, lex, i);
+                                    if (std.mem.eql(u8, name, "DoubleEndedIterator") or std.mem.eql(u8, name, "ExactSizeIterator")) break :blk true;
+                                },
+                            }
+                        }
+                    }
+                    break :blk false;
+                };
+                if (needs_cursor) {
+                    eval_args[ai] = try self.iteratorArgument(eval_args[ai], item_hint);
+                } else {
+                    const spec = self.iterators.get(eval_args[ai].val) orelse return error.UnsupportedConstruct;
+                    eval_args[ai] = try self.reifyLazyIterator(spec, item_hint) orelse return error.UnsupportedConstruct;
+                }
             }
         }
     }

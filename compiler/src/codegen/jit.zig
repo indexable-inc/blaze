@@ -171,7 +171,7 @@ pub const JitArena = struct {
         const offsets = try allocator.dupe(u32, compiled.fn_byte_offsets.items);
         errdefer allocator.free(offsets);
 
-        const globals = try allocator.alloc(u8, 64);
+        const globals = try allocator.alloc(u8, 256);
         errdefer allocator.free(globals);
         @memset(globals, 0);
 
