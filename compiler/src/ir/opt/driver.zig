@@ -313,7 +313,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     for (0..4) |round| {
         if (round != 0) {
             const before = module.functions.items.len;
-            const inlined = try inlineSmallFunctionsTracked(allocator, module, 155, changes[0..before], round == 1);
+            const inlined = try inlineSmallFunctionsTracked(allocator, module, 155, changes[0..before], round == 1, if (lease) |owned| owned.pool else null);
             // New bodies join the same parallel cleanup batch.
             if (inlined == 0 and module.functions.items.len == before) break;
         }

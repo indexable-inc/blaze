@@ -77,3 +77,26 @@ pub fn values(func: *ssa.Function, map: []const ssa.ValueId) void {
     for (func.call_args.items) |*arg| arg.* = value(map, arg.*);
     for (func.phi_incomings.items) |*inc| inc.value = value(map, inc.value);
 }
+
+/// Scan sparse function edges a vector at a time, preserving instruction order.
+pub const Edges = struct {
+    ops: []const ssa.Op,
+    cursor: usize = 0,
+
+    pub inline fn next(self: *Edges, comptime pointers: bool) ?usize {
+        const V = @Vector(16, u8);
+        while (self.cursor + 16 <= self.ops.len) {
+            const v: V = @bitCast(self.ops[self.cursor..][0..16].*);
+            const calls = v == @as(V, @splat(@backingInt(ssa.Op.call)));
+            const hit = if (pointers) calls | (v == @as(V, @splat(@backingInt(ssa.Op.fn_ptr)))) else calls;
+            if (@reduce(.Or, hit)) break;
+            self.cursor += 16;
+        }
+        while (self.cursor < self.ops.len) {
+            const i = self.cursor;
+            self.cursor += 1;
+            if (self.ops[i] == .call or (pointers and self.ops[i] == .fn_ptr)) return i;
+        }
+        return null;
+    }
+};

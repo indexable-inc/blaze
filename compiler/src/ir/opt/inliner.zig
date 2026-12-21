@@ -12,10 +12,10 @@ const NONE = ssa.NONE;
 /// Inlines straight-line leaves and small control-flow graphs
 /// directly at call sites across the module, returning the number of inlined call sites.
 pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: usize) !u32 {
-    return inlineSmallFunctionsTracked(allocator, module, max_insts, null, false);
+    return inlineSmallFunctionsTracked(allocator, module, max_insts, null, false, null);
 }
 
-pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool) !u32 {
+pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool, team: ?*pool.WorkPool) !u32 {
     if (modified) |mask| @memset(mask, false);
     const n_fns = module.functions.items.len;
     if (n_fns == 0) return 0;
@@ -96,6 +96,8 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         if (ok) eligible.set(fi);
     }
 
+    const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
+    @memset(last_use, 0);
     const graphs = try scratch.alloc(?Graph, n_fns);
     for (module.functions.items, 0..) |*f, i| {
         graphs[i] = null;
@@ -109,20 +111,35 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             total += promoted;
         }
         graphs[i] = classify(f, i);
+        if (last_use.len != 0) {
+            var edges = @import("remap.zig").Edges{ .ops = f.insts.items(.op) };
+            while (edges.next(false)) |site| {
+                const target = f.insts.items(.aux)[site];
+                if (target < n_fns) last_use[target] = i;
+            }
+        }
     }
+    const jobs = try scratch.alloc(usize, if (team != null) n_fns else 0);
+    const growth = try scratch.alloc(usize, jobs.len);
+    var n: usize = 0;
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
     for (0..n_fns) |id| {
         if (eligible.get(id)) continue;
         const insts = module.functions.items[id].insts;
         if (insts.len > 8192) continue;
+        var stable = true;
         var added: usize = 0;
         var count: u32 = 0;
-        for (insts.items(.op), insts.items(.aux), 0..) |op, target, i| {
-            if (op != .call) continue;
+        var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
+        while (edges.next(false)) |i| {
+            const target = insts.items(.aux)[i];
             if (!canInline(id, target, eligible, graphs)) {
                 if (specialize and id != target and target < n_fns) try variants.redirect(allocator, module, id, i, target);
                 continue;
             }
+            if (graphs[target]) |g| if (g.call != NONE) {
+                stable = false;
+            };
             added += module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
             count += 1;
             if (added > 4096) break;
@@ -130,118 +147,156 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
         if (count == 0 or added > 4096 or caller.insts.len + added > 8192) continue;
-        var result = caller.*;
-        result.insts = .{};
-        result.blocks = .empty;
-        result.block_preds = .empty;
-        result.phi_incomings = .empty;
-        result.call_args = .empty;
-        errdefer result.deinit(allocator);
-        try result.insts.ensureTotalCapacity(allocator, caller.insts.len + added);
-        const starts = try scratch.alloc(BlockId, caller.blocks.items.len);
-        const ends = try scratch.alloc(BlockId, starts.len);
-        const map = try scratch.alloc(ValueId, caller.insts.len);
-        const Fixup = struct { dst: u32, src: u32 };
-        var params: std.ArrayListUnmanaged(Fixup) = .empty;
-
-        @memset(map, NONE);
-        for (caller.blocks.items, 0..) |blk, bi| {
-            starts[bi] = @intCast(result.blocks.items.len);
-            var start: u32 = @intCast(result.insts.len);
-            for (blk.inst_start..blk.inst_end) |i| {
-                const inst = caller.insts.get(i);
-                if (inst.op != .call or !canInline(id, inst.aux, eligible, graphs)) {
-                    map[i] = @intCast(result.insts.len);
-                    try result.insts.append(allocator, inst);
-                    continue;
-                }
-                const f = &module.functions.items[inst.aux];
-                const args = caller.callArgsOf(i);
-                const local = try scratch.alloc(ValueId, f.insts.len);
-                if (eligible.get(inst.aux)) {
-                    // Walk a linear chain in execution order. Elide parameters and
-                    // identity returns once the caller's value numbering is known.
-                    var b: BlockId = 0;
-                    while (true) {
-                        const cb = f.blocks.items[b];
-                        for (cb.inst_start + 1..cb.inst_end - 1) |ci| {
-                            var clone = f.insts.get(ci);
-                            local[ci] = @intCast(result.insts.len);
-                            if (clone.op == .param) {
-                                const known = map[args[clone.aux]];
-                                if (known != NONE) {
-                                    local[ci] = known;
-                                    continue;
-                                }
-                                try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
-                                clone = .{ .op = .copy, .ty = clone.ty };
-                            } else operands(&clone, local);
-                            try result.insts.append(allocator, clone);
-                        }
-                        const term = f.insts.get(cb.inst_end - 1);
-                        if (term.op == .ret) {
-                            if (term.lhs != NONE) map[i] = local[term.lhs];
-                            break;
-                        }
-                        b = term.aux;
-                    }
-                } else {
-                    // Preserve callee numbering except for its fused entry marker.
-                    // Preassign IDs for non-topological blocks and phi operands.
-                    const base: BlockId = @intCast(result.blocks.items.len);
-                    const cont = base + @as(u32, @intCast(f.blocks.items.len));
-                    for (local, 0..) |*v, k| v.* = @intCast(result.insts.len - 1 + k);
-                    var returns: [16]PhiIncoming = undefined;
-                    var n: u32 = 0;
-                    for (f.blocks.items, 0..) |cb, k| {
-                        for (cb.inst_start..cb.inst_end) |ci| {
-                            if (ci == 0) continue;
-                            var clone = f.insts.get(ci);
-                            switch (clone.op) {
-                                .param => {
-                                    try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
-                                    clone = .{ .op = .copy, .ty = clone.ty };
-                                },
-                                .ret => {
-                                    if (clone.lhs != NONE) {
-                                        returns[n] = .{ .block = base + @as(u32, @intCast(k)), .value = local[clone.lhs] };
-                                        n += 1;
-                                    }
-                                    clone = .{ .op = .jump, .ty = .void, .aux = cont };
-                                },
-                                else => try relocate(allocator, &result, f, ci, &clone, local, .{ .base = base }),
-                            }
-                            try result.insts.append(allocator, clone);
-                        }
-                        try result.blocks.append(allocator, .{ .inst_start = start, .inst_end = @intCast(result.insts.len) });
-                        start = @intCast(result.insts.len);
-                    }
-                    try result.insts.append(allocator, .{ .op = .block, .ty = .void, .aux = cont });
-                    if (n > 1) {
-                        map[i] = @intCast(result.insts.len);
-                        try result.insts.append(allocator, .{ .op = .phi, .ty = inst.ty, .lhs = @intCast(result.phi_incomings.items.len), .rhs = n, .aux = cont });
-                        try result.phi_incomings.appendSlice(allocator, returns[0..n]);
-                    } else if (n == 1) map[i] = returns[0].value;
-                }
-            }
-            ends[bi] = @intCast(result.blocks.items.len);
-            try result.blocks.append(allocator, .{ .inst_start = start, .inst_end = @intCast(result.insts.len) });
+        // Only defer callers that cannot themselves be read by a later
+        // inline or specialization. Graphs with calls may change before
+        // dispatch, so consume those immediately in original FIFO order.
+        if (team != null and stable and graphs[id] == null and (!specialize or last_use[id] <= id or caller.blocks.items.len > 16)) {
+            jobs[n] = id;
+            growth[id] = added;
+            n += 1;
+        } else {
+            try rewrite(allocator, scratch, module, id, added, eligible, graphs);
+            graphs[id] = null;
         }
-        for (params.items) |p| result.insts.items(.lhs)[p.dst] = map[p.src];
-        for (map, 0..) |new, i| {
-            var inst = caller.insts.get(i);
-            if (inst.op == .call and canInline(id, inst.aux, eligible, graphs)) continue;
-            try relocate(allocator, &result, caller, i, &inst, map, .{ .starts = starts, .ends = ends });
-            result.insts.set(new, inst);
-        }
-        try @import("cfg.zig").rebuildPreds(allocator, &result);
-        caller.deinit(allocator);
-        caller.* = result;
-        graphs[id] = null;
         total += count;
         if (modified) |mask| mask[id] = true;
     }
+    if (n != 0) {
+        const errors = try scratch.alloc(?anyerror, team.?.threadCount());
+        @memset(errors, null);
+        var batch = Batch{ .output = .{ .child = allocator }, .module = module, .growth = growth, .eligible = eligible, .graphs = graphs, .errors = errors };
+        try driver.dispatch(team.?, module, jobs[0..n], &batch, Batch.run);
+        for (errors) |failure| if (failure) |err| return err;
+    }
     return total;
+}
+
+const pool = @import("../../fast/work_pool.zig");
+const driver = @import("driver.zig");
+const Batch = struct {
+    output: driver.OutputAllocator,
+    module: *Module,
+    growth: []const usize,
+    eligible: l1.DenseBitset,
+    graphs: []const ?Graph,
+    errors: []?anyerror,
+
+    fn run(self: *Batch, id: usize, lane: usize, core: *driver.chase.CoreScratch) void {
+        rewrite(self.output.allocator(), core.allocator(), self.module, id, self.growth[id], self.eligible, self.graphs) catch |err| {
+            self.errors[lane] = err;
+        };
+    }
+};
+
+fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph) !void {
+    const caller = &module.functions.items[id];
+    var result = caller.*;
+    result.insts = .{};
+    result.blocks = .empty;
+    result.block_preds = .empty;
+    result.phi_incomings = .empty;
+    result.call_args = .empty;
+    errdefer result.deinit(allocator);
+    try result.insts.ensureTotalCapacity(allocator, caller.insts.len + added);
+    const starts = try scratch.alloc(BlockId, caller.blocks.items.len);
+    const ends = try scratch.alloc(BlockId, starts.len);
+    const map = try scratch.alloc(ValueId, caller.insts.len);
+    const Fixup = struct { dst: u32, src: u32 };
+    var params: std.ArrayListUnmanaged(Fixup) = .empty;
+
+    @memset(map, NONE);
+    for (caller.blocks.items, 0..) |blk, bi| {
+        starts[bi] = @intCast(result.blocks.items.len);
+        var start: u32 = @intCast(result.insts.len);
+        for (blk.inst_start..blk.inst_end) |i| {
+            const inst = caller.insts.get(i);
+            if (inst.op != .call or !canInline(id, inst.aux, eligible, graphs)) {
+                map[i] = @intCast(result.insts.len);
+                try result.insts.append(allocator, inst);
+                continue;
+            }
+            const f = &module.functions.items[inst.aux];
+            const args = caller.callArgsOf(i);
+            const local = try scratch.alloc(ValueId, f.insts.len);
+            if (eligible.get(inst.aux)) {
+                // Walk a linear chain in execution order. Elide parameters and
+                // identity returns once the caller's value numbering is known.
+                var b: BlockId = 0;
+                while (true) {
+                    const cb = f.blocks.items[b];
+                    for (cb.inst_start + 1..cb.inst_end - 1) |ci| {
+                        var clone = f.insts.get(ci);
+                        local[ci] = @intCast(result.insts.len);
+                        if (clone.op == .param) {
+                            const known = map[args[clone.aux]];
+                            if (known != NONE) {
+                                local[ci] = known;
+                                continue;
+                            }
+                            try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
+                            clone = .{ .op = .copy, .ty = clone.ty };
+                        } else operands(&clone, local);
+                        try result.insts.append(allocator, clone);
+                    }
+                    const term = f.insts.get(cb.inst_end - 1);
+                    if (term.op == .ret) {
+                        if (term.lhs != NONE) map[i] = local[term.lhs];
+                        break;
+                    }
+                    b = term.aux;
+                }
+            } else {
+                // Preserve callee numbering except for its fused entry marker.
+                // Preassign IDs for non-topological blocks and phi operands.
+                const base: BlockId = @intCast(result.blocks.items.len);
+                const cont = base + @as(u32, @intCast(f.blocks.items.len));
+                for (local, 0..) |*v, k| v.* = @intCast(result.insts.len - 1 + k);
+                var returns: [16]PhiIncoming = undefined;
+                var n: u32 = 0;
+                for (f.blocks.items, 0..) |cb, k| {
+                    for (cb.inst_start..cb.inst_end) |ci| {
+                        if (ci == 0) continue;
+                        var clone = f.insts.get(ci);
+                        switch (clone.op) {
+                            .param => {
+                                try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
+                                clone = .{ .op = .copy, .ty = clone.ty };
+                            },
+                            .ret => {
+                                if (clone.lhs != NONE) {
+                                    returns[n] = .{ .block = base + @as(u32, @intCast(k)), .value = local[clone.lhs] };
+                                    n += 1;
+                                }
+                                clone = .{ .op = .jump, .ty = .void, .aux = cont };
+                            },
+                            else => try relocate(allocator, &result, f, ci, &clone, local, .{ .base = base }),
+                        }
+                        try result.insts.append(allocator, clone);
+                    }
+                    try result.blocks.append(allocator, .{ .inst_start = start, .inst_end = @intCast(result.insts.len) });
+                    start = @intCast(result.insts.len);
+                }
+                try result.insts.append(allocator, .{ .op = .block, .ty = .void, .aux = cont });
+                if (n > 1) {
+                    map[i] = @intCast(result.insts.len);
+                    try result.insts.append(allocator, .{ .op = .phi, .ty = inst.ty, .lhs = @intCast(result.phi_incomings.items.len), .rhs = n, .aux = cont });
+                    try result.phi_incomings.appendSlice(allocator, returns[0..n]);
+                } else if (n == 1) map[i] = returns[0].value;
+            }
+        }
+        ends[bi] = @intCast(result.blocks.items.len);
+        try result.blocks.append(allocator, .{ .inst_start = start, .inst_end = @intCast(result.insts.len) });
+    }
+    for (params.items) |p| result.insts.items(.lhs)[p.dst] = map[p.src];
+    for (map, 0..) |new, i| {
+        var inst = caller.insts.get(i);
+        if (inst.op == .call and canInline(id, inst.aux, eligible, graphs)) continue;
+        try relocate(allocator, &result, caller, i, &inst, map, .{ .starts = starts, .ends = ends });
+        result.insts.set(new, inst);
+    }
+    try @import("cfg.zig").rebuildPreds(allocator, &result);
+    caller.deinit(allocator);
+    caller.* = result;
 }
 
 const operands = @import("remap.zig").operands;

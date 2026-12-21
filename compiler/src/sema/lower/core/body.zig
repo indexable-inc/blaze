@@ -52,9 +52,10 @@ const SymSet = std.AutoHashMapUnmanaged(SymId, void);
 fn scanFunction(l: *FnLowerer, body: NodeIndex) !void {
     const out = l.out;
     const syms = &out.body_scan_syms;
-    if (out.body_scan_cache.get(l.item_id)) |span| {
-        for (syms.items[span.slot_start..][0..span.slot_len]) |sym| try l.slot_locals.put(l.gpa, sym, {});
-        for (syms.items[span.mut_start..][0..span.mut_len]) |sym| try l.mutated_locals.put(l.gpa, sym, {});
+    const source = out.wave_parent orelse out;
+    if (source.body_scan_cache.get(l.item_id)) |span| {
+        for (source.body_scan_syms.items[span.slot_start..][0..span.slot_len]) |sym| try l.slot_locals.put(l.gpa, sym, {});
+        for (source.body_scan_syms.items[span.mut_start..][0..span.mut_len]) |sym| try l.mutated_locals.put(l.gpa, sym, {});
         return;
     }
     try walkSlotLocals(l.gpa, l.ws, l.file_id, l.ast(), body, &l.slot_locals, &l.mutated_locals, &l.node_stack);

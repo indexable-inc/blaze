@@ -299,7 +299,17 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     @memset(remap, NONE);
 
     var new_insts: std.MultiArrayList(Inst) = .{};
-    errdefer if (!in_place) new_insts.deinit(allocator);
+    // With monotone source blocks and no insertions the write cursor
+    // never passes unread instructions, even when whole runs die.
+    const reuse = hoisted_consts.len == 0 and layout.order.len == 0 and ordered: {
+        var end: usize = 0;
+        for (func.blocks.items) |blk| {
+            if (blk.inst_start < end) break :ordered false;
+            end = blk.inst_end;
+        }
+        break :ordered true;
+    };
+    errdefer if (!in_place and !reuse) new_insts.deinit(allocator);
 
     var new_phi_incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty;
     errdefer new_phi_incomings.deinit(allocator);
@@ -308,7 +318,10 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     if (in_place) {
         new_insts = func.insts;
     } else {
-        try new_insts.setCapacity(allocator, live_count);
+        if (reuse) {
+            new_insts = func.insts;
+            new_insts.len = 0;
+        } else try new_insts.setCapacity(allocator, live_count);
         if (func.phi_incomings.items.len > 0)
             try new_phi_incomings.ensureTotalCapacity(allocator, func.phi_incomings.items.len);
         if (func.call_args.items.len > 0)
@@ -471,7 +484,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     if (in_place) return 0;
     const removed: u32 = if (orig_n > new_insts.len) @intCast(orig_n - new_insts.len) else 0;
 
-    func.insts.deinit(allocator);
+    if (!reuse) func.insts.deinit(allocator);
     func.insts = new_insts;
     func.phi_incomings.deinit(allocator);
     func.phi_incomings = new_phi_incomings;
