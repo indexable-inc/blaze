@@ -600,6 +600,11 @@ pub fn normalizeCrateName(gpa: Allocator, name: []const u8) ![]u8 {
     return buf;
 }
 
+pub fn lookupEnv(environ: std.process.Environ, comptime name: [:0]const u8) ?[]const u8 {
+    if (@import("builtin").os.tag != .windows) return environ.getPosix(name) orelse envVar(name);
+    return envVar(name) orelse if (comptime std.mem.eql(u8, name, "HOME")) envVar("USERPROFILE") else null;
+}
+
 pub fn envVar(name: [*:0]const u8) ?[]const u8 {
     return std.mem.span(std.c.getenv(name) orelse return null);
 }
@@ -704,7 +709,7 @@ const CargoGraph = struct {
 
     fn registryDir(self: *CargoGraph, environ: std.process.Environ, pkg: *const manifest.LockPackage) ![]const u8 {
         if (self.registry_dirs.items.len == 0) {
-            const home = environ.getPosix("CARGO_HOME") orelse envVar("CARGO_HOME") orelse try std.fs.path.join(self.tmp, &.{ environ.getPosix("HOME") orelse envVar("HOME") orelse return error.MissingCargoHome, ".cargo" });
+            const home = lookupEnv(environ, "CARGO_HOME") orelse try std.fs.path.join(self.tmp, &.{ lookupEnv(environ, "HOME") orelse return error.MissingCargoHome, ".cargo" });
             const src = try std.fs.path.join(self.tmp, &.{ home, "registry", "src" });
             var dir = try openDirAnyPath(self.io, src, .{ .iterate = true });
             defer dir.close(self.io);

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const supported = builtin.cpu.arch == .aarch64 and (builtin.os.tag.isDarwin() or builtin.os.tag == .linux);
 const Allocator = std.mem.Allocator;
 const aarch64 = @import("aarch64.zig");
 const ssa = @import("../ir/ssa.zig");
@@ -23,7 +24,7 @@ threadlocal var active_test_jmp: ?*TestJmpBuf = null;
 // across the unwind boundary. Preserves all AAPCS64 callee-saved GPRs and
 // FP/SIMD registers (`x19..x30`, `sp`, `d8..d15`).
 comptime {
-    if (builtin.cpu.arch == .aarch64) {
+    if (supported) {
         const p = if (builtin.os.tag.isDarwin()) "_" else "";
         asm (".text\n" ++
                 ".p2align 2\n" ++
@@ -104,6 +105,7 @@ fn unblockAlarm() callconv(.c) void {
 }
 
 pub fn blazeTestPanicUnwind(code: u64) callconv(.c) noreturn {
+    if (!supported) std.process.exit(101);
     const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
     const buf = slot.* orelse std.process.exit(101);
     slot.* = null;
@@ -116,6 +118,7 @@ extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 
 pub const JitError = error{
+    UnsupportedPlatform,
     TimerFailed,
     EmptyImage,
     UnresolvedExternSymbol,
@@ -141,6 +144,7 @@ pub const JitArena = struct {
     /// Batch-stamps an entire `CompiledModule` (all functions + embedded rodata)
     /// into ONE shared Apple Silicon `MAP_JIT` arena.
     pub fn load(allocator: Allocator, compiled: *const CompiledModule) JitError!JitArena {
+        if (!supported) return error.UnsupportedPlatform;
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
 
@@ -241,7 +245,7 @@ pub const JitArena = struct {
     }
 
     pub fn deinit(self: *JitArena) void {
-        std.posix.munmap(self.mem);
+        if (supported) std.posix.munmap(self.mem);
         self.allocator.free(self.globals);
         self.allocator.free(self.fn_byte_offsets);
         self.mem = &.{};
@@ -251,6 +255,7 @@ pub const JitArena = struct {
 
     /// Returns a typed C-ABI function pointer to `fn_id` inside the live JIT arena.
     pub fn getFn(self: *const JitArena, comptime FnType: type, fn_id: FnId) JitError!FnType {
+        if (!supported) return error.UnsupportedPlatform;
         if (fn_id >= self.fn_byte_offsets.len) return error.FnOutOfBounds;
         const off = self.fn_byte_offsets[fn_id];
         const addr: usize = @intFromPtr(self.mem.ptr) + off;
@@ -264,6 +269,7 @@ pub const JitArena = struct {
     /// Timed calls require exclusive use of the process timer and SIGALRM
     /// blocked on all other threads.
     pub fn callTestWithTimeout(self: *const JitArena, fn_id: FnId, timeout_ms: u64) JitError!TestOutcome {
+        if (!supported) return error.UnsupportedPlatform;
         const entry = try self.getFn(*const fn () callconv(.c) void, fn_id);
         var buf: TestJmpBuf = .{};
         const slot: *volatile ?*TestJmpBuf = &active_test_jmp;

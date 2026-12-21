@@ -1,3 +1,4 @@
+const supported = @import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64;
 const std = @import("std");
 const Obj = *anyopaque;
 const Str = [*:0]const u8;
@@ -148,6 +149,7 @@ pub const MetalContext = struct {
     device_name: []const u8,
     compile_ms: f64,
     pub fn init() !MetalContext {
+        if (!supported) return error.UnsupportedPlatform;
         return initWithRuntime(try Runtime.init());
     }
     fn initWithRuntime(r: Runtime) !MetalContext {
@@ -179,6 +181,7 @@ pub const MetalContext = struct {
         };
     }
     pub fn deinit(c: MetalContext) void {
+        if (!supported) return;
         const r = c.rt;
         defer r.deinit();
         const pool = r.push();
@@ -190,6 +193,7 @@ pub const MetalContext = struct {
         std.heap.page_allocator.free(c.device_name);
     }
     pub fn buffer(c: MetalContext, words: usize) !Buffer {
+        if (!supported) return error.UnsupportedPlatform;
         if (words == 0 or words > std.math.maxInt(u32)) return error.InvalidLength;
         const pool = c.rt.push();
         defer c.rt.pop(pool);
@@ -201,6 +205,7 @@ pub const MetalContext = struct {
         };
     }
     pub fn benchmark(c: MetalContext, alloc: std.mem.Allocator, bytes: usize) !Results {
+        if (!supported) return error.UnsupportedPlatform;
         if (bytes % 4 != 0) return error.InvalidLength;
         const input = try c.buffer(bytes / 4);
         defer input.deinit();
@@ -313,6 +318,7 @@ fn reference(kind: Kernel, src: []const u32, output: []u32, base: usize) void {
 }
 
 test "Metal initialization reports a missing default device" {
+    if (!supported) return error.SkipZigTest;
     const Headless = struct {
         fn create() callconv(.c) ?Obj {
             return null;

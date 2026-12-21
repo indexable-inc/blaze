@@ -190,6 +190,7 @@ pub const GuestHandle = struct {
         return self.slab[0..active];
     }
     pub fn deinit(self: *GuestHandle) void {
+        if (!supported) return;
         std.posix.munmap(self.code);
         std.posix.munmap(self.slab);
         self.* = undefined;

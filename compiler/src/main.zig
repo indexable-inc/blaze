@@ -81,7 +81,10 @@ fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anyt
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
     if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
     if (eq(cmd, "daemon")) return cmdDaemon(init, args, stdout);
-    if (eq(cmd, "climb")) return climb.runCli(gpa, io, args, stdout);
+    if (eq(cmd, "climb")) {
+        if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
+        return climb.runCli(gpa, io, args, stdout);
+    }
     if (eq(cmd, "check")) return cmdCheck(init, args, stdout);
     if (eq(cmd, "build")) return cmdBuild(init, args, stdout);
     if (eq(cmd, "run") or eq(cmd, "test")) return cmdRun(init, args, stdout, eq(cmd, "test"));
@@ -1055,10 +1058,10 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
                 const elf_bytes = try elf64.emitExecutable(gpa, &x86, entry_id);
                 defer gpa.free(elf_bytes);
                 _ = try elf64.validateElf64(elf_bytes);
-                const file = try Io.Dir.createFileAbsolute(io, abs_out, .{ .permissions = .fromMode(0o755) });
+                const file = try Io.Dir.createFileAbsolute(io, abs_out, if (builtin.os.tag == .windows) .{} else .{ .permissions = .fromMode(0o755) });
                 defer file.close(io);
                 try file.writeStreamingAll(io, elf_bytes);
-                try file.setPermissions(io, .fromMode(0o755));
+                if (builtin.os.tag != .windows) try file.setPermissions(io, .fromMode(0o755));
             }
         }
         if (show_stats) {
@@ -1182,7 +1185,7 @@ const Input = struct {
     fn report(self: Input, files: usize, start: Io.Clock.Timestamp, end: Io.Clock.Timestamp, stats: bool) f64 {
         if (self.id != null) return 0;
         const ms = elapsedMs(start, end);
-        if (!self.quiet and (stats or std.c.isatty(2) != 0)) {
+        if (!self.quiet and (stats or (builtin.os.tag != .windows and std.c.isatty(2) != 0))) {
             std.debug.print("hint: imported {d} source files in {d:.2} ms — use 'blaze import .' + 'blaze run b3:...' or 'blaze daemon' for 0.00 ms parse\n", .{ files, ms });
         }
         return ms;
@@ -1278,6 +1281,7 @@ fn pingDaemon(sock: Bytes) !?store_daemon.Response {
 }
 
 fn cmdDaemon(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
+    if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
     const gpa = init.gpa;
     const io = init.io;
     const tmp = init.arena.allocator();
@@ -1310,6 +1314,7 @@ fn cmdDaemon(init: std.process.Init, args: []const Bytes, stdout: anytype) !u8 {
         try stdout.print("blaze daemon: stopped ({s})\n", .{sock});
         return 0;
     }
+    if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
     if (try pingDaemon(sock) != null) {
         try stdout.print("blaze daemon: already running ({s})\n", .{sock});
         return 0;

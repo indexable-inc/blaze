@@ -1,5 +1,6 @@
 //! Apple Silicon macOS, link with -lc. Only the worker invokes published
 //! code, so reuse of an inactive slot never races an outstanding call.
+const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
@@ -140,6 +141,7 @@ pub const SpeculativeDaemon = struct {
     output: []const u8 = "",
 
     pub fn start(allocator: Allocator, watch_path: []const u8, sock_path: []const u8) !*SpeculativeDaemon {
+        if (!supported) return error.UnsupportedPlatform;
         const addr = try address(sock_path);
         if (std.mem.findScalar(u8, watch_path, 0) != null or std.mem.eql(u8, watch_path, sock_path)) return error.InvalidPath;
         const self = try allocator.create(SpeculativeDaemon);
@@ -193,6 +195,7 @@ pub const SpeculativeDaemon = struct {
     }
 
     pub fn stop(self: *SpeculativeDaemon) void {
+        if (!supported) return;
         send(self.shutdown_pipe[1], "x") catch |err| std.log.err("shutdown: {s}", .{@errorName(err)});
         close(self.shutdown_pipe[1]);
         self.thread.join();
@@ -344,6 +347,7 @@ pub const SpeculativeDaemon = struct {
     }
 
     pub fn rpcRun(sock_path: []const u8) !RpcResponse {
+        if (!supported) return error.UnsupportedPlatform;
         const addr = try address(sock_path);
         const fd = try socket();
         defer close(fd);

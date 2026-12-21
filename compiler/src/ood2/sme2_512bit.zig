@@ -25,6 +25,7 @@ const JitPage = struct {
         return .{ .bytes = page };
     }
     fn deinit(self: JitPage) void {
+        if (!supported) return;
         std.posix.munmap(self.bytes);
     }
 };

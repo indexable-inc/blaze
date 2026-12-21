@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const windows = @import("builtin").os.tag == .windows;
 const Mapping = []align(std.heap.page_size_min) const u8;
 
 pub const Hash = [32]u8;
@@ -115,7 +116,7 @@ pub const MappedBzo = struct {
     }
 
     pub fn deinit(self: *MappedBzo) void {
-        std.posix.munmap(self.mapping);
+        releaseMapping(self.mapping);
         self.* = undefined;
     }
 };
@@ -144,7 +145,7 @@ pub fn writeBzoAtomic(gpa: Allocator, file_path: []const u8, input: BzoInput) St
 
 pub fn openBzoMmapVerified(file_path: []const u8) StoreError!MappedBzo {
     const b = try mapFile(file_path);
-    errdefer std.posix.munmap(b);
+    errdefer releaseMapping(b);
     const h = try verifyBzoBytes(b);
     return .{ .mapping = b, .file_len = b.len, .code_word_count = h.code_word_count, .reloc_count = h.reloc_count, .rodata_len = h.rodata_len, .mode = h.mode, .compiler_abi = h.compiler_abi, .payload_blake3 = h.payload_blake3 };
 }
@@ -206,28 +207,50 @@ fn checkedPath(path: []const u8) StoreError![std.posix.PATH_MAX - 1:0]u8 {
 }
 
 fn makeDir(path: []const u8) StoreError!void {
-    const z = try checkedPath(path);
-    if (std.c.mkdir(&z, 0o755) != 0 and std.posix.errno(-1) != .EXIST) return error.IoError;
+    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidKey;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().createDir(io, path, if (windows) .default_dir else .fromMode(0o755)) catch |err| {
+        if (err != error.PathAlreadyExists) return error.IoError;
+    };
 }
 
-fn mapFile(path: []const u8) StoreError![]align(std.heap.page_size_min) const u8 {
-    const z = try checkedPath(path);
-    const fd = std.c.open(&z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    if (fd < 0) {
-        if (std.posix.errno(fd) == .NOENT) return error.NotFound;
+pub fn releaseMapping(mapping: Mapping) void {
+    if (windows) std.heap.page_allocator.free(mapping) else std.posix.munmap(mapping);
+}
+
+pub fn mapReadOnly(file: std.Io.File, io: std.Io, size: usize) StoreError!Mapping {
+    if (!windows) return std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    const data = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), size);
+    errdefer std.heap.page_allocator.free(data);
+    const n = file.readPositionalAll(io, data, 0) catch return error.IoError;
+    if (n != size) return error.TruncatedObject;
+    return data;
+}
+
+fn mapFile(path: []const u8) StoreError!Mapping {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidKey;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        if (err == error.FileNotFound) return error.NotFound;
         return error.IoError;
-    }
-    defer _ = std.c.close(fd);
-    var stat: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &stat) != 0) return error.IoError;
-    if (stat.size < 64) return error.TruncatedObject;
-    const size = std.math.cast(usize, stat.size) orelse return error.CorruptBounds;
-    return try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    };
+    defer file.close(io);
+    const size = std.math.cast(usize, file.length(io) catch return error.IoError) orelse return error.CorruptBounds;
+    if (size < 64) return error.TruncatedObject;
+    return mapReadOnly(file, io, size);
 }
 
 extern "c" fn mkstemp(template: [*:0]u8) c_int;
 
 fn publish(gpa: std.mem.Allocator, path: []const u8, bytes: []const u8) StoreError!void {
+    if (windows) {
+        if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidKey;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var tmp = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch return error.IoError;
+        defer tmp.deinit(io);
+        tmp.file.writeStreamingAll(io, bytes) catch return error.IoError;
+        return tmp.replace(io) catch error.IoError;
+    }
     const z = try checkedPath(path);
     const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}.tmp.XXXXXX", .{path}, 0);
     defer gpa.free(tmp);
@@ -328,14 +351,14 @@ pub const MappedZbp = struct {
     }
 
     pub fn deinit(self: *MappedZbp) void {
-        std.posix.munmap(self.mapping);
+        releaseMapping(self.mapping);
         self.* = undefined;
     }
 };
 
 pub fn openZbpMmapVerified(file_path: []const u8) StoreError!MappedZbp {
     const b = try mapFile(file_path);
-    errdefer std.posix.munmap(b);
+    errdefer releaseMapping(b);
     if (try header(b, .zbp) != 0) return error.CorruptBounds;
     const n = word(b, 2);
     const s = word(b, 3);
