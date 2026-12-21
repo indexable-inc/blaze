@@ -536,17 +536,12 @@ fn expectProgramOutput(src: []const u8, expected: []const u8) !void {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "main.rs", .data = src });
-    const root = try tmp.dir.realPathFileAlloc(io, "main.rs", a);
-    defer a.free(root);
-    const out = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "program" });
-    defer a.free(out);
-    var sink = Io.Writer.Allocating.init(a);
-    defer sink.deinit();
-    errdefer std.debug.print("{s}", .{sink.written()});
-    try testing.expectEqual(0, try build.emitBuild(a, io, &sink.writer, .{ .silent = true, .target = .{ .positional = root }, .out = out, .stats = false }));
-    const run = try std.process.run(a, io, .{ .argv = &.{out} });
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/blaze", a);
+    defer a.free(exe);
+    const run = try std.process.run(a, io, .{ .argv = &.{ exe, "run", "main.rs" }, .cwd = .{ .dir = tmp.dir } });
     defer a.free(run.stdout);
     defer a.free(run.stderr);
+    errdefer std.debug.print("{s}", .{run.stderr});
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
     try testing.expectEqualStrings(expected, run.stdout);
 }
@@ -559,6 +554,15 @@ test "library bodies u128 rotation and checked arithmetic" {
         \\    println!("{} {}", n.checked_mul(2).is_none(), n.checked_add(4).unwrap() as u64);
         \\}
     , "7 125\ntrue 7\n");
+}
+
+test "library bodies float abs exp and copysign" {
+    try expectProgramOutput(
+        \\fn main() {
+        \\    println!("{} {} {}", (-3.5f32).abs() == 3.5f32, 0.0f32.exp() == 1.0f32, 2.5f32.copysign(-0.0f32) == -2.5f32);
+        \\    println!("{} {} {}", (-3.5f64).abs() == 3.5f64, 0.0f64.exp() == 1.0f64, 2.5f64.copysign(-0.0f64) == -2.5f64);
+        \\}
+    , "true true true\ntrue true true\n");
 }
 
 test "library bodies parse error Display" {

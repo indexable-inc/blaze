@@ -321,11 +321,16 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
         }
     }
 
+    const core_intrinsics: ?ScopeId = blk: {
+        const core = out.crate_scopes.get(ws.interner.lookup("core") orelse break :blk null) orelse break :blk null;
+        const module = out.lookupInScope(core, ws.interner.lookup("intrinsics") orelse break :blk null) orelse break :blk null;
+        break :blk out.mod_scopes.get(module);
+    };
     for (kinds, 0..) |kind, id| {
-        if (kind == .fn_def and ws.library_file == file_ids[id]) {
+        if (kind == .fn_def and (ws.library_file == file_ids[id] or scopes[id] == core_intrinsics)) {
             const ast = &ws.files.items(.ast)[file_ids[id]];
             const node = out.items.items(.ast_node)[id];
-            if (ast.fnInfo(node).body == parser.null_node and !ws.deferred_bodies.contains(node)) {
+            if (ast.fnInfo(node).body == parser.null_node and (ws.library_file != file_ids[id] or !ws.deferred_bodies.contains(node))) {
                 const name = ws.interner.get(names[id]);
                 try out.intrinsics.put(gpa, @intCast(id), std.meta.stringToEnum(Intrinsic, name) orelse .unsupported);
             }
