@@ -53,6 +53,8 @@ pub fn boxValue(self: *FnLowerer, owner: []const u8, value: Val, hint_ty: TypeId
 }
 
 pub fn boxSlice(self: *FnLowerer, input: Val, owner: []const u8, hint: TypeId) anyerror!Val {
+    if (self.tctx.types.items(.tag)[input.ty] == .array and (hint == typeck.TY_ERROR or input.ty == hint))
+        return boxValue(self, owner, input, typeck.TY_ERROR, input.ty);
     const source = try self.loadThroughRefs(input);
     const tag = self.tctx.types.items(.tag)[source.ty];
     const string = tag == .string_ty or self.tctx.derefAll(source.ty) == typeck.TY_STR;

@@ -120,7 +120,18 @@ pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, re
         typeck.TY_SLICE_U8
     else if (unwrap_result and hint_ty != typeck.TY_ERROR)
         try self.tctx.internResult(self.gpa, hint_ty, typeck.TY_I64)
-    else if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty and
+    else if (args.len == 0 and hint_ty < self.tctx.types.len and std.mem.eql(u8, meth_name, "try_into")) blk: {
+        // Box<[T; N]> fixes the element width before vec![0; n] allocates.
+        const tc = self.tctx;
+        const ok = if (tc.types.items(.tag)[hint_ty] == .result_ty) tc.types.items(.a)[hint_ty] else hint_ty;
+        if (ok >= tc.types.len or tc.types.items(.tag)[ok] != .box_ty or tc.types.items(.b)[ok] != 0) break :blk typeck.TY_ERROR;
+        const array = tc.derefType(ok);
+        if (tc.types.items(.tag)[array] != .array) break :blk typeck.TY_ERROR;
+        break :blk try tc.internBox(self.gpa, try tc.internSlice(self.gpa, tc.types.items(.a)[array]));
+    } else if (args.len == 0 and std.mem.eql(u8, meth_name, "into_boxed_slice")) blk: {
+        const elem = self.tctx.sliceElemType(hint_ty) orelse break :blk typeck.TY_ERROR;
+        break :blk try self.tctx.internVec(self.gpa, elem);
+    } else if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty and
         (std.mem.eql(u8, meth_name, "or") or std.mem.eql(u8, meth_name, "xor") or std.mem.eql(u8, meth_name, "filter") or std.mem.eql(u8, meth_name, "inspect")))
         hint_ty
     else if (args.len == 0 and std.mem.eql(u8, meth_name, "flatten") and hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .option_ty)
@@ -174,10 +185,16 @@ pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, re
     // its array place would discard the reference needed by From<&H>.
     const into = args.len == 0 and std.mem.eql(u8, meth_name, "into");
     const as_mut = args.len == 0 and std.mem.eql(u8, meth_name, "as_mut");
-    const recv_lv = if (cloning or ((into or as_mut) and try self.localPathSym(recv_node) != .empty))
+    var recv_lv = if (cloning or ((into or as_mut) and try self.localPathSym(recv_node) != .empty))
         null
     else
         try self.lowerPlaceAddr(recv_node, .receiver);
+    if (recv_lv) |*place| {
+        if (self.ast().nodes.items(.tag)[recv_node] == .expr_field and
+            (place.ty == typeck.TY_ERROR or (self.tctx.types.items(.tag)[place.ty] == .generic_param and
+                self.tctx.types.items(.a)[place.ty] == (self.ws.interner.lookup("NonNull") orelse SymId.empty).index())))
+            place.ty = try qualifiedFieldType(self, recv_node, place.ty) orelse place.ty;
+    }
     const recv: Val = if (recv_lv) |lv| blk: {
         if (lv.tail_len != null) break :blk try self.borrowUnsizedPlace(lv, as_mut);
         if (self.tctx.isAggregate(lv.ty)) {
@@ -258,4 +275,78 @@ pub fn callRefBlanket(self: *FnLowerer, item: ItemId, recv: Val, call_node: Node
     if (tree.nodes.items(.rhs)[pattern] == 0 and self.tctx.types.items(.tag)[recv.ty] == .ref_mut)
         value.ty = try self.tctx.internRef(self.gpa, self.tctx.derefType(recv.ty), false);
     return self.emitGenericItemCall(item, value.ty, value, self.ast().methodCallArgs(call_node), self.ast().method_turbofish.get(call_node), hint_ty);
+}
+
+// A local module can shadow a standard root (e.g. core::State). Type
+// lowering skips scoped lookup for those paths. Retry in the declaring
+// scope before loading the receiver, retaining the existing field offset.
+fn qualifiedFieldType(self: *FnLowerer, node: NodeIndex, original: TypeId) !?TypeId {
+    const base = try self.localPathSym(self.ast().nodes.items(.lhs)[node]);
+    if (base == .empty) return null;
+    const local = self.lookupLocal(base) orelse return null;
+    const owner = @import("resolve_method.zig").receiverItem(self.tctx, local.ty);
+    if (owner == root.NONE or self.res.items.items(.kind)[owner] != .struct_def) return null;
+    const file = self.res.items.items(.file_id)[owner];
+    const decl = self.res.items.items(.ast_node)[owner];
+    const ast = &self.ws.files.items(.ast)[file];
+    const src = self.ws.files.items(.src)[file];
+    const lex = &self.ws.files.items(.lexed)[file];
+    const field = self.tokSlice(self.ast().nodes.items(.main_tok)[node]);
+    const lhs = ast.nodes.items(.lhs);
+    const rhs = ast.nodes.items(.rhs);
+    for (ast.extra_data.items[lhs[decl]..rhs[decl]]) |f| {
+        if (ast.cfg_disabled_nodes.contains(f) or lhs[f] == root.parser.null_node) continue;
+        if (!std.mem.eql(u8, field, root.resolve.tokText(src, lex, lhs[f]))) continue;
+        const path = rhs[f];
+        if (path == root.parser.null_node or ast.nodes.items(.tag)[path] != .ty_path) return null;
+        const first = lhs[path];
+        // Standard paths without a loaded declaration can retain only the
+        // generic head. Recover the pointee in the declaring struct's scope.
+        const end = rhs[path];
+        const scope = self.res.items.items(.scope)[owner];
+        const tags = lex.tokens.items(.tag);
+        if (end >= first + 4 and tags[end - 1] == .gt) {
+            var head = first;
+            while (head + 2 < end and tags[head + 1] == .colon_colon) head += 2;
+            if (head + 3 < end and tags[head + 1] == .lt) {
+                const sym = self.ws.interner.lookup(root.resolve.tokText(src, lex, head)) orelse return null;
+                const name = if (head == first) blk: {
+                    if (self.res.lookupBuiltinAlias(scope, sym)) |alias| break :blk alias.name;
+                    if (original == typeck.TY_ERROR) return null;
+                    break :blk sym;
+                } else blk: {
+                    const prefix = root.resolve.tokText(src, lex, first);
+                    if (head != first + 4 or !(std.mem.eql(u8, prefix, "core") or std.mem.eql(u8, prefix, "std")) or
+                        !std.mem.eql(u8, root.resolve.tokText(src, lex, first + 2), "ptr")) return null;
+                    break :blk sym;
+                };
+                if (std.mem.eql(u8, self.ws.interner.get(name), "NonNull")) {
+                    var subst = (self.tctx.nominalSubst(self.tctx.derefAll(local.ty)) orelse return null).*;
+                    subst.scope = scope;
+                    const elem = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, file, head + 2, end - 1, &subst);
+                    if (elem == typeck.TY_ERROR) return null;
+                    const ptr = try self.tctx.internPtr(self.gpa, elem, false);
+                    const slot = self.tctx.layoutOf(original);
+                    const actual = self.tctx.layoutOf(ptr);
+                    if (slot.size != actual.size or slot.@"align" != actual.@"align") return null;
+                    return try nonNullWrapper(self, name, ptr);
+                }
+            }
+        }
+        if (original != typeck.TY_ERROR or end < first + 3) return null;
+        const head = rhs[path] - 1;
+        const name = self.ws.interner.lookup(root.resolve.tokText(src, lex, head)) orelse return null;
+        const item = self.res.pathType(self.ws, file, scope, first, head, name, null) orelse return null;
+        const ty = self.tctx.item_to_type.get(item) orelse return null;
+        const slot = self.tctx.layoutOf(typeck.TY_ERROR);
+        const actual = self.tctx.layoutOf(ty);
+        if (actual.size > slot.size or actual.@"align" > slot.@"align") return null;
+        return ty;
+    }
+    return null;
+}
+
+pub fn nonNullWrapper(self: *FnLowerer, name: SymId, ptr: TypeId) !TypeId {
+    const field = try self.ws.interner.intern(self.gpa, "pointer");
+    return self.tctx.createAnonStruct(self.gpa, name, &.{field}, &.{ptr});
 }

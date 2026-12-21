@@ -166,7 +166,8 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
     const ne = eql(u8, assertion, "assert_ne");
     const vector = eql(u8, name, "vec");
     const write = eql(u8, name, "write") or eql(u8, name, "writeln");
-    const stderr = eql(u8, name, "eprint") or eql(u8, name, "eprintln") or eql(u8, name, "eprintln_locked");
+    const unimplemented = eql(u8, name, "unimplemented");
+    const stderr = unimplemented or eql(u8, name, "eprint") or eql(u8, name, "eprintln") or eql(u8, name, "eprintln_locked");
     const print = stderr or eql(u8, name, "print") or eql(u8, name, "println");
     const bail = eql(u8, name, "bail");
     const ensure = eql(u8, name, "ensure");
@@ -232,10 +233,15 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
     }
     if (print) {
         const buf = if (args.len == 0) try self.newBuffer(try self.tctx.internString(self.gpa)) else try self.lowerFormat(args, .format);
+        if (unimplemented and args.len == 0) try self.formatLiteral(buf, "not implemented");
         if (!eql(u8, name, "print") and !eql(u8, name, "eprint")) try self.formatLiteral(buf, "\n");
         const data = try self.coerceToByteSlice(buf);
         const result = try self.emitEntryAlloca(16, 8);
         _ = try self.b.call(try self.helper(.fd_write_all), .void, &.{ result, try self.b.constU64(if (stderr) 2 else 1), data.val, data.len });
+        if (unimplemented) {
+            try self.emitTrap(101);
+            return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
+        }
         try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, try self.b.load64(result, 0), try self.b.constU64(0)));
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
     }
@@ -302,7 +308,7 @@ pub fn lowerMacroExpr(self: *FnLowerer, macro_node: NodeIndex, start: u32, end: 
     if (args.len == 0 or (!plain and args.len < 2)) return error.UnsupportedConstruct;
     const left = try self.lowerExpr(args[0]);
     const right = if (plain) left else try self.lowerExprWithHint(args[1], left.ty);
-    const cond = if (plain) try self.toScalar(left) else try self.emitGenericEq(left, right);
+    const cond = if (plain) try self.toScalar(left) else try @import("binary.zig").equalityValue(self, left, right);
     try self.emitBoundsCheck(try self.b.cmp(if (ne) .cmp_eq else .cmp_ne, cond, try self.b.constU64(0)));
     return .{ .kind = .void_val, .ty = typeck.TY_VOID };
 }

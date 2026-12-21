@@ -1,4 +1,5 @@
 const root = @import("../../lower.zig");
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const std = root.std;
 const ssa = root.ssa;
 const typeck = root.typeck;
@@ -59,14 +60,12 @@ fn emitFillSockaddrIn(self: *FnLowerer, addr_val: Val, sa_buf: ValueId) anyerror
             const wide = try b.createBlock();
             const done = try b.createBlock();
             try b.branch(try b.lsr(value.val, try b.constU64(63)), wide, done);
-            b.switchToBlock(wide);
-            try b.sealBlock(wide);
+            try enter(b, wide);
             try b.store32(sa_buf, try b.bitOr(try b.constU64(0x1e1c), try b.shl(port, try b.constU64(16))), 0);
             try b.store32(sa_buf, zero, 4);
             inline for (.{ 8, 16 }) |off| try b.store64(sa_buf, try b.load64(addr, off), off);
             try b.jump(done);
-            b.switchToBlock(done);
-            try b.sealBlock(done);
+            try enter(b, done);
         }
         return one;
     }
@@ -121,27 +120,23 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
         const close = try b.createBlock();
         const host = try self.emitEntryAlloca(46, 1);
         try b.branch(try b.cmp(.cmp_ule, try b.constU64(6), bytes.len), inspect, head);
-        b.switchToBlock(inspect);
-        try b.sealBlock(inspect);
+        try enter(b, inspect);
         try b.branch(try b.cmp(.cmp_eq, try b.load8(bytes.val, 0), try b.constU64('[')), scan, head);
         b.switchToBlock(scan);
         const n = try b.load64(state, 0);
         const suffix = try b.add(n, three);
         try b.branch(try b.bitAnd(try b.cmp(.cmp_ult, suffix, bytes.len), try b.cmp(.cmp_ule, n, try b.constU64(45))), step, invalid);
-        b.switchToBlock(step);
-        try b.sealBlock(step);
+        try enter(b, step);
         const current = try b.gep(bytes.val, n, 1);
         const byte = try b.load8(current, 1);
         const dst = try b.gep(host, n, 1);
         try b.branch(try b.cmp(.cmp_eq, byte, try b.constU64(']')), close, copy);
-        b.switchToBlock(copy);
-        try b.sealBlock(copy);
+        try enter(b, copy);
         try b.store8(dst, byte, 0);
         try b.store64(state, try b.add(n, one), 0);
         try b.branch(byte, scan, invalid);
         try b.sealBlock(scan);
-        b.switchToBlock(close);
-        try b.sealBlock(close);
+        try enter(b, close);
         try b.store8(dst, zero, 0);
         const sym = try self.out.module.internExternSym(self.gpa, "inet_pton");
         const rc = try b.callIndirect(try b.externAddr(sym), .u64, &.{ try b.constU64(30), host, try b.gep(sa_buf, one, 8) });
@@ -161,14 +156,12 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
     const nonempty = try b.cmp(.cmp_ne, count, zero);
     const next = try b.add(pos, one);
     try b.branch(try b.cmp(.cmp_ult, pos, bytes.len), read, finish);
-    b.switchToBlock(read);
-    try b.sealBlock(read);
+    try enter(b, read);
     const ch = try b.load8(try b.gep(bytes.val, pos, 1), 0);
     const d = try b.sub(ch, try b.constU64('0'));
     const ten = try b.constU64(10);
     try b.branch(try b.cmp(.cmp_ult, d, ten), digit, separator);
-    b.switchToBlock(digit);
-    try b.sealBlock(digit);
+    try enter(b, digit);
     const value = try b.add(try b.mul(acc, ten), d);
     const is_port = try b.cmp(.cmp_eq, field, four);
     const limit = try b.select(.u64, is_port, port_max, try b.constU64(255));
@@ -178,13 +171,11 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
     try b.store64(state, value, 16);
     try b.store64(state, try b.add(count, one), 24);
     try b.branch(try b.bitAnd(valid_prefix, try b.cmp(.cmp_ule, value, limit)), head, invalid);
-    b.switchToBlock(separator);
-    try b.sealBlock(separator);
+    try enter(b, separator);
     const expected = try b.select(.u64, try b.cmp(.cmp_eq, field, three), try b.constU64(':'), try b.constU64('.'));
     const allowed = try b.bitAnd(nonempty, try b.cmp(.cmp_ult, field, if (tuple) three else four));
     try b.branch(try b.bitAnd(allowed, try b.cmp(.cmp_eq, ch, expected)), commit, invalid);
-    b.switchToBlock(commit);
-    try b.sealBlock(commit);
+    try enter(b, commit);
     try b.store8(try b.gep(sa_buf, field, 1), acc, 4);
     try b.store64(state, next, 0);
     try b.store64(state, try b.add(field, one), 8);
@@ -192,8 +183,7 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
     try b.store64(state, zero, 24);
     try b.jump(head);
     try b.sealBlock(head);
-    b.switchToBlock(finish);
-    try b.sealBlock(finish);
+    try enter(b, finish);
     if (tuple) try b.store8(sa_buf, acc, 7);
     const port = if (tuple) tuple_port else acc;
     const swapped = try netSwapPort(self, port);
@@ -201,12 +191,10 @@ pub fn parseSockaddrBytes(self: *FnLowerer, bytes: Val, sa_buf: ValueId, tuple: 
     const complete = try b.bitAnd(nonempty, try b.cmp(.cmp_eq, field, if (tuple) three else four));
     try b.store64(state, try b.bitAnd(complete, try b.cmp(.cmp_ule, port, port_max)), 0);
     try b.jump(done);
-    b.switchToBlock(invalid);
-    try b.sealBlock(invalid);
+    try enter(b, invalid);
     try b.store64(state, zero, 0);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return b.load64(state, 0);
 }
 
@@ -217,12 +205,10 @@ fn netCall(self: *FnLowerer, valid: ValueId, failure: ValueId, number: u32, args
     const run = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(valid, run, done);
-    b.switchToBlock(run);
-    try b.sealBlock(run);
+    try enter(b, run);
     try b.store64(slot, try b.syscall(number, args), 0);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return b.load64(slot, 0);
 }
 
@@ -296,8 +282,7 @@ pub fn socketEqual(self: *FnLowerer, left: Val, right: Val) !ValueId {
     const wide = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.lsr(try b.bitAnd(lhs.val, rhs.val), try b.constU64(63)), wide, done);
-    b.switchToBlock(wide);
-    try b.sealBlock(wide);
+    try enter(b, wide);
     const mask = try b.constU64(0x7fff_ffff_ffff_ffff);
     const a = try b.bitAnd(lhs.val, mask);
     const c = try b.bitAnd(rhs.val, mask);
@@ -305,8 +290,7 @@ pub fn socketEqual(self: *FnLowerer, left: Val, right: Val) !ValueId {
     inline for (.{ 8, 16 }) |off| equal = try b.bitAnd(equal, try b.cmp(.cmp_eq, try b.load64(a, off), try b.load64(c, off)));
     try b.writeVar(same, wide, equal);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return b.readVar(same, done);
 }
 
@@ -548,8 +532,7 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
         const success = try b.createBlock();
         const done = try b.createBlock();
         try b.branch(failed, done, success);
-        b.switchToBlock(success);
-        try b.sealBlock(success);
+        try enter(b, success);
         if (receive) try b.store64(slot, n, 8);
         if (accept) try b.store32(slot, n, 8);
         try b.store32(slot, try b.load32(sa, 4), addr_offset);
@@ -558,13 +541,11 @@ pub fn netMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const No
         try b.store32(slot, host_port, addr_offset + 4);
         const wide = try b.createBlock();
         try b.branch(try b.cmp(.cmp_eq, try b.load8(sa, 1), try b.constU64(30)), wide, done);
-        b.switchToBlock(wide);
-        try b.sealBlock(wide);
+        try enter(b, wide);
         const ip = try b.gep(sa, try b.constU64(8), 1);
         try b.store64(slot, try packSocketV6(self, ip, host_port), addr_offset);
         try b.jump(done);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
+        try enter(b, done);
         return Val{ .kind = .agg_ptr, .ty = try netResult(self, payload), .val = slot };
     }
     if (args.len != 1) return null;

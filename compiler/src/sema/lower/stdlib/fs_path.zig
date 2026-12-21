@@ -1,4 +1,5 @@
 const root = @import("../../lower.zig");
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const std = root.std;
 const parser = root.parser;
 const typeck = root.typeck;
@@ -125,8 +126,7 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
         const ready = try b.createBlock();
         try b.writeVar(rc, b.current_block, try b.sub(zero, try b.constU64(63))); // ENAMETOOLONG
         try b.branch(try b.cmp(.cmp_ult, path.len, try b.constU64(1024)), init, done);
-        b.switchToBlock(init);
-        try b.sealBlock(init);
+        try enter(b, init);
         const cursor = try self.iteratorCounter();
         try b.writeVar(rc, init, try b.sub(zero, try b.constU64(22))); // EINVAL
         const nul = try b.memchr(path.val, zero, path.len);
@@ -135,14 +135,12 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
         const i = try b.readVar(cursor, head);
         const dst = try b.gep(buf, i, 1);
         try b.branch(try b.cmp(.cmp_ult, i, path.len), copy, ready);
-        b.switchToBlock(copy);
-        try b.sealBlock(copy);
+        try enter(b, copy);
         try b.store8(dst, try b.load8(try b.gep(path.val, i, 1), 0), 0);
         try b.writeVar(cursor, copy, try b.add(i, one));
         try b.jump(head);
         try b.sealBlock(head);
-        b.switchToBlock(ready);
-        try b.sealBlock(ready);
+        try enter(b, ready);
         try b.store8(dst, zero, 0);
     }
     const path = buffers[0];
@@ -161,8 +159,7 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
         const ch = try b.load8(ptr, 0);
         const end = try b.cmp(.cmp_eq, ch, zero);
         try b.branch(try b.bitOr(end, try b.cmp(.cmp_eq, ch, slash)), mkdir, advance);
-        b.switchToBlock(mkdir);
-        try b.sealBlock(mkdir);
+        try enter(b, mkdir);
         try b.store8(ptr, zero, 0);
         const n = try b.syscall(136, &.{ path, try b.constU64(0o777) });
         try b.store8(ptr, ch, 0);
@@ -170,8 +167,7 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
         const status = try b.select(.u64, exists, zero, n);
         try b.writeVar(rc, mkdir, status);
         try b.branch(try b.bitOr(end, try b.cmp(.cmp_lt, status, zero)), done, advance);
-        b.switchToBlock(advance);
-        try b.sealBlock(advance);
+        try enter(b, advance);
         try b.writeVar(cursor, advance, try b.add(i, one));
         try b.jump(head);
         try b.sealBlock(head);
@@ -185,8 +181,7 @@ pub fn mutatePaths(self: *FnLowerer, op: PathMutation, paths: []const Val) !Val 
         try b.writeVar(rc, b.current_block, n);
         try b.jump(done);
     }
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     const result = try self.tctx.internResult(self.gpa, typeck.TY_VOID, try self.tctx.internIoError(self.gpa));
     return self.fdSyscallResult(result, try b.readVar(rc, done));
 }
@@ -288,8 +283,7 @@ pub fn fsMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []const Nod
             const eintr = try b.sub(try b.constU64(0), try b.constU64(interrupted_code));
             try b.branch(try b.cmp(.cmp_eq, rc, eintr), attempt, done);
             try b.sealBlock(attempt);
-            b.switchToBlock(done);
-            try b.sealBlock(done);
+            try enter(b, done);
             return try self.fdSyscallResult(result, rc);
         }
         if (tag == .metadata_ty) {
@@ -451,8 +445,7 @@ pub fn readDirNext(self: *FnLowerer, receiver: Val) anyerror!Val {
     const some = try self.b.createBlock();
     const done = try self.b.createBlock();
     try self.b.branch(has, some, done);
-    self.b.switchToBlock(some);
-    try self.b.sealBlock(some);
+    try enter(&self.b, some);
     const ptr = try self.b.gep(try self.b.load64(recv.val, 0), idx, self.tctx.layoutOf(entry).size);
     const one = try self.b.constU64(1);
     try self.b.store64(opt.val, one, 0);
@@ -460,8 +453,7 @@ pub fn readDirNext(self: *FnLowerer, receiver: Val) anyerror!Val {
     try self.emitStoreTyped(opt.val, 16, entry, .{ .kind = .agg_ptr, .ty = entry, .val = ptr });
     try self.b.store64(recv.val, try self.b.add(idx, one), 24);
     try self.b.jump(done);
-    self.b.switchToBlock(done);
-    try self.b.sealBlock(done);
+    try enter(&self.b, done);
     return opt;
 }
 

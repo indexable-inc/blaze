@@ -78,6 +78,57 @@ pub fn lowerMemoryAndIter(self: *FnLowerer, site: *const CallSite, size_of: bool
     const ptr_path = scoped_owner == null and (segs.len == 2 or (segs.len == 3 and
         (std.mem.eql(u8, self.tokSlice(segs.toks[0]), "core") or std.mem.eql(u8, self.tokSlice(segs.toks[0]), "std")))) and
         std.mem.eql(u8, self.tokSlice(segs.toks[segs.len - 2]), "ptr");
+    const swap_ranges = if (imported_fn) |alias|
+        std.mem.eql(u8, self.ws.interner.get(alias.namespace), "ptr") and
+            std.mem.eql(u8, self.ws.interner.get(alias.name), "swap_nonoverlapping")
+    else
+        ptr_path and std.mem.eql(u8, last_str, "swap_nonoverlapping");
+    if (swap_ranges and args.len == 3) {
+        const explicit = if (path_turbofish) |span|
+            try self.resolveTypeSpan(span[0], if (path_tags[span[1]] == .shr) path_end else span[1])
+        else
+            typeck.TY_ERROR;
+        const hint = if (explicit == typeck.TY_ERROR) typeck.TY_ERROR else try self.tctx.internPtr(self.gpa, explicit, true);
+        const x = try lowerArgument(self, args[0], hint) orelse return try self.poisonVal();
+        const elem = self.tctx.derefType(x.ty);
+        if (typeHasUnknown(self.tctx, elem) or (explicit != typeck.TY_ERROR and explicit != elem)) return error.UnsupportedConstruct;
+        const y = try lowerArgument(self, args[1], try self.tctx.internPtr(self.gpa, elem, true)) orelse return try self.poisonVal();
+        for ([_]Val{ x, y }) |p| {
+            const tag = self.tctx.types.items(.tag)[p.ty];
+            if ((tag != .ptr_mut and tag != .ref_mut) or isPairType(self.tctx, p.ty) or
+                self.tctx.derefType(p.ty) != elem) return error.UnsupportedConstruct;
+        }
+        const count = try self.toScalar(try lowerArgument(self, args[2], typeck.TY_USIZE) orelse return try self.poisonVal());
+        const unit: Val = .{ .kind = .void_val, .ty = typeck.TY_VOID };
+        const stride = self.tctx.layoutOf(elem).size;
+        if (stride == 0) return unit;
+
+        // Disjoint ranges allow one byte of scratch, including for padded types.
+        const b = &self.b;
+        const bytes = try b.mul(count, try b.constU64(stride));
+        const iv = self.allocVarId();
+        try b.writeVar(iv, b.current_block, try b.constU64(0));
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(iv, header);
+        try b.branch(try b.cmp(.cmp_ult, i, bytes), body, done);
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        const left = try b.gep(x.val, i, 1);
+        const right = try b.gep(y.val, i, 1);
+        const tmp = try b.load8(left, 0);
+        try b.store8(left, try b.load8(right, 0), 0);
+        try b.store8(right, tmp, 0);
+        try b.writeVar(iv, body, try b.add(i, try b.constU64(1)));
+        try b.jump(header);
+        try b.sealBlock(header);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        return unit;
+    }
     if (ptr_path and args.len > 0) {
         if (pointerOp(last_str, args.len - 1, false)) |op|
             return try self.pointerOperation((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), op, args[1..]);

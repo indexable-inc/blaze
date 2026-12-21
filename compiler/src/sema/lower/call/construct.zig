@@ -191,6 +191,7 @@ pub fn convertInto(self: *FnLowerer, recv: Val, hint_ty: TypeId) anyerror!Val {
         return self.copyBuffer(hint_ty, recv);
     }
     const target: ?SymId = switch (htag) {
+        .prim => if (self.tctx.builtinOwner(hint_ty)) |name| self.ws.interner.lookup(name) else null,
         .vec_ty => if (self.tctx.types.items(.b)[hint_ty] == 0) self.ws.interner.lookup("Vec") else null,
         .string_ty => self.ws.interner.lookup("String"),
         .box_ty => self.ws.interner.lookup(if (self.tctx.types.items(.b)[hint_ty] == 0) "Box" else "Arc"),
@@ -327,6 +328,23 @@ pub fn moduleScope(self: *FnLowerer, tokens: []const u32) Allocator.Error!?resol
 }
 
 pub fn resolveFreeFnItem(self: *FnLowerer, segs: PathSegs) !?ItemId {
+    // A leading :: survives in start but not in toks. Preserve external
+    // crate paths and resolve legacy absolute functions from the crate
+    // root before a same-named local or sibling function can shadow them.
+    if (segs.len != 0 and self.lexed().tokens.items(.tag)[segs.start] == .colon_colon) {
+        const cid = self.ws.files.items(.crate_id)[self.file_id];
+        const root_file = self.ws.crates.items(.root_file)[cid];
+        const first = try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[0]));
+        if (root_file < self.res.file_scopes.items.len and
+            (segs.len == 1 or self.res.externalScope(self.ws, self.file_id, first) == null))
+        {
+            const leaf = segs.toks[segs.len - 1];
+            const sym = try self.ws.interner.intern(self.gpa, self.tokSlice(leaf));
+            const scope = self.res.file_scopes.items[root_file];
+            const item = self.res.pathItem(self.ws, self.file_id, scope, segs.toks[0], leaf, sym, null) orelse return null;
+            return if (self.res.items.items(.kind)[item] == .fn_def) item else null;
+        }
+    }
     if (segs.len == 1) {
         const sym = try self.ws.interner.intern(self.gpa, self.tokSlice(segs.toks[0]));
         if (self.lookupBlockUse(sym)) |id| {

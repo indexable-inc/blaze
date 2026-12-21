@@ -96,13 +96,17 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
             return self.emitGenericItemCall(item, lv.ty, lv, &.{rhs_node}, null, hint_ty);
         }
     }
-    const rv = try integerOperand(self, try self.lowerExprWithHint(rhs_node, lv.ty));
-    if (self.recovering and rv.ty == typeck.TY_ERROR) return self.poisonVal();
+    const ordering = op_tag == .lt or op_tag == .gt or op_tag == .lt_eq or op_tag == .gt_eq;
+    const rhs = try self.lowerExprWithHint(rhs_node, lv.ty);
+    if (self.recovering and rhs.ty == typeck.TY_ERROR) return self.poisonVal();
+    if (ordering) {
+        if (try partialOrder(self, op_tag, lv, rhs)) |result| return result;
+    }
+    const rv = try integerOperand(self, rhs);
     if (lv.kind == .int128 or (rv.kind == .int128 and op_tag != .shl and op_tag != .shr))
         return self.wideBinary(op_tag, lv, rv);
 
     const equality = op_tag == .eq_eq or op_tag == .bang_eq;
-    const ordering = op_tag == .lt or op_tag == .gt or op_tag == .lt_eq or op_tag == .gt_eq;
     if ((equality or ordering) and (isRawPointer(self.tctx, lv.ty) or isRawPointer(self.tctx, rv.ty))) {
         // Raw pointers compare unsigned addresses. Metadata breaks address ties.
         var result = try self.integerBinary(op_tag, typeck.TY_USIZE, lv.val, rv.val);
@@ -121,7 +125,7 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
             @import("../stdlib.zig").netOwner(self, base_ty) == .SocketAddr or
             self.tctx.derefType(lv.ty) != lv.ty or self.tctx.derefType(rv.ty) != rv.ty)
         {
-            var eq_v = try self.emitGenericEq(lv, rv);
+            var eq_v = try equalityValue(self, lv, rv);
             if (op_tag == .bang_eq) {
                 const z = try self.b.constU64(0);
                 eq_v = try self.b.cmp(.cmp_eq, eq_v, z);
@@ -160,6 +164,74 @@ pub fn lowerBinary(self: *FnLowerer, op_tok: u32, lhs_node: NodeIndex, rhs_node:
         };
     }
     return self.integerBinary(op_tag, res_ty, a_val, b_val);
+}
+
+pub fn equalityValue(self: *FnLowerer, lhs: Val, rhs: Val) anyerror!ValueId {
+    // Structural equality assumes both addresses have the left layout.
+    // In particular a bool RHS must be borrowed, never used as an address.
+    if (try comparisonCall(self, lhs, rhs, "PartialEq", "eq")) |result| return result.val;
+    // Inferred tuples can differ in padding. Loading a reference at the
+    // opposite tuple's offset can turn integer fields into a pointer.
+    const tags = self.tctx.types.items(.tag);
+    if (lhs.ty != rhs.ty and lhs.ty < tags.len and rhs.ty < tags.len and
+        tags[lhs.ty] == .tuple and tags[rhs.ty] == .tuple)
+    {
+        const count = self.tctx.types.items(.b)[lhs.ty];
+        if (count != self.tctx.types.items(.b)[rhs.ty]) return error.UnsupportedConstruct;
+        var equal = try self.b.constU64(1);
+        for (0..count) |i| {
+            const l = self.tupleField(lhs.ty, @intCast(i)) orelse return error.UnsupportedConstruct;
+            const r = self.tupleField(rhs.ty, @intCast(i)) orelse return error.UnsupportedConstruct;
+            const left = try self.emitLoadTyped(lhs.val, l.offset, l.ty);
+            const right = try self.emitLoadTyped(rhs.val, r.offset, r.ty);
+            equal = try self.b.bitAnd(equal, try equalityValue(self, left, right));
+        }
+        return equal;
+    }
+    return self.emitGenericEq(lhs, rhs);
+}
+
+fn comparisonCall(self: *FnLowerer, lhs: Val, rhs: Val, trait_name: []const u8, method: []const u8) anyerror!?Val {
+    const ty = self.tctx.derefAll(lhs.ty);
+    const owner = self.tctx.structNameSym(ty) orelse return null;
+    const trait = self.ws.interner.lookup(trait_name) orelse return null;
+    const name = self.ws.interner.lookup(method) orelse return null;
+    var next = self.lookupTraitMethod(ty, owner, trait, name);
+    while (next) |item| : (next = self.res.next_method.get(item)) {
+        if (self.res.items.items(.trait_name)[item] != trait) continue;
+        const sig = self.tctx.fn_sigs.get(item) orelse continue;
+        const params = self.tctx.fnSigParams(sig);
+        if (params.len != 2 or !params[0].is_self) continue;
+        const expected = self.tctx.derefType(params[1].ty);
+        if (expected != rhs.ty) continue;
+        const id = try root.ensureMonoFn(self.gpa, self.ws, self.res, self.tctx, self.out, item, ty, @splat(typeck.TY_ERROR));
+        return try self.emitPreEvaluatedCall(id, lhs, &.{try self.referenceValue(rhs, false)});
+    }
+    return null;
+}
+
+// PartialOrd<Rhs> is directional. Resolve the original pair before swapping
+// operands for structural greater-than or forwarding integer references.
+fn partialOrder(self: *FnLowerer, op: lexer.TokenTag, lhs: Val, rhs: Val) anyerror!?Val {
+    const predicate: []const u8 = switch (op) {
+        .lt => "lt",
+        .lt_eq => "le",
+        .gt => "gt",
+        .gt_eq => "ge",
+        else => unreachable,
+    };
+    for ([_][]const u8{ predicate, "partial_cmp" }, 0..) |method, index| {
+        const result = try comparisonCall(self, lhs, rhs, "PartialOrd", method) orelse continue;
+        if (index == 0) return result;
+
+        // None is unordered, so all four predicates must be false.
+        const code = (try self.emitLoadTyped(result.val, 8, typeck.TY_ORDERING)).val;
+        const zero = try self.b.constU64(0);
+        const cmp: root.Op = if (op == .lt_eq or op == .gt_eq) .cmp_le else .cmp_lt;
+        const yes = if (op == .lt or op == .lt_eq) try self.b.cmp(cmp, code, zero) else try self.b.cmp(cmp, zero, code);
+        return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.bitAnd(yes, try self.b.load64(result.val, 0)) };
+    }
+    return null;
 }
 
 pub fn wrappingValue(self: *FnLowerer, ty: TypeId, inner: Val) anyerror!Val {

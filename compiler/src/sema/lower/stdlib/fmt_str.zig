@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const Allocator = root.Allocator;
@@ -128,8 +129,7 @@ pub fn parseFloat(self: *FnLowerer, ty: TypeId, input: Val) anyerror!Val {
     try b.store64(slot, one, 0);
     try b.store64(slot, nonempty, 8);
     try b.branch(nonempty, start, done);
-    b.switchToBlock(start);
-    try b.sealBlock(start);
+    try enter(b, start);
     const prefix = try b.load8(input.val, 0);
     const minus = try b.cmp(.cmp_eq, prefix, try b.constU64('-'));
     const first = try b.bitOr(minus, try b.cmp(.cmp_eq, prefix, try b.constU64('+')));
@@ -191,8 +191,7 @@ pub fn parseFloat(self: *FnLowerer, ty: TypeId, input: Val) anyerror!Val {
     try b.branch(try b.cmp(.cmp_ult, next.pos, input.len), head, finish);
     try b.sealBlock(head);
 
-    b.switchToBlock(finish);
-    try b.sealBlock(finish);
+    try enter(b, finish);
     const power = try b.add(next.scale, try b.select(.u64, next.neg_exp, try b.sub(zero, next.exponent), next.exponent));
     const divide = try b.cmp(.cmp_lt, power, zero);
     const magnitude = try b.select(.u64, divide, try b.sub(zero, power), power);
@@ -229,8 +228,7 @@ pub fn parseFloat(self: *FnLowerer, ty: TypeId, input: Val) anyerror!Val {
     try b.store64(slot, try b.bitXor(valid, one), 0);
     try b.store64(slot, try b.select(.u64, valid, bits, one), 8);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
 }
 
@@ -257,8 +255,7 @@ pub fn parseInteger(self: *FnLowerer, ty: TypeId, input: Val, radix: ValueId) an
     const valid_base = try b.cmp(.cmp_ule, try b.sub(radix, try b.constU64(2)), try b.constU64(34));
     try b.branch(try b.bitAnd(valid_base, try b.cmp(.cmp_ult, zero, input.len)), start, fail);
 
-    b.switchToBlock(start);
-    try b.sealBlock(start);
+    try enter(b, start);
     const prefix = try b.load8(input.val, 0);
     const plus = try b.cmp(.cmp_eq, prefix, try b.constU64('+'));
     const minus = if (signed) try b.cmp(.cmp_eq, prefix, try b.constU64('-')) else zero;
@@ -301,8 +298,7 @@ pub fn parseInteger(self: *FnLowerer, ty: TypeId, input: Val, radix: ValueId) an
     try b.writeVar(failure, head, try b.select(.u64, valid_digit, try b.add(try b.constU64(2), minus), one));
     try b.branch(try b.bitAnd(valid_digit, fits), advance, fail);
 
-    b.switchToBlock(advance);
-    try b.sealBlock(advance);
+    try enter(b, advance);
     const product = try b.mul(prev, radix);
     const value = try b.add(product, digit);
     const next_high = if (wide) try b.add(try b.add(try b.mul(upper, radix), try b.umulh(prev, radix)), try b.addsC(product, digit)) else zero;
@@ -313,8 +309,7 @@ pub fn parseInteger(self: *FnLowerer, ty: TypeId, input: Val, radix: ValueId) an
     try b.branch(try b.cmp(.cmp_ult, next, input.len), head, ok);
     try b.sealBlock(head);
 
-    b.switchToBlock(ok);
-    try b.sealBlock(ok);
+    try enter(b, ok);
     try b.store64(slot, zero, 0);
     try b.store64(slot, if (signed) try b.select(.u64, minus, try b.sub(zero, value), value) else value, 8);
     if (wide) {
@@ -322,13 +317,11 @@ pub fn parseInteger(self: *FnLowerer, ty: TypeId, input: Val, radix: ValueId) an
         try b.store64(slot, try b.select(.u64, minus, neg_high, next_high), 16);
     }
     try b.jump(done);
-    b.switchToBlock(fail);
-    try b.sealBlock(fail);
+    try enter(b, fail);
     try b.store64(slot, one, 0);
     try b.store64(slot, try b.readVar(failure, fail), 8);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .ty = result_ty, .val = slot };
 }
 

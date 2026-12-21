@@ -92,11 +92,8 @@ pub fn borrowTailLiteral(self: *FnLowerer, ref_ty: TypeId, nodes: []const NodeIn
         value.* = if (init != parser.null_node)
             try self.lowerExprWithHint(init, field.ty)
         else blk: {
-            const sym = try self.ws.interner.intern(self.gpa, self.tokSlice(a.nodes.items(.main_tok)[node]));
-            break :blk try self.readLocal(self.lookupLocal(sym) orelse {
-                self.noteError("UnknownVariable", self.ws.interner.get(sym), node, "unknown variable");
-                return error.UnknownVariable;
-            });
+            const tok = a.nodes.items(.main_tok)[node];
+            break :blk try self.lowerPathExpr(node, tok, tok + 1, field.ty);
         };
         if (field.index == tail.index) {
             if (self.tctx.types.items(.tag)[value.ty] != .array or self.tctx.types.items(.a)[value.ty] != elem) return error.UnsupportedConstruct;
@@ -176,7 +173,8 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
                 for (values) |*value| value.ty = typeck.TY_ERROR;
                 for (field_nodes) |field| {
                     if (a.nodes.items(.tag)[field] != .expr_struct_field) return error.UnsupportedConstruct;
-                    const name = try self.ws.interner.intern(self.gpa, self.tokSlice(a.nodes.items(.main_tok)[field]));
+                    const tok = a.nodes.items(.main_tok)[field];
+                    const name = try self.ws.interner.intern(self.gpa, self.tokSlice(tok));
                     // Recursive lowering can grow the enum payload tables.
                     const loc = self.tctx.lookupEnumVariant(ety, vsym) orelse return error.UnsupportedConstruct;
                     const idx = for (loc.field_names, 0..) |sym, i| {
@@ -187,10 +185,7 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
                     const field_ty = if (params.len == 0 or !typeHasUnknown(self.tctx, formal)) formal else typeck.TY_ERROR;
                     const init = a.nodes.items(.rhs)[field];
                     values[idx] = if (init == parser.null_node)
-                        try self.readLocal(self.lookupLocal(name) orelse {
-                            self.noteError("UnknownVariable", self.ws.interner.get(name), field, "unknown variable");
-                            return error.UnknownVariable;
-                        })
+                        try self.lowerPathExpr(field, tok, tok + 1, field_ty)
                     else
                         try self.lowerExprWithHint(init, field_ty);
                     if (values[idx].ty == typeck.TY_ERROR) return error.UnsupportedConstruct;
@@ -239,6 +234,9 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
             const init = a.nodes.items(.rhs)[field];
             // Project built-in dereferences without evaluating the initializer.
             var base = init;
+            const borrow = base != parser.null_node and a.nodes.items(.tag)[base] == .expr_unary and
+                tok_tags[a.nodes.items(.main_tok)[base]] == .amp;
+            if (borrow) base = a.nodes.items(.lhs)[base];
             var depth: usize = 0;
             while (base != parser.null_node and a.nodes.items(.tag)[base] == .expr_unary and
                 tok_tags[a.nodes.items(.main_tok)[base]] == .star) : (depth += 1)
@@ -253,6 +251,7 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
                 actual = inner;
             }
             if (depth != 0) continue;
+            if (borrow) actual = try self.tctx.internRef(self.gpa, actual, a.nodes.items(.rhs)[init] == 1);
             const formal = self.tctx.lookupStructField(declared, name) orelse continue;
             inferCallType(self.tctx, params, &key.type_args, formal.ty, actual, false);
         }
@@ -281,13 +280,8 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
 
         const fval: Val = if (val_expr != parser.null_node)
             try self.lowerExprWithHint(val_expr, floc.ty)
-        else blk: {
-            const loc = self.lookupLocal(fsym) orelse {
-                self.noteError("UnknownVariable", self.ws.interner.get(fsym), fnode, "unknown variable");
-                return error.UnknownVariable;
-            };
-            break :blk try self.readLocal(loc);
-        };
+        else
+            try self.lowerPathExpr(fnode, ftok, ftok + 1, floc.ty);
         try self.emitStoreTyped(slot, floc.offset, floc.ty, fval);
         try consumeField(self, fnode);
     }
@@ -300,5 +294,5 @@ fn consumeField(self: *FnLowerer, field: NodeIndex) !void {
     const init = nodes.items(.rhs)[field];
     if (init != parser.null_node) return self.consumeLocal(init, .move);
     const name = try self.ws.interner.intern(self.gpa, self.tokSlice(nodes.items(.main_tok)[field]));
-    try self.consumeBinding(self.localIndex(name) orelse return error.UnknownVariable);
+    if (self.localIndex(name)) |index| try self.consumeBinding(index);
 }

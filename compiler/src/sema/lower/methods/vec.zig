@@ -45,8 +45,11 @@ pub fn inferVecReceiver(self: *FnLowerer, node: NodeIndex, recv: Val, elem: Type
     if (name != .empty) {
         const i = self.localIndex(name) orelse return error.UnknownVariable;
         const local = &self.locals.items[i];
-        if (local.ty != recv.ty or self.tctx.types.items(.tag)[local.ty] != .vec_ty) return error.UnsupportedConstruct;
-        local.ty = ty;
+        const borrowed = self.tctx.types.items(.tag)[local.ty] == .ref_mut;
+        const base = if (borrowed) self.tctx.derefType(local.ty) else local.ty;
+        if ((recv.ty != local.ty and recv.ty != base) or self.tctx.types.items(.tag)[base] != .vec_ty)
+            return error.UnsupportedConstruct;
+        local.ty = if (borrowed) try self.tctx.internRef(self.gpa, ty, true) else ty;
         pending = local.pending_stride;
         local.pending_stride = null;
     } else if (node != parser.null_node) {

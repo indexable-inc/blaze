@@ -127,3 +127,128 @@ pub const SysrootCache = struct {
         return &self.entry.?.ws;
     }
 };
+
+const resolve = @import("resolve.zig");
+const loader = @import("parallel_loader.zig");
+const sysroot_name = "blaze_sysroot";
+
+pub fn findSysrootCrate(ws: *const Workspace) ?u32 {
+    const name = ws.interner.lookup(sysroot_name) orelse return null;
+    for (ws.crates.items(.name), 0..) |candidate, id| {
+        if (candidate == name) return @intCast(id);
+    }
+    return null;
+}
+
+/// Attach before resolution, using the workspace's allocator. Stage the disk
+/// load so syntax and allocation failures cannot publish a partial crate.
+pub fn attachSysroot(gpa: Allocator, io: Io, ws: *Workspace, start_dir: []const u8) !?u32 {
+    if (findSysrootCrate(ws)) |id| return id;
+    const root = try locateSysroot(gpa, io, start_dir) orelse return null;
+    defer gpa.free(root);
+
+    var staged = try Workspace.initEmpty(gpa, false);
+    defer staged.deinit(gpa);
+    staged.compute_content_hashes = ws.compute_content_hashes;
+    try loader.loadCratesParallel(gpa, io, &staged, .{}, &.{.{
+        .crate_id = 0,
+        .name = sysroot_name,
+        .root_path = root,
+        .cfg = .{ .is_test = false },
+    }});
+    if (staged.totalParseErrors() != 0 or staged.totalInvalidTokens() != 0)
+        return error.InvalidSysrootSyntax;
+
+    const id: u32 = @intCast(ws.crates.len);
+    const start: u32 = @intCast(ws.files.len);
+    const name = try ws.interner.intern(gpa, sysroot_name);
+    const edition = try ws.interner.intern(gpa, "2024");
+    // The loader owns all parsed data through its worker arenas. Keep the
+    // arena headers stable, including allocations added to the AST maps.
+    const arena = staged.shards[0].allocator();
+    for (staged.files.items(.ast), staged.files.items(.path)) |*ast, *file_path| {
+        // Consumer test discovery uses ws.include_tests even for dependencies.
+        if (ast.test_nodes.count() != 0 or ast.cfg_test_nodes.count() != 0) {
+            // The original map may belong to another worker arena.
+            ast.cfg_disabled_nodes = try ast.cfg_disabled_nodes.clone(arena);
+            for ([_]@TypeOf(ast.test_nodes){ ast.test_nodes, ast.cfg_test_nodes }) |nodes| {
+                var keys = nodes.keyIterator();
+                while (keys.next()) |node| try ast.cfg_disabled_nodes.put(arena, node.*, {});
+            }
+        }
+        file_path.* = try ws.interner.intern(gpa, staged.interner.get(file_path.*));
+    }
+
+    try ws.files.ensureUnusedCapacity(gpa, staged.files.len);
+    try ws.mod_files.ensureUnusedCapacity(gpa, staged.mod_files.count());
+    try ws.crates.ensureUnusedCapacity(gpa, 1);
+    try ws.crate_dag_order.ensureUnusedCapacity(gpa, 1);
+    const shards = try gpa.realloc(ws.shards, ws.shards.len + staged.shards.len);
+    @memcpy(shards[ws.shards.len..], staged.shards);
+    ws.shards = shards;
+    gpa.free(staged.shards);
+    staged.shards = &.{};
+
+    for (0..staged.files.len) |i| {
+        var row = staged.files.get(i);
+        row.crate_id = id;
+        ws.files.appendAssumeCapacity(row);
+    }
+    var edges = staged.mod_files.iterator();
+    while (edges.next()) |edge| {
+        // Only the high half (parent FileId) moves. Node indices are file-local.
+        ws.mod_files.putAssumeCapacity(edge.key_ptr.* + (@as(u64, start) << 32), start + edge.value_ptr.*);
+    }
+    ws.crates.appendAssumeCapacity(.{
+        .name = name,
+        .edition = edition,
+        .sysroot_tier = .std,
+        .root_file = start,
+        .file_start = start,
+        .file_len = @intCast(staged.files.len),
+        .dep_start = 0,
+        .dep_len = 0,
+    });
+    ws.crate_dag_order.appendAssumeCapacity(id);
+    ws.recordSysrootTier(.std);
+    return id;
+}
+
+pub fn findSysrootFn(ws: *const Workspace, res: *const resolve.ResolveResult, file_suffix: []const u8, fn_name: []const u8) ?resolve.ItemId {
+    return findItem(ws, res, file_suffix, fn_name, &.{.fn_def});
+}
+
+pub fn findSysrootType(ws: *const Workspace, res: *const resolve.ResolveResult, file_suffix: []const u8, type_name: []const u8) ?resolve.ItemId {
+    return findItem(ws, res, file_suffix, type_name, &.{ .struct_def, .enum_def });
+}
+
+fn findItem(ws: *const Workspace, res: *const resolve.ResolveResult, suffix: []const u8, name: []const u8, kinds: []const resolve.ItemKind) ?resolve.ItemId {
+    const crate = findSysrootCrate(ws) orelse return null;
+    const sym = ws.interner.lookup(name) orelse return null;
+    for (res.items.items(.name), 0..) |candidate, i| {
+        if (candidate != sym or std.mem.indexOfScalar(resolve.ItemKind, kinds, res.items.items(.kind)[i]) == null) continue;
+        const file = res.items.items(.file_id)[i];
+        if (file >= ws.files.len or ws.files.items(.crate_id)[file] != crate) continue;
+        if (std.mem.endsWith(u8, ws.interner.get(ws.files.items(.path)[file]), suffix)) return @intCast(i);
+    }
+    return null;
+}
+
+test "attached sysroot resolves in a consumer test workspace" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "consumer", "#[test] fn consumer_test() {}", .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    const id = try attachSysroot(gpa, std.testing.io, &ws, ".") orelse return error.MissingSysroot;
+    const count = ws.files.len;
+    try std.testing.expectEqual(@as(?u32, id), try attachSysroot(gpa, std.testing.io, &ws, "."));
+    try std.testing.expectEqual(count, ws.files.len);
+
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), res.test_items.items.len);
+    try std.testing.expect(findSysrootFn(&ws, &res, "collections/sort.bl", "sort_slice") != null);
+    try std.testing.expect(findSysrootFn(&ws, &res, "sort.bl", "sort_by") != null);
+    try std.testing.expect(findSysrootType(&ws, &res, "vec_deque.bl", "BlazeVecDeque") != null);
+    try std.testing.expect(findSysrootType(&ws, &res, "io/cursor.bl", "BlazeSeekFrom") != null);
+    try std.testing.expect(findSysrootType(&ws, &res, "sort.bl", "sort_slice") == null);
+}

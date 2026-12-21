@@ -88,12 +88,22 @@ pub fn lowerVariantsAndBuiltins(self: *FnLowerer, site: *const CallSite) anyerro
     }
     if (segs.len >= 2 and args.len == 2 and std.mem.eql(u8, last_str, "fmt")) {
         const trait_name = self.tokSlice(segs.toks[segs.len - 2]);
-        if (std.mem.eql(u8, trait_name, "Display") or std.mem.eql(u8, trait_name, "Debug")) {
+        const hex = std.mem.eql(u8, trait_name, "LowerHex");
+        if (hex or std.mem.eql(u8, trait_name, "Display") or std.mem.eql(u8, trait_name, "Debug")) {
             const receiver = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
             const id = self.formatMethod(self.tctx.derefAll(receiver.ty), trait_name) catch |err| {
                 if (err != error.UnknownFunction) return err;
                 const dest = try self.loadThroughRefs((try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return try self.poisonVal()));
                 if (dest.ty != try self.tctx.internString(self.gpa)) return error.UnsupportedConstruct;
+                if (hex) {
+                    if (!self.tctx.isInt(self.tctx.derefAll(receiver.ty))) return error.UnknownFunction;
+                    const alt = try @import("../expr/format.zig").formatterAlternate(self, dest);
+                    var prefix = try self.literalBytes("0x", typeck.TY_SLICE_U8);
+                    prefix.len = try self.b.select(.u64, alt.val, prefix.len, try self.b.constU64(0));
+                    try self.extendVec(dest, prefix);
+                    try self.formatValue(dest, receiver, "x");
+                    return try self.formatOk();
+                }
                 try self.formatValue(dest, receiver, if (std.mem.eql(u8, trait_name, "Debug")) "?" else "");
                 return try self.formatOk();
             };

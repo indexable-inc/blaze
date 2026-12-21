@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const parser = root.parser;
@@ -86,8 +87,7 @@ pub fn scanBytes(self: *FnLowerer, op: ByteScan, src: Val, dst: ?Val, needles: [
     b.switchToBlock(head);
     const step = try b.readVar(cursor, head);
     try b.branch(try b.cmp(.cmp_ult, step, limit), check, done);
-    b.switchToBlock(check);
-    try b.sealBlock(check);
+    try enter(b, check);
     const i = if (reverse) try b.sub(try b.sub(limit, one), step) else step;
     const value = try self.emitLoadTyped(try b.gep(src.val, i, self.tctx.layoutOf(unit).size), 0, unit);
     const found = if (ascii) try b.cmp(.cmp_ult, try b.constU64(127), value.val) else blk: {
@@ -96,8 +96,7 @@ pub fn scanBytes(self: *FnLowerer, op: ByteScan, src: Val, dst: ?Val, needles: [
         break :blk any;
     };
     try b.branch(found, hit, advance);
-    b.switchToBlock(advance);
-    try b.sealBlock(advance);
+    try enter(b, advance);
     if (dst) |out| {
         const target = if (op == .ascii_to_basic_latin_impl) typeck.TY_U16 else typeck.TY_U8;
         try self.emitStoreTyped(try b.gep(out.val, i, self.tctx.layoutOf(target).size), 0, target, value);
@@ -105,14 +104,12 @@ pub fn scanBytes(self: *FnLowerer, op: ByteScan, src: Val, dst: ?Val, needles: [
     try b.writeVar(cursor, advance, try b.add(step, one));
     try b.jump(head);
     try b.sealBlock(head);
-    b.switchToBlock(hit);
-    try b.sealBlock(hit);
+    try enter(b, hit);
     try b.store64(slot, one, 0);
     if (ascii) try self.emitStoreTyped(slot, 8, unit, value);
     try b.store64(slot, i, if (ascii) 16 else 8);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
 }
 
@@ -166,37 +163,31 @@ pub fn bufferedWrite(self: *FnLowerer, wrapper: Val, inner: TypeId, input: ?Val)
     if (input) |data| {
         const check = try b.createBlock();
         try b.branch(try b.cmp(.cmp_ult, data.len, try b.sub(capacity, len)), append, check);
-        b.switchToBlock(check);
-        try b.sealBlock(check);
+        try enter(b, check);
     }
     try b.branch(try b.cmp(.cmp_eq, len, zero), drained, drain);
-    b.switchToBlock(drain);
-    try b.sealBlock(drain);
+    try enter(b, drain);
     const pending = try self.emitWriterAll(writer, .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = ptr, .len = len }, .bytes);
     try self.emitCopyBytes(result.val, pending.val, 16);
     try b.branch(try b.cmp(.cmp_eq, try b.load64(result.val, 0), zero), drained, done);
-    b.switchToBlock(drained);
-    try b.sealBlock(drained);
+    try enter(b, drained);
     try b.store64(wrapper.val, zero, 8);
     if (input) |data| {
         const direct = try b.createBlock();
         const exact = try b.cmp(.cmp_eq, data.len, try b.sub(capacity, len));
         const fits = try b.cmp(.cmp_ult, data.len, capacity);
         try b.branch(try b.bitAnd(fits, try b.cmp(.cmp_eq, exact, zero)), append, direct);
-        b.switchToBlock(direct);
-        try b.sealBlock(direct);
+        try enter(b, direct);
         const written = try self.emitWriterAll(writer, data, .bytes);
         try self.emitCopyBytes(result.val, written.val, 16);
         try b.jump(done);
-        b.switchToBlock(append);
-        try b.sealBlock(append);
+        try enter(b, append);
         const pos = try b.load64(wrapper.val, 8);
         try self.moveBytes(try b.gep(ptr, pos, 1), data.val, data.len, null);
         try b.store64(wrapper.val, try b.add(pos, data.len), 8);
     }
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return result;
 }
 
@@ -310,8 +301,7 @@ pub fn lowerFsRead(self: *FnLowerer, path: Val, as_string: bool) !Val {
         const done = try self.b.createBlock();
         const ok = try self.b.cmp(.cmp_eq, try self.b.load64(slot, 0), try self.b.constU64(0));
         try self.b.branch(ok, validate, done);
-        self.b.switchToBlock(validate);
-        try self.b.sealBlock(validate);
+        try enter(&self.b, validate);
         const ptr = try self.b.load64(slot, 8);
         const len = try self.b.load64(slot, 16);
         const valid = try self.b.call(try ensureValidateUtf8Fn(self.gpa, self.out), .u64, &.{ ptr, len });
@@ -320,8 +310,7 @@ pub fn lowerFsRead(self: *FnLowerer, path: Val, as_string: bool) !Val {
         // Darwin EILSEQ.
         try self.b.store64(slot, try self.b.select(.u64, invalid, try self.b.constU64(92), ptr), 8);
         try self.b.jump(done);
-        self.b.switchToBlock(done);
-        try self.b.sealBlock(done);
+        try enter(&self.b, done);
     }
     const payload = if (as_string) try self.tctx.internString(self.gpa) else try self.tctx.internVec(self.gpa, typeck.TY_U8);
     return .{ .kind = .agg_ptr, .ty = try self.tctx.internResult(self.gpa, payload, try self.tctx.internIoError(self.gpa)), .val = slot };
@@ -375,17 +364,14 @@ pub fn ioErrorMethod(self: *FnLowerer, source: Val, name: []const u8, node: Node
         const success = try b.createBlock();
         const done = try b.createBlock();
         try b.branch(custom, check, done);
-        b.switchToBlock(check);
-        try b.sealBlock(check);
+        try enter(b, check);
         const payload = try b.load64(ptr, 16);
         try b.branch(try b.cmp(.cmp_eq, try b.load64(payload, 0), try b.constU64(target)), success, done);
-        b.switchToBlock(success);
-        try b.sealBlock(success);
+        try enter(b, success);
         try b.store64(result.val, try b.constU64(0), 0);
         try self.emitStoreTyped(result.val, 8, target, try self.emitLoadTyped(payload, 16, target));
         try b.jump(done);
-        b.switchToBlock(done);
-        try b.sealBlock(done);
+        try enter(b, done);
         return result;
     }
     const trait_sym = try self.ws.interner.intern(self.gpa, "Error");
@@ -397,13 +383,11 @@ pub fn ioErrorMethod(self: *FnLowerer, source: Val, name: []const u8, node: Node
     const some = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(custom, some, done);
-    b.switchToBlock(some);
-    try b.sealBlock(some);
+    try enter(b, some);
     try self.emitStoreTyped(opt.val, 8, ty, .{ .kind = .dyn_obj, .ty = ty, .val = ptr, .len = try b.load64(ptr, 16) });
     try b.store64(opt.val, custom, 0);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return opt;
 }
 
@@ -465,8 +449,7 @@ pub fn emitWriterAll(self: *FnLowerer, target: Val, data: Val, source: enum { by
     b.switchToBlock(head);
     const offset = try b.readVar(cursor, head);
     try b.branch(try b.cmp(.cmp_ult, offset, data.len), body, done);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
+    try enter(b, body);
     const remaining = try b.sub(data.len, offset);
     const tail = Val{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = try b.gep(data.val, offset, 1), .len = remaining };
     const step = try self.emitPreEvaluatedCall(method, recv, &.{tail});
@@ -477,12 +460,10 @@ pub fn emitWriterAll(self: *FnLowerer, target: Val, data: Val, source: enum { by
     try b.writeVar(cursor, b.current_block, try b.add(offset, try b.select(.u64, ok, payload, zero)));
     try b.branch(try b.select(.u64, ok, progress, interrupted), head, fail);
     try b.sealBlock(head);
-    b.switchToBlock(fail);
-    try b.sealBlock(fail);
+    try enter(b, fail);
     try b.store64(result.val, try b.constU64(1), 0);
     try b.store64(result.val, try b.select(.u64, ok, try b.constU64(write_zero_code), payload), 8);
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     return result;
 }

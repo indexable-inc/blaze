@@ -94,9 +94,10 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             return self.scalarOption(typeck.TY_U32, digit, valid);
         return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = valid };
     }
-    if (string or deref_ty == typeck.TY_STR) {
-        if (args.len == 0 and (std.mem.eql(u8, meth_name, "chars") or std.mem.eql(u8, meth_name, "char_indices"))) {
-            const sl = try self.coerceToByteSlice(recv);
+    const escape_debug = deref_ty == typeck.TY_CHAR and std.mem.eql(u8, meth_name, "escape_debug");
+    if (string or deref_ty == typeck.TY_STR or escape_debug) {
+        if (args.len == 0 and (escape_debug or std.mem.eql(u8, meth_name, "chars") or std.mem.eql(u8, meth_name, "char_indices"))) {
+            const sl = if (escape_debug) try debugScalarBytes(self, (try self.loadThroughRefs(recv)).val) else try self.coerceToByteSlice(recv);
             const out = try self.emitEntryAlloca(24, 8);
             try self.b.store64(out, sl.val, 0);
             try self.b.store64(out, sl.len, 8);
@@ -198,7 +199,28 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         const tag = self.tctx.types.items(.tag)[deref_ty];
         const elem = if (tag == .vec_ty or tag == .array) self.bufferElem(deref_ty) else self.tctx.sliceElemType(recv.ty) orelse typeck.TY_ERROR;
         if (elem == try self.tctx.internString(self.gpa) or elem == try self.tctx.internRef(self.gpa, typeck.TY_STR, false))
-            return self.joinStrings(recv, elem, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
+            return self.joinStrings(recv, elem, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), try self.tctx.internString(self.gpa));
+
+        const byte_items = elem < self.tctx.types.len and switch (self.tctx.types.items(.tag)[elem]) {
+            .vec_ty, .cow_ty => self.tctx.types.items(.a)[elem] == typeck.TY_U8 and self.tctx.types.items(.b)[elem] == 0,
+            else => self.tctx.sliceElemType(elem) == typeck.TY_U8 and self.tctx.derefAll(elem) != typeck.TY_STR,
+        };
+        if (byte_items) {
+            var sep = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+            if (sep.ty == typeck.TY_U8 or sep.ty == try self.tctx.internRef(self.gpa, typeck.TY_U8, false)) {
+                var ptr = sep.val;
+                if (sep.ty == typeck.TY_U8) {
+                    ptr = try self.emitEntryAlloca(1, 1);
+                    try self.b.store8(ptr, sep.val, 0);
+                }
+                sep = .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = ptr, .len = try self.b.constU64(1) };
+            } else {
+                const base = self.tctx.derefAll(sep.ty);
+                const array = base < self.tctx.types.len and self.tctx.types.items(.tag)[base] == .array and self.bufferElem(base) == typeck.TY_U8;
+                if (!array and (sep.kind != .slice or self.tctx.sliceElemType(sep.ty) != typeck.TY_U8 or base == typeck.TY_STR)) return error.UnsupportedConstruct;
+            }
+            return self.joinStrings(recv, elem, sep, try self.tctx.internVec(self.gpa, typeck.TY_U8));
+        }
     }
     if (args.len == 0 and std.mem.eql(u8, meth_name, "escape_bytes")) return self.transformBytes(.bstr_escape, recv);
     if (args.len == 0 and (string or recv.kind == .slice)) {
@@ -502,4 +524,34 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
         }
     }
     return @import("variants_lookup.zig").dispatch(self, context, recv, deref_ty, string);
+}
+
+// Store short escapes inline in fixed-width records, with the length first.
+// The chars cursor consumes UTF-8, so ordinary scalars need no extra decoding.
+fn debugScalarBytes(self: *FnLowerer, ch: root.ValueId) !Val {
+    const table = comptime blk: {
+        @setEvalBranchQuota(100000);
+        var data: [161 * 8]u8 = @splat(0);
+        for (0..161) |c| {
+            const text: []const u8 = switch (c) {
+                0 => "\\0",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                '\\', '\'', '"' => &.{ '\\', c },
+                else => if (c < 32 or c >= 127) std.fmt.comptimePrint("\\u{{{x}}}", .{c}) else &.{c},
+            };
+            data[c * 8] = text.len;
+            @memcpy(data[c * 8 + 1 ..][0..text.len], text);
+        }
+        break :blk data;
+    };
+    const bytes = try self.literalBytes(&table, typeck.TY_SLICE_U8);
+    const b = &self.b;
+    const small = try b.cmp(.cmp_ult, ch, try b.constU64(table.len / 8));
+    const row = try b.gep(bytes.val, try b.select(.u64, small, ch, try b.constU64(0)), 8);
+    var raw = try self.charBytes(ch);
+    raw.val = try b.select(.u64, small, try b.add(row, try b.constU64(1)), raw.val);
+    raw.len = try b.select(.u64, small, try b.load8(row, 0), raw.len);
+    return raw;
 }

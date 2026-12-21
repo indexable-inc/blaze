@@ -316,10 +316,7 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             try self.consumeLocal(recv_node, .move);
             for (args) |arg_n| _ = (try lowerArgument(self, arg_n, typeck.TY_ERROR) orelse return self.poisonVal());
             if (self.isTerminated()) return .{ .kind = .void_val, .ty = typeck.TY_NEVER };
-            const tag_v = try self.b.load64(res_ptr, 0);
-            try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, tag_v, try self.b.constU64(0)));
-            if (ok_ty == typeck.TY_VOID) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
-            return self.emitLoadTyped(res_ptr, 8, ok_ty);
+            return unwrapResult(self, res_ptr, ok_ty);
         }
         if (args.len == 0 and (std.mem.eql(u8, meth_name, "ok") or std.mem.eql(u8, meth_name, "err"))) {
             try self.consumeLocal(recv_node, .move);
@@ -393,9 +390,11 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
             const out_res_ty = try self.tctx.internResult(self.gpa, ok_ty, new_err_ty);
             const out_l = self.tctx.layoutOf(out_res_ty);
             const out_slot = try self.emitEntryAlloca(@max(out_l.size, 8), @max(out_l.@"align", 8));
-            try self.b.store64(out_slot, try self.b.constU64(1), 0);
-            if (new_err_ty != typeck.TY_VOID) try self.emitStoreTyped(out_slot, 8, new_err_ty, mapped_err);
-            try self.b.jump(merge_blk);
+            if (!self.isTerminated()) {
+                try self.b.store64(out_slot, try self.b.constU64(1), 0);
+                if (new_err_ty != typeck.TY_VOID) try self.emitStoreTyped(out_slot, 8, new_err_ty, mapped_err);
+                try self.b.jump(merge_blk);
+            }
 
             self.b.switchToBlock(ok_blk);
             try self.b.sealBlock(ok_blk);
@@ -414,7 +413,10 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
 
     // Builtins have no nominal item. Match the resolver's Rust path head
     // before trying borrowed buffer methods (notably Vec<u8> -> [u8]).
-    const builtin_owner = self.tctx.builtinOwner(deref_ty);
+    const builtin_owner = if (depth == 0 and deref_ty < self.tctx.types.len and self.tctx.types.items(.tag)[deref_ty] == .map_ty)
+        try mapReceiverOwner(self, recv_node)
+    else
+        self.tctx.builtinOwner(deref_ty);
     var receiver_owner: SymId = .empty;
     if (builtin_owner) |owner_name| {
         const owner = try self.ws.interner.intern(self.gpa, owner_name);
@@ -425,19 +427,24 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
     }
 
     // The ABI borrows the buffer as the method's fat self pointer.
-    if (string or self.tctx.sliceElemType(recv.ty) == typeck.TY_U8 or
-        (self.tctx.types.items(.tag)[deref_ty] == .vec_ty and self.bufferElem(deref_ty) == typeck.TY_U8))
+    if (deref_ty != typeck.TY_STR and (string or self.tctx.sliceElemType(recv.ty) == typeck.TY_U8 or
+        (self.tctx.types.items(.tag)[deref_ty] == .vec_ty and self.bufferElem(deref_ty) == typeck.TY_U8)))
     {
         const owner = try self.ws.interner.intern(self.gpa, if (string) "str" else "[u8]");
         if (receiver_owner == .empty) receiver_owner = owner;
         const method = try self.ws.interner.intern(self.gpa, meth_name);
         if (self.res.lookupMethodOrTraitDefault(owner, method)) |item| {
-            const target = if (string) typeck.TY_STR else try self.tctx.internSlice(self.gpa, typeck.TY_U8);
+            if (string) {
+                var view = try self.coerceToByteSlice(try self.loadThroughRefs(recv));
+                view.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
+                return emitGenericItemCallWithReceiver(self, item, typeck.TY_STR, view, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            }
+            const target = try self.tctx.internSlice(self.gpa, typeck.TY_U8);
             return emitGenericItemCallWithReceiver(self, item, target, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
         }
     }
 
-    if (!string and self.tctx.sliceElemType(recv.ty) != null) {
+    if (!string and deref_ty != typeck.TY_STR and self.tctx.sliceElemType(recv.ty) != null) {
         if (self.ws.interner.lookup("slice")) |owner| {
             const method = try self.ws.interner.intern(self.gpa, meth_name);
             if (self.res.lookupMethodOrTraitDefault(owner, method)) |item|
@@ -526,8 +533,17 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         }
     }
 
-    if (args.len == 1 and std.mem.eql(u8, meth_name, "cmp"))
-        return self.compareValues(recv, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), false);
+    if (args.len == 1) {
+        const primitive = self.tctx.isInt(deref_ty) or self.tctx.isFloat(deref_ty) or deref_ty == typeck.TY_BOOL or deref_ty == typeck.TY_CHAR;
+        const eq = primitive and std.mem.eql(u8, meth_name, "eq");
+        const partial = std.mem.eql(u8, meth_name, "partial_cmp");
+        if (eq or partial or std.mem.eql(u8, meth_name, "cmp")) {
+            const hint = if (primitive) try self.tctx.internRef(self.gpa, deref_ty, false) else typeck.TY_ERROR;
+            const rhs = try lowerArgument(self, args[0], hint) orelse return self.poisonVal();
+            if (eq) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.emitGenericEq(recv, rhs) };
+            return self.compareValues(recv, rhs, partial);
+        }
+    }
     if (args.len == 1 and meth_name.len == 2 and (meth_name[0] == 'l' or meth_name[0] == 'g') and (meth_name[1] == 't' or meth_name[1] == 'e')) {
         // A user-defined order can differ from the order of the fields.
         if (self.tctx.structNameSym(deref_ty)) |owner| {
@@ -552,10 +568,15 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         const order = if (meth_name[0] == 'l') try self.compareKeys(recv, rhs) else try self.compareKeys(rhs, recv);
         return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (meth_name[1] == 'e') try self.b.bitOr(order.less, order.equal) else order.less };
     }
-    if (args.len == 1 and std.mem.eql(u8, meth_name, "partial_cmp"))
-        return self.compareValues(recv, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), true);
 
     if (args.len == 1 and std.mem.eql(u8, meth_name, "hash")) {
+        if (self.tctx.structNameSym(deref_ty)) |owner| {
+            if (self.ws.interner.lookup("Hash")) |trait| {
+                const method = try self.ws.interner.intern(self.gpa, meth_name);
+                if (self.lookupTraitMethod(deref_ty, owner, trait, method)) |item|
+                    return emitGenericItemCallWithReceiver(self, item, deref_ty, recv, recv_node, args, self.ast().method_turbofish.get(call_node), hint_ty);
+            }
+        }
         const hasher = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
         try @import("../traits.zig").emitDerivedHash(self, recv, hasher, recv.ty);
         return .{ .kind = .void_val, .ty = typeck.TY_VOID };
@@ -586,4 +607,76 @@ pub fn dispatch(self: *FnLowerer, method_call: @import("dispatch.zig").Call, cur
         std.debug.print("  -> unknown method: .{s} on type tag={s} (ty={d}) in {s}\n", .{ meth_name, if (deref_ty < self.tctx.types.len) @tagName(self.tctx.types.items(.tag)[deref_ty]) else "invalid", deref_ty, self.ws.interner.get(self.ws.files.items(.path)[self.file_id]) });
     }
     return error.UnknownFunction;
+}
+
+// Map families share a TypeId. Read the declaration in the enclosing
+// function even when the use was parsed separately inside assert_eq!.
+fn mapReceiverOwner(self: *FnLowerer, recv: root.NodeIndex) !?[]const u8 {
+    const binding = try self.localPathSym(recv);
+    if (binding == .empty or self.item_id == NONE or self.res.items.items(.file_id)[self.item_id] != self.file_id) return null;
+    switch (self.res.items.items(.kind)[self.item_id]) {
+        .fn_def, .method_def => {},
+        else => return null,
+    }
+    const tree = &self.ws.files.items(.ast)[self.file_id];
+    const info = tree.fnInfo(self.res.items.items(.ast_node)[self.item_id]);
+    const none = root.parser.null_node;
+    if (info.body == none) return null;
+    const use = self.ast().nodes.items(.main_tok)[recv];
+    const main = tree.nodes.items(.main_tok);
+    const tags = tree.nodes.items(.tag);
+    const lhs = tree.nodes.items(.lhs);
+    const rhs = tree.nodes.items(.rhs);
+    const name = self.ws.interner.get(binding);
+    var annotation = none;
+    var init = none;
+    var i = info.body;
+    while (i > 0) {
+        i -= 1;
+        if (main[i] <= main[info.body]) break;
+        if (tags[i] != .stmt_let or main[i] >= use) continue;
+        const decl = tree.letInfo(i);
+        if (decl.pat == none or tags[decl.pat] != .pat_ident or !std.mem.eql(u8, self.tokSlice(main[decl.pat]), name)) continue;
+        // A closing brace at the binding's own depth ends its scope.
+        var nested: usize = 0;
+        for (self.lexed().tokens.items(.tag)[main[i]..use]) |token| {
+            if (token == .l_brace) nested += 1;
+            if (token == .r_brace) {
+                if (nested == 0) break;
+                nested -= 1;
+            }
+        } else {
+            annotation = decl.ty;
+            init = decl.init_expr;
+            break;
+        }
+    }
+    if (annotation == none and init == none) {
+        for (info.params) |param| {
+            const pat = lhs[param];
+            if (pat != none and tags[pat] == .pat_ident and std.mem.eql(u8, self.tokSlice(main[pat]), name)) {
+                annotation = rhs[param];
+                break;
+            }
+        }
+    }
+    while (annotation != none and tags[annotation] == .ty_ref) annotation = lhs[annotation];
+    const node = if (annotation != none and tags[annotation] == .ty_path)
+        annotation
+    else if (init != none and tags[init] == .expr_call and tags[lhs[init]] == .expr_path)
+        lhs[init]
+    else
+        return null;
+    const path = self.collectPathSegments(lhs[node], rhs[node]);
+    const offset: usize = if (node == annotation) 1 else 2;
+    if (path.len < offset) return null;
+    const family = self.tokSlice(path.toks[path.len - offset]);
+    return if (std.mem.eql(u8, family, "HashMap") or std.mem.eql(u8, family, "BTreeMap")) family else null;
+}
+
+pub fn unwrapResult(self: *FnLowerer, ptr: root.ValueId, ok_ty: root.TypeId) !Val {
+    const tag = try self.b.load64(ptr, 0);
+    try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, tag, try self.b.constU64(0)));
+    if (ok_ty == typeck.TY_VOID) return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+    return self.emitLoadTyped(ptr, 8, ok_ty);
 }

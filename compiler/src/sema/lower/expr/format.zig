@@ -236,15 +236,39 @@ pub fn formatValue(self: *FnLowerer, dest: Val, arg: Val, spec: []const u8) anye
         (self.tctx.types.items(.tag)[ty] == .cow_ty and self.tctx.types.items(.a)[ty] == typeck.TY_STR))
         return self.extendVec(dest, value);
     if (self.tctx.structNameSym(ty) != null)
-        return self.callFormatter(dest, value, try self.formatMethod(ty, "Display"));
+        return callFormatterWithFlags(self, dest, value, try self.formatMethod(ty, "Display"), std.mem.eql(u8, spec, "#"));
     return error.UnsupportedConstruct;
 }
 
 pub fn callFormatter(self: *FnLowerer, dest: Val, value: Val, id: FnId) anyerror!void {
-    const formatter = try self.tctx.internRef(self.gpa, try self.tctx.internString(self.gpa), true);
-    const result = try self.emitPreEvaluatedCall(id, value, &.{.{ .kind = .scalar, .ty = formatter, .val = dest.val }});
+    return callFormatterWithFlags(self, dest, value, id, false);
+}
+
+// Formatter erases to &mut String. Place its 8-aligned descriptor at
+// offset 0 or 8 modulo 16, so reborrows (including through Option) carry
+// alternate without changing the writer ABI or reading past a String.
+// A nested write! gets its own descriptor and copies back any growth.
+const alternate_bit = 8;
+fn callFormatterWithFlags(self: *FnLowerer, dest: Val, value: Val, id: FnId, alternate: bool) anyerror!void {
+    const string = try self.tctx.internString(self.gpa);
+    const size = self.tctx.layoutOf(string).size;
+    const formatter = try self.tctx.internRef(self.gpa, string, true);
+    const storage = try self.emitEntryAlloca(size + alternate_bit, 8);
+    const bit = try self.b.constU64(alternate_bit);
+    const low = try self.b.bitAnd(storage, bit);
+    const offset = if (alternate) try self.b.sub(bit, low) else low;
+    const slot = try self.b.gep(storage, offset, 1);
+    try self.emitCopyBytes(slot, dest.val, size);
+    const result = try self.emitPreEvaluatedCall(id, value, &.{.{ .kind = .scalar, .ty = formatter, .val = slot }});
+    try self.emitCopyBytes(dest.val, slot, size);
     if (self.tctx.types.items(.tag)[result.ty] == .result_ty)
         try self.emitBoundsCheck(try self.b.cmp(.cmp_eq, try self.b.load64(result.val, 0), try self.b.constU64(0)));
+}
+
+pub fn formatterAlternate(self: *FnLowerer, receiver: Val) anyerror!Val {
+    const writer = try self.loadThroughRefs(receiver);
+    const flag = try self.b.bitAnd(writer.val, try self.b.constU64(alternate_bit));
+    return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_ne, flag, try self.b.constU64(0)) };
 }
 
 pub fn lowerFormat(self: *FnLowerer, args: []const NodeIndex, mode: enum { format, write, writeln }) anyerror!Val {

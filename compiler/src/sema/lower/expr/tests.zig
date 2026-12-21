@@ -194,3 +194,108 @@ test "live regression tuple field into Vec preserves length and first byte" {
         \\}
     );
 }
+
+test "comparison operators and assertions borrow scalar RHS for overloaded traits" {
+    try runCheck("mixed_comparison",
+        \\struct Flag(u8);
+        \\impl PartialEq for Flag {
+        \\    fn eq(&self, other: &Flag) -> bool { (self.0 != 0) == (other.0 != 0) }
+        \\}
+        \\impl PartialEq<bool> for Flag {
+        \\    fn eq(&self, other: &bool) -> bool { (self.0 != 0) == *other }
+        \\}
+        \\impl PartialOrd<bool> for Flag {
+        \\    fn partial_cmp(&self, other: &bool) -> Option<core::cmp::Ordering> {
+        \\        (self.0 != 0).partial_cmp(other)
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(Flag(0), false);
+        \\    assert_ne!(Flag(2), false);
+        \\    assert_eq!(Flag(2), Flag(1));
+        \\    assert!(Flag(2) == true);
+        \\    assert!(Flag(0) < true);
+        \\    assert!(Flag(2) >= true);
+        \\}
+    );
+}
+
+test "slice trait defaults resolve both sibling defaults and required methods" {
+    try runCheck("slice_default_self",
+        \\trait Decode {
+        \\    fn unit() -> u8;
+        \\    fn one() -> u8 { Self::unit() }
+        \\    fn read() -> u8 { Self::one() }
+        \\}
+        \\impl Decode for [u8] {
+        \\    fn unit() -> u8 { 42 }
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(<[u8]>::read(), 42u8);
+        \\}
+    );
+}
+
+test "block constant loop carries mutable bindings independently of its caller" {
+    try runCheck("const_loop",
+        \\fn bits(c: u8) -> bool {
+        \\    const MASK: u128 = {
+        \\        let mut c = 0u8;
+        \\        let mut mask = 0u128;
+        \\        while c < 4 {
+        \\            mask |= 1u128 << c;
+        \\            c += 1;
+        \\        }
+        \\        mask
+        \\    };
+        \\    ((MASK >> c) & 1) != 0
+        \\}
+        \\#[test] fn check() {
+        \\    assert!(bits(3));
+        \\    assert!(!bits(4));
+        \\}
+    );
+}
+
+test "Display flags survive reborrows and nested default formatting" {
+    try runCheck("display_flags",
+        \\use std::fmt;
+        \\struct Label(u8);
+        \\impl fmt::Display for Label {
+        \\    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        \\        if self.0 == 0 { return f.write_str(if f.alternate() { "alt" } else { "plain" }); }
+        \\        write!(f, "{}", Label(0))?;
+        \\        let mut writer = Some(f);
+        \\        if let Some(out) = &mut writer {
+        \\            if out.alternate() { out.write_str("!")?; }
+        \\        }
+        \\        Ok(())
+        \\    }
+        \\}
+        \\#[test] fn check() {
+        \\    assert_eq!(Label(1).to_string(), "plain");
+        \\    assert_eq!(format!("{:#}", Label(1)), "plain!");
+        \\    assert_eq!(format!("{:#}", Label(0)), "alt");
+        \\}
+    );
+}
+
+test "borrowed Result slice constrains Vec element before closure capture" {
+    try runCheck("result_vec_capture",
+        \\fn collect(expected: &[u8]) {
+        \\    let mut result = Ok(Vec::with_capacity(expected.len()));
+        \\    let mut append = |item: Result<u8, u32>| {
+        \\        if let Ok(buf) = &mut result {
+        \\            match item {
+        \\                Ok(b) => buf.push(b),
+        \\                Err(e) => result = Err(e),
+        \\            }
+        \\        }
+        \\    };
+        \\    append(Ok(97));
+        \\    append(Ok(98));
+        \\    assert_eq!(result.as_deref(), Ok(expected));
+        \\}
+        \\#[test] fn check() { collect(b"ab"); }
+    );
+}

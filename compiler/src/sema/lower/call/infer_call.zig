@@ -41,7 +41,16 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
             if (args.len == 1 and std.mem.eql(u8, variant_name, "Reverse") and
                 (segments.len == 1 or (segments.len >= 2 and std.mem.eql(u8, resolve.tokText(s, l, segments.toks[segments.len - 2]), "cmp"))))
                 return reverseType(self, try self.inferAstExprType(fi, args[0], ctx, bindings));
-            if (args.len == 1 and std.mem.eql(u8, variant_name, "Wrapping")) {
+            const scope = substWithUses(ctx.subst, &ctx.use_aliases);
+            const module = scope.scope orelse self.res.file_scopes.items[fi];
+            const constructor = blk: {
+                if (segments.len != 1) break :blk variant_name;
+                const binding = self.ws.interner.lookup(variant_name) orelse break :blk variant_name;
+                if (scope.lookupBlockUse(binding) != null) break :blk variant_name;
+                const alias = scope.lookupBlockBuiltin(binding) orelse self.res.lookupBuiltinAlias(module, binding) orelse break :blk variant_name;
+                break :blk self.ws.interner.get(alias.name);
+            };
+            if (args.len == 1 and std.mem.eql(u8, constructor, "Wrapping")) {
                 const inner = try self.inferAstExprType(fi, args[0], ctx, bindings);
                 return self.tctx.internWrapping(self.gpa, self.ws, inner);
             }
@@ -73,7 +82,18 @@ pub fn inferCall(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *const Infe
                     return self.tctx.internVec(self.gpa, typeck.TY_ERROR);
                 if (primitiveFromName(owner_nm)) |pty| return floatQueryType(pty, last_nm) orelse pty;
                 const owner = try self.ws.interner.intern(self.gpa, owner_nm);
-                const ty = try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, ps, pe - 2, &substWithUses(ctx.subst, &ctx.use_aliases));
+                const shadowed = scope.lookupBlockUse(owner) != null or self.res.scopedType(module, owner) != null;
+                const local_alias: ?TypeId = if (!shadowed and fi == self.file_id and segments.len == 2 and ctx.macro_ast == null and self.importedOwner(segments) == null) blk: {
+                    const resolved = try self.associatedOwner(segments, owner);
+                    break :blk if (resolved == typeck.TY_ERROR) null else resolved;
+                } else null;
+                if (!shadowed and local_alias == null and args.len == 1 and std.mem.eql(u8, last_nm, "finish") and std.mem.eql(u8, owner_nm, "Hasher") and
+                    (segments.len == 2 or (segments.len >= 3 and std.mem.eql(u8, resolve.tokText(s, l, segments.toks[segments.len - 3]), "hash")))) return typeck.TY_U64;
+                const ty = local_alias orelse try typeck.resolveTypePathTokens(self.gpa, self.ws, self.res, self.tctx, fi, ps, pe - 2, &scope);
+                if (std.mem.eql(u8, last_nm, "new") or std.mem.eql(u8, last_nm, "with_capacity")) switch (self.tctx.types.items(.tag)[ty]) {
+                    .map_ty, .set_ty => return ty,
+                    else => {},
+                };
                 if (self.lookupReceiverMethod(ty, owner, nm_sym)) |method| {
                     const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, ty, @splat(typeck.TY_ERROR), @splat(0), false);
                     return spec.ret_ty;

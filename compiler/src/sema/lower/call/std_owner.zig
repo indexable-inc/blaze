@@ -31,6 +31,49 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
     if (segs.len >= 2 and scoped_owner == null) {
         const owner_tok = segs.toks[segs.len - 2];
         const owner = builtin_alias orelse if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(owner_tok);
+        if (std.mem.eql(u8, owner, "NonNull")) {
+            const checked = std.mem.eql(u8, last_str, "new");
+            const from = std.mem.eql(u8, last_str, "from");
+            const dangling = std.mem.eql(u8, last_str, "dangling");
+            if ((dangling and args.len == 0) or (args.len == 1 and (checked or from or std.mem.eql(u8, last_str, "new_unchecked")))) {
+                const tc = self.tctx;
+                const name = try self.ws.interner.intern(self.gpa, owner);
+                const hint = if (checked and tc.types.items(.tag)[hint_ty] == .option_ty) tc.types.items(.a)[hint_ty] else hint_ty;
+                const hinted = tc.types.items(.tag)[hint] == .struct_ty and tc.structNameSym(hint) == name;
+                const end = segs.toks[segs.len - 1] - 1;
+                var elem = if (end > owner_tok + 3)
+                    try self.resolveTypeSpan(owner_tok + 3, if (self.lexed().tokens.items(.tag)[end - 1] == .shr) end else end - 1)
+                else if (hinted)
+                    tc.derefType((tc.lookupStructFieldByIndex(hint, 0) orelse return error.UnsupportedConstruct).ty)
+                else
+                    typeck.TY_ERROR;
+                var ptr: Val = undefined;
+                if (dangling) {
+                    if (elem == typeck.TY_ERROR or tc.types.items(.tag)[elem] == .generic_param) return error.UnsupportedConstruct;
+                    ptr = .{ .kind = .scalar, .ty = try tc.internPtr(self.gpa, elem, false), .val = try self.b.constU64(tc.layoutOf(elem).@"align") };
+                } else {
+                    const expected = if (from or elem == typeck.TY_ERROR) typeck.TY_ERROR else try tc.internPtr(self.gpa, elem, true);
+                    ptr = try lowerArgument(self, args[0], expected) orelse return try self.poisonVal();
+                    const tag = tc.types.items(.tag)[ptr.ty];
+                    if (if (from) tag != .ref_imm and tag != .ref_mut else tag != .ptr_mut) return error.UnsupportedConstruct;
+                    const actual = tc.derefType(ptr.ty);
+                    if (elem != typeck.TY_ERROR and elem != actual and tc.types.items(.tag)[elem] != .generic_param) return error.UnsupportedConstruct;
+                    elem = actual;
+                    ptr.ty = try tc.internPtr(self.gpa, elem, false);
+                }
+                // NonNull is a transparent struct containing a covariant pointer.
+                // Keep the nominal type when the surrounding expression supplies it.
+                const ty = if (hinted) hint else try tc.createAnonStruct(self.gpa, name, &.{try self.ws.interner.intern(self.gpa, "pointer")}, &.{ptr.ty});
+                const field = tc.lookupStructFieldByIndex(ty, 0) orelse return error.UnsupportedConstruct;
+                if (field.offset != 0 or field.ty != ptr.ty) return error.UnsupportedConstruct;
+                const layout = tc.layoutOf(ty);
+                const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+                try self.emitStoreTyped(slot, 0, field.ty, ptr);
+                const result = Val{ .kind = .agg_ptr, .ty = ty, .val = slot };
+                if (!checked) return result;
+                return try self.emitTaggedOption(result, ty, try self.b.cmp(.cmp_ne, ptr.val, try self.b.constU64(0)));
+            }
+        }
         if (args.len == 0 and std.mem.eql(u8, owner, "Once") and std.mem.eql(u8, last_str, "new")) {
             const ty = try self.tctx.internSyncOnce(self.gpa, self.ws);
             const slot = try self.emitEntryAlloca(8, 8);
@@ -121,19 +164,36 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
             const result_ty = try self.tctx.internResult(self.gpa, ty, try self.tctx.internIoError(self.gpa));
             return try self.emitResultOk(.{ .kind = .agg_ptr, .ty = ty, .val = slot }, result_ty);
         }
-        if (args.len == 1 and std.mem.eql(u8, owner, "NonZeroUsize") and
+        if (args.len == 1 and std.mem.startsWith(u8, owner, "NonZero") and
             (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "new_unchecked")))
         {
-            const ty = try self.tctx.internNonZeroUsize(self.gpa, self.ws);
-            const raw = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal()));
+            const suffix = owner["NonZero".len..];
+            const scalar_hint = if (suffix.len != 0) blk: {
+                if (suffix[0] != 'U' and suffix[0] != 'I') return null;
+                var buf: [5]u8 = undefined;
+                const name = std.ascii.lowerString(&buf, if (suffix.len <= buf.len) suffix else return null);
+                break :blk root.primitiveFromName(name) orelse return null;
+            } else if (owner_tok + 3 < segs.toks[segs.len - 1])
+                try self.resolveTypeSpan(owner_tok + 3, segs.toks[segs.len - 1] - 2)
+            else
+                typeck.TY_ERROR;
+            const value = try lowerArgument(self, args[0], scalar_hint) orelse return try self.poisonVal();
+            const inner = if (scalar_hint == typeck.TY_ERROR) value.ty else scalar_hint;
+            if (!self.tctx.isInt(inner)) return error.UnsupportedConstruct;
+            const ty = if (inner == typeck.TY_USIZE)
+                try self.tctx.internNonZeroUsize(self.gpa, self.ws)
+            else
+                try self.tctx.createAnonStruct(self.gpa, try self.ws.interner.intern(self.gpa, owner), &.{.empty}, &.{inner});
             const layout = self.tctx.layoutOf(ty);
             const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
-            try self.b.store64(slot, raw, 0);
+            try self.emitStoreTyped(slot, 0, inner, value);
             const nz = Val{ .kind = .agg_ptr, .ty = ty, .val = slot };
             if (std.mem.eql(u8, last_str, "new_unchecked")) return nz;
-            const opt = try self.emitOptionSome(nz, typeck.TY_ERROR);
-            try self.b.store64(opt.val, try self.b.cmp(.cmp_ne, raw, try self.b.constU64(0)), 0);
-            return opt;
+            const raw = if (self.tctx.layoutOf(inner).size == 16)
+                try self.b.bitOr(try self.b.load64(slot, 0), try self.b.load64(slot, 8))
+            else
+                try self.toScalar(try self.emitLoadTyped(slot, 0, inner));
+            return try self.emitTaggedOption(nz, ty, try self.b.cmp(.cmp_ne, raw, try self.b.constU64(0)));
         }
         if (std.mem.eql(u8, owner, "Command") and std.mem.eql(u8, last_str, "new") and args.len == 1) {
             const program = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
@@ -231,11 +291,12 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
                 return collection;
             }
         }
+        const raw_parts = args.len == 3 and std.mem.eql(u8, owner, "Vec") and std.mem.eql(u8, last_str, "from_raw_parts");
         const deque_ctor = std.mem.eql(u8, owner, "VecDeque");
         const deque_from = deque_ctor and args.len == 1 and std.mem.eql(u8, last_str, "from");
         if ((deque_ctor or std.mem.eql(u8, owner, "Vec")) and
             (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "with_capacity") or
-                deque_from or (deque_ctor and std.mem.eql(u8, last_str, "default"))))
+                raw_parts or deque_from or (deque_ctor and std.mem.eql(u8, last_str, "default"))))
         {
             const hinted = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .vec_ty) self.tctx.types.items(.a)[hint_ty] else typeck.TY_ERROR;
             var elem = self.collectionArg(if (builtin_alias != null) self.tctx.types.items(.a)[alias_ty] else typeck.TY_ERROR, hinted);
@@ -243,7 +304,21 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
                 const close = segs.toks[segs.len - 1] - 2;
                 const end = close + @as(u32, @intFromBool(self.lexed().tokens.items(.tag)[close] == .shr));
                 elem = try self.resolveTypeSpan(owner_tok + 3, end);
+                if (elem == typeck.TY_ERROR and !raw_parts) return error.UnsupportedConstruct;
+            }
+            if (raw_parts) {
+                const ptr_hint = if (elem == typeck.TY_ERROR) typeck.TY_ERROR else try self.tctx.internPtr(self.gpa, elem, true);
+                const ptr = try lowerArgument(self, args[0], ptr_hint) orelse return try self.poisonVal();
+                if (self.tctx.types.items(.tag)[ptr.ty] != .ptr_mut) return error.UnsupportedConstruct;
+                if (elem == typeck.TY_ERROR) elem = self.tctx.types.items(.a)[ptr.ty];
                 if (elem == typeck.TY_ERROR) return error.UnsupportedConstruct;
+                const len = try self.toScalar(try lowerArgument(self, args[1], typeck.TY_USIZE) orelse return try self.poisonVal());
+                const cap = try self.toScalar(try lowerArgument(self, args[2], typeck.TY_USIZE) orelse return try self.poisonVal());
+                const slot = try self.emitEntryAlloca(24, 8);
+                try self.b.store64(slot, ptr.val, 0);
+                try self.b.store64(slot, len, 8);
+                try self.b.store64(slot, cap, 16);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, elem), .val = slot };
             }
             if (deque_from) {
                 const source_hint = if (elem == typeck.TY_ERROR) typeck.TY_ERROR else try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false);
@@ -345,7 +420,7 @@ pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
             else
                 typeck.TY_ERROR;
             if (from_source) {
-                const source_hint = if (inner_hint == typeck.TY_STR)
+                const source_hint = if (self.tctx.types.items(.tag)[inner_hint] == .array) inner_hint else if (inner_hint == typeck.TY_STR)
                     try self.tctx.internRef(self.gpa, inner_hint, false)
                 else if (self.tctx.types.items(.tag)[inner_hint] == .slice)
                     try self.tctx.internVec(self.gpa, self.tctx.types.items(.a)[inner_hint])

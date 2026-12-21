@@ -1,3 +1,4 @@
+const enter = @import("../../runtime_helpers/common.zig").enter;
 const root = @import("../../lower.zig");
 const std = root.std;
 const typeck = root.typeck;
@@ -56,12 +57,10 @@ pub fn errorWithCause(self: *FnLowerer, input: Val, ty: TypeId, context: union(e
     const release = try b.createBlock();
     const done = try b.createBlock();
     try b.branch(try b.cmp(.cmp_ne, msg_cap, try b.constU64(0)), release, done);
-    b.switchToBlock(release);
-    try b.sealBlock(release);
+    try enter(b, release);
     _ = try b.call(try self.helper(.box_free), .void, &.{msg_ptr});
     try b.jump(done);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
+    try enter(b, done);
     try b.store64(message.val, text, 0);
     try b.store64(message.val, msg_len, 8);
     try b.store64(message.val, payload, 16);

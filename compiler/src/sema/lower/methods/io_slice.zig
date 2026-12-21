@@ -61,6 +61,20 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
     }
 
     const io_ty = self.tctx.derefAll(recv.ty);
+    if (args.len == 0 and std.mem.eql(u8, meth_name, "as_ptr")) {
+        if (self.tctx.structNameSym(io_ty)) |owner| {
+            if (std.mem.eql(u8, self.ws.interner.get(owner), "NonNull")) {
+                const field = self.tctx.lookupStructFieldByIndex(io_ty, 0) orelse return error.UnsupportedConstruct;
+                const tag = self.tctx.types.items(.tag)[field.ty];
+                if (tag != .ptr_const and tag != .ptr_mut) return error.UnsupportedConstruct;
+                const wrapper = try self.loadThroughRefs(recv);
+                var ptr = try self.emitLoadTyped(wrapper.val, field.offset, field.ty);
+                // NonNull stores a covariant *const T but exposes *mut T.
+                ptr.ty = try self.tctx.internPtr(self.gpa, self.tctx.derefType(field.ty), true);
+                return ptr;
+            }
+        }
+    }
     if (try self.readerMethod(recv, recv_lv, meth_name, args)) |value| return value;
     if (args.len == 0 and std.mem.eql(u8, meth_name, "is_terminal") and
         (self.outputStream(io_ty) or self.tctx.hostType(.Stdin) == io_ty or
@@ -378,9 +392,11 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                 const flat = try self.tctx.internSlice(self.gpa, self.tctx.types.items(.a)[row]);
                 return .{ .kind = .slice, .ty = try self.tctx.internRef(self.gpa, flat, flatten_mut), .val = rows.val, .len = try self.b.mul(rows.len, try self.b.constU64(self.tctx.types.items(.b)[row])) };
             }
-            const backward = is_text and std.mem.eql(u8, meth_name, "rsplit_once");
-            const split_once = backward or (is_text and std.mem.eql(u8, meth_name, "split_once"));
-            const find_index = is_text and std.mem.eql(u8, meth_name, "find");
+            const rfind = is_text and std.mem.eql(u8, meth_name, "rfind");
+            const rsplit_once = is_text and std.mem.eql(u8, meth_name, "rsplit_once");
+            const backward = rfind or rsplit_once;
+            const split_once = rsplit_once or (is_text and std.mem.eql(u8, meth_name, "split_once"));
+            const find_index = rfind or (is_text and std.mem.eql(u8, meth_name, "find"));
             const search = split_once or find_index or (is_text and std.mem.eql(u8, meth_name, "contains"));
             const strip_suffix = std.mem.eql(u8, meth_name, "strip_suffix");
             const strip = strip_suffix or std.mem.eql(u8, meth_name, "strip_prefix");
@@ -397,6 +413,11 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, recv: V
                 else
                     (try lowerArgument(self, args[0], if (is_text) typeck.TY_ERROR else view_ty) orelse return self.poisonVal());
                 const pattern_ty = self.tctx.derefAll(pattern.ty);
+                if (find_index and !backward and self.tctx.types.items(.tag)[pattern_ty] == .closure_ty) {
+                    var tail = sl;
+                    try self.trimPattern(&tail, .{ .until_match = try self.loadThroughRefs(pattern) }, false);
+                    return self.scalarOption(typeck.TY_USIZE, try self.b.sub(sl.len, tail.len), try self.b.cmp(.cmp_ne, tail.len, try self.b.constU64(0)));
+                }
                 if (is_text and std.mem.eql(u8, meth_name, "contains") and pattern_ty < self.tctx.types.len and
                     (self.tctx.sliceElemType(pattern.ty) == typeck.TY_CHAR or
                         (self.tctx.types.items(.tag)[pattern_ty] == .array and self.bufferElem(pattern_ty) == typeck.TY_CHAR)))
