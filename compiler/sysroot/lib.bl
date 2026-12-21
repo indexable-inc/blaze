@@ -1,0 +1,90 @@
+pub mod borrow;
+pub mod collections;
+pub mod io;
+pub mod iter;
+pub mod sync;
+
+pub use borrow::{BlazeCow, BlazeCowBytes};
+pub use collections::{
+    BlazeBTreeMap, BlazeBTreeSet, BlazeHash, BlazeHashMap, BlazeHashSet, BlazeVecDeque, Entry,
+    sort_by, sort_slice, sort_vec, sort_vec_by,
+};
+pub use io::{
+    BlazeBufReader, BlazeBufWriter, BlazeCursor, BlazeIoError, BlazeIoErrorKind, BlazeRead,
+    BlazeSeek, BlazeSeekFrom, BlazeWrite,
+};
+pub use iter::{
+    BlazeDoubleEndedIterator, BlazeExactSizeIterator, BlazeIterator, ChainIter, EmptyIter,
+    EnumerateIter, FilterIter, FilterMapIter, FuseIter, MapIter, OnceIter, PeekableIter,
+    RangeFromIter, RangeInclusiveIter, RangeIter, RepeatIter, RevIter, SkipIter, SliceIter,
+    StepByIter, TakeIter, ZipIter, empty, once, range_from, range_inclusive, range_iter, repeat,
+    slice_iter,
+};
+pub use sync::{
+    BlazeArc, BlazeChannel, BlazeMutex, BlazeMutexGuard, BlazeOnceLock, BlazeRc, BlazeReceiver,
+    BlazeRecvError, BlazeRecvTimeoutError, BlazeRwLock, BlazeRwLockReadGuard,
+    BlazeRwLockWriteGuard, BlazeSendError, BlazeSender, BlazeTryRecvError,
+};
+
+#[test]
+fn sysroot_cross_module_smoke() {
+    // 1. iter -> collections: stream filtered values into BlazeHashMap and BlazeBTreeMap.
+    let mut map = BlazeHashMap::<i32, i32>::new();
+    let mut ordered = BlazeBTreeMap::<i32, i32>::new();
+    let mut it = range_iter(0u64, 20).filter(|x| *x % 2 == 0).map(|x| x as i32);
+    while let Some(k) = it.next() {
+        let v = k * 5;
+        assert!(map.insert(k, v).is_none());
+        assert!(ordered.insert(k, v).is_none());
+    }
+    assert_eq!(map.len(), 10);
+    assert_eq!(ordered.len(), 10);
+
+    // 2. collections + sync: sort keys, guard via BlazeMutex, share metadata via BlazeArc, stream via BlazeChannel.
+    let mut keys = map.keys();
+    sort_vec(&mut keys);
+    let expected_count = BlazeArc::new(keys.len());
+    let expected_count_clone = expected_count.clone();
+    let guarded = BlazeMutex::new(keys);
+    let (tx, rx) = BlazeChannel::<i32>::new();
+    {
+        let guard = guarded.lock();
+        let mut dq = BlazeVecDeque::<i32>::new();
+        let v = guard.get();
+        let mut idx = 0usize;
+        while idx < v.len() {
+            dq.push_back(v[idx]);
+            idx += 1;
+        }
+        drop(guard);
+        while let Some(k) = dq.pop_front() {
+            assert!(tx.send(k).is_ok());
+        }
+    }
+    drop(tx);
+
+    // 3. borrow + io: verify received stream against BlazeBTreeMap and round-trip a BlazeCow summary through BlazeBufWriter/Cursor/BufReader.
+    let mut received = 0usize;
+    let mut expected = 0i32;
+    while let Ok(val) = rx.recv() {
+        assert_eq!(val, expected);
+        assert_eq!(ordered.get(&val), Some(&(val * 5)));
+        expected += 2;
+        received += 1;
+    }
+    assert_eq!(received, *expected_count_clone.get());
+    drop(expected_count_clone);
+    drop(expected_count);
+    drop(rx);
+
+    let mut label = BlazeCow::borrowed("ok");
+    label.to_mut().push_str(":10\n");
+    let mut writer = BlazeBufWriter::new(BlazeCursor::new(Vec::<u8>::new()));
+    assert!(writer.write_all(label.as_ref().as_bytes()).is_ok());
+    let Ok(mut cursor) = writer.into_inner() else { assert!(false); return; };
+    cursor.set_position(0);
+    let mut reader = BlazeBufReader::new(cursor);
+    let mut line = String::new();
+    assert_eq!(reader.read_line(&mut line), Ok(6));
+    assert_eq!(line.as_str(), "ok:10\n");
+}

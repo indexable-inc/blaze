@@ -1,4 +1,4 @@
-use crate::cursor::{BlazeIoError, BlazeIoErrorKind, BlazeWrite};
+use super::cursor::{BlazeIoError, BlazeIoErrorKind, BlazeWrite};
 
 pub const DEFAULT_BUF_CAPACITY: usize = 8192;
 
@@ -127,7 +127,7 @@ impl<W: BlazeWrite> Drop for BlazeBufWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::BlazeBufWriter;
-    use crate::cursor::{BlazeIoError, BlazeWrite};
+    use super::super::cursor::{BlazeIoError, BlazeWrite};
 
     struct CountingWriter {
         calls: usize,

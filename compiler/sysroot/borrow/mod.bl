@@ -1,0 +1,31 @@
+pub mod cow;
+
+pub use cow::{BlazeCow, BlazeCowBytes};
+
+#[test]
+fn cow_variants() {
+    let empty = BlazeCow::borrowed("");
+    let owned_empty = BlazeCow::owned(String::new());
+    assert!(empty.is_borrowed());
+    assert!(owned_empty.is_owned());
+    assert!(empty.is_empty());
+    assert!(owned_empty.is_empty());
+    let mut text = BlazeCow::borrowed("hi");
+    let owned = BlazeCow::owned(String::from("hi"));
+    assert!(text.is_borrowed());
+    assert!(owned.is_owned());
+    assert_eq!(text.as_ref(), owned.as_ref());
+    let original = text.clone();
+    text.to_mut().push_str("!");
+    assert!(text.is_owned());
+    assert!(original.is_borrowed());
+    assert_eq!(original.into_owned().as_str(), "hi");
+    assert_eq!(text.into_owned().as_str(), "hi!");
+    assert_eq!(owned.clone().as_ref(), "hi");
+    let mut bytes = BlazeCowBytes::borrowed(b"hi");
+    assert!(bytes.is_borrowed());
+    bytes.to_mut().push(33);
+    assert!(bytes.is_owned());
+    assert_eq!(bytes.as_ref(), b"hi!");
+    assert_eq!(bytes.into_owned().len(), 3);
+}

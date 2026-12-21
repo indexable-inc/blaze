@@ -1,4 +1,4 @@
-use crate::cursor::{BlazeIoError, BlazeIoErrorKind, BlazeRead};
+use super::cursor::{BlazeIoError, BlazeIoErrorKind, BlazeRead};
 
 pub const DEFAULT_BUF_CAPACITY: usize = 8192;
 
@@ -101,7 +101,7 @@ impl<R: BlazeRead> BlazeRead for BlazeBufReader<R> {
 
 #[test]
 fn reader_crosses_refills() {
-    let source = crate::cursor::BlazeCursor::new(vec![97u8, 98, 10, 99, 100]);
+    let source = super::cursor::BlazeCursor::new(vec![97u8, 98, 10, 99, 100]);
     let mut reader = BlazeBufReader::with_capacity(2, source);
     let mut line = String::from(">");
     assert_eq!(reader.read_line(&mut line), Ok(3));
@@ -116,7 +116,7 @@ fn reader_crosses_refills() {
 
 #[test]
 fn reader_rejects_invalid_line() {
-    let source = crate::cursor::BlazeCursor::new(vec![255u8, 10, 65]);
+    let source = super::cursor::BlazeCursor::new(vec![255u8, 10, 65]);
     let mut reader = BlazeBufReader::new(source);
     let mut line = String::from("prefix");
     assert_eq!(reader.capacity(), 8192);
@@ -128,7 +128,7 @@ fn reader_rejects_invalid_line() {
 
 #[test]
 fn reader_direct_read() {
-    let source = crate::cursor::BlazeCursor::new(vec![42u8, 43]);
+    let source = super::cursor::BlazeCursor::new(vec![42u8, 43]);
     let mut reader = BlazeBufReader::with_capacity(0, source);
     let mut dst = [0u8; 3];
     assert_eq!(BlazeRead::read(&mut reader, &mut dst[..]), Ok(2));

@@ -1,4 +1,4 @@
-use crate::traits::{BlazeIterator, BlazeDoubleEndedIterator, BlazeExactSizeIterator};
+use super::traits::{BlazeIterator, BlazeDoubleEndedIterator, BlazeExactSizeIterator};
 
 pub struct SliceIter<'a, T> {
     slice: &'a [T],

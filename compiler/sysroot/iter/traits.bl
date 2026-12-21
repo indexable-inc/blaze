@@ -1,4 +1,4 @@
-use crate::adapters::{
+use super::adapters::{
     ChainIter, EnumerateIter, FilterIter, FilterMapIter, FuseIter, MapIter,
     PeekableIter, RevIter, SkipIter, StepByIter, TakeIter, ZipIter,
 };
