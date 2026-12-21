@@ -356,6 +356,11 @@ pub const Workspace = struct {
         return c;
     }
 
+    /// Generated library outlines are appended after the input files.
+    pub fn sourceFileCount(self: *const Workspace) usize {
+        return self.library_file orelse self.files.len;
+    }
+
     pub fn totalParseErrors(self: *const Workspace) u32 {
         var total: u32 = 0;
         for (self.files.items(.ast)) |a| total += a.summary.error_count;
@@ -457,7 +462,7 @@ pub const Workspace = struct {
         errdefer if (!committed) ast.deinit(gpa);
 
         const tier = detectSysrootTier(&ast.summary);
-        self.recordSysrootTier(tier);
+        if (!outline_only) self.recordSysrootTier(tier);
 
         const crate_id: CrateId = @intCast(self.crates.len);
         const file_id: FileId = @intCast(self.files.len);

@@ -85,10 +85,15 @@ fn checkRipgrep(ws: *workspace.Workspace) !void {
     defer res.deinit(gpa);
     var ctx = try typeck.checkWorkspace(gpa, ws, &res);
     defer ctx.deinit(gpa);
-    try testing.expectEqual(105, ws.files.len);
+    try testing.expectEqual(105, ws.sourceFileCount());
     // The resolver includes crate root modules, extern items, and block-local items (including in const/static initializers).
-    try testing.expectEqual(3213, res.items.len);
-    try testing.expectEqual(3044, ws.totalFns());
+    var source_items: usize = 0;
+    for (res.items.items(.file_id)) |file| {
+        if (file != ws.library_file) source_items += 1;
+    }
+    try testing.expectEqual(3213, source_items);
+    const generated = if (ws.library_file) |fi| ws.files.items(.ast)[fi].summary.fn_count else 0;
+    try testing.expectEqual(3044, ws.totalFns() - generated);
     try testing.expectEqual(0, ws.totalParseErrors() + ws.totalInvalidTokens() + res.error_count + ctx.error_count);
 }
 

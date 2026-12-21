@@ -28,7 +28,7 @@ test "e2e 4: upstream 105-file ripgrep workspace lex + parse + resolve + typeck 
     defer tctx.deinit(gpa);
     const t2 = Io.Clock.Timestamp.now(io, .boot);
 
-    try testing.expectEqual(@as(usize, 105), ws.files.len);
+    try testing.expectEqual(@as(usize, 105), ws.sourceFileCount());
     try testing.expectEqual(@as(u32, 0), ws.totalParseErrors());
     try testing.expectEqual(@as(u32, 0), ws.totalInvalidTokens());
     try testing.expect(res.items.len > 3000);
@@ -40,7 +40,7 @@ test "e2e 4: upstream 105-file ripgrep workspace lex + parse + resolve + typeck 
         "\n[E2E-4] ripgrep 105-file workspace: crates={d} files={d} items={d} fns={d} structs={d} lex_parse={d:.2}ms sema={d:.2}ms total={d:.2}ms\n",
         .{
             ws.crates.len,
-            ws.files.len,
+            ws.sourceFileCount(),
             res.items.len,
             ws.totalFns(),
             tctx.structs.len,
@@ -78,7 +78,7 @@ test "e2e 11: automatic Cargo.toml dep DAG on ripgrep/crates/searcher + multi-co
         defer tctx.deinit(gpa);
         ms.* = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot));
 
-        try testing.expectEqual(105, ws.files.len);
+        try testing.expectEqual(105, ws.sourceFileCount());
         try testing.expectEqual(0, ws.totalParseErrors());
         try testing.expectEqual(0, ws.totalInvalidTokens());
         try testing.expect(ws.totalFns() >= 3034);
@@ -141,7 +141,7 @@ test "e2e 25: ripgrep Cargo.lock registry dependencies reuse verified .zbp inter
             var ws = try workspace.Workspace.loadFromPathWithOptions(gpa, io, ripgrep_root, if (index == 1) locked else .{});
             defer ws.deinit(gpa);
             times[index] = elapsedMs(start, Io.Clock.Timestamp.now(io, .boot));
-            try testing.expectEqual(105, ws.files.len);
+            try testing.expectEqual(105, ws.sourceFileCount());
             try testing.expectEqual(if (index == 1) count else 0, ws.dep_pack_hits);
             try testing.expectEqual(0, ws.dep_pack_misses);
         }
