@@ -1,5 +1,12 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
+#[cfg(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod blaze_sys_pal;
 mod configure_builtins;
 mod helpers;
 mod pal;

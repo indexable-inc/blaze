@@ -1,4 +1,12 @@
 cfg_select! {
+    all(
+        feature = "blaze-sys",
+        target_pointer_width = "64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "macos", target_os = "windows", target_os = "linux")
+    ) => {
+        pub use crate::sys::blaze_sys_pal::fill_bytes;
+    }
     // Tier 1
     any(target_os = "linux", target_os = "android") => {
         mod linux;
@@ -118,7 +126,14 @@ cfg_select! {
 }
 
 #[cfg(not(any(
-    target_os = "linux",
+    all(
+        target_os = "linux",
+        not(all(
+            feature = "blaze-sys",
+            target_pointer_width = "64",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))
+    ),
     target_os = "android",
     all(target_family = "wasm", target_os = "unknown"),
     all(target_os = "wasi", not(target_env = "p1")),

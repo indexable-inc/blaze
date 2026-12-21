@@ -71,6 +71,24 @@ impl Timespec {
         }
     }
 
+    #[cfg(all(
+        feature = "blaze-sys",
+        target_pointer_width = "64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub fn now(clock: libc::clockid_t) -> Timespec {
+        // The only callers are wall time, Instant and absolute wait deadlines.
+        let t = crate::sys::blaze_sys_pal::clock(clock == libc::CLOCK_REALTIME);
+        Timespec::new(t.sec, t.nsec).unwrap_or_else(|err| panic!("invalid OS timestamp: {err}"))
+    }
+
+    #[cfg(not(all(
+        feature = "blaze-sys",
+        target_pointer_width = "64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos")
+    )))]
     #[allow(dead_code)]
     pub fn now(clock: libc::clockid_t) -> Timespec {
         use crate::mem::MaybeUninit;
