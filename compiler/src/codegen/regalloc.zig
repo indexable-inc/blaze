@@ -100,6 +100,58 @@ fn propagate(func: *const Function, rows: []Row, work: []BlockId, queued: []bool
 
 /// Caller registers and argument registers fit the IPRA low-half mask.
 /// Callee registers need only fit the full 32-bit save mask.
+/// Promote private 16-byte slots only when every address use is a vector
+/// operand. Cross-block slots keep a dedicated register across backedges.
+/// Block-local slots can reuse a register after their last read.
+pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []const u32) ![]const u5 {
+    const ops = func.insts.items(.op);
+    const aux = func.insts.items(.aux);
+    const Slot = struct { uses: u32 = 0, first: u32 = NONE, last: u32 = 0, block: u32 = NONE, global: bool = false, defined: bool = false };
+    var slots: []Slot = &.{};
+    for (func.blocks.items) |block| {
+        var i = block.inst_start;
+        while (i < block.inst_end) : (i += 1) {
+            if (ops[i] != .syscall) continue;
+            const op = ssa.Neon.decode(aux[i]) orelse return &.{};
+            if (slots.len == 0) {
+                slots = try scratch.alloc(Slot, ops.len);
+                @memset(slots, .{});
+            }
+            const args = func.callArgsOf(i);
+            for (args, 0..) |v, j| {
+                if (ops[v] != .stack_alloc or func.insts.items(.lhs)[v] != 16) continue;
+                const output = op.vectorResult() and j + 1 == args.len;
+                if (!output and (if (j == 0) op == .splat else !op.binary())) continue;
+                const slot = &slots[v];
+                if (slot.uses == 0) {
+                    slot.first = i;
+                    slot.block = block.inst_start;
+                    slot.defined = output;
+                }
+                slot.global = slot.global or slot.block != block.inst_start;
+                slot.uses += 1;
+                slot.last = i;
+            }
+        }
+    }
+    if (slots.len == 0) return &.{};
+    const regs = try scratch.alloc(u5, ops.len);
+    @memset(regs, 0);
+    var end: [16]u32 = @splat(0);
+    for ([_]bool{ true, false }) |global| {
+        for (slots, 0..) |s, v| {
+            if (!s.defined or s.global != global or counts[v] != s.uses) continue;
+            for (&end, 0..) |*until, r| {
+                if (until.* >= s.first) continue;
+                regs[v] = @intCast(16 + r);
+                until.* = if (global) NONE else s.last;
+                break;
+            }
+        }
+    }
+    return regs;
+}
+
 pub fn For(comptime Config: type) type {
     return struct {
         const CodegenMode = Config.CodegenMode;
@@ -143,6 +195,160 @@ pub fn For(comptime Config: type) type {
         };
 
         pub fn allocate(scratch: Allocator, func: *const Function, mode: CodegenMode, masks: []const Clobbers) CodegenError!Allocation {
+            if (mode == .native) {
+                if (try tryForward(scratch, func, masks)) |result| return result;
+            }
+            return referenceAllocate(scratch, func, mode, masks);
+        }
+
+        // Bit positions encode allocation preference, independent of ISA numbering.
+        const native_order = Config.NATIVE_CALLER_REGS ++ Config.CALLEE_REGS_NATIVE;
+        const preference = blk: {
+            var bits: [Config.MAX_REGS]u32 = @splat(0);
+            for (native_order, 0..) |r, i| bits[r] = 1 << i;
+            break :blk bits;
+        };
+
+        fn callMask(op: Op, target: u32, argc: usize, masks: []const Clobbers) u16 {
+            if (op != .call or target >= masks.len) return 0xffff;
+            return @as(u16, @truncate(masks[target].gpr)) | argument_masks[@min(arg_regs.len, argc)];
+        }
+
+        fn stackObject(bytes: *u32, size: u32, alignment: u32) CodegenError!Loc {
+            const al = @max(alignment, 8);
+            const limit = std.math.maxInt(u24);
+            if (size > limit or al > limit or !Config.validAlignment(al)) return error.FrameTooLarge;
+            const offset = alignUp(bytes.*, al);
+            bytes.* = offset + @max(size, 8);
+            if (bytes.* > limit) return error.FrameTooLarge;
+            return .{ .tag = .stack_obj, .val = offset };
+        }
+
+        const ForwardUses = struct {
+            counts: []u32,
+            users: []u32,
+            ends: []u32,
+
+            inline fn record(self: ForwardUses, v: u32, pos: u32) bool {
+                if (v == NONE) return true;
+                if (v >= pos) return false;
+                self.counts[v] += 1;
+                self.users[v] = pos;
+                self.ends[v] = @max(self.ends[v], pos);
+                return true;
+            }
+        };
+
+        /// In forward block order, every intervening predecessor exit lies
+        /// between definition and use. No live-in propagation can extend an
+        /// interval. Phi inputs are consumed at predecessor exits.
+        pub fn tryForward(scratch: Allocator, func: *const Function, masks: []const Clobbers) !?Allocation {
+            const n = func.insts.len;
+            if (n == 0 or n > 256 or func.param_count > max_params) return null;
+            var next: usize = 0;
+            for (func.blocks.items, 0..) |block, b| {
+                if (block.inst_start != next) return null;
+                next = block.inst_end;
+                for (func.predsOf(@intCast(b))) |pred| if (pred >= b) return null;
+            }
+            if (next != n) return null;
+            const ops = func.insts.items(.op);
+            const lhs = func.insts.items(.lhs);
+            const rhs = func.insts.items(.rhs);
+            const aux = func.insts.items(.aux);
+            const words = try scratch.alloc(u32, 4 * n);
+            const expire = words[0..n];
+            const uses = ForwardUses{ .counts = words[n .. 2 * n], .users = words[2 * n .. 3 * n], .ends = words[3 * n ..] };
+            @memset(words[0 .. 2 * n], 0);
+            @memset(uses.users, NONE);
+            const locs = try scratch.alloc(Loc, n);
+            var local_bytes: u32 = 0;
+            var calls: [8]struct { pos: u32, killed: u32 } = undefined;
+            var count: usize = 0;
+            var last_param: u32 = 0;
+            for (ops, 0..) |op, idx| {
+                const i: u32 = @intCast(idx);
+                uses.ends[i] = if (op.producesValue() and op != .stack_alloc) i else 0;
+                switch (op) {
+                    .stack_alloc => {
+                        locs[i] = try stackObject(&local_bytes, lhs[i], rhs[i]);
+                    },
+                    .phi => for (func.phiArgsOf(i)) |inc| {
+                        const end = func.blocks.items[inc.block].inst_end - 1;
+                        if (end >= i or inc.value >= end or !uses.record(inc.value, end)) return null;
+                        uses.users[inc.value] = i;
+                    },
+                    .call, .call_indirect => {
+                        const args = func.callArgsOf(i);
+                        if (count == calls.len or args.len > arg_regs.len) return null;
+                        if (op == .call_indirect and !uses.record(aux[i], i)) return null;
+                        for (args) |arg| if (!uses.record(arg, i)) return null;
+                        const mask = callMask(op, aux[i], args.len, masks);
+                        var killed: u32 = 0;
+                        inline for (Config.NATIVE_CALLER_REGS) |r| {
+                            if (mask & (@as(u16, 1) << @intCast(r)) != 0) killed |= preference[r];
+                        }
+                        calls[count] = .{ .pos = i, .killed = killed };
+                        count += 1;
+                    },
+                    .param => {
+                        if (i != last_param + 1) return null;
+                        last_param = i;
+                    },
+                    .block, .jump, .nop, .const_u64, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .atomic_fence => {},
+                    .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => if (!uses.record(lhs[i], i)) return null,
+                    .select => if (!uses.record(lhs[i], i) or !uses.record(rhs[i], i) or !uses.record(aux[i], i)) return null,
+                    else => {
+                        if (!op.isBinary() and switch (op) {
+                            .store8, .store32, .store64, .gep, .sfi_store8, .sfi_store64, .atomic_store => false,
+                            else => true,
+                        }) return null;
+                        if (!uses.record(lhs[i], i) or !uses.record(rhs[i], i)) return null;
+                    },
+                }
+            }
+
+            var free: u32 = (1 << native_order.len) - 1;
+            var saved: u32 = 0;
+            var cursor: usize = 0;
+
+            for (ops, 0..) |op, i| {
+                if (cursor < count and calls[cursor].pos == i) cursor += 1;
+                if (op == .stack_alloc) continue;
+                if (Config.REMAT_CONSTANTS and op == .const_u64) {
+                    locs[i] = .{ .tag = .remat, .val = @intCast(i) };
+                } else if (op.producesValue()) {
+                    var available = free;
+                    for (calls[cursor..count]) |call| {
+                        if (call.pos >= uses.ends[i]) break;
+                        available &= ~call.killed;
+                    }
+                    if (available == 0) return null;
+                    // All loop depths are zero, so prefer the first free incoming.
+                    if (op == .phi) for (func.phiArgsOf(i)) |inc| {
+                        const loc = locs[inc.value];
+                        if (loc.tag != .reg) continue;
+                        const partner = preference[loc.val];
+                        if (available & partner != 0) {
+                            available = partner;
+                            break;
+                        }
+                    };
+                    const chosen_bit = available & (0 -% available);
+                    free ^= chosen_bit;
+                    const r = native_order[@ctz(chosen_bit)];
+                    saved |= @as(u32, 1) << r;
+                    locs[i] = .{ .tag = .reg, .val = r };
+                    // Prologue parameters are simultaneous. Otherwise a register
+                    // becomes free only after its final reader gets a destination.
+                    expire[@max(last_param, uses.ends[i])] |= chosen_bit;
+                } else locs[i] = .{};
+                free |= expire[i];
+            }
+            return try finish(.native, Config.CALLEE_REGS_NATIVE, saved, count != 0, 0, local_bytes, 0, locs, uses.counts, uses.users, uses.ends);
+        }
+
+        pub fn referenceAllocate(scratch: Allocator, func: *const Function, mode: CodegenMode, masks: []const Clobbers) CodegenError!Allocation {
             const n_insts = func.insts.len;
             const n_blocks = func.blocks.items.len;
             const ops = func.insts.items(.op);
@@ -319,35 +525,6 @@ pub fn For(comptime Config: type) type {
                         try call_positions.append(scratch, i);
                     }
                     switch (op) {
-                        .add,
-                        .sub,
-                        .mul,
-                        .umulh,
-                        .adds_c,
-                        .subs_b,
-                        .udiv,
-                        .sdiv,
-                        .urem,
-                        .bit_and,
-                        .bit_or,
-                        .bit_xor,
-                        .shl,
-                        .lsr,
-                        .asr,
-                        .cmp_eq,
-                        .cmp_ne,
-                        .cmp_lt,
-                        .cmp_le,
-                        .cmp_ult,
-                        .cmp_ule,
-                        .fadd,
-                        .fsub,
-                        .fmul,
-                        .fdiv,
-                        .fcmp_eq,
-                        .fcmp_ne,
-                        .fcmp_lt,
-                        .fcmp_le,
                         .store8,
                         .store32,
                         .store64,
@@ -390,7 +567,10 @@ pub fn For(comptime Config: type) type {
                                 }
                             }
                         },
-                        else => {},
+                        else => if (op.isBinary()) {
+                            try uses.record(b_idx, lhss[i], i);
+                            try uses.record(b_idx, rhss[i], i);
+                        },
                     }
                 }
             }
@@ -454,12 +634,7 @@ pub fn For(comptime Config: type) type {
                 const n = call_positions.items.len;
                 const tree = try scratch.alloc(u16, 2 * n);
                 for (call_positions.items, tree[n..]) |pos, *mask| {
-                    mask.* = 0xffff;
-                    if (ops[pos] == .call and auxs[pos] < masks.len) {
-                        mask.* = @truncate(masks[auxs[pos]].gpr);
-                        const argc = @min(arg_regs.len, func.callArgsOf(pos).len);
-                        mask.* |= argument_masks[argc];
-                    }
+                    mask.* = callMask(ops[pos], auxs[pos], if (ops[pos] == .call) func.callArgsOf(pos).len else 0, masks);
                 }
                 var k = n;
                 while (k > 1) {
@@ -507,22 +682,10 @@ pub fn For(comptime Config: type) type {
             }
 
             // Reserve local stack_alloc regions first (offsets finalized after callee-saved count is known).
-            var stack_obj_rel: std.ArrayListUnmanaged(struct { vreg: ValueId, rel_off: u32 }) = .empty;
             var local_bytes: u32 = 0;
-
-            for (0..n_insts) |i| {
-                if (ops[i] == .stack_alloc) {
-                    const sz = @max(lhss[i], 8);
-                    const al = @max(rhss[i], 8);
-                    if (sz > std.math.maxInt(u24) or al > std.math.maxInt(u24)) return error.FrameTooLarge;
-                    if (!Config.validAlignment(al)) return error.FrameTooLarge;
-                    local_bytes = alignUp(local_bytes, al);
-                    try stack_obj_rel.append(scratch, .{ .vreg = @intCast(i), .rel_off = local_bytes });
-                    local_bytes += sz;
-                    if (local_bytes > std.math.maxInt(u24)) return error.FrameTooLarge;
-                }
+            for (ops, 0..) |op, i| {
+                if (op == .stack_alloc) locs[i] = try stackObject(&local_bytes, lhss[i], rhss[i]);
             }
-            local_bytes = alignUp(local_bytes, 8);
 
             var reg_free_at: [Config.MAX_REGS]u32 = @splat(0);
             var used_callee_mask: u32 = 0;
@@ -683,6 +846,11 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
+            return finish(mode, callee_pool, used_callee_mask, has_calls, outgoing_bytes, local_bytes, spill_count, locs, use_count, single_user, iv_end);
+        }
+
+        fn finish(mode: CodegenMode, callee_pool: []const u5, used_callee_mask: u32, has_calls: bool, outgoing_bytes: u32, local_bytes: u32, spill_count: u32, locs: []Loc, use_count: []u32, single_user: []u32, iv_end: []u32) CodegenError!Allocation {
+            const guarded = Config.guardedFrame(mode);
             var saved_callee: [12]u5 = undefined;
             var saved_callee_len: usize = 0;
             for (callee_pool) |r| {
@@ -707,14 +875,10 @@ pub fn For(comptime Config: type) type {
             // Native SP adjustments encode two 12-bit chunks. SFI fuel and IXTV1 still bound frames to 16 bits.
             if (frame_size > Config.MAX_FRAME or (mode.isSfi() and frame_size > std.math.maxInt(u16))) return error.FrameTooLarge;
 
-            for (stack_obj_rel.items) |obj| {
-                locs[obj.vreg] = .{ .tag = .stack_obj, .val = locals_base + obj.rel_off };
-            }
-            for (0..n_insts) |i| {
-                if (locs[i].tag == .spill) {
-                    locs[i].val += spills_base;
-                }
-            }
+            if (spill_count != 0 or (local_bytes != 0 and locals_base != 0)) for (locs) |*loc| {
+                if (loc.tag == .stack_obj) loc.val += locals_base;
+                if (loc.tag == .spill) loc.val += spills_base;
+            };
             return .{
                 .locs = locs,
                 .use_count = use_count,
