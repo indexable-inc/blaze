@@ -23,6 +23,11 @@ pub fn blobKey(canonical: Bytes, entry: Bytes, arch: Bytes, device: Bytes) artif
     };
 }
 
+// The virtual Metal device runs compute kernels but cannot serialize them.
+fn supportsArchives(r: Runtime, dev: Obj) bool {
+    return std.mem.find(u8, r.utf8(r.send(Obj, dev, "name", .{})), "Paravirtual") == null;
+}
+
 pub fn pipeline(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes) !Obj {
     if (!apple) return error.UnsupportedPlatform;
     const home = std.mem.span(@import("../../store/os_fast.zig").getenv("HOME") orelse return error.NoHome);
@@ -47,27 +52,7 @@ fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, 
     if (std.mem.indexOfScalar(u8, source, 0) != null or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidMetalSource;
     const pool = r.push();
     defer r.pop(pool);
-    const device = r.utf8(r.send(Obj, dev, "name", .{}));
-    const info = r.send(Obj, r.class("NSProcessInfo") orelse return error.NoProcessInfo, "processInfo", .{});
-    const version = r.utf8(r.send(Obj, info, "operatingSystemVersionString", .{}));
-    const target = hash(&(hash("metal-aarch64") ++ hash(version)));
-    const key = blobKey(source, name, &target, device);
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}.metallib", .{ root, std.fmt.bytesToHex(key.valId(), .lower) }, 0);
-    defer a.free(path);
-    const hit = if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| blk: {
-        if (stat.kind != .file or stat.size == 0) return error.InvalidArchive;
-        break :blk true;
-    } else |err| switch (err) {
-        error.FileNotFound => false,
-        else => return err,
-    };
-    const descriptor = try new(r, "MTLBinaryArchiveDescriptor");
-    defer r.release(descriptor);
-    if (hit) r.send(void, descriptor, "setUrl:", .{try url(r, path.ptr)});
     var err: ?Obj = null;
-    const archive = r.send(?Obj, dev, "newBinaryArchiveWithDescriptor:error:", .{ descriptor, &err }) orelse return r.failure(err);
-    defer r.release(archive);
-
     // Even an archive hit requires the function for descriptor matching.
     // Include this source-library lookup in the end-to-end warm measurement.
     const src = try a.dupeSentinel(u8, source, 0);
@@ -81,6 +66,30 @@ fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, 
     const compute = try new(r, "MTLComputePipelineDescriptor");
     defer r.release(compute);
     r.send(void, compute, "setComputeFunction:", .{func});
+    if (!supportsArchives(r, dev)) {
+        const state = r.send(?Obj, dev, "newComputePipelineStateWithFunction:error:", .{ func, &err }) orelse return r.failure(err);
+        return .{ .state = state, .hit = false };
+    }
+    const device = r.utf8(r.send(Obj, dev, "name", .{}));
+    const info = r.send(Obj, r.class("NSProcessInfo") orelse return error.NoProcessInfo, "processInfo", .{});
+    const version = r.utf8(r.send(Obj, info, "operatingSystemVersionString", .{}));
+    const target = hash(&(hash("metal-aarch64") ++ hash(version)));
+    const key = blobKey(source, name, &target, device);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}.metallib", .{ root, std.fmt.bytesToHex(key.valId(), .lower) }, 0);
+    defer a.free(path);
+    const hit = if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| blk: {
+        if (stat.kind != .file or stat.size == 0) return error.InvalidArchive;
+        break :blk true;
+    } else |stat_err| switch (stat_err) {
+        error.FileNotFound => false,
+        else => return stat_err,
+    };
+    const descriptor = try new(r, "MTLBinaryArchiveDescriptor");
+    defer r.release(descriptor);
+    if (hit) r.send(void, descriptor, "setUrl:", .{try url(r, path.ptr)});
+    const archive = r.send(?Obj, dev, "newBinaryArchiveWithDescriptor:error:", .{ descriptor, &err }) orelse return r.failure(err);
+    defer r.release(archive);
+
     if (!hit) {
         if (!r.send(bool, archive, "addComputePipelineFunctionsWithDescriptor:error:", .{ compute, &err })) return r.failure(err);
         var nonce: [16]u8 = undefined;
@@ -120,7 +129,7 @@ pub fn benchmark() !void {
     const dev = r.create() orelse return error.MetalUnavailable;
     defer r.release(dev);
     // A virtual machine's GPU sometimes reports that a pipeline cannot be archived at all.
-    if (std.mem.find(u8, r.utf8(r.send(Obj, dev, "name", .{})), "Paravirtual") != null) return error.SkipZigTest;
+    if (!supportsArchives(r, dev)) return error.SkipZigTest;
     // Fresh entry point avoids accidentally timing Metal's system cache twice.
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
