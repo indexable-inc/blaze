@@ -32,6 +32,7 @@ pub const Call = struct {
 pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeIndex, meth_name: []const u8, hint_ty: TypeId, initial: Val, recv_lv: ?LvalueAddr, depth: usize) anyerror!Val {
     if (self.recovering and initial.ty == typeck.TY_ERROR) return self.poisonVal();
     const args = self.ast().methodCallArgs(call_node);
+    if (depth == 0 and self.ast().nodes.items(.tag)[recv_node] == .expr_call) try self.consumeLocal(recv_node, .move);
     const unwrap_unchecked = args.len == 0 and std.mem.eql(u8, meth_name, "unwrap_unchecked");
     const cloning = args.len == 0 and std.mem.eql(u8, meth_name, "clone");
     var recv = initial;
@@ -68,6 +69,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                 const flushed = try self.bufferedWrite(wrapper, inner, null);
                 if (op == .flush) return flushed;
                 if (op == .into_inner) {
+                    try self.consumeLocal(recv_node, .move);
                     const result = try self.ioOk(try self.emitLoadTyped(wrapper.val, 24, inner));
                     const tag = try self.b.load64(flushed.val, 0);
                     try self.b.store64(result.val, tag, 0);
@@ -237,7 +239,10 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     const cow_recv_ty = self.tctx.derefAll(recv.ty);
     if (!cloning and cow_recv_ty < self.tctx.types.len and self.tctx.types.items(.tag)[cow_recv_ty] == .cow_ty) {
         if (args.len == 0) {
-            if (std.mem.eql(u8, meth_name, "into_owned")) return self.cowOwned(recv, cow_recv_ty, false);
+            if (std.mem.eql(u8, meth_name, "into_owned")) {
+                try self.consumeLocal(recv_node, .move);
+                return self.cowOwned(recv, cow_recv_ty, false);
+            }
             if (std.mem.eql(u8, meth_name, "to_mut")) return self.cowOwned(recv, cow_recv_ty, true);
         }
         recv = try self.coerceToByteSlice(recv);
@@ -374,7 +379,10 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         }
         if (args.len == 0 and std.mem.eql(u8, self.ws.interner.get(owner), "OsString")) {
             if (std.mem.eql(u8, meth_name, "as_encoded_bytes")) return self.coerceToByteSlice(try self.loadThroughRefs(recv));
-            if (std.mem.eql(u8, meth_name, "into_vec")) return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = recv.val };
+            if (std.mem.eql(u8, meth_name, "into_vec")) {
+                try self.consumeLocal(recv_node, .move);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = recv.val };
+            }
             if (std.mem.eql(u8, meth_name, "as_os_str")) {
                 var view = try self.coerceToByteSlice(recv);
                 view.ty = try self.tctx.internRef(self.gpa, typeck.TY_STR, false);
@@ -382,10 +390,14 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             }
         }
         if (args.len == 0 and std.mem.eql(u8, self.ws.interner.get(owner), "std::string::FromUtf8Error")) {
-            if (std.mem.eql(u8, meth_name, "into_bytes")) return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = (try self.loadThroughRefs(recv)).val };
+            if (std.mem.eql(u8, meth_name, "into_bytes")) {
+                try self.consumeLocal(recv_node, .move);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internVec(self.gpa, typeck.TY_U8), .val = (try self.loadThroughRefs(recv)).val };
+            }
             if (std.mem.eql(u8, meth_name, "as_bytes")) return self.coerceToByteSlice(try self.loadThroughRefs(recv));
         }
         if (args.len == 0 and std.mem.eql(u8, meth_name, "into_string") and std.mem.eql(u8, self.ws.interner.get(owner), "OsString")) {
+            try self.consumeLocal(recv_node, .move);
             const bytes = try self.coerceToByteSlice(recv);
             const valid = try self.b.call(try ensureValidateUtf8Fn(self.gpa, self.out), .u64, &.{ bytes.val, bytes.len });
             const string = try self.tctx.internString(self.gpa);

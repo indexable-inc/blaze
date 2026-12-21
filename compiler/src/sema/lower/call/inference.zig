@@ -15,7 +15,7 @@ const ClosureRecord = root.ClosureRecord;
 const max_params = root.max_params;
 const Val = root.Val;
 const ensureClosureFn = root.ensureClosureFn;
-const isPtrType = root.isPtrType;
+const movesByValue = @import("../traits/ownership.zig").movesByValue;
 const FnLowerer = root.FnLowerer;
 const patternLeafInAst = FnLowerer.patternLeafInAst;
 const ConditionClauses = FnLowerer.ConditionClauses;
@@ -46,7 +46,7 @@ pub fn emitClosureCall(self: *FnLowerer, closure_ty: TypeId, env_val: Val, arg_n
     for (arg_nodes, 0..) |node, i| {
         const expected = arg_tys[i];
         const value = try lowerArgument(self, node, expected) orelse return self.poisonVal();
-        if (!isPtrType(self.tctx, expected)) try self.consumeLocal(node, .move);
+        if (movesByValue(self.tctx, expected)) try self.consumeLocal(node, .move);
         if (expected == typeck.TY_ERROR) {
             eval_args[i] = value;
             arg_tys[i] = value.ty;

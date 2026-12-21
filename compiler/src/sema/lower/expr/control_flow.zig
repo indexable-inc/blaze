@@ -60,10 +60,10 @@ pub fn lowerCondition(self: *FnLowerer, root_node: NodeIndex, failure: BlockId) 
         }
         self.b.switchToBlock(success);
         try self.b.sealBlock(success);
-        if (is_let) try self.bindPattern(pat, value, value.ty);
-        if (is_let and !root.isPtrType(self.tctx, value.ty) and ownership.patternMovesValue(self, pat)) {
+        if (is_let and ownership.movesByValue(self.tctx, value.ty) and ownership.patternMovesValue(self, pat)) {
             try self.consumeLocal(a.nodes.items(.rhs)[n], .move);
         }
+        if (is_let) try self.bindPattern(pat, value, value.ty);
     }
     return true;
 }
@@ -278,10 +278,11 @@ pub fn lowerMatchExpr(self: *FnLowerer, span_s: u32, span_e: u32, expected_ty: T
         const saved_locals = self.locals.items.len;
         const arm_locks = self.held_locks.items.len;
         defer self.held_locks.shrinkRetainingCapacity(arm_locks);
-        try self.bindPattern(pat_node, scrut, scrut.ty);
-        if (!root.isPtrType(self.tctx, scrut.ty) and ownership.patternMovesValue(self, pat_node)) {
+        // Resolve the moved place before an arm binding can shadow its name.
+        if (ownership.movesByValue(self.tctx, scrut.ty) and ownership.patternMovesValue(self, pat_node)) {
             try self.consumeLocal(items[0], .move);
         }
+        try self.bindPattern(pat_node, scrut, scrut.ty);
         const bv = try self.coercePair(try self.lowerExprWithHint(body_node, if (res_ty != typeck.TY_VOID) res_ty else hint_ty), if (res_ty != typeck.TY_VOID) res_ty else hint_ty);
         try self.consumeLocal(body_node, .move);
         self.locals.shrinkRetainingCapacity(saved_locals);

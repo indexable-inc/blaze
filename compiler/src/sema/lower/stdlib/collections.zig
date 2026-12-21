@@ -153,6 +153,7 @@ pub fn collectionMethod(self: *FnLowerer, recv_node: NodeIndex, recv: Val, name:
     {
         const input = try self.lowerExpr(args[0]);
         if (self.recovering and input.ty == typeck.TY_ERROR) return try self.poisonVal();
+        try self.consumeLocal(args[0], .move);
         const spec = self.forIterator(input) catch |err| {
             if (err == error.UnsupportedConstruct) self.noteError("UnsupportedIterator", name, args[0], "extend requires an iterable argument");
             return err;

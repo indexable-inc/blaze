@@ -318,6 +318,20 @@ pub fn consumeLocal(self: *FnLowerer, node: NodeIndex, action: Consumption) !voi
         fields[depth] = a.nodes.items(.main_tok)[place];
         depth += 1;
     }
+    // Buffer constructors transfer the input allocation to either variant.
+    if (a.nodes.items(.tag)[place] == .expr_call) {
+        const callee = a.nodes.items(.lhs)[place];
+        const args = a.callArgs(place);
+        if (args.len != 1 or a.nodes.items(.tag)[callee] != .expr_path) return;
+        const path = self.collectPathSegments(a.nodes.items(.lhs)[callee], a.nodes.items(.rhs)[callee]);
+        if (path.len < 2) return;
+        const owner = self.tokSlice(path.toks[path.len - 2]);
+        const name = self.tokSlice(path.toks[path.len - 1]);
+        if ((std.mem.eql(u8, owner, "OsString") and std.mem.eql(u8, name, "from_vec")) or
+            (std.mem.eql(u8, owner, "String") and (std.mem.eql(u8, name, "from_utf8") or std.mem.eql(u8, name, "from_utf8_unchecked"))))
+            return consumeLocal(self, args[0], action);
+        return;
+    }
     const sym = try self.localPathSym(place);
     if (sym == .empty) return;
     const index = self.localIndex(sym) orelse return;
@@ -362,7 +376,7 @@ pub fn trackBindings(self: *FnLowerer, first: usize, initialized: bool, source: 
     const drop_trait = self.ws.interner.lookup("Drop");
     const drop_method = if (drop_trait != null) self.ws.interner.lookup("drop") else null;
     for (self.locals.items[first..], first..) |loc, index| {
-        if (loc.kind == .agg_slot and lower_traits.needsScopeDrop(self, loc.ty)) {
+        if ((loc.kind == .agg_slot or loc.kind == .scalar_slot or loc.kind == .slice_slot or loc.kind == .dyn_slot) and lower_traits.needsScopeDrop(self, loc.ty)) {
             try trackOwned(self, index, loc.ty, 0, initialized);
             continue;
         }
