@@ -13,6 +13,8 @@ const Allocator = std.mem.Allocator;
 const cas = @import("../cas.zig");
 const lexer = @import("../front/lexer.zig");
 const parser = @import("../front/parser.zig");
+const ti = @import("trait_index.zig");
+const registry = @import("../store/registry_store.zig");
 const workspace = @import("workspace.zig");
 
 pub const SymId = cas.SymId;
@@ -115,6 +117,7 @@ pub const BlanketDefault = struct { method: ItemId, bound: SymId };
 
 pub const TraitImplRow = struct {
     scope: ScopeId,
+    nominal_owner: ?ItemId = null,
     next_for_owner: ?usize = null,
     self_type: SymId,
     trait_name: SymId,
@@ -186,7 +189,7 @@ pub const ResolveResult = struct {
     inherent_methods: std.AutoHashMapUnmanaged(struct { owner: ItemId, name: SymId }, ItemId) = .empty,
     item_trait_methods: std.AutoHashMapUnmanaged(struct { owner: ItemId, name: SymId }, ItemId) = .empty,
     /// Trait-qualified dispatch must ignore inherent methods and unrelated traits.
-    impl_methods: std.AutoHashMapUnmanaged(struct { owner: SymId, trait_name: SymId, method: SymId }, ItemId) = .empty,
+    impl_methods: ti.BuiltinMethods = .{},
     /// All `impl From<T> for U { fn from(...) }` method items (since a type can implement `From` for multiple `T`s).
     from_methods: std.ArrayListUnmanaged(struct { item: ItemId, target: NodeIndex }) = .empty,
     /// `(trait_name, method_name)` -> `ItemId` (trait declarations & default method bodies)
@@ -199,8 +202,10 @@ pub const ResolveResult = struct {
     /// `scope` -> list of enum `ItemId`s imported via `use EnumName::*;`
     scope_enum_globs: std.AutoHashMapUnmanaged(ScopeId, std.ArrayListUnmanaged(ItemId)) = .empty,
     /// All `impl Trait for Type` blocks (including blanket `impl<'a, M: Trait> Trait for &'a M`).
+    trait_index: ti.TraitIndex = .{},
+    indexed_impls: usize = 0,
     trait_impls: std.ArrayListUnmanaged(TraitImplRow) = .empty,
-    blanket_members: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(ItemId)) = .empty,
+    blanket_members: std.AutoHashMapUnmanaged(MethodKey, ?ItemId) = .empty,
     blanket_defaults: std.AutoHashMapUnmanaged(SymId, std.ArrayListUnmanaged(BlanketDefault)) = .empty,
     first_ref_impl: [2]?usize = .{ null, null },
     first_builtin_impl: std.AutoHashMapUnmanaged(SymId, usize) = .empty,
@@ -278,20 +283,18 @@ pub const ResolveResult = struct {
         var parents = self.trait_supertraits.valueIterator();
         while (parents.next()) |list| list.deinit(gpa);
         self.trait_supertraits.deinit(gpa);
-        var members = self.blanket_members.valueIterator();
-        while (members.next()) |list| list.deinit(gpa);
         self.blanket_members.deinit(gpa);
         var defaults = self.blanket_defaults.valueIterator();
         while (defaults.next()) |list| list.deinit(gpa);
         self.blanket_defaults.deinit(gpa);
         self.trait_methods.deinit(gpa);
-        self.impl_methods.deinit(gpa);
         self.assoc_types.deinit(gpa);
         self.assoc_consts.deinit(gpa);
         self.item_consts.deinit(gpa);
         var eglobs = self.scope_enum_globs.valueIterator();
         while (eglobs.next()) |list| list.deinit(gpa);
         self.scope_enum_globs.deinit(gpa);
+        self.trait_index.deinit(gpa);
         self.trait_impls.deinit(gpa);
         self.first_builtin_impl.deinit(gpa);
         self.first_impl.deinit(gpa);
@@ -328,13 +331,27 @@ pub const ResolveResult = struct {
     }
 
     pub fn hasItemTraitImpl(self: *const ResolveResult, owner: ItemId, trait_name: SymId) bool {
-        var next = self.first_impl.get(self.nominalOwner(owner));
-        while (next) |index| {
-            const ti = self.trait_impls.items[index];
-            if (ti.trait_name == trait_name) return true;
-            next = ti.next_for_owner;
+        return self.nominalLookup(owner, trait_name, .empty, null) != null;
+    }
+
+    // Lowering may append block-local impls to a private clone after resolution.
+    // Only that mutable suffix lacks a static index.
+    fn nominalLookup(self: *const ResolveResult, item: ItemId, trait: SymId, name: SymId, constants: ?*const workspace.Workspace) ?ItemId {
+        const owner = self.nominalOwner(item);
+        if (self.trait_impls.items.len != self.indexed_impls) {
+            var cursor = self.first_impl.get(owner);
+            while (cursor) |i| {
+                if (i < self.indexed_impls) break;
+                const row = self.trait_impls.items[i];
+                if (constants) |ws| {
+                    if (self.lookupTraitConstRecursive(ws, row.trait_name, name, 0)) |id| return id;
+                } else if (trait != .empty) {
+                    if (row.trait_name == trait) return @intCast(i);
+                } else if (self.trait_methods.get(.{ .owner_type = row.trait_name, .method_name = name })) |id| return id;
+                cursor = row.next_for_owner;
+            }
         }
-        return false;
+        return self.trait_index.get(if (constants != null) .nominal_const else .nominal, trait, owner, name);
     }
 
     pub fn lookupItemMethod(self: *const ResolveResult, item: ItemId, name: SymId) ?ItemId {
@@ -345,13 +362,7 @@ pub const ResolveResult = struct {
     }
 
     pub fn lookupItemDefault(self: *const ResolveResult, owner: ItemId, name: SymId) ?ItemId {
-        var next = self.first_impl.get(self.nominalOwner(owner));
-        while (next) |index| {
-            const ti = self.trait_impls.items[index];
-            if (self.trait_methods.get(.{ .owner_type = ti.trait_name, .method_name = name })) |id| return id;
-            next = ti.next_for_owner;
-        }
-        return null;
+        return self.nominalLookup(owner, .empty, name, null);
     }
 
     pub inline fn lookupMethod(self: *const ResolveResult, owner_type: SymId, method_name: SymId) ?ItemId {
@@ -362,27 +373,12 @@ pub const ResolveResult = struct {
     /// inherited default method from any `impl Trait for owner_type`.
     pub fn lookupMethodOrTraitDefault(self: *const ResolveResult, owner_type: SymId, method_name: SymId) ?ItemId {
         if (self.lookupMethod(owner_type, method_name)) |id| return id;
-        var next = self.first_builtin_impl.get(owner_type);
-        while (next) |index| {
-            const ti = self.trait_impls.items[index];
-            if (self.trait_methods.get(.{ .owner_type = ti.trait_name, .method_name = method_name })) |tm| return tm;
-            next = ti.next_for_owner;
-        }
-        return null;
+        return self.trait_index.get(.builtin, .empty, @backingInt(owner_type), method_name);
     }
 
     /// Only consider unconditional impls after concrete lookup has failed.
     pub fn lookupBlanket(self: *const ResolveResult, name: SymId, trait_name: ?SymId) ?ItemId {
-        const candidates = self.blanket_members.get(name) orelse return null;
-        var selected: ?ItemId = null;
-        for (candidates.items) |id| {
-            if (trait_name) |trait| {
-                if (self.items.items(.trait_name)[id] != trait) continue;
-            }
-            if (selected != null) return null;
-            selected = id;
-        }
-        return selected;
+        return self.blanket_members.get(.{ .owner_type = trait_name orelse .empty, .method_name = name }) orelse null;
     }
 
     pub inline fn lookupAssocType(self: *const ResolveResult, owner_type: SymId, assoc_name: SymId) ?ItemId {
@@ -404,13 +400,7 @@ pub const ResolveResult = struct {
             const node = self.items.items(.ast_node)[item];
             if (ws.files.items(.ast)[fi].nodes.items(.rhs)[node] != parser.null_node) return item;
         }
-        var next = if (owner_item) |oi| self.first_impl.get(self.nominalOwner(oi)) else self.first_builtin_impl.get(owner_type);
-        while (next) |index| {
-            const ti = self.trait_impls.items[index];
-            if (self.lookupTraitConstRecursive(ws, ti.trait_name, const_name, 0)) |item| return item;
-            next = ti.next_for_owner;
-        }
-        return null;
+        return if (owner_item) |owner| self.nominalLookup(owner, .empty, const_name, ws) else self.trait_index.get(.builtin_const, .empty, @backingInt(owner_type), const_name);
     }
 
     fn lookupTraitConstRecursive(self: *const ResolveResult, ws: *const workspace.Workspace, trait_name: SymId, const_name: SymId, depth: u32) ?ItemId {
@@ -436,20 +426,11 @@ pub const ResolveResult = struct {
     }
 
     pub fn hasTraitImpl(self: *const ResolveResult, owner_type: SymId, trait_name: SymId) bool {
-        var next = self.first_builtin_impl.get(owner_type);
-        while (next) |index| {
-            const ti = self.trait_impls.items[index];
-            if (ti.trait_name == trait_name) return true;
-            next = ti.next_for_owner;
-        }
-        return false;
+        return self.trait_index.get(.builtin, trait_name, @backingInt(owner_type), .empty) != null;
     }
 
     pub fn hasRefBlanketImpl(self: *const ResolveResult, trait_name: SymId) bool {
-        for (self.trait_impls.items) |ti| {
-            if (ti.is_ref_blanket and ti.trait_name == trait_name) return true;
-        }
-        return false;
+        return self.trait_index.get(.ref, trait_name, 0, .empty) != null;
     }
 
     pub inline fn lookupType(self: *const ResolveResult, name: SymId) ?ItemId {
@@ -797,7 +778,8 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
                 continue;
             },
         };
-        const head = try out.first_impl.getOrPut(gpa, out.nominalOwner(owner));
+        imp.nominal_owner = out.nominalOwner(owner);
+        const head = try out.first_impl.getOrPut(gpa, imp.nominal_owner.?);
         if (head.found_existing) imp.next_for_owner = head.value_ptr.*;
         head.value_ptr.* = impl_index;
     }
@@ -816,6 +798,14 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
             last_impl = node;
             last_file = file_ids[id];
         }
+        if (trait_name != .empty and kind == .method_def) {
+            const head = switch (receiver) {
+                .builtin => |sym| sym,
+                .item => out.items.items(.owner_type)[id],
+            };
+            try out.trait_index.add(gpa, .symbol, trait_name, @backingInt(head), names[id], @intCast(id));
+            if (receiver == .item) try out.trait_index.add(gpa, .nominal, trait_name, out.nominalOwner(receiver.item), names[id], @intCast(id));
+        }
         const declared_owner = switch (receiver) {
             .item => |item| item,
             .builtin => |symbol| {
@@ -824,7 +814,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
                     continue;
                 }
                 if (trait_name != .empty)
-                    try out.impl_methods.put(gpa, .{ .owner = symbol, .trait_name = trait_name, .method = names[id] }, @intCast(id));
+                    try out.trait_index.add(gpa, .builtin, trait_name, symbol.index(), names[id], @intCast(id));
                 const method = try out.method_map.getOrPut(gpa, .{ .owner_type = symbol, .method_name = names[id] });
                 if (trait_name == .empty or !method.found_existing) method.value_ptr.* = @intCast(id);
                 continue;
@@ -856,6 +846,7 @@ fn resolveWithMode(gpa: Allocator, ws: *workspace.Workspace, mode: Mode) !Resolv
     for (kinds, 0..) |kind, id| {
         if (kind == .trait_def) try inheritMethods(gpa, ws, &out, @intCast(id));
     }
+    try buildTraitIndex(gpa, ws, &out);
     try kahnTopoSort(gpa, &out);
     return out;
 }
@@ -909,6 +900,7 @@ const Import = struct {
 };
 
 const Extraction = struct {
+    cached: ?*const registry.TraitSummary = null,
     imports: std.ArrayList(Import) = .empty,
     names: std.ArrayList([]const u8) = .empty,
     decls: std.ArrayList(Decl) = .empty,
@@ -996,9 +988,11 @@ const Extraction = struct {
             if (d.is_blanket) {
                 try out.item_by_node.put(gpa, .{ .file = fi, .node = d.node }, item_id);
                 if (d.is_ref_blanket or d.bounded_member) continue;
-                const entry = try out.blanket_members.getOrPut(gpa, name_sym);
-                if (!entry.found_existing) entry.value_ptr.* = .empty;
-                try entry.value_ptr.append(gpa, item_id);
+                // An ambiguous method stays ambiguous for all later insertions.
+                for ([_]SymId{ trait_name, .empty }) |key| {
+                    const entry = try out.blanket_members.getOrPut(gpa, .{ .owner_type = key, .method_name = name_sym });
+                    entry.value_ptr.* = if (entry.found_existing) null else item_id;
+                }
                 continue;
             }
             if (d.derives) |df| try out.item_derives.put(gpa, item_id, df);
@@ -1102,11 +1096,13 @@ fn collectWorkspace(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResul
     var symbols: MergeSymbols = .{};
     defer symbols.ids.deinit(gpa);
     const n = ws.files.len;
+    const summaries = try registry.traitSummaries(gpa, ws);
+    defer gpa.free(summaries);
     if (mode == .serial or n < 8) {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         for (0..n) |i| {
-            var file: Extraction = .{};
+            var file: Extraction = .{ .cached = summaries[i] };
             try file.extract(arena.allocator(), ws, @intCast(i));
             try file.merge(gpa, ws, out, dirty, @intCast(i), &symbols);
             _ = arena.reset(.retain_capacity);
@@ -1115,7 +1111,7 @@ fn collectWorkspace(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResul
     }
     const files = try gpa.alloc(Extraction, n);
     defer gpa.free(files);
-    @memset(files, .{});
+    for (files, summaries) |*file, summary| file.* = .{ .cached = summary };
     const order = try gpa.alloc(FileId, n);
     defer gpa.free(order);
     for (order, 0..) |*fi, i| fi.* = @intCast(i);
@@ -1162,7 +1158,6 @@ fn collectWorkspace(gpa: Allocator, ws: *workspace.Workspace, out: *ResolveResul
     try out.scope_map.ensureTotalCapacity(gpa, @intCast(bindings));
     // Builtin receivers and repeated trait implementations are indexed
     // after imports settle. Reserve from the parallel extraction counts.
-    try out.impl_methods.ensureTotalCapacity(gpa, method_nodes);
     try out.method_map.ensureTotalCapacity(gpa, method_nodes / 2);
     try out.next_method.ensureTotalCapacity(gpa, method_nodes / 2);
     try out.item_by_node.ensureTotalCapacity(gpa, method_nodes);
@@ -1327,9 +1322,10 @@ fn collectItems(
 
         switch (tags[node]) {
             .item_impl => {
-                const info = ast.implInfo(node);
-                const owner = try out.record(gpa, extractTypeHead(ws, file_id, info.self_ty));
-                const trait = try out.record(gpa, extractTypeHead(ws, file_id, info.trait_ty));
+                const cached = if (out.cached) |idx| idx.implInfo(node) else null;
+                const info = if (cached) |c| c.info else ast.implInfo(node);
+                const owner = try out.record(gpa, if (cached) |c| c.owner else extractTypeHead(ws, file_id, info.self_ty));
+                const trait = try out.record(gpa, if (cached) |c| c.trait else extractTypeHead(ws, file_id, info.trait_ty));
                 const param = if (owner == .empty) null else selfParamToken(ws, file_id, node, info.self_ty, out.names.items[@backingInt(owner) - 1]);
                 const blanket = param != null and tags[info.self_ty] == .ty_ref;
                 // Reference impls dispatch on the leading bound of the
@@ -1396,7 +1392,8 @@ fn collectItems(
             },
             .item_fn => {
                 const info = ast.fnInfo(node);
-                const bytes = tokText(src, lexed, info.name_tok);
+                const cached_name = if (out.cached) |idx| idx.methodName(node) else null;
+                const bytes = cached_name orelse tokText(src, lexed, info.name_tok);
                 if (in_trait_def) out.trait_methods += 1 else if (trait_name != .empty) out.method_nodes += 1;
                 try out.decls.append(gpa, .{
                     .node = node,
@@ -2010,7 +2007,7 @@ fn implOwner(gpa: Allocator, ws: *workspace.Workspace, res: *const ResolveResult
     return .{ .builtin = name };
 }
 
-fn extractTypeHead(ws: *const workspace.Workspace, file_id: FileId, ty_node: NodeIndex) []const u8 {
+pub fn extractTypeHead(ws: *const workspace.Workspace, file_id: FileId, ty_node: NodeIndex) []const u8 {
     if (ty_node == parser.null_node) return "";
     const ast = &ws.files.items(.ast)[file_id];
     const lexed = &ws.files.items(.lexed)[file_id];
@@ -2224,4 +2221,199 @@ fn inheritMethods(gpa: Allocator, ws: *const workspace.Workspace, out: *ResolveR
                 try slots.value_ptr.append(gpa, method);
         }
     }
+}
+
+fn blanketHead(ws: *const workspace.Workspace, row: TraitImplRow) ?ti.Head {
+    const tree = &ws.files.items(.ast)[row.file_id];
+    const ty = tree.implInfo(row.impl_node).self_ty;
+    if (ty == parser.null_node) return null;
+    const first = tree.nodes.items(.main_tok)[row.impl_node] + 1;
+    const tags = ws.files.items(.lexed)[row.file_id].tokens.items(.tag);
+    if (first >= tags.len or tags[first] != .lt) return null;
+    return switch (tree.nodes.items(.tag)[ty]) {
+        .ty_ref => if (tree.nodes.items(.rhs)[ty] == 0) .ref else .mut_ref,
+        .ty_slice => .slice,
+        .ty_array => .array,
+        .ty_tuple => .tuple,
+        .ty_fn_ptr => .fn_ptr,
+        .ty_ptr => .ptr,
+        .ty_path => blk: {
+            const name = ws.interner.get(row.self_type);
+            if (row.blanket_bound != null or selfParamToken(ws, row.file_id, row.impl_node, ty, name) != null) break :blk .any;
+            if (std.mem.eql(u8, name, "Vec")) break :blk .vec;
+            if (std.mem.eql(u8, name, "Option")) break :blk .option;
+            if (std.mem.eql(u8, name, "Result")) break :blk .result;
+            break :blk .nominal;
+        },
+        else => .any,
+    };
+}
+
+const ConstGroups = std.AutoHashMapUnmanaged(SymId, std.ArrayList(ItemId));
+
+// Mirror lookupTraitConstRecursive's depth and declaration precedence.
+// Preserve the smallest visited depth so shorter paths remain admissible.
+fn indexConstants(gpa: Allocator, out: *ResolveResult, groups: *const ConstGroups, seen: *std.AutoHashMapUnmanaged(SymId, u8), domain: ti.Domain, owner: u32, trait: SymId, depth: u8) Allocator.Error!void {
+    if (depth > 8 or trait == .empty) return;
+    const visit = try seen.getOrPut(gpa, trait);
+    if (visit.found_existing and visit.value_ptr.* <= depth) return;
+    visit.value_ptr.* = depth;
+    if (groups.get(trait)) |ids| {
+        for (ids.items) |id| try out.trait_index.add(gpa, domain, .empty, owner, out.items.items(.name)[id], id);
+    }
+    const trait_item = out.lookupType(trait) orelse return;
+    const parents = out.trait_supertraits.get(trait_item) orelse return;
+    for (parents.items) |parent| try indexConstants(gpa, out, groups, seen, domain, owner, out.items.items(.name)[parent], depth + 1);
+}
+
+fn buildTraitIndex(gpa: Allocator, ws: *const workspace.Workspace, out: *ResolveResult) !void {
+    const index = &out.trait_index;
+    out.indexed_impls = out.trait_impls.items.len;
+    for (out.items.items(.kind), 0..) |kind, id| {
+        if (kind == .trait_def) _ = index.supers.include(@intCast(id));
+    }
+    var edges = out.trait_supertraits.iterator();
+    while (edges.next()) |entry| {
+        for (entry.value_ptr.items) |parent| index.supers.edge(entry.key_ptr.*, parent);
+    }
+
+    var groups: ConstGroups = .empty;
+    defer {
+        var values = groups.valueIterator();
+        while (values.next()) |list| list.deinit(gpa);
+        groups.deinit(gpa);
+    }
+    var constants = out.assoc_consts.iterator();
+    while (constants.next()) |entry| {
+        const id = entry.value_ptr.*;
+        const ast = &ws.files.items(.ast)[out.items.items(.file_id)[id]];
+        if (ast.nodes.items(.rhs)[out.items.items(.ast_node)[id]] == parser.null_node) continue;
+        const group = try groups.getOrPut(gpa, entry.key_ptr.owner_type);
+        if (!group.found_existing) group.value_ptr.* = .empty;
+        try group.value_ptr.append(gpa, id);
+    }
+    var seen: std.AutoHashMapUnmanaged(SymId, u8) = .empty;
+    defer seen.deinit(gpa);
+    for (out.trait_impls.items, 0..) |row, i| {
+        const id: u32 = @intCast(i);
+        const trait = row.trait_name;
+        if (blanketHead(ws, row)) |head| try index.addBlanket(gpa, id, ti.signature(trait, head, if (head == .nominal) row.self_type else .empty));
+        if (row.is_ref_blanket) {
+            try index.add(gpa, .ref, trait, 0, .empty, id);
+            continue;
+        }
+        if (row.blanket_bound != null) continue;
+        const owner = row.nominal_owner orelse @backingInt(row.self_type);
+        const domain: ti.Domain = if (row.nominal_owner != null) .nominal else .builtin;
+        try index.add(gpa, .symbol, trait, @backingInt(row.self_type), .empty, id);
+        try index.add(gpa, domain, trait, owner, .empty, id);
+        for (out.traitMethods(trait)) |name| {
+            const method = out.trait_methods.get(.{ .owner_type = trait, .method_name = name }) orelse continue;
+            try index.add(gpa, domain, .empty, owner, name, method);
+        }
+        if (groups.count() != 0) {
+            seen.clearRetainingCapacity();
+            try indexConstants(gpa, out, &groups, &seen, if (domain == .nominal) .nominal_const else .builtin_const, owner, trait, 0);
+        }
+    }
+    try index.finish(gpa);
+    out.impl_methods = index.builtinMethods();
+}
+
+fn checkTraitParity(ws: *workspace.Workspace, synthetic: bool) !void {
+    const t = std.testing;
+    var res = try resolveWorkspace(t.allocator, ws);
+    defer res.deinit(t.allocator);
+    var concrete: usize = 0;
+    var methods: usize = 0;
+    for (res.trait_impls.items) |row| {
+        if (row.is_ref_blanket) {
+            try t.expect(res.hasRefBlanketImpl(row.trait_name));
+            continue;
+        }
+        if (row.blanket_bound != null) continue;
+        const nominal = row.nominal_owner;
+        const first = if (nominal) |owner| res.first_impl.get(owner) else res.first_builtin_impl.get(row.self_type);
+        const domain: ti.Domain = if (nominal != null) .nominal else .builtin;
+        const key = nominal orelse @backingInt(row.self_type);
+        var cursor = first;
+        while (cursor) |i| {
+            const other = res.trait_impls.items[i];
+            if (other.trait_name == row.trait_name) break;
+            cursor = other.next_for_owner;
+        }
+        try t.expectEqual(@as(?u32, @intCast(cursor.?)), res.trait_index.get(domain, row.trait_name, key, .empty));
+        try t.expectEqual(null, res.trait_index.get(domain, .empty, key, .empty));
+        concrete += 1;
+        for (res.traitMethods(row.trait_name)) |name| {
+            cursor = first;
+            var expected: ?ItemId = null;
+            while (cursor) |i| {
+                const other = res.trait_impls.items[i];
+                expected = res.trait_methods.get(.{ .owner_type = other.trait_name, .method_name = name });
+                if (expected != null) break;
+                cursor = other.next_for_owner;
+            }
+            try t.expectEqual(expected, res.trait_index.get(domain, .empty, key, name));
+        }
+        const ast = &ws.files.items(.ast)[row.file_id];
+        for (ast.implInfo(row.impl_node).members) |member| {
+            const id = res.item_by_node.get(.{ .file = row.file_id, .node = member }) orelse continue;
+            if (res.items.items(.kind)[id] != .method_def) continue;
+            const name = res.items.items(.name)[id];
+            var expected: ?ItemId = null;
+            cursor = first;
+            while (cursor) |i| {
+                const other = res.trait_impls.items[i];
+                cursor = other.next_for_owner;
+                if (other.trait_name != row.trait_name) continue;
+                const tree = &ws.files.items(.ast)[other.file_id];
+                for (tree.implInfo(other.impl_node).members) |node| {
+                    const candidate = res.item_by_node.get(.{ .file = other.file_id, .node = node }) orelse continue;
+                    if (res.items.items(.kind)[candidate] == .method_def and res.items.items(.name)[candidate] == name) {
+                        expected = candidate;
+                        break;
+                    }
+                }
+                if (expected != null) break;
+            }
+            const actual = if (nominal != null) res.trait_index.get(.nominal, row.trait_name, key, name) else res.trait_index.lookup(row.trait_name, row.self_type, name);
+            try t.expectEqual(expected, actual);
+            methods += 1;
+        }
+    }
+    try t.expect(concrete > 0 and methods > 0);
+    if (synthetic) {
+        try t.expectEqual(1000, concrete);
+        try t.expectEqual(1000, methods);
+        try t.expectEqual(256, res.trait_index.masks.items.len);
+    }
+    std.debug.print("\nTrait index parity {d} files, {d} concrete impls, {d} methods\n", .{ ws.files.len, concrete, methods });
+}
+
+test "trait_index ripgrep workspace parity" {
+    const a = std.testing.allocator;
+    const root = "/Volumes/Projects/tmp/big-repos/ripgrep";
+    var dir = std.Io.Dir.openDirAbsolute(std.testing.io, root, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dir.close(std.testing.io);
+    var ws = try workspace.Workspace.loadFromPath(a, std.testing.io, root);
+    defer ws.deinit(a);
+    try checkTraitParity(&ws, false);
+}
+
+test "trait_index 1000 concrete impls and 256 blanket impls parity" {
+    const a = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "struct Owner;\n");
+    for (0..1000) |i| {
+        try src.print(a, "trait T{d} {{ fn m(&self); }} impl T{d} for Owner {{ fn m(&self) {{}} }}\n", .{ i, i });
+    }
+    for (0..256) |i| try src.print(a, "trait B{d} {{}} impl<T> B{d} for T {{}}\n", .{ i, i });
+    var ws = try workspace.Workspace.loadFromSource(a, "trait_stress", src.items);
+    defer ws.deinit(a);
+    try checkTraitParity(&ws, true);
 }
