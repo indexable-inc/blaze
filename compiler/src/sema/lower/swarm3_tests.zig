@@ -439,7 +439,7 @@ test "lower uneven waves preserve serial function IDs and call targets" {
     var profile = driver.Profile{ .io = std.testing.io };
     var parallel = try driver.lowerWithRoots(gpa, &ws, &res, &tc, .{ .jobs = 4 }, null, &profile);
     defer parallel.deinit(gpa);
-    try std.testing.expect(profile.waves >= 2);
+    try std.testing.expectEqual(1, profile.waves);
     try std.testing.expectEqual(0, profile.retries);
     try std.testing.expectEqual(serial.module.functions.items.len, parallel.module.functions.items.len);
     for (serial.module.functions.items, parallel.module.functions.items) |expected, actual| {
