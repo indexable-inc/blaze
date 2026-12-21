@@ -218,3 +218,70 @@ test "JIT generated columns preserve row order" {
         \\}
     , 42);
 }
+
+const checked =
+    \\proof fn positive(x:i64) requires(x > 0) ensures(x >= 0) {}
+    \\ghost fn model(x:i64) -> i64 { x }
+    \\fn checked_add(x:i64,y:i64) -> (r:i64) requires(x > 0) requires(y > 0)
+    \\    ensures(r == x + y) ensures(r >= x) {
+    \\    ghost let old = model(x);
+    \\    ghost { positive(old); }
+    \\    x + y
+    \\}
+    \\fn main() -> i64 { checked_add(40,2) }
+;
+
+test "contracts erase before JIT and retain named results and ordered clauses" {
+    try expanded(checked, &.{"checked_add"}, &.{ "positive", "model", "old", "requires", "ensures", "ghost", "proof" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const unit = try lang.contracts.lower(arena.allocator(), checked);
+    try t.expectEqual(3, unit.specs.len);
+    const spec = unit.specs[2];
+    try t.expectEqualStrings("r", spec.binder.?);
+    try t.expectEqualStrings("i64", spec.ret_ty);
+    try t.expectEqualStrings("y > 0", spec.requires[1]);
+    try t.expectEqualStrings("r >= x", spec.ensures[1]);
+    try t.expectEqualStrings(spec.spec_valid, (try lang.contracts.lower(arena.allocator(), checked)).specs[2].spec_valid);
+    var other = spec;
+    other.requires = &.{ "x > 1", "y > 0" };
+    try t.expect(!std.mem.eql(u8, spec.spec_valid, &try other.digest(a)));
+    try live(checked, 42);
+}
+
+test "malformed clauses and runtime proof references fail closed" {
+    for ([_]S{ "requires()", "ensures(/* empty */)", "requires(x >)", "ensures(x y)", "requires(x", "requires x", "ensures((x])" }) |clause| {
+        const src = try std.mem.concat(a, u8, &.{ "fn f(x:i64) ", clause, " {}" });
+        defer a.free(src);
+        try t.expectError(error.MalformedContract, lang.expandBlazeSource(a, "bad.rs", src));
+    }
+    inline for (.{ "proof", "ghost" }) |kind| {
+        try t.expectError(error.RuntimeErasedCall, lang.expandBlazeSource(a, "bad.bl", "fn main(){ f(); } " ++ kind ++ " fn f(){}"));
+    }
+}
+
+test "check and build verify emit linked artifacts and honor verifier failure" {
+    const exe = try binary();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    inline for (.{ "main.bl", "main.rs" }, .{ "check", "build" }) |name, cmd| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = checked });
+        const path = try tmp.dir.realPathFileAlloc(t.io, name, alloc);
+        const res = try std.process.run(alloc, t.io, .{ .argv = &.{ exe, cmd, "--verify", path } });
+        errdefer std.debug.print("{s}{s}", .{ res.stdout, res.stderr });
+        try t.expect(res.term == .exited and res.term.exited == 0);
+        const bytes = try tmp.dir.readFileAlloc(t.io, name ++ ".ixtb", alloc, .limited(1024 * 1024));
+        try t.expect(std.mem.startsWith(u8, bytes, "IXTB1"));
+        const data = try tmp.dir.readFileAlloc(t.io, name ++ ".ixcs.json", alloc, .limited(1024 * 1024));
+        const obj = try std.json.parseFromSliceLeaky(std.json.Value, alloc, data, .{});
+        try t.expectEqual(3, obj.object.get("contracts").?.array.items.len);
+        if (@import("builtin").os.tag != .windows) {
+            const fail = try std.process.run(alloc, t.io, .{ .argv = &.{ exe, cmd, "--verify", path, "--ix-bin", "/usr/bin/false" } });
+            try t.expect(fail.term == .exited and fail.term.exited != 0);
+            try t.expect(std.mem.indexOf(u8, fail.stderr, "external verification failed") != null);
+        }
+    }
+}

@@ -1,7 +1,8 @@
+pub const contracts = @import("contracts.zig");
 const std = @import("std");
 const S = []const u8;
 const A = std.mem.Allocator;
-pub const Error = error{ OutOfMemory, MissingCapability, DuplicateCapability, UnionMatchNotExhaustive, UnionTypeMismatch, LinearNotConsumed, LinearUsedTwice, LinearBranchMismatch, ComptimeEvalError, ReflectUnknownStruct, InvalidBlazeSyntax };
+pub const Error = error{ MalformedContract, RuntimeErasedCall, OutOfMemory, MissingCapability, DuplicateCapability, UnionMatchNotExhaustive, UnionTypeMismatch, LinearNotConsumed, LinearUsedTwice, LinearBranchMismatch, ComptimeEvalError, ReflectUnknownStruct, InvalidBlazeSyntax };
 pub fn isIdentStart(c: u8) bool {
     return std.ascii.isAlphabetic(c) or c == '_' or c >= 128;
 }
@@ -154,6 +155,7 @@ fn follows(s: S, start: usize, sequence: []const S) bool {
 pub fn mayContainBlaze2026(s: S) bool {
     var i: usize = 0;
     while (next(s, &i)) |t| {
+        if (t.is("requires") or t.is("ensures") or t.is("proof") or t.is("ghost") or (t.is("->") and follows(s, i, &.{ "(", "", ":" }))) return true;
         if (t.is("->") and follows(s, i, &.{ "", "|" })) return true;
         if (t.is("#") and (follows(s, i, &.{ "[", "blaze", "::", "linear" }) or follows(s, i, &.{ "[", "blaze", "::", "reflect" }) or follows(s, i, &.{ "[", "repr", "(", "soa" }))) return true;
         if (t.is(".") and follows(s, i, &.{"do"})) return true;
@@ -171,7 +173,7 @@ pub fn expandBlazeSource(gpa: A, path_or_name: S, src: S) Error!?[]u8 {
     if (!mayContainBlaze2026(src)) return null;
     var owned: ?[]u8 = null;
     errdefer if (owned) |buf| gpa.free(buf);
-    inline for (.{ @import("comptime_reflect.zig").transform, @import("linear_check.zig").checkAndStrip, @import("union_errors.zig").transform, @import("using_caps.zig").transform }) |pass| {
+    inline for (.{ contracts.transform, @import("comptime_reflect.zig").transform, @import("linear_check.zig").checkAndStrip, @import("union_errors.zig").transform, @import("using_caps.zig").transform }) |pass| {
         if (try pass(gpa, owned orelse src)) |buf| {
             if (owned) |prev| gpa.free(prev);
             owned = buf;
