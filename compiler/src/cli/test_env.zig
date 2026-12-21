@@ -1,6 +1,10 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
+/// Persistent batch executor for callers supplying compiled SFI images.
+pub const sfi_test_runner = @import("../accel/mod.zig").sfi_test_runner;
+
 const Io = std.Io;
 const valid_store = @import("../valid_store.zig");
 const workspace = @import("../sema/workspace.zig");
