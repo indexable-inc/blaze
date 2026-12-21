@@ -283,7 +283,7 @@ fn lowerWorkspaceImpl(
             w.used = false;
             w.ready = false;
         }
-        var wave = Wave{ .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = out.static_end, .type_count = tctx.types.len };
+        var wave = Wave{ .gpa = gpa, .ws = ws, .res = res, .tc = tctx, .out = &out, .opts = opts, .workers = workers, .slots = slots, .start = next, .static_start = @max(16, out.static_end), .type_count = tctx.types.len };
         wave.opts.print_error = false;
         const begin = if (profile) |p| p.now() else 0;
         lease.?.pool.parallelForLpt(pending, &wave, Wave.run);
@@ -373,15 +373,29 @@ const Worker = struct {
 
 const helper_fields = .{ "vec_reserve_fn", "vec_push_fn", "vec_extend_fn", "bytes_eq_fn", "validate_utf8_fn" };
 const Table = struct { item: ItemId, ty: lower.TypeId, count: ?u32 };
-const Discovery = union(enum) { table: Table, known: FnId, item: lower.MonoKey, closure: lower.ClosureCallKey, structural: LoweredModule.StructuralKey, helper: lower.Helper, cached: usize };
+const Discovery = union(enum) { generated, getter: ItemId, table: Table, known: FnId, item: lower.MonoKey, closure: lower.ClosureCallKey, structural: LoweredModule.StructuralKey, helper: lower.Helper, cached: usize };
+const TableRef = struct { key: lower.VtableKey, offset: u32, target: u32 = 0 };
+const StaticData = struct {
+    item: ItemId,
+    value: @import("../demand_lower.zig").ConstRodataVal,
+    target: u32 = 0,
+};
 const Slot = struct {
     id: FnId,
     result: ?ssa.Function = null,
+    statics: @FieldType(LoweredModule, "static_offsets") = .empty,
+    constants: []StaticData = &.{},
+    fixups: []const u32 = &.{},
+    entries: []const ssa.VtableEntry = &.{},
+    lazy: []LoweredModule.LazyVtable = &.{},
+    methods: []const ItemId = &.{},
+    tables: []TableRef = &.{},
     live_slots: @FieldType(LoweredModule, "live_vtable_slots") = .empty,
     static_end: ?u32 = null,
     failure: ?anyerror = null,
     functions: []const ssa.Function = &.{},
     source: *const typeck.TypeContext = undefined,
+    closure_ids: []lower.TypeId = &.{},
     closure_start: usize = 0,
     closures: []lower.ClosureRecord = &.{},
     symbols_from: *const workspace.Workspace = undefined,
@@ -420,7 +434,17 @@ const Wave = struct {
         defer w.slab.reset();
         // Errors and discoveries requiring global state are resolved by the
         // owner at this exact FIFO position, including diagnostic reporting.
-        self.lowerBody(w, slot) catch |err| {
+        self.lowerBody(w, slot, false) catch |err| {
+            if (err == error.RequiresOwner) {
+                // Repeat against an independent module for first-use statics
+                // and inherited closure bounds. Never write the frozen prefix.
+                w.slab.reset();
+                self.lowerBody(w, slot, true) catch |second| {
+                    w.ready = false;
+                    if (second == error.OutOfMemory) slot.failure = second;
+                };
+                return;
+            }
             if (err == error.OutOfMemory) slot.failure = err;
             // A failed resolver can leave an incomplete local nominal type.
             // Keep earlier slots alive but start a fresh snapshot for the next body.
@@ -428,7 +452,7 @@ const Wave = struct {
         };
     }
 
-    fn lowerBody(self: *Wave, w: *Worker, slot: *Slot) !void {
+    fn lowerBody(self: *Wave, w: *Worker, slot: *Slot, isolated: bool) !void {
         const a = w.memory.allocator();
         if (!w.ready) {
             if (!w.used) _ = w.memory.reset(.retain_capacity);
@@ -448,8 +472,8 @@ const Wave = struct {
         }
         const parent = self.out;
         var local = LoweredModule{
-            .wave_parent = parent,
-            .static_end = parent.static_end,
+            .wave_parent = if (isolated) null else parent,
+            .static_end = self.static_start,
             // The Unicode tables are immutable. Mark their global offsets
             // just like inherited constants so relocation skips the local base.
             .char_tables = if (parent.char_tables) |tables| .{
@@ -468,7 +492,23 @@ const Wave = struct {
             .byte_matches_ty = parent.byte_matches_ty,
         };
         slot.closure_start = w.closures.items.len;
-        defer w.closures = local.closures;
+        if (isolated) {
+            local.closures = try w.closures.clone(a);
+            local.static_offsets = try parent.static_offsets.clone(a);
+            local.static_getter_fns = try parent.static_getter_fns.clone(a);
+            var getters = local.static_getter_fns.valueIterator();
+            while (getters.next()) |id| id.* |= published;
+            local.const_rodata_cache = try parent.const_rodata_cache.clone(a);
+            var constants = local.const_rodata_cache.valueIterator();
+            while (constants.next()) |data| switch (data.*) {
+                .none => {},
+                .rodata => |*r| r.off |= published,
+                .slice_getter => |*g| g.fn_id |= published,
+            };
+        }
+        defer if (!isolated) {
+            w.closures = local.closures;
+        };
         for (std.enums.values(lower.Helper)) |h| local.helpers.set(h, inherited(parent.helpers.get(h)));
         inline for (helper_fields) |name| @field(local, name) = inherited(@field(parent, name));
         var scratch = FnScratch{ .arena = &w.slab, .lists = w.lists };
@@ -490,42 +530,62 @@ const Wave = struct {
             .closure => try lowerClosureBody(a, w.ws, self.res, w.tc, &local, spec, abi, self.opts, &scratch),
             .runtime_helper => return,
         }
-        // Vtables and static offsets depend on the global image layout.
-        if (local.module.rodata.items.len >= published or w.tc.types.len >= published or local.static_offsets.count() != 0 or local.vtable_cache.count() != 0 or (local.char_tables != null and parent.char_tables == null)) return;
-        var registered: usize = local.mono_map.count() + local.closure_fn_map.count() + local.structural_fns.count();
-        for (std.enums.values(lower.Helper)) |h| {
-            if (local.helpers.get(h)) |id| {
-                if (id & published == 0) registered += 1;
+        if (isolated) {
+            for (parent.closures.items, local.closures.items[0..parent.closures.items.len]) |*old, *new| {
+                if (old.bound_output != new.bound_output or !std.mem.eql(lower.TypeId, &old.bound_inputs, &new.bound_inputs)) return;
+            }
+            // Retain only newly promoted statics. Ordinary constants can
+            // live at distinct addresses, even across different workers.
+            var data: std.ArrayList(StaticData) = .empty;
+            var constants = local.const_rodata_cache.iterator();
+            while (constants.next()) |entry| switch (entry.value_ptr.*) {
+                .none, .slice_getter => {},
+                .rodata => |r| if (r.mode == .static and r.off & published == 0) {
+                    try data.append(a, .{ .item = entry.key_ptr.*, .value = entry.value_ptr.* });
+                },
+            };
+            slot.constants = data.items;
+            var statics = local.static_offsets.iterator();
+            while (statics.next()) |entry| {
+                if (entry.value_ptr.offset < self.static_start) continue;
+                if (entry.value_ptr.initializer != null or !local.static_getter_fns.contains(entry.key_ptr.*)) return;
+                try slot.statics.put(a, entry.key_ptr.*, entry.value_ptr.*);
             }
         }
-        inline for (helper_fields) |field| {
-            if (@field(local, field)) |id| {
-                if (id & published == 0) registered += 1;
-            }
+        if (local.module.rodata.items.len >= published or w.tc.types.len >= published or (local.char_tables != null and parent.char_tables == null)) return;
+        slot.entries = local.module.vtable_entries.items;
+        slot.lazy = local.lazy_vtables.items;
+        slot.methods = local.lazy_vtable_items.items;
+        slot.tables = try a.alloc(TableRef, local.vtable_cache.count());
+        var vtables = local.vtable_cache.iterator();
+        for (slot.tables) |*ref| {
+            const entry = vtables.next().?;
+            ref.* = .{ .key = entry.key_ptr.*, .offset = entry.value_ptr.* };
         }
+        std.mem.sort(TableRef, slot.tables, {}, struct {
+            fn before(_: void, left: TableRef, right: TableRef) bool {
+                return left.offset < right.offset;
+            }
+        }.before);
         // A constant table getter embeds absolute offsets in the static arena.
         // Reserve against the frozen watermark and validate it at commit.
-        if (local.static_end != parent.static_end) {
-            if (local.static_getter_fns.count() != 0) return;
-            var tables = local.const_rodata_cache.valueIterator();
-            const before = registered;
-            while (tables.next()) |data| if (data.* == .slice_getter) {
-                registered += 1;
-            };
-            if (before == registered) return;
+        if (local.static_end != self.static_start) {
             slot.static_end = local.static_end;
         }
         slot.functions = local.module.functions.items;
-        if (local.lazy_vtables.items.len != 0 or local.module.vtable_entries.items.len != 0 or local.fn_specs.items.len != registered or local.args_iter_ty != parent.args_iter_ty or local.args_os_iter_ty != parent.args_os_iter_ty or local.byte_matches_ty != parent.byte_matches_ty) return;
+        if (local.args_iter_ty != parent.args_iter_ty or local.args_os_iter_ty != parent.args_os_iter_ty or local.byte_matches_ty != parent.byte_matches_ty) return;
         // The body uses a slot index, independent of the final table layout.
         // Replay first uses against all tables visible at this FIFO position.
         slot.live_slots = local.live_vtable_slots;
         // The next job can grow the closure list before the owner joins.
         // Capture arrays remain in this wave's arena, independent of the list.
         slot.closures = try a.dupe(lower.ClosureRecord, local.closures.items[slot.closure_start..]);
+        slot.closure_ids = try a.alloc(lower.TypeId, slot.closures.len);
+        @memset(slot.closure_ids, typeck.TY_ERROR);
         slot.symbols_from = w.ws;
         slot.source = w.tc;
         slot.keys = try a.alloc(Discovery, local.fn_specs.items.len);
+        @memset(slot.keys, .generated);
         slot.ids = try a.alloc(FnId, slot.keys.len);
         slot.specs = try a.alloc(?*const MonoFnSpec, slot.keys.len);
         @memset(slot.specs, null);
@@ -561,17 +621,37 @@ const Wave = struct {
             }
         }
         if (slot.static_end != null) {
+            var getters = local.static_getter_fns.iterator();
+            while (getters.next()) |entry| if (entry.value_ptr.* & published == 0) {
+                slot.keys[entry.value_ptr.*] = .{ .getter = entry.key_ptr.* };
+            };
             var tables = local.const_rodata_cache.iterator();
             while (tables.next()) |entry| switch (entry.value_ptr.*) {
-                .slice_getter => |getter| slot.keys[getter.fn_id] = .{ .table = .{ .item = entry.key_ptr.*, .ty = getter.ty, .count = getter.count } },
+                .slice_getter => |getter| if (getter.fn_id & published == 0) {
+                    slot.keys[getter.fn_id] = .{ .table = .{ .item = entry.key_ptr.*, .ty = getter.ty, .count = getter.count } };
+                },
                 .none, .rodata => {},
             };
         }
+        for (slot.keys, local.fn_specs.items) |key, spec_row| {
+            if (key == .generated and spec_row.kind != .runtime_helper) return;
+            if (spec_row.kind == .closure and spec_row.param_len > 4 + @as(usize, @intFromBool(spec_row.closure_abi != .function_pointer))) return;
+        }
         slot.data = local.module.rodata.items;
-        slot.alignment = local.module.rodata_alignment;
+        slot.alignment = @max(local.module.rodata_alignment, if (slot.entries.len + slot.lazy.len > 0) @as(u32, 4) else 1);
         slot.externs = local.module.extern_syms.items;
         slot.symbols = try a.alloc(u32, slot.externs.len);
-        slot.result = try finishBuilderFromArena(&scratch.builder, self.gpa);
+        // Scan the large bodies while their instructions are still hot.
+        // The owner only visits instructions that carry a relocatable ID.
+        var result = try finishBuilderFromArena(&scratch.builder, self.gpa);
+        errdefer result.deinit(self.gpa);
+        var fixups: std.ArrayList(u32) = .empty;
+        for (result.insts.items(.op), 0..) |op, i| switch (op) {
+            .call, .fn_ptr, .str_ptr, .extern_addr => try fixups.append(a, @intCast(i)),
+            else => {},
+        };
+        slot.fixups = fixups.items;
+        slot.result = result;
     }
 
     // A signature may cross the join only if all IDs belong to the frozen
@@ -608,22 +688,36 @@ const Wave = struct {
     }
 
     fn importType(self: *Wave, slot: *Slot, ty: lower.TypeId) !?lower.TypeId {
-        // A closure can be a generic argument. Mark its local ID until all
-        // keys have passed validation and the owner can assign the final ID.
-        if (ty >= self.type_count) for (slot.closures) |record| {
-            if (ty == record.closure_ty) return record.closure_ty | published;
-        };
         const src = slot.source;
         if (ty < self.type_count) return ty;
         if (ty >= src.types.len) return null;
         const row = src.types.get(ty);
-        // A reference may wrap a newly instantiated nominal type. Only
-        // recurse down older IDs, never through a cycle or local closure.
-        if ((row.tag == .ref_imm or row.tag == .ref_mut) and row.b == 0 and row.a < ty and row.a >= self.type_count and
-            (src.types.items(.tag)[row.a] == .struct_ty or src.types.items(.tag)[row.a] == .enum_ty))
-        {
+        if (row.tag == .dyn_trait or row.tag == .string_ty) {
+            const name: SymId = @fromBackingInt(@intCast(row.a));
+            const sym = if (row.a < slot.symbols_from.interner.first_local) name else try self.ws.interner.intern(self.gpa, slot.symbols_from.interner.get(name));
+            if (row.tag == .string_ty) return try self.tc.internOwnedBuffer(self.gpa, sym);
+            // Iterator encodes an associated type here, other traits a resolver item.
+            if (src.dynIteratorItem(slot.symbols_from, ty)) |item_ty| {
+                if (item_ty >= ty) return null;
+                const mapped = try self.importType(slot, item_ty) orelse return null;
+                self.tc.iterator_sym = sym;
+                return try self.tc.internDynTrait(self.gpa, sym, mapped);
+            }
+            return try self.tc.internDynTrait(self.gpa, sym, if (row.b == 0) null else row.b - 1);
+        }
+        if (row.tag == .closure_ty) {
+            const index = row.a -| slot.closure_start;
+            if (row.a < slot.closure_start or index >= slot.closures.len or slot.closures[index].closure_ty != ty or slot.closure_ids[index] == typeck.TY_ERROR) return null;
+            return slot.closure_ids[index];
+        }
+        if ((row.tag == .result_ty or row.tag == .map_ty) and row.a < ty and row.b < ty) {
+            const left = try self.importType(slot, row.a) orelse return null;
+            const right = try self.importType(slot, row.b) orelse return null;
+            return try @import("../../typeck/intern.zig").internRaw(self.tc, self.gpa, row.tag, left, right);
+        }
+        if ((row.tag == .option_ty or row.tag == .ref_imm or row.tag == .ref_mut or row.tag == .ptr_const or row.tag == .ptr_mut or row.tag == .box_ty) and row.a < ty and row.a >= self.type_count) {
             const inner = try self.importType(slot, row.a) orelse return null;
-            return try self.tc.internRef(self.gpa, inner, row.tag == .ref_mut);
+            return try @import("../../typeck/intern.zig").internRaw(self.tc, self.gpa, row.tag, inner, row.b);
         }
         if (row.tag != .struct_ty and row.tag != .enum_ty)
             return self.tc.importLowerType(self.gpa, src, self.type_count, ty);
@@ -631,16 +725,38 @@ const Wave = struct {
         // Recreate nominal instances by their declaration and arguments.
         // Never publish a worker's layout indices or anonymous structures.
         const item = if (row.tag == .struct_ty) src.structs.items(.item_id)[row.a] else src.enums.items(.item_id)[row.a];
-        if (item >= self.res.items.len) return null;
+        if (item >= self.res.items.len) {
+            if (row.tag != .struct_ty) return null;
+            for (std.enums.values(resolve.HostType)) |kind| if (src.hostType(kind) == ty) return try self.tc.internHost(self.gpa, self.ws, kind);
+            const fields = src.structs.get(row.a);
+            if (fields.field_len == 0) return null;
+            const inner = src.fields.items(.ty)[fields.field_start + fields.field_len - 1];
+            if (inner >= ty) return null;
+            var host = typeck.GenericTypeKey{ .item_id = NONE };
+            host.setTypeArg(0, inner);
+            for (0..3) |kind| {
+                host.const_args[0] = kind;
+                if (src.generic_type_cache.get(host) != ty) continue;
+                const mapped = try self.importType(slot, inner) orelse return null;
+                return switch (kind) {
+                    0 => try self.tc.internBufReader(self.gpa, self.ws, mapped),
+                    1 => try self.tc.internTake(self.gpa, self.ws, mapped),
+                    2 => try self.tc.internBufWriter(self.gpa, self.ws, mapped),
+                    else => unreachable,
+                };
+            }
+            return null;
+        }
         var subst = if (row.tag == .struct_ty) src.structs.items(.subst)[row.a] else src.enums.items(.subst)[row.a];
         if (subst.aliases != null or subst.self_owner_sym != self.res.items.items(.name)[item]) return null;
         var key = typeck.GenericTypeKey{ .item_id = item };
         for (subst.args[0..subst.len], 0..) |arg, i| key.setTypeArg(i, arg);
         for (subst.const_args[0..subst.const_len], 0..) |arg, i| key.setConstArg(i, arg);
-        if (src.lookupGeneric(key) != ty) return null;
+        if (src.generic_type_cache.get(key) != ty) return null;
         const interner = &slot.symbols_from.interner;
         for (subst.args[0..subst.len], 0..) |*arg, i| {
-            arg.* = try self.tc.importLowerType(self.gpa, src, self.type_count, arg.*) orelse return null;
+            if (arg.* >= ty) return null;
+            arg.* = try self.importType(slot, arg.*) orelse return null;
             key.setTypeArg(i, arg.*);
         }
         for (subst.params[0..subst.len]) |*sym| if (sym.index() >= interner.first_local) {
@@ -654,17 +770,55 @@ const Wave = struct {
     }
 
     fn publish(self: *Wave, slot: *Slot) !bool {
-        if (slot.static_end != null and self.out.static_end != self.static_start) return false;
+        // A nonzero local origin keeps the builder from folding gep(0).
+        // Preserve alignment when placing a worker's arena after earlier slots.
+        const shift = std.mem.alignForward(u32, self.out.static_end -| self.static_start, 16);
+        if (slot.static_end) |end| {
+            if (end + shift > LoweredModule.static_capacity) return false;
+            var needs_storage = false;
+            for (slot.keys) |*key| switch (key.*) {
+                .getter => |item| if (self.out.static_getter_fns.get(item)) |old| {
+                    key.* = .{ .known = old };
+                } else {
+                    needs_storage = true;
+                },
+                .table => |table| if (self.out.const_rodata_cache.get(table.item)) |old| {
+                    if (old != .slice_getter) return false;
+                    key.* = .{ .known = old.slice_getter.fn_id };
+                } else {
+                    needs_storage = true;
+                },
+                .known, .generated, .closure, .structural, .item, .helper, .cached => {},
+            };
+            if (!needs_storage) slot.static_end = null;
+        }
+        for (slot.tables) |*ref| {
+            ref.key.concrete_ty = try self.importType(slot, ref.key.concrete_ty) orelse return false;
+            ref.key.trait_ty = try self.importType(slot, ref.key.trait_ty) orelse return false;
+        }
+        for (slot.constants) |*entry| {
+            const data = &entry.value.rodata;
+            data.ty = try self.importType(slot, data.ty) orelse return false;
+        }
         const first = self.out.closures.items.len;
         const src = slot.source;
-        for (slot.closures) |*record| {
-            if (record.macro_ast != null or record.subst.aliases != null or record.use_aliases.items.len != 0 or record.self_ty >= self.type_count or record.subst.self_ty >= self.type_count) return false;
+        for (slot.closures, 0..) |*record, index| {
+            if (record.macro_ast != null or record.subst.aliases != null or record.self_ty >= self.type_count or record.subst.self_ty >= self.type_count) return false;
+            const prefix = slot.symbols_from.interner.first_local;
+            for (record.use_aliases.items) |alias| {
+                if (alias.name.index() >= prefix) return false;
+                switch (alias.target) {
+                    .item => {},
+                    .builtin => |b| if (b.name.index() >= prefix or b.namespace.index() >= prefix) return false,
+                }
+            }
             for (record.subst.args[0..record.subst.len]) |ty| if (ty >= self.type_count) return false;
             for (record.local_glob_enums.items) |ty| if (ty >= self.type_count) return false;
-            for (&record.bound_inputs) |*ty| ty.* = try self.tc.importLowerType(self.gpa, src, self.type_count, ty.*) orelse return false;
-            record.bound_output = try self.tc.importLowerType(self.gpa, src, self.type_count, record.bound_output) orelse return false;
+            for (&record.bound_inputs) |*ty| ty.* = try self.importType(slot, ty.*) orelse return false;
+            record.bound_output = try self.importType(slot, record.bound_output) orelse return false;
             if (record.parse_target) |target| {
-                record.parse_target = try self.tc.importLowerType(self.gpa, src, self.type_count, target) orelse return false;
+                record.parse_target = try self.importType(slot, target) orelse return false;
+                slot.closure_ids[index] = try self.tc.internClosure(self.gpa, @intCast(first + index), record.env_struct_ty);
                 continue;
             }
             var names: [64]SymId = undefined;
@@ -673,18 +827,18 @@ const Wave = struct {
             if (n > names.len) return false;
             const start = src.structs.items(.field_start)[src.types.items(.a)[record.env_struct_ty]];
             for (record.captures.items, 0..) |*capture, i| {
-                capture.ty = try self.tc.importLowerType(self.gpa, src, self.type_count, capture.ty) orelse return false;
+                capture.ty = try self.importType(slot, capture.ty) orelse return false;
                 if (capture.name.index() >= slot.symbols_from.interner.first_local) capture.name = try self.ws.interner.intern(self.gpa, slot.symbols_from.interner.get(capture.name));
                 names[i] = capture.name;
-                types[i] = try self.tc.importLowerType(self.gpa, src, self.type_count, src.fields.items(.ty)[start + i]) orelse return false;
+                types[i] = try self.importType(slot, src.fields.items(.ty)[start + i]) orelse return false;
             }
             record.env_struct_ty = try self.tc.createAnonStruct(self.gpa, try self.ws.interner.intern(self.gpa, "__closure_env"), names[0..n], types[0..n]);
+            slot.closure_ids[index] = try self.tc.internClosure(self.gpa, @intCast(first + index), record.env_struct_ty);
         }
         for (slot.keys) |*discovery| switch (discovery.*) {
-            .known, .helper, .cached => {},
+            .getter, .generated, .known, .helper, .cached => {},
             .table => |*key| {
-                if (self.out.const_rodata_cache.contains(key.item)) return false;
-                key.ty = try self.tc.importLowerType(self.gpa, src, self.type_count, key.ty) orelse return false;
+                key.ty = try self.importType(slot, key.ty) orelse return false;
             },
             .structural => |*key| key.ty = try self.importType(slot, key.ty) orelse return false,
             .item => |*key| {
@@ -700,39 +854,33 @@ const Wave = struct {
         try self.out.closures.ensureUnusedCapacity(self.gpa, slot.closures.len);
         for (slot.closures, 0..) |record, i| {
             var copy = record;
-            copy.closure_ty = try self.tc.internClosure(self.gpa, @intCast(first + i), copy.env_struct_ty);
-            copy.use_aliases = .empty;
+            copy.closure_ty = slot.closure_ids[i];
+            copy.use_aliases = try record.use_aliases.clone(self.gpa);
+            errdefer copy.use_aliases.deinit(self.gpa);
             copy.captures = try record.captures.clone(self.gpa);
             errdefer copy.captures.deinit(self.gpa);
             copy.local_glob_enums = try record.local_glob_enums.clone(self.gpa);
             self.out.closures.appendAssumeCapacity(copy);
-            for (slot.keys) |*entry| switch (entry.*) {
-                .known, .helper, .cached, .table => {},
-                .structural => |*key| {
-                    if (key.ty == (record.closure_ty | published)) key.ty = copy.closure_ty;
-                },
-                .item => |*key| {
-                    if (key.self_ty == (record.closure_ty | published)) key.self_ty = copy.closure_ty;
-                    for (&key.type_args) |*ty| {
-                        if (ty.* == (record.closure_ty | published)) ty.* = copy.closure_ty;
-                    }
-                },
-                .closure => |*key| {
-                    if (key.ret_ty == (record.closure_ty | published)) key.ret_ty = copy.closure_ty;
-                    for (&key.arg_tys) |*ty| {
-                        if (ty.* == (record.closure_ty | published)) ty.* = copy.closure_ty;
-                    }
-                },
-            };
         }
-        if (slot.static_end) |end| self.out.static_end = end;
+        if (slot.static_end) |end| {
+            self.out.static_end = end + shift;
+            var statics = slot.statics.iterator();
+            while (statics.next()) |entry| {
+                if (self.out.static_offsets.contains(entry.key_ptr.*)) continue;
+                try self.out.static_offsets.put(self.gpa, entry.key_ptr.*, .{ .offset = entry.value_ptr.offset + shift });
+            }
+        }
         const module = &self.out.module;
         const start = module.functions.items.len;
         for (slot.keys, slot.ids, slot.functions, slot.specs) |discovery, *id, *func, signature| id.* = switch (discovery) {
+            .getter => |item| blk: {
+                const new = try self.addGetter(func, item, "static", shift);
+                try self.out.static_getter_fns.put(self.gpa, item, new);
+                break :blk new;
+            },
+            .generated => try self.addHelper(func),
             .table => |table| blk: {
-                const name = try self.ws.interner.intern(self.gpa, func.name);
-                const new = try self.addHelper(func);
-                module.functions.items[new].name = self.ws.interner.get(name);
+                const new = try self.addGetter(func, table.item, "const", shift);
                 try self.out.const_rodata_cache.put(self.gpa, table.item, .{ .slice_getter = .{ .ty = table.ty, .count = table.count, .fn_id = new } });
                 break :blk new;
             },
@@ -758,6 +906,44 @@ const Wave = struct {
             .item => |key| self.out.mono_map.get(key) orelse if (signature) |spec| try self.registerResolved(key, spec) else try lower_traits.ensureMonoFnWithConsts(self.gpa, self.ws, self.res, self.tc, self.out, key.item_id, key.self_ty, key.type_args, key.const_args),
             .closure => |key| try lower.ensureClosureFn(self.gpa, self.ws, self.res, self.tc, self.out, key.closure_id, &key.arg_tys, key.ret_ty, key.abi),
         };
+        const base = try module.addAlignedRodata(self.gpa, slot.data, slot.alignment);
+        for (slot.constants) |*entry| {
+            const cached = try self.out.const_rodata_cache.getOrPut(self.gpa, entry.item);
+            if (!cached.found_existing) {
+                cached.value_ptr.* = entry.value;
+                cached.value_ptr.rodata.off += base;
+            }
+            entry.target = cached.value_ptr.rodata.off;
+        }
+        for (slot.tables) |*ref| {
+            const entry = try self.out.vtable_cache.getOrPut(self.gpa, ref.key);
+            if (!entry.found_existing) entry.value_ptr.* = base + ref.offset;
+            ref.target = entry.value_ptr.*;
+        }
+        // Lazy slots are materialized exactly once, regardless of whether
+        // the call or the coercion appeared first in the FIFO.
+        for (slot.lazy) |vt| {
+            for (slot.tables) |ref| {
+                if (ref.offset != vt.rodata_start or ref.target != base + ref.offset) continue;
+                var copy = vt;
+                copy.concrete_ty = ref.key.concrete_ty;
+                copy.rodata_start = ref.target;
+                copy.items_start = @intCast(self.out.lazy_vtable_items.items.len);
+                const items = slot.methods[vt.items_start..][0..vt.items_len];
+                try self.out.lazy_vtable_items.appendSlice(self.gpa, items);
+                try self.out.lazy_vtables.append(self.gpa, copy);
+                for (items, 0..) |item, i| {
+                    const index: u32 = @intCast(i);
+                    if (!self.out.live_vtable_slots.contains(.{ .trait_item = vt.trait_item, .slot = index })) continue;
+                    const callee = try ensureMonoFn(self.gpa, self.ws, self.res, self.tc, self.out, item, copy.concrete_ty, @splat(typeck.TY_ERROR));
+                    try module.vtable_entries.append(self.gpa, .{ .rodata_offset = copy.rodata_start + index * 4, .callee = callee });
+                }
+            }
+        }
+        entries: for (slot.entries) |entry| {
+            for (slot.lazy) |vt| if (entry.rodata_offset -% vt.rodata_start < vt.items_len * 4) continue :entries;
+            try module.vtable_entries.append(self.gpa, .{ .rodata_offset = base + entry.rodata_offset, .callee = if (entry.callee & published != 0) entry.callee & ~published else slot.ids[entry.callee] });
+        }
         var live = slot.live_slots.keyIterator();
         while (live.next()) |key| {
             if ((try self.out.live_vtable_slots.getOrPut(self.gpa, key.*)).found_existing) continue;
@@ -768,15 +954,44 @@ const Wave = struct {
                 try module.vtable_entries.append(self.gpa, .{ .rodata_offset = vt.rodata_start + key.slot * 4, .callee = callee });
             }
         }
-        const base = try module.addAlignedRodata(self.gpa, slot.data, slot.alignment);
         for (slot.externs, slot.symbols) |name, *id| id.* = try module.internExternSym(self.gpa, name);
         for (module.functions.items[start..]) |*func| if (func.insts.len > 0) {
-            relocate(slot, func, base);
+            relocate(slot, func, base, false);
         };
-        relocate(slot, &slot.result.?, base);
+        relocate(slot, &slot.result.?, base, true);
         module.functions.items[slot.id] = slot.result.?;
         slot.result = null;
         return true;
+    }
+
+    // Getter arena addresses are gep(atomic_load(global_addr(24)), offset).
+    // Only the direct index is an arena relocation. Field/guard offsets are
+    // relative to that pointer and constants have dedicated instruction slots.
+    fn rebaseGetter(func: *ssa.Function, shift: u32) void {
+        if (shift == 0) return;
+        const insts = func.insts.slice();
+        const ops = insts.items(.op);
+        const lhs = insts.items(.lhs);
+        for (ops, lhs, insts.items(.rhs)) |op, base, index| {
+            if (op != .gep or ops[base] != .atomic_load) continue;
+            const global = lhs[base];
+            if (ops[global] != .global_addr or lhs[global] != 24) continue;
+            std.debug.assert(ops[index] == .const_u64);
+            lhs[index] += shift;
+        }
+    }
+
+    // Runtime helpers have literal names. Getter names come from a growing
+    // worker interner, so rebuild them from their durable identity.
+    fn addGetter(self: *Wave, func: *const ssa.Function, item: ItemId, comptime kind: []const u8, shift: u32) !FnId {
+        try self.out.getter_names.ensureUnusedCapacity(self.gpa, 1);
+        const name = try std.fmt.allocPrint(self.gpa, "__blaze_" ++ kind ++ "_{d}", .{item});
+        self.out.getter_names.appendAssumeCapacity(name);
+        const id = try self.addHelper(func);
+        const copy = &self.out.module.functions.items[id];
+        copy.name = name;
+        rebaseGetter(copy, shift);
+        return id;
     }
 
     fn addHelper(self: *Wave, func: *const ssa.Function) !FnId {
@@ -784,12 +999,19 @@ const Wave = struct {
         const copy = try @import("../../../ir/verify_packet.zig").cloneFunction(self.gpa, func);
         return appendRuntimeHelper(self.gpa, self.out, copy, func.param_count, func.ret_type);
     }
-    fn relocate(slot: *Slot, func: *ssa.Function, base: u32) void {
+    fn relocate(slot: *Slot, func: *ssa.Function, base: u32, comptime body: bool) void {
         const insts = func.insts.slice();
-        for (insts.items(.op), insts.items(.aux), insts.items(.lhs)) |op, *aux, *lhs| {
-            switch (op) {
+        for (0..if (body) slot.fixups.len else func.insts.len) |index| {
+            const i = if (body) slot.fixups[index] else index;
+            const aux = &insts.items(.aux)[i];
+            const lhs = &insts.items(.lhs)[i];
+            switch (insts.items(.op)[i]) {
                 .call, .fn_ptr => aux.* = if (aux.* & published != 0) aux.* & ~published else slot.ids[aux.*],
-                .str_ptr => lhs.* = if (lhs.* & published != 0) lhs.* & ~published else lhs.* + base,
+                .str_ptr => lhs.* = if (lhs.* & published != 0) lhs.* & ~published else for (slot.tables) |ref| {
+                    if (lhs.* == ref.offset) break ref.target;
+                } else for (slot.constants) |entry| {
+                    if (lhs.* == entry.value.rodata.off) break entry.target;
+                } else lhs.* + base,
                 .extern_addr => lhs.* = slot.symbols[lhs.*],
                 else => {},
             }

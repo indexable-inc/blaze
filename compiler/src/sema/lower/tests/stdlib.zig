@@ -552,3 +552,85 @@ test "sibling imports through a parent glob preserve type and constant bindings"
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 1);
 }
+
+test "lower wavefront publishes shared statics once" {
+    const driver = @import("../core/driver.zig");
+    const gpa = std.heap.smp_allocator;
+    const source = comptime blk: {
+        var text: []const u8 =
+            \\static DATA: [i32; 2] = [7, 9];
+            \\static mut LEFT: i32 = 11;
+            \\static mut RIGHT: i32 = 13;
+            \\fn main() -> i32 { a()+b()+c()+d()+e()+f()+g()+h()+i()+j()+k()+l()+m()+n()+o()+p() }
+        ;
+        for ("abcdefghijklmnop") |letter| {
+            text = text ++ "\nfn " ++ &[_]u8{letter} ++ "() -> i32 { unsafe { DATA[0] + LEFT + RIGHT } }";
+        }
+        break :blk text;
+    };
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "wave_statics", source, .{});
+    defer ws.deinit(gpa);
+    var res = try root.resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try root.typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var profile = driver.Profile{ .io = std.testing.io };
+    var out = try driver.lowerWithRoots(gpa, &ws, &res, &tc, .{ .jobs = 4 }, null, &profile);
+    defer out.deinit(gpa);
+    try std.testing.expect(profile.waves > 0);
+    try std.testing.expectEqual(0, profile.retries);
+    try std.testing.expectEqual(2, out.static_offsets.count());
+    try std.testing.expectEqual(2, out.static_getter_fns.count());
+    try std.testing.expectEqual(1, out.const_rodata_cache.count());
+    var constants = out.const_rodata_cache.valueIterator();
+    const offset = constants.next().?.rodata.off;
+    var getters = out.static_getter_fns.valueIterator();
+    const targets = [_]root.FnId{ getters.next().?.*, getters.next().?.* };
+    var uses = [_]usize{ 0, 0, 0 };
+    for (out.module.functions.items) |func| {
+        const insts = func.insts.slice();
+        for (insts.items(.op), insts.items(.lhs), insts.items(.aux)) |op, lhs, aux| {
+            if (op == .str_ptr and lhs == offset) uses[0] += 1;
+            if (op == .call) for (targets, 1..) |target, i| {
+                if (aux == target) uses[i] += 1;
+            };
+        }
+    }
+    try std.testing.expectEqual([_]usize{ 16, 16, 16 }, uses);
+    try @import("../../../ir/opt.zig").validateModule(gpa, &out.module);
+}
+
+test "lower wavefront relocates iterator item types and generated next functions" {
+    const driver = @import("../core/driver.zig");
+    const gpa = std.heap.smp_allocator;
+    const source = comptime blk: {
+        var text: []const u8 =
+            \\struct Part { start: i32 }
+            \\fn part(x: i32) -> Result<Part, i32> { Ok(Part { start: x }) }
+            \\fn first<I: Iterator<Item=Result<Part, i32>>>(mut it: I) -> i32 {
+            \\    let value = match it.next() { Some(value) => value, None => return 0 }; match value { Ok(part) => part.start, Err(_) => 0 }
+            \\}
+            \\fn main() -> i32 { a()+b()+c()+d()+e()+f()+g()+h()+i()+j()+k()+l()+m()+n()+o()+p() }
+        ;
+        for ("abcdefghijklmnop") |letter| {
+            text = text ++ "\nfn " ++ &[_]u8{letter} ++ "() -> i32 { first((1i32..3i32).map(|x| part(x))) }";
+        }
+        break :blk text;
+    };
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "wave_iterator", source, .{});
+    defer ws.deinit(gpa);
+    var res = try root.resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try root.typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var profile = driver.Profile{ .io = std.testing.io };
+    var out = try driver.lowerWithRoots(gpa, &ws, &res, &tc, .{ .jobs = 4 }, null, &profile);
+    defer out.deinit(gpa);
+    try std.testing.expect(profile.waves > 0);
+    try std.testing.expectEqual(0, profile.retries);
+    try std.testing.expectEqual(16, out.module.vtable_entries.items.len);
+    for (out.module.vtable_entries.items) |entry| {
+        try std.testing.expectEqualStrings("__blaze_lazy_iter_next", out.module.functions.items[entry.callee].name);
+    }
+    try @import("../../../ir/opt.zig").validateModule(gpa, &out.module);
+}
