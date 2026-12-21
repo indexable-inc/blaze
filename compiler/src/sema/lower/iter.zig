@@ -621,7 +621,7 @@ fn unitStride(self: *FnLowerer, spec: IterSpec) bool {
 }
 
 fn checkReverse(self: *FnLowerer, spec: IterSpec) !void {
-    if (spec.cycle or spec.flat_map != null or (spec.mode != .elements and spec.mode != .chunks)) return error.UnsupportedConstruct;
+    if (spec.cycle or spec.flat_map != null or (spec.mode != .elements and spec.mode != .chunks and spec.mode != .windows)) return error.UnsupportedConstruct;
     switch (spec.builtin) {
         .none, .chars, .char_indices, .chain => {},
         else => return error.UnsupportedConstruct,
@@ -732,7 +732,7 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     if (args.len == 0 and eql(u8, name, "len")) {
         if (previous) |spec| {
             if (spec.builtin == .none and spec.next_fn == null and spec.last == null and
-                (spec.mode == .elements or spec.mode == .chunks) and !spec.cycle and spec.flat_map == null and spec.set_op == null)
+                (spec.mode == .elements or spec.mode == .chunks or spec.mode == .windows) and !spec.cycle and spec.flat_map == null and spec.set_op == null)
             {
                 return Val{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = try remainingItems(self, spec) };
             }
@@ -1045,7 +1045,11 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
         if (self.recovering and width_arg.ty == typeck.TY_ERROR) return try self.poisonVal();
         const width = try self.toScalar(width_arg);
         try self.emitBoundsCheck(try self.b.cmp(.cmp_ne, width, try self.b.constU64(0)));
-        if (is_chunks and !partial_chunks) {
+        if (is_windows) {
+            const len = spec.source.len;
+            const count = try self.b.add(try self.b.sub(len, width), try self.b.constU64(1));
+            try self.b.writeVar(spec.end, self.b.current_block, try self.b.select(.u64, try self.b.cmp(.cmp_ule, width, len), count, try self.b.constU64(0)));
+        } else if (!partial_chunks) {
             const len = spec.source.len;
             try self.b.writeVar(spec.end, self.b.current_block, try self.b.sub(len, try self.b.urem(len, width)));
         }
@@ -1563,15 +1567,18 @@ pub fn dropDequeIterator(self: *FnLowerer, spec: IterSpec) anyerror!void {
 pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, hint: TypeId) anyerror!Val {
     var spec = spec_in;
     // Give tuple expressions their field types before the map closure chooses a layout.
+    const fallible_collect = consumer == .collect and hint < self.tctx.types.len and self.tctx.types.items(.tag)[hint] == .result_ty;
     const destination = switch (consumer) {
         .extend => |dest| dest.ty,
-        .collect => hint,
+        .collect => if (fallible_collect) self.tctx.types.items(.a)[hint] else hint,
         else => typeck.TY_ERROR,
     };
     if (destination < self.tctx.types.len) switch (self.tctx.types.items(.tag)[destination]) {
         .vec_ty, .set_ty => {
             const elem = self.tctx.types.items(.a)[destination];
-            if (elem != typeck.TY_ERROR) spec.item_hint = elem;
+            if (fallible_collect) {
+                spec.item_hint = try self.tctx.internResult(self.gpa, elem, self.tctx.types.items(.b)[hint]);
+            } else if (elem != typeck.TY_ERROR) spec.item_hint = elem;
         },
         else => {},
     };
@@ -1591,6 +1598,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
     }
     var state: Val = .{ .kind = .void_val, .ty = typeck.TY_VOID };
     var fold_join: ?BlockId = null;
+    var collected: ?Val = null;
     const has_accumulator = consumer == .fold and consumer.fold.init != null;
     if (has_accumulator) {
         const init_hint = if (!consumer.fold.fallible) hint else if (hint < self.tctx.types.len) switch (self.tctx.types.items(.tag)[hint]) {
@@ -1624,7 +1632,7 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
     if (consumer == .product or consumer == .all) try self.b.writeVar(acc, self.b.current_block, try self.b.constU64(1));
     var result: Val = .{ .kind = .void_val, .ty = typeck.TY_VOID };
     if (consumer == .collect) {
-        const target = if (hint < self.tctx.types.len) hint else typeck.TY_ERROR;
+        const target = if (destination < self.tctx.types.len) destination else typeck.TY_ERROR;
         result = switch (self.tctx.types.items(.tag)[target]) {
             .map_ty, .set_ty, .string_ty => try self.newBuffer(target),
             .vec_ty => if (self.isDeque(target)) try self.newBuffer(target) else try self.newVec(typeck.TY_U8),
@@ -1823,13 +1831,14 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
             .windows => |win_n| {
                 const i = try self.b.readVar(spec.index, header);
                 const end = try self.b.readVar(spec.end, header);
-                const rem = try self.b.sub(end, i);
-                const has = try self.b.bitAnd(try self.b.cmp(.cmp_ule, i, end), try self.b.cmp(.cmp_ule, win_n, rem));
+                const has = try self.b.cmp(.cmp_ult, i, end);
                 try self.b.branch(has, body, done);
                 self.b.switchToBlock(body);
                 try self.b.sealBlock(body);
-                try self.b.writeVar(spec.index, body, try self.b.add(i, try self.b.constU64(1)));
-                item = .{ .kind = .slice, .ty = slice_ty, .val = try self.b.gep(sequence.val, i, elem_stride), .len = win_n };
+                const one = try self.b.constU64(1);
+                const pos = if (spec.reverse) try self.b.sub(end, one) else i;
+                try self.b.writeVar(if (spec.reverse) spec.end else spec.index, body, if (spec.reverse) pos else try self.b.add(i, one));
+                item = .{ .kind = .slice, .ty = slice_ty, .val = try self.b.gep(sequence.val, pos, elem_stride), .len = win_n };
             },
             .whitespace => {
                 const i = try self.b.readVar(spec.index, header);
@@ -2055,6 +2064,30 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
             _ = try self.iterCallable(node).invoke(self, item, typeck.TY_VOID);
         },
         .collect => {
+            if (fallible_collect) {
+                if (self.tctx.types.items(.tag)[item.ty] != .result_ty) return error.UnsupportedConstruct;
+                const ok = self.tctx.types.items(.a)[item.ty];
+                const err = self.tctx.types.items(.b)[item.ty];
+                if (self.tctx.types.items(.tag)[result.ty] == .vec_ty and !self.isDeque(result.ty))
+                    result.ty = try self.tctx.internVec(self.gpa, ok);
+                const out_ty = try self.tctx.internResult(self.gpa, result.ty, err);
+                const layout = self.tctx.layoutOf(out_ty);
+                const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+                collected = .{ .kind = .agg_ptr, .ty = out_ty, .val = slot };
+                const failed = try self.b.createBlock();
+                const advance = try self.b.createBlock();
+                fold_join = try self.b.createBlock();
+                try self.b.branch(try self.b.load64(item.val, 0), failed, advance);
+                self.b.switchToBlock(failed);
+                try self.b.sealBlock(failed);
+                try self.b.store64(slot, try self.b.constU64(1), 0);
+                if (err != typeck.TY_VOID) try self.emitStoreTyped(slot, 8, err, try self.emitLoadTyped(item.val, 8, err));
+                try self.dropValue(result);
+                try self.b.jump(fold_join.?);
+                self.b.switchToBlock(advance);
+                try self.b.sealBlock(advance);
+                item = try self.emitLoadTyped(item.val, 8, ok);
+            }
             // A map can yield another local iterator. Its marker only identifies
             // SSA state here, so move each row into a cursor before storing it.
             if (self.iterators.contains(item.val)) {
@@ -2115,6 +2148,14 @@ pub fn consumeIterator(self: *FnLowerer, spec_in: IterSpec, consumer: Consumer, 
         .fold => |fold| !fold.fallible,
         .next, .nth, .find, .any, .all, .position, .rposition => false,
     }) try self.dropDequeIterator(spec);
+    if (collected) |out| {
+        try self.b.store64(out.val, try self.b.constU64(0), 0);
+        try self.emitStoreTyped(out.val, 8, result.ty, result);
+        try self.b.jump(fold_join.?);
+        self.b.switchToBlock(fold_join.?);
+        try self.b.sealBlock(fold_join.?);
+        return out;
+    }
     if (consumer == .fold) {
         const final = if (has_accumulator) try self.emitLoadTyped(state.val, 0, state.ty) else state;
         const join = fold_join orelse return final;

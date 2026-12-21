@@ -544,6 +544,79 @@ pub fn emitEqBody(self: *FnLowerer, lv: Val, rv: Val) anyerror!ValueId {
     }
     if (self.tctx.isFloat(ty)) return self.b.cmp(.fcmp_eq, lv.val, rv.val);
     switch (tag) {
+        .map_ty, .set_ty => {
+            const layout = try self.collectionLayout(ty);
+            const key_ty = self.tctx.types.items(.a)[ty];
+            const b = &self.b;
+            const data_a = try b.load64(lv.val, 0);
+            const len_a = try b.load64(lv.val, 8);
+            const data_b = try b.load64(rv.val, 0);
+            const len_b = try b.load64(rv.val, 8);
+            const zero = try b.constU64(0);
+            const one = try b.constU64(1);
+            const outer = try b.createBlock();
+            const start = try b.createBlock();
+            const inner = try b.createBlock();
+            const check = try b.createBlock();
+            const advance = try b.createBlock();
+            const matched = try b.createBlock();
+            const fail = try b.createBlock();
+            const done = try b.createBlock();
+            const left = self.allocVarId();
+            const right = self.allocVarId();
+            const equal = self.allocVarId();
+            try b.writeVar(left, b.current_block, zero);
+            try b.branch(try b.cmp(.cmp_eq, len_a, len_b), outer, fail);
+
+            b.switchToBlock(outer);
+            const i = try b.readVar(left, outer);
+            try b.writeVar(equal, outer, one);
+            try b.branch(try b.cmp(.cmp_ult, i, len_a), start, done);
+
+            // Dense records are unsorted. Restart the search for each key.
+            b.switchToBlock(start);
+            try b.sealBlock(start);
+            const a = try b.gep(data_a, i, layout.stride);
+            const key_a = try self.emitLoadTyped(a, 0, key_ty);
+            try b.writeVar(right, start, zero);
+            try b.jump(inner);
+
+            b.switchToBlock(inner);
+            const j = try b.readVar(right, inner);
+            try b.branch(try b.cmp(.cmp_ult, j, len_b), check, fail);
+
+            b.switchToBlock(check);
+            try b.sealBlock(check);
+            const entry_b = try b.gep(data_b, j, layout.stride);
+            const key_b = try self.emitLoadTyped(entry_b, 0, key_ty);
+            try b.branch(try self.emitGenericEq(key_a, key_b), matched, advance);
+
+            b.switchToBlock(advance);
+            try b.sealBlock(advance);
+            try b.writeVar(right, advance, try b.add(j, one));
+            try b.jump(inner);
+            try b.sealBlock(inner);
+
+            b.switchToBlock(matched);
+            try b.sealBlock(matched);
+            try b.writeVar(left, matched, try b.add(i, one));
+            if (tag == .map_ty) {
+                // Keys are unique, so a mismatched value ends the search.
+                const value_ty = self.tctx.types.items(.b)[ty];
+                const va = try self.emitLoadTyped(a, layout.value_offset, value_ty);
+                const vb = try self.emitLoadTyped(entry_b, layout.value_offset, value_ty);
+                try b.branch(try self.emitGenericEq(va, vb), outer, fail);
+            } else try b.jump(outer);
+            try b.sealBlock(outer);
+
+            b.switchToBlock(fail);
+            try b.sealBlock(fail);
+            try b.writeVar(equal, fail, zero);
+            try b.jump(done);
+            b.switchToBlock(done);
+            try b.sealBlock(done);
+            return b.readVar(equal, done);
+        },
         .result_ty => {
             const ok_ty = self.tctx.types.items(.a)[ty];
             const err_ty = self.tctx.types.items(.b)[ty];
@@ -916,8 +989,8 @@ pub fn dropValue(self: *FnLowerer, value: Val) anyerror!void {
     }
     // Closing a pipe before wait allows the peer to observe EOF or EPIPE.
     if (self.tctx.hostType(.Command) == ty) return self.dropCommand(value.val);
-    if (self.tctx.hostType(.Stdio) == ty) return runtime_helpers.closeOwned(b, value.val, 0);
-    inline for ([_]resolve.HostType{ .OwnedFd, .File, .ChildStdin, .ChildStdout, .ChildStderr }) |owned| {
+    if (self.tctx.hostType(.Stdio) == ty or self.tctx.hostType(.File) == ty) return runtime_helpers.closeOwned(b, value.val, 0);
+    inline for ([_]resolve.HostType{ .OwnedFd, .ChildStdin, .ChildStdout, .ChildStderr }) |owned| {
         if (self.tctx.hostType(owned) == ty) {
             _ = try self.b.syscall(runtime_helpers.DARWIN_SYS_CLOSE, &.{try self.b.load32(value.val, 0)});
             return;

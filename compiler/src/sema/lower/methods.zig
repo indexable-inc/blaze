@@ -2493,12 +2493,18 @@ pub fn tryIntoArray(self: *FnLowerer, recv: Val, hint: TypeId) !Val {
     const elem = self.tctx.sliceElemType(seq.ty) orelse return error.UnsupportedConstruct;
     if (elem != self.tctx.types.items(.a)[ty]) return error.UnsupportedConstruct;
     const n = self.tctx.types.items(.b)[ty];
-    const result_ty = try self.tctx.internResult(self.gpa, ok, typeck.TY_I64);
+    const owned_vec = self.tctx.types.items(.tag)[recv.ty] == .vec_ty;
+    if (owned_vec and borrowed) return error.UnsupportedConstruct;
+    const result_ty = try self.tctx.internResult(self.gpa, ok, if (owned_vec) recv.ty else typeck.TY_I64);
     const layout = self.tctx.layoutOf(result_ty);
     const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
     const failed = try self.b.cmp(.cmp_ne, seq.len, try self.b.constU64(n));
     try self.b.store64(slot, failed, 0);
-    try self.b.store64(slot, try self.b.constU64(1), 8);
+    if (owned_vec) {
+        try self.emitStoreTyped(slot, 8, recv.ty, recv);
+    } else {
+        try self.b.store64(slot, try self.b.constU64(1), 8);
+    }
 
     // Guard the copy so a short slice never reads past its end.
     const copy = try self.b.createBlock();
@@ -2852,6 +2858,40 @@ fn literalAddressType(self: *FnLowerer, node: NodeIndex) !TypeId {
     if (port == null) return self.tctx.createAnonStruct(self.gpa, name, &.{ip}, &.{typeck.TY_U32});
     const port_name = try self.ws.interner.intern(self.gpa, "port");
     return self.tctx.createAnonStruct(self.gpa, name, &.{ ip, port_name }, &.{ typeck.TY_U32, typeck.TY_U16 });
+}
+
+// The generic Debug formatter has no implicit fixed-point precision.
+// Keep custom Debug implementations authoritative and give direct f64
+// fields an explicit precision when rendering a derived record.
+fn formatBuilderField(self: *FnLowerer, dest: Val, arg: Val) anyerror!void {
+    const v = try self.loadThroughRefs(arg);
+    const ctx = self.tctx;
+    if (v.ty == typeck.TY_F64) return self.formatFixed(dest, v.val, ".6");
+    if (v.ty >= ctx.types.len or ctx.types.items(.tag)[v.ty] != .struct_ty)
+        return self.formatValue(dest, arg, "?");
+    const id = ctx.types.items(.a)[v.ty];
+    const start = ctx.structs.items(.field_start)[id];
+    const count = ctx.structs.items(.field_len)[id];
+    if (ctx.structs.items(.is_tuple)[id] or std.mem.indexOfScalar(TypeId, ctx.fields.items(.ty)[start..][0..count], typeck.TY_F64) == null)
+        return self.formatValue(dest, arg, "?");
+    if (self.formatMethod(v.ty, "Debug")) |method| {
+        return self.callFormatter(dest, v, method);
+    } else |err| if (err != error.UnknownFunction) return err;
+    try self.formatLiteral(dest, self.ws.interner.get(ctx.structs.items(.name)[id]));
+    try self.formatLiteral(dest, " { ");
+    for (0..count) |i| {
+        const field = ctx.lookupStructFieldByIndex(v.ty, @intCast(i)) orelse return error.UnsupportedConstruct;
+        const name = ctx.fields.items(.name)[start + i];
+        if (field.ty != typeck.TY_F64) {
+            try self.debugField(dest, i, name, v.val, field.offset, field.ty);
+        } else {
+            if (i != 0) try self.formatLiteral(dest, ", ");
+            try self.formatLiteral(dest, self.ws.interner.get(name));
+            try self.formatLiteral(dest, ": ");
+            try self.formatFixed(dest, try self.b.load64(v.val, field.offset), ".6");
+        }
+    }
+    try self.formatLiteral(dest, " }");
 }
 
 pub fn lowerMethodCall(self: *FnLowerer, call_node: NodeIndex, name_tok: u32, recv_node: NodeIndex, hint_ty: TypeId) anyerror!Val {
@@ -3507,7 +3547,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             const value = (try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return self.poisonVal());
             try self.extendVec(recv, key);
             try self.formatLiteral(recv, ": ");
-            try self.formatValue(recv, value, "?");
+            try formatBuilderField(self, recv, value);
             try self.formatLiteral(recv, ", ");
             return recv;
         }
@@ -3536,7 +3576,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         }
         const tag = self.tctx.types.items(.tag)[deref_int_ty];
         if (recv.kind == .slice or tag == .array or tag == .vec_ty)
-            return self.tryIntoArray(recv, hint_ty);
+            return self.tryIntoArray(recv, try arrayConversionHint(self, call_node, hint_ty, recv.ty));
     }
     if (self.tctx.isFloat(deref_int_ty)) {
         if (try self.floatMethod(recv, deref_int_ty, meth_name, args)) |result| return result;
@@ -4911,12 +4951,22 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             self.b.switchToBlock(none_blk);
             try self.b.sealBlock(none_blk);
             const ev = if (eager_err) |e| e else try self.invokeInlineCallableZero(args[0], err_hint);
-            const err_ty = if (err_hint != typeck.TY_ERROR) err_hint else ev.ty;
+            // A directly enclosing ? can require error conversion even
+            // when the success expression has no expected type.
+            const ast = self.ast();
+            const parent = call_node + 1;
+            const ret = self.abi.ret_ty;
+            const propagate = parent < ast.nodes.len and ast.nodes.items(.tag)[parent] == .expr_try and
+                ast.nodes.items(.lhs)[parent] == call_node and ret < self.tctx.types.len and
+                self.tctx.types.items(.tag)[ret] == .result_ty;
+            const target = if (propagate) self.tctx.types.items(.b)[ret] else err_hint;
+            const err_ty = if (self.isBoxedError(target)) target else if (err_hint != typeck.TY_ERROR) err_hint else ev.ty;
+            const payload_err = if (err_ty != ev.ty and self.isBoxedError(err_ty)) try self.boxErrorMessage(err_ty, ev) else ev;
             const res_ty = try self.tctx.internResult(self.gpa, inner_ty, err_ty);
             const res_l = self.tctx.layoutOf(res_ty);
             const out_slot = try self.emitEntryAlloca(@max(res_l.size, 8), @max(res_l.@"align", 8));
             try self.b.store64(out_slot, try self.b.constU64(1), 0);
-            if (err_ty != typeck.TY_VOID) try self.emitStoreTyped(out_slot, 8, err_ty, ev);
+            if (err_ty != typeck.TY_VOID) try self.emitStoreTyped(out_slot, 8, err_ty, payload_err);
             try self.b.jump(merge_blk);
 
             self.b.switchToBlock(some_blk);
@@ -5741,4 +5791,78 @@ fn scanBytes(self: *FnLowerer, view: Val, chars: ?Val) anyerror!Val {
     b.switchToBlock(done);
     try b.sealBlock(done);
     return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = if (chars != null) more else try b.cmp(.cmp_eq, i, view.len) };
+}
+
+// In a fallible initializer the next call can constrain the array through
+// a local callable's bound inputs, which free-function lookup cannot see.
+fn arrayConversionHint(self: *FnLowerer, call: NodeIndex, hint: TypeId, source: TypeId) !TypeId {
+    const tc = self.tctx;
+    const ok = if (tc.types.items(.tag)[hint] == .result_ty) tc.types.items(.a)[hint] else hint;
+    if (ok != typeck.TY_ERROR) return hint;
+    const a = self.ast();
+    const tags = a.nodes.items(.tag);
+    const lhs = a.nodes.items(.lhs);
+    // Nodes are emitted in postorder. Only consider a direct initializer
+    // chain and statements in the same enclosing block.
+    var init = call;
+    for (call + 1..tags.len) |i| {
+        const node: NodeIndex = @intCast(i);
+        switch (tags[i]) {
+            .expr_try, .expr_paren, .expr_method_call => if (lhs[i] == init) {
+                init = node;
+            },
+            .stmt_let => {
+                const info = a.letInfo(node);
+                if (info.init_expr != init) continue;
+                const sym = try self.bindingSym(info.pat);
+                if (sym == .empty) return hint;
+                for (i + 1..tags.len) |j| {
+                    if (tags[j] != .expr_block) continue;
+                    const stmts = a.extra_data.items[lhs[j]..a.nodes.items(.rhs)[j]];
+                    const index = std.mem.indexOfScalar(NodeIndex, stmts, node) orelse continue;
+                    const rest = stmts[index + 1 ..];
+                    if (try self.inferLocalUses(sym, .other, rest, &.{})) |ty| {
+                        if (tc.types.items(.tag)[ty] == .array) return ty;
+                    }
+                    for (rest) |stmt| {
+                        if (tags[stmt] == .stmt_let and try self.bindingSym(a.letInfo(stmt).pat) == sym) break;
+                        if (tags[stmt] != .stmt_expr and tags[stmt] != .stmt_expr_semi) continue;
+                        const use = lhs[stmt];
+                        if (tags[use] != .expr_call) continue;
+                        const local = self.lookupLocal(try self.localPathSym(lhs[use])) orelse continue;
+                        const ty = tc.derefAll(local.ty);
+                        const start = tc.types.items(.a)[ty];
+                        for (a.callArgs(use), 0..) |arg, k| {
+                            if (try self.localPathSym(arg) != sym) continue;
+                            const input = switch (tc.types.items(.tag)[ty]) {
+                                .closure_ty => blk: {
+                                    const record = &self.out.closures.items[start];
+                                    if (k >= record.bound_inputs.len) continue;
+                                    if (record.bound_inputs[k] != typeck.TY_ERROR) break :blk record.bound_inputs[k];
+                                    if (record.parse_target != null or tc.types.items(.tag)[source] != .vec_ty) continue;
+                                    const ast = record.macro_ast orelse &self.ws.files.items(.ast)[record.file_id];
+                                    const params = ast.closureInfo(record.node);
+                                    if (k >= params.param_count) continue;
+                                    const pat = params.param_pairs[2 * k];
+                                    if (ast.nodes.items(.tag)[pat] != .pat_slice) continue;
+                                    const pats = ast.extra_data.items[ast.nodes.items(.lhs)[pat]..ast.nodes.items(.rhs)[pat]];
+                                    for (pats) |p| {
+                                        if (ast.nodes.items(.tag)[p] == .pat_rest) break;
+                                    } else return tc.internArray(self.gpa, tc.types.items(.a)[source], @intCast(pats.len));
+                                    continue;
+                                },
+                                .fn_ptr => if (k < tc.types.items(.b)[ty]) tc.extra_types.items[start + 1 + k] else continue,
+                                else => continue,
+                            };
+                            if (tc.types.items(.tag)[input] == .array) return input;
+                        }
+                    }
+                    return hint;
+                }
+                return hint;
+            },
+            else => {},
+        }
+    }
+    return hint;
 }
