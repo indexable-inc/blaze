@@ -46,6 +46,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     const cap_vals = orig_n + max_hoisted;
     const canonical = try scratch.alloc(ValueId, cap_vals);
     const is_const = try l1.DenseBitset.init(scratch, cap_vals);
+    const is_bool = if (release) try l1.DenseBitset.init(scratch, cap_vals) else {};
     const const_val = try scratch.alloc(u64, cap_vals);
 
     for (0..cap_vals) |i| {
@@ -299,8 +300,59 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         }
                     }
 
-                    // 2. Same-operand identities (x - x, x ^ x, x & x, x | x, x + x, cmp(x, x)).
+                    // 2. Predicate simplification and same-operand identities.
                     if (!release) continue;
+                    if (op.isCompare() or op == .adds_c or op == .subs_b) is_bool.set(i);
+                    if (op == .cmp_ult or op == .cmp_ule) {
+                        const lhs_zero = is_const.get(a) and const_val[a] == 0;
+                        const rhs_zero = is_const.get(b) and const_val[b] == 0;
+                        if ((op == .cmp_ult and rhs_zero) or (op == .cmp_ule and lhs_zero)) {
+                            const result = @intFromBool(op == .cmp_ule);
+                            func.insts.set(i, Inst.makeConst(ty, result));
+                            is_const.set(i);
+                            const_val[i] = result;
+                            stats.folded += 1;
+                            continue;
+                        }
+                        if (lhs_zero or rhs_zero) {
+                            // 0 <u x iff x != 0, and x <=u 0 iff x == 0.
+                            if (lhs_zero) std.mem.swap(ValueId, &a, &b);
+                            cur_op = if (op == .cmp_ult) .cmp_ne else .cmp_eq;
+                            ops[i] = cur_op;
+                            lhss[i] = a;
+                            rhss[i] = b;
+                            stats.folded += 1;
+                        }
+                    }
+                    if ((cur_op == .cmp_eq or cur_op == .cmp_ne) and is_const.get(b) and const_val[b] <= 1 and is_bool.get(a)) {
+                        if ((cur_op == .cmp_eq) == (const_val[b] == 1)) {
+                            canonical[i] = a;
+                            stats.folded += 1;
+                            continue;
+                        }
+                        // Reverse ordered operands to complement the predicate.
+                        // Floating-point comparisons can be unordered.
+                        const inverse: ?Op = switch (ops[a]) {
+                            .cmp_eq => .cmp_ne,
+                            .cmp_ne => .cmp_eq,
+                            .cmp_lt => .cmp_le,
+                            .cmp_le => .cmp_lt,
+                            .cmp_ult => .cmp_ule,
+                            .cmp_ule => .cmp_ult,
+                            else => null,
+                        };
+                        if (inverse) |inv| {
+                            const inner = a;
+                            const swap = !inv.isCommutative();
+                            a = if (swap) rhss[inner] else lhss[inner];
+                            b = if (swap) lhss[inner] else rhss[inner];
+                            cur_op = inv;
+                            ops[i] = inv;
+                            lhss[i] = a;
+                            rhss[i] = b;
+                            stats.folded += 1;
+                        }
+                    }
                     if (a == b) {
                         switch (cur_op) {
                             .sub, .subs_b, .bit_xor, .cmp_ne, .cmp_lt, .cmp_ult => {
@@ -489,6 +541,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     }
 
                     // 4. Dominator-scoped GVN / CSE lookup.
+                    if (cur_op == .bit_and and is_const.get(b) and const_val[b] == 1) is_bool.set(i);
                     const key: GvnKey = .{ .op = @backingInt(cur_op), .ty = @backingInt(ty), .lhs = a, .rhs = b, .aux = NONE };
                     const existing = gvnLookup(gvn_slots, gvn_mask, key);
                     if (existing != NONE) {
@@ -575,6 +628,8 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         stats.folded += 1;
                     } else {
                         if (!release) continue;
+                        if ((is_bool.get(t) or (is_const.get(t) and const_val[t] <= 1)) and
+                            (is_bool.get(f) or (is_const.get(f) and const_val[f] <= 1))) is_bool.set(i);
                         const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = c, .rhs = t, .aux = f };
                         const existing = gvnLookup(gvn_slots, gvn_mask, key);
                         if (existing != NONE) {

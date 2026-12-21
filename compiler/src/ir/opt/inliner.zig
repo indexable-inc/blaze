@@ -9,16 +9,11 @@ const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 
-/// Inlines small straight-line leaf functions (no calls/syscalls/memchr, <= `max_insts`)
+/// Inlines straight-line leaves and small control-flow graphs
 /// directly at call sites across the module, returning the number of inlined call sites.
 pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: usize) !u32 {
     return inlineSmallFunctionsTracked(allocator, module, max_insts, null);
 }
-
-const CalleeMapEntry = struct {
-    kind: enum(u8) { none, local, caller } = .none,
-    val: ValueId = NONE,
-};
 
 pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool) !u32 {
     if (modified) |mask| @memset(mask, false);
@@ -42,6 +37,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             var cur: BlockId = 0;
             var steps: usize = 0;
             var reached_ret = false;
+            var stack = false;
             while (steps < f.blocks.items.len) : (steps += 1) {
                 const bit: u64 = @as(u64, 1) << @intCast(cur);
                 if ((visited & bit) != 0) {
@@ -57,6 +53,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
                 var ci = binfo.inst_start + 1;
                 while (ci + 1 < binfo.inst_end) : (ci += 1) {
                     const op = ops[ci];
+                    if (op == .stack_alloc) stack = true;
                     if (op == .call or op == .call_indirect or op == .syscall or op == .memchr or op == .phi or op == .jump or op == .branch or op == .ret) {
                         ok = false;
                         break;
@@ -92,336 +89,241 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
                     },
                 }
             }
-            if (!reached_ret) ok = false;
+            if (!reached_ret or (stack and !localStack(f))) ok = false;
         }
         if (ok) eligible.set(fi);
     }
 
-    var inlined_count: u32 = 0;
-
-    for (module.functions.items, 0..) |*caller, caller_idx| {
-        const ahead = caller_idx + l1.PREFETCH_DISTANCE;
-        if (ahead < n_fns) l1.FrontierPrefetch.prefetchFunction(&module.functions.items[ahead]);
+    const graphs = try scratch.alloc(?Graph, n_fns);
+    for (module.functions.items, 0..) |*f, i| graphs[i] = if (eligible.get(i)) null else classify(f, i);
+    var total: u32 = 0;
+    for (module.functions.items, 0..) |*caller, id| {
         if (caller.insts.len > 8192) continue;
-        const c_ops = caller.insts.items(.op);
-        const c_auxs = caller.insts.items(.aux);
         var added: usize = 0;
-        var has_inlineable = false;
-        for (0..caller.insts.len) |i| {
-            if (c_ops[i] == .call and c_auxs[i] != caller_idx and c_auxs[i] < n_fns and eligible.get(c_auxs[i])) {
-                has_inlineable = true;
-                added += module.functions.items[c_auxs[i]].insts.len - 2;
-                if (added > 4096) break;
-            }
+        var count: u32 = 0;
+        for (caller.insts.items(.op), caller.insts.items(.aux)) |op, target| {
+            if (op != .call or !canInline(id, target, eligible, graphs)) continue;
+            added += module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
+            count += 1;
+            if (added > 4096) break;
         }
-        if (!has_inlineable or added > 4096) continue;
+        if (count == 0 or added > 4096 or caller.insts.len + added > 8192) continue;
+        var result = caller.*;
+        result.insts = .{};
+        result.blocks = .empty;
+        result.block_preds = .empty;
+        result.phi_incomings = .empty;
+        result.call_args = .empty;
+        errdefer result.deinit(allocator);
+        try result.insts.ensureTotalCapacity(allocator, caller.insts.len + added);
+        const starts = try scratch.alloc(BlockId, caller.blocks.items.len);
+        const ends = try scratch.alloc(BlockId, starts.len);
+        const map = try scratch.alloc(ValueId, caller.insts.len);
+        const Fixup = struct { dst: u32, src: u32 };
+        var params: std.ArrayListUnmanaged(Fixup) = .empty;
 
-        const orig_n = caller.insts.len;
-        const remap = try scratch.alloc(ValueId, orig_n);
-        @memset(remap, NONE);
-
-        var new_insts: std.MultiArrayList(Inst) = .{};
-        errdefer new_insts.deinit(allocator);
-        try new_insts.ensureTotalCapacity(allocator, orig_n + added);
-
-        var new_phis: std.ArrayListUnmanaged(PhiIncoming) = .empty;
-        errdefer new_phis.deinit(allocator);
-        var new_call_args: std.ArrayListUnmanaged(ValueId) = .empty;
-        errdefer new_call_args.deinit(allocator);
-
-        const ParamFixup = struct {
-            new_inst: u32,
-            field: enum { lhs, rhs, aux },
-            old_caller_val: ValueId,
-        };
-        var param_fixups: std.ArrayListUnmanaged(ParamFixup) = .empty;
-        const RetParamFixup = struct {
-            old_call_id: u32,
-            old_caller_val: ValueId,
-        };
-        var ret_param_fixups: std.ArrayListUnmanaged(RetParamFixup) = .empty;
-
-        const c_lhss = caller.insts.items(.lhs);
-        const c_rhss = caller.insts.items(.rhs);
-
-        // Pass 1: Clone caller blocks, splicing eligible callees inline at call sites.
-        for (caller.blocks.items) |*blk| {
-            const old_start = blk.inst_start;
-            const old_end = blk.inst_end;
-            const new_start: u32 = @intCast(new_insts.len);
-
-            var i: u32 = old_start;
-            while (i < old_end) : (i += 1) {
+        @memset(map, NONE);
+        for (caller.blocks.items, 0..) |blk, bi| {
+            starts[bi] = @intCast(result.blocks.items.len);
+            var start: u32 = @intCast(result.insts.len);
+            for (blk.inst_start..blk.inst_end) |i| {
                 const inst = caller.insts.get(i);
-                if (inst.op == .call and inst.aux != caller_idx and inst.aux < n_fns and eligible.get(inst.aux)) {
-                    const callee = &module.functions.items[inst.aux];
-                    const call_args = caller.callArgsOf(i);
-                    const callee_map = try scratch.alloc(CalleeMapEntry, callee.insts.len);
-                    @memset(callee_map, .{});
-
-                    var ret_val: CalleeMapEntry = .{};
-                    var cur_cblk: BlockId = 0;
+                if (inst.op != .call or !canInline(id, inst.aux, eligible, graphs)) {
+                    map[i] = @intCast(result.insts.len);
+                    try result.insts.append(allocator, inst);
+                    continue;
+                }
+                const f = &module.functions.items[inst.aux];
+                const args = caller.callArgsOf(i);
+                const local = try scratch.alloc(ValueId, f.insts.len);
+                if (eligible.get(inst.aux)) {
+                    // Walk a linear chain in execution order. Elide parameters and
+                    // identity returns once the caller's value numbering is known.
+                    var b: BlockId = 0;
                     while (true) {
-                        const cb = callee.blocks.items[cur_cblk];
-                        var next_cblk: ?BlockId = null;
+                        const cb = f.blocks.items[b];
+                        for (cb.inst_start + 1..cb.inst_end - 1) |ci| {
+                            var clone = f.insts.get(ci);
+                            local[ci] = @intCast(result.insts.len);
+                            if (clone.op == .param) {
+                                const known = map[args[clone.aux]];
+                                if (known != NONE) {
+                                    local[ci] = known;
+                                    continue;
+                                }
+                                try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
+                                clone = .{ .op = .copy, .ty = clone.ty };
+                            } else operands(&clone, local);
+                            try result.insts.append(allocator, clone);
+                        }
+                        const term = f.insts.get(cb.inst_end - 1);
+                        if (term.op == .ret) {
+                            if (term.lhs != NONE) map[i] = local[term.lhs];
+                            break;
+                        }
+                        b = term.aux;
+                    }
+                } else {
+                    // Preserve callee numbering except for its fused entry marker.
+                    // Preassign IDs for non-topological blocks and phi operands.
+                    const base: BlockId = @intCast(result.blocks.items.len);
+                    const cont = base + @as(u32, @intCast(f.blocks.items.len));
+                    for (local, 0..) |*v, k| v.* = @intCast(result.insts.len - 1 + k);
+                    var returns: [16]PhiIncoming = undefined;
+                    var n: u32 = 0;
+                    for (f.blocks.items, 0..) |cb, k| {
                         for (cb.inst_start..cb.inst_end) |ci| {
-                            const cinst = callee.insts.get(ci);
-                            switch (cinst.op) {
-                                .block, .nop => {},
-                                .jump => next_cblk = cinst.aux,
+                            if (ci == 0) continue;
+                            var clone = f.insts.get(ci);
+                            switch (clone.op) {
                                 .param => {
-                                    // Defer caller-value lookup to Pass 2 so non-topological block order is 100% sound.
-                                    callee_map[ci] = .{ .kind = .caller, .val = call_args[cinst.aux] };
+                                    try params.append(scratch, .{ .dst = local[ci], .src = args[clone.aux] });
+                                    clone = .{ .op = .copy, .ty = clone.ty };
                                 },
                                 .ret => {
-                                    if (cinst.lhs != NONE) ret_val = callee_map[cinst.lhs];
+                                    if (clone.lhs != NONE) {
+                                        returns[n] = .{ .block = base + @as(u32, @intCast(k)), .value = local[clone.lhs] };
+                                        n += 1;
+                                    }
+                                    clone = .{ .op = .jump, .ty = .void, .aux = cont };
                                 },
-                                else => {
-                                    var cloned = cinst;
-                                    const nid: ValueId = @intCast(new_insts.len);
-                                    try remapSingleInstOperandsWithFixups(scratch, &cloned, callee_map, nid, &param_fixups);
-                                    callee_map[ci] = .{ .kind = .local, .val = nid };
-                                    try new_insts.append(allocator, cloned);
-                                },
+                                else => try relocate(allocator, &result, f, ci, &clone, local, .{ .base = base }),
                             }
+                            try result.insts.append(allocator, clone);
                         }
-                        if (next_cblk) |nb| {
-                            cur_cblk = nb;
-                        } else break;
+                        try result.blocks.append(allocator, .{ .inst_start = start, .inst_end = @intCast(result.insts.len) });
+                        start = @intCast(result.insts.len);
                     }
-                    if (ret_val.kind == .caller) {
-                        try ret_param_fixups.append(scratch, .{ .old_call_id = i, .old_caller_val = ret_val.val });
-                        remap[i] = NONE;
-                    } else {
-                        remap[i] = ret_val.val;
-                    }
-                    if (modified) |mask| mask[caller_idx] = true;
-                    inlined_count += 1;
-                } else {
-                    const nid: ValueId = @intCast(new_insts.len);
-                    remap[i] = nid;
-                    try new_insts.append(allocator, inst);
+                    try result.insts.append(allocator, .{ .op = .block, .ty = .void, .aux = cont });
+                    if (n > 1) {
+                        map[i] = @intCast(result.insts.len);
+                        try result.insts.append(allocator, .{ .op = .phi, .ty = inst.ty, .lhs = @intCast(result.phi_incomings.items.len), .rhs = n, .aux = cont });
+                        try result.phi_incomings.appendSlice(allocator, returns[0..n]);
+                    } else if (n == 1) map[i] = returns[0].value;
                 }
             }
-
-            blk.inst_start = new_start;
-            blk.inst_end = @intCast(new_insts.len);
+            ends[bi] = @intCast(result.blocks.items.len);
+            try result.blocks.append(allocator, .{ .inst_start = start, .inst_end = @intCast(result.insts.len) });
         }
-
-        // Resolve chained identity-passthrough inlined return values (`fn id(x) { return x; }`)
-        // to a fixpoint so arbitrary non-topological block orders resolve cleanly.
-        var rp_iter: usize = 0;
-        while (rp_iter < ret_param_fixups.items.len) : (rp_iter += 1) {
-            var changed = false;
-            for (ret_param_fixups.items) |rf| {
-                if (remap[rf.old_call_id] == NONE) {
-                    const target = remap[rf.old_caller_val];
-                    if (target != NONE) {
-                        remap[rf.old_call_id] = target;
-                        changed = true;
-                    }
-                }
-            }
-            if (!changed) break;
+        for (params.items) |p| result.insts.items(.lhs)[p.dst] = map[p.src];
+        for (map, 0..) |new, i| {
+            var inst = caller.insts.get(i);
+            if (inst.op == .call and canInline(id, inst.aux, eligible, graphs)) continue;
+            try relocate(allocator, &result, caller, i, &inst, map, .{ .starts = starts, .ends = ends });
+            result.insts.set(new, inst);
         }
-
-        // Patch deferred callee-param operand references now that `remap` is complete for all blocks.
-        {
-            const n_lhss_fix = new_insts.items(.lhs);
-            const n_rhss_fix = new_insts.items(.rhs);
-            const n_auxs_fix = new_insts.items(.aux);
-            for (param_fixups.items) |pf| {
-                const resolved = remap[pf.old_caller_val];
-                switch (pf.field) {
-                    .lhs => n_lhss_fix[pf.new_inst] = resolved,
-                    .rhs => n_rhss_fix[pf.new_inst] = resolved,
-                    .aux => n_auxs_fix[pf.new_inst] = resolved,
-                }
-            }
-        }
-
-        // Pass 2: Remap caller's non-inlined instruction operands (only entries originally from caller).
-        // Identify caller instructions via `remap` values; actually any caller instruction sits at `remap[old_i]`
-        // (and wasn't replaced by an inlined ret_val). Remap using old indices directly!
-        const n_ops = new_insts.items(.op);
-        const n_lhss = new_insts.items(.lhs);
-        const n_rhss = new_insts.items(.rhs);
-        const n_auxs = new_insts.items(.aux);
-
-        for (0..orig_n) |old_i| {
-            const old_op = c_ops[old_i];
-            if (old_op == .call and c_auxs[old_i] != caller_idx and c_auxs[old_i] < n_fns and eligible.get(c_auxs[old_i])) {
-                continue; // Already spliced and remapped!
-            }
-            const ni = remap[old_i];
-            if (ni == NONE) continue;
-            switch (n_ops[ni]) {
-                .atomic_fence, .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop => {},
-                .add,
-                .sub,
-                .mul,
-                .umulh,
-                .adds_c,
-                .subs_b,
-                .udiv,
-                .sdiv,
-                .urem,
-                .bit_and,
-                .bit_or,
-                .bit_xor,
-                .shl,
-                .lsr,
-                .asr,
-                .cmp_eq,
-                .cmp_ne,
-                .cmp_lt,
-                .cmp_le,
-                .cmp_ult,
-                .cmp_ule,
-                .fadd,
-                .fsub,
-                .fmul,
-                .fdiv,
-                .fcmp_eq,
-                .fcmp_ne,
-                .fcmp_lt,
-                .fcmp_le,
-                .atomic_store,
-                .atomic_rmw_add,
-                .atomic_rmw_sub,
-                .atomic_rmw_xchg,
-                .atomic_rmw_and,
-                .atomic_rmw_or,
-                .atomic_rmw_xor,
-                .store8,
-                .store32,
-                .store64,
-                .gep,
-                .sfi_store8,
-                .sfi_store64,
-                => {
-                    n_lhss[ni] = remap[c_lhss[old_i]];
-                    n_rhss[ni] = remap[c_rhss[old_i]];
-                },
-                .atomic_cas, .select, .memchr => {
-                    n_lhss[ni] = remap[c_lhss[old_i]];
-                    n_rhss[ni] = remap[c_rhss[old_i]];
-                    n_auxs[ni] = remap[c_auxs[old_i]];
-                },
-                .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
-                    n_lhss[ni] = remap[c_lhss[old_i]];
-                },
-                .ret => {
-                    if (c_lhss[old_i] != NONE) n_lhss[ni] = remap[c_lhss[old_i]];
-                },
-                .phi => {
-                    const new_start: u32 = @intCast(new_phis.items.len);
-                    for (caller.phiArgsOf(old_i)) |inc| {
-                        try new_phis.append(allocator, .{ .block = inc.block, .value = remap[inc.value] });
-                    }
-                    n_lhss[ni] = new_start;
-                },
-                .call, .call_indirect, .syscall => {
-                    if (old_op == .call_indirect) n_auxs[ni] = remap[c_auxs[old_i]];
-                    const new_start: u32 = @intCast(new_call_args.items.len);
-                    for (caller.callArgsOf(old_i)) |a| {
-                        try new_call_args.append(allocator, remap[a]);
-                    }
-                    n_lhss[ni] = new_start;
-                },
-            }
-        }
-
-        caller.insts.deinit(allocator);
-        caller.insts = new_insts;
-        caller.phi_incomings.deinit(allocator);
-        caller.phi_incomings = new_phis;
-        caller.call_args.deinit(allocator);
-        caller.call_args = new_call_args;
+        try @import("cfg.zig").rebuildPreds(allocator, &result);
+        caller.deinit(allocator);
+        caller.* = result;
+        graphs[id] = null;
+        total += count;
+        if (modified) |mask| mask[id] = true;
     }
-
-    return inlined_count;
+    return total;
 }
 
-fn remapSingleInstOperandsWithFixups(
-    scratch: Allocator,
-    inst: *Inst,
-    map: []const CalleeMapEntry,
-    new_inst_id: u32,
-    fixups: anytype,
-) !void {
-    const apply = struct {
-        fn f(sc: Allocator, slot: *u32, m: []const CalleeMapEntry, nid: u32, fld: anytype, fx: anytype) !void {
-            const mapped = m[slot.*];
-            if (mapped.kind == .caller) {
-                try fx.append(sc, .{ .new_inst = nid, .field = fld, .old_caller_val = mapped.val });
-                slot.* = NONE;
-            } else {
-                slot.* = mapped.val;
-            }
-        }
-    }.f;
+const operands = @import("remap.zig").operands;
+const Graph = struct { call: u32 = NONE };
 
+fn canInline(id: usize, target: u32, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
+    if (target == id or target >= graphs.len) return false;
+    if (leaves.get(target)) return true;
+    const graph = graphs[target] orelse return false;
+    return graph.call != id;
+}
+
+fn localStack(f: *ssa.Function) bool {
+    // Only direct memory uses are safe. Reject even indirect escapes via
+    // phi/select, stores of the address or passing it to a nested call.
+    var storage: [1024]u8 = undefined;
+    var buffer = std.heap.FixedBufferAllocator.init(&storage);
+    const a = buffer.allocator();
+    var slots = l1.DenseBitset.init(a, f.insts.len) catch return false;
+    const candidates = l1.DenseBitset.init(a, f.insts.len) catch return false;
+    for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc) {
+        slots.set(i);
+    };
+    const scan = @import("store_forward.zig").EscapeScan{ .slots = slots, .candidate = candidates, .base = f.insts.items(.lhs), .canon = null, .f = f };
+    scan.scan(false);
+    for (f.insts.items(.op), 0..) |op, i| if (op == .stack_alloc and !slots.get(i)) return false;
+    return true;
+}
+
+fn classify(f: *ssa.Function, id: usize) ?Graph {
+    const blocks = f.blocks.items;
+    if (blocks.len < 2 or blocks.len > 12 or f.insts.len > 260 or blocks[0].inst_start != 0) return null;
+    var graph = Graph{};
+    var stack = false;
+    for (f.insts.items(.op), 0..) |op, i| switch (op) {
+        .syscall, .memchr, .call_indirect => return null,
+        .phi => if (i < blocks[0].inst_end) return null,
+        .stack_alloc => stack = true,
+        .call => {
+            const target = f.insts.items(.aux)[i];
+            if (target == NONE or graph.call != NONE or target == id or f.insts.len > 240) return null;
+            graph.call = target;
+        },
+        else => {},
+    };
+    if (stack and !localStack(f)) return null;
+    // The fused entry cannot be a backedge target. Other cycles are safe
+    // because relocation preassigns every value and block ID.
+    var seen: u16 = 1;
+    var pending: u16 = 1;
+    var returns: usize = 0;
+    while (pending != 0) {
+        const b = blocks[@ctz(pending)];
+        pending &= pending - 1;
+        if (b.inst_end <= b.inst_start + 1) return null;
+        const term = f.insts.get(b.inst_end - 1);
+        if (term.op == .ret) {
+            returns += 1;
+            if (returns > 16) return null;
+            continue;
+        }
+        if (term.op != .jump and term.op != .branch) return null;
+        if (term.aux == 0 or term.aux >= blocks.len) return null;
+        var targets = @as(u16, 1) << @intCast(term.aux);
+        if (term.op == .branch) {
+            if (term.rhs == 0 or term.rhs >= blocks.len) return null;
+            targets |= @as(u16, 1) << @intCast(term.rhs);
+        }
+        pending |= targets & ~seen;
+        seen |= targets;
+    }
+    if (@popCount(seen) != blocks.len) return null;
+    return graph;
+}
+
+const BlockMap = struct {
+    base: BlockId = 0,
+    starts: []const BlockId = &.{},
+    ends: []const BlockId = &.{},
+    fn entry(self: BlockMap, b: BlockId) BlockId {
+        return if (self.starts.len == 0) self.base + b else self.starts[b];
+    }
+    fn exit(self: BlockMap, b: BlockId) BlockId {
+        return if (self.ends.len == 0) self.base + b else self.ends[b];
+    }
+};
+
+fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i: usize, inst: *Inst, map: []const ValueId, blocks: BlockMap) !void {
+    operands(inst, map);
     switch (inst.op) {
-        .atomic_fence, .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .stack_alloc, .block, .jump, .nop, .phi, .call, .call_indirect, .syscall => {},
-        .add,
-        .sub,
-        .mul,
-        .umulh,
-        .adds_c,
-        .subs_b,
-        .udiv,
-        .sdiv,
-        .urem,
-        .bit_and,
-        .bit_or,
-        .bit_xor,
-        .shl,
-        .lsr,
-        .asr,
-        .cmp_eq,
-        .cmp_ne,
-        .cmp_lt,
-        .cmp_le,
-        .cmp_ult,
-        .cmp_ule,
-        .fadd,
-        .fsub,
-        .fmul,
-        .fdiv,
-        .fcmp_eq,
-        .fcmp_ne,
-        .fcmp_lt,
-        .fcmp_le,
-        .atomic_store,
-        .atomic_rmw_add,
-        .atomic_rmw_sub,
-        .atomic_rmw_xchg,
-        .atomic_rmw_and,
-        .atomic_rmw_or,
-        .atomic_rmw_xor,
-        .store8,
-        .store32,
-        .store64,
-        .gep,
-        .sfi_store8,
-        .sfi_store64,
-        => {
-            try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
-            try apply(scratch, &inst.rhs, map, new_inst_id, .rhs, fixups);
+        .block, .jump => inst.aux = blocks.entry(inst.aux),
+        .branch => {
+            inst.rhs = blocks.entry(inst.rhs);
+            inst.aux = blocks.entry(inst.aux);
         },
-        .atomic_cas, .select, .memchr => {
-            try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
-            try apply(scratch, &inst.rhs, map, new_inst_id, .rhs, fixups);
-            try apply(scratch, &inst.aux, map, new_inst_id, .aux, fixups);
+        .phi => {
+            inst.aux = blocks.entry(inst.aux);
+            inst.lhs = @intCast(out.phi_incomings.items.len);
+            for (source.phiArgsOf(i)) |inc| try out.phi_incomings.append(a, .{ .block = blocks.exit(inc.block), .value = map[inc.value] });
         },
-        .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .copy => {
-            try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
+        .call, .call_indirect, .syscall => {
+            inst.lhs = @intCast(out.call_args.items.len);
+            for (source.callArgsOf(i)) |arg| try out.call_args.append(a, map[arg]);
         },
-        .ret => {
-            if (inst.lhs != NONE) {
-                try apply(scratch, &inst.lhs, map, new_inst_id, .lhs, fixups);
-            }
-        },
+        else => {},
     }
 }

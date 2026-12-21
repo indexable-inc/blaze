@@ -89,7 +89,19 @@ test "native frames beyond 64 KiB preserve both SP immediate chunks and SFI limi
     try std.testing.expectError(error.FrameTooLarge, compileModule(a, &module, .sc_sfi_guard4g));
 }
 
-test "native conditional branches use full-range block edges even without phi moves" {
+test "small native branch falls through to true block" {
+    try checkBranch(.small);
+}
+
+test "large native branch retains two full-range edges" {
+    try checkBranch(.large);
+}
+
+test "native compare branches directly on inverted condition for true fallthrough" {
+    try checkBranch(.compare);
+}
+
+fn checkBranch(case: enum { small, large, compare }) !void {
     const a = std.testing.allocator;
     var module: Module = .{};
     defer module.deinit(a);
@@ -98,20 +110,158 @@ test "native conditional branches use full-range block edges even without phi mo
     b.switchToBlock(try b.createBlock());
     const yes = try b.createBlock();
     const no = try b.createBlock();
-    try b.branch(try b.param(0), yes, no);
+    const x = try b.param(0);
+    const cond = if (case == .compare) try b.cmp(.cmp_lt, x, try b.constU64(7)) else x;
+    try b.branch(cond, yes, no);
     b.switchToBlock(yes);
-    try b.ret(try b.constU64(1));
+    var result = try b.constU64(1);
+    if (case == .large) {
+        // finish strips unused constants. Keep the padding live through the return.
+        for (0..16384) |_| result = try b.add(result, x);
+    }
+    try b.ret(result);
     b.switchToBlock(no);
     try b.ret(try b.constU64(0));
     _ = try module.addFunction(a, try b.finish());
     var out = try compileModule(a, &module, .native);
     defer out.deinit(a);
-    const words = out.words.items;
+    const words = out.words.items[0..out.code_words];
     for (words, 0..) |word, i| {
-        if (word & ~@as(u32, 31) != enc.cbz(0, 2)) continue;
-        try std.testing.expectEqual(enc.b(2), words[i + 1]);
-        try std.testing.expectEqual(enc.b(0), words[i + 2] & 0xfc00_0000);
+        if (case == .compare) {
+            if (word & 0xffff_fc1f != enc.cmpImm(0, 7)) continue;
+            try std.testing.expectEqual(enc.bCond(.ge, 3), words[i + 1]);
+        } else if (case == .small) {
+            if (word & 0xffff_ffe0 != enc.cbz(0, 3)) continue;
+            try std.testing.expect(words[i + 1] & 0xfc00_0000 != enc.b(0));
+        } else {
+            if (word & 0xffff_ffe0 != enc.cbz(0, 2)) continue;
+            try std.testing.expectEqual(enc.b(2), words[i + 1]);
+            try std.testing.expectEqual(enc.b(0), words[i + 2] & 0xfc00_0000);
+        }
         return;
     }
     return error.MissingLocalBranch;
+}
+
+test "logical immediates cover all 5334 distinct DecodeBitMasks values" {
+    const all: u64 = std.math.maxInt(u64);
+    for ([_]u64{ 0, all, 0x1234_5678, 0x8000_0000_0000_0005 }) |invalid|
+        try std.testing.expect(enc.encodeLogicalImm64(invalid) == null);
+    var size: usize = 2;
+    while (size <= 64) : (size *= 2) {
+        const repeat = all / (all >> @intCast(64 - size));
+        for (1..size) |width| {
+            const run = (@as(u64, 1) << @intCast(width)) - 1;
+            for (0..size) |rotation| {
+                const value = std.math.rotr(u64, run * repeat, rotation);
+                const imm = enc.encodeLogicalImm64(value) orelse return error.MissingLogicalImmediate;
+                // Highest set bit of N:NOT(imms) determines element size.
+                const selector = (@as(u7, imm.n) << 6) | ~imm.imms;
+                const decoded_size = @as(usize, 64) >> @clz(selector);
+                try std.testing.expectEqual(size, decoded_size);
+                try std.testing.expectEqual(width - 1, imm.imms & (size - 1));
+                try std.testing.expectEqual(rotation, imm.immr & (size - 1));
+            }
+        }
+    }
+}
+
+fn expectWord(words: []const u32, mask: u32, expected: u32) !void {
+    for (words) |word| if (word & mask == expected) return;
+    return error.MissingInstruction;
+}
+
+test "native select materializes a compare mask with CSETM" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "mask", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const ones = try b.constU64(std.math.maxInt(u64));
+    const zero = try b.constU64(0);
+    const cond = try b.cmp(.cmp_eq, x, y);
+    try b.ret(try b.select(.u64, cond, ones, zero));
+    _ = try module.addFunction(a, try b.finish());
+    var out = try compileModule(a, &module, .native);
+    defer out.deinit(a);
+    try expectWord(out.words.items, 0xffff_ffe0, 0xda9f_13e0);
+}
+
+test "native unaligned, indexed and zero memory operations" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "memory", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const base = try b.param(0);
+    const idx = try b.param(1);
+    const val = try b.load64(try b.gep(base, idx, 8), 0);
+    try b.store64(base, val, 3);
+    try b.store64(base, try b.constU64(0), 16);
+    try b.ret(try b.load64(base, 5));
+    _ = try module.addFunction(a, try b.finish());
+    var out = try compileModule(a, &module, .native);
+    defer out.deinit(a);
+    const words = out.words.items;
+    try expectWord(words, 0xffe0_fc00, 0xf860_7800);
+    try expectWord(words, 0xffff_fc00, 0xf800_3000);
+    try expectWord(words, 0xffff_fc1f, 0xf900_081f);
+    try expectWord(words, 0xffff_fc00, 0xf840_5000);
+}
+
+test "native UBFX and shifted ORR absorb single-use shifts" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "shifts", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const mask = try b.constU64(31);
+    const field = try b.bitAnd(try b.lsr(x, try b.constU64(7)), mask);
+    try b.ret(try b.bitOr(field, try b.shl(y, try b.constU64(9))));
+    _ = try module.addFunction(a, try b.finish());
+    var out = try compileModule(a, &module, .native);
+    defer out.deinit(a);
+    try expectWord(out.words.items, 0xffff_fc00, 0xd347_2c00);
+    try expectWord(out.words.items, 0xffe0_fc00, 0xaa00_2400);
+}
+
+test "native complements and same-source shifted operands take one instruction" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    const cases = enum { complement, sub_right, sub_left, or_right, or_left };
+    for ([_]cases{ .complement, .sub_right, .sub_left, .or_right, .or_left }) |op| {
+        var b = try ssa.SsaBuilder.init(a, "unary", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(switch (op) {
+            .complement => try b.bitXor(x, try b.constU64(std.math.maxInt(u64))),
+            .sub_right => try b.sub(x, try b.lsr(x, try b.constU64(7))),
+            .sub_left => try b.sub(x, try b.shl(x, try b.constU64(7))),
+            .or_right => try b.bitOr(x, try b.lsr(x, try b.constU64(8))),
+            .or_left => try b.bitOr(x, try b.shl(x, try b.constU64(8))),
+        });
+        _ = try module.addFunction(a, try b.finish());
+    }
+    var out = try compileModule(a, &module, .native);
+    defer out.deinit(a);
+    const expected = [_]u32{
+        0xaa29_03e0,
+        enc.subRegShift(0, 9, 9, true, 7),
+        enc.subRegShift(0, 9, 9, false, 7),
+        enc.orrRegShift(0, 9, 9, true, 8),
+        enc.orrRegShift(0, 9, 9, false, 8),
+    };
+    for (out.fn_byte_offsets.items, expected) |offset, word| {
+        // Entry copies X0 to X9. Only the destination depends on allocation.
+        try std.testing.expectEqual(word, out.words.items[offset / 4 + 1] & 0xffff_ffe0);
+    }
 }

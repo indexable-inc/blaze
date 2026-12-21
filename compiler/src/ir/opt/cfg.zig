@@ -1,0 +1,193 @@
+const std = @import("std");
+const ssa = @import("../ssa.zig");
+const A = std.mem.Allocator;
+const Function = ssa.Function;
+const Inst = ssa.Inst;
+const NONE = ssa.NONE;
+
+fn edges(t: Inst) [2]u32 {
+    return switch (t.op) {
+        .branch => .{ t.aux, if (t.rhs == t.aux) NONE else t.rhs },
+        .jump => .{ t.aux, NONE },
+        else => .{ NONE, NONE },
+    };
+}
+
+pub fn rebuildPreds(a: A, f: *Function) !void {
+    const blocks = f.blocks.items;
+    for (blocks) |*b| b.preds_len = 0;
+    for (blocks) |b| {
+        for (edges(f.insts.get(b.inst_end - 1))) |dst| {
+            if (dst != NONE) blocks[dst].preds_len += 1;
+        }
+    }
+    var total: u32 = 0;
+    for (blocks) |*b| {
+        b.preds_start = total;
+        total += b.preds_len;
+        b.preds_len = 0;
+    }
+    try f.block_preds.resize(a, total);
+    for (blocks, 0..) |b, i| {
+        for (edges(f.insts.get(b.inst_end - 1))) |dst| {
+            if (dst == NONE) continue;
+            const d = &blocks[dst];
+            f.block_preds.items[d.preds_start + d.preds_len] = @intCast(i);
+            d.preds_len += 1;
+        }
+    }
+}
+
+fn fold(f: *const Function, t: Inst) Inst {
+    if (t.op != .branch) return t;
+    if (t.rhs == t.aux) return .{ .op = .jump, .ty = .void, .aux = t.aux };
+    if (t.lhs >= f.insts.len or f.insts.items(.op)[t.lhs] != .const_u64) return t;
+    return .{ .op = .jump, .ty = .void, .aux = if (f.insts.get(t.lhs).constVal() != 0) t.rhs else t.aux };
+}
+
+fn trampoline(f: *const Function, id: u32, t: Inst) bool {
+    const b = f.blocks.items[id];
+    if (id == 0 or b.inst_end != b.inst_start + 2 or t.op != .jump or t.aux == id) return false;
+    return f.insts.items(.op)[f.blocks.items[t.aux].inst_start + 1] != .phi;
+}
+
+// Borrow redundant block header IDs as DFS stack links. An untouched header
+// points to itself, a discovered one to another block or NONE. Restore on exit.
+fn walk(f: *Function, terms: ?[]const Inst, ids: ?[]u32) bool {
+    const blocks = f.blocks.items;
+    const aux = f.insts.items(.aux);
+    var top: u32 = 0;
+    aux[blocks[0].inst_start] = NONE;
+    var changed = false;
+    while (top != NONE) {
+        const id = top;
+        const b = blocks[id];
+        top = aux[b.inst_start];
+        const t = if (terms) |ts| ts[id] else f.insts.get(b.inst_end - 1);
+        if (terms == null and (fold(f, t).op != t.op or trampoline(f, id, t))) changed = true;
+        for (edges(t)) |dst| {
+            if (dst == NONE) continue;
+            const next = &aux[blocks[dst].inst_start];
+            if (next.* != dst) continue;
+            next.* = top;
+            top = dst;
+        }
+    }
+    var count: u32 = 0;
+    for (blocks, 0..) |b, i| {
+        if (aux[b.inst_start] != i) {
+            if (ids) |map| map[i] = count;
+            count += 1;
+            aux[b.inst_start] = @intCast(i);
+        } else if (ids) |map| map[i] = NONE;
+    }
+    return changed or count != blocks.len;
+}
+
+fn thread(f: *const Function, terms: []Inst, dest: []u32, path: []u32) void {
+    // Compress chains once, reducing each pure jump cycle to one self-loop.
+    const visiting = NONE - 1;
+    for (terms, 0..) |*t, i| {
+        t.* = fold(f, f.insts.get(f.blocks.items[i].inst_end - 1));
+        dest[i] = if (trampoline(f, @intCast(i), t.*)) NONE else @intCast(i);
+    }
+    for (0..terms.len) |i| {
+        var cur: u32 = @intCast(i);
+        var len: usize = 0;
+        while (dest[cur] == NONE) {
+            dest[cur] = visiting;
+            path[len] = cur;
+            len += 1;
+            cur = terms[cur].aux;
+        }
+        const target = if (dest[cur] == visiting) cur else dest[cur];
+        for (path[0..len]) |id| dest[id] = target;
+    }
+    for (terms) |*t| {
+        if (t.op == .branch) t.rhs = dest[t.rhs];
+        if (t.op == .jump or t.op == .branch) t.aux = dest[t.aux];
+        t.* = fold(f, t.*);
+    }
+}
+
+pub fn simplifyCfg(a: A, f: *Function) !bool {
+    return simplifyCfgWithScratch(a, f, a);
+}
+
+pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
+    const n = f.blocks.items.len;
+    if (n == 0 or !walk(f, null, null)) return false;
+    const terms = try scratch.alloc(Inst, n);
+    defer scratch.free(terms);
+    const ids = try scratch.alloc(u32, n);
+    defer scratch.free(ids);
+    const values = try scratch.alloc(u32, f.insts.len);
+    defer scratch.free(values);
+    thread(f, terms, ids, values);
+    _ = walk(f, terms, ids);
+
+    var out: Function = .{ .name = f.name, .param_types = f.param_types, .param_count = f.param_count, .ret_type = f.ret_type };
+    errdefer out.deinit(a);
+    try out.insts.ensureTotalCapacity(a, f.insts.len);
+    var copies: std.ArrayListUnmanaged(u32) = .empty;
+    defer copies.deinit(scratch);
+    for (f.blocks.items, ids, 0..) |b, id, old| {
+        if (id == NONE) continue;
+        const start: u32 = @intCast(out.insts.len);
+        out.insts.appendAssumeCapacity(.{ .op = .block, .ty = .void, .aux = id });
+        // Emit trivial copies after the full surviving phi group.
+        copies.clearRetainingCapacity();
+        var i = b.inst_start + 1;
+        while (f.insts.items(.op)[i] == .phi) : (i += 1) {
+            const phi = f.insts.get(i);
+            const base: u32 = @intCast(out.phi_incomings.items.len);
+            var same = true;
+            var first: u32 = NONE;
+            for (f.phi_incomings.items[phi.lhs..][0..phi.rhs]) |inc| {
+                if (ids[inc.block] == NONE) continue;
+                // A reachable predecessor may have lost just this edge.
+                const e = edges(terms[inc.block]);
+                if (e[0] != old and e[1] != old) continue;
+                if (first == NONE) first = inc.value;
+                same = same and first == inc.value;
+                try out.phi_incomings.append(a, .{ .block = ids[inc.block], .value = inc.value });
+            }
+            if (same and first != NONE and old != 0 and (first < b.inst_start or first >= b.inst_end)) {
+                out.phi_incomings.items.len = base;
+                try copies.append(scratch, i);
+                values[i] = first;
+            } else {
+                values[i] = @intCast(out.insts.len);
+                out.insts.appendAssumeCapacity(.{ .op = .phi, .ty = phi.ty, .lhs = base, .rhs = @intCast(out.phi_incomings.items.len - base), .aux = id });
+            }
+        }
+        for (copies.items) |p| {
+            out.insts.appendAssumeCapacity(.{ .op = .copy, .ty = f.insts.items(.ty)[p], .lhs = values[p] });
+            values[p] = @intCast(out.insts.len - 1);
+        }
+        while (i < b.inst_end) : (i += 1) {
+            var inst = if (i == b.inst_end - 1) terms[old] else f.insts.get(i);
+            switch (inst.op) {
+                .branch => {
+                    inst.rhs = ids[inst.rhs];
+                    inst.aux = ids[inst.aux];
+                },
+                .jump => inst.aux = ids[inst.aux],
+                .call, .call_indirect, .syscall => {
+                    const args = f.call_args.items[inst.lhs..][0..inst.rhs];
+                    inst.lhs = @intCast(out.call_args.items.len);
+                    try out.call_args.appendSlice(a, args);
+                },
+                else => {},
+            }
+            values[i] = @intCast(out.insts.len);
+            out.insts.appendAssumeCapacity(inst);
+        }
+        try out.blocks.append(a, .{ .inst_start = start, .inst_end = @intCast(out.insts.len) });
+    }
+    @import("remap.zig").values(&out, values);
+    try rebuildPreds(a, &out);
+    f.deinit(a);
+    f.* = out;
+    return true;
+}

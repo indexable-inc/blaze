@@ -66,6 +66,8 @@ pub fn compileFunction(
     const allocation = try regalloc.allocate(scratch, func, mode);
     const locs = allocation.locs;
     const use_count = allocation.use_count;
+    const delayed = try scratch.alloc(u32, allocation.single_user.len);
+    @memset(delayed, NONE);
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
@@ -177,6 +179,25 @@ pub fn compileFunction(
                 i = join;
                 continue;
             }
+            const fused: ?u32 = if (mode == .native and delayed[i] != NONE) delayed[i] else null;
+            if (mode == .native and use_count[i] == 1) {
+                const user = allocation.single_user[i];
+                if (user > i and user < blk.inst_end and delayed[user] == NONE and canDelay(func, allocation, i, user)) {
+                    delayed[user] = i;
+                    continue;
+                }
+            }
+            if (fused) |p| switch (ops[p]) {
+                .gep => {
+                    try @import("indexed.zig").indexed(allocator, code, func, mode, locs, p, i);
+                    continue;
+                },
+                .shl, .lsr => {
+                    try arithmetic.shifted(allocator, code, func, mode, locs, p, i);
+                    continue;
+                },
+                else => {},
+            };
             if (mode == .native and (op == .add or op == .sub) and blk.inst_end - i >= 2) {
                 const sub = op == .sub;
                 const carry = i + 1;
@@ -290,7 +311,7 @@ pub fn compileFunction(
                 .const_u64 => {
                     if (dst.tag == .remat) continue;
                     const rd = dstRegOr(dst, SCR0);
-                    try emitImm64(allocator, code, rd, func.constValueAt(i));
+                    try emitImm64(allocator, code, rd, func.constValueAt(i), mode);
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .fn_ptr => {
@@ -343,9 +364,12 @@ pub fn compileFunction(
                 => try arithmetic.integer(allocator, code, func, mode, locs, i, scratch, &div_trap_patches),
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try arithmetic.compare(allocator, code, func, mode, locs, i),
                 .fadd, .fsub, .fmul, .fdiv => try arithmetic.floatBinary(allocator, code, func, mode, locs, i),
-                .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.floatCompare(allocator, code, func, mode, locs, i),
+                .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.compare(allocator, code, func, mode, locs, i),
                 .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
-                .select => try arithmetic.select(allocator, code, func, mode, locs, i),
+                .select => {
+                    const user = if (mode == .native and use_count[i] == 1) allocation.single_user[i] else NONE;
+                    try arithmetic.select(allocator, code, func, mode, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
+                },
                 .gep => {
                     const rbase = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
                     const ridx = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR1);
@@ -357,7 +381,7 @@ pub fn compileFunction(
                         4 => try code.append(allocator, enc.addRegLsl(rd, rbase, ridx, 2)),
                         8 => try code.append(allocator, enc.addRegLsl(rd, rbase, ridx, 3)),
                         else => {
-                            try emitImm64(allocator, code, SCR2, scale);
+                            try emitImm64(allocator, code, SCR2, scale, mode);
                             try code.append(allocator, enc.mulReg(SCR2, ridx, SCR2));
                             try code.append(allocator, enc.addReg(rd, rbase, SCR2));
                         },
@@ -395,15 +419,16 @@ pub fn compileFunction(
                     const total_off = try memoryOffset(mode, op, ptr_loc, off, lhss[lhss[i]], locals_base, spills_base, frame_size);
                     if (mode == .native and op == .store64 and i + 1 < blk.inst_end and
                         ops[i + 1] == .store64 and lhss[i + 1] == lhss[i] and auxs[i + 1] == off + 8 and
-                        locs[rhss[i]].tag == .reg and locs[rhss[i + 1]].tag == .reg and
                         (total_off & 7) == 0 and (total_off >> 3) <= 63)
                     {
                         const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, mode, ptr_loc, SCR1);
-                        try code.append(allocator, enc.stp64(@intCast(locs[rhss[i]].val), @intCast(locs[rhss[i + 1]].val), base_reg, @intCast(total_off >> 3)));
+                        const first = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[rhss[i]], SCR0);
+                        const second = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[rhss[i + 1]], SCR2);
+                        try code.append(allocator, enc.stp64(first, second, base_reg, @intCast(total_off >> 3)));
                         i += 1;
                         continue;
                     }
-                    const val_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
+                    const val_reg = try emit.emitLoadFromLocZero(allocator, code, func, mode, locs[rhss[i]], SCR0);
                     const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, mode, ptr_loc, SCR1);
                     try emitStoreMem(allocator, code, op, val_reg, base_reg, total_off);
                 },
@@ -483,7 +508,7 @@ pub fn compileFunction(
                     // Darwin uses negative trap numbers for Mach and positive
                     // syscall numbers for BSD. SSA stores the low 32 bits.
                     const trap: i32 = @bitCast(auxs[i]);
-                    try emitImm64(allocator, code, 16, @bitCast(@as(i64, trap)));
+                    try emitImm64(allocator, code, 16, @bitCast(@as(i64, trap)), mode);
                     try code.append(allocator, enc.svc(0x80));
                     if (trap < 0) {
                         // Mach returns its result directly, without BSD carry.
@@ -537,7 +562,6 @@ pub fn compileFunction(
                     }
                 },
                 .branch => {
-                    const cond_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
                     const t_blk = rhss[i];
                     const f_blk = auxs[i];
 
@@ -547,8 +571,11 @@ pub fn compileFunction(
                     try collectPhiMoves(scratch, func, b_idx, t_blk, locs, &t_moves);
                     try collectPhiMoves(scratch, func, b_idx, f_blk, locs, &f_moves);
 
-                    // Native functions can exceed the signed 19-bit CBNZ range. Use
-                    // the local CBZ skip and two 26-bit B edges even without phi moves.
+                    if (mode == .native) {
+                        try @import("branch.zig").native(allocator, code, scratch, &branch_patches, func, locs, i, b_idx + 1, t_moves.items, f_moves.items, fused);
+                        continue;
+                    }
+                    const cond_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
                     if (mode.isSfi() and t_moves.items.len == 0 and f_moves.items.len == 0) {
                         if (mode.isSfi() and (t_blk <= b_idx or dom.?.dominates(t_blk, b_idx))) {
                             try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
@@ -672,4 +699,53 @@ pub fn compileFunction(
         }
     }
     return frame_size;
+}
+
+fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool {
+    const ops = func.insts.items(.op);
+    const lhs = func.insts.items(.lhs);
+    const rhs = func.insts.items(.rhs);
+    const aux = func.insts.items(.aux);
+    const op = ops[u];
+    switch (ops[i]) {
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (lhs[u] != i or (op != .branch and op != .select)) return false,
+        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (lhs[u] != i or op != .branch) return false,
+        .gep => {
+            if (lhs[u] != i or a.locs[lhs[i]].tag == .stack_obj) return false;
+            const size: u32 = switch (op) {
+                .load8, .store8 => 1,
+                .load32, .store32 => 4,
+                .load64, .store64 => 8,
+                else => return false,
+            };
+            const off = switch (op) {
+                .load8, .load32, .load64 => rhs[u],
+                else => aux[u],
+            };
+            if (off != 0 or (aux[i] != 1 and aux[i] != size)) return false;
+        },
+        .shl, .lsr => {
+            switch (op) {
+                .sub => if (rhs[u] != i) return false,
+                .add, .bit_and, .bit_or, .bit_xor => {},
+                else => return false,
+            }
+            // A carry chain can consume either of the next two high additions.
+            if (op == .add or op == .sub) {
+                const carry: Op = if (op == .add) .adds_c else .subs_b;
+                if (ops[u - 1] == carry or ops[u - 2] == carry) return false;
+            }
+            if (ops[rhs[i]] != .const_u64) return false;
+            const k = func.constValueAt(rhs[i]);
+            if (k == 0 or k > 63) return false;
+        },
+        else => return false,
+    }
+    // Expired registers and spill slots survive gaps that emit no code.
+    for ([_]u32{ lhs[i], rhs[i] }) |v| {
+        const tag = a.locs[v].tag;
+        if (tag == .remat or tag == .stack_obj or a.iv_end[v] >= u) continue;
+        for (a.locs[i + 1 .. u]) |gap| if (gap.tag != .remat) return false;
+    }
+    return true;
 }
