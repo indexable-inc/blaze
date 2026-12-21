@@ -1,0 +1,162 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../../ir/ssa.zig");
+const common = @import("../common.zig");
+const work_pool = @import("../../fast/work_pool.zig");
+const x86 = @import("../x86_64.zig");
+const CodegenMode = x86.CodegenMode;
+const CodegenError = x86.CodegenError;
+
+pub const CompiledModule = struct {
+    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    code_len: u32 = 0,
+    fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
+    fn_byte_lens: std.ArrayListUnmanaged(u32) = .empty,
+    fn_frame_sizes: std.ArrayListUnmanaged(u16) = .empty,
+    /// The SSA module only carries offsets. The embedding linker supplies
+    /// the borrowed global initializer bytes, if any.
+    globals: []const u8 = &.{},
+    global_patches: std.ArrayListUnmanaged(common.GlobalPatch) = .empty,
+    extern_patches: std.ArrayListUnmanaged(common.ExternPatch) = .empty,
+    extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
+    pub fn deinit(self: *CompiledModule, a: Allocator) void {
+        self.global_patches.deinit(a);
+        self.extern_patches.deinit(a);
+        for (self.extern_syms.items) |name| a.free(name);
+        self.extern_syms.deinit(a);
+        self.bytes.deinit(a);
+        self.fn_byte_offsets.deinit(a);
+        self.fn_byte_lens.deinit(a);
+        self.fn_frame_sizes.deinit(a);
+        self.* = .{};
+    }
+    pub fn asBytes(self: *const CompiledModule) []const u8 {
+        return self.bytes.items;
+    }
+    pub fn functionBytes(self: *const CompiledModule, id: ssa.FnId) []const u8 {
+        return self.bytes.items[self.fn_byte_offsets.items[id]..][0..self.fn_byte_lens.items[id]];
+    }
+};
+
+const Bytes = std.ArrayListUnmanaged(u8);
+// The patch index counts output elements (bytes here, u32 words on Arm).
+// For rel32 it names the first byte of the displacement.
+pub const Relocation = union(enum) { call: common.CallPatch, function: common.FnAddrPatch, data: common.RodataPatch, global: common.GlobalPatch, external: common.ExternPatch };
+
+// x86 measures rel32 from the end of the instruction, including its displacement.
+pub fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
+    if (end < 4 or end > b.items.len) return error.BranchOutOfRange;
+    const delta = @as(i128, target) - @as(i128, end);
+    const rel = std.math.cast(i32, delta) orelse return error.BranchOutOfRange;
+    std.mem.writeInt(i32, b.items[end - 4 ..][0..4], rel, .little);
+}
+
+pub const FunctionCode = struct {
+    bytes: Bytes = .empty,
+    refs: std.ArrayListUnmanaged(Relocation) = .empty,
+    frame: CodegenError!u16 = undefined,
+};
+
+const CompileFn = *const fn (Allocator, *const ssa.Function, CodegenMode, *FunctionCode) CodegenError!u16;
+const Batch = struct {
+    module: *const ssa.Module,
+    mode: CodegenMode,
+    results: []FunctionCode,
+    order: []usize,
+    lower: CompileFn,
+
+    fn heavier(m: *const ssa.Module, i: usize, j: usize) bool {
+        return m.functions.items[i].insts.len > m.functions.items[j].insts.len;
+    }
+    fn run(self: *const Batch, job: usize, _: *work_pool.WorkerCtx) void {
+        self.emit(std.heap.smp_allocator, self.order[job]);
+    }
+    fn emit(self: *const Batch, a: Allocator, i: usize) void {
+        const result = &self.results[i];
+        result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result);
+    }
+};
+
+pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn) CodegenError!CompiledModule {
+    var out: CompiledModule = .{};
+    errdefer out.deinit(a);
+    try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
+    for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
+    const count = m.functions.items.len;
+    try out.fn_byte_offsets.ensureTotalCapacity(a, count);
+    try out.fn_byte_lens.ensureTotalCapacity(a, count);
+    try out.fn_frame_sizes.ensureTotalCapacity(a, count);
+    const parallel = count >= 8;
+    const backing = if (parallel) std.heap.smp_allocator else a;
+    const results = try a.alloc(FunctionCode, count);
+    defer a.free(results);
+    @memset(results, .{});
+    defer for (results) |*result| {
+        result.bytes.deinit(backing);
+        result.refs.deinit(backing);
+    };
+    const order = try a.alloc(usize, if (parallel) count else 0);
+    defer a.free(order);
+    const batch: Batch = .{ .module = m, .mode = mode, .results = results, .order = order, .lower = lower };
+    if (parallel) {
+        for (order, 0..) |*idx, i| idx.* = i;
+        std.mem.sortUnstable(usize, order, m, Batch.heavier);
+        const lease = work_pool.acquireSharedPool() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.WorkerPoolUnavailable,
+        };
+        defer lease.release();
+        lease.pool.parallelForLpt(count, &batch, Batch.run);
+    } else for (0..count) |i| batch.emit(a, i);
+
+    // Worker completion order cannot change layout or error precedence.
+    var total: u32 = 0;
+    for (results) |result| {
+        out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+        out.fn_byte_offsets.appendAssumeCapacity(total);
+        const len = std.math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
+        total = std.math.add(u32, total, len) catch return error.BranchOutOfRange;
+        out.fn_byte_lens.appendAssumeCapacity(len);
+    }
+    try out.bytes.ensureTotalCapacity(a, total);
+    for (results, out.fn_byte_offsets.items) |result, base| {
+        out.bytes.appendSliceAssumeCapacity(result.bytes.items);
+        for (result.refs.items) |*ref| switch (ref.*) {
+            inline else => |*p| p.word_idx += base,
+        };
+    }
+    const data_start = std.mem.alignForward(usize, out.bytes.items.len, m.rodata_alignment);
+    while (out.bytes.items.len < data_start) try out.bytes.append(a, 0x90); // NOP
+    out.code_len = std.math.cast(u32, data_start) orelse return error.BranchOutOfRange;
+    if (m.rodata.items.len > std.math.maxInt(usize) - out.bytes.items.len) return error.RipOutOfRange;
+    try out.bytes.appendSlice(a, m.rodata.items);
+    for (results) |result| {
+        for (result.refs.items) |ref| switch (ref) {
+            .global => |p| try out.global_patches.append(a, p),
+            .external => |p| {
+                if (p.sym_id >= out.extern_syms.items.len) return error.UnsupportedOp;
+                try out.extern_patches.append(a, p);
+            },
+            .call => |p| {
+                if (p.callee >= count) return error.UnsupportedOp;
+                try patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[p.callee]);
+            },
+            .function => |p| {
+                if (p.target_fn >= count) return error.UnsupportedOp;
+                patch(&out.bytes, p.word_idx + 4, out.fn_byte_offsets.items[p.target_fn]) catch return error.RipOutOfRange;
+            },
+            .data => |p| {
+                if (p.rodata_offset > m.rodata.items.len) return error.RipOutOfRange;
+                patch(&out.bytes, p.word_idx + 4, @as(usize, out.code_len) + p.rodata_offset) catch return error.RipOutOfRange;
+            },
+        };
+    }
+    // Vtable entries hold signed offsets relative to the slot itself.
+    const rodata = out.bytes.items[out.code_len..];
+    for (m.vtable_entries.items) |slot| {
+        if (slot.callee >= count or slot.rodata_offset > rodata.len or rodata.len - slot.rodata_offset < 4) return error.UnsupportedOp;
+        const delta = @as(i64, out.fn_byte_offsets.items[slot.callee]) - out.code_len - slot.rodata_offset;
+        std.mem.writeInt(i32, rodata[slot.rodata_offset..][0..4], std.math.cast(i32, delta) orelse return error.RipOutOfRange, .little);
+    }
+    return out;
+}
