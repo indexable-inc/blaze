@@ -261,7 +261,7 @@ pub fn needsMutableTarget(self: *FnLowerer, first: TypeId, name: SymId) !bool {
         "resize",      "resize_with",     "append",        "reserve",            "reserve_exact",         "shrink_to_fit", "shrink_to",
         "copy_within", "copy_from_slice", "fill",          "fill_with",          "write",                 "write_all",     "write_fmt",
         "flush",       "read",            "read_exact",    "read_to_end",        "read_to_string",        "next",          "next_back",
-        "iter_mut",    "as_mut",          "as_mut_slice",  "as_mut_ptr",         "swap",                  "get_mut",       "first_mut",
+        "iter_mut",    "as_mut",          "as_mut_slice",  "as_mut_ptr",         "spare_capacity_mut",    "get_mut",       "first_mut",
         "last_mut",    "entry",           "try_reserve",   "try_reserve_exact",  "pop_first",             "replace_range", "each_mut",
     }) |builtin_name| {
         if (std.mem.eql(u8, spelling, builtin_name)) return true;

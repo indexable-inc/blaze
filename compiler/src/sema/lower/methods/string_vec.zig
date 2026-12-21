@@ -283,6 +283,16 @@ pub fn dispatch(self: *FnLowerer, context: @import("dispatch.zig").Call, current
             try self.consumeLocal(recv_node, .move);
             return self.boxSlice(recv, "Box", typeck.TY_ERROR);
         }
+        if (!string and args.len == 0 and std.mem.eql(u8, meth_name, "spare_capacity_mut")) {
+            const len = try self.b.load64(recv.val, 8);
+            const spare = try self.tctx.internSlice(self.gpa, try self.tctx.internMaybeUninit(self.gpa, elem));
+            return .{
+                .kind = .slice,
+                .ty = try self.tctx.internRef(self.gpa, spare, true),
+                .val = try self.b.gep(try self.b.load64(recv.val, 0), len, @max(1, self.tctx.layoutOf(elem).size)),
+                .len = try self.b.sub(try self.b.load64(recv.val, 16), len),
+            };
+        }
         if (!string and args.len == 2 and self.tctx.types.items(.b)[deref_ty] == 0 and
             (std.mem.eql(u8, meth_name, "resize") or std.mem.eql(u8, meth_name, "resize_with")))
         {

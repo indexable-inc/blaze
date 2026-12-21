@@ -242,7 +242,8 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             if (eql(u8, name, "len")) return len;
             return try self.tuplePair(len, try self.emitOptionSome(len, typeck.TY_ERROR));
         }
-        if (cursor and ((args.len == 0 and eql(u8, name, "next")) or (args.len == 1 and eql(u8, name, "nth")))) {
+        const back = args.len == 0 and eql(u8, name, "next_back");
+        if (cursor and (back or (args.len == 0 and eql(u8, name, "next")) or (args.len == 1 and eql(u8, name, "nth")))) {
             const zero = try self.b.constU64(0);
             const n = if (args.len == 0) zero else try self.toScalar(try self.lowerExprWithHint(args[0], typeck.TY_USIZE));
             var spec = (try self.iteratorSource(recv, false)).?;
@@ -251,19 +252,10 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
             const valid = try self.b.cmp(.cmp_ult, n, len);
             const consumed = try self.b.select(.u64, valid, try self.b.add(n, try self.b.constU64(1)), len);
             const stride = @max(1, self.tctx.layoutOf(elem).size);
-            try self.b.store64(recv.val, try self.b.gep(spec.source.val, consumed, stride), 0);
+            spec.reverse = back;
+            if (!back) try self.b.store64(recv.val, try self.b.gep(spec.source.val, consumed, stride), 0);
             try self.b.store64(recv.val, try self.b.sub(len, consumed), 8);
             try self.b.writeVar(spec.index, self.b.current_block, n);
-            return try self.consumeIterator(spec, .next, hint);
-        }
-        if (cursor and args.len == 0 and eql(u8, name, "next_back")) {
-            var spec = (try self.iteratorSource(recv, false)).?;
-            spec.borrow = false;
-            spec.reverse = true;
-            const len = spec.source.len;
-            const non_empty = try self.b.cmp(.cmp_ne, len, try self.b.constU64(0));
-            const next_len = try self.b.select(.u64, non_empty, try self.b.sub(len, try self.b.constU64(1)), len);
-            try self.b.store64(recv.val, next_len, 8);
             return try self.consumeIterator(spec, .next, hint);
         }
     }
@@ -322,53 +314,25 @@ pub fn iteratorMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []con
     if (previous == null and is_text and !is_split) return null;
     const is_flat_map = eql(u8, name, "flat_map") and args.len == 1;
     const flatten = eql(u8, name, "flatten") and args.len == 0 and (previous != null or self.tctx.types.items(.tag)[base_ty] == .vec_ty);
-    const fallible = eql(u8, name, "try_fold");
+
     // Plain collections retain their inherent last() returning a reference.
     const iterator_receiver = previous != null or (recv.kind != .slice and base_ty < self.tctx.types.len and switch (self.tctx.types.items(.tag)[base_ty]) {
         .vec_ty => self.tctx.types.items(.b)[base_ty] == 1,
         .array, .map_ty, .set_ty => false,
         else => true,
     });
-    const consumer: ?Consumer = if (args.len == 2 and (fallible or eql(u8, name, "fold")))
-        .{ .fold = .{ .init = args[0], .callable = args[1], .fallible = fallible } }
+    const consumer: ?Consumer = if (std.meta.stringToEnum(std.meta.Tag(Consumer), name)) |op| switch (op) {
+        .fold => if (args.len == 2) .{ .fold = .{ .init = args[0], .callable = args[1], .fallible = false } } else null,
+        .nth => if (args.len == 1 and iterator_receiver and (previous != null or !self.isArgs(base_ty))) .{ .nth = args[0] } else null,
+        inline .any, .all, .min_by_key, .max_by_key, .find, .for_each, .position, .rposition => |tag| if (args.len == 1) @unionInit(Consumer, @tagName(tag), args[0]) else null,
+        inline .count, .sum, .product, .min, .max, .collect => |tag| if (args.len == 0) @unionInit(Consumer, @tagName(tag), {}) else null,
+        .last => if (args.len == 0 and iterator_receiver) .last else null,
+        .next => if (args.len == 0 and (previous != null or self.tctx.dynIteratorItem(self.ws, recv.ty) != null)) .next else null,
+        .body, .command_args, .extend => null,
+    } else if (args.len == 2 and eql(u8, name, "try_fold"))
+        .{ .fold = .{ .init = args[0], .callable = args[1], .fallible = true } }
     else if (args.len == 1 and iterator_receiver and eql(u8, name, "try_for_each"))
         .{ .fold = .{ .init = null, .callable = args[0], .fallible = true } }
-    else if (args.len == 1 and iterator_receiver and eql(u8, name, "nth") and (previous != null or !self.isArgs(base_ty)))
-        .{ .nth = args[0] }
-    else if (args.len == 1 and eql(u8, name, "any"))
-        .{ .any = args[0] }
-    else if (args.len == 1 and eql(u8, name, "all"))
-        .{ .all = args[0] }
-    else if (args.len == 1 and eql(u8, name, "min_by_key"))
-        .{ .min_by_key = args[0] }
-    else if (args.len == 1 and eql(u8, name, "max_by_key"))
-        .{ .max_by_key = args[0] }
-    else if (args.len == 1 and eql(u8, name, "find"))
-        .{ .find = args[0] }
-    else if (args.len == 1 and eql(u8, name, "for_each"))
-        .{ .for_each = args[0] }
-    else if (args.len == 1 and eql(u8, name, "position"))
-        .{ .position = args[0] }
-    else if (args.len == 1 and eql(u8, name, "rposition"))
-        .{ .rposition = args[0] }
-    else if (args.len != 0)
-        null
-    else if (eql(u8, name, "count"))
-        .count
-    else if (eql(u8, name, "sum"))
-        .sum
-    else if (eql(u8, name, "product"))
-        .product
-    else if (eql(u8, name, "min"))
-        .min
-    else if (eql(u8, name, "max"))
-        .max
-    else if (eql(u8, name, "collect"))
-        .collect
-    else if (iterator_receiver and eql(u8, name, "last"))
-        .last
-    else if ((previous != null or self.tctx.dynIteratorItem(self.ws, recv.ty) != null) and eql(u8, name, "next"))
-        .next
     else
         null;
     const enumerate = eql(u8, name, "enumerate");

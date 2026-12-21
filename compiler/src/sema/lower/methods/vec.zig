@@ -145,13 +145,15 @@ pub fn fillRange(self: *FnLowerer, ptr: ValueId, elem: TypeId, len: ValueId, n: 
         .value => |value| try self.emitDeepClone(value, elem),
         .generator => |node| try self.invokeInlineCallableZero(node, elem),
     };
-    const slot = try b.gep(ptr, i, stride);
-    if (drop_old) try self.visitField(null, slot, 0, elem);
-    try self.emitStoreTyped(slot, 0, elem, item);
-    const next = try b.add(i, one);
-    if (header) |vec| try b.store64(vec, next, 8);
-    try b.writeVar(index, b.current_block, next);
-    try b.jump(check);
+    if (!self.isTerminated()) {
+        const slot = try b.gep(ptr, i, stride);
+        if (drop_old) try self.visitField(null, slot, 0, elem);
+        try self.emitStoreTyped(slot, 0, elem, item);
+        const next = try b.add(i, one);
+        if (header) |vec| try b.store64(vec, next, 8);
+        try b.writeVar(index, b.current_block, next);
+        try b.jump(check);
+    }
     try b.sealBlock(check);
     b.switchToBlock(finish);
     try b.sealBlock(finish);

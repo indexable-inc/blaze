@@ -69,47 +69,19 @@ pub fn isSimpleUnrollableSubtree(self: *const FnLowerer, root_node: NodeIndex) b
     const lhss = a.nodes.items(.lhs);
     const rhss = a.nodes.items(.rhs);
     var stack: [64]NodeIndex = undefined;
-    var sp: usize = 0;
-    stack[sp] = root_node;
-    sp += 1;
-    while (sp > 0) {
-        sp -= 1;
-        const n = stack[sp];
+    var pending = std.ArrayList(NodeIndex).initBuffer(&stack);
+    pending.appendAssumeCapacity(root_node);
+    while (pending.pop()) |n| {
         if (n == parser.null_node) continue;
-        const t = tags[n];
-        switch (t) {
-            .expr_break, .expr_continue, .expr_return, .expr_for, .expr_while, .expr_loop, .expr_if, .expr_match, .expr_try => return false,
-            .expr_block, .expr_tuple, .expr_array, .expr_struct_lit => {
-                for (a.extra_data.items[lhss[n]..rhss[n]]) |ch| {
-                    if (sp >= stack.len) return false;
-                    stack[sp] = ch;
-                    sp += 1;
-                }
-            },
-            .expr_call, .expr_method_call => return false,
-            .stmt_let => {
-                const info = a.letInfo(n);
-                if (info.init_expr != parser.null_node) {
-                    if (sp >= stack.len) return false;
-                    stack[sp] = info.init_expr;
-                    sp += 1;
-                }
-            },
-            .stmt_expr, .stmt_expr_semi, .expr_unary, .expr_paren, .expr_cast, .expr_field => {
-                if (lhss[n] != parser.null_node) {
-                    if (sp >= stack.len) return false;
-                    stack[sp] = lhss[n];
-                    sp += 1;
-                }
-            },
-            .expr_binary, .expr_assign, .expr_index => {
-                if (sp + 2 > stack.len) return false;
-                stack[sp] = lhss[n];
-                stack[sp + 1] = rhss[n];
-                sp += 2;
-            },
-            else => {},
-        }
+        const children: []const NodeIndex = switch (tags[n]) {
+            .expr_break, .expr_continue, .expr_return, .expr_for, .expr_while, .expr_loop, .expr_if, .expr_match, .expr_try, .expr_call, .expr_method_call => return false,
+            .expr_block, .expr_tuple, .expr_array, .expr_struct_lit => a.extra_data.items[lhss[n]..rhss[n]],
+            .stmt_let => &.{a.letInfo(n).init_expr},
+            .stmt_expr, .stmt_expr_semi, .expr_unary, .expr_paren, .expr_cast, .expr_field => &.{lhss[n]},
+            .expr_binary, .expr_assign, .expr_index => &.{ lhss[n], rhss[n] },
+            else => continue,
+        };
+        pending.appendSliceBounded(children) catch return false;
     }
     return true;
 }
@@ -123,30 +95,32 @@ pub fn forIterator(self: *FnLowerer, source: Val) anyerror!IterSpec {
 pub fn customIntoIterator(self: *FnLowerer, source: Val) anyerror!?IterSpec {
     const base = self.tctx.derefAll(source.ty);
     const owner = receiverItem(self.tctx, base);
-    if (owner == NONE) return null;
     const trait = self.ws.interner.lookup("IntoIterator") orelse return null;
-    var cursor = self.res.first_impl.get(self.res.nominalOwner(owner));
-    while (cursor) |index| {
-        const row = self.res.trait_impls.items[index];
-        cursor = row.next_for_owner;
-        if (row.trait_name != trait) continue;
-        const a = &self.ws.files.items(.ast)[row.file_id];
-        const info = a.implInfo(row.impl_node);
-        for (info.members) |member| {
-            const method = self.out.into_iter_items.get(.{ .file = row.file_id, .node = member }) orelse continue;
-            const bindings = try @import("../traits/selection.zig").implReceiverSubst(self.gpa, self.ws, self.res, self.tctx, method, base);
-            const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, row.file_id, info.self_ty, &bindings);
-            if (target != source.ty) continue;
-            if (try self.forwardedIterator(source, method)) |spec| return spec;
-            // Keep cursor state in the caller when into_iter forwards self.iter().
-            var call = try root.resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, base, @splat(typeck.TY_ERROR), @splat(0), true);
-            call.ret_ty = typeck.TY_ERROR;
-            const result = try self.inlineIteratorCall(&call, source, &.{});
-            return self.iterators.get(result.val) orelse
-                (try self.iteratorSource(result, false)) orelse return error.UnsupportedConstruct;
-        }
+    const name = self.ws.interner.lookup("into_iter") orelse return null;
+    const selection = @import("../traits/selection.zig");
+    const key = if (owner != NONE) self.res.nominalOwner(owner) else (self.ws.interner.lookup(self.tctx.builtinOwner(base) orelse return null) orelse return null).index();
+    // T, &T and &mut T share an index bucket. Match instantiated Self.
+    for (selection.overloads(self.res, if (owner == NONE) .builtin else .nominal, trait, key, name)) |entry| {
+        const method = entry.item;
+        const file = self.res.items.items(.file_id)[method];
+        const info = self.ws.files.items(.ast)[file].implInfo(self.res.items.items(.impl_node)[method]);
+        const bindings = try selection.implReceiverSubst(self.gpa, self.ws, self.res, self.tctx, method, base);
+        const target = try typeck.resolveTypeNodeWithSubst(self.gpa, self.ws, self.res, self.tctx, file, info.self_ty, &bindings);
+        if (target != source.ty) continue;
+        return try intoCursor(self, source, method);
     }
-    return null;
+    if (owner == NONE) return null;
+    return try intoCursor(self, source, self.blanketMethod(source.ty, name, trait) orelse return null);
+}
+
+fn intoCursor(self: *FnLowerer, source: Val, method: ItemId) anyerror!IterSpec {
+    if (try self.forwardedIterator(source, method)) |spec| return spec;
+    // Keep cursor state in the caller when into_iter forwards self.iter().
+    var call = try root.resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, method, source.ty, @splat(typeck.TY_ERROR), @splat(0), true);
+    call.ret_ty = typeck.TY_ERROR;
+    const result = try self.inlineIteratorCall(&call, source, &.{});
+    return self.iterators.get(result.val) orelse
+        (try self.iteratorSource(result, false)) orelse error.UnsupportedConstruct;
 }
 
 pub fn singleTail(a: *const parser.Ast, method: NodeIndex) ?NodeIndex {
@@ -224,186 +198,100 @@ pub fn lowerForExpr(self: *FnLowerer, loop_tok: u32, span_s: u32, span_e: u32) a
     const iter_node = elems[1];
     const body_node = elems[2];
 
-    // 2. For `for x in [[...], ...]` (arrays of untyped byte arrays) or `for op in [0x01, ...]`,
-    //    if the array literal elements are untyped integer literals used as `&[u8]` in `body`, hint `u8`!
-    if (a.nodes.items(.tag)[iter_node] != .expr_range or a.nodes.items(.rhs)[iter_node] == parser.null_node) {
-        var iter_hint: TypeId = typeck.TY_ERROR;
-        if (a.nodes.items(.tag)[iter_node] == .expr_array) {
-            const el_s = a.nodes.items(.lhs)[iter_node];
-            const el_e = a.nodes.items(.rhs)[iter_node];
-            const elem_hint = if (a.nodes.items(.tag)[pat_node] == .pat_tuple) blk: {
-                const pats = a.extra_data.items[a.nodes.items(.lhs)[pat_node]..a.nodes.items(.rhs)[pat_node]];
-                const fields = try self.gpa.alloc(TypeId, pats.len);
-                defer self.gpa.free(fields);
-                var known = false;
-                for (pats, fields) |pat, *field| {
-                    if (a.nodes.items(.tag)[pat] == .pat_rest) break :blk typeck.TY_ERROR;
-                    field.* = try self.loopBindingHint(pat, body_node);
-                    known = known or field.* != typeck.TY_ERROR;
+    if (a.nodes.items(.tag)[iter_node] == .expr_range) {
+        const r_tok = a.nodes.items(.main_tok)[iter_node];
+        const inclusive = self.lexed().tokens.items(.tag)[r_tok] == .dot_dot_eq;
+        const r_lhs = a.nodes.items(.lhs)[iter_node];
+        const r_rhs = a.nodes.items(.rhs)[iter_node];
+
+        // Unroll tiny constant ranges (`for i in 0..5 { ... }`) with simple straight-line bodies
+        // (no break/continue/return/nested loops), eliminating loop control and exposing constant offsets to SROA.
+        if (self.opts.collect_errors <= 1 and !inclusive and r_lhs != parser.null_node and r_rhs != parser.null_node and
+            a.nodes.items(.tag)[r_lhs] == .expr_literal and a.nodes.items(.tag)[r_rhs] == .expr_literal and
+            a.nodes.items(.tag)[body_node] == .expr_block)
+        {
+            if (typeck.parseRustInt(self.tokSlice(a.nodes.items(.main_tok)[r_lhs]))) |lo_u| {
+                if (typeck.parseRustInt(self.tokSlice(a.nodes.items(.main_tok)[r_rhs]))) |hi_u| {
+                    const b_s = a.nodes.items(.lhs)[body_node];
+                    const b_e = a.nodes.items(.rhs)[body_node];
+                    if (hi_u > lo_u and hi_u - lo_u <= 5 and b_e - b_s <= 6 and
+                        self.isSimpleUnrollableSubtree(body_node))
+                    {
+                        const start_hint = try self.lowerExpr(r_lhs);
+                        const idx_ty = if (start_hint.ty != typeck.TY_ERROR) start_hint.ty else typeck.TY_USIZE;
+                        var k: u64 = lo_u;
+                        while (k < hi_u) : (k += 1) {
+                            const saved = self.locals.items.len;
+                            try self.bindPattern(pat_node, .{ .kind = .scalar, .ty = idx_ty, .val = try self.b.constU64(k) }, idx_ty);
+                            _ = try self.lowerExpr(body_node);
+                            self.locals.shrinkRetainingCapacity(saved);
+                        }
+                        return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+                    }
                 }
-                break :blk if (known) try self.tctx.internTuple(self.gpa, fields) else typeck.TY_ERROR;
-            } else try self.loopBindingHint(pat_node, body_node);
-            if (elem_hint != typeck.TY_ERROR) {
-                iter_hint = try self.tctx.internArray(self.gpa, elem_hint, el_e - el_s);
-            } else if (el_e > el_s and a.nodes.items(.tag)[a.extra_data.items[el_s]] == .expr_array) {
-                // Array of untyped literal arrays (e.g. `[[0x49, 0x89, 0xc7], ...]`) -> default inner elem to `u8` if all literals fit in `u8`!
-                var all_u8 = true;
-                for (a.extra_data.items[el_s..el_e]) |sub_arr| {
-                    if (a.nodes.items(.tag)[sub_arr] != .expr_array) {
+            }
+        }
+    }
+    var iter_hint: TypeId = typeck.TY_ERROR;
+    if (a.nodes.items(.tag)[iter_node] == .expr_array) {
+        const el_s = a.nodes.items(.lhs)[iter_node];
+        const el_e = a.nodes.items(.rhs)[iter_node];
+        const elem_hint = if (a.nodes.items(.tag)[pat_node] == .pat_tuple) blk: {
+            const pats = a.extra_data.items[a.nodes.items(.lhs)[pat_node]..a.nodes.items(.rhs)[pat_node]];
+            const fields = try self.gpa.alloc(TypeId, pats.len);
+            defer self.gpa.free(fields);
+            var known = false;
+            for (pats, fields) |pat, *field| {
+                if (a.nodes.items(.tag)[pat] == .pat_rest) break :blk typeck.TY_ERROR;
+                field.* = try self.loopBindingHint(pat, body_node);
+                known = known or field.* != typeck.TY_ERROR;
+            }
+            break :blk if (known) try self.tctx.internTuple(self.gpa, fields) else typeck.TY_ERROR;
+        } else try self.loopBindingHint(pat_node, body_node);
+        if (elem_hint != typeck.TY_ERROR) {
+            iter_hint = try self.tctx.internArray(self.gpa, elem_hint, el_e - el_s);
+        } else if (el_e > el_s and a.nodes.items(.tag)[a.extra_data.items[el_s]] == .expr_array) {
+            // Array of untyped literal arrays (e.g. `[[0x49, 0x89, 0xc7], ...]`) -> default inner elem to `u8` if all literals fit in `u8`!
+            var all_u8 = true;
+            for (a.extra_data.items[el_s..el_e]) |sub_arr| {
+                if (a.nodes.items(.tag)[sub_arr] != .expr_array) {
+                    all_u8 = false;
+                    break;
+                }
+                const ss = a.nodes.items(.lhs)[sub_arr];
+                const se = a.nodes.items(.rhs)[sub_arr];
+                for (a.extra_data.items[ss..se]) |lit_n| {
+                    if (a.nodes.items(.tag)[lit_n] != .expr_literal) {
                         all_u8 = false;
                         break;
                     }
-                    const ss = a.nodes.items(.lhs)[sub_arr];
-                    const se = a.nodes.items(.rhs)[sub_arr];
-                    for (a.extra_data.items[ss..se]) |lit_n| {
-                        if (a.nodes.items(.tag)[lit_n] != .expr_literal) {
-                            all_u8 = false;
-                            break;
-                        }
-                        const iv = typeck.parseRustInt(self.tokSlice(a.nodes.items(.main_tok)[lit_n])) orelse 256;
-                        if (iv > 255) {
-                            all_u8 = false;
-                            break;
-                        }
+                    const iv = typeck.parseRustInt(self.tokSlice(a.nodes.items(.main_tok)[lit_n])) orelse 256;
+                    if (iv > 255) {
+                        all_u8 = false;
+                        break;
                     }
-                    if (!all_u8) break;
                 }
-                if (all_u8) {
-                    const first_sub = a.extra_data.items[el_s];
-                    const sub_len: u32 = a.nodes.items(.rhs)[first_sub] - a.nodes.items(.lhs)[first_sub];
-                    const inner_arr = try self.tctx.internArray(self.gpa, typeck.TY_U8, sub_len);
-                    iter_hint = try self.tctx.internArray(self.gpa, inner_arr, el_e - el_s);
-                }
+                if (!all_u8) break;
             }
-        }
-        const first_cursor = self.next_var_id;
-        const source = try self.lowerExprWithHint(iter_node, iter_hint);
-        if (self.recovering and source.ty == typeck.TY_ERROR) return try self.poisonVal();
-        try self.consumeLocal(iter_node, .move);
-        const iter = self.forIterator(source) catch |err| {
-            if (err == error.UnsupportedConstruct) {
-                const tok = a.nodes.items(.main_tok)[iter_node];
-                const name = if (tok < self.lexed().tokens.len) self.tokSlice(tok) else "IntoIterator";
-                self.noteError("UnsupportedIterator", name, iter_node, "cannot iterate over this value");
-            }
-            return err;
-        };
-        return self.consumeIterator(iter, .{ .body = .{ .pat = pat_node, .block = body_node, .first_cursor = first_cursor } }, typeck.TY_VOID);
-    }
-    const r_tok = a.nodes.items(.main_tok)[iter_node];
-    const inclusive = self.lexed().tokens.items(.tag)[r_tok] == .dot_dot_eq;
-    const r_lhs = a.nodes.items(.lhs)[iter_node];
-    const r_rhs = a.nodes.items(.rhs)[iter_node];
-
-    // Unroll tiny constant ranges (`for i in 0..5 { ... }`) with simple straight-line bodies
-    // (no break/continue/return/nested loops), eliminating loop control and exposing constant offsets to SROA.
-    if (self.opts.collect_errors <= 1 and !inclusive and r_lhs != parser.null_node and r_rhs != parser.null_node and
-        a.nodes.items(.tag)[r_lhs] == .expr_literal and a.nodes.items(.tag)[r_rhs] == .expr_literal and
-        a.nodes.items(.tag)[body_node] == .expr_block)
-    {
-        if (typeck.parseRustInt(self.tokSlice(a.nodes.items(.main_tok)[r_lhs]))) |lo_u| {
-            if (typeck.parseRustInt(self.tokSlice(a.nodes.items(.main_tok)[r_rhs]))) |hi_u| {
-                const b_s = a.nodes.items(.lhs)[body_node];
-                const b_e = a.nodes.items(.rhs)[body_node];
-                if (hi_u > lo_u and hi_u - lo_u <= 5 and b_e - b_s <= 6 and
-                    self.isSimpleUnrollableSubtree(body_node))
-                {
-                    const start_hint = try self.lowerExpr(r_lhs);
-                    const idx_ty = if (start_hint.ty != typeck.TY_ERROR) start_hint.ty else typeck.TY_USIZE;
-                    var k: u64 = lo_u;
-                    while (k < hi_u) : (k += 1) {
-                        const saved = self.locals.items.len;
-                        try self.bindPattern(pat_node, .{ .kind = .scalar, .ty = idx_ty, .val = try self.b.constU64(k) }, idx_ty);
-                        _ = try self.lowerExpr(body_node);
-                        self.locals.shrinkRetainingCapacity(saved);
-                    }
-                    return .{ .kind = .void_val, .ty = typeck.TY_VOID };
-                }
+            if (all_u8) {
+                const first_sub = a.extra_data.items[el_s];
+                const sub_len: u32 = a.nodes.items(.rhs)[first_sub] - a.nodes.items(.lhs)[first_sub];
+                const inner_arr = try self.tctx.internArray(self.gpa, typeck.TY_U8, sub_len);
+                iter_hint = try self.tctx.internArray(self.gpa, inner_arr, el_e - el_s);
             }
         }
     }
-
-    const start_val = try self.lowerExpr(r_lhs);
-    if (self.recovering and start_val.ty == typeck.TY_ERROR) return try self.poisonVal();
-    const end_val = try self.lowerExprWithHint(r_rhs, start_val.ty);
-    if (self.recovering and end_val.ty == typeck.TY_ERROR) return try self.poisonVal();
-    const idx_ty = if (start_val.ty != typeck.TY_ERROR) start_val.ty else typeck.TY_USIZE;
-    const signed = self.tctx.isSigned(idx_ty);
-
-    const idx_var = self.allocVarId();
-    const start_v = try self.toScalar(start_val);
-    try self.b.writeVar(idx_var, self.b.current_block, start_v);
-    const end_v = try self.toScalar(end_val);
-
-    const hdr_blk = try self.b.createBlock();
-    const body_blk = try self.b.createBlock();
-    const step_blk = try self.b.createBlock();
-    const exit_blk = try self.b.createBlock();
-
-    if (inclusive) {
-        const init_ok = try self.b.cmp(if (signed) .cmp_le else .cmp_ule, start_v, end_v);
-        try self.b.branch(init_ok, hdr_blk, exit_blk);
-
-        self.b.switchToBlock(hdr_blk);
-        try self.b.jump(body_blk);
-    } else {
-        try self.b.jump(hdr_blk);
-        self.b.switchToBlock(hdr_blk);
-        const cur_i = try self.b.readVar(idx_var, hdr_blk);
-        const cond = try self.b.cmp(if (signed) .cmp_lt else .cmp_ult, cur_i, end_v);
-        try self.b.branch(cond, body_blk, exit_blk);
-    }
-
-    self.b.switchToBlock(body_blk);
-    try self.b.sealBlock(body_blk);
-    const saved_locals = self.locals.items.len;
-    const var_name = try typeck.extractPatNameInAst(self.ast(), self.gpa, self.ws, self.file_id, pat_node);
-    if (var_name != .empty) {
-        try self.locals.append(self.gpa, .{
-            .name = var_name,
-            .kind = .scalar_var,
-            .ty = idx_ty,
-            .slot_a = idx_var,
-        });
-    }
-    try self.loops.append(self.gpa, .{
-        .label = self.loopLabel(loop_tok),
-        .continue_blk = step_blk,
-        .break_blk = exit_blk,
-        .break_var = null,
-        .break_ty = typeck.TY_VOID,
-        .has_break_val = false,
-    });
-    _ = try self.lowerBlock(body_node);
-    _ = self.loops.pop();
-    self.locals.shrinkRetainingCapacity(saved_locals);
-    if (!self.isTerminated()) {
-        try self.b.jump(step_blk);
-    }
-
-    self.b.switchToBlock(step_blk);
-    try self.b.sealBlock(step_blk);
-    const i_before = try self.b.readVar(idx_var, step_blk);
-    if (inclusive) {
-        const at_end = try self.b.cmp(.cmp_eq, i_before, end_v);
-        const inc_blk = try self.b.createBlock();
-        try self.b.branch(at_end, exit_blk, inc_blk);
-
-        self.b.switchToBlock(inc_blk);
-        try self.b.sealBlock(inc_blk);
-        const one = try self.b.constU64(1);
-        const next_i = try self.b.add(i_before, one);
-        try self.b.writeVar(idx_var, inc_blk, next_i);
-        try self.b.jump(hdr_blk);
-    } else {
-        const one = try self.b.constU64(1);
-        const next_i = try self.b.add(i_before, one);
-        try self.b.writeVar(idx_var, step_blk, next_i);
-        try self.b.jump(hdr_blk);
-    }
-
-    try self.b.sealBlock(hdr_blk);
-    self.b.switchToBlock(exit_blk);
-    try self.b.sealBlock(exit_blk);
-    return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+    const first_cursor = self.next_var_id;
+    const source = try self.lowerExprWithHint(iter_node, iter_hint);
+    if (self.recovering and source.ty == typeck.TY_ERROR) return try self.poisonVal();
+    try self.consumeLocal(iter_node, .move);
+    const iter = self.forIterator(source) catch |err| {
+        if (err == error.UnsupportedConstruct) {
+            const tok = a.nodes.items(.main_tok)[iter_node];
+            const name = if (tok < self.lexed().tokens.len) self.tokSlice(tok) else "IntoIterator";
+            self.noteError("UnsupportedIterator", name, iter_node, "cannot iterate over this value");
+        }
+        return err;
+    };
+    return self.consumeIterator(iter, .{ .body = .{ .loop_tok = loop_tok, .pat = pat_node, .block = body_node, .first_cursor = first_cursor } }, typeck.TY_VOID);
 }
