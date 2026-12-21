@@ -114,7 +114,15 @@ pub fn current_exe() -> io::Result<PathBuf> {
 }
 
 pub fn getcwd() -> io::Result<PathBuf> {
-    fill_utf16_buf(|buf, sz| unsafe { c::GetCurrentDirectoryW(sz, buf) }, os2path)
+    fill_utf16_buf(
+        |buf, sz| unsafe {
+            blaze_sys_call!(
+                crate::sys::blaze_sys_pal::process::GetCurrentDirectoryW(sz, buf),
+                c::GetCurrentDirectoryW(sz, buf)
+            )
+        },
+        os2path,
+    )
 }
 
 pub fn chdir(p: &path::Path) -> io::Result<()> {
@@ -122,7 +130,13 @@ pub fn chdir(p: &path::Path) -> io::Result<()> {
     let mut p = p.encode_wide().collect::<Vec<_>>();
     p.push(0);
 
-    cvt(unsafe { c::SetCurrentDirectoryW(p.as_ptr()) }).map(drop)
+    cvt(unsafe {
+        blaze_sys_call!(
+            crate::sys::blaze_sys_pal::process::SetCurrentDirectoryW(p.as_ptr()).0,
+            c::SetCurrentDirectoryW(p.as_ptr())
+        )
+    })
+    .map(drop)
 }
 
 pub fn temp_dir() -> PathBuf {

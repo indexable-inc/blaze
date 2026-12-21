@@ -1013,5 +1013,5 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
 }
 
 pub fn getpid() -> u32 {
-    unsafe { c::GetCurrentProcessId() }
+    blaze_sys_call!(crate::sys::blaze_sys_pal::process::getpid(), unsafe { c::GetCurrentProcessId() })
 }

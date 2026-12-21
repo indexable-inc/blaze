@@ -1,11 +1,25 @@
-use crate::io;
-use crate::os::fd::FromRawFd;
 use crate::sys::fd::FileDesc;
-use crate::sys::pal::cvt;
 
 pub type Pipe = FileDesc;
 
-pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+#[cfg(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use crate::sys::blaze_sys_pal::process::pipe;
+
+#[cfg(not(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos")
+)))]
+pub fn pipe() -> crate::io::Result<(Pipe, Pipe)> {
+    use crate::os::fd::FromRawFd;
+    use crate::sys::pal::cvt;
+
     let mut fds = [0; 2];
 
     // The only known way right now to create atomically set the CLOEXEC flag is

@@ -1,5 +1,5 @@
 //! Direct host boundaries. Provider policy runs before any host entropy or clock read.
-//! Keep native descriptor and mapping types intact for the remaining PAL migration.
+//! Keep native descriptor and mapping types intact until the std ownership boundary.
 
 #[cfg(unix)]
 use blaze_sys::{Errno, Fd};
@@ -126,23 +126,31 @@ pub(super) fn copy_regular(from: i32, to: i32) -> crate::io::Result<Option<u64>>
     }
 }
 
-// Phase 2 callers will adopt these operations with their native ownership contracts.
-#[allow(unused_imports)]
-pub(super) mod native {
-    #[cfg(target_os = "linux")]
-    pub(crate) use blaze_sys::linux::{futex_wait_bitset, futex_wake, task::fstat};
-    #[cfg(unix)]
-    pub(crate) use blaze_sys::posix::io::{
-        close, madvise, mmap, munmap, openat, pread, pwrite, read, write,
+#[cfg(unix)]
+pub(super) mod fd;
+#[cfg(unix)]
+pub(super) mod fs;
+pub(super) mod memory;
+#[cfg(unix)]
+pub(super) mod process;
+#[cfg(windows)]
+pub(super) mod win_fs;
+
+#[cfg(windows)]
+pub(super) mod process {
+    pub(crate) use blaze_sys::windows::system::{GetCurrentDirectoryW, SetCurrentDirectoryW};
+    pub(crate) use blaze_sys::windows::threading::{
+        get_current_process_id as getpid, sleep, switch_to_thread as yield_now,
     };
-    #[cfg(windows)]
-    pub(crate) use blaze_sys::windows::{
-        close, commit, open_beneath, park, read_at, release, reserve, stat, unpark, unpark_all,
-        write_at,
-    };
-    #[cfg(target_os = "macos")]
-    pub(crate) use blaze_sys::{
-        macos_kernel::{Calls, Kernel, MachTime},
-        posix::proc::fstat,
-    };
+
+    use crate::sys::handle::Handle;
+
+    pub(crate) fn pipe() -> crate::io::Result<(Handle, Handle)> {
+        use crate::os::windows::io::FromRawHandle;
+
+        let (read, write) = blaze_sys::windows::io::create_pipe(0)
+            .map_err(|e| crate::io::Error::from_raw_os_error(e.0.cast_signed()))?;
+        // SAFETY: CreatePipe returned two distinct owned handles. Transfer each exactly once.
+        unsafe { Ok((Handle::from_raw_handle(read.raw()), Handle::from_raw_handle(write.raw()))) }
+    }
 }

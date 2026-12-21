@@ -77,11 +77,14 @@ impl Thread {
 }
 
 pub fn available_parallelism() -> io::Result<NonZero<usize>> {
-    let res = unsafe {
-        let mut sysinfo: c::SYSTEM_INFO = crate::mem::zeroed();
-        c::GetSystemInfo(&mut sysinfo);
-        sysinfo.dwNumberOfProcessors as usize
-    };
+    let res = blaze_sys_call!(
+        crate::sys::blaze_sys_pal::memory::system_info().dwNumberOfProcessors as usize,
+        unsafe {
+            let mut sysinfo: c::SYSTEM_INFO = crate::mem::zeroed();
+            c::GetSystemInfo(&mut sysinfo);
+            sysinfo.dwNumberOfProcessors as usize
+        },
+    );
     match res {
         0 => Err(io::Error::UNKNOWN_THREAD_COUNT),
         cpus => Ok(unsafe { NonZero::new_unchecked(cpus) }),
@@ -123,12 +126,14 @@ pub fn sleep(dur: Duration) {
     // Directly forward to `Sleep` for its zero duration behavior when indeed
     // zero in order to skip the `Instant::now` calls, useless in this case.
     if dur.is_zero() {
-        unsafe { c::Sleep(0) };
+        blaze_sys_call!(crate::sys::blaze_sys_pal::process::sleep(0), unsafe { c::Sleep(0) });
     // Attempt to use high-precision sleep (Windows 10, version 1803+).
     // On error, fallback to the standard `Sleep` function.
     } else if high_precision_sleep(dur).is_err() {
         let start = Instant::now();
-        unsafe { c::Sleep(dur2timeout(dur)) };
+        blaze_sys_call!(crate::sys::blaze_sys_pal::process::sleep(dur2timeout(dur)), unsafe {
+            c::Sleep(dur2timeout(dur))
+        });
 
         // See #149935: `Sleep` under Windows 7 and probably 8 as well seems a
         // bit buggy for us as it can last less than the requested time while
@@ -140,7 +145,7 @@ pub fn sleep(dur: Duration) {
         // that counts in "tick" units of ~15ms by default: a 1ms timeout
         // therefore passes the next tick boundary.
         if start.elapsed() < dur {
-            unsafe { c::Sleep(1) };
+            blaze_sys_call!(crate::sys::blaze_sys_pal::process::sleep(1), unsafe { c::Sleep(1) });
         }
     }
 }
@@ -149,7 +154,7 @@ pub fn yield_now() {
     // This function will return 0 if there are no other threads to execute,
     // but this also means that the yield was useless so this isn't really a
     // case that needs to be worried about.
-    unsafe {
+    blaze_sys_call!(crate::sys::blaze_sys_pal::process::yield_now(), unsafe {
         c::SwitchToThread();
-    }
+    });
 }

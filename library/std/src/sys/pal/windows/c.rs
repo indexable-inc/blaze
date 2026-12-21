@@ -16,6 +16,17 @@ use core::ptr;
 mod windows_sys;
 pub use windows_sys::*;
 
+// OwnedHandle and explicit close sites both pass through this ABI.
+#[cfg(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub unsafe extern "system" fn CloseHandle(handle: HANDLE) -> BOOL {
+    // SAFETY: the caller transfers a live, uniquely owned kernel handle.
+    unsafe { crate::sys::blaze_sys_pal::win_fs::close(handle) }
+}
+
 pub type WCHAR = u16;
 
 pub const INVALID_HANDLE_VALUE: HANDLE = ::core::ptr::without_provenance_mut(-1i32 as _);

@@ -154,7 +154,7 @@ pub use elf::{
     HWCAP_AES, HWCAP_ASIMD, HWCAP_ATOMICS, HWCAP_CRC32, HWCAP_PMULL, HWCAP_SHA1, HWCAP_SHA2,
     HWCAP_SHA3, HWCAP_SHA512, HWCAP_SVE,
 };
-pub use exec::{change_dir, chdir, execve, fork, fork_atomic_swap, getenv, pause, unsetenv};
+pub use exec::{change_dir, chdir, getcwd, execve, fork, fork_atomic_swap, getenv, pause, unsetenv};
 #[cfg(target_os = "linux")]
 pub use exec::{
     CLONE_NEWNET, CLONE_NEWUSER, CLONE_PIDFD, CLONE_VFORK, CLONE_VM, Namespaces, RemoteSlice,

@@ -119,8 +119,7 @@ struct Header(*mut u8);
 
 // Allocate a block of optionally zeroed memory for a given `layout`.
 // SAFETY: Returns a pointer satisfying the guarantees of `System` about allocated pointers,
-// or null if the operation fails. If this returns non-null `HEAP` will have been successfully
-// initialized.
+// or null if the operation fails.
 #[inline]
 unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
     // Allocated memory will be either zeroed or uninitialized.
@@ -136,7 +135,17 @@ unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
         // `align()` is at most `1 << (bits in usize - 2)` if `size()` is non-zero.
         let total = layout.align() + layout.size();
 
-        let ptr = process_heap_alloc(MaybeUninit::uninit(), flags, total) as *mut u8;
+        let ptr = blaze_sys_call!(
+            {
+                use crate::sys::blaze_sys_pal::memory;
+                if memory::uses_pages(layout) {
+                    memory::allocate_pages(total)
+                } else {
+                    process_heap_alloc(MaybeUninit::uninit(), flags, total) as *mut u8
+                }
+            },
+            process_heap_alloc(MaybeUninit::uninit(), flags, total) as *mut u8
+        );
         if ptr.is_null() {
             // Allocation has failed.
             return ptr::null_mut();
@@ -189,6 +198,17 @@ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
             unsafe { ptr::read((ptr as *mut Header).sub(1)).0 }
         }
     };
+
+    blaze_sys_call!(
+        {
+            use crate::sys::blaze_sys_pal::memory;
+            if layout.align() > MIN_ALIGN && memory::uses_pages(layout) {
+                // SAFETY: block is the original VirtualAlloc base saved in Header.
+                return unsafe { memory::release_pages(block) };
+            }
+        },
+        ()
+    );
 
     // because `ptr` has been successfully allocated with this allocator,
     // there must be a valid process heap.

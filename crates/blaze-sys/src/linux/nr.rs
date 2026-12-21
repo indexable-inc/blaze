@@ -389,6 +389,8 @@ pub const SIGALTSTACK: usize = number(131, 132);
 pub const RT_SIGRETURN: usize = number(15, 139);
 /// `CLONE`.
 pub const CLONE: usize = number(56, 220);
+/// Working directory, including the terminating NUL.
+pub const GETCWD: usize = number(79, 17);
 /// `CHDIR`.
 pub const CHDIR: usize = number(80, 49);
 /// `UNSHARE`.
@@ -564,6 +566,7 @@ pub const TABLE: &[(&str, usize)] = &[
     ("SIGALTSTACK", SIGALTSTACK),
     ("RT_SIGRETURN", RT_SIGRETURN),
     ("CLONE", CLONE),
+    ("GETCWD", GETCWD),
     ("CHDIR", CHDIR),
     ("UNSHARE", UNSHARE),
     ("PROCESS_VM_READV", PROCESS_VM_READV),

@@ -549,6 +549,20 @@ pub fn set_name(name: &CStr) {
     debug_assert_eq!(res, libc::OK);
 }
 
+#[cfg(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use crate::sys::blaze_sys_pal::process::sleep;
+
+#[cfg(not(all(
+    feature = "blaze-sys",
+    target_pointer_width = "64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos")
+)))]
 #[cfg(not(target_os = "espidf"))]
 pub fn sleep(dur: Duration) {
     cfg_select! {
@@ -753,7 +767,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
         return;
     };
 
-    unsafe {
+    blaze_sys_call!(sys::blaze_sys_pal::process::sleep_until(ts.tv_sec, ts.tv_nsec), unsafe {
         // When we get interrupted (res = EINTR) call clock_nanosleep again
         loop {
             let res = libc::clock_nanosleep(
@@ -774,7 +788,7 @@ pub fn sleep_until(deadline: crate::time::Instant) {
                 );
             }
         }
-    }
+    })
 }
 
 #[cfg(target_vendor = "apple")]
@@ -831,8 +845,10 @@ pub fn sleep_until(deadline: crate::time::Instant) {
 }
 
 pub fn yield_now() {
-    let ret = unsafe { libc::sched_yield() };
-    debug_assert_eq!(ret, 0);
+    blaze_sys_call!(sys::blaze_sys_pal::process::yield_now(), {
+        let ret = unsafe { libc::sched_yield() };
+        debug_assert_eq!(ret, 0);
+    })
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]

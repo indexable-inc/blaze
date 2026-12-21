@@ -1,4 +1,4 @@
-use libc::{c_int, mkdirat, renameat, unlinkat};
+use libc::c_int;
 
 cfg_select! {
     not(any(
@@ -6,14 +6,18 @@ cfg_select! {
         target_os = "l4re",
         target_os = "hurd",
     )) => {
-        use libc::{fstatat as fstatat64, openat as openat64};
+        use libc::fstatat as fstatat64;
+        #[allow(unused_imports)]
+        use libc::openat as openat64;
     }
     _ => {
-        use libc::{fstatat64, openat64};
+        use libc::fstatat64;
+        #[allow(unused_imports)]
+        use libc::openat64;
     }
 }
 
-use super::{open64, stat64};
+use super::stat64;
 use crate::ffi::CStr;
 use crate::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 #[cfg(target_family = "unix")]
@@ -25,7 +29,7 @@ use crate::sys::fd::FileDesc;
 use crate::sys::fs::OpenOptions;
 use crate::sys::fs::unix::{File, FileAttr, debug_path_fd};
 use crate::sys::helpers::run_path_with_cstr;
-use crate::sys::{AsInner, FromInner, IntoInner, cvt, cvt_r};
+use crate::sys::{AsInner, FromInner, IntoInner, cvt};
 use crate::{fmt, fs, io, mem};
 
 const TRAVERSE_DIRECTORY: i32 =
@@ -105,13 +109,19 @@ impl Dir {
             | opts.get_access_mode()?
             | opts.get_creation_mode()?
             | (opts.custom_flags as c_int & !libc::O_ACCMODE);
-        let fd = cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode as c_int) })?;
+        let fd = blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::open(libc::AT_FDCWD, path, flags, u32::from(opts.mode)),
+            crate::sys::cvt_r(|| unsafe { super::open64(path.as_ptr(), flags, opts.mode as c_int) }),
+        )?;
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     fn open_traversal_c(path: &CStr) -> io::Result<Self> {
         let flags = libc::O_CLOEXEC | libc::O_DIRECTORY | TRAVERSE_DIRECTORY;
-        let fd = cvt_r(|| unsafe { open64(path.as_ptr(), flags, 0) })?;
+        let fd = blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::open(libc::AT_FDCWD, path, flags, 0),
+            crate::sys::cvt_r(|| unsafe { super::open64(path.as_ptr(), flags, 0) }),
+        )?;
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
@@ -126,32 +136,44 @@ impl Dir {
             | opts.get_creation_mode()?
             | (opts.custom_flags as c_int & !libc::O_ACCMODE)
             | extra_flags;
-        let fd = cvt_r(|| unsafe {
-            openat64(self.0.as_raw_fd(), path.as_ptr(), flags, opts.mode as c_int)
-        })?;
+        let fd = blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::open(self.0.as_raw_fd(), path, flags, u32::from(opts.mode)),
+            crate::sys::cvt_r(|| unsafe {
+                openat64(self.0.as_raw_fd(), path.as_ptr(), flags, opts.mode as c_int)
+            }),
+        )?;
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     fn remove_c(&self, path: &CStr, remove_dir: bool) -> io::Result<()> {
-        cvt(unsafe {
-            unlinkat(
-                self.0.as_raw_fd(),
-                path.as_ptr(),
-                if remove_dir { libc::AT_REMOVEDIR } else { 0 },
-            )
-        })
-        .map(|_| ())
+        blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::unlink(self.0.as_raw_fd(), path, remove_dir),
+            cvt(unsafe {
+                libc::unlinkat(
+                    self.0.as_raw_fd(),
+                    path.as_ptr(),
+                    if remove_dir { libc::AT_REMOVEDIR } else { 0 },
+                )
+            })
+            .map(|_| ()),
+        )
     }
 
     fn rename_c(&self, from: &CStr, to_dir: &Self, to: &CStr) -> io::Result<()> {
-        cvt(unsafe {
-            renameat(self.0.as_raw_fd(), from.as_ptr(), to_dir.0.as_raw_fd(), to.as_ptr())
-        })
-        .map(|_| ())
+        blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::rename(self.0.as_raw_fd(), from, to_dir.0.as_raw_fd(), to),
+            cvt(unsafe {
+                libc::renameat(self.0.as_raw_fd(), from.as_ptr(), to_dir.0.as_raw_fd(), to.as_ptr())
+            })
+            .map(|_| ()),
+        )
     }
 
     fn create_dir_c(&self, path: &CStr) -> io::Result<()> {
-        cvt(unsafe { mkdirat(self.0.as_raw_fd(), path.as_ptr(), 0o777) }).map(|_| ())
+        blaze_sys_call!(
+            crate::sys::blaze_sys_pal::fs::mkdir(self.0.as_raw_fd(), path, 0o777),
+            cvt(unsafe { libc::mkdirat(self.0.as_raw_fd(), path.as_ptr(), 0o777) }).map(|_| ()),
+        )
     }
 
     pub(super) fn metadata_c(&self, path: &CStr, symlink_nofollow: bool) -> io::Result<FileAttr> {

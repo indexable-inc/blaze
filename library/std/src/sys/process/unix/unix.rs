@@ -425,7 +425,10 @@ impl Command {
             ));
         }
         if let Some(cwd) = self.get_cwd() {
-            cvt(libc::chdir(cwd.as_ptr()))?;
+            blaze_sys_call!(
+                sys::blaze_sys_pal::process::chdir(cwd),
+                cvt(libc::chdir(cwd.as_ptr())).map(drop)
+            )?;
         }
 
         if let Some(pgroup) = self.get_pgroup() {
@@ -940,7 +943,7 @@ impl Command {
         use crate::sys::cvt_r;
 
         unsafe {
-            let child_pid = libc::getpid();
+            let child_pid = getpid().cast_signed();
             // pidfd_open sets CLOEXEC by default
             let pidfd = libc::syscall(libc::SYS_pidfd_open, child_pid, 0);
 

@@ -1121,3 +1121,16 @@ pub fn sysinfo() -> Result<Sysinfo, Errno> {
     raw::check(unsafe { raw::syscall1(nr::SYSINFO, core::ptr::addr_of_mut!(info).expose_provenance()) })?;
     Ok(info)
 }
+
+/// Writes the absolute working directory and returns its byte length excluding NUL.
+pub fn getcwd(buf: &mut [u8]) -> Result<usize, Errno> {
+    // SAFETY: the kernel writes at most buf.len() bytes and retains no pointer.
+    let written = raw::check(unsafe {
+        raw::syscall2(nr::GETCWD, buf.as_mut_ptr().expose_provenance(), buf.len())
+    })?;
+    // A directory outside the process root can produce "(unreachable)..." on Linux.
+    if buf.first() != Some(&b'/') {
+        return Err(Errno::NoEnt);
+    }
+    written.checked_sub(1).ok_or(Errno::Io)
+}

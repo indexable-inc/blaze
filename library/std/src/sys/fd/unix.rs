@@ -3,54 +3,6 @@
 #[cfg(test)]
 mod tests;
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "l4re",
-    target_os = "android",
-    target_os = "hurd",
-)))]
-use libc::off_t as off64_t;
-#[cfg(any(
-    target_os = "android",
-    target_os = "linux",
-    target_os = "l4re",
-    target_os = "hurd",
-))]
-use libc::off64_t;
-
-cfg_select! {
-    target_os = "vxworks" => {
-        // VxWorks does not have pread/pwrite.
-        // See <https://github.com/rust-lang/libc/issues/5328>.
-        pub unsafe fn pread64(
-            _fd: libc::c_int,
-            _buf: *mut libc::c_void,
-            _count: libc::size_t,
-            _offset: off64_t,
-        ) -> libc::ssize_t {
-            -1
-        }
-
-        pub unsafe fn pwrite64(
-            _fd: libc::c_int,
-            _buf: *const libc::c_void,
-            _count: libc::size_t,
-            _offset: off64_t,
-        ) -> libc::ssize_t {
-            -1
-        }
-    }
-    any(all(target_os = "linux", not(target_env = "musl")), target_os = "android", target_os = "hurd") =>
-    {
-        // Prefer explicit pread64 for 64-bit offset independently of libc
-        // #[cfg(gnu_file_offset_bits64)].
-        use libc::{pread64, pwrite64};
-    }
-    _ => {
-        use libc::{pread as pread64, pwrite as pwrite64};
-    }
-}
-
 use crate::cmp;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, Read};
 use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -63,8 +15,107 @@ use crate::sys::pal::weak::syscall;
 use crate::sys::pal::weak::weak;
 use crate::sys::{AsInner, FromInner, IntoInner, cvt};
 
-#[derive(Debug)]
-pub struct FileDesc(OwnedFd);
+cfg_select! {
+    all(
+        feature = "blaze-sys",
+        target_pointer_width = "64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos")
+    ) => {
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        use libc::off_t as off64_t;
+        use crate::mem::ManuallyDrop;
+        use crate::sys::blaze_sys_pal::fd;
+
+        #[derive(Debug)]
+        pub struct FileDesc(ManuallyDrop<OwnedFd>);
+
+        impl Drop for FileDesc {
+            fn drop(&mut self) {
+                // SAFETY: drop runs once and the inner descriptor has no automatic drop.
+                fd::close(unsafe { ManuallyDrop::take(&mut self.0) });
+            }
+        }
+
+        impl IntoInner<OwnedFd> for FileDesc {
+            fn into_inner(self) -> OwnedFd {
+                let mut this = ManuallyDrop::new(self);
+                // SAFETY: suppressing FileDesc::drop transfers ownership to the caller.
+                unsafe { ManuallyDrop::take(&mut this.0) }
+            }
+        }
+
+        impl FromInner<OwnedFd> for FileDesc {
+            fn from_inner(owned_fd: OwnedFd) -> Self {
+                Self(ManuallyDrop::new(owned_fd))
+            }
+        }
+    }
+    _ => {
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "l4re",
+            target_os = "android",
+            target_os = "hurd",
+        )))]
+        use libc::off_t as off64_t;
+        #[cfg(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "l4re",
+            target_os = "hurd",
+        ))]
+        use libc::off64_t;
+
+        cfg_select! {
+            target_os = "vxworks" => {
+                // VxWorks does not have pread/pwrite.
+                // See <https://github.com/rust-lang/libc/issues/5328>.
+                pub unsafe fn pread64(
+                    _fd: libc::c_int,
+                    _buf: *mut libc::c_void,
+                    _count: libc::size_t,
+                    _offset: off64_t,
+                ) -> libc::ssize_t {
+                    -1
+                }
+
+                pub unsafe fn pwrite64(
+                    _fd: libc::c_int,
+                    _buf: *const libc::c_void,
+                    _count: libc::size_t,
+                    _offset: off64_t,
+                ) -> libc::ssize_t {
+                    -1
+                }
+            }
+            any(all(target_os = "linux", not(target_env = "musl")), target_os = "android", target_os = "hurd") =>
+            {
+                // Prefer explicit pread64 for 64-bit offset independently of libc
+                // #[cfg(gnu_file_offset_bits64)].
+                use libc::{pread64, pwrite64};
+            }
+            _ => {
+                use libc::{pread as pread64, pwrite as pwrite64};
+            }
+        }
+
+        #[derive(Debug)]
+        pub struct FileDesc(OwnedFd);
+
+        impl IntoInner<OwnedFd> for FileDesc {
+            fn into_inner(self) -> OwnedFd {
+                self.0
+            }
+        }
+
+        impl FromInner<OwnedFd> for FileDesc {
+            fn from_inner(owned_fd: OwnedFd) -> Self {
+                Self(owned_fd)
+            }
+        }
+    }
+}
 
 // The maximum read limit on most POSIX-like systems is `SSIZE_MAX`,
 // with the man page quoting that if the count of bytes to read is
@@ -135,14 +186,19 @@ impl FileDesc {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let ret = cvt(unsafe {
-            libc::read(
-                self.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                cmp::min(buf.len(), READ_LIMIT),
-            )
-        })?;
-        Ok(ret as usize)
+        blaze_sys_call!({
+            let len = buf.len().min(READ_LIMIT);
+            fd::read(self.as_raw_fd(), &mut buf[..len], None)
+        }, {
+            let ret = cvt(unsafe {
+                libc::read(
+                    self.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    cmp::min(buf.len(), READ_LIMIT),
+                )
+            })?;
+            Ok(ret as usize)
+        })
     }
 
     #[cfg(not(any(
@@ -189,50 +245,65 @@ impl FileDesc {
     }
 
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        cvt(unsafe {
-            pread64(
-                self.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                cmp::min(buf.len(), READ_LIMIT),
-                offset as off64_t, // EINVAL if offset + count overflows
-            )
+        blaze_sys_call!({
+            let len = buf.len().min(READ_LIMIT);
+            fd::read(self.as_raw_fd(), &mut buf[..len], Some(offset))
+        }, {
+            cvt(unsafe {
+                pread64(
+                    self.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    cmp::min(buf.len(), READ_LIMIT),
+                    offset as off64_t, // EINVAL if offset + count overflows
+                )
+            })
+            .map(|n| n as usize)
         })
-        .map(|n| n as usize)
     }
 
-    pub fn read_buf(&self, mut cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
-        // SAFETY: `cursor.as_mut()` starts with `cursor.capacity()` writable bytes
-        let ret = cvt(unsafe {
-            libc::read(
-                self.as_raw_fd(),
-                cursor.as_mut().as_mut_ptr().cast::<libc::c_void>(),
-                cmp::min(cursor.capacity(), READ_LIMIT),
-            )
-        })?;
+    pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
+        blaze_sys_call!({
+            fd::read_buf(self.as_raw_fd(), cursor, READ_LIMIT, None)
+        }, {
+            let mut cursor = cursor;
+            // SAFETY: `cursor.as_mut()` starts with `cursor.capacity()` writable bytes
+            let ret = cvt(unsafe {
+                libc::read(
+                    self.as_raw_fd(),
+                    cursor.as_mut().as_mut_ptr().cast::<libc::c_void>(),
+                    cmp::min(cursor.capacity(), READ_LIMIT),
+                )
+            })?;
 
-        // SAFETY: `ret` bytes were written to the initialized portion of the buffer
-        unsafe {
-            cursor.advance(ret as usize);
-        }
-        Ok(())
+            // SAFETY: `ret` bytes were written to the initialized portion of the buffer
+            unsafe {
+                cursor.advance(ret as usize);
+            }
+            Ok(())
+        })
     }
 
-    pub fn read_buf_at(&self, mut cursor: BorrowedCursor<'_, u8>, offset: u64) -> io::Result<()> {
-        // SAFETY: `cursor.as_mut()` starts with `cursor.capacity()` writable bytes
-        let ret = cvt(unsafe {
-            pread64(
-                self.as_raw_fd(),
-                cursor.as_mut().as_mut_ptr().cast::<libc::c_void>(),
-                cmp::min(cursor.capacity(), READ_LIMIT),
-                offset as off64_t, // EINVAL if offset + count overflows
-            )
-        })?;
+    pub fn read_buf_at(&self, cursor: BorrowedCursor<'_, u8>, offset: u64) -> io::Result<()> {
+        blaze_sys_call!({
+            fd::read_buf(self.as_raw_fd(), cursor, READ_LIMIT, Some(offset))
+        }, {
+            let mut cursor = cursor;
+            // SAFETY: `cursor.as_mut()` starts with `cursor.capacity()` writable bytes
+            let ret = cvt(unsafe {
+                pread64(
+                    self.as_raw_fd(),
+                    cursor.as_mut().as_mut_ptr().cast::<libc::c_void>(),
+                    cmp::min(cursor.capacity(), READ_LIMIT),
+                    offset as off64_t, // EINVAL if offset + count overflows
+                )
+            })?;
 
-        // SAFETY: `ret` bytes were written to the initialized portion of the buffer
-        unsafe {
-            cursor.advance(ret as usize);
-        }
-        Ok(())
+            // SAFETY: `ret` bytes were written to the initialized portion of the buffer
+            unsafe {
+                cursor.advance(ret as usize);
+            }
+            Ok(())
+        })
     }
 
     #[cfg(any(
@@ -371,14 +442,19 @@ impl FileDesc {
     }
 
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
-        let ret = cvt(unsafe {
-            libc::write(
-                self.as_raw_fd(),
-                buf.as_ptr() as *const libc::c_void,
-                cmp::min(buf.len(), READ_LIMIT),
-            )
-        })?;
-        Ok(ret as usize)
+        blaze_sys_call!({
+            let len = buf.len().min(READ_LIMIT);
+            fd::write(self.as_raw_fd(), &buf[..len], None)
+        }, {
+            let ret = cvt(unsafe {
+                libc::write(
+                    self.as_raw_fd(),
+                    buf.as_ptr() as *const libc::c_void,
+                    cmp::min(buf.len(), READ_LIMIT),
+                )
+            })?;
+            Ok(ret as usize)
+        })
     }
 
     #[cfg(not(any(
@@ -420,15 +496,20 @@ impl FileDesc {
     }
 
     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
-        unsafe {
-            cvt(pwrite64(
-                self.as_raw_fd(),
-                buf.as_ptr() as *const libc::c_void,
-                cmp::min(buf.len(), READ_LIMIT),
-                offset as off64_t,
-            ))
-            .map(|n| n as usize)
-        }
+        blaze_sys_call!({
+            let len = buf.len().min(READ_LIMIT);
+            fd::write(self.as_raw_fd(), &buf[..len], Some(offset))
+        }, {
+            unsafe {
+                cvt(pwrite64(
+                    self.as_raw_fd(),
+                    buf.as_ptr() as *const libc::c_void,
+                    cmp::min(buf.len(), READ_LIMIT),
+                    offset as off64_t,
+                ))
+                .map(|n| n as usize)
+            }
+        })
     }
 
     #[cfg(any(
@@ -651,7 +732,7 @@ impl FileDesc {
 
     #[inline]
     pub fn duplicate(&self) -> io::Result<FileDesc> {
-        Ok(Self(self.0.try_clone()?))
+        Ok(Self::from_inner(self.0.try_clone()?))
     }
 }
 
@@ -681,17 +762,6 @@ impl AsInner<OwnedFd> for FileDesc {
     }
 }
 
-impl IntoInner<OwnedFd> for FileDesc {
-    fn into_inner(self) -> OwnedFd {
-        self.0
-    }
-}
-
-impl FromInner<OwnedFd> for FileDesc {
-    fn from_inner(owned_fd: OwnedFd) -> Self {
-        Self(owned_fd)
-    }
-}
 
 impl AsFd for FileDesc {
     fn as_fd(&self) -> BorrowedFd<'_> {
@@ -708,12 +778,12 @@ impl AsRawFd for FileDesc {
 
 impl IntoRawFd for FileDesc {
     fn into_raw_fd(self) -> RawFd {
-        self.0.into_raw_fd()
+        self.into_inner().into_raw_fd()
     }
 }
 
 impl FromRawFd for FileDesc {
     unsafe fn from_raw_fd(raw_fd: RawFd) -> Self {
-        Self(unsafe { FromRawFd::from_raw_fd(raw_fd) })
+        Self::from_inner(unsafe { FromRawFd::from_raw_fd(raw_fd) })
     }
 }
