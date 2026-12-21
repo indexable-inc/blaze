@@ -3196,17 +3196,22 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !u64 {
     if (pid < 0) return error.ForkFailed;
     var buf: [8192]u8 = undefined;
     var len: usize = 0;
+    // Time the backtrace through its final byte. The host may keep the pipe
+    // open while it processes the re-raised signal and collects a crash report.
+    var trace_end = start;
     while (len < buf.len) {
         const n = std.c.read(pipe[0], buf[len..].ptr, buf.len - len);
         if (n < 0 and std.posix.errno(n) == .INTR) continue;
         if (n <= 0) break;
         len += @intCast(n);
+        trace_end = Io.Clock.Timestamp.now(testing.io, .boot);
     }
     var status: c_int = 0;
     while (std.c.waitpid(pid, &status, 0) < 0) if (std.posix.errno(-1) != .INTR) return error.WaitFailed;
-    const ms = elapsedMs(start, Io.Clock.Timestamp.now(testing.io, .boot));
+    const ms = elapsedMs(start, trace_end);
+    const reaped_ms = elapsedMs(start, Io.Clock.Timestamp.now(testing.io, .boot));
     const trace = buf[0..len];
-    std.debug.print("{s}fork through wait {d:.3} ms\n", .{ trace, ms });
+    std.debug.print("{s}fork through trace {d:.3} ms, through wait {d:.3} ms\n", .{ trace, ms, reaped_ms });
     const sig = status & 127;
     try testing.expect(sig == @backingInt(std.posix.SIG.SEGV) or sig == @backingInt(std.posix.SIG.BUS));
     try testing.expect(std.mem.startsWith(u8, trace, "blaze crash: SIG"));

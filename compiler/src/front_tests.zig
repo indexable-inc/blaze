@@ -2587,3 +2587,42 @@ test "macro: empty item expansion consumes only its own outer attributes" {
     try testing.expect(std.mem.endsWith(u8, expanded, "struct Kept;"));
     try testing.expect(std.mem.indexOf(u8, expanded, "dead_code") != null);
 }
+
+test "workspace: published path dependency uses registry lock instead of publisher sibling" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".cargo");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".cargo/config.toml", .data =
+        \\[source.crates-io]
+        \\replace-with = "local"
+        \\[source.local]
+        \\directory = "vendor"
+    });
+    const edge = "[dependencies]\nserial-unix = { version = \"=0.4.0\", path = \"../serial-unix\" }\n";
+    inline for (.{ "app", "vendor/serial-0.4.0", "vendor/serial-unix-0.4.0", "vendor/serial-unix" }, .{ "app", "serial", "serial-unix", "decoy" }, .{ "[dependencies]\nserial = \"0.4.0\"\n", edge, "", "" }) |dir, name, deps| {
+        try tmp.dir.createDirPath(io, dir ++ "/src");
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.4.0\"\n" ++ deps });
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "pub struct Item;" });
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "app/src/lib.rs", gpa);
+    defer gpa.free(path);
+    const lock = "[[package]]\nname = \"serial\"\nversion = \"0.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data = lock });
+    const opts = @import("sema/workspace.zig").LoadOptions{ .resolve_cargo_lock = true };
+    try testing.expectError(error.MissingLockedPackage, Workspace.loadFromPathWithOptions(gpa, io, path, opts));
+    const local = lock ++ "[[package]]\nname = \"serial-unix\"\nversion = \"0.4.0\"\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data = local });
+    try testing.expectError(error.InvalidLockedPackage, Workspace.loadFromPathWithOptions(gpa, io, path, opts));
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.lock", .data = local ++ "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n" });
+    var ws = try Workspace.loadFromPathWithOptions(gpa, io, path, opts);
+    defer ws.deinit(gpa);
+    for (ws.files.items(.path)) |sym| {
+        if (std.mem.endsWith(u8, ws.interner.get(sym), "vendor/serial-unix-0.4.0/src/lib.rs")) break;
+    } else return error.MissingDependencySource;
+
+    // The same path on a local package must still diagnose a missing sibling.
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname = \"app\"\nversion = \"0.4.0\"\n" ++ edge });
+    try testing.expectError(error.FileNotFound, Workspace.loadFromPathWithOptions(gpa, io, path, opts));
+}
