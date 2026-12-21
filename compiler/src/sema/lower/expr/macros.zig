@@ -11,7 +11,7 @@ const Val = root.Val;
 const FnLowerer = root.FnLowerer;
 
 /// Closures may be lowered after this invocation has returned.
-fn retainMacroAst(self: *FnLowerer, ast: *parser.Ast) !*parser.Ast {
+pub fn retainMacroAst(self: *FnLowerer, ast: *parser.Ast) !*parser.Ast {
     try self.out.macro_asts.ensureUnusedCapacity(self.gpa, 1);
     const tree = try self.gpa.create(parser.Ast);
     tree.* = ast.*;

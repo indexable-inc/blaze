@@ -147,12 +147,8 @@ pub fn emitGenericItemCallWithReceiver(
     const node = self.res.items.items(.ast_node)[item_id];
     const target_ast = &self.ws.files.items(.ast)[fi];
     const finfo = target_ast.fnInfo(node);
-    // A resolved intrinsic declaration has no Rust body to monomorphize.
-    if (finfo.body == parser.null_node and self_recv == null and arg_nodes.len == 1 and
-        self.res.items.items(.kind)[item_id] == .fn_def and
-        std.mem.eql(u8, self.ws.interner.get(self.ws.crates.items(.name)[self.ws.files.items(.crate_id)[fi]]), "core") and
-        std.mem.eql(u8, self.ws.interner.get(self.res.items.items(.name)[item_id]), "transmute"))
-        return @import("resolve_call.zig").transmute(self, arg_nodes[0], turbofish, hint_ty);
+    if (self.res.intrinsics.get(item_id)) |op|
+        return @import("intrinsics.zig").lowerDeclaration(self, op, item_id, arg_nodes, turbofish, hint_ty);
     if (finfo.body == parser.null_node and self.res.items.items(.flags)[item_id].is_foreign and self.res.items.items(.kind)[item_id] == .fn_def) {
         if (self_recv != null) return error.UnsupportedConstruct;
         return self.emitExternCall(item_id, arg_nodes);

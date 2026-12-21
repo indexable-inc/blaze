@@ -15,13 +15,11 @@ const substWithUses = root.substWithUses;
 const max_params = root.max_params;
 const resolveFnSpec = root.resolveFnSpec;
 const FnLowerer = root.FnLowerer;
-const IntEndian = FnLowerer.IntEndian;
 const wildcardPointerMutability = FnLowerer.wildcardPointerMutability;
 const FileTypeExt = FnLowerer.FileTypeExt;
 const FdMethod = FnLowerer.FdMethod;
 const Search = FnLowerer.Search;
 const FpCategory = FnLowerer.FpCategory;
-const floatQueryType = FnLowerer.floatQueryType;
 const AtomicOrdering = FnLowerer.AtomicOrdering;
 const PointerMath = FnLowerer.PointerMath;
 const pathSegments = FnLowerer.pathSegments;
@@ -266,6 +264,10 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                 }
             }
             const base_recv = self.tctx.derefAll(raw_receiver);
+            if (self.libraryMethod(base_recv, method)) |item| {
+                const spec = try resolveFnSpec(self.gpa, self.ws, self.res, self.tctx, item, base_recv, @splat(typeck.TY_ERROR), @splat(0), false);
+                if (spec.param_len == args.len + 1) return spec.ret_ty;
+            }
             if (self.tctx.hostType(.Command) == base_recv) {
                 if (args.len == 1) {
                     for ([_][]const u8{ "arg", "args", "envs", "current_dir", "stdin", "stdout", "stderr" }) |builder| {
@@ -303,10 +305,6 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
             if (args.len == 0 and self.tctx.types.items(.tag)[base_recv] == .vec_ty and
                 (if (self.isDeque(base_recv)) std.mem.eql(u8, method, "pop_front") or std.mem.eql(u8, method, "pop_back") else std.mem.eql(u8, method, "pop")))
                 return self.tctx.internOption(self.gpa, self.tctx.types.items(.a)[base_recv]);
-            if (args.len == 0 and self.tctx.isInt(base_recv) and std.meta.stringToEnum(IntEndian, method) != null) return base_recv;
-            if (args.len == 0 and self.tctx.isFloat(base_recv)) {
-                if (floatQueryType(base_recv, method)) |ty| return ty;
-            }
             if ((args.len == 1 and std.mem.eql(u8, method, "join")) or
                 (args.len == 0 and std.mem.eql(u8, method, "to_path_buf")))
             {
@@ -351,17 +349,15 @@ pub fn inferAstExprType(self: *FnLowerer, fi: FileId, node: NodeIndex, ctx: *con
                 if (args.len == 0) {
                     if (eq(u8, method, "unwrap") or eq(u8, method, "unwrap_or_default")) return payload;
                     if (option) {
-                        if (eq(u8, method, "is_some") or eq(u8, method, "is_none")) return typeck.TY_BOOL;
                         if (eq(u8, method, "as_ref")) return self.tctx.internOption(self.gpa, try self.tctx.internRef(self.gpa, payload, false));
                         if (eq(u8, method, "copied") or eq(u8, method, "cloned")) return self.tctx.internOption(self.gpa, self.tctx.derefType(payload));
                     } else {
-                        if (eq(u8, method, "is_ok") or eq(u8, method, "is_err")) return typeck.TY_BOOL;
                         if (eq(u8, method, "ok")) return self.tctx.internOption(self.gpa, payload);
                         if (eq(u8, method, "err")) return self.tctx.internOption(self.gpa, second);
                     }
                 }
                 if (args.len == 1) {
-                    if (eq(u8, method, "expect") or eq(u8, method, "unwrap_or") or eq(u8, method, "unwrap_or_else")) return payload;
+                    if (eq(u8, method, "expect") or eq(u8, method, "unwrap_or_else")) return payload;
                     if (option and eq(u8, method, "ok_or"))
                         return self.tctx.internResult(self.gpa, payload, try self.inferAstExprType(fi, args[0], ctx, bindings));
                 }

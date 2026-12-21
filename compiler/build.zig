@@ -18,6 +18,16 @@ fn buildBlaze(b: *std.Build) void {
     // -fincremental panics with TODO(MachO2): load archive.
     const filters = b.option([]const []const u8, "filter", "Test name substring (repeatable)") orelse &.{};
 
+    const indexer = b.addExecutable(.{ .name = "library-index", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/library_index.zig"),
+        .target = b.graph.host,
+        .link_libc = true,
+    }) });
+    const index = b.addRunArtifact(indexer);
+    for ([_][]const u8{ "num/mod.rs", "num/uint_macros.rs", "num/int_macros.rs", "intrinsics/mod.rs", "num/f32.rs", "num/f64.rs", "../../std/src/num/f32.rs", "../../std/src/num/f64.rs", "option.rs", "result.rs", "char/methods.rs", "slice/mod.rs" }) |file|
+        index.addFileArg(b.path(b.fmt("../library/core/src/{s}", .{file})));
+    const outlines = b.createModule(.{ .root_source_file = index.addOutputFileArg("outlines.zig") });
+
     const main = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -25,6 +35,7 @@ fn buildBlaze(b: *std.Build) void {
         .strip = strip,
         .link_libc = true,
     });
+    main.addImport("outlines", outlines);
     const exe = b.addExecutable(.{ .name = "blaze", .root_module = main });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
@@ -61,6 +72,7 @@ fn buildBlaze(b: *std.Build) void {
             .strip = strip,
             .link_libc = true,
         });
+        tests.addImport("outlines", outlines);
         tests.addOptions("fixtures", fixtures);
         check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
         // Zig discovers tests in transitive imports too. Scope full runs by
@@ -96,7 +108,7 @@ fn buildBlaze(b: *std.Build) void {
 fn needsCli(b: *std.Build, filters: []const []const u8) bool {
     if (filters.len == 0) return true;
     // Match descriptions too (e.g. "JIT arena"). The CLI UX test also uses zig-out.
-    inline for (.{ "lang/lang_tests", "e2e_tests/cli", "climb/tests" }) |suite| {
+    inline for (.{ "lang/lang_tests", "e2e_tests/cli", "climb/tests", "e2e_tests/library" }) |suite| {
         const namespace = comptime blk: {
             var name = suite.*;
             for (&name) |*c| {

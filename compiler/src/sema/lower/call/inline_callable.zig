@@ -66,6 +66,13 @@ pub fn associatedCallback(self: *FnLowerer, node: NodeIndex, arg: Val) anyerror!
     const eq = std.mem.eql;
     const tc = self.tctx;
     if (try self.scopedOwner(path) != null) return null;
+    const base = tc.derefAll(arg.ty);
+    if (tc.builtinOwner(base)) |builtin| {
+        if (eq(u8, owner, builtin)) {
+            if (self.libraryMethod(base, name)) |method|
+                return try self.emitGenericItemCall(method, base, arg, &.{}, null, typeck.TY_ERROR);
+        }
+    }
     if (eq(u8, owner, "PathBuf") and eq(u8, name, "as_path") and tc.derefAll(arg.ty) == try self.pathBufType())
         return try self.borrowedPath(arg);
     if (root.primitiveFromName(owner)) |ty| {
@@ -76,7 +83,7 @@ pub fn associatedCallback(self: *FnLowerer, node: NodeIndex, arg: Val) anyerror!
         }
     }
     if (!eq(u8, name, "as_ref") and !eq(u8, name, "as_str") and !eq(u8, name, "as_slice") and
-        !eq(u8, name, "to_owned") and !eq(u8, name, "is_none") and !eq(u8, name, "is_some")) return null;
+        !eq(u8, name, "to_owned")) return null;
     // Stop at the owner to preserve the pointer and metadata of fat boxes.
     var value = arg;
     while (value.kind == .scalar and value.ty < tc.types.len) {
@@ -107,10 +114,6 @@ pub fn associatedCallback(self: *FnLowerer, node: NodeIndex, arg: Val) anyerror!
     if (tc.derefAll(value.ty) == typeck.TY_STR and eq(u8, owner, "str") and eq(u8, name, "to_owned"))
         return try self.copyBuffer(try tc.internString(self.gpa), value);
     if (tag == .option_ty) {
-        if (eq(u8, name, "is_none") or eq(u8, name, "is_some")) {
-            const expected = try self.b.constU64(@intFromBool(eq(u8, name, "is_some")));
-            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(value.val, 0), expected) };
-        }
         if (eq(u8, name, "as_ref")) {
             const ref = try tc.internRef(self.gpa, tc.types.items(.a)[value.ty], false);
             const opt = try self.emitOptionNone(try tc.internOption(self.gpa, ref));

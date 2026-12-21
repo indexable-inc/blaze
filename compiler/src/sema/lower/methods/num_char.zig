@@ -54,74 +54,64 @@ pub fn floatBitsType(ty: TypeId) TypeId {
     return if (ty == typeck.TY_F32) typeck.TY_U32 else typeck.TY_U64;
 }
 
-pub fn floatQueryType(ty: TypeId, name: []const u8) ?TypeId {
-    if (ty != typeck.TY_F32 and ty != typeck.TY_F64) return null;
-    return switch (std.meta.stringToEnum(FloatMethod, name) orelse return null) {
-        .classify => typeck.TY_FP_CATEGORY,
-        .to_bits => floatBitsType(ty),
-        .is_nan, .is_finite, .is_infinite, .is_normal, .is_subnormal => typeck.TY_BOOL,
-        .abs, .sqrt, .exp, .min, .max, .clamp, .floor, .ceil, .round => null,
-    };
-}
-
-pub const FloatMethod = enum { classify, to_bits, is_infinite, is_normal, is_subnormal, is_finite, is_nan, abs, sqrt, exp, min, max, clamp, floor, ceil, round };
+pub const FloatMethod = enum { clamp };
 
 pub fn floatMethod(self: *FnLowerer, recv: Val, ty: TypeId, name: []const u8, args: []const NodeIndex) anyerror!?Val {
-    const op = std.meta.stringToEnum(FloatMethod, name) orelse return null;
-    const arity: usize = switch (op) {
-        .min, .max => 1,
-        .clamp => 2,
-        .classify, .to_bits, .is_infinite, .is_normal, .is_subnormal, .is_finite, .is_nan, .abs, .sqrt, .exp, .floor, .ceil, .round => 0,
-    };
-    if (args.len != arity) return null;
+    _ = std.meta.stringToEnum(FloatMethod, name) orelse return null;
+    if (args.len != 2) return null;
     var value = recv;
     while (value.ty != ty) value = try self.emitLoadTyped(value.val, 0, self.tctx.derefType(value.ty));
-    const x = value.val;
+    const y = try self.lowerExprWithHint(args[0], ty);
+    const best = try self.floatExtrema(value.val, y.val, false);
+    const hi = try self.lowerExprWithHint(args[1], ty);
+    return Val{ .kind = .scalar, .ty = ty, .val = try self.floatExtrema(best, hi.val, true) };
+}
+
+pub fn floatIntrinsic(self: *FnLowerer, input: Val, op: root.resolve.Intrinsic, args: []const NodeIndex) anyerror!Val {
+    if (op == .fabs or op == .exp or op == .copysignf32 or op == .copysignf64) {
+        if (!self.tctx.isFloat(input.ty)) return error.UnsupportedConstruct;
+        const b = &self.b;
+        if (op == .exp) {
+            const value = try b.call(try self.helper(.f64_exp), .u64, &.{input.val});
+            return .{ .kind = .scalar, .ty = input.ty, .val = if (input.ty == typeck.TY_F32) try self.expandF32(try self.packF32(value)) else value };
+        }
+        const magnitude = try b.bitAnd(input.val, try b.constU64(0x7fff_ffff_ffff_ffff));
+        const bits = if (op == .fabs) magnitude else blk: {
+            const sign = try self.lowerExprWithHint(args[1], input.ty);
+            break :blk try b.bitOr(magnitude, try b.bitAnd(sign.val, try b.constU64(1 << 63)));
+        };
+        return .{ .kind = .scalar, .ty = input.ty, .val = bits };
+    }
+    if (op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64 or op == .maximum_number_nsz_f32 or op == .maximum_number_nsz_f64) {
+        const ty = if (op == .minimum_number_nsz_f32 or op == .maximum_number_nsz_f32) typeck.TY_F32 else typeck.TY_F64;
+        const rhs = try self.lowerExprWithHint(args[1], ty);
+        if (input.ty != ty or rhs.ty != ty) return error.UnsupportedConstruct;
+        const minimum = op == .minimum_number_nsz_f32 or op == .minimum_number_nsz_f64;
+        return .{ .kind = .scalar, .ty = ty, .val = try self.floatExtrema(input.val, rhs.val, minimum) };
+    }
+    return error.UnsupportedIntrinsic;
+}
+
+pub const UnaryFloat = enum { sqrt, floor, ceil, round, trunc };
+
+pub fn unaryFloat(self: *FnLowerer, input: Val, op: UnaryFloat) !Val {
+    const ty = input.ty;
+    if (!self.tctx.isFloat(ty)) return error.UnsupportedConstruct;
+    const x = input.val;
     const b = &self.b;
     const result = switch (op) {
-        .to_bits, .classify, .is_nan, .is_infinite, .is_finite, .is_normal, .is_subnormal => {
-            // Signless IEEE encodings increase from zero through infinity, then NaNs.
-            const single = ty == typeck.TY_F32;
-            const bits = if (single) try self.packF32(x) else x;
-            if (op == .to_bits) return Val{ .kind = .scalar, .ty = floatBitsType(ty), .val = bits };
-            const mag = try b.bitAnd(bits, try b.constU64(if (single) 0x7fff_ffff else 0x7fff_ffff_ffff_ffff));
-            const inf = try b.constU64(if (single) 0x7f80_0000 else 0x7ff0_0000_0000_0000);
-            const min_normal = try b.constU64(if (single) 1 << 23 else 1 << 52);
-            const answer = switch (op) {
-                .is_nan => try b.cmp(.cmp_ult, inf, mag),
-                .is_infinite => try b.cmp(.cmp_eq, mag, inf),
-                .is_finite => try b.cmp(.cmp_ult, mag, inf),
-                .is_normal => try b.bitAnd(try b.cmp(.cmp_ule, min_normal, mag), try b.cmp(.cmp_ult, mag, inf)),
-                .is_subnormal => try b.bitAnd(try b.cmp(.cmp_ne, mag, try b.constU64(0)), try b.cmp(.cmp_ult, mag, min_normal)),
-                .classify => blk: {
-                    const tiny = try b.select(.u64, try b.cmp(.cmp_eq, mag, try b.constU64(0)), try b.constU64(@backingInt(FpCategory.Zero)), try b.constU64(@backingInt(FpCategory.Subnormal)));
-                    const finite = try b.select(.u64, try b.cmp(.cmp_ult, mag, min_normal), tiny, try b.constU64(@backingInt(FpCategory.Normal)));
-                    const special = try b.select(.u64, try b.cmp(.cmp_eq, mag, inf), try b.constU64(@backingInt(FpCategory.Infinite)), try b.constU64(@backingInt(FpCategory.Nan)));
-                    break :blk try b.select(.u64, try b.cmp(.cmp_ult, mag, inf), finite, special);
-                },
-                else => unreachable,
-            };
-            return Val{ .kind = .scalar, .ty = if (op == .classify) typeck.TY_FP_CATEGORY else typeck.TY_BOOL, .val = answer };
-        },
-        .abs => try b.bitAnd(x, try b.constU64(0x7fff_ffff_ffff_ffff)),
-        .sqrt, .exp => blk: {
-            const result_value = if (op == .sqrt) try b.fsqrt(x) else try b.call(try self.helper(.f64_exp), .u64, &.{x});
+        .sqrt => blk: {
+            const result_value = try b.fsqrt(x);
             break :blk if (ty == typeck.TY_F32) try self.expandF32(try self.packF32(result_value)) else result_value;
         },
-        .min, .max, .clamp => blk: {
-            const y = try self.lowerExprWithHint(args[0], ty);
-            const best = try self.floatExtrema(x, y.val, op == .min);
-            if (op != .clamp) break :blk best;
-            const hi = try self.lowerExprWithHint(args[1], ty);
-            break :blk try self.floatExtrema(best, hi.val, true);
-        },
-        .floor, .ceil, .round => blk: {
+        .floor, .ceil, .round, .trunc => blk: {
             const sign = try b.bitAnd(x, try b.constU64(1 << 63));
             const mag = try b.bitXor(x, sign);
             const small = try b.cmp(.cmp_ult, mag, try b.constU64(@bitCast(@as(f64, 0x1p52))));
             const zero = try b.constU64(0);
             const safe = try b.select(.u64, small, mag, zero);
             const whole = try b.i64ToF64(try b.f64ToI64(safe));
+            if (op == .trunc) break :blk try b.select(.u64, small, try b.bitOr(sign, whole), x);
             const frac = try b.fsub(safe, whole);
             const bump = if (op == .round)
                 try b.cmp(.fcmp_le, try b.constU64(@bitCast(@as(f64, 0.5))), frac)
@@ -230,19 +220,7 @@ pub fn charProperty(self: *FnLowerer, cp: ValueId, property: CharProperty) !Val 
 }
 
 pub const AsciiMethod = enum {
-    is_ascii,
-    is_ascii_alphabetic,
-    is_ascii_digit,
-    is_ascii_octdigit,
-    is_ascii_alphanumeric,
-    is_ascii_hexdigit,
-    is_ascii_lowercase,
-    is_ascii_uppercase,
-    is_ascii_whitespace,
-    is_ascii_control,
     is_control,
-    is_ascii_graphic,
-    is_ascii_punctuation,
     to_ascii_lowercase,
     to_ascii_uppercase,
     eq_ignore_ascii_case,
@@ -363,32 +341,10 @@ pub fn charOrByteMethod(self: *FnLowerer, recv: Val, name: []const u8, args: []c
     const v = x.val;
     const b = &self.b;
     const result = switch (op) {
-        .is_ascii => try b.cmp(.cmp_ule, v, try b.constU64(0x7f)),
-        .is_ascii_octdigit => try self.scalarRange(v, '0', '7'),
-        .is_ascii_digit => try self.scalarRange(v, '0', '9'),
-        .is_ascii_lowercase => try self.scalarRange(v, 'a', 'z'),
-        .is_ascii_uppercase => try self.scalarRange(v, 'A', 'Z'),
-        .is_ascii_alphabetic, .is_ascii_alphanumeric, .is_ascii_hexdigit => blk: {
-            const folded = try b.bitOr(v, try b.constU64(0x20));
-            const letter = try self.scalarRange(folded, 'a', if (op == .is_ascii_hexdigit) 'f' else 'z');
-            if (op == .is_ascii_alphabetic) break :blk letter;
-            break :blk try b.bitOr(letter, try self.scalarRange(v, '0', '9'));
-        },
-        .is_ascii_whitespace => blk: {
-            // Rust excludes vertical tab (0x0b).
-            const line = try b.bitOr(try self.scalarRange(v, 9, 10), try self.scalarRange(v, 12, 13));
-            break :blk try b.bitOr(line, try b.cmp(.cmp_eq, v, try b.constU64(' ')));
-        },
-        .is_ascii_control => try b.bitOr(try b.cmp(.cmp_ule, v, try b.constU64(31)), try b.cmp(.cmp_eq, v, try b.constU64(127))),
         .is_control => blk: {
             if (x.ty != typeck.TY_CHAR) return null;
             break :blk try b.bitOr(try b.cmp(.cmp_ule, v, try b.constU64(0x1f)), try self.scalarRange(v, 0x7f, 0x9f));
         },
-        .is_ascii_graphic => try self.scalarRange(v, '!', '~'),
-        .is_ascii_punctuation => try b.bitOr(
-            try b.bitOr(try self.scalarRange(v, '!', '/'), try self.scalarRange(v, ':', '@')),
-            try b.bitOr(try self.scalarRange(v, '[', 0x60), try self.scalarRange(v, '{', '~')),
-        ),
         .to_ascii_lowercase, .to_ascii_uppercase => return Val{
             .kind = .scalar,
             .ty = x.ty,

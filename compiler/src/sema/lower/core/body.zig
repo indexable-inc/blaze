@@ -318,8 +318,25 @@ pub fn lowerFunctionBody(
     errdefer lowerer.reportLocation(node);
 
     if (res.declaring_block.get(spec.item_id)) |block| try lowerer.bindEnclosingItems(block);
-    const finfo = lowerer.ast().fnInfo(node);
-    try scanFunction(&lowerer, finfo.body);
+    const outline = lowerer.ast();
+    const opening = if (ws.library_file == fi) ws.deferred_bodies.get(node) else null;
+    const body = if (opening) |start| blk: {
+        if (out.parsed_bodies.get(spec.item_id)) |parsed| {
+            lowerer.macro_ast = parsed.tree;
+            break :blk parsed.block;
+        }
+        var private: parser.Ast = .{ .cfg_env = outline.cfg_env };
+        defer private.deinit(gpa);
+        const block = try parser.parseBody(gpa, ws.files.items(.src)[fi], &ws.files.items(.lexed)[fi].tokens, start, outline.fnInfo(node).name_tok, &private);
+        const tree = try @import("../expr/macros.zig").retainMacroAst(&lowerer, &private);
+        try out.parsed_bodies.put(gpa, spec.item_id, .{ .tree = tree, .block = block });
+        lowerer.macro_ast = tree;
+        break :blk block;
+    } else outline.fnInfo(node).body;
+    defer lowerer.macro_ast = null;
+    try scanFunction(&lowerer, body);
+    const body_tree = lowerer.macro_ast;
+    lowerer.macro_ast = null;
 
     const alloca_blk = try lowerer.b.createBlock();
     const body_entry = try lowerer.b.createBlock();
@@ -402,7 +419,8 @@ pub fn lowerFunctionBody(
         if (!p.self_is_ref) try lowerer.trackBindings(first_param, true, .parameter);
     }
 
-    const body_val = try lowerer.lowerBlockWithHint(finfo.body, abi.ret_ty);
+    lowerer.macro_ast = body_tree;
+    const body_val = try lowerer.lowerBlockWithHint(body, abi.ret_ty);
     if (!lowerer.isTerminated()) {
         try lowerer.emitReturnVal(body_val);
     }

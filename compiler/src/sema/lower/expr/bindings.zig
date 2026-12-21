@@ -111,7 +111,7 @@ pub fn bindPattern(self: *FnLowerer, pat_node: NodeIndex, val: Val, declared_ty:
             }
             for (pats, 0..) |pat, i| {
                 if (rest == i) continue;
-                const parent = if (self.tctx.isFatSlice(elem)) base_ty else val.ty;
+                const parent = val.ty;
                 if (i < (rest orelse pats.len)) {
                     try self.bindProjectedPattern(pat, parent, sl.val, @intCast(i * elem_stride), elem);
                 } else if (statically_ok) {

@@ -99,7 +99,11 @@ pub fn parseFnItem(self: *Parser) Allocator.Error!NodeIndex {
     _ = try parseWhereClause(self);
 
     var body: NodeIndex = null_node;
-    if (self.peek() == .l_brace) {
+    const deferred = self.deferred_bodies != null and self.peek() == .l_brace;
+    const opening = self.pos;
+    if (deferred) {
+        _ = self.skipBalanced(.l_brace);
+    } else if (self.peek() == .l_brace) {
         const enclosing = self.function_name;
         self.function_name = name_tok;
         defer self.function_name = enclosing;
@@ -113,7 +117,9 @@ pub fn parseFnItem(self: *Parser) Allocator.Error!NodeIndex {
     try self.ast.extra_data.append(self.gpa, ret_ty);
     try self.ast.extra_data.append(self.gpa, @intCast(self.scratch.items.len - params_start));
     try self.ast.extra_data.appendSlice(self.gpa, self.scratch.items[params_start..]);
-    return self.addNode(.item_fn, fn_tok, extra_start, body);
+    const item = try self.addNode(.item_fn, fn_tok, extra_start, body);
+    if (deferred) try self.deferred_bodies.?.put(self.gpa, item, opening);
+    return item;
 }
 
 fn isSelfParam(self: *const Parser) bool {

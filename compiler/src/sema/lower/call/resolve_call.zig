@@ -12,9 +12,7 @@ const FnLowerer = root.FnLowerer;
 const receiverItem = FnLowerer.receiverItem;
 const PathMethod = FnLowerer.PathMethod;
 const PathCall = FnLowerer.PathCall;
-const IntEndian = FnLowerer.IntEndian;
 const floatBitsType = FnLowerer.floatBitsType;
-const floatQueryType = FnLowerer.floatQueryType;
 const PathSegs = FnLowerer.PathSegs;
 const primitiveFromName = root.primitiveFromName;
 const CallSite = @import("dispatch.zig").CallSite;
@@ -65,27 +63,6 @@ pub fn resolveCall(self: *FnLowerer, site: *const CallSite, path_tags: []const l
             break :blk if (resolved < self.tctx.types.len and (self.tctx.isInt(resolved) or self.tctx.isFloat(resolved) or resolved == typeck.TY_BOOL)) resolved else null;
         };
         if (prim_ty) |pty| {
-            if (self.tctx.isInt(pty)) {
-                const method = if (site.op == .from_le) "to_le" else if (site.op == .from_be) "to_be" else last_str;
-                if (std.meta.stringToEnum(IntEndian, method) != null) {
-                    const value = (try lowerArgument(self, args[0], pty) orelse return self.poisonVal());
-                    if (value.ty != pty) return error.UnsupportedConstruct;
-                    return (try self.integerMethod(value, method, &.{})) orelse error.UnsupportedConstruct;
-                }
-            }
-            if (self.tctx.isFloat(pty)) {
-                if (site.op == .from_bits) {
-                    const bits_ty = floatBitsType(pty);
-                    const bits = (try lowerArgument(self, args[0], bits_ty) orelse return self.poisonVal());
-                    if (bits.ty != bits_ty) return error.UnsupportedConstruct;
-                    return .{ .kind = .scalar, .ty = pty, .val = if (pty == typeck.TY_F32) try self.expandF32(bits.val) else bits.val };
-                }
-                if (floatQueryType(pty, last_str) != null) {
-                    const value = (try lowerArgument(self, args[0], pty) orelse return self.poisonVal());
-                    if (value.ty != pty) return error.UnsupportedConstruct;
-                    return (try self.floatMethod(value, pty, last_str, &.{})) orelse return error.UnsupportedConstruct;
-                }
-            }
             if (site.op == .from) return self.convertPrimitive((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), pty);
             if (self.tctx.isInt(pty) and site.op == .try_from)
                 return self.tryFromInteger((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()), pty);

@@ -266,3 +266,140 @@ test "attached sysroot resolves in a consumer test workspace" {
     try std.testing.expect(findSysrootType(&ws, &res, "io/cursor.bl", "BlazeSeekFrom") != null);
     try std.testing.expect(findSysrootType(&ws, &res, "sort.bl", "sort_slice") == null);
 }
+
+const outlines = @import("outlines");
+const Member = outlines.Member;
+
+pub fn attachLibrary(gpa: Allocator, ws: *Workspace) !void {
+    if (!ws.sysroot_present[0] or ws.library_file != null) return;
+    var requested: std.EnumSet(Member) = .empty;
+    var functions = std.StringHashMapUnmanaged(void).empty;
+    defer functions.deinit(gpa);
+    for (ws.files.items(.lexed), ws.files.items(.src)) |*lex, src| {
+        for (lex.tokens.items(.tag), 0..) |tag, i| {
+            if (tag != .ident or i == 0) continue;
+            const prev = lex.tokens.items(.tag)[i - 1];
+            if (prev != .dot and prev != .colon_colon) continue;
+            if (prev == .colon_colon and i >= 4 and lex.tokens.items(.tag)[i - 3] == .colon_colon and
+                std.mem.eql(u8, lex.slice(src, i - 2), "intrinsics") and std.mem.eql(u8, lex.slice(src, i - 4), "core"))
+            {
+                for (&outlines.declarations) |*decl| {
+                    if (!std.mem.eql(u8, lex.slice(src, i), decl.name)) continue;
+                    try functions.put(gpa, decl.name, {});
+                    break;
+                }
+                continue;
+            }
+            const member = std.meta.stringToEnum(Member, lex.slice(src, i)) orelse continue;
+            requested.insert(member);
+        }
+    }
+    if (requested.count() == 0 and functions.count() == 0) return;
+    var source = Io.Writer.Allocating.init(gpa);
+    defer source.deinit();
+    const w = &source.writer;
+    var emitted: std.EnumSet(Member) = .empty;
+    while (requested.count() != emitted.count()) {
+        var batch = requested.differenceWith(emitted).iterator();
+        emitted = requested;
+        while (batch.next()) |member| {
+            const group = &outlines.groups[@backingInt(member)];
+            try w.writeAll(group.source);
+            for (group.methods) |dep| requested.insert(dep);
+            for (group.functions) |dep| try functions.put(gpa, dep, {});
+        }
+    }
+    var parent: ?[]const u8 = null;
+    var module: ?[]const u8 = null;
+    for (&outlines.module_functions) |*function| {
+        if (!requested.contains(function.member)) continue;
+        if (parent == null or !std.mem.eql(u8, parent.?, function.parent)) {
+            try w.writeAll(if (parent == null) "pub mod core {\n" else "} }\n");
+            parent = function.parent;
+            module = null;
+            try w.print("pub mod {s} {{\n", .{function.parent});
+        }
+        if (module == null or !std.mem.eql(u8, module.?, function.module)) {
+            if (module != null) try w.writeAll("}\n");
+            module = function.module;
+            try w.print("pub mod {s} {{ use crate::intrinsics;\n", .{function.module});
+        }
+        try w.print("{s}\n", .{function.source});
+    }
+    if (parent != null) try w.writeAll("} } }\n");
+    try w.writeAll("pub mod intrinsics {\n");
+    var included = std.StringHashMapUnmanaged(void).empty;
+    defer included.deinit(gpa);
+    while (included.count() != functions.count()) {
+        const before = included.count();
+        for (&outlines.declarations) |*decl| {
+            if (!functions.contains(decl.name) or included.contains(decl.name)) continue;
+            try included.put(gpa, decl.name, {});
+            try w.print("{s}\n", .{decl.source});
+            for (decl.functions) |dep| try functions.put(gpa, dep, {});
+        }
+        if (before == included.count()) return error.MissingIntrinsicDeclaration;
+    }
+    try w.writeAll("}\n");
+    const file: u32 = @intCast(ws.files.len);
+    const id: u32 = @intCast(ws.crates.len);
+    const bytes = try source.toOwnedSlice();
+    errdefer if (ws.files.len == file) gpa.free(bytes);
+    try ws.addSource(gpa, "blaze_core", bytes, true);
+    if (ws.files.items(.owns_src)[file]) gpa.free(bytes) else ws.files.items(.owns_src)[file] = true;
+    ws.library_file = file;
+    ws.files.items(.path)[file] = try ws.interner.intern(gpa, "<core>");
+    try ws.crate_dag_order.insert(gpa, 0, id);
+}
+
+test "unsupported intrinsic declarations fail only when called" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "core",
+        \\mod intrinsics { #[rustc_intrinsic] pub fn unknown_operation(input: u32) -> u32; }
+        \\#[test] fn unrelated() { assert_eq!(1, 1); }
+        \\#[test] fn call_unknown() { let _ = intrinsics::unknown_operation(42); }
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    const run = @import("lower/tests.zig").runLoweredTests;
+    try run(&ws, "unrelated", 1);
+    try std.testing.expectError(error.UnsupportedIntrinsic, run(&ws, "call_unknown", 1));
+}
+
+test "explicit intrinsic paths resolve the indexed declaration" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "consumer",
+        \\#[test] fn supported() { assert_eq!(core::intrinsics::ctpop(255u128), 8u32); }
+        \\#[test] fn missing_op() { let _ = unsafe { core::intrinsics::exact_div(9u32, 3u32) }; }
+        \\mod local {
+        \\    mod core { pub mod intrinsics { pub fn ctpop(n: u32) -> u32 { n } } }
+        \\    #[test] fn local_owner() { assert_eq!(core::intrinsics::ctpop(7u32), 7u32); }
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    const run = @import("lower/tests.zig").runLoweredTests;
+    try run(&ws, "supported", 1);
+    try run(&ws, "local_owner", 1);
+    try std.testing.expectError(error.UnsupportedIntrinsic, run(&ws, "missing_op", 1));
+}
+
+test "generic library bodies are parsed once and unreachable bodies stay deferred" {
+    const gpa = std.testing.allocator;
+    var ws = try Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "consumer",
+        \\fn unused(n: u64) -> u32 { n.count_ones() }
+        \\#[test] fn check() {
+        \\    assert!(Some(3u8).is_some());
+        \\    assert!(Some(3u64).is_some());
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try @import("typeck.zig").checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var out = try @import("lower.zig").lowerWorkspace(gpa, &ws, &res, &tc, .{ .test_mode = true, .test_filter = "check" });
+    defer out.deinit(gpa);
+    try std.testing.expect(ws.deferred_bodies.count() > 1);
+    try std.testing.expectEqual(1, out.parsed_bodies.count());
+    var keys = out.parsed_bodies.keyIterator();
+    try std.testing.expectEqualStrings("is_some", ws.interner.get(res.items.items(.name)[keys.next().?.*]));
+}

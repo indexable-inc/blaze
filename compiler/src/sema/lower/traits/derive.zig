@@ -194,6 +194,7 @@ pub fn emitDebugBody(self: *FnLowerer, dest: Val, value: Val, ty: TypeId) anyerr
     switch (tag) {
         .string_ty, .cow_ty => return self.debugString(dest, value),
         .array, .slice, .vec_ty => return self.debugSequence(dest, value, .list),
+        .map_ty => return self.debugSequence(dest, value, .map),
         .dyn_trait, .dyn_callable => return self.formatLiteral(dest, "<dyn>"),
         .cell_ty, .atomic_ty, .mutex_ty => {
             const child = try self.emitLoadTyped(value.val, if (tag == .mutex_ty) 8 else 0, data);
