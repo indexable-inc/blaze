@@ -127,9 +127,18 @@ files.each do |path|
   end
   jobs.each do |name, job|
     id = "#{File.basename(path)}/#{name}"
-    x64 = %w[release.yaml/smoke-x86_64]
-    runner = x64.include?(id) ? "ubuntu-26.04" : "ubuntu-26.04-arm"
-    check(job["runs-on"] == runner, "#{name}: expected #{runner}")
+    if id == "ecosystem-release-gate.yml/zig-compiler-3os"
+      allowed_matrix = %w[macos-15 ubuntu-latest windows-latest]
+      matrix_os = Array(job.dig("strategy", "matrix", "os"))
+      check(job["runs-on"] == "${{ matrix.os }}" && !matrix_os.empty? && (matrix_os - allowed_matrix).empty?,
+            "#{name}: expected matrix.os subset of #{allowed_matrix.join(', ')}")
+    elsif id == "ecosystem-release-gate.yml/ecosystem-stable-gate"
+      check(job["runs-on"] == "macos-15", "#{name}: expected macos-15")
+    else
+      x64 = %w[release.yaml/smoke-x86_64]
+      runner = x64.include?(id) ? "ubuntu-26.04" : "ubuntu-26.04-arm"
+      check(job["runs-on"] == runner, "#{name}: expected #{runner}")
+    end
     minutes = job["timeout-minutes"]
     check(minutes.is_a?(Integer) && minutes.between?(1,360), "#{name}: invalid timeout")
     permissions = job.fetch("permissions", {})
