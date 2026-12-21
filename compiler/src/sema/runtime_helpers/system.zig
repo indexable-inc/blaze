@@ -17,6 +17,10 @@ const ALLOC_MAX_SMALL = @import("common.zig").ALLOC_MAX_SMALL;
 const ALLOC_SLAB_BYTES = @import("common.zig").ALLOC_SLAB_BYTES;
 const ALLOC_HEADER_BYTES = @import("common.zig").ALLOC_HEADER_BYTES;
 const ALLOC_MAGIC = @import("common.zig").ALLOC_MAGIC;
+const ALLOC_GLOBAL_CLASSES_OFF = @import("common.zig").ALLOC_GLOBAL_CLASSES_OFF;
+const ALLOC_TLS_BYTES = @import("common.zig").ALLOC_TLS_BYTES;
+const ALLOC_FREED_MAGIC = @import("common.zig").ALLOC_FREED_MAGIC;
+const ALLOC_NUM_CLASSES = @import("common.zig").ALLOC_NUM_CLASSES;
 const enter = @import("common.zig").enter;
 
 /// Darwin has no BSD nanosleep syscall. With no descriptors, select waits
@@ -76,122 +80,206 @@ pub fn emitThreadYield(gpa: Allocator) !ssa.Function {
     return b.finish();
 }
 
-/// `fn __blaze_box_alloc(byte_len: usize) -> *mut u8`
-/// Zero-filled 16-byte-aligned heap allocator backed by 4 MiB anonymous mmap slabs
-/// (`<= 64 KiB` bump-allocated with zero syscalls; `> 64 KiB` direct mmap).
+fn lockClass(b: *SsaBuilder, slot: ssa.ValueId) !ssa.ValueId {
+    const lock = try b.gep(slot, try b.constU64(8), 1);
+    const spin = try b.createBlock();
+    const held = try b.createBlock();
+    try b.jump(spin);
+    b.switchToBlock(spin);
+    const prev = try b.atomicRmwXchg(.u64, lock, try b.constU64(1));
+    try b.branch(try b.cmp(.cmp_eq, prev, try b.constU64(0)), held, spin);
+    try b.sealBlock(spin);
+    try enter(b, held);
+    return lock;
+}
+
+fn localSlot(b: *SsaBuilder, tls: ssa.ValueId, class: ssa.ValueId) !ssa.ValueId {
+    return b.gep(try b.gep(tls, try b.constU64(16), 1), class, 16);
+}
+
+fn mapZeroed(b: *SsaBuilder, bytes: ssa.ValueId, oom: ssa.BlockId) !ssa.ValueId {
+    const ok = try b.createBlock();
+    const zero = try b.constU64(0);
+    const base = try b.syscall(DARWIN_SYS_MMAP, &.{
+        zero,                                 bytes, try b.constU64(PROT_RW), try b.constU64(MAP_PRIVATE_ANON),
+        try b.constU64(std.math.maxInt(u64)), zero,
+    });
+    const failed = try b.bitOr(try b.cmp(.cmp_lt, base, zero), try b.cmp(.cmp_ult, base, try b.constU64(4096)));
+    try b.branch(failed, oom, ok);
+    try enter(b, ok);
+    return base;
+}
+
+/// Slabs start at offset zero. Only recycled slots need explicit clearing.
 pub fn emitBoxAlloc(gpa: Allocator) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_box_alloc", &.{.u64}, .ptr);
     defer b.deinit();
 
-    const entry = try b.createBlock();
-    const small_blk = try b.createBlock();
-    const refill_blk = try b.createBlock();
-    const slab_ok = try b.createBlock();
-    const bump_blk = try b.createBlock();
-    const large_blk = try b.createBlock();
-    const map_large = try b.createBlock();
-    const large_ok = try b.createBlock();
-    const oom = try b.createBlock();
+    const tls_var = 1;
+    const cur_var = 2;
+    const end_var = 3;
+    const fresh_var = 4;
+    const recycled_var = 5;
+    const offset_var = 6;
 
+    const entry = try b.createBlock();
+    const small = try b.createBlock();
+    const large = try b.createBlock();
+    const oom = try b.createBlock();
     try enter(&b, entry);
     const req = try b.param(0);
     const zero = try b.constU64(0);
-    const page = try b.constU64(4096);
     const header = try b.constU64(ALLOC_HEADER_BYTES);
     const magic = try b.constU64(ALLOC_MAGIC);
-    const prot = try b.constU64(PROT_RW);
-    const flags = try b.constU64(MAP_PRIVATE_ANON);
-    const neg1 = try b.constU64(std.math.maxInt(u64));
-    try b.branch(try b.cmp(.cmp_ule, req, try b.constU64(ALLOC_MAX_SMALL)), small_blk, large_blk);
+    const total = try b.add(req, header);
+    try b.branch(try b.cmp(.cmp_ule, req, try b.constU64(ALLOC_MAX_SMALL)), small, large);
 
-    // Small/medium path: 16-byte aligned bump allocation out of 4 MiB zero-filled slabs.
-    // Header `[base] = 0` marks a slab block (distinct from large mmap `total > 65536`).
-    try enter(&b, small_blk);
-    const min_sz = try b.constU64(16);
-    const sz_raw = try b.select(.u64, try b.cmp(.cmp_ult, req, min_sz), min_sz, req);
-    const aligned = try b.bitAnd(try b.add(sz_raw, try b.constU64(15)), try b.constU64(~@as(u64, 15)));
-    const need = try b.add(aligned, header);
+    try enter(&b, small);
+    const one = try b.constU64(1);
+    const eight = try b.constU64(8);
+    const min_slot = try b.constU64(32);
+    const min_payload = try b.constU64(16);
+    const p = try b.select(.u64, try b.cmp(.cmp_ult, req, min_payload), min_payload, req);
+    // floor(log2(y)) maps y in 1..8191 to payload classes 0..12.
+    var y = try b.lsr(try b.sub(p, one), try b.constU64(3));
+    var class = zero;
+    inline for (.{ 8, 4, 2, 1 }) |step| {
+        const take = try b.cmp(.cmp_ule, try b.constU64(1 << step), y);
+        const shift = try b.select(.u64, take, try b.constU64(step), zero);
+        class = try b.add(class, shift);
+        if (step != 1) y = try b.lsr(y, shift);
+    }
+    // Class zero fits its header in 32 bytes. Pad larger slots to keep headers 32-byte aligned.
+    const padded = try b.add(try b.shl(min_payload, class), min_slot);
+    const slot_bytes = try b.select(.u64, try b.cmp(.cmp_eq, class, zero), min_slot, padded);
+    const payload = try b.select(.u64, try b.cmp(.cmp_ult, req, eight), eight, req);
+    const zero_bytes = try b.bitAnd(try b.add(payload, try b.constU64(7)), try b.constU64(~@as(u64, 7)));
+    const gslot = try b.gep(try b.globalAddr(ALLOC_GLOBAL_CLASSES_OFF), class, 64);
     const get = try b.load64(try b.globalAddr(ALLOC_TLS_GET_FN_OFF), 0);
     const single = try b.createBlock();
     const threaded = try b.createBlock();
-    const check = try b.createBlock();
+    const carve = try b.createBlock();
+    const recycle = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, get, zero), single, threaded);
+
+    try enter(&b, single);
+    const pop = try b.createBlock();
+    const head = try b.load64(gslot, 0);
+    try b.writeVar(cur_var, single, try b.globalAddr(ALLOC_BUMP_CUR_OFF));
+    try b.writeVar(end_var, single, try b.globalAddr(ALLOC_BUMP_END_OFF));
+    try b.branch(try b.cmp(.cmp_eq, head, zero), carve, pop);
+    try enter(&b, pop);
+    try b.store64(gslot, try b.load64(head, 16), 0);
+    try b.writeVar(recycled_var, pop, head);
+    try b.jump(recycle);
+
+    try enter(&b, threaded);
+    const init_tls = try b.createBlock();
+    const installed = try b.createBlock();
+    const local = try b.createBlock();
+    const key = try b.load64(try b.globalAddr(ALLOC_TLS_KEY_OFF), 0);
+    const existing = try b.callIndirect(get, .ptr, &.{key});
+    try b.writeVar(tls_var, threaded, existing);
+    try b.branch(try b.cmp(.cmp_eq, existing, zero), init_tls, local);
+
+    try enter(&b, init_tls);
+    const control = try mapZeroed(&b, try b.constU64(ALLOC_TLS_BYTES), oom);
+    const set = try b.load64(try b.globalAddr(ALLOC_TLS_SET_FN_OFF), 0);
+    const rc = try b.callIndirect(set, .u64, &.{ key, control });
+    try b.branch(try b.cmp(.cmp_eq, rc, zero), installed, oom);
+    try enter(&b, installed);
+    try b.writeVar(tls_var, installed, control);
+    try b.jump(local);
+
+    try enter(&b, local);
+    const tls = try b.readVar(tls_var, local);
+    const lslot = try localSlot(&b, tls, class);
+    const lhead = try b.load64(lslot, 0);
+    const pop_local = try b.createBlock();
+    const probe = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, lhead, zero), probe, pop_local);
+    try enter(&b, pop_local);
+    try b.store64(lslot, try b.load64(lhead, 16), 0);
+    try b.store64(lslot, try b.sub(try b.load64(lslot, 8), one), 8);
+    try b.writeVar(recycled_var, pop_local, lhead);
+    try b.jump(recycle);
+
+    try enter(&b, probe);
+    const acquire = try b.createBlock();
+    const miss = try b.createBlock();
+    const unlink = try b.createBlock();
+    const release = try b.createBlock();
+    const hit = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, try b.atomicLoad(.u64, gslot), zero), miss, acquire);
+    try enter(&b, acquire);
+    const lock = try lockClass(&b, gslot);
+    const shared = try b.load64(gslot, 0);
+    try b.branch(try b.cmp(.cmp_eq, shared, zero), release, unlink);
+    try enter(&b, unlink);
+    try b.store64(gslot, try b.load64(shared, 16), 0);
+    try b.jump(release);
+    try enter(&b, release);
+    try b.atomicStore(.u64, lock, zero);
+    try b.branch(try b.cmp(.cmp_eq, shared, zero), miss, hit);
+    try enter(&b, hit);
+    try b.writeVar(recycled_var, hit, shared);
+    try b.jump(recycle);
+
+    try enter(&b, miss);
+    try b.writeVar(cur_var, miss, tls);
+    try b.writeVar(end_var, miss, try b.gep(tls, eight, 1));
+    try b.jump(carve);
+
+    // Both modes use the same carve/refill logic. The TLS page stays installed.
+    try enter(&b, carve);
+    const cur = try b.readVar(cur_var, carve);
+    const end = try b.readVar(end_var, carve);
+    const cursor = try b.load64(cur, 0);
+    const remaining = try b.sub(try b.load64(end, 0), cursor);
     const refill = try b.createBlock();
     const install = try b.createBlock();
     const bump = try b.createBlock();
-    try b.branch(try b.cmp(.cmp_eq, get, zero), single, threaded);
-
-    // Each thread keeps its cursor and limit in the first two slab words.
-    try enter(&b, threaded);
-    const key = try b.load64(try b.globalAddr(ALLOC_TLS_KEY_OFF), 0);
-    const tls = try b.callIndirect(get, .ptr, &.{key});
-    try b.branch(try b.cmp(.cmp_eq, tls, zero), refill, check);
-    try enter(&b, check);
-    const cursor = try b.load64(tls, 0);
-    const remaining = try b.sub(try b.load64(tls, 8), cursor);
-    try b.branch(try b.cmp(.cmp_ule, need, remaining), bump, refill);
-    try enter(&b, bump);
-    try b.store64(tls, try b.add(cursor, need), 0);
-    try b.writeVar(1, bump, cursor);
-    const publish = try b.createBlock();
-    try b.jump(publish);
-
+    try b.writeVar(fresh_var, carve, cursor);
+    try b.branch(try b.cmp(.cmp_ule, slot_bytes, remaining), bump, refill);
     try enter(&b, refill);
     const bytes = try b.constU64(ALLOC_SLAB_BYTES);
-    const fresh = try b.syscall(DARWIN_SYS_MMAP, &.{ zero, bytes, prot, flags, neg1, zero });
-    try b.branch(try b.bitOr(try b.cmp(.cmp_lt, fresh, zero), try b.cmp(.cmp_ult, fresh, page)), oom, install);
+    const slab = try mapZeroed(&b, bytes, oom);
+    try b.jump(install);
     try enter(&b, install);
-    const first = try b.gep(fresh, header, 1);
-    try b.store64(fresh, try b.add(first, need), 0);
-    try b.store64(fresh, try b.add(fresh, bytes), 8);
-    const set = try b.load64(try b.globalAddr(ALLOC_TLS_SET_FN_OFF), 0);
-    const rc = try b.callIndirect(set, .u64, &.{ key, fresh });
-    try b.writeVar(1, install, first);
-    try b.branch(try b.cmp(.cmp_eq, rc, zero), publish, oom);
+    try b.store64(end, try b.add(slab, bytes), 0);
+    try b.writeVar(fresh_var, install, slab);
+    try b.jump(bump);
+    try enter(&b, bump);
+    const fresh = try b.readVar(fresh_var, bump);
+    try b.store64(cur, try b.add(fresh, slot_bytes), 0);
+    try b.store64(fresh, class, 0);
+    try b.store64(fresh, magic, 8);
+    try b.ret(try b.gep(fresh, header, 1));
 
-    try enter(&b, single);
-    const g_cur = try b.globalAddr(ALLOC_BUMP_CUR_OFF);
-    const g_end = try b.globalAddr(ALLOC_BUMP_END_OFF);
-    const cur = try b.load64(g_cur, 0);
-    const end = try b.load64(g_end, 0);
-    const avail = try b.sub(end, cur);
-    try b.writeVar(1, single, cur);
-    try b.branch(try b.cmp(.cmp_ule, need, avail), bump_blk, refill_blk);
+    try enter(&b, recycle);
+    const hdr = try b.readVar(recycled_var, recycle);
+    try b.store64(hdr, class, 0);
+    try b.store64(hdr, magic, 8);
+    const ptr = try b.gep(hdr, header, 1);
+    const clear = try b.createBlock();
+    const cleared = try b.createBlock();
+    try b.writeVar(offset_var, recycle, zero);
+    try b.jump(clear);
+    b.switchToBlock(clear);
+    const offset = try b.readVar(offset_var, clear);
+    try b.store64(try b.gep(ptr, offset, 1), zero, 0);
+    const next = try b.add(offset, eight);
+    try b.writeVar(offset_var, clear, next);
+    try b.branch(try b.cmp(.cmp_ult, next, zero_bytes), clear, cleared);
+    try b.sealBlock(clear);
+    try enter(&b, cleared);
+    try b.ret(ptr);
 
-    try enter(&b, refill_blk);
-    const slab_bytes = try b.constU64(ALLOC_SLAB_BYTES);
-    const slab = try b.syscall(DARWIN_SYS_MMAP, &.{ zero, slab_bytes, prot, flags, neg1, zero });
-    const slab_fail = try b.bitOr(try b.cmp(.cmp_lt, slab, zero), try b.cmp(.cmp_ult, slab, page));
-    try b.branch(slab_fail, oom, slab_ok);
-
-    try enter(&b, slab_ok);
-    try b.store64(g_end, try b.add(slab, slab_bytes), 0);
-    try b.writeVar(1, slab_ok, slab);
-    try b.jump(bump_blk);
-
-    b.switchToBlock(bump_blk);
-    const start = try b.readVar(1, bump_blk);
-    try b.sealBlock(bump_blk);
-    try b.store64(g_cur, try b.add(start, need), 0);
-    try b.writeVar(1, bump_blk, start);
-    try b.jump(publish);
-    try enter(&b, publish);
-    const base = try b.readVar(1, publish);
-    try b.store64(base, zero, 0);
-    try b.store64(base, magic, 8);
-    try b.ret(try b.gep(base, header, 1));
-
-    // Large allocation (> 64 KiB): direct anonymous mmap with 16-byte header.
-    try enter(&b, large_blk);
-    const total = try b.add(req, header);
-    const overflow = try b.cmp(.cmp_ult, total, req);
-    try b.branch(overflow, oom, map_large);
-
+    try enter(&b, large);
+    const map_large = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_ult, total, req), oom, map_large);
     try enter(&b, map_large);
-    const lptr = try b.syscall(DARWIN_SYS_MMAP, &.{ zero, total, prot, flags, neg1, zero });
-    const lfail = try b.bitOr(try b.cmp(.cmp_lt, lptr, zero), try b.cmp(.cmp_ult, lptr, page));
-    try b.branch(lfail, oom, large_ok);
-
-    try enter(&b, large_ok);
+    const lptr = try mapZeroed(&b, total, oom);
     try b.store64(lptr, total, 0);
     try b.store64(lptr, magic, 8);
     try b.ret(try b.gep(lptr, header, 1));
@@ -202,46 +290,85 @@ pub fn emitBoxAlloc(gpa: Allocator) !ssa.Function {
     return b.finish();
 }
 
-/// `fn __blaze_box_free(ptr: *mut u8)`
-/// Unmaps large (> 64 KiB) allocations after verifying header magic & page alignment;
-/// slab allocations (`<= 64 KiB`) are O(1) no-ops (reclaimed on process exit).
+/// Check the pointer residue before reading the header on the same page.
 pub fn emitBoxFree(gpa: Allocator) !ssa.Function {
     var b = try SsaBuilder.init(gpa, "__blaze_box_free", &.{.ptr}, .void);
     defer b.deinit();
 
     const entry = try b.createBlock();
-    const check_large = try b.createBlock();
-    const check_magic = try b.createBlock();
-    const unmap_large = try b.createBlock();
+    const check = try b.createBlock();
+    const claim = try b.createBlock();
+    const classify = try b.createBlock();
+    const large = try b.createBlock();
+    const unmap = try b.createBlock();
+    const validate = try b.createBlock();
+    const small = try b.createBlock();
     const done = try b.createBlock();
 
     try enter(&b, entry);
     const ptr = try b.param(0);
     const zero = try b.constU64(0);
-    const page = try b.constU64(4096);
-    // Large allocations are always `mmap_base + 16`, so `(ptr & 4095) == 16`!
-    // Checking this before touching `ptr - 16` guarantees we NEVER fault on
-    // page-aligned pointers (like static rodata or direct mmap) or misaligned slices.
-    const valid_addr = try b.cmp(.cmp_ule, page, ptr);
-    try b.branch(valid_addr, check_large, done);
+    const eight = try b.constU64(8);
+    const header = try b.constU64(ALLOC_HEADER_BYTES);
+    const magic = try b.constU64(ALLOC_MAGIC);
+    const valid = try b.cmp(.cmp_ule, try b.constU64(4096), ptr);
+    const aligned = try b.cmp(.cmp_eq, try b.bitAnd(ptr, try b.constU64(31)), header);
+    try b.branch(try b.bitAnd(valid, aligned), check, done);
 
-    try enter(&b, check_large);
-    const page_off = try b.bitAnd(ptr, try b.constU64(4095));
-    try b.branch(try b.cmp(.cmp_eq, page_off, try b.constU64(ALLOC_HEADER_BYTES)), check_magic, done);
+    try enter(&b, check);
+    const hdr = try b.sub(ptr, header);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(hdr, 8), magic), claim, done);
+    try enter(&b, claim);
+    const prev = try b.atomicRmwXchg(.u64, try b.gep(hdr, eight, 1), try b.constU64(ALLOC_FREED_MAGIC));
+    try b.branch(try b.cmp(.cmp_eq, prev, magic), classify, done);
 
-    try enter(&b, check_magic);
-    const hdr = try b.sub(ptr, try b.constU64(ALLOC_HEADER_BYTES));
-    const stored_magic = try b.load64(hdr, 8);
+    try enter(&b, classify);
     const tag = try b.load64(hdr, 0);
-    const is_large = try b.bitAnd(
-        try b.cmp(.cmp_eq, stored_magic, try b.constU64(ALLOC_MAGIC)),
-        try b.cmp(.cmp_ult, try b.constU64(ALLOC_MAX_SMALL), tag),
-    );
-    try b.branch(is_large, unmap_large, done);
-
-    try enter(&b, unmap_large);
-    try b.store64(hdr, zero, 8);
+    try b.branch(try b.cmp(.cmp_ult, try b.constU64(ALLOC_MAX_SMALL), tag), large, validate);
+    try enter(&b, large);
+    const page_off = try b.bitAnd(ptr, try b.constU64(4095));
+    try b.branch(try b.cmp(.cmp_eq, page_off, header), unmap, done);
+    try enter(&b, unmap);
     _ = try b.syscall(DARWIN_SYS_MUNMAP, &.{ hdr, tag });
+    try b.jump(done);
+
+    try enter(&b, validate);
+    try b.branch(try b.cmp(.cmp_ult, tag, try b.constU64(ALLOC_NUM_CLASSES)), small, done);
+    try enter(&b, small);
+    const gslot = try b.gep(try b.globalAddr(ALLOC_GLOBAL_CLASSES_OFF), tag, 64);
+    const get = try b.load64(try b.globalAddr(ALLOC_TLS_GET_FN_OFF), 0);
+    const single = try b.createBlock();
+    const threaded = try b.createBlock();
+    const local = try b.createBlock();
+    const push = try b.createBlock();
+    const shared = try b.createBlock();
+    try b.branch(try b.cmp(.cmp_eq, get, zero), single, threaded);
+
+    try enter(&b, single);
+    try b.store64(hdr, try b.load64(gslot, 0), 16);
+    try b.store64(gslot, hdr, 0);
+    try b.jump(done);
+
+    try enter(&b, threaded);
+    const key = try b.load64(try b.globalAddr(ALLOC_TLS_KEY_OFF), 0);
+    const tls = try b.callIndirect(get, .ptr, &.{key});
+    try b.branch(try b.cmp(.cmp_eq, tls, zero), shared, local);
+    try enter(&b, local);
+    const lslot = try localSlot(&b, tls, tag);
+    const count = try b.load64(lslot, 8);
+    const cap = try b.select(.u64, try b.cmp(.cmp_ult, tag, eight), try b.constU64(32), try b.constU64(4));
+    try b.branch(try b.cmp(.cmp_ult, count, cap), push, shared);
+    try enter(&b, push);
+    try b.store64(hdr, try b.load64(lslot, 0), 16);
+    try b.store64(lslot, hdr, 0);
+    try b.store64(lslot, try b.add(count, try b.constU64(1)), 8);
+    try b.jump(done);
+
+    try enter(&b, shared);
+    const lock = try lockClass(&b, gslot);
+    try b.store64(hdr, try b.load64(gslot, 0), 16);
+    try b.store64(gslot, hdr, 0);
+    try b.atomicStore(.u64, lock, zero);
     try b.jump(done);
 
     try enter(&b, done);

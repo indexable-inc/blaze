@@ -13,6 +13,41 @@ const dropDynObject = @import("dynamic.zig").dropDynObject;
 const hashScalar = @import("derive.zig").hashScalar;
 const HashHelpers = @import("derive.zig").HashHelpers;
 const hashValue = @import("derive.zig").hashValue;
+const scopedVariant = @import("../expr/paths.zig").scopedVariant;
+
+/// Whether an owned scrutinee supplies any by-value binding.
+pub fn patternMovesValue(self: *FnLowerer, pat_node: root.NodeIndex) bool {
+    if (pat_node == root.parser.null_node) return false;
+    const a = self.ast();
+    const lhs = a.nodes.items(.lhs)[pat_node];
+    const rhs = a.nodes.items(.rhs)[pat_node];
+    const tok = switch (a.nodes.items(.tag)[pat_node]) {
+        .pat_ident => blk: {
+            if (patternMovesValue(self, lhs)) return true;
+            if (rhs != root.parser.null_node and (rhs & 2) != 0) return false;
+            break :blk a.nodes.items(.main_tok)[pat_node];
+        },
+        // Paths store a token range. Only a single name can bind.
+        .pat_path => if (rhs > lhs and rhs - lhs == 1) lhs else return false,
+        .pat_field => return patternMovesValue(self, lhs),
+        .pat_or => return patternMovesValue(self, lhs) or patternMovesValue(self, rhs),
+        .pat_tuple, .pat_tuple_struct, .pat_struct, .pat_slice => {
+            for (a.extra_data.items[lhs..rhs]) |sub| {
+                if (patternMovesValue(self, sub)) return true;
+            }
+            return false;
+        },
+        .pat_ref, .pat_lit, .pat_range, .pat_rest, .pat_wild => return false,
+        else => return false,
+    };
+    const name = self.tokSlice(tok);
+    if (std.mem.eql(u8, name, "_") or std.mem.eql(u8, name, "None")) return false;
+    const sym = self.ws.interner.lookup(name) orelse return true;
+    if (scopedVariant(self, sym)) |variant| {
+        if (variant.vloc.payload_tys.len == 0) return false;
+    }
+    return self.lookupScopedConst(sym) == null;
+}
 
 pub fn emitDeepClone(self: *FnLowerer, value: Val, ty: TypeId) anyerror!Val {
     if (self.tctx.isManuallyDrop(ty)) {

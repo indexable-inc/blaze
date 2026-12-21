@@ -604,3 +604,146 @@ test "match try_lock guard stays locked until drop or scope exit" {
     defer ws.deinit(gpa);
     try runLoweredTests(&ws, "check_", 2);
 }
+
+test "reclaiming allocator recycles all size classes, zero-inits recycled blocks, and bounds address span under churn" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "allocator_churn",
+        \\#[test] fn check_reuse() {
+        \\    let mut size = 16usize;
+        \\    while size <= 131072 {
+        \\        let dirty = vec![165u8; size];
+        \\        assert_eq!(dirty[size - 1], 165u8);
+        \\        drop(dirty);
+        \\        let clean = vec![0u8; size];
+        \\        assert_eq!(clean.len(), size);
+        \\        for i in 0..size { assert_eq!(clean[i], 0u8); }
+        \\        drop(clean);
+        \\        size *= 2;
+        \\    }
+        \\
+        \\    let mut low = usize::MAX;
+        \\    let mut high = 0usize;
+        \\    for _ in 0..100_000 {
+        \\        let bytes = Vec::<u8>::with_capacity(4096);
+        \\        let ptr = bytes.as_ptr() as usize;
+        \\        if ptr < low { low = ptr; }
+        \\        if ptr > high { high = ptr; }
+        \\        let text = String::from("churn");
+        \\        let block = Box::new([7u8; 4096]);
+        \\        drop(block);
+        \\        drop(text);
+        \\        drop(bytes);
+        \\    }
+        \\    assert!(high - low < 2 * 1024 * 1024);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "reclaiming allocator recycles cross-thread mpsc allocations without unbounded growth" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "allocator_handoff",
+        \\use std::sync::mpsc;
+        \\type Payload = Vec<u8>;
+        \\#[test] fn check_handoff() {
+        \\    let (tx, rx) = mpsc::channel::<Payload>();
+        \\    // Bound the live backlog independently of producer scheduling.
+        \\    let (ack, ready) = mpsc::channel::<usize>();
+        \\    let worker = std::thread::spawn(move || -> (usize, usize) {
+        \\        let mut low = usize::MAX;
+        \\        let mut high = 0usize;
+        \\        for batch in 0..40usize {
+        \\            for i in 0..100usize {
+        \\                let mut bytes = Vec::<u8>::with_capacity(4096);
+        \\                bytes.push(batch as u8);
+        \\                bytes.push(i as u8);
+        \\                let ptr = bytes.as_ptr() as usize;
+        \\                if ptr < low { low = ptr; }
+        \\                if ptr > high { high = ptr; }
+        \\                tx.send(bytes).unwrap();
+        \\            }
+        \\            assert_eq!(ready.recv().unwrap(), batch);
+        \\        }
+        \\        (low, high)
+        \\    });
+        \\    for batch in 0..40usize {
+        \\        for i in 0..100usize {
+        \\            let bytes = rx.recv().unwrap();
+        \\            assert_eq!(bytes.len(), 2usize);
+        \\            assert_eq!(bytes[0], batch as u8);
+        \\            assert_eq!(bytes[1], i as u8);
+        \\            drop(bytes);
+        \\        }
+        \\        ack.send(batch as usize).unwrap();
+        \\    }
+        \\    let (low, high) = worker.join().unwrap();
+        \\    assert!(high - low < 8 * 1024 * 1024);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
+
+test "match and if-let moving out of owned Drop enum do not double-drop or UAF" {
+    const gpa = std.testing.allocator;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "frame_drop",
+        \\struct Tracked { data: Vec<u8>, drops: *mut usize }
+        \\impl Drop for Tracked {
+        \\    fn drop(&mut self) {
+        \\        unsafe { *self.drops += 1; }
+        \\        self.data.clear();
+        \\    }
+        \\}
+        \\enum Frame { Expr(Tracked), Empty }
+        \\impl Frame {
+        \\    fn unwrap_expr(self) -> Tracked {
+        \\        match self {
+        \\            Frame::Expr(e) => e,
+        \\            Frame::Empty => panic!(),
+        \\        }
+        \\    }
+        \\}
+        \\fn make_frame(drops: &mut usize) -> Frame {
+        \\    Frame::Expr(Tracked { data: vec![3u8, 17, 255], drops: drops as *mut usize })
+        \\}
+        \\fn verify(e: &Tracked) {
+        \\    assert_eq!(e.data.len(), 3usize);
+        \\    assert_eq!(e.data[0], 3u8);
+        \\    assert_eq!(e.data[1], 17u8);
+        \\    assert_eq!(e.data[2], 255u8);
+        \\}
+        \\#[test] fn check_frame() {
+        \\    let mut drops = 0usize;
+        \\    {
+        \\        let e = make_frame(&mut drops).unwrap_expr();
+        \\        assert_eq!(drops, 0usize);
+        \\        verify(&e);
+        \\        drop(e);
+        \\        assert_eq!(drops, 1usize);
+        \\    }
+        \\    assert_eq!(drops, 1usize);
+        \\    {
+        \\        let frame = make_frame(&mut drops);
+        \\        if let Frame::Expr(e) = frame {
+        \\            assert_eq!(drops, 1usize);
+        \\            verify(&e);
+        \\            drop(e);
+        \\            assert_eq!(drops, 2usize);
+        \\        } else { panic!(); }
+        \\    }
+        \\    assert_eq!(drops, 2usize);
+        \\    {
+        \\        let frame = make_frame(&mut drops);
+        \\        match frame {
+        \\            Frame::Expr(ref e) => verify(e),
+        \\            Frame::Empty => panic!(),
+        \\        }
+        \\        assert_eq!(drops, 2usize);
+        \\    }
+        \\    assert_eq!(drops, 3usize);
+        \\}
+    , .{ .include_tests = true });
+    defer ws.deinit(gpa);
+    try runLoweredTests(&ws, "check_", 1);
+}
