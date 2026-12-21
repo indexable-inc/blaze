@@ -575,23 +575,39 @@ test "WorkspaceLexBatch: 105 unmodified ripgrep sources match on parallel NEON a
     }
     var digest: [32]u8 = undefined;
     reference.final(&digest);
-    var cpu = try WorkspaceLexBatch.init(a, &sources);
+    const neon = try measureWorkspace("ripgrep", &sources, corpus.bytes, .gpu);
+    try t.expectEqualSlices(u8, &digest, &neon.workspace_blake3);
+}
+
+// Cold means the first dispatch for this corpus. Earlier tests may have populated the process cache.
+fn measureWorkspace(label: []const u8, sources: []const []const u8, bytes: usize, route: WorkspaceLexBatch.Mode) !WorkspaceLexBatch.Telemetry {
+    var cpu = try WorkspaceLexBatch.init(a, sources);
     defer cpu.deinit();
-    var gpu = try WorkspaceLexBatch.init(a, &sources);
+    var gpu = try WorkspaceLexBatch.init(a, sources);
     defer gpu.deinit();
     const neon = try cpu.run(t.io, .cpu);
-    const metal = try gpu.run(t.io, .gpu);
-    try t.expect(neon.backend == .neon_parallel and metal.backend == .metal_gpu);
-    for ([_]@TypeOf(neon){ neon, metal }) |stats| {
-        try t.expectEqual(n, stats.file_count);
-        try t.expectEqual(corpus.bytes, stats.total_bytes);
-        try t.expectEqualSlices(u8, &digest, &stats.workspace_blake3);
-    }
-    try t.expectEqual(lex.maskCount(corpus.bytes), cpu.masks.len);
-    try t.expectEqualSlices(lex.Masks, cpu.masks, gpu.masks);
+    try t.expect(neon.backend == .neon_parallel);
+    try t.expectEqual(sources.len, neon.file_count);
+    try t.expectEqual(bytes, neon.total_bytes);
+    try t.expectEqual(lex.maskCount(bytes), cpu.masks.len);
     try t.expect(neon.structural_tokens > 0);
-    try t.expectEqual(neon.structural_tokens, metal.structural_tokens);
-    print("[WorkspaceLexBatch ripgrep] NEON {d} us {d:.6} GB/s, Metal {d} us {d:.6} GB/s\n", .{ neon.elapsed_us, neon.throughput_gb_s, metal.elapsed_us, metal.throughput_gb_s });
+
+    var runs: [2]WorkspaceLexBatch.Telemetry = undefined;
+    for (&runs) |*stats| {
+        @memset(std.mem.sliceAsBytes(gpu.masks), 0xff);
+        stats.* = try gpu.run(t.io, route);
+        try t.expect(stats.backend == .metal_gpu);
+        try t.expectEqual(sources.len, stats.file_count);
+        try t.expectEqual(bytes, stats.total_bytes);
+        try t.expectEqualSlices(u8, &neon.workspace_blake3, &stats.workspace_blake3);
+        try t.expectEqual(neon.structural_tokens, stats.structural_tokens);
+        try t.expectEqualSlices(lex.Masks, cpu.masks, gpu.masks);
+    }
+    const first_run, const warm_run = runs;
+    print("[WorkspaceLexBatch {s}] neon_us={d} neon_gb_s={d:.6} cold_metal_us={d} warm_metal_us={d} warm_metal_gb_s={d:.6}\n", .{
+        label, neon.elapsed_us, neon.throughput_gb_s, first_run.elapsed_us, warm_run.elapsed_us, warm_run.throughput_gb_s,
+    });
+    return neon;
 }
 
 test "WorkspaceLexBatch: 16 MiB concatenated Rust routes automatically to Metal" {
@@ -601,13 +617,7 @@ test "WorkspaceLexBatch: 16 MiB concatenated Rust routes automatically to Metal"
     var page: [16384]u8 = @splat(32);
     for (0..page.len / source.len) |i| @memcpy(page[i * source.len ..][0..source.len], source);
     const sources: [bytes / page.len][]const u8 = @splat(&page);
-    var batch = try WorkspaceLexBatch.init(a, &sources);
-    defer batch.deinit();
-    const stats = try batch.run(t.io, .auto);
-    try t.expect(stats.backend == .metal_gpu);
-    try t.expectEqual(bytes, stats.total_bytes);
-    try t.expect(stats.structural_tokens > 0);
-    print("[WorkspaceLexBatch 16 MiB] Metal {d} us {d:.6} GB/s\n", .{ stats.elapsed_us, stats.throughput_gb_s });
+    _ = try measureWorkspace("16 MiB", &sources, bytes, .auto);
 }
 
 test "workspace directory prelex honors GPU override before parsing" {

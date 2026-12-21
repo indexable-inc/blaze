@@ -6,6 +6,11 @@ const wp = @import("../fast/work_pool.zig");
 const pages = std.heap.page_allocator;
 
 pub const WorkspaceLexBatch = struct {
+    // Bulk.device lazily creates the process-lifetime pipelines. Serialize
+    // initialization and dispatch across batches, including distinct pools.
+    var metal_lock: std.atomic.Mutex = .unlocked;
+    var metal: simd.Bulk = .{};
+
     allocator: std.mem.Allocator,
     offsets: []usize,
     slab: []u8,
@@ -77,9 +82,9 @@ pub const WorkspaceLexBatch = struct {
         var jobs = Jobs{ .src = self.slab[0..len], .masks = self.masks, .count = @min(18, self.masks.len) };
         if (gpu) {
             @memset(self.slab[len..], 0);
-            var bulk = simd.Bulk{};
-            defer bulk.deinit();
-            jobs.digest = try simd.scanAndHashMetal(&bulk, self.slab, len, self.storage);
+            while (!metal_lock.tryLock()) std.atomic.spinLoopHint();
+            defer metal_lock.unlock();
+            jobs.digest = try simd.scanAndHashMetal(&metal, self.slab, len, self.storage);
         } else {
             pool.parallelFor(jobs.count + 1, &jobs, Jobs.work);
         }
