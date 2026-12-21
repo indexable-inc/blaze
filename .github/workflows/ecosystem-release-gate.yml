@@ -93,10 +93,11 @@ jobs:
           mkdir -p "$zig_root"
 
           curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$zig_url"
+          # Read via stdin so GNU sha256sum on Windows never prefixes '\' for backslash paths.
           if command -v sha256sum >/dev/null 2>&1; then
-            actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+            actual_sha="$(sha256sum < "$archive" | awk '{print $1}')"
           else
-            actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+            actual_sha="$(shasum -a 256 < "$archive" | awk '{print $1}')"
           fi
           if [ "$actual_sha" != "$zig_sha" ]; then
             echo "::error::Zig ${ZIG_VERSION} SHA-256 mismatch: expected ${zig_sha}, got ${actual_sha}" >&2
@@ -244,7 +245,7 @@ jobs:
           mkdir -p "$zig_root"
 
           curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$zig_url"
-          actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          actual_sha="$(shasum -a 256 < "$archive" | awk '{print $1}')"
           if [ "$actual_sha" != "$zig_sha" ]; then
             echo "::error::Zig ${ZIG_VERSION} SHA-256 mismatch: expected ${zig_sha}, got ${actual_sha}" >&2
             exit 1
