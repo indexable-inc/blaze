@@ -616,7 +616,7 @@ pub fn loadCratesParallel(gpa: Allocator, io: std.Io, ws: *Workspace, opts: api.
     const probe_start = std.Io.Clock.awake.now(io);
     var tasks = Tasks{ .io = io, .ws = ws, .opts = opts, .jobs = jobs };
     // All workers borrow one registry directory until publication completes.
-    const home_path = api.lookupEnv(opts.environ, "HOME");
+    const home_path = opts.registryHome();
     const heaps = opts.heapsEnabled();
     for (specs) |spec| {
         if (spec.locked == null and !(opts.heap_policy == .all and heaps and home_path != null)) continue;

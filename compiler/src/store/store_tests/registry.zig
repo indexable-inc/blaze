@@ -128,7 +128,6 @@ test "registry BZDH rejects wrong identity, damaged magic, changed payload and t
 }
 
 test "registry parallel loader shares a multi-block module tree and honors opt-out" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // HOME injection needs PosixBlock.
     const t = std.testing;
     const loader = @import("../../sema/parallel_loader.zig");
     var tmp = t.tmpDir(.{});
@@ -137,7 +136,6 @@ test "registry parallel loader shares a multi-block module tree and honors opt-o
     defer arena.deinit();
     const a = arena.allocator();
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const home_env = try std.fmt.allocPrintSentinel(a, "HOME={s}", .{home}, 0);
     const root = try std.fs.path.join(a, &.{ home, "lib.rs" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data = "pub mod child;" });
     const child = try a.alloc(u8, registry.block_size * 2);
@@ -154,8 +152,11 @@ test "registry parallel loader shares a multi-block module tree and honors opt-o
     for (0..4) |i| {
         var ws = try Workspace.initEmpty(gpa, false);
         defer ws.deinit(gpa);
-        const vars = [_:null]?[*:0]const u8{ home_env.ptr, if (i == 2) "BLAZE_NO_DEP_HEAP=1" else "BLAZE_NO_DEP_HEAP=0" };
-        const opts = @import("../../sema/workspace/mod.zig").LoadOptions{ .environ = .{ .block = .{ .slice = &vars } }, .jobs = 3 };
+        const opts = @import("../../sema/workspace/mod.zig").LoadOptions{
+            .registry_home = home,
+            .heap_policy = if (i == 2) .disabled else .registry_only,
+            .jobs = 3,
+        };
         var input = spec;
         if (i == 3) input.cfg.features = &.{"different"};
         if (i >= 2) {

@@ -173,8 +173,13 @@ pub const LoadOptions = struct {
         return if (self.missing_path) |report| report(path) else error.FileNotFound;
     }
 
+    pub fn registryHome(self: LoadOptions) ?[]const u8 {
+        return self.registry_home orelse lookupEnv(self.environ, "HOME");
+    }
+
     pub fn heapsEnabled(self: LoadOptions) bool {
-        return self.heap_policy != .disabled and !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
+        if (self.heap_policy == .disabled) return false;
+        return self.registry_home != null or !std.mem.eql(u8, lookupEnv(self.environ, "BLAZE_NO_DEP_HEAP") orelse "", "1");
     }
 
     pub fn snapshotSlot(self: LoadOptions, input: struct {
@@ -213,6 +218,8 @@ pub const LoadOptions = struct {
 
     expansion_failure: ?struct { arena: Allocator, result: *macro.ExpansionDiagnostic } = null,
     using_capabilities: ?*?UsingCapabilities = null,
+    /// An isolated registry uses this absolute home and heap_policy directly.
+    registry_home: ?[]const u8 = null,
     heap_policy: enum { registry_only, all, disabled } = .registry_only,
     target: []const u8 = "aarch64-apple-darwin",
     patch_policy: manifest.patches.PatchPolicy = .{},
