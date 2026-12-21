@@ -61,3 +61,39 @@ comptime {
     _ = @import("tests/numbers_ranges.zig");
     _ = @import("tests/stdlib.zig");
 }
+
+test "lower wavefront and on-demand bodies preserve serial SSA and discovery order" {
+    const gpa = std.heap.smp_allocator;
+    const source =
+        \\fn main() -> i32 { a()+b()+c()+d()+e()+f()+g()+h() }
+        \\fn a() -> i32 { let mut x = 1; x = x + 2; x }
+        \\fn b() -> i32 { shared() } fn c() -> i32 { shared() }
+        \\fn d() -> i32 { 4 } fn e() -> i32 { 5 } fn f() -> i32 { 6 }
+        \\fn g() -> i32 { 7 } fn h() -> i32 { 8 } fn shared() -> i32 { 9 }
+    ;
+    var ws = try workspace.Workspace.loadFromSourceWithOptions(gpa, std.testing.io, "wave", source, .{});
+    defer ws.deinit(gpa);
+    var res = try resolve.resolveWorkspace(gpa, &ws);
+    defer res.deinit(gpa);
+    var tc = try typeck.checkWorkspace(gpa, &ws, &res);
+    defer tc.deinit(gpa);
+    var serial = try lowerWorkspace(gpa, &ws, &res, &tc, .{ .jobs = 1 });
+    defer serial.deinit(gpa);
+    var parallel = try lowerWorkspace(gpa, &ws, &res, &tc, .{ .jobs = 2 });
+    defer parallel.deinit(gpa);
+    var lazy: root.LoweredModule = .{};
+    defer lazy.deinit(gpa);
+    _ = try root.ensureMonoFn(gpa, &ws, &res, &tc, &lazy, serial.fn_specs.items[serial.main_fn.?].item_id, typeck.TY_ERROR, @splat(typeck.TY_ERROR));
+    var next: usize = 0;
+    while (next < lazy.work_queue.items.len) : (next += 1)
+        try @import("core/driver.zig").lowerSingleFunction(gpa, &ws, &res, &tc, &lazy, .{}, lazy.work_queue.items[next]);
+    try std.testing.expectEqual(10, serial.work_queue.items.len);
+    for ([_]*root.LoweredModule{ &parallel, &lazy }) |out| {
+        try std.testing.expectEqualSlices(root.FnId, serial.work_queue.items, out.work_queue.items);
+        for (serial.module.functions.items, out.module.functions.items) |a, b| {
+            try std.testing.expectEqualStrings(a.name, b.name);
+            try std.testing.expectEqual(a.insts.len, b.insts.len);
+            for (0..a.insts.len) |i| try std.testing.expectEqualDeep(a.insts.get(i), b.insts.get(i));
+        }
+    }
+}

@@ -143,37 +143,66 @@ fn lowerWorkspaceImpl(
         try out.fn_by_item.ensureTotalCapacity(gpa, capacity);
         try out.fn_by_name.ensureTotalCapacity(gpa, capacity);
     }
-    var q_idx: usize = 0;
-    while (q_idx < out.work_queue.items.len) : (q_idx += 1) {
-        defer arena.reset();
-        const fn_id = out.work_queue.items[q_idx];
-        // Lowering can grow fn_specs. Snapshot only the live parameters before it moves.
-        const queued = &out.fn_specs.items[fn_id];
-        var spec: MonoFnSpec = undefined;
-        inline for (comptime std.meta.fieldNames(MonoFnSpec)) |field| {
-            if (comptime !std.mem.eql(u8, field, "params")) @field(spec, field) = @field(queued, field);
-        }
-        @memcpy(spec.params[0..spec.param_len], queued.params[0..spec.param_len]);
-        const abi = out.fn_abis.items[fn_id];
-        const result = switch (spec.kind) {
-            .fn_item => lowerFunctionBody(gpa, ws, res, tctx, &out, spec, abi, opts, &scratch),
-            .closure => lowerClosureBody(gpa, ws, res, tctx, &out, spec, abi, opts, &scratch),
-            .runtime_helper => continue,
-        };
-        result catch |err| {
-            if (err == error.OutOfMemory) return err;
-            const path = ws.interner.get(ws.files.items(.path)[spec.file_id]);
-            const name = if (spec.kind == .closure) "closure" else ws.interner.get(names[spec.item_id]);
-            if (opts.collect_errors <= 1) {
-                if (opts.print_error and !opts.json_errors)
-                    std.debug.print("blaze: lower error {s} in {s}::{s}\n", .{ @errorName(err), path, name });
-                return err;
-            }
-            if (out.diagnostics.items.len >= opts.collect_errors) continue;
-            try out.addDiagnostic(gpa, .{ .kind = @errorName(err), .file = path, .fn_name = name, .line = 1, .col = 1 });
+    var lease: ?pool.SharedPoolLease = null;
+    defer if (lease) |l| l.release();
+    var slots: []Slot = &.{};
+    defer {
+        for (slots) |*slot| slot.arena.deinit();
+        gpa.free(slots);
+    }
+    // Arbitrary callers can supply a single-threaded arena for durable IR.
+    const parallel = opts.jobs != 1 and (gpa.vtable == std.heap.smp_allocator.vtable or
+        (@import("builtin").link_libc and gpa.vtable == std.heap.c_allocator.vtable));
+    var next: usize = 0;
+    while (next < out.work_queue.items.len) {
+        const pending = out.work_queue.items.len - next;
+        if (!parallel or pending < 8) {
+            defer arena.reset();
+            const id = out.work_queue.items[next];
+            if (try buildBody(gpa, ws, res, tctx, &out, opts, id, &scratch))
+                out.module.functions.items[id] = try finishBuilderFromArena(&scratch.builder, gpa);
+            next += 1;
             continue;
+        }
+        if (lease == null) {
+            lease = try pool.acquirePool(std.Io.Threaded.global_single_threaded.io(), opts.jobs);
+            slots = try gpa.alloc(Slot, @min(72, lease.?.pool.threadCount() * 4));
+            for (slots) |*slot| slot.arena.init(gpa);
+        }
+        const count = @min(pending, slots.len);
+        var wave = Wave{ .gpa = gpa, .ws = ws, .res = res, .out = &out, .slots = slots[0..count] };
+        defer {
+            scratch.arena = arena;
+            scratch.scan = null;
+        }
+        for (wave.slots, 0..) |*slot, i| {
+            slot.id = out.work_queue.items[next + i];
+            slot.scan = .{};
+            slot.failure = null;
+            slot.result = null;
+            slot.builder = null;
+        }
+        defer for (wave.slots) |*slot| {
+            if (slot.result) |*f| f.deinit(gpa);
+            slot.arena.reset();
         };
-        out.module.functions.items[fn_id] = try finishBuilderFromArena(&scratch.builder, gpa);
+        lease.?.pool.parallelForLpt(count, &wave, Wave.prepare);
+        // Type inference, interning and discovery publish in FIFO order.
+        for (wave.slots) |*slot| {
+            if (slot.failure) |err| return err;
+            scratch.arena = &slot.arena;
+            scratch.scan = &slot.scan;
+            if (try buildBody(gpa, ws, res, tctx, &out, opts, slot.id, &scratch)) slot.builder = scratch.builder;
+        }
+        lease.?.pool.parallelForLpt(count, &wave, Wave.finish);
+        for (wave.slots) |*slot| {
+            if (slot.failure) |err| return err;
+            if (slot.result) |f| {
+                out.module.functions.items[slot.id] = f;
+                slot.result = null;
+            }
+        }
+        next += count;
     }
     if (out.diagnostics.items.len != 0) return out;
 
@@ -204,6 +233,89 @@ fn lowerWorkspaceImpl(
     }
 
     return out;
+}
+
+const pool = @import("../../../fast/work_pool.zig");
+const Scan = @import("body.zig").Scan;
+
+// Each builder borrows its own slab until the finish barrier. Never retain
+// pointers into the growing queue or specialization tables across buildBody.
+const Slot = struct {
+    arena: BuilderArena,
+    id: FnId,
+    scan: Scan,
+    builder: ?ssa.SsaBuilder,
+    failure: ?anyerror,
+    result: ?ssa.Function,
+};
+const Wave = struct {
+    gpa: Allocator,
+    ws: *workspace.Workspace,
+    res: *const resolve.ResolveResult,
+    out: *LoweredModule,
+    slots: []Slot,
+    fn prepare(self: *Wave, i: usize, _: *pool.WorkerCtx) void {
+        const slot = &self.slots[i];
+        const spec = &self.out.fn_specs.items[slot.id];
+        if (spec.kind != .fn_item or self.out.body_scan_cache.contains(spec.item_id)) return;
+        slot.scan.prepare(slot.arena.allocator(), self.ws, self.res, spec) catch |err| {
+            slot.failure = err;
+        };
+    }
+    fn finish(self: *Wave, i: usize, _: *pool.WorkerCtx) void {
+        const slot = &self.slots[i];
+        if (slot.builder) |*builder| {
+            slot.result = finishBuilderFromArena(builder, self.gpa) catch |err| {
+                slot.failure = err;
+                return;
+            };
+        }
+    }
+};
+
+/// Lower a registered FnId with the same augmented resolver and module as
+/// registration. The caller owns traversal of newly queued dependencies.
+pub fn lowerSingleFunction(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tctx: *typeck.TypeContext, out: *LoweredModule, opts: LowerOptions, fn_id: FnId) !void {
+    if (fn_id >= out.fn_specs.items.len) return error.UnknownFunction;
+    if (out.module.functions.items[fn_id].blocks.items.len != 0) return;
+    const arena = try gpa.create(BuilderArena);
+    defer gpa.destroy(arena);
+    arena.init(gpa);
+    defer arena.deinit();
+    var scratch = FnScratch{ .arena = arena };
+    defer scratch.deinit(gpa);
+    if (try buildBody(gpa, ws, res, tctx, out, opts, fn_id, &scratch))
+        out.module.functions.items[fn_id] = try finishBuilderFromArena(&scratch.builder, gpa);
+}
+
+fn buildBody(gpa: Allocator, ws: *workspace.Workspace, res: *const resolve.ResolveResult, tctx: *typeck.TypeContext, out: *LoweredModule, opts: LowerOptions, fn_id: FnId, scratch: *FnScratch) !bool {
+    // Lowering can grow fn_specs. Snapshot only the live parameters before it moves.
+    const queued = &out.fn_specs.items[fn_id];
+    var spec: MonoFnSpec = undefined;
+    inline for (comptime std.meta.fieldNames(MonoFnSpec)) |field| {
+        if (comptime !std.mem.eql(u8, field, "params")) @field(spec, field) = @field(queued, field);
+    }
+    @memcpy(spec.params[0..spec.param_len], queued.params[0..spec.param_len]);
+    const abi = out.fn_abis.items[fn_id];
+    const result = switch (spec.kind) {
+        .fn_item => lowerFunctionBody(gpa, ws, res, tctx, out, spec, abi, opts, scratch),
+        .closure => lowerClosureBody(gpa, ws, res, tctx, out, spec, abi, opts, scratch),
+        .runtime_helper => return false,
+    };
+    result catch |err| {
+        if (err == error.OutOfMemory) return err;
+        const path = ws.interner.get(ws.files.items(.path)[spec.file_id]);
+        const name = if (spec.kind == .closure) "closure" else ws.interner.get(res.items.items(.name)[spec.item_id]);
+        if (opts.collect_errors <= 1) {
+            if (opts.print_error and !opts.json_errors)
+                std.debug.print("blaze: lower error {s} in {s}::{s}\n", .{ @errorName(err), path, name });
+            return err;
+        }
+        if (out.diagnostics.items.len >= opts.collect_errors) return false;
+        try out.addDiagnostic(gpa, .{ .kind = @errorName(err), .file = path, .fn_name = name, .line = 1, .col = 1 });
+        return false;
+    };
+    return true;
 }
 
 pub fn computeFnAbiFromSpec(tctx: *const typeck.TypeContext, item_id: ItemId, fn_id: FnId, spec: *const MonoFnSpec) !FnAbi {
@@ -409,6 +521,7 @@ pub fn finishBuilderFromArena(b: *ssa.SsaBuilder, gpa: Allocator) !ssa.Function 
 }
 
 pub const FnScratch = struct {
+    scan: ?*const Scan = null,
     arena: *BuilderArena,
     builder: ssa.SsaBuilder = undefined,
     lists: FnLists = .{},

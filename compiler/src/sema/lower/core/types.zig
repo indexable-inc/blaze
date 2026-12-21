@@ -28,6 +28,7 @@ pub const Diagnostic = typeck.Diagnostic;
 pub const writeJsonDiagnostic = typeck.writeJsonDiagnostic;
 
 pub const LowerOptions = struct {
+    jobs: u32 = 0,
     collect_errors: u32 = 1,
     json_errors: bool = false,
     test_mode: bool = false,
