@@ -43,6 +43,7 @@ pub const CodegenError = error{
     FrameTooLarge,
     TooManyCallArgs,
     UnsupportedOp,
+    UnallocatedValue,
     WorkerPoolUnavailable,
     OutOfMemory,
 };
@@ -89,6 +90,23 @@ pub const SFI_FUEL_REG: u5 = 27;
 // ============================================================================
 
 pub const enc = struct {
+    const Neon = @import("neon_kernels.zig").NeonEnc;
+    pub const andByteW = Neon.andByteW;
+    pub const prfm = Neon.prfm;
+    pub const PLDL1STRM = Neon.PLDL1STRM;
+    pub const ldrQ = Neon.ldrQ;
+    pub const dup16B = Neon.dup16B;
+    pub const cmeq16B = Neon.cmeq16B;
+    pub const orr16B = Neon.orr16B;
+    pub const umaxv16B = Neon.umaxv16B;
+    pub const umovW_B0 = Neon.umovW_B0;
+    pub const umovX_D1 = Neon.umovX_D1;
+    pub const rbit = Neon.rbit;
+    pub const clz = Neon.clz;
+
+    pub inline fn cbnzW(rt: u5, word_delta: i19) u32 {
+        return cbnz(rt, word_delta) & 0x7fff_ffff;
+    }
     pub const NOP: u32 = 0xD503_201F;
     pub const BTI_C: u32 = 0xD503_245F;
     pub const RET: u32 = 0xD65F_03C0;
@@ -119,6 +137,62 @@ pub const enc = struct {
 
     pub inline fn andMaskImm(rd: u5, rn: u5, ones: u6) u32 {
         return 0x9240_0000 | (@as(u32, ones - 1) << 10) | (@as(u32, rn) << 5) | rd;
+    }
+
+    pub inline fn ldar64(rt: u5, rn: u5) u32 {
+        return 0xC8DF_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn ldar32(rt: u5, rn: u5) u32 {
+        return 0x88DF_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn ldarb(rt: u5, rn: u5) u32 {
+        return 0x08DF_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn stlr64(rt: u5, rn: u5) u32 {
+        return 0xC89F_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn stlr32(rt: u5, rn: u5) u32 {
+        return 0x889F_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn stlrb(rt: u5, rn: u5) u32 {
+        return 0x089F_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn ldaxr64(rt: u5, rn: u5) u32 {
+        return 0xC85F_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn ldaxr32(rt: u5, rn: u5) u32 {
+        return 0x885F_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn ldaxrb(rt: u5, rn: u5) u32 {
+        return 0x085F_FC00 | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn stlxr64(rs: u5, rt: u5, rn: u5) u32 {
+        return 0xC800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn stlxr32(rs: u5, rt: u5, rn: u5) u32 {
+        return 0x8800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn stlxrb(rs: u5, rt: u5, rn: u5) u32 {
+        return 0x0800_FC00 | (@as(u32, rs) << 16) | (@as(u32, rn) << 5) | rt;
+    }
+
+    pub inline fn clrex() u32 {
+        return 0xD503_3F5F;
+    }
+
+    pub inline fn dmbIsh() u32 {
+        return 0xD503_3BBF;
     }
 
     pub inline fn movReg(rd: u5, rm: u5) u32 {
@@ -565,14 +639,13 @@ pub fn compileModule(allocator: Allocator, module: *const Module, mode: CodegenM
         for (order, 0..) |*idx, i| idx.* = i;
         std.mem.sortUnstable(usize, order, module, CompileBatch.heavier);
         const results = try scratch.alloc(FnCompiled, count);
-        var arenas: [64]std.heap.ArenaAllocator = undefined;
         const active_arenas = blk: {
             const lease = work_pool.acquireSharedPool() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.WorkerPoolUnavailable,
             };
             defer lease.release();
-            const workers = arenas[0..lease.pool.threadCount()];
+            const workers = try scratch.alloc(std.heap.ArenaAllocator, lease.pool.threadCount());
             for (workers) |*arena| arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             const batch: CompileBatch = .{ .module = module, .mode = mode, .order = order, .arenas = workers, .results = results };
             lease.pool.parallelForLpt(count, &batch, CompileBatch.run);
@@ -687,7 +760,7 @@ fn compileFunction(
     const auxs = func.insts.items(.aux);
 
     // ------------------------------------------------------------------------
-    // Step 1: Compute live intervals (loop-aware) & crosses_call flags in O(n).
+    // Step 1: Compute live intervals (loop-aware) & crosses_call flags.
     // ------------------------------------------------------------------------
     const iv_start = try scratch.alloc(u32, n_insts);
     const iv_end = try scratch.alloc(u32, n_insts);
@@ -708,9 +781,15 @@ fn compileFunction(
             };
             for (targets) |tgt| {
                 if (tgt <= b_idx) {
-                    for (loop_depth[tgt .. b_idx + 1]) |*depth| depth.* = @min(8, depth.* + 1);
+                    loop_depth[tgt] +%= 1;
+                    if (b_idx + 1 < n_blocks) loop_depth[b_idx + 1] -%= 1;
                 }
             }
+        }
+        var nesting: u32 = 0;
+        for (loop_depth) |*delta| {
+            nesting +%= delta.*;
+            delta.* = @min(8, nesting);
         }
     }
 
@@ -721,19 +800,50 @@ fn compileFunction(
     var call_positions: std.ArrayListUnmanaged(u32) = .empty;
 
     var any_out_of_order = false;
-    const recordUse = struct {
-        inline fn f(counts: []u32, weights: []u32, depth: u32, starts: []u32, ends: []u32, out_of_order: *bool, v: ValueId, pos: u32) void {
-            if (v < ends.len) {
-                counts[v] +|= 1;
-                weights[v] +|= @as(u32, 1) << @intCast(depth * 3);
-                if (pos > ends[v]) ends[v] = pos;
-                if (starts[v] == NONE or pos < starts[v]) {
-                    if (starts[v] != NONE and pos < starts[v]) out_of_order.* = true;
-                    starts[v] = pos;
-                }
+    const entry_has_preds = func.predsOf(0).len != 0;
+    const CrossUse = struct { block: BlockId, next: u32 };
+    const Uses = struct {
+        alloc: Allocator,
+        function: *const Function,
+        ops: []const Op,
+        entry_has_preds: bool,
+        heads: []u32,
+        list: std.ArrayListUnmanaged(CrossUse) = .empty,
+        counts: []u32,
+        weights: []u32,
+        depths: []const u32,
+        starts: []u32,
+        ends: []u32,
+        unordered: *bool,
+
+        fn record(self: *@This(), block: usize, v: ValueId, pos: u32) !void {
+            if (v >= self.ends.len) return;
+            const blk = self.function.blocks.items[block];
+            if (self.heads.len != 0 and (v < blk.inst_start or v >= blk.inst_end or (self.entry_has_preds and self.ops[v] == .param))) {
+                try self.list.append(self.alloc, .{ .block = @intCast(block), .next = self.heads[v] });
+                self.heads[v] = @intCast(self.list.items.len - 1);
             }
+            self.counts[v] +|= 1;
+            self.weights[v] +|= @as(u32, 1) << @intCast(self.depths[block] * 3);
+            self.ends[v] = @max(self.ends[v], pos);
+            if (pos < v) self.unordered.* = true;
+            self.starts[v] = @min(self.starts[v], pos);
         }
-    }.f;
+    };
+    var uses = Uses{
+        .alloc = scratch,
+        .function = func,
+        .ops = ops,
+        .entry_has_preds = entry_has_preds,
+        .heads = try scratch.alloc(u32, if (n_blocks > 1 or entry_has_preds) n_insts else 0),
+        .counts = use_count,
+        .weights = use_weight,
+        .depths = loop_depth,
+        .starts = iv_start,
+        .ends = iv_end,
+        .unordered = &any_out_of_order,
+    };
+    @memset(uses.heads, NONE);
 
     for (func.blocks.items, 0..) |blk, b_idx| {
         var i: u32 = blk.inst_start;
@@ -747,7 +857,21 @@ fn compileFunction(
                 }
                 if (i > iv_end[i]) iv_end[i] = i;
             }
-            if (op == .call or op == .call_indirect or op == .syscall or op == .memchr) {
+            if (switch (op) {
+                .call,
+                .call_indirect,
+                .syscall,
+                .memchr,
+                .atomic_cas,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                => true,
+                else => false,
+            }) {
                 try call_positions.append(scratch, i);
             }
             switch (op) {
@@ -786,27 +910,34 @@ fn compileFunction(
                 .gep,
                 .sfi_store8,
                 .sfi_store64,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
                 => {
-                    recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, lhss[i], i);
-                    recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, rhss[i], i);
+                    try uses.record(b_idx, lhss[i], i);
+                    try uses.record(b_idx, rhss[i], i);
                 },
-                .select, .memchr => {
-                    recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, lhss[i], i);
-                    recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, rhss[i], i);
-                    recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, auxs[i], i);
+                .select, .memchr, .atomic_cas => {
+                    try uses.record(b_idx, lhss[i], i);
+                    try uses.record(b_idx, rhss[i], i);
+                    try uses.record(b_idx, auxs[i], i);
                 },
-                .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
-                    recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, lhss[i], i);
+                .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+                    try uses.record(b_idx, lhss[i], i);
                 },
                 .call, .call_indirect, .syscall => {
-                    if (op == .call_indirect) recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, auxs[i], i);
-                    for (func.callArgsOf(i)) |a| recordUse(use_count, use_weight, loop_depth[b_idx], iv_start, iv_end, &any_out_of_order, a, i);
+                    if (op == .call_indirect) try uses.record(b_idx, auxs[i], i);
+                    for (func.callArgsOf(i)) |a| try uses.record(b_idx, a, i);
                 },
                 .phi => {
                     // Phi incoming values are read at the end of their predecessor block.
                     for (func.phiArgsOf(i)) |inc| {
                         const pred_end = func.blocks.items[inc.block].inst_end - 1;
-                        recordUse(use_count, use_weight, loop_depth[inc.block], iv_start, iv_end, &any_out_of_order, inc.value, pred_end);
+                        try uses.record(inc.block, inc.value, pred_end);
                     }
                 },
                 else => {},
@@ -814,41 +945,54 @@ fn compileFunction(
         }
     }
 
-    // Extend live intervals across loop back-edges: if block `b` jumps/branches to
-    // an earlier block `hdr` (hdr <= b), any value defined before or in `hdr` whose
-    // interval reaches `hdr` must stay live through `b.inst_end - 1`!
-    for (func.blocks.items, 0..) |blk, b_idx| {
-        const term = blk.inst_end - 1;
-        const back_end = term;
-        const targets: [2]BlockId = switch (ops[term]) {
-            .jump => .{ auxs[term], NONE },
-            .branch => .{ rhss[term], auxs[term] },
-            else => .{ NONE, NONE },
-        };
-        for (targets) |tgt| {
-            if (tgt != NONE and tgt <= b_idx) {
-                const hdr_start = func.blocks.items[tgt].inst_start;
-                const hdr_end = func.blocks.items[tgt].inst_end;
-                for (0..n_insts) |v| {
-                    if (iv_start[v] != NONE and iv_start[v] < hdr_end and iv_end[v] >= hdr_start) {
-                        if (back_end > iv_end[v]) iv_end[v] = back_end;
+    // Transpose live-in sets: propagate one SSA value at a time, stopping
+    // at its unique definition. Phi inputs were seeded at predecessor exits.
+    // Reuse the block bitset, clearing only reached blocks between values.
+    if (uses.list.items.len != 0) {
+        const live_in = try @import("../l1_frontier.zig").DenseBitset.init(scratch, n_blocks);
+        const queue = try scratch.alloc(BlockId, n_blocks);
+        for (uses.heads, 0..) |head, v| {
+            if (head == NONE) continue;
+            var len: usize = 0;
+            var edge = head;
+            while (edge != NONE) {
+                const use = uses.list.items[edge];
+                edge = use.next;
+                if (!live_in.testAndSet(use.block)) {
+                    queue[len] = use.block;
+                    len += 1;
+                }
+            }
+            var cursor: usize = 0;
+            while (cursor < len) : (cursor += 1) {
+                const b = queue[cursor];
+                iv_start[v] = @min(iv_start[v], func.blocks.items[b].inst_start);
+                for (func.predsOf(b)) |pred| {
+                    const blk = func.blocks.items[pred];
+                    iv_end[v] = @max(iv_end[v], blk.inst_end - 1);
+                    if (ops[v] != .param and blk.inst_start <= v and v < blk.inst_end) continue;
+                    if (!live_in.testAndSet(pred)) {
+                        queue[len] = pred;
+                        len += 1;
                     }
                 }
             }
+            for (queue[0..len]) |b| live_in.clear(b);
+            if (iv_start[v] < v) any_out_of_order = true;
         }
     }
 
-    // Mark values whose live interval strictly crosses a call / syscall / memchr.
+    // Count calls strictly inside each interval. Parameters are materialized
+    // in the prologue, so they also cross a call at position zero.
     if (call_positions.items.len > 0) {
-        for (0..n_insts) |v| {
-            if (iv_start[v] == NONE) continue;
-            const start = if (mode == .native and ops[v] == .param) 0 else iv_start[v];
-            for (call_positions.items) |cpos| {
-                if (start < cpos and iv_end[v] > cpos) {
-                    crosses_call[v] = 1;
-                    break;
-                }
-            }
+        const calls_before = try scratch.alloc(u32, n_insts + 1);
+        @memset(calls_before, 0);
+        for (call_positions.items) |pos| calls_before[pos + 1] = 1;
+        for (1..calls_before.len) |pos| calls_before[pos] += calls_before[pos - 1];
+        for (iv_start, 0..) |start, v| {
+            if (start == NONE) continue;
+            const first = if (ops[v] == .param) 0 else if (start == v) start + 1 else start;
+            crosses_call[v] = @intFromBool(calls_before[iv_end[v]] > calls_before[first]);
         }
     }
 
@@ -866,11 +1010,15 @@ fn compileFunction(
         .sfi_aarch64_v1 => &CALLEE_REGS_SFI,
         .sc_sfi_guard4g => &.{},
     };
+    if (func.param_count > ssa.MAX_PARAMS or (mode.isSfi() and func.param_count > 8)) return error.TooManyCallArgs;
+    var outgoing_bytes: u32 = 0;
     var has_calls = false;
     for (0..n_insts) |i| {
         if (ops[i] == .call or ops[i] == .call_indirect) {
             has_calls = true;
-            break;
+            const argc = func.callArgsOf(i).len;
+            if (argc > ssa.MAX_PARAMS or (mode.isSfi() and argc > 8)) return error.TooManyCallArgs;
+            outgoing_bytes = @max(outgoing_bytes, alignUp(@intCast((argc -| 8) * 8), 16));
         }
     }
 
@@ -953,7 +1101,7 @@ fn compileFunction(
             locs[i] = .{ .tag = .remat, .val = i };
             continue;
         }
-        if (mode == .native and ops[i] == .stack_alloc) continue;
+        if (!ops[i].producesValue() or ops[i] == .stack_alloc) continue;
         const cur_start = iv_start[i];
 
         var chosen: ?u5 = null;
@@ -1030,7 +1178,7 @@ fn compileFunction(
     }
 
     // Frame layout (all positive offsets from SP after `sub sp, sp, #frame_size`):
-    // Optional frame record followed by saved callee registers.
+    // Outgoing stack arguments, optional frame record, then saved callee registers.
     // [locals_base .. locals_base + local_bytes): stack_alloc objects
     // [spills_base .. spills_base + spill_count * 8): spill slots
     const saved_pairs = (saved_callee_len + 1) / 2;
@@ -1039,7 +1187,7 @@ fn compileFunction(
     else
         @intCast(saved_pairs * 16);
     const lr_save_bytes: u32 = if (mode.isSfi()) (if (has_calls) 8 else 0) else if (has_calls) 16 else 0;
-    const locals_base: u32 = lr_save_bytes + callee_save_bytes;
+    const locals_base: u32 = outgoing_bytes + lr_save_bytes + callee_save_bytes;
     const spills_base: u32 = alignUp(locals_base + local_bytes, 8);
     const raw_frame_size: u32 = alignUp(spills_base + spill_count * 8, 16);
     // In `sc_sfi_guard4g`, `sub sp, sp, #frame` must be a single instruction (`<= 4080`, or 4096-multiple).
@@ -1082,25 +1230,34 @@ fn compileFunction(
     } else {
         if (frame_size != 0) try emitSubSp(allocator, code, frame_size);
         if (has_calls) {
-            try code.append(allocator, enc.stp64(FP, LR, SP, 0));
-            try code.append(allocator, enc.addImm(FP, SP, 0, false));
+            try code.append(allocator, enc.stp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
+            try code.append(allocator, enc.addImm(FP, SP, @intCast(outgoing_bytes), false));
         }
 
         var p_idx: usize = 0;
         while (p_idx < saved_callee_len) : (p_idx += 2) {
             const r1 = saved_callee[p_idx];
             const r2 = if (p_idx + 1 < saved_callee_len) saved_callee[p_idx + 1] else XZR;
-            const off_words: i7 = @intCast((lr_save_bytes + (p_idx / 2) * 16) / 8);
+            const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (p_idx / 2) * 16) / 8);
             try code.append(allocator, enc.stp64(r1, r2, SP, off_words));
         }
     }
 
     var entry_moves: std.ArrayListUnmanaged(Move) = .empty;
-    // Move incoming AAPCS64 parameters (`x0..x7`) into their allocated locations immediately
+    // Move incoming AAPCS64 parameters (x0..x7, then caller SP + 8 * (index - 8)) into their allocated locations immediately
     // at function entry before any instruction can clobber `x0..x7`.
     for (0..n_insts) |i| {
         if (ops[i] == .param) {
-            const p_reg: u5 = @intCast(auxs[i]);
+            const index = auxs[i];
+            if (index >= ssa.MAX_PARAMS or (mode.isSfi() and index >= 8)) return error.TooManyCallArgs;
+            if (index >= 8) {
+                try entry_moves.append(scratch, .{
+                    .dst = locs[i],
+                    .src = .{ .tag = .spill, .val = frame_size + (index - 8) * 8 },
+                });
+                continue;
+            }
+            const p_reg: u5 = @intCast(index);
             if (mode.isSfi()) {
                 try emitStoreToLoc(allocator, code, locs[i], p_reg);
             } else if (locs[i].tag != .reg or locs[i].val != p_reg) {
@@ -1108,7 +1265,7 @@ fn compileFunction(
             }
         }
     }
-    if (mode == .native) try emitParallelMoves(allocator, code, func, entry_moves.items);
+    if (mode == .native) try emitParallelMoves(allocator, code, func, mode, entry_moves.items);
 
     // ------------------------------------------------------------------------
     // Step 4: Emit Blocks & Instructions
@@ -1117,6 +1274,8 @@ fn compileFunction(
     @memset(block_word_off, 0);
 
     var branch_patches: std.ArrayListUnmanaged(BranchPatch) = .empty;
+    const dom = if (mode.isSfi()) try @import("../ir/opt.zig").computeDominators(scratch, func) else null;
+    var div_trap_patches: std.ArrayListUnmanaged(u32) = .empty;
     var fuel_trap_patches: std.ArrayListUnmanaged(u32) = .empty;
     var phi_moves: std.ArrayListUnmanaged(Move) = .empty;
 
@@ -1144,8 +1303,8 @@ fn compileFunction(
                 if (ops[rhss[left]] != .const_u64 or ops[rhss[right]] != .const_u64) break :fuse;
                 const k = func.constValueAt(rhss[right]);
                 if (k == 0 or k >= 64 or func.constValueAt(rhss[left]) != 64 - k) break :fuse;
-                const hi = try emitLoadFromLoc(allocator, code, func, locs[lhss[left]], SCR0);
-                const lo = try emitLoadFromLoc(allocator, code, func, locs[lhss[right]], SCR1);
+                const hi = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[left]], SCR0);
+                const lo = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[right]], SCR1);
                 const rd = dstRegOr(locs[join], SCR0);
                 try code.append(allocator, enc.extrReg(rd, hi, lo, @intCast(k)));
                 try emitStoreToLoc(allocator, code, locs[join], rd);
@@ -1178,14 +1337,14 @@ fn compileFunction(
                     // High inputs are live across the low definition (or use
                     // that result itself). Commit it before reusing scratch.
                     // All spill and rematerialization sequences preserve NZCV.
-                    const a = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
-                    const b = try emitLoadFromLoc(allocator, code, func, locs[rhss[i]], SCR1);
+                    const a = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
+                    const b = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR1);
                     const lo = dstRegOr(dst, SCR0);
                     try code.append(allocator, if (sub) enc.subsReg(lo, a, b) else enc.addsReg(lo, a, b));
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, lo);
 
-                    const rx = if (x) |v| try emitLoadFromLoc(allocator, code, func, locs[v], SCR0) else XZR;
-                    const ry = if (y) |v| try emitLoadFromLoc(allocator, code, func, locs[v], SCR1) else XZR;
+                    const rx = if (x) |v| try emitLoadFromLoc(allocator, code, func, mode, locs[v], SCR0) else XZR;
+                    const ry = if (y) |v| try emitLoadFromLoc(allocator, code, func, mode, locs[v], SCR1) else XZR;
                     const hi = dstRegOr(locs[last], SCR0);
                     if (sub and last == carry) {
                         try code.append(allocator, enc.sbcReg(SCR2, XZR, XZR));
@@ -1200,6 +1359,68 @@ fn compileFunction(
             }
             switch (op) {
                 .block, .phi, .param, .stack_alloc, .nop => {},
+                .atomic_fence => {
+                    if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
+                    try code.append(allocator, enc.dmbIsh());
+                },
+                .atomic_load, .atomic_store => {
+                    if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+                    const ptr = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR1);
+                    const load = op == .atomic_load;
+                    const rt = if (load) dstRegOr(dst, SCR0) else try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
+                    try code.append(allocator, switch (func.insts.items(.ty)[i]) {
+                        .u64 => if (load) enc.ldar64(rt, ptr) else enc.stlr64(rt, ptr),
+                        .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
+                        .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
+                        .void, .ptr, .i1 => return error.UnsupportedOp,
+                    });
+                    if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
+                },
+                .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
+                    if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+                    // x0 address, x1 operand/expected, x2 replacement, x3 old value, w4 status.
+                    const cas = op == .atomic_cas;
+                    const ty = func.insts.items(.ty)[i];
+                    phi_moves.clearRetainingCapacity();
+                    try phi_moves.append(scratch, .{ .dst = .{ .tag = .reg, .val = 0 }, .src = locs[lhss[i]] });
+                    try phi_moves.append(scratch, .{ .dst = .{ .tag = .reg, .val = 1 }, .src = locs[rhss[i]] });
+                    if (cas) try phi_moves.append(scratch, .{ .dst = .{ .tag = .reg, .val = 2 }, .src = locs[auxs[i]] });
+                    try emitParallelMoves(allocator, code, func, mode, phi_moves.items);
+                    if (cas and ty == .u8) try code.append(allocator, enc.andMaskImm(1, 1, 8));
+                    const retry = code.items.len;
+                    try code.append(allocator, switch (ty) {
+                        .u64 => enc.ldaxr64(3, 0),
+                        .u32 => enc.ldaxr32(3, 0),
+                        .u8 => enc.ldaxrb(3, 0),
+                        .void, .ptr, .i1 => return error.UnsupportedOp,
+                    });
+                    try code.append(allocator, switch (op) {
+                        .atomic_cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
+                        .atomic_rmw_add => enc.addReg(2, 3, 1),
+                        .atomic_rmw_sub => enc.subReg(2, 3, 1),
+                        .atomic_rmw_and => enc.andReg(2, 3, 1),
+                        .atomic_rmw_or => enc.orrReg(2, 3, 1),
+                        .atomic_rmw_xor => enc.eorReg(2, 3, 1),
+                        .atomic_rmw_xchg => enc.movReg(2, 1),
+                        else => unreachable,
+                    });
+                    const mismatch = code.items.len;
+                    if (cas) try code.append(allocator, 0);
+                    try code.append(allocator, switch (ty) {
+                        .u64 => enc.stlxr64(4, 2, 0),
+                        .u32 => enc.stlxr32(4, 2, 0),
+                        .u8 => enc.stlxrb(4, 2, 0),
+                        .void, .ptr, .i1 => unreachable,
+                    });
+                    try code.append(allocator, enc.cbnzW(4, -@as(i19, @intCast(code.items.len - retry))));
+                    if (cas) {
+                        try code.append(allocator, enc.b(2));
+                        code.items[mismatch] = enc.bCond(.ne, @intCast(code.items.len - mismatch));
+                        try code.append(allocator, enc.clrex());
+                    }
+                    if (dst.tag != .none) try emitStoreToLoc(allocator, code, dst, 3);
+                },
+
                 .const_u64 => {
                     if (dst.tag == .remat) continue;
                     const rd = dstRegOr(dst, SCR0);
@@ -1235,7 +1456,7 @@ fn compileFunction(
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .copy => {
-                    const src_r = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
+                    const src_r = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
                     try emitStoreToLoc(allocator, code, dst, src_r);
                 },
                 .add,
@@ -1254,7 +1475,7 @@ fn compileFunction(
                 .lsr,
                 .asr,
                 => {
-                    const ra = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
+                    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
                     const rd = dstRegOr(dst, SCR0);
                     const rhs = locs[rhss[i]];
                     if (rhs.tag == .remat) {
@@ -1278,7 +1499,20 @@ fn compileFunction(
                             continue;
                         }
                     }
-                    const rb = try emitLoadFromLoc(allocator, code, func, rhs, SCR1);
+                    const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
+                    if ((op == .udiv or op == .sdiv or op == .urem) and
+                        (ops[rhss[i]] != .const_u64 or func.constValueAt(rhss[i]) == 0))
+                    {
+                        if (mode == .sc_sfi_guard4g) {
+                            try code.append(allocator, enc.cbnz(rb, 3));
+                            try code.append(allocator, enc.movz(0, 0, 0));
+                            try div_trap_patches.append(scratch, @intCast(code.items.len));
+                            try code.append(allocator, enc.NOP);
+                        } else {
+                            try code.append(allocator, enc.cbnz(rb, 2));
+                            try code.append(allocator, enc.brk(2));
+                        }
+                    }
                     switch (op) {
                         .add => try code.append(allocator, enc.addReg(rd, ra, rb)),
                         .sub => try code.append(allocator, enc.subReg(rd, ra, rb)),
@@ -1311,7 +1545,7 @@ fn compileFunction(
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {
-                    const ra = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
+                    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
                     const rhs = locs[rhss[i]];
                     const rd = dstRegOr(dst, SCR0);
                     const cond: Cond = switch (op) {
@@ -1326,7 +1560,7 @@ fn compileFunction(
                     if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
                         try code.append(allocator, enc.cmpImm(ra, @intCast(func.constValueAt(rhs.val))));
                     } else {
-                        const rb = try emitLoadFromLoc(allocator, code, func, rhs, SCR1);
+                        const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
                         try code.append(allocator, enc.cmpReg(ra, rb));
                     }
                     if (mode == .sc_sfi_guard4g) {
@@ -1341,8 +1575,8 @@ fn compileFunction(
                 },
                 .fadd, .fsub, .fmul, .fdiv => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-                    const ra = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
-                    const rb = try emitLoadFromLoc(allocator, code, func, locs[rhss[i]], SCR1);
+                    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
+                    const rb = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR1);
                     const rd = dstRegOr(dst, SCR0);
                     try code.append(allocator, enc.fmovGprToD(0, ra));
                     try code.append(allocator, enc.fmovGprToD(1, rb));
@@ -1358,8 +1592,8 @@ fn compileFunction(
                 },
                 .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-                    const ra = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
-                    const rb = try emitLoadFromLoc(allocator, code, func, locs[rhss[i]], SCR1);
+                    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
+                    const rb = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR1);
                     const rd = dstRegOr(dst, SCR0);
                     const cond: Cond = switch (op) {
                         .fcmp_eq => .eq,
@@ -1376,7 +1610,7 @@ fn compileFunction(
                 },
                 .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-                    const ra = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
+                    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
                     const rd = dstRegOr(dst, SCR0);
                     switch (op) {
                         .fneg => {
@@ -1412,9 +1646,9 @@ fn compileFunction(
                 .select => {
                     // Load true/false arms BEFORE condition so a large-offset spill reload of
                     // `rt`/`rf` (which uses SCR2 as address scratch) can never clobber `rc` in SCR2.
-                    const rt = try emitLoadFromLoc(allocator, code, func, locs[rhss[i]], SCR0);
-                    const rf = try emitLoadFromLoc(allocator, code, func, locs[auxs[i]], SCR1);
-                    const rc = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR2);
+                    const rt = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
+                    const rf = try emitLoadFromLoc(allocator, code, func, mode, locs[auxs[i]], SCR1);
+                    const rc = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
                     const rd = dstRegOr(dst, SCR0);
                     if (mode == .sc_sfi_guard4g) {
                         try code.append(allocator, enc.cbnz(rc, 3));
@@ -1428,8 +1662,8 @@ fn compileFunction(
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .gep => {
-                    const rbase = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR0);
-                    const ridx = try emitLoadFromLoc(allocator, code, func, locs[rhss[i]], SCR1);
+                    const rbase = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
+                    const ridx = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR1);
                     const scale = auxs[i];
                     const rd = dstRegOr(dst, SCR0);
                     switch (scale) {
@@ -1451,19 +1685,19 @@ fn compileFunction(
                         return error.UnconfinedMemForbiddenInSfi;
                     }
                     const off = rhss[i];
-                    const total_off: u32 = if (ptr_loc.tag == .stack_obj) ptr_loc.val + off else off;
+                    const total_off = try memoryOffset(mode, op, ptr_loc, off, lhss[lhss[i]], locals_base, spills_base, frame_size);
                     if (mode == .native and op == .load64 and i + 1 < blk.inst_end and
                         ops[i + 1] == .load64 and lhss[i + 1] == lhss[i] and rhss[i + 1] == off + 8 and
                         dst.tag == .reg and locs[i + 1].tag == .reg and dst.val != locs[i + 1].val and
                         (total_off & 7) == 0 and (total_off >> 3) <= 63)
                     {
-                        const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, ptr_loc, SCR1);
+                        const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, mode, ptr_loc, SCR1);
                         try code.append(allocator, enc.ldp64(@intCast(dst.val), @intCast(locs[i + 1].val), base_reg, @intCast(total_off >> 3)));
                         i += 1;
                         continue;
                     }
                     const rd = dstRegOr(dst, SCR0);
-                    const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, ptr_loc, SCR1);
+                    const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, mode, ptr_loc, SCR1);
                     try emitLoadMem(allocator, code, op, rd, base_reg, total_off);
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
@@ -1473,23 +1707,23 @@ fn compileFunction(
                         return error.UnconfinedMemForbiddenInSfi;
                     }
                     const off = auxs[i];
-                    const total_off: u32 = if (ptr_loc.tag == .stack_obj) ptr_loc.val + off else off;
+                    const total_off = try memoryOffset(mode, op, ptr_loc, off, lhss[lhss[i]], locals_base, spills_base, frame_size);
                     if (mode == .native and op == .store64 and i + 1 < blk.inst_end and
                         ops[i + 1] == .store64 and lhss[i + 1] == lhss[i] and auxs[i + 1] == off + 8 and
                         locs[rhss[i]].tag == .reg and locs[rhss[i + 1]].tag == .reg and
                         (total_off & 7) == 0 and (total_off >> 3) <= 63)
                     {
-                        const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, ptr_loc, SCR1);
+                        const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, mode, ptr_loc, SCR1);
                         try code.append(allocator, enc.stp64(@intCast(locs[rhss[i]].val), @intCast(locs[rhss[i + 1]].val), base_reg, @intCast(total_off >> 3)));
                         i += 1;
                         continue;
                     }
-                    const val_reg = try emitLoadFromLoc(allocator, code, func, locs[rhss[i]], SCR0);
-                    const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, ptr_loc, SCR1);
+                    const val_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
+                    const base_reg: u5 = if (ptr_loc.tag == .stack_obj) SP else try emitLoadFromLoc(allocator, code, func, mode, ptr_loc, SCR1);
                     try emitStoreMem(allocator, code, op, val_reg, base_reg, total_off);
                 },
                 .sfi_load8, .sfi_load64 => {
-                    const ridx = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR1);
+                    const ridx = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR1);
                     const rd = dstRegOr(dst, SCR0);
                     if (op == .sfi_load8) {
                         try code.append(allocator, enc.sfiLdrbUxtw(rd, ridx));
@@ -1499,8 +1733,8 @@ fn compileFunction(
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
                 .sfi_store8, .sfi_store64 => {
-                    const ridx = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR1);
-                    const rval = try emitLoadFromLoc(allocator, code, func, locs[rhss[i]], SCR0);
+                    const ridx = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR1);
+                    const rval = try emitLoadFromLoc(allocator, code, func, mode, locs[rhss[i]], SCR0);
                     if (op == .sfi_store8) {
                         try code.append(allocator, enc.sfiStrbUxtw(rval, ridx));
                     } else {
@@ -1510,19 +1744,21 @@ fn compileFunction(
                 .call, .call_indirect => {
                     if (op == .call_indirect and mode.isSfi()) return error.UnsupportedOp;
                     const args = func.callArgsOf(i);
-                    if (args.len > 8) return error.TooManyCallArgs;
                     if (mode.isSfi()) {
                         // Charge x27 fuel proportional to stack frame size (1 unit per 16 bytes)
                         // so recursive calls cannot exhaust the stack before fuel runs out.
                         const call_fuel: u12 = @intCast(@max(@as(u32, 1), @min(@as(u32, 4095), frame_size >> 4)));
-                        try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, call_fuel));
-                        const trap_patch: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try fuel_trap_patches.append(scratch, trap_patch);
+                        try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, call_fuel);
                     }
-                    // Load args into x0..x7 safely via parallel move (handles register aliasing).
+                    // Store overflow arguments before shuffling registers. These slots are
+                    // disjoint from all sources and this keeps x17 free for indirect calls.
+                    const register_count = @min(args.len, 8);
+                    for (args[register_count..], 0..) |a, slot| {
+                        const src = try emitLoadFromLoc(allocator, code, func, mode, locs[a], SCR0);
+                        try code.append(allocator, enc.str64Imm(src, SP, @intCast(slot)));
+                    }
                     phi_moves.clearRetainingCapacity();
-                    for (args, 0..) |a, ai| {
+                    for (args[0..register_count], 0..) |a, ai| {
                         try phi_moves.append(scratch, .{
                             .dst = .{ .tag = .reg, .val = @intCast(ai) },
                             .src = locs[a],
@@ -1534,7 +1770,7 @@ fn compileFunction(
                             .src = locs[auxs[i]],
                         });
                     }
-                    try emitParallelMoves(allocator, code, func, phi_moves.items);
+                    try emitParallelMoves(allocator, code, func, mode, phi_moves.items);
                     if (op == .call_indirect) {
                         try code.append(allocator, enc.blr(SCR1));
                     } else {
@@ -1558,7 +1794,7 @@ fn compileFunction(
                             .src = locs[a],
                         });
                     }
-                    try emitParallelMoves(allocator, code, func, phi_moves.items);
+                    try emitParallelMoves(allocator, code, func, mode, phi_moves.items);
                     // Darwin uses negative trap numbers for Mach and positive
                     // syscall numbers for BSD. SSA stores the low 32 bits.
                     const trap: i32 = @bitCast(auxs[i]);
@@ -1591,62 +1827,23 @@ fn compileFunction(
                 },
                 .memchr => {
                     if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
-                    // Fast inline byte-scan loop:
-                    //   x0 = ptr, x1 = needle (low 8 bits), x2 = len
-                    //   x3 = idx = 0
-                    // loop:
-                    //   cmp x3, x2
-                    //   b.hs not_found (+5)
-                    //   ldrb w4, [x0, x3]
-                    //   cmp w4, w1
-                    //   b.eq found (+3)
-                    //   add x3, x3, #1
-                    //   b loop (-6)
-                    // not_found:
-                    //   movn x3, #0       ; ~0 (maxInt(u64))
-                    // found:
-                    //   dst <- x3
                     phi_moves.clearRetainingCapacity();
                     try phi_moves.append(scratch, .{ .dst = .{ .tag = .reg, .val = 0 }, .src = locs[lhss[i]] });
                     try phi_moves.append(scratch, .{ .dst = .{ .tag = .reg, .val = 1 }, .src = locs[rhss[i]] });
                     try phi_moves.append(scratch, .{ .dst = .{ .tag = .reg, .val = 2 }, .src = locs[auxs[i]] });
-                    try emitParallelMoves(allocator, code, func, phi_moves.items);
+                    try emitParallelMoves(allocator, code, func, mode, phi_moves.items);
 
-                    try code.append(allocator, enc.movz(3, 0, 0)); // x3 = 0
-                    // loop (word +0):
-                    try code.append(allocator, enc.cmpReg(3, 2)); // +0: cmp x3, x2
-                    try code.append(allocator, enc.bCond(.cs, 5)); // +1: b.hs not_found (+6)
-                    try code.append(allocator, enc.ldrbReg(4, 0, 3)); // +2: ldrb w4, [x0, x3]
-                    try code.append(allocator, enc.cmpWReg(4, 1)); // +3: cmp w4, w1
-                    try code.append(allocator, enc.bCond(.eq, 4)); // +4: b.eq found (+7)
-                    try code.append(allocator, enc.addImm(3, 3, 1, false)); // +5: add x3, x3, #1
-                    try code.append(allocator, enc.b(-6)); // +6: b loop (+0)
-                    // not_found (+6 -> wait: +1 + 5 = +6, +4 + 4 = +8!):
-                    // Fix offset: +1 + 6 = +7 (not_found), +4 + 4 = +8 (found)! Let's verify exact indices!
-                    // 0: cmp x3, x2
-                    // 1: b.hs +6 -> index 7 (not_found)
-                    // 2: ldrb w4, [x0, x3]
-                    // 3: cmp w4, w1
-                    // 4: b.eq +4 -> index 8 (found)
-                    // 5: add x3, x3, #1
-                    // 6: b -6 -> index 0 (loop)
-                    // 7: movn x3, #0 (not_found)
-                    // 8: found!
-                    code.items[code.items.len - 6] = enc.bCond(.cs, 6);
-                    try code.append(allocator, enc.movn(3, 0, 0)); // +7: x3 = ~0
-                    try emitStoreToLoc(allocator, code, dst, 3);
+                    try emitMemchr(allocator, code);
+                    if (dst.tag != .none) try emitStoreToLoc(allocator, code, dst, 3);
                 },
                 .jump => {
                     const target = auxs[i];
                     try collectPhiMoves(scratch, func, b_idx, target, locs, &phi_moves);
-                    try emitParallelMoves(allocator, code, func, phi_moves.items);
-                    if (mode.isSfi() and target <= b_idx) {
+                    try emitParallelMoves(allocator, code, func, mode, phi_moves.items);
+                    if (mode.isSfi() and (target <= b_idx or dom.?.dominates(target, b_idx))) {
                         // Place `subs x27, x27, #1; b.lt <exit>` immediately before backward `b`
                         // so `sc-sfi-verify`'s adjacent back-edge guard pattern matches verbatim!
-                        try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
-                        const trap_patch: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP); // b.lt fuel_trap / fuel_exit
-                        try fuel_trap_patches.append(scratch, trap_patch);
+                        try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
                     }
                     if (target != b_idx + 1) {
                         const patch_idx: u32 = @intCast(code.items.len);
@@ -1655,7 +1852,7 @@ fn compileFunction(
                     }
                 },
                 .branch => {
-                    const cond_reg = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], SCR2);
+                    const cond_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
                     const t_blk = rhss[i];
                     const f_blk = auxs[i];
 
@@ -1668,20 +1865,14 @@ fn compileFunction(
                     // Native functions can exceed the signed 19-bit CBNZ range. Use
                     // the local CBZ skip and two 26-bit B edges even without phi moves.
                     if (mode.isSfi() and t_moves.items.len == 0 and f_moves.items.len == 0) {
-                        if (mode.isSfi() and t_blk <= b_idx) {
-                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
-                            const trap_patch: u32 = @intCast(code.items.len);
-                            try code.append(allocator, enc.NOP);
-                            try fuel_trap_patches.append(scratch, trap_patch);
+                        if (mode.isSfi() and (t_blk <= b_idx or dom.?.dominates(t_blk, b_idx))) {
+                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
                         }
                         const p1: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
                         try branch_patches.append(scratch, .{ .word_idx = p1, .target_block = t_blk, .kind = .cbnz, .rt = cond_reg });
-                        if (mode.isSfi() and f_blk <= b_idx) {
-                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
-                            const trap_patch: u32 = @intCast(code.items.len);
-                            try code.append(allocator, enc.NOP);
-                            try fuel_trap_patches.append(scratch, trap_patch);
+                        if (mode.isSfi() and (f_blk <= b_idx or dom.?.dominates(f_blk, b_idx))) {
+                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
                         }
                         const p2: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
@@ -1690,12 +1881,9 @@ fn compileFunction(
                         // cbz cond_reg, .false_edge
                         const skip_true_idx: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
-                        try emitParallelMoves(allocator, code, func, t_moves.items);
-                        if (mode.isSfi() and t_blk <= b_idx) {
-                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
-                            const trap_patch: u32 = @intCast(code.items.len);
-                            try code.append(allocator, enc.NOP);
-                            try fuel_trap_patches.append(scratch, trap_patch);
+                        try emitParallelMoves(allocator, code, func, mode, t_moves.items);
+                        if (mode.isSfi() and (t_blk <= b_idx or dom.?.dominates(t_blk, b_idx))) {
+                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
                         }
                         const pt: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
@@ -1705,12 +1893,9 @@ fn compileFunction(
                         const false_edge_idx: u32 = @intCast(code.items.len);
                         const skip_delta: i64 = @as(i64, false_edge_idx) - @as(i64, skip_true_idx);
                         code.items[skip_true_idx] = enc.cbz(cond_reg, @intCast(skip_delta));
-                        try emitParallelMoves(allocator, code, func, f_moves.items);
-                        if (mode.isSfi() and f_blk <= b_idx) {
-                            try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, 1));
-                            const trap_patch: u32 = @intCast(code.items.len);
-                            try code.append(allocator, enc.NOP);
-                            try fuel_trap_patches.append(scratch, trap_patch);
+                        try emitParallelMoves(allocator, code, func, mode, f_moves.items);
+                        if (mode.isSfi() and (f_blk <= b_idx or dom.?.dominates(f_blk, b_idx))) {
+                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
                         }
                         const pf: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
@@ -1719,7 +1904,7 @@ fn compileFunction(
                 },
                 .ret => {
                     if (lhss[i] != NONE) {
-                        const rret = try emitLoadFromLoc(allocator, code, func, locs[lhss[i]], 0);
+                        const rret = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], 0);
                         if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
                     }
                     if (mode.isSfi()) {
@@ -1740,10 +1925,10 @@ fn compileFunction(
                         while (rp_idx < saved_callee_len) : (rp_idx += 2) {
                             const r1 = saved_callee[rp_idx];
                             const r2 = if (rp_idx + 1 < saved_callee_len) saved_callee[rp_idx + 1] else XZR;
-                            const off_words: i7 = @intCast((lr_save_bytes + (rp_idx / 2) * 16) / 8);
+                            const off_words: i7 = @intCast((outgoing_bytes + lr_save_bytes + (rp_idx / 2) * 16) / 8);
                             try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
                         }
-                        if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, 0));
+                        if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
                         if (frame_size != 0) try emitAddSp(allocator, code, frame_size);
                         try code.append(allocator, enc.RET);
                     }
@@ -1752,8 +1937,8 @@ fn compileFunction(
         }
     }
 
-    // Emit shared SFI fuel-exhaustion exit/trap if any loop back-edge emitted a fuel check.
-    if (fuel_trap_patches.items.len > 0) {
+    // Guard4g division failures share the verifier-compatible fuel exit.
+    if (fuel_trap_patches.items.len > 0 or div_trap_patches.items.len > 0) {
         const trap_word: u32 = @intCast(code.items.len);
         if (mode == .sc_sfi_guard4g) {
             // Clean `sc-sfi-verify` exit sequence: `[ldr x30, [sp, #0];] [add sp, sp, #frame;] ret`.
@@ -1766,6 +1951,10 @@ fn compileFunction(
             try code.append(allocator, enc.RET);
         } else {
             try code.append(allocator, enc.brk(1));
+        }
+        for (div_trap_patches.items) |patch| {
+            const delta = std.math.cast(i26, trap_word - patch) orelse return error.BranchOutOfRange;
+            code.items[patch] = enc.b(delta);
         }
         for (fuel_trap_patches.items) |p_idx_w| {
             const delta: i64 = @as(i64, trap_word) - @as(i64, p_idx_w);
@@ -1812,6 +2001,14 @@ inline fn dstRegOr(loc: Loc, fallback: u5) u5 {
     return if (loc.tag == .reg) @intCast(loc.val) else fallback;
 }
 
+fn emitFuelCheck(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), scratch: Allocator, patches: *std.ArrayListUnmanaged(u32), cost: u12) !void {
+    // x0 is reserved in SFI. Clear the result before the verifier-required guard pair.
+    try code.append(allocator, enc.movz(0, 0, 0));
+    try code.append(allocator, enc.subsImm(SFI_FUEL_REG, SFI_FUEL_REG, cost));
+    try patches.append(scratch, @intCast(code.items.len));
+    try code.append(allocator, enc.NOP);
+}
+
 fn emitImm64(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), rd: u5, val: u64) !void {
     if (val == 0) {
         try code.append(allocator, enc.movz(rd, 0, 0));
@@ -1850,7 +2047,25 @@ fn emitAddSp(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), bytes: u3
     if (lo > 0) try code.append(allocator, enc.addImm(SP, SP, lo, false));
 }
 
-fn emitLoadFromLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, loc: Loc, scratch: u5) !u5 {
+fn memoryOffset(mode: CodegenMode, op: Op, ptr: Loc, off: u32, size: u32, locals: u32, spills: u32, frame: u32) CodegenError!u32 {
+    if (ptr.tag != .stack_obj) return off;
+    const denied = error.UnconfinedMemForbiddenInSfi;
+    const total = std.math.add(u32, ptr.val, off) catch return denied;
+    if (!mode.isSfi()) return total;
+    const width: u32 = switch (op) {
+        .load8, .store8 => 1,
+        .load32, .store32 => 4,
+        .load64, .store64 => 8,
+        else => unreachable,
+    };
+    if (off > size or width > size - off) return denied;
+    const end = std.math.add(u32, total, width) catch return denied;
+    if (total < locals or end > spills or end > frame) return denied;
+    if (total % width != 0 or total / width > std.math.maxInt(u12)) return denied;
+    return total;
+}
+
+fn emitLoadFromLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, loc: Loc, scratch: u5) !u5 {
     switch (loc.tag) {
         .reg => return @intCast(loc.val),
         .remat => {
@@ -1862,13 +2077,11 @@ fn emitLoadFromLoc(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), fun
             return scratch;
         },
         .stack_obj => {
+            if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
             try emitAddImmLarge(allocator, code, scratch, SP, loc.val);
             return scratch;
         },
-        .none => {
-            try code.append(allocator, enc.movz(scratch, 0, 0));
-            return scratch;
-        },
+        .none => return error.UnallocatedValue,
     }
 }
 
@@ -1986,7 +2199,7 @@ fn collectPhiMoves(
 }
 
 /// Resolves simultaneous register/stack parallel moves (including cycles like `(a, b) = (b, a)`).
-fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, moves_in: []const Move) !void {
+fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, moves_in: []const Move) !void {
     if (moves_in.len == 0) return;
 
     var pending: std.ArrayListUnmanaged(Move) = .empty;
@@ -2018,12 +2231,12 @@ fn emitParallelMoves(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), f
 
         if (ready_idx) |idx| {
             const m = pending.swapRemove(idx);
-            const r = try emitLoadFromLoc(allocator, code, func, m.src, dstRegOr(m.dst, SCR0));
+            const r = try emitLoadFromLoc(allocator, code, func, mode, m.src, dstRegOr(m.dst, SCR0));
             try emitStoreToLoc(allocator, code, m.dst, r);
         } else {
             // Save one source and redirect all reads of it.
             const saved_src = pending.items[0].src;
-            const r = try emitLoadFromLoc(allocator, code, func, saved_src, cycle_reg);
+            const r = try emitLoadFromLoc(allocator, code, func, mode, saved_src, cycle_reg);
             if (r != cycle_reg) try code.append(allocator, enc.movReg(cycle_reg, r));
             for (pending.items) |*m| {
                 if (m.src.tag == saved_src.tag and m.src.val == saved_src.val) {
@@ -2142,4 +2355,77 @@ test "native conditional branches use full-range block edges even without phi mo
         return;
     }
     return error.MissingLocalBranch;
+}
+
+fn emitMemchr(allocator: Allocator, code: *std.ArrayListUnmanaged(u32)) !void {
+    try code.appendSlice(allocator, &.{
+        enc.andByteW(1, 1),
+        enc.movReg(3, 0),
+        enc.movReg(4, 2),
+        enc.dup16B(4, 1),
+    });
+    var hits: [2]usize = undefined;
+    inline for (.{ 64, 16 }, 0..) |width, idx| {
+        const scan = code.items.len;
+        try code.append(allocator, enc.cmpImm(4, width));
+        const tail = code.items.len;
+        try code.append(allocator, enc.NOP);
+        if (width == 64) try code.append(allocator, enc.prfm(enc.PLDL1STRM, 3, 64));
+        inline for (0..width / 16) |v| try code.append(allocator, enc.ldrQ(v, 3, v));
+        inline for (0..width / 16) |v| try code.append(allocator, enc.cmeq16B(v, v, 4));
+        if (width == 64) try code.appendSlice(allocator, &.{
+            enc.orr16B(6, 0, 1),
+            enc.orr16B(7, 2, 3),
+            enc.orr16B(6, 6, 7),
+        });
+        try code.append(allocator, enc.umaxv16B(7, if (width == 64) 6 else 0));
+        try code.append(allocator, enc.umovW_B0(9, 7));
+        hits[idx] = code.items.len;
+        try code.appendSlice(allocator, &.{
+            enc.NOP,
+            enc.addImm(3, 3, width, false),
+            enc.subImm(4, 4, width, false),
+        });
+        try code.append(allocator, enc.b(-@as(i26, @intCast(code.items.len - scan))));
+        code.items[tail] = enc.bCond(.cc, @intCast(code.items.len - tail));
+    }
+
+    const scalar = code.items.len;
+    try code.appendSlice(allocator, &.{
+        enc.NOP,
+        enc.ldrbImm(9, 3, 0),
+        enc.cmpWReg(9, 1),
+    });
+    const found = code.items.len;
+    try code.appendSlice(allocator, &.{
+        enc.NOP,
+        enc.addImm(3, 3, 1, false),
+        enc.subImm(4, 4, 1, false),
+    });
+    try code.append(allocator, enc.b(-@as(i26, @intCast(code.items.len - scalar))));
+    code.items[scalar] = enc.cbz(4, @intCast(code.items.len - scalar));
+    try code.append(allocator, enc.movn(3, 0, 0));
+    const miss = code.items.len;
+    try code.append(allocator, enc.NOP);
+
+    // Both reductions prove a nonzero half. A 16-byte hit therefore
+    // exits within the first two checks, before touching v1..v3.
+    for (hits) |hit| code.items[hit] = enc.cbnzW(9, @intCast(code.items.len - hit));
+    var halves: [8]usize = undefined;
+    inline for (0..8) |h| {
+        if (h != 0) try code.append(allocator, enc.addImm(3, 3, 8, false));
+        try code.append(allocator, if (h % 2 == 0) enc.fmovDToGpr(9, h / 2) else enc.umovX_D1(9, h / 2));
+        halves[h] = code.items.len;
+        try code.append(allocator, enc.NOP);
+    }
+    for (halves) |half| code.items[half] = enc.cbnz(9, @intCast(code.items.len - half));
+    try code.appendSlice(allocator, &.{
+        enc.rbit(9, 9),
+        enc.clz(9, 9),
+        enc.lsrImm(9, 9, 3),
+        enc.addReg(3, 3, 9),
+    });
+    code.items[found] = enc.bCond(.eq, @intCast(code.items.len - found));
+    try code.append(allocator, enc.subReg(3, 3, 0));
+    code.items[miss] = enc.b(@intCast(code.items.len - miss));
 }
