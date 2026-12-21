@@ -1,5 +1,6 @@
 //! `blaze` — Sub-20ms Cold Rust-to-Apple-Silicon Native Compiler CLI.
 
+const wire = @import("cli_ood_wire.zig");
 const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -71,6 +72,11 @@ fn dispatch(init: std.process.Init) !u8 {
 fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anytype) !u8 {
     const gpa = init.gpa;
     const io = init.io;
+    if (eq(cmd, "ood-info") or eq(cmd, "bench-ood")) {
+        if (args.len != 0) return diagnose("{s} takes no arguments", .{cmd});
+        if (eq(cmd, "ood-info")) try wire.cmdOodInfo(stdout) else try wire.cmdBenchOod(gpa, io, stdout);
+        return 0;
+    }
     if (eq(cmd, "import")) return cmdImport(gpa, io, args, stdout);
     if (eq(cmd, "patch")) return cmdPatch(gpa, io, args, stdout);
     if (eq(cmd, "export")) return cmdExport(gpa, io, args, stdout);
@@ -91,6 +97,8 @@ fn printUsage(w: anytype) !void {
         \\blaze — native Rust-to-Apple-Silicon compiler (zero C / zero LLVM / zero ld64)
         \\
         \\Usage:
+        \\  blaze ood-info                    Probe host acceleration and sandbox support
+        \\  blaze bench-ood                   Run verified OOD microbenchmarks
         \\  blaze import <dir|file> [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--stats]
         \\  blaze patch <b3:val_id> <delta_file> [--stats]
         \\  blaze export <b3:val_id> [--bl <out_dir> | --rs <out_dir>] [--macho <out_bin>] [--stats]
@@ -102,9 +110,9 @@ fn printUsage(w: anytype) !void {
         \\  Build requires -o, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 bundles with -o require --sfi.
         \\  test accepts --timeout-ms <N> per JIT test (default 5000).
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
-        \\  blaze test [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--release] [--stats]
-        \\  blaze run [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
-        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze run [--speculative] [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
+        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--speculative] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
         \\
     , .{});
 }
@@ -481,6 +489,11 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     var jobs: u32 = 0;
     var show_stats = false;
     var release_mode = false;
+    var incremental = false;
+    var no_cache = false;
+    var inc_path: ?Bytes = null;
+    var speculative = false;
+    var sfi_fast = false;
     var timeout_ms: u32 = 5000;
     var include_tests = test_mode;
     var deps: std.ArrayListUnmanaged(workspace.DepSpec) = .empty;
@@ -494,6 +507,28 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
                 timeout_ms = n;
                 continue;
             }
+        }
+        if (test_mode and eq(arg, "--inc")) {
+            incremental = true;
+            continue;
+        }
+        if (test_mode and eq(arg, "--no-cache")) {
+            no_cache = true;
+            continue;
+        }
+        if (test_mode and (eq(arg, "--inc-cache") or std.mem.startsWith(u8, arg, "--inc-cache="))) {
+            inc_path = if (eq(arg, "--inc-cache")) try nextValue(args, &i) else arg["--inc-cache=".len..];
+            if (inc_path.?.len == 0) return diagnose("empty incremental cache path", .{});
+            incremental = true;
+            continue;
+        }
+        if (!test_mode and eq(arg, "--speculative")) {
+            speculative = true;
+            continue;
+        }
+        if (!test_mode and eq(arg, "--sfi-fast")) {
+            sfi_fast = true;
+            continue;
         }
         if (!test_mode and std.mem.eql(u8, arg, "--")) {
             guest = args[i + 1 ..];
@@ -623,6 +658,20 @@ fn cmdRun(init: std.process.Init, args: []const []const u8, stdout: anytype, tes
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
+    if (incremental and !no_cache) {
+        const alloc = scratch.allocator();
+        const cache_path = inc_path orelse try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "inc_exec.bxec" });
+        const stats = try wire.runIncrementalTests(gpa, io, stdout, &lowered.module, lowered.test_fns.items, cache_path, timeout_ms, @intFromPtr(&jit.blazeTestPanicUnwind), &ignored);
+        const end = Io.Clock.Timestamp.now(io, .boot);
+        try stdout.print("blaze test: cache_hits={d} ran={d}\n", .{ stats.cache_hits, stats.executed_tests });
+        if (show_stats) try stdout.print("blaze test: lex_parse_ms={d:.3} sema_ms={d:.3} lower_ms={d:.3} opt_ms={d:.3} incremental_ms={d:.3} total_ms={d:.3} code_words={d} impure_forced={d} suite_ns={d}\n", .{ parse_ms, elapsedMs(t1, t2), elapsedMs(t2, t3), elapsedMs(t3, t4), elapsedMs(t4, end), elapsedMs(t0, end), stats.code_words, stats.impure_forced, stats.elapsed_ns });
+        return testReport(stdout, false, parse_ms, stats.passed, stats.failed, ignored, stats.code_words, .{ t0, t1, t2, t3, t4, t4, t4, end });
+    }
+    if (speculative or sfi_fast) {
+        const id = lowered.main_fn orelse return diagnose("no `fn main` found in {s}", .{path});
+        if (speculative) try speculate(gpa, stdout, &lowered.module, id, show_stats);
+        if (sfi_fast) return wire.runSfiFast(gpa, io, stdout, &lowered.module, id, show_stats);
+    }
     var compiled = try aarch64.compileModule(gpa, &lowered.module, .native);
     defer compiled.deinit(gpa);
     const t5 = Io.Clock.Timestamp.now(io, .boot);
@@ -719,12 +768,20 @@ fn testReport(stdout: anytype, show_stats: bool, parse_ms: f64, passed: usize, f
     return if (failed == 0) 0 else 1;
 }
 
-const BuildTarget = enum { aarch64_macos, x86_64_sfi, x86_64_linux };
+fn speculate(gpa: Allocator, stdout: anytype, module: *ssa.Module, id: ssa.FnId, stats: bool) !void {
+    const s = try wire.runSpeculativePass(gpa, module, id);
+    if (stats) try stdout.print("speculative: compiled_total={d} compiled_background={d} compiled_demand={d} hit_rate_pct={d}\n", .{ s.compiled_total, s.compiled_background, s.compiled_demand, s.speculative_hit_rate_pct });
+}
+
+const BuildTarget = enum { aarch64_macos, x86_64_sfi, x86_64_linux, x86_64_windows };
 
 fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var target: Target = .{};
+    var superopt = false;
+    var super_path: ?Bytes = null;
+    var speculative = false;
     var build_target: BuildTarget = .aarch64_macos;
     var emit_ixtb_opt: ?Bytes = null;
     var emit_ixtv_opt: ?[]const u8 = null;
@@ -752,10 +809,20 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
                 .x86_64_sfi
             else if (eq(value, "x86_64-linux"))
                 .x86_64_linux
+            else if (eq(value, "x86_64-windows"))
+                .x86_64_windows
             else
                 return diagnose("unknown target '{s}'", .{value});
         } else if (eq(arg, "--cargo-lock") or eq(arg, "--resolve-deps")) {
             continue; // Build already resolves Cargo.lock.
+        } else if (eq(arg, "--speculative")) {
+            speculative = true;
+        } else if (eq(arg, "--superopt")) {
+            superopt = true;
+        } else if (eq(arg, "--superopt-cache") or std.mem.startsWith(u8, arg, "--superopt-cache=")) {
+            super_path = if (eq(arg, "--superopt-cache")) try nextValue(args, &i) else arg["--superopt-cache=".len..];
+            if (super_path.?.len == 0) return diagnose("empty superopt cache path", .{});
+            superopt = true;
         } else if (std.mem.eql(u8, arg, "--sfi") or std.mem.eql(u8, arg, "--sfi=guard4g")) {
             sfi_mode = true;
             sfi_bti = false;
@@ -800,7 +867,13 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     }
 
     if (out_path_opt == null and emit_ixtv_opt == null and emit_ixtb_opt == null and !target.reporting()) return diagnose("missing -o <out>, --emit-ixtv <path>, or --emit-ixtb <path>", .{});
+    if (superopt and super_path == null) {
+        const alloc = init.arena.allocator();
+        super_path = try std.fs.path.join(alloc, &.{ try valid_store.resolveCacheDir(alloc, init.minimal.environ), "superopt.cache" });
+    }
     return emitBuild(gpa, io, stdout, .{
+        .super_path = super_path,
+        .speculative = speculative,
         .target = target,
         .build_target = build_target,
         .out = out_path_opt,
@@ -822,6 +895,8 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
 }
 
 const BuildOptions = struct {
+    super_path: ?Bytes = null,
+    speculative: bool = false,
     release: bool = false,
     build_target: BuildTarget = .aarch64_macos,
     target: Target,
@@ -856,8 +931,10 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     const sfi_mode = switch (options.build_target) {
         .aarch64_macos => options.sfi or (options.bundle != null and options.out == null),
         .x86_64_sfi => true,
-        .x86_64_linux => false,
+        .x86_64_linux, .x86_64_windows => false,
     };
+    if (options.build_target == .x86_64_windows and (options.bundle != null or options.packet != null or options.sfi))
+        return diagnose("x86_64-windows does not support --emit-ixtb, --emit-ixtv or --sfi", .{});
     if (options.bundle != null and options.build_target == .x86_64_linux)
         return diagnose("--emit-ixtb requires --target x86_64-sfi or aarch64", .{});
     if (options.bundle != null and !sfi_mode)
@@ -930,6 +1007,25 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
     if (builtin.mode == .debug) try opt.validateModule(gpa, &lowered.module);
     const t4 = Io.Clock.Timestamp.now(io, .boot);
 
+    if (options.super_path) |cache_path| {
+        const s = try wire.runSuperoptPass(gpa, io, &lowered.module, cache_path);
+        try stdout.print("superopt: eligible_fns={d} cache_hits={d} cache_misses={d} saved_cycles={d} superopt_ms={d:.3}\n", .{ s.eligible_fns, s.cache_hits, s.cache_misses, s.saved_cycles, s.superopt_ms });
+    }
+    if (options.speculative or options.build_target == .x86_64_windows) {
+        const id = lowered.main_fn orelse lowered.entry_fn orelse return diagnose("no `fn main` found in {s}", .{path});
+        if (options.speculative) try speculate(gpa, stdout, &lowered.module, id, show_stats);
+        if (options.build_target == .x86_64_windows) {
+            if (output) |abs_out| {
+                const bytes = try wire.emitWin64Pe(gpa, &lowered.module, id, lowered.module.functions.items[id].ret_type == .void);
+                defer gpa.free(bytes);
+                const file = try Io.Dir.createFileAbsolute(io, abs_out, .{});
+                defer file.close(io);
+                try file.writeStreamingAll(io, bytes);
+                if (show_stats) try stdout.print("blaze build: mode=x86_64-windows out={s} bytes={d} total_ms={d:.3}\n", .{ abs_out, bytes.len, elapsedMs(t0, Io.Clock.Timestamp.now(io, .boot)) });
+            }
+            return 0;
+        }
+    }
     if (options.build_target != .aarch64_macos) {
         if (bundle_path) |dest| {
             const bundle = try ixtb.emitX86_64Bundle(gpa, pre_fns.?, &lowered.module);

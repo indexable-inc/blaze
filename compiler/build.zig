@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
         .name = "blaze",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
+            .link_libc = true,
             .target = target,
             .optimize = optimize,
         }),
@@ -191,6 +192,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"ir.ixtb"},
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
+            .link_libc = true,
             .target = target,
             .optimize = optimize,
         }),
@@ -301,6 +303,17 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_x86_64_tests.step);
     test_step.dependOn(&run_ixtv1_tests.step);
     test_step.dependOn(&run_ixtb_tests.step);
+    const cli_ood_wire_tests = b.addTest(.{
+        .name = "cli_ood_wire_tests",
+        .filters = &.{"cli_ood_wire.test."},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli_ood_wire.zig"),
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(cli_ood_wire_tests).step);
     test_step.dependOn(&run_valid_store_tests.step);
     test_step.dependOn(&run_neon_kernels_tests.step);
     test_step.dependOn(&run_ood2_mod_tests.step);
