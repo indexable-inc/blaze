@@ -16,6 +16,7 @@ const lexer = @import("../front/lexer.zig");
 const parser = @import("../front/parser.zig");
 const manifest = @import("../front/manifest.zig");
 const macro = @import("../front/macro.zig");
+const lang = @import("../lang/mod.zig");
 
 pub const SymId = cas.SymId;
 pub const CrateId = u32;
@@ -214,11 +215,15 @@ pub const Workspace = struct {
 
     fn addInMemoryCrate(self: *Workspace, gpa: Allocator, crate_name: []const u8, src_in: []const u8) !void {
         const cfg_env = macro.CfgEnv{ .is_test = self.include_tests };
-        const expanded = try macro.MacroEngine.expandSource(gpa, src_in, &cfg_env, .{});
-        const src = expanded orelse src_in;
-        const owns_src = expanded != null;
         var committed = false;
-        errdefer if (!committed and owns_src) gpa.free(src);
+        var owned = try lang.expandBlazeSource(gpa, crate_name, src_in);
+        errdefer if (!committed) if (owned) |buf| gpa.free(buf);
+        if (try macro.MacroEngine.expandSource(gpa, owned orelse src_in, &cfg_env, .{})) |expanded| {
+            if (owned) |buf| gpa.free(buf);
+            owned = expanded;
+        }
+        const src = owned orelse src_in;
+        const owns_src = owned != null;
         var lexed = try lexer.lex(gpa, src);
         errdefer if (!committed) lexed.deinit(gpa);
         var ast = try parser.parseWithCfg(gpa, src, &lexed.tokens, &cfg_env);
@@ -1162,15 +1167,25 @@ pub fn readSource(dir: std.Io.Dir, io: std.Io, alloc: Allocator, path: []const u
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     const size = (try file.stat(io)).size;
+    var full_buf: ?[]u8 = null;
     if (size < limit) {
         // A single contiguous read covers the data and the growth probe.
         const buf = try alloc.alloc(u8, @intCast(size + 1));
+        errdefer alloc.free(buf);
         const n = try file.readPositionalAll(io, buf, 0);
-        if (n == size) return buf[0..n];
-        alloc.free(buf);
+        if (n == size) full_buf = buf else alloc.free(buf);
     }
     // Short reads and concurrent edits require a bounded streaming read.
-    return dir.readFileAlloc(io, path, alloc, .limited(limit));
+    const raw = if (full_buf) |buf| buf[0 .. buf.len - 1] else try dir.readFileAlloc(io, path, alloc, .limited(limit));
+    if (std.mem.endsWith(u8, path, ".bl")) {
+        errdefer alloc.free(full_buf orelse raw);
+        if (try lang.expandBlazeSource(alloc, path, raw)) |expanded| {
+            alloc.free(full_buf orelse raw);
+            return expanded;
+        }
+        if (full_buf) |buf| return alloc.realloc(buf, raw.len);
+    }
+    return raw;
 }
 
 const Batch = struct {
