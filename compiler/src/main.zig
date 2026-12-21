@@ -188,7 +188,7 @@ fn printUsage(w: anytype) !void {
         \\  blaze check [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
         \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
         \\  blaze run [--sfi-fast] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--jobs <N> | -j <N>] [--release] [--stats] [-- <args>...]
-        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--stats]
+        \\  blaze build [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--target aarch64-macos|x86_64-sfi|x86_64-linux|x86_64-windows] [--superopt] [--superopt-cache <path>] [--cargo-lock | --resolve-deps] [-o <out>] [--emit-ixtv <path.ixtv1>] [--emit-ixtb <path.ixtb1> | --emit-ixtb=<path.ixtb1>] [--dep name=path]... [--sfi | --sfi=bti] [--test] [--jobs <N> | -j <N>] [--release] [--function-map] [--stats]
         \\
     , .{});
 }
@@ -1205,6 +1205,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
     var superopt = false;
     var super_path: ?Bytes = null;
     var build_target: BuildTarget = .aarch64_macos;
+    var function_map = false;
     var emit_ixtb_opt: ?Bytes = null;
     var emit_ixtv_opt: ?[]const u8 = null;
     var out_path_opt: ?[]const u8 = null;
@@ -1251,6 +1252,8 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
         } else if (std.mem.eql(u8, arg, "--sfi=bti")) {
             sfi_mode = true;
             sfi_bti = true;
+        } else if (std.mem.eql(u8, arg, "--function-map")) {
+            function_map = true;
         } else if (std.mem.eql(u8, arg, "--stats")) {
             show_stats = true;
         } else if (eq(arg, "--release")) {
@@ -1297,6 +1300,7 @@ fn cmdBuild(init: std.process.Init, args: []const []const u8, stdout: anytype) !
         .build_target = build_target,
         .out = out_path_opt,
         .packet = emit_ixtv_opt,
+        .function_map = function_map,
         .bundle = emit_ixtb_opt,
         .sfi = sfi_mode,
         .bti = sfi_bti,
@@ -1322,6 +1326,7 @@ const BuildOptions = struct {
     out: ?Bytes,
     packet: ?Bytes = null,
     bundle: ?Bytes = null,
+    function_map: bool = false,
     sfi: bool = false,
     bti: bool = false,
     stats: bool,
@@ -1540,6 +1545,7 @@ fn emitBuild(gpa: Allocator, io: Io, stdout: anytype, options: BuildOptions) !u8
         .sc_sfi_guard4g;
     var compiled = try aarch64.compileModule(gpa, &lowered.module, cg_mode);
     defer compiled.deinit(gpa);
+    if (options.function_map) for (lowered.module.functions.items, compiled.fn_byte_offsets.items) |func, off| std.debug.print("fn {x} {s}\n", .{off, func.name});
     const t5 = Io.Clock.Timestamp.now(io, .boot);
 
     if (bundle_path) |dest| {

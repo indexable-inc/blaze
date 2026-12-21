@@ -358,3 +358,7 @@ when __text starts at image offset 4096 (check with otool). Capture build stderr
 tail -n +2 "$ips" | jq -r '.threads[.faultingThread].frames[] | select(.imageIndex == 0) | .imageOffset' |
 awk 'NR==FNR {if($1=="MAP"){off[++n]=$2;name[n]=$3}next} {for(i=n;i>0;i--) if(off[i]<=$1){print $1,name[i],$1-off[i];break}}' "$map" -
 ```
+
+## Symbolicating a stripped AArch64 build
+
+Add `--function-map` to the same `blaze build --release ... -o ...` invocation and capture stderr. Each `fn <hex offset> <name>` gives a function start relative to the first instruction. Subtract the loaded image base and the Mach-O `__text` section offset (check with `otool -l`) from the crash PC, then find the greatest start at or below the result. Rebuild the map with every binary because layout changes move later functions.

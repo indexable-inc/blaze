@@ -649,7 +649,7 @@ pub const TypeContext = struct {
         key.setTypeArg(0, inner);
         key.const_args[0] = 2; // BufReader and Take use 0 and 1.
         if (self.generic_type_cache.get(key)) |ty| return ty;
-        const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::BufWriter"), &.{try ws.interner.intern(gpa, "inner")}, &.{inner});
+        const ty = try self.createAnonStruct(gpa, try ws.interner.intern(gpa, "$std::io::BufWriter"), &.{ try ws.interner.intern(gpa, "buf_ptr"), try ws.interner.intern(gpa, "len"), try ws.interner.intern(gpa, "cap"), try ws.interner.intern(gpa, "inner") }, &.{ TY_U64, TY_USIZE, TY_USIZE, inner });
         try self.generic_type_cache.put(gpa, key, ty);
         return ty;
     }

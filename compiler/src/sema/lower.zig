@@ -878,7 +878,7 @@ pub const FnLowerer = struct {
     // Only accept locks whose lexical release point is known.
     lock_binding: NodeIndex = parser.null_node,
     lock_probe: NodeIndex = parser.null_node,
-    held_locks: std.ArrayListUnmanaged(struct { slot: ValueId, delta: ValueId = NONE, depth: usize, binding: ?usize, file_offset: ?u32 = null, drop_item: ?ItemId = null, drop_ty: TypeId = typeck.TY_VOID }) = .empty,
+    held_locks: std.ArrayListUnmanaged(struct { slot: ValueId, delta: ValueId = NONE, atomic: bool = false, depth: usize, binding: ?usize, file_offset: ?u32 = null, drop_item: ?ItemId = null, drop_ty: TypeId = typeck.TY_VOID }) = .empty,
     reported_location: bool = false,
     iterators: std.AutoHashMapUnmanaged(ValueId, IterSpec) = .empty,
     adapters: std.ArrayListUnmanaged(Adapter) = .empty,
@@ -1674,7 +1674,7 @@ pub const FnLowerer = struct {
         const b = &self.b;
         const code = try b.constU64(exit_code);
         if (self.opts.mode == .native) {
-            const top = try b.globalAddr(48);
+            const top = try b.globalAddr(runtime_helpers.CATCH_TOP_OFF);
             const frame = try b.load64(top, 0);
             const caught = try b.createBlock();
             const abort = try b.createBlock();
@@ -1683,7 +1683,7 @@ pub const FnLowerer = struct {
             try b.sealBlock(caught);
             try b.store64(frame, code, 8);
             try b.store64(top, try b.load64(frame, 0), 0);
-            try b.store64(try b.globalAddr(56), try b.constU64(1), 0);
+            try b.store64(try b.globalAddr(runtime_helpers.PANICKING_OFF), try b.constU64(1), 0);
             const sym = try self.out.module.internExternSym(self.gpa, "_longjmp");
             _ = try b.callIndirect(try b.externAddr(sym), .void, &.{ try b.add(frame, try b.constU64(16)), try b.constU64(1) });
             try b.jump(abort);
@@ -1741,7 +1741,7 @@ pub const FnLowerer = struct {
         if (sym == .empty) return;
         const index = self.localIndex(sym) orelse return;
         for (self.held_locks.items) |held| {
-            if (held.binding != index or (action == .move and held.drop_item == null)) continue;
+            if (held.binding != index or (action == .move and held.drop_ty == typeck.TY_VOID)) continue;
             if (held.file_offset) |off| {
                 try self.b.store64(held.slot, try self.b.constU64(std.math.maxInt(u64)), off);
             } else {
@@ -1755,6 +1755,12 @@ pub const FnLowerer = struct {
         const drop_trait = self.ws.interner.lookup("Drop");
         const drop_method = if (drop_trait != null) self.ws.interner.lookup("drop") else null;
         for (self.locals.items[first..], first..) |loc, index| {
+            if (loc.kind == .agg_slot and lower_traits.ownsWriter(self, loc.ty)) {
+                const alive = try self.emitEntryAlloca(8, 8);
+                try self.b.store64(alive, try self.b.constU64(if (initialized) 1 else 0), 0);
+                try self.held_locks.append(self.gpa, .{ .slot = loc.slot_a, .delta = alive, .depth = self.loops.items.len, .binding = index, .drop_ty = loc.ty });
+                continue;
+            }
             if (file) |file_ty| {
                 if (loc.kind == .agg_slot) try self.trackFileFields(index, file_ty, loc.ty, 0, initialized);
             }
@@ -1826,7 +1832,7 @@ pub const FnLowerer = struct {
     pub fn releaseGuard(self: *FnLowerer, index: usize) !void {
         const held = self.held_locks.items[index];
         if (held.file_offset) |off| return runtime_helpers.closeOwned(&self.b, held.slot, off);
-        if (held.drop_item) |item| {
+        if (held.drop_ty != typeck.TY_VOID) {
             const flag = try self.b.load64(held.delta, 0);
             const live = try self.b.cmp(.cmp_ne, flag, try self.b.constU64(0));
             const run_blk = try self.b.createBlock();
@@ -1835,15 +1841,23 @@ pub const FnLowerer = struct {
             self.b.switchToBlock(run_blk);
             try self.b.sealBlock(run_blk);
             try self.b.store64(held.delta, try self.b.constU64(0), 0);
-            _ = try self.emitGenericItemCall(item, held.drop_ty, .{ .kind = .agg_ptr, .ty = held.drop_ty, .val = held.slot }, &.{}, null, typeck.TY_VOID);
+            const owned = Val{ .kind = .agg_ptr, .ty = held.drop_ty, .val = held.slot };
+            if (held.drop_item) |item| {
+                _ = try self.emitGenericItemCall(item, held.drop_ty, owned, &.{}, null, typeck.TY_VOID);
+            } else try lower_traits.dropWriters(self, owned);
             if (!self.isTerminated()) try self.b.jump(done_blk);
             self.b.switchToBlock(done_blk);
             try self.b.sealBlock(done_blk);
             return;
         }
         // Each reader owns one count. Failed and already dropped guards own zero.
-        const state = try self.b.load64(held.slot, 0);
-        try self.b.store64(held.slot, try self.b.sub(state, try self.b.load64(held.delta, 0)), 0);
+        const delta = try self.b.load64(held.delta, 0);
+        if (held.atomic) {
+            _ = try self.b.atomicRmwSub(.u64, held.slot, delta);
+        } else {
+            const state = try self.b.load64(held.slot, 0);
+            try self.b.store64(held.slot, try self.b.sub(state, delta), 0);
+        }
         try self.b.store64(held.delta, try self.b.constU64(0), 0);
     }
 
@@ -2085,7 +2099,7 @@ pub const FnLowerer = struct {
     pub const readableFd = lower_stdlib.readableFd;
     pub const bufWriterInner = lower_stdlib.bufWriterInner;
     pub const WriterOp = lower_stdlib.WriterOp;
-    pub const writerReceiver = lower_stdlib.writerReceiver;
+    pub const bufferedWrite = lower_stdlib.bufferedWrite;
     pub const fdWriter = lower_stdlib.fdWriter;
     pub const newBufReader = lower_stdlib.newBufReader;
     pub const ReadOp = lower_stdlib.ReadOp;
@@ -2344,6 +2358,7 @@ pub const FnLowerer = struct {
     pub const associatedOwner = lower_methods.associatedOwner;
     pub const receiverItem = lower_methods.receiverItem;
     pub const instantiatedOwner = lower_methods.instantiatedOwner;
+    pub const fieldOwner = lower_methods.fieldOwner;
     pub const concreteOwner = lower_methods.concreteOwner;
     pub const blanketMethod = lower_methods.blanketMethod;
     pub const selectMethod = lower_methods.selectMethod;
@@ -2475,6 +2490,7 @@ pub const FnLowerer = struct {
     pub const emitClosureCall = lower_call.emitClosureCall;
     pub const inferClosureRetType = lower_call.inferClosureRetType;
     pub const typeHasUnknown = lower_call.typeHasUnknown;
+    pub const typeHasParam = lower_call.typeHasParam;
     pub const unifyTypes = lower_call.unifyTypes;
     pub const refineAggregate = lower_call.refineAggregate;
     pub const InferenceContext = lower_call.InferenceContext;

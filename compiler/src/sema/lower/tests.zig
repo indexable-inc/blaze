@@ -1028,6 +1028,18 @@ test "shared directory cache keeps weak payload identity across lock scopes" {
         \\#[test] fn check_cache() {
         \\    let cache: Arc<RwLock<HashMap<OsString, Weak<usize>>>> = Arc::new(RwLock::new(HashMap::new()));
         \\    let value = Arc::new(42usize);
+        \\    let a = Arc::clone(&value);
+        \\    let b = Clone::clone(&value);
+        \\    let c = value.clone();
+        \\    assert_eq!(Arc::strong_count(&value), 4usize);
+        \\    drop(a);
+        \\    drop(b);
+        \\    drop(c);
+        \\    assert_eq!(Arc::strong_count(&value), 1usize);
+        \\    let w = Arc::downgrade(&value);
+        \\    assert_eq!(Arc::weak_count(&value), 1usize);
+        \\    drop(w);
+        \\    assert_eq!(Arc::weak_count(&value), 0usize);
         \\    let key = OsStr::new("parent");
         \\    {
         \\        let mut map = cache.write().unwrap();
@@ -1486,10 +1498,21 @@ test "BufWriter forwards writes and returns the populated inner vector" {
         \\    let mut buf = std::io::BufWriter::new(Vec::<u8>::new());
         \\    assert_eq!(buf.write(b"a").unwrap(), 1usize);
         \\    buf.by_ref().write_all(b"bc").unwrap();
+        \\    assert_eq!(buf.get_ref().len(), 0usize);
         \\    buf.flush().unwrap();
         \\    assert_eq!(buf.get_ref().len(), 3usize);
         \\    let bytes = buf.into_inner().unwrap();
         \\    assert_eq!(bytes.as_slice(), b"abc");
+        \\    let mut bytes2 = Vec::<u8>::new();
+        \\    {
+        \\        let mut small = std::io::BufWriter::with_capacity(3usize, &mut bytes2);
+        \\        small.write_all(b"ab").unwrap();
+        \\        small.write_all(b"c").unwrap();
+        \\        small.write_all(b"d").unwrap();
+        \\        small.get_mut();
+        \\        small.write_all(b"e").unwrap();
+        \\    }
+        \\    assert_eq!(bytes2.as_slice(), b"abcde");
         \\}
     , .{ .include_tests = true });
     defer ws.deinit(gpa);

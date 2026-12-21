@@ -417,11 +417,11 @@ fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt
                         if (!tys[lhss[i]].isIntOrPtr()) return error.TypeMismatch;
                         if (op != .atomic_load) {
                             try checkUse(&dom, def_block, ops, i, b_idx, rhss[i]);
-                            if (!tys[rhss[i]].isInt()) return error.TypeMismatch;
+                            if (!tys[rhss[i]].isInt() and !(ty == .u64 and tys[rhss[i]] == .ptr and (op == .atomic_store or op == .atomic_cas or op == .atomic_rmw_xchg))) return error.TypeMismatch;
                         }
                         if (op == .atomic_cas) {
                             try checkUse(&dom, def_block, ops, i, b_idx, auxs[i]);
-                            if (!tys[auxs[i]].isInt()) return error.TypeMismatch;
+                            if (!tys[auxs[i]].isInt() and !(ty == .u64 and tys[auxs[i]] == .ptr)) return error.TypeMismatch;
                         }
                     }
                 },

@@ -629,7 +629,7 @@ fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: []con
                         break :blk self.tctx.item_to_type.get(item) orelse continue;
                     };
                     if (self.tctx.lookupStructField(ty, key)) |loc| {
-                        if (self.tctx.types.items(.tag)[loc.ty] != .generic_param) return loc.ty;
+                        if (!FnLowerer.typeHasParam(self.tctx, loc.ty)) return loc.ty;
                     }
                 }
             },
@@ -669,7 +669,7 @@ fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: []con
                                 const sty = try self.tupleConstructorType(fn_nm, typeck.TY_ERROR);
                                 if (sty < self.tctx.types.len and self.tctx.types.items(.tag)[sty] == .struct_ty) {
                                     const field = self.tctx.lookupStructFieldByIndex(sty, @intCast(ai)) orelse break;
-                                    if (self.tctx.types.items(.tag)[field.ty] != .generic_param) return field.ty;
+                                    if (!FnLowerer.typeHasParam(self.tctx, field.ty)) return field.ty;
                                     break;
                                 }
                             }
@@ -708,6 +708,7 @@ fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: []con
                                 if (view_fallback == null) view_fallback = target;
                                 continue;
                             }
+                            if (FnLowerer.typeHasParam(self.tctx, target)) continue;
                             return target;
                         }
                     }
@@ -859,10 +860,8 @@ fn inferUses(self: *FnLowerer, var_sym: SymId, kind: LocalHintKind, stmts: []con
                                 continue;
                             }
                         }
-                        switch (self.tctx.types.items(.tag)[target]) {
-                            .generic_param, .type_var => continue,
-                            else => return target,
-                        }
+                        if (FnLowerer.typeHasParam(self.tctx, target)) continue;
+                        return target;
                     }
                 }
             },
@@ -1709,7 +1708,7 @@ pub fn lowerClosureExpr(self: *FnLowerer, closure_node: NodeIndex) anyerror!Val 
     defer cap_vals.deinit(self.gpa);
 
     // Preserve deterministic capture order from outer `self.locals`.
-    const is_move_closure = self.lexed().tokens.items(.tag)[self.ast().nodes.items(.main_tok)[closure_node]] == .kw_move;
+    const explicit_move = self.lexed().tokens.items(.tag)[self.ast().nodes.items(.main_tok)[closure_node]] == .kw_move;
     var seen: std.AutoHashMapUnmanaged(SymId, void) = .empty;
     defer seen.deinit(self.gpa);
     var li = self.locals.items.len;
@@ -1723,6 +1722,19 @@ pub fn lowerClosureExpr(self: *FnLowerer, closure_node: NodeIndex) anyerror!Val 
         if (seen.contains(loc.name)) continue;
         try seen.put(self.gpa, loc.name, {});
 
+        // A by-value receiver consumes its binding even without an explicit
+        // move. An escaping closure must not retain the iterator slot.
+        const is_move_closure = explicit_move or blk: {
+            const nodes = self.ast().nodes;
+            if (nodes.items(.tag)[cinfo.body] != .expr_method_call or try self.localPathSym(nodes.items(.lhs)[cinfo.body]) != loc.name) break :blk false;
+            const name = try self.ws.interner.intern(self.gpa, self.tokSlice(nodes.items(.main_tok)[cinfo.body]));
+            const method = self.lookupReceiverMethod(loc.ty, .empty, name) orelse break :blk false;
+            const file = self.res.items.items(.file_id)[method];
+            const ast = &self.ws.files.items(.ast)[file];
+            const params = ast.fnInfo(self.res.items.items(.ast_node)[method]).params;
+            if (params.len == 0 or ast.nodes.items(.lhs)[params[0]] != parser.null_node) break :blk false;
+            break :blk self.ws.files.items(.lexed)[file].tokens.items(.tag)[ast.nodes.items(.main_tok)[params[0]]] != .amp;
+        };
         switch (loc.kind) {
             .scalar_slot => {
                 if (is_move_closure) {
@@ -2551,6 +2563,7 @@ pub fn lowerItemAccess(self: *FnLowerer, item_id: ItemId, address: bool, receive
         const lazy = decl_ty < self.tctx.types.len and self.tctx.types.items(.tag)[decl_ty] == .lazy_lock_ty;
         if (ast_c.nodes.items(.tag)[node] == .item_static) {
             if (decl_ty == typeck.TY_ERROR or decl_ty >= self.tctx.types.len) return error.UnsupportedConstruct;
+            var local_key = false;
             const specialized = atomic or lazy or self.tctx.types.items(.tag)[decl_ty] == .once_lock_ty;
             const inner = self.tctx.types.items(.a)[decl_ty];
             if (specialized) {
@@ -2560,8 +2573,9 @@ pub fn lowerItemAccess(self: *FnLowerer, item_id: ItemId, address: bool, receive
                 const segs = self.collectPathSegments(ast_c.nodes.items(.lhs)[path], ast_c.nodes.items(.rhs)[path]);
                 if (segs.len < 2) return error.UnsupportedConstruct;
                 const ctor_owner = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+                local_key = lazy and std.mem.eql(u8, ctor_owner, "LocalKey");
                 const valid_owner = if (lazy)
-                    std.mem.eql(u8, ctor_owner, "LazyLock")
+                    local_key or std.mem.eql(u8, ctor_owner, "LazyLock")
                 else if (atomic)
                     if (try self.scopedOwner(segs) != null)
                         try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1) == decl_ty
@@ -2589,20 +2603,33 @@ pub fn lowerItemAccess(self: *FnLowerer, item_id: ItemId, address: bool, receive
                 self.out.static_end = start + size;
                 break :blk fresh;
             };
-            // The JIT global block is only 64 bytes. Keep the payloads
-            // in a process-lifetime mapping on both standalone targets.
-            const base = try self.b.globalAddr(24);
-            const allocate = try self.b.createBlock();
-            const done = try self.b.createBlock();
-            try self.b.branch(try self.b.load64(base, 0), done, allocate);
-            self.b.switchToBlock(allocate);
-            try self.b.sealBlock(allocate);
-            const arena = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(LoweredModule.static_capacity)});
-            try self.b.store64(base, arena, 0);
-            try self.b.jump(done);
-            self.b.switchToBlock(done);
-            try self.b.sealBlock(done);
-            const ptr = try self.b.gep(try self.b.load64(base, 0), try self.b.constU64(slot.offset), 1);
+            const os = self.ws.files.items(.ast)[self.file_id].cfg_env.target_os;
+            const storage = if (local_key and (std.mem.eql(u8, os, "macos") or std.mem.eql(u8, os, "linux"))) try localArena(self) else blk: {
+                const base = try self.b.globalAddr(24);
+                const zero = try self.b.constU64(0);
+                const busy = try self.b.constU64(1);
+                const retry = try self.b.createBlock();
+                const check = try self.b.createBlock();
+                const allocate = try self.b.createBlock();
+                const done = try self.b.createBlock();
+                try self.b.branch(try self.b.cmp(.cmp_ult, busy, try self.b.atomicLoad(.u64, base)), done, retry);
+                self.b.switchToBlock(retry);
+                const prior = try self.b.atomicCas(.u64, base, zero, busy);
+                try self.b.branch(try self.b.cmp(.cmp_eq, prior, zero), allocate, check);
+                self.b.switchToBlock(check);
+                try self.b.sealBlock(check);
+                try self.b.branch(try self.b.cmp(.cmp_eq, prior, busy), retry, done);
+                try self.b.sealBlock(retry);
+                self.b.switchToBlock(allocate);
+                try self.b.sealBlock(allocate);
+                const arena = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(LoweredModule.static_capacity)});
+                try self.b.atomicStore(.u64, base, arena);
+                try self.b.jump(done);
+                self.b.switchToBlock(done);
+                try self.b.sealBlock(done);
+                break :blk try self.b.atomicLoad(.u64, base);
+            };
+            const ptr = try self.b.gep(storage, try self.b.constU64(slot.offset), 1);
             if (lazy) {
                 // Static closures cannot capture locals. Reuse their identity across
                 // access sites, including a recursive reference from the initializer.
@@ -2619,15 +2646,28 @@ pub fn lowerItemAccess(self: *FnLowerer, item_id: ItemId, address: bool, receive
                 return value;
             }
             if (initialize) {
+                const guard = try self.b.gep(ptr, try self.b.constU64(payload), 1);
+                const zero = try self.b.constU64(0);
+                const one = try self.b.constU64(1);
+                const busy = try self.b.constU64(2);
+                const retry = try self.b.createBlock();
+                const check = try self.b.createBlock();
                 const write = try self.b.createBlock();
                 const ready = try self.b.createBlock();
-                try self.b.branch(try self.b.load64(ptr, payload), ready, write);
+                try self.b.branch(try self.b.cmp(.cmp_eq, try self.b.atomicLoad(.u64, guard), one), ready, retry);
+                self.b.switchToBlock(retry);
+                const prior = try self.b.atomicCas(.u64, guard, zero, busy);
+                try self.b.branch(try self.b.cmp(.cmp_eq, prior, zero), write, check);
+                self.b.switchToBlock(check);
+                try self.b.sealBlock(check);
+                try self.b.branch(try self.b.cmp(.cmp_eq, prior, one), ready, retry);
+                try self.b.sealBlock(retry);
                 self.b.switchToBlock(write);
                 try self.b.sealBlock(write);
                 const initial_ty = if (atomic) inner else decl_ty;
                 const initial = try self.lowerExprWithHint(initial_node, initial_ty);
                 try self.emitStoreTyped(ptr, 0, initial_ty, initial);
-                try self.b.store64(ptr, try self.b.constU64(1), payload);
+                try self.b.atomicStore(.u64, guard, one);
                 try self.b.jump(ready);
                 self.b.switchToBlock(ready);
                 try self.b.sealBlock(ready);
@@ -4511,6 +4551,9 @@ pub fn lowerStructLit(self: *FnLowerer, path_tok: u32, span_s: u32, span_e: u32,
             if (depth != 0) continue;
             const formal = self.tctx.lookupStructField(declared, name) orelse continue;
             inferCallType(self.tctx, params, &key.type_args, formal.ty, actual, false);
+        }
+        if (key.type_args[0] == typeck.TY_ERROR) {
+            if (self.fieldOwner(item_id)) |owner| break :blk owner;
         }
         break :blk try self.inferredStructType(declared, params, key);
     };
@@ -7202,4 +7245,58 @@ test "live regression tuple field into Vec preserves length and first byte" {
         \\    assert_eq!(v[0], b':');
         \\}
     );
+}
+
+// One process key, one zeroed static arena per pthread. Encode key + 1
+// because pthread_key_create may return zero. All ones means initializing.
+fn localArena(self: *FnLowerer) !ValueId {
+    const b = &self.b;
+    const slot = try b.globalAddr(@import("../runtime_helpers.zig").LOCAL_KEY_OFF);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const busy = try b.constU64(std.math.maxInt(u64));
+    const scratch = try self.emitEntryAlloca(8, 8);
+    const retry = try b.createBlock();
+    const check = try b.createBlock();
+    const init = try b.createBlock();
+    const ready = try b.createBlock();
+    const alloc = try b.createBlock();
+    const done = try b.createBlock();
+    try b.jump(retry);
+    b.switchToBlock(retry);
+    const prior = try b.atomicCas(.u64, slot, zero, busy);
+    try b.branch(try b.cmp(.cmp_eq, prior, zero), init, check);
+    b.switchToBlock(check);
+    try b.sealBlock(check);
+    try b.branch(try b.cmp(.cmp_eq, prior, busy), retry, ready);
+    try b.sealBlock(retry);
+    b.switchToBlock(init);
+    try b.sealBlock(init);
+    try b.store64(scratch, zero, 0);
+    const create = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_key_create"));
+    const free = try b.externAddr(try self.out.module.internExternSym(self.gpa, "free"));
+    const rc = try b.callIndirect(create, .u64, &.{ scratch, free });
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, rc, zero));
+    try b.atomicStore(.u64, slot, try b.add(try b.load64(scratch, 0), one));
+    try b.jump(ready);
+    b.switchToBlock(ready);
+    try b.sealBlock(ready);
+    const key = try b.sub(try b.atomicLoad(.u64, slot), one);
+    const get = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_getspecific"));
+    const ptr = try b.callIndirect(get, .ptr, &.{key});
+    try b.store64(scratch, ptr, 0);
+    try b.branch(try b.cmp(.cmp_eq, ptr, zero), alloc, done);
+    b.switchToBlock(alloc);
+    try b.sealBlock(alloc);
+    const calloc = try b.externAddr(try self.out.module.internExternSym(self.gpa, "calloc"));
+    const arena = try b.callIndirect(calloc, .ptr, &.{ one, try b.constU64(LoweredModule.static_capacity) });
+    try self.emitBoundsCheck(try b.cmp(.cmp_ne, arena, zero));
+    const set = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_setspecific"));
+    const status = try b.callIndirect(set, .u64, &.{ key, arena });
+    try self.emitBoundsCheck(try b.cmp(.cmp_eq, status, zero));
+    try b.store64(scratch, arena, 0);
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return b.load64(scratch, 0);
 }

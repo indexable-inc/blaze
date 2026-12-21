@@ -393,3 +393,47 @@ test "SK1 indexed reserved map and tree pop rebuild" {
         \\}
     );
 }
+
+test "SK1 Box and Arc payloads preserve over-alignment for tagged pointers" {
+    try run(
+        \\use std::sync::Arc;
+        \\#[repr(align(128))]
+        \\struct Entry { value: usize }
+        \\#[test] fn aligned() {
+        \\    let raw = Box::into_raw(Box::new(Entry { value: 7usize }));
+        \\    let shared = Arc::new(Entry { value: 11usize });
+        \\    assert_eq!((raw as usize) & 127usize, 0usize);
+        \\    assert_eq!((Arc::as_ptr(&shared) as usize) & 127usize, 0usize);
+        \\    let owned = unsafe { Box::from_raw(raw) };
+        \\    assert_eq!(owned.value, 7usize);
+        \\    assert_eq!(shared.value, 11usize);
+        \\}
+    );
+}
+
+test "SK1 scoped workers share a mutex and initialize once" {
+    try run(
+        \\use std::sync::{Mutex, Once};
+        \\fn work(count: &Mutex<usize>, once: &Once) {
+        \\    once.call_once(|| {
+        \\        let mut guard = count.lock().unwrap();
+        \\        *guard += 10000usize;
+        \\    });
+        \\    for _i in 0..1024usize {
+        \\        let mut guard = count.lock().unwrap();
+        \\        *guard += 1usize;
+        \\    }
+        \\}
+        \\#[test] fn workers() {
+        \\    let count = Mutex::new(0usize);
+        \\    let once = Once::new();
+        \\    std::thread::scope(|s| {
+        \\        s.spawn(|| { work(&count, &once); });
+        \\        let h = s.spawn(|| { work(&count, &once); });
+        \\        h.join().unwrap();
+        \\    });
+        \\    assert!(once.is_completed());
+        \\    assert_eq!(*count.lock().unwrap(), 12048usize);
+        \\}
+    );
+}

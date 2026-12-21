@@ -3337,25 +3337,40 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     if (std.meta.stringToEnum(WriterOp, meth_name)) |op| {
         if (self.bufWriterInner(self.tctx.derefAll(recv.ty))) |inner| {
             const wrapper = try self.loadThroughRefs(recv);
-            switch (op) {
-                .by_ref, .get_mut, .get_ref, .into_inner => {
-                    if (args.len != 0) return error.UnsupportedConstruct;
-                    if (op == .by_ref) return self.referenceValue(wrapper, true);
-                    if (op == .into_inner)
-                        return self.emitResultOk(try self.emitLoadTyped(wrapper.val, 0, inner), try self.tctx.internResult(self.gpa, inner, try self.tctx.internIoError(self.gpa)));
-                    return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, inner, op == .get_mut), .val = wrapper.val };
-                },
-                .write, .write_all, .flush, .write_fmt => recv = try self.writerReceiver(wrapper),
+            if (op == .write or op == .write_all or op == .write_fmt) {
+                if (args.len != 1) return error.UnsupportedConstruct;
+                const bytes = try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal()));
+                const result = try self.bufferedWrite(wrapper, inner, bytes);
+                if (op != .write) return result;
+                const success = try self.b.cmp(.cmp_eq, try self.b.load64(result.val, 0), try self.b.constU64(0));
+                try self.b.store64(result.val, try self.b.select(.u64, success, bytes.len, try self.b.load64(result.val, 8)), 8);
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internResult(self.gpa, typeck.TY_USIZE, try self.tctx.internIoError(self.gpa)), .val = result.val };
             }
-            if (op == .write_fmt and args.len == 1) {
-                const ty = self.tctx.derefAll(recv.ty);
-                if (self.tctx.structNameSym(ty)) |owner| {
-                    const method = try self.ws.interner.intern(self.gpa, meth_name);
-                    if (try self.lookupDotMethod(ty, owner, method)) |item|
-                        return self.emitGenericItemCall(item, ty, recv, args, null, hint_ty);
+            if (args.len != 0) return error.UnsupportedConstruct;
+            if (op == .by_ref) return self.referenceValue(wrapper, true);
+            if (op != .get_ref) {
+                const flushed = try self.bufferedWrite(wrapper, inner, null);
+                if (op == .flush) return flushed;
+                if (op == .into_inner) {
+                    const result = try self.ioOk(try self.emitLoadTyped(wrapper.val, 24, inner));
+                    const tag = try self.b.load64(flushed.val, 0);
+                    try self.b.store64(result.val, tag, 0);
+                    const failed = try self.b.createBlock();
+                    const done = try self.b.createBlock();
+                    try self.b.branch(tag, failed, done);
+                    self.b.switchToBlock(failed);
+                    try self.b.sealBlock(failed);
+                    try self.b.store64(result.val, try self.b.load64(flushed.val, 8), 8);
+                    try self.visitField(null, wrapper.val, 24, inner);
+                    try self.b.jump(done);
+                    self.b.switchToBlock(done);
+                    try self.b.sealBlock(done);
+                    _ = try self.b.call(try self.helper(.box_free), .void, &.{try self.b.load64(wrapper.val, 0)});
+                    try self.b.store64(wrapper.val, try self.b.constU64(0), 0);
+                    return result;
                 }
-                return self.emitWriterAll(recv, try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal())), .formatted);
             }
+            return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, inner, op == .get_mut), .val = try self.b.gep(wrapper.val, try self.b.constU64(24), 1) };
         }
     }
     if (recv.lazy_payload_ref and args.len == 1 and std.mem.eql(u8, meth_name, "with")) {
@@ -3489,11 +3504,9 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
             const result = if (dyn_sym != null) blk: {
                 var task = try self.loadThroughRefs(recv);
                 const state = task.val;
-                if (finished) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.load64(state, 8) };
+                if (finished) return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.atomicLoad(.u64, try self.b.gep(state, try self.b.constU64(@import("stdlib.zig").ThreadBlock.finished), 1)) };
                 task.val = try self.b.load64(state, 0);
-                const output = try self.emitFnPointerCall(task, &.{});
-                try self.b.store64(state, try self.b.constU64(1), 8);
-                break :blk output;
+                break :blk try self.emitFnPointerCall(task, &.{});
             } else blk: {
                 if (finished) return error.UnsupportedConstruct;
                 const task = self.tctx.lookupStructFieldByIndex(recv.ty, 0) orelse return error.UnsupportedConstruct;
@@ -3646,11 +3659,34 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
     }
     if (self.tctx.types.items(.tag)[cell_ty] == .weak_ty and args.len == 0) {
         const weak = try self.loadThroughRefs(recv);
-        if (std.mem.eql(u8, meth_name, "clone")) return weak;
+        if (std.mem.eql(u8, meth_name, "clone")) return self.emitDeepClone(weak, weak.ty);
         if (std.mem.eql(u8, meth_name, "upgrade")) {
             const shared = try self.tctx.internArc(self.gpa, self.tctx.types.items(.a)[cell_ty]);
             const result = try self.emitOptionSome(.{ .kind = .scalar, .ty = shared, .val = weak.val }, typeck.TY_ERROR);
-            try self.b.store64(result.val, try self.b.cmp(.cmp_ne, weak.val, try self.b.constU64(0)), 0);
+            const b = &self.b;
+            const retry = try b.createBlock();
+            const retain = try b.createBlock();
+            const success = try b.createBlock();
+            const done = try b.createBlock();
+            const zero = try b.constU64(0);
+            try b.store64(result.val, zero, 0);
+            try b.branch(try b.cmp(.cmp_ne, weak.val, zero), retry, done);
+            b.switchToBlock(retry);
+            const strong = try b.sub(weak.val, try b.constU64(16));
+            const count = try b.atomicLoad(.u64, strong);
+            try b.branch(try b.cmp(.cmp_ne, count, zero), retain, done);
+            b.switchToBlock(retain);
+            try b.sealBlock(retain);
+            const one = try b.constU64(1);
+            const old = try b.atomicCas(.u64, strong, count, try b.add(count, one));
+            try b.branch(try b.cmp(.cmp_eq, old, count), success, retry);
+            try b.sealBlock(retry);
+            b.switchToBlock(success);
+            try b.sealBlock(success);
+            try b.store64(result.val, one, 0);
+            try b.jump(done);
+            b.switchToBlock(done);
+            try b.sealBlock(done);
             return result;
         }
     }
@@ -3688,24 +3724,49 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                 return old;
             }
             // Zero is free, positive counts are readers, all ones is a writer.
-            const prior = try self.b.load64(cell.val, 0);
             const zero = try self.b.constU64(0);
             const writer = try self.b.constU64(std.math.maxInt(u64));
-            const available = if (reading) try self.b.cmp(.cmp_ult, prior, try self.b.constU64(std.math.maxInt(u64) - 1)) else try self.b.cmp(.cmp_eq, prior, zero);
             const nonblocking = std.mem.startsWith(u8, meth_name, "try_");
-            if (!nonblocking) try self.emitBoundsCheck(available);
+            const atomic = !ref_cell and !direct;
+            const retry = if (atomic and !nonblocking) try self.b.createBlock() else null;
+            if (retry) |loop| {
+                try self.b.jump(loop);
+                self.b.switchToBlock(loop);
+            }
+            const prior = if (!atomic) try self.b.load64(cell.val, 0) else if (reading) try self.b.atomicLoad(.u64, cell.val) else zero;
+            const free = if (reading) try self.b.cmp(.cmp_ult, prior, try self.b.constU64(std.math.maxInt(u64) - 1)) else try self.b.cmp(.cmp_eq, prior, zero);
+            const increment = if (reading) try self.b.constU64(1) else writer;
+            const available = if (atomic) blk: {
+                // A saturated reader count or active writer must remain unchanged.
+                const desired = try self.b.add(prior, try self.b.select(.u64, free, increment, zero));
+                const observed = try self.b.atomicCas(.u64, cell.val, prior, desired);
+                break :blk try self.b.bitAnd(free, try self.b.cmp(.cmp_eq, observed, prior));
+            } else free;
+            if (retry) |loop| {
+                const wait = try self.b.createBlock();
+                const acquired = try self.b.createBlock();
+                try self.b.branch(available, acquired, wait);
+                self.b.switchToBlock(wait);
+                try self.b.sealBlock(wait);
+                try yieldAndRetry(self, loop);
+                self.b.switchToBlock(acquired);
+                try self.b.sealBlock(acquired);
+            } else if (!nonblocking) try self.emitBoundsCheck(available);
             if (taking) {
                 const payload = try self.emitLoadTyped(ptr, 0, inner);
                 return if (ref_cell) payload else self.emitResultOk(payload, try self.tctx.internResult(self.gpa, inner, try poisonErrorType(self, inner)));
             }
-            if (!direct and self.lock_probe != call_node) {
+            const change = try self.b.select(.u64, available, increment, zero);
+            if (atomic and self.lock_probe == call_node) {
+                _ = try self.b.atomicRmwSub(.u64, cell.val, change);
+            } else if (!direct and self.lock_probe != call_node) {
                 const bound = self.lock_binding == call_node;
                 const delta = try self.emitEntryAlloca(8, 8);
-                const change = try self.b.select(.u64, available, if (reading) try self.b.constU64(1) else writer, zero);
                 try self.b.store64(delta, change, 0);
-                try self.b.store64(cell.val, try self.b.add(prior, change), 0);
+                if (!atomic) try self.b.store64(cell.val, try self.b.add(prior, change), 0);
                 try self.held_locks.append(self.gpa, .{
                     .slot = cell.val,
+                    .atomic = atomic,
                     .delta = delta,
                     .depth = self.loops.items.len,
                     .binding = if (bound) self.locals.items.len else null,
@@ -3725,13 +3786,25 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
         if (std.mem.eql(u8, self.ws.interner.get(once_sym), "$std::sync::Once")) {
             const once = try self.loadThroughRefs(recv);
             if (args.len == 0 and std.mem.eql(u8, meth_name, "is_completed")) {
-                return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_ne, try self.b.load64(once.val, 0), try self.b.constU64(0)) };
+                return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.atomicLoad(.u64, once.val), try self.b.constU64(1)) };
             }
             if (args.len == 1 and std.mem.eql(u8, meth_name, "call_once")) {
                 const init_blk = try self.b.createBlock();
                 const done_blk = try self.b.createBlock();
-                const completed = try self.b.cmp(.cmp_ne, try self.b.load64(once.val, 0), try self.b.constU64(0));
-                try self.b.branch(completed, done_blk, init_blk);
+                const retry = try self.b.createBlock();
+                const check = try self.b.createBlock();
+                const wait = try self.b.createBlock();
+                const zero = try self.b.constU64(0);
+                try self.b.jump(retry);
+                self.b.switchToBlock(retry);
+                const observed = try self.b.atomicCas(.u64, once.val, zero, try self.b.constU64(2));
+                try self.b.branch(try self.b.cmp(.cmp_eq, observed, zero), init_blk, check);
+                self.b.switchToBlock(check);
+                try self.b.sealBlock(check);
+                try self.b.branch(try self.b.cmp(.cmp_eq, observed, try self.b.constU64(1)), done_blk, wait);
+                self.b.switchToBlock(wait);
+                try self.b.sealBlock(wait);
+                try yieldAndRetry(self, retry);
                 self.b.switchToBlock(init_blk);
                 try self.b.sealBlock(init_blk);
                 const cb = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal());
@@ -3741,7 +3814,7 @@ pub fn dispatchMethod(self: *FnLowerer, call_node: NodeIndex, recv_node: NodeInd
                     else => return error.UnsupportedConstruct,
                 };
                 if (!self.isTerminated()) {
-                    try self.b.store64(once.val, try self.b.constU64(1), 0);
+                    try self.b.atomicStore(.u64, once.val, try self.b.constU64(1));
                     try self.b.jump(done_blk);
                 }
                 self.b.switchToBlock(done_blk);
@@ -6222,4 +6295,36 @@ fn arrayConversionHint(self: *FnLowerer, call: NodeIndex, hint: TypeId, source: 
         }
     }
     return hint;
+}
+
+fn yieldAndRetry(self: *FnLowerer, retry: ssa.BlockId) !void {
+    const os = self.ws.files.items(.ast)[self.file_id].cfg_env.target_os;
+    if (std.mem.eql(u8, os, "macos") or std.mem.eql(u8, os, "linux")) {
+        const sym = try self.out.module.internExternSym(self.gpa, "sched_yield");
+        _ = try self.b.callIndirect(try self.b.externAddr(sym), .u64, &.{});
+    }
+    try self.b.jump(retry);
+    try self.b.sealBlock(retry);
+}
+
+// A constructor may initialize a nested node without an explicit type.
+// Only use the enclosing layout when all occurrences agree.
+pub fn fieldOwner(self: *FnLowerer, item: ItemId) ?TypeId {
+    if (self.self_ty >= self.tctx.types.len or self.tctx.types.items(.tag)[self.self_ty] != .struct_ty) return null;
+    var candidate: ?TypeId = null;
+    var index: u32 = 0;
+    while (self.tctx.lookupStructFieldByIndex(self.self_ty, index)) |field| : (index += 1) {
+        var nested = field.ty;
+        if (self.tctx.types.items(.tag)[nested] == .cell_ty) nested = self.tctx.types.items(.a)[nested];
+        while (self.tctx.nominalSubst(nested)) |bindings| {
+            if (self.instantiatedOwner(item, nested)) |owner| {
+                if (candidate != null and candidate.? != owner) return null;
+                candidate = owner;
+                break;
+            }
+            if (bindings.len != 1 or bindings.args[0] >= nested) break;
+            nested = bindings.args[0];
+        }
+    }
+    return candidate;
 }

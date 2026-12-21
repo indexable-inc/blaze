@@ -1867,20 +1867,62 @@ pub fn readableFd(self: *FnLowerer, ty: TypeId) bool {
 }
 
 pub fn bufWriterInner(self: *FnLowerer, ty: TypeId) ?TypeId {
+    if (ty >= self.tctx.types.len or self.tctx.types.items(.tag)[ty] != .struct_ty) return null;
     const sym = self.tctx.structNameSym(ty) orelse return null;
     if (!std.mem.eql(u8, self.ws.interner.get(sym), "$std::io::BufWriter")) return null;
-    return (self.tctx.lookupStructFieldByIndex(ty, 0) orelse return null).ty;
+    return (self.tctx.lookupStructFieldByIndex(ty, 3) orelse return null).ty;
 }
 
 pub const WriterOp = enum { write, write_all, write_fmt, flush, by_ref, get_ref, get_mut, into_inner };
 
-pub fn writerReceiver(self: *FnLowerer, writer: Val) !Val {
-    var value = writer;
-    while (self.bufWriterInner(self.tctx.derefAll(value.ty))) |inner| {
-        const wrapper = try self.loadThroughRefs(value);
-        value = try self.emitLoadTyped(wrapper.val, 0, inner);
+// A null input drains pending bytes. Oversized writes bypass an empty buffer.
+pub fn bufferedWrite(self: *FnLowerer, wrapper: Val, inner: TypeId, input: ?Val) anyerror!Val {
+    const b = &self.b;
+    const zero = try b.constU64(0);
+    const result = try self.ioOk(.{ .kind = .void_val, .ty = typeck.TY_VOID });
+    const ptr = try b.load64(wrapper.val, 0);
+    const len = try b.load64(wrapper.val, 8);
+    const capacity = try b.load64(wrapper.val, 16);
+    const writer = try self.emitLoadTyped(wrapper.val, 24, inner);
+    const drain = try b.createBlock();
+    const drained = try b.createBlock();
+    const done = try b.createBlock();
+    const append = if (input != null) try b.createBlock() else done;
+    if (input) |data| {
+        const check = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_ult, data.len, try b.sub(capacity, len)), append, check);
+        b.switchToBlock(check);
+        try b.sealBlock(check);
     }
-    return value;
+    try b.branch(try b.cmp(.cmp_eq, len, zero), drained, drain);
+    b.switchToBlock(drain);
+    try b.sealBlock(drain);
+    const pending = try self.emitWriterAll(writer, .{ .kind = .slice, .ty = typeck.TY_SLICE_U8, .val = ptr, .len = len }, .bytes);
+    try self.emitCopyBytes(result.val, pending.val, 16);
+    try b.branch(try b.cmp(.cmp_eq, try b.load64(result.val, 0), zero), drained, done);
+    b.switchToBlock(drained);
+    try b.sealBlock(drained);
+    try b.store64(wrapper.val, zero, 8);
+    if (input) |data| {
+        const direct = try b.createBlock();
+        const exact = try b.cmp(.cmp_eq, data.len, try b.sub(capacity, len));
+        const fits = try b.cmp(.cmp_ult, data.len, capacity);
+        try b.branch(try b.bitAnd(fits, try b.cmp(.cmp_eq, exact, zero)), append, direct);
+        b.switchToBlock(direct);
+        try b.sealBlock(direct);
+        const written = try self.emitWriterAll(writer, data, .bytes);
+        try self.emitCopyBytes(result.val, written.val, 16);
+        try b.jump(done);
+        b.switchToBlock(append);
+        try b.sealBlock(append);
+        const pos = try b.load64(wrapper.val, 8);
+        try self.moveBytes(try b.gep(ptr, pos, 1), data.val, data.len, null);
+        try b.store64(wrapper.val, try b.add(pos, data.len), 8);
+    }
+    try b.jump(done);
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    return result;
 }
 
 pub fn fdWriter(self: *FnLowerer, ty: TypeId) bool {
@@ -3073,11 +3115,18 @@ pub fn boxValue(self: *FnLowerer, owner: []const u8, value: Val, hint_ty: TypeId
     if (self.tctx.types.items(.tag)[inner_hint] == .dyn_callable and
         self.tctx.types.items(.tag)[iv.ty] != .closure_ty) return error.UnsupportedConstruct;
     const unsize = self.tctx.types.items(.tag)[inner_hint] == .dyn_trait;
-    const inner_ty = if (unsize or self.tctx.types.items(.tag)[iv.ty] == .closure_ty or inner_hint == typeck.TY_ERROR) iv.ty else inner_hint;
+    const inner_ty = if (unsize or self.tctx.types.items(.tag)[iv.ty] == .closure_ty or inner_hint == typeck.TY_ERROR or FnLowerer.typeHasParam(self.tctx, inner_hint)) iv.ty else inner_hint;
     const layout = self.tctx.layoutOf(inner_ty);
     const shared = !std.mem.eql(u8, owner, "Box");
     const header: u64 = if (shared) 16 else 0;
-    const raw = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(header + @max(layout.size, 8))});
+    // Tagged pointers use all low bits guaranteed by the payload layout.
+    const mask: u64 = if (layout.@"align" > 16) layout.@"align" - 1 else 0;
+    const base = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(mask + header + @max(layout.size, 8))});
+    const raw = if (mask == 0) base else blk: {
+        const end = try self.b.add(base, try self.b.constU64(mask + header));
+        const payload = try self.b.bitAnd(end, try self.b.constU64(~mask));
+        break :blk try self.b.sub(payload, try self.b.constU64(header));
+    };
     const heap_ptr = if (shared) blk: {
         const one = try self.b.constU64(1);
         try self.b.store64(raw, one, 0);
@@ -3389,12 +3438,14 @@ pub fn charFromCodePoint(self: *FnLowerer, cp: Val, unchecked_char: bool, try_ch
 
 // JoinHandle passes the first word back to its erased call target. Keep the
 // block alive through pthread_join, including the worker's return storage.
-const ThreadBlock = struct {
-    const finished = 8;
+pub const ThreadBlock = struct {
+    pub const finished = 8;
     const thread = 16;
     const environment = 24;
     const code = 32;
-    const result = 40;
+    // Worker completion does not discharge the scope's obligation to join.
+    pub const joined_off = 40;
+    const result = 48;
 
     fn worker(self: *FnLowerer, abi: root.FnAbi) !FnId {
         var b = try ssa.SsaBuilder.init(self.gpa, "__blaze_thread_worker", &.{.ptr}, .ptr);
@@ -3412,9 +3463,7 @@ const ThreadBlock = struct {
             const value = try b.callIndirect(target, abi.ssa_ret_type, &.{env});
             if (abi.ssa_ret_type != .void) try b.store64(tb, value, result);
         }
-        const barrier = try b.externAddr(try self.out.module.internExternSym(self.gpa, "OSMemoryBarrier"));
-        _ = try b.callIndirect(barrier, .void, &.{});
-        try b.store64(tb, try b.constU64(1), finished);
+        try b.atomicStore(.u64, try b.gep(tb, try b.constU64(finished), 1), try b.constU64(1));
         try b.ret(try b.constTyped(.ptr, 0));
         return appendRuntimeHelper(self.gpa, self.out, try b.finish(), 1, .ptr);
     }
@@ -3432,8 +3481,27 @@ const ThreadBlock = struct {
         const tb = try b.param(@intFromBool(abi.has_sret));
         const target = try b.externAddr(try self.out.module.internExternSym(self.gpa, "pthread_join"));
         const zero = try b.constU64(0);
+        // An explicit join can run on another scoped worker during teardown.
+        // Claim the join once and publish its completion to other waiters.
+        const status = try b.gep(tb, try b.constU64(joined_off), 1);
+        const claim = try b.atomicCas(.u64, status, zero, try b.constU64(2));
+        const owner = try b.createBlock();
+        const wait = try b.createBlock();
+        const publish = try b.createBlock();
+        try b.branch(try b.cmp(.cmp_eq, claim, zero), owner, wait);
+        b.switchToBlock(wait);
+        const yield_fn = try b.externAddr(try self.out.module.internExternSym(self.gpa, "sched_yield"));
+        _ = try b.callIndirect(yield_fn, .u64, &.{});
+        try b.branch(try b.cmp(.cmp_eq, try b.atomicLoad(.u64, status), try b.constU64(1)), joined, wait);
+        try b.sealBlock(wait);
+        b.switchToBlock(owner);
+        try b.sealBlock(owner);
         const rc = try b.callIndirect(target, .u64, &.{ try b.load64(tb, thread), zero });
-        try b.branch(try b.cmp(.cmp_eq, rc, zero), joined, failed);
+        try b.branch(try b.cmp(.cmp_eq, rc, zero), publish, failed);
+        b.switchToBlock(publish);
+        try b.sealBlock(publish);
+        try b.atomicStore(.u64, status, try b.constU64(1));
+        try b.jump(joined);
         b.switchToBlock(failed);
         try b.sealBlock(failed);
         try root.emitExit(&b, self.opts, abi.ssa_ret_type, try b.constU64(101));
@@ -3490,6 +3558,7 @@ pub fn spawnThread(self: *FnLowerer, node: NodeIndex) anyerror!Val {
     const tb = try b.call(try self.helper(.box_alloc), .ptr, &.{try b.constU64(bytes)});
     try b.store64(tb, tb, 0);
     try b.store64(tb, zero, ThreadBlock.finished);
+    try b.store64(tb, zero, ThreadBlock.joined_off);
     try b.store64(tb, boxed.val, ThreadBlock.environment);
     try b.store64(tb, boxed.len, ThreadBlock.code);
     const worker = try ThreadBlock.worker(self, abi);
@@ -3991,6 +4060,54 @@ pub fn atomicMethod(self: *FnLowerer, cell: Val, name: []const u8, args: []const
         std.mem.eql(u8, name, "compare_exchange_weak"));
     if (!load and !store and !swap and fetch == null and !exchange) return error.UnsupportedConstruct;
     if (inner == typeck.TY_BOOL and (fetch == .add or fetch == .sub)) return error.UnsupportedConstruct;
+    const b = &self.b;
+    // The SSA backend has no halfword atomic instructions.
+    const width: IrType = switch (self.tctx.layoutOf(inner).size) {
+        1 => .u8,
+        2 => return atomicHalfword(self, cell, inner, name, args),
+        4 => .u32,
+        8 => .u64,
+        else => return error.UnsupportedConstruct,
+    };
+    if (load) {
+        try self.checkAtomicOrder(args[0], .load);
+        const raw = try b.atomicLoad(width, cell.val);
+        return .{ .kind = .scalar, .ty = inner, .val = try self.signExtendFromType(raw, inner) };
+    }
+    const operand = try self.toScalar(try self.lowerExprWithHint(args[0], inner));
+    if (exchange) {
+        // A strong CAS is also a valid implementation of compare_exchange_weak.
+        const replacement = try self.toScalar(try self.lowerExprWithHint(args[1], inner));
+        try self.checkAtomicOrder(args[2], .update);
+        try self.checkAtomicOrder(args[3], .load);
+        const raw = try b.atomicCas(width, cell.val, operand, replacement);
+        const observed = Val{ .kind = .scalar, .ty = inner, .val = try self.signExtendFromType(raw, inner) };
+        const failed = try b.cmp(.cmp_ne, observed.val, operand);
+        const result = try self.emitResultOk(observed, try self.tctx.internResult(self.gpa, inner, inner));
+        try b.store64(result.val, failed, 0);
+        return result;
+    }
+    try self.checkAtomicOrder(args[1], if (store) .store else .update);
+    if (store) {
+        try b.atomicStore(width, cell.val, operand);
+        return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+    }
+    const raw = if (fetch) |op| switch (op) {
+        .add => try b.atomicRmwAdd(width, cell.val, operand),
+        .sub => try b.atomicRmwSub(width, cell.val, operand),
+        .@"and" => try b.atomicRmwAnd(width, cell.val, operand),
+        .@"or" => try b.atomicRmwOr(width, cell.val, operand),
+        .xor => try b.atomicRmwXor(width, cell.val, operand),
+    } else try b.atomicRmwXchg(width, cell.val, operand);
+    return .{ .kind = .scalar, .ty = inner, .val = try self.signExtendFromType(raw, inner) };
+}
+
+fn atomicHalfword(self: *FnLowerer, cell: Val, inner: TypeId, name: []const u8, args: []const NodeIndex) anyerror!Val {
+    const load = args.len == 1;
+    const store = std.mem.eql(u8, name, "store");
+    const exchange = args.len == 4;
+    const Fetch = enum { add, sub, @"and", @"or", xor };
+    const fetch = if (std.mem.startsWith(u8, name, "fetch_")) std.meta.stringToEnum(Fetch, name["fetch_".len..]) else null;
     if (load) {
         try self.checkAtomicOrder(args[0], .load);
         return self.emitLoadTyped(cell.val, 0, inner);
@@ -4612,7 +4729,8 @@ pub fn ioErrorMethod(self: *FnLowerer, source: Val, name: []const u8, node: Node
 // std is outside the parsed trait graph. Share Write's default between
 // method calls and formatted output, honoring concrete overrides first.
 pub fn emitWriterAll(self: *FnLowerer, target: Val, data: Val, source: enum { bytes, formatted }) anyerror!Val {
-    const writer = try self.writerReceiver(target);
+    const writer = target;
+    if (self.bufWriterInner(self.tctx.derefAll(target.ty))) |inner| return self.bufferedWrite(try self.loadThroughRefs(target), inner, data);
     const ty = self.tctx.derefAll(writer.ty);
     if (self.tctx.io_sink == ty) return self.ioOk(.{ .kind = .void_val, .ty = typeck.TY_VOID });
     if (self.fdWriter(ty)) return self.lowerWrite(try self.loadThroughRefs(writer), data);
@@ -5304,6 +5422,7 @@ pub fn needsDrop(self: *FnLowerer, ty: TypeId) !bool {
 // This is a reachability query. Each type's outgoing edges need visiting once,
 // even if a recursive field points back to an ancestor still being examined.
 fn reachesDestructor(self: *FnLowerer, ty: TypeId, seen: *std.AutoHashMapUnmanaged(TypeId, void)) !bool {
+    if (self.bufWriterInner(ty) != null) return true;
     const ctx = self.tctx;
     const row = ctx.types.get(ty);
     switch (row.tag) {
