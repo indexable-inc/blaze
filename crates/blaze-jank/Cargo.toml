@@ -1,0 +1,18 @@
+[package]
+name = "blaze-jank"
+description = "Detect bugs and code quality issues in Rust and Blaze syntax graphs"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "blaze-jank"
+path = "src/main.rs"
