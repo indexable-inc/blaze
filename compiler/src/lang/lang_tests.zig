@@ -138,7 +138,7 @@ fn binary() !S {
     return error.SkipZigTest;
 }
 
-fn live(src: S, expected: lang.Error!u64) !void {
+pub fn live(src: S, expected: lang.Error!u64) !void {
     const exe = try binary();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -284,4 +284,7 @@ test "check and build verify emit linked artifacts and honor verifier failure" {
             try t.expect(std.mem.indexOf(u8, fail.stderr, "external verification failed") != null);
         }
     }
+}
+test {
+    _ = @import("patches/patch_tests.zig");
 }
