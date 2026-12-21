@@ -1,0 +1,214 @@
+const root = @import("../../lower.zig");
+const std = root.std;
+const parser = root.parser;
+const resolve = root.resolve;
+const typeck = root.typeck;
+const runtime_helpers = root.runtime_helpers;
+const ItemId = root.ItemId;
+const NodeIndex = root.NodeIndex;
+const TypeId = root.TypeId;
+const Val = root.Val;
+const FnLowerer = root.FnLowerer;
+const BoundTag = FnLowerer.BoundTag;
+const PathSegs = FnLowerer.PathSegs;
+const lowerArgument = @import("construct.zig").lowerArgument;
+const unknownFunction = @import("construct.zig").unknownFunction;
+const reverseType = @import("construct.zig").reverseType;
+
+pub fn lowerCall(self: *FnLowerer, call_node: NodeIndex, callee_expr: NodeIndex, hint_ty: TypeId) anyerror!Val {
+    const a = self.ast();
+    const args = a.callArgs(call_node);
+    var callee_node = callee_expr;
+    while (a.nodes.items(.tag)[callee_node] == .expr_paren) callee_node = a.nodes.items(.lhs)[callee_node];
+    if (a.nodes.items(.tag)[callee_node] != .expr_path) {
+        // Parenthesized callable fields, e.g. (self.visitor)(entry).
+        const callee = (try lowerArgument(self, callee_node, typeck.TY_ERROR) orelse return self.poisonVal());
+        if (callee.ty >= self.tctx.types.len) return error.UnsupportedConstruct;
+        return switch (self.tctx.types.items(.tag)[self.tctx.derefAll(callee.ty)]) {
+            .closure_ty => self.emitClosureCall(self.tctx.derefAll(callee.ty), try self.loadThroughRefs(callee), args, hint_ty),
+            .fn_ptr, .dyn_callable => self.emitFnPointerCall(callee, args),
+            else => error.UnsupportedConstruct,
+        };
+    }
+
+    const path_end = a.nodes.items(.rhs)[callee_node];
+    const segs = self.collectPathSegments(a.nodes.items(.lhs)[callee_node], path_end);
+    if (segs.len == 0) return unknownFunction(self, call_node, segs);
+
+    const last_str = self.tokSlice(segs.toks[segs.len - 1]);
+
+    const declared_owner = try self.scopedOwner(segs);
+    if (declared_owner == null and segs.len >= 2 and args.len == 1) {
+        const owner = if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(segs.toks[segs.len - 2]);
+        if (std.mem.eql(u8, owner, "Bound")) {
+            const tag = std.meta.stringToEnum(BoundTag, last_str) orelse return error.UnsupportedConstruct;
+            if (tag == .Unbounded) return error.UnsupportedConstruct;
+            const hint = try self.variantHint(segs, path_end, hint_ty, .enum_ty, null);
+            const elem = self.tctx.boundElem(hint) orelse typeck.TY_ERROR;
+            const value = (try lowerArgument(self, args[0], elem) orelse return self.poisonVal());
+            return self.emitBound(if (elem == typeck.TY_ERROR) value.ty else elem, tag, value);
+        }
+    }
+    // Resolve the declaration in its scope and substitute any call-site arguments.
+    // Nominal aliases retain their item identity for variant and impl lookup.
+    const alias_ty = if (declared_owner != null and self.res.items.items(.kind)[declared_owner.?] == .type_alias)
+        try self.resolveTypeSpan(segs.start, segs.toks[segs.len - 1] - 1)
+    else
+        typeck.TY_ERROR;
+    const builtin_alias: ?[]const u8 = switch (self.tctx.types.items(.tag)[alias_ty]) {
+        .map_ty => "HashMap",
+        .set_ty => "HashSet",
+        .atomic_ty => "Atomic",
+        .vec_ty => if (self.isDeque(alias_ty)) "VecDeque" else if (self.tctx.types.items(.b)[alias_ty] == 0) "Vec" else null,
+        .string_ty => "String",
+        .box_ty => if (self.tctx.types.items(.b)[alias_ty] == 0) "Box" else "Arc",
+        .cell_ty => if (self.tctx.isManuallyDrop(alias_ty)) "ManuallyDrop" else if (self.tctx.isMaybeUninit(alias_ty)) "MaybeUninit" else if (self.tctx.types.items(.b)[alias_ty] == 0) "Cell" else "UnsafeCell",
+        else => null,
+    };
+    const scoped_owner = if (builtin_alias == null) declared_owner else null;
+    if (scoped_owner == null and args.len == 1) {
+        const namespace = if (segs.len >= 2) self.tokSlice(segs.toks[segs.len - 2]) else "";
+        if (std.mem.eql(u8, namespace, "Arc") and std.mem.eql(u8, last_str, "as_ptr")) {
+            const arg = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+            const arc = self.tctx.derefType(arg.ty);
+            if (self.tctx.types.items(.tag)[arc] != .box_ty or self.tctx.types.items(.b)[arc] != 1)
+                return error.UnsupportedConstruct;
+            var ptr = try self.emitLoadTyped(arg.val, 0, arc);
+            ptr.ty = try self.tctx.internPtr(self.gpa, self.tctx.derefType(arc), false);
+            return ptr;
+        }
+        if (std.mem.eql(u8, namespace, "Cursor") and std.mem.eql(u8, last_str, "new")) {
+            // The slice reader advances its own (data, remaining) pair.
+            const input = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+            const ty = self.tctx.derefAll(input.ty);
+            switch (self.tctx.types.items(.tag)[ty]) {
+                .vec_ty, .array => if (self.bufferElem(ty) != typeck.TY_U8) return error.UnsupportedConstruct,
+                else => if (input.ty != typeck.TY_SLICE_U8) return error.UnsupportedConstruct,
+            }
+            return self.coerceToByteSlice(input);
+        }
+        if (std.mem.eql(u8, namespace, "panic") and std.mem.eql(u8, last_str, "catch_unwind")) {
+            const hinted = self.tctx.types.items(.tag)[hint_ty] == .result_ty;
+            const ok_hint = if (hinted) self.tctx.types.items(.a)[hint_ty] else typeck.TY_ERROR;
+            if (self.opts.mode == .sfi) {
+                const value = try self.invokeInlineCallableZero(args[0], ok_hint);
+                if (self.isTerminated()) return value;
+                return self.emitResultOk(value, if (hinted) hint_ty else try self.tctx.internResult(self.gpa, value.ty, typeck.TY_USIZE));
+            }
+
+            // Link the previous catcher and panic code before the aligned jmp_buf.
+            const b = &self.b;
+            const frame = try self.emitEntryAlloca(272, 16);
+            const top = try b.globalAddr(runtime_helpers.CATCH_TOP_OFF);
+            try b.store64(frame, try b.load64(top, 0), 0);
+            try b.store64(top, frame, 0);
+            const sym = try self.out.module.internExternSym(self.gpa, "_setjmp");
+            const resumed = try b.callIndirect(try b.externAddr(sym), .u64, &.{try b.add(frame, try b.constU64(16))});
+            const normal = try b.createBlock();
+            const caught = try b.createBlock();
+            const done = try b.createBlock();
+            try b.branch(try b.cmp(.cmp_eq, resumed, try b.constU64(0)), normal, caught);
+            b.switchToBlock(normal);
+            try b.sealBlock(normal);
+            const value = try self.invokeInlineCallableZero(args[0], ok_hint);
+            const ok_ty = if (self.isTerminated() and ok_hint == typeck.TY_ERROR) typeck.TY_VOID else value.ty;
+            const ty = if (hinted) hint_ty else try self.tctx.internResult(self.gpa, ok_ty, typeck.TY_USIZE);
+            const layout = self.tctx.layoutOf(ty);
+            const result = try self.emitEntryAlloca(@max(layout.size, 16), layout.@"align");
+            if (!self.isTerminated()) {
+                try b.store64(top, try b.load64(frame, 0), 0);
+                try b.store64(result, try b.constU64(0), 0);
+                const payload = self.tctx.types.items(.a)[ty];
+                if (payload != typeck.TY_VOID) try self.emitStoreTyped(result, 8, payload, value);
+                try b.jump(done);
+            }
+            b.switchToBlock(caught);
+            try b.sealBlock(caught);
+            try b.store64(try b.globalAddr(runtime_helpers.CATCH_TOP_OFF), try b.load64(frame, 0), 0);
+            try b.store64(try b.globalAddr(runtime_helpers.PANICKING_OFF), try b.constU64(0), 0);
+            try b.store64(result, try b.constU64(1), 0);
+            try b.store64(result, try b.load64(frame, 8), 8);
+            try b.jump(done);
+            b.switchToBlock(done);
+            try b.sealBlock(done);
+            return .{ .kind = .agg_ptr, .ty = ty, .val = result };
+        }
+        if ((segs.len == 1 or std.mem.eql(u8, namespace, "cmp")) and std.mem.eql(u8, last_str, "Reverse")) {
+            const key = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal();
+            const ty = try reverseType(self, key.ty);
+            const layout = self.tctx.layoutOf(ty);
+            const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+            const offset = if (self.tctx.isInt(key.ty)) blk: {
+                const sort: Val = if (key.kind == .int128)
+                    try self.wideBinary(.caret, key, try self.const128(key.ty, std.math.maxInt(u128)))
+                else
+                    .{ .kind = .scalar, .ty = key.ty, .val = try self.b.bitXor(try self.toScalar(key), try self.b.constU64(std.math.maxInt(u64))) };
+                try self.emitStoreTyped(slot, 0, key.ty, sort);
+                break :blk (self.tctx.lookupStructFieldByIndex(ty, 1) orelse return error.UnsupportedConstruct).offset;
+            } else 0;
+            try self.emitStoreTyped(slot, offset, key.ty, key);
+            return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+        }
+    }
+    if (self.stdPathMember(segs)) |member| {
+        if (args.len != 1) return error.UnsupportedConstruct;
+        return switch (member) {
+            .is_separator => self.pathSeparator((try lowerArgument(self, args[0], typeck.TY_CHAR) orelse return self.poisonVal())),
+            .absolute => self.absolutePath((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return self.poisonVal())),
+            .MAIN_SEPARATOR, .MAIN_SEPARATOR_STR => error.UnsupportedConstruct,
+        };
+    }
+    const imported_fn: ?resolve.ResolveResult.BuiltinAlias = if (segs.len == 1) blk: {
+        const binding = self.ws.interner.lookup(last_str) orelse break :blk null;
+        if (self.lookupLocal(binding) != null or self.lookupBlockUse(binding) != null) break :blk null;
+        break :blk self.localSubst().lookupBlockBuiltin(binding) orelse self.res.lookupBuiltinAlias(self.scope, binding);
+    } else null;
+    const site: CallSite = .{
+        .a = a,
+        .args = args,
+        .call_node = call_node,
+        .callee_node = callee_node,
+        .hint_ty = hint_ty,
+        .path_end = path_end,
+        .segs = segs,
+        .last_str = last_str,
+        .declared_owner = declared_owner,
+        .alias_ty = alias_ty,
+        .builtin_alias = builtin_alias,
+        .scoped_owner = scoped_owner,
+        .imported_fn = imported_fn,
+    };
+    if (try @import("variants.zig").lowerVariantsAndBuiltins(self, &site)) |value| return value;
+    if (try @import("std_owner.zig").lowerStdOwner(self, &site)) |value| return value;
+    const mem_fn: ?[]const u8 = if (imported_fn) |alias|
+        if (std.mem.eql(u8, self.ws.interner.get(alias.namespace), "mem")) self.ws.interner.get(alias.name) else null
+    else
+        null;
+    const size_of = std.mem.eql(u8, mem_fn orelse last_str, "size_of");
+    const align_of = std.mem.eql(u8, mem_fn orelse last_str, "align_of");
+    const needs_drop = std.mem.eql(u8, mem_fn orelse last_str, "needs_drop");
+    // Only the final path segment supplies generic arguments to the callee.
+    const path_tags = self.lexed().tokens.items(.tag);
+    const path_turbofish = self.pathTurbofish(segs, path_end);
+    if (try @import("memory.zig").lowerMemoryAndIter(self, &site, size_of, align_of, needs_drop, path_tags, path_turbofish)) |value| return value;
+    if (try @import("intrinsics.zig").lowerIntrinsics(self, &site, path_tags, path_turbofish)) |value| return value;
+    return @import("resolve_call.zig").resolveCall(self, &site, path_tags, path_turbofish);
+}
+
+// A path call after owner and import resolution. A null result from a
+// lowering helper leaves the call for the next dispatch stage.
+pub const CallSite = struct {
+    a: *const parser.Ast,
+    args: []const NodeIndex,
+    call_node: NodeIndex,
+    callee_node: NodeIndex,
+    hint_ty: TypeId,
+    path_end: u32,
+    segs: PathSegs,
+    last_str: []const u8,
+    declared_owner: ?ItemId,
+    alias_ty: TypeId,
+    builtin_alias: ?[]const u8,
+    scoped_owner: ?ItemId,
+    imported_fn: ?resolve.ResolveResult.BuiltinAlias,
+};

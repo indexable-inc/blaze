@@ -1,0 +1,448 @@
+const root = @import("../../lower.zig");
+const std = root.std;
+const typeck = root.typeck;
+const TypeId = root.TypeId;
+const Val = root.Val;
+const isPairType = root.isPairType;
+const ensureValidateUtf8Fn = root.ensureValidateUtf8Fn;
+const FnLowerer = root.FnLowerer;
+const isBorrowedPathConstructor = FnLowerer.isBorrowedPathConstructor;
+const CallSite = @import("dispatch.zig").CallSite;
+const lowerArgument = @import("construct.zig").lowerArgument;
+const unknownFunction = @import("construct.zig").unknownFunction;
+const isConversion = @import("construct.zig").isConversion;
+const lowerThreadScope = @import("threads.zig").lowerThreadScope;
+const ipv4Call = @import("filesystem_net.zig").ipv4Call;
+const tcpCall = @import("filesystem_net.zig").tcpCall;
+
+pub fn lowerStdOwner(self: *FnLowerer, site: *const CallSite) anyerror!?Val {
+    const a = site.a;
+    const args = site.args;
+    const call_node = site.call_node;
+    const callee_node = site.callee_node;
+    const hint_ty = site.hint_ty;
+    const segs = site.segs;
+    const last_str = site.last_str;
+    const alias_ty = site.alias_ty;
+    const builtin_alias = site.builtin_alias;
+    const scoped_owner = site.scoped_owner;
+
+    if (segs.len >= 2 and scoped_owner == null) {
+        const owner_tok = segs.toks[segs.len - 2];
+        const owner = builtin_alias orelse if (self.importedOwner(segs)) |alias| self.ws.interner.get(alias.name) else self.tokSlice(owner_tok);
+        if (args.len == 0 and std.mem.eql(u8, owner, "Once") and std.mem.eql(u8, last_str, "new")) {
+            const ty = try self.tctx.internSyncOnce(self.gpa, self.ws);
+            const slot = try self.emitEntryAlloca(8, 8);
+            try self.b.store64(slot, try self.b.constU64(0), 0);
+            return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+        }
+        if (std.mem.eql(u8, owner, "ManuallyDrop") and args.len == 1) {
+            if (std.mem.eql(u8, last_str, "new")) {
+                const end = segs.toks[segs.len - 1] - 1;
+                const expected = if (builtin_alias != null) alias_ty else hint_ty;
+                const inner = if (end > owner_tok + 3)
+                    try self.resolveTypeSpan(owner_tok + 3, if (self.lexed().tokens.items(.tag)[end - 1] == .shr) end else end - 1)
+                else if (self.tctx.isManuallyDrop(expected)) self.tctx.types.items(.a)[expected] else typeck.TY_ERROR;
+                const value = (try lowerArgument(self, args[0], inner) orelse return try self.poisonVal());
+                return try self.cellValue(value, try self.tctx.internManuallyDrop(self.gpa, if (inner == typeck.TY_ERROR) value.ty else inner));
+            }
+            const consume = std.mem.eql(u8, last_str, "into_inner");
+            const destroy = std.mem.eql(u8, last_str, "drop");
+            if (consume or destroy or std.mem.eql(u8, last_str, "take")) {
+                const arg = (try lowerArgument(self, args[0], if (consume and hint_ty != typeck.TY_ERROR)
+                    try self.tctx.internManuallyDrop(self.gpa, hint_ty)
+                else
+                    typeck.TY_ERROR) orelse return try self.poisonVal());
+                if (!consume and self.tctx.types.items(.tag)[arg.ty] != .ref_mut) return error.UnsupportedConstruct;
+                const wrapper = if (consume) arg.ty else self.tctx.derefType(arg.ty);
+                if (!self.tctx.isManuallyDrop(wrapper)) return error.UnsupportedConstruct;
+                const inner = self.tctx.types.items(.a)[wrapper];
+                if (!destroy) return try self.emitSnapshot(arg.val, inner);
+                try self.dropValue(try self.emitLoadTyped(arg.val, 0, inner));
+                return .{ .kind = .void_val, .ty = typeck.TY_VOID };
+            }
+        }
+        if (std.mem.eql(u8, owner, "MaybeUninit")) {
+            const array = std.mem.eql(u8, last_str, "uninit_array");
+            const end = segs.toks[segs.len - 1] - 1;
+            const array_hint = array and self.tctx.types.items(.tag)[hint_ty] == .array;
+            const expected = if (array_hint) self.tctx.types.items(.a)[hint_ty] else hint_ty;
+            var ty = if (builtin_alias != null) alias_ty else if (end > owner_tok + 3)
+                try self.tctx.internMaybeUninit(self.gpa, try self.resolveTypeSpan(owner_tok + 3, if (self.lexed().tokens.items(.tag)[end - 1] == .shr) end else end - 1))
+            else
+                expected;
+            if (args.len == 1 and std.mem.eql(u8, last_str, "new")) {
+                const inner = if (self.tctx.isMaybeUninit(ty)) self.tctx.types.items(.a)[ty] else typeck.TY_ERROR;
+                const value = (try lowerArgument(self, args[0], inner) orelse return try self.poisonVal());
+                const payload = if (inner == typeck.TY_ERROR) value.ty else inner;
+                return try self.cellValue(value, try self.tctx.internMaybeUninit(self.gpa, payload));
+            }
+            if (args.len != 0 or !self.tctx.isMaybeUninit(ty) or self.tctx.types.items(.a)[ty] == typeck.TY_ERROR)
+                return error.UnsupportedConstruct;
+            if (array) {
+                const arg = segs.toks[segs.len - 1] + 3;
+                const count = if (array_hint) self.tctx.types.items(.b)[hint_ty] else if (arg + 2 == a.nodes.items(.rhs)[callee_node])
+                    std.math.cast(u32, typeck.parseRustInt(self.tokSlice(arg)) orelse return error.UnsupportedConstruct) orelse return error.UnsupportedConstruct
+                else
+                    return error.UnsupportedConstruct;
+                ty = try self.tctx.internArray(self.gpa, ty, count);
+            } else if (!std.mem.eql(u8, last_str, "uninit") and !std.mem.eql(u8, last_str, "zeroed")) return error.UnsupportedConstruct;
+            const layout = self.tctx.layoutOf(ty);
+            const slot = if (std.mem.eql(u8, last_str, "zeroed")) try self.zeroedSlot(ty) else try self.emitEntryAlloca(@max(layout.size, 1), layout.@"align");
+            return .{ .kind = .agg_ptr, .ty = ty, .val = slot };
+        }
+        if (args.len == 1 and isConversion(owner, last_str))
+            return try self.convertInto((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()), hint_ty);
+        if (args.len == 1 and std.mem.eql(u8, owner, "thread")) {
+            if (std.mem.eql(u8, last_str, "spawn")) return try @import("../stdlib.zig").spawnThread(self, args[0]);
+            if (std.mem.eql(u8, last_str, "scope")) {
+                const scope_ty = try self.tctx.internHost(self.gpa, self.ws, .Scope);
+                return try lowerThreadScope(self, args[0], scope_ty, hint_ty);
+            }
+        }
+        if (args.len == 0 and std.mem.eql(u8, owner, "thread") and std.mem.eql(u8, last_str, "available_parallelism")) {
+            const runtime_caps = @import("../../runtime_caps.zig");
+            const selector: ?u64 = if (comptime runtime_caps.CURRENT.parallelEnabled()) switch (@import("builtin").os.tag) {
+                .macos => 58,
+                .linux => 84,
+                else => null,
+            } else null;
+            const one = try self.b.constU64(1);
+            const count = if (self.opts.mode == .native and selector != null) blk: {
+                const sym = try self.out.module.internExternSym(self.gpa, "sysconf");
+                const n = try self.b.callIndirect(try self.b.externAddr(sym), .u64, &.{try self.b.constU64(selector.?)});
+                break :blk try self.b.select(.u64, try self.b.cmp(.cmp_lt, n, one), one, n);
+            } else one;
+            const ty = try self.tctx.internNonZeroUsize(self.gpa, self.ws);
+            const layout = self.tctx.layoutOf(ty);
+            const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+            try self.b.store64(slot, count, 0);
+            const result_ty = try self.tctx.internResult(self.gpa, ty, try self.tctx.internIoError(self.gpa));
+            return try self.emitResultOk(.{ .kind = .agg_ptr, .ty = ty, .val = slot }, result_ty);
+        }
+        if (args.len == 1 and std.mem.eql(u8, owner, "NonZeroUsize") and
+            (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "new_unchecked")))
+        {
+            const ty = try self.tctx.internNonZeroUsize(self.gpa, self.ws);
+            const raw = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal()));
+            const layout = self.tctx.layoutOf(ty);
+            const slot = try self.emitEntryAlloca(layout.size, layout.@"align");
+            try self.b.store64(slot, raw, 0);
+            const nz = Val{ .kind = .agg_ptr, .ty = ty, .val = slot };
+            if (std.mem.eql(u8, last_str, "new_unchecked")) return nz;
+            const opt = try self.emitOptionSome(nz, typeck.TY_ERROR);
+            try self.b.store64(opt.val, try self.b.cmp(.cmp_ne, raw, try self.b.constU64(0)), 0);
+            return opt;
+        }
+        if (std.mem.eql(u8, owner, "Command") and std.mem.eql(u8, last_str, "new") and args.len == 1) {
+            const program = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+            const cmd = Val{ .kind = .agg_ptr, .ty = try self.tctx.internHost(self.gpa, self.ws, .Command), .val = try self.emitEntryAlloca(48, 8) };
+            for (0..6) |i| try self.b.store64(cmd.val, try self.b.constU64(if (i < 3) 0 else std.math.maxInt(u64) - 3), @intCast(i * 8));
+            try @import("../stdlib.zig").commandProgram(self, cmd, program);
+            return cmd;
+        }
+        if (std.mem.eql(u8, owner, "Stdio")) {
+            const fd = if (args.len == 1 and std.mem.eql(u8, last_str, "from"))
+                try self.commandFd((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()))
+            else if (args.len != 0) return unknownFunction(self, call_node, segs) else if (std.mem.eql(u8, last_str, "piped"))
+                try self.b.constU64(std.math.maxInt(u64) - 1)
+            else if (std.mem.eql(u8, last_str, "null"))
+                try self.b.constU64(std.math.maxInt(u64) - 2)
+            else if (std.mem.eql(u8, last_str, "inherit"))
+                try self.b.constU64(std.math.maxInt(u64))
+            else
+                return unknownFunction(self, call_node, segs);
+            const slot = try self.emitEntryAlloca(8, 8);
+            try self.b.store64(slot, fd, 0);
+            return .{ .kind = .agg_ptr, .ty = try self.tctx.internHost(self.gpa, self.ws, .Stdio), .val = slot };
+        }
+        if (args.len == 0 and (std.mem.eql(u8, owner, "Mutex") or std.mem.eql(u8, owner, "RwLock") or std.mem.eql(u8, owner, "RefCell") or std.mem.eql(u8, owner, "Wrapping")) and std.mem.eql(u8, last_str, "default")) {
+            const ty = if (owner_tok + 2 < segs.toks[segs.len - 1])
+                try self.resolveTypeSpan(owner_tok, segs.toks[segs.len - 1] - 1)
+            else
+                hint_ty;
+            return try self.emitDefaultValue(ty);
+        }
+        if (args.len == 0 and (typeck.isOnceType(owner) or std.mem.eql(u8, owner, "Weak")) and
+            (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "default")))
+        {
+            const ty = if (owner_tok + 2 < segs.toks[segs.len - 1] and self.lexed().tokens.items(.tag)[owner_tok + 2] == .lt)
+                try self.resolveTypeSpan(owner_tok, segs.toks[segs.len - 1] - 1)
+            else
+                hint_ty;
+            if (std.mem.eql(u8, owner, "Weak")) {
+                const weak_ty = if (ty < self.tctx.types.len and self.tctx.types.items(.tag)[ty] == .weak_ty)
+                    ty
+                else
+                    try self.tctx.internWeak(self.gpa, typeck.TY_ERROR);
+                return .{ .kind = .scalar, .ty = weak_ty, .val = try self.b.constU64(0) };
+            }
+            if (ty >= self.tctx.types.len or self.tctx.types.items(.tag)[ty] != .once_lock_ty) return error.UnsupportedConstruct;
+            return try self.emitDefaultValue(ty);
+        }
+        if (args.len == 0 and std.mem.eql(u8, owner, "Default") and std.mem.eql(u8, last_str, "default"))
+            return try self.emitDefaultValue(hint_ty);
+        if (args.len == 1 and std.mem.eql(u8, owner, "array") and std.mem.eql(u8, last_str, "from_fn"))
+            return try self.lowerArrayTransform(null, args[0], hint_ty);
+        const map_ctor = std.mem.eql(u8, owner, "BTreeMap") or std.mem.eql(u8, owner, "HashMap");
+        const set_ctor = std.mem.eql(u8, owner, "BTreeSet") or std.mem.eql(u8, owner, "HashSet");
+        if (set_ctor and args.len == 1 and std.mem.eql(u8, last_str, "from_iter")) {
+            const input = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+            const spec = self.iterators.get(input.val) orelse (try self.iteratorSource(input, false)) orelse return error.UnsupportedConstruct;
+            const target = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .set_ty)
+                hint_ty
+            else
+                try self.tctx.internSet(self.gpa, typeck.TY_ERROR);
+            return try self.consumeIterator(spec, .collect, target);
+        }
+        const reserve_hash = args.len == 1 and std.mem.eql(u8, last_str, "with_capacity") and
+            (std.mem.eql(u8, owner, "HashMap") or std.mem.eql(u8, owner, "HashSet"));
+        if (reserve_hash or (args.len == 0 and (map_ctor or set_ctor) and
+            (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "default"))))
+        {
+            var ty = hint_ty;
+            if (builtin_alias != null) {
+                const types = &self.tctx.types;
+                const matched = types.items(.tag)[hint_ty] == types.items(.tag)[alias_ty];
+                const key = self.collectionArg(types.items(.a)[alias_ty], if (matched) types.items(.a)[hint_ty] else typeck.TY_ERROR);
+                ty = if (map_ctor)
+                    try self.tctx.internMap(self.gpa, key, self.collectionArg(types.items(.b)[alias_ty], if (matched) types.items(.b)[hint_ty] else typeck.TY_ERROR))
+                else
+                    try self.tctx.internSet(self.gpa, key);
+            }
+            if (builtin_alias == null and owner_tok + 2 < segs.toks[segs.len - 1] and self.lexed().tokens.items(.tag)[owner_tok + 2] == .lt) {
+                ty = try self.resolveTypeSpan(owner_tok, segs.toks[segs.len - 1] - 1);
+            }
+            if (ty == typeck.TY_ERROR) ty = if (map_ctor)
+                try self.tctx.internMap(self.gpa, typeck.TY_ERROR, typeck.TY_ERROR)
+            else
+                try self.tctx.internSet(self.gpa, typeck.TY_ERROR);
+            if (ty < self.tctx.types.len and (self.tctx.types.items(.tag)[ty] == .map_ty or self.tctx.types.items(.tag)[ty] == .set_ty)) {
+                var collection = try self.newBuffer(ty);
+                if (reserve_hash) {
+                    const count = try self.toScalar((try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal()));
+                    const inferred = self.tctx.types.items(.a)[ty] == typeck.TY_ERROR or
+                        (map_ctor and self.tctx.types.items(.b)[ty] == typeck.TY_ERROR);
+                    const stride = try self.b.constU64(if (inferred) 1 else (try self.collectionLayout(ty)).stride);
+                    _ = try self.b.call(try self.helper(.vec_reserve_elem), .void, &.{ collection.val, stride, count });
+                    if (inferred) collection.pending_stride = .{ .reserve = stride };
+                }
+                return collection;
+            }
+        }
+        const deque_ctor = std.mem.eql(u8, owner, "VecDeque");
+        const deque_from = deque_ctor and args.len == 1 and std.mem.eql(u8, last_str, "from");
+        if ((deque_ctor or std.mem.eql(u8, owner, "Vec")) and
+            (std.mem.eql(u8, last_str, "new") or std.mem.eql(u8, last_str, "with_capacity") or
+                deque_from or (deque_ctor and std.mem.eql(u8, last_str, "default"))))
+        {
+            const hinted = if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .vec_ty) self.tctx.types.items(.a)[hint_ty] else typeck.TY_ERROR;
+            var elem = self.collectionArg(if (builtin_alias != null) self.tctx.types.items(.a)[alias_ty] else typeck.TY_ERROR, hinted);
+            if (builtin_alias == null and owner_tok + 2 < segs.toks[segs.len - 1] and self.lexed().tokens.items(.tag)[owner_tok + 2] == .lt) {
+                const close = segs.toks[segs.len - 1] - 2;
+                const end = close + @as(u32, @intFromBool(self.lexed().tokens.items(.tag)[close] == .shr));
+                elem = try self.resolveTypeSpan(owner_tok + 3, end);
+                if (elem == typeck.TY_ERROR) return error.UnsupportedConstruct;
+            }
+            if (deque_from) {
+                const source_hint = if (elem == typeck.TY_ERROR) typeck.TY_ERROR else try self.tctx.internRef(self.gpa, try self.tctx.internSlice(self.gpa, elem), false);
+                const source = (try lowerArgument(self, args[0], source_hint) orelse return try self.poisonVal());
+                const tag = self.tctx.types.items(.tag)[source.ty];
+                if (tag != .array and tag != .vec_ty) return error.UnsupportedConstruct;
+                const source_elem = self.bufferElem(source.ty);
+                if (elem == typeck.TY_ERROR) elem = source_elem;
+                if (source_elem != elem and source_elem != typeck.TY_ERROR) return error.UnsupportedConstruct;
+                if (tag == .array) return try self.moveBuffer(try self.tctx.internDeque(self.gpa, elem), source);
+                if (self.isDeque(source.ty)) return source;
+                if (self.tctx.types.items(.b)[source.ty] != 0) return error.UnsupportedConstruct;
+                // A Vec already owns a contiguous ring starting at zero.
+                var result = try self.newDeque(elem);
+                try self.emitCopyBytes(result.val, source.val, 24);
+                const zero = try self.b.constU64(0);
+                for (0..3) |i| try self.b.store64(source.val, zero, @intCast(i * 8));
+                result.pending_stride = source.pending_stride;
+                return result;
+            }
+            var vec = if (deque_ctor) try self.newDeque(elem) else try self.newVec(elem);
+            if (args.len == 1) {
+                const stride = try self.reserveVec(vec, elem, try self.toScalar((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())));
+                if (elem == typeck.TY_ERROR) vec.pending_stride = .{ .reserve = stride };
+            }
+            return vec;
+        }
+        if (args.len == 1 and std.mem.eql(u8, owner, "Vec") and
+            (std.mem.eql(u8, last_str, "from") or std.mem.eql(u8, last_str, "from_slice")))
+            return try self.copyBuffer(try self.tctx.internVec(self.gpa, typeck.TY_U8), (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
+        if (args.len == 1 and std.mem.eql(u8, last_str, "unescape_bytes") and
+            (std.mem.eql(u8, owner, "Vec") or std.mem.eql(u8, owner, "ByteVec")))
+            return try self.transformBytes(.bstr_unescape, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
+        if (std.mem.eql(u8, owner, "Clone") and args.len == 1 and std.mem.eql(u8, last_str, "clone")) {
+            const arg = try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal();
+            const tag = self.tctx.types.items(.tag)[arg.ty];
+            if (tag != .ref_imm and tag != .ref_mut) return error.UnsupportedConstruct;
+            const ty = self.tctx.derefType(arg.ty);
+            return try self.emitDeepClone(try self.emitLoadTyped(arg.val, 0, ty), ty);
+        }
+        if (std.mem.eql(u8, owner, "RefCell") and args.len == 1 and std.mem.eql(u8, last_str, "clone")) {
+            const source = try self.loadThroughRefs((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
+            if (self.tctx.types.items(.tag)[source.ty] != .mutex_ty or self.tctx.types.items(.b)[source.ty] != 2)
+                return error.UnsupportedConstruct;
+            return try self.emitDeepClone(source, source.ty);
+        }
+        if (std.mem.eql(u8, owner, "Weak") and args.len == 1 and std.mem.eql(u8, last_str, "clone")) {
+            const weak = try self.loadThroughRefs((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
+            if (self.tctx.types.items(.tag)[weak.ty] != .weak_ty) return error.UnsupportedConstruct;
+            return try self.emitDeepClone(weak, weak.ty);
+        }
+        if (std.mem.eql(u8, owner, "Arc") and args.len == 2 and std.mem.eql(u8, last_str, "ptr_eq")) {
+            const left = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+            const right = (try lowerArgument(self, args[1], typeck.TY_ERROR) orelse return try self.poisonVal());
+            const shared = self.tctx.derefType(left.ty);
+            if (self.tctx.types.items(.tag)[shared] != .box_ty or self.tctx.types.items(.b)[shared] != 1 or
+                self.tctx.derefType(right.ty) != shared) return error.UnsupportedConstruct;
+            return .{ .kind = .scalar, .ty = typeck.TY_BOOL, .val = try self.b.cmp(.cmp_eq, try self.b.load64(left.val, 0), try self.b.load64(right.val, 0)) };
+        }
+        if ((std.mem.eql(u8, owner, "Arc") or std.mem.eql(u8, owner, "Rc")) and args.len == 1 and
+            (std.mem.eql(u8, last_str, "clone") or std.mem.eql(u8, last_str, "strong_count") or std.mem.eql(u8, last_str, "weak_count") or std.mem.eql(u8, last_str, "make_mut") or std.mem.eql(u8, last_str, "downgrade")))
+        {
+            const arg = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+            const box_ty = self.tctx.derefType(arg.ty);
+            const make_mut = std.mem.eql(u8, last_str, "make_mut");
+            const ref_tag = self.tctx.types.items(.tag)[arg.ty];
+            if ((ref_tag != .ref_mut and (make_mut or ref_tag != .ref_imm)) or
+                self.tctx.types.items(.tag)[box_ty] != .box_ty or self.tctx.types.items(.b)[box_ty] != 1)
+                return error.UnsupportedConstruct;
+            if (std.mem.eql(u8, last_str, "clone")) return try self.emitDeepClone(try self.emitLoadTyped(arg.val, 0, box_ty), box_ty);
+            if (isPairType(self.tctx, box_ty)) return error.UnsupportedConstruct;
+            const old_ptr = try self.b.load64(arg.val, 0);
+            if (std.mem.eql(u8, last_str, "strong_count") or std.mem.eql(u8, last_str, "weak_count")) {
+                const weak = std.mem.eql(u8, last_str, "weak_count");
+                const count = try self.b.atomicLoad(.u64, try self.b.sub(old_ptr, try self.b.constU64(if (weak) 8 else 16)));
+                return .{ .kind = .scalar, .ty = typeck.TY_USIZE, .val = if (weak) try self.b.sub(count, try self.b.constU64(1)) else count };
+            }
+            if (std.mem.eql(u8, last_str, "downgrade")) {
+                _ = try self.b.atomicRmwAdd(.u64, try self.b.sub(old_ptr, try self.b.constU64(8)), try self.b.constU64(1));
+                return .{ .kind = .scalar, .ty = try self.tctx.internWeak(self.gpa, self.tctx.derefType(box_ty)), .val = old_ptr };
+            }
+
+            const inner_ty = self.tctx.derefType(box_ty);
+            const inner = try self.emitLoadTyped(old_ptr, 0, inner_ty);
+            const cloned = try self.emitDeepClone(inner, inner_ty);
+            const new_ptr = (try self.boxValue(owner, cloned, box_ty, inner_ty)).val;
+            try self.dropValue(.{ .kind = .scalar, .ty = box_ty, .val = old_ptr });
+            try self.b.store64(arg.val, new_ptr, 0);
+            return .{ .kind = .scalar, .ty = try self.tctx.internRef(self.gpa, inner_ty, true), .val = new_ptr };
+        }
+        const from_source = std.mem.eql(u8, last_str, "from");
+        if ((std.mem.eql(u8, owner, "Box") or std.mem.eql(u8, owner, "Arc") or std.mem.eql(u8, owner, "Rc")) and (from_source or std.mem.eql(u8, last_str, "new")) and args.len == 1) {
+            const inner_hint: TypeId = if (builtin_alias != null)
+                self.tctx.types.items(.a)[alias_ty]
+            else if (from_source and owner_tok + 2 < segs.toks[segs.len - 1] and self.lexed().tokens.items(.tag)[owner_tok + 2] == .lt)
+                try self.resolveTypeSpan(owner_tok + 3, segs.toks[segs.len - 1] - 2)
+            else if (hint_ty < self.tctx.types.len and self.tctx.types.items(.tag)[hint_ty] == .box_ty)
+                self.tctx.types.items(.a)[hint_ty]
+            else
+                typeck.TY_ERROR;
+            if (from_source) {
+                const source_hint = if (inner_hint == typeck.TY_STR)
+                    try self.tctx.internRef(self.gpa, inner_hint, false)
+                else if (self.tctx.types.items(.tag)[inner_hint] == .slice)
+                    try self.tctx.internVec(self.gpa, self.tctx.types.items(.a)[inner_hint])
+                else
+                    typeck.TY_ERROR;
+                return try self.boxSlice((try lowerArgument(self, args[0], source_hint) orelse return try self.poisonVal()), owner, inner_hint);
+            }
+            const iv = (try lowerArgument(self, args[0], if (self.tctx.types.items(.tag)[inner_hint] == .dyn_trait) typeck.TY_ERROR else inner_hint) orelse return try self.poisonVal());
+            return try self.boxValue(owner, iv, hint_ty, inner_hint);
+        }
+        if (args.len == 1 and std.mem.eql(u8, owner, "Ipv6Addr") and from_source) {
+            const octets = try self.tctx.internArray(self.gpa, typeck.TY_U8, 16);
+            var bytes = try self.lowerExprWithHint(args[0], octets);
+            if (bytes.ty == typeck.TY_U128)
+                bytes = (try self.integerMethod(bytes, "to_be_bytes", &.{})) orelse return error.UnsupportedConstruct;
+            if (bytes.ty != octets or bytes.kind != .agg_ptr) return error.UnsupportedConstruct;
+            return try self.emitSnapshot(bytes.val, try self.tctx.internIpv6Addr(self.gpa, self.ws));
+        }
+        if (args.len == 1 and std.mem.eql(u8, owner, "IpAddr") and std.mem.eql(u8, last_str, "V6")) {
+            const ip = try self.lowerExpr(args[0]);
+            if (@import("../stdlib.zig").netOwner(self, ip.ty) != .Ipv6Addr) return error.UnsupportedConstruct;
+            // Keep both variants one word wide across tuple and call boundaries.
+            const ptr = try self.b.call(try self.helper(.box_alloc), .ptr, &.{try self.b.constU64(16)});
+            try self.emitCopyBytes(ptr, ip.val, 16);
+            const ty = try self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, owner));
+            return .{ .kind = .scalar, .ty = ty, .val = try self.b.bitOr(ptr, try self.b.constU64(1 << 63)) };
+        }
+        if (args.len == 1 and std.mem.eql(u8, owner, "IpAddr") and std.mem.eql(u8, last_str, "V4")) {
+            const net = @import("../stdlib.zig");
+            const ip = try self.lowerExpr(args[0]);
+            if (net.netOwner(self, ip.ty) != .Ipv4Addr and ip.ty != typeck.TY_U32) return error.UnsupportedConstruct;
+            return .{ .kind = .scalar, .ty = try self.tctx.internGenericParam(self.gpa, try self.ws.interner.intern(self.gpa, owner)), .val = try net.netWord(self, ip, ip.ty) };
+        }
+        if (args.len == 1 and std.mem.eql(u8, owner, "SocketAddr") and from_source and a.nodes.items(.tag)[args[0]] == .expr_tuple) {
+            const net = @import("../stdlib.zig");
+            const parts = a.extra_data.items[a.nodes.items(.lhs)[args[0]]..a.nodes.items(.rhs)[args[0]]];
+            if (parts.len != 2) return error.UnsupportedConstruct;
+            return try net.socketFromPair(self, parts[0], parts[1]);
+        }
+        if (std.mem.eql(u8, owner, "Ipv4Addr") and ((args.len == 4 and std.mem.eql(u8, last_str, "new")) or (args.len == 1 and from_source))) return try ipv4Call(self, args);
+        if (std.mem.eql(u8, owner, "TcpListener") and args.len == 1 and std.mem.eql(u8, last_str, "bind")) return try tcpCall(self, args, true);
+        if (std.mem.eql(u8, owner, "TcpStream") and ((args.len == 1 and std.mem.eql(u8, last_str, "connect")) or (args.len == 2 and std.mem.eql(u8, last_str, "connect_timeout")))) return try tcpCall(self, args, false);
+        if (args.len == 1 and std.mem.eql(u8, owner, "UdpSocket") and std.mem.eql(u8, last_str, "bind")) return try @import("../stdlib.zig").udpBind(self, args);
+        if (std.mem.eql(u8, owner, "SystemTime")) {
+            if (try @import("../stdlib.zig").systemTimeCall(self, last_str, args)) |time| return time;
+        }
+        if (args.len == 0 and std.mem.eql(u8, owner, "Instant") and std.mem.eql(u8, last_str, "now"))
+            return .{ .kind = .scalar, .ty = typeck.TY_INSTANT, .val = try self.nowNanos() };
+        if (std.mem.eql(u8, owner, "Duration")) {
+            if (try self.durationConstructor(last_str, args)) |duration| return duration;
+        }
+        if (args.len == 1 and isBorrowedPathConstructor(owner, last_str))
+            return try self.borrowedConstructor(owner, (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal()));
+        if (std.mem.eql(u8, owner, "String") or std.mem.eql(u8, owner, "OsString") or std.mem.eql(u8, owner, "PathBuf")) {
+            const string = if (std.mem.eql(u8, owner, "String")) try self.tctx.internString(self.gpa) else try self.tctx.internOwnedBuffer(self.gpa, try self.ws.interner.intern(self.gpa, owner));
+            if (std.mem.eql(u8, last_str, "new")) return try self.newBuffer(string);
+            if (args.len == 1 and std.mem.eql(u8, last_str, "with_capacity")) {
+                const cap = (try lowerArgument(self, args[0], typeck.TY_USIZE) orelse return try self.poisonVal());
+                const buf = try self.newBuffer(string);
+                _ = try self.reserveVec(buf, typeck.TY_U8, try self.toScalar(cap));
+                return buf;
+            }
+            if (args.len == 1 and std.mem.eql(u8, last_str, "from")) {
+                const input_buf = (try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal());
+                if (input_buf.kind == .agg_ptr and std.mem.eql(u8, owner, "PathBuf")) {
+                    const os_ty = try self.tctx.internOwnedBuffer(self.gpa, try self.ws.interner.intern(self.gpa, "OsString"));
+                    if (input_buf.ty == os_ty) return .{ .kind = .agg_ptr, .ty = string, .val = input_buf.val };
+                }
+                return try self.copyBuffer(string, input_buf);
+            }
+            if (args.len == 1 and ((std.mem.eql(u8, owner, "String") and std.mem.eql(u8, last_str, "from_utf8_unchecked")) or
+                (std.mem.eql(u8, owner, "OsString") and std.mem.eql(u8, last_str, "from_vec"))))
+            {
+                // Only String requires a UTF-8 guarantee. Both conversions move the buffer.
+                const bytes_ty = try self.tctx.internVec(self.gpa, typeck.TY_U8);
+                const vec = (try lowerArgument(self, args[0], bytes_ty) orelse return try self.poisonVal());
+                if (vec.ty != bytes_ty or vec.kind != .agg_ptr) return error.UnsupportedConstruct;
+                return .{ .kind = .agg_ptr, .ty = string, .val = vec.val };
+            }
+            if (args.len == 1 and std.mem.eql(u8, owner, "String") and std.mem.eql(u8, last_str, "from_utf8_lossy"))
+                return try self.lossyUtf8(try self.coerceToByteSlice((try lowerArgument(self, args[0], typeck.TY_ERROR) orelse return try self.poisonVal())));
+            if (args.len == 1 and std.mem.eql(u8, owner, "String") and std.mem.eql(u8, last_str, "from_utf8")) {
+                const bytes_ty = try self.tctx.internVec(self.gpa, typeck.TY_U8);
+                const vec = (try lowerArgument(self, args[0], bytes_ty) orelse return try self.poisonVal());
+                if (vec.ty != bytes_ty or vec.kind != .agg_ptr) return error.UnsupportedConstruct;
+                const bytes = try self.coerceToByteSlice(vec);
+                const valid = try self.b.call(try ensureValidateUtf8Fn(self.gpa, self.out), .u64, &.{ bytes.val, bytes.len });
+                const slot = try self.emitEntryAlloca(32, 8);
+                try self.b.store64(slot, try self.b.cmp(.cmp_eq, valid, try self.b.constU64(0)), 0);
+                // Both variants own the original allocation, including its capacity.
+                try self.b.store64(slot, bytes.val, 8);
+                try self.b.store64(slot, bytes.len, 16);
+                try self.b.store64(slot, try self.b.load64(vec.val, 16), 24);
+                const failure = try self.tctx.internOwnedBuffer(self.gpa, try self.ws.interner.intern(self.gpa, "std::string::FromUtf8Error"));
+                return .{ .kind = .agg_ptr, .ty = try self.tctx.internResult(self.gpa, string, failure), .val = slot };
+            }
+        }
+    }
+
+    return null;
+}
