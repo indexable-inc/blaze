@@ -10,6 +10,11 @@ use crate::slice::sort::shared::smallsort::insertion_sort_shift_left;
 use crate::{cfg_select, intrinsics, slice};
 
 pub(crate) mod heapsort;
+#[cfg(all(
+    target_arch = "aarch64",
+    not(any(feature = "optimize_for_size", target_pointer_width = "16"))
+))]
+mod primitive;
 pub(crate) mod quicksort;
 
 /// Unstable sort called ipnsort by Lukas Bergdoll and Orson Peters.
@@ -40,6 +45,11 @@ where
             heapsort::heapsort(v, is_less);
         }
         _ => {
+            #[cfg(target_arch = "aarch64")]
+            if primitive::try_sort_primitive(v, is_less) {
+                return;
+            }
+
             // More advanced sorting methods than insertion sort are faster if called in
             // a hot loop for small inputs, but for general-purpose code the small
             // binary size of insertion sort is more important. The instruction cache in

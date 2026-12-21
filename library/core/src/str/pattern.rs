@@ -1370,6 +1370,9 @@ struct TwoWaySearcher {
     /// it's a 64-bit "fingerprint" where each set bit `j` corresponds
     /// to a (byte & 63) == j present in the needle.
     byteset: u64,
+    /// Second probe for the packed pair. The first is always at offset zero.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    pair_offset: usize,
 
     // variables
     position: usize,
@@ -1453,8 +1456,83 @@ struct TwoWaySearcher {
     for reverse search, chosen instead so that |v'| < period(x).
 
 */
+/// Count candidate starts ruled out from the requested end. Leave any partial
+/// vector for Two-Way, which also verifies the first surviving candidate.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+#[inline]
+fn neon_packed_pair_find<const BACK: bool>(
+    haystack: &[u8],
+    needle: &[u8],
+    offset: usize,
+) -> usize {
+    use crate::arch::aarch64::{vandq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+
+    // SAFETY: This function is only compiled with NEON enabled.
+    let (first, second) = unsafe { (vdupq_n_u8(needle[0]), vdupq_n_u8(needle[offset])) };
+    let starts = haystack.len().saturating_sub(needle.len() - 1);
+    let ptr = haystack.as_ptr();
+    let mut skipped = 0;
+
+    // 64-byte unrolled loop: 4x pair probes with a single horizontal vmaxvq_u8 check.
+    while starts - skipped >= 64 {
+        let base = if BACK { starts - skipped - 64 } else { skipped };
+        // SAFETY: base + 64 <= starts and offset < needle.len(), so every 16-byte
+        // load at base + k and base + k + offset stays within haystack.
+        let (m0, m1, m2, m3) = unsafe {
+            let p = ptr.add(base);
+            let q = p.add(offset);
+            let m0 = vandq_u8(vceqq_u8(vld1q_u8(p), first), vceqq_u8(vld1q_u8(q), second));
+            let m1 = vandq_u8(
+                vceqq_u8(vld1q_u8(p.add(16)), first),
+                vceqq_u8(vld1q_u8(q.add(16)), second),
+            );
+            let m2 = vandq_u8(
+                vceqq_u8(vld1q_u8(p.add(32)), first),
+                vceqq_u8(vld1q_u8(q.add(32)), second),
+            );
+            let m3 = vandq_u8(
+                vceqq_u8(vld1q_u8(p.add(48)), first),
+                vceqq_u8(vld1q_u8(q.add(48)), second),
+            );
+            (m0, m1, m2, m3)
+        };
+        // SAFETY: This function is only compiled with NEON enabled.
+        if unsafe { vmaxvq_u8(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) } != 0 {
+            let chunks = if BACK { [m3, m2, m1, m0] } else { [m0, m1, m2, m3] };
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let mask = memchr::movemask_neon(chunk);
+                if mask != 0 {
+                    let zeros = if BACK { mask.leading_zeros() } else { mask.trailing_zeros() };
+                    return skipped + idx * 16 + (zeros >> 2) as usize;
+                }
+            }
+        }
+        skipped += 64;
+    }
+
+    while starts - skipped >= 16 {
+        let pos = if BACK { starts - skipped - 16 } else { skipped };
+        // SAFETY: pos + 16 <= starts and offset < needle.len() (indexed above),
+        // so even the second load ends at or before haystack.len().
+        let mask = unsafe {
+            let p = ptr.add(pos);
+            let a = vceqq_u8(vld1q_u8(p), first);
+            let b = vceqq_u8(vld1q_u8(p.add(offset)), second);
+            memchr::movemask_neon(vandq_u8(a, b))
+        };
+        if mask != 0 {
+            let zeros = if BACK { mask.leading_zeros() } else { mask.trailing_zeros() };
+            return skipped + (zeros >> 2) as usize;
+        }
+        skipped += 16;
+    }
+    skipped
+}
+
 impl TwoWaySearcher {
     fn new(needle: &[u8], end: usize) -> TwoWaySearcher {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        let pair_offset = needle.iter().rposition(|&b| b != needle[0]).unwrap_or(needle.len() - 1);
         let (crit_pos_false, period_false) = TwoWaySearcher::maximal_suffix(needle, false);
         let (crit_pos_true, period_true) = TwoWaySearcher::maximal_suffix(needle, true);
 
@@ -1494,6 +1572,8 @@ impl TwoWaySearcher {
                 crit_pos_back,
                 period,
                 byteset: Self::byteset_create(&needle[..period]),
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                pair_offset,
 
                 position: 0,
                 end,
@@ -1513,6 +1593,8 @@ impl TwoWaySearcher {
                 crit_pos_back: crit_pos,
                 period: cmp::max(crit_pos, needle.len() - crit_pos) + 1,
                 byteset: Self::byteset_create(needle),
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                pair_offset,
 
                 position: 0,
                 end,
@@ -1545,7 +1627,29 @@ impl TwoWaySearcher {
         // `next()` uses `self.position` as its cursor
         let old_pos = self.position;
         let needle_last = needle.len() - 1;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        let mut probes_left = 8;
         'search: loop {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            if probes_left > 0
+                && needle.len() >= 2
+                && (long_period || self.memory == 0)
+                && haystack.len().saturating_sub(self.position) >= needle.len() + 15
+            {
+                // Memory is already empty. Only spend budget on dense false positives
+                // so sparse hits in large haystacks stay vectorized while adversarial
+                // inputs fall back to linear-time Two-Way.
+                let skipped = neon_packed_pair_find::<false>(
+                    &haystack[self.position..],
+                    needle,
+                    self.pair_offset,
+                );
+                if skipped < 64 {
+                    probes_left -= 1;
+                }
+                self.position += skipped;
+            }
+
             // Check that we have room to search in
             // position + needle_last can not overflow if we assume slices
             // are bounded by isize's range.
@@ -1640,7 +1744,28 @@ impl TwoWaySearcher {
         // `next_back()` uses `self.end` as its cursor -- so that `next()` and `next_back()`
         // are independent.
         let old_end = self.end;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        let mut probes_left = 8;
         'search: loop {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            if probes_left > 0
+                && needle.len() >= 2
+                && (long_period || self.memory_back == needle.len())
+                && self.end >= needle.len() + 16
+            {
+                // As in next(), never skip while retaining a partial match, and only
+                // spend budget on dense false positives.
+                let skipped = neon_packed_pair_find::<true>(
+                    &haystack[..self.end],
+                    needle,
+                    self.pair_offset,
+                );
+                if skipped < 64 {
+                    probes_left -= 1;
+                }
+                self.end -= skipped;
+            }
+
             // Check that we have room to search in
             // end - needle.len() will wrap around when there is no more room,
             // but due to slice length limits it can never wrap all the way back

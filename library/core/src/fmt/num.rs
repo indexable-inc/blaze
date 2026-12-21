@@ -5,6 +5,53 @@ use crate::mem::MaybeUninit;
 use crate::num::imp::fmt as numfmt;
 use crate::{fmt, str};
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little",
+    not(feature = "optimize_for_size")
+))]
+mod hex {
+    use super::MaybeUninit;
+    use crate::arch::aarch64::{
+        vand_u8, vcombine_u8, vdup_n_u8, vld1_u8, vld1q_u8, vqtbl1q_u8, vshr_n_u8, vst1q_u8,
+        vzip1_u8, vzip2_u8,
+    };
+
+    #[inline]
+    pub(super) fn hex_u64_neon(val: u64, lut: &[u8; 16], buf: &mut [MaybeUninit<u8>; 16]) -> usize {
+        let bytes = val.to_be_bytes();
+        // SAFETY: NEON is enabled. The unaligned loads read exactly the 8 and 16
+        // bytes of their arrays, and the store initializes all 16 output bytes.
+        unsafe {
+            let data = vld1_u8(bytes.as_ptr());
+            let hi = vshr_n_u8::<4>(data);
+            let lo = vand_u8(data, vdup_n_u8(0x0f));
+            let nibbles = vcombine_u8(vzip1_u8(hi, lo), vzip2_u8(hi, lo));
+            let digits = vqtbl1q_u8(vld1q_u8(lut.as_ptr()), nibbles);
+            vst1q_u8(buf.as_mut_ptr().cast(), digits);
+        }
+        // Keep one digit even for zero.
+        ((val | 1).leading_zeros() as usize) >> 2
+    }
+
+    #[inline]
+    pub(super) fn hex_u128_neon(
+        val: u128,
+        lut: &[u8; 16],
+        buf: &mut [MaybeUninit<u8>; 32],
+    ) -> usize {
+        let (halves, _) = buf.as_chunks_mut::<16>();
+        let low_offset = hex_u64_neon(val as u64, lut, &mut halves[1]);
+        if val <= u64::MAX as u128 {
+            return 16 + low_offset;
+        }
+        // The low half retains all its leading zeroes.
+        hex_u64_neon((val >> 64) as u64, lut, &mut halves[0]);
+        ((val | 1).leading_zeros() as usize) >> 2
+    }
+}
+
 /// Formatting of integers with a non-decimal radix.
 macro_rules! radix_integer {
     (fmt::$Trait:ident for $Signed:ident and $Unsigned:ident, $prefix:literal, $dig_tab:literal) => {
@@ -22,6 +69,28 @@ macro_rules! radix_integer {
                 const DIG_TAB: &[u8] = $dig_tab;
                 const BASE: $Unsigned = DIG_TAB.len() as $Unsigned;
                 const MAX_DIG_N: usize = $Unsigned::MAX.ilog(BASE) as usize + 1;
+
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little",
+                    not(feature = "optimize_for_size")
+                ))]
+                if let Some(lut) = DIG_TAB.as_array::<16>() {
+                    // SAFETY: Both helpers initialize the returned suffix with ASCII
+                    // table entries, skipping any unwritten high half.
+                    if $Unsigned::BITS <= 64 {
+                        let mut buf = [MaybeUninit::uninit(); 16];
+                        let offset = hex::hex_u64_neon(*self as u64, lut, &mut buf);
+                        let digits = unsafe { slice_buffer_to_str(&buf, offset) };
+                        return f.pad_integral(true, $prefix, digits);
+                    } else {
+                        let mut buf = [MaybeUninit::uninit(); 32];
+                        let offset = hex::hex_u128_neon(*self as u128, lut, &mut buf);
+                        let digits = unsafe { slice_buffer_to_str(&buf, offset) };
+                        return f.pad_integral(true, $prefix, digits);
+                    }
+                }
 
                 // Buffer digits of self with right alignment.
                 let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DIG_N];
@@ -118,6 +187,166 @@ unsafe fn slice_buffer_to_str(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
     unsafe { str::from_utf8_unchecked(written.assume_init_ref()) }
 }
 
+#[cfg(not(feature = "optimize_for_size"))]
+mod decimal {
+    use super::{DECIMAL_PAIRS, MaybeUninit, write_quad};
+    use crate::ptr;
+
+    // For each reciprocal m = ceil(2^s / d), even u32::MAX * (m*d - 2^s)
+    // is less than 2^s. The rounding error cannot carry into the quotient.
+    #[inline(always)]
+    fn split_oct(n: u32) -> (u32, u32) {
+        let hi = ((n as u64 * 0xD1B7_1759) >> 45) as u32;
+        (hi, n - hi * 10_000)
+    }
+
+    /// Writes `pair` (`0..100`) as two ASCII digits at `dst`.
+    ///
+    /// # Safety
+    /// `pair < 100` and `dst` must be valid for 2 writes.
+    #[inline(always)]
+    unsafe fn write_pair_ptr(dst: *mut u8, pair: u32) {
+        debug_assert!(pair < 100);
+        // SAFETY: `pair < 100`, so `pair * 2 + 2 <= 200 == DECIMAL_PAIRS.len()`.
+        unsafe {
+            crate::hint::assert_unchecked(pair < 100);
+            ptr::copy_nonoverlapping(DECIMAL_PAIRS.as_ptr().add(pair as usize * 2), dst, 2);
+        }
+    }
+
+    /// Writes `quad` (`0..10_000`) as four ASCII digits at `dst`.
+    ///
+    /// # Safety
+    /// `quad < 10_000` and `dst` must be valid for 4 writes.
+    #[inline(always)]
+    unsafe fn write_quad_ptr(dst: *mut u8, quad: u32) {
+        debug_assert!(quad < 10_000);
+        let hi = (quad * 5243) >> 19;
+        let lo = quad - hi * 100;
+        // SAFETY: Both `hi` and `lo` are `< 100`, and `dst` is valid for 4 writes.
+        unsafe {
+            write_pair_ptr(dst, hi);
+            write_pair_ptr(dst.add(2), lo);
+        }
+    }
+
+    /// Writes `oct` (`0..100_000_000`) as eight ASCII digits at `dst`.
+    ///
+    /// # Safety
+    /// `oct < 100_000_000` and `dst` must be valid for 8 writes.
+    #[inline(always)]
+    unsafe fn write_oct_ptr(dst: *mut u8, oct: u32) {
+        debug_assert!(oct < 100_000_000);
+        let (hi, lo) = split_oct(oct);
+        // SAFETY: Both `hi` and `lo` are `< 10_000`, and `dst` is valid for 8 writes.
+        unsafe {
+            write_quad_ptr(dst, hi);
+            write_quad_ptr(dst.add(4), lo);
+        }
+    }
+
+    /// Writes `oct` (`0..100_000_000`) as eight ASCII digits into `buf`.
+    ///
+    /// # Safety
+    /// `oct` must be below `100_000_000` and `buf` must have length `8`.
+    #[inline(always)]
+    pub(super) unsafe fn write_oct(buf: &mut [MaybeUninit<u8>], oct: u32) {
+        debug_assert!(oct < 100_000_000 && buf.len() == 8);
+        let (hi, lo) = split_oct(oct);
+        // SAFETY: Caller guarantees `oct < 100_000_000` and `buf.len() == 8`.
+        unsafe {
+            crate::hint::assert_unchecked(hi < 10_000 && lo < 10_000 && buf.len() == 8);
+            write_quad(buf.get_unchecked_mut(..4), hi as u64);
+            write_quad(buf.get_unchecked_mut(4..8), lo as u64);
+        }
+    }
+
+    /// Writes `n < 10_000` right-aligned ending at `base.add(end)`.
+    ///
+    /// # Safety
+    /// `n < 10_000` and `end` must be large enough for `n`'s decimal digits in `base`.
+    #[inline(always)]
+    unsafe fn fmt_u32_small_ptr(mut n: u32, base: *mut u8, mut end: usize) -> usize {
+        debug_assert!(n < 10_000);
+        if n >= 100 {
+            let hi = (n * 5243) >> 19;
+            end -= 2;
+            // SAFETY: Caller guarantees sufficient space before `end` for all digits.
+            unsafe { write_pair_ptr(base.add(end), n - hi * 100) };
+            n = hi;
+        }
+        if n < 10 {
+            end -= 1;
+            // SAFETY: Caller guarantees sufficient space before `end` for all digits.
+            unsafe { base.add(end).write(b'0' + n as u8) };
+        } else {
+            end -= 2;
+            // SAFETY: `n < 100` and caller guarantees sufficient space.
+            unsafe { write_pair_ptr(base.add(end), n) };
+        }
+        end
+    }
+
+    /// Formats `n` right-aligned ending at `buf[end]`.
+    ///
+    /// # Safety
+    /// `buf` must have at least enough room before `end` to hold all decimal digits of `n`.
+    #[inline(always)]
+    pub(super) unsafe fn fmt_u32_into(n: u32, buf: &mut [MaybeUninit<u8>], end: usize) -> usize {
+        let base = buf.as_mut_ptr().cast::<u8>();
+        if n < 10_000 {
+            // SAFETY: Caller guarantees room for all digits of `n`.
+            unsafe { fmt_u32_small_ptr(n, base, end) }
+        } else if n < 100_000_000 {
+            let (hi, lo) = split_oct(n);
+            // SAFETY: `n >= 10_000`, so at least 5 bytes fit before `end`.
+            unsafe {
+                write_quad_ptr(base.add(end - 4), lo);
+                fmt_u32_small_ptr(hi, base, end - 4)
+            }
+        } else {
+            let hi = ((n as u64 * 0xABCC_7712) >> 58) as u32;
+            // SAFETY: `n >= 100_000_000`, so at least 9 bytes fit before `end`.
+            unsafe {
+                write_oct_ptr(base.add(end - 8), n - hi * 100_000_000);
+                fmt_u32_small_ptr(hi, base, end - 8)
+            }
+        }
+    }
+
+    /// Formats `n` right-aligned ending at `buf[buf.len()]`.
+    ///
+    /// # Safety
+    /// `buf` must have room for all decimal digits of `n`.
+    #[inline(always)]
+    pub(super) unsafe fn fmt_u64_into(n: u64, buf: &mut [MaybeUninit<u8>]) -> usize {
+        let end = buf.len();
+        if n < 100_000_000 {
+            // SAFETY: Caller guarantees room for all digits of `n`.
+            return unsafe { fmt_u32_into(n as u32, buf, end) };
+        }
+        let base = buf.as_mut_ptr().cast::<u8>();
+        let hi = n / 100_000_000;
+        let lo8 = (n - hi * 100_000_000) as u32;
+        if hi < 100_000_000 {
+            // SAFETY: `n >= 10^8` so `end >= 9` and room exists for `hi` + 8 digits.
+            unsafe {
+                write_oct_ptr(base.add(end - 8), lo8);
+                return fmt_u32_into(hi as u32, buf, end - 8);
+            }
+        }
+        // `n >= 10^16`: split `hi` (<= 184_467_440_737) by 10^8 while writing `lo8`.
+        let top = (hi / 100_000_000) as u32;
+        let mid8 = (hi - (top as u64) * 100_000_000) as u32;
+        // SAFETY: `n >= 10^16` so `end >= 17` and `top <= 1844 < 10_000`.
+        unsafe {
+            write_oct_ptr(base.add(end - 8), lo8);
+            write_oct_ptr(base.add(end - 16), mid8);
+            fmt_u32_small_ptr(top, base, end - 16)
+        }
+    }
+}
+
 macro_rules! impl_Display {
     ($($Signed:ident, $Unsigned:ident),* ; as $T:ident into $fmt_fn:ident) => {
 
@@ -188,68 +417,14 @@ macro_rules! impl_Display {
             }
 
             unsafe fn _fmt_inner(self, buf: &mut [MaybeUninit::<u8>]) -> usize {
-                // Count the number of bytes in buf that are not initialized.
-                let mut offset = buf.len();
-                // Consume the least-significant decimals from a working copy.
-                let mut remain = self;
-
-                // Format per four digits from the lookup table.
-                // Four digits need a 16-bit $Unsigned or wider.
-                while size_of::<Self>() > 1 && remain > 999.try_into().expect("branch is not hit for types that cannot fit 999 (u8)") {
-                    // SAFETY: All of the decimals fit in buf due to MAX_DEC_N
-                    // and the while condition ensures at least 4 more decimals.
-                    unsafe { core::hint::assert_unchecked(offset >= 4) }
-                    // SAFETY: The offset counts down from its initial buf.len()
-                    // without underflow due to the previous precondition.
-                    unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
-                    offset -= 4;
-
-                    // pull two pairs
-                    let scale: Self = 1_00_00.try_into().expect("branch is not hit for types that cannot fit 1E4 (u8)");
-                    let quad = remain % scale;
-                    remain /= scale;
-                    let pair1 = (quad / 100) as usize;
-                    let pair2 = (quad % 100) as usize;
-                    buf[offset + 0].write(DECIMAL_PAIRS[pair1 * 2 + 0]);
-                    buf[offset + 1].write(DECIMAL_PAIRS[pair1 * 2 + 1]);
-                    buf[offset + 2].write(DECIMAL_PAIRS[pair2 * 2 + 0]);
-                    buf[offset + 3].write(DECIMAL_PAIRS[pair2 * 2 + 1]);
+                // SAFETY: Caller guarantees `buf` is big enough for all digits of `self`.
+                unsafe {
+                    if Self::BITS <= 32 {
+                        decimal::fmt_u32_into(self as u32, buf, buf.len())
+                    } else {
+                        decimal::fmt_u64_into(self as u64, buf)
+                    }
                 }
-
-                // Format per two digits from the lookup table.
-                if remain > 9 {
-                    // SAFETY: All of the decimals fit in buf due to MAX_DEC_N
-                    // and the if condition ensures at least 2 more decimals.
-                    unsafe { core::hint::assert_unchecked(offset >= 2) }
-                    // SAFETY: The offset counts down from its initial buf.len()
-                    // without underflow due to the previous precondition.
-                    unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
-                    offset -= 2;
-
-                    let pair = (remain % 100) as usize;
-                    remain /= 100;
-                    buf[offset + 0].write(DECIMAL_PAIRS[pair * 2 + 0]);
-                    buf[offset + 1].write(DECIMAL_PAIRS[pair * 2 + 1]);
-                }
-
-                // Format the last remaining digit, if any.
-                if remain != 0 || self == 0 {
-                    // SAFETY: All of the decimals fit in buf due to MAX_DEC_N
-                    // and the if condition ensures (at least) 1 more decimals.
-                    unsafe { core::hint::assert_unchecked(offset >= 1) }
-                    // SAFETY: The offset counts down from its initial buf.len()
-                    // without underflow due to the previous precondition.
-                    unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
-                    offset -= 1;
-
-                    // Either the compiler sees that remain < 10, or it prevents
-                    // a boundary check up next.
-                    let last = (remain & 15) as usize;
-                    buf[offset].write(DECIMAL_PAIRS[last * 2 + 1]);
-                    // not used: remain = 0;
-                }
-
-                offset
             }
         }
 
@@ -876,27 +1051,40 @@ unsafe fn enc_16lsd<const OFFSET: usize>(buf: &mut [MaybeUninit<u8>], n: u64) {
         core::hint::assert_unchecked(OFFSET + 16 <= buf.len());
     }
 
-    // Peel four digits at a time from right to left (12345678 -> 1234 | 5678).
-    // Since 10_000 is constant, LLVM replaces each division with multiply or shift.
-    let mut remain = n;
-
-    for quad_index in (1..4).rev() {
-        let quad = remain % 1_00_00;
-        remain /= 1_00_00;
-
-        // SAFETY: `OFFSET + quad_index * 4` starts one of the four
-        // non-overlapping four-byte regions proven in bounds above.
+    #[cfg(not(feature = "optimize_for_size"))]
+    {
+        let hi = n / 100_000_000;
+        let lo = n - hi * 100_000_000;
+        // SAFETY: `n < 10^16` so `hi < 10^8` and `lo < 10^8`, and `OFFSET + 16 <= buf.len()`.
         unsafe {
-            write_quad(
-                buf.get_unchecked_mut(OFFSET + quad_index * 4..OFFSET + (quad_index + 1) * 4),
-                quad,
-            );
+            decimal::write_oct(buf.get_unchecked_mut(OFFSET..OFFSET + 8), hi as u32);
+            decimal::write_oct(buf.get_unchecked_mut(OFFSET + 8..OFFSET + 16), lo as u32);
         }
     }
+    #[cfg(feature = "optimize_for_size")]
+    {
+        // Peel four digits at a time from right to left (12345678 -> 1234 | 5678).
+        // Since 10_000 is constant, LLVM replaces each division with multiply or shift.
+        let mut remain = n;
 
-    // SAFETY: OFFSET starts the first four-byte region proven in bounds above.
-    unsafe {
-        write_quad(buf.get_unchecked_mut(OFFSET..OFFSET + 4), remain);
+        for quad_index in (1..4).rev() {
+            let quad = remain % 1_00_00;
+            remain /= 1_00_00;
+
+            // SAFETY: `OFFSET + quad_index * 4` starts one of the four
+            // non-overlapping four-byte regions proven in bounds above.
+            unsafe {
+                write_quad(
+                    buf.get_unchecked_mut(OFFSET + quad_index * 4..OFFSET + (quad_index + 1) * 4),
+                    quad,
+                );
+            }
+        }
+
+        // SAFETY: OFFSET starts the first four-byte region proven in bounds above.
+        unsafe {
+            write_quad(buf.get_unchecked_mut(OFFSET..OFFSET + 4), remain);
+        }
     }
 }
 

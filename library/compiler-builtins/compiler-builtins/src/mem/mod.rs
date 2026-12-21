@@ -7,6 +7,16 @@
 
 // memcpy/memmove/memset have optimized implementations on some architectures
 #[cfg_attr(all(feature = "arch", target_arch = "x86_64"), path = "x86_64.rs")]
+#[cfg_attr(
+    all(
+        feature = "arch",
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(target_feature = "strict-align"),
+    ),
+    path = "aarch64.rs"
+)]
 mod impls;
 
 #[cfg(any(windows, target_os = "uefi"))]
