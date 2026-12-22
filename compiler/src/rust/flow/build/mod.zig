@@ -148,7 +148,7 @@ const Builder = struct {
         if (n == 0 or s.cleanup.items.len == 0) return .resume_;
         return if (s.cleanup.items[@backingInt(s.active.items[n - 1])]) |b| .{ .cleanup = b } else .resume_;
     }
-    fn activate(s: *Builder, l: g.Local, o: O) !void {
+    pub fn activate(s: *Builder, l: g.Local, o: O) !void {
         if (s.facts.behavior.count() != 0) {
             var whole = [_]teardown.Part{.{ .place = .of(l) }};
             var parts = try teardown.parts(s, l);
