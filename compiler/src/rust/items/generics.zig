@@ -1,5 +1,6 @@
 //! Generic parameter numbering and function lifetime classification.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
@@ -205,7 +206,7 @@ fn Uses(comptime Q: type) type {
         elided: u32 = 0,
         small: [8]struct { name: ids.Symbol, value: Use } = undefined,
         len: usize = 0,
-        spill: std.AutoHashMapUnmanaged(ids.Symbol, Use) = .empty,
+        spill: IdMap(ids.Symbol, Use) = .empty,
         text: []const ids.Symbol = undefined,
         t: *const tree.Tree = undefined,
 

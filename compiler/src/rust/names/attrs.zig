@@ -1,6 +1,7 @@
 //! Expand conditional attributes before committing effects. A cfg emitted
 //! late in the list can remove every earlier attribute on the same owner.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const tree = @import("../syntax/tree.zig");
 const ids = @import("../ids.zig");
 const defs = @import("defs.zig");
@@ -39,6 +40,8 @@ pub const Attrs = struct {
     builtin: ?ids.Symbol = null,
 };
 
+const known = @import("../symbols.zig").known;
+
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -73,8 +76,9 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
         const path = t.as(.path, attr.path);
         if (path.global == .no and path.segments.len == 1) {
             const start = @backingInt(t.token(t.list(path.segments)[0]));
-            const name = v.word(start);
-            if (eq(name, "cfg") or eq(name, "cfg_attr")) {
+            const word = v.tokens.text[start];
+            if (word == known("cfg") or word == known("cfg_attr")) {
+                const name = v.word(start);
                 ranges.clearRetainingCapacity();
                 const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges) catch |err| {
                     switch (err) {
@@ -86,7 +90,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
                     return null;
                 };
                 if (!keep) return null;
-                if (eq(name, "cfg_attr")) {
+                if (word == known("cfg_attr")) {
                     for (ranges.items) |r| {
                         const node = synthetic(c.a, t, v, attr.inner, r) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
@@ -110,7 +114,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
         out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
         if (out_gate.* != null) return null;
     }
-    var helpers: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
+    var helpers: IdMap(ids.Symbol, void) = .empty;
     var out: Attrs = .{};
     for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
@@ -144,7 +148,7 @@ pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
         at = i + 1;
         const x = t.as(.attr, @fromBackingInt(@as(u32, @intCast(i))));
         const path = t.as(.path, x.path);
-        if (path.segments.len != 1 or !eq(v.word(@backingInt(t.token(t.list(path.segments)[0]))), "cfg_attr")) continue;
+        if (path.segments.len != 1 or v.tokens.text[@backingInt(t.token(t.list(path.segments)[0]))] != known("cfg_attr")) continue;
         n += std.mem.countScalar(@import("../syntax/tokens.zig").Tag, v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)], .comma);
     }
     return n;
@@ -198,14 +202,15 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const path = t.as(.path, attr.path);
     const segments = t.list(path.segments);
     if (segments.len == 0) return c.fault(at, .invalid_attribute, "attribute path");
+    const word = v.tokens.text[@backingInt(t.token(segments[0]))];
     const name = v.word(@backingInt(t.token(segments[0])));
     const start = @backingInt(attr.args.start);
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
-        const effect = if (path.global == .no and segments.len == 2 and eq(name, "blaze")) @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
+        const effect = if (path.global == .no and segments.len == 2 and word == known("blaze")) @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
         // Sources written for the older compiler still opt in; the widths are always on.
-        const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
+        const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and word == known("blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
         if (effect) |m| {
             if (m == .linear or m == .must_handle) c.obligations = true;
             if (m == .drop_with) {
@@ -213,19 +218,19 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 out.lang = try c.symbols.intern("drop_with");
             }
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (widths or isTool(name) or c.builtins.attributes.tools.contains(name)) {
+        } else if (widths or isTool(word) or c.builtins.attributes.tools.contains(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
         }
         return;
     }
-    const transparency = eq(name, "rustc_macro_transparency");
-    const limit = eq(name, "recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
-    if (limit or transparency or eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
+    const transparency = word == known("rustc_macro_transparency");
+    const limit = word == known("recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
+    if (limit or transparency or word == known("path") or word == known("lang") or word == known("rustc_diagnostic_item")) {
         if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
         const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
-        if (r.end - r.start != 1 and !limit and !transparency and !eq(name, "path")) {
+        if (r.end - r.start != 1 and !limit and !transparency and word != known("path")) {
             out.deferred = true;
             return;
         }
@@ -241,44 +246,44 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         } else if (transparency) {
             if (out.transparency != null) return c.fault(at, .duplicate, name);
             out.transparency = std.meta.stringToEnum(Transparency, value) orelse return c.fault(at, .invalid_attribute, name);
-        } else if (eq(name, "path")) {
+        } else if (word == known("path")) {
             if (out.path != null) return c.fault(at, .duplicate, name);
             out.path = value;
         } else {
-            const slot = if (eq(name, "lang")) &out.lang else &out.diagnostic;
+            const slot = if (word == known("lang")) &out.lang else &out.diagnostic;
             if (slot.* != null) return c.fault(at, .duplicate, name);
             slot.* = try c.symbols.intern(value);
         }
         return;
     }
-    if (eq(name, "no_std")) out.no_std = true;
-    if (eq(name, "no_core")) out.no_core = true;
-    if (eq(name, "no_implicit_prelude")) out.no_implicit_prelude = true;
-    if (eq(name, "prelude_import")) {
+    if (word == known("no_std")) out.no_std = true;
+    if (word == known("no_core")) out.no_core = true;
+    if (word == known("no_implicit_prelude")) out.no_implicit_prelude = true;
+    if (word == known("prelude_import")) {
         out.prelude_import = true;
         return;
     }
-    if (eq(name, "stable")) {
+    if (word == known("stable")) {
         out.stability = .stable;
         return;
     }
-    if (eq(name, "unstable") or eq(name, "feature")) {
+    if (word == known("unstable") or word == known("feature")) {
         if (end <= start or tags[start] != .l_paren or v.mate[start] != end - 1) return c.fault(at, .invalid_attribute, name);
         var i = start + 1;
-        if (eq(name, "feature")) {
+        if (word == known("feature")) {
             while (i < end - 1) : (i += 2) {
                 if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
-                try out.features.append(c.a, try c.symbols.intern(v.word(i)));
+                try out.features.append(c.a, v.tokens.text[i]);
             }
             return;
         }
-        while (i + 2 < end) : (i += 1) if (eq(v.word(i), "feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
+        while (i + 2 < end) : (i += 1) if (v.tokens.text[i] == known("feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
             out.stability = .{ .unstable = try c.symbols.intern(std.mem.trim(u8, v.word(i + 2), "\"")) };
             return;
         };
         return c.fault(at, .invalid_attribute, name);
     }
-    if (eq(name, "rustc_builtin_macro")) {
+    if (word == known("rustc_builtin_macro")) {
         if (start == end) {
             out.builtin = .empty;
         } else {
@@ -288,7 +293,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         }
         return;
     }
-    if (eq(name, "register_tool") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root) {
+    if (word == known("register_tool") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root) {
         if (end <= start or tags[start] != .l_paren or v.mate[start] != end - 1) return c.fault(at, .invalid_attribute, name);
         var i = start + 1;
         while (i < end - 1) : (i += 2) {
@@ -298,13 +303,13 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         return;
     }
     // The old spelling of macro_use on a module; it never took arguments.
-    if (eq(name, "macro_escape")) {
+    if (word == known("macro_escape")) {
         if (start != end) return c.fault(at, .invalid_attribute, name);
         out.macro_use = true;
         return;
     }
-    if (eq(name, "macro_use") or eq(name, "macro_export")) {
-        if (eq(name, "macro_use")) {
+    if (word == known("macro_use") or word == known("macro_export")) {
+        if (word == known("macro_use")) {
             if (start == end) {
                 out.macro_use = true;
                 return;
@@ -320,7 +325,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         }
         out.macro_export = true;
         if (start == end) return;
-        if (out.macro_export and eq(name, "macro_export") and tags[start] == .l_paren and v.mate[start] == end - 1) {
+        if (out.macro_export and word == known("macro_export") and tags[start] == .l_paren and v.mate[start] == end - 1) {
             if (end - start == 2) return;
             if ((end - start == 3 or (end - start == 4 and tags[start + 2] == .comma)) and eq(v.word(start + 1), "local_inner_macros")) {
                 out.local_inner_macros = true;
@@ -346,9 +351,9 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
     try c.fault(at, .gap, name);
 }
 
-fn isTool(name: Str) bool {
-    return eq(name, "clippy") or eq(name, "rustfmt") or eq(name, "diagnostic") or
-        eq(name, "rustdoc") or eq(name, "miri") or eq(name, "rust_analyzer");
+fn isTool(word: ids.Symbol) bool {
+    return word == known("clippy") or word == known("rustfmt") or word == known("diagnostic") or
+        word == known("rustdoc") or word == known("miri") or word == known("rust_analyzer");
 }
 
 fn isInert(name: Str) bool {
@@ -454,7 +459,7 @@ test "rust.names generated attributes preserve paths, arguments and safety" {
         try testing.expectEqual(i == 1, segments.len == 2);
         try testing.expectEqualStrings(name, v.word(@backingInt(t.token(segments[segments.len - 1]))));
         try testing.expectEqual(i == 1, attr.args.start == attr.args.end);
-        try testing.expect(isInert(name) or isTool(v.word(r.start)));
+        try testing.expect(isInert(name) or isTool(v.tokens.text[r.start]));
     }
 }
 
