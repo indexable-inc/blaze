@@ -273,7 +273,23 @@ const Walk = struct {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
                 const r = try c.resolvePath(ctx.parent, at, .types, null);
                 try c.record(at, r);
-                if (r.res == .def and c.row(r.res.def).kind == .module) return .{ .restricted = r.res.def };
+                const around: Vis = .{ .restricted = module };
+                if (r.res == .err) return around;
+                const name = c.text(c.symbol(at, c.ast(p.buffer).token(at.node)));
+                if (r.unresolved != 0) {
+                    try c.fault(at, .unresolved_path, name);
+                    return around;
+                }
+                if (r.res != .def or c.row(r.res.def).kind != .module) {
+                    try c.fault(at, .no_module, name);
+                    return around;
+                }
+                var outer = module;
+                while (outer != r.res.def) : (outer = c.row(outer).parent) if (outer == c.table.root) {
+                    try c.fault(at, .unrelated_module, name);
+                    return around;
+                };
+                return .{ .restricted = outer };
             },
         }
         try c.fault(p, .private, "invalid visibility");
