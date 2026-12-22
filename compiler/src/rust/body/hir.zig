@@ -142,6 +142,9 @@ pub const Node = union(enum) {
     pub const Base = union(enum) { none, rest, value: Expr };
 };
 
+/// `value` is a `local` that only `check` can make part of `call`.
+pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
+
 /// What a `with` block puts in scope for its tail; its bindings are the statements before.
 pub const With = struct { witnesses: []const Def, values: []const Local };
 
@@ -234,6 +237,8 @@ pub const Body = struct {
     extra: []const u32,
     params: []const Pat,
     value: Expr,
+    /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
+    capabilities: []const Capability = &.{},
 
     pub fn list(self: *const Body, r: anytype) []const @TypeOf(r).Item {
         return switch (@TypeOf(r).Item) {

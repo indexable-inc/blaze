@@ -266,6 +266,7 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
     const x = q.types.get(sig.sig).sig;
     const y = q.types.get(expected.sig).sig;
     if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
+    if (sig.implicit != expected.implicit) return q.fail(member, "the trait and the impl hide different parameters behind `using`");
     if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
     // The caller proves the hazards the trait names, and no others.
     const named = q.node(decl).item_fn;

@@ -26,7 +26,9 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
                     flags.is_unsafe = !flags.is_safe;
                 }
             }
-            return function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);
+            var result = try function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);
+            result.implicit = q.source(d).tree.hidden(f);
+            return result;
         },
         .expr_closure => |f| {
             c.regions = f.binder.len;

@@ -305,6 +305,7 @@ pub fn finish(c: anytype) !void {
 
 test "rust.ext_types a with scope replaces an impl everywhere or refuses" {
     const check = @import("../../types/solve/source_test.zig").checkIn;
+    const constant = " trait K{const N:u8;} impl K for S{const N:u8=1;} impl V:K for S{const N:u8=2;}";
     const list = " impl<X:Ord> Set<X>{fn new()->Set<X>{loop{}} fn put(&mut self,x:X){}}";
     const Case = struct { []const u8, ?@import("../../body/typed.zig").Code };
     for ([_]Case{
@@ -338,6 +339,13 @@ test "rust.ext_types a with scope replaces an impl everywhere or refuses" {
         .{ "fn f(x:S){with W{let g=|y:&S|need(y); g(&x)}}", null },
         .{ "fn f(x:S){with W{let g=need; g(&x)}}", null },
         .{ "fn f(x:S){with W{let g:fn(&S)=need; g(&x)}}", .witness_unreached },
+        // An object, a constant and a path each pick an impl without a call.
+        .{ "fn f(x:S){with V{let y:&dyn Show=&x;}} impl Show for S{fn show(&self){}} impl V:Show for S{fn show(&self){}} #[lang=\"unsize\"] trait Unsize<X:?Sized>{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<X>{}", .witness_unreached },
+        .{ "fn f()->u8{with V{S::N}}" ++ constant, null },
+        .{ "fn f()->u8{with V{<S as K>::N}}" ++ constant, .witness_unreached },
+        .{ "fn f(x:S)->O{with W{Ord::cmp(&x,&x)}}", null },
+        .{ "fn f(x:S)->O{with W{S::cmp(&x,&x)}}", null },
+        .{ "fn f(x:S)->O{with W{<S as Ord>::cmp(&x,&x)}}", .witness_unreached },
         // The choice ends with the scope.
         .{ "fn f(x:S){with W{need(&x)}; need(&x)}", null },
         .{ "fn f(x:S)->impl Ord{with W{keep(x)}} fn keep<X:Ord>(x:X)->X{x}", .witness_escapes },
@@ -369,6 +377,8 @@ test "rust.ext_types a with scope runs the impl it names" {
         .{ "fn f()->i32{with W{own(S(7))}}", 7 },
         .{ "fn f()->i32{let x=S(6); with W{show(&x)}}", 6 },
         .{ "fn f()->i32{let x=8i32; with N{call(&x)}}", 8 },
+        .{ "fn f()->i32{let x=S(5); with W{S::rank(&x)}}", 5 },
+        .{ "fn f()->i32{let x=S(5); with W{Rank::rank(&x)}}", 5 },
         .{ "fn f()->i32{let x=S(5); with W{let g=|y:&S|y.rank(); g(&x)}}", 5 },
         .{ "fn f()->i32{let a=S(4); let b=S(5); if a==b {1} else {2}}" ++ equal, 2 },
         .{ "fn f()->i32{let a=S(4); let b=S(5); with Always{if a==b {1} else {2}}}" ++ equal, 1 },

@@ -74,6 +74,12 @@ fn columns(c: anytype) anyerror!t.Typed {
     }
     @memmove(c.adjust_at[0..n], c.adjust_at[1..]);
     c.adjust_at[n] = @intCast(adjustments.len);
+    // A call's arguments are checked before the call around it.
+    std.mem.sort(t.Given, c.given.items, {}, struct {
+        fn less(_: void, x: t.Given, y: t.Given) bool {
+            return @backingInt(x.call) < @backingInt(y.call);
+        }
+    }.less);
     const result: t.Typed = .{
         .expr_ty = c.expr_ty,
         .pat_ty = c.pat_ty,
@@ -85,6 +91,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .pat_derefs = c.pat_derefs,
         .adjust_at = c.adjust_at,
         .adjusts = adjustments,
+        .given = c.given.items,
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
@@ -146,6 +153,7 @@ pub fn Context(comptime Q: type) type {
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         scopes: scope.State = .{},
+        given: std.ArrayList(t.Given) = .empty,
         depth: u32 = 0,
         /// Some pattern met an error union, so a match has members to narrow.
         union_patterns: bool = false,

@@ -328,6 +328,13 @@ pub const Tree = struct {
         return self.rows.items(.token)[@backingInt(n)];
     }
 
+    /// How many of a function's last parameters its `using` clause declares.
+    pub fn hidden(self: *const Tree, f: @FieldType(Node, "item_fn")) u32 {
+        const using = f.using.unwrap() orelse return 0;
+        var n: u32 = 0;
+        for (self.list(f.params)) |param| n += @intFromBool(@backingInt(self.token(param)) > @backingInt(using));
+        return n;
+    }
     pub fn list(self: *const Tree, l: List) []const Index {
         return @ptrCast(self.extra.items[l.start..][0..l.len]);
     }

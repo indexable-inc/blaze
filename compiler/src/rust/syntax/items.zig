@@ -128,7 +128,7 @@ pub fn item(p: *P, outer: L) E!I {
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
         const generics = try g.finish(p);
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
-        if (using != .none) return p.fail("`using` parameters are not lowered yet");
+        if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
         if (using != .none) params = try types.usingParameters(p, params);
         const start_row = p.at();
         if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
@@ -186,6 +186,7 @@ pub fn item(p: *P, outer: L) E!I {
             self = try types.ty(p);
         } else if (name != .none) return p.fail("expected `for` in a named impl");
         const generics = try g.finish(p);
+        if (paths.atUsing(p)) return p.fail("an impl cannot take a capability yet; keep it in a field of the type");
         const list = try members(p, &attrs);
         return p.add(at, .{ .item_impl = .{ .attrs = attrs, .vis = vis, .name = name, .flags = f, .generics = generics, .trait = trait, .self = self, .items = list } });
     }

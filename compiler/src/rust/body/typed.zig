@@ -78,11 +78,15 @@ pub const Outlives = struct {
     bound: ty.Region,
 };
 
+pub const Given = struct { call: hir.Expr, value: hir.Expr };
+
 pub const Typed = struct {
     expr_ty: []const ty.Ty,
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
     adjust_at: []const u32,
     adjusts: []const Adjust,
+    /// Arguments that calls take from their scope; by call, then by parameter.
+    given: []const Given = &.{},
     resolution: []const Resolution,
     pat_ty: []const ty.Ty,
     /// Implicit dereferences before the pattern, outermost first. An error union can come
@@ -151,6 +155,9 @@ pub const Code = enum(u16) {
     /// An opaque result type would hide the choice of a `with` scope.
     witness_escapes = 60009,
     not_a_witness = 60010,
+    /// No value in scope has the type of a `using` parameter, or several do.
+    missing_capability = 60011,
+    ambiguous_capability = 60012,
     not_const = 15,
     other = 1,
 };

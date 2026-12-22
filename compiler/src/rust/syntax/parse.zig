@@ -287,6 +287,8 @@ test "rust.syntax editions and unstable item and expression forms" {
         .{ .rust2024, "type X = unsafe<'a> &'a T; type R = i32 is 0..; macro m($x:expr) { $x }" },
         .{ .rust2024, "fn f(){ super let x = const {1}; let f = const move |x| x; let _ = gen { yield x; }; do yeet x; }" },
         .{ .rust2024, "fn f(){ if let A(x) | B(x) = y && let C(z) = x { g(z) } 'a: loop { break 'a; } }" },
+        .{ .rust2024, "fn f(x: A) -> B using mut log: &L, n: N; fn g<T>() where T: X using a: A {} fn f(){ let y = with log = L(1), mut n = 2 { f(x) }; with(y); with[1]; }" },
+        .{ .blaze, "fn eat() using log:Log{} fn f()->i32{with log=l,W,a::V,{read(0)}} fn g(using:u8)->u8{with W{using}; using+with}" },
         .{ .rust2024, "fn f(){ let x: X<Y<T>>=z; let _ = &&x; let _ = |x||y| x+y; let _ = builtin # a(x); }" },
     };
     for (samples) |sample| {
