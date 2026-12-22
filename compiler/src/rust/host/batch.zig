@@ -103,6 +103,7 @@ const Probe = struct {
     a: A,
     registry: []const Registration,
     used: []const bool,
+    lists: A,
     base: *const api.Server,
     scratch: []u8,
 
@@ -111,7 +112,8 @@ const Probe = struct {
         for (p.registry, p.used) |reg, used| if (used) {
             var tmp = std.heap.ArenaAllocator.init(p.a);
             defer tmp.deinit();
-            var s = api.Server{ .a = tmp.allocator(), .spans = &.{}, .unplaced = 1, .roots = p.base.roots, .env = p.base.env };
+            var s = api.Server{ .a = tmp.allocator(), .lists = p.lists, .spans = &.{}, .unplaced = 1, .roots = p.base.roots, .env = p.base.env };
+            defer s.deinit();
             var ids: [2]b.Stream = undefined;
             const args = ids[if (reg.attribute) @as(usize, 0) else 1..];
             const nothing: [8]u8 = @splat(0);
@@ -122,13 +124,14 @@ const Probe = struct {
 };
 
 /// `quiet` silences the process, once all that the calls themselves had to say is said.
-pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused, statics: *Statics, quiet: *const fn () void) !S {
+/// `lists` has to free what is given back, unlike `a`.
+pub fn serve(a: A, lists: A, registry: []const Registration, packet: S, refused: ?Refused, statics: *Statics, quiet: *const fn () void) !S {
     var r = b.Reader{ .rest = packet };
     const count = try r.number(u32);
     if (count == 0 or count > 4096) return error.InvalidMacroBatch;
     var none: [1]u8 = undefined;
     var out: std.ArrayList(u8) = .empty;
-    var base = api.Server{ .a = a, .spans = &.{} };
+    var base = api.Server{ .a = a, .lists = lists, .spans = &.{} };
     const roots = try r.number(u32);
     if (roots == 0 or roots > 129) return error.InvalidMacroRoots;
     const dirs = try a.alloc(S, roots);
@@ -180,7 +183,8 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused,
             loc.variable = try r.number(u32);
             if (loc.variable > n) return error.UnknownBridgeSpan;
         }
-        var s = api.Server{ .a = mem, .spans = spans, .regions = regions, .unplaced = n, .roots = base.roots, .env = base.env };
+        var s = api.Server{ .a = mem, .lists = lists, .spans = spans, .regions = regions, .unplaced = n, .roots = base.roots, .env = base.env };
+        defer s.deinit();
         const attr = !try r.flag();
         if (attr != reg.attribute) return error.InvalidMacroArity;
         var ids: [2]b.Stream = undefined;
@@ -221,7 +225,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused,
     if (r.rest.len != 0) return error.TrailingBridgeData;
     const changed = try a.alloc(bool, count);
     quiet();
-    try statics.judge(&Probe{ .a = a, .registry = registry, .used = used, .base = &base, .scratch = scratch }, changed);
+    try statics.judge(&Probe{ .a = a, .lists = lists, .registry = registry, .used = used, .base = &base, .scratch = scratch }, changed);
     for (flags, changed) |at, yes| out.items[at] = @intFromBool(yes);
     return out.items;
 }
