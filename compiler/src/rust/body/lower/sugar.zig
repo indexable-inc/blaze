@@ -334,3 +334,66 @@ pub fn awaitExpr(b: anytype, i: I, operand: I) Error!h.Node {
     b.arms.items[start] = .{ .pat = slot.pat_id, .guard = .none, .body = loop };
     return .{ .match = .{ .value = future, .arms = .{ .start = start, .len = 1 }, .source = .await_ } };
 }
+
+// Evaluate the entire right side before touching any assignee. Each synthetic
+// binding is consumed once, in source order, even when the places overlap.
+pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node {
+    var lhs = x.lhs;
+    while (b.tree().tag(lhs) == .expr_paren) lhs = b.tree().as(.expr_paren, lhs).value;
+    switch (b.tree().tag(lhs)) {
+        .expr_tuple, .expr_array, .expr_infer, .expr_struct, .expr_call => {},
+        else => return .{ .assign = .{ .lhs = try b.expr(lhs), .rhs = try b.expr(x.rhs) } },
+    }
+    const rhs = try b.expr(x.rhs);
+    const mark = b.pending_stmts.items.len;
+    defer b.pending_stmts.shrinkRetainingCapacity(mark);
+    _ = try b.pending_stmts.addOne(b.a);
+    const p = try assignee(b, lhs);
+    b.pending_stmts.items[mark] = .{ .let = .{ .pat = p, .ty = .none, .init = .of(rhs), .else_ = .none } };
+    const list = b.pending_stmts.items[mark..];
+    const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
+    @memcpy(b.stmts.items[start..], list);
+    return .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = .none, .is_unsafe = false, .labelled = false } };
+}
+fn assignee(b: anytype, i: I) Error!P {
+    if (b.depth >= 256) return error.BodyDepth;
+    b.depth += 1;
+    defer b.depth -= 1;
+    const tr = b.tree();
+    switch (tr.get(i)) {
+        .expr_infer => return b.pushPat(i, .wild),
+        .expr_paren => |x| return assignee(b, x.value),
+        .expr_range => |x| if (x.start == .none and x.end == .none and x.kind != .closed) return b.pushPat(i, .rest),
+        .expr_struct => |x| {
+            if (x.base != .none) return error.AssignmentPattern;
+            const fields = try b.active(x.fields);
+            const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(fields.len));
+            for (fields, start..) |n, j| {
+                const f = tr.as(.expr_struct_field, n);
+                const child = try assignee(b, f.value);
+                b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = child };
+            }
+            return b.pushPat(i, .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(fields.len) }, .rest = x.rest == .yes } });
+        },
+        inline .expr_tuple, .expr_array, .expr_call => |x, tag| {
+            const nodes = try b.active(if (tag == .expr_call) x.args else x.elems);
+            const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
+            for (nodes, start..) |n, j| {
+                const child = try assignee(b, n);
+                b.words.items[j] = @backingInt(child);
+            }
+            const elems: h.Range(P) = .{ .start = start, .len = @intCast(nodes.len) };
+            if (tag == .expr_call) {
+                if (tr.tag(x.callee) != .expr_path) return error.AssignmentPattern;
+                const path = tr.as(.expr_path, x.callee).path;
+                return b.pushPat(i, .{ .tuple_struct = .{ .path = try b.path(path, try b.lookup(path)), .elems = elems } });
+            }
+            return b.pushPat(i, if (tag == .expr_tuple) .{ .tuple = elems } else .{ .slice = elems });
+        },
+        else => {},
+    }
+    const v = try temp(b, i, false);
+    const store_value = try b.push(i, .{ .assign = .{ .lhs = try b.expr(i), .rhs = v.value } });
+    try b.pending_stmts.append(b.a, .{ .expr = .{ .value = store_value, .semi = true } });
+    return v.pat_id;
+}

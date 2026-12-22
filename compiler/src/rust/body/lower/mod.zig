@@ -127,7 +127,7 @@ fn Builder(comptime Names: type) type {
         fn origin(b: *B, i: I) h.Origin {
             return .{ .place = b.placeOf(i), .token = b.tree().token(i) };
         }
-        fn text(b: *B, tok: t.Token) ids.Symbol {
+        pub fn text(b: *B, tok: t.Token) ids.Symbol {
             return b.source().tokens.text[@backingInt(tok)];
         }
         pub fn enter(b: *B, def: ids.Def) Scope {
@@ -282,7 +282,7 @@ fn Builder(comptime Names: type) type {
             }
             return error.ExpansionRoot;
         }
-        fn active(b: *B, list: t.List) Error![]const I {
+        pub fn active(b: *B, list: t.List) Error![]const I {
             const nodes = b.tree().list(list);
             if (comptime !@hasDecl(@TypeOf(b.names.*), "active")) return nodes;
             for (nodes, 0..) |n, i| {
@@ -452,7 +452,7 @@ fn Builder(comptime Names: type) type {
                 .lit => .{ .lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i)) },
                 .expr_binary => |x| .{ .binary = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_unary => |x| .{ .unary = .{ .value = try b.expr(x.value), .op = x.op } },
-                .expr_assign => |x| .{ .assign = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs) } },
+                .expr_assign => |x| try sugar.assignment(b, x),
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
