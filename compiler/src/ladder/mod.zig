@@ -7,7 +7,7 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
-//! With --rung=bodies it lists every failing body, sorted, to compare two builds.
+//! --failures with --rung=bodies or flow lists every failing body with its place, sorted, to compare two builds.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
 const std = @import("std");

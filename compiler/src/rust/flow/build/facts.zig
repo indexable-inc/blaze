@@ -72,6 +72,17 @@ pub const Facts = struct {
         };
     }
 
+    /// A parameter, a projection that nothing resolves, or a type made of them:
+    /// what the caller's bounds do not prove copyable moves, and may owe a drop.
+    fn abstract(solver: anytype, v: ty.Ty) !?Behavior {
+        const copy = solver.q.lang(.copy) orelse return null;
+        return switch ((try solver.require(copy, v)).status) {
+            .yes => .copy,
+            .no => .drop,
+            .ambiguous, .overflow => null,
+        };
+    }
+
     // A body can mention types whose storage it never owns. Leave incomplete
     // queries absent so only a use that needs their behavior reports a gap.
     fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
@@ -82,14 +93,7 @@ pub const Facts = struct {
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
-            .param => blk: {
-                const copy = solver.q.lang(.copy) orelse break :blk .drop;
-                break :blk switch ((try solver.require(copy, v)).status) {
-                    .yes => .copy,
-                    .no => .drop,
-                    .ambiguous, .overflow => return null,
-                };
-            },
+            .param => if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null,
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             inline .pattern, .via => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
             .tuple => |tuple| blk: {
@@ -128,21 +132,10 @@ pub const Facts = struct {
             .alias => |alias| blk: {
                 if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
                 var concrete = v;
-                if ((try solver.normalize(&concrete)).status == .yes and concrete != v)
-                    break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                if ((try solver.normalize(&concrete)).status != .yes) return null;
+                if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
                 if (alias.kind != .projection or !ts.flags(v).has_param) return null;
-                const copy = solver.q.lang(.copy) orelse return null;
-                // A projection on an abstract receiver can only be copied
-                // using evidence from the caller or associated item bounds.
-                const args = ts.items(alias.args);
-                if (args.len == 0 or ts.tag(args[0].term()) != .param) return null;
-                const goal = try solver.traitGoal(copy, try ts.list(&.{.of(.ty, v)}));
-                const proof = try @import("../../types/solve/bounds.zig").search(solver, goal, v) orelse break :blk .drop;
-                break :blk switch (proof.status) {
-                    .yes => .copy,
-                    .no => .drop,
-                    .ambiguous, .overflow => return null,
-                };
+                break :blk try abstract(solver, v) orelse return null;
             },
             .adt => blk: {
                 if (f.missing_index) return null;
@@ -150,19 +143,13 @@ pub const Facts = struct {
                 if (flags.has_infer or flags.has_placeholder or flags.has_err) return null;
                 if (flags.has_alias) {
                     var normalized = v;
-                    if ((try solver.normalize(&normalized)).status != .yes or normalized == v) return null;
-                    break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    if ((try solver.normalize(&normalized)).status != .yes) return null;
+                    if (normalized != v) break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
                 if (solver.q.lang(.drop) == null) return null;
-                if (flags.has_param) {
-                    break :blk switch ((try solver.require(copy, v)).status) {
-                        .yes => .copy,
-                        .no => .drop,
-                        .ambiguous, .overflow => return null,
-                    };
-                }
+                if (flags.has_param or flags.has_alias) break :blk try abstract(solver, v) orelse return null;
                 const args = try ts.list(&.{.of(.ty, v)});
                 if (try solver.selectImpl(copy, args) != null) break :blk .copy;
                 const needs = types.select.needsDrop(solver, v) catch |err| switch (err) {
@@ -218,7 +205,9 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
         }
         d = q.parent(d) orelse break;
         switch (q.kind(d)) {
-            .trait, .impl, .assoc_fn, .fn_ => {},
+            // The bound on Self in a default body is implicit.
+            .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
+            .impl, .assoc_fn, .fn_ => {},
             else => break,
         }
     } else return error.GapCopyPredicateDepth;
