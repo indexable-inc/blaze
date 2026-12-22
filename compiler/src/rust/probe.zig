@@ -106,6 +106,8 @@ const Options = struct {
     edition: ids.Edition = .rust2015,
     library: bool = false,
     input: ?S = null,
+    /// Something that is written has machine code, so rustc assembles the text of each `asm!` that it reaches.
+    assembles: bool = true,
     flags: std.ArrayList(S) = .empty,
 };
 
@@ -177,6 +179,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             },
             .emit => {
                 if (!eql(value, "llvm-ir") and !eql(value, "obj") and !eql(value, "metadata") and !eql(value, "dep-info,metadata")) return error.UnsupportedProbeEmission;
+                opts.assembles = eql(value, "obj");
             },
             .@"cap-lints" => {
                 if (!eql(value, "allow")) return error.UnsupportedProbeLintLevel;
@@ -305,7 +308,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     for (root.rows.items(.kind), 0..) |kind, i| {
         const d = try ids.Def.init(root.options.id, @intCast(i));
         const faulted = q.faults.items.len;
-        judge(mem, types, &q, cache, root, d, kind, opts.edition, &verdict) catch |err| switch (err) {
+        judge(mem, types, &q, cache, root, d, kind, opts.edition, if (opts.assembles) context.target else null, &verdict) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // The query recorded why. Every other error names a construct.
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
@@ -395,7 +398,7 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
     }
 }
 
-fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const names.Crate, d: ids.Def, kind: defs.Kind, edition: ids.Edition, verdict: *Verdict) !void {
+fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const names.Crate, d: ids.Def, kind: defs.Kind, edition: ids.Edition, assembled: ?S, verdict: *Verdict) !void {
     try q.answer(d);
     try implements(q, root, d, verdict);
     const output = switch (kind) {
@@ -443,10 +446,107 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         },
     };
     try features(mem, types, q, root, &checked.h, &checked.t, verdict);
+    if (assembled) |triple| try assembly(mem, q, root, &checked.h, triple, verdict);
     const erased = try @import("types/mod.zig").fold.erase(types, output);
     switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
         .body => {},
         .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),
+    }
+}
+
+/// Whether the assembler of the target takes each `asm!` of a body. What ours refuses is an error only if rustc says so
+/// too and surely makes code of the body. Anything else is a gap, since rustc may know more or leave the function out.
+fn assembly(mem: A, q: anytype, root: *const names.Crate, h: *const body.hir.Body, triple: S, verdict: *Verdict) !void {
+    var certain = @import("mono/dispatch.zig").exported(q, h.owner) != null;
+    for (h.exprs) |node| certain = certain and (node == .asm_ or node == .block or node == .lit);
+    for (h.exprs, h.expr_origins) |node, origin| {
+        if (node != .asm_) continue;
+        const reason = try refusal(mem, root, node.asm_, triple) orelse continue;
+        const real = certain and !node.asm_.options.att_syntax and try foreign(triple, reason.name);
+        try verdict.note(real, try std.fmt.allocPrint(mem, "{s} {s}: {s}", .{ if (real) "no instruction of this processor" else "GapProbeAssembly", reason.why, reason.name }), h.owner, origin.place, @backingInt(origin.token));
+    }
+}
+
+const Refusal = struct { why: S, name: S = "" };
+
+fn refusal(mem: A, root: *const names.Crate, x: *const body.hir.Asm, triple: S) !?Refusal {
+    const inline_asm = @import("../codegen/inline_asm.zig");
+    const system = @import("../codegen/executable.zig").Target.parse(triple) orelse return .{ .why = "target" };
+    // Their text depends on values and registers that no probe has.
+    if (x.operands.len != 0) return .{ .why = "operands" };
+    const template = try mem.alloc(inline_asm.Piece, x.template.len);
+    for (x.template, template) |part, *to| to.* = switch (part) {
+        .text => |s| .{ .text = root.symbols.get(s) },
+        .operand => return .{ .why = "operands" },
+    };
+    var o: @import("../codegen/assembler.zig").Output = .{ .a = mem };
+    inline_asm.assembleText(&o, system.convention(), .{ .template = template, .operands = &.{}, .att = x.options.att_syntax }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .why = @errorName(err), .name = if (err == error.UnknownInstruction) o.fault[0 .. std.mem.findAny(u8, o.fault, " \t") orelse o.fault.len] else "" };
+    };
+    return null;
+}
+
+/// Whether rustc refused the name of this instruction of another processor. host/foreign_instructions.py recorded it.
+fn foreign(triple: S, name: S) !bool {
+    const list = if (std.mem.startsWith(u8, triple, "x86_64-"))
+        @embedFile("host/foreign_instructions/x86_64.txt")
+    else if (std.mem.startsWith(u8, triple, "aarch64-"))
+        @embedFile("host/foreign_instructions/aarch64.txt")
+    else
+        return false;
+    var lines = std.mem.tokenizeScalar(u8, list, '\n');
+    while (lines.next()) |line| if (std.ascii.eqlIgnoreCase(line, name)) return true;
+    return false;
+}
+
+test "rust.host a probe that writes machine code assembles it" {
+    const t = std.testing;
+    const Files = struct {
+        threadlocal var text: S = "";
+        fn library(_: A, _: S) !S {
+            return
+            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, prelude_import)] #![no_core] #[lang = "sized"] pub trait Sized {} #[lang = "copy"] pub trait Copy {}
+            \\pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;
+            \\pub mod arch { #[rustc_builtin_macro] pub macro asm("assembly template", $(operands,)* $(options($(option),*))?) {} }
+            ;
+        }
+        fn read(_: A, _: S) !S {
+            return text;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try Session.init(a, &.{});
+    const library = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "core", .file = "lib.rs", .read = Files.library, .edition = .rust2021 });
+    try t.expectEqual(0, library.faults().len);
+    const linux = "x86_64-unknown-linux-gnu";
+    const arm = "aarch64-unknown-linux-gnu";
+    // What rustc says of each: refused, taken, or for a gap either.
+    for ([_]struct { S, S, []const S, @typeInfo(Result).@"union".tag_type.? }{
+        // The probe of heapless.
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"clrex\"); }", &.{}, .rejected },
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"clrex\"); }", &.{"--emit=obj"}, .rejected },
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"clrex\"); }", &.{"--emit=metadata"}, .stdout },
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"clrex\"); }", &.{"--emit=llvm-ir"}, .stdout },
+        .{ arm, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"clrex\"); }", &.{}, .stdout },
+        .{ arm, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"vzeroupper\"); }", &.{}, .rejected },
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"vzeroupper\"); }", &.{}, .stdout },
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"nop\", \"ldrex r10, [r11]\"); }", &.{}, .rejected },
+        // rustc makes no code of it.
+        .{ linux, "unsafe fn f() { core::arch::asm!(\"clrex\"); }", &.{}, .gap },
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"frobnicate\"); }", &.{}, .gap },
+        .{ linux, "#[no_mangle] unsafe fn f() { core::arch::asm!(\"mov eax, 5, 6\"); }", &.{}, .gap },
+        .{ linux, "#[no_mangle] unsafe fn f() { loop {} core::arch::asm!(\"clrex\"); }", &.{}, .gap },
+    }) |case| {
+        Files.text = try std.mem.concat(a, u8, &.{ "#![no_std] ", case[1] });
+        const args = try std.mem.concat(a, S, &.{ &.{ "--crate-type=lib", "--edition=2021", "--target", case[0], "-" }, case[2] });
+        const answer = try run(a, args, .{ .host = "host", .target = case[0], .out_dir = "/out", .read = Files.read, .libraries = session.crates.items });
+        errdefer std.debug.print("{s} {s} {t} {s}\n", .{ case[0], case[1], answer, switch (answer) {
+            inline else => |text| text,
+        } });
+        try t.expectEqual(case[3], std.meta.activeTag(answer));
     }
 }
 

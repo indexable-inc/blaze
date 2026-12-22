@@ -111,6 +111,12 @@ const Library = struct {
         const text = try std.mem.concat(a, u8, &.{ "#![feature(coroutines,extern_types,negative_impls,specialization)] #![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
+        // As in a score: the program frees what it has read.
+        const judged = try a.alloc(bool, db.crates.len);
+        @memset(judged, false);
+        db.passing = .{ .a = t.allocator, .until = .{ .readers = .{ .judged = judged, .programs = 1 } } };
+        defer @import("../../flow/stored.zig").empty(&db);
+        defer bodies.stored.empty(&db);
         var q = db.worker(a, 0);
         defer bodies.stored.release(&q);
         // A score goes on without the impls that have no place.

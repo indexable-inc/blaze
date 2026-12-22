@@ -3,7 +3,7 @@ const t = std.testing;
 const rust = @import("../../mod.zig");
 
 const items =
-    \\ #[lang="pointee_sized"] trait PointeeSized {} #[lang="meta_sized"] trait MetaSized: PointeeSized {} #[lang="sized"] trait Sized: MetaSized {}
+    \\ #[lang="pointee_sized"] #[rustc_coinductive] trait PointeeSized {} #[lang="meta_sized"] #[rustc_coinductive] trait MetaSized: PointeeSized {} #[lang="sized"] #[rustc_coinductive] trait Sized: MetaSized {}
     \\ #[lang="copy"] trait Copy {} impl<T: PointeeSized> Copy for &T {}
     \\ #[lang="unsize"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T> {} impl<'a, T: PointeeSized + Unsize<U>, U: PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T {}
     \\ #[lang="freeze"] unsafe auto trait Freeze {} #[lang="unsafe_cell"] struct Cell<T> { v: T } impl<T> !Freeze for Cell<T> {}
@@ -36,6 +36,12 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "const fn f<T: Copy>(_x: T) {}", 0 },
         .{ "const fn f(_x: K) {}", 493 },
         .{ "#![feature(const_destruct)] const fn f(_x: K) {}", 0 },
+        // A type that owns more of itself.
+        .{ "#![feature(const_destruct)] const fn f(_x: R) {} #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 493 },
+        .{ "const fn f(_x: R) {} #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 493 },
+        .{ "const fn f(x: R) -> R { x } #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 0 },
+        .{ "#![feature(const_destruct)] const fn f() { let _x = O; } const O: Option<R> = Option::None; #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 0 },
+        .{ "#![feature(const_destruct)] const fn f() { let _x = O; } const O: R = R(Option::None); #[lang=\"owned_box\"] struct Box<T: PointeeSized>(*const T); const impl<T: PointeeSized> Drop for Box<T> { fn drop(&mut self) {} } struct R(Option<Box<R>>);", 0 },
         .{ "const fn f() { let _x: Option<D> = Option::None; }", 0 },
         .{ "const fn f() { let mut _x: Option<D> = Option::None; _x = Option::Some(D); }", 493 },
         .{ "const fn f() { let _x = N; }", 0 },

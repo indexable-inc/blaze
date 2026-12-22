@@ -191,7 +191,8 @@ fn Check(comptime Q: type) type {
             slot.value_ptr.* = false;
             const answer = switch (trait) {
                 .drop => try c.owes(t),
-                .stuck => try c.byType(.drop, t) and !try c.destroys(t),
+                // Where no destructor may run, and nothing outlives the body, nobody asks which could.
+                .stuck => (c.destructs or c.constant) and try c.byType(.drop, t) and !try c.destroys(t),
                 .cell => blk: {
                     if (c.ts.tag(t) == .prim) break :blk false;
                     const freeze = c.solver.q.lang(.freeze) orelse break :blk c.solver.q.lang(.unsafe_cell) != null;
@@ -209,7 +210,8 @@ fn Check(comptime Q: type) type {
             };
             return mode == .drop;
         }
-        /// Whether evaluation can run the drop.
+        /// Whether evaluation can run the drop. A type that owns more of itself, as `struct R(Vec<R>)`, has no proof of
+        /// it, and that is a no, as for rustc.
         fn destroys(c: *C, t: ty.Ty) anyerror!bool {
             const destruct = c.solver.q.lang(.destruct) orelse return false;
             const args = try c.ts.list(&.{.of(.ty, t)});
@@ -217,8 +219,8 @@ fn Check(comptime Q: type) type {
             const answer = c.solver.prove(goal) catch |err| return if (err == error.ConstCoroutineDrop) false else err;
             return switch (answer.status) {
                 .yes => true,
-                .no => false,
-                .ambiguous, .overflow => error.GapConstantDrop,
+                .no, .ambiguous => false,
+                .overflow => error.GapConstantDrop,
             };
         }
 
