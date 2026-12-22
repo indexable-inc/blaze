@@ -59,26 +59,28 @@ pub const Dependencies = struct {
             count += @intFromBool(in.*);
         }
         if (count == 0) return null;
-        const contents = try a.alloc(?verdicts.Key, part.len);
-        @memset(contents, null);
         place.kind = .dependencies;
         place.key = key(place.key, plan, keys, part);
+        // An earlier package of this process had the same ones. Their address is taken, so no image opens again.
+        if (l.dependencies) |d| if (std.mem.eql(u8, &d.place.key, &place.key)) {
+            try d.give(a, l, plan, front, part);
+            return d;
+        };
+        const contents = try a.alloc(?verdicts.Key, part.len);
+        @memset(contents, null);
         var refused: ?anyerror = null;
         if (load(a, backing, l, place, count) catch |err| none: {
             refused = err;
             break :none null;
         }) |image| {
-            const db = image.root.db;
-            const mapped = db.crates[l.db.?.crates.len..];
             var at: usize = 0;
-            for (part, plan.built, contents) |in, *built, *content| if (in) {
-                try front.crates.append(a, mapped[at]);
-                built.* = mapped[at];
+            for (part, contents) |in, *content| if (in) {
                 content.* = image.root.contents[at];
                 at += 1;
             };
-            front.base = db;
-            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents };
+            const d: Dependencies = .{ .db = image.root.db, .place = place, .image = image, .whole = true, .contents = contents };
+            try d.give(a, l, plan, front, part);
+            return d;
         }
         try files.some(plan, front, reader, pool, part);
         const db = try a.create(session.Database);
@@ -112,6 +114,17 @@ pub const Dependencies = struct {
             whole = false;
         };
         return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole, .contents = contents };
+    }
+
+    fn give(d: *const Dependencies, a: A, l: *const Library, plan: *session.Plan, front: *session.Session, part: []const bool) !void {
+        const mapped = d.db.crates[l.db.?.crates.len..];
+        var at: usize = 0;
+        for (part, plan.built) |in, *built| if (in) {
+            try front.crates.append(a, mapped[at]);
+            built.* = mapped[at];
+            at += 1;
+        };
+        front.base = d.db;
     }
 
     fn load(a: A, backing: A, l: *const Library, place: Place, count: usize) !?Image {
