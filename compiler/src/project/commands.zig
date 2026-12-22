@@ -15,12 +15,29 @@ const confined = @import("confined.zig");
 const executable = @import("../codegen/executable.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
+const now = @import("../accel/platform.zig").now;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times };
+
+/// Nanoseconds from the source to a program on disk, one stage after the other.
+pub const Times = struct {
+    /// The manifest, the library and every crate, up to resolved names.
+    read: u64 = 0,
+    check: u64 = 0,
+    /// The part of `check` in moves and borrows, by its share of the time of all threads.
+    borrow: u64 = 0,
+    lower: u64 = 0,
+    native: u64 = 0,
+    write: u64 = 0,
+
+    pub fn total(t: Times) u64 {
+        return t.read + t.check + t.lower + t.native + t.write;
+    }
+};
 
 fn threads() !u32 {
     if (builtin.is_test) return 2;
@@ -32,6 +49,7 @@ fn threads() !u32 {
 
 fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
     const backing = std.heap.smp_allocator;
+    const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
@@ -45,7 +63,19 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
     var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
-    return .{ .dir = dir, .name = std.fs.path.stem(real), .alone = file != null, .package = p, .db = db, .report = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers }) };
+    const built = now();
+    const found = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers });
+    const whole = now() - built;
+    const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
+    return .{
+        .dir = dir,
+        .name = std.fs.path.stem(real),
+        .alone = file != null,
+        .package = p,
+        .db = db,
+        .report = found,
+        .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
+    };
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
@@ -104,7 +134,10 @@ pub const BuildOptions = struct {
 pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
-    const made = try make(arena.allocator(), io, o, w);
+    const a = arena.allocator();
+    const lease = try pool.acquirePool(io, try threads());
+    defer lease.release();
+    const made = try make(a, io, try store(o), o, lease.pool, w);
     for (made.programs) |file| try w.print("built {s}\n", .{file});
     return made.status;
 }
@@ -116,7 +149,11 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
-    const made = try make(a, io, o, w);
+    const made = blk: {
+        const lease = try pool.acquirePool(io, try threads());
+        defer lease.release();
+        break :blk try make(a, io, try store(o), o, lease.pool, w);
+    };
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
         try w.writeAll("the package has several programs: add --bin NAME\n");
@@ -127,13 +164,17 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
 }
 
-const Made = struct { status: u8, dir: S = "", alone: bool = false, programs: []const S = &.{} };
+pub const Made = struct { status: u8, dir: S = "", alone: bool = false, programs: []const S = &.{}, plan: ?session.Session.Plan = null, times: Times = .{} };
 
-fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
+/// Tests keep machine code beside their own package.
+fn store(o: BuildOptions) !S {
+    return if (builtin.is_test) (if (std.mem.endsWith(u8, o.dir, ".rs")) std.fs.path.dirname(o.dir).? else o.dir) else userHome();
+}
+
+/// `home` holds the machine code of earlier builds.
+pub fn make(a: A, io: Io, home: S, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const lease = try pool.acquirePool(io, try threads());
-    defer lease.release();
-    const l = load(a, io, o.dir, target, lease.pool, w) catch |err| {
+    const l = load(a, io, o.dir, target, workers, w) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
@@ -154,22 +195,27 @@ fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
         return .{ .status = 1 };
     }
     var made: std.ArrayList(S) = .empty;
+    var times = l.times;
     var status: u8 = 0;
     for (bins.items) |i| {
         const name = l.package.plan.units[i].target.name;
-        const p = try program(a, io, if (builtin.is_test) l.dir else try userHome(), target, l.db, l.package.plan.built[i].?, lease.pool, w) orelse {
+        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w) orelse {
             status = 2;
             continue;
         };
+        times.lower += p.lower_ns;
+        times.native += p.native_ns;
+        const start = now();
         const out = o.output orelse blk: {
             const dir = try std.fs.path.join(a, &.{ l.dir, "target", "blaze" });
             try Io.Dir.cwd().createDirPath(io, dir);
             break :blk try std.fs.path.join(a, &.{ dir, name });
         };
         try p.image.write(a, io, out, p.product.entry, name);
+        times.write += now() - start;
         try made.append(a, out);
     }
-    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items };
+    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -177,18 +223,21 @@ pub fn userHome() !S {
     return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
 }
 
-pub const Program = struct { image: executable.Image, product: mono.Product };
+pub const Program = struct { image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer) !?Program {
+    const start = now();
     var product: mono.Product = .{ .target = target.convention() };
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err));
         return null;
     };
+    const lowered = now();
     var hits: usize = 0;
-    return .{ .image = try mono.native.compile(a, io, home, target, &product.module, &hits), .product = product };
+    const image = try mono.native.compile(a, io, home, target, &product.module, &hits);
+    return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
 /// One line for each cause, the one that stops most functions first.

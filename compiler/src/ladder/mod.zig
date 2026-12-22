@@ -116,7 +116,7 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null, host_worker: ?[]const u8 = null, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -151,8 +151,6 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             build_scripts = true;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--host-worker=")) {
-            opts.host_worker = arg["--host-worker=".len..];
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
             opts.only = arg["--only=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {

@@ -2,46 +2,30 @@
 //! with the pinned sources and with rustc and compares every output.
 pub const Program = struct { name: []const u8, body: []const u8 };
 
-/// Programs that call a published crate. Its code is not ours, so both
-/// executables run confined, print what they find and exit with zero. Printing
-/// avoids checked arithmetic, whose panics need the caller's location.
-pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
-pub const put =
-    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
-    \\fn digit(n: i32) { let d = n & 15; unsafe { putchar(if d < 10 { 48i32.wrapping_add(d) } else { 87i32.wrapping_add(d) }); } }
-    \\fn put(mut n: i32) { let mut i = 8; while i != 0 { i = i32::wrapping_sub(i, 1); n = n.rotate_left(4); digit(n); } unsafe { putchar(10); } }
-    \\
-;
-pub const packaged = [_]Packaged{
-    .{ .package = "equivalent-1.0.3", .extern_name = "equivalent", .body =
-    \\use equivalent::Equivalent;
-    \\struct Id(u32);
-    \\struct Row { id: u32, size: i32 }
-    \\impl Equivalent<Row> for Id { fn equivalent(&self, row: &Row) -> bool { self.0 == row.id } }
-    \\fn size<Q: ?Sized + Equivalent<Row>>(q: &Q, a: &Row, b: &Row) -> i32 { if q.equivalent(a) { a.size } else if q.equivalent(b) { b.size } else { 0 } }
-    \\fn same<Q: ?Sized + Equivalent<K>, K: ?Sized>(q: &Q, k: &K) -> i32 { q.equivalent(k) as i32 }
-    \\fn run() -> i32 {
-    \\    let (a, b) = (Row { id: 4, size: 10 }, Row { id: 9, size: 254 });
-    \\    put(size(&Id(4), &a, &b));
-    \\    put(size(&Id(9), &a, &b));
-    \\    put(size(&Id(5), &a, &b));
-    \\    put(same(&7, &7)); put(same(&7, &8));
-    \\    put(same("key", "key")); put(same("key", "kez")); put(same("key", "keys"));
-    \\    0
-    \\}
-    },
-    .{ .package = "either-1.15.0", .extern_name = "either", .body =
-    \\use either::Either;
-    \\fn run() -> i32 { let a: Either<i32, u8> = Either::Left(4); let b: Either<i32, u8> = Either::Right(9); put(a.is_left() as i32); put(a.either(|x| x, |y| y as i32 * 2)); put(b.either(|x| x, |y| y as i32 * 2)); put(b.flip().left_or(0) as i32); 0 }
-    },
-};
-
 /// Std is linked, but only what `main` reaches becomes code.
 pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+    .{ .name = "guard_let", .body =
+    \\struct Loud(&'static str, u32);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud { fn half(&self) -> Option<Loud> { println!("half {}", self.1); if self.1 % 2 == 0 { Some(Loud("half", self.1 / 2)) } else { None } } }
+    \\fn pick(x: Option<Loud>, y: u32) -> u32 {
+    \\    match x {
+    \\        Some(a) if let Some(h) = a.half() && h.1 > y => { println!("first {} {}", a.1, h.1); h.1 }
+    \\        Some(Loud(name, n)) if let Some(m) = n.checked_sub(y) => { println!("second {name} {m}"); m }
+    \\        Some(b) if b.1 == 1 => 100,
+    \\        None if let Ok(v) = "17".parse::<u32>() && let w @ 1..=40 = v + y => w,
+    \\        _ => 0,
+    \\    }
+    \\}
+    \\fn main() {
+    \\    for (n, y) in [(8, 3), (8, 5), (7, 9), (1, 4)] { println!("= {}", pick(Some(Loud("whole", n)), y)); }
+    \\    println!("= {} {}", pick(None, 5), pick(None, 50));
+    \\}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
