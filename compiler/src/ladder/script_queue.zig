@@ -1,0 +1,249 @@
+//! The scripts of many roots, each once, for the lanes of `--scripts`. A task runs once what it needs has run, and
+//! the one that most roots wait for goes first. A lane is a process: one that dies costs its task.
+const std = @import("std");
+const host = @import("../rust/host/mod.zig");
+const graph = @import("../rust/package/mod.zig");
+const now = @import("../accel/platform.zig").now;
+const Unit = graph.Unit;
+const Io = std.Io;
+const S = []const u8;
+const A = std.mem.Allocator;
+
+/// What a lane answers. `scripts.zig` writes it.
+const Refusal = struct { id: S, script: S, err: S, detail: S };
+const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+
+const Item = struct {
+    name: S,
+    /// Where it was seen first, and as which unit there.
+    root: S,
+    unit: usize,
+    /// Tasks before it whose outputs it needs.
+    needs: []const u32,
+    roots: usize = 0,
+    state: enum { waiting, running, good, refused, blocked } = .waiting,
+    err: S = "",
+    detail: S = "",
+};
+
+pub const Queue = struct {
+    a: A,
+    io: Io,
+    w: *Io.Writer,
+    store: host.images.Store,
+    /// How many roots the run is for.
+    roots: usize,
+    unplanned: usize = 0,
+    /// By what a script is before any script ran: its sources and those of all that it needs. Two of these can still
+    /// be one program, which the lanes find out.
+    items: std.AutoArrayHashMapUnmanaged([32]u8, Item) = .empty,
+    /// By root: its tasks.
+    plans: std.ArrayList([]const u32) = .empty,
+    /// The scripts that have outputs, by id.
+    ran: std.StringArrayHashMapUnmanaged(void) = .empty,
+    order: []u32 = &.{},
+    lock: Io.Mutex = .init,
+    changed: Io.Condition = .init,
+    compiled: usize = 0,
+    executions: usize = 0,
+    failed: ?anyerror = null,
+    settled: usize = 0,
+    said: u64 = 0,
+
+    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, units: []const Unit, needed: []const bool, macros: bool) !void {
+        const need = try host.Cache.required(a, units, needed);
+        var planner = host.modules.Planner{ .a = a, .io = q.io, .compiler = q.store.compiler, .cache = cache };
+        const ids = try a.alloc([32]u8, units.len);
+        const task = try a.alloc(?u32, units.len);
+        @memset(task, null);
+        var mine: std.ArrayList(u32) = .empty;
+        const only = try a.alloc(bool, units.len);
+        @memset(only, false);
+        for (units, need, 0..) |unit, wanted, i| {
+            if (!wanted) continue;
+            ids[i] = planner.next(unit, ids[0..i], if (unit.build_script) |script| ids[script] else null) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                // Such as a script that the package names and does not contain. It costs this root alone.
+                try q.w.print("not planned {s}: {s}: {t}\n", .{ std.fs.path.basename(root), unit.root, err });
+                q.unplanned += 1;
+                return;
+            };
+            if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
+            const g = try q.items.getOrPut(q.a, ids[i]);
+            task[i] = @intCast(g.index);
+            if (!g.found_existing) {
+                only[i] = true;
+                defer only[i] = false;
+                var needs: std.ArrayList(u32) = .empty;
+                for (try host.Cache.required(a, units, only), 0..) |up, k| if (up and k != i and units[k].target.kind == .build) try needs.append(q.a, task[k].?);
+                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .needs = needs.items };
+            }
+            g.value_ptr.roots += 1;
+            try mine.append(q.a, @intCast(g.index));
+        }
+        try q.plans.append(q.a, mine.items);
+    }
+
+    pub fn run(q: *Queue, lanes: usize, setup: S, top: usize) !u8 {
+        const items = q.items.values();
+        q.order = try q.a.alloc(u32, items.len);
+        for (q.order, 0..) |*to, i| to.* = @intCast(i);
+        std.mem.sort(u32, q.order, @as([]const Item, items), struct {
+            fn before(all: []const Item, x: u32, y: u32) bool {
+                return if (all[x].roots != all[y].roots) all[x].roots > all[y].roots else x < y;
+            }
+        }.before);
+        try q.w.print("{d} programs for {d} roots\n", .{ items.len, q.plans.items.len });
+        try q.w.flush();
+        q.said = now();
+        const threads = try q.a.alloc(std.Thread, @min(lanes, items.len));
+        for (threads) |*t| t.* = try .spawn(.{}, work, .{ q, setup });
+        for (threads) |t| t.join();
+        if (q.failed) |err| return err;
+        try q.commit(true);
+        return q.report(top);
+    }
+
+    fn work(q: *Queue, setup: S) void {
+        q.serve(setup) catch |err| {
+            q.lock.lockUncancelable(q.io);
+            defer q.lock.unlock(q.io);
+            if (q.failed == null) q.failed = err;
+            q.changed.broadcast(q.io);
+        };
+    }
+
+    fn serve(q: *Queue, setup: S) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const buffer = try std.heap.smp_allocator.alloc(u8, 4 << 20);
+        defer std.heap.smp_allocator.free(buffer);
+        var child: ?std.process.Child = null;
+        var from: Io.File.Reader = undefined;
+        defer if (child) |*c| c.kill(q.io);
+        while (try q.next()) |i| {
+            _ = arena.reset(.retain_capacity);
+            const a = arena.allocator();
+            if (child == null) {
+                child = try std.process.spawn(q.io, .{ .argv = &.{ try std.process.executablePathAlloc(q.io, a), "--scripts-lane" }, .stdin = .pipe, .stdout = .pipe });
+                from = child.?.stdout.?.readerStreaming(q.io, buffer);
+                try child.?.stdin.?.writeStreamingAll(q.io, setup);
+            }
+            const item = q.items.values()[i];
+            const answer = blk: {
+                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit }, .{})})) catch break :blk null;
+                break :blk from.interface.takeDelimiter('\n') catch null;
+            };
+            if (answer) |line| {
+                try q.finish(i, try std.json.parseFromSliceLeaky(Done, a, line, .{}));
+                continue;
+            }
+            // It wrote why on the error stream, which is ours too.
+            const term = try child.?.wait(q.io);
+            child = null;
+            const how = try std.fmt.allocPrint(a, "{any}", .{term});
+            try q.finish(i, .{ .good = false, .ran = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
+        }
+    }
+
+    /// The first task that can run now. Null when none is left.
+    fn next(q: *Queue) !?u32 {
+        try q.lock.lock(q.io);
+        defer q.lock.unlock(q.io);
+        const items = q.items.values();
+        while (q.failed == null) {
+            var running = false;
+            for (q.order) |i| {
+                const item = &items[i];
+                running = running or item.state == .running;
+                if (item.state != .waiting) continue;
+                const ready = for (item.needs) |up| switch (items[up].state) {
+                    .good => {},
+                    .waiting, .running => break false,
+                    .refused, .blocked => {
+                        item.state = .blocked;
+                        item.err = items[up].name;
+                        q.settled += 1;
+                        break false;
+                    },
+                } else true;
+                if (!ready) continue;
+                item.state = .running;
+                return i;
+            }
+            if (!running) return null;
+            try q.changed.wait(q.io, &q.lock);
+        }
+        return null;
+    }
+
+    fn finish(q: *Queue, i: u32, done: Done) !void {
+        try q.lock.lock(q.io);
+        defer q.lock.unlock(q.io);
+        defer q.changed.broadcast(q.io);
+        const item = &q.items.values()[i];
+        item.state = if (done.good) .good else .refused;
+        q.settled += 1;
+        q.compiled += done.compiled;
+        q.executions += done.executions;
+        const before = q.ran.count();
+        for (done.ran) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), {});
+        if (!done.good) {
+            // Another script can have failed in its place, such as one that its own needs share.
+            const why: Refusal = if (done.refused.len != 0) done.refused[done.refused.len - 1] else .{ .id = "", .script = "", .err = "NoOutput", .detail = "" };
+            item.err = try q.a.dupe(u8, why.err);
+            item.detail = try std.mem.concat(q.a, u8, &.{ if (std.mem.eql(u8, why.script, item.name)) "" else why.script, " ", std.mem.trim(u8, why.detail, " \r\n") });
+            try q.w.print("refused {s} ({d} roots): {s}:{s}\n", .{ item.name, item.roots, item.err, item.detail });
+        }
+        // Readers get each output as soon as it is there.
+        if (q.ran.count() != before) try q.commit(false);
+        if (now() - q.said > 30 * std.time.ns_per_s) {
+            q.said = now();
+            try q.w.print("{d} of {d} programs settled, {d} outputs\n", .{ q.settled, q.order.len, q.ran.count() });
+        }
+        try q.w.flush();
+    }
+
+    /// Readers move to these outputs. They stay with a store that has more until this run is over.
+    fn commit(q: *Queue, over: bool) !void {
+        var store = q.store;
+        store.count = q.ran.count();
+        // Until the run is over some roots still wait.
+        store.roots = if (over) q.roots else 0;
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (try host.images.Store.open(a, q.io, store.home)) |b| if (b.count > store.count) {
+            if (over) try q.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
+            return;
+        };
+        try store.commit(a);
+    }
+
+    fn report(q: *Queue, top: usize) !u8 {
+        const items = q.items.values();
+        var whole: usize = 0;
+        for (q.plans.items) |plan| {
+            for (plan) |i| {
+                if (items[i].state != .good) break;
+            } else whole += 1;
+        }
+        var refused: usize = 0;
+        var blocked: usize = 0;
+        for (items) |item| {
+            refused += @intFromBool(item.state == .refused);
+            blocked += @intFromBool(item.state == .blocked);
+        }
+        try q.w.print("build scripts: {d} have outputs, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count(), refused, blocked, q.compiled, q.executions });
+        try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
+        var left = top;
+        for (q.order) |i| {
+            const item = items[i];
+            if (item.state != .refused) continue;
+            if (left == 0) break;
+            left -= 1;
+            try q.w.print("  {d} roots  {s}: {s}:{s}\n", .{ item.roots, item.name, item.err, item.detail });
+        }
+        return @intFromBool(refused != 0);
+    }
+};

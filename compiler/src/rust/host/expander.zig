@@ -46,9 +46,12 @@ pub const Macros = struct {
     tools: S,
     /// Holds one record per answer. The owner closes it.
     records: Dir,
-    program: *const fn (*const Macros, A, Digest) anyerror!S,
+    /// Null while nothing compiled it.
+    program: *const fn (*const Macros, A, Digest) anyerror!?S,
     /// By unit: the identity of each macro crate. Null where it waits for a build script.
     ids: []const ?Digest,
+    /// For `ofStore`.
+    store: ?images.Store = null,
     twin: ?Twin = null,
 
     /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
@@ -61,12 +64,11 @@ pub const Macros = struct {
     };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
-        return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.tool(a, "macros"), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys };
+        return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.tool(a, "macros"), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys, .store = store };
     }
 
-    fn ofStore(m: *const Macros, a: A, id: Digest) anyerror!S {
-        const program = images.macroProgram(id);
-        return join(a, &.{ m.home, &std.fmt.bytesToHex(program, .lower), "program" });
+    fn ofStore(m: *const Macros, a: A, id: Digest) anyerror!?S {
+        return m.store.?.macrosOf(a, id);
     }
 
     /// For unit `index`, with `env` as its build script left it. What `index`
@@ -123,11 +125,7 @@ const Caller = struct {
             for (self.units[i].dependencies) |dep| seen[dep.unit] = true;
         } else return error.MacroCrateNotPlanned;
         const id = self.macros.ids[unit] orelse return error.MacroCrateWaitsForBuildScript;
-        const program = try self.macros.program(self.macros, c.a, id);
-        Dir.cwd().access(self.macros.io, program, .{}) catch |err| switch (err) {
-            error.FileNotFound => return error.MacroProgramNotCompiled,
-            else => return err,
-        };
+        const program = try self.macros.program(self.macros, c.a, id) orelse return error.MacroProgramNotCompiled;
         const found: Home = .{ .id = id, .program = program, .list = try macros.registered(c.a, c.home(macro)) };
         try self.homes.put(c.a, macro.owner(), found);
         return found;
@@ -253,7 +251,7 @@ const Run = struct {
     fn identify(r: *Run, w: *Work) !void {
         const g = try r.grant(w.wide);
         var h = Hash.init(.{});
-        for ([_]S{ "expansion-v1", r.caller.macros.tools, macros.program, &w.home.id, std.mem.asBytes(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
+        for ([_]S{ "expansion-v2", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), std.mem.asBytes(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
         for (r.env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -502,8 +500,9 @@ const Fixture = struct {
     fn unit(name: S, dir: S, kind: @FieldType(@FieldType(Unit, "target"), "kind"), dependencies: @FieldType(Unit, "dependencies")) Unit {
         return .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0" }, .target = .{ .kind = kind, .name = name, .path = "lib.rs" }, .root = "", .crate_name = name, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = dependencies, .build_script = null, .host = true, .harness = false };
     }
-    fn program(m: *const Macros, a: A, _: Digest) anyerror!S {
-        return join(a, &.{ std.fs.path.dirname(m.library).?, "macro_program" });
+    fn program(m: *const Macros, a: A, _: Digest) anyerror!?S {
+        if (std.mem.eql(u8, m.library, "/none/library")) return null;
+        return try join(a, &.{ std.fs.path.dirname(m.library).?, "macro_program" });
     }
 
     /// The faults of a crate `text` that calls the fixture's macros. `declares` are its items after.
@@ -566,8 +565,8 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = "[package]\n" });
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
     var m: Macros = .{ .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }";
-    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Extra", "FShown", "Line6Column13To19" };
+    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }";
+    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.

@@ -148,6 +148,7 @@ pub const Parser = struct {
             .lt => switch (got) {
                 .shl => .lt,
                 .lt_eq => .eq,
+                .l_arrow => .minus,
                 .shl_eq => .lt_eq,
                 else => return false,
             },

@@ -26,6 +26,11 @@ pub const Root = struct {
 pub const Image = heap_image.Image(Root);
 
 const Above = struct {
+    pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
+        const Store = @import("../rust/mono/record.zig").Store;
+        return w.place(Store, @as([*]const Store, @ptrCast(@alignCast(from)))[0..1]);
+    }
+
     pub fn stored(_: Above, w: anytype, kind: query.Stored.Kind, from: *const anyopaque) !usize {
         return switch (kind) {
             inline else => |k| w.place(switch (k) {

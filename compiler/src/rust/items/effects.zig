@@ -47,13 +47,18 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
             allowed &= row;
         } else allowed &= unwritten(q, d);
     }
-    if (!foreign) {
-        var parent = q.parent(d);
-        while (parent) |p| : (parent = q.parent(p)) {
-            if ((try attributes(q, p)).contains(.sans_io)) allowed &= effect.limit(.sans_io);
-        }
-    }
+    if (!foreign) if (q.parent(d)) |p| if (try within(q, p)) {
+        allowed &= effect.limit(.sans_io);
+    };
     return allowed;
+}
+
+/// Whether `module` or one around it is `sans_io`. Remembered: every function below asks.
+fn within(q: anytype, module: Def) !bool {
+    if (q.sans_io.get(module)) |known| return known;
+    const result = (try attributes(q, module)).contains(.sans_io) or if (q.parent(module)) |p| try within(q, p) else false;
+    try q.sans_io.put(q.a, module, result);
+    return result;
 }
 
 /// Effects a function has when it writes no row. A panic is a surprise in the

@@ -139,6 +139,8 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
         "struct N;impl N{fn f(self:&Bx<N>)->&u8{loop{}}}",
         "impl<'a> W<'a>{fn f(self:&Bx<W<'a>>)->&u8{loop{}}}",
         "struct N;impl N{fn f(self:&P<'_,Self>)->&u8{loop{}}}",
+        "struct N;trait As{type E;} impl As for N{type E=N;} impl N{fn f(self:&<N as As>::E)->&u8{loop{}}}",
+        "struct N;trait As{type E;} impl As for N{type E=N;} impl N{async fn f(self:Bx<&<N as As>::E>)->&u8{loop{}}}",
         "async fn f(x:impl It<Item=&u8>){}",
         "async fn f(x:impl O<'_>+It<Item=(&u8,&u8)>,y:impl It<Item=impl O<'_>>){}",
         "async fn f<'a,T:O<'a>>(x:impl It<Item=&u8>,y:&'a T)->&'a T{loop{}}",

@@ -88,7 +88,8 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     c.pat_ty[index] = t;
     c.pat_resolution[index] = .builtin;
     c.pat_mode[index] = .move;
-    const strict = c.edition == .rust2024 or c.edition == .blaze;
+    const edition = c.b.editionAt(c.b.pat_origins[index]);
+    const strict = edition == .rust2024 or edition == .blaze;
     switch (node) {
         .wild => {},
         .bind => |x| {
