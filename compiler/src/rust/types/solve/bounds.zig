@@ -143,7 +143,12 @@ const Search = struct {
             const candidate = try root.instantiate(s, row.pred, false);
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
-            if (!try matches(s, g, candidate)) continue;
+            const regional = s.regional;
+            if (!try matches(s, g, candidate)) {
+                // It fails whatever the lifetimes are.
+                s.regional = regional;
+                continue;
+            }
             const resolved = try s.table.resolve(g);
             if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
             m.answer = resolved;
@@ -173,7 +178,7 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     return root.yes;
 }
 
-/// A declared bound can name an alias that another bound defines:
+/// A bound can name an alias that another bound defines:
 /// `T: IntoIterator<Item = u8>` makes `T::IntoIter::Item` a u8.
 fn written(s: anytype, t: Term) anyerror!Term {
     if (!s.ts.flags(t).has_alias) return t;
@@ -211,8 +216,12 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
             if (c != .is_projection or c.is_projection.def != p.def) return false;
             const x = c.is_projection;
             if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return false;
-            if (try s.table.resolve(p.term.term()) == x.term.term()) return true;
-            return relate.eq(s.table, p.term.term(), try written(s, x.term.term()));
+            const wanted = try s.table.resolve(p.term.term());
+            if (wanted == x.term.term()) return true;
+            const value = try written(s, x.term.term());
+            if (try relate.eq(s.table, wanted, value)) return true;
+            // `G::E == F::E` holds where both are bound to one type.
+            return s.ts.flags(wanted).has_alias and try relate.eq(s.table, try written(s, wanted), value);
         },
         else => return error.InvalidBoundGoal,
     }
