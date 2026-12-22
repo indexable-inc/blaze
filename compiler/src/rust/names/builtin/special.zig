@@ -198,6 +198,9 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\    let pair=(recurse!(),use_later!());
             \\}
             \\macro_rules! member { (later) => {} }
+            \\struct Wrap<T>(T);
+            \\macro_rules! inside { ($(A<$ty:ty>),*) => { type Parts=($($ty,)*); }; }
+            \\inside!(A<Wrap<u8>>, A<Wrap<Wrap<u16>>>, A<u32>);
             \\mod helpers;
             \\mod nested {
             \\    const FILE:u32=exported!();
