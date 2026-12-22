@@ -22,10 +22,20 @@ fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
 
 // Every row was run through rustc.
 test "rust.items a lifetime of a binder that its result names is one that its inputs decide" {
-    const more = " #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
+    const more = " #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
         " type Ty<'a>=impl Sized; #[define_opaque(Ty)] fn de<'a>(s:&'a u8)->Ty<'a>{s} ";
     const cases = [_]struct { []const u8, ?[]const u8 }{
         .{ "type C=for<'a> fn()->&'a u8;", "E0581" },
+        // What a function's own opaque result captures is not named.
+        .{ "async fn f<'b>(){}", null },
+        .{ "async fn f<'b>(x:&u8){}", null },
+        .{ "fn f<'b>()->impl Sized{}", null },
+        .{ "fn f<'b>()->impl Sized+'b{}", null },
+        .{ "fn f<'b>()->V<impl Sized>{V(1u8)}", null },
+        .{ "fn f<'b>(x:<V<&'b u8> as N<u8>>::O)->impl Sized{}", null },
+        .{ "struct S;impl S{async fn f<'b>(&self){}}", null },
+        .{ "trait Q{fn f<'b>(&self)->impl Sized;}", null },
+        .{ "trait Q{async fn f<'b>(&self);}", null },
         .{ "type C=for<'a> fn(&'a u8)->&'a u8;", null },
         .{ "type C=for<'a> fn(<V<&'a u8> as N<u8>>::O)->&'a u8;", "E0581" },
         .{ "type C=fn(<V<&u8> as N<u8>>::O)->&u8;", "E0581" },
