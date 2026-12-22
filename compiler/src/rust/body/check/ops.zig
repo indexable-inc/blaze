@@ -1,5 +1,5 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
-const witness = @import("../../ext/types/witness.zig");
+const witness = @import("witness.zig");
 const scope = @import("scope.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
@@ -171,7 +171,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     }
     if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
         if (c.ts.flags(a).has_infer or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
-        if (try @import("../../ext/types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
+        if (try @import("../../types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
             return c.fault(e, .mismatched_types, a, b);
         const widen = c.q.lang(.error_union_widen) orelse return error.MissingUnionWiden;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });

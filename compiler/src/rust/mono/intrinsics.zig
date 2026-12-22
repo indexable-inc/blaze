@@ -3,12 +3,17 @@
 //! instance to demand. The rest are operations of the back end.
 //! `#[rustc_intrinsic]` decides; the name only selects among such items.
 const std = @import("std");
-const rust = @import("../mod.zig");
-const g = rust.graph;
-const T = rust.ty.Term;
-const Def = rust.ids.Def;
+const ty = @import("../types/ty.zig");
+const ids = @import("../ids.zig");
+const code = @import("../code/lower.zig");
+const layouts = @import("../layout/mod.zig");
+const types = @import("../types/mod.zig");
+const g = @import("../flow/graph.zig");
+const T = ty.Term;
+const Def = ids.Def;
 const bits = @import("bits.zig");
 const vectors = @import("vectors.zig");
+const atomic = @import("../code/atomic.zig");
 
 pub const Rule = union(enum) {
     bits: bits.Op,
@@ -39,6 +44,8 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    /// The type argument decides whether `min` and `max` are signed.
+    atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
     /// A C library function with this name takes the same arguments.
@@ -104,6 +111,25 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
+    .{ "atomic_load", Rule{ .atomic = .load } },
+    .{ "atomic_store", Rule{ .atomic = .store } },
+    .{ "atomic_xchg", Rule{ .atomic = .exchange } },
+    .{ "atomic_cxchg", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_cxchgweak", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_xadd", Rule{ .atomic = .add } },
+    .{ "atomic_xsub", Rule{ .atomic = .sub } },
+    .{ "atomic_and", Rule{ .atomic = .bit_and } },
+    .{ "atomic_nand", Rule{ .atomic = .nand } },
+    .{ "atomic_or", Rule{ .atomic = .bit_or } },
+    .{ "atomic_xor", Rule{ .atomic = .bit_xor } },
+    .{ "atomic_max", Rule{ .atomic = .max } },
+    .{ "atomic_min", Rule{ .atomic = .min } },
+    .{ "atomic_umax", Rule{ .atomic = .max } },
+    .{ "atomic_umin", Rule{ .atomic = .min } },
+    .{ "atomic_fence", Rule{ .atomic = .fence } },
+    // A fence of the processor also holds the compiler back.
+    .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
+    .{ "arith_offset", Rule{ .binary = .offset } },
     .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
     .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
     .{ "simd_mul", Rule{ .vector = .{ .binary = .mul } } },
@@ -165,16 +191,40 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?@import("../code/intrinsics
     const ts = queue.ts;
     if (rule == .caller_location) return .{ .simple = .caller_location };
     if (rule == .distance) return .{ .simple = .pointer_distance };
+    if (rule == .atomic) {
+        const args = ts.items(ts.get(key).fn_def.args);
+        var orders: [2]atomic.Order = undefined;
+        var n: usize = 0;
+        for (args) |arg| if (arg.sort == .const_ and n < orders.len and arg.term() != T.err) {
+            // `VOLATILE` follows the orderings, and no access here is ever merged or dropped.
+            if (try order(ts, arg.term())) |o| {
+                orders[n] = o;
+                n += 1;
+            }
+        };
+        if (n != @as(usize, if (rule.atomic == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
+        return .{ .atomic = .{ .kind = rule.atomic, .order = orders[0], .failure = if (n == 2) orders[1] else null } };
+    }
     if (rule == .vector) return if (try vectors.native(queue, rule.vector, key)) |op| .{ .vector = op } else null;
     if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
     return .{ .simple = if (rule.bits == .rotate_left) .rotate_left else .rotate_right };
 }
 
-fn constant(ts: rust.ty.Types, t: T, n: u128) !T {
+/// The library declares the orderings in this order. Null for a constant that is no enum.
+fn order(ts: ty.Types, k: T) !?atomic.Order {
+    if (ts.tag(k) != .ct_tree) return null;
+    const fields = ts.items(ts.get(k).ct_tree.fields);
+    if (fields.len != 1 or ts.tag(fields[0].term()) != .ct_int) return error.InvalidAtomicOrder;
+    const all = [_]atomic.Order{ .relaxed, .release, .acquire, .acq_rel, .seq_cst };
+    const n = ts.get(fields[0].term()).ct_int.w0;
+    return if (n < all.len) all[n] else error.InvalidAtomicOrder;
+}
+
+fn constant(ts: ty.Types, t: T, n: u128) !T {
     return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(n), .w1 = @truncate(n >> 32), .w2 = @truncate(n >> 64), .w3 = @truncate(n >> 96) } });
 }
 
-fn number(ts: rust.ty.Types, t: T, n: u64) !g.Rvalue {
+fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
     const term = try constant(ts, t, n);
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
@@ -185,7 +235,7 @@ const Call = @FieldType(g.Terminator, "call");
 /// and every edited block moves its statements to the end of the new column.
 pub const Rewrite = struct {
     a: std.mem.Allocator,
-    ts: rust.ty.Types,
+    ts: ty.Types,
     b: *g.Body,
     blocks: []g.BlockInfo,
     started: bool = false,
@@ -261,7 +311,7 @@ pub const Rewrite = struct {
         try r.start();
         const block = &r.blocks[index];
         const c: Call = block.terminator.call;
-        const args = try r.a.dupe(g.Operand, try rust.code.range(g.Operand, r.operands.items, c.args));
+        const args = try r.a.dupe(g.Operand, try code.range(g.Operand, r.operands.items, c.args));
         defer r.a.free(args);
         const generics = r.ts.items(r.ts.get(c.callee.constant.ty).fn_def.args);
         if (rule == .unreachable_) {
@@ -275,7 +325,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -285,7 +335,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -377,7 +427,7 @@ pub const Rewrite = struct {
         return .{ .cast = .{ .kind = kind, .value = value, .ty = dest } };
     }
 
-    fn isInteger(ts: rust.ty.Types, t: T) bool {
+    fn isInteger(ts: ty.Types, t: T) bool {
         if (ts.tag(t) != .prim) return false;
         return switch (ts.get(t).prim) {
             .u8, .u16, .u32, .u64, .u128, .usize, .i8, .i16, .i32, .i64, .i128, .isize => true,
@@ -385,7 +435,7 @@ pub const Rewrite = struct {
         };
     }
 
-    fn metadata(r: *Rewrite, queue: anytype, t: T) !?@FieldType(rust.layout.Layout, "metadata") {
+    fn metadata(r: *Rewrite, queue: anytype, t: T) !?@FieldType(layouts.Layout, "metadata") {
         const pointee = switch (r.ts.get(t)) {
             inline .ref, .ptr => |x| x.ty,
             else => return null,
@@ -399,9 +449,9 @@ pub const Rewrite = struct {
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
         if (kind == .drops) {
-            var table = rust.types.infer.Table.init(r.a, r.ts);
+            var table = types.infer.Table.init(r.a, r.ts);
             defer table.deinit();
-            var solver = rust.types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
+            var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
             return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
         }
         if (kind == .variant or kind == .variant_value) {

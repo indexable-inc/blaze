@@ -72,7 +72,7 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
         }
     }
     var mod: mono.Product = .{ .roots = requests.items };
-    try mono.single(scratch, source, null, &mod);
+    try @import("../rust/compile.zig").single(scratch, source, null, &mod);
     const f = &mod.module.functions.items[0];
     if (tensor) {
         if (f.param_count == 0) return error.ExpectedFloatKernel;

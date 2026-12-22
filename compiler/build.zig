@@ -9,6 +9,15 @@ pub const build = if (zig.major == 0 and zig.minor == 17) buildBlaze else @compi
     .{ zig.major, zig.minor, zig.patch },
 ));
 
+/// The name prefixes of the correctness suite, one to a line. `tools/fast.sh test gate` reads it too.
+const gate_tests: []const []const u8 = blk: {
+    var names: []const []const u8 = &.{};
+    var lines = std.mem.tokenizeAny(u8, @embedFile("gate_tests.txt"), "\r\n");
+    @setEvalBranchQuota(10_000);
+    while (lines.next()) |line| names = names ++ .{line};
+    break :blk names;
+};
+
 fn buildBlaze(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -123,9 +132,7 @@ fn buildBlaze(b: *std.Build) void {
         // Zig discovers tests in transitive imports too. Scope full runs by
         // namespace so shared code does not run hardware tests in the PR gate.
         const correctness = comptime std.mem.eql(u8, step, "test");
-        const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) &.{
-            "rust.", "ladder.", "check.", "backend_tests.", "store.", "tier0.", "fast.", "x86_64_tests.", "ir.", "main.", "codegen.aarch64.", "codegen.x86_64.", "codegen.regalloc.", "codegen.regalloc_check_test.", "codegen.macho.", "codegen.pe_coff_tests.", "codegen.executable_memory.", "l1_frontier.", "know.", "cli.", "deploy.", "cas.",
-        } else &.{ "accel.", "codegen.neon_kernels", "store benchmark" };
+        const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) gate_tests else &.{ "accel.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
             .root_module = tests,

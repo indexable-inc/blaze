@@ -7,7 +7,7 @@ const ty = @import("../../types/ty.zig");
 const IdMap = @import("../../map.zig").Map;
 const fold = @import("../../types/fold.zig");
 const Def = @import("../../ids.zig").Def;
-const unions = @import("../../ext/types/unions.zig");
+const unions = @import("../unions.zig");
 const A = std.mem.Allocator;
 const Error = A.Error || error{
     PatternDepth,
