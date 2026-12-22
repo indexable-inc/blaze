@@ -52,7 +52,7 @@ pub const Queue = struct {
 
     pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, units: []const Unit, needed: []const bool, macros: bool) !void {
         const need = try host.Cache.required(a, units, needed);
-        var planner = host.modules.Planner{ .a = a, .io = q.io, .compiler = q.store.compiler, .cache = cache };
+        var planner = host.modules.Planner{ .a = a, .io = q.io, .cache = cache };
         const ids = try a.alloc([32]u8, units.len);
         const task = try a.alloc(?u32, units.len);
         @memset(task, null);

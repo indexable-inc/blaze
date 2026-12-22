@@ -35,7 +35,7 @@ const threads = 4;
 const lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
-const Setup = struct { home: S, tools: S, compiler: S, by: S, macros: bool };
+const Setup = struct { home: S, tools: S, by: S, macros: bool };
 const Task = struct { root: S, unit: usize };
 const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
 
@@ -192,7 +192,7 @@ const Live = struct {
     fn replay(l: *Live, a: A, units: []const Unit, targets: []const bool) !host.Cache.Collected {
         l.a = a;
         defer l.release();
-        const found = try l.cache.collect(a, l.builder.store.compiler, units, targets, l);
+        const found = try l.cache.collect(a, units, targets, l);
         l.release();
         for (found.macros, targets, 0..) |key, target, i| if (target and key != null) try l.macros(units, i, found.macros, found.outputs);
         return found;
@@ -252,8 +252,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     const buffer = try keep.alloc(u8, 1 << 20);
     var in = Io.File.stdin().readerStreaming(io, buffer);
     const setup = try std.json.parseFromSliceLeaky(Setup, keep, try in.interface.takeDelimiter('\n') orelse return error.MissingScriptSetup, .{ .allocate = .alloc_always });
-    var store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .compiler = undefined, .native = try host_program.Compiler.digest(keep) };
-    _ = try std.fmt.hexToBytes(&store.compiler, setup.compiler);
+    const store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .native = try host_program.Compiler.digest(keep) };
     var log_buffer: [1024]u8 = undefined;
     var log = Io.File.stderr().writerStreaming(io, &log_buffer);
     var live: Live = undefined;
@@ -311,7 +310,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
     defer guard.close(io);
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
-    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }), try path.join(keep, &.{ bin, "blaze-host-tool" }), try path.join(keep, &.{ user, ".local", "zig" }));
+    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }), try path.join(keep, &.{ bin, "blaze-host-tool" }), try path.join(keep, &.{ user, ".local", "zig" }));
     builder.store.native = try host_program.Compiler.digest(keep);
     try Io.Dir.cwd().createDirPath(io, try path.join(keep, &.{ store_dir, "locks" }));
     // The answers of a probe belong to the front end that is in this very program, and to its library.
@@ -320,7 +319,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
     h.update(try session.pinned(keep));
     var by: [32]u8 = undefined;
     h.final(&by);
-    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .compiler = try std.fmt.allocPrint(keep, "{x}", .{&builder.store.compiler}), .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
+    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = limit };
     {
         var live: Live = undefined;
