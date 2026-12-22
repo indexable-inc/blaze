@@ -1032,10 +1032,11 @@ pub fn Solver(comptime Q: type) type {
                 .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
-                // the default. The language's own impls for `uN` take `uN` alone.
+                // the default. The language's own impls for `uN` take `uN` alone. `&0 as &dyn Tr` asks
+                // for `Tr`, which one integer type may have.
                 .infer => {
                     if (ts.get(self).infer.kind == .general) return null;
-                    if (s.q.langOf(tr)) |lang| if (lang == .unsize or items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int) return null;
+                    if (s.q.langOf(tr)) |lang| if (lang != .unsize and (items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int)) return null;
                 },
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
