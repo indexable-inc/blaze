@@ -47,3 +47,63 @@ test "rust.items signatures and definitions through parser tables" {
     try t.expectError(error.Reported, q.callable(c.named("f")));
     try t.expectError(error.Reported, q.coroutine(c.named("f")));
 }
+
+test "rust.items defaults, constants, objects, bounds and opacities" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A {type X;}
+        \\auto trait M {}
+        \\struct Buf<const N: usize = 4>([u8; N]);
+        \\type Four = Buf;
+        \\type Three = Buf<3>;
+        \\type Pair = [u8;2];
+        \\#[repr(u16)] enum E { One=1, Two, Three(u32) }
+        \\type Obj<'a> = &'a (dyn A<X=u32> + M);
+        \\fn from<T:A>(x:T)-><T as A>::X { loop {} }
+        \\fn copy(x:impl A<X=u8>)->impl A<X=u8> { x }
+    );
+    var q = db.worker(a, 0);
+    const c = db.crates[0];
+    errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), f.reason });
+    for (db.definitions) |d| try q.answer(d);
+    for ([_]u32{ 4, 3 }, [_][]const u8{ "Four", "Three" }) |expected, name| {
+        const args = q.types.get(try q.typeOf(c.named(name))).adt.args;
+        try t.expectEqual(expected, q.types.get(q.types.items(args)[0].term()).ct_int.w0);
+    }
+    const adt = try q.adt(c.named("E"));
+    try t.expectEqual(3, adt.variants.len);
+    try t.expectEqual(ty.Term.prim(.u16), try q.typeOf(adt.variants[0].discriminant.explicit));
+    const ref = q.types.get(try q.typeOf(c.named("Obj"))).ref;
+    const obj = q.types.get(ref.ty).dynamic;
+    try t.expectEqual(ref.region, obj.region);
+    try t.expectEqual(3, q.types.items(obj.preds).len);
+    try t.expect((try q.generics(c.named("copy"))).own[0].synthetic);
+    try t.expect((try q.itemBounds(c.first(.opaque_type))).len >= 2);
+}
+
+test "rust.items errors are cached with paths and distinct pass codes" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\type A=B; type B=A;
+        \\struct D { me:D }
+        \\trait Tr {} impl Tr for D {} impl Tr for D {}
+        \\impl i32 {}
+    );
+    var q = db.worker(a, 0);
+    const c = db.crates[0];
+    try t.expectError(error.Cycle, q.typeOf(c.named("A")));
+    try t.expectError(error.Cycle, q.typeOf(c.named("B")));
+    try t.expectEqual(1, q.faults.items.len);
+    try t.expectEqual(3, q.faults.items[0].path.len);
+    try q.buildIndex();
+    try t.expectError(error.Reported, items.check.wellFormed(&q, c.named("D")));
+    const defs = db.definitions;
+    try t.expectError(error.Reported, items.check.coherence(&q, defs[defs.len - 2]));
+    try t.expectError(error.Reported, items.check.orphan(&q, defs[defs.len - 1]));
+    for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| try t.expectEqualStrings(code, f.reason);
+}

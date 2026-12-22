@@ -13,6 +13,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
     var c: Context = .{};
     switch (q.kind(d)) {
         .struct_, .enum_, .union_ => return q.types.make(.{ .adt = .{ .def = d, .args = try q.identity(d) } }),
+        .anon_const => return q.anonymous(d),
         .foreign_type => return q.types.make(.{ .foreign = .{ .def = d } }),
         .param_type, .param_impl => return q.param(d),
         .fn_, .assoc_fn => return q.types.make(.{ .fn_def = .{ .def = d, .args = try q.identity(d) } }),
@@ -161,6 +162,8 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const src = q.source(d);
     const tr = &src.tree;
     const value = if (tr.tag(n) == .arg_const) tr.as(.arg_const, n).value else n;
+    try q.expectConst(d, value, expected);
+    if (n != value) try q.expectConst(d, n, expected);
     switch (tr.get(value)) {
         .expr_paren => |x| return constant(q, d, c, x.value, expected),
         .lit => return literal(q, d, value, expected, false),

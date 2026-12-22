@@ -200,28 +200,27 @@ pub fn member(q: anytype, d: Def, r: TraitRef, name: ids.Symbol) Error!TraitRef 
 
 // Projection syntax can refer back to itself while instantiating a bound,
 // before any new definition query is made. Frames only live on the stack.
-const Projection = struct {
+pub const Projection = struct {
     owner: Def,
     subject: ty.Ty,
     name: ids.Symbol,
     parent: ?*const Projection,
 };
-threadlocal var active: ?*const Projection = null;
 
 // Reading predicates here would cycle for T: A<B = T::X>. Read only trait
 // headers with this subject, leaving equality constraints to the predicate query.
 fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?Def) Error!TraitRef {
     var s: Search = .{ .name = name };
-    var cursor = active;
+    var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {
         if (frame.owner == d and frame.subject == subject and frame.name == name) {
-            if (q.fail(d, "recursive projection bound") == error.OutOfMemory) return error.OutOfMemory;
+            try q.faults.append(q.a, .{ .def = d, .reason = "recursive projection bound", .path = try q.a.dupe(@import("cache.zig").Step, q.stack.items) });
             return error.Cycle;
         }
     }
-    const frame = Projection{ .owner = d, .subject = subject, .name = name, .parent = active };
-    active = &frame;
-    defer active = frame.parent;
+    const frame = Projection{ .owner = d, .subject = subject, .name = name, .parent = q.projection };
+    q.projection = &frame;
+    defer q.projection = frame.parent;
     if (q.types.tag(subject) == .alias) {
         const alias = q.types.get(subject).alias;
         if (alias.kind == .projection or alias.kind == .opaque_) {

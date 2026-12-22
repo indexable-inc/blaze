@@ -21,6 +21,7 @@ pub fn Database(comptime Names: type) type {
         definitions: []Def,
         offsets: []usize,
         memo: cache.Table,
+        expected: []std.atomic.Value(u32),
         places: std.AutoHashMapUnmanaged(struct { crate: u32, place: defs.Place }, Def) = .empty,
         langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
         reverse: std.AutoHashMapUnmanaged(Def, query.LangItem) = .empty,
@@ -35,7 +36,9 @@ pub fn Database(comptime Names: type) type {
                 if (n > 1 << 21 or i >= 1 << 11) return error.TooManyDefinitions;
                 total += n;
             }
-            var db: DB = .{ .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, total, lanes) };
+            const expected = try a.alloc(std.atomic.Value(u32), total);
+            @memset(expected, .init(@backingInt(ty.Term.err)));
+            var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, total, lanes) };
             for (crates, counts, 0..) |cr, n, i| {
                 for (0..n) |j| {
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
@@ -66,6 +69,7 @@ pub fn Database(comptime Names: type) type {
             current: ids.Crate,
             faults: std.ArrayList(cache.Fault) = .empty,
             stack: std.ArrayList(cache.Step) = .empty,
+            projection: ?*const @import("paths.zig").Projection = null,
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
                 q.faults.append(q.a, .{ .def = d, .reason = reason }) catch return error.OutOfMemory;
@@ -177,6 +181,28 @@ pub fn Database(comptime Names: type) type {
                 return q.db.index.traitsWithMember(sym);
             }
 
+            // A const argument gets its expected type at its use site after substitution.
+            pub fn expectConst(q: *Q, d: Def, n: tree.Index, t: ty.Ty) Error!void {
+                const target = q.find(d, n) orelse return;
+                if (q.kind(target) != .anon_const) return;
+                const cell = &q.db.expected[q.db.offsets[target.crate] + target.index];
+                if (cell.cmpxchgStrong(@backingInt(ty.Term.err), @backingInt(t), .release, .monotonic)) |old| {
+                    if (old != @backingInt(t)) return q.fail(d, "conflicting constant argument types");
+                }
+            }
+
+            pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
+                const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
+                if (q.kind(owner) == .variant) {
+                    const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");
+                    return .prim((try q.adt(adt_def)).repr.int orelse .isize);
+                }
+                try q.answer(owner);
+                const raw = q.db.expected[q.db.offsets[d.crate] + d.index].load(.acquire);
+                if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
+                return @fromBackingInt(raw);
+            }
+
             pub fn answer(q: *Q, d: Def) Error!void {
                 switch (q.kind(d)) {
                     .module, .use, .extern_crate, .foreign_mod, .global_asm, .macro => return,
@@ -184,7 +210,10 @@ pub fn Database(comptime Names: type) type {
                         _ = try q.generics(q.parent(d) orelse return q.fail(d, "parameter owner"));
                         return;
                     },
-                    .anon_const => return q.fail(d, "anonymous constant expected type"),
+                    .anon_const => {
+                        _ = try q.typeOf(d);
+                        return;
+                    },
                     else => {},
                 }
                 _ = try q.generics(d);
