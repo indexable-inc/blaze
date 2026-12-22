@@ -365,7 +365,7 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
 test "rust.reuse permanent: a fault is told while a file that is not plain source changed too" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    const lib = "#[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} mod part; pub fn said()->&'static str {text!(\"said.txt\")} pub fn last()->i32 {";
+    const lib = "#![feature(rustc_attrs)] #[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} mod part; pub fn said()->&'static str {text!(\"said.txt\")} pub fn last()->i32 {";
     // One that the check looked for and did not find, one that a macro read, and one that is gone.
     for ([_]struct { S, ?S }{ .{ "app/src/part/mod.rs", "" }, .{ "app/src/said.txt", "other" }, .{ "app/src/said.txt", null } }) |change| {
         var tmp = t.tmpDir(.{});
