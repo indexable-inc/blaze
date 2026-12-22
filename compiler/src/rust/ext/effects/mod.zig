@@ -18,7 +18,7 @@ const Sink = struct {
         if (op != .constant) return self.unknown();
         if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
-                .rotate_left, .rotate_right, .caller_location => {},
+                .rotate_left, .rotate_right, .caller_location, .pointer_distance => {},
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
             .atomic => self.seed(.state),
@@ -55,7 +55,9 @@ pub fn check(queue: anytype) !void {
             const has = @import("../../items/data.zig").hasAttribute;
             if (has(queue.q, d, "rustc_allocator") or has(queue.q, d, "rustc_reallocator") or has(queue.q, d, "rustc_allocator_zeroed")) sink.seed(.alloc);
         }
-        if (job.external != null) {
+        if (job.forward) |to| {
+            if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
+        } else if (job.external != null) {
             sink.bits |= allowed[i];
         } else if (job.bounds) |target| {
             sink.seed(.panic);

@@ -273,7 +273,6 @@ const Builder = struct {
                 return true;
             },
             .array => |v| return if (try s.copyable(v.elem, depth + 1)) true else error.GapAggregateMove,
-            .closure => return closures.copyable(s, t, depth),
             else => return s.facts.unknown(s.ts, t),
         }
     }
@@ -371,7 +370,7 @@ const Builder = struct {
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o);
                 try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o);
             },
-            .const_block => |def| try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = .no_args } } } } }, o),
+            .const_block => |def| try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = s.facts.generics } } } } }, o),
             .borrow => |b| {
                 if (adjust.static(s, b.value)) |def| {
                     if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;
