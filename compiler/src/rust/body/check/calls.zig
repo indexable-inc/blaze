@@ -653,7 +653,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);
     for (hints, inputs) |*hint, param| hint.* = param.term();
-    if (expected) |t| if (out.isLocal()) {
+    // No result has an unsized type: in `Box::new(Clone::clone(x))` for a `Box<dyn Any>`, `x` is not a `&dyn Any`.
+    if (expected) |t| if (out.isLocal() and !try unsized(c, t)) {
         const snap = c.table.snapshot();
         defer c.table.rollback(snap);
         if (try eq(&c.table, out, t)) for (hints) |*hint| {
