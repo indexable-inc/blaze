@@ -176,6 +176,27 @@ test "rust.host a build does not change what a package is, and its files and lin
     try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made, null));
 }
 
+test "rust.host two roots share a run whatever the order of what it may read" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "x", "y" }) |name| try tmp.dir.createDirPath(t.io, name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "worker", .data = "" });
+    const x, const y, const worker = .{ try std.fs.path.join(a, &.{ base, "x" }), try std.fs.path.join(a, &.{ base, "y" }), try std.fs.path.join(a, &.{ base, "worker" }) };
+    var cache = Cache{ .arena = a, .runner = .{ .io = t.io, .worker = worker } };
+    var keys: [3]Digest = undefined;
+    for (&keys, [_][]const S{ &.{ x, y }, &.{ y, x }, &.{x} }) |*key, reads| {
+        cache.runner.reads = reads;
+        key.* = try cache.inputs(a, worker, x, null, "/out");
+    }
+    try t.expectEqualDeep(keys[0], keys[1]);
+    try t.expect(!std.mem.eql(u8, &keys[0], &keys[2]));
+}
+
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said`, `modules.run` or `Store.image` puts other parts into a key.
 pub const version = "script-v5";
@@ -255,7 +276,14 @@ pub const Cache = struct {
         var count: [8]u8 = undefined;
         std.mem.writeInt(u64, &count, self.runner.reads.len, .little);
         add(&h, &count);
-        for (self.runner.reads) |path| {
+        // They come in the order of the root's units, and roots share a run.
+        const reads = try a.dupe(S, self.runner.reads);
+        std.mem.sort(S, reads, {}, struct {
+            fn before(_: void, x: S, y: S) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.before);
+        for (reads) |path| {
             add(&h, path);
             add(&h, &try self.hashed(a, path, .tree));
         }
