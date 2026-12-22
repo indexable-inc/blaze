@@ -116,6 +116,7 @@ const Writer = struct {
             try w.put(data.open);
         }
         var i: usize = 0;
+        var rest = false;
         for (data.fields) |n| {
             if (!w.c.active(w.place(n))) continue;
             const f = w.t.as(.field, n);
@@ -129,7 +130,12 @@ const Writer = struct {
                     if (name != null) try w.binding("b", i) else try w.access(field, "other", i);
                 },
                 .clone, .default => {
-                    if (w.kind == .default and f.default != .none) return error.DefaultFieldInitializer;
+                    if (w.kind == .default and f.default != .none) {
+                        if (field == null) return error.TupleFieldInitializer;
+                        // Keep the constant in the field's own generic scope.
+                        rest = true;
+                        continue;
+                    }
                     try w.label(field);
                     try w.put("__Trait::");
                     try w.put(w.method);
@@ -147,6 +153,7 @@ const Writer = struct {
             }
             i += 1;
         }
+        if (rest) try w.put("..");
         if (w.kind != .equal) try w.put(data.close) else if (i == 0) try w.put("true");
     }
 
@@ -205,7 +212,7 @@ const Writer = struct {
     }
 
     fn defaultVariant(w: Writer, variants: []const tree.Index) !void {
-        var chosen: ?tree.Token = null;
+        var chosen: ?tree.Index = null;
         for (variants) |n| {
             const at = w.place(n);
             if (!w.c.active(at)) continue;
@@ -229,11 +236,15 @@ const Writer = struct {
                 marked = true;
             }
             if (!marked) continue;
-            if (non_exhaustive or variant.data == .none or w.t.tag(variant.data) != .data_unit)
+            if (non_exhaustive or variant.data == .none or w.t.tag(variant.data) == .data_tuple)
                 return error.InvalidDefaultVariant;
-            chosen = variant.name;
+            for ((try w.shape(variant.data)).fields) |field| {
+                if (w.c.active(w.place(field)) and w.t.as(.field, field).default == .none) return error.InvalidDefaultVariant;
+            }
+            chosen = n;
         }
-        try w.constructor(chosen orelse return error.MissingDefaultVariant);
+        const selected = w.t.as(.variant, chosen orelse return error.MissingDefaultVariant);
+        try w.body(selected.name, try w.shape(selected.data));
     }
 
     fn enumeration(w: Writer, variants: []const tree.Index) !void {
@@ -269,6 +280,7 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
             return
             \\#[repr(packed)] pub struct S<T>(T,u8);
+            \\pub struct Config { a:u8, b:u32=5 }
             \\#[repr(i16)] pub enum E { A=5,B(u32)=1 }
             ;
         }
@@ -291,6 +303,7 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
     try t.expectEqual(0, c.faults().len);
     for ([_]struct { Str, Kind, bool, Str }{
         .{ "S", .clone, true, "Self(__Trait::call(&({self.0})),__Trait::call(&({self.1})),)" },
+        .{ "Config", .default, false, "Self{a: __Trait::call(),..}" },
         .{ "S", .default, true, "Self(__Trait::call(),__Trait::call(),)" },
         .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
         .{ "S", .debug, true, "__Tuple(__fmt,\"S\",&[&&({self.0}),&&({self.1}),])" },
