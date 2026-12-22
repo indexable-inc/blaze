@@ -290,7 +290,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
             const want: ?T = if (logical) .bool else if (same) left else if (builtin(c.ts, left)) null else try operator.takes(c, x.op, assign, left);
             const right = try calls.known(c, try c.expr(x.rhs, want));
-            if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
+            // The library's impl for raw pointers compares them with this same operator.
+            const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
+            if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
             if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
                 return operator.binary(c, e, x, c.table.shallow(left), c.table.shallow(right), assign);
@@ -626,6 +628,7 @@ pub fn validate(c: anytype) !void {
                 const b = c.expr_ty[@backingInt(x.rhs)];
                 const k = class(c.ts, a);
                 const rhs = class(c.ts, b);
+                if (comparison(x.op) and c.ts.tag(a) == .ptr and c.ts.tag(b) == .ptr) continue;
                 if (k == .other or rhs == .other) return error.OverloadedBinary;
                 const valid = switch (x.op) {
                     .shl, .shr => integer(k) and integer(rhs),

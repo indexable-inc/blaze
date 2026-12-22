@@ -55,7 +55,11 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
     try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
-    try match(oracle, try Runner.fixture(tmp, io, &.{linked}));
+    const actual = try Runner.fixture(tmp, io, &.{linked});
+    match(oracle, actual) catch |err| {
+        std.log.err("{t}: rustc's {f}, ours {f}\n--- rustc's stdout, stderr\n{s}\n{s}\n--- ours\n{s}\n{s}", .{ err, oracle.term, actual.term, oracle.stdout, oracle.stderr, actual.stdout, actual.stderr });
+        return err;
+    };
 }
 
 pub fn scratchDir(a: A, io: Io) !S {
