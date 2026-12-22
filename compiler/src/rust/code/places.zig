@@ -429,6 +429,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (try pointee(c.ts, dest.t) != src.t) return error.PointerTypeMismatch;
             break :blk try src.address(c);
         },
+        // The vtable word beside an object's address is itself a thin pointer.
+        .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
             if (x.kind == .reify_fn) {

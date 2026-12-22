@@ -942,7 +942,7 @@ test "rust.flow a borrowed constant lives forever" {
         .{ "fn f()->&'static [i32] {match [1,2] {[_,ref x@..]=>x}}", 0 },
         .{ "fn f()->&'static i32 {match N {R{a:ref x}=>x}} struct R{a:i32} const N:R=R{a:1};", 0 },
         .{ "fn f()->&'static i32 {let R{a:ref x}=N; x} struct R{a:i32} const N:R=R{a:1};", 0 },
-        .{ "fn f()->&'static i32 {let R{ref a,..}=N; a} struct R{a:i32,b:S} struct S; const N:R=R{a:1,b:S};", 0 },
+        .{ "fn f()->&'static i32 {let R{ref a,..}=N; a} struct R{a:i32,b:Sample} struct Sample; const N:R=R{a:1,b:Sample};", 0 },
         .{ "fn f()->&'static i32 {if let O::S(ref x)=O::S(1) {x} else {&2}} enum O{S(i32),N}", 0 },
         .{ "fn f()->&'static i32 {let O::S(ref x)=O::S(1) else {return &2}; x} enum O{S(i32),N}", 0 },
         .{ "fn f()->&'static i32 {match N.a {ref x=>x}} struct R{a:i32} const N:R=R{a:1};", 0 },
@@ -952,6 +952,8 @@ test "rust.flow a borrowed constant lives forever" {
         .{ "fn f()->&'static i32 {let y@ref x=1; x}", 0 },
         .{ "fn f()->&'static i32 {match 1 {ref x|ref x=>x}}", 0 },
         .{ "fn f()->&'static i32 {let ref x=1+2; x}", 0 },
+        .{ "fn f()->i32 {let g=||->i32 {let r:&'static i32=&1; *r}; g()}", 0 },
+        .{ "fn f()->i32 {let g=|n:i32|->i32 {let r:&'static i32=&n; *r}; g(1)}", 597 },
         .{ "fn f()->&'static i32 {let ref x=(1,2).0; x}", 0 },
         .{ "fn f()->&'static R {let ref x=R(1); x} struct R(i32); impl D for R{fn release(&mut self){}}", 515 },
         .{ "fn f()->&'static O {let ref x=N; x} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:O=O::A;", 0 },
@@ -964,7 +966,7 @@ test "rust.flow a borrowed constant lives forever" {
         .{ "fn f()->&'static O {&N} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:O=match 1 {1=>O::A,_=>O::A};", 0 },
         .{ "fn f()->&'static O {&const{O::A}} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}}", 0 },
         .{ "fn f()->&'static O {&const{N}} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:O=O::A;", 0 },
-        .{ "fn f()->&'static O {&S::N} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} trait T{const N:O;} struct S; impl T for S{const N:O=O::A;}", 515 },
+        .{ "fn f()->&'static O {&Sample::N} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} trait T{const N:O;} struct Sample; impl T for Sample{const N:O=O::A;}", 515 },
         .{ "fn f()->&'static (O,i32) {&(N,1)} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:O=O::A;", 0 },
         .{ "fn f()->&'static O {&N.0} enum O{A,B(Dr)} struct Dr; impl D for Dr{fn release(&mut self){}} const N:(O,D2)=(O::A,D2(1)); struct D2(i32);", 0 },
         .{ "fn f<T:'static>()->&'static P<T> {&P::<T>::N} struct P<T>(Option<T>); enum Option<T>{None,Some(T)} impl<T> P<T>{const N:P<T>=P(Option::None);}", 0 },
@@ -980,15 +982,15 @@ test "rust.flow a borrowed constant keeps the lifetimes that its value names" {
         .{ "fn f<'a:'static>()->&'static fn(&'a i32)->&'a i32 {&(h as fn(&'a i32)->&'a i32)} fn h<'a>(x:&'a i32)->&'a i32{x}", 0 },
         .{ "fn f<'a>(_:&'a i32)->&'static dyn Fn(i32)->i32 {&|x|x+1}", 0 },
         .{ "fn f<'a>(x:&'a i32)->&'static Option<&'a i32> {&Option::None::<&'a i32>} enum Option<T>{None,Some(T)}", 0 },
-        .{ "fn f<'a>(x:&'a i32){let y:&i32=&S::<'a>::N;} struct S<'a>(&'a i32); impl<'a> S<'a>{const N:i32=1;}", 0 },
-        .{ "fn f<'a>()->&'static i32 {&S::<'a>::N} struct S<'a>(&'a i32); impl<'a> S<'a>{const N:i32=1;}", 0 },
+        .{ "fn f<'a>(x:&'a i32){let y:&i32=&Sample::<'a>::N;} struct Sample<'a>(&'a i32); impl<'a> Sample<'a>{const N:i32=1;}", 0 },
+        .{ "fn f<'a>()->&'static i32 {&Sample::<'a>::N} struct Sample<'a>(&'a i32); impl<'a> Sample<'a>{const N:i32=1;}", 0 },
         .{ "fn f<T:'static>()->&'static [&'static dyn Q] {&[&N::<T>(None)]} struct N<T>(Option<T>); enum Option<T>{None,Some(T)} use Option::None; trait Q{} impl<T> Q for N<T>{}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a,'b>(){let c=&|x:&'a i32|->&'b i32{x};}", 521 },
         .{ .refused, "fn f<T>()->&'static [&'static dyn Q] {&[&N::<T>(None)]} struct N<T>(Option<T>); enum Option<T>{None,Some(T)} use Option::None; trait Q{} impl<T> Q for N<T>{}", 310 },
         .{ .refused, "fn f<'a>(x:&'a i32){let y:&Option<&'static i32>=&Option::None::<&'a i32>;} enum Option<T>{None,Some(T)}", 521 },
-        .{ .refused, "fn f<'a>()->&'static i32 {&S::<'a>::N} struct S<'a>(&'a i32); impl S<'static>{const N:i32=1;}", 521 },
+        .{ .refused, "fn f<'a>()->&'static i32 {&Sample::<'a>::N} struct Sample<'a>(&'a i32); impl Sample<'static>{const N:i32=1;}", 521 },
     });
 }
 
@@ -1112,7 +1114,10 @@ fn loweredIn(edition: @import("../ids.zig").Edition, part: flow.Part, a: A, ts: 
     } else return error.MissingMethod else item;
     const h = try rust.body.lower(a, names, owner, symbols);
     const checked = try rust.body.check(a, ts, &q, &h, edition);
-    try t.expectEqual(0, checked.faults.len);
+    if (checked.faults.len != 0) {
+        std.debug.print("the body check refused it: {t}\n", .{checked.faults[0].code});
+        return error.BodyFault;
+    }
     var children: std.ArrayList(rust.graph.Body) = .empty;
     const sig = try q.signature(h.owner);
     const terms = ts.items(ts.get(sig.sig).sig.tys);
@@ -1177,6 +1182,9 @@ fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u
     return error.CyclicDrops;
 }
 
+const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
+
+/// Runs every row, and names each one that fails on a line of its own.
 fn sources(comptime execute: bool, cases: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1184,32 +1192,32 @@ fn sources(comptime execute: bool, cases: anytype) !void {
     const symbols = try a.create(@import("../mod.zig").names.Symbols);
     try symbols.init(a);
     const ts = try types(a);
+    var failed: usize = 0;
     for (cases) |row| {
         const refused = @TypeOf(row[0]) != []const u8;
-        const case = if (refused) .{ row[1], row[2] } else row;
-        errdefer std.debug.print("source: {s}\n", .{case[0]});
-        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables }));
-        const out = r.out catch |e| {
-            if (refused) continue;
-            return e;
-        };
-        if (refused) {
-            try t.expect(out == .fault);
-            continue;
-        }
-        if (!execute and case[1] != 0) {
-            try t.expect(out == .fault);
-            try t.expectEqual(case[1], @backingInt(out.fault.code));
-        } else {
-            if (out == .fault) std.debug.print("refused: {t}\n", .{out.fault.code});
-            try t.expect(out == .body);
-            if (execute) try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
-            try t.expectEqual(r.checked.closures.len, r.children.len);
-            if (r.children.len == 0) continue;
-            try t.expectEqual(r.checked.closures[0].def, r.children[0].owner);
-            try t.expectEqual(.lowered, r.children[0].phase);
-        }
+        const text, const expected = if (refused) .{ row[1], row[2] } else row;
+        const wanted = if (execute) "value" else if (refused) "refused" else if (expected == 0) "accepted" else "fault";
+        const got = outcome(execute, a, ts, symbols, text);
+        const right = if (got) |x| switch (x) {
+            .value => |n| execute and n == expected,
+            .accepted => !execute and !refused and expected == 0,
+            .fault => |code| !execute and (refused or code == expected),
+        } else |_| refused;
+        if (right) continue;
+        failed += 1;
+        std.debug.print("row failed: expected {s} {d}, got {any}: {s}\n", .{ wanted, expected, got, text });
     }
+    if (failed != 0) return error.RowsFailed;
+}
+const Outcome = union(enum) { accepted, fault: u16, value: @typeInfo(@typeInfo(@TypeOf(eval)).@"fn".return_type.?).error_union.payload };
+fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Outcome {
+    const r = try lowered(a, ts, symbols, if (execute) text else try std.mem.concat(a, u8, &.{ text, markers }));
+    const out = try r.out;
+    if (out == .fault) return .{ .fault = @backingInt(out.fault.code) };
+    if (execute) return .{ .value = try eval(a, ts, &out.body, &.{}) };
+    if (r.checked.closures.len != r.children.len) return error.MissingChild;
+    if (r.children.len != 0 and (r.checked.closures[0].def != r.children[0].owner or r.children[0].phase != .lowered)) return error.WrongChild;
+    return .accepted;
 }
 
 test "rust.flow copy repeats keep the typed length without expanding operands" {

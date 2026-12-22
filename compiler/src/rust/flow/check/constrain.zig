@@ -531,7 +531,7 @@ pub fn Constraints(comptime Q: type) type {
             if (k == .via and p != .via) return s.relate(x, k.via.ty, w, depth);
             const elem = [2]?T{ element(p), element(k) };
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
-            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and s.q.parent(k.alias.def) == s.b.owner)
+            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and query.definer(s.q, k.alias.def) == s.b.owner)
                 return s.define(x, k.alias.def, k.alias.args);
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return s.differ(x, y);
             switch (p) {
@@ -1361,7 +1361,19 @@ pub fn Constraints(comptime Q: type) type {
             s.b = s.b.promoted[index];
             try s.enter();
             try s.walk();
+            for (s.b.claims) |v| {
+                s.at = v.origin;
+                try s.ascribe(v.place, v.ty, .co);
+            }
             return s.locals[0];
+        }
+        /// The source gives the place this type.
+        fn ascribe(s: *S, p: g.Place, t: T, w: Way) !void {
+            const before = s.guess;
+            defer s.guess = before;
+            const wanted = try s.said(t);
+            try s.formed(wanted, 0);
+            try s.relate(try s.place(p), wanted, w, 0);
         }
 
         fn operand(s: *S, op: g.Operand) anyerror!T {
@@ -1401,16 +1413,21 @@ pub fn Constraints(comptime Q: type) type {
             }
         };
         /// The arguments of `def` have the lifetimes that the source gives them.
+        /// What the source says inside the body. How a capture relates to a lifetime that a closure
+        /// names from outside is not known, so what it says then is a guess.
+        fn said(s: *S, t: T) !T {
+            if (s.q.kind(s.b.owner) != .closure) return s.declared(t, .fresh);
+            var keep: OnlyStatic = .{ .s = s };
+            const kept = try keep.visit(t);
+            if (kept != t) s.guess = true;
+            return s.land(kept, .fresh);
+        }
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
             if (r.len == 0) return;
             const before = s.guess;
             defer s.guess = before;
-            // How a capture relates to a named lifetime outside is not known here.
-            const inside = s.q.kind(s.b.owner) == .closure;
-            if (inside) s.guess = true;
-            var keep: OnlyStatic = .{ .s = s };
             for (s.b.written[r.start..][0..r.len]) |w| {
-                const wanted = if (inside) try s.land(try keep.visit(w.ty), .fresh) else try s.declared(w.ty, .fresh);
+                const wanted = try s.said(w.ty);
                 switch (w.is) {
                     .args => {
                         const given = s.ts.items(wanted);
@@ -1889,9 +1906,7 @@ pub fn Constraints(comptime Q: type) type {
                             try s.equate(from.ptr.ty, to.ptr.ty);
                         },
                         .ascribe => |v| {
-                            const wanted = try s.declared(s.b.annotations[v.annotation], .fresh);
-                            try s.formed(wanted, 0);
-                            try s.relate(try s.place(v.place), wanted, if (v.variance == .covariant) .co else .exact, 0);
+                            try s.ascribe(v.place, s.b.annotations[v.annotation], if (v.variance == .covariant) .co else .exact);
                         },
                         .storage_live, .storage_dead, .assume, .set_discriminant, .fake_read, .mention => {},
                     }

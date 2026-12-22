@@ -61,7 +61,7 @@ test "rust.code closures over parts of a place run" {
         // One slice is used whole, through its methods and by index.
         .{ "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} trait L{fn n(&self)->i32;} impl L for [i32]{fn n(&self)->i32{2}} fn h(a:&[i32],b:&[i32])->i32{a[0]+b[1]} fn g(s:&[i32],p:i32)->i32{let k=|i:usize|if s[i]!=p{s.n()}else{h(s,s)}; k(0)*10+k(1)} fn f()->i32{g(&[3,4],4)}", 27 },
         // Each closure has constants of its own.
-        .{ "fn f()->i32{let g=|i:usize|->i32{let r:&'static i32=&[3,5][i]; *r}; let h=||->i32{let r:&'static (i32,)=&(7,); r.0}; g(1)*10+h()}", 57 },
+        .{ "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} fn f()->i32{let g=|i:usize|->i32{let r:&'static i32=&[3,5][i]; *r}; let h=||->i32{let r:&'static (i32,)=&(7,); r.0}; g(1)*10+h()}", 57 },
     }) |row| rows.check(@import("../programs.zig").expectProgram(callable, prefix ++ row[0], row[1]));
     try rows.end();
 }

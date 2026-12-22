@@ -28,6 +28,8 @@ const Builder = struct {
     /// The body makes a constant: no storage in it ends and nothing in it is dropped.
     forever: bool = false,
     annotations: adjust.Annotations = .{},
+    /// Set while a promoted constant is built.
+    claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
     resume_block: ?g.Block = null,
@@ -324,7 +326,7 @@ const Builder = struct {
         const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
         s.map[at] = l;
         try s.live(l, o);
-        if (s.annotations.patterns.get(p)) |index| if (s.env != null) return error.GapRegionAnnotation else try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
+        if (s.annotations.patterns.get(p)) |index| try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
     }
     pub fn initialize(s: *Builder, p: hir.Pat, value: g.Operand, o: O) !void {
         const i = @backingInt(p);
@@ -669,7 +671,10 @@ const Builder = struct {
             },
             .cast => |v| {
                 try adjust.cast(s, v.value, d, t, o);
-                if (s.annotations.casts.get(e)) |index| try s.emit(.{ .ascribe = .{ .place = d, .annotation = index, .variance = .covariant } }, o);
+                if (s.annotations.casts.get(e)) |index| if (s.claims) |list|
+                    try list.append(s.a, .{ .place = d, .ty = s.annotations.types.items[index], .origin = o })
+                else
+                    try s.emit(.{ .ascribe = .{ .place = d, .annotation = index, .variance = .covariant } }, o);
             },
             .method => |v| {
                 if (r != .item) return error.GapMethod;
@@ -745,12 +750,14 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     if (env) |capture| _ = try s.local(capture.ty, false, .empty, o);
     for (h.params) |p| {
         const i = @backingInt(p);
-        if (env != null and s.annotations.patterns.contains(p)) return error.GapRegionAnnotation;
         switch (h.pats[i]) {
             .bind => |b| {
                 if (b.sub != .none or t.pat_mode[i] != .move or t.pat_derefs[i].len != 0) return error.GapParameterPattern;
                 const l = @backingInt(b.local);
-                s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+                const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+                s.map[l] = into;
+                // Of a closure only: what a function's inputs say is in its signature.
+                if (s.annotations.patterns.get(p)) |index| try s.emit(.{ .ascribe = .{ .place = .of(into), .annotation = index, .variance = .covariant } }, h.pat_origins[i]);
             },
             .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]),
             else => return error.GapParameterPattern,

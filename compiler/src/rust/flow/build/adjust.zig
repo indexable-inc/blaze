@@ -208,7 +208,7 @@ pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.O
         if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
         return s.read(s.result(e), p);
     }
-    if (s.h.pats[j] != .bind) return @import("pattern.zig").scrutinee(s, e);
+    if (s.h.pats[j] != .bind or s.h.pats[j].bind.sub != .none) return @import("pattern.zig").scrutinee(s, e);
     if (s.h.exprs[i] == .borrow) {
         const b = s.h.exprs[i].borrow;
         if (shared(s, b.value) == null and @import("promote.zig").Promotions.eligible(s, b) == null) {
@@ -290,7 +290,7 @@ pub const Annotations = struct {
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
-            if (!s.ts.flags(ann.ty).has_region or unconstrained(s, ann)) continue;
+            if (unconstrained(s, ann)) continue;
             switch (ann.on) {
                 .pat => |p| {
                     if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;

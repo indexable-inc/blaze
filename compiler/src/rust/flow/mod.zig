@@ -63,7 +63,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
             if (entry.found_existing) return error.GapOpaqueInstantiation;
             entry.value_ptr.* = def.ty;
         }
-        break :blk try walk.visit(declared);
+        break :blk try @import("../types/mod.zig").fold.erase(ts, try walk.visit(declared));
     };
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
     facts.paid = paid;
@@ -164,8 +164,8 @@ test {
     _ = @import("drops/coroutine.zig");
 }
 
-// The typed body erases even free regions. Looking at has_region alone
-// would let a hidden reference escape without a member constraint.
+/// Puts the value of each opaque type that the body defines in its place. The regions in it are
+/// erased here, and check/constrain.zig relates them to what the declared type captures.
 const Reveal = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
@@ -178,16 +178,13 @@ const Reveal = struct {
         if (w.depth >= 128) return error.GapOpaqueDepth;
         w.depth += 1;
         defer w.depth -= 1;
-        const result = switch (w.ts.get(t)) {
-            .alias => |v| blk: {
-                if (v.kind != .opaque_) return error.GapOpaqueAlias;
-                if (w.defs.get(v.def)) |hidden| break :blk try w.visit(hidden);
-                // Another item's opaque type stays closed here. Only its arguments can name a region.
-                if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint;
-                break :blk try @import("../types/fold.zig").mapChildren(w.ts, t, w);
-            },
-            .ref, .re_erased, .closure, .coroutine, .coroutine_closure, .param => return error.GapOpaqueMemberConstraint,
-            else => if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else try @import("../types/fold.zig").mapChildren(w.ts, t, w),
+        const k = w.ts.get(t);
+        const result = blk: {
+            if (k == .alias) {
+                if (k.alias.kind != .opaque_) return error.GapOpaqueAlias;
+                if (w.defs.get(k.alias.def)) |hidden| break :blk try w.visit(hidden);
+            }
+            break :blk try @import("../types/fold.zig").mapChildren(w.ts, t, w);
         };
         try w.cache.put(w.a, t, result);
         return result;

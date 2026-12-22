@@ -68,6 +68,13 @@ pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
     return (try q.generics(def)).count();
 }
 
+/// The item whose body gives an opaque type its value. One can be written in a bound of another.
+pub fn definer(q: anytype, def: Def) ?Def {
+    var at = q.parent(def) orelse return null;
+    while (q.kind(at) == .opaque_type) at = q.parent(at) orelse return null;
+    return at;
+}
+
 /// The arguments of `def` itself. Those of a method or a hidden region can go on after them.
 pub fn front(q: anytype, ts: ty.Types, def: Def, args: ty.List) !ty.List {
     const all = ts.items(args);
