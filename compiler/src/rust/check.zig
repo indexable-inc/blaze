@@ -467,6 +467,7 @@ fn nameCodes(code: defs.Code) []const u16 {
         .unrelated_module => &.{742},
         .dependent_parameter => &.{770},
         .module_arguments => &.{109},
+        .needless_visibility => &.{449},
         .lifetime_name => &.{ 262, 637 },
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },

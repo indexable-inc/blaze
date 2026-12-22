@@ -189,6 +189,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .no_module => return w.print("`{s}` is no module, and only a module can see an item", .{f.reason}),
             .dependent_parameter => return w.print("the type of a constant parameter cannot name `{s}`, another parameter", .{f.reason}),
             .module_arguments => return w.print("`{s}` is a module here, which takes no generic arguments", .{f.reason}),
+            .needless_visibility => return w.writeAll("nothing decides who sees this but the item that it belongs to: remove the `pub`"),
             .lifetime_name => return w.print("a lifetime parameter cannot be called `{s}`", .{f.reason}),
             .unrelated_module => return w.print("`{s}` is not around this item, so the item cannot be visible only there", .{f.reason}),
             .outer_label => return w.print("the label `{s}` is outside this closure or block", .{f.reason}),

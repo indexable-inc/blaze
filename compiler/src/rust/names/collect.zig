@@ -379,6 +379,15 @@ const Walk = struct {
         };
         const parent = c.row(ctx.parent);
         const assoc = parent.kind == .impl or parent.kind == .trait;
+        if (vis_node != .none and switch (parent.kind) {
+            .enum_, .trait, .variant => true,
+            .impl => c.ast(parent.place.buffer).as(.item_impl, parent.place.node).trait != .none,
+            else => switch (node) {
+                .item_foreign_mod => true,
+                .item_impl => |x| x.name == .none,
+                else => false,
+            },
+        }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
         const vis = if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant) parent.vis else try w.visibility(ctx, p, vis_node);
         const kind: defs.Kind = switch (node) {
             .item_mod => .module,

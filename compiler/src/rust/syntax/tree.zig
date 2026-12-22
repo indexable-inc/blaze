@@ -95,7 +95,7 @@ pub const Node = union(enum(u8)) {
     item_mod: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, inline_: enum(u32) { file, inline_ }, items: List },
     item_extern_crate: struct { attrs: List, vis: Index, name: Token, rename: OptToken },
     /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
-    item_foreign_mod: struct { attrs: List, flags: ItemFlags, abi: OptToken, items: List },
+    item_foreign_mod: struct { attrs: List, vis: Index, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
     item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, body: Index },
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
