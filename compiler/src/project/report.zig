@@ -215,6 +215,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .missing_capability => return w.writeAll("no value in scope has the type of the `using` parameter"),
                 .ambiguous_capability => return w.writeAll("several values in scope have the type of the `using` parameter"),
                 .not_const => return w.writeAll("a constant cannot call a function that is not `const`"),
+                .thread_local_in_constant => return w.writeAll("a constant cannot use a `#[thread_local]` static: each thread has its own"),
                 .member_escapes => return w.writeAll("a type of an `inline for` member is used outside the loop"),
                 .other => return w.writeAll("this expression does not type-check"),
                 .gap => return w.writeAll("blaze does not check this expression yet"),

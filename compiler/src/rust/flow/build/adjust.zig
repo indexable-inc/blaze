@@ -30,11 +30,24 @@ pub fn static(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
     const r = s.t.resolution[@backingInt(e)];
     return if (r == .item and s.facts.statics.contains(r.item.def)) r.item.def else null;
 }
+/// A static whose address is one constant. Each thread has its own copy of the others.
+pub fn shared(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
+    const def = static(s, e) orelse return null;
+    return if (s.facts.statics.get(def).?.thread) null else def;
+}
 pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     const def = static(s, e) orelse return error.GapItemPlace;
-    const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.expr_ty[i], .mutability = s.facts.statics.get(def).? } });
+    const info = s.facts.statics.get(def).?;
+    if (info.thread) {
+        // A reference, also to a `static mut`: borrows through a raw pointer could outlive the thread.
+        const ref = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = s.t.expr_ty[i], .mutability = info.mutability } });
+        const tmp = try s.temp(ref, o);
+        try s.assign(tmp, .{ .thread_local = def }, o);
+        return s.project(tmp, .deref);
+    }
+    const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.expr_ty[i], .mutability = info.mutability } });
     const tmp = try s.temp(ptr, o);
     try s.assign(tmp, .{ .use = .{ .constant = .{ .ty = ptr, .value = .{ .static = def } } } }, o);
     return s.project(tmp, .deref);
@@ -198,7 +211,7 @@ pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.O
     if (s.h.pats[j] != .bind) return @import("pattern.zig").scrutinee(s, e);
     if (s.h.exprs[i] == .borrow) {
         const b = s.h.exprs[i].borrow;
-        if (static(s, b.value) == null and @import("promote.zig").Promotions.eligible(s, b) == null) {
+        if (shared(s, b.value) == null and @import("promote.zig").Promotions.eligible(s, b) == null) {
             const p = try borrowed(s, b.value);
             if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
             const o = s.h.expr_origins[i];

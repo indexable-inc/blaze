@@ -600,6 +600,8 @@ pub fn Solver(comptime Q: type) type {
         }
         /// Rewrites every alias that something here defines. An alias that is
         /// left equals only itself; its own arguments are rewritten.
+        /// A term that comes out as it went in was equal whatever its lifetimes are, so the
+        /// goal that asked ignores none. Whoever wrote the term owes that it is well formed.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
@@ -607,7 +609,7 @@ pub fn Solver(comptime Q: type) type {
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
             const slot = &s.cache.forms[(k *% 0x9e3779b97f4a7c15) >> 54];
             if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
-                s.regional = s.regional or hit.regional;
+                s.regional = s.regional or (hit.regional and hit.value != t.*);
                 t.* = hit.value;
                 return yes;
             };
@@ -663,6 +665,7 @@ pub fn Solver(comptime Q: type) type {
                     const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
                     if (independent and cycles == s.cycles) slot.put(if (s.regional) k | regional_bit else k, value);
+                    if (value == t.*) s.regional = false;
                     t.* = value;
                     return yes;
                 }

@@ -17,7 +17,8 @@ const function = @import("function.zig");
 const compileFunction = function.compileFunction;
 const enc = @import("enc.zig");
 
-const Clobbers = @import("regalloc.zig").Clobbers;
+const regalloc = @import("regalloc.zig");
+const Clobbers = regalloc.Clobbers;
 
 // x18 belongs to the platform. Nothing may keep a value in it across a call.
 const FULL_CALLER_SAVED: u32 = ssa.convention.of(.aapcs64).clobbers.gp | 1 << 18;
@@ -48,6 +49,9 @@ const FnCompiled = struct {
         inline for (.{ r.addresses.items, r.rodata.items, r.globals.items }) |patches| {
             for (patches) |patch| mask |= @as(u32, 1) << patch.rd;
         }
+        for (r.globals.items) |p| if (p.target == .thread) {
+            mask |= regalloc.thread_lost;
+        };
         return mask & FULL_CALLER_SAVED;
     }
 };

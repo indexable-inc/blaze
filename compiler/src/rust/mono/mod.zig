@@ -335,20 +335,23 @@ pub const Queue = struct {
     }
 
     fn bind(self: *Queue, d: Def, depth: u32) anyerror!void {
-        if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
+        const thread = has(self.q, d, "thread_local");
+        if (thread and self.program != null) return error.ThreadLocalInConstant;
         if (has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
         const mutable = node.item_static.flags.is_mut;
         if (mutable and self.program != null) return error.MutableStaticInConstant;
-        if (self.pool.statics.contains(d)) return;
+        if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
         const body = try self.graph(try .closed(self, d, T.no_args));
         const image = try self.run(body, T.no_args, depth + 1);
-        try self.pool.static(d, image, mutable or !try self.frozen(try self.represent(body.locals[0].ty, T.no_args)));
+        const t = try self.represent(body.locals[0].ty, T.no_args);
+        const writable = mutable or !try self.frozen(t);
+        if (thread) try self.pool.threadLocal(d, t, image, writable) else try self.pool.static(d, image, writable);
     }
 
     /// Whether a shared reference to a value of `t` rules out writes to it.
@@ -795,6 +798,7 @@ pub const Queue = struct {
             .optional => if (v) |x| return try self.visit(x, args, depth, parent),
             else => {},
         }
+        if (V == cfg.Rvalue and v == .thread_local) try self.bind(v.thread_local, depth);
         if (V == cfg.Constant) {
             if (self.ts.tag(out.ty) == .fn_def) {
                 if (try self.dispatch.intrinsic(self, out.ty)) return out;

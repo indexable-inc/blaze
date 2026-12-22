@@ -237,6 +237,29 @@ test "rust.body only a default type leaves its projection open, and the attribut
     try std.testing.expectEqual(typed.Code.not_const, try check("const fn f(m:&&str)->u8{show(&m)}" ++ shows));
 }
 
+test "rust.body only code that a constant can run is kept from thread locals" {
+    const decl = " #[thread_local] static T:i32=4; #[thread_local] static mut M:i32=4; static G:i32=4; struct S; #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for i32{}";
+    // Every row was run through rustc.
+    for ([_]struct { []const u8, ?typed.Code }{
+        .{ "const fn f()->i32{T}", .thread_local_in_constant },
+        .{ "const fn f(){let _=T;}", .thread_local_in_constant },
+        .{ "const fn f()->*const i32{&raw const T}", .thread_local_in_constant },
+        .{ "const fn f()->i32{if false{unsafe{M}}else{0}}", .thread_local_in_constant },
+        .{ "impl S{const fn f(&self)->i32{T}}", .thread_local_in_constant },
+        .{ "const F:i32=T;", .thread_local_in_constant },
+        .{ "static F:i32=T;", .thread_local_in_constant },
+        .{ "const fn f(){let c=||T;}", null },
+        .{ "const fn f()->i32{fn g()->i32{T} 3}", null },
+        .{ "const fn f()->i32{G}", null },
+        .{ "fn f()->i32{T}", null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(case[1], try check(text));
+    }
+}
+
 test "rust.body coverage of open domains and constants" {
     const Code = typed.Code;
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} impl Copy for u8{} #[lang=\"structural_peq\"] trait Same{} " ++
