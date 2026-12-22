@@ -26,6 +26,9 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
         w.regions.deinit(a);
         w.pending.deinit(a);
     }
+    const outer = c.reader;
+    defer c.reader = outer;
+    c.reader = .{ .body = &w };
     try w.visit(row.place.node);
 }
 
@@ -173,6 +176,8 @@ pub const Walk = struct {
         try w.many(f.params);
         w.phase = .output;
         try w.visit(f.ret);
+        // The future that a call returns is a type of its own.
+        if (f.flags.is_async) _ = try w.nested(w.at.node, .opaque_type);
         var next: u32 = 0;
         for (w.regions.items) |*r| {
             if (!r.in_bounds and (r.constrained or !r.returned)) {
@@ -304,7 +309,11 @@ pub const Walk = struct {
         w.at = call;
         const segments = w.ast().list(w.ast().as(.path, n).segments);
         if (segments.len != 1) return null;
-        const r = w.lexical(w.key(w.ast().token(segments[0]), .macro)) orelse return null;
+        const tok = w.ast().token(segments[0]);
+        return w.macroNamed(w.c.symbol(w.at, tok), w.c.view(w.at.buffer).tokens.context(@backingInt(tok)));
+    }
+    pub fn macroNamed(w: *Walk, name: ids.Symbol, ctx: ids.Context) ?ids.Def {
+        const r = w.lexical(.{ .name = name, .context = w.macroContext(ctx), .space = .macro }) orelse return null;
         return r.res.def;
     }
     /// A call whose path has an answer but which has no output failed before,
@@ -401,6 +410,8 @@ pub const Walk = struct {
         const node = t.get(n);
         const outer = w.enclosing;
         defer w.enclosing = outer;
+        const barrier = w.barrier;
+        defer w.barrier = barrier;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -417,10 +428,24 @@ pub const Walk = struct {
                     try w.c.fault(w.at, .feature_gate, "const_closures");
                 w.enclosing = try w.nested(n, .closure);
             },
-            .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
-            .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
-                w.enclosing = try w.nested(n, .anon_const);
-                w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+            .ty_impl => {
+                // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
+                if (w.phase == .input) while (w.enclosing) |e| {
+                    if (w.c.row(e).kind != .param_impl) break;
+                    w.enclosing = w.c.row(e).parent;
+                };
+                w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type);
+            },
+            .block => |x| switch (x.kind) {
+                .plain, .unsafe_, .try_ => {},
+                .const_ => if (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at)) {
+                    w.enclosing = try w.nested(n, .anon_const);
+                    w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+                },
+                .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
+                    w.enclosing = try w.nested(n, .closure);
+                    w.barrier += 1;
+                },
             },
             else => {},
         }
@@ -610,7 +635,12 @@ pub const Walk = struct {
             },
             .expr_call => |p| {
                 try w.visit(p.callee);
-                try w.many(p.args);
+                var buf: [16]u8 = undefined;
+                const legacy = try @import("legacy.zig").of(w.c, .{ .buffer = w.at.buffer, .node = p.callee }, &buf) orelse return w.many(p.args);
+                for (0..p.args.len) |i| {
+                    const arg = w.ast().list(p.args)[i];
+                    if (!legacy.has(i)) try w.visit(arg) else try w.constant(arg, if (legacy.param(w.c, i)) |x| .{ .parameter = x } else .argument);
+                }
             },
             .expr_method => |p| {
                 try w.visit(p.receiver);

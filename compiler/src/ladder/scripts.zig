@@ -246,7 +246,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
         else => return err,
     };
     defer guard.close(io);
-    const user = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
     const builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "blaze-rustc" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }));
     var cache = try builder.store.cached(keep, false);
@@ -257,7 +257,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     var failed: usize = 0;
     const base = try session.pinned(keep);
     {
-        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base);
+        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base, .{});
         const outputs = while (true) {
             const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
             if (!round.waits) break round.outputs;

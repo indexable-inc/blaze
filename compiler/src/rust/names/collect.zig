@@ -5,6 +5,7 @@ const defs = @import("defs.zig");
 const attrs = @import("attrs.zig");
 const tt = @import("tt.zig");
 const proc = @import("proc.zig");
+const replaced = @import("replaced.zig");
 const Dir = @import("modules.zig").Dir;
 const Crate = @import("crate.zig").Crate;
 const Def = ids.Def;
@@ -47,6 +48,9 @@ fn settle(w: *Walk) anyerror!void {
         if (w.calls.items.len == 0) {
             for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
             try @import("builtin.zig").attributes(c, w);
+            const items = w.replaced.items;
+            w.replaced = .empty;
+            for (items) |x| try replaced.run(c, w, x);
         }
         if (w.calls.items.len == 0) break;
         try w.batch();
@@ -164,6 +168,9 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };
     var w: Walk = .{ .c = c, .boundary = d, .around = around };
+    const outside = c.reader;
+    defer c.reader = outside;
+    c.reader = .{ .block = .{ .boundary = d, .around = around } };
     try w.statements(ctx, buf, list);
     try settle(&w);
     return d;
@@ -177,6 +184,8 @@ const Walk = struct {
     guarded: List(?Guarded) = .empty,
     pending: List(?Pending) = .empty,
     calls: List(Queued) = .empty,
+    /// Items with derives in front of the macro that replaced them.
+    replaced: List(replaced.Item) = .empty,
     changes: List(Shadow) = .empty,
 
     fn lookup(w: *Walk, name: Symbol) ?Def {
@@ -267,10 +276,12 @@ const Walk = struct {
                 c.current.end += 1;
                 return;
             },
-            .call => |call| {
+            .call => |found| {
                 // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
                 try c.inactive.put(c.a, p, {});
-                try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = call orelse return });
+                const x = found orelse return;
+                try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
+                if (x.derives) |places| try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
                 c.current.end += 1;
                 return;
             },
@@ -533,13 +544,17 @@ const Walk = struct {
 
     /// Whether `macro` is a procedural derive that this build can run.
     pub fn derive(w: *Walk, d: Def, at: Place, macro: Def, site: @import("../syntax/tokens.zig").Tokens.Origin) !bool {
+        try proc.claim(w.c, d, proc.helpersOf(w.c, macro) orelse return false);
+        try w.queueDerive(d, at, macro, site);
+        return true;
+    }
+
+    /// The call holds all it needs of `d`.
+    pub fn queueDerive(w: *Walk, d: Def, at: Place, macro: Def, site: @import("../syntax/tokens.zig").Tokens.Origin) !void {
         const c = w.c;
-        if (c.options.expander == null or !proc.of(c, macro, .derive)) return false;
-        try proc.claim(c, d, c.home(macro).metadata.items[macro.index].procedural.?.derive.helpers);
         const input = proc.deriveInput(c, d, at) catch |err| {
             if (err == error.OutOfMemory) return err;
-            try c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(macro).name), @errorName(err) }));
-            return true;
+            return c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(macro).name), @errorName(err) }));
         };
         const scope = c.scope(d);
         const from = written(c, at.buffer);
@@ -548,7 +563,6 @@ const Walk = struct {
             .ctx = .{ .parent = scope, .scope = scope, .dir = Dir.root(from.file), .macro_depth = from.depth },
             .call = .{ .macro = macro, .kind = .derive, .at = at, .site = site, .context = try proc.mark(c, macro), .input = input },
         });
-        return true;
     }
 
     fn batch(w: *Walk) anyerror!void {

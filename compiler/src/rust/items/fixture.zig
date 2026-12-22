@@ -73,6 +73,12 @@ pub const Crate = struct {
     pub fn faults(_: *const Crate) []const defs.Fault {
         return &.{};
     }
+    pub fn definesOpaque(_: *const Crate, _: Place) []const Def {
+        return &.{};
+    }
+    pub fn opaqueOwners(_: *const Crate, _: Def) []const Def {
+        return &.{};
+    }
     pub fn traitsInScope(c: *const Crate, _: Place) []const Def {
         return c.traits.items;
     }

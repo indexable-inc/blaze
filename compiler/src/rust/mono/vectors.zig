@@ -39,6 +39,7 @@ pub const Shape = struct {
 };
 
 const Kind = enum { signed, unsigned, float, other };
+const Target = @import("../../ir/ssa/convention.zig").Target;
 fn kindOf(ts: ty.Types, t: T) Kind {
     if (ts.tag(t) != .prim) return .other;
     return switch (ts.get(t).prim) {
@@ -64,10 +65,10 @@ pub fn native(queue: anytype, op: Op, key: T) !?Native {
         return .{ .size = out.len * s.width, .lane = s.width, .kind = .{ .shuffle = s.len } };
     }
     if (s.len * s.width != s.size) return null;
-    return select(op, s.size, s.width, kindOf(ts, s.elem));
+    return select(queue.out.target, op, s.size, s.width, kindOf(ts, s.elem));
 }
 
-fn select(op: Op, size: u32, width: u32, elem: Kind) ?Native {
+fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
     if (elem == .other) return null;
     const bitwise = op == .binary and elem != .float and (op.binary == .bit_and or op.binary == .bit_or or op.binary == .bit_xor);
     if (bitwise and size == 8) return .{ .size = size, .lane = width, .kind = .{ .word = op.binary } };
@@ -107,11 +108,18 @@ fn select(op: Op, size: u32, width: u32, elem: Kind) ?Native {
             } };
         },
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        // The baseline of x86-64 has no fused instruction.
-        .fused => |f| if (f == .exact and elem == .float and width == 8 and @import("builtin").cpu.arch == .aarch64) .fused else return null,
+        .fused => |f| if (f == .exact and elem == .float and width == 8 and fused(target)) .fused else return null,
         .neg, .abs, .round, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
+}
+
+/// The baseline of x86-64 has no fused instruction.
+fn fused(target: ?Target) bool {
+    return switch (target orelse return false) {
+        .apple_arm64, .aapcs64 => true,
+        .sysv, .win64 => false,
+    };
 }
 
 fn Lanes(comptime R: type) type {

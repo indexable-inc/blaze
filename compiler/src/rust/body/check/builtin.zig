@@ -40,13 +40,13 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
             _ = try c.expr(e, .unit);
         },
     };
-    return if (x.options.noreturn and !branches) .never else .unit;
+    return if (x.kind != .inline_ or (x.options.noreturn and !branches)) .never else .unit;
 }
 
 const Width = enum { byte, half, word, double, quad, pointer, float16, float32, float64, float128 };
 
-fn width(ts: ty.Types, v: T) !Width {
-    return switch (ts.get(v)) {
+fn width(c: anytype, v: T) !Width {
+    return switch (c.ts.get(v)) {
         .prim => |p| switch (p) {
             .i8, .u8 => .byte,
             .i16, .u16 => .half,
@@ -61,7 +61,7 @@ fn width(ts: ty.Types, v: T) !Width {
             .bool, .char, .str, .never => error.InvalidAssemblyOperand,
         },
         .fn_ptr => .pointer,
-        .ptr => |p| if (ops.thin(ts, p.ty)) .pointer else error.AssemblyPointerMetadata,
+        .ptr => |p| if (try ops.knownThin(c, p.ty)) .pointer else error.AssemblyPointerMetadata,
         else => error.AssemblyOperandType,
     };
 }
@@ -70,14 +70,14 @@ fn width(ts: ty.Types, v: T) !Width {
 // of a split register must agree even if their Rust types differ.
 pub fn validate(c: anytype, x: *const h.Asm) !void {
     for (x.operands) |op| switch (op) {
-        .in => |v| _ = try width(c.ts, c.expr_ty[@backingInt(v.value)]),
+        .in => |v| _ = try width(c, c.expr_ty[@backingInt(v.value)]),
         .out => |v| if (v.place.unwrap()) |p| {
-            _ = try width(c.ts, c.expr_ty[@backingInt(p)]);
+            _ = try width(c, c.expr_ty[@backingInt(p)]);
         },
         .in_out => |v| {
-            const a = try width(c.ts, c.expr_ty[@backingInt(v.value)]);
+            const a = try width(c, c.expr_ty[@backingInt(v.value)]);
             if (v.place.unwrap()) |p| {
-                const b = try width(c.ts, c.expr_ty[@backingInt(p)]);
+                const b = try width(c, c.expr_ty[@backingInt(p)]);
                 if (a != b) return error.AssemblyRegisterWidth;
             }
         },

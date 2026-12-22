@@ -19,7 +19,7 @@ const Value = extern struct { tag: enum(u32) { unknown, flag, enumeration } = .u
 const max_states = 20_000;
 
 /// Why a body, or the rest of its paths, was not checked.
-pub const Reason = enum { states, asm_, drop_with };
+pub const Reason = enum { states, drop_with };
 pub const Counts = std.enums.EnumFieldStruct(Reason, u32, 0);
 /// Since the last `expect`. The test runner fails a test that ends with any left here.
 var unaudited: [std.enums.values(Reason).len]std.atomic.Value(u32) = @splat(.init(0));
@@ -326,7 +326,6 @@ fn Audit(comptime Pass: type) type {
                         try s.list(x.args);
                         try s.end();
                     },
-                    .asm_ => return skip(.asm_),
                     .false_edge, .false_unwind => return error.ExpectedLoweredBody,
                 }
             }

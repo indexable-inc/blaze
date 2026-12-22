@@ -164,14 +164,24 @@ pub const ThreadSections = struct {
         return 1 + @as(u32, @intFromBool(self.template != 0)) + @intFromBool(self.zeros != 0);
     }
 };
+/// What the unwinder reads, at offsets in the file. The loader finds both by name.
+pub const UnwindSections = struct {
+    index: u64,
+    index_size: u64,
+    frames: u64,
+    frames_size: u64,
+};
 fn dataSections(has_got: bool, initialized: bool, threads: ?ThreadSections) u32 {
     return 1 + @as(u32, @intFromBool(has_got)) + @as(u32, @intFromBool(initialized)) + if (threads) |t| t.count() else 0;
 }
-fn commandSize(has_got: bool, initialized: bool, threads: ?ThreadSections) u32 {
+fn textCommand(unwinds: bool) u32 {
+    return seg_cmd_size + sect_size * @as(u32, if (unwinds) 3 else 1);
+}
+fn commandSize(has_got: bool, initialized: bool, threads: ?ThreadSections, unwinds: bool) u32 {
     const data_sections = dataSections(has_got, initialized, threads);
     const fixups_cmd_size: u32 = if (has_got) 16 else 0;
     return seg_cmd_size + // __PAGEZERO
-        (seg_cmd_size + sect_size) + // __TEXT + __text
+        textCommand(unwinds) +
         (seg_cmd_size + data_sections * sect_size) + // __DATA
         fixups_cmd_size +
         seg_cmd_size + // __LINKEDIT
@@ -185,10 +195,10 @@ fn commandSize(has_got: bool, initialized: bool, threads: ?ThreadSections) u32 {
         codesig_cmd_size;
 }
 pub fn codeOffset(has_got: bool, alignment: u64) u64 {
-    return payloadOffset(has_got, false, null, alignment);
+    return payloadOffset(has_got, false, null, false, alignment);
 }
-pub fn payloadOffset(has_got: bool, initialized: bool, threads: ?ThreadSections, alignment: u64) u64 {
-    return alignUp64(mach_hdr_size + commandSize(has_got, initialized, threads), alignment);
+pub fn payloadOffset(has_got: bool, initialized: bool, threads: ?ThreadSections, unwinds: bool, alignment: u64) u64 {
+    return alignUp64(mach_hdr_size + commandSize(has_got, initialized, threads, unwinds), alignment);
 }
 
 /// Imports split by library, in symbol order, and the libraries to load beside libSystem.
@@ -201,10 +211,10 @@ pub const Imports = struct {
 
     pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, OutOfMemory };
 
-    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections) Error!Imports {
+    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections, unwinds: bool) Error!Imports {
         var self: Imports = .{ .ordinals = try a.alloc(u8, symbols.len), .paths = .empty, .load_size = 0, .pool_size = 1 };
         errdefer self.deinit(a);
-        const room = CS_PAGE_SIZE - mach_hdr_size - commandSize(symbols.len != 0, initialized, threads);
+        const room = CS_PAGE_SIZE - mach_hdr_size - commandSize(symbols.len != 0, initialized, threads, unwinds);
         for (symbols, self.ordinals) |symbol, *ordinal| {
             const import = try ssa.Import.parse(symbol);
             if (self.pool_size >= 1 << 23) return error.ImageTooLarge;
@@ -310,6 +320,7 @@ pub const Image = struct {
     globals_alignment: u32 = 1,
     symbols: usize = 0,
     threads: ?ThreadSections = null,
+    unwind: ?UnwindSections = null,
     imports: ?*const Imports = null,
     fixups_size: u64 = 0,
     signature: Signature,
@@ -341,7 +352,7 @@ pub const Image = struct {
         const linkedit_size = sig_off - fixups_off + sig_size;
         const linkedit_vmsize = alignUp64(linkedit_size, PAGE_SIZE);
         const libraries: []const []const u8 = if (self.imports) |i| i.paths.keys() else &.{};
-        const sizeofcmds = commandSize(has_got, initialized, self.threads) + if (self.imports) |i| i.load_size else 0;
+        const sizeofcmds = commandSize(has_got, initialized, self.threads, self.unwind != null) + if (self.imports) |i| i.load_size else 0;
         const data_sections = dataSections(has_got, initialized, self.threads);
         const fixups_cmd_size: u32 = if (has_got) 16 else 0;
         const ncmds: u32 = if (has_got) 13 else 12;
@@ -370,7 +381,7 @@ pub const Image = struct {
 
         // 3. LC_SEGMENT_64 __TEXT (+ section __text)
         w.u32Le(LC_SEGMENT_64);
-        w.u32Le(seg_cmd_size + sect_size);
+        w.u32Le(textCommand(self.unwind != null));
         w.fixedName("__TEXT");
         w.u64Le(PAGEZERO_SIZE); // vmaddr
         w.u64Le(text_seg_size); // vmsize
@@ -378,7 +389,7 @@ pub const Image = struct {
         w.u64Le(text_seg_size); // filesize
         w.u32Le(VM_PROT_READ | VM_PROT_EXEC);
         w.u32Le(VM_PROT_READ | VM_PROT_EXEC);
-        w.u32Le(1); // nsects
+        w.u32Le(if (self.unwind != null) 3 else 1); // nsects
         w.u32Le(0); // flags
 
         // section_64 __text
@@ -394,6 +405,16 @@ pub const Image = struct {
         w.u32Le(0); // reserved1
         w.u32Le(0); // reserved2
         w.u32Le(0); // reserved3
+
+        if (self.unwind) |u| for ([_][]const u8{ "__unwind_info", "__eh_frame" }, [_]u64{ u.index, u.frames }, [_]u64{ u.index_size, u.frames_size }) |name, offset, size| {
+            w.fixedName(name);
+            w.fixedName("__TEXT");
+            w.u64Le(PAGEZERO_SIZE + offset);
+            w.u64Le(size);
+            w.u32Le(@intCast(offset));
+            w.u32Le(2);
+            for (0..6) |_| w.u32Le(0);
+        };
 
         // 3b. LC_SEGMENT_64 __DATA (+ zero-fill section __bss for Darwin argc/argv globals)
         const data_vmaddr: u64 = PAGEZERO_SIZE + text_seg_size;
@@ -601,8 +622,8 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     var buf: [3][]u8 = undefined;
     for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}{s}!f", .{ c, long });
     defer for (buf) |s| a.free(s);
-    try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null));
-    for ([_][]const u8{ "", "!f", "lib!", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null));
+    try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null, false));
+    for ([_][]const u8{ "", "!f", "lib!", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {
@@ -630,7 +651,7 @@ test "rust.code a library import runs in the JIT and in an executable" {
     defer a.free(dir);
     const path = try std.fs.path.join(a, &.{ dir, "bound" });
     defer a.free(path);
-    try @import("macho.zig").writeExecutableFile(a, t.io, path, &code, id, "bound");
+    try (@import("executable.zig").Image{ .aarch64_macos = code }).write(a, t.io, path, id, "bound");
     const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
     defer a.free(result.stdout);
     defer a.free(result.stderr);

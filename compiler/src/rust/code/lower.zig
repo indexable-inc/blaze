@@ -1,4 +1,5 @@
-//! Scalar Rust ABI. Registers carry zero extended low bits. Signed
+//! Scalar Rust ABI. Registers carry the bytes that memory would, zero extended:
+//! an integer of odd width is extended to its storage by its sign. Signed
 //! operations sign extend at the use, including casts.
 pub const constants = @import("constants.zig");
 pub const records_api = @import("records.zig");
@@ -17,6 +18,7 @@ const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
 const soft = @import("soft.zig");
+pub const unwind = @import("unwind.zig");
 // The words of the widest value that lives in registers.
 pub const stride = 2;
 const V = ssa.ValueId;
@@ -28,8 +30,11 @@ pub const Integer = struct {
 
     pub fn of(ts: ty.Types, whole: ty.Ty) !Integer {
         const t = ts.bare(whole);
-        if (ts.tag(t) != .prim) return error.GapNonScalar;
-        const p = ts.get(t).prim;
+        const p = switch (ts.get(t)) {
+            .prim => |p| p,
+            .arbitrary_int => |v| return if (v.value.bits > 64) error.GapWideInteger else .{ .bits = v.value.bits, .signed = v.value.signed },
+            else => return error.GapNonScalar,
+        };
         const signed = switch (p) {
             .bool => return .{ .bits = 1 },
             .u8, .u16, .u32, .char, .u64, .usize => false,
@@ -43,13 +48,48 @@ pub const Integer = struct {
         return .{ .bits = @intCast(layout.primitive(p).size * 8), .signed = signed };
     }
 
+    /// As `of`, or the whole width of an integer that is a pair.
+    pub fn any(ts: ty.Types, whole: ty.Ty) !Integer {
+        const t = ts.bare(whole);
+        if (t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128)) return .{ .bits = 128, .signed = t == ty.Ty.prim(.i128) };
+        if (ts.tag(t) == .arbitrary_int) {
+            const v = ts.get(t).arbitrary_int.value;
+            return .{ .bits = v.bits, .signed = v.signed };
+        }
+        return of(ts, t);
+    }
+
+    pub fn bytes(t: Integer) u8 {
+        return @max(1, std.math.ceilPowerOfTwoAssert(u8, t.bits) / 8);
+    }
+
+    /// Whether every pattern of the storage is a value.
+    pub fn full(t: Integer) bool {
+        return t.bits == t.bytes() * 8;
+    }
+
+    /// The bits that a value can have set in its register.
     pub fn mask(t: Integer) u64 {
-        return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - t.bits);
+        const bits = if (t.signed) t.bytes() * 8 else t.bits;
+        return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - bits);
+    }
+
+    /// `narrow` of a known value.
+    pub fn word(t: Integer, n: u64) u64 {
+        const shift: u6 = @intCast(64 - t.bits);
+        const v = if (t.signed) @as(u64, @bitCast(@as(i64, @bitCast(n << shift)) >> shift)) else n;
+        return v & t.mask();
     }
 
     pub fn narrow(t: Integer, b: *Builder, v: V) !V {
         if (t.bits == 64) return v;
-        return b.bitAnd(v, try b.constU64(t.mask()));
+        return b.bitAnd(if (t.full()) v else try t.extend(b, v), try b.constU64(t.mask()));
+    }
+
+    /// Shifting by the width or more wraps. A width that is no power of two divides.
+    pub fn amount(t: Integer, b: *Builder, n: V) !V {
+        if (std.math.isPowerOfTwo(t.bits)) return b.bitAnd(n, try b.constU64(t.bits - 1));
+        return b.urem(n, try b.constU64(t.bits));
     }
 
     pub fn extend(t: Integer, b: *Builder, v: V) !V {
@@ -90,12 +130,18 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
     c.location = entry.location;
+    const entered = try unwind.entered(&c, a, opts);
+    defer if (entered) |x| a.free(x);
     if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
-        if (block.cleanup) return error.GapCleanup;
         c.site = .{ .crate = body.owner.crate, .origin = block.origin };
+        c.block = @fromBackingInt(@as(u32, @intCast(i)));
         if (i != 0 or prologue) b.switchToBlock(@intCast(i + c.block_base));
+        if (entered) |x| if (!x[i]) {
+            try b.trap();
+            continue;
+        };
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
             // Stack slots live for the entire frame.
@@ -114,8 +160,8 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .return_ => try entry.finish(&c),
             .goto => |target| try b.jump(try c.blockId(target)),
             .switch_int => |sw| {
-                const n = if (wide(sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
-                const mask = if (n.hi == ssa.NONE) (try Integer.of(ts, sw.ty)).mask() else std.math.maxInt(u64);
+                const n = if (wide(c.ts, sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
+                const int: Integer = if (n.hi == ssa.NONE) try .of(ts, sw.ty) else .{ .bits = 64 };
                 const targets = try range(graph.Target, body.targets, sw.targets);
                 const names: ?enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
                 const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
@@ -123,27 +169,30 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                     const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
                     const value = if (names) |e| try e.value(target.value) else target.value;
-                    const literal = try b.constU64(@as(u64, @truncate(value)) & mask);
+                    const literal = try b.constU64(int.word(@truncate(value)));
                     const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(value >> 64)) }, false);
                     try b.branch(match, hit, next);
                     if (j + 1 < targets.len) b.switchToBlock(next);
                 }
                 if (targets.len == 0) try b.jump(fallback);
             },
-            .unwind_resume => return error.GapUnwind,
+            .unwind_resume => try unwind.onward(&c, opts.unwinding),
             .unwind_terminate, .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
-            .assert => |check| try @import("dispatch.zig").assertion(&c, @fromBackingInt(@as(u32, @intCast(i))), check, opts),
+            .assert => |check| try @import("dispatch.zig").assertion(&c, c.block, check, opts),
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
-            .asm_ => return error.GapAssembly,
         }
     }
     if (c.trap_block) |id| {
         b.switchToBlock(id);
         try b.trap();
     }
+    for (std.enums.values(unwind.End)) |end| if (c.ends.get(end)) |id| {
+        b.switchToBlock(id);
+        try unwind.finish(&c, end, opts);
+    };
     return b.finish();
 }
 
@@ -168,10 +217,12 @@ pub fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
 }
 
 /// Two whole words that together are one value.
-pub fn wide(t: ty.Ty) bool {
-    return t == ty.Ty.prim(.f128) or wideInteger(t);
+pub fn wide(ts: ty.Types, t: ty.Ty) bool {
+    return ts.bare(t) == ty.Ty.prim(.f128) or wideInteger(ts, t);
 }
-pub fn wideInteger(t: ty.Ty) bool {
+pub fn wideInteger(ts: ty.Types, whole: ty.Ty) bool {
+    const t = ts.bare(whole);
+    if (ts.tag(t) == .arbitrary_int) return ts.get(t).arbitrary_int.value.bits > 64;
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
 const limbs = @import("wide.zig");
@@ -186,6 +237,9 @@ pub const Context = struct {
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,
+    ends: std.EnumArray(unwind.End, ?ssa.BlockId) = .initFill(null),
+    /// The block being lowered.
+    block: graph.Block = .entry,
     vtables: ?*const virtual.Registry = null,
     pool: ?*const constants.Pool = null,
     records: ?*const records_api.Table = null,
@@ -207,6 +261,11 @@ pub const Context = struct {
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;
+    }
+    /// The block that reports a panic which must not go on.
+    pub fn end(c: *Context, why: unwind.End) !ssa.BlockId {
+        if (c.ends.get(why) == null) c.ends.set(why, try c.b.createBlock());
+        return c.ends.get(why).?;
     }
     pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
         if (@backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;
@@ -252,8 +311,23 @@ pub const Context = struct {
         };
     }
 
+    /// The low word of a shift amount for a value of type `t`.
+    pub fn shiftBy(c: *Context, t: Integer, op: graph.Operand) !V {
+        const by = try Integer.any(c.ts, try c.operandType(op));
+        if (by.bits > 64) {
+            const n = try c.pair(op);
+            if (std.math.isPowerOfTwo(t.bits)) return n.lo;
+            // An amount is unsigned at the width of its own type.
+            const hi = if (by.bits == 128) n.hi else try c.b.bitAnd(n.hi, try c.b.constU64((@as(u64, 1) << @intCast(by.bits - 64)) - 1));
+            const carry = try c.b.constU64(@intCast((@as(u128, 1) << 64) % t.bits));
+            return c.b.add(try c.b.mul(try t.amount(c.b, hi), carry), try t.amount(c.b, n.lo));
+        }
+        const n = try c.operand(op);
+        return if (by.signed and !by.full()) c.b.bitAnd(n, try c.b.constU64((@as(u64, 1) << @intCast(by.bits)) - 1)) else n;
+    }
+
     pub fn pair(c: *Context, op: graph.Operand) !Pair {
-        if (!wide(try c.operandType(op))) return error.ExpectedWide;
+        if (!wide(c.ts, try c.operandType(op))) return error.ExpectedWide;
         switch (op) {
             .copy, .move => |p| {
                 const src = try c.slot(p);
@@ -300,10 +374,10 @@ pub const Context = struct {
             const x = r.checked;
             const lhs = try c.operandType(x.lhs);
             if (fields[0].term() != lhs) return error.InvalidCheckedType;
-            if (wide(lhs)) return limbs.checked(c, dest, x, lhs == ty.Ty.prim(.i128));
+            if (wide(c.ts, lhs)) return limbs.checked(c, dest, x, try .any(c.ts, lhs));
             const t = try c.integer(x.lhs);
             const a = try c.operand(x.lhs);
-            const y = try c.operand(x.rhs);
+            const y = if (x.op == .shl or x.op == .shr) try c.shiftBy(t, x.rhs) else try c.operand(x.rhs);
             const v = try binary(b, t, x.op, a, y);
             const overflow = try checkedOverflow(b, t, x.op, a, y, v);
             try c.write(dest.id, v);
@@ -322,8 +396,8 @@ pub const Context = struct {
             return error.GapUnitValue;
         }
         if (try soft.assign(c, dest, r)) return;
-        if (wide(dest.t)) {
-            return dest.writePair(c, try limbs.value(c, r, dest.t == ty.Ty.prim(.i128)));
+        if (wide(c.ts, dest.t)) {
+            return dest.writePair(c, try limbs.value(c, r, dest.t));
         }
         if (slices.fat(c.ts, c.records, dest.t)) return slices.assign(c, dest, r);
         if (places.pointer(c.ts, dest.t)) return places.assign(c, dest, r);
@@ -333,8 +407,9 @@ pub const Context = struct {
             .use => |v| try c.operand(v),
             inline .binary, .unchecked => |x| blk: {
                 const left = try c.operandType(x.lhs);
-                if (wide(left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), left == ty.Ty.prim(.i128));
-                const rhs = if ((x.op == .shl or x.op == .shr) and wide(try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
+                if (places.pointer(c.ts, left)) break :blk try slices.compare(c, x.op, x.lhs, x.rhs);
+                if (wide(c.ts, left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), (try Integer.any(c.ts, left)).signed);
+                const rhs = if (x.op == .shl or x.op == .shr) try c.shiftBy(try c.integer(x.lhs), x.rhs) else try c.operand(x.rhs);
                 break :blk try binary(b, try c.integer(x.lhs), x.op, try c.operand(x.lhs), rhs);
             },
             .checked => return error.InvalidCheckedType,
@@ -349,7 +424,7 @@ pub const Context = struct {
                     break :blk try t.narrow(b, try floats.bits(b, try c.operand(x.value), .u64));
                 }
                 if (x.kind != .int_to_int) return error.GapCast;
-                if (wide(try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
+                if (wide(c.ts, try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
                 const from = try c.integer(x.value);
                 break :blk try t.narrow(b, try from.extend(b, try c.operand(x.value)));
             },
@@ -360,7 +435,7 @@ pub const Context = struct {
             inline .size_of, .align_of => |whole, kind| blk: {
                 const item = c.ts.bare(whole);
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
-                    .prim => |prim| layout.primitive(prim),
+                    .prim, .arbitrary_int => try layout.widths.scalar(c.ts, item),
                     .fn_def => .{},
                     .fn_ptr => layout.primitive(.usize),
                     .ref, .ptr => blk_ptr: {
@@ -399,7 +474,7 @@ pub fn binary(b: *Builder, t: Integer, op: graph.BinaryOp, x: V, y: V) !V {
         .bit_or => return b.bitOr(x, y),
         .bit_and => return b.bitAnd(x, y),
         .shl, .shr => blk: {
-            const amount = try b.bitAnd(y, try b.constU64(t.bits - 1));
+            const amount = try t.amount(b, y);
             if (op == .shl) break :blk try b.shl(x, amount);
             if (!t.signed) return b.lsr(x, amount);
             break :blk try b.asr(try t.extend(b, x), amount);
@@ -422,12 +497,16 @@ fn checkedOverflow(b: *Builder, t: Integer, op: graph.BinaryOp, x: V, y: V, v: V
     switch (op) {
         .shl, .shr => return b.cmp(.cmp_ule, try b.constU64(t.bits), y),
         .mul => {
-            if (t.bits < 64) {
+            if (t.bits <= 32) {
                 const full = try b.mul(try t.extend(b, x), try t.extend(b, y));
                 return b.cmp(.cmp_ne, full, try t.extend(b, v));
             }
-            if (!t.signed) return b.cmp(.cmp_ne, try b.umulh(x, y), try b.constU64(0));
-            return b.cmp(.cmp_ne, try b.smulh(x, y), try b.asr(v, try b.constU64(63)));
+            // At the top of its word, one factor makes the product leave the word exactly when it leaves the type.
+            const top = if (t.bits == 64) x else try b.shl(x, try b.constU64(64 - t.bits));
+            if (!t.signed) return b.cmp(.cmp_ne, try b.umulh(top, y), try b.constU64(0));
+            const other = try t.extend(b, y);
+            const low = if (t.bits == 64) v else try b.mul(top, other);
+            return b.cmp(.cmp_ne, try b.smulh(top, other), try b.asr(low, try b.constU64(63)));
         },
         .add, .sub => {
             if (!t.signed) return if (op == .add) b.cmp(.cmp_ult, v, x) else b.cmp(.cmp_ult, x, y);

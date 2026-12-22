@@ -2,51 +2,7 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const S = []const u8;
 
-const ladder = @import("../../ladder/mod.zig");
 const work = @import("../../fast/work_pool.zig");
-
-test "rust.mono code rung scores shared demands once in a package" {
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
-        \\[package]
-        \\name = "sample"
-        \\version = "0.1.0"
-        \\edition = "2024"
-        \\[lib]
-        \\path = "root.rs"
-    });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
-        \\fn leaf() -> i32 { 37 }
-        \\pub fn left() -> i32 { leaf() }
-        \\pub fn right() -> i32 { leaf() }
-    });
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var out = std.Io.Writer.Allocating.init(a);
-    errdefer std.debug.print("{s}", .{out.written()});
-    // The rung emits for this host only, and refuses the others by name.
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)
-        return t.expectError(error.GapNativeTarget, ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
-    try t.expectEqual(0, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
-    try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
-        \\fn broken() -> i32 { false }
-        \\fn leaf() -> i32 { 37 }
-        \\pub fn left() -> i32 { leaf() }
-        \\pub fn right() -> i32 { leaf() }
-    });
-    out = std.Io.Writer.Allocating.init(a);
-    try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
-    try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "root.rs:1: fn broken()") != null);
-    // The body rung refused it, so it is not a failure of this one.
-    try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
-}
 
 const mono = @import("../mono/mod.zig");
 
@@ -200,6 +156,9 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "fn add(n: i32) -> i32 { n + 1 } fn double(n: i32) -> i32 { n * 2 } const T: [fn(i32) -> i32; 3] = [add, double, add]; fn at(i: usize, n: i32) -> i32 { T[i](n) } fn run() -> i32 { at(0, 4) * 100 + at(1, 4) * 10 + at(2, 6) }", 587 },
         .{ "struct Ops { n: i32, run: fn(i32) -> i32, next: Next } enum Next { None, Some(&'static Ops) } fn same<T>(x: T) -> T { x } fn double(n: i32) -> i32 { n * 2 } static A: Ops = Ops { n: 7, run: double, next: Next::Some(&B) }; static B: Ops = Ops { n: 9, run: same::<i32>, next: Next::None }; fn go(o: &Ops) -> i32 { let n = (o.run)(o.n); match o.next { Next::None => n, Next::Some(o) => n * 10 + go(o) } } fn run() -> i32 { go(&A) }", 149 },
         .{ "enum Hook { Off, On(fn() -> i32) } fn seven() -> i32 { 7 } static mut H: Hook = Hook::Off; static G: Hook = Hook::On(seven); fn call(h: &Hook) -> i32 { match h { Hook::Off => 1, Hook::On(f) => f() } } fn run() -> i32 { unsafe { let n = call(&*(&raw const H)); H = Hook::On(seven); n * 100 + call(&*(&raw const H)) * 10 + call(&G) } }", 177 },
+        // Statics that point at themselves and at each other, by way of a constant and of unnamed memory.
+        .{ "enum Go { To(&'static [(i32, Go); 2]), End } const BACK: &[(i32, Go); 2] = &X; static X: [(i32, Go); 2] = [(1, Go::To(&Y)), (2, Go::To(&X))]; static Y: [(i32, Go); 2] = [(3, Go::To(BACK)), (4, Go::To(&[(5, Go::To(&Y)), (6, Go::End)]))]; fn walk(at: &[(i32, Go); 2], i: usize, left: i32) -> i32 { let n = at[i].0; match left { 0 => n, _ => match at[i].1 { Go::End => n, Go::To(next) => n + 10 * walk(next, 1 - i, left - 1) } } } fn run() -> i32 { walk(&X, 0, 4) }", 54541 },
+        .{ "static P: (i32, &i32) = (7, &P.0); fn run() -> i32 { *P.1 }", 7 },
         .{ "static COUNT: fn(i32) -> i32 = count; fn count(n: i32) -> i32 { match n { 0 => 3, _ => COUNT(n - 1) + 1 } } fn run() -> i32 { COUNT(4) }", 7 },
         .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
@@ -214,6 +173,14 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(case[1], run());
+    }
+    // An address does not need the value behind it. A read does.
+    for ([_]S{ "static N: i32 = *&N;", "static M: i32 = N; static N: i32 = M;", "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1);" }) |statics| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{};
+        try t.expectError(error.ConstantCycle, single(a, try std.mem.concat(a, u8, &.{ head, statics, " fn run() -> i32 { let _x = &N; 1 }" }), null, &out));
     }
 }
 

@@ -51,6 +51,27 @@ pub const CallPatch = struct {
     callee: FnId,
 };
 
+/// A call whose callee may unwind into this function, in code units (words on Arm, bytes on
+/// x86-64). The unwinder looks up the unit before `returns`, the return address.
+pub const Landing = struct {
+    returns: u32,
+    /// First unit of the landing pad. The emitter holds the block here until it has placed it.
+    pad: u32,
+    /// The panic stops here. The unwinder asks before it unwinds anything.
+    catches: bool,
+
+    /// Of the call `i`, which `Function.unwinds`.
+    pub fn of(f: *const Function, i: usize, returns: u32) Landing {
+        const pad = f.insts.items(.rhs)[i + 1];
+        const caught = f.blocks.items[pad].inst_start + 1;
+        return .{ .returns = returns, .pad = pad, .catches = f.insts.items(.aux)[caught] == @backingInt(ssa.Op.Landing.catch_all) };
+    }
+
+    pub fn place(landings: []Landing, starts: anytype) void {
+        for (landings) |*l| l.pad = @intCast(starts[l.pad]);
+    }
+};
+
 pub const FnAddrPatch = struct {
     word_idx: u32,
     target_fn: FnId,

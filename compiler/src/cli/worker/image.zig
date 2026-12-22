@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const arm = @import("../../codegen/aarch64.zig");
 const jit = @import("../../codegen/jit.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const images = @import("../../store/jit_image.zig");
+const images = @import("../../codegen/jit_image.zig");
 const Allocator = std.mem.Allocator;
 const Arg = ?[*:0]const u8;
 
@@ -70,7 +70,7 @@ pub fn compile(a: Allocator, module: *const ssa.Module) !arm.CompiledModule {
             f.insts.set(i, .{ .op = .extern_addr, .ty = .ptr, .lhs = try input.internExternSym(tmp, &name) });
         }
     }
-    return arm.compileModule(a, &input, if (builtin.os.tag == .linux) .linux_jit else .native, .native());
+    return arm.compileModule(a, &input, if (builtin.os.tag == .linux) .linux else .native, .native());
 }
 
 fn relocate(m: *arm.CompiledModule) !void {

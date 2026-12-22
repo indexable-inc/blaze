@@ -216,10 +216,6 @@ pub inline fn clrex() u32 {
     return 0xD503_3F5F;
 }
 
-pub inline fn dmbIsh() u32 {
-    return 0xD503_3BBF;
-}
-
 pub inline fn movReg(rd: u5, rm: u5) u32 {
     // orr Xd, xzr, Xm
     return 0xAA00_03E0 | (@as(u32, rm) << 16) | rd;
@@ -444,6 +440,11 @@ pub inline fn b(word_delta: i26) u32 {
 pub inline fn bl(word_delta: i26) u32 {
     const u26_bits: u32 = @as(u26, @bitCast(word_delta));
     return 0x9400_0000 | u26_bits;
+}
+
+/// `word` with another target. Only assembly text jumps to a function. Everything else calls it.
+pub inline fn relink(word: u32, word_delta: i26) u32 {
+    return if (word >> 26 == 0b000101) b(word_delta) else bl(word_delta);
 }
 
 pub inline fn bCond(cond: Cond, word_delta: i19) u32 {

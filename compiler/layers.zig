@@ -1,22 +1,42 @@
-//! Fails when a part of the front end imports a part above it. Usage: layers SRC/rust
+//! Fails when a part of the compiler imports a part above it. Usage: layers SRC
 const std = @import("std");
 const S = []const u8;
 
-/// Lowest first. A part may import itself and any part before it.
-const order = [_]S{ "base", "syntax", "package", "names", "types", "layout", "items", "body", "flow", "code", "mono", "host", "session", "root", "tests" };
-/// Files beside the parts.
+/// Lowest first: folders of `src`, and those of `src/rust` one by one. A part may import itself and
+/// any part before it. A test that needs two parts lives in the higher one, or in `backend_tests`.
+const order = [_]S{
+    // The system, threads and hashes.
+    "fast",         "accel",       "store",
+    // From SSA to machine code.
+    "ir",           "codegen",     "tier0",
+    // From source to SSA.
+    "rust/base",    "rust/syntax", "rust/package",
+    "rust/names",   "rust/types",  "rust/layout",
+    "rust/items",   "rust/body",   "rust/flow",
+    "rust/code",    "rust/mono",   "rust/host",
+    "rust/session", "rust/root",   "rust/tests",
+    // Whole projects and the commands over them.
+    "deploy",       "project",     "ladder",
+    "know",         "cli",         "backend_tests",
+    "main",
+};
+/// Files beside the folders.
 const single = std.StaticStringMap(S).initComptime(.{
-    .{ "edition.zig", "base" },    .{ "effect.zig", "base" },   .{ "ids.zig", "base" },       .{ "intern.zig", "base" },
-    .{ "map.zig", "base" },        .{ "scratch.zig", "base" },  .{ "symbols.zig", "syntax" }, .{ "session.zig", "session" },
-    .{ "compile.zig", "session" }, .{ "probe.zig", "session" }, .{ "mod.zig", "root" },       .{ "state.zig", "base" },
-    .{ "check.zig", "session" },   .{ "paths.zig", "base" },
+    .{ "cpu_features.zig", "fast" },        .{ "cas.zig", "store" },                 .{ "l1_frontier.zig", "ir" },
+    .{ "main.zig", "main" },                .{ "ladder_main.zig", "main" },          .{ "host_rustc_main.zig", "main" },
+    .{ "macro_host_main.zig", "main" },     .{ "all_tests.zig", "main" },            .{ "bench_tests.zig", "main" },
+    .{ "x86_64_tests.zig", "main" },        .{ "rust/edition.zig", "rust/base" },    .{ "rust/effect.zig", "rust/base" },
+    .{ "rust/ids.zig", "rust/base" },       .{ "rust/intern.zig", "rust/base" },     .{ "rust/map.zig", "rust/base" },
+    .{ "rust/scratch.zig", "rust/base" },   .{ "rust/state.zig", "rust/base" },      .{ "rust/paths.zig", "rust/base" },
+    .{ "rust/symbols.zig", "rust/syntax" }, .{ "rust/session.zig", "rust/session" }, .{ "rust/compile.zig", "rust/session" },
+    .{ "rust/probe.zig", "rust/session" },  .{ "rust/check.zig", "rust/session" },   .{ "rust/mod.zig", "rust/root" },
 });
 
-fn part(path: S) ?S {
-    if (std.mem.indexOfScalar(u8, path, '/')) |i| return path[0..i];
-    return single.get(path);
-}
-fn rank(name: S) ?usize {
+fn rank(path: S) ?usize {
+    const name = single.get(path) orelse name: {
+        const inner: usize = if (std.mem.startsWith(u8, path, "rust/")) 5 else 0;
+        break :name path[0 .. std.mem.indexOfScalarPos(u8, path, inner, '/') orelse return null];
+    };
     for (order, 0..) |o, i| if (std.mem.eql(u8, o, name)) return i;
     return null;
 }
@@ -35,13 +55,8 @@ pub fn main(init: std.process.Init) !u8 {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         const path = try a.dupe(u8, entry.path);
         std.mem.replaceScalar(u8, path, '\\', '/');
-        const from = part(path) orelse {
-            std.debug.print("layers: {s} belongs to no part: add it to layers.zig\n", .{path});
-            bad = true;
-            continue;
-        };
-        const low = rank(from) orelse {
-            std.debug.print("layers: {s} is a part without a place in the order: add it to layers.zig\n", .{from});
+        const from = rank(path) orelse {
+            std.debug.print("layers: src/{s} has no place in the order: add it to layers.zig\n", .{path});
             bad = true;
             continue;
         };
@@ -55,12 +70,11 @@ pub fn main(init: std.process.Init) !u8 {
                 rest = rest[at + 9 ..];
                 const name = rest[0 .. std.mem.indexOfScalar(u8, rest, '"') orelse break];
                 if (!std.mem.endsWith(u8, name, ".zig")) continue;
-                // Above rust/: shared with the rest of the compiler.
-                if (std.mem.count(u8, name, "../") > std.mem.count(u8, path, "/")) continue;
                 const full = try std.fs.path.resolvePosix(a, &.{ "/", std.fs.path.dirnamePosix(path) orelse "", name });
-                const to = part(full[1..]) orelse continue;
-                if ((rank(to) orelse continue) <= low) continue;
-                std.debug.print("layers: {s} imports {s}, a part above its own: move the code down, pass it in, or move the test to tests/\n", .{ path, full[1..] });
+                // A target without a place is reported as a file, or does not compile.
+                const to = rank(full[1..]) orelse continue;
+                if (to <= from) continue;
+                std.debug.print("layers: src/{s} ({s}) imports {s}, a part above its own: move the code down, pass it in, or move the test up\n", .{ path, order[from], full[1..] });
                 bad = true;
             }
         }

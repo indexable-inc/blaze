@@ -23,8 +23,11 @@ pub const Error = A.Error || error{
     BodyDepth,
     BodyTooLarge,
     UnresolvedPath,
+    /// The names step already refused it.
+    RefusedName,
     MissingBinding,
     MissingDefinition,
+    InvalidLegacyConsts,
     QualifiedPath,
     GenericArguments,
     UnexpandedMacro,
@@ -35,7 +38,6 @@ pub const Error = A.Error || error{
     ExpressionSyntax,
     BuiltinExpression,
     BuiltinOperands,
-    StaticAssembly,
     AssemblyConstant,
     AssemblySymbol,
     YeetExpression,
@@ -56,12 +58,13 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const tr = b.tree();
     var params: []P = &.{};
     var deferred: h.Range(h.Stmt) = .{};
-    const n = if (row.kind == .anon_const) place.node else switch (tr.get(place.node)) {
+    const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
             if (x.flags.is_gen) return error.CoroutineFunction;
             if (x.flags.variadic) return error.VariadicParameter;
-            params = try a.alloc(P, x.params.len);
-            for (tr.list(x.params), params) |param, *dest| {
+            const nodes = try b.active(x.params);
+            params = try a.alloc(P, nodes.len);
+            for (nodes, params) |param, *dest| {
                 dest.* = switch (tr.get(param)) {
                     .param => |p| try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, true),
                     .param_self => |p| try b.bindSelf(param, p.by_ref == .no and p.mutability == .mut),
@@ -69,7 +72,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
                 };
             }
             if (x.flags.is_async) deferred = try sugar.asyncParameters(&b, params);
-            const hidden = tr.hidden(x);
+            const hidden = tr.hidden(x, nodes);
             if (hidden != 0) {
                 const values = try a.alloc(h.Local, hidden);
                 for (params[params.len - hidden ..], values) |p, *l| l.* = b.pats.items[@backingInt(p)].bind.local;
@@ -159,11 +162,12 @@ fn Builder(comptime Names: type) type {
         }
         pub fn child(b: *B, i: I) Error!ids.Def {
             if (!b.scope.indexed) {
-                for (b.names.children(b.scope.owner)) |d| try b.children.put(b.a, b.names.row(d).place, d);
+                // The items of a `const {}` block have a module at the place of the constant.
+                for (b.names.children(b.scope.owner)) |d| if (b.names.row(d).kind != .module) try b.children.put(b.a, b.names.row(d).place, d);
                 b.scope.indexed = true;
             }
             const place = b.placeOf(i);
-            if (b.children.get(place)) |d| if (b.names.row(d).kind != .module) return d;
+            if (b.children.get(place)) |d| return d;
             // A block with declarations has its own module in names.
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
                 if (b.names.owners.get(place)) |d| if (b.names.row(d).kind != .module or b.tree().tag(i) == .item_mod) return d;
@@ -202,7 +206,7 @@ fn Builder(comptime Names: type) type {
         }
         pub fn lookup(b: *B, i: I) Error!defs.Partial {
             const p = b.names.path(b.placeOf(i)) orelse return error.UnresolvedPath;
-            if (p.res == .err) return error.UnresolvedPath;
+            if (p.res == .err) return error.RefusedName;
             return p;
         }
         fn omitted(b: *B, i: I) bool {
@@ -257,6 +261,10 @@ fn Builder(comptime Names: type) type {
             for (segs, 0..) |seg, j| {
                 const suffix = tr.as(.segment, seg).args;
                 if (suffix == .none) continue;
+                if (base == .qualified and j + 1 == x.trait_len) {
+                    base.qualified.args = &(try b.genericArgs(suffix, @intCast(j)))[0];
+                    continue;
+                }
                 if (j + 2 < segs.len) return error.GenericArguments;
                 const owner = j + 1 != segs.len;
                 if (owner and b.generics.len < 2) b.generics = try b.a.alloc(h.Path.Args, 8);
@@ -325,18 +333,7 @@ fn Builder(comptime Names: type) type {
             return error.ExpansionRoot;
         }
         pub fn active(b: *B, list: t.List) Error![]const I {
-            const nodes = b.tree().list(list);
-            if (comptime !@hasDecl(@TypeOf(b.names.*), "active")) return nodes;
-            for (nodes, 0..) |n, i| {
-                if (b.names.active(b.placeOf(n))) continue;
-                var result: List(I) = .empty;
-                try result.appendSlice(b.a, nodes[0..i]);
-                for (nodes[i + 1 ..]) |entry| if (b.names.active(b.placeOf(entry))) {
-                    try result.append(b.a, entry);
-                };
-                return result.items;
-            }
-            return nodes;
+            return defs.active(b.a, b.names, b.buffer, b.tree().list(list));
         }
         fn sequence(b: *B, comptime T: type, list: t.List, param: bool) Error!h.Range(T) {
             const nodes = try b.active(list);
@@ -501,6 +498,32 @@ fn Builder(comptime Names: type) type {
                 try b.capabilities.append(b.a, .{ .call = e, .value = try b.push(i, .{ .local = l }), .scope = s.depth });
             return e;
         }
+        /// `f(v, 0)` where the callee's crate says that the 0 is `f::<0>(v)`.
+        fn legacyCall(b: *B, i: I, x: @FieldType(t.Node, "expr_call")) Error!?E {
+            var buf: [16]u8 = undefined;
+            const legacy = try @import("../../names/legacy.zig").of(b.names, b.placeOf(x.callee), &buf) orelse return null;
+            const nodes = b.tree().list(x.args);
+            const explicit = try b.a.alloc(h.Path.Arg, legacy.positions.len);
+            var filled: usize = 0;
+            for (legacy.positions) |j| if (j < nodes.len) {
+                explicit[filled] = .{ .const_ = try b.child(nodes[j]) };
+                filled += 1;
+            };
+            const callee = try b.expr(x.callee);
+            var path_ = b.exprs.items[@backingInt(callee)].path.*;
+            const groups = try b.a.alloc(h.Path.Args, 1);
+            groups[0] = .{ .segment = 0, .explicit = explicit[0..filled], .inferred_lifetimes = true };
+            path_.args = groups;
+            b.exprs.items[@backingInt(callee)] = .{ .path = try b.pathStore(path_) };
+            const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len - filled));
+            var at: usize = start;
+            for (nodes, 0..) |n, j| if (!legacy.has(j)) {
+                const v = try b.expr(n);
+                b.words.items[at] = @backingInt(v);
+                at += 1;
+            };
+            return try b.call(i, .{ .call = .{ .callee = callee, .args = .{ .start = start, .len = @intCast(at - start) } } });
+        }
         fn with(b: *B, i: I, x: @FieldType(t.Node, "expr_with")) Error!E {
             const tr = b.tree();
             const nodes = tr.list(x.entries);
@@ -560,7 +583,10 @@ fn Builder(comptime Names: type) type {
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
-                .expr_call => |x| return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } }),
+                .expr_call => |x| {
+                    if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
+                    return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } });
+                },
                 .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },

@@ -10,6 +10,7 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const outlives = @import("../../types/outlives.zig");
+const evidence = @import("../../types/solve/bounds.zig");
 const scope = @import("scope.zig");
 const given = @import("given.zig");
 const T = ty.Term;
@@ -54,7 +55,8 @@ pub fn environment(c: anytype) !T {
                 try list.append(c.a, .of(.ty, pred));
                 d = parent;
             },
-            .impl, .fn_, .assoc_fn, .anon_const => d = parent,
+            // A `const {}` can be in a closure and in the value of another constant.
+            .impl, .fn_, .assoc_fn, .assoc_const, .const_, .closure, .anon_const => d = parent,
             else => break,
         }
     } else return error.PredicateParentDepth;
@@ -77,13 +79,19 @@ fn staticSupers(c: anytype, list: *std.ArrayList(ty.Arg)) !void {
     for (list.items[0..direct]) |fact| try work.append(c.a, fact.term());
     while (work.pop()) |fact| {
         const k = c.ts.get(fact);
-        if (k != .is_trait or k.is_trait.regions != 0 or k.is_trait.polarity != .positive) continue;
+        if (k != .is_trait or k.is_trait.polarity != .positive) continue;
         if ((try seen.getOrPut(c.a, fact)).found_existing) continue;
         if (seen.count() > 1024) return error.BoundOverflow;
         for (try c.q.superPredicates(k.is_trait.trait)) |sup| switch (c.ts.get(sup)) {
-            .outlives_ty => |p| if (p.regions == 0 and p.region == T.re_static)
-                try list.append(c.a, .of(.ty, try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = try fold.eraseFree(c.ts, try fold.subst(c.ts, p.ty, k.is_trait.args)), .region = .re_static } }))),
-            .is_trait => try work.append(c.a, try fold.eraseFree(c.ts, try fold.subst(c.ts, sup, k.is_trait.args))),
+            .outlives_ty => |p| if (p.regions == 0) {
+                const subject = try fold.subst(c.ts, p.ty, k.is_trait.args);
+                if (c.ts.flags(subject).outer != 0) continue;
+                // What outlives a lifetime that a binder leaves open outlives all of them.
+                const region = try fold.subst(c.ts, p.region, k.is_trait.args);
+                if (region == T.re_static or c.ts.tag(region) == .re_bound)
+                    try list.append(c.a, .of(.ty, try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = try fold.eraseFree(c.ts, subject), .region = .re_static } })));
+            },
+            .is_trait => try work.append(c.a, try fold.eraseFree(c.ts, try evidence.implied(c.ts, k.is_trait, sup))),
             else => {},
         };
     }
@@ -416,6 +424,26 @@ pub fn freshArgs(c: anytype, def: Def) !T {
 }
 
 pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
+    return demands(c, at, def, args, true);
+}
+
+/// `T: [const] Tr` binds whoever calls the function. Its name can be a value in a constant without it.
+pub fn named(c: anytype, at: Expr, def: Def, args: T) !void {
+    return demands(c, at, def, args, false);
+}
+
+fn calledConst(c: anytype, at: Expr, def: Def, args: T) !void {
+    if (comptime !@hasField(@TypeOf(c.*), "const_context")) return;
+    if (c.const_context == .not) return;
+    for (try c.q.predicates(def)) |pred| {
+        var k = c.ts.get(pred);
+        if (k != .is_trait or k.is_trait.constness != .maybe) continue;
+        k.is_trait.constness = c.const_context;
+        try c.pending.append(c.a, .{ .at = at, .pred = try fold.eraseFree(c.ts, try fold.subst(c.ts, try c.ts.make(k), args)) });
+    }
+}
+
+fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
     for (try c.q.predicates(def), 0..) |pred, i| {
         if (outlives.is(c.ts, pred)) {
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .{ .predicate = @intCast(i) }, .args = args });
@@ -425,7 +453,7 @@ pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
         if (comptime @hasField(@TypeOf(c.*), "const_context")) {
             var k = c.ts.get(goal);
             if (k == .is_trait and k.is_trait.constness == .maybe) {
-                k.is_trait.constness = c.const_context;
+                k.is_trait.constness = if (called) c.const_context else .not;
                 goal = try c.ts.make(k);
             }
         }
@@ -543,6 +571,19 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
 }
 
 fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
+    try passArgument(c, a, param, hint);
+    // `f(self, self.len())`: a reference lent again to a parameter is not used before the call is made.
+    if (comptime @hasField(@TypeOf(c.*), "changes")) {
+        if (c.changes.items.len == 0) return;
+        const last = &c.changes.items[c.changes.items.len - 1];
+        if (last.expr == a) switch (last.adjustment.kind) {
+            .borrow => |*b| b.two_phase = b.mutability == .mut,
+            else => {},
+        };
+    }
+}
+
+fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
     if (comptime @hasDecl(@TypeOf(c.*), "hinted")) {
         const formal = try c.table.resolve(param);
         // A bare variable expects nothing, and would hide the goals on `formal`.
@@ -595,6 +636,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             },
             .fn_def => |f| {
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = f.def, .args = f.args } };
+                try calledConst(c, e, f.def, f.args);
                 return arguments(c, e, x.args, try signature(c, f.def, f.args), false, try given.implicit(c, f.def), expected);
             },
             inline .closure, .coroutine_closure => |cl| {
@@ -820,8 +862,11 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
                 else
                     continue,
             };
-            var found = try assoc.probe(c, s, e, name, if (step == .const_ptr) target else base, target, .all, miss);
-            if (found == null or found.?.is_trait) found = try chain.below(c, s, e, name, depth, target, miss) orelse found;
+            const on = if (step == .const_ptr) target else base;
+            // Only when no type owns such a method do the traits in scope compete.
+            const found = try assoc.probe(c, s, e, name, on, target, .own, miss) orelse
+                try chain.below(c, s, e, name, depth, target, miss) orelse
+                try assoc.probe(c, s, e, name, on, target, .scope, miss);
             if (found) |candidate| return .{ .depth = depth, .step = step, .target = target, .candidate = candidate };
         }
         if (chain.items.items.len == depth + 1 and !try chain.grow(c, s)) return null;

@@ -87,7 +87,7 @@ pub const OsCaps = struct {
     }
 };
 
-var features: @import("../fast/sync.zig").Once(OsCaps) = .{};
+var features: @import("sync.zig").Once(OsCaps) = .{};
 pub fn caps() *const OsCaps {
     return features.get(OsCaps.probe) catch unreachable;
 }

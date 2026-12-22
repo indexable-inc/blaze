@@ -17,7 +17,8 @@ const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported 
 /// `def` is none when the program defines the symbol twice.
 const Provider = struct { def: Def, weak: bool };
 
-const has = @import("../items/data.zig").hasAttribute;
+const items_data = @import("../items/data.zig");
+const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
@@ -76,19 +77,37 @@ pub const Dispatch = struct {
         return .{ .name = try queue.q.symbol(try std.mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })), .kind = .internal };
     }
 
+    /// Std links one runtime for each thing a panic can do, and both define the same symbols.
+    /// The runtime itself says which it is, in the feature that its users must name.
+    fn panicRuntime(q: *Worker, crate: anytype, panic: anytype) !enum { none, chosen, other } {
+        const root = crate.table.root;
+        if (!has(q, root, "panic_runtime")) return .none;
+        const feature = items_data.feature(q, root, "unstable") orelse return error.GapPanicRuntime;
+        return if (std.mem.eql(u8, feature, switch (panic) {
+            .abort => "panic_abort",
+            .unwind => "panic_unwind",
+        })) .chosen else .other;
+    }
+
     fn index(self: *Dispatch, queue: anytype) !void {
         if (self.indexed) return;
         const q = queue.q;
         for (q.db.crates) |crate| {
+            const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.row(item.def).parent;
                 if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
             }
             for (crate.rows.items(.kind), 0..) |kind, i| {
-                if (kind != .fn_) continue;
+                if (kind != .fn_ and kind != .static) continue;
                 const d = try Def.init(crate.options.id, @intCast(i));
-                if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
+                switch (q.node(d)) {
+                    .item_fn => |x| if (x.body == .none) continue,
+                    .item_static => |x| if (x.value == .none) continue,
+                    else => continue,
+                }
                 const found = try defined(q, d) orelse continue;
+                if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
                 if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
@@ -104,7 +123,19 @@ pub const Dispatch = struct {
         try self.index(queue);
         const found = self.providers.get(.{ .name = try queue.q.symbol(name), .kind = .exported }) orelse return null;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
-        return found.def;
+        return if (queue.q.kind(found.def) == .fn_) found.def else error.GapInternalSymbolAbi;
+    }
+
+    /// The program's own static behind a foreign declaration of it.
+    pub fn static(self: *Dispatch, queue: anytype, d: Def) !?Def {
+        try self.index(queue);
+        const q = queue.q;
+        const found = self.providers.get(.{
+            .name = try q.symbol(try linkName(queue.scratch, q, d)),
+            .kind = if (has(q, d, "rustc_std_internal_symbol")) .internal else .exported,
+        }) orelse return null;
+        if (found.def == Def.none) return error.DuplicateInternalSymbol;
+        return if (q.kind(found.def) == .static) found.def else error.GapInternalSymbolAbi;
     }
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
@@ -135,6 +166,7 @@ pub const Dispatch = struct {
         };
         const d = provider.def;
         if (d == Def.none) return error.DuplicateInternalSymbol;
+        if (q.kind(d) != .fn_) return error.GapInternalSymbolAbi;
         if (d == f.def) return key;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
@@ -200,8 +232,8 @@ pub const Dispatch = struct {
         const params = ts.items(f.args);
         if (params.len != 0 and ts.tag(params[0].term()) == .dynamic) {
             _ = try self.interface(queue, params[0].term());
-            if (!self.vtables.methods.contains(key)) return error.GapVirtualMethod;
-            return key;
+            // No impl may repeat what the object does itself, so `impl Display for dyn Error` is a plain call.
+            if (self.vtables.methods.contains(key)) return key;
         }
         var infer = solving.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
@@ -263,6 +295,8 @@ pub const Dispatch = struct {
     /// The table that a pointer to `from` carries once it points to `to`.
     pub fn vtable(self: *Dispatch, queue: anytype, from: T, to: T, depth: u32) anyerror!void {
         const ts = queue.ts;
+        // A pointer inside a record says only how wide it is, not what its target holds.
+        for ([_]T{ from, to }) |t| try code.records_api.remember(&queue.records, queue.a, &queue.layout, t);
         const ends = try code.records_api.unsized(ts, &queue.records, from, to);
         const source = ends.from;
         const object = ends.to;
@@ -351,9 +385,9 @@ pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Funct
     return b.finish();
 }
 
-// Flow preserves unreachable continuations for diagnostics. On the abort
-// tier only normal edges can demand another instance or a constant.
-pub fn reachable(a: std.mem.Allocator, b: g.Body) ![]bool {
+// Flow preserves unreachable continuations for diagnostics. Only a block that `unwinds` can reach
+// may demand another instance or a constant.
+pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
     const live = try a.alloc(bool, b.blocks.len);
     @memset(live, false);
     const todo = try a.alloc(g.Block, b.blocks.len);
@@ -374,19 +408,26 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body) ![]bool {
     var v = Visit{ .todo = todo, .live = live };
     try v.add(.entry);
     var i: usize = 0;
-    while (i < v.n) : (i += 1) switch (b.blocks[@backingInt(todo[i])].terminator) {
-        .goto => |dest| try v.add(dest),
-        .switch_int => |sw| {
-            for (try code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
-            if (sw.otherwise) |dest| try v.add(dest);
-        },
-        .call => |c| if (c.target) |dest| try v.add(dest),
-        inline .assert, .drop => |c| try v.add(c.target),
-        .unreachable_, .return_, .tail_call => {},
-        .asm_ => return error.GapAssembly,
-        .unwind_terminate => {},
-        .yield, .false_edge, .false_unwind, .unwind_resume => return error.InvalidLoweredTerminator,
-    };
+    while (i < v.n) : (i += 1) {
+        const terminator = b.blocks[@backingInt(todo[i])].terminator;
+        if (unwinds) switch (code.unwind.edge(terminator)) {
+            .cleanup => |to| try v.add(to),
+            .resume_, .terminate, .unreachable_ => {},
+        };
+        switch (terminator) {
+            .goto => |dest| try v.add(dest),
+            .switch_int => |sw| {
+                for (try code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
+                if (sw.otherwise) |dest| try v.add(dest);
+            },
+            .call => |c| if (c.target) |dest| try v.add(dest),
+            inline .assert, .drop => |c| try v.add(c.target),
+            .unreachable_, .return_, .tail_call => {},
+            .unwind_terminate => {},
+            .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
+            .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+        }
+    }
     return live;
 }
 
@@ -414,10 +455,16 @@ pub const Family = struct {
             parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
-            if (child.asms.len != 0) return error.GapClosureData;
             const promote = @import("../flow/build/promote.zig");
             var body = try promote.columns(a, child);
             body.promoted = try promote.Promotions.dupe(a, child.promoted);
+            const asms = try a.dupe(g.Asm, child.asms);
+            for (asms) |*x| {
+                x.template = try a.dupe(std.meta.Elem(@TypeOf(x.template)), x.template);
+                x.clobber_abis = try a.dupe(ids.Symbol, x.clobber_abis);
+                x.operands = try a.dupe(g.Asm.Operand, x.operands);
+            }
+            body.asms = asms;
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
     }
@@ -449,7 +496,11 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
 fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opts: code.calls.Options) !ssa.Signature {
     const types = ts.items(ts.get(signature).sig.tys);
     var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
-    for (types[0 .. types.len - 1]) |t| try plan.add(ts, t.term());
+    for (types[0 .. types.len - 1]) |t| {
+        // The other signature may hold the bytes in a register, which has the same type as this address.
+        if (try code.calls.inMemory(ts, t.term(), c, opts)) return error.GapInternalSymbolAbi;
+        try plan.add(ts, t.term());
+    }
     const result = plan.signature();
     // Words past the registers and a result in memory need a copy.
     if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
@@ -459,7 +510,7 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opt
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
-    if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
+    if (!(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;

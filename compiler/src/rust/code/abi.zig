@@ -54,6 +54,30 @@ pub const Checks = struct {
         };
     }
 };
+/// The names of C's convention. On every target here `system` is another name for it.
+pub const Foreign = struct {
+    c: Symbol,
+    system: Symbol,
+    /// A panic may leave through these.
+    c_unwind: Symbol,
+    system_unwind: Symbol,
+    const Symbol = @import("../ids.zig").Symbol;
+
+    pub fn init(from: anytype, comptime intern: @EnumLiteral()) !Foreign {
+        const f = @field(@TypeOf(from.*), @tagName(intern));
+        return .{ .c = try f(from, "C"), .system = try f(from, "system"), .c_unwind = try f(from, "C-unwind"), .system_unwind = try f(from, "system-unwind") };
+    }
+    pub fn only(c: Symbol) Foreign {
+        return .{ .c = c, .system = c, .c_unwind = c, .system_unwind = c };
+    }
+    pub fn has(f: Foreign, abi: Symbol) bool {
+        return f.holds(abi) or abi == f.c_unwind or abi == f.system_unwind;
+    }
+    /// A panic that reaches the end of such a function ends the program.
+    pub fn holds(f: Foreign, abi: Symbol) bool {
+        return abi == f.c or abi == f.system;
+    }
+};
 pub const Options = struct {
     checks: ?Checks = null,
     assertions: ?*const @import("dispatch.zig").Assertions = null,
@@ -62,9 +86,10 @@ pub const Options = struct {
     pool: ?*const lower.constants.Pool = null,
     records: ?*const records_api.Table = null,
     instances: ?*const Instances = null,
-    c_abi: ?@import("../ids.zig").Symbol = null,
+    c_abi: ?Foreign = null,
     routines: ?*const soft.Routines = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
+    unwinding: @import("unwind.zig").Runtime = .{},
     variadic_definition: bool = false,
     /// The body itself is `Instance.location`.
     location: bool = false,
@@ -72,7 +97,52 @@ pub const Options = struct {
     target: ?Target = null,
 };
 
-pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
+/// The type whose registers `t` travels in. Rust promises that a transparent wrapper is passed as its
+/// field is, and `Option` of a non-null pointer or integer as the pointer or integer, so a call may
+/// name one type and the function another. Every wrapper counts, because nothing here needs the
+/// attribute. To C a `repr(C)` record is a struct, which matters unless it fills a whole word.
+pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bool) !ty.Ty {
+    if (!records_api.nominal(ts, t) or !try values.inMemory(ts, records, t)) return t;
+    var at = t;
+    var structure = false;
+    // The field of a union or an enum may hold bytes that are no value of it. Loads and stores keep every bit.
+    while (records_api.nominal(ts, at)) {
+        const rec = try records_api.lookup(records, at);
+        const field = try wrapped(ts, records, rec) orelse break;
+        structure = structure or rec.c;
+        at = ts.bare(field);
+    }
+    switch (ts.tag(at)) {
+        .prim, .ref, .ptr, .fn_ptr => {},
+        .adt, .closure, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
+        else => return t,
+    }
+    if (c) {
+        const size = (try values.layoutOf(ts, records, at)).size;
+        if (size > 8 or structure and (size != 8 or floats.kind(at) != null)) return t;
+    }
+    return at;
+}
+
+/// The one field that is all the bytes of a record, or of an enum whose other variant is zero.
+fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: records_api.Record) !?ty.Ty {
+    if (rec.info.class == .vector) return null;
+    const fields, const offsets = if (rec.enumeration) |e| switch (e.info.tag) {
+        .niche => |n| if (n.value == 0 and e.count == 2) .{ e.variants[n.payload], e.info.variants[n.payload].offsets } else return null,
+        .direct, .single, .none => return null,
+    } else .{ rec.fields, rec.info.offsets };
+    var found: ?ty.Ty = null;
+    for (fields, offsets) |field, offset| {
+        const info = try values.layoutOf(ts, records, ts.bare(field));
+        if (info.size == 0 and info.metadata == .none) continue;
+        if (found != null or offset != 0 or info.size != rec.info.size or info.alignment != rec.info.alignment) return null;
+        found = field;
+    }
+    return found;
+}
+
+pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
+    const t = try carrier(ts, records, whole, c);
     const class = try values.classify(ts, records, t);
     if (!c) return switch (class) {
         .none => 0,
@@ -85,8 +155,9 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         .adt, .closure => {
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
-            if (rec.enumeration != null) return error.GapCEnum;
-            if (!rec.c) return error.GapCRepresentation;
+            if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
+            // One field in one register is passed as the field, whatever the attribute.
+            if (!rec.c and (class != .word or rec.fields.len != 1)) return error.GapCRepresentation;
             for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
             if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
             return if (rec.fields.len == 1 or rec.compact()) 1 else 2;
@@ -166,7 +237,7 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     // All of the vector register's low half, with the rest clear.
     if (t == ty.Ty.prim(.f16)) return .one(.f32);
     if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi } };
-    if (lower.wideInteger(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
+    if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     if (!records_api.nominal(ts, t)) return .one(.u64);
     if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
     const rec = try records_api.lookup(records, t);
@@ -175,7 +246,7 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
         .eightbytes => .one(.f64),
         .integer => .one(.u64),
     };
-    if (rec.compact()) return .one(.u64);
+    if (rec.compact() or rec.number() != null) return .one(.u64);
     if (rec.fields.len != 2) return error.GapCAggregate;
     const double = ty.Ty.prim(.f64);
     const left = rec.fields[0] == double;
@@ -224,23 +295,26 @@ pub const Cursor = struct {
         cur.fp = @intCast(row.fp.len);
         cur.unnamed = true;
     }
+    /// `t` is a `carrier`.
     pub fn next(cur: *Cursor, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Passed {
         const row = convention.of(cur.target);
         var regs = try registers(row, ts, records, t);
-        if (regs.len == 0 and (row.large == .pointer or lower.wide(t)))
+        if (regs.len == 0 and (row.large == .pointer or lower.wide(ts, t)))
             return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
-        regs.pad = lower.wideInteger(t) and row.wide == .even_pair and cur.gp % 2 != 0;
+        regs.pad = lower.wideInteger(ts, t) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
-        if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
+        if (lower.wide(ts, t)) return .{ .stack = try cur.push(16, 16) };
         if (records_api.nominal(ts, t)) {
-            const info = (try records_api.lookup(records, t)).info;
+            const rec = try records_api.lookup(records, t);
+            const info = rec.info;
+            if (rec.number() != null) return .{ .stack = try cur.push(info.size, info.alignment) };
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;
             const slot = try cur.push(info.size, if (words_only) @max(8, info.alignment) else info.alignment);
             if (words_only) cur.bytes = std.mem.alignForward(u32, cur.bytes, 8);
             return .{ .stack = slot };
         }
-        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else (try Integer.of(ts, t)).bytes();
         return .{ .stack = try cur.push(size, size) };
     }
 };
@@ -262,7 +336,8 @@ pub const Plan = struct {
     output: ssa.IrType,
     params: [limit]ssa.IrType = @splat(.u64),
 
-    pub fn init(ts: ty.Types, output: ty.Ty, c: bool, opts: Options) !Plan {
+    pub fn init(ts: ty.Types, whole: ty.Ty, c: bool, opts: Options) !Plan {
+        const output = try carrier(ts, opts.records, whole, c);
         const result = if (output == ty.Ty.never) @as(u2, 0) else try words(ts, output, c, opts.records);
         var plan: Plan = .{ .records = opts.records, .result = result, .output = switch (result) {
             0 => .void,
@@ -283,7 +358,7 @@ pub const Plan = struct {
         const row = convention.of(target);
         var start: Cursor = .{ .target = target };
         // A 128-bit integer result has a register rule of its own, which the code generator reads.
-        const regs: Registers = if (result == 0 or lower.wideInteger(output)) .{ .len = result } else try registers(row, ts, opts.records, output);
+        const regs: Registers = if (result == 0 or lower.wideInteger(ts, output)) .{ .len = result } else try registers(row, ts, opts.records, output);
         if (result != 0 and regs.len == 0) {
             plan.indirect = memory;
             plan.indirect_pair = !memory;
@@ -316,7 +391,7 @@ pub const Plan = struct {
         const n = try words(ts, t, p.c != null, p.records);
         if (p.c) |*c| {
             if (n == 0) return error.GapCUnitArgument;
-            const passed = try c.cursor.next(ts, p.records, t);
+            const passed = try c.cursor.next(ts, p.records, try carrier(ts, p.records, t, true));
             if (passed == .registers) {
                 const r = passed.registers;
                 for (r.types[0..r.len], p.count + @intFromBool(r.pad)..) |part, i| p.params[i] = part;

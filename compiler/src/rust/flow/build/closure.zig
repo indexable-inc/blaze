@@ -27,11 +27,14 @@ pub const Environment = struct {
         return env;
     }
     fn field(env: *const Environment, s: anytype, idx: usize) !g.Place {
-        const cap = env.record.captures[idx];
+        const place = try env.slot(s, idx);
+        return if (env.record.captures[idx].mode == .by_ref) try s.project(place, .deref) else place;
+    }
+    /// The environment's own field: for a capture by reference, that reference.
+    fn slot(env: *const Environment, s: anytype, idx: usize) !g.Place {
         const receiver = g.Place.of(@fromBackingInt(1));
         const base = if (env.record.kind == .fn_once) receiver else try s.project(receiver, .deref);
-        const place = try s.project(base, .{ .field = .{ .index = @intCast(idx), .ty = cap.ty } });
-        return if (cap.mode == .by_ref) try s.project(place, .deref) else place;
+        return s.project(base, .{ .field = .{ .index = @intCast(idx), .ty = env.record.captures[idx].ty } });
     }
     pub fn lookup(env: *Environment, s: anytype, l: hir.Local) !g.Place {
         const entry = try env.stand.getOrPut(s.a, l);
@@ -70,6 +73,8 @@ fn Rewrite(comptime S: type) type {
             const V = std.meta.Child(@TypeOf(x));
             if (V == g.Place) {
                 x.* = try w.place(x.*);
+            } else if (V == g.Rvalue and x.* == .unary and x.unary.op == .ptr_metadata and x.unary.value == .copy) {
+                x.unary.value = .{ .copy = try w.pointer(x.unary.value.copy) };
             } else switch (@typeInfo(V)) {
                 .@"struct" => |info| if (info.layout == .auto) inline for (comptime std.meta.fieldNames(V)) |name| try w.visit(&@field(x, name)),
                 .@"union" => switch (x.*) {
@@ -83,29 +88,47 @@ fn Rewrite(comptime S: type) type {
             const local = w.stands.get(p.local) orelse return p;
             if (w.done.get(p)) |known| return known;
             for (w.env.record.captures, 0..) |cap, i| {
-                if (cap.local != local or cap.path.len > p.path.len) continue;
-                for (cap.path, p.path.start..) |step, at| {
-                    const have = w.s.projections.items[at];
-                    if (switch (step) {
-                        .deref => have != .deref,
-                        .field => |f| have != .field or have.field.index != f.index,
-                    }) break;
-                } else {
-                    var out = try w.env.field(w.s, i);
-                    for (p.path.start + cap.path.len..p.path.start + p.path.len) |at| out = try w.s.project(out, w.s.projections.items[at]);
-                    try w.done.put(w.s.a, p, out);
-                    return out;
-                }
+                if (cap.local != local or !w.along(cap.path, p)) continue;
+                var out = try w.env.field(w.s, i);
+                for (p.path.start + cap.path.len..p.path.start + p.path.len) |at| out = try w.s.project(out, w.s.projections.items[at]);
+                try w.done.put(w.s.a, p, out);
+                return out;
             }
             // Nothing captured covers all of this place.
             return error.GapCapturePath;
         }
+        /// Whether `p` starts with the steps of `path`.
+        fn along(w: *const @This(), path: @FieldType(typed.Capture, "path"), p: g.Place) bool {
+            if (path.len > p.path.len) return false;
+            return for (path, p.path.start..) |step, at| {
+                const have = w.s.projections.items[at];
+                if (switch (step) {
+                    .deref => have != .deref,
+                    .field => |f| f.variant != 0 or have != .field or have.field.index != f.index,
+                }) break false;
+            } else true;
+        }
+        /// The pointer whose metadata is the length of a slice. When the closure captured the slice
+        /// behind it by reference, that reference has the same length, and the pointer is not there.
+        fn pointer(w: *@This(), p: g.Place) !g.Place {
+            return w.place(p) catch |err| {
+                const local = w.stands.get(p.local) orelse return err;
+                if (err == error.GapCapturePath) for (w.env.record.captures, 0..) |cap, i| {
+                    if (cap.local != local or cap.mode != .by_ref or cap.path.len <= p.path.len) continue;
+                    if (cap.path[p.path.len] != .deref or !w.along(cap.path[0..p.path.len], p)) continue;
+                    // Of the fields behind the pointer, only its last can be the slice.
+                    const slice = w.s.ts.tag(w.s.ts.get(cap.ty).ref.ty) == .slice;
+                    if (cap.path.len == p.path.len + 1 or slice) return w.env.slot(w.s, i);
+                };
+                return err;
+            };
+        }
     };
 }
-pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
+pub fn emit(s: anytype, e: usize, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const value = s.ts.get(t);
     const kind: g.Aggregate = switch (value) {
-        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args } },
+        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args, .written = s.annotations.of(e) } },
         .coroutine => |cl| .{ .coroutine = .{ .def = cl.def, .args = cl.args } },
         else => return error.GapClosureType,
     };

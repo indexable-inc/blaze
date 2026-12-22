@@ -145,10 +145,16 @@ fn makeRef(q: anytype, d: Def, c: *Context, target: Def, seg: Index, subject: ty
     return .{ .def = target, .args = try args(q, d, c, target, segmentArgs(q, d, seg), prefix) };
 }
 
+/// What the names step says of a path. `what` is for a path it does not know, which is a fault of ours.
+pub fn resolved(q: anytype, d: Def, n: Index, what: []const u8) Error!@import("../names/defs.zig").Partial {
+    const r = q.path(d, n) orelse return q.fail(d, what);
+    return if (r.res == .err) q.report(d, .blocked, "refused name") else r;
+}
+
 pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!TraitRef {
     const tr = &q.source(d).tree;
     const segments = tr.list(tr.as(.path, n).segments);
-    const r = q.path(d, n) orelse return q.fail(d, "unresolved trait");
+    const r = try resolved(q, d, n, "unresolved trait");
     if (segments.len == 0 or r.unresolved != 0 or r.res != .def) return q.fail(d, "E0404");
     return makeRef(q, d, c, r.res.def, segments[segments.len - 1], subject);
 }
@@ -189,7 +195,7 @@ const Search = struct {
     // Decide whether the trait contributes before lowering any argument.
     // Otherwise T: A<T::X> + B recurses into A while searching B for X.
     fn bound(s: *Search, q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error!void {
-        const r = q.path(d, n) orelse return q.fail(d, "unresolved projection bound");
+        const r = try resolved(q, d, n, "unresolved projection bound");
         if (r.res != .def or r.unresolved != 0) return q.fail(d, "E0404");
         const target = r.res.def;
         if (q.kind(target) != .trait and q.kind(target) != .trait_alias) return q.fail(d, "E0404");
@@ -234,7 +240,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {
         if (frame.owner == d and frame.subject == subject and frame.name == name) {
-            try q.faults.append(q.a, .{ .def = d, .state = .wrong, .reason = "recursive projection bound", .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items) });
+            try q.note(.{ .def = d, .state = .wrong, .reason = "recursive projection bound", .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items) });
             return error.Cycle;
         }
     }
@@ -256,22 +262,24 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             }
         }
     }
+    // `Self::X` in an impl of a trait is that trait's item, also when a bound on the type has an `X`.
+    if (self_owner) |item| if (q.kind(item) == .impl and q.node(item).item_impl.trait != .none) {
+        if (@import("../types/witness.zig").named(q, item)) {
+            // The item written here, not the one of T's own impl.
+            const i = try q.impl(item);
+            try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
+        } else {
+            var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
+            try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
+        }
+        return s.found orelse q.fail(d, "E0220");
+    };
+    // An item inside a function has parameters of its own, with the same numbers.
     var owner: ?Def = d;
-    while (owner) |item| : (owner = q.parent(item)) {
+    while (owner) |item| : (owner = if ((try q.generics(item)).parent == null) null else q.parent(item)) {
         const tr = &q.source(item).tree;
         const g = try q.generics(item);
         if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) try s.visit(q, d, .{ .def = item, .args = try q.identity(item) });
-        if (q.kind(item) == .impl and self_owner == item) {
-            const trait_node = q.node(item).item_impl.trait;
-            if (@import("../types/witness.zig").named(q, item)) {
-                // `Self::X` is the item written here, not the one of T's own impl.
-                const i = try q.impl(item);
-                try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
-            } else if (trait_node != .none) {
-                var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
-                try s.bound(q, item, &ctx, trait_node, subject);
-            }
-        }
         for (g.own) |p| {
             if (q.kind(p.def) != .param_type or try q.param(p.def) != subject) continue;
             try s.bounds(q, p.def, q.node(p.def).param_type.bounds, subject);
@@ -324,7 +332,6 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const src = q.source(d);
     const p = src.tree.as(.path, n);
     const segments = src.tree.list(p.segments);
-    const r = q.path(d, n);
     var pos: usize = 0;
     var subject: ty.Ty = undefined;
     var qualified: ?TraitRef = null;
@@ -334,14 +341,14 @@ pub fn path(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         pos = p.trait_len;
         if (pos >= segments.len) return q.fail(d, "invalid qualified type");
         if (pos != 0) {
-            const part = r orelse return q.fail(d, "unresolved qualified trait");
+            const part = try resolved(q, d, n, "unresolved qualified trait");
             if (part.res != .def) return q.fail(d, "E0404");
             var target = part.res.def;
             if (q.kind(target) == .assoc_type) target = q.parent(target) orelse return q.fail(d, "missing associated parent");
             qualified = try makeRef(q, d, c, target, segments[pos - 1], subject);
         }
     } else {
-        const part = r orelse return q.fail(d, "unresolved type");
+        const part = try resolved(q, d, n, "unresolved type");
         if (part.unresolved >= segments.len) return q.fail(d, "E0412");
         pos = segments.len - part.unresolved;
         const seg = segments[pos - 1];

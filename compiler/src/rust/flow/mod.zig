@@ -124,14 +124,17 @@ fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
-pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
+pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
     try validate(built);
-    const plan = try @import("linear.zig").plan(a, ts, built, facts);
+    const plan = try @import("linear.zig").plan(a, ts, built, proven);
     // What an instance owes depends on its types, so this runs for each one.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
-    if (facts.part != .instance) if (try checked(a, ts, b, q, facts)) |f| return .{ .fault = f };
+    if (proven.part != .instance) if (try checked(a, ts, b, q, proven)) |f| return .{ .fault = f };
+    // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
+    var facts = proven;
+    if (facts.cache) |c| facts.cache = c.proved orelse c;
     // What runs a task is made from the finished graph, and its own checks come after that.
     if (facts.part == .proof and facts.context == null and !facts.generator) return .{ .body = b.* };
     const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
@@ -148,7 +151,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid, facts.needs);
+        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.guarded.count() != 0, facts.paid, facts.needs);
         if (proof.loans == .fault) return proof.loans.fault;
         if (!proof.held) return proof.fault orelse error.GapRegionConstraint;
         if (proof.loans == .gap) return proof.loans.gap;
@@ -180,10 +183,7 @@ const Reveal = struct {
         defer w.depth -= 1;
         const k = w.ts.get(t);
         const result = blk: {
-            if (k == .alias) {
-                if (k.alias.kind != .opaque_) return error.GapOpaqueAlias;
-                if (w.defs.get(k.alias.def)) |hidden| break :blk try w.visit(hidden);
-            }
+            if (k == .alias) if (w.defs.get(k.alias.def)) |hidden| break :blk try w.visit(hidden);
             break :blk try @import("../types/fold.zig").mapChildren(w.ts, t, w);
         };
         try w.cache.put(w.a, t, result);

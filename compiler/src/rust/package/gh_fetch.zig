@@ -1,12 +1,12 @@
 const std = @import("std");
-const os_fast = @import("os_fast.zig");
+const os_fast = @import("../../fast/os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const cwd = Io.Dir.cwd;
 const A = std.mem.Allocator;
 const fmt = std.fmt.allocPrint;
 const S = []const u8;
-const Source = @import("../rust/package/package_source.zig").Source;
+const Source = @import("package_source.zig").Source;
 pub const RemoteSpec = struct { owner: S, repo: S, ref: S, subpath: S };
 pub const FetchOptions = struct { refresh: bool = false, cache_root_override: ?S = null, cargo_home_override: ?S = null };
 pub const ResolvedRemote = struct { path: []u8, repo_root: []u8, has_cargo_lock: bool, cache_hit: bool, prefetched_crates: usize };

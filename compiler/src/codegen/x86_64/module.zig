@@ -64,6 +64,7 @@ pub fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
 pub const FunctionCode = struct {
     bytes: Bytes = .empty,
     refs: std.ArrayListUnmanaged(Relocation) = .empty,
+    landings: std.ArrayListUnmanaged(common.Landing) = .empty,
     frame: CodegenError!u32 = undefined,
 };
 
@@ -84,6 +85,7 @@ const Batch = struct {
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
         result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result);
+        if (result.landings.items.len != 0) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
     }
 };
 
@@ -108,6 +110,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     defer for (results) |*result| {
         result.bytes.deinit(backing);
         result.refs.deinit(backing);
+        result.landings.deinit(backing);
     };
     const order = try a.alloc(usize, if (parallel) count else 0);
     defer a.free(order);
@@ -125,8 +128,9 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
 
     // Worker completion order cannot change layout or error precedence.
     var total: u32 = 0;
-    for (results) |result| {
+    for (results, m.functions.items) |result, *f| {
         out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+        if (f.machine) |x| total = std.math.cast(u32, std.mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
         out.fn_byte_offsets.appendAssumeCapacity(total);
         const len = std.math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
         total = std.math.add(u32, total, len) catch return error.BranchOutOfRange;
@@ -134,6 +138,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     }
     try out.bytes.ensureTotalCapacity(a, total);
     for (results, out.fn_byte_offsets.items) |result, base| {
+        while (out.bytes.items.len < base) out.bytes.appendAssumeCapacity(0x90);
         out.bytes.appendSliceAssumeCapacity(result.bytes.items);
         for (result.refs.items) |*ref| switch (ref.*) {
             inline else => |*p| p.word_idx += base,

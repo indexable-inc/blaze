@@ -23,6 +23,7 @@ pub const Emitted = struct {
     exit: usize,
     frame: u32,
     alignment: u32,
+    landings: []const common.Landing = &.{},
     pub const Edge = struct { end: usize, block: ?u32 };
 };
 
@@ -100,7 +101,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
     var globals: List = .empty;
     var externs: List = .empty;
     var threads: List = .empty;
-    // The reference names the displacement, after `e8` or `48 8d 05`, except a thread-local's.
+    // The reference names the displacement, after `e8`, `48 8d 05` or, for an import's slot, `48 8b 05`, except a thread-local's.
     for (refs) |ref| switch (ref) {
         .call => |p| try calls.append(a, .{ .pos = p.word_idx - 1, .value = p.callee }),
         .function => |p| try functions.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.target_fn }),
@@ -122,6 +123,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
         .marks = e.marks,
         .starts = starts,
         .jumps = jumps.items,
+        .landings = e.landings,
         .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items, .thread_addr = threads.items },
         .abi = abi,
         .entry_sp = top + link,
@@ -255,6 +257,8 @@ fn instruction(r: *Reader) ?Step {
         op = r.byte();
     }
     if (op == 0x0f) return extended(r, prefix, lock);
+    // `pause`.
+    if (op == 0x90 and prefix == .f3) return .{ .kind = .nop };
     if (lock or prefix == .f2 or prefix == .f3) return null;
     const width: u8 = if (r.wide) 8 else if (prefix == .op16) 2 else 4;
     const low = (op & 7) | r.bit(0);
@@ -292,7 +296,7 @@ fn instruction(r: *Reader) ?Step {
             return if (rm == SP) .{ .kind = .sp_set, .a = reg } else .{ .kind = .move, .rd = rm, .a = reg };
         },
         0x88 => return m.store(reg, 1),
-        0x8b => return m.load(reg, if (width == 2) return null else width),
+        0x8b => return if (m.rip) (if (width == 8) .{ .kind = .op, .rd = reg } else null) else m.load(reg, if (width == 2) return null else width),
         0x8a => {
             // Only the low byte changes, so the old register is an input.
             var s = m.load(reg, 1) orelse return null;
@@ -416,7 +420,10 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     switch (op) {
         0x05 => return .{ .kind = .syscall },
         0x0b => return .{ .kind = .trap },
-        0xae => return if (prefix == .none and r.byte() == 0xf0) .{ .kind = .nop } else null,
+        0xae => return if (prefix == .none) switch (r.byte()) {
+            0xe8, 0xf0, 0xf8 => .{ .kind = .nop },
+            else => null,
+        } else null,
         0x80...0x8f => return .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) },
         else => {},
     }

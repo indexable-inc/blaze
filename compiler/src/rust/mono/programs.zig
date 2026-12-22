@@ -37,10 +37,91 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
-/// The whole program as a person writes it: std's own start and `println!`.
-pub const hello = "fn main() { println!(\"hello\"); }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+/// Whole programs as a person writes them, with std's own start.
+pub const whole = [_]Program{
+    .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
+    .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+};
 pub const all = [_]Program{
+    .{ .name = "object_impls", .body =
+    \\use core::fmt::{self, Display, Write};
+    \\trait Animal { fn legs(&self) -> i32; fn kind(&self) -> i32 where Self: Sized { 9 } }
+    \\trait Named { fn name(&self) -> i32; fn twice(&self) -> i32 { self.name() * 2 } }
+    \\struct Dog; struct Bird(i32);
+    \\impl Animal for Dog { fn legs(&self) -> i32 { 4 } }
+    \\impl Animal for Bird { fn legs(&self) -> i32 { self.0 } }
+    \\impl<'a> Named for dyn Animal + 'a { fn name(&self) -> i32 { self.legs() + 10 } }
+    \\impl<T: Animal> Named for T { fn name(&self) -> i32 { self.kind() } }
+    \\impl Display for dyn Animal { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(if self.legs() == 4 { "four" } else { "two" }) } }
+    \\impl dyn Animal { fn own(&self) -> i32 { self.legs() * 3 } }
+    \\struct Count(i32);
+    \\impl Write for Count { fn write_str(&mut self, s: &str) -> fmt::Result { for b in s.bytes() { self.0 = self.0.wrapping_mul(7).wrapping_add(b as i32); } Ok(()) } }
+    \\fn show<T: Display>(x: T) -> i32 { let mut c = Count(0); let _ = write!(c, "{x}"); c.0 & 1023 }
+    \\fn run() -> i32 {
+    \\    let all: [&'static dyn Animal; 2] = [&Dog, &Bird(2)];
+    \\    let mut sum = 0;
+    \\    for a in all { sum = sum * 31 + a.name() + a.twice() + a.own() + show(a); }
+    \\    (sum + Dog.name()) % 251
+    \\}
+    },
+    .{ .name = "foreign_items", .body =
+    \\unsafe extern "C" { static environ: *const *const u8; static mut optind: i32; #[link_name = "opterr"] static mut errors: i32; fn getopt(n: i32, v: *const *const u8, o: *const u8) -> i32; }
+    \\static HELD: i32 = 5;
+    \\fn run() -> i32 { unsafe {
+    \\    let before = optind; let at = &raw mut optind;
+    \\    let v = [c"p".as_ptr().cast::<u8>(), c"-a".as_ptr().cast(), c"-b".as_ptr().cast(), core::ptr::null()];
+    \\    errors = 0;
+    \\    let first = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    let second = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    (first - 97) + (second - 97) * 2 + *at * 10 + before * 50 + HELD + errors + environ.is_null() as i32
+    \\} }
+    },
+    .{ .name = "foreign_carriers", .body =
+    \\use core::num::NonZero;
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct In<T>(T);
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct Out<T>((), In<In<T>>);
+    \\fn new<T>(x: T) -> Out<T> { Out((), In(In(x))) }
+    \\#[allow(clashing_extern_declarations)] unsafe extern "C" {
+    \\    fn abs(x: Out<i32>) -> Option<NonZero<i32>>; fn toupper(x: NonZero<i32>) -> Out<i32>; fn fabsf(x: Out<f32>) -> Out<f32>;
+    \\    fn ldexp(x: Out<f64>, n: Out<i32>) -> Out<f64>; fn labs(x: Out<i64>) -> Out<i64>;
+    \\}
+    \\extern "C" fn less(a: In<&i8>, b: In<&i8>) -> Out<i32> { new(*a.0 as i32 - *b.0 as i32) }
+    \\extern "C" fn small(a: Out<i8>, b: Out<u16>, c: Out<bool>, d: Out<f32>) -> NonZero<u32> { NonZero::new((a.1.0.0 as i32 + b.1.0.0 as i32 + c.1.0.0 as i32) as u32 + d.1.0.0 as u32).unwrap() }
+    \\fn run() -> i32 { unsafe {
+    \\    let (x, y) = (-3i8, 4i8);
+    \\    let mut n = abs(new(-20)).unwrap().get() + abs(new(0)).is_none() as i32 + toupper(NonZero::new(97).unwrap()).1.0.0;
+    \\    n += fabsf(new(-2.5)).1.0.0 as i32 + ldexp(new(1.5), new(3)).1.0.0 as i32 + labs(new(-7)).1.0.0 as i32;
+    \\    n + less(In(&x), In(&y)).1.0.0 + small(new(-5), new(40), new(true), new(3.5)).get() as i32
+    \\} }
+    },
+    .{ .name = "never_values", .body =
+    \\trait Report { fn report(self) -> i32; }
+    \\impl Report for ! { fn report(self) -> i32 { self } }
+    \\impl Report for u8 { fn report(self) -> i32 { self as i32 } }
+    \\struct Held(!);
+    \\impl Held { fn join(self) { self.0 } fn text(&self) -> &'static str { self.0 } }
+    \\fn all<T: Report>(x: Result<T, i32>) -> i32 { match x { Ok(v) => v.report(), Err(e) => e } }
+    \\fn either(x: Result<i32, !>) -> i32 { match x { Ok(v) => v, Err(e) => e } }
+    \\fn run() -> i32 {
+    \\    let held: Option<Held> = None; let text = held.as_ref().map_or("abc", Held::text);
+    \\    if let Some(h) = held { h.join(); }
+    \\    all::<!>(Err(30)) + all(Ok(4u8)) + either(Ok(7)) + text.len() as i32
+    \\}
+    },
+    .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    .{ .name = "foreign_types", .body =
+    \\unsafe extern "C" { type Opaque; }
+    \\#[repr(C)] struct Head { size: i32, rest: Opaque }
+    \\fn both(p: *const Opaque) -> usize { p.to_raw_parts().0 as usize }
+    \\fn run() -> i32 {
+    \\    let x = [30i32, 7];
+    \\    let p = x.as_ptr() as *const Opaque; let () = core::ptr::metadata(p);
+    \\    let h = unsafe { &*(x.as_ptr() as *const Head) };
+    \\    let back: *const Opaque = core::ptr::from_raw_parts(x.as_ptr(), ());
+    \\    h.size + (both(p) == x.as_ptr() as usize) as i32 + (back == p) as i32 * 2 + size_of::<&Head>() as i32
+    \\}
+    },
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
     .{ .name = "swap", .body = "fn run() -> i32 { let mut a = 9; let mut b = 4; core::mem::swap(&mut a, &mut b); core::mem::replace(&mut a, 70) * 10 + b + a - 70 }" },
@@ -123,6 +204,99 @@ pub const all = [_]Program{
     \\    h = h.wrapping_mul(7) ^ 5u8.at() ^ 5u16.at().rotate_left(9);
     \\    h = h.wrapping_mul(7) ^ { let f = item; f(9) };
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "caught", .body =
+    \\#[repr(C)] struct Raised { class: u64, cleanup: usize, private: [u64; 6], code: i32 }
+    \\unsafe extern "C-unwind" { fn _Unwind_RaiseException(x: *mut Raised) -> i32; }
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\struct Say(u8);
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn raise(x: *mut Raised) { unsafe { _Unwind_RaiseException(x); putchar(33); } }
+    \\fn deep(n: u8, x: *mut Raised) -> i32 {
+    \\    let _a = Say(97u8.wrapping_add(n));
+    \\    if n == 4 { raise(x); return 1 }
+    \\    let r = deep(n.wrapping_add(1), x);
+    \\    let _b = Say(65);
+    \\    r ^ unsafe { putchar(66) }
+    \\}
+    \\struct Job { x: *mut Raised, kept: [u64; 9], got: i32 }
+    \\fn attempt(data: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = deep(0, job.x); }
+    \\fn caught(data: *mut u8, x: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = unsafe { (*(x as *mut Raised)).code }; }
+    \\fn once(seed: u64) -> i32 {
+    \\    let mut x = Raised { class: seed, cleanup: 0, private: [0; 6], code: 42 };
+    \\    let mut job = Job { x: &mut x, kept: [seed; 9], got: 0 };
+    \\    let f = seed as f64 * 0.5;
+    \\    let hit = unsafe { core::intrinsics::catch_unwind(attempt, &mut job as *mut Job as *mut u8, caught) };
+    \\    unsafe { putchar(if hit as i32 == 1 { 67 } else { 45 }); putchar(10); }
+    \\    (job.got ^ job.kept[8] as i32 ^ f as i32) & 127
+    \\}
+    \\fn run() -> i32 { once(8) ^ once(70) << 1 }
+    },
+    .{ .name = "resumed", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); std::panic::resume_unwind(Box::new(7i32)); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<i32>() { Ok(n) => *n, Err(_) => 2 } }
+    \\}
+    },
+    .{ .name = "panicked", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); let n = std::env::args().count(); panic!("gone {}", n); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<String>() { Ok(s) => s.len() as i32, Err(_) => 2 } }
+    \\}
+    },
+    .{ .name = "formats", .body =
+    \\macro_rules! nine { () => { 9 } }
+    \\macro_rules! nest { ($($t:tt)*) => { format_args!($($t)*) } }
+    \\fn show(a: std::fmt::Arguments) { println!("{:?} {}", a.as_str(), a) }
+    \\fn payload(f: fn()) -> i32 {
+    \\    let x = std::panic::catch_unwind(f).unwrap_err();
+    \\    if let Some(s) = x.downcast_ref::<&'static str>() { println!("str {s}"); 1 } else { println!("String {}", x.downcast_ref::<String>().unwrap()); 2 }
+    \\}
+    \\fn run() -> i32 {
+    \\    let x = 1; let w = 5usize;
+    \\    show(format_args!(""));
+    \\    show(format_args!("plain {{}}"));
+    \\    show(format_args!("A {} {} {} {}", 3, 0xffu8, "s{}\n", r"raw"));
+    \\    show(format_args!("B {} {} {}", -1, 'c', true));
+    \\    show(format_args!("D {:?} {:?} {:5}", 3, "s", 3));
+    \\    show(format_args!("E {0} {0:?} {0}", 7));
+    \\    show(format_args!("F {} {}", &8, (&(&"z"))));
+    \\    show(format_args!("G {} {}", nine!(), concat!("a", 1)));
+    \\    show(format_args!("H {:w$} {}", x, w));
+    \\    show(format_args!("I {} {}", format_args!("n{}{x}", x), nest!("m{:?}", x)));
+    \\    show(format_args!("J {0} {0}", format_args!("n{}", x)));
+    \\    show(format_args!("K {:?} {:9}", format_args!("n{}", x), format_args!("{:1$}", x, w)));
+    \\    show(format_args!("N {} {}", &mut 8, {8}));
+    \\    show(format_args!("O {} {}", 340282366920938463463374607431768211455u128, 1_0i8));
+    \\    show(format_args!("P {n} {n} {}", 1, n = 4));
+    \\    show(format_args!("Q {} {:1$}", x, 5));
+    \\    show(format_args!("S {} {}", &format_args!("n{}", x), format_args!("lit")));
+    \\    payload(|| panic!("plain")) | payload(|| panic!("gone {}", 3)) << 2 | payload(|| { let n = std::env::args().count(); panic!("gone {}", n) }) << 4
+    \\}
+    },
+    .{ .name = "raw_compare", .body =
+    \\trait Speak { fn id(&self) -> u8; }
+    \\impl Speak for u8 { fn id(&self) -> u8 { *self } }
+    \\fn same<T: ?Sized>(a: *const T, b: *const T) -> i32 { (a == b) as i32 * 2 + (a != b) as i32 }
+    \\fn run() -> i32 {
+    \\    let mut a = [1u8, 2, 3];
+    \\    let end = a.as_ptr().wrapping_add(3);
+    \\    let mut p = a.as_ptr();
+    \\    let mut n = 0;
+    \\    while p < end { n += 1; p = p.wrapping_add(1); }
+    \\    let m = a.as_mut_ptr();
+    \\    let one: *const [u8] = &a[..1];
+    \\    let two: *const [u8] = &a[..2];
+    \\    let s: *const dyn Speak = &a[0];
+    \\    n + 4 * same(one, two) + 16 * same(m as *const u8, one as *const u8) + 64 * same(s, s) / 2
+    \\        + ((one < two) as i32 + (two > one) as i32 + (m >= m) as i32 + (one >= two) as i32) * 8
     \\}
     },
     .{ .name = "caller_generic", .body =
@@ -456,6 +630,111 @@ pub const all = [_]Program{
     \\    (h ^ unsafe { DROPPED }) & 255
     \\}
     },
+    .{ .name = "boxed_calls", .body =
+    \\struct Loud<'a>(&'a core::cell::Cell<u32>, u32);
+    \\impl Drop for Loud<'_> { fn drop(&mut self) { self.0.set(self.0.get().wrapping_mul(31) ^ self.1); } }
+    \\struct Wide([u64; 5], u8);
+    \\fn twice(x: u32) -> u32 { x.wrapping_mul(2) }
+    \\fn once(f: Box<dyn FnOnce(u32) -> u32 + '_>, x: u32) -> u32 { f(x) }
+    \\fn many(f: &dyn Fn(u32) -> u32, x: u32) -> u32 { f(f(x)) }
+    \\fn change(mut f: Box<dyn FnMut(u32) + '_>) { f(3); f(4); (*f)(5); }
+    \\fn wide(f: Box<dyn FnOnce(Wide, u8) -> Wide>) -> u64 { let w = f(Wide([1, 2, 3, 4, 5], 6), 7); w.0[0] ^ w.0[4] << 8 ^ (w.1 as u64) << 16 }
+    \\fn run() -> i32 {
+    \\    let log = core::cell::Cell::new(7u32);
+    \\    let mut h = 0u32;
+    \\    let loud = Loud(&log, 5);
+    \\    // The call consumes what the closure owns and frees the box.
+    \\    h = h.wrapping_mul(31) ^ once(Box::new(move |x| { let l = loud; x ^ l.1 << 4 }), 9);
+    \\    h = h.wrapping_mul(31) ^ log.get();
+    \\    { let kept = Loud(&log, 11); let _f: Box<dyn FnOnce(u32) -> u32 + '_> = Box::new(move |x| x ^ kept.1); }
+    \\    h = h.wrapping_mul(31) ^ log.get();
+    \\    // Without captures, the box owns no memory.
+    \\    h = h.wrapping_mul(31) ^ once(Box::new(|x| x.wrapping_add(40)), 1) ^ once(Box::new(twice), 21) << 3;
+    \\    let k = 6; let boxed: Box<dyn Fn(u32) -> u32 + '_> = Box::new(|x| x ^ k << 5);
+    \\    h = h.wrapping_mul(31) ^ many(&*boxed, 2) ^ many(&twice, 3) ^ boxed(1);
+    \\    let mut sum = 1u32; change(Box::new(|x| sum = sum.wrapping_mul(7) ^ x));
+    \\    h = h.wrapping_mul(31) ^ sum;
+    \\    let seed = [9u64, 8]; h = h.wrapping_mul(31) ^ wide(Box::new(move |mut w, b| { w.0[4] ^= seed[0] ^ b as u64; w.1 = b; w })) as u32;
+    \\    let unit: Box<dyn FnOnce()> = Box::new(|| ()); unit();
+    \\    let row: [Box<dyn FnOnce(u32) -> u32>; 2] = [Box::new(|x| x ^ 3), Box::new(move |x| x ^ h)];
+    \\    let mut out = 5; for f in row { out = f(out); }
+    \\    ((out ^ out >> 8 ^ out >> 16 ^ out >> 24) & 255) as i32
+    \\}
+    },
+    .{ .name = "carriers", .body =
+    \\// The pointer types differ, and Rust promises that each pair is called alike.
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct In<T>(T);
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct Out<T>((), In<In<T>>);
+    \\#[repr(u32)] #[derive(Clone, Copy)] enum Kind { One = 1, Many = 0x90000000 }
+    \\fn new<T>(x: T) -> Out<T> { Out((), In(In(x))) }
+    \\fn small(a: Out<i8>, b: Out<i32>, c: Out<bool>) -> Out<i8> { new(a.1.0.0 ^ b.1.0.0 as i8 ^ c.1.0.0 as i8) }
+    \\fn float(a: Out<f32>, b: Out<f64>) -> Out<f64> { new(a.1.0.0 as f64 * b.1.0.0) }
+    \\fn text(a: Out<&'static str>, b: Out<u128>) -> Out<&'static str> { new(&a.1.0.0[b.1.0.0 as usize..]) }
+    \\fn wide(a: Out<u128>) -> Out<u128> { new(a.1.0.0 >> 60) }
+    \\fn boxed(a: Option<Box<u32>>, b: Option<core::ptr::NonNull<u32>>) -> Option<Box<u32>> { a.map(|x| Box::new(*x ^ unsafe { *b.unwrap().as_ptr() })) }
+    \\fn count(a: Option<core::num::NonZeroI32>, b: Out<Option<core::num::NonZeroI32>>) -> Option<core::num::NonZeroI32> { if a.is_none() { b.1.0.0 } else { a } }
+    \\fn kind(a: Out<Kind>) -> Out<Kind> { new(if a.1.0.0 as u32 == 1 { Kind::Many } else { Kind::One }) }
+    \\fn maybe(a: core::mem::MaybeUninit<Out<bool>>, b: core::mem::MaybeUninit<In<u16>>) -> core::mem::MaybeUninit<In<u16>> { if unsafe { a.assume_init() }.1.0.0 { b } else { core::mem::MaybeUninit::new(In(3)) } }
+    \\fn row(a: Out<(u32, bool)>, b: core::mem::MaybeUninit<Out<(u8, u64)>>) -> Out<(u32, bool)> { let b = unsafe { b.assume_init() }.1.0.0; new((a.1.0.0.0 ^ b.0 as u32 ^ b.1 as u32, !a.1.0.0.1)) }
+    \\extern "C" fn far(a: Out<usize>, b: Option<Box<u32>>, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, c: u8, d: Out<core::ptr::NonNull<u32>>) -> Out<usize> { new(a.1.0.0 ^ b.map_or(0, |x| *x as usize) ^ c as usize ^ unsafe { *d.1.0.0.as_ptr() } as usize) }
+    \\fn run() -> i32 {
+    \\    use core::mem::transmute;
+    \\    let mut h = 0u32;
+    \\    let s: fn(i8, i32, bool) -> i8 = unsafe { transmute(small as fn(Out<i8>, Out<i32>, Out<bool>) -> Out<i8>) };
+    \\    h = h.wrapping_mul(31) ^ s(-5, 300, true) as i32 as u32 ^ small(new(100), new(-7), new(false)).1.0.0 as u32;
+    \\    let f: fn(f32, f64) -> f64 = unsafe { transmute(float as fn(Out<f32>, Out<f64>) -> Out<f64>) };
+    \\    h = h.wrapping_mul(31) ^ f(1.5, -8.0) as i32 as u32;
+    \\    let t: fn(&'static str, u128) -> &'static str = unsafe { transmute(text as fn(Out<&'static str>, Out<u128>) -> Out<&'static str>) };
+    \\    h = h.wrapping_mul(31) ^ t("carrier", 4).len() as u32 ^ (t("carrier", 5).as_bytes()[0] as u32) << 8;
+    \\    let w: fn(u128) -> u128 = unsafe { transmute(wide as fn(Out<u128>) -> Out<u128>) };
+    \\    h = h.wrapping_mul(31) ^ w(0x123456789 << 64) as u32;
+    \\    let mut cell = 77u32;
+    \\    let b: fn(Option<Box<u32>>, *mut u32) -> *mut u32 = unsafe { transmute(boxed as fn(Option<Box<u32>>, Option<core::ptr::NonNull<u32>>) -> Option<Box<u32>>) };
+    \\    let p = b(Some(Box::new(5)), &mut cell);
+    \\    h = h.wrapping_mul(31) ^ *unsafe { Box::from_raw(p) } ^ b(None, core::ptr::null_mut()).is_null() as u32;
+    \\    let c: fn(i32, i32) -> i32 = unsafe { transmute(count as fn(Option<core::num::NonZeroI32>, Out<Option<core::num::NonZeroI32>>) -> Option<core::num::NonZeroI32>) };
+    \\    h = h.wrapping_mul(31) ^ (c(0, -9) as i64 >> 1) as u32 ^ c(6, 0) as u32 ^ c(0, 0) as u32;
+    \\    let k: fn(Kind) -> Kind = unsafe { transmute(kind as fn(Out<Kind>) -> Out<Kind>) };
+    \\    h = h.wrapping_mul(31) ^ k(Kind::One) as u32 ^ k(Kind::Many) as u32;
+    \\    let m: fn(bool, u16) -> u16 = unsafe { transmute(maybe as fn(core::mem::MaybeUninit<Out<bool>>, core::mem::MaybeUninit<In<u16>>) -> core::mem::MaybeUninit<In<u16>>) };
+    \\    h = h.wrapping_mul(31) ^ m(true, 65000) as u32 ^ m(false, 1) as u32;
+    \\    let r: fn((u32, bool), (u8, u64)) -> (u32, bool) = unsafe { transmute(row as fn(Out<(u32, bool)>, core::mem::MaybeUninit<Out<(u8, u64)>>) -> Out<(u32, bool)>) };
+    \\    let (r0, r1) = r((70000, false), (9, 1 << 20)); h = h.wrapping_mul(31) ^ r0 ^ (r1 as u32) << 30;
+    \\    let g: extern "C" fn(usize, *mut u32, usize, usize, usize, usize, usize, usize, u8, *mut u32) -> usize = unsafe { transmute(far as extern "C" fn(Out<usize>, Option<Box<u32>>, usize, usize, usize, usize, usize, usize, u8, Out<core::ptr::NonNull<u32>>) -> Out<usize>) };
+    \\    h = h.wrapping_mul(31) ^ g(1 << 20, Box::into_raw(Box::new(900)), 0, 0, 0, 0, 0, 0, 3, &mut cell) as u32;
+    \\    ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32
+    \\}
+    },
+    .{ .name = "c_enums", .body =
+    \\#[repr(i32)] #[derive(Clone, Copy)] enum Order { Less = -1, Same, More }
+    \\#[repr(u8)] #[derive(Clone, Copy)] enum Small { Low = 3, High = 250 }
+    \\#[repr(i8)] #[derive(Clone, Copy)] enum Signed { Down = -7, Up = 7 }
+    \\type Compare = extern "C" fn(*const i32, *const i32) -> Order;
+    \\unsafe extern "C" { fn qsort(base: *mut i32, count: usize, size: usize, by: Option<Compare>); }
+    \\extern "C" fn down(a: *const i32, b: *const i32) -> Order {
+    \\    let (a, b) = unsafe { (*a, *b) };
+    \\    if a > b { Order::Less } else if a == b { Order::Same } else { Order::More }
+    \\}
+    \\type Many = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, Small, Signed, Small, Order, Option<&i32>, Signed) -> Signed;
+    \\extern "C" fn many(a: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, h: Small, i: Signed, j: Small, k: Order, l: Option<&i32>, m: Signed) -> Signed {
+    \\    let n = a ^ h as i64 ^ (i as i64) << 3 ^ (j as i64) << 5 ^ (k as i64) << 7 ^ *l.unwrap_or(&9) as i64 ^ (m as i64) << 11;
+    \\    if n == 9827 { Signed::Down } else { Signed::Up }
+    \\}
+    \\type Plain = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, u8, i8, u8, i32, *const i32, i8) -> i8;
+    \\fn run() -> i32 {
+    \\    let mut row = [4, 9, -3, 9, 1];
+    \\    unsafe { qsort(&raw mut row as *mut i32, 5, 4, Some(down)) };
+    \\    let [p, q, r, s, t] = row;
+    \\    let h = p ^ q << 1 ^ r << 2 ^ s << 3 ^ t << 4;
+    \\    let x = 400;
+    \\    let f: Many = many;
+    \\    let g: Plain = unsafe { core::mem::transmute(f) };
+    \\    let a = f(1, 2, 3, 4, 5, 6, 7, Small::High, Signed::Down, Small::High, Order::Less, Some(&x), Signed::Up);
+    \\    let b = g(1, 2, 3, 4, 5, 6, 7, 3, 7, 250, -1, core::ptr::null(), -7);
+    \\    (h ^ (a as i32) << 3 ^ b as i32) & 127
+    \\}
+    },
+    // The library's personality reads our tables, the system's unwinder walks our frames.
     .{ .name = "wide_floats", .body =
     \\extern "C" fn pass(a: f128, b: f64, c: f128) -> f128 { a - c * b as f128 }
     \\fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x100000001b3) }

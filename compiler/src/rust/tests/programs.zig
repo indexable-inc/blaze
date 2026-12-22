@@ -27,6 +27,8 @@ pub const Rows = struct {
 
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
+/// The lang items that `expectSource` declares.
+pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
 }
@@ -36,7 +38,7 @@ pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !voi
     return expectProgramIn(.rust2024, prefix, source, expected);
 }
 pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
-    return expectProgramIn(edition, mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
+    return expectProgramIn(edition, items, source, expected);
 }
 fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
@@ -176,6 +178,7 @@ test "rust.code aggregates of every layout" {
         "struct H<F>{n:i32,g:F} fn go<F:Fn(i32)->i32>(h:&H<F>)->i32{(h.g)(h.n)} fn f()->i32{go(&H{n:36,g:|x:i32|x+1})}",
         "fn f()->i32{let a=30; let b=1u8; let c=6u64; let g=move |x:i32|x+a+(b as i32)+(c as i32); let h=move |y:i32|g(y); h(0)}",
         "fn go<F:FnMut(i32)>(mut g:F){g(30); g(6);} fn f()->i32{let mut n=1; go(|x:i32|n=n+x); n}",
+        "fn go<F:Fn(i32)->i32>(g:F)->i32{g(4)} fn f()->i32{let a=[3,30]; let s:&[i32]=&a; go(|x:i32|match *s{[a,b]=>a+b+x,_=>0})}",
         // The type of an instance can borrow a closure, which holds lifetimes that no type names.
         "impl<A:Tuple,F:FnMut<A>> FnOnce<A> for &mut F{type Output=F::Output; extern \"rust-call\" fn call_once(self,a:A)->F::Output{(*self).call_mut(a)}} impl<A:Tuple,F:FnMut<A>> FnMut<A> for &mut F{extern \"rust-call\" fn call_mut(&mut self,a:A)->F::Output{(**self).call_mut(a)}} fn go<F:FnMut(i32)>(mut g:F){g(30); g(6);} fn f()->i32{let mut n=1; let mut g=|x:i32|n=n+x; go(&mut g); n}",
         // A function item inside a type names the item that runs, as its value does.

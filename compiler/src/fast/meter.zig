@@ -1,7 +1,7 @@
 //! Instructions retired: unlike time, the same on an idle and on a loaded machine.
 const std = @import("std");
 const os = @import("builtin").os.tag;
-const counters = @import("../store/os_fast.zig").counters;
+const counters = @import("os_fast.zig").counters;
 
 /// The process counts every thread, so it is right only while nothing else runs.
 pub const Scope = enum { thread, process };

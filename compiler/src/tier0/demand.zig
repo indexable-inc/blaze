@@ -2,8 +2,8 @@
 //! SlotTable publishes entry points into that same slab. The fixed module handles
 //! relocations and rewrites BL sites so hot calls bypass even the slot load.
 const std = @import("std");
-const images = @import("../store/jit_image.zig");
-const ipo = @import("../store/fn_summary.zig");
+const images = @import("../codegen/jit_image.zig");
+const ipo = @import("../codegen/fn_summary.zig");
 const arm = @import("../codegen/aarch64.zig").enc;
 const types = @import("../codegen/aarch64/types.zig");
 const jit = @import("../codegen/jit.zig");
@@ -262,14 +262,16 @@ pub const LazyJitEngine = struct {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, self.cpu, &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
+        var unwind: types.Unwind = .{};
+        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, self.cpu, &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
+        if (unwind.landings.items.len != 0) return error.NoUnwindTables;
         var summary: ipo.FnSummary = .{};
         if (release) {
             summary = initial;
             // The emitter reserves NOPs for relocation. Scan equivalent zero
             // displacements so the summary includes the eventual BL and Rd writes
             // without baking process addresses into the persistent record.
-            for (calls.items) |p| words.items[p.word_idx] = arm.bl(0);
+            for (calls.items) |p| words.items[p.word_idx] = arm.relink(words.items[p.word_idx], 0);
             inline for (.{ pointers.items, constants.items, globals.items, externs.items }) |patches| {
                 for (patches) |p| words.items[p.word_idx] = arm.movz(p.rd, 0, 0);
             }
@@ -342,6 +344,7 @@ pub const LazyJitEngine = struct {
         @import("../codegen/executable_memory.zig").patch(ptr, word);
     }
     fn publish(self: *LazyJitEngine, a: Allocator, id: ssa.FnId, entry: images.FnEntry, release: bool) !usize {
+        if (self.module.functions.items[id].machine) |m| self.table.cursor = std.mem.alignForward(usize, self.table.cursor, @max(4, m.alignment));
         const base = self.table.cursor;
         if (base > self.table.slab.len or entry.words.len > (self.table.slab.len - base) / 4) return error.SlabFull;
         const words = try a.dupe(u32, entry.words);
@@ -387,7 +390,7 @@ pub const LazyJitEngine = struct {
                 break :blk callee.stub;
             };
             registered += 1;
-            words[p.word_idx] = arm.bl(branch(site, target));
+            words[p.word_idx] = arm.relink(words[p.word_idx], branch(site, target));
         }
         const change = try self.table.publishSlot(id, words);
         self.backend.cursor = self.table.cursor;
@@ -401,7 +404,7 @@ pub const LazyJitEngine = struct {
         if (final) {
             slot.body = base;
             self.patch(slot.stub, arm.b(branch(slot.stub, base)));
-            for (slot.callers.items) |site| self.patch(site, arm.bl(branch(site, base)));
+            for (slot.callers.items) |site| self.patch(site, arm.relink(std.mem.readInt(u32, self.table.slab[site..][0..4], .little), branch(site, base)));
             slot.callers.clearAndFree(self.table.allocator);
         } else {
             // Keep the resolver on the second invocation. The first caller

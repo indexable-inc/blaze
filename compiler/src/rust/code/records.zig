@@ -14,7 +14,7 @@ const Pair = @import("wide.zig").Pair;
 const values = @import("values.zig");
 fn registerWidth(ts: ty.Types, t: ty.Ty) u8 {
     const int = lower.Integer.of(ts, t) catch return 8;
-    return @max(1, int.bits / 8);
+    return int.bytes();
 }
 fn wordField(ts: ty.Types, t: ty.Ty) bool {
     return values.registerField(ts, t, 8) and registerWidth(ts, t) == 8;
@@ -82,16 +82,23 @@ pub const Record = struct {
     pub fn compact(rec: Record) bool {
         return rec.enumeration == null and !rec.overlay and rec.info.class != .vector and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
     }
+    /// A C function sees such an enum as an integer of its size.
+    pub fn number(rec: Record) ?lower.Integer {
+        const e = rec.enumeration orelse return null;
+        return if (e.scalar()) .{ .bits = @intCast(rec.info.size * 8), .signed = e.signed() } else null;
+    }
     pub fn singles(rec: Record) bool {
         return rec.compact() and rec.fields.len == 2 and rec.fields[0] == ty.Ty.prim(.f32) and rec.fields[1] == ty.Ty.prim(.f32);
     }
     pub fn combine(rec: Record, c: *C, pair_value: Pair) !V {
+        if (rec.number()) |int| return int.extend(c.b, pair_value.lo);
         if (rec.fields.len == 1) return pair_value.lo;
         const shift = try c.b.constU64(rec.info.offsets[1] * 8);
         const low = if (rec.singles()) try c.b.bitAnd(pair_value.lo, try c.b.constU64(0xffffffff)) else pair_value.lo;
         return c.b.bitOr(low, try c.b.shl(pair_value.hi, shift));
     }
     pub fn split(rec: Record, c: *C, dest: Slot, v: V) !void {
+        if (rec.number()) |int| return values.put(c, dest, .{ .word = try int.narrow(c.b, v) });
         var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
             const int: lower.Integer = if (field == ty.Ty.prim(.f32)) .{ .bits = 32 } else if (@import("places.zig").pointer(c.ts, field)) .{ .bits = 64 } else try lower.Integer.of(c.ts, field);
@@ -287,7 +294,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     body.blocks = blocks;
     blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = .of(@fromBackingInt(1)) }, .args = .{ .start = 2, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
     var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = symbol, .target = abi }));
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = .only(symbol), .target = abi }));
     var code = try native.publishAbi(a, &module, abi);
     defer code.deinit();
     const cc = comptime native.callerConvention(abi);

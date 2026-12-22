@@ -3,10 +3,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
-const images = @import("../../store/jit_image.zig");
+const images = @import("../../codegen/jit_image.zig");
 const jit = @import("../../codegen/jit.zig");
-const sfi = @import("../../accel/in_daemon_sfi.zig");
-const sandbox_init = @import("../../store/os_fast.zig").sandbox_init;
+const sfi = @import("../../codegen/sfi/in_daemon_sfi.zig");
+const sandbox_init = @import("../../fast/os_fast.zig").sandbox_init;
 
 pub const Request = union(enum) {
     repl: images.Image,

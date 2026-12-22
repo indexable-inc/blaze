@@ -37,7 +37,7 @@ test {
 /// ARM host can also run images whose guest calls have Linux equivalents.
 pub fn compileForTest(a: @import("std").mem.Allocator, module: *const @import("../ir/ssa/mod.zig").Module) !CompiledModule {
     const host = @import("builtin");
-    const mode: CodegenMode = if (host.os.tag == .linux and host.cpu.arch == .aarch64) .linux_jit else .native;
+    const mode: CodegenMode = if (host.os.tag == .linux and host.cpu.arch == .aarch64) .linux else .native;
     return compileModule(a, module, mode, .native()) catch |err| switch (err) {
         error.UnsupportedDarwinSyscall => return error.SkipZigTest,
         else => return err,

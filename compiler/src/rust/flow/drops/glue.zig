@@ -99,7 +99,12 @@ const Glue = struct {
         return .{ .start = @intCast(start) };
     }
 
-    fn field(s: *Glue, solver: anytype, p: *Plan, index: usize, t: ty.Ty, depth: usize) !void {
+    fn field(s: *Glue, solver: anytype, p: *Plan, index: usize, written: ty.Ty, depth: usize) !void {
+        // A step into the field reads this type, so it must be the one that the field has.
+        var t = written;
+        if (comptime @hasDecl(@TypeOf(solver.*), "normalize")) if (s.ts.flags(t).has_alias) {
+            _ = try solver.normalize(&t);
+        };
         if ((try s.plan(solver, t, depth + 1)).empty()) return;
         s.fields.items[p.fields.start + p.fields.len] = .{ .projection = .{ .field = .{ .index = @intCast(index), .ty = t } }, .t = t };
         p.fields.len += 1;
@@ -324,9 +329,11 @@ const Glue = struct {
         const from: u32 = @intCast(s.statements.items.len);
         _ = try s.write(cursor, .{ .use = try s.literal(0) }, o);
         if (size) |dest| {
-            // The length of a slice is beside the pointer that reaches it.
-            if (path.items.len == 0 or path.items[path.items.len - 1] != .deref) return error.GapUnsizedFieldDrop;
-            _ = try s.write(dest, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = try s.place(l, path.items[0 .. path.items.len - 1]) } } }, o);
+            // The length of a slice is beside the pointer that reaches it, or what has it as its last field.
+            var n = path.items.len;
+            while (n != 0 and path.items[n - 1] == .field) n -= 1;
+            if (n == 0 or path.items[n - 1] != .deref) return error.InvalidUnsizedPlace;
+            _ = try s.write(dest, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = try s.place(l, path.items[0 .. n - 1]) } } }, o);
         }
         const init: g.Range = .{ .start = from, .len = @as(u32, @intCast(s.statements.items.len)) - from };
         var result = Tail{ .target = try s.block(.{ .goto = main.head }, init, o, source.cleanup), .unwind = tail.unwind };
