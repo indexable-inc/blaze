@@ -34,6 +34,10 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
+    return readIn(c, place, list, null);
+}
+
+pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def) !?Attrs {
     if (list.len == 0) return Attrs{};
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
@@ -91,6 +95,11 @@ pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
     var out: Attrs = .{};
     for (places.items) |at| {
         if (t.tag(at.node) == .doc) continue;
+        if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at)) {
+            .keep => continue,
+            .remove => return null,
+            .ordinary => {},
+        };
         try inspect(c, t, v, at, &out);
     }
     out.places = try places.toOwnedSlice(c.a);
@@ -203,23 +212,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         return;
     }
     if (isInert(name) or c.proc(at) != null) return;
-    if (eq(name, "derive") or eq(name, "derive_const")) {
-        if (end < start or end - start < 2 or tags[start] != .l_paren) return c.fault(at, .invalid_attribute, name);
-        var i = start + 1;
-        while (i < end - 1) {
-            if (tags[i] == .colon_colon) i += 1;
-            while (true) {
-                if (i >= end - 1 or !tt.ident(tags[i])) return c.fault(at, .invalid_attribute, name);
-                i += 1;
-                if (i >= end - 1 or tags[i] != .colon_colon) break;
-                i += 1;
-            }
-            try c.fault(at, .gap, v.word(i - 1));
-            if (i < end - 1 and tags[i] != .comma) return c.fault(at, .invalid_attribute, name);
-            i += 1;
-        }
-        return;
-    }
+    if (@import("builtin.zig").deferred(name)) return;
     try c.fault(at, .gap, name);
 }
 

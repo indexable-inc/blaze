@@ -1,5 +1,6 @@
 //! zig build ladder -- --rung=names <package|directory of packages>...
 //! Pass the directory containing top5000.tsv to plan each root offline in download order.
+//! For a ranked subset, copy the first rows of top5000.tsv and symlink src and index.
 //! --names-root=<dir> permits sibling modules confined to a shared source tree.
 //! Append the corpus after library packages to share their declared preludes.
 //! For a locked workspace with vendor/, put the aggregate package last.

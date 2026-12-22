@@ -592,7 +592,10 @@ const Walk = struct {
                 try w.visit(p.base);
             },
             .rtn_args, .ty_never, .ty_infer, .ty_self_implicit, .pat_wild, .pat_rest, .pat_never, .stmt_empty, .lit, .expr_infer, .invalid => {},
-            .expr_builtin => |x| try w.c.fault(w.at, .gap, w.c.view(w.at.buffer).word(@backingInt(x.name))),
+            .expr_builtin => |x| if (try @import("builtin.zig").expression(w.c, w.at, x)) |operand| {
+                w.at = operand;
+                try w.visit(operand.node);
+            },
             .root, .attr, .doc, .visibility, .item_use, .item_mod, .item_extern_crate, .item_foreign_mod, .item_macro_rules, .item_macro, .item_reuse, .item_global_asm, .use_tree, .data_unit, .data_tuple, .data_record, .lazy_body => try w.c.fault(w.at, .gap, @tagName(node)),
         }
     }

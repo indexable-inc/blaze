@@ -1,0 +1,304 @@
+//! Structural derive bodies. Matching both variants tests the discriminants
+//! even with explicit repr values and leaves uninhabited variants unreachable.
+const std = @import("std");
+const Crate = @import("../crate.zig").Crate;
+const Place = @import("../defs.zig").Place;
+const tree = @import("../../syntax/tree.zig");
+const tt = @import("../tt.zig");
+const Str = []const u8;
+const Kind = enum { clone, default, equal, hash, order, check, debug };
+
+pub fn write(c: *const Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str) !void {
+    const w: Writer = .{
+        .c = c,
+        .t = c.ast(p.buffer),
+        .v = c.view(p.buffer),
+        .out = out,
+        .kind = kind,
+        .method = method,
+        .item = p,
+        .is_packed = packed_,
+    };
+    switch (w.t.get(p.node)) {
+        .item_struct => |x| try w.body(null, try w.shape(x.data)),
+        .item_enum => |x| try w.enumeration(w.t.list(x.variants)),
+        .item_union => if (kind == .clone) try w.put("*self") else return error.UnionDerive,
+        else => return error.InvalidDeriveTarget,
+    }
+}
+
+const Shape = struct {
+    open: Str,
+    close: Str,
+    fields: []const tree.Index,
+};
+
+const Writer = struct {
+    c: *const Crate,
+    t: *const tree.Tree,
+    v: tt.View,
+    out: *std.ArrayList(u8),
+    kind: Kind,
+    method: Str,
+    item: Place,
+    is_packed: bool,
+
+    fn put(w: Writer, s: Str) !void {
+        try w.out.appendSlice(w.c.a, s);
+    }
+
+    fn ident(w: Writer, tok: tree.Token) !void {
+        const i = @backingInt(tok);
+        if (w.v.tokens.tags[i] == .raw_ident) try w.put("r#");
+        try w.put(w.v.word(i));
+    }
+
+    fn place(w: Writer, n: tree.Index) Place {
+        return .{ .buffer = w.v.buffer, .node = n };
+    }
+
+    fn shape(w: Writer, data: tree.Index) !Shape {
+        if (data == .none) return error.MissingDeriveData;
+        return switch (w.t.get(data)) {
+            .data_unit => .{ .open = "", .close = "", .fields = &.{} },
+            .data_record => |x| .{ .open = "{", .close = "}", .fields = w.t.list(x.fields) },
+            .data_tuple => |x| .{ .open = "(", .close = ")", .fields = w.t.list(x.fields) },
+            else => error.InvalidDeriveData,
+        };
+    }
+
+    fn constructor(w: Writer, name: ?tree.Token) !void {
+        try w.put("Self");
+        if (name) |tok| {
+            try w.put("::");
+            try w.ident(tok);
+        }
+    }
+
+    fn label(w: Writer, field: ?tree.Token) !void {
+        if (field) |tok| {
+            try w.ident(tok);
+            try w.put(": ");
+        }
+    }
+
+    fn binding(w: Writer, side: Str, index: usize) !void {
+        try w.out.print(w.c.a, "__{s}_{d}", .{ side, index });
+    }
+
+    fn pattern(w: Writer, name: tree.Token, data: Shape, side: Str) !void {
+        try w.constructor(name);
+        try w.put(data.open);
+        var i: usize = 0;
+        for (data.fields) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            try w.label(w.t.as(.field, n).name.unwrap());
+            try w.binding(side, i);
+            try w.put(",");
+            i += 1;
+        }
+        try w.put(data.close);
+    }
+
+    fn access(w: Writer, field: ?tree.Token, side: Str, i: usize) !void {
+        if (w.is_packed) try w.put("({");
+        try w.put(side);
+        try w.put(".");
+        if (field) |tok| try w.ident(tok) else try w.out.print(w.c.a, "{d}", .{i});
+        if (w.is_packed) try w.put("})");
+    }
+
+    fn body(w: Writer, name: ?tree.Token, data: Shape) !void {
+        if (w.kind == .debug) return w.debug(name, data);
+        if (w.kind == .hash or w.kind == .order or w.kind == .check) return w.visitFields(name, data);
+        if (w.kind != .equal) {
+            try w.constructor(name);
+            try w.put(data.open);
+        }
+        var i: usize = 0;
+        for (data.fields) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            const f = w.t.as(.field, n);
+            const field = f.name.unwrap();
+            switch (w.kind) {
+                .hash, .order, .check, .debug => unreachable,
+                .equal => {
+                    if (i != 0) try w.put(" && ");
+                    if (name != null) try w.binding("a", i) else try w.access(field, "self", i);
+                    try w.put(" == ");
+                    if (name != null) try w.binding("b", i) else try w.access(field, "other", i);
+                },
+                .clone, .default => {
+                    if (w.kind == .default and f.default != .none) return error.DefaultFieldInitializer;
+                    try w.label(field);
+                    try w.put("__Trait::");
+                    try w.put(w.method);
+                    try w.put("(");
+                    if (w.kind == .clone) {
+                        if (name != null) {
+                            try w.binding("a", i);
+                        } else {
+                            try w.put("&");
+                            try w.access(field, "self", i);
+                        }
+                    }
+                    try w.put("),");
+                },
+            }
+            i += 1;
+        }
+        if (w.kind != .equal) try w.put(data.close) else if (i == 0) try w.put("true");
+    }
+
+    fn debug(w: Writer, name: ?tree.Token, data: Shape) !void {
+        const record = std.mem.eql(u8, data.open, "{");
+        const tok = name orelse w.t.as(.item_struct, w.item.node).name;
+        try w.put(if (record) "__Record(__fmt," else "__Tuple(__fmt,");
+        try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(tok))});
+        if (record) {
+            try w.put("&[");
+            for (data.fields) |n| {
+                if (!w.c.active(w.place(n))) continue;
+                const field = w.t.as(.field, n).name.unwrap() orelse return error.MissingFieldName;
+                try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(field))});
+            }
+            try w.put("],");
+        }
+        try w.put("&[");
+        var i: usize = 0;
+        for (data.fields) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            try w.put("&");
+            try w.reference(name, w.t.as(.field, n).name.unwrap(), "self", i);
+            try w.put(",");
+            i += 1;
+        }
+        try w.put("])");
+    }
+
+    fn reference(w: Writer, name: ?tree.Token, field: ?tree.Token, side: Str, i: usize) !void {
+        if (name != null) return w.binding(if (std.mem.eql(u8, side, "self")) "a" else "b", i);
+        try w.put("&");
+        try w.access(field, side, i);
+    }
+
+    fn visitFields(w: Writer, name: ?tree.Token, data: Shape) !void {
+        try w.put("{");
+        var i: usize = 0;
+        for (data.fields) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            const field = w.t.as(.field, n).name.unwrap();
+            if (w.kind == .order) try w.put("let __r=");
+            try w.out.print(w.c.a, "__Trait::{s}(", .{w.method});
+            try w.reference(name, field, "self", i);
+            if (w.kind == .hash) try w.put(",__state");
+            if (w.kind == .order) {
+                try w.put(",");
+                try w.reference(name, field, "other", i);
+            }
+            try w.put(");");
+            if (w.kind == .order) try w.out.print(w.c.a, "if __r!=__Trait::{s}(&(),&()){{return __r;}}", .{w.method});
+            i += 1;
+        }
+        if (w.kind == .order) try w.out.print(w.c.a, "__Trait::{s}(&(),&())", .{w.method});
+        try w.put("}");
+    }
+
+    fn defaultVariant(w: Writer, variants: []const tree.Index) !void {
+        var chosen: ?tree.Token = null;
+        for (variants) |n| {
+            const at = w.place(n);
+            if (!w.c.active(at)) continue;
+            const owner = w.c.owners.get(at) orelse return error.MissingVariantOwner;
+            const row = w.c.row(owner);
+            const d = if (row.kind == .constructor) row.parent else owner;
+            const variant = w.t.as(.variant, n);
+            var non_exhaustive = false;
+            var marked = false;
+            for (w.c.attrs(d)) |attr| {
+                if (w.t.tag(attr.node) != .attr) continue;
+                const a = w.t.as(.attr, attr.node);
+                const path = w.t.as(.path, a.path);
+                if (path.global == .yes or path.segments.len != 1) continue;
+                const key = w.v.word(@backingInt(w.t.token(w.t.list(path.segments)[0])));
+                if (std.mem.eql(u8, key, "non_exhaustive")) non_exhaustive = true;
+                if (!std.mem.eql(u8, key, "default")) continue;
+                if (marked or chosen != null) return error.DuplicateDefaultVariant;
+                if (a.args.start != a.args.end) return error.InvalidDefaultAttribute;
+                marked = true;
+            }
+            if (!marked) continue;
+            if (non_exhaustive or variant.data == .none or w.t.tag(variant.data) != .data_unit)
+                return error.InvalidDefaultVariant;
+            chosen = variant.name;
+        }
+        try w.constructor(chosen orelse return error.MissingDefaultVariant);
+    }
+
+    fn enumeration(w: Writer, variants: []const tree.Index) !void {
+        if (w.kind == .default) return w.defaultVariant(variants);
+        const compare = w.kind == .equal or w.kind == .order;
+        var count: usize = 0;
+        for (variants) |n| {
+            if (!w.c.active(w.place(n))) continue;
+            if (count == 0) try w.put(if (compare) "match (self,other) {" else "match self {");
+            count += 1;
+            const variant = w.t.as(.variant, n);
+            const data = try w.shape(variant.data);
+            if (compare) try w.put("(");
+            try w.pattern(variant.name, data, "a");
+            if (compare) {
+                try w.put(",");
+                try w.pattern(variant.name, data, "b");
+                try w.put(")");
+            }
+            try w.put("=>");
+            try w.body(variant.name, data);
+            try w.put(",");
+        }
+        if (count == 0) return w.put("match *self {}");
+        if (count > 1 and w.kind == .order) try w.out.print(w.c.a, "_=>__Trait::{s}(&__Disc(self),&__Disc(other)),", .{w.method});
+        if (count > 1 and w.kind == .equal) try w.put("_ => false,");
+        try w.put("}");
+    }
+};
+
+test "rust.builtin packed copies and enum dispatch match expansion oracle" {
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+            return
+            \\#[repr(packed)] pub struct S<T>(T,u8);
+            \\#[repr(i16)] pub enum E { A=5,B(u32)=1 }
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try @import("../crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
+    try t.expectEqual(0, c.faults().len);
+    for ([_]struct { Str, Kind, bool, Str }{
+        .{ "S", .clone, true, "Self(__Trait::call(&({self.0})),__Trait::call(&({self.1})),)" },
+        .{ "S", .default, true, "Self(__Trait::call(),__Trait::call(),)" },
+        .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
+        .{ "S", .debug, true, "__Tuple(__fmt,\"S\",&[&&({self.0}),&&({self.1}),])" },
+        .{ "E", .equal, false, "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}" },
+        .{ "E", .clone, false, "match self {Self::A=>Self::A,Self::B(__a_0,)=>Self::B(__Trait::call(__a_0),),}" },
+    }) |case| {
+        const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;
+        var out: std.ArrayList(u8) = .empty;
+        try write(&c, c.row(r.def).place, &out, case[1], case[2], "call");
+        try t.expectEqualStrings(case[3], out.items);
+    }
+}

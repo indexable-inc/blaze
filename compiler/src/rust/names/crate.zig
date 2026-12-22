@@ -62,6 +62,7 @@ pub const Crate = struct {
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
+    builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     results: Map(Place, defs.Partial) = .empty,
     outputs: Map(Place, Place) = .empty,

@@ -115,6 +115,7 @@ pub const Code = enum {
     missing_file,
     recursion_limit,
     invalid_attribute,
+    compile_error,
     /// Valid Rust that blaze does not handle yet. `text` names the construct.
     gap,
 };
