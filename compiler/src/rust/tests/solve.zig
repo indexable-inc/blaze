@@ -689,6 +689,35 @@ test "rust.body inference learns from every goal that has one answer" {
     try table.end();
 }
 
+test "rust.body a bound on an associated type is one on the parameter that it equals" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait De:Sized{fn read()->Self; fn go(&self){}} trait Own{type Owned;}" };
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{U::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{T::Owned::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:U) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:T::Owned) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U,V>(v:V) where T::Owned:De{v.go()}", .no_method);
+    table.row("fn f<T:Own,U>(u:U) where T::Owned:De{u.go()}", .no_method);
+    try table.end();
+}
+
+test "rust.body types that hold each other around an unknown one are asked about once each" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} auto trait Send{} auto trait Sync{} struct P<T>(*const T); fn any<T>()->T{loop{}} fn need<T:Send>(t:&T){} trait Is<T>{} impl<T> Is<T> for T{}
+        \\ impl<T:Send+Sync> Send for P<T>{} impl<T:Send+Sync> Sync for P<T>{} impl<T> !Send for *const T{} impl<T> !Sync for *const T{}
+        \\ struct A<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct B<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct C<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct D<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct E<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct F<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct G<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R); struct H<R>(P<A<R>>,P<B<R>>,P<C<R>>,P<D<R>>,P<E<R>>,P<F<R>>,P<G<R>>,P<H<R>>, R);
+    ;
+    const known = "fn f(){let a=any::<A<u8>>(); need(&a);}" ++ decl;
+    const later = "fn f(){let a=any(); need(&a); let b:A<u8>=a;}" ++ decl;
+    try std.testing.expectEqual(null, try check(known));
+    const asked = (try tries("fn f(){let a=any::<A<_>>(); need(&a); let b:A<u8>=a;}" ++ decl)).proofs;
+    try std.testing.expectEqual(null, try check(later));
+    // 89 when this was written. The number of paths before each answer was kept ran out of the work a goal may do.
+    if (asked > 300) std.debug.print("{d} proofs\n", .{asked});
+    try std.testing.expect(asked <= 300);
+    // What lacks the bound is still found, whichever type of the circle has it.
+    try std.testing.expectEqual(.unsatisfied_bound, try check("fn f(){let a=any::<A<_>>(); need(&a); let b:A<*const u8>=a;}" ++ decl));
+}
+
 test "rust.body bounds whose subjects are each other's associated types are not asked about in every order" {
     // Whether `<T as M>::O` is some other type leads through every such bound back to itself.
     const decl =

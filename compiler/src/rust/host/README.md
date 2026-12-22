@@ -22,7 +22,8 @@ library. macOS only. The worker applies the same profile, then replaces itself
 with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
 our shims, which only ask the driver: see "Programs that a script starts". The memory limit samples the
 script process, not its children. A child that leaves the process group can outlive the script, still
-confined, until its CPU limit. Processor time bounds the script's work; the clock (60 s) only ends one that
+confined, until its CPU limit. The driver gives every limit (`Limits`), and
+no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work; the clock (60 s) only ends one that
 sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
@@ -91,7 +92,7 @@ questions again, and only a script whose answers changed runs again.
 The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
 - it reads the package, its dependencies' OUT_DIRs and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
-- it has its own limits (`TOOL` in `worker.c`).
+- it has its own limits (`Limits.tool` in `mod.zig`).
 - a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
   fail the script by name. A compile error is an answer, and the script sees it.
 The digest of Zig and its library is part of the tool set and of each script's inputs.

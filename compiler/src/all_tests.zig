@@ -110,6 +110,7 @@ comptime {
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/replay.zig");
+    _ = @import("project/report.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");

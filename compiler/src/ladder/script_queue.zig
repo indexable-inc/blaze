@@ -33,21 +33,6 @@ fn owned(a: A, options: graph.Options) !graph.Options {
     return out;
 }
 
-/// What makes a task one: a program, and for a script also the system that it is told. A plan for another system can
-/// need one script for both, for a crate that a macro uses too.
-fn taskKey(unit: Unit, id: [32]u8) ![32]u8 {
-    if (unit.target.kind != .build) return id;
-    const target = for (unit.run_env) |v| {
-        if (std.mem.eql(u8, v.name, "TARGET")) break v.value;
-    } else return error.MissingScriptTarget;
-    var h = std.crypto.hash.Blake3.init(.{});
-    h.update(&id);
-    h.update(target);
-    var out: [32]u8 = undefined;
-    h.final(&out);
-    return out;
-}
-
 const Item = struct {
     name: S,
     /// Where it was seen first, and as which unit there.
@@ -109,7 +94,7 @@ pub const Queue = struct {
         @memset(only, false);
         for (units, need, 0..) |unit, wanted, i| {
             if (!wanted) continue;
-            ids[i] = planner.next(unit, ids[0..i], if (unit.build_script) |script| ids[script] else null) catch |err| {
+            ids[i] = planner.next(unit, ids[0..i], if (unit.build_script) |script| q.items.keys()[task[script].?] else null) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 // Such as a script that the package names and does not contain. It costs this root alone.
                 try q.w.print("not planned {s}: {s}: {t}\n", .{ std.fs.path.basename(root), unit.root, err });
@@ -117,7 +102,9 @@ pub const Queue = struct {
                 return;
             };
             if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
-            const g = try q.items.getOrPut(q.a, try taskKey(unit, ids[i]));
+            const given = try a.alloc([32]u8, unit.metadata_sources.len);
+            for (given, unit.metadata_sources) |*key, src| key.* = q.items.keys()[task[src.script].?];
+            const g = try q.items.getOrPut(q.a, if (unit.target.kind == .build) host.modules.run(ids[i], unit.run_env, given) else ids[i]);
             task[i] = @intCast(g.index);
             if (!g.found_existing) {
                 only[i] = true;
@@ -361,22 +348,34 @@ pub const Queue = struct {
     }
 };
 
-test "rust.session a script runs once for each system that one plan needs it for" {
+test "rust.session a script runs once for each thing that it is told, and for each run whose metadata it reads" {
     const t = std.testing;
-    const Env = std.meta.Elem(@FieldType(Unit, "run_env"));
-    const mac = [_]Env{.{ .name = "TARGET", .value = "aarch64-apple-darwin" }};
-    const windows = [_]Env{.{ .name = "TARGET", .value = "x86_64-pc-windows-msvc" }};
-    var units: [3]Unit = undefined;
-    for (&units, [_][]const Env{ &mac, &windows, &windows }) |*unit, env| {
-        unit.target.kind = .build;
-        unit.run_env = env;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var units: [2]Unit = undefined;
+    for (&units, [_]S{ "ring", "tls" }) |*unit, name| {
+        const dir = try std.fs.path.join(a, &.{ base, name });
+        try tmp.dir.createDirPath(t.io, name);
+        const root = try std.fs.path.join(a, &.{ dir, "build.rs" });
+        try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = root, .data = "fn main() {}" });
+        unit.* = .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0" }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .root = root, .crate_name = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{.{ .name = "TARGET", .value = "here" }}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
     }
-    units[2].target.kind = .proc_macro;
-    const id: [32]u8 = @splat(7);
-    const here = try taskKey(units[0], id);
-    const there = try taskKey(units[1], id);
-    try t.expect(!std.mem.eql(u8, &here, &there));
-    try t.expectEqualDeep(id, try taskKey(units[2], id));
-    units[0].run_env = &.{};
-    try t.expectError(error.MissingScriptTarget, taskKey(units[0], id));
+    units[1].metadata_sources = &.{.{ .script = 0, .links = "ring" }};
+    var cache = host.Cache{ .arena = a, .runner = .{ .io = t.io, .worker = "" } };
+    var said = Io.Writer.Allocating.init(a);
+    var q = Queue{ .a = a, .io = t.io, .w = &said.writer, .store = undefined, .roots = 3 };
+    try q.add(a, &cache, "one", .{}, &units, &.{ false, true }, false);
+    try q.add(a, &cache, "same", .{}, &units, &.{ false, true }, false);
+    try t.expectEqual(2, q.items.count());
+    units[0].features = &.{"std"};
+    try q.add(a, &cache, "other metadata", .{}, &units, &.{ false, true }, false);
+    try t.expectEqual(4, q.items.count());
+    units[1].run_env = &.{.{ .name = "TARGET", .value = "there" }};
+    try q.add(a, &cache, "other system", .{}, &units, &.{ false, true }, false);
+    try t.expectEqual(5, q.items.count());
+    try t.expectEqualStrings("", said.written());
 }
