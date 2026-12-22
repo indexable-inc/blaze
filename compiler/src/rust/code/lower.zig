@@ -333,6 +333,10 @@ pub const Context = struct {
                 .ptr_metadata => try slices.metadata(c, x.value),
             },
             .cast => |x| blk: {
+                if (x.kind == .expose_address) {
+                    try places.thinWith(c.ts, try c.operandType(x.value), c.records);
+                    break :blk try t.narrow(b, try floats.bits(b, try c.operand(x.value), .u64));
+                }
                 if (x.kind != .int_to_int) return error.GapCast;
                 if (wide(try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
                 const from = try c.integer(x.value);

@@ -417,6 +417,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;
                 break :blk try c.b.fnPtr(try instance.pointer());
             }
+            if (x.kind == .with_exposed_provenance) {
+                if (lower.wide(src)) break :blk (try c.pair(x.value)).lo;
+                break :blk try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
+            }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
             if (x.kind == .ptr_to_ptr and slices.fat(c.ts, c.records, src)) break :blk (try (try slices.source(c, x.value)).readPair(c)).lo;
             try thinWith(c.ts, src, c.records);
