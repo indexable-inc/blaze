@@ -371,6 +371,8 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(R{b,..}:&R)->i32 {*b} struct R{a:bool,b:i32}", 0 },
         .{ "fn f(x:R)->i32 {let R(_,b)=x; b} struct R(bool,i32);", 0 },
         .{ "fn f(x:&R)->i32 {match x {R{b:y,..}=>*y}} struct R{a:bool,b:i32}", 0 },
+        .{ "fn f(x:E)->i32{match x {E::A(a,b)=>a.0+b.0,E::B=>0}} enum E{A(R,R),B} struct R(i32);", 0 },
+        .{ "fn f(x:E)->E{match x {E::A(a,_)=>x,E::B=>x}} enum E{A(R,R),B} struct R(i32);", 382 },
         .{ "fn f(x:&E)->i32 {match x {E::A(y)=>*y, E::B=>0}} enum E {A(i32),B}", 0 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },

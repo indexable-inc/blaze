@@ -30,7 +30,19 @@ const Path = struct {
     next: g.Local = .ret,
     prev: g.Local = .ret,
 };
-const Key = struct { parent: g.Local, field: u32 };
+const Key = struct {
+    parent: g.Local,
+    index: u32,
+    variant: bool,
+
+    fn of(parent: g.Local, step: g.Projection) ?Key {
+        return switch (step) {
+            .field => |f| .{ .parent = parent, .index = f.index, .variant = false },
+            .downcast => |v| .{ .parent = parent, .index = v, .variant = true },
+            .index, .constant_index, .deref, .subslice => null,
+        };
+    }
+};
 const Paths = struct {
     ids: std.AutoHashMapUnmanaged(Key, g.Local) = .empty,
     nodes: []Path = &.{},
@@ -39,8 +51,7 @@ const Paths = struct {
         var id = p.local;
         for (b.projection(p)) |step| {
             if (step == .index or step == .deref) return;
-            if (step != .field) return error.PartialMove;
-            const slot = try self.ids.getOrPut(a, .{ .parent = id, .field = step.field.index });
+            const slot = try self.ids.getOrPut(a, Key.of(id, step) orelse return error.PartialMove);
             if (!slot.found_existing) {
                 const index = std.math.cast(u32, b.locals.len + self.ids.count() - 1) orelse return error.OutOfMemory;
                 slot.value_ptr.* = @fromBackingInt(index);
@@ -175,7 +186,7 @@ const Analysis = struct {
             if (step == .index) self.readLocal(step.index);
             if (path) |id| {
                 if (self.moved(id) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
-                path = if (step == .field) self.paths.ids.get(.{ .parent = id, .field = step.field.index }) else null;
+                path = if (Key.of(id, step)) |key| self.paths.ids.get(key) else null;
             }
         }
         if (path) |id| {
@@ -200,8 +211,7 @@ const Analysis = struct {
     fn consume(self: *Analysis, place: g.Place) !void {
         var id = place.local;
         for (self.body.projection(place)) |step| {
-            if (step != .field) return error.PartialMove;
-            id = self.paths.ids.get(.{ .parent = id, .field = step.field.index }) orelse return error.PartialMove;
+            id = self.paths.ids.get(Key.of(id, step) orelse return error.PartialMove) orelse return error.PartialMove;
         }
         if (place.path.len == 0) self.word(id).unavailable |= bit(id);
         self.word(id).moved |= bit(id);
@@ -267,7 +277,12 @@ const Analysis = struct {
                 try self.operand(v.rhs);
             },
             inline .ref, .raw_ref => |v| self.read(v.place),
-            .discriminant => |p| self.read(p),
+            .discriminant => |p| {
+                // Reading the tag does not read any partially moved payload.
+                if (self.access(p, true)) |id| {
+                    if (self.moved(id) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
+                }
+            },
             .aggregate => |v| try self.operands(v.fields),
             .thread_local, .size_of, .align_of, .runtime_check => {},
         }
