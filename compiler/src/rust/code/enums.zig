@@ -25,7 +25,7 @@ pub const Enum = struct {
     payload: ?u32 = null,
     elem_width: u8 = 0,
     memory: bool = false,
-    info: layout.Layout,
+    info: *const layout.Layout,
 
     pub fn query(cache: anytype, t: ty.Ty) !Enum {
         const ts: ty.Types = cache.types;
@@ -41,7 +41,7 @@ pub const Enum = struct {
             types.* = elems;
         }
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };
-        if (explicit) result.values = try cache.discriminants(adt);
+        if (explicit) result.values = try cache.discriminants(cache.arena, adt);
         switch (result.info.tag) {
             // Its tag is no register word.
             .direct => |width| result.memory = width > 8,

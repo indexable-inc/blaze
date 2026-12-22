@@ -100,7 +100,7 @@ pub const Facts = struct {
         }
         out.word(@backingInt(std.meta.activeTag(row.const_context)));
         switch (row.const_context) {
-            .argument, .array_length, .condition, .inline_body => {},
+            .argument, .array_length, .repeat_count, .condition, .inline_body => {},
             .parameter => |p| try to.definition(out, around, p),
         }
     }

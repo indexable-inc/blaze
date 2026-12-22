@@ -27,6 +27,40 @@ pub fn interchangeable(ts: ty.Types, a: Term, b: Term) Error!bool {
     return eq(&table, a, b);
 }
 
+/// Whether two fn pointers are one type, as reflection sees it: `for<'a> fn(&'a u8, &'a u8)` serves as
+/// `for<'a, 'b> fn(&'a u8, &'b u8)` and the other way, but is another type.
+pub fn identical(table: *Table, a: ty.Kind, b: ty.Kind) Error!bool {
+    var first: Ordered = .{ .ts = table.ts };
+    defer first.met.deinit(table.ts.allocator());
+    var second: Ordered = .{ .ts = table.ts };
+    defer second.met.deinit(table.ts.allocator());
+    return eq(table, try first.visit(a.fn_ptr.sig), try second.visit(b.fn_ptr.sig));
+}
+/// Numbers the lifetimes of one binder by where they first occur in it.
+const Ordered = struct {
+    ts: ty.Types,
+    depth: u32 = 0,
+    met: std.ArrayList(u32) = .empty,
+    pub fn visit(self: *Ordered, t: Term) Error!Term {
+        if (self.ts.flags(t).outer <= self.depth) return t;
+        if (self.depth == 128) return error.RelationOverflow;
+        const kind = self.ts.tag(t);
+        if (kind == .re_bound) {
+            const b = self.ts.get(t).re_bound;
+            if (b.depth != self.depth) return t;
+            const at = std.mem.findScalar(u32, self.met.items, b.index) orelse at: {
+                try self.met.append(self.ts.allocator(), b.index);
+                break :at self.met.items.len - 1;
+            };
+            return self.ts.make(.{ .re_bound = .{ .depth = b.depth, .index = @intCast(at) } });
+        }
+        const enters: u32 = @intFromBool(ty.Types.binds(kind));
+        self.depth += enters;
+        defer self.depth -= enters;
+        return fold.mapChildren(self.ts, t, self);
+    }
+};
+
 fn variable(tag: ty.Tag) bool {
     return tag == .infer or tag == .ct_infer or tag == .re_infer;
 }

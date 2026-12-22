@@ -260,9 +260,17 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u16>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u8>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 277 },
     });
+    // A bound for any lifetime gives an item without its value.
+    const any = " fn mk<T>()->T{loop{}} trait Ex<'c>{type D:Db;} trait Db{type Q;} trait Ds{type Q:Send;} trait Es<'c>{type D:Ds;} trait Tk<'c>{type V;} impl<'c> Tk<'c> for &'c mut u8{type V=N;} struct Zl<T>(*const T); unsafe impl<T> Send for Zl<T>{} struct Zm<T>(T);";
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Ex<'b> {send(async move {let x=mk::<Zl<<<&'a mut X as Ex<'a>>::D as Db>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 0 },
+        .{ "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Es<'b> {send(async move {let x=mk::<Zm<<<&'a mut X as Es<'a>>::D as Ds>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 0 },
+        .{ "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Tk<'b> {send(async move {let x=mk::<Zm<<&'a mut u8 as Tk<'a>>::V>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 277 },
+    });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
         .{ {}, "fn f<'a,T:Send+'a>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 310 },
+        .{ {}, "fn f<'a,X>(z:&'a mut X) where for<'b> &'b mut X:Ex<'b> {send(async move {let x=mk::<Zm<<<&'a mut X as Ex<'a>>::D as Db>::Q>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ any, 277 },
         .{ {}, "fn f() {send(async {let x=mk::<Hd<dyn Az>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },

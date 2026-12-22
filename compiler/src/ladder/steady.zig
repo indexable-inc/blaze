@@ -1,6 +1,6 @@
 //! One package gives the same program, byte for byte, whatever the process that builds it: with any number of threads,
 //! from nothing or with all that earlier builds saved. The run rung builds its programs again in processes of their own,
-//! each with another byte in all memory that it did not write yet, and compares the files.
+//! each with another byte in all memory that it did not write yet, and compares the files. Both builds run at once.
 const std = @import("std");
 const general = @import("../fast/general.zig").general;
 const commands = @import("../project/commands.zig");
@@ -39,15 +39,25 @@ pub fn check(a: A, io: Io, app: S, ours: ?S, top: S, jobs: u32, w: *Io.Writer) !
     var want: ?S = if (ours) |file| try cwd.readFileAlloc(io, file, a, limit) else null;
     var same = true;
     const start = now();
-    for ([_]u32{ 1, @max(2, jobs) }) |n| {
+    const counts = [_]u32{ 1, @max(2, jobs) };
+    const exe = try std.process.executablePathAlloc(io, a);
+    var tasks: [counts.len]Io.Future(std.process.RunError!std.process.RunResult) = undefined;
+    var started: usize = 0;
+    defer for (tasks[0..started]) |*task| if (task.cancel(io)) |ran| {
+        general.free(ran.stdout);
+        general.free(ran.stderr);
+    } else |_| {};
+    var outputs: [counts.len]S = undefined;
+    for (counts, &outputs, &tasks) |n, *output, *task| {
         const home = try std.fmt.allocPrint(a, "{s}/nothing-{d}", .{ top, n });
-        const output = try std.fmt.allocPrint(a, "{s}/steady-{d}", .{ top, n });
+        output.* = try std.fmt.allocPrint(a, "{s}/steady-{d}", .{ top, n });
         try cwd.createDirPath(io, home);
-        const ran = try std.process.run(a, io, .{
-            .argv = &.{ try std.process.executablePathAlloc(io, a), flag, app, home, output, try std.fmt.allocPrint(a, "{d}", .{n}) },
-            .stdout_limit = .limited(1 << 20),
-            .stderr_limit = .limited(1 << 20),
-        });
+        const argv = try a.dupe(S, &.{ exe, flag, app, home, output.*, try std.fmt.allocPrint(a, "{d}", .{n}) });
+        task.* = try io.concurrent(std.process.run, .{ general, io, std.process.RunOptions{ .argv = argv, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) } });
+        started += 1;
+    }
+    for (counts, outputs, &tasks) |n, output, *task| {
+        const ran = try task.await(io);
         if (!std.meta.eql(ran.term, .{ .exited = 0 })) {
             try w.print("{s}{s}steady: FAILED to build from nothing with {d} threads: {any}\n", .{ ran.stdout, ran.stderr, n, ran.term });
             same = false;

@@ -294,8 +294,11 @@ pub fn settle(table: *Table) void {
 }
 
 /// Layout: head, strings (length, bytes), roots. A row names its strings by number.
-const magic = "blaze ledger 9\n";
-/// Without what a crate needs.
+/// Each version is one letter, so that all are as long.
+const magic = "blaze ledger A\n";
+/// Without the tests rung, which is the last.
+const ninth_magic = "blaze ledger 9\n";
+/// Also without what a crate needs.
 const eighth_magic = "blaze ledger 8\n";
 /// Also without classes.
 const seventh_magic = "blaze ledger 7\n";
@@ -303,13 +306,13 @@ const seventh_magic = "blaze ledger 7\n";
 const sixth_magic = "blaze ledger 6\n";
 /// Also without missing libraries.
 const fifth_magic = "blaze ledger 5\n";
-/// Without inputs.
+/// Also without inputs.
 const fourth_magic = "blaze ledger 4\n";
-/// Without ages and costs.
+/// Also without ages and costs.
 const third_magic = "blaze ledger 3\n";
 /// Also without instructions.
 const second_magic = "blaze ledger 2\n";
-/// Also without the reject rung, which is the last.
+/// Also without the reject rung.
 const first_magic = "blaze ledger 1\n";
 
 const Pool = struct {
@@ -416,7 +419,8 @@ const Input = struct {
 
 pub fn parse(a: A, bytes: S) !Table {
     const first = std.mem.startsWith(u8, bytes, first_magic);
-    const newest = std.mem.startsWith(u8, bytes, magic);
+    const latest = std.mem.startsWith(u8, bytes, magic);
+    const newest = latest or std.mem.startsWith(u8, bytes, ninth_magic);
     const classes = newest or std.mem.startsWith(u8, bytes, eighth_magic);
     const systems = classes or std.mem.startsWith(u8, bytes, seventh_magic);
     const libraries = systems or std.mem.startsWith(u8, bytes, sixth_magic);
@@ -424,7 +428,7 @@ pub fn parse(a: A, bytes: S) !Table {
     const aged = known or std.mem.startsWith(u8, bytes, fourth_magic);
     const counted = aged or std.mem.startsWith(u8, bytes, third_magic);
     if (!first and !counted and !std.mem.startsWith(u8, bytes, second_magic)) return error.InvalidLedger;
-    const width = std.enums.values(Rung).len - @intFromBool(first);
+    const width = std.enums.values(Rung).len - @intFromBool(first) - @intFromBool(!latest);
     var in: Input = .{ .bytes = bytes[magic.len..] };
     const strings = try a.alloc(S, try in.count(4));
     for (strings) |*s| s.* = try in.take(try in.int(u32));

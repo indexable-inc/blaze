@@ -39,7 +39,7 @@ pub const Table = struct {
     const pointers = widths: {
         const all = std.enums.values(layout.Metadata);
         var out: [all.len]Record = undefined;
-        for (all) |m| out[@backingInt(m)] = .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false };
+        for (all) |m| out[@backingInt(m)] = .{ .fields = &.{}, .info = &.{ .metadata = m }, .c = false };
         break :widths out;
     };
 
@@ -57,7 +57,7 @@ pub const Table = struct {
 };
 pub const Record = struct {
     fields: []const ty.Ty,
-    info: layout.Layout,
+    info: *const layout.Layout,
     c: bool,
     enumeration: ?enums.Enum = null,
     /// A union: every field starts at the first byte.
@@ -163,11 +163,7 @@ pub const Record = struct {
         var info = try cache.get(t);
         const overlay = adt.kind == .union_;
         // Neither layout lists offsets, and in both every field is at zero.
-        if (overlay or adt.repr.simd) {
-            const offsets = try cache.arena.alloc(u64, fields.len);
-            @memset(offsets, 0);
-            info.offsets = offsets;
-        }
+        if (overlay or adt.repr.simd) info = try cache.overlaid(info, fields.len);
         return .{ .fields = fields, .info = info, .c = adt.repr.c, .overlay = overlay, .pack = adt.repr.pack };
     }
 };
@@ -219,7 +215,7 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
 fn failed(cache: anytype, err: anyerror) !Record {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const why = if (comptime explains(@TypeOf(cache))) if (err == error.Reported) cache.items.why else null else null;
-    return .{ .fields = &.{}, .info = .{}, .c = false, .fault = err, .why = why };
+    return .{ .fields = &.{}, .info = &.{}, .c = false, .fault = err, .why = why };
 }
 /// Whether the items behind a layout cache say which refused item an answer met.
 fn explains(comptime Cache: type) bool {
@@ -263,7 +259,7 @@ fn started(a: std.mem.Allocator, ts: ty.Types, table: ?*const Table, t: ty.Ty, a
     if (ts.tag(t) != .coroutine or !std.meta.eql(ts.get(t).coroutine, .{ .def = made.def, .args = made.args })) return error.InvalidRecord;
     const rec = try lookup(table, t);
     const own = try lower.range(g.Operand, pool, ag.fields);
-    const held: *const Record = if (rec.fields[1] == ty.Ty.unit) &.{ .fields = &.{}, .info = .{}, .c = false } else try lookup(table, rec.fields[1]);
+    const held: *const Record = if (rec.fields[1] == ty.Ty.unit) &.{ .fields = &.{}, .info = &.{}, .c = false } else try lookup(table, rec.fields[1]);
     if (own.len != held.fields.len) return error.InvalidRecord;
     const operands = try a.alloc(g.Operand, own.len + 1);
     const fields = try a.alloc(ty.Ty, own.len + 1);
@@ -378,7 +374,7 @@ test "rust.code record field projections preserve both words" {
     for (1..3) |arity| {
         if (arity == 1) {
             const fields = &[_]ty.Ty{.prim(.u64)};
-            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.record(a, &.{layout.primitive(.u64)}, .{ .c = true }) });
+            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.held(a, try layout.record(a, &.{layout.primitive(.u64)}, .{ .c = true })) });
         } else _ = try sample(a, ts, &table, @splat(.prim(.u64)));
         var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
         const locals = try a.dupe(g.LocalInfo, body.locals);

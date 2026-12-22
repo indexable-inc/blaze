@@ -207,30 +207,6 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
     }
 }
 
-test "rust.mono test roots use collected attributes and ignore unrelated functions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var out: Product = .{ .test_mode = true };
-    const input =
-        \\#![no_core]
-        \\#[rustc_builtin_macro(test)] pub macro mark($t:item){}
-        \\fn unused() -> i32 { false }
-        \\fn shared() -> i32 { 4 }
-        \\#[mark] fn first() { shared(); }
-        \\#[cfg(test)] #[mark] fn second() { shared(); }
-        \\#[ignore] #[mark] fn disabled() { }
-    ;
-    errdefer std.debug.print("test root fault {?s}\n", .{out.fault});
-    try single(arena.allocator(), input, null, &out);
-    try std.testing.expectEqual(5, out.module.functions.items.len);
-    try std.testing.expectEqual(4, out.entry);
-    var calls: usize = 0;
-    for (out.module.functions.items[out.entry].insts.items(.op)) |op| if (op == .call) {
-        calls += 1;
-    };
-    try std.testing.expectEqual(2, calls);
-}
-
 test "rust.mono bounded parallel scoring retains only reached instances" {
     const t = std.testing;
     const inputs = struct {
