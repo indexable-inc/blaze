@@ -200,7 +200,12 @@ pub fn Auto(comptime Q: type) type {
                 // A parameter that only the value fixes takes whatever lifetimes the value has.
                 .is_projection => |v| {
                     _ = try seen.visit(v.term.term());
-                    if (v.regions != 0 or seen.sensitive and outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) return .refused;
+                    if (v.regions != 0) return .refused;
+                    if (!seen.sensitive or !outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) continue;
+                    // The solver found it equal up to lifetimes, so one side without any is enough.
+                    var worth: Plain = .{ .s = s, .depth = depth };
+                    const term = try worth.visit(try fold.erase(s.ts, try fold.subst(s.ts, v.term.term(), args)));
+                    if (worth.lost or outlives.mentions(s.ts, term)) return .refused;
                 },
                 .const_has_type => {},
                 // A type without lifetimes outlives all of them.
