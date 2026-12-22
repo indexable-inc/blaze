@@ -413,9 +413,11 @@ pub fn Solver(comptime Q: type) type {
             s.regional = false;
             s.uniform = false;
             defer s.regional = s.regional or outside;
-            const last = s.trace == null and s.concrete(g);
+            const closed_goal = s.trace == null and s.concrete(g);
+            const stated = closed_goal and try bounds.stated(s, g);
+            const last = closed_goal and !stated;
             const impls = if (last) s.table.snapshot() else undefined;
-            var result = s.evaluate(g, !last) catch |err| switch (err) {
+            var result = (if (stated) s.inScope(g) else s.evaluate(g, !last)) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => {
                     if (last) s.table.rollback(impls);
@@ -605,6 +607,10 @@ pub fn Solver(comptime Q: type) type {
                 .alias => |a| a.kind == .projection,
                 else => true,
             };
+        }
+        /// Only the bounds in scope answer.
+        fn inScope(s: *Self, g: Term) anyerror!Result {
+            return try bounds.search(s, g, s.table.shallow(try bounds.subject(s, g))) orelse no(g);
         }
         /// `in_scope`: ask the bounds in scope too.
         fn evaluate(s: *Self, input: Term, in_scope: bool) anyerror!Result {
