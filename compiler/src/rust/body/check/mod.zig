@@ -65,7 +65,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edit
         .adjust_at = c.adjust_at,
         .adjusts = adjustments,
         .annotations = c.annotations.items,
-        .closures = &.{},
+        .closures = c.lambda.closures.items,
         .faults = &.{},
     };
     if (try @import("../passes/mod.zig").run(a, ts, q, b, &result)) |f| return rejected(a, f);
@@ -107,6 +107,8 @@ pub fn Context(comptime Q: type) type {
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
+        stack: [256]E = undefined,
+        lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
 
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) error{Reported} {
@@ -129,12 +131,18 @@ pub fn Context(comptime Q: type) type {
             return value;
         }
         fn run(c: *C) !void {
-            const s = try c.q.signature(c.b.owner);
-            if (s.is_async) return error.AsyncReturn;
-            const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
-            if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
-            c.output = args[args.len - 1].term();
-            for (c.b.params, 0..) |p, i| try pattern(c, p, args[i].term(), .move);
+            switch (c.q.kind(c.b.owner)) {
+                .const_, .assoc_const, .static, .anon_const => c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)),
+                .fn_, .assoc_fn => {
+                    const s = try c.q.signature(c.b.owner);
+                    if (s.is_async) return error.AsyncReturn;
+                    const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
+                    if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
+                    c.output = args[args.len - 1].term();
+                    for (c.b.params, 0..) |p, i| try pattern(c, p, args[i].term(), .move);
+                },
+                else => return error.BodyOwner,
+            }
             _ = try c.expr(c.b.value, c.output);
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
@@ -162,12 +170,20 @@ pub fn Context(comptime Q: type) type {
                 ann.ty = try c.table.resolve(ann.ty);
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
             }
+            for (c.lambda.closures.items) |*cl| {
+                cl.signature.sig = try c.finish(cl.signature.sig);
+                for (@constCast(cl.captures)) |*cap| cap.ty = try c.finish(cap.ty);
+            }
             try ops.validate(c);
         }
-        fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
+        pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const i = @backingInt(id);
             const place = c.b.ty_nodes[i].place;
             if (place.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedBodyType;
+            if (c.q.src(c.b.owner, place).tree.tag(place.node) == .ty_infer) {
+                c.ty_nodes[i] = try c.fresh(.general);
+                return c.ty_nodes[i];
+            }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
             try c.annotations.append(c.a, .{ .ty = raw, .on = on });
@@ -176,6 +192,7 @@ pub fn Context(comptime Q: type) type {
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.depth >= 256) return error.BodyDepth;
+            c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
             const value = try c.infer(e, expected);
@@ -186,7 +203,9 @@ pub fn Context(comptime Q: type) type {
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
+                .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
                 .local => |l| {
+                    if (c.lambda.scope) |scope| try scope.use(c, l, e);
                     c.resolution[i] = .{ .local = l };
                     const v = c.local_ty[@backingInt(l)];
                     if (v == ty.Term.err) return error.LocalBeforeBinding;

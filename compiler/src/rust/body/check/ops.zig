@@ -64,6 +64,16 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             return b;
         }
     }
+    if (x == .closure and y == .fn_ptr) {
+        const cl = try c.lambda.get(x.closure.def);
+        if (cl.captures.len != 0) return c.fault(e, .mismatched_types, a, b);
+        const target = c.ts.get(y.fn_ptr.sig).sig;
+        var actual = c.ts.get(cl.signature.sig).sig;
+        actual.flags.is_unsafe = target.flags.is_unsafe;
+        if (y.fn_ptr.regions != 0 or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), y.fn_ptr.sig)) return c.fault(e, .mismatched_types, a, b);
+        try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
+        return b;
+    }
     if (x == .fn_def and y == .fn_ptr) {
         const sig = try c.q.signature(x.fn_def.def);
         const actual = try fold.erase(c.ts, try fold.subst(c.ts, sig.sig, x.fn_def.args));
@@ -82,6 +92,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (try eq(&c.table, a, b)) return c.table.shallow(b);
+    if (x == .ref and y == .ref and (c.ts.tag(x.ref.ty) == .adt or c.ts.tag(y.ref.ty) == .adt)) return error.TraitDerefCoercion;
     if (x == .adt or y == .adt or c.ts.flags(a).has_alias or c.ts.flags(b).has_alias) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
 }
@@ -206,7 +217,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .const_block => return error.InlineConst,
         .become_ => return error.TailCall,
         .yield_ => return error.CoroutineYield,
-        .closure => return error.Closure,
+        .closure => return error.BodyExpressionDispatch,
         .repeat => return error.ArrayRepeat,
         .struct_ => return error.RecordConstruction,
         .offset_of => return error.OffsetOf,

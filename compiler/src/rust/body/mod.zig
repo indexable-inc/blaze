@@ -30,6 +30,9 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->i32 {loop {break 1;}}", null },
         .{ "fn f(x:*const u8)->u8 {unsafe {*x}}", null },
         .{ "fn f(x:f32)->u8 {x as u8}", null },
+        .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", null },
+        .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", null },
+        .{ "fn f()->fn(i32)->i32 {|x| x+1}", null },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },
         .{ "fn f(x:bool)->bool {x+x}", .invalid_operand },
@@ -61,6 +64,23 @@ test "rust.body source to erased columns and rustc UI codes" {
         } else {
             if (out.faults.len != 0) std.debug.print("{s}\n", .{@tagName(out.faults[0].code)});
             try t.expectEqual(0, out.faults.len);
+            if (std.mem.indexOf(u8, case[0], "|x:i32|") != null) {
+                try t.expectEqual(1, out.closures.len);
+                const cl = out.closures[0];
+                try t.expectEqual(ty.ClosureKind.fn_, cl.kind);
+                try t.expectEqual(1, cl.captures.len);
+                try t.expectEqual(1, cl.captures[0].path.len);
+                try t.expectEqual(1, cl.captures[0].path[0].field.index);
+                try t.expect(cl.captures[0].mode.by_ref == .shared);
+            }
+            if (std.mem.indexOf(u8, case[0], "||") != null) {
+                try t.expectEqual(ty.ClosureKind.fn_mut, out.closures[0].kind);
+                try t.expect(out.closures[0].captures[0].mode.by_ref == .mutable);
+            }
+            if (std.mem.indexOf(u8, case[0], "&[u8;3]") != null) {
+                try t.expectEqual(3, out.adjusts.len);
+                try t.expect(out.adjusts[2].kind == .unsize);
+            }
             try t.expectEqual(out.expr_ty.len + 1, out.adjust_at.len);
             try t.expectEqual(out.adjusts.len, out.adjust_at[out.expr_ty.len]);
             for ([_][]const ty.Term{ out.expr_ty, out.local_ty, out.pat_ty, out.ty_nodes }) |col| for (col) |v| try t.expect(!v.isLocal() and !ts.flags(v).has_region and v != ty.Term.err);

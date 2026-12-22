@@ -71,6 +71,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             const local = &c.local_ty[@backingInt(x.local)];
             if (local.* != ty.Term.err) try expect(c, p, bound, local.*);
             local.* = bound;
+            if (c.lambda.scope) |scope| try scope.locals.put(c.a, x.local, {});
             c.pat_resolution[index] = .{ .local = x.local };
             c.pat_mode[index] = binding;
             if (x.sub.unwrap()) |sub| try visit(c, sub, t, mode, depth + 1);

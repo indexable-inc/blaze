@@ -98,7 +98,7 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_ => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
-        .const_, .static => fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(def), args)),
+        .constructor, .const_, .static => fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(def), args)),
         else => error.ValueItemKind,
     };
 }
@@ -155,6 +155,13 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
         .fn_def => |f| {
             c.resolution[@backingInt(e)] = .{ .item = .{ .def = f.def, .args = f.args } };
             return arguments(c, e, x.args, try signature(c, f.def, f.args), false, expected);
+        },
+        .closure => |cl| {
+            const found = try c.lambda.get(cl.def);
+            const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
+            try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
+            c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
+            return arguments(c, e, x.args, found.signature.sig, false, expected);
         },
         .fn_ptr => |p| {
             c.resolution[@backingInt(e)] = .builtin;
