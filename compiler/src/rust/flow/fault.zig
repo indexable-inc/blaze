@@ -16,6 +16,12 @@ pub const Fault = struct {
         readonly = 594,
         borrow_mut = 596,
         dangling = 597,
+        // Obligations of the language's own marks. Not rustc codes.
+        linear_drop = 9001,
+        linear_overwrite = 9002,
+        linear_lost = 9003,
+        linear_suspend = 9004,
+        unhandled = 9005,
     },
     origin: Origin,
 };

@@ -6,6 +6,7 @@ const typed = @import("../../body/typed.zig");
 const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
 const g = @import("../graph.zig");
+const linear = @import("../../ext/effects/linear.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
@@ -17,6 +18,7 @@ pub const Facts = struct {
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
     formats: @import("format.zig").Plans = .{},
+    linear: linear.Facts = .{},
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
     field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
@@ -277,6 +279,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
+    facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output);
     return facts;
 }
 

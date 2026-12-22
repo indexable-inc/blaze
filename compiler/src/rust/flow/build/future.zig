@@ -18,6 +18,7 @@ pub fn family(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const type
     if (result != .alias or result.alias.def != def.def or ts.tag(def.ty) != .coroutine) return error.GapFutureDefinition;
     if (ts.tag(record.return_ty) == .ref or t.annotations.len != 0) return error.GapFutureRegions;
     var facts = try @import("facts.zig").collect(a, ts, q, h, t, record.return_ty);
+    try facts.linear.deferred(record.captures);
     try configure(a, ts, q, &facts);
     const b = try @import("mod.zig").withFacts(a, ts, h, t, record.return_ty, edition, overflow, facts);
     const checked = try flow.finish(a, ts, &b, q, facts);

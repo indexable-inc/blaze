@@ -454,7 +454,11 @@ const Builder = struct {
                                     const ri = s.t.resolution[@backingInt(init)];
                                     if (s.adjustments(init).len == 0 and (ri == .local or s.h.exprs[@backingInt(init)] == .local)) {
                                         try s.emit(.{ .mention = try s.place(init) }, at);
-                                    } else if (!try s.copyable(s.result(init), 0)) return error.GapWildcardMove else try s.discard(init);
+                                    } else switch (s.h.exprs[@backingInt(init)]) {
+                                        // A place is not moved by `_`, and an owned temporary ends here.
+                                        .path, .field, .index, .unary => if (!try s.copyable(s.result(init), 0)) return error.GapWildcardMove else try s.discard(init),
+                                        else => try s.discard(init),
+                                    }
                                 }
                                 continue;
                             }

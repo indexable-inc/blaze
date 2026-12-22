@@ -92,7 +92,7 @@ pub const Statement = union(enum) {
     assume: Operand,
     copy_nonoverlapping: struct { from: Operand, to: Operand, count: Operand },
     /// The rest exist for the borrow checker and vanish after it.
-    fake_read: struct { cause: enum { match_guard, matched_place, guard_binding, let, index }, place: Place },
+    fake_read: struct { cause: enum { match_guard, matched_place, guard_binding, let, index, destructure }, place: Place },
     ascribe: struct { place: Place, annotation: u32, variance: enum { invariant, covariant } },
     mention: Place,
 };

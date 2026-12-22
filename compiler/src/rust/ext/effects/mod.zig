@@ -87,4 +87,5 @@ pub fn check(queue: anytype) !void {
 }
 test {
     _ = @import("test.zig");
+    _ = @import("linear_test.zig");
 }
