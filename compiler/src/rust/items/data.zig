@@ -314,6 +314,21 @@ pub fn hasAttribute(q: anytype, d: Def, name: @import("../names/attrs.zig").Aske
     return q.asked(d).contains(name);
 }
 
+/// Whether the body that the trait gives `d` is behind a feature that the crate of `user` has not enabled.
+pub fn hiddenDefault(q: anytype, d: Def, user: Def) Error!bool {
+    if (d.crate == user.crate or !hasAttribute(q, d, .rustc_default_body_unstable)) return false;
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("rustc_default_body_unstable")) continue;
+        while (attr.at < attr.end) if (std.mem.eql(u8, attr.word(q).?, "feature")) {
+            if (!attr.eat(.eq)) return true;
+            const written = attr.word(q) orelse return true;
+            return !try q.enables(user, std.mem.trim(u8, written, "\""));
+        };
+    }
+    return true;
+}
+
 /// Whether only a crate that calls `d` holds its code: `#[inline]`, but not `#[inline(never)]`.
 pub fn inlined(q: anytype, d: Def) bool {
     if (!hasAttribute(q, d, .@"inline")) return false;
