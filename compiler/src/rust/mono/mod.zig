@@ -224,6 +224,7 @@ pub const Queue = struct {
     locations: @import("locations.zig").Locations = .{},
     dispatch: adapters.Dispatch = .{},
     closures: adapters.Family = .{},
+    globals: assembly.Globals = .{},
     assembled: assembly.Known = .empty,
     routines: soft.Routines = .{},
     /// Null while the body's borrows are being proved, which can need the value of a constant.
@@ -550,6 +551,11 @@ pub const Queue = struct {
             return error.GapVendorIntrinsic;
         }
         var c_sig = sig;
+        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and self.c.has(abi) and !has(q, owner, "link")) {
+            if (try self.globals.demand(self, try adapters.linkName(self.scratch, q, f.def), depth)) |id| {
+                return self.ids.put(self.a, key, .{ .id = id, .signature = sig });
+            }
+        };
         const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
             var s = self.ts.get(sig).sig;
             s.abi = self.c.c;
@@ -620,6 +626,7 @@ pub const Queue = struct {
                 break :blk list[list.len - 1].term();
             },
             .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
+            .global_asm => T.never,
             else => error.GapGraphOwner,
         };
     }
@@ -954,9 +961,14 @@ pub const Queue = struct {
         };
     }
 
+    /// Whether the key names an item of a crate, not code made here.
+    fn sourced(self: *const Queue, key: T) bool {
+        return self.ts.get(key).fn_def.def.crate < self.q.db.crates.len;
+    }
+
     fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
-        if (job.machine) |m| return assembly.lower(a, self.ts, m, self.ids.get(job.key).?.signature);
+        if (job.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
         const opts = self.options(job);
         if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, job.c, if (to) |target| self.ids.get(target).? else null, opts);
@@ -976,6 +988,10 @@ pub const Queue = struct {
         if (job.external == null and job.machine == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
+            if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
+                self.jobs.items[i].machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                return;
+            }
             self.edges = if (self.panic == .abort) .none else if (try self.quiet(job.key)) .end else .kept;
             const g = try self.specialize(try self.named(job.key), f.args, job.depth);
             if (self.edges != .none) try self.landings(g, job.depth);
@@ -1113,7 +1129,7 @@ pub const Queue = struct {
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
                     try coverage.failed(self, self.q.faults.items.len, d, err);
-                } else if (job.machine == null) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
+                } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
     }
@@ -1213,6 +1229,14 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.attach();
+    for (db.crates) |crate| for (crate.rows.items(.kind), 0..) |kind, i| {
+        if (kind != .global_asm) continue;
+        const d = try Def.init(crate.options.id, @intCast(i));
+        const prior = q.faults.items.len;
+        out.step = null;
+        out.at = d;
+        queue.globals.add(&queue, d) catch |err| if (measurement) |m| try m.coverage.failed(&queue, prior, d, err) else return err;
+    };
     if (measurement) |m| if (m.from == .crate) {
         try queue.seedAll(root, m.coverage);
         return queue.measure(m.backing, m.coverage, workers);

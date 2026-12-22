@@ -442,6 +442,11 @@ pub inline fn bl(word_delta: i26) u32 {
     return 0x9400_0000 | u26_bits;
 }
 
+/// `word` with another target. Only assembly text jumps to a function. Everything else calls it.
+pub inline fn relink(word: u32, word_delta: i26) u32 {
+    return if (word >> 26 == 0b000101) b(word_delta) else bl(word_delta);
+}
+
 pub inline fn bCond(cond: Cond, word_delta: i19) u32 {
     const u19_bits: u32 = @as(u19, @bitCast(word_delta));
     return 0x5400_0000 | (u19_bits << 5) | @backingInt(cond);
