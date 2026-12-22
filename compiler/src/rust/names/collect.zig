@@ -204,8 +204,27 @@ const Walk = struct {
             },
             else => return c.fault(p, .gap, @tagName(node)),
         };
-        const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
         var sub = ctx;
+        var module_buf = p.buffer;
+        var module_items: tree.List = .{};
+        if (node == .item_mod) {
+            const x = node.item_mod;
+            const child = ctx.dir.child(c.a, c.text(name), m.path, x.inline_ == .inline_, c.options.read) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+
+            sub.dir = child.dir;
+
+            if (child.source) |src| {
+                const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
+                const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
+                if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
+                const root = c.ast(file.buffer).as(.root, file.node);
+                if (try attrs.read(c, file, root.attrs) == null) return c.inactive.put(c.a, p, {});
+                module_buf = file.buffer;
+                module_items = root.items;
+            } else module_items = x.items;
+        }
+
+        const d = try c.add(.{ .kind = kind, .name = name, .parent = ctx.parent, .place = p, .vis = vis }, m);
         sub.parent = d;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
@@ -246,18 +265,10 @@ const Walk = struct {
                     if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.define(scope, .macros, key.name, r.def, .{ .restricted = scope });
                 };
             },
-            .item_mod => |x| {
-                const child = ctx.dir.child(c.a, c.text(name), m.path, x.inline_ == .inline_, c.options.read) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
+            .item_mod => {
                 sub.scope = d;
-                sub.dir = child.dir;
                 const mark = w.changes.items.len;
-                if (child.source) |src| {
-                    const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
-                    const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
-                    if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
-                    const root = c.ast(file.buffer).as(.root, file.node);
-                    if (try attrs.read(c, file, root.attrs) != null) try w.list(sub, file.buffer, root.items) else try c.fault(p, .gap, "disabled file module");
-                } else try w.list(sub, p.buffer, x.items);
+                try w.list(sub, module_buf, module_items);
                 if (!m.macro_use) while (w.changes.items.len > mark) {
                     const change = w.changes.pop().?;
                     try c.mark(w.boundary, change.name, change.previous);

@@ -464,10 +464,11 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
             if (std.mem.eql(u8, file, "src/lib.rs")) return
             \\#[cfg_attr(enabled,path="other.rs")] mod nested;
             \\#[prelude_import] use crate::nested::*;
-            \\#[cfg(disabled)] mod absent;
+            \\#[cfg(disabled)] mod absent; mod off;
             \\macro_rules! pick { ($x:expr) => { $x } }
             \\mod user { pub fn pass(x:Arg)->Arg { pick!(x) } }
             ;
+            if (std.mem.eql(u8, file, "src/off.rs")) return "#![cfg(disabled)] mod missing;";
             if (std.mem.eql(u8, file, "src/other.rs")) return
             \\macro_rules! make { ($v:vis,$name:ident) => { $v struct $name; } }
             \\make!(pub,Arg);
@@ -483,7 +484,8 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = &.{"enabled"} } });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(4, c.sources().len);
+    try std.testing.expectEqual(5, c.sources().len);
+    try std.testing.expect(c.lookup(c.table.root, .types, try c.intern("off")) == null);
     try std.testing.expectEqual(c.total, c.resolved);
     try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
 }
