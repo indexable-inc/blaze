@@ -443,6 +443,8 @@ fn isInert(name: Str) bool {
 }
 
 const Inert = enum {
+    /// A type's name in the checks of a sanitizer that we do not have.
+    cfi_encoding,
     coverage,
     needs_allocator,
     needs_panic_runtime,

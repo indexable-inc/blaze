@@ -31,6 +31,11 @@ test "rust.code inline assembly runs with every kind of operand" {
             "fn f()->i32{let mut x:u64=30; let y:u64; unsafe{asm!(\"add {0}, {0}, #2\", inout(reg) x); asm!(\"add {0}, {0}, {1}\", inlateout(reg) x=>y, in(reg) 5u64);} y as i32}",
             "fn f()->i32{let mut x:u64=30; let y:u64; unsafe{asm!(\"add {0}, 2\", inout(reg) x); asm!(\"add {0}, {1}\", inlateout(reg) x=>y, in(reg) 5u64);} y as i32}",
         },
+        // Arguments under a condition, the first one too.
+        .{
+            "fn f()->i32{let r:i32; unsafe{asm!(#[cfg(any())] \"bad {\", \"mov {0:w}, #{1}\", #[cfg(all())] \"add {0:w}, {0:w}, #7\", #[cfg(all())] #[cfg(any())] \"bad\", out(reg) r, #[cfg(any())] in(reg) f(1, 2), const 30);} r}",
+            "fn f()->i32{let r:i32; unsafe{asm!(#[cfg(any())] \"bad {\", \"mov {0:e}, {1}\", #[cfg(all())] \"add {0:e}, 7\", #[cfg(all())] #[cfg(any())] \"bad\", out(reg) r, #[cfg(any())] in(reg) f(1, 2), const 30);} r}",
+        },
         // Explicit registers, names, comments, two lines, and a memory operand.
         .{
             "fn f()->i32{let a=[7i32,37]; let mut r:i32=0; unsafe{asm!(\"ldr w9, [x1, #4] // load\", \"str w9, [{to}]\", to=in(reg) &raw mut r, in(\"x1\") &raw const a, out(\"x9\") _, options(nostack));} r}",
