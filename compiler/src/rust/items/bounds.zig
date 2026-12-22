@@ -1,0 +1,367 @@
+//! Lower declaration bounds once, keeping the binder on each predicate.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const ty = @import("../types/ty.zig");
+const query = @import("query.zig");
+const paths = @import("paths.zig");
+const lower = @import("lower.zig");
+const Context = @import("context.zig").Context;
+const Def = ids.Def;
+const Error = query.Error;
+const Term = ty.Term;
+
+const Set = struct {
+    preds: std.ArrayList(Term) = .empty,
+    // A where clause may relax an earlier parameter's implicit bound.
+    sizedness: std.AutoHashMapUnmanaged(Term, void) = .empty,
+
+    fn add(s: *Set, q: anytype, k: ty.Kind) Error!void {
+        try s.preds.append(q.a, try q.types.make(k));
+    }
+
+    fn positive(s: *Set, q: anytype, subject: Term, tr: Def) Error!void {
+        try s.add(q, .{ .is_trait = .{
+            .regions = 0,
+            .trait = tr,
+            .args = try q.types.list(&.{.of(.ty, subject)}),
+            .polarity = .positive,
+            .constness = .not,
+        } });
+    }
+
+    fn sized(s: *Set, q: anytype, d: Def, subject: Term) Error!void {
+        if (!s.sizedness.contains(subject))
+            try s.positive(q, subject, q.lang(.sized) orelse return q.fail(d, "missing lang sized"));
+    }
+
+    fn bounds(s: *Set, q: anytype, d: Def, base: Context, subject: Term, list: tree.List) Error!void {
+        const t = &q.source(d).tree;
+        for (t.list(list)) |n| {
+            var c = base;
+            switch (t.get(n)) {
+                .bound_use => continue, // captures belong to the opaque's generics
+                .bound_outlives => |b| {
+                    const r = try region(q, d, &c, b.lifetime);
+                    try s.add(q, .{ .outlives_ty = .{ .regions = c.regions, .ty = subject, .region = r } });
+                },
+                .bound_trait => |b| {
+                    if (b.binder.len != 0) {
+                        if (c.binder.len != 0) return q.fail(d, "E0316");
+                        c.binder = b.binder;
+                        c.regions = b.binder.len;
+                    }
+                    const segments = t.list(t.as(.path, b.path).segments);
+                    if (segments.len == 0) return q.fail(d, "empty trait path");
+                    const a = t.as(.segment, segments[segments.len - 1]).args;
+                    c.input = a != .none and t.tag(a) == .paren_args;
+                    var tr = try paths.traitRef(q, d, &c, b.path, subject);
+                    if (b.flags.is_async) {
+                        tr.def = switch (q.langOf(tr.def) orelse return q.fail(d, "async bound")) {
+                            .@"fn" => q.lang(.async_fn),
+                            .fn_mut => q.lang(.async_fn_mut),
+                            .fn_once => q.lang(.async_fn_once),
+                            else => null,
+                        } orelse return q.fail(d, "async bound");
+                    }
+                    if (b.flags.maybe) {
+                        if (tr.def != q.lang(.sized)) return q.fail(d, "relaxed non-sized bound");
+                        try s.sizedness.put(q.a, subject, {});
+                        if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
+                        continue;
+                    }
+                    if (tr.def == q.lang(.sized) or tr.def == q.lang(.meta_sized) or tr.def == q.lang(.pointee_sized))
+                        try s.sizedness.put(q.a, subject, {});
+                    try s.add(q, .{ .is_trait = .{
+                        .regions = c.regions,
+                        .trait = tr.def,
+                        .args = tr.args,
+                        .polarity = if (b.flags.negative) .negative else .positive,
+                        .constness = if (b.flags.is_const) .const_ else if (b.flags.maybe_const) .maybe else .not,
+                    } });
+                    if (a != .none) try s.bindings(q, d, &c, tr, a, b.flags.is_async);
+                },
+                else => return q.fail(d, "invalid bound node"),
+            }
+        }
+    }
+
+    fn bindings(s: *Set, q: anytype, d: Def, c: *Context, tr: paths.TraitRef, a: tree.Index, is_async: bool) Error!void {
+        const src = q.source(d);
+        const t = &src.tree;
+        switch (t.get(a)) {
+            .paren_args => |p| {
+                const out = if (is_async) q.lang(.async_fn_once_output) else q.lang(.fn_once_output);
+                try s.add(q, .{ .is_projection = .{
+                    .regions = c.regions,
+                    .def = out orelse return q.fail(d, "missing callable output"),
+                    .args = tr.args,
+                    .term = .of(.ty, if (p.output == .none) .unit else try lower.lower(q, d, c, p.output)),
+                } });
+            },
+            .angle_args => |angle| for (t.list(angle.args)) |child| switch (t.get(child)) {
+                inline .assoc_eq, .assoc_bound => |binding, tag| {
+                    const name = src.tokens.text[@backingInt(binding.name)];
+                    const m = try paths.member(q, d, tr, name);
+                    const args = try paths.args(q, d, c, m.def, binding.args, m.args);
+                    if (tag == .assoc_eq) {
+                        if (t.tag(binding.value) == .arg_const) return q.fail(d, "associated const equality");
+                        try s.add(q, .{ .is_projection = .{
+                            .regions = c.regions,
+                            .def = m.def,
+                            .args = args,
+                            .term = .of(.ty, try lower.lower(q, d, c, binding.value)),
+                        } });
+                    } else {
+                        const proj = try q.types.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = args } });
+                        try s.bounds(q, d, c.*, proj, binding.bounds);
+                    }
+                },
+                else => {}, // positional arguments are in tr.args
+            },
+            else => return q.fail(d, "return type notation"),
+        }
+    }
+
+    fn outlives(s: *Set, q: anytype, d: Def, token: tree.Token, b: tree.List) Error!void {
+        var c: Context = .{};
+        const a = try region(q, d, &c, token);
+        const t = &q.source(d).tree;
+        for (t.list(b)) |n| {
+            const tok = switch (t.get(n)) {
+                .bound_outlives => |x| x.lifetime,
+                .lifetime => t.token(n),
+                else => return q.fail(d, "non-region lifetime bound"),
+            };
+            try s.add(q, .{ .outlives_region = .{ .regions = 0, .a = a, .b = try region(q, d, &c, tok) } });
+        }
+    }
+
+    fn clauses(s: *Set, q: anytype, d: Def, super: bool) Error!void {
+        const t = &q.source(d).tree;
+        const g = switch (q.node(d)) {
+            .item_fn => |x| x.generics,
+            .item_struct => |x| x.generics,
+            .item_union => |x| x.generics,
+            .item_enum => |x| x.generics,
+            .item_impl => |x| x.generics,
+            .item_trait => |x| x.generics,
+            .item_trait_alias => |x| x.generics,
+            .item_type => |x| x.generics,
+            .item_const => |x| x.generics,
+            else => return,
+        };
+        if (g == .none) return;
+        for (t.list(t.as(.generics, g).where_)) |n| switch (t.get(n)) {
+            .where_bound => |b| {
+                if (super) {
+                    if (t.tag(b.ty) != .ty_path) continue;
+                    const p = q.path(d, t.as(.ty_path, b.ty).path) orelse return q.fail(d, "unresolved where subject");
+                    if (p.res != .self_type or p.unresolved != 0) continue;
+                }
+                var c: Context = .{ .regions = b.binder.len, .binder = b.binder };
+                const sub = try lower.lower(q, d, &c, b.ty);
+                try s.bounds(q, d, c, sub, b.bounds);
+            },
+            .where_outlives => |b| if (!super) try s.outlives(q, d, b.lifetime, b.bounds),
+            else => return q.fail(d, "unknown where predicate"),
+        };
+    }
+};
+
+fn region(q: anytype, d: Def, c: *Context, tok: tree.Token) Error!Term {
+    return lower.lifetime(q, d, c, @fromBackingInt(@backingInt(tok)));
+}
+
+pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
+    switch (q.kind(d)) {
+        .trait, .trait_alias, .fn_, .assoc_fn, .assoc_type, .assoc_const, .const_, .impl, .type_alias, .struct_, .union_, .enum_ => {},
+        else => return &.{},
+    }
+    var s: Set = .{};
+    const g = try q.generics(d);
+    for (g.own) |p| {
+        if (p.def == d) continue;
+        switch (q.node(p.def)) {
+            .param_type => |x| try s.bounds(q, p.def, .{}, try q.param(p.def), x.bounds),
+            .ty_impl => |x| try s.bounds(q, p.def, .{}, try q.param(p.def), x.bounds),
+            .param_const => |x| {
+                var c: Context = .{};
+                try s.add(q, .{ .const_has_type = .{ .value = try q.param(p.def), .ty = try lower.lower(q, p.def, &c, x.ty) } });
+            },
+            .param_lifetime => |x| if (x.bounds.len > 0) try s.outlives(q, p.def, x.name, x.bounds),
+            else => return q.fail(d, "generic parameter node"),
+        }
+    }
+    if (q.kind(d) == .trait or q.kind(d) == .trait_alias) {
+        const sub = try lower.selfType(q, d);
+        try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
+    }
+    try s.clauses(q, d, false);
+    for (g.own) |p| if (p.sort == .ty and p.def != d) try s.sized(q, d, try q.param(p.def));
+    return s.preds.items;
+}
+
+fn traitBounds(q: anytype, d: Def) Error!tree.List {
+    return switch (q.node(d)) {
+        .item_trait => |x| x.bounds,
+        .item_trait_alias => |x| x.bounds,
+        else => q.fail(d, "expected trait"),
+    };
+}
+
+pub fn superPredicates(q: anytype, d: Def) Error![]const ty.Pred {
+    var s: Set = .{};
+    const sub = try lower.selfType(q, d);
+    try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
+    try s.clauses(q, d, true);
+    if (!s.sizedness.contains(sub) and d != q.lang(.pointee_sized) and d != q.lang(.meta_sized)) {
+        if (q.lang(.meta_sized)) |meta| try s.positive(q, sub, meta);
+    }
+    return s.preds.items;
+}
+
+fn futureBounds(s: *Set, q: anytype, d: Def, sub: Term, owner: Def) Error!void {
+    const output = try @import("signature.zig").declared(q, owner);
+    const result = @import("../types/fold.zig").shift(q.types, output, 1) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return q.fail(d, "async output binder"),
+    };
+    try s.positive(q, sub, q.lang(.future_trait) orelse return q.fail(d, "missing future trait"));
+    try s.add(q, .{ .is_projection = .{
+        .regions = 0,
+        .def = q.lang(.future_output) orelse return q.fail(d, "missing future output"),
+        .args = try q.types.list(&.{.of(.ty, sub)}),
+        .term = .of(.ty, result),
+    } });
+}
+
+pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
+    var s: Set = .{};
+    if (q.kind(d) == .assoc_type) {
+        const sub = try q.types.make(.{ .alias = .{ .kind = .projection, .def = d, .args = try q.identity(d) } });
+        try s.bounds(q, d, .{}, sub, q.node(d).item_type.bounds);
+        try s.sized(q, d, sub);
+        return s.preds.items;
+    }
+    if (q.kind(d) != .opaque_type) return q.fail(d, "expected associated or opaque type");
+    const owner = q.parent(d) orelse return q.fail(d, "opaque without parent");
+    const raw = try q.typeOf(d);
+    const original = q.types.items(q.types.get(raw).alias.args);
+    const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
+    const regions = try q.a.alloc(ty.Arg, count);
+    @memset(regions, .of(.region, .re_erased));
+    const args = try q.a.dupe(ty.Arg, original);
+    // Captured signature regions become parameters after the owner's generics.
+    // Their new positions need not be contiguous in the original binder.
+    for (args, 0..) |*arg, i| {
+        const r = q.types.get(arg.term());
+        if (r != .re_bound) continue;
+        if (r.re_bound.index >= count) return q.fail(d, "opaque capture outside signature");
+        arg.* = .of(.region, try q.types.make(.{ .re_param = .{ .index = @intCast(i), .name = .empty } }));
+        regions[r.re_bound.index] = arg.*;
+    }
+    const sub = try q.types.make(.{ .alias = .{ .kind = .opaque_, .def = d, .args = try q.types.list(args) } });
+    switch (q.node(d)) {
+        .ty_impl => |x| try s.bounds(q, d, .{ .depth = 1 }, sub, x.bounds),
+        .item_fn => |f| if (f.flags.is_async) try futureBounds(&s, q, d, sub, owner) else return q.fail(d, "opaque function"),
+        else => return q.fail(d, "opaque without explicit bounds"),
+    }
+    const mapping = try q.types.list(regions);
+    for (s.preds.items) |*p| {
+        p.* = @import("../types/fold.zig").open(q.types, p.*, mapping) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return q.fail(d, "opaque bound substitution"),
+        };
+    }
+    try s.sized(q, d, sub);
+    return s.preds.items;
+}
+
+fn less(_: void, a: Def, b: Def) bool {
+    return a.raw() < b.raw();
+}
+
+fn objectDefault(q: anytype, d: Def, tr: Def, args: Term) Error!Term {
+    const fold = @import("../types/fold.zig");
+    var found: ?Term = null;
+    var ambiguous = false;
+    for (try q.superPredicates(tr)) |p| switch (q.types.get(p)) {
+        .outlives_ty => |o| {
+            const subject = q.types.get(o.ty);
+            if (subject != .param or subject.param.index != 0) continue;
+            if (o.regions != 0) return q.fail(d, "quantified object lifetime");
+            const r = fold.subst(q.types, o.region, args) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return q.fail(d, "object lifetime substitution"),
+            };
+            if (r == ty.Term.re_static) return r;
+            if (found != null and r != found) ambiguous = true;
+            found = r;
+        },
+        else => {},
+    };
+    if (ambiguous) return q.fail(d, "E0227");
+    return found orelse .re_static;
+}
+
+pub fn dynamic(q: anytype, d: Def, c: *Context, list: tree.List) Error!Term {
+    const t = &q.source(d).tree;
+    var explicit: ?Term = null;
+    var autos: std.ArrayList(Def) = .empty;
+    var out: std.ArrayList(ty.Arg) = .empty;
+    var principal: ?paths.TraitRef = null;
+    var regions: u32 = 0;
+    for (t.list(list)) |node| {
+        if (t.tag(node) == .bound_outlives) {
+            if (explicit != null) return q.fail(d, "E0226");
+            explicit = try region(q, d, c, t.as(.bound_outlives, node).lifetime);
+        }
+    }
+    var s: Set = .{};
+    const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics };
+    for (t.list(list), 0..) |node, i| {
+        if (t.tag(node) == .bound_outlives) continue;
+        if (t.tag(node) != .bound_trait) return q.fail(d, "invalid object bound");
+        const flags = t.as(.bound_trait, node).flags;
+        if (flags.maybe or flags.negative or flags.maybe_const or flags.is_const) return q.fail(d, "qualified object bound");
+        s.preds.clearRetainingCapacity();
+        // Existentials omit argument zero. Use a distinct placeholder while
+        // elaborating the principal's associated bindings.
+        const self = try q.types.make(.{ .placeholder = .{ .universe = std.math.maxInt(u32), .id = 0 } });
+        try s.bounds(q, d, inner, self, .{ .start = list.start + @as(u32, @intCast(i)), .len = 1 });
+        for (s.preds.items) |p| switch (q.types.get(p)) {
+            .is_trait => |tr| {
+                const args = q.types.items(tr.args);
+                if (args.len == 0 or args[0].term() != self) return q.fail(d, "associated object bound");
+                if ((try q.trait(tr.trait)).flags.auto) {
+                    if (args.len != 1) return q.fail(d, "generic auto trait");
+                    try autos.append(q.a, tr.trait);
+                } else {
+                    if (principal != null) return q.fail(d, "E0225");
+                    principal = .{ .def = tr.trait, .args = tr.args };
+                    regions = tr.regions;
+                    const tail = try q.types.list(args[1..]);
+                    if (q.types.flags(tail).has_placeholder) return q.fail(d, "object default references Self");
+                    try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_trait = .{ .trait = tr.trait, .args = tail } })));
+                }
+            },
+            .is_projection => |proj| {
+                const args = q.types.items(proj.args);
+                if (args.len == 0 or args[0].term() != self) return q.fail(d, "object projection");
+                const tail = try q.types.list(args[1..]);
+                if (q.types.flags(tail).has_placeholder) return q.fail(d, "object projection references Self");
+                try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_projection = .{ .def = proj.def, .args = tail, .term = proj.term } })));
+            },
+            else => return q.fail(d, "object associated outlives bound"),
+        };
+    }
+    std.mem.sort(Def, autos.items, {}, less);
+    for (autos.items, 0..) |tr, i| {
+        if (i != 0 and autos.items[i - 1] == tr) continue;
+        try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_auto = .{ .trait = tr } })));
+    }
+    if (out.items.len == 0) return q.fail(d, "E0224");
+    const r: Term = explicit orelse c.object orelse if (principal) |tr| try objectDefault(q, d, tr.def, tr.args) else .re_static;
+    return q.types.make(.{ .dynamic = .{ .regions = regions, .preds = try q.types.list(out.items), .region = r } });
+}

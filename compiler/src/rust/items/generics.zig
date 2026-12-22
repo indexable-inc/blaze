@@ -1,0 +1,288 @@
+//! Generic parameter numbering and function lifetime classification.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const ty = @import("../types/ty.zig");
+const query = @import("query.zig");
+const lowering = @import("lower.zig");
+const Context = @import("context.zig").Context;
+const G = query.Generics;
+const E = query.Error;
+const Def = ids.Def;
+
+fn inherits(q: anytype, d: Def) bool {
+    return switch (q.kind(d)) {
+        .assoc_fn, .assoc_type, .assoc_const, .field, .constructor, .variant, .opaque_type, .closure, .anon_const, .param_impl, .param_lifetime, .param_const, .param_type => true,
+        .module, .struct_, .union_, .enum_, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .fn_, .const_, .static, .use, .extern_crate, .foreign_mod, .global_asm, .macro => false,
+    };
+}
+
+pub fn generics(q: anytype, d: Def) E!G {
+    const parent = if (inherits(q, d)) try q.generics(q.parent(d) orelse return q.fail(d, "generic owner")) else null;
+    const has_self = q.kind(d) == .trait or q.kind(d) == .trait_alias;
+    var g: G = .{
+        .parent = parent,
+        .start = if (parent) |p| p.count() else 0,
+        .has_self = has_self or (parent != null and parent.?.has_self),
+        .late_regions = 0,
+        .own = &.{},
+    };
+    // Inherited definitions can share their parent's syntax node, e.g. constructors.
+    const fun = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
+    switch (q.kind(d)) {
+        .trait, .trait_alias, .fn_, .assoc_fn, .assoc_type, .assoc_const, .const_, .impl, .type_alias, .struct_, .union_, .enum_ => {},
+        else => return g,
+    }
+    var count: usize = @intFromBool(has_self);
+    var lifetimes: u32 = 0;
+    for (q.children(d)) |child| switch (q.kind(child)) {
+        .param_type, .param_const, .param_impl => count += 1,
+        .param_lifetime => {
+            count += 1;
+            lifetimes += 1;
+        },
+        else => {},
+    };
+    if (count == 0) return g;
+    var uses: Uses = .{};
+    defer uses.spill.deinit(q.a);
+    if (fun and lifetimes != 0) try uses.classify(q, d, lifetimes);
+    const params = try q.a.alloc(G.Param, count);
+    var len: usize = 0;
+    if (has_self) {
+        params[0] = .{ .name = try q.symbol("Self"), .def = d, .sort = .ty };
+        len = 1;
+    }
+    var defaults = false;
+    for (q.children(d)) |child| {
+        const kind = q.kind(child);
+        const sort: ty.Sort = switch (kind) {
+            .param_lifetime => blk: {
+                if (fun and (uses.get(q.name(child)) orelse return q.fail(child, "unclassified lifetime")).late()) {
+                    g.late_regions += 1;
+                    continue;
+                }
+                break :blk .region;
+            },
+            .param_type => blk: {
+                defaults = defaults or q.node(child).param_type.default != .none;
+                break :blk .ty;
+            },
+            .param_const => blk: {
+                defaults = defaults or q.node(child).param_const.default != .none;
+                break :blk .const_;
+            },
+            .param_impl => .ty,
+            else => continue,
+        };
+        params[len] = .{ .name = q.name(child), .def = child, .sort = sort, .synthetic = kind == .param_impl };
+        len += 1;
+    }
+    if (defaults) {
+        // A default can reference the prefix without asking for its own unfinished query.
+        var c: Context = .{ .generics = &g };
+        for (params[0..len], 0..) |*p, i| {
+            g.own = params[0..i];
+            switch (q.node(p.def)) {
+                .param_type => |x| if (x.default.unwrap()) |n| {
+                    p.default = .of(.ty, try lowering.lower(q, d, &c, n));
+                },
+                .param_const => |x| if (x.default.unwrap()) |n| {
+                    const expected = try lowering.lower(q, d, &c, x.ty);
+                    p.default = .of(.const_, try lowering.constant(q, d, &c, n, expected));
+                },
+                else => {},
+            }
+        }
+    }
+    g.own = params[0..len];
+    return g;
+}
+
+fn term(types: ty.Types, p: G.Param, index: u32) E!ty.Term {
+    return types.make(switch (p.sort) {
+        .ty => .{ .param = .{ .index = index, .name = p.name } },
+        .const_ => .{ .ct_param = .{ .index = index, .name = p.name } },
+        .region => .{ .re_param = .{ .index = index, .name = p.name } },
+    });
+}
+
+pub fn identity(q: anytype, d: Def) E!ty.List {
+    var g = try q.generics(d);
+    const count = g.count();
+    if (count == 0) return .no_args;
+    var buf: [16]ty.Arg = undefined;
+    const args = if (count <= buf.len) buf[0..count] else try q.a.alloc(ty.Arg, count);
+    defer if (count > buf.len) q.a.free(args);
+    while (true) {
+        for (g.own, g.start..) |p, i| args[i] = .of(p.sort, try term(q.types, p, @intCast(i)));
+        g = g.parent orelse break;
+    }
+    return q.types.list(args);
+}
+
+// Parents precede children and children are in definition order.
+fn indexOf(g: *const G, d: Def) ?u32 {
+    var lo: usize = 0;
+    var hi = g.own.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const id = g.own[mid].def;
+        if (id == d) return @intCast(mid);
+        if (id.raw() < d.raw()) lo = mid + 1 else hi = mid;
+    }
+    return null;
+}
+
+pub fn lookup(q: anytype, start: *const G, d: Def) E!?ty.Term {
+    var g = start;
+    while (true) {
+        if (indexOf(g, d)) |i| return try term(q.types, g.own[i], g.start + i);
+        g = g.parent orelse return null;
+    }
+}
+
+pub fn lateIndex(q: anytype, d: Def, name: ids.Symbol) E!?u32 {
+    const g = try q.generics(d);
+    if (g.late_regions == 0) return null;
+    var index: u32 = 0;
+    for (q.children(d)) |child| {
+        if (q.kind(child) != .param_lifetime or indexOf(g, child) != null) continue;
+        if (q.name(child) == name) return index;
+        index += 1;
+    }
+    return null;
+}
+
+pub fn param(q: anytype, d: Def) E!ty.Term {
+    const owner = switch (q.kind(d)) {
+        // Self is available even while lowering the trait's own defaults.
+        .trait, .trait_alias => return q.types.make(.{ .param = .{ .index = 0, .name = try q.symbol("Self") } }),
+        else => q.parent(d) orelse return q.fail(d, "orphan generic parameter"),
+    };
+    if (try lookup(q, try q.generics(owner), d)) |t| return t;
+    if (q.kind(d) == .param_lifetime) {
+        if (try lateIndex(q, owner, q.name(d))) |i| return q.types.make(.{ .re_bound = .{ .depth = 0, .index = i } });
+    }
+    return q.fail(d, "unknown generic parameter");
+}
+
+const Use = struct {
+    input: bool = false,
+    output: bool = false,
+    predicate: bool = false,
+    fn late(self: Use) bool {
+        return !self.predicate and (self.input or !self.output);
+    }
+};
+
+const Position = enum { input, output, predicate };
+const Uses = struct {
+    small: [8]struct { name: ids.Symbol, value: Use } = undefined,
+    len: usize = 0,
+    spill: std.AutoHashMapUnmanaged(ids.Symbol, Use) = .empty,
+    text: []const ids.Symbol = undefined,
+    t: *const tree.Tree = undefined,
+
+    fn get(self: *Uses, name: ids.Symbol) ?*Use {
+        for (self.small[0..self.len]) |*slot| if (slot.name == name) return &slot.value;
+        return self.spill.getPtr(name);
+    }
+
+    fn mark(self: *Uses, tok: tree.Token, pos: Position) void {
+        const value = self.get(self.text[@backingInt(tok)]) orelse return;
+        switch (pos) {
+            .input => value.input = true,
+            .output => value.output = true,
+            .predicate => value.predicate = true,
+        }
+    }
+
+    fn classify(self: *Uses, q: anytype, d: Def, count: u32) E!void {
+        self.text = q.source(d).tokens.text;
+        self.t = &q.source(d).tree;
+        if (count > self.small.len) try self.spill.ensureTotalCapacity(q.a, count);
+        for (q.children(d)) |child| {
+            if (q.kind(child) != .param_lifetime) continue;
+            const name = q.name(child);
+            if (self.get(name) != null) return q.fail(child, "E0403");
+            if (count > self.small.len) self.spill.putAssumeCapacity(name, .{}) else {
+                self.small[self.len] = .{ .name = name, .value = .{} };
+                self.len += 1;
+            }
+        }
+        const f = q.node(d).item_fn;
+        self.walk(f.generics, .predicate);
+        self.list(f.params, .input);
+        self.walk(f.ret, .output);
+    }
+
+    fn list(self: *Uses, nodes: tree.List, pos: Position) void {
+        for (self.t.list(nodes)) |n| self.walk(n, pos);
+    }
+
+    fn walk(self: *Uses, n: tree.Index, pos: Position) void {
+        if (n == .none) return;
+        switch (self.t.get(n)) {
+            .generics => |x| {
+                self.list(x.params, pos);
+                self.list(x.where_, pos);
+            },
+            .param_lifetime => |x| {
+                if (x.bounds.len != 0) self.mark(x.name, pos);
+                self.list(x.bounds, pos);
+            },
+            .param_type => |x| self.list(x.bounds, pos),
+            .param_const => |x| self.walk(x.ty, pos),
+            .where_bound => |x| {
+                self.walk(x.ty, pos);
+                self.list(x.bounds, pos);
+            },
+            .where_outlives => |x| {
+                self.mark(x.lifetime, pos);
+                self.list(x.bounds, pos);
+            },
+            .bound_outlives => |x| self.mark(x.lifetime, pos),
+            .bound_trait => |x| self.walk(x.path, pos),
+            .bound_use => |x| self.list(x.args, pos),
+            .lifetime => self.mark(self.t.token(n), pos),
+            .param => |x| self.walk(x.ty, pos),
+            inline .param_self, .ty_ref => |x| {
+                if (x.lifetime.unwrap()) |tok| self.mark(tok, pos);
+                self.walk(x.ty, pos);
+            },
+            inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
+            inline .ty_array, .ty_slice => |x| self.walk(x.elem, pos),
+            .ty_tuple => |x| self.list(x.elems, pos),
+            .ty_dyn => |x| self.list(x.bounds, pos),
+            .ty_impl => |x| self.list(x.bounds, if (pos == .input) .predicate else pos),
+            .ty_path => |x| self.walk(x.path, pos),
+            .path => |x| {
+                // A projection in an input type cannot constrain its arguments.
+                if (pos == .input and x.qself != .none) return;
+                self.walk(x.qself, pos);
+                const segments = self.t.list(x.segments);
+                if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
+            },
+            .segment => |x| self.walk(x.args, pos),
+            .angle_args => |x| self.list(x.args, pos),
+            .assoc_eq => |x| {
+                self.walk(x.args, pos);
+                self.walk(x.value, pos);
+            },
+            .assoc_bound => |x| {
+                self.walk(x.args, pos);
+                self.list(x.bounds, pos);
+            },
+            .paren_args => |x| {
+                self.list(x.inputs, pos);
+                self.walk(x.output, pos);
+            },
+            .ty_fn => |x| {
+                self.list(x.params, pos);
+                self.walk(x.ret, pos);
+            },
+            else => {},
+        }
+    }
+};
