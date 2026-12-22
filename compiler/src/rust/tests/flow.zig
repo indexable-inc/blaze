@@ -1046,6 +1046,26 @@ test "rust.flow a closure's bound waits for the type that only the expected resu
 }
 
 // Every row was run through rustc.
+test "rust.flow a bound about a parameter's type is not asked for a type without one" {
+    const big = comptime big: {
+        var text: []const u8 = "E";
+        for (0..30) |_| text = "U<" ++ text ++ ">";
+        break :big text;
+    };
+    const items = " struct E; struct U<A>(A); trait Pa{type K;} trait Nat{} trait Mul<K>{type O;} trait Le{type L;} impl Nat for E{} impl<A:Nat> Nat for U<A>{} impl<A:Nat,K> Mul<K> for U<A>{type O=Self;}" ++
+        " impl Le for E{type L=E;} impl<A:Nat+Le> Le for U<A> {type L=U<A::L>;} fn need<T:Nat>(){} fn put<T:Nat>(_:T)->T{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<P:Pa>() where <" ++ big ++ " as Mul<P::K>>::O:Nat+Le {need::<" ++ big ++ ">()}" ++ items, 0 },
+        .{ "fn f<P:Pa>(x:<" ++ big ++ " as Le>::L) where <" ++ big ++ " as Mul<P::K>>::O:Nat+Le, <<" ++ big ++ " as Mul<P::K>>::O as Mul<P::K>>::O:Nat {put(x);}" ++ items, 0 },
+        // Here only the bound says it.
+        .{ "fn f<P:Pa<K=W>>() where P::K:Nat {need::<W>()} struct W;" ++ items, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f<P:Pa>() where P::K:Nat {need::<W>()} struct W;" ++ items, 277 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow types that hold each other are proved once" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
