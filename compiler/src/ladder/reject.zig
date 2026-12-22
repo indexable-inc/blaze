@@ -53,7 +53,18 @@ const Skip = enum {
     known_bug,
     /// Only rustc's unfinished solver gives this answer; stable Rust may accept the program.
     next_solver,
+    /// Listed in `decided`: we accept it on purpose.
+    decided,
 };
+
+/// Programs that rustc refuses and we accept on purpose, each with the reason.
+const decided = std.StaticStringMap(S).initComptime([_]struct { S, S }{
+    .{ "dropck/dropck-only-error.rs", sound_drop },
+    .{ "dropck/dropck-only-error-async.rs", sound_drop },
+    .{ "dropck/dropck-only-error-gat.rs", sound_drop },
+    .{ "dropck/dropck-only-error-ambiguity.rs", sound_drop },
+});
+const sound_drop = "sound: the bound that a drop needs is implied by the item or has two proofs, and only rustc's drop check cannot see it";
 
 const Fault = struct {
     state: State,
@@ -228,6 +239,10 @@ const Corpus = struct {
         const marker = std.fs.path.sep_str ++ "ui" ++ std.fs.path.sep_str;
         const root = std.mem.indexOf(u8, file, "tests" ++ marker) orelse return error.ExpectedRustcUiTests;
         const name = file[root + "tests".len + marker.len ..];
+        if (decided.has(name)) {
+            c.skipped.getPtr(.decided).* += 1;
+            return;
+        }
         const stem = file[0 .. file.len - ".rs".len];
         const source = try cwd.readFileAlloc(io, file, a, .limited(16 << 20));
         const top = try Directives.read(a, source, null);

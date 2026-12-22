@@ -111,7 +111,7 @@ const unstable_abis = std.StaticStringMap(Str).initComptime([_]Gate{
     .{ "x86-interrupt", "abi_x86_interrupt" },
 });
 /// A node that is behind a feature wherever it stands.
-const syntax = std.enums.EnumFieldStruct(tree.Tag, ?Str, @as(?Str, null)){
+const syntax = std.enums.directEnumArrayDefault(tree.Tag, ?Str, @as(?Str, null), @typeInfo(tree.Tag).@"enum".field_names.len, .{
     .item_macro = "decl_macro",
     .item_reuse = "fn_delegation",
     .item_trait_alias = "trait_alias",
@@ -123,14 +123,14 @@ const syntax = std.enums.EnumFieldStruct(tree.Tag, ?Str, @as(?Str, null)){
     .expr_become = "explicit_tail_calls",
     .expr_yeet = "yeet_expr",
     .expr_yield = "yield_expr",
-};
+});
 /// The nodes that `judge` looks at.
 const judged = blk: {
     var set: std.EnumSet(tree.Tag) = .initMany(&.{
         .attr,        .item_fn,    .item_foreign_mod, .item_impl, .item_const, .item_trait, .item_type,  .item_union,   .bound_trait, .block, .field,
         .param_const, .param_self, .path,             .pat_slice, .stmt_expr,  .stmt_let,   .expr_attrs, .expr_closure, .expr_for,    .lit,   .ty_fn,
     });
-    for (std.enums.values(tree.Tag)) |tag| if (@field(syntax, @tagName(tag)) != null) set.insert(tag);
+    for (std.enums.values(tree.Tag)) |tag| if (syntax[@backingInt(tag)] != null) set.insert(tag);
     break :blk set;
 };
 
@@ -142,6 +142,9 @@ const Walk = struct {
     /// A probe must also know of what it cannot judge.
     probing: bool,
     free: *Free,
+    /// Whether the path at `at` can have arguments, and whether its buffer has a word that can be `f16` or `f128`.
+    arguments: bool = false,
+    floats: bool = false,
 
     fn enabled(w: Walk, token: tree.Token, feature: Str) !bool {
         const s = try w.c.symbols.intern(feature);
@@ -245,10 +248,9 @@ const Walk = struct {
     /// Only `F(A) -> B` is stable for the traits that have it, and only for them.
     fn callable(w: Walk, path: @FieldType(tree.Node, "path")) !void {
         const t = w.c.ast(w.at.buffer);
-        // Arguments are rare, and what a path names is the longer question.
         for (t.list(path.segments)) |n| {
             if (t.as(.segment, n).args != .none) break;
-        } else return w.float(path);
+        } else return;
         const r = w.c.path(w.at) orelse return;
         if (r.res != .def or path.segments.len == 0) return;
         const h = w.c.home(r.res.def);
@@ -278,9 +280,7 @@ const Walk = struct {
     fn judge(w: Walk) !void {
         const t = w.c.ast(w.at.buffer);
         const token = t.token(w.at.node);
-        switch (t.tag(w.at.node)) {
-            inline else => |tag| if (comptime @field(syntax, @tagName(tag))) |feature| return w.needs(token, feature),
-        }
+        if (syntax[@backingInt(t.tag(w.at.node))]) |feature| return w.needs(token, feature);
         switch (t.get(w.at.node)) {
             .attr => |x| try w.attribute(x),
             .item_trait => |x| {
@@ -334,7 +334,10 @@ const Walk = struct {
             },
             .param_const => |x| if (w.probing) try w.constParam(x.ty),
             .param_self => |x| if (w.probing) try w.receiver(x.ty),
-            .path => |x| try w.callable(x),
+            .path => |x| {
+                if (w.arguments) try w.callable(x);
+                if (w.floats) try w.float(x);
+            },
             .block => |x| switch (x.kind) {
                 .try_ => try w.needs(token, "try_blocks"),
                 .gen, .gen_move, .async_gen, .async_gen_move => try w.needs(token, "gen_blocks"),
@@ -395,14 +398,22 @@ pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !vo
 
 fn scan(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), probing: bool) !void {
     var free: Free = .{};
+    const floats = [_]ids.Symbol{ try c.symbols.intern("f16"), try c.symbols.intern("f128") };
     for (c.sources(), 0..) |*source, b| {
         const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
         const t = &source.tree;
         const before = out.items.len;
+        const words = c.view(buffer).tokens.text;
+        const float = words.has(floats[0]) or words.has(floats[1]);
+        // A node comes after what it is made of. So a path without arguments, as most are, costs one test.
+        var args = false;
         for (0..t.len()) |i| {
             const node: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
-            if (!judged.contains(t.tag(node))) continue;
-            const w: Walk = .{ .a = a, .c = c, .out = out, .at = .{ .buffer = buffer, .node = node }, .probing = probing, .free = &free };
+            const tag = t.tag(node);
+            if (tag == .angle_args or tag == .paren_args) args = true;
+            if (!judged.contains(tag) or tag == .path and !args and !float) continue;
+            const w: Walk = .{ .a = a, .c = c, .out = out, .at = .{ .buffer = buffer, .node = node }, .probing = probing, .free = &free, .arguments = args, .floats = float };
+            if (tag == .path) args = false;
             try w.judge();
         }
         if (out.items.len == before) continue;
