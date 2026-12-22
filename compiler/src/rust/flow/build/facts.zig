@@ -70,6 +70,7 @@ pub const Facts = struct {
                 };
             },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
+            .pattern => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
                 var complete = true;
