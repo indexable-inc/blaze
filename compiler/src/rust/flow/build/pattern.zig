@@ -1,4 +1,4 @@
-//! Scalar and tuple decision graphs. Test before binding so a failed alternative
+//! Scalar, tuple and variant decision graphs. Test before binding so a failed alternative
 //! cannot initialize an arm's locals.
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
@@ -12,7 +12,7 @@ const Subject = struct {
         const i = @backingInt(e);
         const t = s.t.expr_ty[i];
         if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return error.GapAdjustedScrutinee;
-        if (s.ts.tag(t) == .tuple or s.ts.tag(t) == .ref) return .{ .t = t, .value = try scrutinee(s, e) };
+        if (s.ts.tag(t) == .adt or s.ts.tag(t) == .tuple or s.ts.tag(t) == .ref) return .{ .t = t, .value = try scrutinee(s, e) };
         if (s.ts.tag(t) != .prim) return error.GapAggregatePattern;
         try scalar(s, t);
         return .{ .t = t, .value = try scrutinee(s, e) };
@@ -31,7 +31,8 @@ const Subject = struct {
             .copy, .move => |v| v,
             .constant => return error.GapPatternConstantDeref,
         };
-        return .{ .t = inner, .value = try s.read(inner, try s.project(p, .deref)) };
+        const q = try s.project(p, .deref);
+        return .{ .t = inner, .value = if (s.ts.tag(inner) == .adt) .{ .move = q } else try s.read(inner, q) };
     }
     fn adjusted(self: Subject, s: anytype, p: hir.Pat) anyerror!Subject {
         var current = self;
@@ -46,7 +47,10 @@ const Subject = struct {
         const i = @backingInt(p);
         const self = try raw.adjusted(s, p);
         switch (s.h.pats[i]) {
-            .bind => try s.bind(p, self.value, s.h.pat_origins[i]),
+            .bind => {
+                const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
+                try s.bind(p, value, s.h.pat_origins[i]);
+            },
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, tested, depth + 1),
             .wild => {},
             .tuple => |r| {
@@ -56,7 +60,12 @@ const Subject = struct {
                 }
             },
             .range, .value, .or_ => if (!tested) return error.GapUntestedLetPattern,
-            .path, .guard, .deref, .box, .slice, .tuple_struct, .struct_, .rest, .never, .err => return error.GapDestructuringBinding,
+            .path, .tuple_struct => {
+                if (!tested) return error.GapUntestedLetPattern;
+                var fields = try Fields.variant(s, self, p, null);
+                while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, true, depth + 1);
+            },
+            .guard, .deref, .box, .slice, .struct_, .rest, .never, .err => return error.GapDestructuringBinding,
         }
     }
 
@@ -118,11 +127,19 @@ const Subject = struct {
                     if (miss != no) s.start(miss);
                 }
             },
-            .path => return error.GapConstantPattern,
+            .path, .tuple_struct => {
+                var fields = try Fields.variant(s, self, p, no);
+                while (try fields.next(s)) |field| {
+                    const pass = try s.block();
+                    try field.subject.decide(s, field.pat, pass, no, depth + 1, alternative);
+                    s.start(pass);
+                }
+                s.finish(.{ .goto = yes }, o);
+            },
             .guard => return error.GapGuardPattern,
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).decide(s, r.pat, yes, no, depth + 1, alternative),
             .deref, .box => return error.GapPatternDeref,
-            .slice, .tuple_struct, .struct_ => return error.GapAggregatePattern,
+            .slice, .struct_ => return error.GapAggregatePattern,
             .rest, .never, .err => return error.InvalidScalarPattern,
         }
     }
@@ -142,6 +159,34 @@ const Fields = struct {
         const kind = s.ts.get(parent.t);
         if (kind != .tuple) return error.ExpectedTuplePattern;
         return .{ .parent = parent, .elems = s.ts.items(kind.tuple.elems), .pats = s.h.list(r) };
+    }
+
+    fn variant(s: anytype, parent: Subject, p: hir.Pat, miss: ?g.Block) !Fields {
+        const i = @backingInt(p);
+        const res = s.t.pat_resolution[i];
+        if (res != .variant) return error.GapConstantPattern;
+        const info = s.facts.variants.get(.{ .t = parent.t, .index = res.variant }) orelse return error.GapVariantPattern;
+        const place = switch (parent.value) {
+            .copy, .move => |v| v,
+            .constant => return error.GapConstantProjection,
+        };
+        if (miss != null and info.tag != null) {
+            const o = s.h.pat_origins[i];
+            const mark = s.active.items.len;
+            const tag = try s.temp(info.tag.?, o);
+            try s.assign(tag, .{ .discriminant = place }, o);
+            const enter = try s.block();
+            const fail = try s.block();
+            try s.branch(.{ .copy = tag }, info.tag.?, res.variant, enter, fail, o);
+            s.start(fail);
+            try s.deaths(mark, o);
+            s.finish(.{ .goto = miss.? }, o);
+            s.start(enter);
+            try s.end(mark, o);
+        }
+        const down = if (info.tag != null) try s.project(place, .{ .downcast = res.variant }) else place;
+        const pat = s.h.pats[i];
+        return .{ .parent = .{ .t = parent.t, .value = .{ .copy = down } }, .elems = s.ts.items(info.elems), .pats = if (pat == .path) &.{} else s.h.list(pat.tuple_struct.elems) };
     }
 
     fn next(it: *Fields, s: anytype) anyerror!?Field {

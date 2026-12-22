@@ -145,7 +145,8 @@ const Analysis = struct {
                 e.path = entry.value_ptr.*;
             },
             .index => |l| try s.event(l, .read),
-            .downcast, .constant_index, .subslice => return error.IndexedOrVariantLoan,
+            .downcast => {},
+            .constant_index, .subslice => return error.IndexedOrVariantLoan,
         };
         return e;
     }
