@@ -39,7 +39,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body
             continue;
         }
         const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
-        const out = try finish(a, ts, &child, null, facts);
+        const out = try finish(a, ts, &child, q, facts);
         if (out == .fault) return out;
         if (children) |list| try list.append(a, out.body);
     };
