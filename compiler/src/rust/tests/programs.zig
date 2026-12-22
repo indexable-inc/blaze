@@ -232,7 +232,9 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"z\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"c\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(name=\"nowhere\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", error.GapLinkedLibrary },
         .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
