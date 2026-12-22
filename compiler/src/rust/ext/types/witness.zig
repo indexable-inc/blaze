@@ -5,7 +5,7 @@ const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const ids = @import("../../ids.zig");
-const query = @import("../../items/query.zig");
+const query = @import("../../types/query.zig");
 const Context = @import("../../items/context.zig").Context;
 const Error = query.Error;
 const Def = ids.Def;
@@ -44,7 +44,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, x: anytype) Error!Term {
 const Traits = std.AutoArrayHashMapUnmanaged(Def, void);
 
 /// `tr` and every trait above it.
-fn above(q: anytype, a: std.mem.Allocator, tr: Def) Error!Traits {
+pub fn above(q: anytype, a: std.mem.Allocator, tr: Def) Error!Traits {
     var set: Traits = .empty;
     errdefer set.deinit(a);
     try set.put(a, tr, {});
@@ -288,7 +288,7 @@ pub fn convert(c: anytype, e: anytype, a: Term, b: Term) anyerror!?Term {
     return null;
 }
 
-const core =
+pub const core =
     " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} enum O{L,G}" ++
     " trait Eq{fn same(&self,o:&Self)->bool;} trait Ord:Eq{fn cmp(&self,o:&Self)->O; fn top(self,o:Self)->Self where Self:Sized{self}}" ++
     " struct S; struct T; struct Set<X>(X); fn need<X:Ord>(_:&X){} fn show<X:Show>(_:X){} trait Show{fn show(&self);}" ++
@@ -296,7 +296,7 @@ const core =
     " impl W:Eq for S{fn same(&self,o:&S)->bool{true}} impl W:Ord for S{fn cmp(&self,o:&S)->O{O::G}}";
 
 test "rust.ext_types witnesses never meet another impl" {
-    const check = @import("../../types/solve/source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const Case = struct { []const u8, ?@import("../../body/typed.zig").Code };
     for ([_]Case{
         // Values convert, containers do not.
@@ -344,7 +344,7 @@ test "rust.ext_types witnesses never meet another impl" {
 }
 
 test "rust.ext_types named impls are refused by name" {
-    const items = @import("../../types/solve/source_test.zig").items;
+    const items = @import("../../tests/solve.zig").items;
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "", null },
         .{ "impl C:Copy for S{}", "named impl `C` cannot override `Copy`" },
@@ -409,7 +409,7 @@ test "rust.ext_types witness conversions keep ownership, loans and drops" {
 }
 
 /// Traits, impls and a generic caller for programs that run.
-const native =
+pub const native =
     " #[lang=\"copy\"] trait Copy{} impl Copy for i32{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct S(i32); struct Two{a:S,b:S}" ++
     " trait Rank{type Out; fn rank(&self)->i32; fn twice(&self)->i32{let a=self.rank(); two(a,self.rank())}} fn two(a:i32,b:i32)->i32{b}" ++
     " impl Rank for S{type Out=S; fn rank(&self)->i32{1}} impl W:Rank for S{type Out=Two; fn rank(&self)->i32{self.0}}" ++

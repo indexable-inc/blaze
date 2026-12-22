@@ -208,7 +208,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
-        const effect = if (path.global == .no and segments.len == 2 and word == known("blaze")) @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
+        const effect = if (path.global == .no and segments.len == 2 and word == known("blaze")) @import("../effect.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
         // Sources written for the older compiler still opt in; the widths are always on.
         const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and word == known("blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
         if (effect) |m| {

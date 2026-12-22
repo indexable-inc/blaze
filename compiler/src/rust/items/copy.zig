@@ -1,6 +1,6 @@
 //! E0204: a value is copied bit by bit, so every field of a `Copy` type is `Copy`.
 const std = @import("std");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const types = @import("../types/mod.zig");
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;

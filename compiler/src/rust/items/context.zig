@@ -1,6 +1,6 @@
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
-const query = @import("query.zig");
+const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
 
 pub const Context = struct {
@@ -21,7 +21,7 @@ pub const Context = struct {
         const table = c.holes orelse return q.fail(d, "E0121");
         return table.fresh(sort, .general) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            else => q.fail(d, @errorName(err)),
+            else => q.failed(d, err),
         };
     }
 };

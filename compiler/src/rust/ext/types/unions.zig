@@ -5,7 +5,7 @@ const ids = @import("../../ids.zig");
 const tree = @import("../../syntax/tree.zig");
 const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
-const Error = @import("../../items/query.zig").Error;
+const Error = @import("../../types/query.zig").Error;
 const Context = @import("../../items/context.zig").Context;
 const Arg = ty.Arg;
 
@@ -52,11 +52,11 @@ pub fn lower(q: anytype, d: ids.Def, c: *Context, elems: tree.List) Error!ty.Ter
         const t = try @import("../../items/lower.zig").lower(q, d, c, child);
         const flags = ts.flags(t);
         if (flags.has_param or flags.has_infer or flags.has_alias or flags.has_region or flags.has_unevaluated)
-            return q.fail(d, "non-ground error union member");
+            return q.gap(d, "non-ground error union member");
         const one = [_]Arg{.of(.ty, t)};
         for (members(ts, def, t) orelse &one) |arg| {
             if (arg.term() == ty.Term.never) continue;
-            const key = order(ts, arg.term()) orelse return q.fail(d, "unsupported error union member shape");
+            const key = order(ts, arg.term()) orelse return q.gap(d, "unsupported error union member shape");
             var i: usize = 0;
             while (i < n and keys[i] < key) i += 1;
             if (i < n and sorted[i].id == arg.id) continue;
@@ -287,7 +287,7 @@ pub const Covered = struct {
 };
 
 test "rust.ext_types canonical sets and injection paths" {
-    const check = @import("../../types/solve/source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"error_union\"] struct U<M>(M); #[lang=\"error_union_from\"] trait Fits<T>{type P;} struct A; struct B; struct C; enum M{P,Q(u8)} enum R<T,E>{V(T),W(E)}";
     const bound = " fn need<X: Fits<Y>,Y>(_:X,_:Y){}";
     const route = " enum Route { #[lang=\"Continue\"] Value(u8), #[lang=\"Break\"] Stop(A) } #[lang=\"branch\"] fn split(x:u8)->Route {loop{}} #[lang=\"from_residual\"] fn residual<X: Fits<A>>(x:A)->X {loop{}}";

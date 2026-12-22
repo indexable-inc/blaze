@@ -7,7 +7,7 @@ const expr = @import("expr.zig");
 const types = @import("types.zig");
 const patterns = @import("patterns.zig");
 const I = t.Index;
-const Hazards = @import("../ext/safe/hazard.zig").Set;
+const Hazards = @import("hazard.zig").Set;
 
 pub fn block(p: *P, kind: t.BlockKind, label: t.OptToken) E!I {
     const at = try p.expect(.l_brace);

@@ -10,7 +10,7 @@ const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
 const names = @import("../names/defs.zig");
 const ty = @import("../types/ty.zig");
-const LangItem = @import("../items/query.zig").LangItem;
+const LangItem = @import("../types/query.zig").LangItem;
 const Def = ids.Def;
 
 pub const Expr = enum(u32) { _ };
@@ -111,7 +111,7 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../ext/safe/hazard.zig").Set = .all, labelled: bool },
+    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },
@@ -136,7 +136,7 @@ pub const Node = union(enum) {
     asm_: *const Asm,
     /// Keeps a temporary alive as if it were written in place (`super let`, `for` heads).
     use_temp: Expr,
-    /// `inline for`, once for all members. `ext/comptime` removes it, `member` and
+    /// `inline for`, once for all members. `mono/expand.zig` removes it, `member` and
     /// the labels in its body from each instance before flow.
     inline_for: *const Unroll,
     /// `x.[f]`
@@ -150,6 +150,12 @@ pub const Node = union(enum) {
 
     pub const Base = union(enum) { none, rest, value: Expr };
 };
+
+/// `value` is a `local` that only `check` can make part of `call`.
+pub const Capability = struct { call: Expr, value: Expr, scope: u32 };
+
+/// What a `with` block puts in scope for its tail; its bindings are the statements before.
+pub const With = struct { witnesses: []const Def, values: []const Local };
 
 pub const Unroll = struct {
     /// Counts the unrolled loops of the body.
@@ -257,6 +263,8 @@ pub const Body = struct {
     extra: []const u32,
     params: []const Pat,
     value: Expr,
+    /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
+    capabilities: []const Capability = &.{},
     /// How many `inline_for` there are.
     unrolled: u32 = 0,
 

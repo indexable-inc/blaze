@@ -1,11 +1,12 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
 const witness = @import("../../ext/types/witness.zig");
+const scope = @import("scope.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const h = @import("../hir.zig");
-const omitted = @import("../../ext/safe/expected.zig").omitted;
+const omitted = @import("expected.zig").omitted;
 const T = ty.Term;
 const operator = @import("operator.zig");
 const calls = @import("calls.zig");
@@ -96,13 +97,16 @@ fn outer(c: anytype, term: T) !T {
 }
 
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
-    const a = try outer(c, from);
-    const b = try outer(c, to);
+    var a = try outer(c, from);
+    var b = try outer(c, to);
     if (a == ty.Term.never and a != b) {
         if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
         try c.adjust(e, .never_to_any, b);
         return b;
     }
+    try scope.meet(c, e, a, b);
+    a = c.table.shallow(a);
+    b = c.table.shallow(b);
     if (try witness.mentions(c, a) or try witness.mentions(c, b))
         if (try witness.convert(c, e, a, b)) |t| return t;
     const x = c.ts.get(a);
@@ -286,7 +290,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 else => operator.unary(c, e, x, v),
             };
             if (x.op == .neg and c.ts.tag(v) == .arbitrary_int and c.b.exprs[@backingInt(x.value)] == .lit) return v;
-            if (!builtin(c.ts, v)) return operator.unary(c, e, x, v);
+            if (!builtin(c.ts, v) or try scope.overrides(c, e, if (x.op == .neg) c.q.lang(.neg) else c.q.lang(.not), &.{v})) return operator.unary(c, e, x, v);
             return v;
         },
         inline .binary, .assign_op => |x, tag| {
@@ -300,6 +304,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const right = try calls.known(c, try c.expr(x.rhs, if (logical) .bool else if (same) left else null));
             if (!builtin(c.ts, left) or !builtin(c.ts, right)) return operator.binary(c, e, x, left, right, assign);
             if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
+            if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
+                return operator.binary(c, e, x, c.table.shallow(left), c.table.shallow(right), assign);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
         },
         .assign => |x| {
@@ -357,7 +363,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem);
             return array(c.ts, elem, r.len);
         },
-        .member => |x| return @import("../../ext/comptime/check.zig").member(c, e, x),
+        .member => |x| return @import("comptime.zig").member(c, e, x),
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
         .index => |x| return operator.index(c, e, x, try c.expr(x.value, null), try c.expr(x.index, null)),
         .use_temp => |child| return c.expr(child, expected),

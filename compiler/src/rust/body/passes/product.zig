@@ -384,7 +384,7 @@ test "rust.body coverage partitions scalar endpoints and nested enum payloads" {
         try t.expectEqualSlices(bool, &case.useful, &useful);
     }
     const Def = @import("../../ids.zig").Def;
-    const Adt = @import("../../items/query.zig").Adt;
+    const Adt = @import("../../types/query.zig").Adt;
     var q = struct {
         pub fn adt(_: *@This(), _: Def) !*const Adt {
             return &.{ .kind = .enum_, .repr = .{}, .variants = &.{

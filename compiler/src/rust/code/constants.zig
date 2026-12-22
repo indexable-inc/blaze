@@ -112,11 +112,11 @@ pub const Pool = struct {
         if (it.home != null) return if (writable and !it.writable) error.GapSharedMutableImage;
         // The loader fills whole words.
         const alignment = if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
-        if (alignment == 0 or !std.math.isPowerOfTwo(alignment) or alignment > ssa.Module.max_global_alignment) return error.GapStaticAlignment;
+        if (!ssa.Module.validGlobalAlignment(alignment)) return error.GapStaticAlignment;
         const bytes: []const u8 = if (it.bytes.len == 0) &.{0} else it.bytes;
         const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
         if (start > std.math.maxInt(u32) or bytes.len > std.math.maxInt(u32) - start) return error.RodataTooLarge;
-        // Read-only data sits behind the code, which starts at 16 bytes.
+        // Read-only data shares a section whose alignment is 16.
         const global = writable or it.pointers.len != 0 or alignment > 16;
         it.writable = writable;
         it.home = .{ .global = global, .offset = if (global) try pool.module.addGlobal(pool.allocator, bytes, alignment) else try pool.module.addAlignedRodata(pool.allocator, bytes, alignment) };

@@ -17,7 +17,7 @@ fn compile(arena: *std.heap.ArenaAllocator, ts: ty.Types, body: *const graph.Bod
     var module: ssa.Module = .{};
     _ = try module.addFunction(a, try lower(a, ts, body));
     const image = switch (builtin.cpu.arch) {
-        .aarch64 => try arm.compileModule(a, &module, if (builtin.os.tag == .linux) .linux_jit else .native),
+        .aarch64 => try arm.compileModule(a, &module, if (builtin.os.tag == .linux) .linux_jit else .native, .native()),
         .x86_64 => try x86.compileModule(a, &module, if (builtin.os.tag == .windows) .native_win64 else .native),
         else => return error.SkipZigTest,
     };

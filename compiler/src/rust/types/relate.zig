@@ -298,7 +298,7 @@ test "rust.types relations rollback, region variance, function joins and alias o
     const Def = @import("../ids.zig").Def;
     const Q = struct {
         sig: Term,
-        pub fn signature(self: @This(), _: Def) !@import("../items/query.zig").Signature {
+        pub fn signature(self: @This(), _: Def) !@import("query.zig").Signature {
             return .{ .sig = self.sig, .regions = 0, .constness = .not, .has_self = false };
         }
     };

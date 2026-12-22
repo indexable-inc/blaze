@@ -25,7 +25,6 @@ If a known fact disappears from search, run `blaze know --check` and repair its
   `-fincremental` can crash the linker.
 - In `compiler/`, try the local executable with `zig build run -- check <dir>`.
   Repeat `-Dfilter` for a union. This replaces the default namespaces in
-  [build.zig](../../../compiler/build.zig). Unnamed tests can pass on a miss.
-  Compare `--summary all` with a deliberately unmatched filter before trusting the count.
+  [build.zig](../../../compiler/build.zig). A filter that names no test fails.
 - For a blocked workspace, group failures with `zig build ladder -- DIR --rung=flow`.
 - Keep a five-second watchdog per JIT test.

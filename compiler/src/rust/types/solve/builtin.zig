@@ -2,7 +2,7 @@
 const ty = @import("../ty.zig");
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
-const query = @import("../../items/query.zig");
+const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const Term = ty.Term;
 const Result = @import("root.zig").Result;
@@ -53,12 +53,12 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
-        .blaze_struct => return check(try @import("../../ext/comptime/members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
-        .blaze_enum => return check(try @import("../../ext/comptime/members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_enum => return check(try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .blaze_variant => {
             if (args.len != 2 or args[1].sort != .ty) return error.InvalidTraitArguments;
             const view: ?Term = if (proj) p.is_projection.term.term() else null;
-            return check(try @import("../../ext/comptime/members.zig").implements(s, t, args[1].term(), view) orelse return if (k == .infer) maybe else null, goal);
+            return check(try @import("../members.zig").implements(s, t, args[1].term(), view) orelse return if (k == .infer) maybe else null, goal);
         },
         .sized, .meta_sized => {
             const meta = item == .meta_sized;
@@ -236,7 +236,7 @@ fn all(s: anytype, req: Requirement, args: Term) anyerror!Result {
 /// `plain_data`: every byte pattern is a value and no byte is padding.
 /// `zeroable`: zero bytes are a value. A struct, enum or union has to ask with
 /// an impl, since its fields may keep a promise that raw bytes would break;
-/// `ext/safe/bytes.zig` proves that impl from the layout.
+/// `items/bytes.zig` proves that impl from the layout.
 fn bytes(s: anytype, tr: Def, plain: bool, k: ty.Kind, goal: Term) anyerror!?Result {
     return switch (k) {
         .prim => |p| check(switch (p) {
@@ -453,7 +453,7 @@ fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @Fiel
 
 test "rust.types.solve closure captures determine structural bounds" {
     const t = @import("std").testing;
-    const checkSource = @import("source_test.zig").check;
+    const checkSource = @import("../../tests/solve.zig").check;
     try t.expect(try checkSource("fn f(){need(|| 1u8)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == null);
     try t.expect(try checkSource("fn f(mut n:u8){need(|| n=2)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == .unsatisfied_bound);
 }

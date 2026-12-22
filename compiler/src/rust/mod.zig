@@ -1,6 +1,7 @@
 //! See README.md.
 const std = @import("std");
 pub const ids = @import("ids.zig");
+pub const state = @import("state.zig");
 pub const syntax = @import("syntax/parse.zig");
 pub const tokens = @import("syntax/tokens.zig");
 pub const tree = @import("syntax/tree.zig");
@@ -9,7 +10,7 @@ pub const intern = @import("intern.zig");
 pub const ty = @import("types/ty.zig");
 pub const types = @import("types/mod.zig");
 pub const defs = @import("names/defs.zig");
-pub const query = @import("items/query.zig");
+pub const query = @import("types/query.zig");
 pub const package = @import("package/mod.zig");
 pub const body = @import("body/mod.zig");
 pub const hir = @import("body/hir.zig");
@@ -21,16 +22,20 @@ pub const code = @import("code/lower.zig");
 
 test {
     _ = ids;
+    _ = state;
     _ = flow;
     _ = body;
     _ = @import("body/check/calls.zig");
     _ = @import("types/outlives.zig");
+    _ = @import("body/check/scope.zig");
+    _ = @import("body/check/given.zig");
     _ = @import("body/check/associated.zig");
     _ = @import("body/check/operator.zig");
     _ = layout;
     _ = @import("code/eval.zig");
     _ = code;
     _ = @import("code/native_test.zig");
+    _ = @import("types/lifetimes_test.zig");
     _ = @import("code/bench.zig");
     _ = package;
     _ = syntax;
