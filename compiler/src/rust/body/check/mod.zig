@@ -769,7 +769,11 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, d);
     if (path.args.len != 0 and fixed == null) try c.annotate(try associated.explicit(c, e, d, args, &path.args[0]), .{ .args = e });
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
-    if (expected) |hint| _ = try types.relate.eq(&c.table, result, hint);
+    // A bare variable expects nothing. Tied to it now, `0..3` would meet its `?X: Iterator` before the fields
+    // are seen, and a bound in scope such as `Range<T>: Iterator` would choose T.
+    if (expected) |hint| if (c.ts.tag(c.table.shallow(hint)) != .infer) {
+        _ = try types.relate.eq(&c.table, result, hint);
+    };
     try calls.bounds(c, e, d, args);
     const variant = if (adt.kind == .enum_) blk: {
         const name = if (rest.len == 1) rest[0] else if (c.q.kind(target) == .variant) c.q.name(target) else return error.RecordVariant;
