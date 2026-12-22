@@ -1,6 +1,7 @@
 //! Bind relocatable addresses once per module. Offsets survive growth of
 //! the rodata column and both native back ends already relocate str_ptr.
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
@@ -593,7 +594,7 @@ pub const Loaded = struct {
     }
 
     pub fn assign(state: *Loaded, frame: *eval.Frame, dst: eval.Slot, k: g.Constant) !void {
-        if (dst.t != k.ty) return error.ConstantTypeMismatch;
+        if (!try interchangeable(frame.ts, dst.t, k.ty)) return error.ConstantTypeMismatch;
         if (try find(state.pool, k)) |value| {
             const size = state.pool.?.image(value.image).bytes.len;
             return frame.mem.copy(dst.address, try state.load(frame, value.image), size, 1, false);
