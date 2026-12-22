@@ -18,7 +18,7 @@ Use `--unlocked` to measure a different resolution without lock files.
 
 ## Reading the score
 
-A worker owns one root at a time. The corpus planner loads dependencies in build
+A single root shares the item database across body workers. Multiple roots run on independent workers. The corpus planner loads dependencies in build
 order. A standalone package has no dependency graph. Neither mode runs build
 scripts or procedural macros. Missing inputs and incomplete upstream passes
 block the root. The denominator includes roots that failed to load. Body

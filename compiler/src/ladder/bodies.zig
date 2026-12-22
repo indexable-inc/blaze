@@ -98,11 +98,14 @@ const Result = struct {
         if (g.replace(x)) g.example = .{ .path = try a.dupe(u8, x.path), .line = x.line, .text = try a.dupe(u8, x.text[0..@min(180, x.text.len)]) };
     }
 
-    fn measure(r: *Result, l: *Lane, io: std.Io, pkg: inputs.Package, unlocked: bool) !void {
+    fn measure(r: *Result, lanes: []Lane, team: ?*pool.WorkPool, io: std.Io, pkg: inputs.Package, unlocked: bool) !void {
+        const l = &lanes[0];
         const a = l.arena.allocator();
         const keep = l.keep.allocator();
         const symbols = try a.create(Symbols);
-        try symbols.init(a);
+        const shared = if (team != null) std.heap.smp_allocator else a;
+        try symbols.init(shared);
+        defer if (team != null) symbols.deinit();
         const input = try inputs.load(a, io, pkg, symbols, unlocked);
         const root = input.root;
         if (input.incomplete) |reason| try r.note(keep, reason, .{});
@@ -145,34 +148,37 @@ const Result = struct {
         }
         r.counts.total = functions.items.len - r.counts.initializers;
         const global = try a.create(ty.Global);
-        try global.init(a);
-        var db = try DB.init(a, symbols, global, input.crates, sizes, 1);
+        try global.init(shared);
+        defer if (team != null) global.deinit();
+        var db = try DB.init(a, symbols, global, input.crates, sizes, @intCast(lanes.len));
         var q = db.worker(a, 0);
         q.current = root.options.id;
         q.buildIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Cycle, error.Reported => try r.note(keep, "incomplete impl index", .{}),
         };
-        const ts: ty.Types = .{ .global = global, .local = &l.local };
-        for (functions.items) |d| {
+        const workers = try a.alloc(DB.Worker, lanes.len);
+        for (workers, 0..) |*worker, i| {
+            worker.* = db.worker(lanes[i].arena.allocator(), @intCast(i));
+            worker.current = root.options.id;
+        }
+        const tasks: Tasks = .{ .root = root, .global = global, .workers = workers, .lanes = lanes, .defs = functions.items, .out = try a.alloc(Outcome, functions.items.len) };
+        if (team) |pool_| pool_.parallelForSteal(tasks.out.len, &tasks, Tasks.work) else {
+            for (tasks.out, 0..) |*dest, i| dest.* = tasks.compute(i, 0);
+        }
+        for (functions.items, tasks.out) |d, outcome| {
             const p = root.row(d).place;
             const is_fn = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
             const x = if (is_fn) try example(a, root, indexes, p) else Example{ .text = symbols.get(q.name(d)), .path = pkg.root };
             r.counts.no_call += @intFromBool(!x.calls);
-            _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
-            const before = q.faults.items.len;
-            const start = now();
-            const result = one(l.scratch.allocator(), ts, &q, root, d) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                const reason = if (q.faults.items.len > before) q.faults.items[before].reason else @errorName(err);
-                try r.note(keep, reason, x);
-                continue;
+            const elapsed = switch (outcome) {
+                .ok => |ns| ns,
+                .oom => return error.OutOfMemory,
+                .fault => |reason| {
+                    try r.note(keep, reason, x);
+                    continue;
+                },
             };
-            const elapsed = now() - start;
-            if (result.faults.len != 0) {
-                for (result.faults) |f| try r.note(keep, @tagName(f.code), x);
-                continue;
-            }
             if (!is_fn) {
                 r.counts.initialized += 1;
                 continue;
@@ -203,6 +209,32 @@ const Result = struct {
         }
     }
 };
+const Outcome = union(enum) { ok: u64, fault: Str, oom };
+const Tasks = struct {
+    root: *const rust.names.Crate,
+    global: *ty.Global,
+    workers: []DB.Worker,
+    lanes: []Lane,
+    defs: []const rust.ids.Def,
+    out: []Outcome,
+    fn work(tasks: *const Tasks, i: usize, worker: *pool.WorkerCtx) void {
+        tasks.out[i] = tasks.compute(i, worker.worker_id);
+    }
+    fn compute(tasks: *const Tasks, i: usize, lane: usize) Outcome {
+        const l = &tasks.lanes[lane];
+        const q = &tasks.workers[lane];
+        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        const before = q.faults.items.len;
+        const start = now();
+        const result = one(l.scratch.allocator(), .{ .global = tasks.global, .local = &l.local }, q, tasks.root, tasks.defs[i]) catch |err| {
+            if (err == error.OutOfMemory) return .oom;
+            return .{ .fault = if (q.faults.items.len > before) q.faults.items[before].reason else @errorName(err) };
+        };
+        if (result.faults.len != 0) return .{ .fault = @tagName(result.faults[0].code) };
+        return .{ .ok = now() - start };
+    }
+};
+
 fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def) !rust.typed.Typed {
     const b = try body.lower(a, root, d, root.symbols);
     return body.check(a, ts, q, &b, root.options.edition);
@@ -241,7 +273,7 @@ const Batch = struct {
         _ = lane.arena.reset(.{ .retain_with_limit = 16 << 20 });
         const result = &batch.out[i];
         result.* = .{};
-        result.measure(lane, batch.io, batch.pkgs[i], batch.unlocked) catch |err| {
+        result.measure(@as(*[1]Lane, @ptrCast(lane)), null, batch.io, batch.pkgs[i], batch.unlocked) catch |err| {
             result.failed = err;
         };
     }
@@ -272,7 +304,12 @@ pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.I
     const results = try a.alloc(Result, packages.len);
     const batch: Batch = .{ .io = io, .pkgs = packages, .lanes = lanes, .out = results, .unlocked = opts.unlocked };
     const start = now();
-    lease.pool.parallelForSteal(results.len, &batch, Batch.work);
+    if (results.len == 1 and lanes.len > 1) {
+        results[0] = .{};
+        results[0].measure(lanes, lease.pool, io, packages[0], opts.unlocked) catch |err| {
+            results[0].failed = err;
+        };
+    } else lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const wall = now() - start;
     var clusters: Groups = .empty;
     var sum: Counts = .{};

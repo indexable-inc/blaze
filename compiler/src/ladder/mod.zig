@@ -399,7 +399,7 @@ test "rust.body ladder counts functions and clusters repeated errors once per cr
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .rung = .bodies, .jobs = 1 }, &out.writer));
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .rung = .bodies, .jobs = 2 }, &out.writer));
     for ([_][]const u8{ "1/3 known functions checked", "1 sole, 1 crates, 2 failures: mismatched_types", "fn x() -> bool { 3u8 }" }) |needle| {
         try t.expect(std.mem.indexOf(u8, out.written(), needle) != null);
     }
