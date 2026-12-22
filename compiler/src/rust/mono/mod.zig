@@ -704,7 +704,9 @@ pub const Queue = struct {
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
         const foreign_abi = if (abi == .empty) null else self.follows(abi);
-        if (abi != .empty and foreign_abi == null) {
+        // Of a convention that only the text knows, the text is all there is. Nothing but text can call it.
+        const custom = forward == null and !foreign and std.mem.eql(u8, q.text(abi), "custom") and (try self.dispatch.marksOf(self, f.def)).naked;
+        if (abi != .empty and foreign_abi == null and !custom) {
             if (!std.mem.eql(u8, q.text(abi), "llvm-intrinsic")) return error.GapAbi;
             self.out.fault = try std.fmt.allocPrint(self.a, "GapVendorIntrinsic {s}", .{try adapters.linkName(q, f.def)});
             return error.GapVendorIntrinsic;

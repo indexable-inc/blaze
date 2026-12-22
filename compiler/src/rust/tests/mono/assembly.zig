@@ -118,6 +118,11 @@ test "rust.code naked functions and global assembly are their text" {
             "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"add x0, x0, x1\", \"add x0, x0, #{n}\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
             "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"lea rax, [" ++ first[0] ++ " + " ++ second ++ " + {n}]\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
         },
+        // Only text knows the convention, so only text calls it.
+        .{
+            "#[unsafe(naked)] unsafe extern \"custom\" fn odd(){naked_asm!(\"add x9, x9, #7\", \"ret\")} #[unsafe(naked)] extern \"C\" fn go()->i32{naked_asm!(\"mov x10, x30\", \"mov x9, #30\", \"bl {}\", \"mov x0, x9\", \"ret x10\", sym odd)} fn f()->i32{go()}",
+            "#[unsafe(naked)] unsafe extern \"custom\" fn odd(){naked_asm!(\"add r11, 7\", \"ret\")} #[unsafe(naked)] extern \"C\" fn go()->i32{naked_asm!(\"mov r11, 30\", \"call {}\", \"mov rax, r11\", \"ret\", sym odd)} fn f()->i32{go()}",
+        },
         // A jump to another function, through a pointer, with comments inside a statement and an aligned start.
         .{
             "extern \"C\" fn inc(x:i32)->i32{x+1} #[unsafe(naked)] extern \"C\" fn go(x:i32)->i32{{naked_asm!(\".p2align 4\n .cfi_escape 0x0f, /* expression */ 5\n b {}\", sym inc);}} fn f()->i32{let p:extern \"C\" fn(i32)->i32=go; p(36)}",
