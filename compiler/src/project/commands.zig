@@ -79,7 +79,7 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
-const checked: Target = Target.host orelse .aarch64_macos;
+pub const checked: Target = Target.host orelse .aarch64_macos;
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped.
 pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
@@ -375,6 +375,7 @@ test "rust.check run builds a program and confines it" {
     try tmp.dir.createDirPath(t.io, "app/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "secret", .data = "s" });
+    // Without a library nothing says what a panic does, so this calls no Rust function.
     // The status is the number of the first line that went wrong. The first two must work, and the rest must not.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
@@ -391,8 +392,8 @@ test "rust.check run builds a program and confines it" {
         \\    fn getppid() -> i32;
         \\    fn kill(pid: i32, signal: i32) -> i32;
         \\}
-        \\#[cfg(target_os = "macos")] fn family() -> u32 { 0x210 }
-        \\#[cfg(target_os = "linux")] fn family() -> u32 { 2 }
+        \\#[cfg(target_os = "macos")] const FAMILY: u32 = 0x210;
+        \\#[cfg(target_os = "linux")] const FAMILY: u32 = 2;
         \\#[repr(C)] struct Args { program: *const u8, a: *const u8, b: *const u8, c: *const u8, d: *const u8 }
         \\#[unsafe(no_mangle)] extern "C" fn main(n: i32, args: *const Args) -> i32 {
         \\    unsafe {
@@ -406,7 +407,7 @@ test "rust.check run builds a program and confines it" {
         \\        if chmod((*args).c, 0) == 0 { return 7; }
         \\        if unlink((*args).c) == 0 { return 8; }
         \\        let any = calloc(1, 16);
-        \\        *any = family();
+        \\        *any = FAMILY;
         \\        if bind(socket(2, 1, 0), any, 16) == 0 { return 9; }
         \\        if open((*args).d, 0) >= 0 { return 10; }
         \\        if fork() >= 0 { return 11; }
@@ -443,6 +444,9 @@ test "rust.check build writes a program for every target from any machine" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
+        \\#![feature(lang_items)]
+        \\#[lang = "panic_cannot_unwind"] fn stuck() -> ! { loop {} }
+        \\#[lang = "eh_personality"] fn personality() {}
         \\unsafe extern "C" { fn abs(x: i32) -> i32; }
         \\// Without a library nothing says what a panic does, so this calls no Rust function.
         \\#[cfg(target_os = "macos")] const SYSTEM: i32 = 1;

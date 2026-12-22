@@ -19,6 +19,7 @@ pub const Mark = enum(u8) {
         return switch (state) {
             .gap => .gap,
             .wrong => .wrong,
+            .blocked => .blocked,
         };
     }
 };

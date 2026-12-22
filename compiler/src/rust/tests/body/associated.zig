@@ -201,3 +201,10 @@ test "rust.body method search leaves a gated item for last" {
         try std.testing.expectEqual(case[1], try across(dep, source));
     }
 }
+
+test "rust.body a method of a primitive exists where its crate is linked" {
+    const beside = @import("../solve.zig").beside;
+    const dep = "#![rustc_coherence_is_core] #[lang=\"sized\"] pub trait Z{} impl u8{pub fn away(&self)->u8{0}}";
+    try @import("std").testing.expectEqual(null, try beside(dep, "fn g(x:u8)->u8{x.away()} extern crate dep;"));
+    try @import("std").testing.expectEqual(.no_method, try beside(dep, "fn g(x:u8)->u8{x.away()}"));
+}

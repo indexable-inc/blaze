@@ -149,6 +149,7 @@ const native = [_]S{
     "target_has_threads",
     "target_pointer_width=\"64\"",
 };
+// A stored build-script output is keyed by the flags in their order, so a flag that moves costs every output.
 const unwinds = [_]S{"panic=\"unwind\""};
 const aborts = [_]S{"panic=\"abort\""};
 const apple = [_]S{
@@ -211,7 +212,7 @@ const wasm = [_]S{
     "target_vendor=\"unknown\"",
 };
 const platforms = [_]struct { triple: S, cfg: []const S }{
-    .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ native ++ unwinds ++ apple ++ [_]S{
+    .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ unwinds ++ native ++ apple ++ [_]S{
         "target_arch=\"aarch64\"",
         "target_feature=\"aes\"",
         "target_feature=\"crc\"",
@@ -249,14 +250,14 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
         "target_feature=\"vh\"",
         "target_has_reliable_f16b",
     }) },
-    .{ .triple = "x86_64-apple-darwin", .cfg = &(common ++ native ++ aborts ++ apple ++ intel ++ [_]S{
+    .{ .triple = "x86_64-apple-darwin", .cfg = &(common ++ aborts ++ native ++ apple ++ intel ++ [_]S{
         "target_feature=\"cmpxchg16b\"",
         "target_feature=\"lahfsahf\"",
         "target_feature=\"sse3\"",
         "target_feature=\"sse4.1\"",
         "target_feature=\"ssse3\"",
     }) },
-    .{ .triple = "aarch64-unknown-linux-gnu", .cfg = &(common ++ native ++ aborts ++ linux ++ [_]S{
+    .{ .triple = "aarch64-unknown-linux-gnu", .cfg = &(common ++ aborts ++ native ++ linux ++ [_]S{
         "target_arch=\"aarch64\"",
         "target_env=\"gnu\"",
         "target_feature=\"neon\"",
@@ -267,20 +268,20 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
         "target_has_reliable_f128_math",
         "target_has_reliable_f16b",
     }) },
-    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ native ++ aborts ++ intel ++ linux ++ [_]S{
+    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ aborts ++ native ++ intel ++ linux ++ [_]S{
         "target_env=\"gnu\"",
         "target_has_reliable_f128_math",
     }) },
-    .{ .triple = "x86_64-unknown-linux-musl", .cfg = &(common ++ native ++ aborts ++ intel ++ linux ++ [_]S{
+    .{ .triple = "x86_64-unknown-linux-musl", .cfg = &(common ++ aborts ++ native ++ intel ++ linux ++ [_]S{
         "target_env=\"musl\"",
         "target_feature=\"crt-static\"",
     }) },
-    .{ .triple = "x86_64-pc-windows-msvc", .cfg = &(common ++ native ++ aborts ++ intel ++ windows ++ [_]S{
+    .{ .triple = "x86_64-pc-windows-msvc", .cfg = &(common ++ aborts ++ native ++ intel ++ windows ++ [_]S{
         "target_env=\"msvc\"",
         "target_has_reliable_f16",
         "target_has_reliable_f16_math",
     }) },
-    .{ .triple = "x86_64-pc-windows-gnu", .cfg = &(common ++ native ++ aborts ++ intel ++ windows ++ [_]S{
+    .{ .triple = "x86_64-pc-windows-gnu", .cfg = &(common ++ aborts ++ native ++ intel ++ windows ++ [_]S{
         "target_env=\"gnu\"",
     }) },
     .{ .triple = "wasm32-unknown-unknown", .cfg = &(common ++ wasm ++ [_]S{

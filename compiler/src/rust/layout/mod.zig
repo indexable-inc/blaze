@@ -54,6 +54,7 @@ pub const Tag = union(enum) {
     niche: struct { payload: usize, first: usize, last: usize, offset: u64, width: u8, value: u128 },
 };
 pub const variants_api = @import("variants.zig");
+pub const widths = @import("widths.zig");
 pub const enumeration = variants_api.enumeration;
 pub const Layout = struct {
     size: u64 = 0,

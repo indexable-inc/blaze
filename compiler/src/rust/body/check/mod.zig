@@ -209,6 +209,7 @@ pub fn Context(comptime Q: type) type {
                     c.const_context = .const_;
                     c.output = try @import("opaque.zig").declared(c, try @import("opaque.zig").output(c, try c.q.typeOf(c.b.owner), false));
                 },
+                .global_asm => c.output = .never,
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;

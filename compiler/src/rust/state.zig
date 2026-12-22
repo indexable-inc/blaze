@@ -7,8 +7,11 @@ pub const State = enum(u8) {
     gap,
     /// We say that the program is wrong, or we broke a rule of our own. On code that rustc accepts it is our bug.
     wrong,
+    /// It uses something that an earlier step refused, and that step says why.
+    blocked,
 
     pub fn of(err: anyerror) State {
+        if (err == error.RefusedName) return .blocked;
         @setEvalBranchQuota(100_000);
         inline for (@typeInfo(Gap).error_set.error_names.?) |name| if (err == @field(Gap, name)) return .gap;
         return .wrong;
@@ -98,7 +101,6 @@ pub const Gap = error{
     GapConditionDepth,
     GapConfinedRunner,
     GapConstant,
-    GapConstantCheck,
     GapConstantItem,
     GapConstantPattern,
     GapConstantPatternPart,
@@ -174,8 +176,8 @@ pub const Gap = error{
     GapForeignAbi,
     GapForeignName,
     GapForeignPointer,
-    GapForeignSize,
     GapForeignStatic,
+    GapForeignStaticPointer,
     GapForeignVariadic,
     GapFormatArgument,
     GapFormatArguments,
@@ -206,6 +208,7 @@ pub const Gap = error{
     GapInitialValue,
     GapInstance,
     GapInstanceNormalization,
+    GapIntegerWidth,
     GapInternalSymbol,
     GapInternalSymbolAbi,
     GapIntrinsic,
@@ -245,6 +248,8 @@ pub const Gap = error{
     GapMissingDestructor,
     GapMissingDestructorImpl,
     GapMutableWitnessPlace,
+    GapNakedRustAbi,
+    GapNakedTargetFeature,
     GapNestedBinding,
     GapNestedFuture,
     GapNestedPair,
@@ -259,7 +264,6 @@ pub const Gap = error{
     GapNonScalar,
     GapObjectUpcast,
     GapOffset,
-    GapOpaqueAlias,
     GapOpaqueDefinition,
     GapOpaqueDepth,
     GapOpaqueDropGlue,
@@ -304,6 +308,7 @@ pub const Gap = error{
     GapProbeDefinition,
     GapProjection,
     GapProjectionOwnership,
+    GapQuantifiedOutlives,
     GapRangeDeref,
     GapRangeIndex,
     GapRangeProofRounds,
@@ -343,7 +348,6 @@ pub const Gap = error{
     GapSliceCast,
     GapSliceConstant,
     GapSlicePatternConstant,
-    GapSlicePatternPlace,
     GapSlicePatternType,
     GapSliceRvalue,
     GapSpread,
@@ -399,8 +403,6 @@ pub const Gap = error{
     GapUnrolledSize,
     GapUnsettledBody,
     GapUnsizedElement,
-    GapUnsizedField,
-    GapUnsizedFieldDrop,
     GapUnsizedLocal,
     GapUnsizedOwnership,
     GapUnsizedValueLayout,
@@ -426,7 +428,6 @@ pub const Gap = error{
     GapVectorRounding,
     GapVectorSqrt,
     GapVendorIntrinsic,
-    GapVirtualMethod,
     GapVtable,
     GapVtableMethod,
     GapWellFormedAmbiguous,

@@ -79,7 +79,8 @@ pub fn Cache(comptime Q: type) type {
                 },
                 // The size and alignment stand in the vtable. A record adds only what precedes the object.
                 .dynamic => return .{ .metadata = .vtable },
-                .foreign => return error.GapForeignSize,
+                // Nothing says how large it is. Whoever asks for a value's size must refuse by this metadata.
+                .foreign => return .{ .metadata = .foreign },
                 .tuple => |tuple| {
                     const elems = ts.items(tuple.elems);
                     const fields = try self.arena.alloc(Layout, elems.len);
@@ -437,7 +438,7 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
 
     const foreign_ty = try ts.make(.{ .foreign = .{ .def = id } });
     const address = try ts.make(.{ .ptr = .{ .ty = foreign_ty, .mutability = .mut } });
-    try t.expectError(error.GapForeignSize, cache.get(foreign_ty));
+    try t.expectEqual(.foreign, (try cache.get(foreign_ty)).metadata);
     try t.expectEqual(8, (try cache.get(address)).size);
     try t.expectError(error.GapNonMonomorphicLayout, cache.get(param));
 }
