@@ -108,6 +108,13 @@ const Compile = struct {
                 continue;
             }
             i += 1;
+            // `$crate` is no binding: it stands for itself, as an argument that holds one is spelled.
+            if (tags[i] == .kw_crate) {
+                try self.emit(.{ .literal = i });
+                nullable = false;
+                i += 1;
+                continue;
+            }
             if (tt.ident(tags[i])) {
                 if (last - i < 3 or tags[i + 1] != .colon) return error.InvalidMatcher;
                 const name = try self.pat.symbols.intern(self.pat.word(i));
@@ -613,6 +620,28 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
         return error.InvalidFragment;
     }
     return end;
+}
+
+test "rust.names a matcher holds $crate and the arrow <- as tokens" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    for ([_][3][]const u8{
+        .{ "@parse $crate::$x:ident", "@parse crate::Ix0", "@parse self::Ix0" },
+        .{ "m $t:tt", "m <-", "m < -" },
+        .{ "<- $t:tt", "<- 1", "< 1" },
+    }) |row| {
+        const pattern = try tt.lex(a, symbols, row[0], .rust2021);
+        for (row[1..], 0..) |src, i| {
+            const input = try tt.lex(a, symbols, src, .rust2021);
+            const caps = try run(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), null);
+            try t.expectEqual(i == 0, caps != null);
+        }
+    }
 }
 
 test "rust.names NFA empty nested captures, separator forks and local ambiguity" {

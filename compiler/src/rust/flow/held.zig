@@ -1,6 +1,6 @@
 //! What a coroutine can hold while it is suspended: what it captured, and each local that has a
 //! value at a suspension and is used after it, or may be reached through a borrow. Only auto
-//! traits ask. The graph is the one that the checks start from, so drops of moved values are
+//! traits ask. Each capture comes first, in its order, then the types of the locals. The graph is the one that the checks start from, so drops of moved values are
 //! still in it, and a local that was moved out whole holds nothing.
 const std = @import("std");
 const g = @import("graph.zig");
@@ -56,13 +56,13 @@ fn types(a: A, ts: ty.Types, b: *const g.Body, captures: anytype) !ty.List {
         else => {},
     };
     var set: std.array_hash_map.Auto(ty.Ty, void) = .empty;
-    for (captures) |cap| try set.put(a, cap.ty, {});
     const kept = try across(a, b);
     for (b.locals[b.args + 1 ..], b.args + 1..) |info, l| {
         if (kept.isSet(l) and (info.name != .empty or !named.isSet(l))) try set.put(a, info.ty, {});
     }
-    const args = try a.alloc(ty.Arg, set.count());
-    for (args, set.keys()) |*arg, t| arg.* = .of(.ty, t);
+    const args = try a.alloc(ty.Arg, captures.len + set.count());
+    for (args[0..captures.len], captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
+    for (args[captures.len..], set.keys()) |*arg, t| arg.* = .of(.ty, t);
     return ts.list(args);
 }
 

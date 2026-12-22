@@ -100,8 +100,15 @@ pub const Keys = struct {
             .reason = try a.dupe(u8, reason),
             .file = try a.dupe(u8, x.path),
             .line = x.line,
-            .detail = try a.dupe(u8, x.text[0..@min(x.text.len, 120)]),
+            .detail = try a.dupe(u8, head(x.text, 120)),
         };
+    }
+
+    /// At most `n` bytes, and no part of a character.
+    fn head(text: S, n: usize) S {
+        var end = @min(text.len, n);
+        while (end != 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+        return text[0..end];
     }
 
     /// The dearest of `spent`, whose units of one function on one rung are one.

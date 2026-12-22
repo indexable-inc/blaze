@@ -504,6 +504,23 @@ test "rust.types the only impl names a goal's variables under a binder, behind a
     try t.end();
 }
 
+test "rust.body a type that a body writes meets the bounds of what it names" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct N<X:C>(X); trait C{} impl C for u16{} enum O<T>{No,So(T)} fn any<T>()->T{loop{}} fn un<T:?Z>(){} trait Tr{type A; fn m();} impl<T> Tr for T{type A=T; fn m(){}} struct G<T>(T); impl<T> G<T>{const K:u8=0; fn h<U:?Z>(&self){}}" };
+    inline for (.{
+        "let c=|x:N<$>|();",                        "let x:N<$>;",        "let x:O<N<$>>=O::No;", "let x:*const N<$>=any();", "any::<N<$>>();",        "un::<N<$>>();",
+        "let x=any::<*const u8>() as *const N<$>;", "<N<$> as Tr>::m();", "let x=G::<N<$>>::K;",  "G(1u8).h::<N<$>>();",      "let x:fn(N<$>)=any();", "let x:<N<$> as Tr>::A;",
+    }) |body| inline for (.{ "u16", "u8", "T", "P" }, .{ null, @as(?typed.Code, .unsatisfied_bound), .unsatisfied_bound, null }) |with, want| {
+        const at = comptime std.mem.indexOfScalar(u8, body, '$').?;
+        t.row("fn f<T,P:C>(){" ++ body[0..at] ++ with ++ body[at + 1 ..] ++ "}", want);
+    };
+    t.row("fn f(){let x:N<_>; x=any::<N<u16>>();}", null);
+    t.row("fn f(){let c=||->N<u8>{loop{}};}", null);
+    t.row("fn f(){un::<[str]>();}", .unsatisfied_bound);
+    t.row("fn f(){let x:&(str,u8)=any();}", .unsatisfied_bound);
+    t.row("fn f(){let x:&(u8,str)=any();}", null);
+    try t.end();
+}
+
 test "rust.body a path on an open type finds the traits in scope" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait D{fn make()->Self;} struct Z; impl D for u8{fn make()->u8{0}} impl D for Z{fn make()->Z{Z}}" };
     // Every verdict is rustc's.
@@ -1058,6 +1075,7 @@ test "rust.body `[x; _]` takes its length from where it goes" {
     t.row("fn f(x:&u8)->[&u8;1]{[x;_]}", null);
     t.row("fn f(x:&mut u8)->[&mut u8;2]{[x;_]}", true);
     t.row("fn f<const N:usize>()->[u8;N]{[0;_]}", null);
+    t.row("fn f(x:M<3>)->usize{x.l()} struct M<const N:usize>; trait B{} struct I<const N:usize>; impl B for I<3>{} impl<const N:usize> M<{ N }> where I<{ N }>:B{fn l(self)->usize{N}}", null);
     try t.end();
 }
 test "rust.body a value unsizes from what the goals say it is, also where a bound says how" {

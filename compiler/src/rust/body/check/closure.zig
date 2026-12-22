@@ -280,6 +280,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var result_raw: ?T = null;
     c.output = if (x.ret.unwrap()) |node| blk: {
         result_raw = try c.lowered(node);
+        try c.closure_results.append(c.a, node);
         break :blk c.ty_nodes[@backingInt(node)];
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
