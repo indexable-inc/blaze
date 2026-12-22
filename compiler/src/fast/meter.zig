@@ -34,6 +34,14 @@ pub const Meter = struct {
     pub fn spent(m: Meter) u64 {
         return (read(m.scope) orelse return 0) -| (m.from orelse return 0);
     }
+
+    /// What was spent since the start or the last lap: one reading for each piece of work, where `start` and `spent`
+    /// take two. A reading is a call into the system.
+    pub fn lap(m: *Meter) u64 {
+        const now = read(m.scope);
+        defer m.from = now;
+        return (now orelse return 0) -| (m.from orelse return 0);
+    }
 };
 
 /// What a thread has done, which any thread of the process may read: the instructions it retired. Where the system does

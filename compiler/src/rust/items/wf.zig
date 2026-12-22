@@ -143,7 +143,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                     const foreign = if (q.parent(d)) |owner| q.kind(owner) == .foreign_mod else false;
                     if (foreign and c.ts.tag(t) == .foreign) return;
                     if (q.kind(d) != .assoc_const or q.node(d).item_const.value != .none) try c.require(.sized, t);
-                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, "thread_local")) try c.require(.sync, t);
+                    if (!foreign and q.node(d) == .item_static) if (!q.node(d).item_static.flags.is_mut and !hasAttribute(q, d, .thread_local)) try c.require(.sync, t);
                 },
                 else => unreachable,
             }

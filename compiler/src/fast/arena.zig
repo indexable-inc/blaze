@@ -9,6 +9,9 @@ const Alignment = std.mem.Alignment;
 const Arena = @This();
 
 pub const large = 256 << 10;
+/// What scratch memory that one thread empties between pieces of work keeps. With less, each piece that needs more gives
+/// pages back and the next one gets new ones, which the system has to clear.
+pub const scratch_kept = 8 << 20;
 const chunk_min = 4 << 10;
 const chunk_max = 1 << 20;
 
