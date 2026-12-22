@@ -76,6 +76,19 @@ fn changed(old: *const ledger.Root, marks: *const Marks, row: ledger.Row) ?Chang
     return if (row.mark == .blocked) .waits else .lost;
 }
 
+/// The first crate that `root` needs and that was answered on a rung in the old score and is not now. This holds for a
+/// crate that was skipped too.
+fn waiting(a: A, old: *const ledger.Table, new: *const ledger.Table, root: *const ledger.Root) !?ledger.Row {
+    var needed: ledger.Needed = .{ .table = new, .root = root };
+    while (needed.next()) |one| {
+        const before = old.getPtrConst(one.group).getPtr(one.name) orelse continue;
+        const rung = ledger.stops(root, one.root, .reject) orelse continue;
+        if (!before.answered(rung)) continue;
+        return .{ .key = std.hash.Wyhash.hash(0, one.name), .rung = rung, .mark = .blocked, .reason = try std.fmt.allocPrint(a, "blocked by {s}", .{one.name}) };
+    }
+    return null;
+}
+
 /// Instructions per rung over the crates that both scores measured. More for the same units is named but fails nothing.
 fn work(w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !void {
     for (std.enums.values(Rung)) |rung| {
@@ -117,6 +130,11 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
                 try w.print("UNLOADED {s}: not in the new score\n", .{name});
                 continue;
             };
+            if (try waiting(a, old, new, root)) |row| {
+                const slot = try clusters.getOrPut(a, try std.fmt.allocPrint(a, "{t} {t} {s}", .{ Change.waits, row.rung, row.reason }));
+                if (!slot.found_existing) slot.value_ptr.* = .{ .change = .waits, .rung = row.rung, .reason = row.reason };
+                slot.value_ptr.add(.{ .root = name, .dir = root.dir, .row = row });
+            }
             // Its rows are those of the old score, and say nothing about the new compiler.
             if (root.age != 0) {
                 skipped += 1;

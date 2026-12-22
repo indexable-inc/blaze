@@ -204,6 +204,10 @@ pub const Root = struct {
     /// The triple that it was scored for, when that is not the system of this machine. See `system.zig`.
     system: S = "",
     class: Class = .ours,
+    /// Every crate that it is built from, by the names that they have in a table.
+    needs: Needs = .initFill(&.{}),
+    /// By rung: the first of `needs` that is not answered there, by its name. `settle` knows it; a file does not hold it.
+    waits: std.EnumArray(Rung, S) = .initFill(""),
 
     /// The names rung is the first that needs the whole crate.
     pub fn loads(r: *const Root) bool {
@@ -216,6 +220,11 @@ pub const Root = struct {
 
     /// Also of a crate that was checked without a library.
     pub fn unharmed(r: *const Root, rung: Rung) bool {
+        return r.waits.get(rung).len == 0 and r.answered(rung);
+    }
+
+    /// Nothing in the crate itself is against it. Whether it is whole depends on those that it needs too.
+    pub fn answered(r: *const Root, rung: Rung) bool {
         const c = r.cells.get(rung);
         if (!c.measured or c.done != c.total) return false;
         for (r.rows.bad.items) |row| if (row.rung == rung) return false;
@@ -225,10 +234,67 @@ pub const Root = struct {
 
 pub const Roots = std.StringArrayHashMapUnmanaged(Root);
 pub const Table = std.EnumArray(Group, Roots);
+pub const Needs = std.EnumArray(Group, []const S);
+
+/// What `root` needs and `table` has, but for the library when the root was scored for another system than it.
+pub const Needed = struct {
+    table: *const Table,
+    root: *const Root,
+    group: usize = 0,
+    next_name: usize = 0,
+    /// Those that are not in the table, so that only what the root itself saw of them is known.
+    unscored: usize = 0,
+
+    pub const One = struct { group: Group, name: S, root: *const Root };
+    pub fn next(n: *Needed) ?One {
+        while (n.group < n.root.needs.values.len) {
+            const group: Group = @fromBackingInt(@as(u8, @intCast(n.group)));
+            const names = n.root.needs.get(group);
+            if (n.next_name == names.len) {
+                n.group += 1;
+                n.next_name = 0;
+                continue;
+            }
+            const name = names[n.next_name];
+            n.next_name += 1;
+            const other = group == .sysroot and n.root.system.len != 0;
+            if (!other) if (n.table.getPtrConst(group).getPtr(name)) |found| return .{ .group = group, .name = name, .root = found };
+            n.unscored += 1;
+        }
+        return null;
+    }
+};
+
+/// The first rung up to `last` on which `needed` is not answered though `root` was asked there.
+pub fn stops(root: *const Root, needed: *const Root, last: Rung) ?Rung {
+    for (std.enums.values(Rung)) |rung| {
+        if (@backingInt(rung) > @backingInt(last)) return null;
+        if (root.cells.getPtrConst(rung).measured and !needed.answered(rung)) return rung;
+    }
+    return null;
+}
+
+/// Says of every crate which one it waits for on each rung, so that each reader of a table counts the same crates as
+/// whole. Again after any change of a root.
+pub fn settle(table: *Table) void {
+    for (&table.values) |*roots| for (roots.values()) |*root| {
+        root.waits = .initFill("");
+        var needed: Needed = .{ .table = table, .root = root };
+        while (needed.next()) |one| {
+            const first = stops(root, one.root, .reject) orelse continue;
+            for (std.enums.values(Rung)) |rung| {
+                if (@backingInt(rung) < @backingInt(first) or root.waits.get(rung).len != 0) continue;
+                root.waits.set(rung, one.name);
+            }
+        }
+    };
+}
 
 /// Layout: head, strings (length, bytes), roots. A row names its strings by number.
-const magic = "blaze ledger 8\n";
-/// Without classes.
+const magic = "blaze ledger 9\n";
+/// Without what a crate needs.
+const eighth_magic = "blaze ledger 8\n";
+/// Also without classes.
 const seventh_magic = "blaze ledger 7\n";
 /// Also without systems.
 const sixth_magic = "blaze ledger 6\n";
@@ -262,6 +328,9 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
         _ = try strings.id(root.dir);
         _ = try strings.id(root.without);
         _ = try strings.id(root.system);
+        for (root.needs.values) |needs| for (needs) |need| {
+            _ = try strings.id(need);
+        };
         for (root.rows.bad.items) |row| inline for (texts) |f| {
             _ = try strings.id(@field(row, f));
         };
@@ -286,6 +355,10 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
             try w.writeInt(u32, try strings.id(root.without), .little);
             try w.writeInt(u32, try strings.id(root.system), .little);
             try w.writeByte(@backingInt(root.class));
+            for (root.needs.values) |needs| {
+                try w.writeInt(u32, @intCast(needs.len), .little);
+                for (needs) |need| try w.writeInt(u32, try strings.id(need), .little);
+            }
             for (root.cells.values) |c| {
                 try w.writeByte(@intFromBool(c.measured));
                 inline for (.{ c.done, c.total, c.ns, c.instructions }) |n| try w.writeInt(u64, n, .little);
@@ -341,7 +414,8 @@ const Input = struct {
 pub fn parse(a: A, bytes: S) !Table {
     const first = std.mem.startsWith(u8, bytes, first_magic);
     const newest = std.mem.startsWith(u8, bytes, magic);
-    const systems = newest or std.mem.startsWith(u8, bytes, seventh_magic);
+    const classes = newest or std.mem.startsWith(u8, bytes, eighth_magic);
+    const systems = classes or std.mem.startsWith(u8, bytes, seventh_magic);
     const libraries = systems or std.mem.startsWith(u8, bytes, sixth_magic);
     const known = libraries or std.mem.startsWith(u8, bytes, fifth_magic);
     const aged = known or std.mem.startsWith(u8, bytes, fourth_magic);
@@ -357,7 +431,12 @@ pub fn parse(a: A, bytes: S) !Table {
             const slot = try roots.getOrPut(a, try in.text(strings));
             if (slot.found_existing) return error.InvalidLedger;
             const root = slot.value_ptr;
-            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (known) try in.int(u64) else 0, .without = if (libraries) try in.text(strings) else "", .system = if (systems) try in.text(strings) else "", .class = if (newest) std.enums.fromInt(Class, try in.int(u8)) orelse return error.InvalidLedger else .ours };
+            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (known) try in.int(u64) else 0, .without = if (libraries) try in.text(strings) else "", .system = if (systems) try in.text(strings) else "", .class = if (classes) std.enums.fromInt(Class, try in.int(u8)) orelse return error.InvalidLedger else .ours };
+            if (newest) for (&root.needs.values) |*needs| {
+                const names = try a.alloc(S, try in.count(4));
+                for (names) |*name| name.* = try in.text(strings);
+                needs.* = names;
+            };
             for (root.cells.values[0..width]) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64), .instructions = if (counted) try in.int(u64) else 0 };
             for (root.rows.ok.values[0..width]) |*ok| {
                 const keys = try a.alloc(u64, try in.count(8));
@@ -393,9 +472,9 @@ pub fn parse(a: A, bytes: S) !Table {
 /// A ledger, or the journal of a score that was stopped: a ledger per finished crate, each after its length.
 pub fn load(a: A, io: Io, file: S) !Table {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 << 30));
-    if (bytes.len < 8 + magic.len or !std.mem.eql(u8, bytes[8..][0..magic.len], magic)) return parse(a, bytes);
     var table: Table = .initFill(.empty);
-    try join(a, bytes[0..whole(bytes)], &table);
+    if (bytes.len < 8 + magic.len or !std.mem.eql(u8, bytes[8..][0..magic.len], magic)) table = try parse(a, bytes) else try join(a, bytes[0..whole(bytes)], &table);
+    settle(&table);
     return table;
 }
 
@@ -455,7 +534,7 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(Mark.wrong, rows.bad.items[0].mark);
     try t.expectEqual(2, rows.bad.items[1].n);
     try t.expect(rows.has(.bodies, 9) and !rows.has(.bodies, 7) and !rows.has(.flow, 9));
-    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .rows = rows, .without = "x >= 2", .system = "s", .class = .source });
+    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .rows = rows, .without = "x >= 2", .system = "s", .class = .source, .needs = .init(.{ .sysroot = &.{ "core", "std" }, .corpus = &.{"d-1.0.0"} }) });
     const costs = [_]Cost{.{ .rung = .code, .path = "c::g", .file = "src/lib.rs", .line = 5, .instructions = 1 << 40, .n = 6 }};
     try table.getPtr(.corpus).getPtr("c-1.0.0").?.costs.appendSlice(a, &costs);
     table.getPtr(.corpus).getPtr("c-1.0.0").?.cells.getPtr(.code).* = .{ .measured = true, .done = 1, .total = 2, .ns = 3, .instructions = 4 };
@@ -468,8 +547,48 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(8, back.getPtrConst(.corpus).get("c-1.0.0").?.inputs);
     try t.expectEqualStrings("x >= 2", back.getPtrConst(.corpus).get("c-1.0.0").?.without);
     try t.expectEqualStrings("s", back.getPtrConst(.corpus).get("c-1.0.0").?.system);
+    try t.expectEqualDeep(table.getPtrConst(.corpus).get("c-1.0.0").?.needs, back.getPtrConst(.corpus).get("c-1.0.0").?.needs);
     try t.expectEqual(.source, back.getPtrConst(.corpus).get("c-1.0.0").?.class);
     try t.expectEqualDeep(&costs, back.getPtrConst(.corpus).get("c-1.0.0").?.costs.items);
     // Every cut of the file is refused.
     for (0..out.written().len) |n| try t.expectError(error.InvalidLedger, parse(a, out.written()[0..n]));
+}
+
+test "rust.session a crate waits for one that it needs and that has no answer on a rung" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: Table = .initFill(.empty);
+    const measured: Cell = .{ .measured = true, .done = 1, .total = 1 };
+    const Case = struct { group: Group = .corpus, name: S, needs: Needs = .initFill(&.{}), system: S = "", bad: ?Rung = null, want: [2]S };
+    const cases = [_]Case{
+        .{ .group = .sysroot, .name = "libc", .bad = .names, .want = .{ "", "" } },
+        .{ .group = .sysroot, .name = "core", .want = .{ "", "" } },
+        .{ .name = "bodies", .needs = .init(.{ .sysroot = &.{"core"}, .corpus = &.{} }), .bad = .bodies, .want = .{ "", "" } },
+        .{ .name = "std", .needs = .init(.{ .sysroot = &.{ "core", "libc" }, .corpus = &.{"bodies"} }), .want = .{ "libc", "libc" } },
+        .{ .name = "no-std", .needs = .init(.{ .sysroot = &.{"core"}, .corpus = &.{ "old", "bodies" } }), .want = .{ "", "bodies" } },
+        .{ .name = "away", .needs = .init(.{ .sysroot = &.{"libc"}, .corpus = &.{} }), .system = "s", .want = .{ "", "" } },
+        .{ .name = "alone", .needs = .init(.{ .sysroot = &.{"core"}, .corpus = &.{"old"} }), .want = .{ "", "" } },
+    };
+    for (cases) |case| {
+        var root: Root = .{ .dir = "/x", .needs = case.needs, .system = case.system };
+        for ([_]Rung{ .names, .bodies }) |rung| root.cells.set(rung, measured);
+        if (case.bad) |rung| try root.rows.bad.append(a, .{ .key = 1, .rung = rung, .mark = .gap, .reason = "x" });
+        try table.getPtr(case.group).put(a, case.name, root);
+    }
+    // A second time says the same.
+    for (0..2) |_| settle(&table);
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const root = table.getPtrConst(case.group).getPtr(case.name).?;
+        for ([_]Rung{ .names, .bodies }, case.want) |rung, want| {
+            try t.expectEqualStrings(want, root.waits.get(rung));
+            try t.expectEqual(want.len == 0 and case.bad != rung, root.clean(rung));
+        }
+    }
+    var needed: Needed = .{ .table = &table, .root = table.getPtrConst(.corpus).getPtr("alone").? };
+    try t.expectEqualStrings("core", needed.next().?.name);
+    try t.expectEqual(null, needed.next());
+    try t.expectEqual(1, needed.unscored);
 }

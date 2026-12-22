@@ -233,8 +233,7 @@ pub const Crate = struct {
 
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
-        const i = @backingInt(other);
-        if (other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i])) return true;
+        if (c.loads(other)) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
     }
@@ -242,7 +241,12 @@ pub const Crate = struct {
     /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
     /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
     pub fn links(c: *const Crate, d: Def) bool {
-        return d.owner() == c.options.id or (d.crate < c.loaded.items.len and c.loaded.items[d.crate]);
+        return c.loads(d.owner());
+    }
+
+    pub fn loads(c: *const Crate, other: ids.Crate) bool {
+        const i = @backingInt(other);
+        return other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i]);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
