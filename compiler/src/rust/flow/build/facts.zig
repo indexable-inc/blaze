@@ -151,17 +151,23 @@ pub const Facts = struct {
         const elems = try solver.table.a.alloc(ty.Arg, fields.len);
         var most: Behavior = .move;
         for (fields, elems) |field, *elem| {
-            var ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), ts.get(v).adt.args));
-            if (ts.flags(ft).has_alias) {
-                var concrete = ft;
-                if ((try solver.normalize(&concrete)).status == .yes) ft = concrete;
-            }
+            const ft = try written(solver, field, ts.get(v).adt.args);
             const mode = try f.classify(solver, ft, depth + 1) orelse return null;
             if (@backingInt(mode) > @backingInt(most)) most = mode;
             elem.* = .of(.ty, ft);
         }
         if (most == .drop or (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) and solver.q.db.obligations) try f.drop_fields.put(solver.table.a, v, try ts.list(elems));
         return most;
+    }
+
+    /// The type of a field, with each associated type in it replaced where its impl is known:
+    /// the pattern inside the field was checked against that type.
+    fn written(solver: anytype, field: ids.Def, args: ty.List) !ty.Ty {
+        const ts = solver.ts;
+        const ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
+        if (!ts.flags(ft).has_alias) return ft;
+        var concrete = ft;
+        return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else ft;
     }
 
     fn number(f: *Facts, a: std.mem.Allocator, q: anytype, def: ids.Def, name: ids.Symbol) !void {
@@ -186,7 +192,7 @@ pub const Facts = struct {
         }
         const elems = try a.alloc(ty.Arg, row.fields.len);
         for (row.fields, elems) |field, *elem| {
-            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+            const ft = try written(solver, field, k.adt.args);
             _ = try f.classify(solver, ft, 0);
             elem.* = .of(.ty, ft);
         }
