@@ -555,6 +555,7 @@ pub fn Constraints(comptime Q: type) type {
                 try s.relate(p.ref.region, k.ref.region, .co, 0);
                 return s.relate(p.ref.ty, k.ref.ty, .co, 0);
             }
+            if (p == .ptr and k == .ptr and s.ts.tag(p.ptr.ty) == .dynamic and s.ts.tag(k.ptr.ty) == .dynamic) return s.relate(p.ptr.ty, k.ptr.ty, .co, 0);
             // The same through a wrapper that coerces as its pointer does: `Pin<&mut dyn Tr>`.
             if (from != to and p == .adt and k == .adt and p.adt.def == k.adt.def and s.wraps(from, 0)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, from), .of(.ty, to) }), 0) != null) return;
@@ -1588,7 +1589,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.paid != null and (p == .ref or p == .adt)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) }), depth) != null) return;
             // Below a pointer, only the bound of an object can become shorter.
-            if (p != .ref and try s.erase(x) == try s.erase(y)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
+            if (p != .ref and p != .ptr and try s.erase(x) == try s.erase(y)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
             if (k == .dynamic) {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);

@@ -1390,6 +1390,25 @@ test "rust.flow a parameter may be any pattern" {
     });
 }
 
+test "rust.flow a closure that casts a reference to a pointer borrows what it points at" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut i32) {let _=||{let mut p=x as *mut i32; g(&mut p)}; h(x);} fn g(p:&mut *mut i32){} fn h(x:&mut i32){}", 0 },
+        .{ "fn f(x:&mut i32)->i32 {let c=||{let _p=x as *const i32;}; let n=*x; c(); n}", 0 },
+        .{ "fn f(x:&mut i32) {let mut c=||{let _p=x as *mut i32;}; h(x); c();} fn h(x:&mut i32){}", 499 },
+        .{ "fn f(x:&mut i32) {let c=move||{let _p=x as *mut i32;}; h(x);} fn h(x:&mut i32){}", 382 },
+    });
+}
+
+test "rust.flow a pointer to an object goes to one with a shorter bound" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,X>(p:*mut (dyn T<O=X>+'a)) {g(p)} trait T{type O;} fn g<'b,X>(p:*mut (dyn T<O=X>+'b)){}", 0 },
+        .{ "fn f<'a,'b>(p:*mut (dyn T+'a))->*mut (dyn T+'b) where 'a:'b {p} trait T{}", 0 },
+        .{ "fn f<'a,'b>(p:*const (dyn T+'a))->*const (dyn T+'b) where 'a:'b {p} trait T{}", 0 },
+        .{ "fn f<'a,'b>(p:*mut (dyn T+'a))->*mut (dyn T+'b) {p} trait T{}", 1 },
+        .{ "fn f<'a,'b>(p:*mut *mut (dyn T+'a))->*mut *mut (dyn T+'b) where 'a:'b {p} trait T{}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
