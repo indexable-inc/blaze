@@ -245,7 +245,7 @@ const State = struct {
         // A statement keeps its group: no `;` has to follow it.
         const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
         var marker = try s.mark(i);
-        marker.forward_only = grouping == .forward;
+        marker.wrap = if (f.kind == .stmt) .statement else if (grouping == .forward) .forward else .syntax;
         if (grouped) try s.append(.open_none, .empty, marker);
         // Of a tree in delimiters, those and not what is inside.
         if (start < end and (f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare))) {
@@ -257,8 +257,16 @@ const State = struct {
         var enclosed: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
+<<<<<<< HEAD
             if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate(k);
             if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).forward_only) continue;
+||||||| 7547f3fb3b
+            if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
+            if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).forward_only) continue;
+=======
+            if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
+            if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).wrap == .forward) continue;
+>>>>>>> rust/body-1221
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
                 var origin = s.input.origin(k + 1);
                 if (k + 3 >= end) origin.spacing = .alone;

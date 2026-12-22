@@ -101,14 +101,18 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
     defer scratch.deinit(a);
     var consumed: usize = 0;
     var written: usize = 0;
-    while (true) : (written += 1) {
+    // The arguments of a macro call end here. Its matcher needs the groups that a parser does not.
+    var arguments: usize = 0;
+    while (true) : (written +%= 1) {
         while (try stack.pop(consumed)) |end| {
+            if (end.delimiter == .none) continue;
             from[written] = try originFor(spans, end.close);
             tags[written] = switch (end.delimiter) {
                 .paren => .r_paren,
                 .brace => .r_brace,
                 .bracket => .r_bracket,
-                .none => .close_none,
+                .fragment => .close_none,
+                .none => unreachable,
             };
             text[written] = .empty;
             written += 1;
@@ -203,13 +207,24 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 text[written] = .empty;
             },
             .group => |g| {
-                try stack.push(g, consumed, count);
-                from[written] = try originFor(spans, g.open);
+                const origin = try originFor(spans, g.open);
+                var group = g;
+                if (g.delimiter == .fragment and origin.wrap == .forward and consumed > arguments) group.delimiter = .none;
+                try stack.push(group, consumed, count);
+                if (group.delimiter == .none) {
+                    // The loop counts one token for each tree, and this has none.
+                    written -%= 1;
+                    continue;
+                }
+                const called = written > 0 and (tags[written - 1] == .bang or (written > 1 and tt.ident(tags[written - 1]) and tags[written - 2] == .bang));
+                if (g.delimiter != .fragment and called and consumed > arguments) arguments = stack.entries[stack.depth - 1].end;
+                from[written] = origin;
                 tags[written] = switch (g.delimiter) {
                     .paren => .l_paren,
                     .brace => .l_brace,
                     .bracket => .l_bracket,
-                    .none => .open_none,
+                    .fragment => .open_none,
+                    .none => unreachable,
                 };
                 text[written] = .empty;
             },
@@ -267,6 +282,62 @@ test "rust.host literal spellings and joint operator origins" {
     try t.expectEqualSlices(TokenTag, &.{ .shr_eq, .slash, .slash, .lifetime, .eof }, out.tags);
     try t.expectEqualStrings("'a", symbols.get(out.text.at(3)));
     try t.expect(out.origin.at(1).joint and !out.origin.at(0).joint);
+}
+
+test "rust.host a parser sees through the groups that a program made or handed back" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    const root = Tokens.Origin{ .context = .root, .edition = .rust2021, .span = .{ .buffer = @fromBackingInt(0), .token = 0 } };
+    var forward = root;
+    forward.wrap = .forward;
+    const Way = enum { untouched, rebuilt };
+    // Braces of the source stand for `$e:expr`, or for `$v:vis` if `forward`.
+    for ([_]struct { Way, bool, S, []const TokenTag }{
+        .{ .untouched, false, "{a}", &.{ .open_none, .ident, .close_none } },
+        .{ .rebuilt, false, "{a}", &.{.ident} },
+        .{ .rebuilt, false, "{}", &.{} },
+        // Only the outer trees were taken from the stream.
+        .{ .rebuilt, false, "{{a}} [{a}]", &.{ .open_none, .ident, .close_none, .l_bracket, .open_none, .ident, .close_none, .r_bracket } },
+        .{ .untouched, true, "{pub} a", &.{ .kw_pub, .ident } },
+        .{ .untouched, true, "{} a", &.{.ident} },
+        .{ .untouched, true, "m!({pub}); {pub}", &.{ .ident, .bang, .l_paren, .open_none, .kw_pub, .close_none, .r_paren, .semi, .kw_pub } },
+        .{ .untouched, true, "m! n [{a}] {a}", &.{ .ident, .bang, .ident, .l_bracket, .open_none, .ident, .close_none, .r_bracket, .ident } },
+    }) |row| {
+        const way, const forwards, const source, const want = row;
+        errdefer std.debug.print("{t} {s}\n", .{ way, source });
+        const view = try tt.lex(a, symbols, source, .rust2021);
+        for (@constCast(view.tokens.tags)) |*tag| tag.* = switch (tag.*) {
+            .l_brace => .open_none,
+            .r_brace => .close_none,
+            else => |x| x,
+        };
+        const spans = try a.alloc(InputSpan, view.tokens.tags.len - 1);
+        for (spans, view.tokens.tags[0..spans.len]) |*span, tag| {
+            const id: b.Span = @fromBackingInt(@as(u32, if (forwards and tag == .open_none) 2 else 1));
+            span.* = .{ .token = id, .entire = id };
+        }
+        var s = @import("server.zig").Server{ .a = a, .spans = &.{}, .unplaced = 2 };
+        const groups = @import("groups.zig");
+        var id = try groups.input(&s, try input(try a.alloc(u8, 4096), view, 0, spans));
+        if (way == .rebuilt) {
+            const request = try a.alloc(u8, 4096);
+            var w = b.Writer{ .rest = request };
+            try w.number(u8, @backingInt(@import("server.zig").Op.ts_into_trees));
+            try w.handle(id);
+            const trees = (try s.dispatch(request[0..5], try a.alloc(u8, 4096)))[1..];
+            w = .{ .rest = request };
+            try w.number(u8, @backingInt(@import("server.zig").Op.ts_concat_trees));
+            try w.flag(true);
+            const answer = try s.dispatch(try std.mem.concat(a, u8, &.{ request[0..2], trees }), try a.alloc(u8, 4096));
+            id = @fromBackingInt(std.mem.readInt(u32, answer[1..5], .little));
+        }
+        const out = try tokens(a, symbols, try groups.encode(&s, try a.alloc(u8, 4096), try s.finish(id)), &.{ root, forward }, root);
+        try t.expectEqualSlices(TokenTag, want, out.tags[0 .. out.tags.len - 1]);
+    }
 }
 
 test "rust.host $crate keeps its macro, and a written crate has none" {
@@ -367,7 +438,7 @@ pub fn input(storage: []u8, view: tt.View, start: u32, spans: []const InputSpan)
                     .l_paren => .paren,
                     .l_brace => .brace,
                     .l_bracket => .bracket,
-                    .open_none => .none,
+                    .open_none => .fragment,
                     else => return error.InvalidMacroRange,
                 },
                 .stream = if (close == i + 1) null else @fromBackingInt(1),

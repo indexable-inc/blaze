@@ -28,7 +28,13 @@ const Emit = struct {
             // Preserve its precedence when the synthesized header is lexed.
             switch (e.v.tokens.tags[i]) {
                 .open_none, .close_none => |tag| {
+<<<<<<< HEAD
                     if (e.v.origin(i).forward_only or e.v.mate(i) < start or e.v.mate(i) >= end) continue;
+||||||| 7547f3fb3b
+                    if (e.v.origin(i).forward_only or e.v.mate[i] < start or e.v.mate[i] >= end) continue;
+=======
+                    if (e.v.origin(i).wrap != .syntax or e.v.mate[i] < start or e.v.mate[i] >= end) continue;
+>>>>>>> rust/body-1221
                     try e.out.append(e.a, if (tag == .open_none) '(' else ')');
                 },
                 else => try e.token(i),

@@ -525,7 +525,7 @@ const Projection = struct {
 
     fn wrapper(v: View, i: u32) bool {
         const tag = v.tokens.tags[i];
-        return (tag == .open_none or tag == .close_none) and v.origin(i).forward_only;
+        return (tag == .open_none or tag == .close_none) and v.origin(i).wrap != .syntax;
     }
 
     fn init(a: A, v: View, first: u32, last: u32) !Projection {

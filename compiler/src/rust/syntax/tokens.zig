@@ -90,6 +90,15 @@ pub const Tokens = struct {
         captured,
     };
 
+    pub const Wrap = enum(u2) {
+        /// It holds an operand together: the parser reads it.
+        syntax,
+        /// Only a matcher needs it. Syntax outside of a macro's arguments never has it.
+        forward,
+        /// It ends a statement, after which no `;` has to follow. A matcher sees through it as through `forward`.
+        statement,
+    };
+
     pub const Origin = struct {
         context: ids.Context,
         span: ids.Span,
@@ -99,8 +108,8 @@ pub const Tokens = struct {
         joint: bool = false,
         /// What `stringify!` knows of the space before the next token, of any kind.
         spacing: Spacing = .alone,
-        /// Invisible group required during matching but transparent in parsed output.
-        forward_only: bool = false,
+        /// What an `open_none` or `close_none` is for.
+        wrap: Wrap = .syntax,
         /// A `$crate`. A matcher does not take a written `crate` for it.
         dollar: bool = false,
         /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
