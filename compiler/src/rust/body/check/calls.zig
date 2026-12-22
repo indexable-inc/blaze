@@ -1075,6 +1075,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
 
 /// Record the steps from the receiver to the method that was found.
 fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !T {
+    try assoc.destructor(c, e, p.candidate.parent);
     const base = chain[chain.len - 1];
     const kind = c.ts.get(base);
     const array: ?T = if (chain.len > 1 and c.ts.tag(chain[chain.len - 2]) == .array) chain[chain.len - 2] else null;
