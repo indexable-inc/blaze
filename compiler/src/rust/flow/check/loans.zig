@@ -7,6 +7,10 @@
 //! position of its type, or the caller could keep it. It ends early where the
 //! reference that its path goes through is overwritten. A local is live while
 //! it can be used, and for what its destructor looks at while it can be ended.
+//!
+//! What holds at one point is a set of loans, so a body with n points and n loans has n*n bits of them.
+//! No two loans need each other's bits. A large body is therefore judged for one batch of its loans
+//! after another, and each batch takes only as many as fit in a fixed amount of memory.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
@@ -35,6 +39,8 @@ pub const Loans = union(enum) { accepted, fault: Fault, gap: anyerror };
 const Node = constrain.Node;
 const Origin = @FieldType(Fault, "origin");
 const none = std.math.maxInt(u32);
+/// Words that a batch can take for the loans at the nodes or the blocks. In a test, hundreds of loans are many.
+const room = if (@import("builtin").is_test) 1 << 8 else 1 << 20;
 const Link = struct { to: u32, next: u32, guess: bool = false };
 /// `unwritten`: what a call along this edge did not fill, for it panicked.
 const Edge = struct { from: u32, to: u32, unwritten: ?g.Local = null };
@@ -197,7 +203,11 @@ fn Analysis(comptime Q: type) type {
         /// Set inclusions by source.
         heads: []u32 = &.{},
         flows: std.ArrayList(Link) = .empty,
+        /// The nodes behind each source that `leads` was asked about, one bit each, until `flows` grows.
+        behind: IdMap(Node, []u64) = .empty,
         places: std.ArrayList(Origin) = .empty,
+        /// While a batch is judged, its loans that reach each node. Then the caller's lifetimes that do, and in
+        /// the last bit whether any loan does.
         sets: []u64 = &.{},
         width: usize = 0,
         queued: []bool = &.{},
@@ -210,8 +220,19 @@ fn Analysis(comptime Q: type) type {
         came: []u32 = &.{},
         walk: std.ArrayList(Node) = .empty,
 
-        // Which loans hold where. A slot is a local that can be used, or one that can be ended.
+        // Which loans hold where. A slot is a local that can be used, or one that can be ended. A loan's
+        // number here is its place in the batch.
 
+        /// Lives as long as one batch.
+        pool: std.heap.ArenaAllocator,
+        batch: []const Loan = &.{},
+        /// The loans before the batch.
+        base: u32 = 0,
+        /// The event that `forward` looks at.
+        looked: u32 = 0,
+        /// The nodes behind each local while it can be used, and those behind each of `ended`.
+        behind_use: []g.Range = &.{},
+        behind_end: []g.Range = &.{},
         slots: std.ArrayList(Slot) = .empty,
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
@@ -548,21 +569,16 @@ fn Analysis(comptime Q: type) type {
             return s.sets[@as(usize, n) * s.width ..][0..s.width];
         }
         fn prepare(s: *S) !void {
-            s.width = (s.loans.items.len + s.c.rigid.items.len + 63) / 64;
             s.heads = try s.a.alloc(u32, s.c.nodes);
             @memset(s.heads, none);
             s.queued = try s.a.alloc(bool, s.c.nodes);
             @memset(s.queued, false);
-            try s.restart(true);
         }
-        fn restart(s: *S, guesses: bool) !void {
-            const size = try std.math.mul(usize, s.width, s.c.nodes);
-            // One loan per word of a large body: refuse before it turns quadratic.
-            if (size > 1 << 23) return error.GapLoanCount;
-            s.sets = try s.a.alloc(u64, size);
+        /// Starts with nothing at any node.
+        fn restart(s: *S, a: A, bits: usize) !void {
+            s.width = (bits + 63) / 64;
+            s.sets = try a.alloc(u64, try std.math.mul(usize, s.width, s.c.nodes));
             @memset(s.sets, 0);
-            for (s.loans.items, 0..) |loan, i| if (guesses or loan.region != constrain.unknown) try s.start(loan.region, i);
-            for (s.c.rigid.items, s.loans.items.len..) |r, i| try s.start(r.node, i);
         }
         fn start(s: *S, n: Node, bit: usize) !void {
             s.set(n)[bit / 64] |= @as(u64, 1) << @truncate(bit);
@@ -574,15 +590,13 @@ fn Analysis(comptime Q: type) type {
             try s.work.append(s.a, n);
         }
 
-        /// Sets only grow, so later constraints continue from the earlier ones.
         fn add(s: *S, edges: []const constrain.Edge) !void {
+            s.behind.clearRetainingCapacity();
             for (edges) |e| {
                 try s.flows.append(s.a, .{ .to = e.to, .next = s.heads[e.from], .guess = e.guess or e.from == constrain.unknown or e.to == constrain.unknown });
                 try s.places.append(s.a, e.at);
                 s.heads[e.from] = @intCast(s.flows.items.len - 1);
-                try s.wake(e.from);
             }
-            try s.spread(true);
         }
         fn spread(s: *S, guesses: bool) !void {
             while (s.work.pop()) |n| {
@@ -665,6 +679,28 @@ fn Analysis(comptime Q: type) type {
             }
             return null;
         }
+        /// Whether `proven` has an answer. One walk answers for every target.
+        fn leads(s: *S, from: Node, to: Node) !bool {
+            const known = try s.behind.getOrPut(s.a, from);
+            if (!known.found_existing) {
+                const seen = try s.a.alloc(u64, (s.c.nodes + 63) / 64);
+                @memset(seen, 0);
+                known.value_ptr.* = seen;
+                std.debug.assert(s.work.items.len == 0);
+                try s.work.append(s.a, from);
+                while (s.work.pop()) |n| {
+                    var next = s.heads[n];
+                    while (next != none) : (next = s.flows.items[next].next) {
+                        const m = s.flows.items[next].to;
+                        const bit = @as(u64, 1) << @truncate(m);
+                        if (m == from or seen[m / 64] & bit != 0 or s.flows.items[next].guess) continue;
+                        seen[m / 64] |= bit;
+                        try s.work.append(s.a, m);
+                    }
+                }
+            }
+            return known.value_ptr.*[to / 64] >> @truncate(to) & 1 != 0;
+        }
         const Part = union(enum) { rigid: usize, node: Node };
         fn promise(s: *S, i: usize) []u64 {
             return s.promised[i * s.span ..][0..s.span];
@@ -686,19 +722,19 @@ fn Analysis(comptime Q: type) type {
         /// outlive it also reaches it, the projection that holds it included, so `contents` cannot tell.
         fn sameAs(s: *S, n: Node, i: usize, above: usize) error{OutOfMemory}!bool {
             const got = s.set(n);
-            for (s.c.rigid.items, s.loans.items.len.., 0..) |r, bit, k| {
-                if (r.subject != null or r.args != null or r.placeholder or got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (try s.outlives(k, i, above + 1) and try s.proven(n, r.node) != null) return true;
+            for (s.c.rigid.items, 0..) |r, k| {
+                if (r.subject != null or r.args != null or r.placeholder or got[k / 64] >> @truncate(k) & 1 == 0) continue;
+                if (try s.outlives(k, i, above + 1) and try s.leads(n, r.node)) return true;
             }
             return false;
         }
         /// Whether all that reaches `n` outlives rigid `i`. That `j` does is what is asked.
         fn contents(s: *S, n: Node, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
             const got = s.set(n);
-            const loans = s.loans.items.len;
-            for (0..loans + s.c.rigid.items.len) |bit| {
-                if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (bit < loans or bit == loans + j or !try s.outlives(bit - loans, i, above + 1)) return false;
+            const loan = s.c.rigid.items.len;
+            for (0..loan + 1) |k| {
+                if (got[k / 64] >> @truncate(k) & 1 == 0) continue;
+                if (k == loan or k == j or !try s.outlives(k, i, above + 1)) return false;
             }
             return true;
         }
@@ -708,7 +744,7 @@ fn Analysis(comptime Q: type) type {
             if (s.c.own_hidden.len == 0) return false;
             const rigid = s.c.rigid.items;
             const x = try s.outside(from) orelse try s.outside(try s.longest(from) orelse return false) orelse return false;
-            const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
+            const sure = try s.leads(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node);
             if (try s.outside(to)) |y| {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                 return true;
@@ -767,7 +803,7 @@ fn Analysis(comptime Q: type) type {
                 const n = k.re_infer.id;
                 if (n == constrain.static) return .re_static;
                 for (w.s.c.rigid.items, 0..) |r, i| {
-                    if (r.subject != null or r.node != n and (try w.s.proven(n, r.node) == null or try w.s.proven(r.node, n) == null)) continue;
+                    if (r.subject != null or r.node != n and (!try w.s.leads(n, r.node) or !try w.s.leads(r.node, n))) continue;
                     const e = try w.s.outside(i) orelse continue;
                     return w.ts.make(.{ .re_infer = .{ .id = e.code() orelse continue } });
                 }
@@ -780,10 +816,8 @@ fn Analysis(comptime Q: type) type {
         fn follows(s: *S, j: usize, got: []const u64) !bool {
             const rigid = s.c.rigid.items;
             if (rigid[j].subject == null) return false;
-            const loans = s.loans.items.len;
             for (rigid, 0..) |r, k| {
-                const bit = loans + k;
-                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and try s.outlives(j, k, 0)) return true;
+                if (r.subject == null and got[k / 64] >> @truncate(k) & 1 != 0 and try s.outlives(j, k, 0)) return true;
             }
             return false;
         }
@@ -791,12 +825,10 @@ fn Analysis(comptime Q: type) type {
         /// Whether each lifetime of the caller got only what may outlive it.
         fn holdsAll(s: *S) !bool {
             const rigid = s.c.rigid.items;
-            const loans = s.loans.items.len;
             for (0..rigid.len + 1) |i| {
                 const got = s.set(if (i == rigid.len) constrain.static else rigid[i].node);
                 for (0..rigid.len) |j| {
-                    const bit = loans + j;
-                    if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
+                    if (got[j / 64] >> @truncate(j) & 1 == 0) continue;
                     if (try s.outlives(j, i, 0)) continue;
                     if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
@@ -812,17 +844,16 @@ fn Analysis(comptime Q: type) type {
             if (last == 0) return true;
             const mask = try s.a.alloc(u64, s.width);
             @memset(mask, 0);
-            for (rigid, loans..) |r, bit| if (r.placeholder) {
+            for (rigid, 0..) |r, bit| if (r.placeholder) {
                 mask[bit / 64] |= @as(u64, 1) << @truncate(bit);
             };
             var next: usize = 0;
             for (0..rigid[last - 1].node) |n| {
                 while (rigid[next].node <= n) : (next += 1) if (rigid[next].placeholder) {
-                    const bit = loans + next;
-                    mask[bit / 64] &= ~(@as(u64, 1) << @truncate(bit));
+                    mask[next / 64] &= ~(@as(u64, 1) << @truncate(next));
                 };
                 for (s.set(@intCast(n)), mask, 0..) |word, m, i| if (word & m != 0) {
-                    const r = rigid[i * 64 + @ctz(word & m) - loans];
+                    const r = rigid[i * 64 + @ctz(word & m)];
                     if (r.strict) try s.blame(.lifetime, r.node, @intCast(n));
                     return false;
                 };
@@ -833,7 +864,6 @@ fn Analysis(comptime Q: type) type {
         /// Whether one lifetime of the choice, or `'static`, is outlived by all that reaches the node.
         fn chooses(s: *S, x: constrain.Choice) !bool {
             const rigid = s.c.rigid.items;
-            const loans = s.loans.items.len;
             const got = s.set(x.node);
             var worst: ?usize = null;
             next: for (0..x.from.len + 1) |i| {
@@ -841,8 +871,7 @@ fn Analysis(comptime Q: type) type {
                     if (r.node == x.from[i]) break j;
                 } else if (x.from[i] == constrain.static) rigid.len else continue;
                 for (0..rigid.len) |j| {
-                    const bit = loans + j;
-                    if (got[bit / 64] >> @truncate(bit) & 1 == 0 or try s.outlives(j, to, 0)) continue;
+                    if (got[j / 64] >> @truncate(j) & 1 == 0 or try s.outlives(j, to, 0)) continue;
                     worst = j;
                     continue :next;
                 }
@@ -864,57 +893,58 @@ fn Analysis(comptime Q: type) type {
                 entry.value_ptr.* = seen.items;
             };
         }
-        fn arrange(s: *S) !void {
-            s.words = (s.loans.items.len + 63) / 64;
-            const n = s.b.locals.len;
-            s.used = try s.a.alloc(u32, n);
-            s.dropped = try s.a.alloc(u32, n);
-            @memset(s.used, none);
-            @memset(s.dropped, none);
-            for (s.c.locals, 0..) |t, l| {
+        /// What every batch needs.
+        fn layout(s: *S) !void {
+            s.behind_use = try s.a.alloc(g.Range, s.c.locals.len);
+            s.behind_end = try s.a.alloc(g.Range, s.ended.count());
+            for (s.c.locals, s.behind_use, 0..) |t, *range, l| {
                 const from = s.nodes.items.len;
                 // The caller chooses what it does with the result.
                 for (try if (l == 0) s.c.all(t) else s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
+                range.* = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) };
             }
-            s.drops = @intCast(s.slots.items.len);
-            for (s.ended.keys(), s.ended.values()) |l, seen| {
-                if (s.used[@backingInt(l)] == none) continue;
+            for (s.ended.values(), s.behind_end) |seen, *range| {
                 const from = s.nodes.items.len;
                 for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[@backingInt(l)], l, from);
+                range.* = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) };
             }
-            const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
-            if (states > 1 << 23 or try std.math.mul(usize, s.slots.items.len, s.words) > 1 << 23) return error.GapLoanCount;
-
+            s.used = try s.a.alloc(u32, s.b.locals.len);
+            s.dropped = try s.a.alloc(u32, s.b.locals.len);
             s.under = try s.a.alloc(u32, s.steps.items.len);
+            try s.sort();
+        }
+        fn arrange(s: *S) !void {
+            s.words = s.width;
+            s.slots.clearRetainingCapacity();
+            @memset(s.used, none);
+            @memset(s.dropped, none);
+            for (s.behind_use, s.used, 0..) |range, *out, l| try s.slot(out, @fromBackingInt(@as(u32, @intCast(l))), range);
+            s.drops = @intCast(s.slots.items.len);
+            for (s.ended.keys(), s.behind_end) |l, range| {
+                if (s.used[@backingInt(l)] != none) try s.slot(&s.dropped[@backingInt(l)], l, range);
+            }
+            s.below.clearRetainingCapacity();
             @memset(s.under, none);
-            for (s.loans.items, 0..) |loan, i| {
+            for (s.batch, 0..) |loan, i| {
                 var at = loan.path;
                 while (at != none) : (at = s.steps.items[at].parent) {
                     try s.below.append(s.a, .{ .to = @intCast(i), .next = s.under[at] });
                     s.under[at] = @intCast(s.below.items.len - 1);
                 }
             }
-            try s.sort();
             try s.liveness();
         }
-        /// A slot for the nodes from `from` on, when a loan reaches one.
-        fn slot(s: *S, out: *u32, l: g.Local, from: usize) !void {
-            for (s.nodes.items[from..]) |n| {
+        /// A slot for these nodes, when a loan reaches one.
+        fn slot(s: *S, out: *u32, l: g.Local, range: g.Range) !void {
+            for (s.nodes.items[range.start..][0..range.len]) |n| {
                 if (s.reached(n)) break;
-            } else return s.nodes.shrinkRetainingCapacity(from);
+            } else return;
             out.* = @intCast(s.slots.items.len);
-            try s.slots.append(s.a, .{ .local = l, .nodes = .{ .start = @intCast(from), .len = @intCast(s.nodes.items.len - from) } });
+            try s.slots.append(s.a, .{ .local = l, .nodes = range });
         }
         fn reached(s: *S, n: Node) bool {
-            for (s.set(n)[0..s.words], 0..) |word, i| if (word & s.loanBits(i) != 0) return true;
+            for (s.set(n)) |word| if (word != 0) return true;
             return false;
-        }
-        /// The bits of loans in word `i` of a set.
-        fn loanBits(s: *S, i: usize) u64 {
-            const left = s.loans.items.len - 64 * i;
-            return if (left >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @truncate(left)) - 1;
         }
 
         /// The reached blocks, each before its successors where no loop forbids it.
@@ -948,10 +978,10 @@ fn Analysis(comptime Q: type) type {
 
         fn liveness(s: *S) !void {
             const width = (s.slots.items.len + 63) / 64;
-            const out = try s.a.alloc(u64, width * s.blocks.len);
+            const out = try s.pool.allocator().alloc(u64, width * s.blocks.len);
             @memset(out, 0);
-            s.entries = try s.a.alloc(u64, width * s.blocks.len);
-            const state = try s.a.alloc(u64, width);
+            s.entries = try s.pool.allocator().alloc(u64, width * s.blocks.len);
+            const state = try s.pool.allocator().alloc(u64, width);
             for (s.order.items) |i| {
                 s.blocks[i].queued = true;
                 try s.work.append(s.a, i);
@@ -978,6 +1008,11 @@ fn Analysis(comptime Q: type) type {
             while (i != block.first) {
                 i -= 1;
                 const ev = &s.events.items[i];
+                // The batch before left its own.
+                ev.use_ends = false;
+                ev.use_starts = false;
+                ev.drop_ends = false;
+                ev.drop_starts = false;
                 const u = s.used[@backingInt(ev.local)];
                 const d = s.dropped[@backingInt(ev.local)];
                 if (u != none) {
@@ -1008,13 +1043,14 @@ fn Analysis(comptime Q: type) type {
         }
 
         /// The first conflict with the loans that reach each node now.
-        fn decide(s: *S) !?Fault {
+        fn decide(s: *S) !?Conflict {
             const n = s.words;
+            const a = s.pool.allocator();
             s.off.clearRetainingCapacity();
             s.lost.clearRetainingCapacity();
             s.open = 0;
             s.kept = 0;
-            s.rows = try s.a.alloc(u64, s.slots.items.len * n);
+            s.rows = try a.alloc(u64, s.slots.items.len * n);
             @memset(s.rows, 0);
             for (s.slots.items, 0..) |x, i| for (s.nodes.items[x.nodes.start..][0..x.nodes.len]) |node| s.gather(s.row(i), node);
             s.pinned = .{ .words = try s.zeros(n) };
@@ -1022,7 +1058,7 @@ fn Analysis(comptime Q: type) type {
             s.gather(s.pinned, constrain.unknown);
             for (s.c.rigid.items) |r| s.gather(s.pinned, r.node);
 
-            s.holders = try s.a.alloc(u32, s.loans.items.len);
+            s.holders = try a.alloc(u32, s.batch.len);
             for (s.holders, 0..) |*count, i| count.* = @intFromBool(s.pinned.has(i));
             const slots = (s.slots.items.len + 63) / 64;
             s.on = .{ .words = try s.zeros(slots) };
@@ -1061,21 +1097,21 @@ fn Analysis(comptime Q: type) type {
                     }
                 }
             }
-            s.totals = try s.a.alloc(Totals, s.steps.items.len);
+            s.totals = try a.alloc(Totals, s.steps.items.len);
             @memset(s.totals.?, .{});
-            for (s.order.items) |i| {
+            for (s.order.items, 0..) |i, at| {
                 @memcpy(state, in[i * width ..][0..width]);
-                if (try s.forward(i)) |f| return f;
+                if (try s.forward(i)) |f| return .{ .block = @intCast(at), .event = s.looked, .fault = f };
             }
             return null;
         }
         fn zeros(s: *S, n: usize) ![]u64 {
-            const out = try s.a.alloc(u64, n);
+            const out = try s.pool.allocator().alloc(u64, n);
             @memset(out, 0);
             return out;
         }
         fn gather(s: *S, to: Set, n: Node) void {
-            for (to.words, s.set(n)[0..s.words], 0..) |*x, word, i| x.* |= word & s.loanBits(i);
+            for (to.words, s.set(n)) |*x, word| x.* |= word;
         }
 
         fn forward(s: *S, i: u32) !?Fault {
@@ -1093,7 +1129,8 @@ fn Analysis(comptime Q: type) type {
             it = s.scope.iterate();
             while (it.next()) |l| if (s.holders[l] == 0) s.scope.put(l, false) else s.tally(l, true);
 
-            for (s.events.items[block.first..block.end]) |ev| {
+            for (s.events.items[block.first..block.end], block.first..) |ev, at| {
+                s.looked = @intCast(at);
                 if (try s.apply(ev)) |f| return f;
                 if (!ev.last) continue;
                 try s.settle();
@@ -1146,11 +1183,13 @@ fn Analysis(comptime Q: type) type {
             const d = s.dropped[l];
             switch (ev.access) {
                 .issue => {
-                    const held = s.holders[ev.path] != 0;
-                    if (held and s.scope.has(ev.path)) s.tally(ev.path, false);
-                    s.scope.put(ev.path, true);
-                    s.active.put(ev.path, false);
-                    if (held) s.tally(ev.path, true) else try s.lost.append(s.a, ev.path);
+                    const id = ev.path -% s.base;
+                    if (id >= s.batch.len) return null;
+                    const held = s.holders[id] != 0;
+                    if (held and s.scope.has(id)) s.tally(id, false);
+                    s.scope.put(id, true);
+                    s.active.put(id, false);
+                    if (held) s.tally(id, true) else try s.lost.append(s.a, id);
                 },
                 .write, .live, .dead => {
                     try s.settle();
@@ -1191,18 +1230,27 @@ fn Analysis(comptime Q: type) type {
 
         /// The first use of its temporary makes a two-phase loan exclusive.
         fn activate(s: *S, ev: Event) !?Fault {
-            var id = s.reserved[@backingInt(ev.local)];
-            while (id != none) {
-                const loan = s.loans.items[id];
-                defer id = loan.next;
-                if (!s.scope.has(id) or s.active.has(id)) continue;
-                const held = s.holders[id] != 0;
-                if (held) s.tally(id, false);
-                s.scope.put(id, false);
-                const other = s.clash(loan.place, loan.path, .deep, .any);
-                s.scope.put(id, true);
-                s.active.put(id, true);
-                if (held) s.tally(id, true);
+            var next = s.reserved[@backingInt(ev.local)];
+            while (next != none) {
+                const loan = s.loans.items[next];
+                const id = next -% s.base;
+                next = loan.next;
+                const other = if (id >= s.batch.len)
+                    // Its own batch knows whether it is in scope. A temporary has one use, so to ask at
+                    // each is to ask at the first.
+                    s.clash(loan.place, loan.path, .deep, .any)
+                else own: {
+                    if (!s.scope.has(id) or s.active.has(id)) continue;
+                    const held = s.holders[id] != 0;
+                    if (held) s.tally(id, false);
+                    s.scope.put(id, false);
+                    defer {
+                        s.scope.put(id, true);
+                        s.active.put(id, true);
+                        if (held) s.tally(id, true);
+                    }
+                    break :own s.clash(loan.place, loan.path, .deep, .any);
+                };
                 if (other) |x| return .{ .code = switch (s.class(x)) {
                     .shared => .conflict,
                     .fake => .tested,
@@ -1213,7 +1261,7 @@ fn Analysis(comptime Q: type) type {
         }
 
         fn class(s: *S, id: u32) Class {
-            return switch (s.loans.items[id].kind) {
+            return switch (s.batch[id].kind) {
                 .shared => .shared,
                 .fake => .fake,
                 .mutable, .unique_capture => .exclusive,
@@ -1223,7 +1271,7 @@ fn Analysis(comptime Q: type) type {
         /// Adds or removes a loan in scope with a holder.
         fn tally(s: *S, id: u32, plus: bool) void {
             const totals = s.totals orelse return;
-            const loan = s.loans.items[id];
+            const loan = s.batch[id];
             const d: u32 = if (plus) 1 else std.math.maxInt(u32);
             if (!loan.through) {
                 s.open +%= d;
@@ -1271,7 +1319,7 @@ fn Analysis(comptime Q: type) type {
                     .reserved => if (against == .exclusive) continue,
                     .exclusive => {},
                 }
-                const loan = &s.loans.items[id];
+                const loan = &s.batch[id];
                 if (!s.meets(loan.place, p, depth, loan.kind == .fake)) continue;
                 // A loan that something holds says more.
                 if (loan.kind != .fake) return id;
@@ -1358,37 +1406,76 @@ fn Analysis(comptime Q: type) type {
             }
             var it = s.scope.iterate();
             while (it.next()) |id| {
-                if (s.holders[id] == 0 or s.loans.items[id].through) continue;
+                if (s.holders[id] == 0 or s.batch[id].through) continue;
                 if (!unwinds or s.pinned.has(id)) return s.outlived(id);
             }
             unreachable;
         }
         fn outlived(s: *S, id: u32) Fault {
             const u = s.used[0];
-            const l = @backingInt(s.loans.items[id].place.local);
+            const l = @backingInt(s.batch[id].place.local);
             const temporary = l > s.b.args and s.b.locals[l].name == .empty;
             const returned = u != none and s.row(u).has(id);
-            return .{ .code = if (returned) .escape else if (temporary) .temporary else .dangling, .origin = s.loans.items[id].origin };
+            return .{ .code = if (returned) .escape else if (temporary) .temporary else .dangling, .origin = s.batch[id].origin };
         }
 
+        const Conflict = struct {
+            block: u32,
+            event: u32,
+            fault: Fault,
+
+            /// Whether one batch of all loans would have met `c` and not `other`. Of the loans that meet
+            /// one event the last counts, and one that something holds before any other.
+            fn first(c: Conflict, other: Conflict) bool {
+                if (c.block != other.block) return c.block < other.block;
+                if (c.event != other.event) return c.event < other.event;
+                return c.fault.code != .tested or other.fault.code == .tested;
+            }
+        };
         fn judge(s: *S) !Loans {
-            if (s.loans.items.len == 0) return .accepted;
+            const all = s.loans.items;
+            if (all.len == 0) return .accepted;
             if (s.refusal) |e| return .{ .gap = e };
-            try s.arrange();
-            const first = try s.decide() orelse {
-                // A placeholder is any lifetime, and no loan lives that long.
-                for (s.c.rigid.items) |r| if (r.placeholder and s.reached(r.node)) return .{ .gap = error.GapPlaceholderLoan };
-                return if (s.refusal) |e| .{ .gap = e } else .accepted;
-            };
-            if (!s.reached(constrain.unknown)) for (s.flows.items) |link| {
-                if (link.guess) break;
-            } else return .{ .fault = first };
-            // A conflict counts only when no guess was needed to find it.
-            const sets = s.sets;
-            defer s.sets = sets;
-            try s.restart(false);
-            try s.spread(false);
-            return if (try s.decide()) |f| .{ .fault = f } else .{ .gap = error.GapLoanGuess };
+            try s.layout();
+            const most = 64 * std.math.clamp(room / @max(s.c.nodes, 2 * s.blocks.len), 1, (all.len + 63) / 64);
+            const guessed = for (s.flows.items) |link| {
+                if (link.guess) break true;
+            } else false;
+            var conflict: ?Conflict = null;
+            var gap: ?anyerror = null;
+            var from: usize = 0;
+            while (from < all.len) : (from += most) {
+                _ = s.pool.reset(.retain_capacity);
+                s.base = @intCast(from);
+                s.batch = all[from..@min(from + most, all.len)];
+                try s.carry(true);
+                try s.arrange();
+                const found = try s.decide() orelse {
+                    // A placeholder is any lifetime, and no loan lives that long.
+                    for (s.c.rigid.items) |r| if (r.placeholder and s.reached(r.node)) {
+                        gap = error.GapPlaceholderLoan;
+                    };
+                    continue;
+                };
+                const sure = if (!guessed and !s.reached(constrain.unknown)) found else sure: {
+                    // A conflict counts only when no guess was needed to find it.
+                    try s.carry(false);
+                    break :sure try s.decide() orelse {
+                        gap = error.GapLoanGuess;
+                        continue;
+                    };
+                };
+                if (conflict == null or sure.first(conflict.?)) conflict = sure;
+            }
+            if (conflict) |c| return .{ .fault = c.fault };
+            if (gap == null) gap = s.refusal;
+            return if (gap) |e| .{ .gap = e } else .accepted;
+        }
+        /// Brings each loan of the batch to the nodes that it reaches.
+        fn carry(s: *S, guesses: bool) !void {
+            try s.restart(s.pool.allocator(), s.batch.len);
+            for (s.batch, 0..) |loan, i| if (guesses or loan.region != constrain.unknown) try s.start(loan.region, i);
+            try s.spread(guesses);
         }
 
         fn run(s: *S) !Proof {
@@ -1413,7 +1500,12 @@ fn Analysis(comptime Q: type) type {
             var proof: Proof = .{};
             try s.add(s.c.hard.items);
             proof.loans = try s.judge();
+            s.pool.deinit();
             try s.add(s.c.returned.items);
+            try s.restart(s.a, s.c.rigid.items.len + 1);
+            for (s.c.rigid.items, 0..) |r, i| try s.start(r.node, i);
+            for (s.loans.items) |loan| try s.start(loan.region, s.c.rigid.items.len);
+            try s.spread(true);
             proof.held = try s.holdsAll();
             proof.fault = s.fault;
             if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());
@@ -1460,6 +1552,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = .init(a, ts) },
         .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
+        .pool = .init(a),
         .at = b.blocks[0].origin,
     };
     s.c.table.erased = true;

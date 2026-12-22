@@ -152,11 +152,14 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->u8 { macro_rules! put { ($v:ident) => { let $v = 1; } } put!(n); n }", null },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },
+        .{ "fn f(){(1u8+1)+=1;}", .invalid_changed_place },
         .{ "fn f(){ unsafe { p(1u8, 2, 3.5, &4u8, 'a'); } } unsafe extern \"C\" { fn p(x: u8, ...); }", null },
         .{ "fn f(){ unsafe { p(); } } unsafe extern \"C\" { fn p(x: u8, ...); }", .variadic_argument_count },
         .{ "fn f(){ unsafe { p(1, 2.5f32); } } unsafe extern \"C\" { fn p(x: u8, ...); }", .unpromoted_variadic },
         .{ "fn f(){ unsafe { p(1, f); } } unsafe extern \"C\" { fn p(x: u8, ...); }", .unpromoted_variadic },
         .{ "fn f(x:bool)->bool {x+x}", .invalid_operand },
+        .{ "fn f(mut x:f32,y:bool){x&=y}", .assigned_operand },
+        .{ "fn f(x:u32)->u32{-x}", .unary_operand },
         .{ "fn f(x:i32){*x;}", .not_dereferencable },
         .{ "fn f(x:*const u8)->u8 {*x}", .needs_unsafe },
         .{ "fn f(x:bool)->i32 {match x {true=>1}}", .non_exhaustive },
@@ -198,7 +201,7 @@ fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, sou
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
-    errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}; ", .{f.reason});
+    errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}; ", .{q.text(f.reason)});
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
     const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
@@ -403,7 +406,7 @@ test "rust.body expanded functions use item signatures" {
         if (q.kind(d) != .fn_ and !(q.kind(d) == .assoc_fn and q.kind(q.parent(d).?) == .impl)) continue;
         errdefer {
             std.debug.print("body {s}\n", .{q.text(q.name(d))});
-            for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+            for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         }
         var b = try lower(a, &names, d, symbols);
         if (std.mem.eql(u8, q.text(q.name(d)), "generated")) {

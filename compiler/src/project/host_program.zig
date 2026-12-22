@@ -49,9 +49,10 @@ pub const Compiler = struct {
         return c.linked(a, try c.resolved(a, units, index, scripts, macros, seen), index, to);
     }
 
-    const Resolved = struct { plan: *session.Plan, front: *session.Session };
+    /// What `resolved` makes of a program. Its macros have given all they give by then.
+    pub const Resolved = struct { plan: *session.Plan, front: *session.Session };
 
-    fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen) !Resolved {
+    pub fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen) !Resolved {
         const plan = try a.create(session.Plan);
         plan.* = try .init(a, units, &.{index});
         plan.scripts = scripts;
@@ -69,7 +70,8 @@ pub const Compiler = struct {
         return .{ .plan = plan, .front = front };
     }
 
-    fn linked(c: Compiler, a: A, r: Resolved, index: usize, to: S) !?S {
+    /// Null, or why there is no program.
+    pub fn linked(c: Compiler, a: A, r: Resolved, index: usize, to: S) !?S {
         const db = try a.create(session.Database);
         db.* = try r.front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
         var why = Io.Writer.Allocating.init(a);

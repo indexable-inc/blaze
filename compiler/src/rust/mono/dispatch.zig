@@ -24,7 +24,9 @@ const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
-pub fn linkage(q: *Worker, d: Def) enum { external, weak, extern_weak, other } {
+pub const Linkage = enum { external, weak, extern_weak, other };
+
+pub fn linkage(q: *Worker, d: Def) Linkage {
     if (!has(q, d, "linkage")) return .external;
     var space: [512]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&space);
@@ -70,12 +72,30 @@ pub const Dispatch = struct {
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
+    marks: IdMap(Def, Marks) = .empty,
+    trackers: IdMap(Def, bool) = .empty,
     providers: IdMap(Symbol, Provider) = .empty,
     /// Declarations whose provider has another signature, or needs no code (null).
     forwards: IdMap(T, ?T) = .empty,
     /// Foreign declarations of a language item, which another crate defines.
     hooks: IdMap(Def, ids.Symbol) = .empty,
     indexed: bool = false,
+
+    /// What attributes say about every instance of a function.
+    pub const Marks = struct { linkage: Linkage, naked: bool };
+
+    pub fn marksOf(self: *Dispatch, queue: anytype, d: Def) !Marks {
+        const slot = try self.marks.getOrPut(queue.a, d);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .linkage = linkage(queue.q, d), .naked = queue.q.kind(d) != .closure and has(queue.q, d, "naked") };
+        return slot.value_ptr.*;
+    }
+
+    pub fn tracks(self: *Dispatch, queue: anytype, d: Def) !bool {
+        if (self.trackers.get(d)) |known| return known;
+        const answer = try tracked(queue.q, d);
+        try self.trackers.put(queue.a, d, answer);
+        return answer;
+    }
 
     /// The library's own definition of a runtime symbol that the program does not define.
     fn fallback(queue: anytype, wanted: Symbol) !Symbol {
@@ -155,7 +175,7 @@ pub const Dispatch = struct {
         const f = queue.ts.get(key).fn_def;
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn) return key;
         const replaceable: ?Symbol = if (q.node(f.def).item_fn.body == .none) null else blk: {
-            if (linkage(q, f.def) != .weak) return key;
+            if ((try self.marksOf(queue, f.def)).linkage != .weak) return key;
             break :blk try defined(q, f.def) orelse return key;
         };
         if (replaceable == null) {
@@ -202,7 +222,7 @@ pub const Dispatch = struct {
         if (callee != .constant or queue.ts.tag(callee.constant.ty) != .fn_def) return null;
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
-        if (d.crate >= queue.q.db.crates.len) return null;
+        if (d.isMade()) return null;
         return self.ruled(queue, d);
     }
 
@@ -404,7 +424,7 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
 
 /// The item of the function that a failed bounds check calls.
 pub fn boundsKey(queue: anytype) !T {
-    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0), .args = T.no_args } });
+    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(.made, 0), .args = T.no_args } });
 }
 
 /// The assertion ABI supplies length first. Rust expects index first.

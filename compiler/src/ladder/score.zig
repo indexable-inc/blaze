@@ -128,10 +128,10 @@ fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
     try w.print(", on all of these {d}", .{all});
     if (without != 0) try w.print("; apart from those, {d} without a system library of this machine, {d} of them with nothing else against them", .{ without, unharmed });
     if (away != 0) try w.print("; {d} of the scored for another system that they are for", .{away});
-    for ([_]ledger.Class{ .source, .system, .other_features }, [_]S{ "refused by its source", "for a system we do not have", "needs other features" }) |class, text| {
+    for ([_]ledger.Class{ .source, .system, .other_features, .script_features }, [_]S{ "refused by its source", "for a system we do not have", "needs other features", "with a build script that refuses its defaults here" }) |class, text| {
         const n = classes.get(class);
         if (n == 0) continue;
-        try w.print("; {d} {s} ({s}):", .{ n, text, if (class.apart()) "not in the counts" else "scored with those of docs.rs" });
+        try w.print("; {d} {s} ({s}):", .{ n, text, if (class.apart()) "not in the counts" else if (class == .script_features) "scored with other features" else "scored with those of docs.rs" });
         for (roots.keys(), roots.values()) |name, *root| if (root.age == 0 and root.class == class) try w.print(" {s}", .{name});
     }
     if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored});
@@ -192,12 +192,12 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
         }
         for (groups.keys(), groups.values()) |triple, names_here| {
             try w.print("{d} crates that have nothing for this system: {s}\n", .{ names_here.items.len, triple });
-            var workers: parts.Workers = try .init(a, io, opts.corpus, try std.fmt.allocPrint(a, "{s}.{s}", .{ file, triple }), opts.stage, opts.seconds, names_here.items.len, w);
+            var workers: parts.Workers = try .init(a, io, opts.corpus, try std.fmt.allocPrint(a, "{s}.{s}", .{ file, triple }), opts.stage, opts.limit, names_here.items.len, w);
             workers.target = triple;
             var part: ledger.Table = .initFill(.empty);
             // The library itself is scored for this machine.
             part.set(.sysroot, table.get(.sysroot));
-            parts.score(a, &workers, base, names_here.items, opts.jobs, opts.seconds, w, &part) catch |err| switch (err) {
+            parts.score(a, &workers, base, names_here.items, opts.jobs, opts.limit, w, &part) catch |err| switch (err) {
                 // The crates keep what they have here.
                 error.ScorerMadeNoProgress, error.ScorerFailed => try w.print("NOT SCORED on {s}: {t}\n", .{ triple, err }),
                 else => return err,
@@ -285,12 +285,14 @@ pub const Options = struct {
     jobs: u32,
     /// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
     stage: Stage,
+    /// What the crates and the library compile for.
+    target: S = system.here,
     /// Without it the ledger lies beside the corpus, and the one it replaces stays beside it.
     output: ?S = null,
     /// The ledger that a partial score goes on from.
     since: ?S = null,
-    /// Processor time for one crate on all rungs.
-    seconds: u32 = 20,
+    /// G instructions for one crate on all rungs.
+    limit: u32 = 300,
 };
 
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
@@ -298,7 +300,8 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const stage = opts.stage;
     const corpus = opts.corpus;
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
-    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
+    const own = std.mem.eql(u8, opts.target, system.here);
+    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
@@ -312,12 +315,14 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const dir = try std.fmt.allocPrint(a, "{s}.part", .{file});
     try w.print("Until the end, {s}/journal has the crates that are done; --plan, --slow, --rows and --since read it.\n", .{dir});
     try w.flush();
-    var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.seconds, all.len, w);
+    var workers: parts.Workers = try .init(a, io, corpus, dir, stage, opts.limit, all.len, w);
+    workers.target = opts.target;
     if (since) |*s| workers.unless = try choose(a, s, all, stage);
-    try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.seconds, w, &report.table);
+    try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
-    try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
+    // Asked about one system, a crate that is for others only is not whole.
+    if (own) try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
     const libs = report.table.getPtr(.sysroot).count();
     try w.print("{t}  {d} sysroot units  {d} roots  {d:.2} s wall", .{ builtin.mode, libs, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
@@ -325,6 +330,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
         try w.print("  {d} MiB peak RSS", .{@divTrunc(rss, if (builtin.os.tag == .macos) 1048576 else 1024)});
     } else try w.writeAll("  peak RSS unavailable");
     try w.writeByte('\n');
+    try workers.spent.print(w);
     if (since) |*s| try carry(&report.table, s, all, w);
     const cwd = Io.Dir.cwd();
     const replaced = try files.hasFile(io, file);

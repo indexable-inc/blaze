@@ -30,6 +30,7 @@ pub const MachOError = wire.Imports.Error || error{
     InvalidGlobalAlignment,
     ImageTooLarge,
     AdrpOutOfRange,
+    InvalidPatch,
     OutOfMemory,
 };
 
@@ -127,6 +128,11 @@ pub fn emitExecutable(
     return emitImage(allocator, compiled, entry_fn, identifier, null);
 }
 
+fn patchHalf(word: *[4]u8, part: ssa.Machine.Ref.Part, pc: u64, target: u64) error{InvalidPatch}!void {
+    const old = std.mem.readInt(u32, word, .little);
+    std.mem.writeInt(u32, word, aarch64.enc.half(old, part == .low, pc, target) orelse return error.InvalidPatch, .little);
+}
+
 fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8, capture: ?*DeltaLayout) MachOError![]u8 {
     const payload = compiled.asBytes();
     if (payload.len == 0) return error.EmptyImage;
@@ -144,7 +150,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const pointers = compiled.data_pointers;
     const unwinds = compiled.unwind.len != 0;
     const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections);
+    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections, compiled.libraries);
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
@@ -277,7 +283,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     // Globals share a base across initialized data and trailing zero fill.
     // Relocate before signing so the page digests include the final addresses.
     for (compiled.global_patches.items) |gp| {
-        if (@as(u64, gp.word_idx) * 4 + 16 > payload.len) return error.ImageTooLarge;
+        if (@as(u64, gp.word_idx) * 4 + @as(u64, if (gp.part == .site) 16 else 4) > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
         const target_vm = switch (gp.target) {
             .global => |offset| globals_vmaddr + offset,
@@ -288,6 +294,11 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
+        if (gp.part != .site) {
+            if (gp.target == .thread) return error.UnsupportedThreadLocal;
+            try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
+            continue;
+        }
         std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
         std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
         const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
@@ -376,10 +387,14 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     }
 
     for (compiled.extern_patches.items) |ep| {
-        if (@as(u64, ep.word_idx) * 4 + 16 > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
+        if (@as(u64, ep.word_idx) * 4 + @as(u64, if (ep.part == .site) 16 else 4) > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
         w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
         const pc_vm: u64 = wire.PAGEZERO_SIZE + w.pos;
         const target_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
+        if (ep.part != .site) {
+            try patchHalf(img[w.pos..][0..4], ep.part, pc_vm, target_vm);
+            continue;
+        }
         const pc_page: i64 = @intCast(pc_vm >> 12);
         const target_page: i64 = @intCast(target_vm >> 12);
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;

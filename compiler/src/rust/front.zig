@@ -198,10 +198,13 @@ pub fn Front(comptime Above: type) type {
                 list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
                 slot.value_ptr.* = list;
             }
-            // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
+            // Its one default feature is the panic runtime that unwinds. A target that aborts has it too, because
+            // macros and build scripts unwind there. Each program takes one of the two: `mono/dispatch.zig`.
             var opts = o;
-            opts.default_features = try @import("package/cfg.zig").panic(o.target, .target) == .unwind;
-            // As in the library that rustc ships. Without it a panic does not name RUST_BACKTRACE.
+            opts.default_features = true;
+            // As in the library that rustc ships. Its debug assertions are not for the programs that use it, and without
+            // the feature a panic does not name RUST_BACKTRACE.
+            opts.profile = .release;
             if (o.features.len == 0) opts.features = &.{"backtrace"};
             return graph.plan(a, &cache, aggregate, opts);
         }
@@ -502,6 +505,13 @@ pub const Plan = struct {
                 try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
             } else try flags.append(a, flag);
         }
+        var links: std.ArrayList(Str) = .empty;
+        var link_dirs: std.ArrayList(Str) = .empty;
+        if (given) |o| for (o.ordered) |item| switch (item) {
+            .link_lib => |text| try links.append(a, text),
+            .link_search => |text| try link_dirs.append(a, text),
+            .cfg, .env, .err, .metadata, .rerun_path, .rerun_env, .warning, .check_cfg, .link_arg => {},
+        };
         const env = try a.alloc(@import("names/builtin.zig").Env, u.env.len);
         for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
         return .{
@@ -515,6 +525,8 @@ pub const Plan = struct {
             .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},
+            .links = links.items,
+            .link_dirs = link_dirs.items,
             .env = env,
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,
