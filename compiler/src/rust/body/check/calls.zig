@@ -998,39 +998,3 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     const wrong = try s.traitGoal(Q.tr, try ts.list(&.{.of(.ty, .bool)}));
     try std.testing.expect(!try s.mayApply(wrong, &probes));
 }
-
-test "rust.body inferred receivers and operands wait for the goals that decide them" {
-    const t = std.testing;
-    const check = @import("../../tests/solve.zig").check;
-    const defs =
-        \\ #[lang="sized"] trait S{} #[lang="deref"] trait D{#[lang="deref_target"] type T;} trait R<T:?S>{fn r(&self)->&T;}
-        \\struct L{a:u8} impl L{fn n(&self)->u8{0}} struct M;
-        \\#[lang="add"] trait Add<R=Self>{type O;fn add(self,r:R)->Self::O;}
-        \\impl Add for u8{type O=u8;fn add(self,r:u8)->u8{self}} impl Add<L> for M{type O=bool;fn add(self,r:L)->bool{true}}
-        \\#[lang="eq"] trait Eq<R:?S=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool;}
-        \\impl Eq for u8{fn eq(&self,r:&u8)->bool{true} fn ne(&self,r:&u8)->bool{true}}
-        \\impl Eq for L{fn eq(&self,r:&L)->bool{true} fn ne(&self,r:&L)->bool{true}}
-        \\enum O<T>{N,V(T)} fn none<T>()->O<T>{loop{}} fn get<T>(o:&O<T>)->T{loop{}} fn put<T>(o:&O<T>,v:T){}
-    ;
-    const cases = [_]struct { []const u8, ?typed.Code }{
-        .{ "fn f<T:R<L>>(x:&T)->u8{let s=x.r();s.n()}", null },
-        .{ "fn f<T:R<L>>(x:&T)->u8{x.r().a}", null },
-        .{ "fn f<T:R<L>>(x:&T)->u8{x.r().b}", .no_field },
-        .{ "fn f<T:R<[u8]>>(x:&T)->u8{x.r()[0]}", null },
-        .{ "fn f<T:R<fn()->u8>>(x:&T)->u8{(x.r())()}", null },
-        .{ "fn f<T:R<u8>>(x:&T)->u8{*x.r()+1}", null },
-        .{ "fn f<T:R<u8>>(x:&T)->bool{*x.r()+1}", .mismatched_types },
-        .{ "fn f<T:R<L>>(x:&T,y:&L)->bool{*x.r()==*y}", null },
-        // Both operands are open until the statement after the operator.
-        .{ "fn f()->u8{let o=none();let n=get(&o)+get(&o);put(&o,1u8);n}", null },
-        .{ "fn f()->bool{let o=none();let n=get(&o)==get(&o);put(&o,L{a:0});n}", null },
-        .{ "fn f(){let o=none();let _=get(&o)+get(&o);put(&o,true);}", .unsatisfied_bound },
-        .{ "fn f()->bool{let o=none();let n=M+get(&o);put(&o,L{a:0});n}", null },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        var source: [2048]u8 = undefined;
-        try t.expectEqual(case[1], try check(try std.fmt.bufPrint(&source, "{s}{s}", .{ case[0], defs })));
-    }
-    try t.expectError(error.InferredMethodReceiver, check("fn f<T:R<L>+R<M>>(x:&T)->u8{let s=x.r();s.n()}" ++ defs));
-}

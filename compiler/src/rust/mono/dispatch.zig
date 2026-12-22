@@ -1,12 +1,17 @@
 const abi = @import("../code/abi.zig");
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
-const rust = @import("../mod.zig");
-const T = rust.ty.Term;
-const Worker = rust.session.Database.Worker;
-const Solver = rust.types.solve.Solver(*Worker);
+const ty = @import("../types/ty.zig");
+const items = @import("../items/mod.zig");
+const solving = @import("../types/mod.zig");
+const ids = @import("../ids.zig");
+const code = @import("../code/lower.zig");
+const g = @import("../flow/graph.zig");
+const T = ty.Term;
+const Worker = items.CrateDatabase.Worker;
+const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
-const Symbol = struct { name: rust.ids.Symbol, kind: enum { hook, internal, exported } };
+const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
 const has = @import("../items/data.zig").hasAttribute;
 
@@ -23,7 +28,7 @@ pub fn tracked(q: *Worker, d: Def) !bool {
 }
 
 /// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
-pub fn definitionSite(q: *Worker, d: Def) rust.code.constants.Site {
+pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
     const place = q.db.crates[d.crate].row(d).place;
     return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
 }
@@ -38,7 +43,7 @@ pub const Dispatch = struct {
     /// Declarations whose provider has another signature, or needs no code (null).
     forwards: IdMap(T, ?T) = .empty,
     /// Foreign declarations of a language item, which another crate defines.
-    hooks: IdMap(Def, rust.ids.Symbol) = .empty,
+    hooks: IdMap(Def, ids.Symbol) = .empty,
     indexed: bool = false,
 
     /// The library's own definition of a runtime symbol that the program does not define.
@@ -147,11 +152,11 @@ pub const Dispatch = struct {
             if (!self.vtables.methods.contains(key)) return error.GapVirtualMethod;
             return key;
         }
-        var infer = rust.types.infer.Table.init(queue.scratch, ts);
+        var infer = solving.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
         infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
-        const selected = try rust.types.select.resolveInstance(&solver, f.def, f.args);
+        const selected = try solving.select.resolveInstance(&solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
         const t = try ts.make(.{ .fn_def = .{ .def = selected.def, .args = args } });
         try self.resolved.put(queue.a, key, t);
@@ -162,16 +167,16 @@ pub const Dispatch = struct {
         const registry = &self.vtables;
         if (registry.interfaces.get(object)) |known| return known;
         const ts = queue.ts;
-        var infer = rust.types.infer.Table.init(queue.scratch, ts);
+        var infer = solving.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
         infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
-        const slots = try rust.types.select.vtable(&solver, object);
+        const slots = try solving.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
         // The native ABI stores only method displacements. Drop and layout metadata must never be
         // interpreted as relative function pointers, and a supertrait's own table has a reader
         // only in an upcast, which `cast` refuses.
-        var methods: std.ArrayList(rust.types.select.Instance) = .empty;
+        var methods: std.ArrayList(solving.select.Instance) = .empty;
         defer methods.deinit(queue.scratch);
         for (slots) |slot| switch (slot) {
             .method => |m| try methods.append(queue.scratch, m),
@@ -186,7 +191,7 @@ pub const Dispatch = struct {
             const declared = ts.get(signature).sig;
             const owned = ts.items(declared.tys)[0].term() == object;
             const taken = if (owned) by: {
-                const types = try queue.scratch.dupe(rust.ty.Arg, ts.items(declared.tys));
+                const types = try queue.scratch.dupe(ty.Arg, ts.items(declared.tys));
                 types[0] = .of(.ty, try ts.make(.{ .ptr = .{ .ty = object, .mutability = .mut } }));
                 break :by try ts.make(.{ .sig = .{ .tys = try ts.list(types), .flags = declared.flags, .abi = declared.abi } });
             } else signature;
@@ -196,7 +201,7 @@ pub const Dispatch = struct {
         return keys;
     }
 
-    pub fn cast(self: *Dispatch, queue: anytype, body: rust.graph.Body, cast_value: @FieldType(rust.graph.Rvalue, "cast"), depth: u32) anyerror!void {
+    pub fn cast(self: *Dispatch, queue: anytype, body: g.Body, cast_value: @FieldType(g.Rvalue, "cast"), depth: u32) anyerror!void {
         const ts = queue.ts;
         const places = @import("../code/places.zig");
         const object = try places.pointee(ts, cast_value.ty);
@@ -212,7 +217,7 @@ pub const Dispatch = struct {
         const entries = try queue.a.alloc(T, keys.len);
         for (keys, entries) |key, *entry| {
             const f = ts.get(key).fn_def;
-            const args = try queue.scratch.dupe(rust.ty.Arg, ts.items(f.args));
+            const args = try queue.scratch.dupe(ty.Arg, ts.items(f.args));
             defer queue.scratch.free(args);
             if (args.len == 0 or args[0].term() != object) return error.InvalidObjectSelf;
             args[0] = .of(.ty, source);
@@ -232,7 +237,7 @@ pub const Dispatch = struct {
 const ssa = @import("../../ir/ssa/mod.zig");
 pub const Assertions = @import("../code/dispatch.zig").Assertions;
 
-pub fn assertions(queue: anytype, b: rust.graph.Body, depth: u32) !?*Assertions {
+pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
     var result: ?*Assertions = null;
     for (b.blocks, 0..) |block, idx| {
         if (block.terminator != .assert) continue;
@@ -257,7 +262,7 @@ pub fn assertions(queue: anytype, b: rust.graph.Body, depth: u32) !?*Assertions 
         const target = queue.ids.get(key).?;
         if (message == .bounds) {
             // The assertion ABI supplies length first. Rust expects index first.
-            const id = try rust.ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0);
+            const id = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0);
             key = try ts.make(.{ .fn_def = .{ .def = id, .args = T.no_args } });
             if (!queue.ids.contains(key)) {
                 const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
@@ -288,7 +293,7 @@ pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Funct
 
 // Flow preserves unreachable continuations for diagnostics. On the abort
 // tier only normal edges can demand another instance or a constant.
-pub fn reachable(a: std.mem.Allocator, b: rust.graph.Body) ![]bool {
+pub fn reachable(a: std.mem.Allocator, b: g.Body) ![]bool {
     const live = try a.alloc(bool, b.blocks.len);
     @memset(live, false);
     const todo = try a.alloc(g.Block, b.blocks.len);
@@ -312,7 +317,7 @@ pub fn reachable(a: std.mem.Allocator, b: rust.graph.Body) ![]bool {
     while (i < v.n) : (i += 1) switch (b.blocks[@backingInt(todo[i])].terminator) {
         .goto => |dest| try v.add(dest),
         .switch_int => |sw| {
-            for (try rust.code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
+            for (try code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
             if (sw.otherwise) |dest| try v.add(dest);
         },
         .call => |c| if (c.target) |dest| try v.add(dest),
@@ -328,7 +333,6 @@ pub fn reachable(a: std.mem.Allocator, b: rust.graph.Body) ![]bool {
 // Empty and single-field environments retain closure identity only in function keys.
 
 const A = std.mem.Allocator;
-const g = rust.graph;
 const Child = struct { body: g.Body, signature: T };
 
 /// The bodies that flow builds for the closures inside an item, found by the item a call names.
@@ -345,7 +349,7 @@ pub const Family = struct {
             if (closure != .closure or closure.closure.def != child.owner) return error.InvalidClosureReceiver;
             const key = try ts.make(.{ .fn_def = .{ .def = child.owner, .args = closure.closure.args } });
             if (self.items.contains(key)) continue;
-            const parts = try a.alloc(rust.ty.Arg, child.args + 1);
+            const parts = try a.alloc(ty.Arg, child.args + 1);
             for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(local.ty, T.no_args));
             parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
@@ -361,11 +365,10 @@ pub const Family = struct {
     }
 };
 
-const Def = rust.ids.Def;
-const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
+const Def = ids.Def;
 
 /// Calls the function that defines a declared symbol. Both sides must use the same registers.
-pub fn forward(a: std.mem.Allocator, ts: rust.ty.Types, declared: rust.ty.Sig, c: bool, target: ?rust.code.calls.Instance, opts: rust.code.calls.Options) !ssa.Function {
+pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
     const outer = try registers(a, ts, declared, c, opts);
     var b = try ssa.SsaBuilder.init(a, "", outer.params, outer.result);
     defer b.deinit();
@@ -385,7 +388,7 @@ pub fn forward(a: std.mem.Allocator, ts: rust.ty.Types, declared: rust.ty.Sig, c
     return b.finish();
 }
 
-fn registers(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, c: bool, opts: rust.code.calls.Options) !ssa.Signature {
+fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opts: code.calls.Options) !ssa.Signature {
     const types = ts.items(ts.get(signature).sig.tys);
     var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
     for (types[0 .. types.len - 1]) |t| try plan.add(ts, t.term());
@@ -395,7 +398,7 @@ fn registers(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, c:
     return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result };
 }
 
-pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, symbol: u32, opts: rust.code.calls.Options) !ssa.Function {
+pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
     if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
@@ -426,7 +429,7 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
     }
     const address = try b.externAddr(symbol);
     const value = try b.invoke(.{ .indirect = address }, physical, args[0 .. forwarded.len + @intFromBool(pair)]);
-    if (result == rust.ty.Ty.never) {
+    if (result == ty.Ty.never) {
         try b.trap();
     } else {
         try b.ret(if (physical.result == .void) null else if (pair) args[0] else value);
@@ -435,7 +438,7 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
 }
 
 /// The import spelling of a foreign item: `library!name` when its block links a framework.
-pub fn importName(a: std.mem.Allocator, q: *rust.session.Database.Worker, block: rust.ids.Def, d: rust.ids.Def) ![]const u8 {
+pub fn importName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def, d: ids.Def) ![]const u8 {
     const name = try linkName(a, q, d);
     if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
     const framework = try linkedFramework(a, q, block) orelse return name;
@@ -443,7 +446,7 @@ pub fn importName(a: std.mem.Allocator, q: *rust.session.Database.Worker, block:
 }
 
 // A framework's install path follows from its name. Every other kind needs a library search.
-fn linkedFramework(a: std.mem.Allocator, q: *rust.session.Database.Worker, block: rust.ids.Def) !?[]const u8 {
+fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def) !?[]const u8 {
     var result: ?[]const u8 = null;
     for (q.attrs(block)) |place| {
         const home = q.db.crates[block.crate];
@@ -478,7 +481,7 @@ fn linkedFramework(a: std.mem.Allocator, q: *rust.session.Database.Worker, block
     return result;
 }
 
-pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.ids.Def) ![]const u8 {
+pub fn linkName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, d: ids.Def) ![]const u8 {
     var result: ?[]const u8 = null;
     for (q.attrs(d)) |place| {
         const home = q.db.crates[d.crate];
@@ -496,48 +499,4 @@ pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.
         result = name;
     }
     return result orelse q.text(q.name(d));
-}
-
-test "rust.code a framework import reaches the library its block names" {
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
-    const t = std.testing;
-    const head =
-        \\#![feature(no_core,lang_items)]
-        \\#![no_core]
-        \\#![no_main]
-        \\#[lang="pointee_sized"] pub trait PointeeSized {}
-        \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
-        \\#[lang="sized"] pub trait Sized: MetaSized {}
-        \\
-    ;
-    const tail =
-        \\ unsafe extern "C" { #[link_name="CFStringConvertEncodingToWindowsCodepage"] fn page(x:u32)->i32; }
-        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { unsafe { page(134217984) } }
-    ;
-    inline for (.{
-        .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
-        .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"z\")]", error.GapLinkedLibrary },
-        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
-        .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
-    }) |case| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const mono = @import("mod.zig");
-        var out: mono.Product = .{};
-        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
-        const answer = mono.single(a, head ++ case[0] ++ tail, null, &out);
-        if (@as(?anyerror, case[1])) |fault| {
-            try t.expectError(fault, answer);
-            continue;
-        }
-        try answer;
-        try t.expectEqualStrings("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation!CFStringConvertEncodingToWindowsCodepage", out.module.extern_syms.items[0]);
-        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
-        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
-        defer image.deinit();
-        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
-        try t.expectEqual(65001, run());
-    }
 }

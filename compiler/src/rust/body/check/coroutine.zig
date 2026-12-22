@@ -191,7 +191,7 @@ test "rust.body async return and generator suspension have separate outputs" {
         \\#[lang="future_trait"] trait F { #[lang="future_output"] type O; }
         \\async fn f((_,_):(u8,u8), _:bool) -> bool { true }
     );
-    var db = try items.Database(fixture.Crate).init(a, symbols, ts.global, &.{&source}, &.{source.count()}, 1);
+    var db = try items.Database(fixture.Crate).init(a, symbols, ts.global, &.{&source}, &.{source.count()}, 1, null);
     var q = db.worker(a, 0);
     const owner = source.named("f");
     const sig = try q.signature(owner);
