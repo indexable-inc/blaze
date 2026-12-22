@@ -749,6 +749,10 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
         .{ "fn f(x:&V){w(&x)}", null },
         .{ "fn f(x:&V){w(&&&x)}", null },
         .{ "fn f(x:&H<u8>){w(&x)}", .mismatched_types },
+        // A borrowed value is no coercion site, but its parts are.
+        .{ "fn f(x:&V){let _:&(&W,u8)=&(x,1u8);}", null },
+        .{ "fn f(x:&V){let _:&(u8,&W)=&{(1u8,x)};}", null },
+        .{ "fn f(x:&V){let t=(x,1u8); let _:&(&W,u8)=&t;}", .mismatched_types },
         // The one impl for references says that the right side is a shared one.
         .{ "fn f<K:Eq>(x:K,y:&mut K)->bool{&x==y}", null },
         .{ "fn f<K:Eq>(x:K,y:K)->bool{&x==y}", .mismatched_types },

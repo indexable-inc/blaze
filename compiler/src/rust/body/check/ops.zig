@@ -362,22 +362,18 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .borrow => |x| {
             if (x.raw) try place(c, x.value);
-            // Borrowing is not a coercion site for a place. Propagate only
-            // the element expectation into an array literal, keeping its length.
-            const child = c.b.exprs[@backingInt(x.value)];
-            if (child == .closure and !x.raw and hint != null and hint.? == .ref) {
-                const target = c.table.shallow(hint.?.ref.ty);
-                switch (c.ts.tag(target)) {
-                    // `&mut F` with `F: FnMut(A)` says what the closure takes, as `F` does.
-                    .dynamic, .infer, .fn_ptr => return reference(c.ts, try c.hinted(x.value, target), x.mutability),
-                    else => {},
-                }
-            }
-            const expected_array: ?T = if ((child == .array or child == .repeat) and hint != null and !x.raw) switch (hint.?) {
-                inline .ref, .ptr => |r| if (element(c.ts.get(c.table.shallow(r.ty)))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
+            // Borrowing is no coercion site, but what is expected behind the reference is a hint: `&(k, v)` for a
+            // `&(&str, u8)` coerces `k`. No value has an unsized type; an array takes the elements of one, a closure its call.
+            const target: ?T = if (hint) |k| switch (k) {
+                inline .ref, .ptr => |r| c.table.shallow(r.ty),
                 else => null,
             } else null;
-            const v = if (expected_array) |some| try c.hinted(x.value, some) else try c.expr(x.value, if (hint != null and hint.? == .ref and omitted(c.b, x.value)) hint.?.ref.ty else null);
+            const want: ?T = if (target) |t| switch (c.b.exprs[@backingInt(x.value)]) {
+                .array, .repeat => if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
+                .closure => t,
+                else => try c.demand(t),
+            } else null;
+            const v = try c.hinted(x.value, want);
             if (x.raw) return pointer(c.ts, v, x.mutability);
             return reference(c.ts, v, x.mutability);
         },
