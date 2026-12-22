@@ -1655,6 +1655,16 @@ test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     });
 }
 
+test "rust.flow a projection that names a pointer's binder has its value once that is open" {
+    const m = " trait Cv{type In;} impl<T> Cv for T{type In=T;} fn k<'x>(a:<&'x i32 as Cv>::In){} fn st<'x>(a:<&'x i32 as Cv>::In,b:&'x i32)-><&'x i32 as Cv>::In{a}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f() {let p:fn(&i32)=k;}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a i32) {let p:fn(<&i32 as Cv>::In)=k; p(x)}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'a i32 {let p:for<'y> fn(&'y i32,&'y i32)->&'y i32=st; p(x,x)}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'static i32 {let p:for<'y> fn(&'y i32,&'y i32)->&'y i32=st; p(x,x)}" ++ m, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {

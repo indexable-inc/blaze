@@ -63,9 +63,11 @@ pub fn decide(ts: ty.Types, lang: ?LangItem, args: []const ty.Term) ?Status {
                 s.* = .of(k);
                 if (s.* == null and (!open(ts, arg) or (k == .infer and k.infer.kind == .float))) return .no;
             }
+            // A literal has a standard type unless something names another: `let x: u8 = 0.into()` has one
+            // impl, that of `T` for `T`.
+            for (keys, 0..) |k, i| if (k == .infer and k.infer.kind == .int) if (shapes[1 - i]) |other| if (!other.arbitrary) return .no;
             const to = shapes[0] orelse return .ambiguous;
-            // `u8::from(0)`: a literal is no integer of an arbitrary width only because this asks.
-            const from = shapes[1] orelse return if (!to.arbitrary and keys[1] == .infer and keys[1].infer.kind == .int) .no else .ambiguous;
+            const from = shapes[1] orelse return .ambiguous;
             if (!to.arbitrary and !from.arbitrary) return .no;
             return if (to.holds(from) == (item == .int_from)) .yes else .no;
         },
