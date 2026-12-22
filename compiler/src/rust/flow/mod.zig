@@ -43,9 +43,16 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
         var args = o.args;
         var need = o.need;
         const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;
-        // Nobody checks lifetimes that this ignored, unless they were checked in the generic body.
-        const unchecked = t.args == ty.List.no_args and table.owed.items.len != 0;
-        if (status != .yes or unchecked or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
+        // What this ignored has to be checked too, unless it was in the generic body.
+        if (t.args == ty.List.no_args) for (table.owed.items) |x| {
+            const fold = types.fold;
+            const debt: @import("check/constrain.zig").Debt = if (x.need == .goal)
+                .{ .def = .none, .need = .{ .goal = try @import("../types/outlives.zig").key(ts, try table.resolve(x.need.goal)) }, .args = .no_args }
+            else
+                .{ .def = x.def, .need = x.need, .args = try @import("../types/query.zig").front(q, ts, x.def, try fold.erase(ts, try table.resolve(x.args))) };
+            if (!paid.contains(debt)) return error.GapOutlives;
+        };
+        if (status != .yes or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
     }
     return out;
 }

@@ -1217,6 +1217,20 @@ test "rust.flow a closure body means the lifetimes of the function around it by 
     });
 }
 
+test "rust.flow an object can be coerced to itself, and a wrapper goes through its last field" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,G>(o:&'a dyn Q<G>,g:G)->E<'a,G> {E(g,o)} trait Q<G>{} struct E<'a,G:'a>(G,&'a dyn Q<G>);", 0 },
+        .{ "fn f<'a,G>(o:&'a mut (dyn Q<G>+'static))->&'a mut (dyn Q<G>+'a) {o} trait Q<G>{}", 0 },
+        .{ "fn f<'a,'b>(o:&'b mut (dyn Q<&'a i32>+'b))->&'b mut (dyn Q<&'b i32>+'b) where 'a:'b {o} trait Q<G>{}", 1 },
+        .{ "fn f<'a,'b>(o:&'a (dyn Q<i32>+'a),b:&'b i32)->&'a (dyn Q<i32>+'b) {o} trait Q<G>{}", 1 },
+        .{ "fn f<'a,T>(o:&'a V<V<N<&'a T>>>)->&'a V<V<dyn Q<&'a T>+'a>> {o} trait Q<G>{} struct V<T:?S>{n:i32,t:T} struct N<T>(T); impl<'a,T> Q<&'a T> for N<&'a T>{}", 0 },
+        .{ "fn f<'a,'b,T>(o:&'a V<V<N<&'a T>>>)->&'a V<V<dyn Q<&'b T>+'a>> {o} trait Q<G>{} struct V<T:?S>{n:i32,t:T} struct N<T>(T); impl<'a,T> Q<&'a T> for N<&'a T>{}", 1 },
+        .{ "fn f<'a,'b,T>(o:&'a W<&'b T,N<T>>)->&'a W<&'a T,dyn Q+'a> where 'b:'a {o} trait Q{} struct W<X,T:?S>{n:fn(X)->X,t:T} struct N<T>(T); impl<T> Q for N<T>{}", 1 },
+        .{ "fn f<'c,C>(s:&'c i32,c:C)->C::R where C:U<<N<&'c i32> as J>::O> {N(s).d(c)} trait K<I>{type R;} trait U<I>:K<I>{} trait J:S{type O; fn d<C>(self,c:C)->C::R where C:U<Self::O>;} struct N<T>(T); impl<'x> J for N<&'x i32>{type O=&'x i32; fn d<C>(self,c:C)->C::R where C:U<Self::O>{loop{}}}", 0 },
+        .{ "fn f<'c,'d,C>(s:&'c i32,c:C)->C::R where C:U<<N<&'d i32> as J>::O> {N(s).d(c)} trait K<I>{type R;} trait U<I>:K<I>{} trait J:S{type O; fn d<C>(self,c:C)->C::R where C:U<Self::O>;} struct N<T>(T); impl<'x> J for N<&'x i32>{type O=&'x i32; fn d<C>(self,c:C)->C::R where C:U<Self::O>{loop{}}}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

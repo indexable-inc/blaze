@@ -41,7 +41,8 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// `subject`: the erased generic type that the node stands for, when its name holds no lifetime.
 pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
-pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
+pub const Debt = struct { def: Def, need: outlives.Need, args: T };
+pub const Paid = IdMap(Debt, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
 /// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
@@ -1575,12 +1576,13 @@ pub fn Constraints(comptime Q: type) type {
             // The impls of these traits say no more than the steps below.
             if (s.paid != null) inline for (.{ .unsize, .coerce_unsized, .dispatch_from_dyn }) |item|
                 if (s.q.lang(item)) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) })));
-            if (try s.erase(x) == try s.erase(y)) return s.sub(x, y);
             const p = s.ts.get(x);
             const k = s.ts.get(y);
             // The solver found a wrapper's coercion through impls, and each of them is owed.
             if (s.paid != null and (p == .ref or p == .adt)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) }), depth) != null) return;
+            // Below a pointer, only the bound of an object can become shorter.
+            if (p != .ref and try s.erase(x) == try s.erase(y)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
             if (k == .dynamic) {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
@@ -1602,10 +1604,13 @@ pub fn Constraints(comptime Q: type) type {
                 .array => |v| if (k == .slice) return s.equate(v.elem, k.slice.elem),
                 .adt => |v| if (k == .adt and v.def == k.adt.def) {
                     for (s.ts.items(v.args), s.ts.items(k.adt.args)) |a, b| {
-                        if (a.sort == .const_) continue;
-                        if (a.sort == .ty and try s.erase(a.term()) != try s.erase(b.term())) try s.unsize(a.term(), b.term(), depth + 1) else try s.equate(a.term(), b.term());
+                        if (a.sort == .region or a.sort == .ty and try s.erase(a.term()) == try s.erase(b.term())) try s.equate(a.term(), b.term());
                     }
-                    return;
+                    // Only the last field has another type.
+                    const info = try s.q.adt(v.def);
+                    if (info.kind != .struct_ or info.variants[0].fields.len == 0) return s.lose(&.{ x, y });
+                    const last: u32 = @intCast(info.variants[0].fields.len - 1);
+                    return s.unsize(try s.field(x, 0, last, null), try s.field(y, 0, last, null), depth + 1);
                 },
                 else => {},
             }
