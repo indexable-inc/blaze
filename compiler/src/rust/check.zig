@@ -194,7 +194,7 @@ const Lane = struct {
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates[d.crate];
         l.q.current = c.options.id;
-        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         var cost: Cost = .{};
         defer {
             l.typed_ns += cost.body_ns;
@@ -462,6 +462,7 @@ fn nameCodes(code: defs.Code) []const u16 {
         .shadowed => &.{530},
         .no_module => &.{577},
         .unrelated_module => &.{742},
+        .dependent_parameter => &.{770},
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
         .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260, 496 },

@@ -413,7 +413,7 @@ pub const Lane = struct {
     pub fn make(l: *Lane, key: T) anyerror!*const Record {
         const queue = &l.queue;
         const q = &l.worker;
-        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         if (l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
             _ = l.arena.reset(.free_all);
             try l.start();

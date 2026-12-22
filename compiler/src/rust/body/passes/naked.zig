@@ -14,7 +14,7 @@ const allowed: []const []const u8 = &.{
 
 pub fn check(q: anytype, b: *const hir.Body) !?Fault {
     const kind = q.kind(b.owner);
-    const naked = (kind == .fn_ or kind == .assoc_fn) and data.hasAttribute(q, b.owner, "naked");
+    const naked = (kind == .fn_ or kind == .assoc_fn) and data.hasAttribute(q, b.owner, .naked);
     const only = if (naked) text(b) else null;
     for (b.exprs, 0..) |n, i| {
         if (n != .asm_ or n.asm_.kind == .global) continue;

@@ -462,6 +462,10 @@ pub fn Database(comptime Names: type) type {
                 q.read(d, .shell);
                 return q.db.crates[d.crate].attrs(d);
             }
+            pub fn asked(q: *Q, d: Def) @import("../names/attrs.zig").AskedSet {
+                q.read(d, .shell);
+                return q.db.crates[d.crate].askedOf(d);
+            }
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
@@ -581,7 +585,7 @@ pub fn Database(comptime Names: type) type {
             }
             /// A const trait keeps this method out of constants, whatever an impl does.
             pub fn keptFromConstants(q: *Q, d: Def) bool {
-                return @import("data.zig").hasAttribute(q, d, "rustc_non_const_trait_method");
+                return @import("data.zig").hasAttribute(q, d, .rustc_non_const_trait_method);
             }
             /// Whether the source of crate `home` can rely on the impl `d`.
             pub fn sees(q: *Q, home: ids.Crate, d: Def) bool {

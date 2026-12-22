@@ -246,7 +246,10 @@ fn boundTraits(c: anytype, env: T, base: T) ![]const Def {
             const pred = c.ts.get(entry.term());
             if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
             const args = c.ts.items(pred.is_trait.args);
-            if (args.len == 0 or args[0].term() != base) continue;
+            if (args.len == 0) continue;
+            const subject = args[0].term();
+            // `T: Own<Owned = U>, T::Owned: Tr` bounds `U`.
+            if (subject != base and (c.ts.tag(subject) != .alias or try calls.normalized(c, subject) != base)) continue;
             try set.put(a, pred.is_trait.trait, {});
         };
     }

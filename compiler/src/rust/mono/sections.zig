@@ -209,7 +209,7 @@ pub const Sections = struct {
                 if (kind != .static) continue;
                 const d = try Def.init(crate.options.id, @intCast(i));
                 const section = crate.metadata.items[i].link_section;
-                if (section == null and !data.hasAttribute(queue.q, d, "used")) continue;
+                if (section == null and !data.hasAttribute(queue.q, d, .used)) continue;
                 if (queue.q.node(d) != .item_static or queue.q.node(d).item_static.value == .none) continue;
                 try kept.append(a, d);
             }

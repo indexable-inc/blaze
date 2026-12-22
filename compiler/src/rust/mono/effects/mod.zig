@@ -64,7 +64,7 @@ fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl => out.seeds |= row.bit(.panic),
         else => {},
     };
-    inline for (.{ "rustc_allocator", "rustc_reallocator", "rustc_allocator_zeroed" }) |name| {
+    inline for (.{ .rustc_allocator, .rustc_reallocator, .rustc_allocator_zeroed }) |name| {
         if (@import("../../items/data.zig").hasAttribute(q, d, name)) out.seeds |= row.bit(.alloc);
     }
     return out;
