@@ -255,5 +255,5 @@ pub fn finish(c: anytype) !void {
         if (status != .yes) return c.fault(g.at, .witness_unreached, g.pred, .err);
     }
     // Nothing written would tell a caller of this choice.
-    for (c.hidden.items) |x| if (c.ts.flags(try c.table.resolve(x.ty)).has_via) return c.fault(c.b.value, .witness_escapes, x.ty, .err);
+    for (c.hidden.items) |x| if ((try c.table.holds(x.ty)).has_via) return c.fault(c.b.value, .witness_escapes, x.ty, .err);
 }

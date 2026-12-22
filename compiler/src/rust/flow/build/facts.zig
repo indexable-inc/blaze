@@ -74,8 +74,6 @@ pub const Facts = struct {
     constants: IdMap(ids.Def, void) = .empty,
     /// Expressions whose value is made once and lives forever.
     promoted: @import("promote.zig").Roots = .{},
-    /// Of a constant: see `promote.inertConstant`.
-    inert: bool = false,
     /// Borrowed expressions whose temporaries the value of a constant or static keeps.
     lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
@@ -95,6 +93,19 @@ pub const Facts = struct {
     missing_index: bool = false,
     missing_copy: bool = false,
     missing_drop: bool = false,
+
+    /// From here on these are passed by value, and the copies share the tables: a write through one frees or
+    /// breaks what the others read. A safe build stops at it. Who has more to learn starts from `apart`.
+    fn settle(f: *Facts) void {
+        inline for (@typeInfo(Facts).@"struct".field_names) |name| {
+            const F = @TypeOf(@field(f, name));
+            if (@typeInfo(F) == .@"struct" and @hasDecl(F, "lockPointers")) @field(f, name).lockPointers();
+        }
+    }
+    /// Tables of its own, for the same solver answers.
+    pub fn apart(f: *const Facts) Facts {
+        return .{ .cache = f.cache, .missing_index = f.missing_index, .missing_copy = f.missing_copy, .missing_drop = f.missing_drop };
+    }
 
     /// Parts that are initialized, moved and dropped one by one.
     pub fn parts(f: *const Facts, ts: ty.Types, t: ty.Ty) ?ty.List {
@@ -143,14 +154,19 @@ pub const Facts = struct {
         const info = try solver.q.adt(ts.get(v).adt.def);
         if (info.flags.manually_drop) return .move;
         if (info.flags.owned_box) return .drop;
-        var impls = solver.q.implsOf(solver.q.lang(.drop).?, .of(ts, v));
+        var impls = solver.q.implsOf(solver.table.home, solver.q.lang(.drop).?, .of(ts, v));
         if (impls.next() != null) {
             try f.destructors.put(solver.table.a, v, {});
             return .drop;
         }
         return switch (info.kind) {
             .struct_ => try f.divide(solver, v, info, depth) orelse .drop,
-            .enum_ => .drop,
+            .enum_ => for (info.variants) |row| {
+                for (row.fields) |field| {
+                    if ((try f.classify(solver, try held(solver, field, ts.get(v).adt.args), depth + 1) orelse .drop) == .drop) break;
+                } else continue;
+                break .drop;
+            } else .move,
             // The language drops no field of a union.
             .union_ => .move,
         };
@@ -436,7 +452,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
     var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
-    var table = types.infer.Table.init(a, ts);
+    var table = types.infer.Table.init(a, ts, h.owner.owner());
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
@@ -605,12 +621,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
-    try @import("promote.zig").collect(&facts, &solver, h, t);
     switch (q.kind(h.owner)) {
         .static, .const_, .assoc_const, .anon_const => try keep(&facts, a, h, t, h.value, 0),
         else => {},
     }
+    try @import("promote.zig").collect(&facts, &solver, h, t);
     facts.linear = try .collect(&solver, &facts.behavior, t.resolution, h.owner, output, t.local_ty);
+    facts.settle();
     return facts;
 }
 

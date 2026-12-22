@@ -16,6 +16,7 @@ const methods = @import("methods.zig");
 const unused = @import("unused.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
+pub const runnable = @import("entry.zig").check;
 const Member = overlap.Member;
 const Members = overlap.Members;
 const propagate = overlap.propagate;
@@ -204,10 +205,11 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         if (i.items.len != 0) return q.fail(d, "E0749");
         return;
     }
-    if (unsafe_ and !trait.flags.unsafe_) {
-        for (q.children(d)) |child| {
-            if (hasAttribute(q, child, .may_dangle)) break;
-        } else return q.fail(d, "E0199");
+    if (!trait.flags.unsafe_) {
+        const dangling = for (q.children(d)) |child| {
+            if (hasAttribute(q, child, .may_dangle)) break true;
+        } else false;
+        if (unsafe_ != dangling) return q.fail(d, if (unsafe_) "E0199" else "E0569");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
     const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
@@ -218,7 +220,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     var searched = false;
     for (trait.items) |decl| {
         const member = members.get(Member.key(q, decl)) orelse {
-            if (required(q, decl) and !q.node(d).item_impl.flags.is_default) {
+            if ((required(q, decl) or try @import("data.zig").hiddenDefault(q, decl, d)) and !q.node(d).item_impl.flags.is_default) {
                 if (!searched and !witness.named(q, d)) {
                     try overlap.inheritedMembers(q, d, i, &inherited);
                     searched = true;
@@ -241,7 +243,11 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     });
     if (q.langOf(tr.def)) |item| switch (item) {
         .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
-        .copy => try @import("copy.zig").check(q, d, i),
+        .copy => try @import("fieldwise.zig").check(q, d, i, .copy),
+        .drop, .async_drop => {
+            try @import("destructor.zig").check(q, d, i);
+            if (item == .drop) try @import("fieldwise.zig").check(q, d, i, .drop);
+        },
         else => {},
     };
 }

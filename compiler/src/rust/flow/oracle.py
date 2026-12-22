@@ -5,6 +5,8 @@ import re
 import subprocess
 import tempfile
 
+RUSTC = str(Path(__file__).resolve().parents[4] / "tools/pinned-rustc")
+
 fixtures = (Path(__file__).parents[1] / "tests/flow.zig").read_text()
 cases = re.findall(r'\.\{ \.\w+, "(fn f(?:[^"\\]|\\.)+)", (\d+), (\d+) \}', fixtures)
 executed = re.search(r"sources\(true.*?\n    \}\);", fixtures, re.S).group()
@@ -31,7 +33,7 @@ with tempfile.TemporaryDirectory() as root:
         source = re.sub(r"\bD for (.*?)\{fn release\(", r"Drop for \1{fn drop(", source)
         target = Path(root) / "fixture"
         main = "" if int(code) or result is None else 'fn main(){println!("{}",f());}'
-        proc = subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=2024", "-Awarnings", "--crate-type",
+        proc = subprocess.run([RUSTC, "-Ccodegen-units=1", "--edition=2024", "-Awarnings", "--crate-type",
                                "lib" if not main else "bin", "-", "-o", target],
                               input=source + main, capture_output=True, text=True)
         if code == "1":
@@ -61,7 +63,7 @@ fn main() {
     assert!(std::panic::catch_unwind(|| f(Marker(1), Marker(2), i32::MAX)).is_err());
 }
 """
-    subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=2024", "-Coverflow-checks=yes", "-Cpanic=unwind",
+    subprocess.run([RUSTC, "-Ccodegen-units=1", "--edition=2024", "-Coverflow-checks=yes", "-Cpanic=unwind",
                     "-", "-o", target], input=drop_source, text=True, check=True)
     order = subprocess.check_output([target], text=True)
     assert order == "21 21", order
@@ -76,7 +78,7 @@ fn f(x:M) -> i32 {
 fn main() {assert_eq!(f(M(2)),2);}
 """
     for edition, expected in [("2021", "ED"), ("2024", "DE")]:
-        subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=" + edition, "-", "-o", target],
+        subprocess.run([RUSTC, "-Ccodegen-units=1", "--edition=" + edition, "-", "-o", target],
                        input=scope_source, text=True, check=True)
         order = subprocess.check_output([target], text=True)
         assert order == expected, order

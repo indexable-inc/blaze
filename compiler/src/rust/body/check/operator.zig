@@ -96,7 +96,7 @@ pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
 fn accepted(c: anytype, tr: Def, left: T) !?T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // `it.next() == Some(b"")` knows the item only after the goals on it.
-    if (c.ts.flags(try c.table.resolve(left)).has_infer) try calls.solve(c, false);
+    if ((try c.table.holds(left)).has_infer) try calls.solve(c, false);
     const right = try c.table.fresh(.ty, .general);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     // The operator itself proves the goal and owes what that takes.
@@ -107,7 +107,7 @@ fn accepted(c: anytype, tr: Def, left: T) !?T {
     if (try s.expand(try between(c, tr, left, right), &goals) == null) return null;
     // `&[u8]: PartialOrd<&?B>` leaves `[u8]: PartialOrd<?B>`, which has one answer too.
     var i: usize = 0;
-    while (i < goals.items.len and i < 8 and c.ts.flags(try c.table.resolve(right)).has_infer) : (i += 1) {
+    while (i < goals.items.len and i < 8 and (try c.table.holds(right)).has_infer) : (i += 1) {
         const goal = try c.table.resolve(goals.items[i]);
         if (c.ts.tag(goal) == .is_trait and goal.isLocal()) _ = try s.expand(goal, &goals);
     }
@@ -178,7 +178,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
             switch ((try s.prove(try between(c, tr, current, idx))).status) {
                 .yes => break,
                 .ambiguous => {
-                    var candidates = c.q.implsOf(tr, .of(c.ts, current));
+                    var candidates = c.q.implsOf(c.table.home, tr, .of(c.ts, current));
                     if (k != .adt or candidates.next() != null) break;
                     for (c.ts.items(s.env)) |arg| {
                         const pred = c.ts.get(arg.term());

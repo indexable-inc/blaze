@@ -13,6 +13,11 @@ pub const Code = enum(u16) {
     bound = 277,
     uninitialized = 381,
     moved = 382,
+    /// A destructor that evaluation cannot run.
+    constant_drop = 493,
+    /// A constant or static keeps a borrow of a temporary that can change through it.
+    kept_cell = 492,
+    kept_mut = 764,
     immutable = 384,
     double_mut = 499,
     conflict = 502,
@@ -30,6 +35,8 @@ pub const Code = enum(u16) {
     /// What a closure captured by reference ends before the closure does.
     captured_escape = 373,
     escape = 515,
+    /// What the end of a value ends has no end.
+    unending = 320,
     readonly = 594,
     borrow_mut = 596,
     dangling = 597,

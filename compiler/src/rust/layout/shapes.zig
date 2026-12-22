@@ -64,7 +64,7 @@ fn digest(l: *const Layout) u64 {
     return h.final();
 }
 fn mix(h: *std.hash.Wyhash, l: *const Layout) void {
-    const head = [_]u64{ l.size, l.alignment, @backingInt(l.class), @backingInt(l.metadata), l.niche.offset, l.niche.width, @truncate(l.niche.start), @truncate(l.niche.end), @intFromEnum(std.meta.activeTag(l.tag)), l.offsets.len, l.variants.len };
+    const head = [_]u64{ l.size, l.alignment, @backingInt(l.class), @backingInt(l.metadata), l.niche.offset, l.niche.width, @truncate(l.niche.start), @truncate(l.niche.end), @backingInt(std.meta.activeTag(l.tag)), l.offsets.len, l.variants.len };
     h.update(std.mem.sliceAsBytes(&head));
     h.update(std.mem.sliceAsBytes(l.offsets));
 }

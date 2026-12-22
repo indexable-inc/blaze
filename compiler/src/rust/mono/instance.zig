@@ -45,21 +45,28 @@ const Drained = struct {
 
 pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!Body {
     const a = queue.scratch;
-    const shared = stored.head.questions != null;
+    const shared = stored.questions != null;
     // A body that only this instance has is asked here, and not kept.
-    var generic = if (shared) stored else try questioned(queue, stored);
-    var asked = generic.head.questions.?;
+    var generic = stored;
+    var asked: questions.Source = if (stored.questions) |x| .{ .stored = x } else .{ .listed = &try questions.list(a, queue.ts, queue.q, &try stored.body(a)) };
     var ended = try ends(queue, asked, args);
     for (ended) |key| if (key == null) {
         generic = try drained(queue, generic, shared, asked, ended);
-        asked = generic.head.questions.?;
+        asked = .{ .stored = generic.questions.? };
         ended = try ends(queue, asked, args);
         break;
     };
     const kept = queue.edges == .kept and queue.program == null;
-    const parts: []const questions.Part = if (kept) &.{ asked.always, asked.cleanup } else &.{asked.always};
+    const sides: []const questions.Side = if (kept) &.{ .always, .cleanup } else &.{.always};
+    var room: [2]questions.Asked = undefined;
+    const parts = room[0..sides.len];
+    var count: usize = 1;
+    for (parts, sides) |*part, side| {
+        part.* = try asked.asked(a, side);
+        count += part.open.len;
+    }
 
-    const answers = try a.alloc(T, 1 + asked.always.open.len + asked.cleanup.open.len);
+    const answers = try a.alloc(T, count);
     answers[0] = args;
     var n: usize = 1;
     for (parts) |part| for (part.open) |t| {
@@ -72,13 +79,14 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     const statements = opened.statements;
     const operands = opened.operands;
     const projections = opened.projections;
-    const locals = try a.dupe(cfg.LocalInfo, g.locals);
+    const locals = opened.locals;
+    g.targets = opened.targets;
     g.blocks = blocks;
     g.statements = statements;
     g.operands = operands;
     g.locals = locals;
     g.projections = projections;
-    const constant = try settled(queue, &g, asked, parts, shared);
+    const constant = try settled(queue, &g, asked, sides, shared);
     var starts: [std.enums.values(questions.Column).len][*]u32 = undefined;
     inline for (.{ locals, projections, operands, statements, blocks }, .{ .locals, .projections, .operands, .statements, .blocks }) |column, name|
         starts[@backingInt(@as(questions.Column, name))] = @ptrCast(@alignCast(column.ptr));
@@ -140,7 +148,11 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
         if (queue.program == null) try assembly.call(queue, &rewrite, i, args, depth);
         const rule = try queue.dispatch.rule(queue, block.terminator.call.callee) orelse continue;
         if (rule == .symbol) continue;
-        if (try intrinsics.machine(queue, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(queue, i, rule);
+        const machine = try intrinsics.machine(queue, rule, block.terminator.call.callee.constant.ty, rewrite.owner) orelse {
+            try rewrite.call(queue, i, rule);
+            continue;
+        };
+        if (row) |r| if (machine == .vector and machine.vector.rootsHalves()) soft.rooted(r, &routines);
     }
     rewrite.finish();
     if (row) |r| {
@@ -158,27 +170,19 @@ fn ask(queue: *Queue, t: T, args: T) !T {
 }
 
 /// What ends each of `drops`, null where nothing does.
-fn ends(queue: *Queue, asked: *const questions.Questions, args: T) ![]const ?T {
-    const out = try queue.scratch.alloc(?T, asked.drops.len);
-    for (asked.drops, out) |d, *to| to.* = switch (try queue.ending(try queue.represent(d.ty, args), if (d.shell) .shell else .whole)) {
+fn ends(queue: *Queue, asked: questions.Source, args: T) ![]const ?T {
+    const out = try queue.scratch.alloc(?T, asked.drops().len);
+    for (asked.drops(), out) |d, *to| to.* = switch (try queue.ending(try queue.represent(d.ty, args), if (d.shell) .shell else .whole)) {
         .item => |key| key,
         .trivial => null,
     };
     return out;
 }
 
-fn questioned(queue: *Queue, stored: *const Stored) !*const Stored {
-    const a = queue.scratch;
-    const out = try a.create(Stored);
-    out.* = stored.*;
-    out.head.questions = try questions.list(a, a, queue.ts, queue.q, &try stored.body(a));
-    return out;
-}
-
-fn drained(queue: *Queue, generic: *const Stored, kept: bool, asked: *const questions.Questions, ended: []const ?T) !*const Stored {
+fn drained(queue: *Queue, generic: *const Stored, kept: bool, asked: questions.Source, ended: []const ?T) !*const Stored {
     const a = queue.scratch;
     const name = try a.alloc(u8, @sizeOf(usize) + ended.len);
-    std.mem.writeInt(usize, name[0..@sizeOf(usize)], @intFromPtr(asked), .native);
+    std.mem.writeInt(usize, name[0..@sizeOf(usize)], address(asked), .native);
     const owed = try a.alloc(bool, ended.len);
     for (name[@sizeOf(usize)..], owed, ended) |*byte, *yes, key| {
         yes.* = key != null;
@@ -186,21 +190,23 @@ fn drained(queue: *Queue, generic: *const Stored, kept: bool, asked: *const ques
     }
     if (kept) if (queue.bodies.drained.get(name)) |known| return known;
     const whole = try generic.body(a);
-    const less = try flows.tidy.settle(a, whole, Drained{ .owed = owed, .drops = asked.drops, .body = &whole, .ts = queue.ts });
+    const less = try flows.tidy.settle(a, whole, Drained{ .owed = owed, .drops = asked.drops(), .body = &whole, .ts = queue.ts });
     const out = try (if (kept) queue.a else a).create(Stored);
-    out.* = try flows.stored.alone(if (kept) queue.a else a, a, queue.ts, queue.q, less, generic.promoted);
+    const long = if (kept) queue.a else a;
+    out.* = try flows.stored.alone(long, long, a, queue.ts, queue.q, less, generic.promoted);
     if (!kept) return out;
     try queue.bodies.drained.put(queue.a, try queue.a.dupe(u8, name), out);
     return out;
 }
 
-fn settled(queue: *Queue, b: *const Body, asked: *const questions.Questions, parts: []const questions.Part, keep: bool) ![]const Fixed {
-    const slot: Bodies.Slot = .{ .asked = @intFromPtr(asked), .cleanup = if (parts.len == 2) .live else .dead };
+fn settled(queue: *Queue, b: *const Body, asked: questions.Source, sides: []const questions.Side, keep: bool) ![]const Fixed {
+    const slot: Bodies.Slot = .{ .asked = address(asked), .cleanup = if (sides.len == 2) .live else .dead };
     if (keep) if (queue.bodies.fixed.get(slot)) |known| return known;
     const a = queue.scratch;
     var terms: std.ArrayList(T) = .empty;
     var out: std.ArrayList(Fixed) = .empty;
-    for (parts) |part| {
+    for (sides) |side| {
+        const part = try asked.once(a, side);
         for (part.closed) |t| try terms.append(a, try ask(queue, t, T.no_args));
         for (part.fixed) |hole| {
             const t = terms.items[hole.answer];
@@ -211,6 +217,13 @@ fn settled(queue: *Queue, b: *const Body, asked: *const questions.Questions, par
     const own = try queue.a.dupe(Fixed, out.items);
     try queue.bodies.fixed.put(queue.a, slot, own);
     return own;
+}
+
+/// Of the questions of a stored body, which stay where they are.
+fn address(asked: questions.Source) usize {
+    return switch (asked) {
+        inline else => |x| @intFromPtr(x),
+    };
 }
 
 fn held(b: *const Body, at: questions.At) T {

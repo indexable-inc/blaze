@@ -1,7 +1,9 @@
 //! Lists of small tagged values without the room that their largest variant would need, for what is written once and
 //! then only read from its start to its end. A value is its tags and the fields of its variants, byte after byte. The
-//! types say how to read, so nothing in the bytes does. What a value points at follows it.
+//! types say how to read, so nothing in the bytes does. What a value points at follows it. Most numbers are small, and
+//! such a one is a single byte.
 const std = @import("std");
+const shape = @import("shape.zig");
 const A = std.mem.Allocator;
 
 /// Whether a field is a byte where it has its default: most places have no path.
@@ -40,14 +42,22 @@ fn points(comptime T: type) bool {
 }
 
 /// Checked builds put this before each list and each value behind a pointer, so that a reader which is out of step stops
-/// there and says at which type.
-const marked = std.debug.runtime_safety;
+/// there.
+pub const marked = std.debug.runtime_safety;
 fn mark(comptime T: type) u32 {
-    return comptime blk: {
-        @setEvalBranchQuota(100_000);
-        break :blk @truncate(std.hash.Wyhash.hash(@sizeOf(T), @typeName(T)));
+    return @truncate(shape.one(T));
+}
+
+/// Whether a number of this type is written by its size. A type whose numbers are large says so with `scattered`.
+fn counted(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |x| x.signedness == .unsigned and x.bits > 16,
+        .@"enum" => |x| @bitSizeOf(x.tag_type) > 16 and !@hasDecl(T, "scattered"),
+        else => false,
     };
 }
+/// A byte below these is the number. After them it follows in two bytes, or whole.
+const Long = enum(u8) { half = 254, whole = 255 };
 
 /// Whether `By`, a pointer or `void`, gives a `T` another number.
 fn moves(comptime By: type, comptime T: type) bool {
@@ -118,8 +128,8 @@ pub fn WriterBy(comptime By: type) type {
                     for (std.meta.fieldNames(T)) |name| n = @max(n, most(@FieldType(T, name)));
                     break :largest @sizeOf(std.meta.Tag(T)) + n;
                 },
-                .bool, .int, .@"enum" => @sizeOf(T),
-                .pointer => |p| if (p.size == .slice) @sizeOf(u32) else 0,
+                .bool, .int, .@"enum" => @sizeOf(T) + @as(usize, @intFromBool(counted(T))),
+                .pointer => |p| if (p.size == .slice) most(u32) else 0,
                 else => @compileError("no list of " ++ @typeName(T) ++ " can be squeezed"),
             };
         }
@@ -130,13 +140,26 @@ pub fn WriterBy(comptime By: type) type {
             at.* += @sizeOf(T);
         }
 
+        inline fn count(at: *[*]u8, comptime T: type, v: T) void {
+            if (v < @backingInt(Long.half)) return put(at, u8, @intCast(v));
+            if (v <= std.math.maxInt(u16)) {
+                put(at, u8, @backingInt(Long.half));
+                return put(at, u16, @intCast(v));
+            }
+            put(at, u8, @backingInt(Long.whole));
+            put(at, T, v);
+        }
+
         inline fn value(w: *const W, at: *[*]u8, comptime T: type, v: *const T) void {
             if (comptime moves(By, T)) return put(at, T, w.by.out(T, v.*));
             switch (@typeInfo(T)) {
                 .void => {},
-                .bool, .int => put(at, T, v.*),
-                .pointer => |p| if (p.size == .slice) put(at, u32, @intCast(v.len)),
-                .@"enum" => put(at, @Int(.unsigned, @sizeOf(T) * 8), @backingInt(v.*)),
+                .bool, .int => if (comptime counted(T)) count(at, T, v.*) else put(at, T, v.*),
+                .pointer => |p| if (p.size == .slice) count(at, u32, @intCast(v.len)),
+                .@"enum" => {
+                    const Number = @Int(.unsigned, @sizeOf(T) * 8);
+                    if (comptime counted(T)) count(at, Number, @backingInt(v.*)) else put(at, Number, @backingInt(v.*));
+                },
                 .optional => |x| {
                     put(at, bool, v.* != null);
                     if (v.*) |*inner| w.value(at, x.child, inner);
@@ -169,34 +192,37 @@ pub fn ReaderBy(comptime By: type) type {
         by: By,
         bytes: []const u8,
 
+        /// The bytes do not go on with the type that was asked for: whoever wrote them wrote something else.
+        pub const Error = A.Error || error{OutOfStep};
+
         /// A `T` that the writer was given by `one`, with what it points at in the memory of `a`.
-        pub fn one(r: *R, a: A, comptime T: type) A.Error!T {
-            r.note(T);
+        pub fn one(r: *R, a: A, comptime T: type) Error!T {
+            try r.note(T);
             return r.next(a, T);
         }
 
-        fn note(r: *R, comptime T: type) void {
+        fn note(r: *R, comptime T: type) error{OutOfStep}!void {
             if (!marked) return;
-            if (r.bytes.len < 4 or std.mem.readInt(u32, r.bytes[0..4], @import("builtin").cpu.arch.endian()) != comptime mark(T)) std.debug.panic("the squeezed bytes do not go on with a {s}, {d} bytes before their end", .{ @typeName(T), r.bytes.len });
+            if (r.bytes.len < 4 or std.mem.readInt(u32, r.bytes[0..4], @import("builtin").cpu.arch.endian()) != comptime mark(T)) return error.OutOfStep;
             r.bytes = r.bytes[4..];
         }
 
-        fn next(r: *R, a: A, comptime T: type) A.Error!T {
+        fn next(r: *R, a: A, comptime T: type) Error!T {
             var out: [1]T = undefined;
             r.values(T, &out);
             if (comptime points(T)) try r.behind(a, T, &out[0]);
             return out[0];
         }
 
-        fn behind(r: *R, a: A, comptime T: type, v: *T) A.Error!void {
+        fn behind(r: *R, a: A, comptime T: type, v: *T) Error!void {
             @setEvalBranchQuota(20_000);
             switch (@typeInfo(T)) {
                 .pointer => |p| if (p.size == .slice) {
                     const out = try a.alloc(p.child, v.len);
                     if (comptime points(p.child)) {
-                        r.note(p.child);
+                        try r.note(p.child);
                         for (out) |*x| x.* = try r.next(a, p.child);
-                    } else r.all(p.child, out);
+                    } else try r.all(p.child, out);
                     v.* = out;
                 } else {
                     const out = try a.create(p.child);
@@ -213,8 +239,8 @@ pub fn ReaderBy(comptime By: type) type {
         }
 
         /// Without what the values point at. `out` has the types and lengths, in order, that the writer was given.
-        pub fn all(r: *R, comptime T: type, out: []T) void {
-            r.note(T);
+        pub fn all(r: *R, comptime T: type, out: []T) error{OutOfStep}!void {
+            try r.note(T);
             r.values(T, out);
         }
 
@@ -231,6 +257,12 @@ pub fn ReaderBy(comptime By: type) type {
             return @as(*align(1) const T, @ptrCast(at.*)).*;
         }
 
+        inline fn count(at: *[*]const u8, comptime T: type) T {
+            const first = take(at, u8);
+            if (first < @backingInt(Long.half)) return first;
+            return if (first == @backingInt(Long.half)) take(at, u16) else take(at, T);
+        }
+
         /// Writes into place: these values are large, and each lies in another.
         inline fn value(r: *const R, at: *[*]const u8, comptime T: type, to: *T) void {
             @setRuntimeSafety(false);
@@ -240,14 +272,17 @@ pub fn ReaderBy(comptime By: type) type {
             }
             switch (@typeInfo(T)) {
                 .void => {},
-                .bool, .int => to.* = take(at, T),
+                .bool, .int => to.* = if (comptime counted(T)) count(at, T) else take(at, T),
                 // `behind` gives it a place. Until then it is some address and not `undefined`, which can be zero: an
                 // optional pointer would be absent, and what it points at would be read as the next value.
                 .pointer => |p| {
                     const nowhere: [*]p.child = @ptrFromInt(@alignOf(p.child));
-                    to.* = if (p.size == .slice) nowhere[0..take(at, u32)] else &nowhere[0];
+                    to.* = if (p.size == .slice) nowhere[0..count(at, u32)] else &nowhere[0];
                 },
-                .@"enum" => |x| to.* = @fromBackingInt(@as(x.tag_type, @truncate(take(at, @Int(.unsigned, @sizeOf(T) * 8))))),
+                .@"enum" => |x| {
+                    const Number = @Int(.unsigned, @sizeOf(T) * 8);
+                    to.* = @fromBackingInt(@as(x.tag_type, @truncate(if (comptime counted(T)) count(at, Number) else take(at, Number))));
+                },
                 .optional => |x| if (take(at, bool)) {
                     if (@typeInfo(x.child) == .pointer) {
                         var known: x.child = undefined;
@@ -308,19 +343,28 @@ test "fast.squeeze values of every size come back" {
     try w.all(&signed);
     var back: Reader = .{ .by = {}, .bytes = w.bytes.items };
     const same = try arena.allocator().alloc(Sum, sums.len);
-    back.all(Sum, same);
+    try back.all(Sum, same);
     try std.testing.expectEqualSlices(Sum, sums, same);
     var ints: [signed.len]i32 = undefined;
-    back.all(i32, &ints);
+    try back.all(i32, &ints);
     try std.testing.expectEqualSlices(i32, &signed, &ints);
+    // Each length of a number, at both its ends.
+    const edges = [_]u128{ 0, 253, 254, 255, std.math.maxInt(u16), std.math.maxInt(u16) + 1, std.math.maxInt(u128) };
+    var counts: Writer = .{ .by = {}, .a = arena.allocator() };
+    try counts.all(&edges);
+    var numbers: [edges.len]u128 = undefined;
+    var counted_back: Reader = .{ .by = {}, .bytes = counts.bytes.items };
+    try counted_back.all(u128, &numbers);
+    try std.testing.expectEqualSlices(u128, &edges, &numbers);
+    try std.testing.expectEqual(2 + 3 * 3 + 2 * 17 + if (marked) 4 else 0, counts.bytes.items.len);
     // What holds its default is one byte.
     const Path = struct { from: Id, rest: struct { start: u32 = 0, len: u32 = 0 } = .{} };
     var small: Writer = .{ .by = {}, .a = arena.allocator() };
     try small.all(&[_]Path{ .{ .from = @fromBackingInt(9) }, .{ .from = @fromBackingInt(9), .rest = .{ .start = 4 } } });
     var paths: [2]Path = undefined;
     var read: Reader = .{ .by = {}, .bytes = small.bytes.items };
-    read.all(Path, &paths);
-    try std.testing.expectEqual(5 + 13 + if (marked) 4 else 0, small.bytes.items.len);
+    try read.all(Path, &paths);
+    try std.testing.expectEqual(2 + 4 + if (marked) 4 else 0, small.bytes.items.len);
     try std.testing.expectEqual(4, paths[1].rest.start);
     try std.testing.expectEqual(0, paths[0].rest.len);
     // An empty list read back lies elsewhere and still has the same bytes.

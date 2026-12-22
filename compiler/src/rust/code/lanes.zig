@@ -44,6 +44,8 @@ pub const Op = union(enum) {
     extract,
     insert,
     select,
+    /// `select` with the number that `bitmask` gives as its mask.
+    select_bits,
     bitmask,
     memory: Memory,
     fold: Fold,
@@ -58,7 +60,7 @@ pub const Op = union(enum) {
             .bits => |b| b.arity(),
             .neg, .abs, .round, .sqrt, .cast, .splat, .bitmask => 1,
             .binary, .compare, .number, .extract => 2,
-            .shuffle, .insert, .select, .fused, .funnel, .memory => 3,
+            .shuffle, .insert, .select, .select_bits, .fused, .funnel, .memory => 3,
             .fold => |f| if (f == .add_ordered or f == .mul_ordered) 2 else 1,
         };
     }

@@ -881,6 +881,35 @@ test "rust.flow a loan holds while a live local has it" {
     });
 }
 
+// Every row was run through rustc, with `Box` for `Bx`.
+test "rust.flow a value that owns ever larger types without end cannot be dropped" {
+    const items = " #[lang=\"phantom_data\"] struct Ph<T>; #[lang=\"manually_drop\"] struct Md<T>(T); struct Bx<T>(*mut T,Ph<T>); unsafe impl<#[may_dangle] T> D for Bx<T>{fn release(&mut self){}} struct Z; impl D for Z{fn release(&mut self){}} struct V<T>(T); struct F<T>(T,Bx<F<V<T>>>);";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ " fn f(x:F<u8>) {}" ++ items, 320 },
+        .{ " fn f<T>(x:F<T>) {}" ++ items, 320 },
+        .{ " fn f(x:&F<u8>) {}" ++ items, 0 },
+        .{ " fn f(x:*mut F<u8>) {}" ++ items, 0 },
+        .{ " fn f(x:Md<F<u8>>) {}" ++ items, 0 },
+        .{ " fn f(x:Bx<V<F<u8>>>) {}" ++ items, 320 },
+        // What holds one, with parameters and without.
+        .{ " fn f(x:Rr) {} struct Rr(Ss); struct Ss(F<u8>);" ++ items, 320 },
+        .{ " fn f(x:Rr<u8>) {} struct Rr<T>(Ss<T>); struct Ss<T>(Bx<F<T>>);" ++ items, 320 },
+        // Aa circle of two, through a lifetime, and through what has a destructor that uses its argument.
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(Bx<Bb<T>>); struct Bb<T>(Bx<Aa<(T,)>>);" ++ items, 320 },
+        .{ " fn f(x:Aa<'static,u8>) {} struct Aa<'a,T:'a>(&'a T,Bx<Aa<'a,&'a T>>);" ++ items, 320 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Dr<Aa<(T,)>>>); struct Dr<T>(T); impl<T> D for Dr<T>{fn release(&mut self){}}" ++ items, 320 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Aa<fn(T)>>);" ++ items, 320 },
+        // The circles that end.
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Aa<T>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Bx<Aa<V<u8>>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8,u16>) {} struct Aa<T,U>(T,U,Bx<Aa<U,T>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8,u16>) {} struct Aa<T,U>(T,U,Bx<Aa<U,V<u8>>>);" ++ items, 0 },
+        // Not owned.
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Z,*const Aa<V<T>>);" ++ items, 0 },
+        .{ " fn f(x:Aa<u8>) {} struct Aa<T>(T,Z,fn(Aa<V<T>>));" ++ items, 0 },
+    });
+}
+
 // Every row was run through rustc.
 test "rust.flow a refused borrow names what holds it: a destructor, a closure or the function" {
     const items = " struct G<'a>(&'a mut i32); impl<'a> D for G<'a>{fn release(&mut self){}} struct N<'a>(&'a mut i32); struct O<T>(T); impl<T> D for O<T>{fn release(&mut self){}} fn st<F:Fn()->i32+'static>(_:F){}";
@@ -1895,6 +1924,24 @@ test "rust.flow a closure hands on what a projection with lifetimes in it owes" 
     });
 }
 
+test "rust.flow a reference in what a closure captured says that a projection with lifetimes lasts as long" {
+    const more = " trait Tr<'a>{type C;} trait De<'a>{type D:'a;} struct R<'a,'p,I:Tr<'a>>(&'p mut I::C,&'a i32); impl<'a,'p,I:Tr<'a>> R<'a,'p,I>{fn one(&mut self){}} struct Q<'a,'p,I:De<'a>>(&'p mut I::D,&'a i32); impl<'a,'p,I:De<'a>> Q<'a,'p,I>{fn one(&mut self){}}" ++
+        " fn run<F:FnOnce()>(f:F){f()} fn w<'p,T:'p>(_:&'p i32,_:T){} fn st<T:'static>(_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,I:Tr<'a>>(x:&mut R<'a,'_,I>){run(||x.one())}" ++ more, 0 },
+        .{ "fn f<'a,I:Tr<'a>>(x:&mut R<'a,'_,I>){run(||run(||x.one()))}" ++ more, 0 },
+        .{ "fn f<'a,I:De<'a>>(x:&mut Q<'a,'_,I>){run(||x.one())}" ++ more, 0 },
+        .{ "fn f<'a,'p,I:Tr<'a>>(y:&'p i32,x:I::C){run(move||w::<'p,I::C>(y,x))}" ++ more, 1 },
+        .{ "fn f<'a,'p,I:Tr<'a>+'p>(y:&'p i32,x:I::C){run(move||w::<'p,I::C>(y,x))}" ++ more, 1 },
+        .{ "fn f<'a:'p,'p,I:Tr<'a>+'p>(y:&'p i32,x:I::C){run(move||w::<'p,I::C>(y,x))}" ++ more, 0 },
+        .{ "fn f<'a,'p,I:Tr<'a>>(y:&'p i32,x:I::C) where I::C:'p{run(move||w::<'p,I::C>(y,x))}" ++ more, 0 },
+        .{ "fn f<'a,I:Tr<'a>>(x:I::C){run(move||st::<I::C>(x))}" ++ more, 1 },
+        .{ "fn f<'a,'p,I:De<'a>>(y:&'p i32,x:I::D){run(move||w::<'p,I::D>(y,x))}" ++ more, 1 },
+        .{ "fn f<'a:'p,'p,I:De<'a>>(y:&'p i32,x:I::D){run(move||w::<'p,I::D>(y,x))}" ++ more, 0 },
+        .{ "fn f<'a,I:De<'a>>(x:I::D){run(move||st::<I::D>(x))}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a closure's written object names a lifetime of the function" {
     const more = " trait V<'a>{} fn need<'r,F:Fn(&mut dyn V<'r>)>(_:F){}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1908,6 +1955,30 @@ test "rust.flow an opaque type says what holds for its own items" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'d,V:En<'d>>(v:V){end::<'d,_>(v.item())}" ++ more, 0 },
         .{ "fn f<'d,V:En<'d>>(v:V){end::<'static,_>(v.item())}" ++ more, 1 },
+    });
+}
+
+test "rust.flow a lifetime that an object in a closure's parameter leaves out is one for all calls" {
+    const items = " trait RS{} impl RS for u8{} impl RS for &u8{} struct Bx<T:?S>(*const T); fn nw<'a>(x:&'a u8)->Bx<dyn RS+'a>{loop{}} fn t0<C,F:FnMut(C)->C>(f:F,c:C)->C{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:Bx<dyn RS>)->Bx<dyn RS>{let f=|s:Bx<dyn RS>|s; f(s)}" ++ items, 0 },
+        .{ "fn f(s:Bx<dyn RS>)->Bx<dyn RS>{let f=|s:Bx<dyn RS>|s; t0(f,s)}" ++ items, 0 },
+        .{ "fn f<'a>(s:Bx<dyn RS+'a>)->Bx<dyn RS+'a>{let f=|s:Bx<dyn RS>|s; f(s)}" ++ items, 0 },
+        .{ "fn f<'a>(s:Bx<dyn RS+'a>)->Bx<dyn RS>{let f=|s:Bx<dyn RS>|s; f(s)}" ++ items, 1 },
+        .{ "fn f(){let f=|s:Bx<dyn RS>|{}; {let x=1u8; f(nw(&x));} f(nw(&2))}" ++ items, 597 },
+        .{ "fn f(){let f=|s:Bx<dyn RS+'_>|{}; {let x=1u8; f(nw(&x));} f(nw(&2))}" ++ items, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f(s:Bx<dyn RS>)->Bx<dyn RS>{let f=|s:Bx<dyn RS+'_>|s; f(s)}" ++ items, 1 },
+    });
+}
+
+test "rust.flow a bound that names a projection whose impl it hides leaves its value to be found" {
+    const items = " trait At:S{} trait Rh:Add{} trait Add{type Out<N:At>:Rh; fn any<N:At>(self,n:N)->Self::Out<N> where Self:S,Self::Out<N>:Rh;} struct In<T>(T); impl<T:Rh> Rh for In<T>{} struct Ir<'a,T>(&'a u8,T); impl<'a,T:Rh> Rh for Ir<'a,T>{}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "impl<T:Rh> Add for In<T>{type Out<N:At>=In<T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{In(self.0.any(n))}}" ++ items, 0 },
+        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'a,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ items, 0 },
+        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'static,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ items, 1 },
     });
 }
 

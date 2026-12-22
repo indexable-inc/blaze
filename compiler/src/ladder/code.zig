@@ -60,14 +60,12 @@ pub fn worker(a: A, file: S) !u8 {
     return @truncate(@as(u32, @bitCast(entry())));
 }
 
-pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
+pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
     if (!supported) return error.GapNativeTarget;
-    const test_mode = argv.len != 0 and std.mem.eql(u8, argv[0], "--test");
-    const args = argv[@intFromBool(test_mode)..];
     if (args.len != 3 or !std.mem.eql(u8, args[1], "-o")) return error.ExpectedSourceAndOutput;
     const src = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(64 << 20));
     const start = now();
-    var out: mono.Product = .{ .test_mode = test_mode };
+    var out: mono.Product = .{};
     compile.single(a, src, null, &out) catch |err| {
         if (out.constant != @import("../rust/ids.zig").Def.none) try w.print("constant {d} used by ", .{out.constant.index});
         if (out.at != @import("../rust/ids.zig").Def.none) try w.print("definition {d}: ", .{out.at.index});
@@ -105,8 +103,7 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
-        if (opts.stored) |dir| return names.runStored(io, roots, opts.top, opts.jobs, opts.target, dir, w);
-        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, if (opts.twice) .twice else .code, opts.failures, w);
+        return names.runStage(a, io, roots, opts, if (opts.twice) .twice else .code, w);
     }
     if (!supported) return error.GapNativeTarget;
     if (roots.len != 1) return error.GapConfinedRunner;
@@ -123,7 +120,6 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     const start = now();
     const meter = @import("../fast/meter.zig").Meter.start(.process);
     var lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
-    defer @import("../project/commands.zig").keep(&lib, w);
     const loaded = now() - start;
     var batch: Batch = .{
         .io = io,

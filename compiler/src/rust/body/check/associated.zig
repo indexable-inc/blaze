@@ -19,11 +19,14 @@ const Match = struct { args: T, sig: T, receiver: ?T = null };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     var met: Met = .{};
+    var output: ?T = null;
     if (dot) {
         const declared = try c.q.signature(cand.item);
         if (!declared.has_self) return null;
         // Most candidates take another form of receiver than the one that is tried, and are refused by what is written.
         if (!commit and !try met.receiver(c, declared.sig, cand.item, target)) return null;
+        const tys = c.ts.items(c.ts.field(declared.sig, .sig, .tys));
+        output = tys[tys.len - 1].term();
     }
     const snap = c.table.snapshot();
     const n = c.pending.items.len;
@@ -73,6 +76,11 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         for (c.table.owed.items[mark..]) |*o| o.at = at;
     }
     if (commit or !cand.is_trait) try calls.bounds(c, at, cand.parent, args);
+    // `Either::iter(&self) -> <&L as IntoIterator>::IntoIter`: rustc passes over a method of the type's own whose result
+    // cannot be, and tries what the type dereferences to. The method's other bounds are errors at the call.
+    if (!commit and !cand.is_trait) if (output) |out| if (c.ts.flags(out).has_alias) {
+        _ = try calls.deferProjections(c, at, try fold.substErase(c.ts, out, args));
+    };
     if (commit) {
         try calls.bounds(c, at, cand.item, args);
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
@@ -148,7 +156,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
                 if (try c.table.loops.inside(c.ts, self)) return true;
-                var blanket = c.q.blanketImpls(tr);
+                var blanket = c.q.blanketImpls(c.table.home, tr);
                 if (blanket.next() != null) return true;
                 for (try boundTraits(c, env, self)) |bound| if (bound == tr) return true;
                 return false;
@@ -164,7 +172,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
 pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../types/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
-    var it = c.q.implsOf(tr, key);
+    var it = c.q.implsOf(c.table.home, tr, key);
     if (it.next() != null) return true;
     // A where clause on a concrete constructor can imply a supertrait.
     for (c.ts.items(env)) |entry| {
@@ -409,7 +417,13 @@ fn instantiate(c: anytype, def: Def, args: T) !T {
     return fold.substErase(c.ts, try c.q.typeOf(def), args);
 }
 
+/// `Drop::drop` runs where a value ends, and only there. The defaults of the trait hand over to each other.
+pub fn destructor(c: anytype, e: Expr, owner: Def) !void {
+    if (c.q.langOf(owner) == .drop and c.q.parent(c.b.owner) != owner) return c.fault(e, .named_destructor, .err, .err);
+}
+
 pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
+    if (c.q.kind(def) == .assoc_fn) if (c.q.parent(def)) |owner| try destructor(c, e, owner);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
@@ -471,7 +485,8 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
                     if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
                     const t = try instantiate(c, d, args);
                     if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.field(t, .adt, .def), c.ts.field(t, .adt, .args));
-                    break :blk .{ .ty = t, .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
+                    // `Flags::<T>::f`: a parameter's default, such as `T::Bits`, is behind its variable.
+                    break :blk .{ .ty = try c.table.resolve(t), .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
                 },
                 else => error.PathBaseKind,
             },

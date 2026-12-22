@@ -287,7 +287,10 @@ pub fn intact(a: A, io: Io, dir: S, checksum: [32]u8, why: *S) !void {
         if (entry.kind == .directory) continue;
         why.* = try std.fs.path.join(a, &.{ dir, entry.path });
         if (entry.kind != .file) return error.UnlistedPackageFile;
-        const want = listed.files.get(entry.path) orelse return error.UnlistedPackageFile;
+        // An archive separates with `/` on every system.
+        const name = try a.dupe(u8, entry.path);
+        if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
+        const want = listed.files.get(name) orelse return error.UnlistedPackageFile;
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(try open.readFileAlloc(io, entry.path, a, .limited(max_expanded)), &digest, .{});
         if (!std.mem.eql(u8, &digest, &want)) return error.ChangedPackageFile;

@@ -147,6 +147,6 @@ Run `blaze know --check` after renaming tests.
 ## A new type in the library database must be one that an image can hold
 about: compiler/src/rust, compiler/src/project/library_image.zig
 holds: compiler/src/project/library_image.zig has `pub const Root = struct {`
-Builds save the library session as one mapped file (`~/.blaze/store/library`). `anyopaque`, functions and untagged
+Builds save the library session as one mapped file (`~/.blaze/store/images-1`). `anyopaque`, functions and untagged
 unions do not compile there: see the head of `store/heap_image.zig`. Pointers into a value need `pointed`.
 Count new kinds of saved answers in `Table.bodies`, or no build writes them.
