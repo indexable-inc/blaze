@@ -134,6 +134,8 @@ pub const Base = struct {
     /// Questions that nobody asked, by position times four plus `reads.Ask`: a verdict of the whole crate stood for them.
     rest: []const u32 = &.{},
     bodies: usize = 0,
+    /// Of the crates from the images below, which count in the report as well.
+    below: usize = 0,
 
     /// Null when the check left no graph.
     pub fn of(a: A, backing: A, past: *const Past) A.Error!?Base {

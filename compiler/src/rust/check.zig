@@ -271,8 +271,9 @@ pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, 
     return either(a, backing, db, roots, team, null, edit);
 }
 
-/// What a check of `db` that found nothing leaves to `edited`. Null when it did not compare or keep anything.
-pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past) !?reuse.Base {
+/// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not compare
+/// or keep anything.
+pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, report: *const Report) !?reuse.Base {
     var out = try reuse.Base.of(a, backing, past) orelse return null;
     const lower = db.base.?.definitions.len;
     var asked: std.DynamicBitSetUnmanaged = try .initEmpty(backing, out.names.len * 4);
@@ -288,6 +289,7 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past) !?re
         }
     }
     out.rest = rest.items;
+    out.below = report.bodies - out.bodies;
     return out;
 }
 
@@ -355,7 +357,10 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         const state = states[@backingInt(root.crate.options.id)];
         yes.* = state.whole and state.open;
     }
-    if (edit) |e| total = e.base.bodies else if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
+    if (edit) |e| {
+        known = e.base.below;
+        total = known + e.base.bodies;
+    } else if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
     const refused = try a.alloc(std.atomic.Value(bool), db.crates.len);
     @memset(refused, .init(false));
     // What is missing in a crate that is not open could be the reason for anything, and linear types ask in an order of

@@ -183,7 +183,7 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     if (l.report.status() == 0 and lacks.len == 0) if (l.program) |p| {
         try w.flush();
         var front = l.package.front;
-        p.keep(a, general, l.library.?, &front, l.db, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
+        p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
     };
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();

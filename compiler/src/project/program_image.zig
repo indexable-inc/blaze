@@ -167,10 +167,10 @@ pub const Program = struct {
     }
 
     /// After a check that found and skipped nothing. `db` is what it asked.
-    pub fn keep(p: *const Program, a: A, backing: A, l: *const Library, front: *session.Session, db: *const session.Database, lanes: usize) !void {
+    pub fn keep(p: *const Program, a: A, backing: A, l: *const Library, front: *session.Session, db: *const session.Database, report: *const check.Report, lanes: usize) !void {
         if (!p.wanted(l) or p.witness.unsure) return;
         const place = p.placeOf(l, lanes) orelse return;
-        const base = try check.base(a, backing, db, &(p.own.past orelse return)) orelse return;
+        const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
         const own = db.crates[front.base.?.crates.len..];
         var raw: std.StringHashMapUnmanaged(void) = .empty;
         for (own) |c| for (c.raw.items) |file| try raw.put(a, file, {});
@@ -232,9 +232,12 @@ const Rig = struct {
     lanes: u32,
 
     fn init(a: A, dir: std.Io.Dir, jobs: u16) !Rig {
-        for ([_]S{ "core", "app/src", "src", "home" }) |name| try dir.createDirPath(t.io, name);
+        for ([_]S{ "core", "app/src", "src/dep-1.0.0/src", "home" }) |name| try dir.createDirPath(t.io, name);
         try dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core });
-        try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+        try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n" });
+        try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+        // From an image of its own.
+        try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/src/lib.rs", .data = "pub fn one()->i32 {1} pub fn two()->i32 {one()}" });
         return .{ .root = try dir.realPathFileAlloc(t.io, ".", a), .pool = try WorkPool.initWithArena(t.allocator, t.io, jobs, 0), .lanes = jobs };
     }
 
@@ -282,7 +285,7 @@ const Rig = struct {
             if (report.status() == 0) {
                 var front = p.front;
                 try record.keep(mem, l.uses, &witness, try p.made(mem));
-                try program.keep(mem, t.allocator, &l, &front, db, rig.lanes);
+                try program.keep(mem, t.allocator, &l, &front, db, &report, rig.lanes);
             }
             _ = try l.keep(t.allocator);
         }
