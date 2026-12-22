@@ -65,6 +65,8 @@ pub const Options = struct {
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
+    /// Built with `--test`: its `main` runs its tests.
+    harness: bool = false,
     /// Threads that read and parse this crate's files ahead of its walk.
     queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
@@ -157,12 +159,15 @@ pub const Crate = struct {
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Without `places` once the crate is built: those are in `written`. Most definitions share one.
     metadata: List(*attrs_mod.Attrs) = .empty,
-    written: Sparse([]const Place) = .{},
+    written: Sparse(u32) = .{},
+    writings: []const []const Place = &.{},
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
+    /// The `main` that runs the tests.
+    harness: Def = .none,
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,
@@ -211,7 +216,7 @@ pub const Crate = struct {
         return error.NoSource;
     }
 
-    fn borrow(c: *Crate, other: *const Crate) !void {
+    pub fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         const id = @backingInt(other.options.id);
         if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
@@ -321,7 +326,7 @@ pub const Crate = struct {
     }
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         const h = c.home(d);
-        return h.written.get(d.index) orelse h.metadata.items[d.index].places;
+        return if (h.written.get(d.index)) |i| h.writings[i] else h.metadata.items[d.index].places;
     }
     pub fn askedOf(c: *const Crate, d: Def) attrs_mod.AskedSet {
         return c.home(d).metadata.items[d.index].asked;
@@ -801,12 +806,15 @@ pub const Crate = struct {
         const all = c.metadata.items;
         var n: usize = 0;
         for (all) |m| n += @intFromBool(m.places.len != 0);
-        var places: Sparse([]const Place).Builder = try .init(c.a, all.len, n);
+        const writings = try c.a.alloc([]const Place, n);
+        var places: Sparse(u32).Builder = try .init(c.a, all.len, n);
         for (all, 0..) |m, i| if (m.places.len != 0) {
-            places.put(@intCast(i), m.places);
+            writings[places.count] = m.places;
+            places.put(@intCast(i), places.count);
             m.asked = attrs_mod.asked(c.buffers.items, m.places);
         };
         c.written = places.finish();
+        c.writings = writings;
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
         c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));

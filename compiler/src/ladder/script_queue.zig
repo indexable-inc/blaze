@@ -136,6 +136,14 @@ pub const Queue = struct {
         return true;
     }
 
+    /// The first script that a plan without all of them lacks.
+    fn stopper(q: *const Queue, plan: u32) S {
+        return for (q.plans.items[plan].tasks) |i| {
+            const item = &q.items.values()[i];
+            if (item.state != .good) break if (item.state == .refused) item.name else item.err;
+        } else unreachable;
+    }
+
     /// Runs what was added since the last call.
     pub fn run(q: *Queue, lanes: usize, setup: S) !void {
         const items = q.items.values();
@@ -284,13 +292,7 @@ pub const Queue = struct {
         if (try host.images.Store.open(a, q.io, store.home)) |b| if (b.count > store.count) {
             // A finished run over as many roots knows better than a mark that counts what readers no longer take.
             if (over and store.roots >= b.roots and std.mem.eql(u8, try b.makers(a), try store.makers(a))) return store.commit(a);
-            // The library that runs macros is in no key of a program or an output, so the larger store takes a new one.
-            if (std.mem.eql(u8, try b.makers(a), try store.makers(a))) {
-                if (std.mem.eql(u8, b.library orelse "", store.library orelse "")) return;
-                var moved = b;
-                moved.library = store.library;
-                return moved.commit(a);
-            }
+            if (std.mem.eql(u8, try b.makers(a), try store.makers(a))) return;
             if (over) try q.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
             return;
         };
@@ -335,6 +337,21 @@ pub const Queue = struct {
         }
         try q.w.print("roots: {d} of {d} have all they need, {d} more with other features, {d} not planned\n", .{ have, plans, others, q.unplanned });
         var left = top;
+        for (q.plans.items, 0..) |plan, i| {
+            if (plan.second or q.whole(@intCast(i))) continue;
+            if (plan.otherwise) |k| if (q.whole(k)) continue;
+            if (left == 0) break;
+            left -= 1;
+            // With other features another script can be the one that stops it.
+            try q.w.print("  left {s}: {s}", .{ std.fs.path.basename(plan.root), q.stopper(@intCast(i)) });
+            if (plan.otherwise) |k| {
+                try q.w.print("; with", .{});
+                for (q.plans.items[k].options.features) |name| try q.w.print(" {s}", .{name});
+                try q.w.print(": {s}", .{q.stopper(k)});
+            }
+            try q.w.writeByte('\n');
+        }
+        left = top;
         for (q.order) |i| {
             const item = items[i];
             if (item.state != .refused) continue;

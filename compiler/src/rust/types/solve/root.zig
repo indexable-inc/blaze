@@ -1576,6 +1576,7 @@ pub fn Solver(comptime Q: type) type {
         /// lifetime names the variables. The goal itself stays, for all of them.
         fn expandBound(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             if (!written.isLocal()) return null;
+            const before = try s.table.unknowns(written);
             const owed = s.table.owed.items.len;
             const had = goals.items.len;
             const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
@@ -1588,8 +1589,8 @@ pub fn Solver(comptime Q: type) type {
             goals.shrinkRetainingCapacity(had);
             s.table.owed.shrinkRetainingCapacity(owed);
             const now = try s.table.resolve(written);
-            // One that is still open would come back here forever.
-            if (now.isLocal()) return null;
+            // It comes back here while it is open, so each time has to leave fewer variables.
+            if (try s.table.unknowns(now) >= before) return null;
             try goals.append(s.table.a, now);
             return .{};
         }

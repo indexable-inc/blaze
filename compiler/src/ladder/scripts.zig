@@ -220,6 +220,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
         var packages: std.ArrayList(names.Package) = .empty;
         if (!try names.ranked(keep, io, dir, limit, &packages)) return error.ExpectedOneCorpus;
+        if (packages.items.len == 0) return error.EmptyCorpus;
         src = packages.items[0].base;
         var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }) };
         for (packages.items) |pkg| {

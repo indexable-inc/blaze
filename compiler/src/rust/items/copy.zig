@@ -1,4 +1,4 @@
-//! E0204: a value is copied bit by bit, so every field of a `Copy` type is `Copy`.
+//! A value is copied bit by bit, so every field of a `Copy` type is `Copy` (E0204) and the type has no destructor (E0184).
 const std = @import("std");
 const query = @import("../types/query.zig");
 const types = @import("../types/mod.zig");
@@ -8,9 +8,10 @@ const propagate = @import("coherence.zig").propagate;
 
 pub fn check(q: anytype, d: Def, i: *const query.Impl) query.Error!void {
     const at = field(q, d, i) catch |err| return propagate(q, d, err);
-    if (at) |f| return q.fail(f, "E0204");
+    if (at) |f| return q.fail(f, if (f == d) "E0184" else "E0204");
 }
 
+/// The field that is not `Copy`, or `d` where a destructor is what stands against it.
 fn field(q: anytype, d: Def, i: *const query.Impl) anyerror!?Def {
     if (q.types.tag(i.self) != .adt) return null;
     const self = q.types.get(i.self).adt;
@@ -35,5 +36,7 @@ fn field(q: anytype, d: Def, i: *const query.Impl) anyerror!?Def {
             .ambiguous, .overflow => return error.GapCopyField,
         }
     };
-    return null;
+    const drop = q.lang(.drop) orelse return null;
+    const self_ = try types.fold.eraseFree(ts, i.self);
+    return if (try solver.selectImpl(drop, try ts.list(&.{.of(.ty, self_)})) != null) d else null;
 }

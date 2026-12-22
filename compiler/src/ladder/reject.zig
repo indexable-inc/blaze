@@ -5,6 +5,7 @@
 //! recorded `.stderr` beside each test. Each case is checked in a forked child, since these programs are made to
 //! break compilers; a child that dies or hangs costs one case, never the score.
 const std = @import("std");
+const meter = @import("../fast/meter.zig");
 const builtin = @import("builtin");
 const rust = @import("../rust/mod.zig");
 const ladder = @import("mod.zig");
@@ -312,7 +313,7 @@ const Checker = struct {
         }) catch |err| return c.failed(err, null);
         c.root = root;
         var db = front.queries(1) catch |err| return c.failed(err, null);
-        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}, null) catch |err| return c.failed(err, null);
+        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}, null, .flow) catch |err| return c.failed(err, null);
         for (report.faults) |f| {
             if (f.cause == .cut) continue;
             const own = if (f.at) |at| at.crate == root else false;
@@ -358,6 +359,8 @@ const Lane = struct {
     pid: c_int = 0,
     fd: c_int = -1,
     since: u64 = 0,
+    /// The instructions of the child at that time.
+    spent: u64 = 0,
     bytes: std.ArrayList(u8) = .empty,
 
     fn start(l: *Lane, library: *const Library, io: Io, base: S, cases: []const Case, step: usize) !void {
@@ -375,7 +378,7 @@ const Lane = struct {
         if (pid < 0) return error.ForkFailed;
         l.pid = pid;
         l.fd = pipe[0];
-        l.since = now();
+        l.begin();
         l.bytes.clearRetainingCapacity();
     }
 
@@ -403,6 +406,19 @@ const Lane = struct {
         }
     }
 
+    fn begin(l: *Lane) void {
+        l.since = now();
+        l.spent = meter.retired(l.pid) orelse 0;
+    }
+
+    /// Whether the child has had enough for one case. On a loaded Mac time says little, so it is far more there.
+    fn overdue(l: *const Lane) bool {
+        const waited = now() - l.since;
+        if (waited <= patience) return false;
+        const spent = meter.retired(l.pid) orelse return true;
+        return spent -| l.spent > enough or waited > 20 * patience;
+    }
+
     /// Ends the child, which has closed its pipe or used up its time.
     fn stop(l: *Lane) !c_int {
         _ = std.c.close(l.fd);
@@ -414,6 +430,8 @@ const Lane = struct {
 };
 
 const patience = 10 * std.time.ns_per_s;
+/// What a core that has nothing else to do retires in that time.
+const enough = 40_000_000_000;
 
 /// `answers[i]`: every fault of case i.
 fn checkAll(a: A, library: *const Library, io: Io, base: S, cases: []const Case, answers: [][]const Fault, jobs: usize) !void {
@@ -448,12 +466,12 @@ fn checkAll(a: A, library: *const Library, io: Io, base: S, cases: []const Case,
                     if (l.next >= cases.len) return error.InvalidAnswer;
                     answers[l.next] = try readFaults(a, l.bytes.items[at + 4 ..][0..len]);
                     l.next += lanes.len;
-                    l.since = now();
+                    l.begin();
                     at += 4 + len;
                 }
                 std.mem.copyForwards(u8, l.bytes.items, l.bytes.items[at..]);
                 l.bytes.items.len -= at;
-            } else if (now() - l.since > patience) {
+            } else if (l.overdue()) {
                 _ = std.c.kill(l.pid, .KILL);
                 ended = true;
                 why = "no answer in 10 s";

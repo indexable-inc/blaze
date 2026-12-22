@@ -26,6 +26,10 @@ const Run = struct {
     /// One lane, so that the order of the reports is no accident. `a` keeps the answer. Null keeps nothing for a next
     /// check either: that one is the judge of the others.
     fn of(a: A, source: S, before: ?[]align(16) const u8) !Run {
+        return deep(a, source, before, .flow);
+    }
+    /// A build keeps the graphs and a check does not, and each starts from what the other left.
+    fn deep(a: A, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -34,7 +38,7 @@ const Run = struct {
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
-        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past);
+        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth);
         var out: std.ArrayList(u8) = .empty;
         try out.print(a, "{d} of {d} right\n", .{ found.checked, found.bodies });
         for (found.faults) |f| {
@@ -294,7 +298,7 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
         const source = try state.source(a);
         errdefer std.debug.print("edit {d} {t} of\n{s}\nto\n{s}\n", .{ n, kind, last.source(a) catch "", source });
         const whole: Run = try .of(a, source, null);
-        const again: Run = try .of(a, source, before);
+        const again: Run = try .deep(a, source, before, if (random.boolean()) .flow else .graph);
         try t.expectEqualStrings(whole.report, again.report);
         const sum = &sums[@backingInt(kind)];
         sum[0] += 1;

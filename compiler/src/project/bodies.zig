@@ -34,8 +34,6 @@ pub const Bodies = struct {
     /// Puts the files of the crates of `db` in their place. `keys` are those of the crates from `first` on, by
     /// their number, and `base` names the library. `a` lives as long as the database.
     pub fn open(a: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team) !Bodies {
-        // There a graph of a crate below the program is not proved, and nothing in the key says so.
-        if (db.common != null) return error.StoreOnSharedLayer;
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
         const n = db.crates.len;

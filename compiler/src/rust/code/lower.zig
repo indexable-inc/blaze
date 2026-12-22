@@ -436,16 +436,17 @@ pub const Context = struct {
             .discriminant => |src| try t.narrow(b, (try enums.discriminant(c, src)).lo),
             inline .size_of, .align_of => |whole, kind| blk: {
                 const item = c.ts.bare(whole);
-                const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
-                    .prim, .arbitrary_int => try layout.widths.scalar(c.ts, item),
+                const l: layout.Extent = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
+                    .prim => |prim| layout.known(prim).extent(),
+                    .arbitrary_int => (try layout.widths.scalar(c.ts, item)).extent(),
                     .fn_def => .{},
-                    .fn_ptr => layout.primitive(.usize),
+                    .fn_ptr => layout.known(.usize).extent(),
                     .ref, .ptr => blk_ptr: {
                         if (slices.fat(c.ts, c.records, item)) break :blk_ptr .{ .size = 16, .alignment = 8 };
                         try places.thinWith(c.ts, item, c.records);
-                        break :blk_ptr layout.primitive(.usize);
+                        break :blk_ptr layout.known(.usize).extent();
                     },
-                    .adt, .closure, .coroutine, .coroutine_closure, .tuple => (try records_api.lookup(c.records, item)).info,
+                    .adt, .closure, .coroutine, .coroutine_closure, .tuple => (try records_api.lookup(c.records, item)).info.extent(),
                     .array => try arrays.shape(c.ts, c.records, item),
                     else => return error.GapLayoutQuery,
                 };

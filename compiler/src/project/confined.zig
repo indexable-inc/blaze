@@ -48,16 +48,46 @@ const profile =
     \\(allow signal (target self))
 ;
 
-/// What the program says without arguments, for a comparison. `env` is all of its environment. Both paths are canonical.
-pub fn capture(a: A, io: Io, package: S, real: S, env: *const std.process.Environ.Map) !std.process.RunResult {
+pub const Limit = enum { slow, loud };
+/// `end` is how the program ended, or the limit that ended it. The text is what it said until then.
+pub const Said = struct { end: union(enum) { term: std.process.Child.Term, limit: Limit }, stdout: []u8, stderr: []u8 };
+
+/// What the program says, for a comparison. `env` is all of its environment. Both paths are canonical.
+/// With `at_home` it starts in the package, as Cargo starts tests.
+pub fn capture(a: A, io: Io, package: S, real: S, args: []const S, at_home: bool, env: *const std.process.Environ.Map) !Said {
     if (builtin.os.tag != .macos) return error.GapConfinedRunner;
-    return std.process.run(a, io, .{
-        .argv = try wrapped(a, package, real, &.{}),
+    // Our choice. Silence says that a test hangs, and the other two end one that is never silent.
+    const silence: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+    const whole = 300;
+    const most = 1 << 20;
+    var child = try std.process.spawn(io, .{
+        .argv = try wrapped(a, package, real, args),
+        .cwd = if (at_home) .{ .path = package } else .inherit,
         .environ_map = env,
-        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } },
-        .stdout_limit = .limited(1 << 20),
-        .stderr_limit = .limited(1 << 20),
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
     });
+    defer child.kill(io);
+    var buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var both: Io.File.MultiReader = undefined;
+    both.init(a, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer both.deinit();
+    const from = @import("../accel/platform.zig").now();
+    const limit: ?Limit = while (both.fill(4096, silence)) |_| {
+        if (@max(both.reader(0).buffered().len, both.reader(1).buffered().len) > most) break .loud;
+        if ((@import("../accel/platform.zig").now() - from) / std.time.ns_per_s >= whole) break .slow;
+    } else |err| switch (err) {
+        error.EndOfStream => null,
+        error.Timeout => .slow,
+        else => |e| return e,
+    };
+    if (limit == null) try both.checkAnyError();
+    return .{
+        .end = if (limit) |l| .{ .limit = l } else .{ .term = try child.wait(io) },
+        .stdout = try both.toOwnedSlice(0),
+        .stderr = try both.toOwnedSlice(1),
+    };
 }
 
 fn wrapped(a: A, dir: S, real: S, args: []const S) ![]const S {

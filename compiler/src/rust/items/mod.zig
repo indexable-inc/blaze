@@ -74,7 +74,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        /// All threads use `a`. `judged`: the crates whose bodies `check.body` goes through.
+        /// All threads use `a`. `judged`: the crates whose bodies `check.body` opens.
         pub const Passing = struct { a: A, judged: []const bool };
         pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
         /// `mono/record.zig` gives them their type.
@@ -481,6 +481,9 @@ pub fn Database(comptime Names: type) type {
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
+            pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
+                return if (comptime @hasDecl(Names, "enables")) q.db.crates[user.crate].enables(try q.symbol(feature)) else false;
+            }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
             }
@@ -648,7 +651,7 @@ pub fn Database(comptime Names: type) type {
 
             pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
                 switch (q.column(d, .const_context)) {
-                    .array_length => return .prim(.usize),
+                    .array_length, .repeat_count => return .prim(.usize),
                     .condition => return .prim(.bool),
                     .inline_body => if (try @import("inline_const.zig").inlineConstant(q, d)) |result| return result,
                     .parameter => |parameter_def| {
