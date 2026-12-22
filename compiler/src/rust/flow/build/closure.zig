@@ -62,7 +62,7 @@ pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     for (info.captures) |cap| {
         const k = try key(cap);
-        var p = g.Place.of(s.map[@backingInt(k.local)] orelse return error.GapCaptureLocal);
+        var p = s.bound(k.local) catch return error.GapCaptureLocal;
         if (k.field) |idx| {
             const field_ty = if (cap.mode == .by_ref) s.ts.get(cap.ty).ref.ty else cap.ty;
             p = try s.project(p, .{ .field = .{ .index = idx, .ty = field_ty } });
@@ -98,5 +98,9 @@ pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const t
     view.owner = cl.def;
     view.value = cl.body;
     const env = try Environment.init(a, ts, info, t.expr_ty[e]);
-    return @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
+    const frozen = try a.alloc(bool, info.captures.len);
+    for (frozen, info.captures) |*x, cap| x.* = cap.mode == .by_value and !facts.mutable[@backingInt(cap.local)];
+    var out = try @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
+    out.frozen = frozen;
+    return out;
 }

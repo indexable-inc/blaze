@@ -488,6 +488,7 @@ pub fn Solver(comptime Q: type) type {
             };
             var chosen: ?Instance = null;
             var refused: ?Result = null;
+            const reads = s.closure_reads;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
             if (chosen) |inst| {
                 const uniform = !s.sensitive(g) or try s.takesAny(inst.def);
@@ -503,7 +504,8 @@ pub fn Solver(comptime Q: type) type {
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
-                if (value.isLocal() and !args.isLocal()) return ambiguous;
+                // A closure's signature brings variables of its own.
+                if (value.isLocal() and !args.isLocal() and reads == s.closure_reads) return ambiguous;
                 var expected = p.term.term();
                 // Learning the value compares nothing.
                 const learns = uniform and ts.tag(s.table.shallow(expected)) == .infer;
@@ -704,7 +706,8 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
-                    .eq, .partial_ord => if (tag != .ref) return null,
+                    .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
+                    .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },
             }
@@ -718,9 +721,9 @@ pub fn Solver(comptime Q: type) type {
             }
             if (s.q.langOf(tr) == .unsize) {
                 const target = ts.get(items[1].term());
-                if (target != .dynamic or target.dynamic.regions != 0 or target.dynamic.region != Term.re_erased) return null;
+                if (target != .dynamic or target.dynamic.region != Term.re_erased) return null;
                 try goals.append(s.table.a, try s.traitGoal(s.q.lang(.sized) orelse return error.MissingSized, try ts.list(&.{items[0]})));
-                for (ts.items(target.dynamic.preds)) |p| try goals.append(s.table.a, try bounds.existential(s, self, p.term()));
+                for (ts.items(target.dynamic.preds)) |p| try goals.append(s.table.a, try bounds.existential(s, self, p.term(), target.dynamic.regions));
                 return .{};
             }
             const n = (try s.q.generics(tr)).count();
@@ -897,12 +900,14 @@ pub fn Solver(comptime Q: type) type {
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
             const head = try s.instance(id, args);
-            if (head.result.status != .yes) return head;
+            if (head.result.status != .yes and head.result.status != .ambiguous) return head;
             const out = try s.conditions(id, head.args, constness);
+            if (out.result.status == .yes and head.result.status != .yes) return head;
             if (out.result.status == .yes) try s.oweHeader(id, (try s.q.impl(id)).trait.?.args, out.args);
             return out;
         }
-        /// The impl's arguments once its header matches.
+        /// The impl's arguments once its header matches. Ambiguous when the value
+        /// of an alias in the header is not known yet, so that it still may not.
         fn instance(s: *Self, id: Def, args: Term) anyerror!Attempt {
             const refuted: Attempt = .{ .result = .{ .status = .no } };
             const imp = try s.q.impl(id);
@@ -929,24 +934,31 @@ pub fn Solver(comptime Q: type) type {
                 break :blk .of(sort, try s.table.fresh(sort, .general));
             };
             const vars = try s.ts.list(all);
-            if (answer == .unsure) {
-                const header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
-                // `impl<I> Of<<Bi<I> as St>::Ck> for Bi<I>`: the other arguments say what
-                // I is, and only then has the alias a value.
-                const obligations = &s.table.obligations;
-                const mark = obligations.items.len;
-                defer obligations.shrinkRetainingCapacity(mark);
-                if (!try eq(s.table, try relate.generalize(s.table, header, obligations), args)) return refuted;
-                // Normalizing can relocate the shared buffer.
-                for (mark..obligations.items.len) |i| {
-                    const o = obligations.items[i];
-                    var value = try s.table.resolve(o.alias);
-                    const reduced = try s.normalize(&value);
-                    if (reduced.status != .yes) return .{ .result = reduced };
-                    if (!try eq(s.table, o.target, value)) return refuted;
+            if (answer != .unsure) return .{ .result = yes, .args = vars };
+            const own = if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
+            const header = try fold.subst(s.ts, own, vars);
+            if (!s.ts.flags(header).has_alias) return if (try eq(s.table, header, args)) .{ .result = yes, .args = vars } else refuted;
+            // In `impl<S: Tr> D<H<S>> for M<S::X>` the second argument says what S is, and `[T; 4 - 1]`
+            // has to be computed. So the aliases are compared once everything around them has matched.
+            const aliases = &s.table.obligations;
+            const mark = aliases.items.len;
+            defer aliases.shrinkRetainingCapacity(mark);
+            if (!try eq(s.table, try relate.generalize(s.table, header, aliases), args)) return refuted;
+            var undecided = false;
+            // Normalizing can relocate the shared buffer.
+            for (mark..aliases.items.len) |i| {
+                const alias = aliases.items[i];
+                var value = try s.table.resolve(alias.alias);
+                if (value == try s.table.resolve(alias.target)) continue;
+                value = try s.asCompared(value);
+                const reduced = try s.normalize(&value);
+                switch (reduced.status) {
+                    .yes => if (!try eq(s.table, value, alias.target)) return refuted,
+                    .ambiguous => undecided = true,
+                    .no, .overflow => return .{ .result = reduced },
                 }
             }
-            return .{ .result = yes, .args = vars };
+            return .{ .result = if (undecided) ambiguous else yes, .args = vars };
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
             const predicates = try s.q.predicates(id);

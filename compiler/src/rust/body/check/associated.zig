@@ -299,11 +299,11 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
         if (syntax.on_owner and c.q.kind(def) != .constructor) {
             const parent = c.q.parent(def) orelse return error.AssociatedParent;
             if (c.q.kind(parent) != .trait) return error.ExplicitPathOwner;
-            try explicit(c, e, parent, resolution.item.args, syntax);
+            try c.annotate(try explicit(c, e, parent, resolution.item.args, syntax), .{ .args = e });
             continue;
         }
         if (c.q.kind(def) == .constructor and p.args.len > 1) return error.DuplicateConstructorArguments;
-        try explicit(c, e, owner, resolution.item.args, syntax);
+        try c.annotate(try explicit(c, e, owner, resolution.item.args, syntax), .{ .args = e });
     }
     return result;
 }
@@ -322,6 +322,7 @@ fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
                 if (p.args.len != 0) return error.ExplicitSelfArguments;
                 const t = c.ts.get(try selfType(c, owner));
                 if (t != .adt) return error.SelfConstructorType;
+                try given(c, e, try c.q.typeOf(owner));
                 return try constructor(c, e, t.adt.def, t.adt.args, null) orelse error.SelfConstructor;
             },
             else => return error.ValueResolution,
@@ -359,6 +360,12 @@ pub fn constructor(c: anytype, e: Expr, owner: Def, args: T, name: ?ids.Symbol) 
     return null;
 }
 
+/// The type whose constructor `e` names, with the lifetimes that the source gives.
+pub fn given(c: anytype, e: Expr, raw: T) !void {
+    const k = c.ts.get(raw);
+    try if (k == .adt) c.annotate(k.adt.args, .{ .args = e }) else c.annotate(raw, .{ .expr = e });
+}
+
 fn selfType(c: anytype, owner: Def) !T {
     if (c.q.kind(owner) == .trait) {
         if (comptime @hasDecl(@TypeOf(c.q.*), "param")) return c.q.param(owner);
@@ -367,22 +374,31 @@ fn selfType(c: anytype, owner: Def) !T {
     return fold.erase(c.ts, try c.q.typeOf(owner));
 }
 
-fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
+/// The same type twice: in `raw` it has the lifetimes that the source gives.
+const Base = struct {
+    ty: T,
+    raw: T,
+    fn both(t: T) Base {
+        return .{ .ty = t, .raw = t };
+    }
+};
+
+fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
     return switch (p.base) {
-        .ty => |node| c.written(node, .{ .expr = e }),
+        .ty => |node| .{ .raw = try c.lowered(node), .ty = c.ty_nodes[@backingInt(node)] },
         .res => |r| switch (r) {
-            .prim => |prim| T.prim(prim),
-            .self_type, .self_constructor => |d| selfType(c, d),
+            .prim => |prim| .both(T.prim(prim)),
+            .self_type, .self_constructor => |d| .{ .ty = try selfType(c, d), .raw = if (c.q.kind(d) == .trait) try selfType(c, d) else try c.q.typeOf(d) },
             .def => |d| switch (c.q.kind(d)) {
-                .param_type, .param_impl => c.q.typeOf(d),
+                .param_type, .param_impl => .both(try c.q.typeOf(d)),
                 .struct_, .union_, .enum_, .type_alias, .foreign_type => blk: {
                     const args = try calls.freshArgs(c, d);
-                    if (ownerArgs(p)) |syntax| try explicit(c, e, d, args, syntax);
+                    const raw = if (ownerArgs(p)) |syntax| try explicit(c, e, d, args, syntax) else args;
                     // `type G<'a, T> = Guard<'a, T>` accepts what Guard does: nothing checks an alias's own bounds.
                     if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
                     const t = try instantiate(c, d, args);
                     if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.get(t).adt.def, c.ts.get(t).adt.args);
-                    break :blk t;
+                    break :blk .{ .ty = t, .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
                 },
                 else => error.PathBaseKind,
             },
@@ -468,7 +484,7 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
         // `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
         const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
         const syntax = ownerArgs(p) orelse if (p.base == .qualified) &none else return result;
-        try explicit(c, e, tr, args, syntax);
+        try c.annotate(try explicit(c, e, tr, args, syntax), .{ .args = e });
         return result;
     }
     return error.TraitValueMember;
@@ -489,7 +505,11 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path) !T {
             trait = .{ .def = q.trait, .args = args };
             break :blk self;
         },
-        else => try typeBase(c, e, p),
+        else => blk: {
+            const base = try typeBase(c, e, p);
+            try c.annotate(base.raw, .{ .expr = e });
+            break :blk base.ty;
+        },
     };
     if (p.base == .res and p.base.res == .self_type) self_owner = p.base.res.self_type;
     for (names, 0..) |name, i| {
@@ -499,7 +519,7 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path) !T {
         const args = try calls.freshArgs(c, m.def);
         const prefix = c.ts.items(try fold.erase(c.ts, m.args));
         for (prefix, c.ts.items(args)[0..prefix.len]) |a, b| if (!try eq(&c.table, a.term(), b.term())) return error.TraitSubject;
-        if (i + 1 == names.len) if (ownerArgs(p)) |syntax| try explicit(c, e, m.def, args, syntax);
+        if (i + 1 == names.len) if (ownerArgs(p)) |syntax| try c.annotate(try explicit(c, e, m.def, args, syntax), .{ .expr = e });
         subject = try c.ts.make(.{ .alias = .{ .kind = .projection, .def = m.def, .args = try c.table.resolve(args) } });
     }
     return subject;
@@ -508,7 +528,11 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path) !T {
 fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.AssociatedFacts;
     if (p.rest.len == 1) switch (p.base) {
-        .qualified => |q| return traitPath(c, e, q.trait, name, try c.written(q.self, .{ .expr = e }), p),
+        .qualified => |q| {
+            const raw = try c.lowered(q.self);
+            try c.annotate(try c.ts.list(&.{.of(.ty, raw)}), .{ .args = e });
+            return traitPath(c, e, q.trait, name, c.ty_nodes[@backingInt(q.self)], p);
+        },
         .res => |r| if (r == .def and c.q.kind(r.def) == .trait) return traitPath(c, e, r.def, name, null, p),
         else => {},
     };
@@ -519,11 +543,14 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
             else => return error.ExplicitPathOwner,
         }
     }
-    const written = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p);
-    const base = try calls.known(c, try calls.deferProjections(c, e, written));
+    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else .both(try chain(c, e, p));
+    const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
-            if (try constructor(c, e, a.def, a.args, name)) |t| return t;
+            if (try constructor(c, e, a.def, a.args, name)) |t| {
+                try given(c, e, written.raw);
+                return t;
+            }
         },
         .infer => |x| if (x.kind == .general) return error.InferredPathBase,
         else => {},
@@ -538,6 +565,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         return c.fault(e, .no_method, base, .err);
     };
     const m = try attempt(c, &s, e, base, candidate, false, true) orelse return error.AssociatedProbeChanged;
+    try if (candidate.is_trait) c.annotate(try c.ts.list(&.{.of(.ty, written.raw)}), .{ .args = e }) else c.annotate(written.raw, .{ .owner = e });
     return resolved(c, e, candidate.item, m.args);
 }
 
@@ -545,9 +573,11 @@ pub fn isValue(q: anytype, d: Def) bool {
     return q.kind(d) == .assoc_fn or q.kind(d) == .assoc_const;
 }
 
-pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.Args) anyerror!void {
+/// Returns the arguments with the lifetimes that the source gives.
+pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.Args) anyerror!T {
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
+    const raw = try c.a.dupe(ty.Arg, all);
     var i: usize = 0;
     // `Iter::<'a> { .. }` leaves the types to inference.
     const open = for (syntax.explicit) |arg| {
@@ -567,10 +597,15 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
             switch (arg) {
                 .ty => |node| {
                     if (param.sort != .ty) return error.GenericArgumentSort;
-                    break :blk try c.written(node, .{ .expr = e });
+                    raw[position] = .of(.ty, try c.lowered(node));
+                    break :blk c.ty_nodes[@backingInt(node)];
                 },
                 .infer => if (param.sort != .region) continue else return error.GenericArgumentSort,
-                .lifetime => if (param.sort == .region) continue else return error.GenericArgumentSort,
+                .lifetime => |place| {
+                    if (param.sort != .region) return error.GenericArgumentSort;
+                    raw[position] = .of(.region, try c.lifetime(place));
+                    continue;
+                },
                 .const_ => |d| {
                     if (param.sort != .const_) return error.GenericArgumentSort;
                     const expected = try c.table.resolve(try instantiate(c, param.def, args));
@@ -584,6 +619,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
         if (!try eq(&c.table, variable, supplied)) return c.fault(e, .mismatched_types, variable, supplied);
     }
     if (i != syntax.explicit.len) return c.fault(e, .wrong_generic_count, .err, .err);
+    return c.ts.list(raw);
 }
 
 fn constant(c: anytype, def: Def, expected: T) !T {

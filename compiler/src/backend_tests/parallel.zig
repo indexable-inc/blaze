@@ -120,7 +120,7 @@ test "parallel reachability pins only live pointers and preserves distinct signa
     defer m.deinit(a);
     // Cross the parallel scan threshold. Dead pointer references must
     // neither pin function 2 nor make the unreferenced table slot live.
-    const table = try m.addVtable(a, &.{ 3, 4 });
+    const table = try m.addVtable(a, &.{}, &.{ 3, 4 });
     for (0..513) |i| {
         var b = try SsaBuilder.init(a, "node", if (i == 5) &.{.u64} else &.{}, .u64);
         defer b.deinit();

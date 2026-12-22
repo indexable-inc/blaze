@@ -30,6 +30,7 @@ pub const CodegenError = error{
     UnsupportedOp,
     UnallocatedValue,
     WrongAllocation,
+    WrongPeephole,
     WorkerPoolUnavailable,
     OutOfMemory,
 };

@@ -253,7 +253,7 @@ pub const Cache = struct {
         if (images.len != units.len) return error.InvalidHostImageCount;
         const Given = struct {
             images: []const ?Image,
-            pub fn image(given: @This(), _: []const Unit, index: usize, _: Digest) !?Image {
+            pub fn image(given: @This(), _: []const Unit, index: usize, _: Digest, _: []const ?host.Output) !?Image {
                 return given.images[index] orelse error.MissingBuildScriptImage;
             }
             pub fn refused(_: @This(), _: usize, err: anyerror) !void {
@@ -296,7 +296,7 @@ pub const Cache = struct {
             for (unit.metadata_sources) |src| {
                 if (outputs[src.script] == null) break;
             } else {
-                const result = self.supplied(a, units, index, ids[index], metadata, supply) catch |err| {
+                const result = self.supplied(a, units, index, ids[index], outputs, metadata, supply) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     try supply.refused(index, err);
                     continue;
@@ -308,9 +308,9 @@ pub const Cache = struct {
         return outputs;
     }
 
-    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, id: Digest, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
+    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
         const unit = units[index];
-        const image = try supply.image(units, index, id) orelse return null;
+        const image = try supply.image(units, index, id, outputs) orelse return null;
         if (!std.mem.eql(u8, &id, &image.module_id)) return error.StaleHostModule;
         if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
         return try self.script(image, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));

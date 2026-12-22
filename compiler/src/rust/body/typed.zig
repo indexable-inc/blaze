@@ -51,7 +51,7 @@ pub const Capture = struct {
 pub const Closure = struct {
     def: Def,
     kind: ty.ClosureKind,
-    signature: struct { regions: u32, sig: ty.Sig },
+    signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not },
     captures: []const Capture,
     /// For coroutines.
     yield_ty: ty.Ty = .unit,
@@ -66,7 +66,7 @@ pub const Closure = struct {
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
         try table.closures.put(table.a, cl.def, .{
             .kind = cl.kind,
-            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false },
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false },
             .captures = try table.ts.list(args),
         });
     }
@@ -122,7 +122,9 @@ pub const Typed = struct {
     /// The body is unusable for later stages when any is present.
     faults: []const Fault,
 
-    pub const Annotation = struct { ty: ty.Ty, on: union(enum) { pat: hir.Pat, expr: hir.Expr } };
+    /// `args` has the arguments that the item of a path is given, first to last. They can end early.
+    /// `owner` has the type that a path names before the member of an inherent impl.
+    pub const Annotation = struct { ty: ty.Term, on: union(enum) { pat: hir.Pat, expr: hir.Expr, args: hir.Expr, owner: hir.Expr } };
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
