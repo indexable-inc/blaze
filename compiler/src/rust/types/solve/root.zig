@@ -484,10 +484,12 @@ pub fn Solver(comptime Q: type) type {
                 break :blk try c.visit(g);
             } else g;
             // A placeholder belongs to a binder that ends with the trial.
-            const shared = !global and again != null and !s.ts.flags(g).has_placeholder;
+            const open = again != null and !s.ts.flags(g).has_placeholder;
+            const shared = open and !global;
             // An adapter with a closure asks for the parser inside it once per condition. A trial that is undone
             // forgets `answers`, and without these the work doubles with every adapter.
-            const own = shared and s.table.loops.items.items.len == 0;
+            // One about a closure of this body needs them even without a variable: no search after this one has its answer.
+            const own = open and s.table.loops.items.items.len == 0 and (!global or s.table.closures.count() + s.table.coroutines.count() != 0);
             const view: infer.View = .{ .env = if (s.env.isLocal()) null else s.env, .cache = s.cache };
             const own_key = if (own) try s.ownForm(g, g) else g;
             if (shared) if (s.table.form(key, view)) |status| return switch (status) {
@@ -521,8 +523,8 @@ pub fn Solver(comptime Q: type) type {
             // From here up, a cycle back to a goal proves it.
             var proves = s.depth;
             var i = s.depth;
-            var open = s.stack;
-            while (open) |above| : (open = above.above) {
+            var next = s.stack;
+            while (next) |above| : (next = above.above) {
                 i -= 1;
                 all = all and above.cycle != .fails;
                 if (all) proves = i;

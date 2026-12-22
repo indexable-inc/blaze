@@ -2087,6 +2087,29 @@ test "rust.body a goal about a closure waits for the variables of its signature"
     try t.expect(count[1] < 3 * count[0] and count[2] < 3 * count[1]);
 }
 
+// The type of each adapter is whole here, and only the signatures of the closures are the body's own. Each call asked
+// about the whole chain before it again.
+test "rust.body a chain of adapters asks about each one a fixed number of times" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
+        \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}
+        \\ trait Iter{type Item; fn map<B,F>(self,f:F)->Map<Self,F> where Self:Sized,F:FnMut(Self::Item)->B{loop{}} fn count(self)->u8 where Self:Sized{loop{}}}
+        \\ struct Map<P,F>(P,F); struct Few; impl Iter for Few{type Item=u8;} impl<B,P:Iter,F:FnMut(P::Item)->B> Iter for Map<P,F>{type Item=B;}
+    ;
+    const t = std.testing;
+    var count: [3]usize = undefined;
+    for ([_]usize{ 8, 16, 32 }, &count) |depth, *n| {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(t.allocator);
+        try src.appendSlice(t.allocator, "fn f()->u8{Few");
+        for (0..depth) |_| try src.appendSlice(t.allocator, ".map(|x| x)");
+        try src.appendSlice(t.allocator, ".count()}" ++ decl);
+        n.* = (try tries(src.items)).proofs;
+    }
+    errdefer std.debug.print("proofs {any}\n", .{count});
+    try t.expect(count[2] - count[1] < 5 * (count[1] - count[0]) / 2);
+}
+
 test "rust.body a function's signature names its own associated types, an object has impls, and a deref waits for what a goal says" {
     const base = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} ";
     var item: Table = .{ .after = base ++ "trait V{type P;} struct I<P>(P); impl<P> V for I<P>{type P=P;} fn p<C:V>(c:&mut C,p:C::P){} fn q<C:V>(c:&mut C,p:u8){} fn w<C:V,L:Fn(&mut C,C::P)>(c:&mut C,l:L){} fn x<C:V,L:Fn(&mut I<C::P>,C::P)>(c:&mut C,l:L){}" };
