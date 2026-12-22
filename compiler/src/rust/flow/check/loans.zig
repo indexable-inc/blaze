@@ -47,7 +47,7 @@ const Loan = struct {
     /// The next two-phase loan of the same temporary.
     next: u32 = none,
 };
-const Access = enum { read, peek, move, shared, reserve, exclusive, write, live, dead, drop, use, activate, issue, returned, unwound, suspended };
+const Access = enum { read, peek, length, move, shared, reserve, exclusive, write, live, dead, drop, use, activate, issue, returned, unwound, suspended };
 const Event = struct {
     local: g.Local,
     access: Access,
@@ -73,7 +73,7 @@ const Event = struct {
     }
     fn uses(ev: Event) bool {
         return switch (ev.access) {
-            .read, .peek, .move, .shared, .reserve, .exclusive, .use, .returned => true,
+            .read, .peek, .length, .move, .shared, .reserve, .exclusive, .use, .returned => true,
             .write, .live, .dead, .drop, .activate, .issue, .unwound, .suspended => false,
         };
     }
@@ -113,8 +113,8 @@ const Counts = struct {
 /// checks, and a change of a part.
 const Class = enum { shared, exclusive, reserved, fake };
 /// How far below its place an access goes: a write stops at a reference or a
-/// box, the end of a value at a reference that no destructor can use.
-const Depth = enum { deep, shallow, dropped };
+/// box, the end of a value at a reference that no destructor can use, a length at the slice itself.
+const Depth = enum { deep, shallow, dropped, itself };
 const Totals = struct {
     exact: Counts = .{},
     below: std.enums.EnumArray(Depth, Counts) = .initFill(.{}),
@@ -387,7 +387,7 @@ fn Analysis(comptime Q: type) type {
                 .size_of, .align_of, .runtime_check, .thread_local => {},
                 .use => |op| try s.read(op),
                 .cast => |v| try s.read(v.value),
-                .unary => |v| try s.read(v.value),
+                .unary => |v| if (v.op == .ptr_metadata and v.value == .copy) try s.touch(v.value.copy, .peek) else try s.read(v.value),
                 .repeat => |v| try s.read(v.value),
                 inline .binary, .checked, .unchecked => |v| {
                     try s.read(v.lhs);
@@ -448,7 +448,11 @@ fn Analysis(comptime Q: type) type {
                         try s.read(v.to);
                         try s.read(v.count);
                     },
-                    .fake_read => |f| try s.event(f.place, .use),
+                    .fake_read => |f| switch (f.cause) {
+                        .indexed => try s.touch(f.place, .length),
+                        .matched_place => try s.touch(f.place, .read),
+                        .match_guard, .guard_binding, .let, .index, .destructure => try s.event(f.place, .use),
+                    },
                     .mention => |p| try s.event(p, .use),
                     .ascribe => {},
                 }
@@ -1115,6 +1119,7 @@ fn Analysis(comptime Q: type) type {
             var ended = true;
             // An access below the place leaves the value there.
             if (c != .fake) totals[at].exact.count(c, plus);
+            totals[at].below.getPtr(.itself).count(c, plus);
             while (at != none) {
                 totals[at].below.getPtr(.deep).count(c, plus);
                 if (shallow) totals[at].below.getPtr(.shallow).count(c, plus);
@@ -1179,6 +1184,7 @@ fn Analysis(comptime Q: type) type {
                 } else switch (depth) {
                     .deep => return true,
                     .shallow => if (p == .deref) return false,
+                    .itself => return false,
                     .dropped => {
                         if (p == .deref and s.ts.tag(t) != .adt) return false;
                         if (p == .field and (s.owner(t) catch return true)) return true;
@@ -1194,6 +1200,7 @@ fn Analysis(comptime Q: type) type {
             const depth: Depth, const against: Against = switch (ev.access) {
                 .read, .shared => .{ .deep, .exclusive },
                 .peek => .{ .shallow, .exclusive },
+                .length => .{ .itself, .exclusive },
                 .reserve => .{ .deep, .writers },
                 .move => .{ .deep, .held },
                 .exclusive => .{ .deep, .any },
@@ -1205,7 +1212,7 @@ fn Analysis(comptime Q: type) type {
             const id = s.clash(ev.place, ev.path, depth, against) orelse return null;
             if (s.class(id) == .fake) return .{ .code = .tested, .origin = ev.origin };
             const code: fault.Code = switch (ev.access) {
-                .read, .peek => .borrowed_use,
+                .read, .peek, .length => .borrowed_use,
                 .shared => .conflict,
                 .reserve, .exclusive => if (s.class(id) == .shared) .conflict else .double_mut,
                 .move => .borrowed_move,

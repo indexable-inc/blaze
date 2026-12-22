@@ -111,6 +111,27 @@ const Builder = struct {
         s.projections.appendAssumeCapacity(step);
         return .{ .local = p.local, .path = .{ .start = @intCast(at), .len = count } };
     }
+    /// Puts the length of the slice at `p` in `to`. It is beside the pointer that reaches `p`, also where the slice
+    /// is the last field of what that points to.
+    pub fn length(s: *Builder, to: P, p: P, by: enum { indexed, matched_place }, o: O) !void {
+        const steps = s.projections.items[p.path.start..][0..p.path.len];
+        var n = steps.len;
+        while (n != 0) {
+            n -= 1;
+            switch (steps[n]) {
+                .field => {},
+                .deref => {
+                    try s.emit(.{ .fake_read = .{ .cause = switch (by) {
+                        .indexed => .indexed,
+                        .matched_place => .matched_place,
+                    }, .place = p } }, o);
+                    return s.assign(to, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(n) } } } } }, o);
+                },
+                .index, .constant_index, .subslice, .downcast => return error.InvalidUnsizedPlace,
+            }
+        }
+        return error.GapUnsizedLocal;
+    }
     pub fn integer(s: *Builder, t: T, bits: u128) !g.Operand {
         const k = try s.ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
         return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
@@ -302,12 +323,8 @@ const Builder = struct {
                 try s.into(x.index, index);
                 try fakes.release(s, .index, o);
                 const len: g.Operand = if (base == .array) .{ .constant = .{ .ty = .usize, .value = .{ .term = base.array.len } } } else blk: {
-                    var ptr = root;
-                    if (ptr.path.len == 0) return error.GapUnsizedLocal;
-                    ptr.path.len -= 1;
-                    if (s.projections.items[ptr.path.start + ptr.path.len] != .deref) return error.GapUnsizedField;
                     const size = try s.temp(.usize, o);
-                    try s.assign(size, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = ptr } } }, o);
+                    try s.length(size, root, .indexed, o);
                     break :blk .{ .copy = size };
                 };
                 const at: g.Operand = .{ .copy = index };
