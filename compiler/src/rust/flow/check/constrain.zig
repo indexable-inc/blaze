@@ -1429,8 +1429,9 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 else => {},
             };
-            // A bound on a parameter hides every impl, so the projection is a type of its own.
-            if (s.ts.tag(self) == .param) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
+            // A bound hides every impl, as it does in the solver's `rigid`: the projection is a type of its own.
+            const bare = s.ts.flags(try s.erase(header));
+            if (bare.has_param or bare.has_alias) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
                 .one => |p| {
                     try s.equate(s.ts.get(p).is_trait.args, header);
                     return t;

@@ -1080,6 +1080,10 @@ test "rust.body Self::X in an impl for a parameter, and impl Trait inside anothe
     table.row("fn f<I:B>(i:I){fn h<I:It>(i:I,t:I::Item)->I::Item{t}}", null);
     table.row("fn f(){g(A,1u8)}", null);
     table.row("fn f(){g(A,true)}", true);
+    // In the bound of a named parameter it is a parameter of the function too.
+    table.row("fn k<I:It<Item=impl In<u8>>>(i:I){h(i,1u8)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", null);
+    table.row("fn f(){h(A,1u8)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", null);
+    table.row("fn f(){h(A,true)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", true);
     try table.end();
 }
 
@@ -1135,6 +1139,8 @@ test "rust.items `?Sized + PointeeSized` asks for no metadata, and an impl's tra
     t.row("impl<T> NN<T>{fn hash(&self){self.0.hash()}}", true);
     t.row("fn hash<T>(p:*const T){use m::H; p.hash()}", null);
     t.row("fn hash<T>(p:*const T){use crate::m::H; p.hash()}", null);
+    t.row("fn f(n:u8)->u8{use n::*; match n{A::N=>1,A::N..=9=>2,_=>3}} mod n{pub trait C{const N:u8;} pub struct A; impl C for A{const N:u8=1;}}", null);
+    t.row("fn f(){let _=Cur::<&u8,&S>{};} type Cur<F,T>=<T as Ok<F>>::Cur; trait Ok<F>{type Cur;} struct S; struct M; impl<'a,F> Ok<&'a F> for &'a S{type Cur=M;}", null);
     try t.end();
 }
 test "rust.body `[x; _]` takes its length from where it goes" {
@@ -1324,6 +1330,32 @@ test "rust.body an object is called through a supertrait whose arguments bind a 
     t.row("fn f(g:&dyn Ts<Output=E>,w:&mut dyn D)->bool{g(w)}", true);
     t.row("fn f(g:&dyn Tr,w:&u8)->u8{*g(w)}", null);
     t.row("fn f(g:&dyn Tm<Output=bool>,mut w:&mut u8)->bool{g(&mut w)}", null);
+    try t.end();
+}
+
+test "rust.body what never ends takes the type its uses want, and a statement that never ends ends its block" {
+    const P = "#[lang=\"sized\"] trait Z{} struct N(u8); fn r(n:&N)->u8{1} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f()->u8{let n=loop{}; r(&n)}", null);
+    t.row("fn f()->N{let n=loop{}; r(&n); n}", null);
+    t.row("fn f()->u8{let n=loop{}; r(&n); n}", true);
+    t.row("fn f(c:bool)->u8{if c{return q();}else{return 2;} fn q()->u8{1}}", null);
+    t.row("fn f(c:bool)->u8{match c{true=>return 1,_=>{return 2}} fn q(){}}", null);
+    t.row("fn f(c:bool)->u8{{if c{return 1}else{loop{}}} fn q(){}}", null);
+    t.row("fn f()->u8{let y:u8=return 3;}", null);
+    t.row("fn f(c:bool)->u8{if c{return 1;}else{} fn q(){}}", true);
+    t.row("fn f(c:bool)->u8{match c{true=>return 1,_=>{}} fn q(){}}", true);
+    try t.end();
+}
+
+test "rust.body the place of a raw pointer needs no mutable access" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait Dm:De{fn deref_mut(&mut self)->&mut Self::Target;} struct I<'a>{p:*mut u8,m:&'a mut u8} struct O<'a>(I<'a>); impl<'a> De for O<'a>{type Target=I<'a>; fn deref(&self)->&I<'a>{&self.0}} struct W<'a>(I<'a>); impl<'a> De for W<'a>{type Target=I<'a>; fn deref(&self)->&I<'a>{&self.0}} impl<'a> Dm for W<'a>{fn deref_mut(&mut self)->&mut I<'a>{&mut self.0}} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f(o:&O){unsafe{*o.p=1}}", null);
+    t.row("fn f(o:&O)->*mut u8{unsafe{&raw mut *o.p}}", null);
+    t.row("fn f(o:&O)->*mut u8{unsafe{&raw mut *(*o).p}}", null);
+    t.row("fn f(w:&mut W){*w.m=1}", null);
+    t.row("fn f(w:&mut W){let m=&mut *(**w).m;}", null);
     try t.end();
 }
 
@@ -1756,4 +1788,29 @@ test "rust.flow a macro's block keeps the edition of the crate that wrote the ma
     const own = " fn made()->i32{1} fn pass(x:&i32)->&i32{x} fn take(x:&i32)->i32{1}";
     inline for (.{ .{ "fn f()->i32{take(dep::tail!(made()))}", true }, .{ "fn f()->i32{take(dep::same!({let n=1; pass(&made())}))}", false }, .{ "macro_rules! mine{($x:expr)=>{{let n=1; pass(&$x)}}} fn f()->i32{take(mine!(made()))}", false } }) |row|
         try std.testing.expectEqual(row[1], try acceptsFrom(dep, row[0] ++ own));
+}
+
+// The body of a closure needs the types of its inputs, which a bound may say only in part or through other traits.
+test "rust.body a closure's inputs come through a supertrait, an object's supertrait and an impl that waits" {
+    const base = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} struct N; impl N{fn n(&self)->u8{0}} ";
+    var bound: Table = .{ .after = base ++ "trait Uf<A>:FnMut(A)->Self::R{type R;} impl<A,R,T:FnMut(A)->R> Uf<A> for T{type R=R;} trait Up<A>:Uf<A>{} impl<A,T:Uf<A>> Up<A> for T{} fn u<A,F:Uf<A>>(a:A,f:F)->F::R{loop{}} fn w<A,F:Up<A>>(a:A,f:F){}" };
+    bound.row("fn f()->u8{u(N,|x|x.n())}", null);
+    bound.row("fn f(){w(N,|x|x.n())}", null);
+    bound.row("fn f()->N{u(N,|x|x.n())}", .mismatched_types);
+    bound.row("fn f()->u8{u(N,|x|x.m())}", .no_method);
+    try bound.end();
+    var object: Table = .{ .after = base ++ "#[lang=\"unsize\"] trait Us<T:?Z>{} #[lang=\"coerce_unsized\"] trait Cu<T:?Z>{} impl<'a,'b:'a,T:?Z+Us<U>,U:?Z> Cu<&'a U> for &'b T{} trait Fm:for<'a> Fn(&'a N)->u8{} impl<F:for<'a> Fn(&'a N)->u8> Fm for F{}" };
+    object.row("fn f(){let x:&dyn Fm=&|k|k.n();}", null);
+    object.row("fn f(){let x:&dyn Fm=&|k|k.m();}", .no_method);
+    try object.end();
+    var waits: Table = .{ .after = base ++ "trait P<I>{type O;} struct V<I,T>(T,*const I); fn v<I,T>(t:T)->V<I,T>{loop{}} impl<I,T> P<I> for V<I,T>{type O=T;} struct Th<A,F>(A,F); impl<A,M,F,I> P<I> for Th<A,F> where F:FnMut(&mut A::O)->M,A:P<I>,M:P<I>{type O=M::O;} struct Mp<A,F>(A,F); impl<A,B,C,F,I> P<I> for Mp<A,F> where A:P<I,O=B>,F:FnMut(B)->C{type O=C;} fn th<I,A:P<I>,M:P<I>,F:FnMut(&mut A::O)->M>(a:A,f:F)->Th<A,F>{loop{}} fn mp<I,A:P<I>,C,F:FnMut(A::O)->C>(a:A,f:F)->Mp<A,F>{loop{}}" };
+    waits.row("fn f<I>()->impl P<I,O=u8>{mp(th(v(true),|s|v(N)),|n|n.n())}", null);
+    waits.row("fn f<I>()->impl P<I,O=u8>{mp(th(v(true),|s|v(N)),|n|n)}", true);
+    waits.row("fn f<I>()->impl P<I,O=u8>{mp(th(v(true),|s|v(N)),|n|n.m())}", .no_method);
+    try waits.end();
+    var item: Table = .{ .after = base ++ "#[lang=\"iterator\"] trait It{type Item;} impl<I:It> It for &mut I{type Item=I::Item;} struct Ub<T>(*const T); trait Cp{} impl Cp for u64{} impl Cp for u32{} impl<T:Cp> It for Ub<T>{type Item=T;} fn g<I:It<Item=u64>>(i:I){} fn made<T:Cp>()->Ub<T>{loop{}}" };
+    item.row("fn f(){let mut r=made(); g(&mut r); let x:Ub<u64>=r;}", null);
+    item.row("fn f(){let mut r=made(); g(&mut r);}", null);
+    item.row("fn f(){let mut r=made(); g(&mut r); let x:Ub<u32>=r;}", .mismatched_types);
+    try item.end();
 }

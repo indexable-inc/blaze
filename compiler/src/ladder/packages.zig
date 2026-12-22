@@ -247,7 +247,7 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     const units = made.plan.?.units;
     const theirs = try link(a, made.plan.?, top, app, panic);
     const files = try a.alloc(S, units.len);
-    for (units, files) |u, *digest| digest.* = if (std.mem.eql(u8, u.package.dir, app)) "" else try a.dupe(u8, &try snapshot(a, io, u.package.dir));
+    for (units, files) |u, *digest| digest.* = if (std.mem.eql(u8, u.package.dir, app)) "" else try a.dupe(u8, &try snapshot(a, io, u.package.dir, .package));
     const runs = try a.alloc(Run, programs.len);
     var built = false;
     for (programs, text.modules, runs) |p, source, *r| {

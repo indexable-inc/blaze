@@ -348,7 +348,7 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| .{ .stored = s } else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .main, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
         r.inputs = p.inputs;
         var lacks_libraries = Io.Writer.Allocating.init(keep);
         for (try p.without(a), 0..) |lack, i| try lacks_libraries.writer.print("{s}{s} ({s})", .{ if (i == 0) "" else ", ", lack.library, lack.crate });
@@ -539,7 +539,7 @@ const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
 const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
-const Replay = @import("../project/scripts.zig").Replay;
+const Replay = @import("../project/replay.zig").Replay;
 const project = @import("../project/package.zig");
 /// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
 pub const Stage = enum { names, items, bodies, flow, code, twice, score };

@@ -9,7 +9,7 @@ const heap_image = @import("../store/heap_image.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const library_names = @import("library_names.zig");
-const Place = library_names.Place;
+pub const Place = library_names.Place;
 const query = @import("../rust/types/query.zig");
 const Global = @import("../rust/types/ty.zig").Global;
 const Io = std.Io;
@@ -127,7 +127,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
                     _ = try made.add(.{ .id = @fromBackingInt(0), .symbols = made.symbols, .edition = .rust2024, .name = "base", .file = try std.fs.path.join(memory, &.{ m.lib, "lib.rs" }), .read = files.Reader.read });
                     return .{ .front = made, .plan = null };
                 }
-                pub fn current(_: @This(), _: @import("scripts.zig").Uses) !bool {
+                pub fn current(_: @This(), _: @import("replay.zig").Uses) !bool {
                     return true;
                 }
             };

@@ -696,8 +696,8 @@ fn Analysis(comptime Q: type) type {
         /// Whether the body around this closure can prove it instead.
         fn owe(s: *S, from: usize, to: usize) !bool {
             if (s.c.own_hidden.len == 0) return false;
-            const x = s.outside(from) orelse return false;
             const rigid = s.c.rigid.items;
+            const x = s.outside(from) orelse s.outside(try s.longest(from) orelse return false) orelse return false;
             const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
             if (s.outside(to)) |y| {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
@@ -718,6 +718,17 @@ fn Analysis(comptime Q: type) type {
             };
             if (!any) try s.needs.put(s.a, .{ .from = x, .to = .static, .guess = !sure }, {});
             return true;
+        }
+        /// Of what the body around this closure can name and `from`, a lifetime of one call, is known
+        /// to outlive, the one that outlives the others. Null if no single one does.
+        fn longest(s: *S, from: usize) !?usize {
+            const n = s.c.rigid.items.len;
+            next: for (0..n) |i| {
+                if (s.outside(i) == null or !try s.outlives(from, i, 0)) continue;
+                for (0..n) |k| if (s.outside(k) != null and try s.outlives(from, k, 0) and !try s.outlives(i, k, 0)) continue :next;
+                return i;
+            }
+            return null;
         }
         /// What the body around this closure calls rigid `i`.
         fn outside(s: *S, i: usize) ?constrain.End {

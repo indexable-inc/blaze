@@ -3,7 +3,7 @@ const std = @import("std");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const graph = @import("../rust/package/mod.zig");
-const Uses = @import("scripts.zig").Uses;
+const Uses = @import("replay.zig").Uses;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const library_image = @import("library_image.zig");
 const library_names = @import("library_names.zig");
@@ -96,7 +96,7 @@ pub const Library = struct {
             return l;
         }
         const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
-        const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("scripts.zig").identity(a, io, maker.home));
+        const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("replay.zig").identity(a, io, maker.home));
         return on(a, backing, place, maker, lanes);
     }
 
