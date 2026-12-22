@@ -78,8 +78,31 @@ fn divide(c: *Context, x: Pair, y: Pair, signed: bool, rem: bool) !Pair {
     if (!signed) return result;
     return choose(b, if (rem) sx else try b.bitXor(sx, sy), try negate(b, result), result);
 }
-pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
+/// The canonical pair of the low `t.bits` bits.
+fn narrow(b: *Builder, t: lower.Integer, v: Pair) !Pair {
+    if (t.bits == 128) return v;
+    const top: lower.Integer = .{ .bits = t.bits - 64, .signed = t.signed };
+    return .{ .lo = v.lo, .hi = if (t.signed) try top.extend(b, v.hi) else try b.bitAnd(v.hi, try b.constU64(top.mask())) };
+}
+/// From 128 bits to the nearest value of a narrower integer.
+pub fn clamp(b: *Builder, t: lower.Integer, v: Pair) !Pair {
+    if (t.bits == 128) return v;
+    const ones = try b.constU64(std.math.maxInt(u64));
+    const high = (@as(u64, 1) << @intCast(t.bits - 64 - @as(u8, @intFromBool(t.signed)))) - 1;
+    const max: Pair = .{ .lo = ones, .hi = try b.constU64(high) };
+    const capped = try choose(b, try compare(b, .gt, v, max, t.signed), max, v);
+    if (!t.signed) return capped;
+    const min: Pair = .{ .lo = try b.constU64(0), .hi = try b.constU64(~high) };
+    return choose(b, try compare(b, .lt, v, min, true), min, capped);
+}
+pub fn value(c: *Context, r: graph.Rvalue, dest: ty.Ty) !Pair {
+    const t: lower.Integer = if (lower.wideInteger(c.ts, dest)) try .any(c.ts, dest) else .{ .bits = 128 };
+    const v = try whole(c, r, t);
+    return if (r == .use) v else narrow(c.b, t, v);
+}
+fn whole(c: *Context, r: graph.Rvalue, t: lower.Integer) !Pair {
     const b = c.b;
+    const signed = t.signed;
     switch (r) {
         .use => |x| return c.pair(x),
         .unary => |x| {
@@ -112,8 +135,7 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
         inline .binary, .unchecked => |x| {
             const l = try c.pair(x.lhs);
             if (x.op == .shl or x.op == .shr) {
-                const amount = if (wide(c.ts, try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
-                return shiftPair(b, l, amount, x.op == .shr, signed);
+                return shiftPair(b, l, try t.amount(b, try c.shiftBy(t, x.rhs)), x.op == .shr, signed);
             }
             const y = try c.pair(x.rhs);
             switch (x.op) {
@@ -174,26 +196,32 @@ fn productOverflow(b: *Builder, x: Pair, y: Pair, v: Pair, signed: bool) !V {
     return b.bitOr(overflow, try b.bitAnd(try b.cmp(.cmp_ule, sign, magnitude.hi), try b.cmp(.cmp_eq, allowed, z)));
 }
 
-pub fn checked(c: *Context, dest: places.Slot, x: @FieldType(graph.Rvalue, "checked"), signed: bool) !void {
+pub fn checked(c: *Context, dest: places.Slot, x: @FieldType(graph.Rvalue, "checked"), t: lower.Integer) !void {
     const b = c.b;
+    const signed = t.signed;
     const a = try c.pair(x.lhs);
     const shift = x.op == .shl or x.op == .shr;
-    const y = if (shift and !wide(c.ts, try c.operandType(x.rhs))) Pair{ .lo = try c.operand(x.rhs), .hi = try b.constU64(0) } else try c.pair(x.rhs);
-    const v = switch (x.op) {
+    const y = if (shift and !wide(c.ts, try c.operandType(x.rhs))) Pair{ .lo = try c.shiftBy(t, x.rhs), .hi = try b.constU64(0) } else try c.pair(x.rhs);
+    const amount = if (shift) try t.amount(b, try c.shiftBy(t, x.rhs)) else y.lo;
+    const raw = switch (x.op) {
         .add => try plus(b, a, y),
         .sub => try minus(b, a, y),
         .mul => try product(b, a, y),
-        .shl, .shr => try shiftPair(b, a, y.lo, x.op == .shr, signed),
+        .shl, .shr => try shiftPair(b, a, amount, x.op == .shr, signed),
         else => return error.InvalidCheckedOperation,
     };
+    const v = try narrow(b, t, raw);
+    const left = if (t.bits == 128) try b.constU64(0) else try compare(b, .ne, raw, v, false);
     const overflow = switch (x.op) {
         .add, .sub => blk: {
+            // A sum of fewer than 128 bits is exact, and a borrow sets every spare bit.
+            if (t.bits < 128) break :blk left;
             if (!signed) break :blk if (x.op == .add) try compare(b, .lt, v, a, false) else try compare(b, .lt, a, y, false);
             const diff = try b.bitAnd(try b.bitXor(a.hi, v.hi), try b.bitXor(y.hi, if (x.op == .add) v.hi else a.hi));
             break :blk try b.cmp(.cmp_lt, diff, try b.constU64(0));
         },
-        .mul => try productOverflow(b, a, y, v, signed),
-        .shl, .shr => try b.bitOr(try b.cmp(.cmp_ne, y.hi, try b.constU64(0)), try b.cmp(.cmp_ule, try b.constU64(128), y.lo)),
+        .mul => try b.bitOr(left, try productOverflow(b, a, y, raw, signed)),
+        .shl, .shr => try b.bitOr(try b.cmp(.cmp_ne, y.hi, try b.constU64(0)), try b.cmp(.cmp_ule, try b.constU64(t.bits), y.lo)),
         else => return error.InvalidCheckedOperation,
     };
     try flagged(c, dest, v, overflow);

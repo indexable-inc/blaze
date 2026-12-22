@@ -128,8 +128,9 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
 
     // Worker completion order cannot change layout or error precedence.
     var total: u32 = 0;
-    for (results) |result| {
+    for (results, m.functions.items) |result, *f| {
         out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+        if (f.machine) |x| total = std.math.cast(u32, std.mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
         out.fn_byte_offsets.appendAssumeCapacity(total);
         const len = std.math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
         total = std.math.add(u32, total, len) catch return error.BranchOutOfRange;
@@ -137,6 +138,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     }
     try out.bytes.ensureTotalCapacity(a, total);
     for (results, out.fn_byte_offsets.items) |result, base| {
+        while (out.bytes.items.len < base) out.bytes.appendAssumeCapacity(0x90);
         out.bytes.appendSliceAssumeCapacity(result.bytes.items);
         for (result.refs.items) |*ref| switch (ref.*) {
             inline else => |*p| p.word_idx += base,

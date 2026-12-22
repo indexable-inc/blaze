@@ -287,7 +287,7 @@ const Unroller = struct {
                 const out = try u.a.create(hir.Format);
                 const args = try u.a.alloc(E, v.args.len);
                 for (v.args, args) |e, *o| o.* = s.shift(e);
-                out.* = .{ .pieces = v.pieces, .args = args };
+                out.* = .{ .pieces = v.pieces, .args = args, .written = v.written };
                 return out;
             },
             // What a path means is in `resolution`.

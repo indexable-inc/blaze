@@ -175,7 +175,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         try t.expectEqual(case[1], run());
     }
     // An address does not need the value behind it. A read does.
-    for ([_]S{ "static N: i32 = *&N;", "static M: i32 = N; static N: i32 = M;", "struct R(&'static R, i32); static M: R = R(&N, 1); static N: R = R(&M, M.1);" }) |statics| {
+    for ([_]S{ "static N: i32 = *&N;", "static M: i32 = N; static N: i32 = M;", "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1);" }) |statics| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();

@@ -1,5 +1,6 @@
 const std = @import("std");
 const layout = @import("mod.zig");
+const ty = @import("../types/ty.zig");
 
 pub fn integer(bits: u8, signed: bool) error{InvalidIntegerWidth}!layout.Layout {
     const bytes: u8 = switch (bits) {
@@ -17,6 +18,15 @@ pub fn integer(bits: u8, signed: bool) error{InvalidIntegerWidth}!layout.Layout 
     const top = @as(u128, 1) << @intCast(bits - @intFromBool(signed));
     out.niche = .{ .width = bytes, .start = if (signed) (0 -% top) & layout.mask(bytes) else 0, .end = top - 1 };
     return out;
+}
+
+/// The layout of a primitive or an integer of any width.
+pub fn scalar(ts: ty.Types, t: ty.Ty) !layout.Layout {
+    return switch (ts.get(ts.bare(t))) {
+        .prim => |p| layout.primitive(p),
+        .arbitrary_int => |v| integer(v.value.bits, v.value.signed),
+        else => error.GapNonScalar,
+    };
 }
 
 test "rust.ext_types integer storage and enum niches" {

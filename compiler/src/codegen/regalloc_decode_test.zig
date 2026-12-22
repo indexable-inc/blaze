@@ -142,7 +142,7 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
         const F = @TypeOf(@field(arm_enc, name));
         if (@typeInfo(F) != .@"fn" or @typeInfo(F).@"fn".return_type != u32) continue;
         // Transformations of another word, and lane words: the test of operations has them.
-        if (comptime named(name, outside) or named(name, .{ "precision", "neonBinary", "umovHalf" }) or starts(name, .{"sfi"})) continue;
+        if (comptime named(name, outside) or named(name, .{ "precision", "neonBinary", "umovHalf", "relink" }) or starts(name, .{"sfi"})) continue;
         const params = @typeInfo(F).@"fn".param_types;
         for ([_][4]u5{ .{ 1, 2, 3, 4 }, .{ 30, 17, 9, 0 } }) |regs| for ([_]bool{ false, true }) |flag| {
             var args: std.meta.ArgsTuple(F) = undefined;

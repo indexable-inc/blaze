@@ -40,6 +40,8 @@ pub const Image = struct {
     static: bool = false,
     /// Why it has no value: a static still being evaluated (`ConstantCycle`), or the fault that ended that.
     missing: ?anyerror = null,
+    /// The foreign static, by its symbol in the module, that this stands for. Another image holds its bytes.
+    external: ?u32 = null,
 
     pub const Link = struct { offset: u32, target: ImageId };
     /// Read-only data cannot hold an address, so an image with pointers is a global that `Pool.finish` completes.
@@ -149,6 +151,10 @@ pub const Pool = struct {
         try pool.vtables.put(pool.allocator, view.offset(), id);
         return id;
     }
+    pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32) !void {
+        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
+        try pool.statics.put(pool.allocator, def, id);
+    }
     /// Give an image, and all it points at, an address in the module.
     pub fn place(pool: *Pool, id: ImageId, writable: bool) anyerror!void {
         const it = &pool.images.items[@backingInt(id)];
@@ -192,6 +198,7 @@ pub const Pool = struct {
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .function = try instance.pointer() } });
                     continue;
                 }
+                if (pool.image(p.target).external != null) return error.GapForeignStaticPointer;
                 const to = pool.image(p.target).home orelse return error.UnplacedConstant;
                 if (pool.image(p.target).vtable) |view| {
                     if (try it.word(p.offset) != 0) return error.InvalidVtable;
@@ -353,6 +360,7 @@ fn address(pool: *const Pool, b: *ssa.SsaBuilder, id: ImageId) !ssa.ValueId {
     const it = pool.image(id);
     if (it.function != null) return error.InvalidFunctionAddress;
     if (it.vtable) |view| return virtual.address(b, view);
+    if (it.external) |sym| return b.reinterpret(try b.externAddr(sym), .u64);
     const home = it.home orelse return error.UnplacedConstant;
     return b.reinterpret(if (home.global) try b.globalAddr(home.offset) else try b.strPtr(home.offset, @intCast(it.bytes.len)), .u64);
 }
@@ -374,7 +382,7 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
     const int = try lower.Integer.of(c.ts, k.ty);
-    return c.b.constU64(@as(u64, @truncate(v)) & int.mask());
+    return c.b.constU64(int.word(@truncate(v)));
 }
 
 pub fn literalSlice(c: *lower.Context, k: g.Constant) !@import("wide.zig").Pair {

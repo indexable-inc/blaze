@@ -269,7 +269,9 @@ fn after(name: []const u8, prefix: []const u8) ?[]const u8 {
 pub const Target = struct {
     pub const word = 4;
     pub const align_is_power = true;
-    pub const max_alignment = 4;
+    pub const nop = "\x1f\x20\x03\xd5";
+    /// The code after them runs only if something goes there.
+    pub const last: []const []const u8 = &.{ "b", "br", "ret", "eret", "udf", "brk" };
     pub const comments: asmr.Comments = .{ .line = &.{"//"} };
     /// Darwin's assembler takes `;` as a comment and `%%` as the separator.
     pub const darwin_comments: asmr.Comments = .{ .line = &.{ "//", ";" }, .separator = "%%" };
@@ -321,10 +323,8 @@ pub const Target = struct {
             try need(ops.len == 1);
             const link = name.len == 2;
             if (asmr.marked(ops[0], asmr.symbol_mark)) |symbol| {
-                // A jump out of the block never comes back, so only a call has a relocation.
-                try need(link);
                 try o.refs.append(o.a, .{ .at = o.here(), .symbol = symbol, .kind = .call });
-                try o.word(0xd503201f);
+                try o.word(if (link) 0x94000000 else 0x14000000);
             } else try label(o, if (link) 0x94000000 else 0x14000000, .b26, written);
             return true;
         }
@@ -1392,7 +1392,7 @@ test "codegen.aarch64.asm branches, symbols and refusals" {
     try asmr.assemble(&o, "2: cbz x0, 3f // no\n b.ne 2b\n tbnz w1, #3, 3f\n adr x2, 2b\n b Done\n 3: bl \x011\n adrp x3, \x017\n add x3, x3, :lo12:\x017\nDone:", Target.comments, &target);
     try target.end();
     try o.finish();
-    const words = [_]u32{ 0xb40000a0, 0x54ffffe1, 0x37180061, 0x10ffffa2, 0x14000006, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f };
+    const words = [_]u32{ 0xb40000a0, 0x54ffffe1, 0x37180061, 0x10ffffa2, 0x14000006, 0x94000000, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f };
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&words), o.bytes.items);
     try t.expectEqual(2, o.refs.items.len);
     try t.expectEqual(asmr.Ref{ .at = 20, .symbol = 1, .kind = .call }, o.refs.items[0]);
@@ -1403,7 +1403,7 @@ test "codegen.aarch64.asm branches, symbols and refusals" {
     inline for (.{
         .{ "frobnicate x0", error.UnknownInstruction },  .{ "add x0, w1, x2", error.InvalidOperands }, .{ "mov x0, #0x12345", error.ImmediateRange },
         .{ "ldr x0, =5", error.InvalidOperands },        .{ "and x0, x1, #5", error.ImmediateRange },  .{ "add x0, x1, #4097", error.ImmediateRange },
-        .{ ".section .text", error.UnknownInstruction }, .{ "mov x0, sp, x1", error.InvalidOperands }, .{ "casp x1, x2, x4, x5, [x0]", error.InvalidOperands },
+        .{ ".section .init", error.UnknownInstruction }, .{ "mov x0, sp, x1", error.InvalidOperands }, .{ "casp x1, x2, x4, x5, [x0]", error.InvalidOperands },
     }) |bad| {
         o = .{ .a = arena.allocator() };
         try t.expectError(bad[1], asmr.assemble(&o, bad[0], Target.comments, &target));

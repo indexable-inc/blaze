@@ -407,11 +407,9 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break :scan;
         }
     };
-    // The solver asks the closure's own item for any other closure.
-    for (t.closures, 0..) |closure, index| {
-        try facts.closures.put(a, closure.def, index);
-        try closure.record(&table);
-    }
+    // The solver has to ask the closure's own item: in an instance, a type can hold the same closure
+    // with other arguments, as a `map` of a `map` does.
+    for (t.closures, 0..) |closure, index| try facts.closures.put(a, closure.def, index);
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
     };

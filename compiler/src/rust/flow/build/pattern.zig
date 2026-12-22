@@ -478,13 +478,9 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: 
 
 /// Tests the length of the slice at `p`.
 fn measure(s: anytype, o: hir.Origin, p: g.Place, op: g.BinaryOp, n: u32, miss: g.Block) anyerror!void {
-    var ptr = p;
-    if (ptr.path.len == 0) return error.GapSlicePatternPlace;
-    ptr.path.len -= 1;
-    if (s.projections.items[ptr.path.start + ptr.path.len] != .deref) return error.GapUnsizedField;
     const mark = s.active.items.len;
     const len = try s.temp(.usize, o);
-    try s.assign(len, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = ptr } } }, o);
+    try s.length(len, p, .matched_place, o);
     const flag = try s.temp(.bool, o);
     try s.assign(flag, .{ .binary = .{ .op = op, .lhs = .{ .copy = len }, .rhs = try s.integer(.usize, n) } }, o);
     const pass = try s.block();
