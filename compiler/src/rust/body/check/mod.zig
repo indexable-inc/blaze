@@ -562,8 +562,9 @@ pub fn Context(comptime Q: type) type {
                         return castInto(c, x.value, try c.hinted(x.value, target), target);
                     }
                     const source = try c.expr(x.value, null);
-                    const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
+                    try ops.castLiteral(c, x.value, source, target);
+                    const left = c.ts.get(c.table.shallow(source));
                     if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target, c.b.expr_origins[@backingInt(e)] });
                     if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
