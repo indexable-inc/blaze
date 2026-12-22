@@ -1678,6 +1678,14 @@ test "rust.flow a bound hides the impl that would give a projection its value" {
     });
 }
 
+test "rust.flow a closure asks for less than a lifetime of its own call has" {
+    const m = " struct Md<'a>{n:&'a i32} fn put<T>(_:&mut T,_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a Md<'a>,z:&'a i32){let mut o=z; let mut t=|m:&'a Md|{put(&mut o,m.n);}; t(x)}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a Md<'a>,z:&'static i32)->&'static i32{let mut o=z; let mut t=|m:&'a Md|{put(&mut o,m.n);}; t(x); o}" ++ m, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
