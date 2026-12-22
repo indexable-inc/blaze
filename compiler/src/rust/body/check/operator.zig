@@ -294,11 +294,18 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
     const tr = c.q.lang(.deref) orelse return null;
     if (c.ts.tag(base) == .adt and !try @import("associated.zig").headed(c, s.env, tr, base)) return null;
     const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
+    // A step that is not taken owes nothing, and its debts would name variables that nothing decides.
+    const mark = c.table.owed.items.len;
+    var taken = false;
+    defer if (!taken) c.table.owed.shrinkRetainingCapacity(mark);
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});
     const goal = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } });
     switch ((try s.prove(goal)).status) {
-        .yes => return c.table.shallow(next),
+        .yes => {
+            taken = true;
+            return c.table.shallow(next);
+        },
         .no => return null,
         // The fresh output keeps a projection local even for a concrete
         // non-dereferenceable type. Ask about the input alone before stalling.
@@ -311,6 +318,7 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
                 defer goals.deinit(c.a);
                 var to = (try s.expand(goal, &goals) orelse return error.AmbiguousDerefTarget).value.?;
                 if ((try s.normalize(&to)).status != .yes or !try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
+                taken = true;
                 return c.table.shallow(next);
             },
             .overflow => return error.MethodDerefDepth,
@@ -412,6 +420,8 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
     defer calls.place(c, mark, e);
     var base = initial;
     const mut = mutating(c, e);
+    // A field that this body may not name does not stand in the way of one behind a deref.
+    var hidden: ?T = null;
     for (0..64) |_| {
         base = try calls.known(c, base);
         switch (c.ts.get(base)) {
@@ -426,7 +436,12 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
                 return elems[i].term();
             },
             .adt => {
-                if (try @import("mod.zig").project(c, e, base, x.name)) |value| return value;
+                if (try @import("mod.zig").project(c, e, base, x.name)) |found| switch (found) {
+                    .value => |value| return value,
+                    .private => if (hidden == null) {
+                        hidden = base;
+                    },
+                };
             },
             .ref => |r| {
                 base = c.table.shallow(r.ty);
@@ -435,14 +450,18 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
             },
             .param, .dynamic => {},
             .infer => return error.InferredFieldReceiver,
-            else => return c.fault(e, .no_field, base, .err),
+            else => return missing(c, e, base, hidden),
         }
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-        const next = try deref(c, &s, base) orelse return c.fault(e, .no_field, base, .err);
+        const next = try deref(c, &s, base) orelse return missing(c, e, base, hidden);
         try step(c, e, x.value, base, next, mutability(if (mut) .mutable else .shared));
         base = next;
     }
     return error.FieldDerefDepth;
+}
+
+fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
+    return if (hidden) |t| c.fault(e, .private, t, .err) else c.fault(e, .no_field, last, .err);
 }
 
 /// Whether dereferencing `from` arrives at what the shared reference `to` points at.

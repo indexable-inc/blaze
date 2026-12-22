@@ -265,6 +265,57 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     try std.testing.expectEqual(10, c.sources().len);
 }
 
+test "rust.names statement macros declare for their whole block, once" {
+    const front = @import("../crate.zig");
+    const A = std.mem.Allocator;
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const provider =
+        \\#![recursion_limit = "8"]
+        \\mod deep { pub struct X; pub struct T; pub trait Named {} }
+        \\mod exported { macro_rules! far { () => { use crate::deep::X; } } pub(crate) use far; }
+        \\macro_rules! uses { ($i:ident) => { use crate::deep::*; use crate::{deep::T as $i}; } }
+        \\macro_rules! only { (a) => {} }
+        \\macro_rules! runs { () => { let x = 1; let y = x; } }
+        \\macro_rules! nests { ($i:ident) => { uses!($i); } }
+        \\macro_rules! again { () => { use crate::deep::*; again!(); } }
+        \\
+    ;
+    for ([_]struct { Str, usize }{
+        // Before and after the call, in nested items and in the block's own code.
+        .{ "fn a() { fn early(_: X, _: U) {} uses!(U); fn both<A: T0 + Named>(_: X) {} use crate::deep::Named as T0; let x: U; }", 0 },
+        .{ "fn a() { nests!(U); fn f(_: X, _: U) {} }", 0 },
+        .{ "fn a() { nests!(U); let x: U; }", 0 },
+        .{ "fn a() { exported::far!(); fn f(_: X) {} }", 0 },
+        .{ "fn a() { use exported::far as near; near!(); fn f(_: X) {} }", 0 },
+        .{ "fn a() { macro_rules! own { () => { fn g() {} } } { own!(); fn f() { g() } } }", 0 },
+        .{ "fn a() { macro_rules! makes { () => { macro_rules! made { () => { struct Z; } } } } makes!(); made!(); fn f(_: Z) {} }", 0 },
+        .{ "fn a() { runs!(); struct S; runs!(); }", 0 },
+        // What a block declares ends with it.
+        .{ "fn a() { { uses!(U); } fn f(_: U) {} }", 1 },
+        // One report for each failure, with and without a scope.
+        .{ "fn a() { only!(b); }", 1 },
+        .{ "fn a() { only!(b); struct S; }", 1 },
+        .{ "fn a() { struct S; absent!(); }", 1 },
+        .{ "fn a() { again!(); }", 1 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(front.Symbols);
+        try syms.init(a);
+        defer syms.deinit();
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = try std.mem.concat(a, u8, &.{ provider, case[0] }), .read = fixture.read, .edition = .rust2021 });
+        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        try std.testing.expectEqual(case[1], c.faults().len);
+    }
+}
+
 test "rust.builtin delayed macro definitions respect invocation order, module boundaries and hygiene" {
     const front = @import("../crate.zig");
     const A = std.mem.Allocator;

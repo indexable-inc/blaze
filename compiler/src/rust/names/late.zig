@@ -6,6 +6,7 @@ const tree = @import("../syntax/tree.zig");
 const d = @import("defs.zig");
 const collect = @import("collect.zig");
 const Crate = @import("crate.zig").Crate;
+const known = @import("../symbols.zig").known;
 const A = std.mem.Allocator;
 const Index = tree.Index;
 const Token = tree.Token;
@@ -40,7 +41,7 @@ const Region = struct {
 };
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
-const Walk = struct {
+pub const Walk = struct {
     a: A,
     c: *Crate,
     owner: ids.Def,
@@ -282,20 +283,62 @@ const Walk = struct {
         if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return w.c.fault(w.at, .recursion_limit, "macro call");
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
-        if (w.c.output(w.at) == null) {
-            const p = w.ast().as(.path, n);
-            const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;
-            const local = if (key_) |k| if (w.lexical(k)) |r| r.def else null else null;
-            try collect.expandBody(w.c, w.owner, local, w.at, n, args, kind);
-        }
+        const walked = w.c.output(w.at) != null;
+        try w.expand(n, args, kind);
         const stmt = kind == .stmts;
         if (w.c.output(w.at)) |out| {
             const prev = w.at;
             defer w.at = prev;
             w.at = out;
-            if (stmt and w.ast().tag(out.node) == .block) return w.statements(w.ast().as(.block, out.node).stmts);
+            if (stmt and w.ast().tag(out.node) == .block) {
+                const list = w.ast().as(.block, out.node).stmts;
+                // What a macro expanded earlier declares is in the block already.
+                return if (walked) w.sequence(list) else w.statements(list);
+            }
             return w.visit(out.node);
         }
+    }
+    /// The macro that this body declares, visible here, and that the call's path names.
+    pub fn localMacro(w: *Walk, call: Place, n: Index) ?ids.Def {
+        const prev = w.at;
+        defer w.at = prev;
+        w.at = call;
+        const segments = w.ast().list(w.ast().as(.path, n).segments);
+        if (segments.len != 1) return null;
+        const r = w.lexical(w.key(w.ast().token(segments[0]), .macro)) orelse return null;
+        return r.def;
+    }
+    /// A call whose path has an answer but which has no output failed before,
+    /// and that is reported.
+    fn expand(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
+        if (w.c.output(w.at) == null and w.c.path(.{ .buffer = w.at.buffer, .node = n }) == null) {
+            try collect.expandBody(w.c, w.owner, w.localMacro(w.at, n), w.at, n, args, kind);
+        }
+    }
+    /// Whether these statements declare an item. When none is written, this
+    /// expands the macros called as statements, up to the first that declares one.
+    fn declares(w: *Walk, list: tree.List) anyerror!bool {
+        for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
+        // `expansion` reports the limit.
+        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return false;
+        w.macro_depth += 1;
+        defer w.macro_depth -= 1;
+        const prev = w.at;
+        defer w.at = prev;
+        for (0..list.len) |i| {
+            w.at = prev;
+            w.at.node = w.ast().list(list)[i];
+            switch (w.ast().get(w.at.node)) {
+                inline .stmt_macro, .item_macro_call => |x| {
+                    if (!try w.enabled(w.at, x.attrs)) continue;
+                    try w.expand(x.path, x.args, .stmts);
+                },
+                else => continue,
+            }
+            w.at = w.c.output(w.at) orelse continue;
+            if (w.ast().tag(w.at.node) == .block and try w.declares(w.ast().as(.block, w.at.node).stmts)) return true;
+        }
+        return false;
     }
 
     fn argument(w: *Walk, n: Index) anyerror!void {
@@ -310,7 +353,10 @@ const Walk = struct {
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
-        w.owner = try collect.block(w.c, w.owner, w.at, list);
+        if (try w.declares(list)) w.owner = try collect.block(w.c, w.owner, w.at, list, w);
+        try w.sequence(list);
+    }
+    fn sequence(w: *Walk, list: tree.List) anyerror!void {
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
@@ -364,7 +410,14 @@ const Walk = struct {
                 if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
                     try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
             },
-            .expr_closure => w.enclosing = try w.nested(n, .closure),
+            .expr_closure => |x| {
+                const token = t.token(n);
+                const old = !@import("../edition.zig").enabled(.const_closures, w.c.view(w.at.buffer).tokens.editionAt(@backingInt(token)));
+                const feature = known("const_closures");
+                if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
+                    try w.c.fault(w.at, .feature_gate, "const_closures");
+                w.enclosing = try w.nested(n, .closure);
+            },
             .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
             .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
                 w.enclosing = try w.nested(n, .anon_const);

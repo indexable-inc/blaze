@@ -277,6 +277,52 @@ test "linked PE32+ maps interleaved symbols to DLL-specific IAT slots and writab
     }
 }
 
+test "linked PE32+ relocates the addresses in its data" {
+    var globals: [4096 + 32]u8 = @splat(0);
+    const code = "\xc3\x90\xc3\x90";
+    const pointers = [_]@import("common.zig").DataPointer{
+        .{ .at = 0, .target = .{ .image = 2 } },
+        .{ .at = 4088, .target = .{ .image = code.len + 6 } },
+        .{ .at = 4096, .target = .{ .global = 8 } },
+        .{ .at = 4104, .target = .{ .image = code.len } },
+        .{ .at = 4120, .target = .{ .global = globals.len } },
+    };
+    for ([_][]const []const u8{ &.{}, &.{ "ExitProcess", "puts" } }) |syms| {
+        const exe = try pe.emitLinkedPe(alloc, .{ .code = code, .rodata = message, .globals = &globals, .extern_syms = syms, .data_pointers = &pointers });
+        defer alloc.free(exe);
+        const info = try pe.verifyPe32Plus(exe);
+        try equal(4, read(u16, exe, 134));
+        try equal(1024, read(u32, exe, opt + 60));
+        const at = sections + 120;
+        try testing.expectEqualStrings(".reloc", exe[at..][0..6]);
+        try equal(0x42000040, read(u32, exe, at + 36));
+        try equal(read(u32, exe, at + 12), read(u32, exe, opt + 152));
+        try equal(read(u32, exe, at + 8), read(u32, exe, opt + 156));
+        const table = exe[read(u32, exe, at + 20)..][0..read(u32, exe, at + 8)];
+        // Two slots in the first page, then three and one word of padding.
+        try equal(12 + 16, table.len);
+        for ([_]u32{ info.data_rva, 12 }, 0..) |word, i| try equal(word, read(u32, table, 4 * i));
+        for ([_]u32{ info.data_rva + 4096, 16 }, 3..) |word, i| try equal(word, read(u32, table, 4 * i));
+        for ([_]u16{ 0xa000, 0xaff8 }, 0..) |entry, i| try equal(entry, read(u16, table, 8 + 2 * i));
+        for ([_]u16{ 0xa000, 0xa008, 0xa018, 0 }, 0..) |entry, i| try equal(entry, read(u16, table, 20 + 2 * i));
+        const data = read(u32, exe, sections + 100);
+        for (pointers, [_]u32{ info.text_rva + 2, info.rdata_rva + 6, info.data_rva + 8, info.rdata_rva, info.data_rva + @as(u32, globals.len) }) |p, rva|
+            try equal(0x140000000 + @as(u64, rva), read(u64, exe, data + p.at));
+        for ([_]usize{ opt + 156, at + 8, at + 20, read(u32, exe, at + 20), read(u32, exe, at + 20) + 9, data + 4 }) |place| {
+            exe[place] ^= 1;
+            defer exe[place] ^= 1;
+            try reject(exe);
+        }
+        for ([_]usize{ 512, 551, exe.len - 1 }) |end| try reject(exe[0..end]);
+    }
+    for ([_][]const @import("common.zig").DataPointer{
+        &.{ pointers[1], pointers[0] },
+        &.{.{ .at = globals.len - 7, .target = .{ .global = 0 } }},
+        &.{.{ .at = 0, .target = .{ .image = code.len + message.len + 1 } }},
+        &.{.{ .at = 0, .target = .{ .global = globals.len + 1 } }},
+    }) |wrong| try testing.expectError(error.InvalidPatch, pe.emitLinkedPe(alloc, .{ .code = code, .rodata = message, .globals = &globals, .data_pointers = wrong }));
+}
+
 test "linked PE32+ omits unused imports and rejects invalid patches" {
     const exe = try pe.emitLinkedPe(alloc, .{ .code = "\xc3", .entry_offset = 0, .rodata = message });
     defer alloc.free(exe);

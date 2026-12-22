@@ -87,8 +87,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
     if (!composite(c.ts, t)) {
         if (class == .word) return .{ .word = try c.operand(op) };
         if (lower.wide(t)) return .{ .pair = try c.pair(op) };
-        if (op == .constant) return .{ .pair = try lower.constants.literalSlice(c, op.constant) };
-        return .{ .pair = try (try slices.source(c, op)).readPair(c) };
+        return .{ .pair = try slices.pair(c, op) };
     }
     const s = switch (op) {
         .copy, .move => |p| try c.slot(p),

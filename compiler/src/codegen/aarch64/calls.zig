@@ -46,11 +46,13 @@ pub const Cursor = struct {
     fp: u5 = 0,
     stack: u32 = 0,
 
-    pub const Slot = union(enum) { gp: u5, fp: u5, stack: u32 };
+    /// `high` is the upper half of the vector register that the argument before it took.
+    pub const Slot = union(enum) { gp: u5, fp: u5, high: u5, stack: u32 };
 
     pub fn next(self: *Cursor, ty: ssa.IrType) Slot {
         if (ty == .arm_result) return .{ .gp = row.indirect.register };
-        if (ty.isFloat()) {
+        if (ty == .quad_hi) return .{ .high = self.fp - 1 };
+        if (ty.isFloat() or ty == .quad_lo) {
             if (self.fp < row.fp.len) {
                 defer self.fp += 1;
                 return .{ .fp = self.fp };
@@ -124,6 +126,10 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
                 const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
                 try self.code.append(self.allocator, enc.precision(enc.fmovGprToD(r, src), ty == .f32));
             },
+            .high => |r| {
+                const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
+                try self.code.append(self.allocator, enc.fmovGprToHigh(r, src));
+            },
             .stack => |offset| {
                 const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
                 try self.code.append(self.allocator, enc.str64Imm(src, SP, @intCast(offset / 8)));
@@ -146,6 +152,9 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
         if (tys[i] == .pair_ff) {
             try self.code.append(self.allocator, enc.fmovDToGpr(0, 0));
             try self.code.append(self.allocator, enc.fmovDToGpr(1, 1));
+        } else if (tys[i] == .pair_quad) {
+            try self.code.append(self.allocator, enc.fmovDToGpr(0, 0));
+            try self.code.append(self.allocator, enc.fmovHighToGpr(1, 0));
         } else if (tys[i] != .pair64) return error.UnsupportedOp;
         const slot = self.locs[all[0]];
         if (slot.tag != .stack_obj) return error.UnsupportedOp;
@@ -186,7 +195,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.ldaxr32(3, 0),
         .u16 => enc.ldaxrh(3, 0),
         .u8 => enc.ldaxrb(3, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr => return error.UnsupportedOp,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .quad_lo, .quad_hi, .arm_result, .variadic_ptr => return error.UnsupportedOp,
     });
     try self.code.append(self.allocator, switch (op) {
         .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
@@ -204,7 +213,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.stlxr32(4, 2, 0),
         .u16 => enc.stlxrh(4, 2, 0),
         .u8 => enc.stlxrb(4, 2, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr => unreachable,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .quad_lo, .quad_hi, .arm_result, .variadic_ptr => unreachable,
     });
     try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
     if (cas) {

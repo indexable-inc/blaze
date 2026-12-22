@@ -384,7 +384,8 @@ fn repeat(a: A, io: std.Io, ran: ?host.Output, to: S, flag: ?S) !S {
     var paths: std.ArrayList(S) = .empty;
     while (try walk.next(io)) |item| switch (item.kind) {
         .directory => {},
-        .file => try paths.append(a, try a.dupe(u8, item.path)),
+        // The script is the same text on every system, and rustc takes / on each.
+        .file => try paths.append(a, try @import("../paths.zig").slashed(a, item.path)),
         else => return error.UnsupportedHostFile,
     };
     std.mem.sort(S, paths.items, {}, struct {

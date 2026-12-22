@@ -432,17 +432,16 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (x.kind == .reify_fn) {
                 if (c.ts.tag(src) != .fn_def or c.ts.tag(dest.t) != .fn_ptr) return error.GapFunctionItem;
                 try lower.calls.checkItem(x.value);
-                const map = c.instances orelse return error.GapInstance;
-                const instance = map.get(src) orelse return error.GapInstance;
+                const instance = (c.instances orelse return error.GapInstance).get(src) orelse return error.GapInstance;
                 if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;
-                break :blk if (instance.symbol) |s| try c.b.externAddr(s) else try c.b.fnPtr(try instance.pointer());
+                break :blk try @import("dispatch.zig").pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {
                 if (lower.wide(src)) break :blk (try c.pair(x.value)).lo;
                 break :blk try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
-            if (x.kind == .ptr_to_ptr and slices.fat(c.ts, c.records, src)) break :blk (try (try slices.source(c, x.value)).readPair(c)).lo;
+            if (x.kind == .ptr_to_ptr and slices.fat(c.ts, c.records, src)) break :blk (try slices.pair(c, x.value)).lo;
             try thinWith(c.ts, src, c.records);
             break :blk try c.operand(x.value);
         },

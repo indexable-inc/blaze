@@ -13,7 +13,6 @@ comptime {
     _ = @import("backend_tests/shallow.zig");
     _ = @import("backend_tests/targets.zig");
     _ = @import("cas.zig");
-    _ = @import("check.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/worker/client.zig");
@@ -45,7 +44,9 @@ comptime {
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/fast_tests/macho.zig");
     _ = @import("fast/fast_tests/workers.zig");
+    _ = @import("fast/meter.zig");
     _ = @import("fast/sync.zig");
+    _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
     _ = @import("ir/opt/autovec.zig");
@@ -67,13 +68,14 @@ comptime {
     _ = @import("ladder/graph.zig");
     _ = @import("ladder/items.zig");
     _ = @import("ladder/ledger.zig");
-    _ = @import("ladder/meter.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
+    _ = @import("ladder/plan.zig");
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/score.zig");
-    _ = @import("ladder/team.zig");
+    _ = @import("project/commands.zig");
+    _ = @import("project/files.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -173,6 +175,7 @@ comptime {
     _ = @import("rust/package/toml.zig");
     _ = @import("rust/package/units.zig");
     _ = @import("rust/package/workspace.zig");
+    _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
@@ -223,6 +226,7 @@ comptime {
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");
+    _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
     _ = @import("rust/tests/syntax/printer.zig");
     _ = @import("rust/tests/types/lifetimes.zig");
