@@ -341,3 +341,36 @@ test "rust.ext_types named impls are refused by name" {
         }
     }
 }
+
+test "rust.ext_types witness conversions keep ownership, loans and drops" {
+    const lib = " struct S(u8); struct D(u8); trait Tr{} impl W:Tr for S{} impl V:Tr for D{}" ++
+        " #[lang=\"sized\"] trait Sz{} #[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} impl Dr for D{fn drop(&mut self){}}";
+    // Source, the fault's code or 0, calls to `drop`.
+    for ([_]struct { []const u8, u16, usize }{
+        .{ "fn f(x:S)->S via W{x}", 0, 0 },
+        .{ "fn f(x:&S)->&S via W{x}", 0, 0 },
+        .{ "fn f(x:&[S via W])->&[S]{x}", 0, 0 },
+        .{ "fn f(x:S)->S via W{let y:S via W=x; let z=x; y}", 382, 0 },
+        .{ "fn f(x:&mut S)->u8{let y:&S via W=x; let z:&S=y; let v=z.0; x.0=3; v}", 0, 0 },
+        .{ "fn f(x:&mut S)->u8{let y:&S via W=x; x.0=3; let z:&S=y; z.0}", 506, 0 },
+        .{ "fn f()->&'static S via W{let x=S(1); &x}", 515, 0 },
+        // T's `drop` runs on the same paths, whichever witness the value carries.
+        .{ "fn f(x:D){}", 0, 2 },
+        .{ "fn f(x:D via V){}", 0, 2 },
+        .{ "fn f(x:D)->D{x}", 0, 2 },
+        .{ "fn f(x:D)->D via V{x}", 0, 2 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const r = try @import("../../flow/test.zig").single(a, try std.mem.concat(a, u8, &.{ case[0], lib }));
+        try std.testing.expectEqual(case[1], if (r.out == .fault) @backingInt(r.out.fault.code) else 0);
+        if (r.out == .fault) continue;
+        var calls: usize = 0;
+        for (r.out.body.blocks) |b| if (b.terminator == .call) {
+            calls += 1;
+        };
+        try std.testing.expectEqual(case[2], calls);
+    }
+}

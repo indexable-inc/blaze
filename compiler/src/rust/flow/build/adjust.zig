@@ -75,7 +75,7 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
                     .unsafe_fn => .unsafe_fn,
                     .closure_fn => .closure_fn,
                     .unsize => .unsize,
-                    .witness => .transmute,
+                    .witness => .witness,
                     .mut_to_const_ptr, .array_to_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };

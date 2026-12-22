@@ -226,7 +226,7 @@ const Flow = struct {
                 if (self.ts.tag(self.b.locals[@backingInt(r.place.local)].ty) != .ref) break :blk unknown;
                 break :blk self.get(r.place.local);
             },
-            .cast => |c| if (c.kind == .unsize) self.source(.{ .use = c.value }) else unknown,
+            .cast => |c| if (c.kind == .unsize or c.kind == .witness) self.source(.{ .use = c.value }) else unknown,
             .thread_local, .raw_ref, .repeat, .aggregate, .checked, .unchecked, .binary, .unary, .runtime_check, .size_of, .align_of, .discriminant => unknown,
         };
     }

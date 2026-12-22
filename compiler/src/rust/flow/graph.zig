@@ -50,7 +50,24 @@ pub const Constant = struct {
 
 pub const BorrowKind = enum { shared, fake, mutable, two_phase, unique_capture };
 pub const BinaryOp = enum { add, sub, mul, div, rem, bit_xor, bit_and, bit_or, shl, shr, eq, lt, le, ne, ge, gt, cmp, offset };
-pub const CastKind = enum { int_to_int, float_to_int, int_to_float, float_to_float, ptr_to_ptr, fn_ptr_to_ptr, expose_address, with_exposed_provenance, reify_fn, unsafe_fn, closure_fn, unsize, transmute, dyn_star };
+pub const CastKind = enum {
+    int_to_int,
+    float_to_int,
+    int_to_float,
+    float_to_float,
+    ptr_to_ptr,
+    fn_ptr_to_ptr,
+    expose_address,
+    with_exposed_provenance,
+    reify_fn,
+    unsafe_fn,
+    closure_fn,
+    unsize,
+    transmute,
+    dyn_star,
+    /// Between `T` and `T via W`: the same value, so its loans go with it.
+    witness,
+};
 pub const Aggregate = union(enum) {
     array: ty.Ty,
     tuple,
