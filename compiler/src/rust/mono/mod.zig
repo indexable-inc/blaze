@@ -23,6 +23,7 @@ pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
 
 pub const Product = struct {
+    test_mode: bool = false,
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
@@ -365,6 +366,32 @@ const Queue = struct {
         }
     };
 
+    fn tests(self: *Queue, root: *const rust.names.Crate, workers: ?*work.WorkPool) !void {
+        var entries: std.ArrayList(ssa.FnId) = .empty;
+        for (root.builtins.tests.items) |case| {
+            if (case.kind != .unit) return error.GapCustomTest;
+            const d = root.owners.get(case.place) orelse return error.MissingTestDefinition;
+            self.out.at = d;
+            if (self.q.kind(d) != .fn_ or (try self.q.generics(d)).count() != 0) return error.InvalidTest;
+            if (has(self.q, d, "should_panic")) return error.GapExpectedPanic;
+            const signature = try self.q.signature(d);
+            const sig = self.ts.get(signature.sig).sig;
+            const params = self.ts.items(sig.tys);
+            if (signature.is_async or sig.flags.is_unsafe or sig.flags.variadic or sig.abi != .empty or params.len != 1 or params[0].term() != T.unit) return error.GapTestSignature;
+            const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
+            try self.demand(key, 1);
+            if (!has(self.q, d, "ignore")) try entries.append(self.a, self.ids.get(key).?.id);
+        }
+        if (self.jobs.items.len == 0) return error.NoTestRoots;
+        try self.finish(workers);
+        var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        for (entries.items) |id| _ = try b.call(id, .void, &.{});
+        try b.ret(try b.constU64(0));
+        self.out.entry = try self.out.module.addFunction(self.a, try b.finish());
+    }
+
     fn seedConcrete(self: *Queue, d: Def) !void {
         const node = self.q.node(d);
         if (node != .item_fn) return error.GapBodyOrigin;
@@ -487,6 +514,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
     if (measurement) |m| return queue.measure(root, m.backing, m.coverage);
+    if (out.test_mode) return queue.tests(root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
@@ -555,7 +583,7 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
     source = src;
     defer source = null;
     var s = try Session.init(a, &.{});
-    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read });
+    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
     try compile(a, s.crates.items, c, workers, out);
 }
 
