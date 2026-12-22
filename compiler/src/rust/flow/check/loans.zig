@@ -198,6 +198,8 @@ fn Analysis(comptime Q: type) type {
         queued: []bool = &.{},
         span: usize = 0,
         promised: []u64 = &.{},
+        /// What the arguments of each projection hold, by its rigid node.
+        named: []std.ArrayList(Part) = &.{},
         fault: ?Fault = null,
 
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
@@ -602,6 +604,14 @@ fn Analysis(comptime Q: type) type {
                 const to = index.get(e.to) orelse continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
+            var ends: IdMap(Node, usize) = .empty;
+            s.named = try s.a.alloc(std.ArrayList(Part), n);
+            for (s.c.rigid.items, s.named, 0..) |r, *part, i| {
+                part.* = .empty;
+                if (r.args) |args| try ends.put(s.a, args, i);
+            }
+            if (ends.count() != 0) for (s.c.hard.items) |e| if (ends.get(e.to)) |i|
+                try s.named[i].append(s.a, if (index.get(e.from)) |k| .{ .rigid = k } else .{ .node = e.from });
             // Whatever outlives 'static outlives everything.
             for (0..2) |_| {
                 for (0..n) |k| for (0..n + 1) |i| if (s.promise(i)[k / 64] >> @truncate(k) & 1 != 0) {
@@ -637,6 +647,7 @@ fn Analysis(comptime Q: type) type {
             }
             return null;
         }
+        const Part = union(enum) { rigid: usize, node: Node };
         fn promise(s: *S, i: usize) []u64 {
             return s.promised[i * s.span ..][0..s.span];
         }
@@ -646,12 +657,19 @@ fn Analysis(comptime Q: type) type {
         fn outlives(s: *S, j: usize, i: usize, above: usize) bool {
             if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) return true;
             if (above == 8) return false;
-            const got = s.set(s.c.rigid.items[j].args orelse return false);
+            if (s.c.rigid.items[j].args == null) return false;
+            const n = s.c.rigid.items.len;
             const loans = s.loans.items.len;
-            for (0..loans + s.c.rigid.items.len) |bit| {
-                if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (bit < loans or bit == loans + j or !s.outlives(bit - loans, i, above + 1)) return false;
-            }
+            for (s.named[j].items) |part| switch (part) {
+                .rigid => |k| if (k != n and !s.outlives(k, i, above + 1)) return false,
+                .node => |at| {
+                    const got = s.set(at);
+                    for (0..loans + n) |bit| {
+                        if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
+                        if (bit < loans or bit == loans + j or !s.outlives(bit - loans, i, above + 1)) return false;
+                    }
+                },
+            };
             return true;
         }
 
