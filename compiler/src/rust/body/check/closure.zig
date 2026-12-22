@@ -92,6 +92,8 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
         var precise = edition == .rust2021 or edition == .rust2024 or edition == .blaze;
         var indirect = false;
         var raw = false;
+        // Nothing moves out of an indexed place, so its type need not be known: `|i| v[i]` before the call that says what `i` is.
+        var indexed = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
         var called = false;
         if (use.nested) |inner| {
@@ -152,7 +154,10 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
                 precise = false;
                 called = true;
             };
-            if (op == .index) precise = false;
+            if (op == .index) {
+                precise = false;
+                indexed = true;
+            }
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
                     const adt = try c.q.adt(c.ts.get(base).adt.def);
@@ -195,7 +200,11 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
         if (s.patterns.get(last)) |pats| {
             if (!s.borrows.contains(last)) {
                 if (pats.len == 0) places.record(id, out, .shared, x.by_move);
-                for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
+                for (pats) |pat| {
+                    const slot = @backingInt(pat);
+                    const plain = c.b.pats[slot] == .bind and c.b.pats[slot].bind.sub == .none and c.pat_mode[slot] == .move;
+                    if (plain and indexed and unknown(c, base)) places.record(id, out, .shared, x.by_move) else try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
+                }
                 continue;
             }
         }
@@ -212,7 +221,7 @@ fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) an
             else => {},
         };
 
-        const moved = !called and borrow == null and !try copied(c, base);
+        const moved = !called and borrow == null and !(indexed and unknown(c, base)) and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
         places.record(id, out, access, x.by_move);
@@ -505,6 +514,13 @@ fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind,
     for (values[0..input.len], input) |*v, arg| v.* = .of(.ty, try c.table.resolve(arg.term()));
     values[input.len] = .of(.ty, output);
     return values;
+}
+
+fn unknown(c: anytype, raw: T) bool {
+    return switch (c.ts.get(c.table.shallow(raw))) {
+        .infer => |v| v.kind == .general,
+        else => false,
+    };
 }
 
 pub fn copied(c: anytype, raw: T) anyerror!bool {
