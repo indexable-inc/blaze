@@ -14,7 +14,11 @@ pub fn mismatch(err: anyerror) bool {
 
 const Row = struct { parent: u32, rank: u8 = 0, universe: u32, value: Term };
 const Undo = struct { id: u32, old: Row };
-pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize };
+pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize, answers: usize };
+/// What the solver found for a goal of the search that runs now. `goal` is the goal with what the
+/// answer bound. It holds while its bindings do, so it is undone with them.
+const Status = enum { yes, no, ambiguous };
+pub const Answer = struct { key: Term, goal: Term, failed: ?Term, status: Status, regional: bool, reads: bool, bindings: usize = 0, search: u32 = 0 };
 
 pub const Table = struct {
     a: std.mem.Allocator,
@@ -22,6 +26,13 @@ pub const Table = struct {
     obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
     owed: std.ArrayList(@import("outlives.zig").Owed) = .empty,
+    answers: std.ArrayList(Answer) = .empty,
+    /// The place in `answers`, which is another goal's once an answer was undone.
+    answered: IdMap(Term, u32) = .empty,
+    /// The goals whose answer bound nothing, by their form with variables numbered in order. No
+    /// binding can change that, so a trial that is undone leaves them.
+    forms: IdMap(Term, struct { status: Status, search: u32 }) = .empty,
+    searches: u32 = 0,
     closures: IdMap(@import("../ids.zig").Def, @import("query.zig").Callable) = .empty,
     /// The coroutines of this body. Their fields are not known before the whole body is.
     coroutines: IdMap(@import("../ids.zig").Def, @import("query.zig").Coroutine) = .empty,
@@ -48,6 +59,9 @@ pub const Table = struct {
         self.obligations.deinit(self.a);
         self.bounds.deinit(self.a);
         self.owed.deinit(self.a);
+        self.answers.deinit(self.a);
+        self.answered.deinit(self.a);
+        self.forms.deinit(self.a);
         self.closures.deinit(self.a);
         self.coroutines.deinit(self.a);
         self.loops.items.deinit(self.a);
@@ -59,7 +73,7 @@ pub const Table = struct {
 
     pub fn snapshot(self: *Table) Snapshot {
         self.level += 1;
-        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe, .owed = self.owed.items.len };
+        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe, .owed = self.owed.items.len, .answers = self.answers.items.len };
     }
 
     pub fn rollback(self: *Table, s: Snapshot) void {
@@ -71,7 +85,39 @@ pub const Table = struct {
         self.rows.shrinkRetainingCapacity(s.vars);
         self.universe = s.universe;
         self.owed.shrinkRetainingCapacity(s.owed);
+        self.answers.shrinkRetainingCapacity(s.answers);
         self.level -= 1;
+    }
+
+    /// Forgets the answers of the search before: a closure can have changed since.
+    pub fn newSearch(self: *Table) void {
+        self.searches +%= 1;
+        if (self.level != 0) return;
+        self.answers.clearRetainingCapacity();
+        self.answered.clearRetainingCapacity();
+        self.forms.clearRetainingCapacity();
+    }
+    /// An open goal's answer can change with any binding, and so stands only where none was added.
+    pub fn answer(self: *const Table, key: Term) ?Answer {
+        const at = self.answered.get(key) orelse return null;
+        if (at >= self.answers.items.len) return null;
+        const found = self.answers.items[at];
+        if (found.key != key or found.search != self.searches) return null;
+        return if (found.status == .yes or found.bindings == self.log.items.len) found else null;
+    }
+    pub fn form(self: *const Table, key: Term) ?Status {
+        const found = self.forms.get(key) orelse return null;
+        return if (found.search == self.searches) found.status else null;
+    }
+    pub fn rememberForm(self: *Table, key: Term, status: Status) !void {
+        try self.forms.put(self.a, key, .{ .status = status, .search = self.searches });
+    }
+    pub fn remember(self: *Table, found: Answer) !void {
+        var kept = found;
+        kept.bindings = self.log.items.len;
+        kept.search = self.searches;
+        try self.answered.put(self.a, found.key, @intCast(self.answers.items.len));
+        try self.answers.append(self.a, kept);
     }
 
     pub fn commit(self: *Table, s: Snapshot) void {
