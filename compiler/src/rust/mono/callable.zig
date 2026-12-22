@@ -27,7 +27,7 @@ pub fn resumed(queue: anytype, key: T) anyerror!?T {
     const q = queue.q;
     const ts = queue.ts;
     const f = ts.get(key).fn_def;
-    if (f.def.crate >= q.db.crates.len or f.args == T.no_args) return null;
+    if (f.def.isMade() or f.args == T.no_args) return null;
     const entry: @FieldType(g.Frame, "entry") = switch (q.langOf(f.def) orelse return null) {
         .drop_glue => .drop,
         .poll, .next => .resume_,
@@ -106,7 +106,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
     const ts = queue.ts;
     if (queue.made.contains(key)) return true;
     const f = ts.get(key).fn_def;
-    if (f.def.crate >= q.db.crates.len) return false;
+    if (f.def.isMade()) return false;
     if (try coroutine(queue, f)) |entry| {
         if (try resumed(queue, entry) != key) return error.InvalidCoroutineName;
         return true;

@@ -58,6 +58,8 @@ const Library = struct {
     /// The crates that programs use beside the library, `middle` first, and what they share about them.
     beside: std.ArrayList(*const names.Crate) = .empty,
     common: ?*record.Common = null,
+    /// Has every number between those crates and the program's own, which is then the last.
+    unused: ?*const names.Crate = null,
 
     fn init(l: *Library, source: S, lanes: u32) !void {
         l.* = .{ .arena = .init(t.allocator), .front = undefined, .db = undefined };
@@ -105,6 +107,7 @@ const Library = struct {
             front.common = .{ .of = of, .own = .full };
             for (l.beside.items) |c| front.common.?.own.unset(@backingInt(c.options.id));
         }
+        if (l.unused) |none| try front.crates.appendNTimes(a, none, session.most_crates - 1 - front.crates.items.len);
         const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
@@ -204,6 +207,17 @@ test "rust.mono what fails in one program is made again in the next" {
     try t.expectError(error.Reported, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
     _ = l.beside.pop();
     try l.expect("fn f()->i32{middle()}", whole);
+}
+
+// In the scorer's process a small crate can come after two thousand others that share its numbers.
+test "rust.mono the last crate that has a number can use a function that the compiler makes" {
+    var l: Library = undefined;
+    try l.init(shared, 4);
+    defer l.deinit();
+    try l.addBeside(middle);
+    const none = try names.Crate.empty(l.arena.allocator(), l.front.symbols);
+    l.unused = &none;
+    try l.expect("static T:[i32;2]=[1,2]; fn last(i:usize)->i32{T[i]} fn f()->i32{last(1)+at(1)}", 33);
 }
 
 // Reduced from gix-hash. The lane that makes records for `Common` ends before the program that uses it, and it was the

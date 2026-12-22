@@ -17,7 +17,7 @@ pub fn of(a: A, q: *Worker, owners: []const Def, count: usize) A.Error![]const S
     defer scopes.deinit(a);
     const names = try a.alloc(S, count);
     for (names, 0..) |*name, i| {
-        const owner: ?Def = if (i < owners.len and owners[i].crate < q.db.crates.len) owners[i] else null;
+        const owner: ?Def = if (i < owners.len and !owners[i].isMade()) owners[i] else null;
         if (owner) |d| if (dispatch.exported(q, d)) |own| {
             name.* = q.text(own);
             continue;

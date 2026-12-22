@@ -4,7 +4,11 @@ const std = @import("std");
 /// Interned text. The interner is append-only and shared by the session.
 pub const Symbol = enum(u32) { empty = 0, _ };
 
-pub const Crate = enum(u32) { _ };
+pub const Crate = enum(u32) {
+    /// Owns the functions that the compiler makes itself. No crate gets this number, however many there are.
+    made = (1 << 11) - 1,
+    _,
+};
 
 /// A definition anywhere in the session. The crate part gives each crate its
 /// own dense range, so crates number their definitions independently.
@@ -20,6 +24,10 @@ pub const Def = packed struct(u32) {
         const i = std.math.cast(u21, index) orelse return error.TooManyDefinitions;
         const def: Def = .{ .index = i, .crate = c };
         return if (def == none) error.TooManyDefinitions else def;
+    }
+
+    pub fn isMade(self: Def) bool {
+        return self.owner() == .made;
     }
 
     pub fn owner(self: Def) Crate {
