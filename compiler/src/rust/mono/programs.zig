@@ -184,6 +184,20 @@ pub const whole = [_]Program{
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
     // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    .{ .name = "default_const", .body =
+    \\struct V<T, P = [u8; { 1 + 1 }], const MIN: usize = { usize::MIN }, const MAX: usize = { usize::MAX - 1 }>(Vec<T>, core::marker::PhantomData<P>);
+    \\type W<T, const MIN: usize = 3, const MAX: usize = { u8::MAX as usize }> = V<T, (), MIN, MAX>;
+    \\impl<T, P, const MIN: usize, const MAX: usize> V<T, P, MIN, MAX> {
+    \\    fn new(v: Vec<T>) -> Self { V(v, core::marker::PhantomData) }
+    \\    fn say(&self) -> (usize, usize, usize, usize) { (self.0.len(), size_of::<P>(), MIN, MAX) }
+    \\}
+    \\impl<T, P, const MIN: usize, const MAX: usize> core::ops::Deref for V<T, P, MIN, MAX> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+    \\struct S { v: V<u8>, w: W<u16> }
+    \\fn main() {
+    \\    let s = S { v: V::new(vec![1, 2]), w: V::new(vec![4]) };
+    \\    println!("{:?} {:?} {}", s.v.say(), s.w.say(), s.v.iter().count() + s.w.iter().count());
+    \\}
+    },
     .{ .name = "niche_pair", .body =
     \\struct A { n: u64, m: u64 }
     \\#[inline(never)]
