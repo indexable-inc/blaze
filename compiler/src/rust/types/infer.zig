@@ -348,6 +348,14 @@ pub const Table = struct {
         return walk.visit(t);
     }
 
+    /// What the flags of `resolve(t)` say, without making it.
+    pub fn holds(self: *Table, t: Term) Error!Holds {
+        var walk: Holding = .{ .table = self };
+        defer walk.seen.deinit(self.a);
+        try walk.visit(t, 0);
+        return walk.found;
+    }
+
     pub fn bind(self: *Table, variable: Term, term: Term) Error!void {
         const x = self.shallow(variable);
         const y = self.shallow(term);
@@ -437,6 +445,43 @@ pub fn accepts(kind: ty.InferKind, to: ty.Kind) bool {
 
 // Both walks follow bindings. The occurs check lowers younger roots so
 // later assignments cannot smuggle placeholders through a compound type.
+pub const Holds = packed struct { has_infer: bool = false, has_alias: bool = false, has_via: bool = false };
+const Holding = struct {
+    table: *Table,
+    found: Holds = .{},
+    // Types share parts, so each part is read once. Most have few.
+    few: [8]Term = undefined,
+    used: usize = 0,
+    seen: IdMap(Term, void) = .empty,
+
+    fn visit(self: *Holding, t: Term, depth: u32) Error!void {
+        const tab = self.table;
+        const w = tab.ts.words(t);
+        const f: ty.Flags = .of(w[0]);
+        self.found.has_alias = self.found.has_alias or f.has_alias;
+        self.found.has_via = self.found.has_via or f.has_via;
+        if (!t.isLocal() or @as(u3, @bitCast(self.found)) == 0b111) return;
+        if (depth >= 192) return error.InferenceOverflow;
+        if (tab.root(t)) |id| {
+            const value = tab.rows.items(.value)[id];
+            if (tab.root(value) == null) return self.visit(value, depth + 1);
+            self.found.has_infer = true;
+            return;
+        }
+        if (std.mem.indexOfScalar(Term, self.few[0..self.used], t) != null) return;
+        if (self.used < self.few.len) {
+            self.few[self.used] = t;
+            self.used += 1;
+        } else if ((try self.seen.getOrPut(tab.a, t)).found_existing) return;
+        var places: ty.Places = .of(w);
+        while (places.next()) |at| {
+            const child = ty.named(w[at]);
+            // What the parts say without a variable, the flags of the whole did.
+            if (child.isLocal()) try self.visit(child, depth + 1);
+        }
+    }
+};
+
 const Walk = struct {
     table: *Table,
     needle: ?u32 = null,
