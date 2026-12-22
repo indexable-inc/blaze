@@ -95,17 +95,22 @@ const Constants = struct {
     }
 };
 
-/// What a body is instantiated with: one closed argument for each generic of its owner. Only `of`
-/// makes one, so whoever records an item without its arguments is named before anything is replaced.
+/// What a body is instantiated with: one argument for each generic of its owner. Only these two
+/// functions make one, so whoever records an item without its arguments is named before anything is replaced.
 pub const Key = struct {
     def: Def,
     args: T,
 
-    pub fn of(queue: *Queue, d: Def, args: T) !Key {
+    pub fn closed(queue: *Queue, d: Def, args: T) !Key {
         const f = queue.ts.flags(args);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
-        const wanted = (try queue.q.generics(d)).count();
-        if (queue.ts.items(args).len != wanted) return error.InstanceArity;
+        return Key.complete(queue, d, args);
+    }
+
+    /// For a constant: one that uses none of the parameters in scope has a value while they are open,
+    /// and `concrete` refuses the first use of one.
+    pub fn complete(queue: *Queue, d: Def, args: T) !Key {
+        if (queue.ts.items(args).len != (try queue.q.generics(d)).count()) return error.InstanceArity;
         return .{ .def = d, .args = args };
     }
 };
@@ -254,7 +259,7 @@ pub const Queue = struct {
                 return self.pool.item(key, value.t, value.image);
             }
         }
-        const generic = try self.graph(try .of(self, key.def, key.args));
+        const generic = try self.graph(try .complete(self, key.def, key.args));
         const image = try self.run(generic, key.args, self.evaluating.count());
         try self.pool.item(key, try self.represent(generic.locals[0].ty, key.args), image);
     }
@@ -281,7 +286,7 @@ pub const Queue = struct {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
-        const body = try self.graph(try .of(self, d, T.no_args));
+        const body = try self.graph(try .closed(self, d, T.no_args));
         const image = try self.run(body, T.no_args, depth + 1);
         try self.pool.static(d, image, mutable or !try self.frozen(try self.represent(body.locals[0].ty, T.no_args)));
     }
@@ -457,7 +462,7 @@ pub const Queue = struct {
     fn named(self: *Queue, key: T) anyerror!Body {
         if (self.closures.items.get(key)) |cl| return cl.body;
         const f = self.ts.get(key).fn_def;
-        return self.graph(try .of(self, f.def, f.args));
+        return self.graph(try .closed(self, f.def, f.args));
     }
 
     pub fn graph(self: *Queue, key: Key) anyerror!Body {
