@@ -61,7 +61,3 @@ pub fn blaze(q: anytype, owner: ids.Def, o: hir.Origin) bool {
     if (comptime !@hasDecl(std.meta.Child(@TypeOf(q.db.crates[0])), "view")) return false;
     return q.db.crates[owner.crate].view(o.place.buffer).tokens.editionAt(@backingInt(o.token)) == .blaze;
 }
-
-test {
-    _ = @import("../../tests/safe.zig");
-}

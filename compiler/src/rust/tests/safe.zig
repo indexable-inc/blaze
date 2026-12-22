@@ -204,7 +204,7 @@ test "rust.ext_safe a function does not panic unasked" {
         defer arena.deinit();
         const a = arena.allocator();
         var out: mono.Product = .{};
-        const result = mono.singleEdition(a, try std.mem.concat(a, u8, &.{ head, panics, case[0], tail }), null, &out, .blaze);
+        const result = rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ head, panics, case[0], tail }), null, &out, .blaze);
         errdefer std.debug.print("{s}\n{s}\n", .{ case[0], out.fault orelse "" });
         if (case[1]) try result else {
             try t.expectError(error.EffectViolation, result);
@@ -341,7 +341,7 @@ fn execute(a: std.mem.Allocator, src: []const u8) !i32 {
     const head = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
     var out: mono.Product = .{};
     errdefer std.debug.print("{s}\n{s}\n", .{ src, out.fault orelse "" });
-    try mono.singleEdition(a, try std.mem.concat(a, u8, &.{ head, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} impl Copy for i32 {}\n", src }), null, &out, .blaze);
+    try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ head, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} impl Copy for i32 {}\n", src }), null, &out, .blaze);
     var image = try @import("../../codegen/aarch64.zig").compileModule(a, &out.module, .native);
     defer image.deinit(a);
     var code = try @import("../../codegen/jit.zig").JitArena.loadNamed(a, &image, &out.module);

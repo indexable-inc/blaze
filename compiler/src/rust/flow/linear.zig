@@ -7,12 +7,14 @@
 //! Slots are numbered in preorder, so a subtree is a range.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
-const rust = @import("../mod.zig");
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
+const flow = @import("mod.zig");
+const g = @import("graph.zig");
 const holding = @import("../items/holding.zig");
 const teardown = @import("teardown.zig");
-const g = rust.graph;
-const Def = rust.ids.Def;
-const Ty = rust.ty.Ty;
+const Def = ids.Def;
+const Ty = ty.Ty;
 const A = std.mem.Allocator;
 const Code = @FieldType(@import("fault.zig").Fault, "code");
 const Bits = holding.Bits;
@@ -100,8 +102,8 @@ pub const Plan = struct {
     types: *const holding.Holding = undefined,
     facts: Facts = .{},
     /// Types whose own destructor forbids moving a field out.
-    destructors: rust.flow.Destructors = .empty,
-    ts: rust.ty.Types = undefined,
+    destructors: flow.Destructors = .empty,
+    ts: ty.Types = undefined,
     body: *const g.Body = undefined,
     roots: []const u32 = &.{},
     nodes: []const Node = &.{},
@@ -455,7 +457,7 @@ const Builder = struct {
     }
 };
 
-pub fn plan(a: A, ts: rust.ty.Types, b: *const g.Body, build: Build) !Plan {
+pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
     const facts = build.linear;
     const h = facts.types orelse return .{ .destructors = build.destructors };
     const roots = try a.alloc(u32, b.locals.len);

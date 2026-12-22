@@ -1,6 +1,7 @@
 //! Each suite shares one module so Zig discovers transitive tests once.
 comptime {
     _ = @import("rust/mod.zig");
+    _ = @import("rust/tests/mod.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("backend_tests/optimizer.zig");
     _ = @import("backend_tests/execution.zig");

@@ -13,6 +13,9 @@ const Error = query.Error;
 pub const check = @import("check.zig");
 pub const cache = @import("../types/cache.zig");
 
+/// The database over real crates; small tests bring a crate of their own.
+pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
+
 pub fn Database(comptime Names: type) type {
     return struct {
         const DB = @This();

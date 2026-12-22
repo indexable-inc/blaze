@@ -2,6 +2,7 @@
 const std = @import("std");
 const host = @import("builtin");
 const mono = @import("../rust/mono/mod.zig");
+const compile = @import("../rust/compile.zig");
 const names = @import("names.zig");
 const library = @import("library.zig");
 const arm = @import("../codegen/aarch64.zig");
@@ -36,7 +37,7 @@ pub fn worker(a: A, file: S) !u8 {
     const source = for (fixtures) |sample| {
         if (std.mem.eql(u8, sample.file, file)) break sample.source;
     } else return error.UnknownFixture;
-    try mono.single(a, source, null, &product);
+    try compile.single(a, source, null, &product);
     var image = try arm.compileModule(a, &product.module, .native);
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
@@ -58,7 +59,7 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
     const src = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(64 << 20));
     const start = now();
     var out: mono.Product = .{ .test_mode = test_mode };
-    mono.single(a, src, null, &out) catch |err| {
+    compile.single(a, src, null, &out) catch |err| {
         if (out.constant != @import("../rust/ids.zig").Def.none) try w.print("constant {d} used by ", .{out.constant.index});
         if (out.at != @import("../rust/ids.zig").Def.none) try w.print("definition {d}: ", .{out.at.index});
         try w.print("{s}\n", .{out.fault orelse @errorName(err)});
@@ -113,7 +114,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             if (!std.mem.eql(u8, src, sample.source)) return error.GapConfinedRunner;
             const start = now();
             var product: mono.Product = .{};
-            mono.single(a, sample.source, pool, &product) catch |err| {
+            compile.single(a, sample.source, pool, &product) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
                 continue;
@@ -163,7 +164,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("no confined worker at {s}: zig build ladder-dev installs it\n", .{worker_path});
                 return err;
             };
-            mono.native.compareConfined(a, io, guard, p.extern_name, unit, source, &image, product.entry) catch |err| {
+            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &image, product.entry) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
                 continue;

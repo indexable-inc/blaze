@@ -1,11 +1,12 @@
 const std = @import("std");
-const rust = @import("../../mod.zig");
+const code = @import("../../code/lower.zig");
+const g = @import("../../flow/graph.zig");
 const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
 const Sink = struct {
     a: std.mem.Allocator,
-    ids: *const rust.code.calls.Instances,
-    intrinsics: *const rust.code.calls.intrinsics.Table,
+    ids: *const code.calls.Instances,
+    intrinsics: *const code.calls.intrinsics.Table,
     edges: std.ArrayList(u32) = .empty,
     bits: row.Row = 0,
     pub fn seed(self: *Sink, e: row.Effect) void {
@@ -14,7 +15,7 @@ const Sink = struct {
     pub fn unknown(self: *Sink) void {
         self.bits = row.all;
     }
-    pub fn call(self: *Sink, op: rust.graph.Operand) !void {
+    pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.unknown();
         if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
@@ -91,8 +92,4 @@ pub fn check(queue: anytype) !void {
         queue.out.fault = msg.items;
         return error.EffectViolation;
     }
-}
-test {
-    _ = @import("../../tests/effects.zig");
-    _ = @import("../../tests/linear.zig");
 }

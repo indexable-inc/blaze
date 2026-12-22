@@ -2,12 +2,12 @@
 //! and the `Fn` methods of closures, functions and function pointers. Each is a flow graph, so the
 //! evaluator, both targets and the drop glue read it like any other.
 const std = @import("std");
-const rust = @import("../mod.zig");
+const ids = @import("../ids.zig");
+const g = @import("../flow/graph.zig");
+const ty = @import("../types/ty.zig");
 const adapters = @import("dispatch.zig");
-const g = rust.graph;
-const ty = rust.ty;
 const T = ty.Ty;
-const Def = rust.ids.Def;
+const Def = ids.Def;
 
 /// Adds the body of `key` when it is one of these. A closure's own body comes from its owner,
 /// which a caller can reach later than the closure.

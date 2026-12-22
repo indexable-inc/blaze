@@ -1,9 +1,9 @@
 //! Bit intrinsics as straight-line arithmetic on the graph. They need no
 //! machine instruction, so every back end and the evaluator agree on them.
 const std = @import("std");
-const rust = @import("../mod.zig");
-const g = rust.graph;
-const T = rust.ty.Term;
+const ty = @import("../types/ty.zig");
+const g = @import("../flow/graph.zig");
+const T = ty.Term;
 
 pub const Op = enum {
     count_ones,
@@ -25,7 +25,7 @@ pub const Op = enum {
 };
 
 const Int = struct { bits: u8, signed: bool, unsigned: T };
-fn int(ts: rust.ty.Types, t: T) !Int {
+fn int(ts: ty.Types, t: T) !Int {
     if (ts.tag(t) != .prim) return error.GapNonInteger;
     return switch (ts.get(t).prim) {
         .u8 => .{ .bits = 8, .signed = false, .unsigned = t },
@@ -43,7 +43,7 @@ fn int(ts: rust.ty.Types, t: T) !Int {
 }
 
 /// The back end has its own rotation of two machine words.
-pub fn wideRotation(ts: rust.ty.Types, op: Op, t: T) !bool {
+pub fn wideRotation(ts: ty.Types, op: Op, t: T) !bool {
     return (op == .rotate_left or op == .rotate_right) and (try int(ts, t)).bits == 128;
 }
 

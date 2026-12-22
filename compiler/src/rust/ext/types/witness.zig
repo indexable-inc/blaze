@@ -419,7 +419,7 @@ const native =
     " trait Show{fn show(&self)->i32;} impl<X:Rank> Show for X{fn show(&self)->i32{self.rank()}} fn show<X:Show>(x:&X)->i32{x.show()}";
 
 test "rust.ext_types a witness runs its own impl" {
-    const run = @import("../../code/dispatch.zig").expectSource;
+    const run = @import("../../tests/programs.zig").expectSource;
     for ([_]struct { []const u8, i32 }{
         .{ "fn f()->i32{let b=Box{x:8}; held(&b)}", 4 },
         .{ "fn f()->i32{let x=S(2); call(&x)}", 1 },
@@ -447,7 +447,7 @@ test "rust.ext_types a trait object of a witness is refused by name" {
         const text = try std.mem.replaceOwned(u8, a, mono.virtual_fixture, "&3i32", case[0]);
         var out: mono.Product = .{};
         errdefer std.debug.print("{s} {?s}\n", .{ case[0], out.fault });
-        const r = mono.single(a, try std.mem.concat(a, u8, &.{ text, " impl W:Get for i32{fn get(&self)->i32{1}} fn wit(x:&i32 via W)->&i32 via W{x}" }), null, &out);
+        const r = @import("../../compile.zig").single(a, try std.mem.concat(a, u8, &.{ text, " impl W:Get for i32{fn get(&self)->i32{1}} fn wit(x:&i32 via W)->&i32 via W{x}" }), null, &out);
         if (case[1]) |want| try std.testing.expectError(want, r) else try r;
     }
 }

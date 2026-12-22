@@ -425,7 +425,3 @@ fn assignee(b: anytype, i: I) Error!P {
     try b.pending_stmts.append(b.a, .{ .expr = .{ .value = store_value, .semi = true } });
     return v.pat_id;
 }
-
-test "rust.body float literals read the same with and without separators" {
-    try @import("../../code/dispatch.zig").expectSource("fn f()->i32{ let x=3_7.2__5_f64; let y=37.25; let z=3_7f64; if x==y { z as i32 } else { 0 } }", 37);
-}

@@ -3,10 +3,14 @@
 //! instance to demand. The rest are operations of the back end.
 //! `#[rustc_intrinsic]` decides; the name only selects among such items.
 const std = @import("std");
-const rust = @import("../mod.zig");
-const g = rust.graph;
-const T = rust.ty.Term;
-const Def = rust.ids.Def;
+const ty = @import("../types/ty.zig");
+const ids = @import("../ids.zig");
+const code = @import("../code/lower.zig");
+const layouts = @import("../layout/mod.zig");
+const types = @import("../types/mod.zig");
+const g = @import("../flow/graph.zig");
+const T = ty.Term;
+const Def = ids.Def;
 const bits = @import("bits.zig");
 
 pub const Rule = union(enum) {
@@ -113,18 +117,18 @@ pub fn find(q: anytype, d: Def) !?Rule {
 }
 
 /// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
+pub fn machine(ts: ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
     if (rule == .caller_location) return .caller_location;
     if (rule == .distance) return .pointer_distance;
     if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
     return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
 }
 
-fn constant(ts: rust.ty.Types, t: T, n: u128) !T {
+fn constant(ts: ty.Types, t: T, n: u128) !T {
     return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(n), .w1 = @truncate(n >> 32), .w2 = @truncate(n >> 64), .w3 = @truncate(n >> 96) } });
 }
 
-fn number(ts: rust.ty.Types, t: T, n: u64) !g.Rvalue {
+fn number(ts: ty.Types, t: T, n: u64) !g.Rvalue {
     const term = try constant(ts, t, n);
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
@@ -135,7 +139,7 @@ const Call = @FieldType(g.Terminator, "call");
 /// and every edited block moves its statements to the end of the new column.
 pub const Rewrite = struct {
     a: std.mem.Allocator,
-    ts: rust.ty.Types,
+    ts: ty.Types,
     b: *g.Body,
     blocks: []g.BlockInfo,
     started: bool = false,
@@ -211,7 +215,7 @@ pub const Rewrite = struct {
         try r.start();
         const block = &r.blocks[index];
         const c: Call = block.terminator.call;
-        const args = try r.a.dupe(g.Operand, try rust.code.range(g.Operand, r.operands.items, c.args));
+        const args = try r.a.dupe(g.Operand, try code.range(g.Operand, r.operands.items, c.args));
         defer r.a.free(args);
         const generics = r.ts.items(r.ts.get(c.callee.constant.ty).fn_def.args);
         if (rule == .unreachable_) {
@@ -323,7 +327,7 @@ pub const Rewrite = struct {
         return .{ .cast = .{ .kind = kind, .value = value, .ty = dest } };
     }
 
-    fn isInteger(ts: rust.ty.Types, t: T) bool {
+    fn isInteger(ts: ty.Types, t: T) bool {
         if (ts.tag(t) != .prim) return false;
         return switch (ts.get(t).prim) {
             .u8, .u16, .u32, .u64, .u128, .usize, .i8, .i16, .i32, .i64, .i128, .isize => true,
@@ -331,7 +335,7 @@ pub const Rewrite = struct {
         };
     }
 
-    fn metadata(r: *Rewrite, queue: anytype, t: T) !?@FieldType(rust.layout.Layout, "metadata") {
+    fn metadata(r: *Rewrite, queue: anytype, t: T) !?@FieldType(layouts.Layout, "metadata") {
         const pointee = switch (r.ts.get(t)) {
             inline .ref, .ptr => |x| x.ty,
             else => return null,
@@ -345,9 +349,9 @@ pub const Rewrite = struct {
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
         if (kind == .drops) {
-            var table = rust.types.infer.Table.init(r.a, r.ts);
+            var table = types.infer.Table.init(r.a, r.ts);
             defer table.deinit();
-            var solver = rust.types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
+            var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
             return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
         }
         if (kind == .variant or kind == .variant_value) {

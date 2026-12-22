@@ -3,11 +3,11 @@
 //! is final once its batch settles, so instances share the walk.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
-const rust = @import("../mod.zig");
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
 const row = @import("../effect.zig");
-const ty = rust.ty;
-const fold = rust.types.fold;
-const Def = rust.ids.Def;
+const fold = @import("../types/fold.zig");
+const Def = ids.Def;
 const A = std.mem.Allocator;
 const Ty = ty.Ty;
 
@@ -33,7 +33,7 @@ const Node = struct {
     /// Of the parts alone.
     held: Bits = .{},
     is_enum: bool = false,
-    parts: rust.graph.Range = .{},
+    parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     pub fn bits(n: Node) Bits {
         return n.mark.join(n.held);
     }
